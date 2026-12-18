@@ -3,6 +3,8 @@
 #include "support/app_fakes.hpp"
 #include "support/tools_fakes.hpp"
 
+#include <boost/asio/io_context.hpp>
+#include <boost/asio/thread_pool.hpp>
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
@@ -11,8 +13,10 @@
 #include <fstream>
 #include <future>
 #include <iterator>
+#include <memory>
 #include <span>
 #include <string>
+#include <thread>
 
 using namespace lol::app;
 using lol::app::test::GitRunner;
@@ -390,4 +394,302 @@ TEST_CASE("app: a setup line in a bash fence runs in bash, and so does the print
     INFO((wt ? std::string{} : wt.error().message));
     REQUIRE(wt.has_value());
     CHECK(slurp(wt->path / "ran") == "fed\n");
+}
+
+// ---- pruning and stacks -------------------------------------------------------------------------
+
+namespace {
+
+constexpr std::string_view kPresets =
+    R"({"version": 6, "configurePresets": [
+         {"name": "debug", "binaryDir": "${sourceDir}/build/${presetName}"},
+         {"name": "out", "binaryDir": "${sourceDir}/out"},
+         {"name": "abs", "binaryDir": "/opt/elsewhere/${presetName}"}]})";
+
+bool same(const std::filesystem::path& a, const std::filesystem::path& b) {
+    return std::filesystem::weakly_canonical(a) == std::filesystem::weakly_canonical(b);
+}
+
+// A repo with a remote that ignores what a build makes, and a worktree per name whose branch
+// holds one commit.
+struct Pruning {
+    TempDir dir;
+    GitRunner git{dir.path()};
+    std::filesystem::path root = make_repo(git, dir.path(), true);
+
+    Pruning() {
+        write_file(root / ".gitignore", "/build/\n/out/\n/tmp/\n/node_modules/\n.env\n");
+        write_file(root / "CMakePresets.json", kPresets);
+        git.git(root, {"add", "-A"});
+        git.git(root, {"commit", "-q", "-m", "ignore"});
+        git.git(root, {"push", "-q", "origin", "main"});
+    }
+
+    std::filesystem::path worktree(const std::string& name) {
+        auto wt = ensure_worktree(root, name, git.runner());
+        REQUIRE(wt.has_value());
+        write_file(wt->path / (name + ".txt"), name + "\n");
+        git.git(wt->path, {"add", "-A"});
+        git.git(wt->path, {"commit", "-q", "-m", name});
+        return wt->path;
+    }
+
+    // Its branch lands on origin/main as it is (a merge that keeps its commits).
+    void land(const std::filesystem::path& wt) {
+        const auto branch = git.git(wt, {"branch", "--show-current"});
+        git.git(root,
+                {"merge", "-q", "--no-ff", "-m", "merge", branch.substr(0, branch.size() - 1)});
+        git.git(root, {"push", "-q", "origin", "main"});
+        git.git(root, {"fetch", "-q", "origin"});
+    }
+
+    std::string head(const std::filesystem::path& wt) {
+        auto h = git.git(wt, {"rev-parse", "HEAD"});
+        return h.substr(0, h.size() - 1);
+    }
+
+    PruneReport prune(PruneOptions options = {}) {
+        options.base = "origin/main";
+        auto r = prune_worktrees(root, options, git.runner());
+        INFO((r ? std::string{} : r.error().message));
+        REQUIRE(r.has_value());
+        return *r;
+    }
+
+    [[nodiscard]] std::string kept_why(const PruneReport& r,
+                                       const std::filesystem::path& wt) const {
+        for (const auto& [path, why] : r.kept) {
+            if (same(path, wt)) {
+                return why;
+            }
+        }
+        return {};
+    }
+};
+
+bool listed(const PruneReport& r, const std::filesystem::path& wt) {
+    return std::ranges::any_of(r.quarantined, [&](const auto& p) {
+        return p.filename().string().ends_with("-" + wt.filename().string());
+    });
+}
+
+} // namespace
+
+TEST_CASE("app: the regenerable set is the fixed dirs plus the presets' build dirs",
+          "[app][worktree]") {
+    TempDir dir;
+    CHECK(regenerable_dirs(dir.path()) == std::vector<std::string>{"tmp/lol/", "node_modules/"});
+    write_file(dir.path() / "CMakePresets.json", kPresets);
+    CHECK(regenerable_dirs(dir.path()) ==
+          std::vector<std::string>{"tmp/lol/", "node_modules/", "build/", "out/"});
+}
+
+TEST_CASE("app: a merged worktree with something of its own is kept", "[app][worktree]") {
+    Pruning p;
+    // Failure first: each of these would be lost with the worktree.
+    const auto notes = p.worktree("notes");
+    p.land(notes);
+    write_file(notes / "NOTES", "mine\n"); // untracked
+    const auto secret = p.worktree("secret");
+    p.land(secret);
+    write_file(secret / ".env", "TOKEN=only-here\n"); // ignored, and not the main checkout's
+    const auto scratch = p.worktree("scratch");
+    p.land(scratch);
+    write_file(scratch / "tmp/notes.md", "a plan\n"); // ignored, but not lol's scratch
+    const auto open = p.worktree("open");             // not merged
+    const auto changed = p.worktree("changed");
+    p.land(changed);
+    write_file(changed / "changed.txt", "edited\n");
+
+    const auto r = p.prune();
+    CHECK(r.quarantined.empty());
+    CHECK(p.kept_why(r, notes) == "untracked NOTES would be lost");
+    CHECK(p.kept_why(r, secret) == "ignored .env would be lost");
+    CHECK(p.kept_why(r, scratch).contains("tmp/"));
+    CHECK(p.kept_why(r, open) == "lol/open is not merged into origin/main");
+    CHECK(p.kept_why(r, changed) == "changed changed.txt would be lost");
+    for (const auto& wt : {notes, secret, scratch, open, changed}) {
+        CHECK(std::filesystem::exists(wt / (wt.filename().string() + ".txt")));
+    }
+}
+
+TEST_CASE("app: a merged worktree holding only build output goes to the trash, then away",
+          "[app][worktree]") {
+    Pruning p;
+    write_file(p.root / ".env", "TOKEN=x\n"); // copied into each worktree: the same bytes
+    const auto built = p.worktree("built");
+    p.land(built);
+    REQUIRE(std::filesystem::exists(built / ".env"));
+    write_file(built / "build/debug/lol", "binary");
+    write_file(built / "tmp/lol/log", "scratch");
+    write_file(built / "node_modules/x/index.js", "dep");
+    // A squash merge: its commit is not on main, but the forge merged this very head.
+    const auto squashed = p.worktree("squashed");
+    PruneOptions forge;
+    forge.merged_heads.insert(p.head(squashed).substr(0, 12));
+
+    const auto first = p.prune(forge);
+    INFO(p.kept_why(first, built) << " / " << p.kept_why(first, squashed));
+    REQUIRE(first.quarantined.size() == 2);
+    CHECK(listed(first, built));
+    CHECK(listed(first, squashed));
+    CHECK_FALSE(std::filesystem::exists(built));
+    for (const auto& moved : first.quarantined) {
+        CHECK(same(moved.parent_path(), p.root / ".claude/worktrees/.trash"));
+        const auto name = moved.filename().string();
+        CHECK(std::filesystem::exists(moved / (name.substr(name.find('-') + 1) + ".txt")));
+        if (name.ends_with("-built")) {
+            CHECK(std::filesystem::exists(moved / "build/debug/lol")); // recoverable as it was
+        }
+    }
+    CHECK(p.git.git(p.root, {"worktree", "list"}).contains(".trash"));
+
+    // Within 7 days nothing leaves the trash.
+    CHECK(p.prune().removed.empty());
+
+    // Something appears in one while it waits: that one stays.
+    write_file(first.quarantined.front() / "LATE", "written after the move\n");
+    PruneOptions later;
+    later.now = std::chrono::system_clock::now() + std::chrono::hours{24 * 8};
+    const auto second = p.prune(later); // the forge's word is remembered from the move
+    REQUIRE(second.removed.size() == 1);
+    CHECK(same(second.removed.front(), first.quarantined.back()));
+    CHECK_FALSE(std::filesystem::exists(first.quarantined.back()));
+    CHECK(p.kept_why(second, first.quarantined.front()) == "untracked LATE would be lost");
+    CHECK(std::filesystem::exists(first.quarantined.front() / "LATE"));
+}
+
+TEST_CASE("app: a branch stacked on a merged PR gets the base merged in", "[app][worktree]") {
+    Pruning p;
+    const auto base = p.worktree("base");
+    p.git.git(base, {"push", "-q", "origin", "lol/base"});
+    const auto merged_head = p.head(base);
+    // `top` is stacked on `base`: base's commit, then its own.
+    const auto top = p.worktree("top");
+    p.git.git(top, {"reset", "-q", "--hard", "lol/base"});
+    write_file(top / "top.txt", "top\n");
+    p.git.git(top, {"add", "-A"});
+    p.git.git(top, {"commit", "-q", "-m", "top"});
+    // `base` lands as one squashed commit: its own commit is on main in no form git recognises.
+    p.git.git(p.root, {"merge", "-q", "--squash", "lol/base"});
+    p.git.git(p.root, {"commit", "-q", "-m", "base (#1)"});
+    p.git.git(p.root, {"push", "-q", "origin", "main"});
+
+    // Uncommitted work is never merged into.
+    write_file(top / "top.txt", "half done\n");
+    const auto dirty = restack_worktree(top, "main", merged_head, p.git.runner());
+    REQUIRE_FALSE(dirty.has_value());
+    CHECK(dirty.error().message.contains("uncommitted"));
+    p.git.git(top, {"checkout", "-q", "--", "top.txt"});
+
+    CHECK(restack_worktree(base, "main", merged_head, p.git.runner()) == Restacked::not_stacked);
+    const auto done = restack_worktree(top, "main", merged_head, p.git.runner());
+    INFO((done ? std::string{} : done.error().message));
+    REQUIRE(done == Restacked::merged);
+    // No history rewritten (no force-push), and the PR's diff against main is its own change.
+    CHECK(p.git.git(top, {"merge-base", "--is-ancestor", "origin/main", "HEAD"}).empty());
+    CHECK(p.git.git(top, {"diff", "--name-only", "origin/main", "HEAD"}) == "top.txt\n");
+}
+
+TEST_CASE("app: two prunes at once move a worktree once and lose nothing",
+          "[app][worktree][concurrency]") {
+    Pruning p;
+    const auto done = p.worktree("done");
+    p.land(done);
+    write_file(done / "build/debug/out", "binary");
+    // Each with its own runner: two lol processes, one repo.
+    GitRunner a{p.dir.path()};
+    GitRunner b{p.dir.path()};
+    PruneOptions options;
+    options.base = "origin/main";
+    std::expected<PruneReport, Error> ra = PruneReport{};
+    std::expected<PruneReport, Error> rb = PruneReport{};
+    {
+        std::jthread ta([&] { ra = prune_worktrees(p.root, options, a.runner()); });
+        std::jthread tb([&] { rb = prune_worktrees(p.root, options, b.runner()); });
+    }
+    REQUIRE(ra.has_value());
+    REQUIRE(rb.has_value());
+    CHECK(ra->quarantined.size() + rb->quarantined.size() == 1);
+    std::vector<std::filesystem::path> trashed;
+    for (const auto& e : std::filesystem::directory_iterator(p.root / ".claude/worktrees/.trash")) {
+        trashed.push_back(e.path());
+    }
+    REQUIRE(trashed.size() == 1);
+    CHECK(slurp(trashed.front() / "done.txt") == "done\n");
+    CHECK(std::filesystem::exists(trashed.front() / "build/debug/out"));
+    CHECK_FALSE(std::filesystem::exists(done));
+}
+
+TEST_CASE("app: a worktree never committed to is not merged, only cut from the base",
+          "[app][worktree]") {
+    Pruning p;
+    const auto fresh = ensure_worktree(p.root, "fresh", p.git.runner());
+    REQUIRE(fresh.has_value());
+    const auto r = p.prune();
+    CHECK(r.quarantined.empty());
+    CHECK(p.kept_why(r, fresh->path) ==
+          "lol/fresh has no commits of its own yet: work not started is not merged");
+    CHECK(std::filesystem::exists(fresh->path));
+}
+
+namespace {
+
+// Counts the setups that waited for a heavy slot.
+class CountingGate final : public lol::tools::HeavyGate {
+public:
+    std::vector<std::string> labels;
+
+    boost::asio::awaitable<std::expected<std::unique_ptr<lol::tools::HeavyLease>, std::string>>
+    acquire(std::string label) override {
+        labels.push_back(std::move(label));
+        co_return std::make_unique<lol::tools::HeavyLease>();
+    }
+};
+
+} // namespace
+
+TEST_CASE("app: a live agent's worktree is never pruned; its setup waits for a heavy slot",
+          "[app][worktree][concurrency]") {
+    Pruning p;
+    write_file(p.root / "setup.sh", "#!/bin/sh\nmkdir -p tmp/lol && echo ran >> tmp/lol/ran\n");
+    std::filesystem::permissions(p.root / "setup.sh",
+                                 std::filesystem::perms::owner_exec,
+                                 std::filesystem::perm_options::add);
+    write_file(p.root / "CLAUDE.md", "## Commands\n```\n./setup.sh   # install deps\n```\n");
+    p.git.git(p.root, {"add", "-A"});
+    p.git.git(p.root, {"commit", "-q", "-m", "setup"});
+    p.git.git(p.root, {"push", "-q", "origin", "main"});
+
+    boost::asio::io_context io;
+    boost::asio::thread_pool pool{2};
+    CountingGate gate;
+    GitWorktrees trees{p.root, p.git.runner(), pool.get_executor(), &gate};
+    auto lease = lol::test::run(io, trees.open("busy"));
+    INFO((lease ? std::string{} : lease.error()));
+    REQUIRE(lease.has_value());
+    const auto busy = lease->path;
+    CHECK(same(busy, p.root / ".claude/worktrees/busy"));
+    CHECK(gate.labels == std::vector<std::string>{"worktree setup busy"});
+    CHECK(slurp(busy / "tmp/lol/ran") == "ran\n");
+    // Set up once: opened again, it neither waits nor runs it.
+    {
+        auto again = lol::test::run(io, trees.open("busy"));
+        REQUIRE(again.has_value());
+        CHECK(gate.labels.size() == 1);
+    }
+
+    write_file(busy / "busy.txt", "busy\n");
+    p.git.git(busy, {"add", "busy.txt"});
+    p.git.git(busy, {"commit", "-q", "-m", "busy"});
+    p.land(busy);
+    write_file(busy / "build/debug/out", "binary");
+    const auto held = p.prune();
+    CHECK(held.quarantined.empty());
+    CHECK(p.kept_why(held, busy) == "a live agent holds it");
+
+    lease->hold.reset(); // the agent is gone
+    const auto freed = p.prune();
+    CHECK(listed(freed, busy));
+    pool.join();
 }

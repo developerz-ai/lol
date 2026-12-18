@@ -2,6 +2,7 @@
 
 #include "lol/agent/files.hpp"
 #include "lol/agent/history.hpp"
+#include "lol/agent/loop.hpp"
 #include "lol/agent/user_work.hpp"
 #include "lol/prompt/render.hpp"
 
@@ -41,7 +42,6 @@ std::string one_line(std::string_view command) {
     return out;
 }
 
-constexpr std::size_t kOutputsKept = 400; // records whose output is kept: what may still be shown
 constexpr std::size_t kCommandMax = 1000;
 constexpr std::size_t kArgsMax = 300;
 
@@ -165,10 +165,18 @@ std::string_view trim(std::string_view s) {
     return s.substr(b, s.find_last_not_of(" \t\r\n") - b + 1);
 }
 
+std::size_t count_of(std::string_view n) {
+    std::size_t v = 0;
+    (void)std::from_chars(n.data(), n.data() + n.size(), v); // `-` for a binary file: 0
+    return v;
+}
+
 // One path that differs from the start commit, and its line in the evidence.
 struct Change {
     std::string path;
     std::string line;
+    std::size_t added = 0;
+    std::size_t removed = 0;
 };
 
 constexpr std::size_t kChangesShown = 200;
@@ -186,11 +194,12 @@ std::vector<Change> changes_in(std::string_view numstat) {
             continue;
         }
         const auto path = record.substr(second + 1);
+        const auto added = record.substr(0, first);
+        const auto removed = record.substr(first + 1, second - first - 1);
         out.push_back({.path = std::string(path),
-                       .line = std::format("{} | +{} -{}",
-                                           one_line(path),
-                                           record.substr(0, first),
-                                           record.substr(first + 1, second - first - 1))});
+                       .line = std::format("{} | +{} -{}", one_line(path), added, removed),
+                       .added = count_of(added),
+                       .removed = count_of(removed)});
     }
     return out;
 }
@@ -278,6 +287,43 @@ constexpr std::array<std::string_view, Ladder::kRungs> kRungText = {
     "meets the same done-when, and build that instead.",
 };
 
+constexpr std::int64_t kJudgeReply = 8192;
+
+// The checkout's top: paths git reports are relative to it, wherever lol runs.
+boost::asio::awaitable<fs::path> top_of(Shell& shell, const fs::path& cwd) {
+    auto top = co_await shell.run("git rev-parse --show-toplevel", cwd);
+    // Only the terminating newline goes: a root may end in a space.
+    auto path = top && top->exit_code == 0 ? std::string_view(top->output) : std::string_view{};
+    if (path.ends_with('\n')) {
+        path.remove_suffix(1);
+    }
+    co_return path.empty() ? cwd : fs::path(std::string(path));
+}
+
+// A number into a running hash, without a string on the heap.
+std::uint64_t mix(std::uint64_t value, std::uint64_t hash) {
+    std::array<char, 20> digits{};
+    const auto end = std::to_chars(digits.begin(), digits.end(), value).ptr;
+    return fnv1a(std::string_view(digits.data(), static_cast<std::size_t>(end - digits.data())),
+                 hash);
+}
+
+bool null_oid(std::string_view oid) {
+    return !oid.empty() && oid.find_first_not_of('0') == std::string_view::npos;
+}
+
+// A test file by its name or a directory it is in.
+bool test_path(std::string_view path) {
+    const auto name = path.substr(path.rfind('/') + 1);
+    for (const std::string_view dir : {"test/", "tests/", "spec/", "__tests__/", "testdata/"}) {
+        if (path.starts_with(dir) || path.contains(std::string("/") + std::string(dir))) {
+            return true;
+        }
+    }
+    return name.starts_with("test_") || name.contains("_test.") || name.contains(".test.") ||
+           name.contains("_spec.") || name.contains(".spec.") || name.contains("Test.");
+}
+
 } // namespace
 
 // ---- verdict ---------------------------------------------------------------------------------
@@ -344,6 +390,29 @@ std::expected<Verdict, std::string> parse_verdict(std::string_view text) {
     const auto* progress = obj.if_contains("progress");
     v.progress =
         progress != nullptr && progress->is_bool() ? progress->get_bool() : !v.wait.value_or(false);
+    if (const auto* proved = obj.if_contains("proved"); proved != nullptr && proved->is_array()) {
+        for (const auto& p : proved->get_array()) {
+            const auto* o = p.if_object();
+            const auto* item = o != nullptr ? o->if_contains("item") : nullptr;
+            const auto* call = o != nullptr ? o->if_contains("call") : nullptr;
+            if (item == nullptr || call == nullptr) {
+                continue;
+            }
+            const auto seq = call->try_to_number<std::uint64_t>();
+            if (!seq || *seq == 0) {
+                continue;
+            }
+            Verdict::Proof proof{.call = *seq};
+            if (const auto n = item->try_to_number<std::size_t>(); n && *n > 0) {
+                proof.item = *n;
+            } else if (item->is_string() && !item->get_string().empty()) {
+                proof.text = std::string(item->get_string());
+            } else {
+                continue;
+            }
+            v.proved.push_back(std::move(proof));
+        }
+    }
     if (!v.met && v.gaps.empty()) {
         v.gaps.emplace_back("The judge found the goal not met but named no gap: re-check every "
                             "done-when item against a command run in this session.");
@@ -372,22 +441,45 @@ void CommandLog::record(CommandRecord record) {
     record.command = middle_cut(one_line(record.command), command_max(record.tool));
     std::scoped_lock lock(mu_);
     facts_.insert(fact);
+    record.seq = dropped_ + records_.size() + 1;
     records_.push_back(std::move(record));
-    if (records_.size() > kOutputsKept) {
-        auto& old = records_[records_.size() - kOutputsKept - 1];
-        old.output = old.output.empty() ? std::string{} : std::string("[left out: no longer kept]");
+    if (records_.size() > kRecordsKept) { // a ring: a run of days stays bounded
+        records_.pop_front();
+        ++dropped_;
     }
 }
 
 void CommandLog::begin_request() {
     std::scoped_lock lock(mu_);
-    earlier_ = records_.size();
+    earlier_ = dropped_ + records_.size();
     facts_.clear();
 }
 
 std::size_t CommandLog::earlier() const {
     std::scoped_lock lock(mu_);
     return earlier_;
+}
+
+CommandLog::Proved CommandLog::prove(const std::string& item, std::uint64_t seq) {
+    std::scoped_lock lock(mu_);
+    if (seq <= dropped_ || seq > dropped_ + records_.size()) {
+        return Proved::not_kept;
+    }
+    auto call = records_[seq - dropped_ - 1];
+    const auto gone = std::erase_if(proofs_, [&](const ProofRecord& p) { return p.item == item; });
+    proofs_.push_back({.item = item, .call = std::move(call)});
+    return gone > 0 ? Proved::again : Proved::first;
+}
+
+std::vector<ProofRecord> CommandLog::proofs() const {
+    std::scoped_lock lock(mu_);
+    return proofs_;
+}
+
+void CommandLog::keep_proofs_of(const std::vector<std::string>& items) {
+    std::scoped_lock lock(mu_);
+    std::erase_if(proofs_,
+                  [&](const ProofRecord& p) { return !std::ranges::contains(items, p.item); });
 }
 
 void CommandLog::note_change() {
@@ -408,6 +500,8 @@ std::vector<CommandRecord> CommandLog::last(std::size_t n) const {
 
 std::vector<CommandRecord> CommandLog::shown(std::size_t n) const {
     std::scoped_lock lock(mu_);
+    // Of the ring: where this request's records start in it.
+    const auto earlier = std::min(records_.size(), earlier_ - std::min(earlier_, dropped_));
     std::vector<bool> keep(records_.size(), false);
     auto left = n;
     const auto take = [&](std::size_t from, std::size_t to, bool looked, std::size_t most) {
@@ -419,16 +513,16 @@ std::vector<CommandRecord> CommandLog::shown(std::size_t n) const {
             }
         }
     };
-    take(earlier_, records_.size(), true, n / 4);
-    take(earlier_, records_.size(), false, n);
-    take(earlier_, records_.size(), true, n);
-    take(0, earlier_, false, n);
-    take(0, earlier_, true, n);
+    take(earlier, records_.size(), true, n / 4);
+    take(earlier, records_.size(), false, n);
+    take(earlier, records_.size(), true, n);
+    take(0, earlier, false, n);
+    take(0, earlier, true, n);
     std::vector<CommandRecord> out;
     for (std::size_t i = 0; i < records_.size(); ++i) {
         if (keep[i]) {
             out.push_back(records_[i]);
-            out.back().earlier = i < earlier_;
+            out.back().earlier = i < earlier;
         }
     }
     return out;
@@ -441,7 +535,7 @@ std::uint64_t CommandLog::facts() const {
 
 std::size_t CommandLog::size() const {
     std::scoped_lock lock(mu_);
-    return records_.size();
+    return dropped_ + records_.size();
 }
 
 std::optional<int> bash_exit_code(std::string_view result) {
@@ -497,7 +591,8 @@ std::string Evidence::render() const {
         }
         // One line per record: a multi-line command (a heredoc) cannot fake a row of its own.
         const bool bash = c.tool == "bash";
-        out += std::format("- [{}] {}{}{} → {}{}\n",
+        out += std::format("- {}[{}] {}{}{} → {}{}\n",
+                           c.seq > 0 ? std::format("#{} ", c.seq) : std::string{},
                            c.agent,
                            bash ? "" : c.tool,
                            bash ? "" : " ",
@@ -512,11 +607,34 @@ std::string Evidence::render() const {
         }
         out += quoted_output(c.output);
     }
+    if (!proofs.empty()) {
+        out += "\nProved earlier in this run (kept whatever the list above shows; stale when "
+               "files were edited after it ran):\n";
+        for (const auto& p : proofs) {
+            const auto& c = p.call;
+            out += std::format("- item \"{}\": #{} [{}] {}{} → {}{}\n",
+                               one_line(p.item),
+                               c.seq,
+                               c.agent,
+                               c.tool == "bash" ? "" : c.tool + " ",
+                               middle_cut(one_line(c.command), command_max(c.tool)),
+                               c.tool == "bash"   ? std::format("exit {}", c.exit_code)
+                               : c.exit_code == 0 ? "ok"
+                                                  : "failed",
+                               c.epoch < epoch ? " (stale: files were edited after it ran)" : "");
+        }
+    }
     out += "\nDiff vs the run's start commit:\n";
     out += diff_stat.empty() ? "(no changes)\n" : diff_stat + "\n";
+    if (!size.empty()) {
+        out += size + "\n";
+    }
     if (!user_work.empty()) {
         out += "\nUncommitted before the request started (the user's, no part of this run):\n";
         out += user_work + "\n";
+    }
+    if (!ledger.empty()) {
+        out += "\nThis run's PRs, as its own tools reported them:\n" + ledger + "\n";
     }
     out += "\nPR states:\n" + pr_states + "\n";
     if (!status_yml.empty()) {
@@ -549,6 +667,14 @@ std::string Evidence::render() const {
     return out;
 }
 
+std::uint64_t Evidence::work() const {
+    auto h = mix(diff_hash, fnv1a(diff_stat));
+    for (const auto& p : proofs) {
+        h = mix(p.call.seq, fnv1a(p.item, h));
+    }
+    return h;
+}
+
 std::uint64_t Evidence::fingerprint() const {
     auto h = fnv1a(diff_stat);
     h = fnv1a(user_work, h);
@@ -556,6 +682,10 @@ std::uint64_t Evidence::fingerprint() const {
     h = fnv1a(pr_states, h);
     h = fnv1a(status_yml, h);
     h = fnv1a(std::to_string(facts.value_or(facts_of(commands))), h);
+    h = fnv1a(ledger, h);
+    for (const auto& p : proofs) {
+        h = fnv1a(std::format("{}\x1f{}", p.item, p.call.seq), h);
+    }
     for (const auto& what : running) { // a command that ended is news
         h = fnv1a(what, h);
     }
@@ -605,6 +735,310 @@ boost::asio::awaitable<std::string> EvidenceCollector::start_commit(Shell& shell
     co_return empty && empty->exit_code == 0 ? std::string(trim(empty->output)) : std::string{};
 }
 
+RawDiff read_raw_diff(std::string_view raw) {
+    RawDiff out{.hash = fnv1a("raw"), .unhashed = {}};
+    // `:<mode> <mode> <src> <dst> <status>\0<path>\0`
+    while (!raw.empty()) {
+        const auto meta = raw.substr(0, raw.find('\0'));
+        raw.remove_prefix(std::min(raw.size(), meta.size() + 1));
+        const auto path = raw.substr(0, raw.find('\0'));
+        raw.remove_prefix(std::min(raw.size(), path.size() + 1));
+        out.hash = fnv1a(path, fnv1a(meta, out.hash));
+        std::array<std::string_view, 5> fields{};
+        std::size_t n = 0;
+        for (auto rest = meta; n < fields.size() && !rest.empty();) {
+            const auto word = rest.substr(0, rest.find(' '));
+            fields[n++] = word;
+            rest.remove_prefix(std::min(rest.size(), word.size() + 1));
+        }
+        // Not in the index yet: the work tree has the content. A deletion has none.
+        if (n == fields.size() && null_oid(fields[3]) && !fields[4].starts_with('D')) {
+            out.unhashed.push_back(path);
+        }
+    }
+    return out;
+}
+
+namespace {
+
+// `'it'\''s'`: one word to sh, whatever it holds.
+void append_quoted(std::string& out, std::string_view word) {
+    out += '\'';
+    for (const char c : word) {
+        if (c == '\'') {
+            out += "'\\''";
+        } else {
+            out += c;
+        }
+    }
+    out += '\'';
+}
+
+} // namespace
+
+std::vector<std::string> hash_object_commands(std::span<const std::string_view> paths) {
+    constexpr std::string_view kHead = "printf '%s\\n'";
+    constexpr std::string_view kTail = " | git hash-object --stdin-paths";
+    std::vector<std::string> out;
+    std::string batch;
+    const auto close = [&] {
+        if (!batch.empty()) {
+            out.push_back(std::move(batch) + std::string(kTail));
+            batch.clear();
+        }
+    };
+    for (const auto path : paths) {
+        if (path.contains('\n')) { // --stdin-paths reads lines: this one goes alone
+            std::string one = "git hash-object -- ";
+            append_quoted(one, path);
+            close();
+            out.push_back(std::move(one));
+            continue;
+        }
+        if (!batch.empty() && batch.size() + path.size() + 4 + kTail.size() > kHashBatch) {
+            close();
+        }
+        if (batch.empty()) {
+            batch = kHead;
+        }
+        batch += ' ';
+        append_quoted(batch, path);
+    }
+    close();
+    return out;
+}
+
+ChangeSize change_size(std::string_view numstat, std::size_t top) {
+    ChangeSize out;
+    auto changes = changes_in(numstat);
+    if (changes.empty()) {
+        return out;
+    }
+    out.files = changes.size();
+    for (const auto& c : changes) {
+        out.added += c.added;
+        out.removed += c.removed;
+        out.tests += test_path(c.path) ? 1U : 0U;
+    }
+    out.text = std::format("Size: {} files, +{} -{} ({} lines changed); test files: {} of {} ({}%)",
+                           out.files,
+                           out.added,
+                           out.removed,
+                           out.added + out.removed,
+                           out.tests,
+                           out.files,
+                           out.tests * 100 / out.files);
+    if (changes.size() <= top) {
+        return out;
+    }
+    std::ranges::stable_sort(
+        changes, std::greater{}, [](const Change& c) { return c.added + c.removed; });
+
+    struct Dir {
+        std::size_t files = 0;
+        std::size_t added = 0;
+        std::size_t removed = 0;
+    };
+
+    std::map<std::string, Dir> dirs;
+    for (const auto& c : changes | std::views::drop(top)) {
+        const auto slash = c.path.rfind('/');
+        auto& d = dirs[slash == std::string::npos ? std::string(".") : c.path.substr(0, slash)];
+        ++d.files;
+        d.added += c.added;
+        d.removed += c.removed;
+    }
+    std::vector<std::pair<std::string, Dir>> ranked(dirs.begin(), dirs.end());
+    std::ranges::stable_sort(
+        ranked, std::greater{}, [](const auto& d) { return d.second.added + d.second.removed; });
+    constexpr std::size_t kDirsShown = 40;
+    out.text += std::format("\nThe other {} files, by directory:", changes.size() - top);
+    for (const auto& [dir, d] : ranked | std::views::take(kDirsShown)) {
+        out.text +=
+            std::format("\n  {}/ | {} files +{} -{}", one_line(dir), d.files, d.added, d.removed);
+    }
+    if (ranked.size() > kDirsShown) {
+        out.text += std::format("\n  … and {} more directories", ranked.size() - kDirsShown);
+    }
+    return out;
+}
+
+std::string pr_query(std::span<const int> numbers) {
+    std::string fields;
+    for (const auto n : numbers.first(std::min(numbers.size(), kPrsPerQuery))) {
+        fields += std::format(
+            " p{0}: pullRequest(number: {0}) {{ number state mergedAt headRefOid "
+            "commits(last: 1) {{ nodes {{ commit {{ statusCheckRollup {{ contexts(first: 100) "
+            "{{ nodes {{ ... on CheckRun {{ name conclusion }} ... on StatusContext {{ context "
+            "state }} }} }} }} }} }} }} }}",
+            n);
+    }
+    // gh fills {owner} and {repo} from the checkout's remote.
+    return std::format("command -v gh >/dev/null 2>&1 || exit 127; gh api graphql -F "
+                       "owner='{{owner}}' -F name='{{repo}}' -f query='query($owner: String!, "
+                       "$name: String!) {{ repository(owner: $owner, name: $name) {{{} }} }}'",
+                       fields);
+}
+
+namespace {
+
+std::string json_text(const boost::json::object& o, std::string_view key) {
+    const auto* v = o.if_contains(key);
+    return v != nullptr && v->is_string() ? std::string(v->get_string()) : std::string{};
+}
+
+// The names of the checks that failed on a PR's last commit.
+std::vector<std::string> failing_checks(const boost::json::object& pr) {
+    static constexpr std::array<std::string_view, 7> kFailed{"FAILURE",
+                                                             "TIMED_OUT",
+                                                             "CANCELLED",
+                                                             "ACTION_REQUIRED",
+                                                             "STARTUP_FAILURE",
+                                                             "ERROR",
+                                                             "STALE"};
+    std::vector<std::string> out;
+    const auto* commits = pr.if_contains("commits");
+    const auto* nodes = commits != nullptr && commits->is_object()
+                            ? commits->get_object().if_contains("nodes")
+                            : nullptr;
+    if (nodes == nullptr || !nodes->is_array()) {
+        return out;
+    }
+    for (const auto& node : nodes->get_array()) {
+        boost::system::error_code ec;
+        const auto* contexts = node.find_pointer("/commit/statusCheckRollup/contexts/nodes", ec);
+        if (contexts == nullptr || !contexts->is_array()) {
+            continue;
+        }
+        for (const auto& c : contexts->get_array()) {
+            const auto* o = c.if_object();
+            if (o == nullptr) {
+                continue;
+            }
+            const auto verdict = json_text(*o, "conclusion") + json_text(*o, "state");
+            if (std::ranges::contains(kFailed, std::string_view(verdict))) {
+                out.push_back(json_text(*o, "name") + json_text(*o, "context"));
+            }
+        }
+    }
+    return out;
+}
+
+} // namespace
+
+std::expected<std::vector<std::string>, std::string> pr_state_lines(std::string_view answer) {
+    boost::system::error_code ec;
+    const auto v = boost::json::parse(answer, ec);
+    if (ec) {
+        return std::unexpected(std::format("gh answered no JSON: {}", ec.message()));
+    }
+    const auto* repo = v.find_pointer("/data/repository", ec);
+    if (repo == nullptr || !repo->is_object()) {
+        return std::unexpected(std::string("gh answered no repository"));
+    }
+    std::vector<std::pair<int, std::string>> rows;
+    for (const auto& [alias, pr] : repo->get_object()) {
+        const auto* o = pr.if_object();
+        if (o == nullptr) {
+            rows.emplace_back(0, std::format("{}: not found", std::string_view(alias).substr(1)));
+            continue;
+        }
+        const auto failing = failing_checks(*o);
+        std::string failed;
+        for (const auto& f : failing | std::views::take(8)) {
+            failed += (failed.empty() ? "" : ", ") + f;
+        }
+        if (failing.size() > 8) {
+            failed += std::format(" and {} more", failing.size() - 8);
+        }
+        const auto merged = json_text(*o, "mergedAt");
+        const auto number = o->contains("number") ? o->at("number").to_number<int>() : 0;
+        rows.emplace_back(number,
+                          std::format("#{} {}{} head={} failing checks: {}",
+                                      number,
+                                      json_text(*o, "state"),
+                                      merged.empty() ? "" : " merged=" + merged,
+                                      json_text(*o, "headRefOid").substr(0, 12),
+                                      failed.empty() ? "none" : failed));
+    }
+    std::ranges::sort(rows);
+    std::vector<std::string> out;
+    for (auto& [n, row] : rows) {
+        out.push_back(std::move(row));
+    }
+    return out;
+}
+
+boost::asio::awaitable<std::string> EvidenceCollector::pr_states(const std::vector<PrEntry>& prs) {
+    if (prs.empty()) {
+        auto list = co_await shell_.run("command -v gh >/dev/null 2>&1 || exit 127; "
+                                        "gh pr list --author @me --state all --limit 10 "
+                                        "--json number,state,mergedAt,statusCheckRollup",
+                                        cwd_);
+        if (list && list->exit_code == 127) {
+            co_return "unavailable: gh is not installed";
+        }
+        if (list && list->exit_code == 0 && !list->truncated) {
+            co_return "(this run opened no PR; your newest 10)\n" + std::string(trim(list->output));
+        }
+        co_return !list ? "unavailable: " + list.error()
+                        : std::format("unavailable: exit {}: {}",
+                                      list->exit_code,
+                                      list->truncated ? std::string_view("output cut")
+                                                      : first_line(trim(list->output)));
+    }
+    std::vector<int> numbers;
+    for (const auto& e : prs) {
+        numbers.push_back(e.number);
+    }
+    std::string out;
+    std::size_t shown = 0;
+    for (std::size_t from = 0; from < numbers.size(); from += kPrsPerQuery) {
+        const auto batch = std::span(numbers).subspan(from);
+        auto answer = co_await shell_.run(pr_query(batch), cwd_);
+        if (answer && answer->exit_code == 127) {
+            co_return "unavailable: gh is not installed";
+        }
+        std::expected<std::vector<std::string>, std::string> lines =
+            !answer             ? std::unexpected(answer.error())
+            : answer->truncated ? std::unexpected(std::string("gh printed more than lol reads"))
+            : answer->exit_code != 0
+                ? std::unexpected(std::format(
+                      "exit {}: {}", answer->exit_code, first_line(trim(answer->output))))
+                : pr_state_lines(answer->output);
+        if (!lines) {
+            const auto asked = batch.first(std::min(batch.size(), kPrsPerQuery));
+            out += std::format(
+                "PRs #{} to #{}: unavailable: {}\n", asked.front(), asked.back(), lines.error());
+            continue;
+        }
+        for (const auto& line : *lines) {
+            if (out.size() + line.size() + 1 > kPrStatesMax) {
+                break;
+            }
+            out += line + "\n";
+            ++shown;
+        }
+    }
+    if (shown < numbers.size() && out.size() + 64 > kPrStatesMax) {
+        out += std::format("[cut: {} of {} PRs shown]\n", shown, numbers.size());
+    }
+    if (out.ends_with('\n')) {
+        out.pop_back();
+    }
+    co_return out;
+}
+
+boost::asio::awaitable<std::uint64_t> EvidenceCollector::blob_hash(
+    std::span<const std::string_view> paths, fs::path top, std::uint64_t hash) {
+    // What git says on failure is hashed as well, so nothing is dropped.
+    for (const auto& command : hash_object_commands(paths)) {
+        auto blobs = co_await shell_.run(command, top);
+        hash = fnv1a(blobs ? blobs->output : blobs.error(), hash);
+    }
+    co_return hash;
+}
+
 boost::asio::awaitable<Evidence>
 EvidenceCollector::collect(std::string final_text, const CommandLog& log, std::string_view goal) {
     if (start_) {
@@ -618,6 +1052,7 @@ EvidenceCollector::collect(std::string final_text, const CommandLog& log, std::s
     ev.commands = log.shown(kEvidenceCommands);
     ev.left_out = log.size() - ev.commands.size();
     ev.facts = log.facts();
+    ev.proofs = log.proofs();
     ev.earlier = static_cast<std::size_t>(
         std::ranges::count_if(ev.commands, [](const CommandRecord& c) { return c.earlier; }));
 
@@ -628,22 +1063,45 @@ EvidenceCollector::collect(std::string final_text, const CommandLog& log, std::s
         return std::format("unavailable: exit {}: {}", r->exit_code, first_line(trim(r->output)));
     };
 
+    // A probe whose output went past the shell's cap: what was hashed or listed is its start.
+    const auto cut = [](const std::expected<ShellResult, std::string>& r) {
+        return r && r->truncated;
+    };
     // Root-relative paths, whole (a `--stat` shortens them): they are looked up in the record.
     auto diff = co_await shell_.run(
         std::format("git diff --numstat -z --no-renames --no-relative {}", start_commit_), cwd_);
-    // The content of the change, hashed: a different fix of the same line is a new attempt even
-    // when its stat reads the same.
-    auto full = co_await shell_.run(
-        start_commit_.empty() ? std::string("git diff") : std::format("git diff {}", start_commit_),
+    // Blob ids, not the diff: a different fix of the same line is a new attempt even when its stat
+    // reads the same, and a 10 MB diff is a few bytes per file here (09 § 2).
+    auto raw = co_await shell_.run(
+        std::format("git diff --raw -z --no-renames --no-abbrev --no-relative {}", start_commit_),
         cwd_);
-    ev.diff_hash = full && full->exit_code == 0 ? fnv1a(full->output) : 0;
     ev.epoch = log.epoch();
+    // Paths git reports are relative to the checkout's top, wherever lol runs.
+    std::optional<fs::path> top;
+    if (diff && diff->exit_code == 0) {
+        // All of it, not the rows shown: a change past the 200th file is progress too.
+        ev.diff_hash = fnv1a(diff->output, ev.diff_hash);
+    }
+    if (raw && raw->exit_code == 0) {
+        const auto read = read_raw_diff(raw->output);
+        ev.diff_hash = mix(read.hash, ev.diff_hash);
+        if (!read.unhashed.empty()) { // an edit that keeps the line count is progress too
+            top = co_await top_of(shell_, cwd_);
+            ev.diff_hash = co_await blob_hash(read.unhashed, *top, ev.diff_hash);
+        }
+    }
     // -z: raw root-relative paths (no quoting of non-ASCII); a rename or copy is `XY to\0from\0`.
     auto untracked = co_await shell_.run("git status --porcelain -z --untracked-files=all", cwd_);
     std::vector<Change> changes;
     std::set<std::string> dirty;
     if (diff && diff->exit_code == 0) {
         changes = changes_in(diff->output);
+        const auto size = change_size(diff->output, kChangesShown);
+        ev.size = size.text;
+        if (changes.size() > kChangesShown) { // the biggest first; the rest by directory
+            std::ranges::stable_sort(
+                changes, std::greater{}, [](const Change& c) { return c.added + c.removed; });
+        }
     }
     if (untracked && untracked->exit_code == 0) {
         std::vector<std::string> fresh; // untracked paths, relative to the checkout's root
@@ -669,19 +1127,26 @@ EvidenceCollector::collect(std::string final_text, const CommandLog& log, std::s
         }
         if (!fresh.empty()) {
             // `git diff` leaves untracked files out: their contents join the hash, so editing a
-            // new file is progress too. Porcelain paths are root-relative wherever lol runs.
-            auto top = co_await shell_.run("git rev-parse --show-toplevel", cwd_);
-            // Only the terminating newline goes: a root may end in a space.
-            auto top_path =
-                top && top->exit_code == 0 ? std::string_view(top->output) : std::string_view{};
-            if (top_path.ends_with('\n')) {
-                top_path.remove_suffix(1);
+            // new file is progress too.
+            if (!top) {
+                top = co_await top_of(shell_, cwd_);
             }
-            const auto root = top_path.empty() ? cwd_ : fs::path(std::string(top_path));
+            // Their content is hashed by git on the shell's pool, never read here: a 2 GB file
+            // costs the agent's strand nothing. A link is its target's name; a link is never
+            // followed, and anything else (a socket) is its name alone.
+            std::vector<std::string_view> files;
             for (const auto& f : fresh) {
-                ev.diff_hash = fnv1a(std::to_string(entry_fingerprint(root / f)), ev.diff_hash);
                 ev.diff_hash = fnv1a(f, ev.diff_hash);
+                std::error_code ec;
+                const auto path = *top / f;
+                const auto status = fs::symlink_status(path, ec);
+                if (fs::is_symlink(status)) {
+                    ev.diff_hash = fnv1a(fs::read_symlink(path, ec).native(), ev.diff_hash);
+                } else if (fs::is_regular_file(status)) {
+                    files.emplace_back(f);
+                }
             }
+            ev.diff_hash = co_await blob_hash(files, *top, ev.diff_hash);
         }
     }
 
@@ -695,18 +1160,20 @@ EvidenceCollector::collect(std::string final_text, const CommandLog& log, std::s
         }
         ev.user_work = lines_of(theirs, kUserWorkShown);
     }
-
-    auto prs = co_await shell_.run("command -v gh >/dev/null 2>&1 || exit 127; "
-                                   "gh pr list --author @me --state all --limit 10 "
-                                   "--json number,state,mergedAt,statusCheckRollup",
-                                   cwd_);
-    if (prs && prs->exit_code == 127) {
-        ev.pr_states = "unavailable: gh is not installed";
-    } else if (prs && prs->exit_code == 0) {
-        ev.pr_states = std::string(trim(prs->output));
-    } else {
-        ev.pr_states = describe(prs);
+    for (const auto* probe : {&diff, &raw, &untracked}) {
+        if (cut(*probe)) {
+            // Said, never silent: a change past the cap is neither listed nor hashed.
+            ev.diff_stat += "\n[cut: git printed more than lol reads; changes past that point are "
+                            "not shown and do not count as progress]";
+            break;
+        }
     }
+
+    const auto prs = ledger_ != nullptr ? ledger_->entries() : std::vector<PrEntry>{};
+    for (const auto& e : prs) {
+        ev.ledger += (ev.ledger.empty() ? "" : "\n") + ledger_line(e);
+    }
+    ev.pr_states = co_await pr_states(prs);
 
     if (auto status = plan_status_in(goal, cwd_)) {
         // Read only what lives in the checkout, checked and read through one descriptor: a
@@ -759,8 +1226,11 @@ boost::asio::awaitable<std::expected<Verdict, Failure>> Judge::judge(
     std::vector<provider::Message> messages{user_message(std::move(*text))};
     provider::Request req;
     req.model = model_();
+    req.agent = "judge"; // its effort and its identity to the staff
     req.messages = messages;
-    req.max_tokens = 8192; // a reasoning model thinks in them first
+    // A reasoning model thinks in them first; never more than the model gives or its window
+    // leaves, as for the compactor.
+    req.max_tokens = reply_room(co_await provider_.limits(req.model), kJudgeReply);
     provider::NullSink sink;
     auto reply = co_await provider_.stream(req, sink);
     if (!reply) {

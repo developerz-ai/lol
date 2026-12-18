@@ -8,10 +8,9 @@ How lol stays small and fast. Each trick: what · why. Budgets they serve: [12 �
 | **One arena per model turn** (`std::pmr::monotonic_buffer_resource` over a 256 KB `std::pmr::unsynchronized_pool_resource` upstream, Boost.JSON `monotonic_resource` for parsed deltas) | a turn makes thousands of tiny allocations (SSE lines, JSON nodes, deltas); bump-allocate, free all at turn end in O(1), no fragmentation |
 | **Arena per subagent**, not shared | subagents run on separate strands: no locking, and a finished agent's memory goes back at once |
 | **Only the final message leaves the arena** (copied once into the session's long-lived store) | history is the only thing that grows; everything transient dies with the turn |
-| **History as `std::vector<Message>` + interned strings** (model ids, tool names, paths in one `boost::unordered_flat_set<std::string>` pool, parts hold `string_view`) | repeated names cost one copy per session |
-| **Tool output never fully in RAM**: stream child stdout through a 64 KB ring; keep head 8 KB + tail ring 50 KB; write everything to `tmp/lol/<id>.log` with `O_APPEND` | a 2 GB build log costs 58 KB |
-| **mmap for `read`/grep fallback** (`MAP_PRIVATE`, `madvise(MADV_SEQUENTIAL)`), `munmap` via RAII | no `std::string` copy of big files; the kernel pages it |
-| **`malloc_trim(0)` after a compaction and when the REPL goes idle 30 s** (glibc builds; musl has no equivalent and returns large blocks on free) | return freed pages to the OS so idle RSS really drops |
+| **History as `std::vector<Message>`** | contiguous, one owner; no string interning: no measured hot spot asked for it |
+| **Tool output never fully in RAM** (`tools/output.hpp`): keep the head 8 KiB and a tail of 50 KiB or 2,000 lines; spill everything to `tmp/lol/<id>.log` | a 2 GB build log costs 58 KiB |
+| **mmap for `read` above 1 MiB** (`MAP_PRIVATE`), scanned in 4 MiB windows given back with `MADV_DONTNEED`; a truncation fault becomes an error; a line index per file stamp makes a page O(page); `munmap` via RAII | no `std::string` copy of big files; RSS stays flat on a 200 MB file |
 | **`reserve` from known sizes** (Content-Length, file size, tool count) | avoids realloc-copy chains on big payloads |
 | **SSO-friendly small types; `std::string_view` in signatures; `std::span` for buffers** | no accidental copies across module boundaries |
 | **No static constructors doing work, no `<iostream>`** (`std::print` only) | startup < 5 ms; iostream init and locale cost ms |
@@ -34,7 +33,7 @@ Every byte a provider streams, a tool prints or the UI draws is scanned at least
 | `find_either(s, a, b)` | SSE parser: next `\n` or `\r` (`net/sse`) | two compares per vector, OR, first set lane; 4 vectors per step |
 | `find_non_text(s)` | UI `sanitize`, `width` (`ui/text`) | first byte outside printable ASCII (`< 0x20`, `0x7F`, `≥ 0x80`): the run before it is copied in bulk and is one column a byte |
 | `find_byte(s, c)` | UI `strip_ansi` (next ESC) | one compare per vector |
-| `find_literal(h, n)` | grep fallback literal prefilter, guards' diff scans (wired when tools lands) | Muła's generic SIMD search: compare the needle's first and last byte at every window, `memcmp` only where both match. Needles over 64 bytes go to libc's two-way `memmem`, so the worst case stays linear |
+| `find_literal(h, n)` | grep fallback literal prefilter | Muła's generic SIMD search: compare the needle's first and last byte at every window, `memcmp` only where both match. Needles over 64 bytes go to libc's two-way `memmem`, so the worst case stays linear |
 | `MultiLiteral` | key scrubber prefilter (`config/scrub`): from its root the automaton jumps to the next candidate | Teddy-style: the first two bytes of every pattern in 8 buckets, matched with four nibble table lookups (`pshufb`/`tbl`) per vector; a candidate is verified by the Aho–Corasick automaton, so the automaton only runs near a possible key. A start in the last byte of a chunk is a candidate, so a stream that holds back its tail never misses a split key. SSE2 has no byte shuffle (Highway emulates it at a quarter of scalar speed), so that target runs the scalar pair scan and the `multi_literal` budget does not apply to it (`except` in `bench/kernels.json`) |
 
 Budgets (`bench/kernels.json`): the default implementation must beat the scalar reference by a minimum ratio per case. A ratio, not GB/s: it holds on any CPU. Each case runs 9 rounds that time every implementation, scalar first and last in turn so drift on a shared box hits both ends; the speedup is the median of the per-round ratios. Each budget is at most 0.75× the smallest speedup over 12 CI runs on two runner CPUs (Xeon with AVX-512, Zen 4). `bench/run.sh` grades them strictly, on a quiet box. CI's shared runners fail only on a clear regression: a case under 1.2× (a kernel gone scalar) or the scalar path dispatched while SIMD targets exist. A case between that floor and its budget is a warning in the job summary.
@@ -66,13 +65,13 @@ Binary size and `lol -v` startup keep their own budgets ([12](12-architecture.md
 | **gzip off for streams, on for `/models` and `web` fetches** | compression adds latency per SSE chunk |
 | **`HTTPS_PROXY`/`NO_PROXY` via CONNECT**; CA bundle probe order in [research/cpp-stack.md § 8](../research/cpp-stack.md) | works on corp networks and static OpenSSL |
 | **Cancellation = close the socket** (per-turn `cancellation_signal` bound into reads) | Esc stops token spend immediately; the provider sees the disconnect |
-| **Ignore `SIGPIPE`** (`signal(SIGPIPE, SIG_IGN)` + `MSG_NOSIGNAL`) | a peer closing mid-write is an error code, not a dead process; a closed stdout (`lol models \| head`) ends lol quietly with status 141, never with an abort or a core dump |
+| **Ignore `SIGPIPE`** (`signal(SIGPIPE, SIG_IGN)`) | a peer closing mid-write is an error code, not a dead process; a closed stdout (`lol models \| head`) ends lol quietly with status 141, never with an abort or a core dump |
 
 ## Processes
 | Trick | Why |
 |---|---|
 | **Every child in its own process group** (`setpgid(0,0)` in the child); kill = `kill(-pgid, SIGTERM)`, 2 s, then `SIGKILL` | `npm test` spawns 40 grandchildren; they all die with it. No orphaned dev servers |
-| **`posix_spawn` (vfork semantics)** via Boost.Process v2 | fork of a 50 MB process copies page tables; vfork doesn't |
+| **Own `fork`/`execve`, nothing allocated between them** (`tools/process.cpp`, `proc/spawn.cpp`: plain syscalls, the plan built before the fork) | a fork in a threaded process may only call async-signal-safe functions; 200 spawns under allocating threads never hang (a test) |
 | **All fds `O_CLOEXEC`; `close_range(3, ~0, CLOSE_RANGE_CLOEXEC)` before exec** where available | children don't inherit the DB, sockets, or log fds |
 | **stdin = `/dev/null`** for tool commands | commands that prompt (`git` credential, `npm init`) fail fast instead of hanging forever |
 | **Non-interactive env** on every child: `CI=1`, `GIT_TERMINAL_PROMPT=0`, `GIT_PAGER=cat`, `PAGER=cat`, `DEBIAN_FRONTEND=noninteractive`, `NO_COLOR=1`, `TERM=dumb`, `npm_config_yes=true` | no pagers, no prompts, no ANSI noise in tool output |
@@ -80,7 +79,7 @@ Binary size and `lol -v` startup keep their own budgets ([12](12-architecture.md
 | **`PR_SET_PDEATHSIG(SIGKILL)` (Linux) on long-lived children** (MCP servers, background tasks) | lol dying (kill -9) takes its children with it |
 | **A program outside the tools (`git`, `gh`, `!cmd`, a key command) waits before its exec until the process guard knows its group** | lol killed between the fork and the note to the guard leaves nothing running; until the exec `PR_SET_PDEATHSIG` covers the child, after it the guard covers the whole group and asks with TERM first |
 | **Background tasks tracked in a table; all killed on session exit** (RAII owner per task) | the "leaked dev server ate the RAM" incident class |
-| **Reap with Asio `signal_set(SIGCHLD)` + `waitpid(WNOHANG)` loop** | no zombies, no blocking waits |
+| **Reap through a `pidfd`** (`pidfd_open`, waited on by Asio) | no zombies, no blocking waits, no process-wide SIGCHLD handler |
 | **Raise `RLIMIT_NOFILE` to the hard limit at startup** | many MCP servers + subagents + pooled sockets won't hit 1024 |
 
 ## SQLite
@@ -102,7 +101,7 @@ Binary size and `lol -v` startup keep their own budgets ([12](12-architecture.md
 | Detect `isatty`, `NO_COLOR`, `TERM=dumb`, width; plain text when piped | `lol -p … | tee` stays clean |
 
 ## Startup and shutdown
-- `lol` start: parse args → open DB lazily → load config (≤ 1 ms) → show prompt → in background: pre-warm connection, MCP connects, catalog refresh, daily maintenance. The prompt never waits on the network.
+- `lol` start: parse args → open DB lazily → load config (≤ 1 ms) → show prompt → in background: pre-warm connection (`app/startup` `Prewarm`: DNS, TCP and TLS to the default provider, pooled for the first request), MCP connects, catalog refresh, daily maintenance on a thread at low priority (`SCHED_BATCH`, nice 19, the lowest best-effort I/O class; `SCHED_IDLE` starved exit for 2–3 s). The prompt never waits on the network.
 - Shutdown (Ctrl-C ×2, `/exit`, SIGTERM, SIGHUP): cancel turn → kill child groups → join the threads → restore terminal. Every step owned by a destructor, so an exception path does the same.
 
 ## Data structures and algorithms (one pick per hot path)
@@ -111,14 +110,13 @@ Binary size and `lol -v` startup keep their own budgets ([12](12-architecture.md
 | Key scrubber (`config/scrub`) | **Aho–Corasick** automaton over all configured key values of 8+ characters (no real key is shorter, and a short one such as `x` would redact ordinary text), built once; plus a compiled regex set for key shapes | every byte of logs, DB writes and display passes through it: O(n) in text length, independent of key count |
 | SSE parser (`net/sse`) | **byte-level state machine** over the read buffer, `string_view` slices, partial line carried | zero allocations, no rescans; handles splits at any byte |
 | Tool-call args streaming | Boost.JSON **`stream_parser`** fed per delta; parse only at `ToolCallEnd` | no quadratic re-parse of growing argument strings |
-| Edit matching (`tools/edit`) | **line index**: file split into lines once, each line hashed (xxh3) raw and whitespace-normalised; candidate starts = lines whose hash equals the first `old` line's, then verify the window | O(n) matching instead of substring search per ladder step; the ladder reuses the same index |
+| Edit matching (`tools/edit`) | exact first, then the looser rungs of the ladder over the file in memory; a file too large for that gets exact matches only, found window by window over the map, with a line index per file stamp for the line numbers | the common edit is one `find`; a huge file never enters the heap |
 | Edit miss hint | **line-vote alignment**: each `old` line votes for offsets where its normalised hash appears; best-voted window = the nearest 12 lines | tells the model exactly where it was close, no re-read needed |
 | Bash output | fixed **head buffer + ring buffer** for the tail, overflow to the log file | bounded RAM for unbounded output; tail is where errors are |
 | Fuzzy model / command / file picker | **fzf-style scoring** (Smith–Waterman-like, bonuses for word starts, `/` and `-` boundaries, consecutive runs); top-k with a bounded heap | "kimi k3" finds `moonshotai/kimi-k3` first; k ≪ n keeps it O(n log k) |
 | Model ref resolution | exact **hash map** (aliases, full refs) → **suffix trie** on `/`-segments for shortest-unique-suffix → fuzzy | deterministic first, fuzzy only when needed |
-| Grep fallback / glob | **gitignore matcher compiled per dir** (rules → anchored/unanchored globs, negations ordered), cached in a dir-keyed map; walk with `getdents64` via `std::filesystem` + a work-stealing queue on the blocking pool | ignores `node_modules`/`build` without stat-ing them; parallel walk on big repos |
+| Grep fallback / glob | **gitignore matcher compiled per dir** (rules → anchored/unanchored globs, negations ordered), cached in a dir-keyed map; a work-stealing walk on the blocking pool, the caller listing too, files handed back in sorted order; `build`, `target`, `dist`, `coverage`, `vendor`, `third_party` and `*.min.js` entered only when git tracks them, with a pruned-dirs note | ignores `node_modules`/`build` without stat-ing them; a 100k-file tree in ~0.6 s against 1.7 s single-threaded (measured 2026-12-18, a loaded 8-core box) |
 | Context assembly | instruction files keyed by dir in a **map, loaded lazily**; skills index = sorted vector of (name, description) | O(1) lookup when a tool touches a new dir; no upfront walk |
-| String pool | `boost::unordered_flat_set<std::string>` + `string_view` handles | open-addressing, cache-friendly, one copy per distinct string |
 | Session history | `std::vector<Message>` (append-only) + per-turn **token estimate prefix sums** | compaction decisions in O(log n) (binary search the cut point), no re-counting |
 | Token estimate | bytes / 3.6 (code) or / 4 (prose), **calibrated per model** with an EWMA of the ratio from real `usage` | accurate enough to compact on time without calling a tokenizer |
 | Compaction elision | **min-heap of tool results by age × size** | elide the oldest-largest first, stop as soon as under the threshold |
@@ -127,7 +125,7 @@ Binary size and `lol -v` startup keep their own budgets ([12](12-architecture.md
 | Number formatting | one function `human(n)`: `< 1000` as is; else k / M / B / T with 3 significant digits (`12.4k`, `2.4M`, `153M`, `1.1B`); costs `~$0.84`, `~$12`, `~$1.2k` | one format everywhere; a glance reads it |
 | ETA | **EWMA of minutes per completed done-when item / slice** (α = 0.3), × items left; `?` until the first completes | stable but adapts; honest when there is no data |
 | Heavy queue | SQLite rows ordered by request time (**FIFO**), slot count from RAM/cores | fair across repos and agents |
-| Message queue (REPL) | lock-free **SPSC ring** from the input thread to the agent strand | Enter never blocks on a busy agent |
+| Message queue (REPL) | a line typed during a run is posted to the agent strand and queued there | Enter never blocks on a busy agent |
 | Usage totals | per-agent counters (atomics), rolled up on repaint | status line math is O(agents), not O(rows) |
 | Status/panel repaint | **line diff** against the previous frame | only changed rows are rewritten |
 | Retention | per-repo sessions ordered by `updated_at` (index), delete beyond 4 | O(log n) per new session |
@@ -140,7 +138,7 @@ Logic rules that go with them:
 | Rule | Why |
 |---|---|
 | **Independent tool calls run in parallel** (one step's reads, greps, explores); writes to the same path serialise through a per-path lock | wall time = the slowest call, not the sum; no torn edits |
-| **Bounded parallelism everywhere**: subagents (width), blocking pool (2), ssh/MCP connects, grep walker; each behind a counting semaphore | no thundering herd on CPU, sockets or the provider's rate limit |
+| **Bounded parallelism everywhere**: subagents (width, set by the machine), blocking pool (the cores, 3 to 8), ssh/MCP connects, grep walker; each behind a counting semaphore | no thundering herd on CPU, sockets or the provider's rate limit |
 | **Singleflight**: concurrent requests for the same thing (catalog fetch, MCP connect, a file's content hash, gitignore rules of a dir) share one in-flight future | 6 subagents asking for the model list → 1 HTTP call |
 | **Batch DB writes**: what one tool exchange adds is one transaction | one commit instead of one per message |
 | **No N+1 against git/gh/DB**: one `git status --porcelain=v2 -z` for all files, one `gh pr list --json …` for all PR states, one `SELECT … WHERE id IN (…)` / one query per status repaint | the judge's evidence bundle and the status line cost a constant number of calls, not one per file/PR/agent |

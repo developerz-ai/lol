@@ -78,6 +78,9 @@ describe('scanTree findings', () => {
       [],
     );
     expect(rules(`1+me${at}users.noreply.github.com no-reply${at}x.io`)).toEqual([]);
+    // A decorator in a diff line: the local part would be only punctuation.
+    expect(rules(`diff += "+${at}pytest.mark.skip";`)).toEqual([]);
+    expect(rules(`mail x+${at}corp.io`)).toEqual([RULES.email]);
   });
 
   test('a private key block is flagged, in a binary file too; a public key is not', () => {

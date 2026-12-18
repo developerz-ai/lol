@@ -241,3 +241,13 @@ TEST_CASE("app: a character the provider splits over two deltas reaches --json w
         CHECK(got == text);
     }
 }
+
+TEST_CASE("app: a compaction is one --json event with the tokens before and after", "[app]") {
+    Sink s;
+    s.events.compact("worker:sk-secret", 182'000, 21'500);
+    const auto e = s.last();
+    CHECK(e.at("t").as_string() == "compact");
+    CHECK(e.at("agent").as_string() == "worker:«redacted»"); // names pass the scrubber too
+    CHECK(e.at("before").as_int64() == 182'000);
+    CHECK(e.at("after").as_int64() == 21'500);
+}

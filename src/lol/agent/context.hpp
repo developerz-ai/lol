@@ -32,9 +32,20 @@ struct Environment {
 inline constexpr std::size_t kTreeEntries = 200;
 
 // Two levels below `dir`, dirs first then files, sorted; VCS and dependency dirs are named but
-// not entered. Past `max_entries` the rest is counted, not listed.
+// not entered. Every top-level name is listed before any below it; the room left is shared
+// round-robin among the top-level dirs, so one huge dir cannot hide the others. Past
+// `max_entries` the rest is counted, not listed. Read from the filesystem: outside a git repo.
 [[nodiscard]] std::string list_tree(const std::filesystem::path& dir,
                                     std::size_t max_entries = kTreeEntries);
+
+// The same tree from repo-relative paths, one per line (`git ls-files` output, cut to three
+// levels): what git ignores never shows, nor does an empty dir.
+[[nodiscard]] std::string tree_of_paths(std::string_view paths,
+                                        std::size_t max_entries = kTreeEntries);
+
+// The one command probe_environment() runs: the branch and counts, then the tree's paths after
+// kTreeMarker (tracked and untracked files, ignore rules honoured).
+inline constexpr std::string_view kTreeMarker = "--- lol tree ---";
 
 [[nodiscard]] boost::asio::awaitable<Environment>
 probe_environment(Shell& shell, std::filesystem::path cwd, std::string model, std::string staff);

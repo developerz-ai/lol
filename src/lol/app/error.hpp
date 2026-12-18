@@ -1,6 +1,7 @@
 #pragma once
 
 #include <string>
+#include <string_view>
 
 namespace lol::app {
 
@@ -23,5 +24,10 @@ struct Error {
     std::string message;
     std::string fix;
 };
+
+// The fix under `no provider configured`: either way in one line, the environment's first.
+inline constexpr std::string_view kNoProviderFix =
+    "export OPENROUTER_API_KEY=… (or ANTHROPIC_API_KEY, OPENAI_API_KEY, ZAI_API_KEY), or run: lol "
+    "init";
 
 } // namespace lol::app

@@ -5,9 +5,10 @@
 |---|---|
 | [`prompts/system.md`](../../prompts/system.md) | every main session: the big-vague-ask path (explore, infer scope, assume, decompose), autonomy, done-means, root cause, how to work, git, hygiene, subagents, report shape |
 | [`prompts/commands/feature.md`](../../prompts/commands/feature.md) | `/feature`: idea → merged, with the judge loop |
-| [`prompts/commands/planx.md`](../../prompts/commands/planx.md) | `/planx`: plan dir + status.yml |
+| [`prompts/commands/planx.md`](../../prompts/commands/planx.md) | `/planx`: plan dir + status.yml with its `prs:` (one line per PR: slices, base, depends_on, gate, size, split) |
 | [`prompts/commands/init.md`](../../prompts/commands/init.md) | `/init`: new project vs existing project |
-| [`prompts/subagent.md`](../../prompts/subagent.md) | every `task` brief wrapper |
+| [`prompts/subagent.md`](../../prompts/subagent.md) | every subagent's system prompt, rendered with its own facts and model at its spawn; the task text is its first message |
+| [`prompts/plan.md`](../../prompts/plan.md) | in front of a planner's task (the `plan` role): the plan a weaker model codes from |
 | [`prompts/judge.md`](../../prompts/judge.md) | the "is it done" check after each turn in `/feature` / `-p` |
 | [`prompts/compact.md`](../../prompts/compact.md) | compaction summary (status.yml fields + inferred scope, assumptions, slice status) |
 | [`prompts/web.md`](../../prompts/web.md) | `web {question}`: what keeps only the answer from a page |
@@ -17,7 +18,8 @@ Where it comes from: the owner's doctrine (75 rules mined from ~9k real prompts,
 
 Prompt rules:
 - Provider-neutral: never "you are <vendor model>". The model id goes in the Environment block (some models reason less when they don't know what they are).
-- Per-model add-ons, small: `prompts/models/<family>.md` appended when the family needs it (e.g. apply_patch for GPT-family, tool-call discipline for weaker open models). Strong models get less prompt, not more.
+- Per-model add-ons, small: `prompts/models/<family>.md` appended when the family needs it (e.g. apply_patch for GPT-family, tool-call discipline for weaker open models). Strong models get less prompt, not more. None ships yet: no family has needed one.
+- `prompts/system.md` stays at most 16,000 bytes (`tests/embed_test.cpp`).
 - A tool's guidance lives in its tool description, and only loaded tools are described.
 - Each rule carries its reason in a few words; no pressure framing, no emojis.
 
@@ -82,7 +84,7 @@ Everything that configures *behaviour* rather than *knowledge*: permissions and 
 |---|---|
 | [root-cause](../../skills/root-cause/SKILL.md) | any bug, failing run, flaky test |
 | [verify](../../skills/verify/SKILL.md) | before any "done" |
-| [pr-land](../../skills/pr-land/SKILL.md) | merge it, red CI, review threads, every PR of a big task |
+| [pr-land](../../skills/pr-land/SKILL.md) | merge it, red CI, review threads (short replies, batched resolve), the stack ledger landed bottom-up, every PR of a big task |
 | [deep-dive](../../skills/deep-dive/SKILL.md) | bug sweep, audit |
 | [hive](../../skills/hive/SKILL.md) | a big or vague ask, "use up to N subagents", path-separable work |
 | [hygiene](../../skills/hygiene/SKILL.md) | clean up; end of every run |

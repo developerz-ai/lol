@@ -72,8 +72,11 @@ export class Git {
   async changeBase(
     env: Readonly<Record<string, string | undefined>> = process.env,
   ): Promise<string | undefined> {
+    // In CI the change is the commit itself: a PR's merge commit, or the squash merge a push to
+    // main made; its first parent is what it changed against.
+    const event = env['GITHUB_EVENT_NAME'];
     const args =
-      env['GITHUB_EVENT_NAME'] === 'pull_request'
+      event === 'pull_request' || event === 'push'
         ? ['rev-parse', '--verify', '--quiet', 'HEAD^1']
         : ['merge-base', 'HEAD', 'origin/main'];
     const result = await this.run(['git', ...args], { cwd: this.cwd });

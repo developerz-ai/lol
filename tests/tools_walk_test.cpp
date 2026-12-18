@@ -3,8 +3,17 @@
 #include "support/tools_fakes.hpp"
 #include <sys/stat.h>
 
+#include <boost/asio/post.hpp>
+#include <boost/asio/thread_pool.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <chrono>
+#include <format>
+#include <fstream>
+#include <future>
+#include <memory>
+#include <optional>
+#include <stop_token>
 #include <string>
 #include <vector>
 
@@ -251,4 +260,192 @@ TEST_CASE("wildmatch: POSIX named classes inside a bracket expression", "[tools]
     CHECK(wildmatch("[[:alpha:]_]x", "_x"));
     CHECK(wildmatch("[![:space:]]", "a"));
     CHECK_FALSE(wildmatch("[![:space:]]", " "));
+}
+
+TEST_CASE("walk: many workers give the files in the order one gives them",
+          "[tools][walk][concurrency]") {
+    boost::asio::thread_pool pool(4);
+    const TempDir t;
+    (void)put(t, ".gitignore", "*.log\nskip_*/\n");
+    for (int a = 0; a < 12; ++a) {
+        for (int b = 0; b < 6; ++b) {
+            for (int c = 0; c < 5; ++c) {
+                (void)put(t, std::format("d{}/e{}/f{}.txt", a, b, c), "x");
+                (void)put(t, std::format("d{}/e{}/g{}.log", a, b, c), "x");
+            }
+            (void)put(t, std::format("d{}/skip_{}/h.txt", a, b), "x");
+        }
+        (void)put(t, std::format("top{}.txt", a), "x");
+    }
+    auto listed = [&](std::size_t threads) {
+        std::vector<std::string> out;
+        const auto stats =
+            walk(WalkOptions{.root = t.path(), .threads = threads}, [&](const WalkEntry& e) {
+                out.push_back(e.rel);
+                return true;
+            });
+        CHECK(stats.files == out.size());
+        return out;
+    };
+    const auto one = listed(1);
+    CHECK(one.size() == (12 * 6 * 5) + 12 + 1);
+    CHECK(one.front() == ".gitignore");
+    CHECK(one.back() == "top9.txt");
+    CHECK(listed(8) == one);
+    CHECK(listed(3) == one);
+}
+
+TEST_CASE("walk: an early stop with many workers ends the walk", "[tools][walk][concurrency]") {
+    boost::asio::thread_pool pool(4);
+    const TempDir t;
+    for (int a = 0; a < 50; ++a) {
+        (void)put(t, std::format("d{:02}/f.txt", a), "x");
+    }
+    std::vector<std::string> seen;
+    (void)walk(WalkOptions{.root = t.path(), .pool = pool.get_executor()}, [&](const WalkEntry& e) {
+        seen.push_back(e.rel);
+        return seen.size() < 3;
+    });
+    CHECK(seen == std::vector<std::string>{"d00/f.txt", "d01/f.txt", "d02/f.txt"});
+}
+
+TEST_CASE("walk: a stop from the caller ends the walk; a pool with no thread to spare still "
+          "finishes it",
+          "[tools][walk][concurrency]") {
+    const TempDir t;
+    for (int a = 0; a < 30; ++a) {
+        (void)put(t, std::format("d{:02}/f.txt", a), "x");
+    }
+    std::stop_source stop;
+    std::size_t seen = 0;
+    boost::asio::thread_pool pool(2);
+    (void)walk(WalkOptions{.root = t.path(), .pool = pool.get_executor(), .stop = stop.get_token()},
+               [&](const WalkEntry&) {
+                   if (++seen == 5) {
+                       stop.request_stop();
+                   }
+                   return true;
+               });
+    CHECK(seen == 5);
+    // every pool thread busy (blocked until the walk is over): the caller lists it all alone
+    boost::asio::thread_pool busy(1);
+    std::promise<void> release;
+    auto gate = release.get_future().share();
+    boost::asio::post(busy, [gate] { gate.wait(); });
+    std::size_t all = 0;
+    (void)walk(WalkOptions{.root = t.path(), .pool = busy.get_executor()}, [&](const WalkEntry&) {
+        ++all;
+        return true;
+    });
+    release.set_value();
+    CHECK(all == 30);
+}
+
+TEST_CASE("walk: build output is pruned unless git tracks it, and the prune is said",
+          "[tools][walk]") {
+    const TempDir t;
+    std::filesystem::create_directories(t / ".git");
+    (void)put(t, ".gitignore", "ignored/\n");
+    (void)put(t, "build/tracked.cpp", "x");
+    (void)put(t, "sub/dist/out.js", "x");
+    (void)put(t, "ignored/build/x.cpp", "x");
+    (void)put(t, "vendor/lib.c", "x");
+    (void)put(t, "web/app.min.js", "x");
+    (void)put(t, "web/lib.min.js", "x");
+    (void)put(t, "node_modules/p/i.js", "x");
+    auto run = [&](std::shared_ptr<const Tracked> tracked) {
+        std::vector<std::string> out;
+        auto stats = walk(WalkOptions{.root = t.path(), .tracked = std::move(tracked)},
+                          [&](const WalkEntry& e) {
+                              out.push_back(e.rel);
+                              return true;
+                          });
+        return std::pair{out, stats.pruned};
+    };
+    // no git information (outside a repo): every prunable is pruned
+    const auto [none, none_pruned] = run(nullptr);
+    CHECK(none == std::vector<std::string>{".gitignore"});
+    CHECK(none_pruned == std::vector<std::string>{"build", "sub/dist", "vendor"});
+    // git tracks build/ and one bundle: those are walked; the rest stays out and is named
+    const auto [some, some_pruned] = run(
+        std::make_shared<const Tracked>(Tracked{.dirs = {"build"}, .files = {"web/lib.min.js"}}));
+    CHECK(some == std::vector<std::string>{".gitignore", "build/tracked.cpp", "web/lib.min.js"});
+    CHECK(some_pruned == std::vector<std::string>{"sub/dist", "vendor"});
+    CHECK(pruned_note(some_pruned).starts_with("2 dirs pruned: sub/dist, vendor"));
+    CHECK(pruned_note({}).empty());
+}
+
+TEST_CASE("walk: a prefix gate enters only the way to its prefixes, names them", "[tools][walk]") {
+    const PrefixGate gate({"src/api", "build"});
+    CHECK(gate("src") == Enter::named);
+    CHECK(gate("src/api") == Enter::named);
+    CHECK(gate("src/api/v1") == Enter::yes);
+    CHECK(gate("src/apix") == Enter::no);
+    CHECK(gate("docs") == Enter::no);
+    CHECK(gate("build") == Enter::named);
+    CHECK_FALSE(gate.everything());
+    CHECK(PrefixGate({"", "x"}).everything());
+    CHECK(PrefixGate({""})("anything/at/all") == Enter::yes);
+}
+
+TEST_CASE("IgnoreRules: the precompiled shapes match as wildmatch does", "[tools][walk]") {
+    const auto rules = IgnoreRules::parse("*.o\nbuild\ncache*\n/root.txt\ndocs/*.md\n!keep.o\n");
+
+    struct Row {
+        const char* rel;
+        bool is_dir;
+        std::optional<bool> want;
+    };
+
+    for (const auto& r : std::vector<Row>{
+             {.rel = "a/b/x.o", .is_dir = false, .want = true},
+             {.rel = "keep.o", .is_dir = false, .want = false},
+             {.rel = "src/build", .is_dir = true, .want = true},
+             {.rel = "src/builder", .is_dir = true, .want = std::nullopt},
+             {.rel = "x/cache_v2", .is_dir = false, .want = true},
+             {.rel = "root.txt", .is_dir = false, .want = true},
+             {.rel = "a/root.txt", .is_dir = false, .want = std::nullopt},
+             {.rel = "docs/a.md", .is_dir = false, .want = true},
+             {.rel = "docs/x/a.md", .is_dir = false, .want = std::nullopt},
+         }) {
+        INFO(r.rel);
+        CHECK(rules.match(r.rel, r.is_dir) == r.want);
+    }
+}
+
+TEST_CASE("walk: a 100k-file tree, many workers and one agree", "[tools][walk][slow]") {
+    boost::asio::thread_pool pool(8);
+    const TempDir t;
+    (void)put(t, ".gitignore", "*.log\ngen/\n");
+    std::size_t made = 0;
+    for (int a = 0; a < 100; ++a) {
+        for (int b = 0; b < 10; ++b) {
+            const auto dir = t / std::format("src/m{}/s{}", a, b);
+            std::filesystem::create_directories(dir);
+            for (int c = 0; c < 100; ++c) {
+                std::ofstream(dir / std::format("f{}.{}", c, c % 10 == 0 ? "log" : "cpp")) << "x";
+                ++made;
+            }
+        }
+    }
+    REQUIRE(made == 100'000);
+    auto timed = [&](std::size_t threads) {
+        std::size_t hits = 0;
+        const auto start = std::chrono::steady_clock::now();
+        const auto stats = walk(
+            WalkOptions{.root = t.path(),
+                        .keep = [](std::string_view rel) { return wildmatch("**/*.cpp", rel); },
+                        .threads = threads},
+            [&](const WalkEntry&) {
+                ++hits;
+                return true;
+            });
+        const auto ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start)
+                .count();
+        WARN(std::format("{} thread(s): {} files in {:.0f} ms", threads, stats.files, ms));
+        return hits;
+    };
+    CHECK(timed(1) == 90'000);
+    CHECK(timed(0) == 90'000);
 }

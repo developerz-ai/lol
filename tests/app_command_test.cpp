@@ -3,6 +3,7 @@
 #include "lol/config/keys.hpp"
 
 #include "support/app_fakes.hpp"
+#include "support/process_state.hpp"
 #include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -31,34 +32,7 @@ using namespace std::chrono_literals;
 
 namespace {
 
-// Sets an environment variable for one scope and restores the previous value.
-class ScopedEnv {
-public:
-    ScopedEnv(std::string name, const std::string& value) : name_(std::move(name)) {
-        // NOLINTNEXTLINE(concurrency-mt-unsafe): ctest runs each case in its own process
-        if (const char* old = std::getenv(name_.c_str()); old != nullptr) {
-            old_ = old;
-        }
-        ::setenv(name_.c_str(), value.c_str(), 1); // NOLINT(concurrency-mt-unsafe): see above
-    }
-
-    ~ScopedEnv() {
-        if (old_) {
-            ::setenv(name_.c_str(), old_->c_str(), 1); // NOLINT(concurrency-mt-unsafe): see above
-        } else {
-            ::unsetenv(name_.c_str()); // NOLINT(concurrency-mt-unsafe): see above
-        }
-    }
-
-    ScopedEnv(const ScopedEnv&) = delete;
-    ScopedEnv& operator=(const ScopedEnv&) = delete;
-    ScopedEnv(ScopedEnv&&) = delete;
-    ScopedEnv& operator=(ScopedEnv&&) = delete;
-
-private:
-    std::string name_;
-    std::optional<std::string> old_;
-};
+using lol::test::ScopedEnv;
 
 // A guard that hears nothing until let_go(): stopped, its pipe full. watch() waits meanwhile, so
 // the moment between a command's fork and the guard knowing it lasts as long as a test needs.
@@ -419,8 +393,9 @@ TEST_CASE("fixture git ignores an inherited GIT_DIR and GIT_WORK_TREE", "[app]")
     const auto victim = lol::app::test::make_repo(git, dir / "victim", false);
     std::string fixture_count;
     {
-        const ScopedEnv git_dir{"GIT_DIR", (victim / ".git").string()};
-        const ScopedEnv work_tree{"GIT_WORK_TREE", victim.string()};
+        const auto git_dir = (victim / ".git").string();
+        const auto work_tree = victim.string();
+        const ScopedEnv env({{"GIT_DIR", git_dir.c_str()}, {"GIT_WORK_TREE", work_tree.c_str()}});
         const auto fixture = lol::app::test::make_repo(git, dir / "fixture", false);
         fixture_count = git.git(fixture, {"rev-list", "--count", "HEAD"});
     }

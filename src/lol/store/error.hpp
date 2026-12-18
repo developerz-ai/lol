@@ -18,6 +18,7 @@ enum class Code : std::uint8_t {
     locked,       // a session is live in another process
     command,      // an external command (git, gh) exited non-zero
     invalid,      // the caller used an object after it finished (a programming error)
+    interrupted,  // a stop request cut a statement or a walk short: nothing was half-changed
 };
 
 struct Error {

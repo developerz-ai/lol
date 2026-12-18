@@ -1,31 +1,54 @@
 plan: 101-v1-production-ready
 title: "lol v1.0.0: production ready"
-status: not_started
+status: in_progress
 created_by: claude (opus 5.5; audit by 6 fable explore agents)
-worked_by: ""
+worked_by: "claude (opus 5.5): a coordinator and 10 agents in one checkout, one PR"
 owner: developerz-ai
-percent: 0
-current_focus: "wave A 01-spec; then wave B 02-07; wave C 09-14 (scale) + 16 (devex, dz weekly); wave D 15 (M7 eval); wave E 17 (v1.0.0)"
+percent: 85
+current_focus: "waves A–C, 16 and 17 prep landed in one PR; left: the paid M7 and A/B runs, the CI timing proof, the rc and the v1.0.0 tag"
 slices:
-  - { file: 01-spec.md, status: not_started, percent: 0 }
-  - { file: 02-agent.md, status: not_started, percent: 0 }
-  - { file: 03-provider.md, status: not_started, percent: 0 }
-  - { file: 04-reminders.md, status: not_started, percent: 0 }
-  - { file: 05-cli-ui.md, status: not_started, percent: 0 }
-  - { file: 06-runtime-speed.md, status: not_started, percent: 0 }
-  - { file: 07-gates.md, status: not_started, percent: 0 }
-  - { file: 09-judge-at-scale.md, status: not_started, percent: 0 }
-  - { file: 10-long-horizon-context.md, status: not_started, percent: 0 }
-  - { file: 11-hive-at-scale.md, status: not_started, percent: 0 }
-  - { file: 12-pr-program-prompts.md, status: not_started, percent: 0 }
-  - { file: 13-tools-at-scale.md, status: not_started, percent: 0 }
-  - { file: 14-long-run-ops.md, status: not_started, percent: 0 }
-  - { file: 16-devex-and-maintenance.md, status: not_started, percent: 0 }
-  - { file: 15-evals-m7.md, status: not_started, percent: 0 }
-  - { file: 17-release-v1.md, status: not_started, percent: 0 }
-evidence: []
-works: []
-tried_failed: []
-deviations: []
-next_step: "/feature on 01-spec.md"
+  - { file: 01-spec.md, status: done, percent: 100 }
+  - { file: 02-agent.md, status: done, percent: 95 } # paid A/B of the reasoning default deferred
+  - { file: 03-provider.md, status: done, percent: 100 }
+  - { file: 04-reminders.md, status: done, percent: 100 }
+  - { file: 05-cli-ui.md, status: done, percent: 100 }
+  - { file: 06-runtime-speed.md, status: done, percent: 95 } # live pre-warm timing not measured
+  - { file: 07-gates.md, status: done, percent: 90 } # the musl re-baseline needs a docker build
+  - { file: 09-judge-at-scale.md, status: done, percent: 100 }
+  - { file: 10-long-horizon-context.md, status: done, percent: 100 }
+  - { file: 11-hive-at-scale.md, status: done, percent: 100 } # the lead role was dropped: only main spawns (decision 015)
+  - { file: 12-pr-program-prompts.md, status: done, percent: 95 } # paid A/B deferred
+  - { file: 13-tools-at-scale.md, status: done, percent: 100 }
+  - { file: 14-long-run-ops.md, status: done, percent: 95 } # bin/soak --steps 2000 not run yet
+  - { file: 16-devex-and-maintenance.md, status: done, percent: 85 } # CI timing over 10 runs and the first improve run need merges
+  - { file: 15-evals-m7.md, status: in_progress, percent: 50 } # harness, tasks and dry runs built; paid runs deferred
+  - { file: 17-release-v1.md, status: in_progress, percent: 60 } # steps 1-5 done; rc and tag after merge
+evidence:
+  - "bun test scripts: 285 pass (devex); scripts gate: tsc, biome, shellcheck, actionlint, bin/check-public-tree, bun scripts/deps.ts all green"
+  - "ctest per agent build: loop 148/148 (-L agent 341/341), judge 145/145, hive 123, provider 313 cases, search 270/270, files 275/275, store 119/119"
+  - "tests/e2e/scale_test.cpp: three ~100k-line PRs through 13 compactions reach met (store)"
+  - "bin/soak equivalent: e2e soak 300 steps flat, RSS 36→40 MiB, fds 25→25 (store)"
+  - "tests/store_upgrade_test.cpp: v0.1.0 and v0.1.3 databases open with HEAD, rows kept, -c resumes"
+  - "tool block: registry 7,948 B / 13 tools (budget 8,000); whole block with the agent layer 11,257 B / 18 tools (budget 11,400)"
+  - "parallel walk: 100k-file tree 1.6–1.8 s → 0.54–0.61 s (search, loaded 8-core box)"
+  - "Catch2 shards: the debug unit suite in 33 s over 8 shards (devex)"
+works:
+  - "worktree workers, one PR each, spawned only by main (decision 015)"
+  - "failover words and [fallback] (decision 016); multi-file edit (decision 013); the v1 promise (decision 014)"
+  - "merge = CI green + every thread answered and resolved; --admin only past a remaining rule with ADMIN (decision 007, changed 2026-12-18)"
+tried_failed:
+  - "a lead role at depth 2: dropped for worktree workers under main (owner decision)"
+  - "maintenance at SCHED_IDLE starved exit for 2–3 s: SCHED_BATCH + nice 19 + lowest best-effort I/O instead"
+deviations:
+  - "bench runs in release.yml's own bench job before signing, not in verify: an over-budget binary is never signed"
+  - "test sharding is opt-in from scripts (LOL_TEST_SHARDS), not a CMake change: ctest -R/-L keep selecting per case"
+  - "string interning, malloc_trim, the SPSC ring, the xxh3 edit index, std::generator and MSG_NOSIGNAL dropped from the spec (no measured hot spot)"
+deferred:
+  - "paid runs: 02 A/B $5, 12 A/B $5, M7 $20, big-task track $10 (commands in evals/run.sh)"
+  - "bench re-baseline on the musl binary (docker build)"
+  - "CI timing over 10 runs; the first scheduled improve run"
+  - "bin/soak --steps 2000 with the hive (LOL_SOAK_STEPS=2000)"
+  - "v1.0.0-rc.1, then v1.0.0 (17 steps 6-7)"
+  - "drop cli11 and boost-process from vcpkg.json and CMakeLists.txt: linked, never included"
+next_step: "merge this PR with bin/pr-merge; then the paid M7 and A/B runs within budget, the musl bench baseline, the soak at 2000 steps, and 17 step 6 (rc)"
 last_updated: 2026-12-18

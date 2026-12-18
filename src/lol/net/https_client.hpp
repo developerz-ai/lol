@@ -159,6 +159,13 @@ public:
     [[nodiscard]] boost::asio::awaitable<std::expected<Response, Error>>
     stream(Request request, std::function<bool(std::span<const char>)> on_chunk);
 
+    // The pre-warm (16 § Startup): resolves `url`'s host, connects and finishes TLS (through the
+    // proxy's CONNECT when there is one), and leaves the connection in the pool for the first
+    // request to that origin. Nothing is sent. Does nothing when an idle connection is pooled
+    // already. Honours the awaiting coroutine's cancellation. Run it on the io_context the
+    // requests run on: sockets are pooled per io_context.
+    [[nodiscard]] boost::asio::awaitable<std::expected<void, Error>> warm(std::string url);
+
     [[nodiscard]] ClientStats stats() const;
 
 private:

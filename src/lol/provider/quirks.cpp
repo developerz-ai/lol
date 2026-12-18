@@ -81,6 +81,27 @@ bool wants_reasoning_back(std::string_view body) {
            mentions(body, "missing reasoning_content");
 }
 
+// What an endpoint requires of the history, each in the words of the one that is known to say it.
+// "tools": [] when the history has tool calls: LiteLLM before Anthropic ("doesn't support tool
+// calling without `tools=` param specified"), Bedrock behind a gateway ("The toolConfig field must
+// be defined when using toolUse and toolResult content blocks").
+bool wants_tools_with_history(std::string_view body) {
+    return mentions(body, "without `tools=`") ||
+           (mentions(body, "toolconfig") && mentions(body, "must be defined"));
+}
+
+// "name" on tool results: Gemini's OpenAI endpoint ("function_response.name: Name cannot be
+// empty").
+bool wants_tool_result_name(std::string_view body) {
+    return mentions(body, "function_response.name");
+}
+
+// A bridge assistant turn between tool results and the next user turn: Mistral ("Unexpected role
+// 'user' after role 'tool'").
+bool wants_assistant_after_tool(std::string_view body) {
+    return mentions(body, "unexpected role 'user' after role 'tool'");
+}
+
 } // namespace
 
 Quirks quirks_for_host(std::string_view host) {
@@ -119,6 +140,19 @@ bool learn_from_400(std::string_view raw_body, Quirks& quirks) {
     if (wants_reasoning_back(body)) {
         // Behind a gateway the host does not say which vendor answers; its 400 does.
         quirks.replay_reasoning = true;
+        return quirks != before;
+    }
+    // Asked for, like the reasoning above: these never name a refused parameter.
+    if (wants_tools_with_history(body)) {
+        quirks.tools_with_tool_history = true;
+        return quirks != before;
+    }
+    if (wants_tool_result_name(body)) {
+        quirks.tool_result_name = true;
+        return quirks != before;
+    }
+    if (wants_assistant_after_tool(body)) {
+        quirks.assistant_after_tool_result = true;
         return quirks != before;
     }
     if (!names_a_bad_parameter(body)) {

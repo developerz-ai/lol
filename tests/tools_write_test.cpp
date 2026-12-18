@@ -64,12 +64,24 @@ TEST_CASE("write: refuses pasted read prefixes", "[tools][write]") {
     CHECK(has(r.content, "strip the line numbers"));
 }
 
-TEST_CASE("write: refuses .git, lockfiles and huge content", "[tools][write]") {
+TEST_CASE("write: refuses .git and lockfiles", "[tools][write]") {
     ToolHarness h;
     CHECK(has(write(h, ".git/config", "x").content, ".git/"));
     CHECK(has(write(h, "yarn.lock", "x").content, "yarn install"));
-    CHECK(has(write(h, "big.txt", std::string(6UZ * 1024 * 1024, 'a')).content,
-              "refuses files over"));
+}
+
+TEST_CASE("write: a big file is written and replaced without loading the old one",
+          "[tools][write]") {
+    ToolHarness h;
+    const std::string big(6UZ * 1024 * 1024, 'a');
+    const auto first = write(h, "big.txt", big + "\r\n");
+    REQUIRE_FALSE(first.is_error);
+    const auto p = h.dir / "big.txt";
+    CHECK(h.agent.files.check_fresh(p).has_value());
+    // Replaced: freshness through the mapped hash, CRLF kept from the old file's head.
+    const auto second = write(h, "big.txt", "short\nfile\n");
+    REQUIRE_FALSE(second.is_error);
+    CHECK(slurp(h.dir, "big.txt") == "short\r\nfile\r\n");
 }
 
 TEST_CASE("write: creates parent dirs and counts lines", "[tools][write]") {

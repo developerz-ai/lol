@@ -29,7 +29,6 @@
 namespace lol::agent {
 
 class CommandLog;
-class Ownership;
 
 // Is it the final report of prompts/system.md? Its core is there: what changed and what proves it.
 [[nodiscard]] bool is_final_report(std::string_view text);
@@ -55,6 +54,9 @@ struct AgentSpec {
     std::optional<imports::InstructionSet> instructions;
     // Off unless passed (`--max-turns`): docs/idea/03 § No default caps.
     int max_turns = 0;
+    // The session's id: with the name, the prompt-cache key (`<session>:<name>`), so two sessions,
+    // or two agents of one, never share a cache entry.
+    std::string session{};
 };
 
 // What the agent borrows; the app (or a test) owns all of it and outlives the agent.
@@ -67,12 +69,16 @@ struct Services {
     std::shared_ptr<Mailbox> inbox;    // null = no mail
     CommandLog* commands = nullptr;    // every tool call, for the judge
     Compactor* compactor = nullptr;    // null = elision only
-    Ownership* ownership = nullptr;    // null = no hive running
     std::function<Pins()> pins{};      // goal + gaps, re-injected after a compaction
     HandOver* hand_over = nullptr;     // null = this agent's work has one phase
+    Progress* progress = nullptr; // plan, work done and PRs pinned at a compaction; null = none
 };
 
-inline constexpr std::size_t kStepOutputBudget = std::size_t{60} * 1024;
+// From here (in % of the compaction threshold; of the window when off) the agent is told, once
+// per crossing, that its context fills.
+inline constexpr std::int64_t kContextNotePercent = 75;
+// What a request that overflowed says when /autocompact is off: the user's two ways on.
+inline constexpr std::string_view kContextFull = "context full; /compact or /autocompact on";
 inline constexpr std::size_t kSpillPreview = 2048;    // inline head of a spilled result
 inline constexpr std::size_t kSpillNoticeMax = 512;   // room kept for one spill notice
 inline constexpr std::size_t kReminderReserve = 8192; // reminders and mail shown with a step
@@ -166,8 +172,19 @@ private:
     // Wakes wait_for_news(): something was posted, or Esc.
     struct Alarm;
 
-    boost::asio::awaitable<std::expected<void, Failure>> maybe_compact(bool force);
-    boost::asio::awaitable<std::optional<TurnEnd>> compact_for_request(bool force);
+    // Why a compaction runs: the threshold, a request the window refused, or `/compact`. Only the
+    // last may fail: the others fall back to the pins and the newest messages, never end the run.
+    enum class Why : std::uint8_t { due, overflow, user };
+    boost::asio::awaitable<std::expected<void, Failure>> maybe_compact(Why why);
+    boost::asio::awaitable<std::optional<TurnEnd>> compact_for_request(Why why);
+    boost::asio::awaitable<Pins> gather_pins();
+    // Before each request: what changed on disk, what background work said, and the context note,
+    // on the message the request ends with.
+    boost::asio::awaitable<void> begin_step();
+    [[nodiscard]] std::optional<std::string> context_note();
+    [[nodiscard]] std::int64_t window() const;
+    // Where it compacts, for the model the next request goes to; nullopt = /autocompact off.
+    [[nodiscard]] std::optional<std::int64_t> threshold() const;
     // Compacts where Services::hand_over says the next phase begins. Never ends the turn.
     boost::asio::awaitable<void> hand_over();
     boost::asio::awaitable<void> hand_over_bound();
@@ -196,10 +213,13 @@ private:
                     const CallOutcome& outcome,
                     std::vector<std::string>& reminders);
     void apply_output_budget(std::vector<CallOutcome>& outcomes, std::size_t reserved);
+    // What one step shows of tool output: tools::step_cap_bytes of the window.
+    [[nodiscard]] std::size_t step_budget() const;
     std::expected<std::filesystem::path, std::string> spill(std::string_view stem,
                                                             std::string_view text);
     // Both take nothing once cancelled: what is unread is for the line that goes on.
-    std::vector<std::string> collect_mail();
+    // `from_user`: the user's lines go there instead of into the result, kept apart from the rest.
+    std::vector<std::string> collect_mail(std::vector<std::string>* from_user = nullptr);
 
     boost::asio::strand<boost::asio::any_io_executor> strand_;
     std::shared_ptr<Alarm> alarm_;
@@ -223,6 +243,8 @@ private:
         std::make_shared<boost::asio::cancellation_signal>();
     int turns_ = 0;               // model requests over the agent's life: --max-turns spans a drive
     bool overflow_tried_ = false; // compacted once for a request the window refused
+    bool elide_hard_ = false;     // the last compaction left it above kAfterCompactPercent
+    bool context_noted_ = false;  // told of kContextNotePercent since the context last fell below
     int truncated_streak_ = 0;    // text replies cut at max_tokens in a row
     std::vector<Mail> unsent_;    // the user's lines taken since the last request, on the strand
     std::atomic<bool> cancelled_{false};

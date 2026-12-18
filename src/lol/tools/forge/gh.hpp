@@ -46,6 +46,15 @@ struct WaitHandle {
     std::atomic<bool> done = false;
 };
 
+// What does not change while a session runs: the repository a directory's remote names, its
+// default branch, and the gh login's role there. Read once per session and directory, never per
+// poll or per call.
+struct RepoInfo {
+    std::string name_with_owner;
+    std::string default_branch;
+    std::string viewer_permission; // ADMIN, MAINTAIN, WRITE, TRIAGE, READ
+};
+
 class ForgeState {
 public:
     ForgeState() = default;
@@ -78,9 +87,9 @@ public:
     void note_judged(std::int64_t job, Blame blame);
     [[nodiscard]] std::optional<Blame> judged(std::int64_t job) const;
 
-    // Did this review bot let a head of the PR pass? It is not waited for again then.
-    void note_absent(std::int64_t pr, const std::string& bot, bool absent);
-    [[nodiscard]] bool was_absent(std::int64_t pr, const std::string& bot) const;
+    // The repository facts read in this directory, if any call read them yet.
+    void note_repo(const std::filesystem::path& cwd, RepoInfo info);
+    [[nodiscard]] std::optional<RepoInfo> repo(const std::filesystem::path& cwd) const;
 
     [[nodiscard]] std::shared_ptr<WaitHandle> add_wait(std::string id);
     [[nodiscard]] std::size_t live_waits() const;
@@ -94,13 +103,19 @@ public:
     std::chrono::milliseconds wait_first{30'000};
     std::chrono::milliseconds wait_max{60'000};
     int wait_error_limit = 5; // consecutive failed re-checks before the wait wakes with the error
+    // GitHub's rate limits (403/429, the secondary limit): a refused call is asked again after
+    // Retry-After when gh shows one, else after rate_backoff doubling each time, plus up to a
+    // fifth of jitter; at most rate_retries times. `sleep` null: a timer on the caller's executor.
+    std::chrono::milliseconds rate_backoff{60'000};
+    int rate_retries = 3;
+    std::function<boost::asio::awaitable<void>(std::chrono::milliseconds)> sleep;
 
 private:
     mutable std::mutex mutex_;
     std::map<std::pair<std::int64_t, std::string>, std::chrono::system_clock::time_point> seen_;
     std::map<std::int64_t, Rerun> reran_; // claimed or done: never requested a second time
     std::map<std::int64_t, Blame> judged_;
-    std::set<std::pair<std::int64_t, std::string>> absent_;
+    std::map<std::filesystem::path, RepoInfo> repos_; // by cwd: its remote names the repository
     std::vector<std::shared_ptr<WaitHandle>> waits_;
 };
 
@@ -125,6 +140,14 @@ public:
 private:
     ForgeState state_;
 };
+
+// GitHub refused the call for a rate limit (403/429, secondary limit, abuse detection); the wait it
+// asks for when it names one (Retry-After), else 0.
+struct RateLimit {
+    std::chrono::milliseconds retry_after{0};
+};
+
+[[nodiscard]] std::optional<RateLimit> rate_limited(const GhOutput& out);
 
 // The real runner: `gh` on PATH via run_command (own process group, stdin /dev/null, killed on
 // cancel or after the deadline). stdin_data goes through a temp file and `--input`.
@@ -171,6 +194,11 @@ run_raw(GhRunner& gh, std::string path, const std::filesystem::path& cwd);
 // `raw` without escape sequences and control characters other than newline and tab: it goes to the
 // terminal, the model and --json. A carriage return ends a line.
 [[nodiscard]] std::string plain_text(std::string_view raw);
+
+// The repository facts for cwd: from the session's ForgeState after the first read (one GraphQL
+// call per session and directory).
+[[nodiscard]] boost::asio::awaitable<std::expected<RepoInfo, std::string>>
+repo_info(GhRunner& gh, const std::filesystem::path& cwd);
 
 // The PR the tool targets: `pr` when given, else the current branch's PR (`gh pr view`).
 [[nodiscard]] boost::asio::awaitable<std::expected<std::int64_t, std::string>>

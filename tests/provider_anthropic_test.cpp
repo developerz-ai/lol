@@ -213,3 +213,45 @@ TEST_CASE("a model lol picked goes only to hosts that keep nothing, where the ga
         CHECK(policy(dialect).empty());
     }
 }
+
+TEST_CASE("OpenRouter gets require_parameters in every format, other hosts never",
+          "[provider][anthropic][chat][responses]") {
+    const auto request = conversation();
+    for (const auto dialect :
+         {Dialect::anthropic, Dialect::openai_chat, Dialect::openai_responses}) {
+        CAPTURE(to_string(dialect));
+        for (const auto* base : {"https://openrouter.ai/api/v1",
+                                 "https://api.anthropic.com",
+                                 "https://api.openai.com/v1",
+                                 "https://llm.example.test"}) {
+            CAPTURE(base);
+            const Endpoint endpoint{.name = "p",
+                                    .base_url = base,
+                                    .key = "k",
+                                    .dialect = dialect,
+                                    .quirks = quirks_for_host(host_of(base))};
+            const auto sent = body_of(encode(endpoint, request));
+            const auto* provider = sent.as_object().if_contains("provider");
+            if (host_of(base) == "openrouter.ai") {
+                REQUIRE(provider != nullptr);
+                CHECK(boost::json::serialize(*provider) == R"({"require_parameters":true})");
+            } else {
+                CHECK(provider == nullptr);
+            }
+        }
+    }
+}
+
+TEST_CASE("anthropic encoder: a token goes as Bearer, an API key as x-api-key",
+          "[provider][anthropic]") {
+    auto endpoint = anthropic_endpoint();
+    auto r = encode_anthropic(endpoint, conversation());
+    CHECK(lol::net::find_header(r.headers, "x-api-key") == "test-key");
+    CHECK_FALSE(lol::net::find_header(r.headers, "authorization"));
+
+    endpoint.bearer = true;
+    r = encode_anthropic(endpoint, conversation());
+    CHECK(lol::net::find_header(r.headers, "authorization") == "Bearer test-key");
+    CHECK_FALSE(lol::net::find_header(r.headers, "x-api-key"));
+    CHECK(lol::net::find_header(r.headers, "anthropic-version") == "2023-06-01");
+}

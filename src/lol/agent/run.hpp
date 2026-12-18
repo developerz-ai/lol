@@ -10,6 +10,7 @@
 #include <chrono>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -57,6 +58,36 @@ struct RunResult {
     std::vector<Verdict> verdicts;
 };
 
+// Spend and wall time per closed done-when item (14 § Watchdog): an item that takes far more than
+// the run's median is escalated on the ladder, whatever progress the judge sees. Not thread-safe:
+// drive() owns it.
+class Watchdog {
+public:
+    struct Sample {
+        std::chrono::steady_clock::time_point at{};
+        double spent = 0; // USD so far
+    };
+
+    static constexpr std::size_t kMinClosed = 2; // a median of fewer says nothing
+    static constexpr double kFactor = 3.0;       // "far above"
+
+    explicit Watchdog(Sample start) : open_since_(start) {}
+
+    // An item closed at `now`: what it took joins the closed ones; the next starts now.
+    void close(Sample now);
+    // The open item is past kFactor × the median (wall time or spend); once per doubling after
+    // that, so one slow item is escalated rung by rung, not every round. Says how far, or nothing.
+    [[nodiscard]] std::optional<std::string> overdue(Sample now);
+
+    [[nodiscard]] std::size_t closed() const { return walls_.size(); }
+
+private:
+    Sample open_since_;
+    double scale_ = 1;          // doubles with each escalation of the open item
+    std::vector<double> walls_; // seconds per closed item
+    std::vector<double> spends_;
+};
+
 struct Judging {
     Judge& judge;
     EvidenceCollector& evidence;
@@ -66,7 +97,18 @@ struct Judging {
     // How long each wait for what still runs lasts: one that keeps printing and never reports (a
     // server) would hold the run for ever.
     std::chrono::milliseconds end_wait{std::chrono::minutes{10}};
+    // A judge reply that is cut or fails is asked again after this, doubling, kJudgeTries times
+    // in all: a judge that cannot answer defers the run, never fails it.
+    std::chrono::milliseconds judge_backoff{std::chrono::seconds{2}};
+    // The staff's strongest model: a piece that ran out of rungs goes to it once before it is
+    // deferred (ladder rung 3, 03 § The escalation ladder). Empty or unset: none.
+    std::function<std::string()> strongest{};
+    // What the run has spent so far, in USD (the watchdog); unset: wall time alone.
+    std::function<double()> spent{};
+    std::function<std::chrono::steady_clock::time_point()> now{&std::chrono::steady_clock::now};
 };
+
+inline constexpr int kJudgeTries = 5;
 
 // Drives an agent to a verdict: end_turn → evidence → judge → gaps (+ ladder rung) as the next
 // user turn, until met, the ladder is exhausted, Esc, or a hard error. Without `judging` it is

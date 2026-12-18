@@ -4,6 +4,7 @@
 ```
 ❯ /model glm
 model: glm → work/glm-5.4 · saved as the default
+staff: every role on glm-5.4
 ```
 Part of a name is enough. `/model` alone opens a list, and `lol models` prints it. The choice stays until you change it. `lol -m "glm 5.4"` uses another model for one run only.
 
@@ -19,7 +20,11 @@ You can also say it in the task:
 It holds for this task, unless you say "from now on". The main agent can't change in the middle of a task: use `/model` before you start. More wordings: [the commands](../idea/04-commands.md#dynamic-say-it-in-words-per-command).
 
 ## See what was spent
-The status line shows tokens and cost of the running task. `/usage` shows the session and today:
+The status line under the prompt is always there. While a task runs it shows that task's time, ETA, tokens and cost; between tasks it shows the model and what the session spent so far:
+```
+ claude-opus-5-5 · 90.7k tok · $0.15
+```
+Each agent row names the model that agent runs on. `/usage` shows the session and today:
 ```
 ❯ /usage
    agent  model                    in    out cached    cost   time

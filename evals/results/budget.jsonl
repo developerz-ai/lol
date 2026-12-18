@@ -1,0 +1,4 @@
+{"t": "allocate", "pool": "02-ab", "usd": 5, "plan": "2026/12/18/101", "at": "2026-12-18", "note": "slice 02 A/B: early.py plus the lazy tasks"}
+{"t": "allocate", "pool": "12-ab", "usd": 5, "plan": "2026/12/18/101", "at": "2026-12-18", "note": "slice 12 A/B: early.py plus the lazy tasks"}
+{"t": "allocate", "pool": "m7", "usd": 20, "plan": "2026/12/18/101", "at": "2026-12-18", "note": "M7: lol against Claude Code on evals/m7.txt"}
+{"t": "allocate", "pool": "big", "usd": 10, "plan": "2026/12/18/101", "at": "2026-12-18", "note": "the big-task track: lol only on 41-43"}

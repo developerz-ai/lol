@@ -188,3 +188,18 @@ TEST_CASE("pasted_read_prefix", "[tools][edit_match]") {
     CHECK(pasted_read_prefix("1: x\n2: y\nz\n") == 0);
     CHECK(pasted_read_prefix("key: value\nother: v\nthird: v\n") == 0);
 }
+
+TEST_CASE("conventions_of agrees with Normalized without copying the text", "[tools][edit]") {
+    for (const std::string_view raw : {std::string_view(""),
+                                       std::string_view("a\nb\n"),
+                                       std::string_view("a\r\nb\r\nc\n"),
+                                       std::string_view("\xEF\xBB\xBF"
+                                                        "a\r\nb\n"),
+                                       std::string_view("\r\na\nb\r\n\r\n"),
+                                       std::string_view("no newline")}) {
+        const auto fast = lol::tools::edit::conventions_of(raw);
+        const auto full = lol::tools::edit::Normalized(raw).conventions();
+        CHECK(fast.bom == full.bom);
+        CHECK(fast.crlf == full.crlf);
+    }
+}

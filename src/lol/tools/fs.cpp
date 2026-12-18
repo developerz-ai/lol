@@ -1,6 +1,11 @@
 #include "lol/tools/fs.hpp"
 
+#include "lol/simd/simd.hpp"
+#include "lol/tools/lru.hpp"
+#include "lol/tools/state.hpp"
+
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -8,9 +13,13 @@
 #include <array>
 #include <cctype>
 #include <cerrno>
+#include <chrono>
+#include <csetjmp>
+#include <csignal>
 #include <cstdint>
 #include <cstring>
 #include <format>
+#include <functional>
 #include <optional>
 #include <random>
 #include <set>
@@ -79,6 +88,14 @@ std::expected<void, std::string> sync_dir(const std::filesystem::path& dir) {
     return {};
 }
 
+FileStamp stamp_from(const struct stat& st) {
+    return FileStamp{.dev = static_cast<std::uint64_t>(st.st_dev),
+                     .ino = static_cast<std::uint64_t>(st.st_ino),
+                     .size = static_cast<std::uint64_t>(st.st_size),
+                     .mtime_ns = static_cast<std::int64_t>(st.st_mtim.tv_sec) * 1'000'000'000 +
+                                 st.st_mtim.tv_nsec};
+}
+
 std::string temp_name(const std::filesystem::path& target) {
     static constexpr std::string_view kHex = "0123456789abcdef";
     thread_local std::mt19937_64 rng{std::random_device{}()};
@@ -120,12 +137,8 @@ std::string safe_stem(std::string_view id) {
     if (plain) {
         return std::string(id);
     }
-    // FNV-1a: stable across runs, so the same id always names the same file
-    std::uint64_t h = 14695981039346656037ULL;
-    for (const char c : id) {
-        h = (h ^ static_cast<unsigned char>(c)) * 1099511628211ULL;
-    }
-    return std::format("id-{:016x}", h);
+    // Stable across runs, so the same id always names the same file.
+    return std::format("id-{:016x}", hash_bytes(id));
 }
 
 bool looks_binary(std::string_view bytes) noexcept {
@@ -139,6 +152,25 @@ read_file_upto(const std::filesystem::path& p, std::size_t max_bytes) {
         return std::unexpected(sys_error(p, "open"));
     }
     return read_fd(fd.get(), p, max_bytes);
+}
+
+std::optional<FileStamp> stamp_of(const std::filesystem::path& p) {
+    struct stat st{};
+    if (::stat(p.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
+        return std::nullopt;
+    }
+    return stamp_from(st);
+}
+
+std::int64_t now_ns() noexcept {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::system_clock::now().time_since_epoch())
+        .count();
+}
+
+bool racy(const FileStamp& stamp, std::int64_t taken_at_ns) noexcept {
+    constexpr std::int64_t kTick = 2'000'000'000; // coarser than any file system's mtime clock
+    return taken_at_ns - stamp.mtime_ns < kTick;
 }
 
 std::expected<std::string, std::string> read_file(const std::filesystem::path& p,
@@ -225,9 +257,40 @@ std::expected<std::filesystem::path, std::string> write_target(const std::filesy
 
 namespace {
 
-// `only` = the new file's mode whatever the old one had; without it the old mode is kept.
-std::expected<void, std::string>
-replace_file(const std::filesystem::path& p, std::string_view content, std::optional<mode_t> only) {
+// Removes a temp file this object made unless it was handed on (renamed in, or owned elsewhere).
+struct TempGuard {
+    std::filesystem::path path;
+    bool armed = true;
+
+    explicit TempGuard(std::filesystem::path p) : path(std::move(p)) {}
+
+    TempGuard(const TempGuard&) = delete;
+    TempGuard& operator=(const TempGuard&) = delete;
+    TempGuard(TempGuard&&) = delete;
+    TempGuard& operator=(TempGuard&&) = delete;
+
+    ~TempGuard() {
+        if (armed) {
+            (void)::unlink(path.c_str()); // the write already failed; this only tidies
+        }
+    }
+};
+
+// What fills a staged temp file; returns the hash of the bytes it wrote.
+using Fill =
+    std::function<std::expected<std::uint64_t, std::string>(int fd, const std::filesystem::path&)>;
+
+struct Staged {
+    std::filesystem::path target;
+    std::filesystem::path tmp;
+    std::uint64_t hash = 0;
+};
+
+// The new content of `p` in a temp file beside where it lands (O_EXCL, the old mode or `only`,
+// fsynced): renaming it in is the only step left. A symlink chain is followed to its final target;
+// a file with more than one hard link is refused.
+std::expected<Staged, std::string>
+stage_file(const std::filesystem::path& p, std::optional<mode_t> only, const Fill& fill) {
     const auto followed = write_target(p);
     if (!followed) {
         return std::unexpected(followed.error());
@@ -250,31 +313,13 @@ replace_file(const std::filesystem::path& p, std::string_view content, std::opti
             target.string(),
             st.st_nlink));
     }
-    const auto tmp = target.parent_path() / temp_name(target);
+    auto tmp = target.parent_path() / temp_name(target);
     const mode_t mode = only.value_or(exists ? (st.st_mode & 07777) : 0666);
     UniqueFd fd(::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, mode));
     if (!fd) {
         return std::unexpected(sys_error(tmp, "create"));
     }
-
-    struct TempGuard {
-        const std::filesystem::path& path;
-        bool armed = true;
-
-        explicit TempGuard(const std::filesystem::path& p) : path(p) {}
-
-        TempGuard(const TempGuard&) = delete;
-        TempGuard& operator=(const TempGuard&) = delete;
-        TempGuard(TempGuard&&) = delete;
-        TempGuard& operator=(TempGuard&&) = delete;
-
-        ~TempGuard() {
-            if (armed) {
-                (void)::unlink(path.c_str()); // the write already failed; this only tidies
-            }
-        }
-    } guard(tmp);
-
+    TempGuard guard(tmp);
     if (only) {
         // The umask may have taken bits from the owner. Best effort: a file system without modes
         // still gets the file.
@@ -282,8 +327,9 @@ replace_file(const std::filesystem::path& p, std::string_view content, std::opti
     } else if (exists && ::fchmod(fd.get(), mode) != 0) {
         return std::unexpected(sys_error(tmp, "chmod"));
     }
-    if (auto w = write_all(fd.get(), content, tmp); !w) {
-        return w;
+    auto hash = fill(fd.get(), tmp);
+    if (!hash) {
+        return std::unexpected(hash.error());
     }
     if (::fsync(fd.get()) != 0) {
         return std::unexpected(sys_error(tmp, "fsync"));
@@ -291,15 +337,104 @@ replace_file(const std::filesystem::path& p, std::string_view content, std::opti
     if (::close(fd.release()) != 0) {
         return std::unexpected(sys_error(tmp, "close"));
     }
-    if (::rename(tmp.c_str(), target.c_str()) != 0) {
-        return std::unexpected(sys_error(target, "rename"));
+    guard.armed = false;
+    return Staged{.target = target, .tmp = std::move(tmp), .hash = *hash};
+}
+
+std::expected<void, std::string> install(const Staged& staged) {
+    TempGuard guard(staged.tmp);
+    if (::rename(staged.tmp.c_str(), staged.target.c_str()) != 0) {
+        return std::unexpected(sys_error(staged.target, "rename"));
     }
     guard.armed = false;
-    if (auto synced = sync_dir(target.parent_path()); !synced) {
-        return std::unexpected(std::format(
-            "{} was written, but making it durable failed: {}", target.string(), synced.error()));
+    if (auto synced = sync_dir(staged.target.parent_path()); !synced) {
+        return std::unexpected(std::format("{} was written, but making it durable failed: {}",
+                                           staged.target.string(),
+                                           synced.error()));
     }
     return {};
+}
+
+Fill whole(std::string_view content) {
+    return
+        [content](int fd,
+                  const std::filesystem::path& tmp) -> std::expected<std::uint64_t, std::string> {
+            if (auto w = write_all(fd, content, tmp); !w) {
+                return std::unexpected(w.error());
+            }
+            return hash_bytes(content);
+        };
+}
+
+// The source with the splices applied, streamed through a bounded buffer.
+Fill spliced(const ByteSource& source, std::span<const Splice> splices) {
+    return [&source, splices](
+               int fd,
+               const std::filesystem::path& tmp) -> std::expected<std::uint64_t, std::string> {
+        Hasher hasher;
+        const auto put = [&](std::string_view bytes) -> std::expected<void, std::string> {
+            hasher.update(bytes);
+            return write_all(fd, bytes, tmp);
+        };
+        const std::uint64_t size = source.fd >= 0 ? source.size : source.bytes.size();
+        std::vector<char> buf;
+        const auto copy = [&](std::uint64_t from,
+                              std::uint64_t to) -> std::expected<void, std::string> {
+            if (source.fd < 0) {
+                return put(source.bytes.substr(from, to - from));
+            }
+            constexpr std::size_t kChunk = 1024UZ * 1024;
+            buf.resize(kChunk);
+            while (from < to) {
+                const auto want =
+                    static_cast<std::size_t>(std::min<std::uint64_t>(kChunk, to - from));
+                const auto n = ::pread(source.fd, buf.data(), want, static_cast<off_t>(from));
+                if (n < 0) {
+                    if (errno == EINTR) {
+                        continue;
+                    }
+                    return std::unexpected(sys_error(tmp, "pread"));
+                }
+                if (n == 0) {
+                    return std::unexpected(std::format(
+                        "{}: the file being edited shrank while it was rewritten; nothing was "
+                        "changed, read it again",
+                        tmp.string()));
+                }
+                if (auto w = put(std::string_view(buf.data(), static_cast<std::size_t>(n))); !w) {
+                    return w;
+                }
+                from += static_cast<std::uint64_t>(n);
+            }
+            return {};
+        };
+        std::uint64_t at = 0;
+        for (const auto& s : splices) {
+            if (s.begin < at || s.end < s.begin || s.end > size) {
+                return std::unexpected(std::format("{}: splices out of order", tmp.string()));
+            }
+            if (auto c = copy(at, s.begin); !c) {
+                return std::unexpected(c.error());
+            }
+            if (auto w = put(s.with); !w) {
+                return std::unexpected(w.error());
+            }
+            at = s.end;
+        }
+        if (auto c = copy(at, size); !c) {
+            return std::unexpected(c.error());
+        }
+        return hasher.digest();
+    };
+}
+
+std::expected<void, std::string>
+replace_file(const std::filesystem::path& p, std::string_view content, std::optional<mode_t> only) {
+    auto staged = stage_file(p, only, whole(content));
+    if (!staged) {
+        return std::unexpected(staged.error());
+    }
+    return install(*staged);
 }
 
 } // namespace
@@ -312,6 +447,483 @@ std::expected<void, std::string> write_atomic(const std::filesystem::path& p,
 std::expected<void, std::string> write_private(const std::filesystem::path& p,
                                                std::string_view content) {
     return replace_file(p, content, 0600);
+}
+
+std::expected<Written, std::string> write_spliced(const std::filesystem::path& p,
+                                                  const ByteSource& source,
+                                                  std::span<const Splice> splices) {
+    auto staged = stage_file(p, std::nullopt, spliced(source, splices));
+    if (!staged) {
+        return std::unexpected(staged.error());
+    }
+    if (auto done = install(*staged); !done) {
+        return std::unexpected(done.error());
+    }
+    return Written{.path = staged->target, .hash = staged->hash, .stamp = stamp_of(staged->target)};
+}
+
+FileBatch::~FileBatch() {
+    for (const auto& s : staged_) {
+        (void)::unlink(s.tmp.c_str()); // never committed: only tidies
+    }
+}
+
+std::expected<void, std::string> FileBatch::stage(const std::filesystem::path& p,
+                                                  const ByteSource& source,
+                                                  std::span<const Splice> splices) {
+    auto staged = stage_file(p, std::nullopt, spliced(source, splices));
+    if (!staged) {
+        return std::unexpected(staged.error());
+    }
+    staged_.push_back(Staged{.target = staged->target, .tmp = staged->tmp, .hash = staged->hash});
+    return {};
+}
+
+std::expected<std::vector<Written>, std::string> FileBatch::commit() {
+    // Each old inode keeps a second name until every new file is in, so a failed rename puts the
+    // ones before it back with a rename of their own.
+    struct Backup {
+        std::filesystem::path target;
+        std::filesystem::path saved; // empty: the target did not exist
+    };
+
+    std::vector<Backup> done;
+    const auto undo = [&] {
+        for (auto it = done.rbegin(); it != done.rend(); ++it) {
+            if (it->saved.empty()) {
+                (void)::unlink(it->target.c_str());
+            } else {
+                (void)::rename(it->saved.c_str(), it->target.c_str());
+            }
+        }
+    };
+    std::string failure;
+    for (const auto& s : staged_) {
+        std::filesystem::path saved;
+        if (::access(s.target.c_str(), F_OK) == 0) {
+            saved = s.target.parent_path() / temp_name(s.target);
+            if (::link(s.target.c_str(), saved.c_str()) != 0) {
+                failure = sys_error(s.target, "link (to keep the old file until the batch is in)");
+                break;
+            }
+        }
+        if (::rename(s.tmp.c_str(), s.target.c_str()) != 0) {
+            failure = sys_error(s.target, "rename");
+            if (!saved.empty()) {
+                (void)::unlink(saved.c_str());
+            }
+            break;
+        }
+        done.push_back(Backup{.target = s.target, .saved = std::move(saved)});
+    }
+    if (!failure.empty()) {
+        undo();
+        return std::unexpected(std::format("{}; no file of the batch was changed", failure));
+    }
+    std::vector<Written> out;
+    std::set<std::filesystem::path> dirs;
+    for (std::size_t i = 0; i < staged_.size(); ++i) {
+        if (!done[i].saved.empty()) {
+            (void)::unlink(done[i].saved.c_str()); // the old inode, kept only for an undo
+        }
+        dirs.insert(staged_[i].target.parent_path());
+        out.push_back(Written{.path = staged_[i].target,
+                              .hash = staged_[i].hash,
+                              .stamp = stamp_of(staged_[i].target)});
+    }
+    staged_.clear();
+    for (const auto& d : dirs) {
+        if (auto synced = sync_dir(d); !synced) {
+            return std::unexpected(std::format(
+                "the files were written, but making them durable failed: {}", synced.error()));
+        }
+    }
+    return out;
+}
+
+namespace {
+
+// A fault on a mapping (the file was truncated under it) jumps back to the guarded call that
+// touched it, on the thread that faulted. Any other SIGBUS goes to whoever handled it before
+// (a sanitizer), or kills the process as it would have.
+struct BusGuard {
+    sigjmp_buf jump{};
+    const char* lo = nullptr;
+    const char* hi = nullptr;
+};
+
+thread_local BusGuard* t_bus =
+    nullptr;                       // NOLINT(cppcoreguidelines-avoid-non-const-global-variables)
+struct sigaction g_previous_bus{}; // NOLINT(cppcoreguidelines-avoid-non-const-global-variables)
+
+void on_bus(int sig, siginfo_t* info, void* context) {
+    const auto* at = static_cast<const char*>(info->si_addr);
+    if (BusGuard* g = t_bus; g != nullptr && at >= g->lo && at < g->hi) {
+        siglongjmp(g->jump, 1); // NOLINT(cert-err52-cpp): the only way out of a fault
+    }
+    if ((g_previous_bus.sa_flags & SA_SIGINFO) != 0 && g_previous_bus.sa_sigaction != nullptr) {
+        g_previous_bus.sa_sigaction(sig, info, context);
+        return;
+    }
+    if (g_previous_bus.sa_handler != SIG_DFL && g_previous_bus.sa_handler != SIG_IGN) {
+        g_previous_bus.sa_handler(sig);
+        return;
+    }
+    (void)::signal(SIGBUS, SIG_DFL);
+    (void)::raise(SIGBUS);
+}
+
+void install_bus_handler() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        struct sigaction sa{};
+        sa.sa_sigaction = on_bus;
+        // NODEFER: the jump leaves the handler without restoring the mask, so SIGBUS must never
+        // be blocked while it runs.
+        sa.sa_flags = SA_SIGINFO | SA_NODEFER | SA_ONSTACK;
+        sigemptyset(&sa.sa_mask);
+        (void)::sigaction(SIGBUS, &sa, &g_previous_bus);
+    });
+}
+
+// Runs fn(arg) with faults on [lo, hi) turned into `false`. fn must hold nothing that needs a
+// destructor across a touch of the range: the jump skips its frame.
+bool guarded(const char* lo, const char* hi, void (*fn)(void*), void* arg) noexcept {
+    BusGuard g;
+    g.lo = lo;
+    g.hi = hi;
+    BusGuard* const outer = t_bus;
+    if (sigsetjmp(g.jump, 0) != 0) { // NOLINT(cert-err52-cpp)
+        t_bus = outer;
+        return false;
+    }
+    t_bus = &g;
+    fn(arg);
+    t_bus = outer;
+    return true;
+}
+
+constexpr std::uint64_t kWindow = 4UZ * 1024 * 1024;
+
+std::string shrank(const std::filesystem::path& p) {
+    return std::format("{} shrank while it was read (truncated by another process); read it again",
+                       p.string());
+}
+
+} // namespace
+
+std::expected<MappedFile, std::string> MappedFile::open(const std::filesystem::path& p) {
+    install_bus_handler();
+    MappedFile m;
+    m.path_ = p;
+    m.fd_ = UniqueFd(::open(p.c_str(), O_RDONLY | O_CLOEXEC));
+    if (!m.fd_) {
+        return std::unexpected(sys_error(p, "open"));
+    }
+    struct stat st{};
+    if (::fstat(m.fd_.get(), &st) != 0) {
+        return std::unexpected(sys_error(p, "stat"));
+    }
+    if (!S_ISREG(st.st_mode)) {
+        return std::unexpected(std::format("{} is not a regular file", p.string()));
+    }
+    m.stamp_ = stamp_from(st);
+    m.size_ = static_cast<std::uint64_t>(st.st_size);
+    if (m.size_ == 0) {
+        return m;
+    }
+    void* at = ::mmap(nullptr, m.size_, PROT_READ, MAP_PRIVATE, m.fd_.get(), 0);
+    if (at == MAP_FAILED) {
+        return std::unexpected(sys_error(p, "mmap"));
+    }
+    m.data_ = static_cast<const char*>(at);
+    return m;
+}
+
+MappedFile::MappedFile(MappedFile&& other) noexcept
+    : path_(std::move(other.path_))
+    , fd_(std::move(other.fd_))
+    , data_(std::exchange(other.data_, nullptr))
+    , size_(std::exchange(other.size_, 0))
+    , stamp_(other.stamp_) {
+}
+
+MappedFile& MappedFile::operator=(MappedFile&& other) noexcept {
+    if (this != &other) {
+        unmap();
+        path_ = std::move(other.path_);
+        fd_ = std::move(other.fd_);
+        data_ = std::exchange(other.data_, nullptr);
+        size_ = std::exchange(other.size_, 0);
+        stamp_ = other.stamp_;
+    }
+    return *this;
+}
+
+MappedFile::~MappedFile() {
+    unmap();
+}
+
+void MappedFile::unmap() noexcept {
+    if (data_ != nullptr) {
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast): munmap takes void*
+        (void)::munmap(const_cast<char*>(data_), size_);
+        data_ = nullptr;
+    }
+}
+
+std::expected<void, std::string>
+MappedFile::scan_raw(std::uint64_t from, std::uint64_t to, RawVisit visit, void* state) const {
+    to = std::min(to, size_);
+    while (from < to) {
+        const auto end = std::min(to, (from / kWindow + 1) * kWindow);
+
+        struct Call {
+            RawVisit visit;
+            void* state;
+            std::string_view window;
+            std::uint64_t at;
+        } call{visit, state, std::string_view(data_ + from, end - from), from};
+
+        const bool ok = guarded(
+            data_,
+            data_ + size_,
+            [](void* c) {
+                auto* self = static_cast<Call*>(c);
+                self->visit(self->state, self->window, self->at);
+            },
+            &call);
+        if (!ok) {
+            return std::unexpected(shrank(path_));
+        }
+        // The window's pages go back: the page cache keeps them, this process's RSS does not.
+        release(from, end);
+        from = end;
+    }
+    return {};
+}
+
+std::expected<std::size_t, std::string> MappedFile::copy_into(std::uint64_t offset,
+                                                              std::span<char> out) const {
+    if (offset >= size_) {
+        return 0UZ;
+    }
+
+    struct Call {
+        char* dst;
+        const char* src;
+        std::size_t n;
+    } call{out.data(),
+           data_ + offset,
+           static_cast<std::size_t>(std::min<std::uint64_t>(out.size(), size_ - offset))};
+
+    const bool ok = guarded(
+        data_,
+        data_ + size_,
+        [](void* c) {
+            auto* self = static_cast<Call*>(c);
+            std::memcpy(self->dst, self->src, self->n);
+        },
+        &call);
+    if (!ok) {
+        return std::unexpected(shrank(path_));
+    }
+    return call.n;
+}
+
+std::expected<std::string, std::string> MappedFile::copy(std::uint64_t offset,
+                                                         std::size_t n) const {
+    std::string out(offset >= size_ ? 0 : std::min<std::uint64_t>(n, size_ - offset), '\0');
+    auto got = copy_into(offset, out);
+    if (!got) {
+        return std::unexpected(got.error());
+    }
+    return out;
+}
+
+std::expected<std::uint64_t, std::string> MappedFile::find(std::string_view needle,
+                                                           std::uint64_t from) const {
+    if (needle.empty() || from >= size_) {
+        return npos;
+    }
+    // Windows overlap by the needle less one byte, so a match across a boundary is found; each
+    // window's pages go back once it is searched.
+    while (from + needle.size() <= size_) {
+        const auto end = std::min(size_, from + kWindow + needle.size() - 1);
+
+        struct Call {
+            std::string_view span;
+            std::string_view needle;
+            std::size_t found;
+        } call{std::string_view(data_ + from, end - from), needle, simd::kNpos};
+
+        const bool ok = guarded(
+            data_,
+            data_ + size_,
+            [](void* c) {
+                auto* self = static_cast<Call*>(c);
+                self->found = simd::find_literal(self->span, self->needle);
+            },
+            &call);
+        if (!ok) {
+            return std::unexpected(shrank(path_));
+        }
+        if (call.found != simd::kNpos) {
+            // Only what was scanned goes back: the next line is usually in the same page.
+            release(from, from + call.found);
+            return from + call.found;
+        }
+        release(from, end);
+        if (end == size_) {
+            break;
+        }
+        from = end - (needle.size() - 1);
+    }
+    return npos;
+}
+
+void MappedFile::release(std::uint64_t from, std::uint64_t to) const noexcept {
+    const auto page = static_cast<std::uint64_t>(::sysconf(_SC_PAGESIZE));
+    const auto lo = from / page * page;
+    const auto hi = to >= size_ ? size_ : to / page * page;
+    if (hi > lo) {
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast): madvise takes void*
+        (void)::madvise(const_cast<char*>(data_) + lo, hi - lo, MADV_DONTNEED);
+    }
+}
+
+namespace {
+
+// Calls on_newline(offset) for each '\n' of `window`, found with the SIMD byte scan.
+template <class F>
+void for_each_newline(std::string_view window, F&& on_newline) {
+    for (std::size_t pos = 0; pos < window.size();) {
+        const auto nl = simd::find_byte(window.substr(pos), '\n');
+        if (nl == simd::kNpos) {
+            return;
+        }
+        on_newline(pos + nl);
+        pos += nl + 1;
+    }
+}
+
+// One index per file (device and inode), the 8 most recently used kept: a new stamp of the same
+// file replaces its old index instead of sitting beside it.
+struct IndexCache {
+    struct Slot {
+        std::shared_ptr<const LineIndex> index;
+        std::int64_t built_at = 0;
+    };
+
+    std::mutex mutex;
+    Lru<Slot> slots{8};
+};
+
+std::string file_key(const FileStamp& stamp) {
+    return std::format("{}:{}", stamp.dev, stamp.ino);
+}
+
+IndexCache& index_cache() {
+    static IndexCache c;
+    return c;
+}
+
+} // namespace
+
+std::expected<std::shared_ptr<const LineIndex>, std::string> line_index(const MappedFile& file) {
+    auto& cache = index_cache();
+    {
+        const std::scoped_lock lock(cache.mutex);
+        if (const auto* slot = cache.slots.touch(file_key(file.stamp()));
+            slot != nullptr && slot->index->stamp == file.stamp() &&
+            !racy(file.stamp(), slot->built_at)) {
+            return slot->index;
+        }
+    }
+    auto index = std::make_shared<LineIndex>();
+    index->stamp = file.stamp();
+    index->starts.push_back(0);
+    Hasher hasher;
+    std::uint64_t newlines = 0;
+    auto scanned = file.scan(0, file.size(), [&](std::string_view window, std::uint64_t at) {
+        hasher.update(window);
+        for_each_newline(window, [&](std::size_t nl) {
+            if (++newlines % LineIndex::kStride == 0) {
+                index->starts.push_back(at + nl + 1);
+            }
+        });
+    });
+    if (!scanned) {
+        return std::unexpected(scanned.error());
+    }
+    index->hash = hasher.digest();
+    // A last line without its newline is a line too.
+    std::uint64_t tail = 0;
+    if (file.size() > 0) {
+        auto last = file.copy(file.size() - 1, 1);
+        if (!last) {
+            return std::unexpected(last.error());
+        }
+        tail = *last == "\n" ? 0 : 1;
+    }
+    index->lines = newlines + tail;
+    std::shared_ptr<const LineIndex> done = std::move(index);
+    const std::scoped_lock lock(cache.mutex);
+    cache.slots.put(file_key(done->stamp), IndexCache::Slot{.index = done, .built_at = now_ns()});
+    return done;
+}
+
+std::expected<std::string, std::string> head_of(const MappedFile& file, std::size_t n) {
+    auto head = file.copy(0, n);
+    if (!head || head->contains('\n') || head->size() == file.size()) {
+        return head;
+    }
+    auto nl = file.find("\n", head->size());
+    if (!nl) {
+        return std::unexpected(nl.error());
+    }
+    if (*nl != MappedFile::npos) {
+        std::array<char, 1> before{};
+        if (auto got = file.copy_into(*nl - 1, before); !got) {
+            return std::unexpected(got.error());
+        }
+        *head += before[0] == '\r' ? "\r\n" : "\n";
+    }
+    return head;
+}
+
+std::expected<std::uint64_t, std::string>
+line_of(const MappedFile& file, const LineIndex& index, std::uint64_t offset) {
+    const auto after = std::ranges::upper_bound(index.starts, offset);
+    const auto k = static_cast<std::uint64_t>(after - index.starts.begin()) - 1;
+    std::uint64_t line = k * LineIndex::kStride + 1;
+    auto scanned = file.scan(index.starts[k], offset, [&](std::string_view window, std::uint64_t) {
+        for_each_newline(window, [&](std::size_t) { ++line; });
+    });
+    if (!scanned) {
+        return std::unexpected(scanned.error());
+    }
+    return line;
+}
+
+std::expected<Digest, std::string> digest_file(const std::filesystem::path& p) {
+    const auto stamp = stamp_of(p);
+    if (stamp && stamp->size <= kMapAboveBytes) {
+        auto bytes = read_file(p, kMapAboveBytes * 2);
+        if (!bytes) {
+            return std::unexpected(bytes.error());
+        }
+        return Digest{.hash = hash_bytes(*bytes), .stamp = *stamp};
+    }
+    auto file = MappedFile::open(p);
+    if (!file) {
+        return std::unexpected(file.error());
+    }
+    auto index = line_index(*file);
+    if (!index) {
+        return std::unexpected(index.error());
+    }
+    return Digest{.hash = (*index)->hash, .stamp = file->stamp()};
 }
 
 std::filesystem::path real_key(const std::filesystem::path& path) {
@@ -354,13 +966,19 @@ std::unique_ptr<PathLocks::Guard> PathLocks::lock_one(std::string key) {
 }
 
 PathLocks::Held PathLocks::lock(const std::filesystem::path& path) {
+    return lock_all(std::span(&path, 1));
+}
+
+PathLocks::Held PathLocks::lock_all(std::span<const std::filesystem::path> paths) {
     // The name stays one lock across a rename that replaces its inode; the inode joins every hard
     // link of it. Taken in key order, so two names of one file never deadlock.
     std::set<std::string> keys;
-    const auto named = write_target(path);
-    keys.insert("path " + (named ? *named : real_key(path)).string());
-    if (auto inode = lock_key(path); inode.starts_with("inode ")) {
-        keys.insert(std::move(inode));
+    for (const auto& path : paths) {
+        const auto named = write_target(path);
+        keys.insert("path " + (named ? *named : real_key(path)).string());
+        if (auto inode = lock_key(path); inode.starts_with("inode ")) {
+            keys.insert(std::move(inode));
+        }
     }
     Held held;
     for (const auto& k : keys) {

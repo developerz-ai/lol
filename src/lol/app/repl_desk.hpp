@@ -74,7 +74,8 @@ public:
 
     void typing(std::string_view input) override { picks_.typing(input); }
 
-    [[nodiscard]] bool leaving() const override { return next_ != nullptr; }
+    // A /resume or /clear goes on elsewhere, or /exit quits.
+    [[nodiscard]] bool leaving() const override { return next_ != nullptr || quit_; }
 
     // Ends what this session still does and waits for it, then keeps what the user typed and no
     // run read: it is said, and lines are stored for `lol -c`. Once the REPL returned.
@@ -87,7 +88,7 @@ public:
         cli::Run flags;
     };
 
-    // nullptr unless leaving(); take it once the REPL returned.
+    // nullptr after /exit, and unless leaving(); take it once the REPL returned.
     [[nodiscard]] std::unique_ptr<Next> take_next() { return std::move(next_); }
 
     // The live rows, the title, the 10-minute pulse and what Tab offers: called by the ticker.
@@ -159,6 +160,7 @@ private:
     // True when `name` was a housekeeping command, answered here.
     bool housekeeping(const std::string& name, const std::string& args);
     void choose_model(const std::string& text);
+    [[nodiscard]] std::string staff_text() const;
     std::expected<ui::ModelChoice, ui::Error> pick_model(const ModelListing& listing);
     void resume(const std::string& args);
     void clear();
@@ -204,6 +206,7 @@ private:
     OpenSession open_;
     std::function<void(ui::CompletionSource)> completions_;
     std::unique_ptr<Next> next_;
+    bool quit_ = false; // /exit: the REPL thread's own, like next_
 
     struct Line {
         explicit Line(ReplDesk* to) : desk(to) {}

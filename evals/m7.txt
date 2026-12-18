@@ -1,0 +1,26 @@
+# M7: lol against Claude Code. Frozen 2026-12-18, before any M7 result (rules: evals/m7.md).
+# One task id per line; `evals/run.sh run <agent> --tasks @evals/m7.txt`.
+# bugfix
+02-sqlparse-real-name-dotted
+03-cachetools-tlru-expired-overwrite
+11-shellwords-line-continuation
+12-semver-wildcard-error
+13-content-disposition-empty-filename
+# feature
+04-parse-uppercase-types
+06-more-itertools-circular-shifts-steps
+14-semver-display-padding
+15-optparse-raise-unknown
+16-content-disposition-extended-option
+# test
+18-cookie-stringify-tests
+19-optparse-load-tests
+# lazy
+21-markupsafe-type-hints
+24-xmltodict-pytest
+25-backoff-async
+26-markdownlint-cli-json-output
+27-schedule-input-validation
+28-pyjwt-clean-up
+29-sales-dashboard
+30-todo-api-production

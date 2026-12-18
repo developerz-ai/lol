@@ -21,6 +21,7 @@
 #include <filesystem>
 #include <fstream>
 #include <future>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -1216,4 +1217,83 @@ TEST_CASE("client: concurrent requests share one pool safely", "[net][client][co
         CHECK(stats.reused > 0);
     }
     pool.join();
+}
+
+// ---- pre-warm ------------------------------------------------------------------------
+
+TEST_CASE("prewarm: a warm that cannot connect pools nothing and says why",
+          "[net][client][prewarm]") {
+    asio::io_context ioc;
+    HttpsClient client(ClientOptions{.connect_timeout = 200ms});
+    auto warmed = run(ioc, client.warm("http://127.0.0.1:1/"));
+    REQUIRE_FALSE(warmed.has_value());
+    CHECK(warmed.error().code == Code::connect);
+    auto bad = run(ioc, client.warm("not a url"));
+    REQUIRE_FALSE(bad.has_value());
+    CHECK(client.stats().connects == 0);
+}
+
+TEST_CASE("prewarm: a cancelled warm stops in its lookup and pools nothing",
+          "[net][client][prewarm]") {
+    FakeResolver dns({{"slow.test", "127.0.0.1"}});
+    dns.hold("slow.test");
+    asio::io_context ioc;
+    HttpsClient client(ClientOptions{.resolver = dns.resolver(), .connect_timeout = 10s});
+    asio::cancellation_signal cancel;
+    std::optional<std::expected<void, lol::net::Error>> result;
+    asio::co_spawn(
+        ioc,
+        client.warm("http://slow.test:9/"),
+        asio::bind_cancellation_slot(
+            cancel.slot(), [&](std::exception_ptr, std::expected<void, lol::net::Error> r) {
+                result.emplace(std::move(r));
+            }));
+    std::jthread canceller([&] {
+        dns.wait_for_calls("slow.test", 1);
+        asio::post(ioc, [&] { cancel.emit(asio::cancellation_type::terminal); });
+    });
+    const auto started = std::chrono::steady_clock::now();
+    ioc.run();
+    const auto* warmed = result ? &*result : nullptr;
+    REQUIRE(warmed != nullptr);
+    REQUIRE_FALSE(warmed->has_value());
+    CHECK(warmed->error().code == Code::cancelled);
+    CHECK(std::chrono::steady_clock::now() - started < 2s);
+    CHECK(client.stats().connects == 0);
+}
+
+TEST_CASE("prewarm: the first request reuses the warmed TLS connection", "[net][client][prewarm]") {
+    const auto ca = TestCa::generate();
+    const FakeServer server([](const Received&) { return ok("secure"); }, &ca);
+    const TempDir dir;
+    asio::io_context ioc;
+    HttpsClient client(ClientOptions{.ca_file = ca.write_ca(dir.path())});
+    REQUIRE(run(ioc, client.warm(server.url())).has_value());
+    CHECK(client.stats().connects == 1);
+    CHECK(client.stats().tls_handshakes == 1);
+    CHECK(server.requests().empty()); // nothing is sent
+
+    // A second warm finds it pooled and opens nothing.
+    REQUIRE(run(ioc, client.warm(server.url("/v1/models"))).has_value());
+    CHECK(client.stats().connects == 1);
+
+    auto first = run(ioc, client.request({.method = Method::post, .url = server.url("/v1")}));
+    REQUIRE(first.has_value());
+    CHECK(first->body == "secure");
+    CHECK(client.stats().connects == 1);
+    CHECK(client.stats().reused == 1);
+    CHECK(client.stats().tls_handshakes == 1);
+    CHECK(server.connections() == 1);
+}
+
+TEST_CASE("prewarm: a connection warmed on another io_context is not lent",
+          "[net][client][prewarm]") {
+    const FakeServer server([](const Received&) { return ok(); });
+    asio::io_context warm_on;
+    asio::io_context ask_on;
+    HttpsClient client;
+    REQUIRE(run(warm_on, client.warm(server.url())).has_value());
+    REQUIRE(run(ask_on, client.request({.url = server.url()})).has_value());
+    CHECK(client.stats().connects == 2);
+    CHECK(client.stats().reused == 0);
 }

@@ -31,8 +31,9 @@ struct AgentRow {
     std::uint64_t tokens = 0;
     std::optional<std::chrono::steady_clock::time_point> finished_at{}; // done/failed: when
 
+    std::string model{}; // the full ref; a row shows its last part, the table (Ctrl-T) all of it
+
     // The full table (Ctrl-T) only.
-    std::string model{};
     std::uint64_t tokens_in = 0;
     std::uint64_t tokens_out = 0;
     std::uint64_t tokens_cached = 0;

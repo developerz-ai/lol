@@ -43,6 +43,10 @@ std::vector<Provider> env_providers(const EnvLookup& env) {
     return providers;
 }
 
+bool sends_bearer(std::string_view key_spec) {
+    return key_spec == "$ANTHROPIC_AUTH_TOKEN";
+}
+
 std::vector<Provider> all_providers(const Config& config, const EnvLookup& env) {
     auto providers = config.providers;
     for (auto& provider : env_providers(env)) {

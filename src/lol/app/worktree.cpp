@@ -5,6 +5,14 @@
 
 #include <fcntl.h>
 #include <sys/file.h>
+#include <sys/stat.h>
+
+#include <boost/asio/co_spawn.hpp>
+#include <boost/asio/steady_timer.hpp>
+#include <boost/asio/strand.hpp>
+#include <boost/asio/this_coro.hpp>
+#include <boost/asio/use_awaitable.hpp>
+#include <boost/json.hpp>
 
 #include <algorithm>
 #include <array>
@@ -441,8 +449,18 @@ check_reusable(const fs::path& repo_root, const Worktree& wt, const RunCommand& 
 
 } // namespace
 
-std::expected<Worktree, Error>
-ensure_worktree(const fs::path& repo_root, std::string_view name, const RunCommand& run) {
+namespace {
+
+// A worktree that exists, before its setup: the setup the project asks for, while it has not
+// succeeded once (its marker is in the worktree's git dir).
+struct Prepared {
+    Worktree wt;
+    fs::path marker;
+    std::optional<SetupCommand> setup;
+};
+
+std::expected<Prepared, Error>
+prepare_worktree(const fs::path& repo_root, std::string_view name, const RunCommand& run) {
     if (auto ok = check_worktree_name(name); !ok) {
         return std::unexpected(ok.error());
     }
@@ -503,42 +521,718 @@ ensure_worktree(const fs::path& repo_root, std::string_view name, const RunComma
                   .message = std::format("cannot find the git dir of {}", wt.path.string()),
                   .fix = {}});
     }
-    const auto setting_up = lock_dir(*git_dir); // this worktree's own: another name never waits
-    const fs::path marker = *git_dir / kSetupDone;
-    if (fs::exists(marker)) {
-        return wt;
-    }
-    const auto claude_md = wt.path / "CLAUDE.md";
-    if (!fs::exists(claude_md)) {
-        return wt;
+    Prepared out{.wt = std::move(wt), .marker = *git_dir / kSetupDone, .setup = std::nullopt};
+    const auto claude_md = out.wt.path / "CLAUDE.md";
+    if (fs::exists(out.marker) || !fs::exists(claude_md)) {
+        return out;
     }
     auto text = read_file(claude_md);
     if (!text) {
         return std::unexpected(text.error());
     }
-    const auto setup = setup_command(*text);
-    if (!setup) {
-        return wt;
+    out.setup = setup_command(*text);
+    if (out.setup) {
+        out.wt.setup = out.setup->line;
     }
-    wt.setup = setup->line;
-    const std::array<std::string, 3> argv{setup->shell, "-c", setup->line};
-    auto r = run(argv, wt.path);
+    return out;
+}
+
+Error setup_failed(const fs::path& tree, const SetupCommand& setup, std::string_view why) {
+    return Error{
+        .exit = Exit::stopped,
+        .message = std::format("worktree setup `{}` failed: {}", setup.line, why),
+        .fix = std::format(
+            "cd {} && {} -c {}", shell_word(tree.string()), setup.shell, shell_word(setup.line))};
+}
+
+} // namespace
+
+std::expected<Worktree, Error>
+ensure_worktree(const fs::path& repo_root, std::string_view name, const RunCommand& run) {
+    auto prepared = prepare_worktree(repo_root, name, run);
+    if (!prepared) {
+        return std::unexpected(std::move(prepared.error()));
+    }
+    const auto& wanted = prepared->setup;
+    if (!wanted) {
+        return std::move(prepared->wt);
+    }
+    const SetupCommand setup = *wanted;
+    // This worktree's own git dir is locked: another name never waits.
+    const auto setting_up = lock_dir(prepared->marker.parent_path());
+    if (fs::exists(prepared->marker)) { // set up while this start waited
+        return std::move(prepared->wt);
+    }
+    const std::array<std::string, 3> argv{setup.shell, "-c", setup.line};
+    auto r = run(argv, prepared->wt.path);
     if (!r || r->exit != 0) {
-        return std::unexpected(
-            Error{.exit = Exit::stopped,
-                  .message = std::format(
-                      "worktree setup `{}` failed: {}",
-                      *wt.setup,
-                      r ? std::string{trim(tail(r->err.empty() ? r->out : r->err))} : r.error()),
-                  .fix = std::format("cd {} && {} -c {}",
-                                     shell_word(wt.path.string()),
-                                     setup->shell,
-                                     shell_word(setup->line))});
+        return std::unexpected(setup_failed(
+            prepared->wt.path,
+            setup,
+            r ? std::string{trim(tail(r->err.empty() ? r->out : r->err))} : r.error()));
     }
-    if (auto ok = append_lines(marker, {}, {*wt.setup}); !ok) {
+    if (auto ok = append_lines(prepared->marker, {}, {setup.line}); !ok) {
         return std::unexpected(ok.error());
     }
-    return wt;
+    return std::move(prepared->wt);
+}
+
+// ---- pruning -----------------------------------------------------------------------------------
+
+namespace {
+
+constexpr std::string_view kTrash = ".trash";
+// In the worktree's own git dir: the head it had when it went to the trash, and why it counted as
+// merged then (`ancestor` or `forge`).
+constexpr std::string_view kTrashed = "lol-trashed";
+
+// `${sourceDir}/build/${presetName}` → `build/`; nullopt outside the tree or without a fixed part.
+std::optional<std::string> preset_dir(std::string_view binary_dir) {
+    constexpr std::string_view kSource = "${sourceDir}/";
+    if (!binary_dir.starts_with(kSource)) {
+        return std::nullopt; // absolute or elsewhere: not inside the worktree
+    }
+    binary_dir.remove_prefix(kSource.size());
+    auto fixed = binary_dir.substr(0, binary_dir.find('$'));
+    auto slash = fixed.rfind('/');
+    if (fixed.size() == binary_dir.size()) {
+        slash = fixed.size(); // no macro: the whole dir
+    } else if (slash == std::string_view::npos) {
+        return std::nullopt; // `${sourceDir}/${presetName}`: no fixed directory to name
+    }
+    auto dir = std::string{fixed.substr(0, slash)};
+    while (dir.ends_with('/')) {
+        dir.pop_back();
+    }
+    if (dir.empty() || dir.contains("..")) {
+        return std::nullopt;
+    }
+    return dir + "/";
+}
+
+} // namespace
+
+std::vector<std::string> regenerable_dirs(const fs::path& tree) {
+    std::vector<std::string> out(kRegenerable.begin(), kRegenerable.end());
+    for (const auto* file : {"CMakePresets.json", "CMakeUserPresets.json"}) {
+        auto text = read_if_exists(tree / file);
+        if (!text || text->empty()) {
+            continue;
+        }
+        boost::system::error_code ec;
+        auto doc = boost::json::parse(*text, ec);
+        if (ec || !doc.is_object()) {
+            continue;
+        }
+        const auto* presets = doc.as_object().if_contains("configurePresets");
+        if (presets == nullptr || !presets->is_array()) {
+            continue;
+        }
+        for (const auto& p : presets->as_array()) {
+            const auto* dir = p.is_object() ? p.as_object().if_contains("binaryDir") : nullptr;
+            if (dir == nullptr || !dir->is_string()) {
+                continue;
+            }
+            if (auto d = preset_dir(dir->as_string());
+                d && std::ranges::find(out, *d) == out.end()) {
+                out.push_back(std::move(*d));
+            }
+        }
+    }
+    return out;
+}
+
+namespace {
+
+struct Listed {
+    fs::path path;
+    std::string head;
+    std::string branch; // without refs/heads/; empty = detached
+};
+
+std::expected<std::vector<Listed>, Error> list_worktrees(const fs::path& root,
+                                                         const RunCommand& run) {
+    auto out = git_ok(run, root, {"worktree", "list", "--porcelain"});
+    if (!out) {
+        return std::unexpected(out.error());
+    }
+    std::vector<Listed> listed;
+    std::istringstream lines(*out);
+    for (std::string line; std::getline(lines, line);) {
+        if (line.starts_with("worktree ")) {
+            listed.push_back(Listed{.path = fs::path{line.substr(9)}, .head = {}, .branch = {}});
+        } else if (!listed.empty() && line.starts_with("HEAD ")) {
+            listed.back().head = line.substr(5);
+        } else if (!listed.empty() && line.starts_with("branch refs/heads/")) {
+            listed.back().branch = line.substr(18);
+        }
+    }
+    return listed;
+}
+
+// Every process's working directory that this user may see: a shell or an editor left inside a
+// worktree can save there at any moment. Read once per prune, not once per worktree.
+std::vector<fs::path> process_cwds() {
+    std::vector<fs::path> out;
+    std::error_code ec;
+    for (const auto& entry : fs::directory_iterator("/proc", ec)) {
+        const auto name = entry.path().filename().string();
+        if (name.empty() ||
+            !std::ranges::all_of(name, [](char c) { return c >= '0' && c <= '9'; })) {
+            continue;
+        }
+        std::error_code link_ec;
+        auto cwd = fs::read_symlink(entry.path() / "cwd", link_ec);
+        if (!link_ec) { // else gone, or another user's: not ours to see
+            out.push_back(std::move(cwd));
+        }
+    }
+    return out;
+}
+
+bool any_inside(const std::vector<fs::path>& cwds, const fs::path& dir) {
+    std::error_code ec;
+    const auto real = fs::weakly_canonical(dir, ec);
+    return !ec && std::ranges::any_of(cwds, [&](const fs::path& cwd) {
+        const auto rel = cwd.lexically_relative(real);
+        return !rel.empty() && !rel.native().starts_with("..");
+    });
+}
+
+bool same_bytes(const fs::path& a, const fs::path& b) {
+    auto x = read_if_exists(a);
+    auto y = read_if_exists(b);
+    std::error_code ec;
+    return x && y && fs::exists(b, ec) && *x == *y;
+}
+
+// Is the ignored or untracked `rel` (a dir ends with '/') something a build makes again? A dir that
+// only leads to regenerable ones (`tmp/` holding just `tmp/lol/`) is too.
+bool regenerable(const fs::path& tree,
+                 const fs::path& repo_root,
+                 std::string_view rel,
+                 const std::vector<std::string>& dirs) {
+    for (const auto& d : dirs) {
+        if (rel.starts_with(d)) {
+            return true;
+        }
+    }
+    // The `.env` lol -w copied in: the main checkout still has the same bytes.
+    if (!rel.contains('/') && rel.starts_with(".env") && tree != repo_root &&
+        same_bytes(tree / std::string{rel}, repo_root / std::string{rel})) {
+        return true;
+    }
+    if (!rel.ends_with('/') ||
+        std::ranges::none_of(dirs, [&](const std::string& d) { return d.starts_with(rel); })) {
+        return false;
+    }
+    std::error_code ec;
+    for (const auto& child : fs::directory_iterator(tree / std::string{rel}, ec)) {
+        auto name = std::string{rel} + child.path().filename().string();
+        if (child.is_directory(ec) && !child.is_symlink(ec)) {
+            name += '/';
+        }
+        if (!regenerable(tree, repo_root, name, dirs)) {
+            return false;
+        }
+    }
+    return !ec;
+}
+
+bool is_merged_head(const PruneOptions& options, std::string_view head) {
+    return std::ranges::any_of(options.merged_heads, [&](const std::string& h) {
+        return h.size() >= 7 && head.starts_with(h);
+    });
+}
+
+// The base `merged` is checked against: the option, else the remote's HEAD.
+std::optional<std::string>
+base_ref(const fs::path& root, const PruneOptions& options, const RunCommand& run) {
+    if (!options.base.empty()) {
+        return options.base;
+    }
+    auto r = git(run, root, {"rev-parse", "--abbrev-ref", "origin/HEAD"});
+    if (r && r->exit == 0 && !trim(r->out).empty()) {
+        return std::string{trim(r->out)};
+    }
+    // A clone sets origin/HEAD; a remote added by hand may not: its main or master then.
+    for (const auto* guess : {"origin/main", "origin/master"}) {
+        auto g = git(run, root, {"rev-parse", "--verify", "--quiet", guess});
+        if (g && g->exit == 0) {
+            return std::string{guess};
+        }
+    }
+    return std::nullopt;
+}
+
+// The exclusive flock of a worktree's directory, when no live agent holds its shared one (the
+// Worktrees lease): held while the worktree is moved, so no agent opens it meanwhile. nullopt =
+// a live agent holds it. A directory that cannot be locked (NFS) counts as free: the other checks
+// still apply.
+std::optional<tools::UniqueFd> lock_unless_live(const fs::path& dir) {
+    tools::UniqueFd fd(::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    if (fd.get() < 0) {
+        return fd;
+    }
+    int locked = ::flock(fd.get(), LOCK_EX | LOCK_NB);
+    while (locked != 0 && errno == EINTR) {
+        locked = ::flock(fd.get(), LOCK_EX | LOCK_NB);
+    }
+    if (locked != 0 && errno == EWOULDBLOCK) {
+        return std::nullopt;
+    }
+    return fd;
+}
+
+// Did the branch ever get a commit of its own? Its reflog has the creation, then one entry per
+// commit, merge or reset: a single entry is a branch made and never worked on, whose head is an
+// ancestor of the base only because it was cut from it.
+bool has_own_commits(const fs::path& tree, const std::string& branch, const RunCommand& run) {
+    auto log = git(run, tree, {"reflog", "show", "--format=%H", "refs/heads/" + branch});
+    if (!log || log->exit != 0) {
+        return false; // no reflog to tell: kept
+    }
+    return std::ranges::count(log->out, '\n') >= 2;
+}
+
+// Why `wt` must stay; nullopt = nothing in it is lost by removing it. `cwds`: process_cwds().
+// `merged_how`, when given, says why it counted as merged: `ancestor` or `forge`.
+std::expected<std::optional<std::string>, Error> keep_reason(const fs::path& repo_root,
+                                                             const Listed& wt,
+                                                             const std::optional<std::string>& base,
+                                                             const PruneOptions& options,
+                                                             const std::vector<fs::path>& cwds,
+                                                             const RunCommand& run,
+                                                             std::string_view* merged_how) {
+    if (wt.branch.empty()) {
+        return std::optional<std::string>{"a detached HEAD: its commits may be on no branch"};
+    }
+    if (options.in_use && options.in_use(wt.path)) {
+        return std::optional<std::string>{"a live session holds it"};
+    }
+    if (any_inside(cwds, wt.path)) {
+        return std::optional<std::string>{"a process is running inside it"};
+    }
+    bool ancestor = false;
+    if (base) {
+        auto r = git(run, repo_root, {"merge-base", "--is-ancestor", wt.head, *base});
+        if (!r) {
+            return std::unexpected(r.error());
+        }
+        ancestor = r->exit == 0;
+    }
+    const bool forge = is_merged_head(options, wt.head);
+    if (!ancestor && !forge) {
+        return std::optional<std::string>{
+            std::format("{} is not merged{}", wt.branch, base ? " into " + *base : "")};
+    }
+    if (!forge && !has_own_commits(wt.path, wt.branch, run)) {
+        return std::optional<std::string>{std::format(
+            "{} has no commits of its own yet: work not started is not merged", wt.branch)};
+    }
+    if (merged_how != nullptr) {
+        *merged_how = ancestor ? "ancestor" : "forge";
+    }
+    // -z: raw paths; --ignored: what git ignores is listed too, each ignored dir once.
+    auto status = git_ok(run, wt.path, {"status", "--porcelain", "-z", "--ignored"});
+    if (!status) {
+        return std::unexpected(status.error());
+    }
+    const auto dirs = regenerable_dirs(wt.path);
+    std::string_view rest = *status;
+    while (!rest.empty()) {
+        const auto record = rest.substr(0, rest.find('\0'));
+        rest.remove_prefix(std::min(rest.size(), record.size() + 1));
+        if (record.size() < 4) {
+            continue;
+        }
+        const auto code = record.substr(0, 2);
+        const auto rel = record.substr(3);
+        if (code[0] == 'R' || code[0] == 'C') {
+            rest.remove_prefix(std::min(rest.size(), rest.find('\0') + 1)); // the old side
+        }
+        if (code == "!!" && regenerable(wt.path, repo_root, rel, dirs)) {
+            continue;
+        }
+        const auto* what = code == "!!" ? "ignored" : code == "??" ? "untracked" : "changed";
+        return std::optional<std::string>{std::format("{} {} would be lost", what, rel)};
+    }
+    return std::optional<std::string>{};
+}
+
+// The git dir of a worktree (.git/worktrees/<id>), where its trash record lives.
+std::expected<fs::path, Error> own_git_dir(const fs::path& tree, const RunCommand& run) {
+    auto found = rev_parse_path(run, tree, "--git-dir");
+    if (!found) {
+        return std::unexpected(found.error());
+    }
+    if (auto dir = std::move(*found)) {
+        return std::move(*dir);
+    }
+    return std::unexpected(Error{.exit = Exit::stopped,
+                                 .message = std::format("{} is not a worktree", tree.string()),
+                                 .fix = {}});
+}
+
+std::optional<std::chrono::system_clock::time_point> trashed_at(std::string_view name) {
+    const auto dash = name.find('-');
+    std::int64_t secs = 0;
+    const auto digits = name.substr(0, dash);
+    if (dash == std::string_view::npos || digits.empty() ||
+        !std::ranges::all_of(digits, [](char c) { return c >= '0' && c <= '9'; })) {
+        return std::nullopt;
+    }
+    for (const char c : digits) {
+        secs = secs * 10 + (c - '0');
+    }
+    return std::chrono::system_clock::time_point{std::chrono::seconds{secs}};
+}
+
+} // namespace
+
+namespace {
+
+// What one prune pass knows of the repo.
+struct PruneScope {
+    fs::path root; // real path: git names worktrees by theirs
+    fs::path trash;
+    std::optional<std::string> base;
+    std::vector<fs::path> cwds; // process_cwds()
+    const PruneOptions& options;
+    const RunCommand& run;
+};
+
+// Moves a worktree that is safe to lose into the trash: its new path, or why it stays.
+std::expected<fs::path, std::string> quarantine(const PruneScope& at, const Listed& wt) {
+    const auto held = lock_unless_live(wt.path);
+    if (!held) {
+        return std::unexpected("a live agent holds it");
+    }
+    std::string_view how;
+    auto why = keep_reason(at.root, wt, at.base, at.options, at.cwds, at.run, &how);
+    if (!why) {
+        return std::unexpected(why.error().message);
+    }
+    if (auto reason = std::move(*why)) {
+        return std::unexpected(std::move(*reason));
+    }
+    auto git_dir = own_git_dir(wt.path, at.run);
+    if (!git_dir) {
+        return std::unexpected(git_dir.error().message);
+    }
+    std::error_code ec;
+    fs::create_directories(at.trash, ec);
+    if (ec) {
+        return std::unexpected(
+            std::format("cannot create {}: {}", at.trash.string(), ec.message()));
+    }
+    const auto secs =
+        std::chrono::duration_cast<std::chrono::seconds>(at.options.now.time_since_epoch()).count();
+    const auto to = at.trash / std::format("{}-{}", secs, wt.path.filename().string());
+    // `worktree move` keeps git's record of it: `git worktree move` back restores it whole.
+    if (auto moved = git_ok(at.run, at.root, {"worktree", "move", wt.path.string(), to.string()});
+        !moved) {
+        return std::unexpected(moved.error().message); // another prune may have moved it first
+    }
+    // Written once it is ours in the trash; without it, it is never removed, only kept (and the
+    // report says so).
+    std::ofstream record(*git_dir / kTrashed, std::ios::trunc);
+    record << wt.head << '\n' << how << '\n';
+    record.close();
+    if (!record) {
+        return std::unexpected(std::format("moved to {}, but its trash record could not be written "
+                                           "to {}: it stays there until removed by hand",
+                                           to.string(),
+                                           (*git_dir / kTrashed).string()));
+    }
+    return to;
+}
+
+// Removes a worktree whose time in the trash is up, once every check passes again on what is
+// there now; why it stays otherwise.
+std::expected<void, std::string> remove_trashed(const PruneScope& at, const Listed& wt) {
+    const auto held = lock_unless_live(wt.path);
+    if (!held) {
+        return std::unexpected("a live agent holds it");
+    }
+    auto git_dir = own_git_dir(wt.path, at.run);
+    if (!git_dir) {
+        return std::unexpected(git_dir.error().message);
+    }
+    auto record = read_if_exists(*git_dir / kTrashed);
+    if (!record) {
+        return std::unexpected(record.error().message);
+    }
+    std::string_view rest = *record;
+    const auto head = trim(rest.substr(0, rest.find('\n')));
+    const auto how =
+        rest.contains('\n') ? trim(rest.substr(rest.find('\n') + 1)) : std::string_view{};
+    if (head != wt.head) {
+        return std::unexpected("its head moved while it was in the trash");
+    }
+    // A forge merge was seen once; the head that merged is the head still there.
+    auto again = at.options;
+    if (how == "forge") {
+        again.merged_heads.emplace(head);
+    }
+    auto why = keep_reason(at.root, wt, at.base, again, at.cwds, at.run, nullptr);
+    if (!why) {
+        return std::unexpected(why.error().message);
+    }
+    if (auto reason = std::move(*why)) {
+        return std::unexpected(std::move(*reason));
+    }
+    // No --force: should anything have appeared since the check, git refuses and it stays.
+    if (auto removed = git_ok(at.run, at.root, {"worktree", "remove", wt.path.string()});
+        !removed) {
+        return std::unexpected(removed.error().message);
+    }
+    // Its content is on the remote (merged): the branch would only resurrect it for a new
+    // worktree of the same name.
+    if (auto dropped = git_ok(at.run, at.root, {"branch", "-D", wt.branch}); !dropped) {
+        log::warn("worktrees: {}", dropped.error().message);
+    }
+    return {};
+}
+
+} // namespace
+
+std::expected<PruneReport, Error>
+prune_worktrees(const fs::path& repo_root, const PruneOptions& options, const RunCommand& run) {
+    std::error_code ec;
+    auto root = fs::weakly_canonical(repo_root, ec);
+    if (ec) {
+        root = repo_root;
+    }
+    auto listed = list_worktrees(root, run);
+    if (!listed) {
+        return std::unexpected(listed.error());
+    }
+    const auto home = root / ".claude" / "worktrees";
+    const PruneScope at{.root = root,
+                        .trash = home / std::string{kTrash},
+                        .base = base_ref(root, options, run),
+                        .cwds = process_cwds(),
+                        .options = options,
+                        .run = run};
+    // A failure on one worktree (git refused, another prune moved it first, a stop request) keeps
+    // that one and goes on: the report says why.
+    PruneReport report;
+    for (const auto& wt : *listed) {
+        const auto rel = wt.path.lexically_relative(home);
+        if (rel.empty() || rel.native().starts_with("..") ||
+            std::distance(rel.begin(), rel.end()) != 1 || rel.native().starts_with(".")) {
+            continue; // the main checkout, a worktree elsewhere, or one already in the trash
+        }
+        if (auto moved = quarantine(at, wt)) {
+            report.quarantined.push_back(std::move(*moved));
+        } else {
+            report.kept.emplace_back(wt.path, std::move(moved.error()));
+        }
+    }
+    for (const auto& wt : *listed) {
+        const auto when = trashed_at(wt.path.filename().string());
+        if (wt.path.parent_path() != at.trash || !when || options.now - *when < kTrashFor) {
+            continue;
+        }
+        if (auto gone = remove_trashed(at, wt)) {
+            report.removed.push_back(wt.path);
+        } else {
+            report.kept.emplace_back(wt.path, std::move(gone.error()));
+        }
+    }
+    return report;
+}
+
+// ---- stacked branches --------------------------------------------------------------------------
+
+std::expected<Restacked, Error> restack_worktree(const fs::path& tree,
+                                                 std::string_view base,
+                                                 std::string_view merged_head,
+                                                 const RunCommand& run) {
+    const std::string head{merged_head};
+    auto on_it = git(run, tree, {"merge-base", "--is-ancestor", head, "HEAD"});
+    if (!on_it) {
+        return std::unexpected(on_it.error());
+    }
+    auto at = git_ok(run, tree, {"rev-parse", "HEAD"});
+    if (!at) {
+        return std::unexpected(at.error());
+    }
+    const auto tip = std::string{trim(*at)};
+    if (on_it->exit != 0 || tip.starts_with(head)) {
+        return Restacked::not_stacked; // not built on it, or it is the merged branch itself
+    }
+    auto dirty = git_ok(run, tree, {"status", "--porcelain", "--untracked-files=no"});
+    if (!dirty) {
+        return std::unexpected(dirty.error());
+    }
+    if (!trim(*dirty).empty()) {
+        return std::unexpected(Error{
+            .exit = Exit::stopped,
+            .message =
+                std::format("{} has uncommitted changes: {} not merged in", tree.string(), base),
+            .fix = "commit them, then merge the base"});
+    }
+    std::string incoming{base};
+    auto remote = git(run, tree, {"remote", "get-url", "origin"});
+    if (remote && remote->exit == 0) {
+        if (auto fetched = git_ok(run, tree, {"fetch", "--quiet", "origin", std::string{base}});
+            !fetched) {
+            return std::unexpected(fetched.error());
+        }
+        incoming = std::format("origin/{}", base);
+    }
+    // A merge, never a rebase: the branch is pushed and its PR open, and a rewrite would need a
+    // force-push. After a squash merge both sides made the same change, which git merges cleanly.
+    auto merged = git(run, tree, {"merge", "--no-edit", "--quiet", incoming});
+    if (!merged) {
+        return std::unexpected(merged.error());
+    }
+    if (merged->exit == 0) {
+        return Restacked::merged;
+    }
+    if (auto aborted = git(run, tree, {"merge", "--abort"}); !aborted || aborted->exit != 0) {
+        log::warn("worktrees: `git merge --abort` in {} failed", tree.string());
+    }
+    return std::unexpected(Error{
+        .exit = Exit::stopped,
+        .message = std::format("{} conflicts with {}: left as it was", tree.string(), incoming),
+        .fix = std::format("git -C {} merge {}", shell_word(tree.string()), incoming)});
+}
+
+namespace {
+
+std::string flat(const Error& e) {
+    return e.fix.empty() ? e.message : std::format("{} ({})", e.message, e.fix);
+}
+
+// The worktree made ready to use, and the shared flock of its directory that marks it live: the
+// lock is taken on the directory found at the path, so one moved away meanwhile is opened again.
+struct Opened {
+    Prepared prepared;
+    std::shared_ptr<tools::UniqueFd> live;
+};
+
+std::expected<Opened, std::string>
+open_locked(const fs::path& root, const std::string& name, const RunCommand& run) {
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        auto prepared = prepare_worktree(root, name, run);
+        if (!prepared) {
+            return std::unexpected(flat(prepared.error()));
+        }
+        const auto& dir = prepared->wt.path;
+        auto fd = std::make_shared<tools::UniqueFd>(
+            ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+        if (fd->get() < 0) {
+            continue; // pruned between the two: made again
+        }
+        int locked = ::flock(fd->get(), LOCK_SH); // a prune holds LOCK_EX only while it moves one
+        while (locked != 0 && errno == EINTR) {
+            locked = ::flock(fd->get(), LOCK_SH);
+        }
+        if (locked != 0) {
+            log::warn("worktrees: cannot lock {}: {}",
+                      dir.string(),
+                      std::generic_category().message(errno));
+        }
+        struct stat held{};
+        struct stat there{};
+        if (::fstat(fd->get(), &held) == 0 && ::stat(dir.c_str(), &there) == 0 &&
+            held.st_dev == there.st_dev && held.st_ino == there.st_ino) {
+            return Opened{.prepared = std::move(*prepared), .live = std::move(fd)};
+        }
+    }
+    return std::unexpected(
+        std::format("{} kept being moved away while it was opened: is another lol pruning it?",
+                    (root / ".claude" / "worktrees" / name).string()));
+}
+
+template <typename F>
+auto on_pool(const boost::asio::any_io_executor& pool, F f)
+    -> boost::asio::awaitable<std::invoke_result_t<F&>> {
+    namespace asio = boost::asio;
+    co_return co_await asio::co_spawn(
+        asio::make_strand(pool),
+        [](F job) -> asio::awaitable<std::invoke_result_t<F&>> { co_return job(); }(std::move(f)),
+        asio::use_awaitable);
+}
+
+} // namespace
+
+boost::asio::awaitable<std::expected<agent::Worktrees::Lease, std::string>>
+GitWorktrees::open(std::string name) {
+    namespace asio = boost::asio;
+    auto opened = co_await on_pool(
+        blocking_, [root = repo_root_, n = name, run = run_] { return open_locked(root, n, run); });
+    if (!opened) {
+        co_return std::unexpected(std::move(opened.error()));
+    }
+    auto& p = opened->prepared;
+    if (p.setup) {
+        const SetupCommand setup = *p.setup;
+        // The project's setup (an install, a build) is heavy work: it waits for a heavy slot like
+        // a build does, and runs as a child of the io thread, not on a blocked pool thread.
+        std::unique_ptr<tools::HeavyLease> slot;
+        if (heavy_ != nullptr) {
+            auto got = co_await heavy_->acquire(std::format("worktree setup {}", name));
+            if (!got) {
+                co_return std::unexpected(std::move(got.error()));
+            }
+            slot = std::move(*got);
+        }
+        // Serialised with a `lol -w` of the same name, which holds the git dir's lock while it
+        // sets up: polled, so no thread waits on it.
+        tools::UniqueFd guard(
+            ::open(p.marker.parent_path().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+        asio::steady_timer pause(co_await asio::this_coro::executor);
+        while (guard.get() >= 0 && ::flock(guard.get(), LOCK_EX | LOCK_NB) != 0 &&
+               (errno == EWOULDBLOCK || errno == EINTR)) {
+            pause.expires_after(std::chrono::milliseconds{200});
+            co_await pause.async_wait(asio::use_awaitable);
+        }
+        if (!fs::exists(p.marker)) {
+            tools::SpawnSpec spec;
+            spec.argv = {setup.shell, "-c", setup.line};
+            spec.cwd = p.wt.path;
+            spec.env = tools::child_environment(env_);
+            spec.separate_stderr = true;
+            auto r = co_await tools::run_command(std::move(spec), kSetupOutput, kSetupTimeout);
+            if (!r || r->exit_code != 0) {
+                co_return std::unexpected(flat(setup_failed(
+                    p.wt.path,
+                    setup,
+                    r ? std::string{trim(tail(r->err.empty() ? r->out : r->err))} : r.error())));
+            }
+            if (auto ok = append_lines(p.marker, {}, {setup.line}); !ok) {
+                co_return std::unexpected(flat(ok.error()));
+            }
+        }
+    }
+    co_return agent::Worktrees::Lease{.path = std::move(p.wt.path),
+                                      .hold = std::move(opened->live)};
+}
+
+boost::asio::awaitable<std::expected<std::string, std::string>>
+GitWorktrees::restack(fs::path tree, std::string base, std::string merged_head) {
+    namespace asio = boost::asio;
+    co_return co_await asio::co_spawn(
+        asio::make_strand(blocking_),
+        [](fs::path t, std::string b, std::string h, RunCommand run)
+            -> asio::awaitable<std::expected<std::string, std::string>> {
+            auto done = restack_worktree(t, b, h, run);
+            if (!done) {
+                co_return std::unexpected(done.error().message);
+            }
+            switch (*done) {
+            case Restacked::not_stacked:
+                co_return std::string{"not stacked on it: nothing to do"};
+            case Restacked::merged:
+                co_return std::format("{} merged in", b);
+            }
+            co_return std::string{};
+        }(std::move(tree), std::move(base), std::move(merged_head), run_),
+        asio::use_awaitable);
 }
 
 } // namespace lol::app

@@ -1,16 +1,24 @@
-// read (contracts § 3): `N: text` lines through an mmap view (no copy of big files), offset/limit
-// paging; images → an Image part; PDFs → text via pdftotext; directories → a capped listing; a
-// missing path → "did you mean" siblings. Records what it saw for the stale-read guard.
+// read (contracts § 3): `N: text` lines, paged by offset/limit and by what is left of the step's
+// output budget. A file up to 1 MiB is loaded; a bigger one is paged through a mapped view and its
+// cached line index, never copied whole. Images → an Image part; PDFs → text via pdftotext;
+// directories → a capped listing; `diff` → a range's files by churn, or one file's hunks; a missing
+// path → the nearest one that does. Records what it showed for the stale-read guard.
 
 #include "lol/tools/builtin.hpp"
+#include "lol/tools/executor.hpp"
 #include "lol/tools/fs.hpp"
+#include "lol/tools/near.hpp"
 #include "lol/tools/process.hpp"
 #include "lol/tools/services.hpp"
 #include "lol/tools/state.hpp"
+#include "lol/tools/workers.hpp"
 
 #include <algorithm>
 #include <array>
+#include <cctype>
+#include <charconv>
 #include <format>
+#include <stop_token>
 #include <string>
 #include <system_error>
 #include <utility>
@@ -24,10 +32,13 @@ using std::chrono::milliseconds;
 
 constexpr std::int64_t kDefaultLimit = 2000;
 constexpr std::size_t kMaxLineChars = 2000;
-// Under the 50 KB result cap: page, never spill.
-constexpr std::size_t kMaxOutputBytes = 48UZ * 1024;
+// A page leaves this much of the result cap for the continuation note and reminders.
+constexpr std::size_t kPageReserve = 2UZ * 1024;
+// Less than this left of the step: say so instead of showing a sliver of a page.
+constexpr std::size_t kMinPage = 4UZ * 1024;
+constexpr std::size_t kMaxDiffList = 64UZ * 1024 * 1024;
+constexpr milliseconds kGitDeadline{120'000};
 constexpr std::size_t kMaxListing = 200;
-constexpr std::size_t kMaxSuggestions = 5;
 constexpr std::size_t kMaxImageBytes = 5UZ * 1024 * 1024;
 constexpr std::size_t kMaxPdfText = 4UZ * 1024 * 1024;
 constexpr milliseconds kPdfDeadline{60'000};
@@ -76,51 +87,12 @@ std::string_view image_type(std::string_view bytes) {
     return {};
 }
 
-std::size_t distance(std::string_view a, std::string_view b) {
-    std::vector<std::size_t> row(b.size() + 1);
-    for (std::size_t j = 0; j <= b.size(); ++j) {
-        row[j] = j;
-    }
-    for (std::size_t i = 1; i <= a.size(); ++i) {
-        std::size_t diag = row[0];
-        row[0] = i;
-        for (std::size_t j = 1; j <= b.size(); ++j) {
-            const auto up = row[j];
-            const auto lower = [](char c) { return std::tolower(static_cast<unsigned char>(c)); };
-            row[j] = std::min(
-                {row[j] + 1, row[j - 1] + 1, diag + (lower(a[i - 1]) == lower(b[j - 1]) ? 0 : 1)});
-            diag = up;
-        }
-    }
-    return row[b.size()];
-}
-
+// "did you mean" for a path that does not exist: the nearest existing path (near.hpp).
 std::string missing(const std::filesystem::path& path) {
-    std::error_code ec;
-    const auto parent = path.parent_path();
-    if (!std::filesystem::is_directory(parent, ec)) {
-        return std::format("{} does not exist (nor does {})", path.string(), parent.string());
+    if (const auto near = nearest_path(path)) {
+        return std::format("{} does not exist; did you mean {}?", path.string(), near->string());
     }
-    const auto want = path.filename().string();
-    std::vector<std::pair<std::size_t, std::string>> scored;
-    for (const auto& e : std::filesystem::directory_iterator(parent, ec)) {
-        auto name = e.path().filename().string();
-        const auto d = distance(want, name);
-        const bool close = d <= std::max<std::size_t>(2, want.size() / 3) ||
-                           name.starts_with(want) || want.starts_with(name);
-        if (close) {
-            scored.emplace_back(d, std::move(name));
-        }
-    }
-    std::ranges::sort(scored);
-    if (scored.empty()) {
-        return std::format("{} does not exist", path.string());
-    }
-    std::string out = std::format("{} does not exist; did you mean:", path.string());
-    for (std::size_t i = 0; i < std::min(scored.size(), kMaxSuggestions); ++i) {
-        out += std::format("\n  {}", (parent / scored[i].second).string());
-    }
-    return out;
+    return std::format("{} does not exist", path.string());
 }
 
 ToolResult listing(const std::filesystem::path& dir) {
@@ -148,67 +120,509 @@ ToolResult listing(const std::filesystem::path& dir) {
     return ok(std::move(out));
 }
 
-// `N: text` for lines [offset, offset+limit) of text, paged by bytes too.
-std::string numbered(std::string_view text, std::int64_t offset, std::int64_t limit) {
+// One `N: text` line; `head` is the start of a line of `full` bytes (CR already dropped), cut at
+// kMaxLineChars on a character boundary.
+// One `N: text` line, appended to `out` only when the page has room for it (or it is the first):
+// measured with formatted_size, then formatted in place, so a line costs no temporary string.
+// `head` is the start of a line of `full` bytes (CR already dropped), cut at kMaxLineChars on a
+// character boundary.
+bool append_line(std::string& out,
+                 std::size_t page,
+                 bool first,
+                 std::int64_t n,
+                 std::string_view head,
+                 std::size_t full) {
+    const auto fits = [&](std::size_t size) { return first || out.size() + size <= page; };
+    if (full <= kMaxLineChars) {
+        const auto text = head.substr(0, full);
+        if (!fits(std::formatted_size("{}: {}\n", n, text))) {
+            return false;
+        }
+        std::format_to(std::back_inserter(out), "{}: {}\n", n, text);
+        return true;
+    }
+    // Back to a character boundary: never half a UTF-8 sequence in the output.
+    const auto cut = utf8_prefix(head, kMaxLineChars).size();
+    constexpr std::string_view kCut = "{}: {} … [line cut at {} of {} chars]\n";
+    const auto text = head.substr(0, cut);
+    if (!fits(std::formatted_size(kCut, n, text, cut, full))) {
+        return false;
+    }
+    std::format_to(std::back_inserter(out), kCut, n, text, cut, full);
+    return true;
+}
+
+class Pager {
+public:
+    // `call`: the arguments of the next call besides offset (`diff: "a..b", path: "x"`), named in
+    // the continuation hint when the offset alone would not say what to read.
+    Pager(std::int64_t offset, std::int64_t limit, std::size_t page, std::string call = {})
+        : offset_(offset), limit_(limit), page_(page), call_(std::move(call)) {
+        out_.reserve(page + kPageReserve); // one buffer per page, never regrown line by line
+    }
+
+    // false: the page is full and `n` is the first line left out.
+    bool add(std::int64_t n, std::string_view head, std::size_t full) {
+        if (shown_ >= limit_) {
+            next_ = n;
+            return false;
+        }
+        if (!append_line(out_, page_, shown_ == 0, n, head, full)) {
+            next_ = n;
+            return false;
+        }
+        ++shown_;
+        return true;
+    }
+
+    // `total`: how many lines `of` has (for a list: its entries, named by `what`).
+    [[nodiscard]] std::string finish(std::uint64_t total,
+                                     std::string_view of = "the file",
+                                     std::string_view what = "lines") && {
+        if (shown_ == 0) {
+            return total == 0
+                       ? std::string("(empty file)")
+                       : std::format(
+                             "(offset {} is past the end: {} has {} {})", offset_, of, total, what);
+        }
+        if (next_ != 0) {
+            out_ += std::format("… more lines follow; continue with offset={}", next_);
+            if (!call_.empty()) {
+                out_ += std::format(": read {{{}, offset: {}}}", call_, next_);
+            }
+        } else {
+            out_.pop_back();
+        }
+        return std::move(out_);
+    }
+
+private:
+    std::int64_t offset_;
+    std::int64_t limit_;
+    std::size_t page_;
+    std::string call_;
+    std::string out_;
+    std::int64_t shown_ = 0;
+    std::int64_t next_ = 0; // first line not shown, 0 = all shown
+};
+
+std::string_view without_bom(std::string_view text) {
     if (text.starts_with("\xEF\xBB\xBF")) {
         text.remove_prefix(3); // shown without the BOM; edit/write keep it
     }
-    std::string out;
-    std::int64_t line = 0;
+    return text;
+}
+
+// `N: text` for lines [offset, offset+limit) of text in memory.
+std::string
+numbered(std::string_view text, std::int64_t offset, std::int64_t limit, std::size_t page) {
+    text = without_bom(text);
+    Pager pager(offset, limit, page);
+    std::uint64_t line = 0;
     std::size_t pos = 0;
-    std::int64_t shown = 0;
-    std::int64_t next = 0; // first line not shown, 0 = all shown
     while (pos < text.size()) {
         const auto nl = text.find('\n', pos);
         const auto end = nl == std::string_view::npos ? text.size() : nl;
         ++line;
-        if (line >= offset) {
-            if (shown >= limit || out.size() >= kMaxOutputBytes) {
-                next = line;
-                break;
-            }
+        if (static_cast<std::int64_t>(line) >= offset) {
             auto content = text.substr(pos, end - pos);
             if (content.ends_with('\r')) {
                 content.remove_suffix(1);
             }
-            if (content.size() > kMaxLineChars) {
-                // Back to a character boundary: never half a UTF-8 sequence in the output.
-                auto cut = kMaxLineChars;
-                while (cut > 0 && (static_cast<unsigned char>(content[cut]) & 0xC0U) == 0x80U) {
-                    --cut;
-                }
-                out += std::format("{}: {} … [line cut at {} of {} chars]\n",
-                                   line,
-                                   content.substr(0, cut),
-                                   cut,
-                                   content.size());
-            } else {
-                out += std::format("{}: {}\n", line, content);
+            if (!pager.add(static_cast<std::int64_t>(line), content, content.size())) {
+                break;
             }
-            ++shown;
         }
         pos = end + 1;
     }
-    if (shown == 0) {
-        return line == 0 ? std::string("(empty file)")
-                         : std::format(
-                               "(offset {} is past the end: the file has {} lines)", offset, line);
+    return std::move(pager).finish(line);
+}
+
+// The same over a mapped file: a jump to the line's checkpoint in its index, then at most
+// LineIndex::kStride lines scanned to reach it, and only the shown lines' heads copied.
+std::expected<std::string, std::string> numbered(const MappedFile& file,
+                                                 const LineIndex& index,
+                                                 std::int64_t offset,
+                                                 std::int64_t limit,
+                                                 std::size_t page,
+                                                 std::string call = {}) {
+    Pager pager(offset, limit, page, std::move(call));
+    const auto want = static_cast<std::uint64_t>(offset);
+    if (want > index.lines) {
+        return std::move(pager).finish(index.lines);
     }
-    if (next != 0) {
-        out += std::format("… more lines follow; continue with offset={}", next);
-    } else {
-        out.pop_back();
+    const auto k =
+        std::min<std::uint64_t>((want - 1) / LineIndex::kStride, index.starts.size() - 1);
+    std::uint64_t pos = index.starts[k];
+    std::uint64_t line = k * LineIndex::kStride + 1;
+    const auto end_of = [&](std::uint64_t from) -> std::expected<std::uint64_t, std::string> {
+        auto nl = file.find("\n", from);
+        if (!nl) {
+            return std::unexpected(nl.error());
+        }
+        return *nl == MappedFile::npos ? file.size() : *nl;
+    };
+    for (; line < want; ++line) {
+        auto end = end_of(pos);
+        if (!end) {
+            return std::unexpected(end.error());
+        }
+        pos = *end + 1;
     }
-    return out;
+    // Each line's head lands here: a page copies no line onto the heap.
+    std::array<char, kMaxLineChars + 4> line_buf{};
+    for (; line <= index.lines; ++line) {
+        auto end = end_of(pos);
+        if (!end) {
+            return std::unexpected(end.error());
+        }
+        std::size_t full = *end - pos;
+        auto head = file.copy_into(pos, line_buf);
+        if (!head) {
+            return std::unexpected(head.error());
+        }
+        std::string_view text(line_buf.data(), std::min<std::size_t>(*head, full));
+        if (line == 1 && text.starts_with("\xEF\xBB\xBF")) {
+            text.remove_prefix(3);
+            full -= 3;
+        }
+        if (full > 0) {
+            // The line's last byte: in the head when the line is short, else one more byte.
+            bool cr = false;
+            if (full <= text.size()) {
+                cr = text.substr(0, full).ends_with('\r');
+            } else {
+                std::array<char, 1> last{};
+                if (auto got = file.copy_into(*end - 1, last); !got) {
+                    return std::unexpected(got.error());
+                }
+                cr = last[0] == '\r';
+            }
+            if (cr) {
+                --full;
+            }
+        }
+        if (!pager.add(static_cast<std::int64_t>(line), text, full)) {
+            break;
+        }
+        pos = *end + 1;
+    }
+    return std::move(pager).finish(index.lines);
+}
+
+// How many bytes this read may show: the result cap for the model's window, less what other calls
+// of this step already took.
+std::size_t page_bytes(const Ctx& ctx) {
+    auto page = result_cap_bytes(ctx.context_window) - kPageReserve;
+    if (ctx.step != nullptr) {
+        const auto left = ctx.step->left();
+        page = std::min(page, left > kPageReserve ? left - kPageReserve : 0);
+    }
+    return page;
+}
+
+ToolResult budget_spent(const std::filesystem::path& path, std::int64_t offset) {
+    return ok(std::format("[this step's output budget is spent by the other calls in it; read {} "
+                          "again (offset={}) in your next step]",
+                          path.string(),
+                          offset));
+}
+
+// Shown, so recorded as read; a result spilled anyway (executor, loop) un-reads the path.
+ToolResult shown(Ctx& ctx,
+                 const std::filesystem::path& path,
+                 std::uint64_t hash,
+                 const std::optional<FileStamp>& stamp,
+                 std::string text) {
+    ctx.agent.files.record(path, hash, stamp, FileOp::read);
+    ToolResult r = ok(std::move(text));
+    r.forget_on_spill.push_back(path);
+    return r;
+}
+
+SpawnSpec git_spec(const Ctx& ctx, std::vector<std::string> argv) {
+    SpawnSpec spec;
+    spec.argv = std::move(argv);
+    spec.cwd = ctx.repo_root.empty() ? ctx.cwd : ctx.repo_root;
+    spec.separate_stderr = true; // git's complaint is the error; stdout is data (or a file)
+    spec.env = child_environment(ChildEnv{.strip = ctx.services.secret_env, .set = {}});
+    spec.hooks = {.on_spawn = ctx.services.on_spawn, .on_exit = ctx.services.on_exit};
+    return spec;
+}
+
+struct Churn {
+    std::uint64_t added = 0;
+    std::uint64_t removed = 0;
+    bool binary = false;
+    std::string path;
+};
+
+// `git diff --numstat -z` → one entry per file.
+std::vector<Churn> parse_numstat(std::string_view out) {
+    std::vector<Churn> files;
+    while (!out.empty()) {
+        const auto z = out.find('\0');
+        const auto rec = out.substr(0, z);
+        out.remove_prefix(z == std::string_view::npos ? out.size() : z + 1);
+        const auto t1 = rec.find('\t');
+        const auto t2 = t1 == std::string_view::npos ? t1 : rec.find('\t', t1 + 1);
+        if (t2 == std::string_view::npos) {
+            continue;
+        }
+        Churn c;
+        const auto a = rec.substr(0, t1);
+        const auto r = rec.substr(t1 + 1, t2 - t1 - 1);
+        c.binary = a == "-";
+        std::from_chars(a.data(), a.data() + a.size(), c.added);
+        std::from_chars(r.data(), r.data() + r.size(), c.removed);
+        c.path = std::string(rec.substr(t2 + 1));
+        files.push_back(std::move(c));
+    }
+    return files;
+}
+
+// A page of a file over kMapAboveBytes and what it was read from. Pure, for the blocking pool: it
+// touches no AgentState (the caller records `seen` on its strand).
+struct MappedPage {
+    ToolResult result{};
+    std::optional<Digest> seen{}; // a text page was shown: its file's hash and stamp
+};
+
+enum class Images : std::uint8_t { no, yes };
+
+// The file mapped, never loaded whole; an image (when asked for) is copied out because the model
+// takes it whole. The caller sent PDFs and binaries elsewhere.
+MappedPage page_mapped(const std::filesystem::path& path,
+                       std::int64_t offset,
+                       std::int64_t limit,
+                       std::size_t page,
+                       Images images,
+                       const std::stop_token& stop,
+                       std::string call = {}) {
+    auto file = MappedFile::open(path);
+    if (!file) {
+        return {.result = fail(file.error())};
+    }
+    if (images == Images::yes) {
+        auto sniff = file->copy(0, kBinarySniffBytes);
+        if (!sniff) {
+            return {.result = fail(sniff.error())};
+        }
+        if (const auto type = image_type(*sniff); !type.empty()) {
+            if (file->size() > kMaxImageBytes) {
+                return {.result = fail(
+                            std::format("{}: {} image of {} bytes is too large to show (max {})",
+                                        path.string(),
+                                        type,
+                                        file->size(),
+                                        kMaxImageBytes))};
+            }
+            auto bytes = file->copy(0, kMaxImageBytes);
+            if (!bytes) {
+                return {.result = fail(bytes.error())};
+            }
+            ToolResult r =
+                ok(std::format("image {} ({}, {} bytes)", path.string(), type, bytes->size()));
+            r.image = Image{.media_type = std::string(type), .base64 = base64(*bytes)};
+            return {.result = std::move(r)};
+        }
+    }
+    if (stop.stop_requested()) {
+        return {.result = fail("cancelled")};
+    }
+    auto index = line_index(*file);
+    if (!index) {
+        return {.result = fail(index.error())};
+    }
+    auto text = numbered(*file, **index, offset, limit, page, std::move(call));
+    if (!text) {
+        return {.result = fail(text.error())};
+    }
+    return {.result = ok(std::move(*text)),
+            .seen = Digest{.hash = (*index)->hash, .stamp = file->stamp()}};
+}
+
+boost::asio::awaitable<ToolResult>
+read_diff(const Args& args, Ctx& ctx, std::string range, std::int64_t offset, std::int64_t limit) {
+    if (range.empty() || range.starts_with('-') || std::ranges::any_of(range, [](char c) {
+            return std::isspace(static_cast<unsigned char>(c)) != 0;
+        })) {
+        co_return fail(std::format("diff {:?}: give a range like main..HEAD or HEAD~3", range));
+    }
+    const auto page = page_bytes(ctx);
+    if (page < kMinPage) {
+        co_return budget_spent(std::format("diff {}", range), offset);
+    }
+    if (!args.contains("path")) {
+        // Named locals: GCC ICEs on a braced temporary inside co_await.
+        auto spec = git_spec(ctx, {"git", "diff", "--numstat", "-z", "--no-renames", range, "--"});
+        auto out = co_await run_command(std::move(spec), kMaxDiffList, kGitDeadline);
+        if (!out) {
+            co_return fail(out.error());
+        }
+        if (out->exit_code != 0) {
+            co_return fail(
+                std::format("git diff {} failed (exit {}): {}", range, out->exit_code, out->err));
+        }
+        auto files = parse_numstat(out->out);
+        std::ranges::stable_sort(files, [](const Churn& a, const Churn& b) {
+            return a.added + a.removed > b.added + b.removed;
+        });
+        std::uint64_t added = 0;
+        std::uint64_t removed = 0;
+        for (const auto& f : files) {
+            added += f.added;
+            removed += f.removed;
+        }
+        std::string text =
+            std::format("diff {}: {} files, +{} −{}, by churn{}\n",
+                        range,
+                        files.size(),
+                        added,
+                        removed,
+                        out->truncated ? " (the list was cut: narrow the range)" : "");
+        Pager pager(
+            offset, limit, page - std::min(page, text.size()), std::format("diff: \"{}\"", range));
+        for (std::size_t i = static_cast<std::size_t>(offset - 1); i < files.size(); ++i) {
+            const auto& f = files[i];
+            const auto row = f.binary ? std::format("binary {}", f.path)
+                                      : std::format("+{} −{} {}", f.added, f.removed, f.path);
+            if (!pager.add(static_cast<std::int64_t>(i + 1), row, row.size())) {
+                break;
+            }
+        }
+        if (files.empty()) {
+            co_return ok(std::format("diff {}: no changes", range));
+        }
+        text += std::move(pager).finish(files.size(), "the range", "files");
+        // The next call, concrete: the file with the most churn first.
+        const auto top = std::ranges::find_if(files, [](const Churn& f) { return !f.binary; });
+        if (top != files.end()) {
+            text += std::format(
+                "\n[a file's hunks: read {{diff: \"{}\", path: \"{}\"}}]", range, top->path);
+        }
+        co_return ok(std::move(text));
+    }
+    // One file's hunks: git writes them to a file, paged like any file (no size limit, no RAM).
+    const auto path = ctx.resolve(args.at("path").as_string());
+    const auto dir = ctx.scratch_dir / "diff";
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    if (ec) {
+        co_return fail(std::format("{}: {}", dir.string(), ec.message()));
+    }
+    const auto saved =
+        dir / std::format("{:016x}.diff",
+                          hash_bytes(std::format(
+                              "{}\n{}\n{}", ctx.repo_root.string(), range, path.string())));
+    auto spec = git_spec(ctx,
+                         {"sh",
+                          "-c",
+                          R"(exec git diff --no-color --no-ext-diff "$1" -- "$2" > "$3")",
+                          "sh",
+                          range,
+                          path.string(),
+                          saved.string()});
+    auto out = co_await run_command(std::move(spec), 64UZ * 1024, kGitDeadline);
+    if (!out) {
+        co_return fail(out.error());
+    }
+    if (out->exit_code != 0) {
+        co_return fail(std::format("git diff {} -- {} failed (exit {}): {}",
+                                   range,
+                                   path.string(),
+                                   out->exit_code,
+                                   out->err));
+    }
+    const auto header =
+        std::format("diff {} -- {} (saved to {}):\n", range, path.string(), saved.string());
+    if (std::filesystem::file_size(saved, ec) == 0 && !ec) {
+        co_return ok(std::format("diff {}: no change to {}", range, path.string()));
+    }
+    auto work = [saved,
+                 offset,
+                 limit,
+                 page = page - std::min(page, header.size()),
+                 call = std::format("diff: \"{}\", path: \"{}\"",
+                                    range,
+                                    std::string_view(args.at("path").as_string()))](
+                    const std::stop_token& stop) {
+        return page_mapped(saved, offset, limit, page, Images::no, stop, call);
+    };
+    auto done = co_await offload(ctx.services.blocking, std::move(work));
+    if (done.result.is_error) {
+        co_return std::move(done.result);
+    }
+    co_return ok(header + done.result.content);
+}
+
+boost::asio::awaitable<ToolResult> read_mapped(Ctx& ctx,
+                                               const std::filesystem::path& path,
+                                               std::int64_t offset,
+                                               std::int64_t limit,
+                                               std::size_t page) {
+    auto work = [path, offset, limit, page](const std::stop_token& stop) {
+        return page_mapped(path, offset, limit, page, Images::yes, stop);
+    };
+    auto done = co_await offload(ctx.services.blocking, std::move(work));
+    if (!done.seen) {
+        co_return std::move(done.result);
+    }
+    co_return shown(ctx, path, done.seen->hash, done.seen->stamp, std::move(done.result.content));
+}
+
+boost::asio::awaitable<ToolResult> read_pdf(Ctx& ctx,
+                                            const std::filesystem::path& path,
+                                            std::uint64_t size,
+                                            std::int64_t offset,
+                                            std::int64_t limit,
+                                            std::size_t page) {
+    if (find_program("pdftotext").empty()) {
+        co_return fail(std::format("{} is a PDF ({} bytes) and pdftotext is not installed "
+                                   "(poppler-utils); install it to read PDFs",
+                                   path.string(),
+                                   size));
+    }
+    // Built as a named local: GCC ICEs on a braced aggregate temporary inside co_await.
+    SpawnSpec spec;
+    spec.argv = {"pdftotext", "-layout", path.string(), "-"};
+    spec.cwd = ctx.cwd;
+    spec.env = child_environment(ChildEnv{.strip = ctx.services.secret_env, .set = {}});
+    spec.hooks = {.on_spawn = ctx.services.on_spawn, .on_exit = ctx.services.on_exit};
+    auto text = co_await run_command(std::move(spec), kMaxPdfText, kPdfDeadline);
+    if (!text) {
+        co_return fail(text.error());
+    }
+    if (text->exit_code != 0) {
+        co_return fail(std::format(
+            "pdftotext {} failed (exit {}): {}", path.string(), text->exit_code, text->err));
+    }
+    auto shown_text =
+        std::format("PDF {} as text:\n{}", path.string(), numbered(text->out, offset, limit, page));
+    if (text->truncated) {
+        shown_text += std::format("\n[the extracted text was cut at {} bytes: later pages are not "
+                                  "available here; run `pdftotext -f N -l M {} -` through bash for "
+                                  "them]",
+                                  kMaxPdfText,
+                                  path.string());
+    }
+    co_return ok(std::move(shown_text));
 }
 
 boost::asio::awaitable<ToolResult> run_read(const Args& args, Ctx& ctx) {
-    const auto path = ctx.resolve(args.at("path").as_string());
     const auto offset =
         args.contains("offset") ? std::max<std::int64_t>(args.at("offset").as_int64(), 1) : 1;
     const auto limit = args.contains("limit")
                            ? std::max<std::int64_t>(args.at("limit").as_int64(), 1)
                            : kDefaultLimit;
+    if (args.contains("diff")) {
+        co_return co_await read_diff(
+            args, ctx, std::string(args.at("diff").as_string()), offset, limit);
+    }
+    if (!args.contains("path")) {
+        co_return fail("read needs path (a file or directory), or diff (a range like main..HEAD)");
+    }
+    const auto path = ctx.resolve(args.at("path").as_string());
     std::error_code ec;
     const auto status = std::filesystem::status(path, ec);
     if (!std::filesystem::exists(status)) {
@@ -220,72 +634,55 @@ boost::asio::awaitable<ToolResult> run_read(const Args& args, Ctx& ctx) {
     if (!std::filesystem::is_regular_file(status)) {
         co_return fail(std::format("{} is not a regular file", path.string()));
     }
-    // Plain reads, never a mapping: a file another process truncates while it is read must give
-    // short data, not SIGBUS.
-    const auto size = std::filesystem::file_size(path, ec);
-    if (!ec && size > kMaxReadBytes) {
-        co_return fail(std::format("{} is {} bytes; read loads at most {} bytes. Use grep on it, "
-                                   "or bash (sed -n 'A,Bp', tail -n) for a slice",
-                                   path.string(),
-                                   size,
-                                   kMaxReadBytes));
+    const auto page = page_bytes(ctx);
+    if (page < kMinPage) {
+        co_return budget_spent(path, offset);
     }
-    auto file = read_file(path, kMaxReadBytes);
-    if (!file) {
-        co_return fail(file.error());
-    }
-    const std::string_view bytes = *file;
-    if (const auto type = image_type(bytes); !type.empty()) {
-        if (bytes.size() > kMaxImageBytes) {
-            co_return fail(std::format("{}: {} image of {} bytes is too large to show (max {})",
-                                       path.string(),
-                                       type,
-                                       bytes.size(),
-                                       kMaxImageBytes));
+    // Small files are loaded with plain reads (procfs files say size 0 and cannot be mapped); a
+    // big one is mapped without loading any of it, and so is a small one that grew past the cap.
+    const auto stat_size = std::filesystem::file_size(path, ec);
+    std::optional<std::string> loaded_small;
+    if (ec || stat_size <= kMapAboveBytes) {
+        auto loaded = read_file_upto(path, kMapAboveBytes);
+        if (!loaded) {
+            co_return fail(loaded.error());
         }
+        loaded_small = std::move(*loaded);
+    }
+    if (!loaded_small) {
+        auto sniff = MappedFile::open(path);
+        if (!sniff) {
+            co_return fail(sniff.error());
+        }
+        auto head = sniff->copy(0, kBinarySniffBytes);
+        if (!head) {
+            co_return fail(head.error());
+        }
+        if (head->starts_with("%PDF-")) {
+            co_return co_await read_pdf(ctx, path, sniff->size(), offset, limit, page);
+        }
+        if (image_type(*head).empty() && looks_binary(*head)) {
+            co_return fail(std::format(
+                "{} is a binary file ({} bytes); not shown", path.string(), sniff->size()));
+        }
+        co_return co_await read_mapped(ctx, path, offset, limit, page);
+    }
+    const std::string_view bytes = *loaded_small;
+    if (const auto type = image_type(bytes); !type.empty()) {
         ToolResult r =
             ok(std::format("image {} ({}, {} bytes)", path.string(), type, bytes.size()));
         r.image = Image{.media_type = std::string(type), .base64 = base64(bytes)};
         co_return r;
     }
     if (bytes.starts_with("%PDF-")) {
-        if (find_program("pdftotext").empty()) {
-            co_return fail(std::format("{} is a PDF ({} bytes) and pdftotext is not installed "
-                                       "(poppler-utils); install it to read PDFs",
-                                       path.string(),
-                                       bytes.size()));
-        }
-        // Built as a named local: GCC ICEs on a braced aggregate temporary inside co_await.
-        SpawnSpec spec;
-        spec.argv = {"pdftotext", "-layout", path.string(), "-"};
-        spec.cwd = ctx.cwd;
-        spec.env = child_environment(ChildEnv{.strip = ctx.services.secret_env, .set = {}});
-        spec.hooks = {.on_spawn = ctx.services.on_spawn, .on_exit = ctx.services.on_exit};
-        auto text = co_await run_command(std::move(spec), kMaxPdfText, kPdfDeadline);
-        if (!text) {
-            co_return fail(text.error());
-        }
-        if (text->exit_code != 0) {
-            co_return fail(std::format(
-                "pdftotext {} failed (exit {}): {}", path.string(), text->exit_code, text->err));
-        }
-        auto shown =
-            std::format("PDF {} as text:\n{}", path.string(), numbered(text->out, offset, limit));
-        if (text->truncated) {
-            shown += std::format("\n[the extracted text was cut at {} bytes: later pages are not "
-                                 "available here; run `pdftotext -f N -l M {} -` through bash for "
-                                 "them]",
-                                 kMaxPdfText,
-                                 path.string());
-        }
-        co_return ok(std::move(shown));
+        co_return co_await read_pdf(ctx, path, bytes.size(), offset, limit, page);
     }
     if (looks_binary(bytes)) {
         co_return fail(
             std::format("{} is a binary file ({} bytes); not shown", path.string(), bytes.size()));
     }
-    ctx.agent.files.record(path, bytes, FileOp::read);
-    co_return ok(numbered(bytes, offset, limit));
+    co_return shown(
+        ctx, path, hash_bytes(bytes), stamp_of(path), numbered(bytes, offset, limit, page));
 }
 
 } // namespace
@@ -301,9 +698,9 @@ Tool read_tool() {
             "properties": {
                 "path": {"type": "string"},
                 "offset": {"type": "integer", "description": "first line, 1-based"},
-                "limit": {"type": "integer", "description": "lines, default 2000"}
-            },
-            "required": ["path"]
+                "limit": {"type": "integer", "description": "lines, default 2000"},
+                "diff": {"type": "string", "description": "base..head: files by churn; with path, its hunks"}
+            }
         })json"),
         .run = run_read,
     };

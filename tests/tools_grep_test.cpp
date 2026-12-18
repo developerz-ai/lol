@@ -8,6 +8,9 @@
 #include <boost/json/serialize.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
+#include <cstdlib>
+#include <format>
 #include <string>
 #include <vector>
 
@@ -114,9 +117,10 @@ TEST_CASE("grep fallback: context, case, glob and the max cap", "[tools][grep]")
     q.glob = "*.{hpp,cpp}";
     found = search::grep_fallback(q);
     REQUIRE(found.has_value());
-    CHECK(search::render_grep(*found, 2) == "src/a.cpp:2:  // needle one\n"
-                                            "src/b.hpp:2:// NEEDLE upper\n"
-                                            "2 more matches; narrow the pattern or raise max");
+    CHECK(search::render_grep(*found, 2) ==
+          "src/a.cpp:2:  // needle one\n"
+          "src/b.hpp:2:// NEEDLE upper\n"
+          "2+ matches, the first 2 shown; narrow the pattern or raise max");
 }
 
 TEST_CASE("grep: rg and the fallback give the same result", "[tools][grep]") {
@@ -168,8 +172,9 @@ TEST_CASE("grep: past max, a hit inside the kept context stays, as context", "[t
     q.max = 1;
     const auto found = search::grep_fallback(q);
     REQUIRE(found.has_value());
-    const std::string want =
-        "f.txt:1:hit\nf.txt-2-hit\nf.txt-3-after\n1 more matches; narrow the pattern or raise max";
+    const std::string want = "f.txt:1:hit\nf.txt-2-hit\nf.txt-3-after\n1+ matches, the first 1 "
+                             "shown; narrow the pattern "
+                             "or raise max";
     CHECK(search::render_grep(*found, 1) == want);
     if (!find_program("rg").empty()) { // the rg engine renders the same
         ToolHarness h;
@@ -180,11 +185,12 @@ TEST_CASE("grep: past max, a hit inside the kept context stays, as context", "[t
             h.io,
             grep_tool().run(boost::json::object{{"pattern", "hit"}, {"context", 2}, {"max", 1}},
                             c));
-        CHECK(via_tool.content == want);
+        CHECK(via_tool.content ==
+              want + R"(: grep {"pattern":"hit","context":2,"max":2})"); // the call to get more
     }
 }
 
-TEST_CASE("grep fallback keeps at most max matches and counts the rest", "[tools][grep]") {
+TEST_CASE("grep fallback stops at the first match past max", "[tools][grep]") {
     const TempDir t;
     std::string many;
     for (int i = 0; i < 1000; ++i) {
@@ -196,14 +202,113 @@ TEST_CASE("grep fallback keeps at most max matches and counts the rest", "[tools
     q.max = 3;
     const auto found = search::grep_fallback(q);
     REQUIRE(found.has_value());
-    std::size_t kept = 0;
-    for (const auto& f : found->files) {
-        kept += f.lines.size();
+    CHECK(found->more);
+    REQUIRE(found->files.size() == 1); // b.txt was never read
+    CHECK(found->files[0].lines.size() == 4);
+    CHECK(search::render_grep(*found, 3) ==
+          "a.txt:1:x\na.txt:2:x\na.txt:3:x\n3+ matches, the first 3 shown; narrow the pattern or "
+          "raise max");
+}
+
+TEST_CASE("rg's stream is cut once max matches and their context are in", "[tools][grep]") {
+    auto event = [](std::string_view type, std::string_view path, int line, std::string_view text) {
+        return std::format(
+                   R"({{"type":"{}","data":{{"path":{{"text":"{}"}},"lines":{{"text":"{}\n"}},"line_number":{}}}}})",
+                   type,
+                   path,
+                   text,
+                   line) +
+               "\n";
+    };
+    std::string out = R"({"type":"begin","data":{"path":{"text":"a.txt"}}})"
+                      "\n";
+    out += event("match", "a.txt", 1, "hit");
+    out += event("match", "a.txt", 2, "hit");
+    out += event("context", "a.txt", 3, "after");
+    out += event("match", "a.txt", 4, "hit");
+    out += event("context", "a.txt", 5, "tail");
+    out += event("match", "b.txt", 1, "hit");
+    for (const std::size_t step : {1UZ, 7UZ, 4096UZ}) {
+        search::RgCollector c(2, 1, {});
+        bool stopped = false;
+        std::size_t used = 0;
+        for (; used < out.size() && !stopped; used += step) {
+            stopped = !c.feed(std::string_view(out).substr(used, step));
+        }
+        INFO(step);
+        CHECK(stopped); // b.txt was never needed
+        const auto f = std::move(c).finish();
+        CHECK(f.more);
+        CHECK(search::render_grep(f, 2) ==
+              "a.txt:1:hit\na.txt:2:hit\na.txt-3-after\n2+ matches, the first 2 shown; narrow "
+              "the pattern or raise max");
     }
-    CHECK(kept == 3);
-    CHECK(found->omitted == 1997);
-    CHECK(search::render_grep(*found, 3).ends_with("1997 more matches; narrow the pattern or "
-                                                   "raise max"));
+}
+
+TEST_CASE("grep: rg is stopped early and says how many it kept", "[tools][grep]") {
+    if (find_program("rg").empty()) {
+        SKIP("rg is not on PATH");
+    }
+    const TempDir t;
+    std::string many;
+    for (int i = 0; i < 20'000; ++i) {
+        many += "needle\n";
+    }
+    for (int f = 0; f < 20; ++f) {
+        (void)put(t, std::format("f{}.txt", f), many);
+    }
+    ToolHarness h;
+    h.cwd = t.path();
+    const auto r = h.call(grep_tool(), {{"pattern", "needle"}, {"max", 5}});
+    CHECK_FALSE(r.is_error);
+    CHECK(r.content.ends_with(
+        R"(5+ matches, the first 5 shown; narrow the pattern or raise max: grep {"pattern":"needle","max":10})"));
+    CHECK(std::ranges::count(r.content, '\n') == 5);
+}
+
+TEST_CASE("grep: a glob narrows to its literal prefixes and basename patterns", "[tools][grep]") {
+    using N = search::GlobFilter::Narrowing;
+    auto narrow = [](std::string_view g) { return search::GlobFilter(g).narrowing(); };
+    CHECK(narrow("").prefixes == std::vector<std::string>{""});
+    CHECK(narrow("*.ts").names == std::vector<std::string>{"*.ts"});
+    const N a = narrow("src/**/*.{c,h}");
+    CHECK(a.prefixes == std::vector<std::string>{"src", "src"});
+    CHECK(a.names == std::vector<std::string>{"*.c", "*.h"});
+    const N b = narrow("/docs/*/x.md");
+    CHECK(b.prefixes == std::vector<std::string>{"docs"});
+    CHECK(b.names.empty()); // `*/x.md` is no basename pattern: no type can stand for it
+    CHECK(narrow("!*.md").prefixes == std::vector<std::string>{""});
+}
+
+TEST_CASE("grep: a tracked build/ is searched; an untracked one is pruned and said",
+          "[tools][grep]") {
+    ToolHarness h;
+    (void)put(h.dir, "build/gen.cpp", "needle\n");
+    (void)put(h.dir, "dist/out.cpp", "needle\n");
+    (void)put(h.dir, "src/a.cpp", "needle\n");
+    REQUIRE_FALSE(
+        h.call(bash_tool(), {{"command", "git init -q && git add build/gen.cpp src/a.cpp"}})
+            .is_error);
+    // the fallback engine: a PATH that holds git (and sh) but no rg
+    const lol::test::TempDir only_git;
+    for (const auto* tool : {"git", "sh"}) {
+        std::filesystem::create_symlink(find_program(tool), only_git / tool);
+    }
+    const std::string full_path = std::getenv("PATH"); // NOLINT(concurrency-mt-unsafe)
+    for (const bool with_rg : {true, false}) {
+        if (with_rg && find_program("rg").empty()) {
+            continue;
+        }
+        const lol::test::ScopedEnv path(
+            {{"PATH", with_rg ? full_path.c_str() : only_git.path().c_str()}});
+        const auto r = h.call(grep_tool(), {{"pattern", "needle"}});
+        INFO(with_rg << ": " << r.content);
+        CHECK(r.content.find("build/gen.cpp:1:needle") != std::string::npos);
+        CHECK(r.content.find("src/a.cpp:1:needle") != std::string::npos);
+        CHECK(r.content.find("dist/out.cpp") == std::string::npos);
+        CHECK(r.content.ends_with("[1 dirs pruned: dist (untracked build output or vendored code; "
+                                  "name one as the path to search it)]"));
+    }
 }
 
 TEST_CASE("grep: a glob never brings back a gitignored file", "[tools][grep]") {
@@ -304,5 +409,14 @@ TEST_CASE("grep: max keeps the context after the last match it shows", "[tools][
     const auto found = search::grep_fallback(q);
     REQUIRE(found.has_value());
     CHECK(search::render_grep(*found, 1) ==
-          "f.txt-1-x\nf.txt:2:hit\nf.txt-3-after\n1 more matches; narrow the pattern or raise max");
+          "f.txt-1-x\nf.txt:2:hit\nf.txt-3-after\n1+ matches, the first 1 shown; narrow the "
+          "pattern or raise max");
+}
+
+TEST_CASE("grep: a missing path names the closest one", "[tools][grep]") {
+    ToolHarness h;
+    (void)put(h.dir, "src/tools/a.cpp", "x\n");
+    const auto r = h.call(grep_tool(), {{"pattern", "x"}, {"path", "src/tool"}});
+    CHECK(r.is_error);
+    CHECK(r.content == "src/tool: no such file or directory; did you mean path \"src/tools\"?");
 }

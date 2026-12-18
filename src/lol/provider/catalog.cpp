@@ -756,8 +756,9 @@ Catalog::fetch_list(const Endpoint& endpoint) {
                 path += "&after_id=" + after;
             }
         }
-        auto r = co_await transport_.request(http_get(
-            api_url(endpoint.base_url, path), auth_headers(endpoint.dialect, endpoint.key)));
+        auto r = co_await transport_.request(
+            http_get(api_url(endpoint.base_url, path),
+                     auth_headers(endpoint.dialect, endpoint.key, endpoint.bearer)));
         if (!r) {
             co_return std::unexpected(fetch_error(r.error(), endpoint.name));
         }

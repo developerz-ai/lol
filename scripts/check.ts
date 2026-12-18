@@ -2,17 +2,19 @@
 // one locally). Heavy steps queue through `heavy` on a shared box by themselves.
 
 import { existsSync } from 'node:fs';
+import { availableParallelism } from 'node:os';
 import { join, relative, resolve } from 'node:path';
 import { flagString, onlyFlags, parseArgs } from './lib/args';
-import { build, compiledFiles, configure } from './lib/cmake';
+import { build, compiledFiles, configure, testPresetEnv } from './lib/cmake';
 import { type Runner, run } from './lib/exec';
-import { EXIT, main, refuse, usage } from './lib/exit';
+import { EXIT, main, red, refuse, usage } from './lib/exit';
 import { Git } from './lib/git';
 import { includers, isTooling, moduleOf } from './lib/includes';
 import { LLVM_MAJOR, llvmTool } from './lib/llvm';
 import { Steps } from './lib/log';
-import { parseShard, shardOf, tidyScope } from './lib/scope';
-import { needCxx, needTools, needVcpkg } from './lib/toolchain';
+import { parseShard, shardOf, targetsFor, tidyScope, tidyScopeKind } from './lib/scope';
+import { shardCount, splitCtest, UNIT_BINARY } from './lib/shards';
+import { jobs, needCxx, needTools, needVcpkg } from './lib/toolchain';
 
 export const STAGES = [
   'public-tree',
@@ -32,19 +34,23 @@ The full gate's stages, in order (<stages> is a comma list):
   public-tree  bin/check-public-tree --self-test, then the scan
   format       clang-format 19 (CI's major, refused otherwise) --dry-run --Werror on every C++ file
   scripts      the bin/ tooling: bun install --frozen-lockfile, tsc --noEmit, biome, bun test
-               scripts, shellcheck bin/
+               scripts, shellcheck bin/; and the module dependency rule (bun scripts/deps.ts)
   asan         configure + build with ASan+UBSan (LSan on), -Werror, no PCH; run every test
   tidy         clang-tidy 19 (CI's major, refused otherwise) via bin/tidy over the asan compile
                database, scoped below
   tsan         build the TSan test binaries, run the tests labelled concurrency or e2e
   bench        bench/selftest and the eval harness unit tests (no network, no model)
 
-Tidy scope (the same locally and in CI): every file on main; on a branch the .cpp files changed
-against the base plus every .cpp including a changed header, directly or through another header of
-ours; everything when .clang-tidy, CMake, the presets, the vcpkg manifest or configuration, or a
-port changed or was deleted.
+Tidy scope: on a branch (and a PR) the .cpp files changed against the base plus every .cpp
+including a changed header, directly or through another header of ours; the same for a push to
+main, against HEAD^1 (the merge); every file on main outside CI and in CI's nightly run;
+everything when .clang-tidy, CMake, the presets, the vcpkg manifest or configuration, or a port
+changed or was deleted.
   LOL_TIDY=all|changed      override the scope
   LOL_TIDY_SHARD=<k>/<n>    check only the k-th of n slices of it (CI runs n legs)
+
+Test shards: LOL_TEST_SHARDS=<n> runs the asan stage's unit tests as n Catch2 shards of lol_tests
+side by side, the rest (e2e, canaries) through ctest; unset, every case is its own ctest process.
 
 The scoped gate, for the files you touched: the public-tree scan, clang-format on those files, the
 scripts stage when bin/ or scripts/ changed, and for C++: the debug build, clang-tidy on the touched
@@ -61,7 +67,11 @@ any other: red`;
 
 const SCRIPT = 'bin/check';
 
-function stagesFrom(only: string | undefined, skip: string | undefined): Stage[] {
+/** What the tsan stage runs, one ctest process per case (never sharded): every test tagged
+ * [concurrency] and the whole end-to-end suite. */
+export const TSAN_LABELS = 'concurrency|e2e';
+
+export function stagesFrom(only: string | undefined, skip: string | undefined): Stage[] {
   const parse = (text: string | undefined): Stage[] => {
     if (text === undefined) return [];
     return text.split(',').map((s) => {
@@ -75,7 +85,7 @@ function stagesFrom(only: string | undefined, skip: string | undefined): Stage[]
   return STAGES.filter((s) => chosen.includes(s) && !skipped.includes(s));
 }
 
-interface Ctx {
+export interface Ctx {
   readonly root: string;
   readonly run: Runner;
   readonly steps: Steps;
@@ -93,6 +103,7 @@ async function scriptsStage(c: Ctx): Promise<void> {
     cwd: c.root,
   });
   await c.steps.step('scripts tests', ['bun', 'test', 'scripts'], { cwd: c.root });
+  await depsStep(c);
   if (Bun.which('shellcheck') === null) {
     if (c.env['GITHUB_ACTIONS'] !== undefined) throw refuse(`${SCRIPT}: shellcheck missing in CI`);
     c.steps.note('shellcheck: not installed here (CI runs it)');
@@ -103,6 +114,46 @@ async function scriptsStage(c: Ctx): Promise<void> {
   await c.steps.step('shellcheck', ['shellcheck', '-x', ...shell], { cwd: c.root });
 }
 
+/** The module dependency rule of docs/idea/12-architecture.md over src/lol/'s includes. */
+async function depsStep(c: Ctx): Promise<void> {
+  await c.steps.step('dependency rule', ['bun', 'scripts/deps.ts'], { cwd: c.root });
+}
+
+const ctestJobs = (c: Ctx): string[] => ['-j', String(jobs(c.env, availableParallelism()))];
+
+/** The asan tests: one ctest entry per case, or with LOL_TEST_SHARDS=<n> the unit cases as n
+ * Catch2 shards and the rest through ctest (scripts/lib/shards.ts). */
+async function asanTests(c: Ctx): Promise<void> {
+  const n = shardCount(c.env['LOL_TEST_SHARDS']);
+  if (n === undefined) {
+    await c.steps.step('asan tests', ['ctest', '--preset', 'asan', ...ctestJobs(c)], {
+      cwd: c.root,
+      heavy: true,
+    });
+    return;
+  }
+  if (Number.isNaN(n))
+    throw usage(`${SCRIPT}: bad LOL_TEST_SHARDS=${c.env['LOL_TEST_SHARDS']} (want a count)`);
+  const shown = await c.run(['ctest', '--preset', 'asan', '--show-only=json-v1'], { cwd: c.root });
+  if (shown.code !== 0) throw red(`${SCRIPT}: ctest --show-only failed: ${shown.stderr.trim()}`);
+  const split = splitCtest(shown.stdout);
+  if (split.binary === undefined) throw red(`${SCRIPT}: ctest lists no ${UNIT_BINARY} case`);
+  const env = testPresetEnv(c.root, 'asan');
+  const shards = Math.min(n, split.unitCases);
+  await c.steps.step(
+    'asan unit tests',
+    ['bun', join(c.root, 'scripts/shard-run.ts'), String(shards), split.binary],
+    // No per-case ctest timeout here: a hung case ends the step instead.
+    { cwd: join(c.root, 'build', 'asan'), env, heavy: true, timeoutMs: 30 * 60_000 },
+  );
+  if (split.others.length > 0)
+    await c.steps.step(
+      'asan other tests',
+      ['ctest', '--preset', 'asan', ...ctestJobs(c), '-I', `0,0,0,${split.others.join(',')}`],
+      { cwd: c.root, heavy: true },
+    );
+}
+
 async function runTidy(c: Ctx, preset: string, files: readonly string[]): Promise<void> {
   await c.steps.step(`clang-tidy ${LLVM_MAJOR}`, ['bin/tidy', '--preset', preset, ...files], {
     cwd: c.root,
@@ -111,16 +162,10 @@ async function runTidy(c: Ctx, preset: string, files: readonly string[]): Promis
 }
 
 async function tidyFiles(c: Ctx, preset: string): Promise<string[]> {
-  const scopeEnv = c.env['LOL_TIDY'];
   const ref =
     c.env['GITHUB_REF'] ??
     `refs/heads/${(await c.git.out(['rev-parse', '--abbrev-ref', 'HEAD'])).trim()}`;
-  const scope =
-    scopeEnv === 'all' || scopeEnv === 'changed'
-      ? scopeEnv
-      : ref === 'refs/heads/main'
-        ? 'all'
-        : 'changed';
+  const scope = tidyScopeKind(c.env, ref);
   const base = await c.git.changeBase(c.env);
   const changed = base === undefined ? undefined : await c.git.changedFiles(base);
   const deleted = base === undefined ? [] : await c.git.deletedFiles(base);
@@ -131,7 +176,7 @@ async function tidyFiles(c: Ctx, preset: string): Promise<string[]> {
   return files.filter((f) => f !== 'src/boost_impl.cpp' && built.has(f));
 }
 
-async function full(c: Ctx, stages: readonly Stage[]): Promise<number> {
+export async function full(c: Ctx, stages: readonly Stage[]): Promise<number> {
   const shardText = c.env['LOL_TIDY_SHARD'] ?? '1/1';
   const shard = parseShard(shardText);
   if (shard === undefined)
@@ -171,7 +216,7 @@ async function full(c: Ctx, stages: readonly Stage[]): Promise<number> {
   if (has('asan') || has('tidy')) await configure(c.steps, c.root, 'asan', cxx, true);
   if (has('asan')) {
     await build(c.steps, c.root, 'asan');
-    await c.steps.step('asan tests', ['ctest', '--preset', 'asan'], { cwd: c.root, heavy: true });
+    await asanTests(c);
   }
   if (has('tidy')) {
     // Alone (a CI tidy leg), only the generated headers are needed, not the whole build.
@@ -187,7 +232,7 @@ async function full(c: Ctx, stages: readonly Stage[]): Promise<number> {
     await build(c.steps, c.root, 'tsan', ['lol_tests', 'lol_e2e_tests', 'lol_canary_race']);
     await c.steps.step(
       'tsan tests',
-      ['ctest', '--preset', 'tsan', '-L', 'concurrency|e2e', '--no-tests=error'],
+      ['ctest', '--preset', 'tsan', ...ctestJobs(c), '-L', TSAN_LABELS, '--no-tests=error'],
       {
         cwd: c.root,
         heavy: true,
@@ -208,7 +253,7 @@ async function full(c: Ctx, stages: readonly Stage[]): Promise<number> {
   return EXIT.ok;
 }
 
-async function scoped(c: Ctx, paths: readonly string[]): Promise<number> {
+export async function scoped(c: Ctx, paths: readonly string[]): Promise<number> {
   const rel = paths.map((p) => relative(c.root, resolve(p)));
   const cpp = rel.filter((p) => /\.[ch]pp$/.test(p) && existsSync(join(c.root, p)));
   const modules = [...new Set(rel.flatMap((p) => moduleOf(p) ?? []))].sort();
@@ -220,6 +265,7 @@ async function scoped(c: Ctx, paths: readonly string[]): Promise<number> {
     });
   }
   if (rel.some(isTooling)) await scriptsStage(c);
+  else if (rel.some((p) => p.startsWith('src/lol/'))) await depsStep(c);
   let linted = 0;
   // Prompts and skills are compiled in (generated/lol/embedded.hpp): any test may read them.
   const embedded = rel.some((p) => /^(prompts|skills)\//.test(p));
@@ -229,7 +275,13 @@ async function scoped(c: Ctx, paths: readonly string[]): Promise<number> {
     const cxx = await needCxx(c.run, SCRIPT, c.env);
     await c.steps.markCcache();
     await configure(c.steps, c.root, 'debug', cxx);
-    await build(c.steps, c.root, 'debug');
+    // Only what is graded: the module tests live in lol_tests; prompts/skills run every fast test.
+    await build(
+      c.steps,
+      c.root,
+      'debug',
+      targetsFor(embedded ? ['-LE', 'slow|e2e'] : ['-L'], false) ?? [],
+    );
     const built = compiledFiles(c.root, 'debug');
     if (built.size === 0)
       throw refuse(
@@ -254,10 +306,14 @@ async function scoped(c: Ctx, paths: readonly string[]): Promise<number> {
     modules.sort();
     if (modules.length > 0 || embedded) {
       const select = embedded ? ['-LE', 'slow|e2e'] : ['-L', `^(${modules.join('|')})$`];
-      await c.steps.step('tests', ['ctest', '--preset', 'debug', ...select, '--no-tests=ignore'], {
-        cwd: c.root,
-        heavy: true,
-      });
+      await c.steps.step(
+        'tests',
+        ['ctest', '--preset', 'debug', ...ctestJobs(c), ...select, '--no-tests=ignore'],
+        {
+          cwd: c.root,
+          heavy: true,
+        },
+      );
     }
   }
   await c.steps.summary(

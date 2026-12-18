@@ -1,15 +1,21 @@
 #include "lol/tools/fs.hpp"
 #include "lol/tools/state.hpp"
 
+#include "support/process_state.hpp"
 #include "support/tools_fakes.hpp"
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <format>
+#include <optional>
 #include <thread>
+#include <utility>
 
 using namespace lol::tools;
 
@@ -30,13 +36,146 @@ TEST_CASE("check_fresh: unread, changed on disk, then fresh", "[tools][state]") 
     CHECK(fs.check_fresh(p));
 }
 
-TEST_CASE("file state is bounded", "[tools][state]") {
+TEST_CASE("file state is an LRU: past the bound the least recently recorded path goes",
+          "[tools][state]") {
     FileState fs;
-    for (std::size_t i = 0; i <= FileState::kMaxEntries; ++i) {
-        fs.record(std::filesystem::path("/x") / std::to_string(i), "c", FileOp::read);
+    for (std::size_t i = 0; i < FileState::kMaxEntries; ++i) {
+        fs.record(std::filesystem::path("/x") / std::to_string(i), 1, std::nullopt, FileOp::read);
     }
-    CHECK_FALSE(fs.seen("/x/0"));
-    CHECK(fs.seen(std::filesystem::path("/x") / std::to_string(FileState::kMaxEntries)));
+    // /x/0 is used again, so /x/1 is now the oldest.
+    fs.record("/x/0", 1, std::nullopt, FileOp::read);
+    fs.record("/x/new", 1, std::nullopt, FileOp::read);
+    CHECK(fs.size() == FileState::kMaxEntries);
+    CHECK(fs.seen("/x/0"));
+    CHECK_FALSE(fs.seen("/x/1"));
+    CHECK(fs.seen("/x/new"));
+    fs.forget("/x/new");
+    CHECK_FALSE(fs.seen("/x/new"));
+}
+
+TEST_CASE("hash_bytes is XXH64 and streams to the same digest at any split", "[tools][state]") {
+    CHECK(hash_bytes("") == 0xEF46DB3751D8E999ULL);
+    CHECK(hash_bytes("abc") == 0x44BC2CF5AD770999ULL);
+    std::string text;
+    for (int i = 0; i < 300; ++i) {
+        text += static_cast<char>('a' + (i * 7) % 26);
+    }
+    const auto whole = hash_bytes(text);
+    for (std::size_t cut : {0UZ, 1UZ, 7UZ, 31UZ, 32UZ, 33UZ, 100UZ, 299UZ, 300UZ}) {
+        Hasher h;
+        h.update(std::string_view(text).substr(0, cut));
+        h.update(std::string_view(text).substr(cut));
+        CHECK(h.digest() == whole);
+    }
+    CHECK(hash_bytes(text.substr(1)) != whole);
+}
+
+namespace {
+
+// The fake clock of these tests: every mtime is set by hand, far enough in the past that a stamp
+// is never racy unless a test makes it so.
+void set_mtime(const std::filesystem::path& p, std::int64_t seconds) {
+    const std::array<timespec, 2> times{timespec{.tv_sec = seconds, .tv_nsec = 0},
+                                        timespec{.tv_sec = seconds, .tv_nsec = 0}};
+    REQUIRE(::utimensat(AT_FDCWD, p.c_str(), times.data(), 0) == 0);
+}
+
+constexpr std::int64_t kLongAgo = 1'700'000'000;
+
+} // namespace
+
+TEST_CASE("note_disk_changes: one reminder per changed path, said once", "[tools][state]") {
+    lol::test::TempDir dir;
+    AgentState agent;
+    const auto a = put(dir, "a.txt", "one\n");
+    const auto b = put(dir, "b.txt", "same\n");
+    set_mtime(a, kLongAgo);
+    set_mtime(b, kLongAgo);
+    agent.files.record(a, "one\n", FileOp::read);
+    agent.files.record(b, "same\n", FileOp::write);
+
+    note_disk_changes(agent);
+    CHECK(agent.reminders->empty());
+
+    put(dir, "a.txt", "two\n");
+    set_mtime(a, kLongAgo + 10);
+    note_disk_changes(agent);
+    const auto said = agent.reminders->drain();
+    REQUIRE(said.size() == 1);
+    CHECK(said[0].find(a.string() + " changed on disk since you read it") != std::string::npos);
+    CHECK(said[0].find("the user, another agent or a command") != std::string::npos);
+
+    note_disk_changes(agent); // the same change is not said twice
+    CHECK(agent.reminders->empty());
+    CHECK_FALSE(agent.files.check_fresh(a)); // and the edit guard still holds
+
+    std::filesystem::remove(b);
+    note_disk_changes(agent);
+    const auto gone = agent.reminders->drain();
+    REQUIRE(gone.size() == 1);
+    CHECK(gone[0].find(b.string() + " was deleted since you wrote it") != std::string::npos);
+}
+
+TEST_CASE("note_disk_changes: stat first, the bytes are hashed only when size or mtime moved",
+          "[tools][state]") {
+    lol::test::TempDir dir;
+    AgentState agent;
+    const auto a = put(dir, "a.txt", "one\n");
+    set_mtime(a, kLongAgo);
+    agent.files.record(a, "one\n", FileOp::read);
+    // Same size, same mtime: stat says nothing moved, so nothing is read or said.
+    put(dir, "a.txt", "six\n");
+    set_mtime(a, kLongAgo);
+    note_disk_changes(agent);
+    CHECK(agent.reminders->empty());
+    // The mtime moves: now it is hashed and said.
+    set_mtime(a, kLongAgo + 1);
+    note_disk_changes(agent);
+    CHECK(agent.reminders->drain().size() == 1);
+}
+
+TEST_CASE("note_disk_changes: a stamp taken within the clock tick of its mtime is hashed anyway",
+          "[tools][state]") {
+    lol::test::TempDir dir;
+    AgentState agent;
+    const auto a = put(dir, "a.txt", "one\n");
+    agent.files.record(a, "one\n", FileOp::read); // just written: racy
+    put(dir, "a.txt", "two\n");                   // same size, maybe the same mtime tick
+    note_disk_changes(agent);
+    CHECK(agent.reminders->drain().size() == 1);
+}
+
+TEST_CASE("note_disk_changes: names the lol agent that wrote the file", "[tools][state]") {
+    lol::test::TempDir dir;
+    AgentState agent;
+    const auto a = put(dir, "a.txt", "one\n");
+    set_mtime(a, kLongAgo);
+    agent.files.record(a, "one\n", FileOp::read);
+    put(dir, "a.txt", "two!\n");
+    note_writer(a, "reviewer-2", lol::test::must(stamp_of(a)));
+    note_disk_changes(agent);
+    const auto said = agent.reminders->drain();
+    REQUIRE(said.size() == 1);
+    CHECK(said[0].find("(by agent reviewer-2)") != std::string::npos);
+    // A later write by someone else unnames it.
+    put(dir, "a.txt", "three\n");
+    set_mtime(a, kLongAgo + 5);
+    CHECK_FALSE(writer_of(a, lol::test::must(stamp_of(a))));
+}
+
+TEST_CASE("note_disk_changes: past 20 changed paths the rest are one reminder", "[tools][state]") {
+    lol::test::TempDir dir;
+    AgentState agent;
+    for (int i = 0; i < 25; ++i) {
+        const auto p = put(dir, std::format("f{}.txt", i), "a\n");
+        set_mtime(p, kLongAgo);
+        agent.files.record(p, "a\n", FileOp::read);
+        put(dir, std::format("f{}.txt", i), "bb\n");
+    }
+    note_disk_changes(agent);
+    const auto said = agent.reminders->drain();
+    REQUIRE(said.size() == 21);
+    CHECK(said.back().starts_with("5 more files you read or wrote changed on disk"));
 }
 
 TEST_CASE("reminders drain once and wake on push", "[tools][state]") {
@@ -81,9 +220,9 @@ TEST_CASE("write_private is 0600, over a file that was open too", "[tools][fs]")
     const auto p = put(dir, "old.txt", "old");
     REQUIRE(::chmod(p.c_str(), 0644) == 0);
     for (const auto& file : {p, dir / "new.txt"}) {
-        const auto umask = ::umask(0600); // takes the owner's bits away
+        std::optional<lol::test::ScopedUmask> mask(std::in_place, 0600); // no owner bits
         const auto wrote = write_private(file, "secret");
-        ::umask(umask);
+        mask.reset();
         REQUIRE(wrote);
         CHECK(slurp(dir, file.filename().string()) == "secret");
         struct stat st{};

@@ -1,0 +1,71 @@
+#pragma once
+
+// The git queries the search tools share (contracts § 3 grep, glob): what git tracks among the
+// prunable names, and the file list the symbol index is keyed by. Each runs one short git process
+// through run_command. Outside a repo (or without git) each says so with nullopt (or nullptr), and
+// the caller falls back to the walk's own rules; any other failure (a timeout, a broken repo, a
+// list too big to hold) is an error the caller reports, never taken for "not a repo".
+
+#include "lol/tools/tool.hpp"
+#include "lol/tools/walk.hpp"
+
+#include <boost/asio/awaitable.hpp>
+
+#include <expected>
+#include <filesystem>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace lol::tools::gitq {
+
+// `git ls-files -z` over the prunable pathspecs → the tracked prunable dirs and files, relative
+// to the directory git ran in. Sorted, unique.
+[[nodiscard]] search::Tracked parse_tracked(std::string_view ls_files_z);
+
+// `git check-attr -z linguist-generated linguist-vendored` → the paths either attribute marks.
+[[nodiscard]] std::vector<std::string> parse_generated(std::string_view check_attr_z);
+
+// What git tracks under `root` among the prunable names, minus what .gitattributes marks
+// linguist-generated or linguist-vendored. nullptr outside a repo.
+[[nodiscard]] boost::asio::awaitable<
+    std::expected<std::shared_ptr<const search::Tracked>, std::string>>
+tracked_prunables(std::filesystem::path root, const Ctx& ctx);
+
+// One tracked file of `git ls-files -s -z`: its blob id and its path from the repo root.
+struct IndexedFile {
+    std::string oid;
+    std::string path;
+};
+
+[[nodiscard]] std::vector<IndexedFile> parse_ls_files_stage(std::string_view ls_files_s_z);
+
+// `git status --porcelain=v1 -z --untracked-files=all`: tracked paths whose working tree differs
+// from the index (`modified`, read from disk), paths gone from disk (`deleted`) and untracked
+// ones. Renames staged in the index name their new path as modified.
+struct WorkingChanges {
+    std::vector<std::string> modified;
+    std::vector<std::string> deleted;
+    std::vector<std::string> untracked;
+};
+
+[[nodiscard]] WorkingChanges parse_status(std::string_view porcelain_z);
+
+// Both of the above at the repo root (paths from the root). nullopt outside a repo.
+struct RepoFiles {
+    std::vector<IndexedFile> indexed;
+    WorkingChanges changes;
+};
+
+[[nodiscard]] boost::asio::awaitable<std::expected<std::optional<RepoFiles>, std::string>>
+repo_files(std::filesystem::path repo_root, const Ctx& ctx);
+
+// The work tree that holds `dir` (`git rev-parse --show-toplevel`): a linked worktree's own root,
+// not the main checkout's. nullopt outside a repo.
+[[nodiscard]] boost::asio::awaitable<
+    std::expected<std::optional<std::filesystem::path>, std::string>>
+toplevel(std::filesystem::path dir, const Ctx& ctx);
+
+} // namespace lol::tools::gitq

@@ -4,6 +4,8 @@
 #include "lol/tools/state.hpp"
 
 #include <boost/asio/error.hpp>
+#include <boost/json/serialize.hpp>
+#include <boost/json/string.hpp>
 #include <boost/system/system_error.hpp>
 
 #include <algorithm>
@@ -44,6 +46,12 @@ spill_text(const std::filesystem::path& dir, std::string_view id, std::string_vi
     return path;
 }
 
+std::string page_call(const std::filesystem::path& file, std::size_t from_line) {
+    return std::format(R"(read {{"path": {}, "offset": {}}})",
+                       boost::json::serialize(boost::json::string(file.string())),
+                       from_line);
+}
+
 namespace {
 
 std::size_t count_lines(std::string_view s) {
@@ -58,7 +66,11 @@ bool bound(ToolResult& r, Ctx& ctx, std::size_t cap) {
     const auto id = ctx.call_id.empty() ? std::string("call") : ctx.call_id;
     auto saved = spill_text(ctx.scratch_dir / "out", id, r.content);
     if (!saved) {
-        const auto note = std::format("\n[output cut; saving it failed: {}]", saved.error());
+        const auto note = std::format(
+            "\n[output cut to fit, of {} bytes; saving it failed: {}. Narrow the call (a "
+            "path, a filter, `| head -n 200`) to see what was cut]",
+            r.content.size(),
+            saved.error());
         if (note.size() >= cap) {
             r.content = note.substr(0, cap);
             return false;
@@ -70,17 +82,25 @@ bool bound(ToolResult& r, Ctx& ctx, std::size_t cap) {
     // How a command ended stays in sight.
     const auto exit = r.content.starts_with("exit=") ? r.content.substr(0, r.content.find('\n') + 1)
                                                      : std::string{};
-    r.content = std::format("{}[left out: {} lines, saved to {}; page it with read/grep]",
+    r.content = std::format("{}[left out: {} lines, saved to {}; next: {}, or grep {{\"pattern\": "
+                            "\"…\", \"path\": {}}}]",
                             exit,
                             count_lines(r.content),
-                            saved->string());
+                            saved->string(),
+                            page_call(*saved, 1),
+                            boost::json::serialize(boost::json::string(saved->string())));
     return true;
 }
 
 } // namespace
 
 boost::asio::awaitable<ToolResult>
-LocalExecutor::call(std::string_view name, const boost::json::value& args, Ctx& ctx) {
+Executor::call(std::string_view name, const boost::json::value& args, Ctx& ctx) {
+    co_return (co_await dispatch(name, args, ctx)).result;
+}
+
+boost::asio::awaitable<Dispatched>
+LocalExecutor::dispatch(std::string_view name, const boost::json::value& args, Ctx& ctx) {
     // Owned copies: the registry may change (an MCP server coming or going) while this call is
     // suspended, so nothing below may point into it.
     std::string tool_name(name);
@@ -104,7 +124,7 @@ LocalExecutor::call(std::string_view name, const boost::json::value& args, Ctx& 
     }
     if (!run) {
         r.content += ctx.agent.reminders->drain_block();
-        co_return r;
+        co_return Dispatched{std::move(r), std::move(tool_name)};
     }
     try {
         r = co_await run(run_args, ctx);
@@ -116,9 +136,10 @@ LocalExecutor::call(std::string_view name, const boost::json::value& args, Ctx& 
         r = fail(std::format("{} failed: {}", tool_name, e.what()));
     }
     // Spilled once at most: a pointer is never spilled over the output it points to.
+    const auto whole = r.content.size();
     bool pointer = false;
-    if (r.content.size() > kResultCapBytes) {
-        pointer = bound(r, ctx, kResultCapBytes);
+    if (const auto cap = result_cap_bytes(ctx.context_window); r.content.size() > cap) {
+        pointer = bound(r, ctx, cap);
     }
     // Whatever is returned is reserved against the step: what does not fit is spilled, or, when
     // the spill fails, cut to what is left of the step (note included).
@@ -134,8 +155,15 @@ LocalExecutor::call(std::string_view name, const boost::json::value& args, Ctx& 
             r.content.resize(granted);
         }
     }
+    if (pointer || r.content.size() < whole) {
+        // Not shown whole: what the tool recorded as read was not read (an edit reads it first).
+        for (const auto& path : r.forget_on_spill) {
+            ctx.agent.files.forget(path);
+        }
+        r.forget_on_spill.clear();
+    }
     r.content += ctx.agent.reminders->drain_block();
-    co_return r;
+    co_return Dispatched{std::move(r), std::move(tool_name)};
 }
 
 } // namespace lol::tools

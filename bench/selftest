@@ -20,7 +20,7 @@ wrapper() { printf '#!/bin/sh\n%s exec "%s" "%s" "$@"\n' "$2" "$python" "$fake" 
 wrapper plain ""
 "$bench_harness" run --lol "$tmp/plain" --runs 3 --out "$tmp/results.json" 2>"$tmp/run.log" ||
   { cat "$tmp/run.log" >&2; fail "harness run against fake_lol"; }
-for m in startup_ms binary_mb idle_rss_mb stream_rss_mb first_token_ms first_token_repo_ms; do
+for m in startup_ms startup_rss_mb binary_mb idle_rss_mb stream_rss_mb first_token_ms first_token_repo_ms; do
   grep -q "\"$m\": [0-9]" "$tmp/results.json" || fail "results miss $m"
 done
 
@@ -46,6 +46,30 @@ echo '{}' >"$tmp/empty.json"
 expect 1 "no baseline, could not compare" "$tmp/empty.json" "$tmp/budgets.json"
 echo '{"startup_ms":{"budget":0.001}}' >"$tmp/tight.json"
 expect 1 "over budget" "$tmp/results.json" "$tmp/tight.json"
+# Over budget and regressed: both are reported, the regression check is never skipped.
+expect 1 "FAIL: over budget; regressed > 20%" "$tmp/half.json" "$tmp/tight.json"
+# A metric reported but not graded (bench/run.sh: a glibc build's size) passes either way.
+expect_extra() { local want=$1 pattern=$2 got=0; shift 2
+  "$bench_harness" compare --results "$tmp/results.json" "$@" >"$tmp/compare.log" 2>&1 || got=$?
+  [[ $got == "$want" ]] || { cat "$tmp/compare.log" >&2; fail "compare $* exited $got, want $want"; }
+  grep -q "$pattern" "$tmp/compare.log" || { cat "$tmp/compare.log" >&2; fail "compare lacks '$pattern'"; }
+}
+expect_extra 0 "glibc, not graded" --baseline "$tmp/half.json" --budgets "$tmp/tight.json" \
+  --ungraded "startup_ms:glibc"
+# Over budget but named with a number in a ## Limits section: a known limit, not red; a regression
+# still is, and a name without a number, or outside the section, is not a known limit.
+# shellcheck disable=SC2016 # literal backticks: markdown
+printf '# x\n## Limits\n- `startup_ms` is 9 ms on a busy box.\n## Next\n' >"$tmp/limits.md"
+expect_extra 0 "a known limit" --baseline "$tmp/results.json" --budgets "$tmp/tight.json" \
+  --limits "$tmp/limits.md"
+expect_extra 1 "FAIL: regressed > 20%; over budget, a known limit" --baseline "$tmp/half.json" \
+  --budgets "$tmp/tight.json" --limits "$tmp/limits.md"
+# shellcheck disable=SC2016 # literal backticks: markdown
+printf '## Limits\n- `startup_ms` is slow.\n## Next\n- `startup_ms` is 9 ms.\n' >"$tmp/vague.md"
+expect_extra 1 "FAIL: over budget" --baseline "$tmp/results.json" --budgets "$tmp/tight.json" \
+  --limits "$tmp/vague.md"
+expect_extra 1 "no limits file" --baseline "$tmp/results.json" --budgets "$tmp/tight.json" \
+  --limits "$tmp/missing.md"
 expect 1 "unreadable or empty" "$tmp" "$tmp/budgets.json"  # a directory
 expect 1 "nothing compared is never green" "$tmp/results.json" "$tmp/empty.json"
 echo '{"stream_rss_mb":{"budget":100000},"never_measured":{"budget":1}}' >"$tmp/extra.json"

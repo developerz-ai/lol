@@ -7,6 +7,11 @@
 #                                                  paid, on OPENROUTER_API_KEY: the owner's call
 #                                                  (--billing ledger when others spend from that key)
 #   evals/run.sh report <results.jsonl>… --out evals/results/<date>.md
+#   evals/run.sh budget                            what each eval pool has left (results/budget.jsonl)
+#   heavy evals/run.sh run <lol|claude> --tasks @evals/m7.txt --budget m7 --billing openrouter --model <m>
+#                                                  M7: lol against Claude Code, same setup (evals/m7.md)
+#   heavy evals/run.sh run lol --tasks 41-big-rename,… --budget big --forge-owner <org> …
+#                                                  the big-task track: scratch GitHub repos, PRs graded
 #   evals/run.sh tools --dry-run                   cases match the real surface; scorer discriminates
 #   evals/run.sh tools --model <ref> --max-cost 1  paid: first-call accuracy over OpenRouter
 # Judge suite (evals/judge.py): does lol's judge accept right answers and reject false claims?

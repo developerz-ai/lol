@@ -392,8 +392,12 @@ std::expected<void, Error> check_endpoint(const Endpoint& endpoint) {
               .provider = endpoint.name});
 }
 
-std::vector<net::Header> auth_headers(Dialect dialect, std::string_view key) {
+std::vector<net::Header> auth_headers(Dialect dialect, std::string_view key, bool bearer) {
     if (dialect == Dialect::anthropic) {
+        if (bearer) {
+            return {{"authorization", "Bearer " + std::string{key}},
+                    {"anthropic-version", "2023-06-01"}};
+        }
         return {{"x-api-key", std::string{key}}, {"anthropic-version", "2023-06-01"}};
     }
     return {{"authorization", "Bearer " + std::string{key}}};

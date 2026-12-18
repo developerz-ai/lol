@@ -1,11 +1,13 @@
 // The tool surface (contracts § 3c, decision 009): the exact tool block every model step re-sends
 // is measured here and held under a budget, its shape rules are checked, and the committed
-// inventory (docs/tool-inventory.md) is kept equal to the registry.
-
+// inventory (docs/tool-inventory.md) is kept equal to the registry. The registry's budget is the
+// tools layer's; the whole block, with the agent layer's task, send, done_when, set_models and
+// ask, has a budget of its own: that is what the main agent of a REPL run pays on every step.
 #include "lol/tools/builtin.hpp"
 #include "lol/tools/mcp/gateway.hpp"
 #include "lol/tools/mcp/manager.hpp"
 
+#include "support/agent_surface.hpp"
 #include "support/tools_fakes.hpp"
 #include "support/tools_mcp_fakes.hpp"
 
@@ -27,6 +29,13 @@ using namespace lol::tools;
 namespace json = boost::json;
 
 namespace {
+
+// The whole block the main agent of a REPL run sends: the registry with forge on, the MCP gateway,
+// task, send, done_when, set_models and ask. Measured 2026-12-18: 11,257 bytes (~2,815 tokens)
+// over 18 tools, the registry's 7,948 of them. Raise these only in a reviewed diff that says what
+// the bytes buy.
+constexpr std::size_t kWholeBlockBudgetBytes = 11'400;
+constexpr std::size_t kWholeBlockCountBudget = 18;
 
 // Each tool's effect: all-read or all-write (a tool never mixes them). The exception is mcp: its
 // `call` runs whatever the server's tool does, in the read-only tier readOnlyHint tools only.
@@ -134,8 +143,9 @@ std::string render_inventory(const Registry& registry) {
         "[decision 009](decisions/009-few-parameterized-tools.md)): the main agent's built-ins "
         "with forge on, plus the MCP gateway, whose size never depends on what is connected and "
         "which is offered only with a server configured. The "
-        "agent layer adds `task`, `send`, `done_when` and `set_models`, which are not counted "
-        "here: `evals/tool-selection/surface.json` has the whole list.\n\n"
+        "agent layer adds `task`, `send`, `done_when`, `set_models` and, in the REPL, `ask`: "
+        "they are not in this table, but the whole block, theirs included, has a budget of its "
+        "own in the same test, and `evals/tool-selection/surface.json` has every definition.\n\n"
         "| Tool | Effect | Actions | Params | Bytes |\n|---|---|---|---|---|\n";
     for (const auto& d : registry.definitions()) {
         const auto& def = d.as_object();
@@ -158,6 +168,29 @@ std::string render_inventory(const Registry& registry) {
 }
 
 } // namespace
+
+TEST_CASE("tool_surface: the whole block, agent layer included, stays under its budgets",
+          "[tools][surface]") {
+    Surface s(Tier::main);
+    lol::agent::test::SurfaceRig rig;
+    json::array block = s.registry.definitions();
+    for (auto& tool : lol::agent::test::agent_layer_tools(rig, s.io.get_executor(), true)) {
+        block.push_back(std::move(tool));
+    }
+    std::set<std::string> names;
+    for (const auto& d : block) {
+        names.emplace(d.as_object().at("name").as_string());
+    }
+    for (const auto* name : {"task", "send", "done_when", "set_models", "ask"}) {
+        INFO(name);
+        CHECK(names.contains(name));
+    }
+    const auto bytes = json::serialize(block).size();
+    INFO("whole tool block: " << bytes << " bytes (~" << (bytes + 3) / 4 << " tokens), "
+                              << block.size() << " tools");
+    CHECK(bytes <= kWholeBlockBudgetBytes);
+    CHECK(block.size() <= kWholeBlockCountBudget);
+}
 
 TEST_CASE("tool_surface: the tool block stays under its byte and count budgets",
           "[tools][surface]") {

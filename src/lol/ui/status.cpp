@@ -181,6 +181,26 @@ std::string status_line(const RunView& run, std::size_t width, const Style& styl
     return line;
 }
 
+std::string idle_line(const RunView& run, std::size_t width, const Style& style) {
+    // The model reads first; what was spent is secondary, so dim.
+    const auto dim = [&style](std::string text) {
+        return text.empty() ? text : style.paint(Tone::dim, text);
+    };
+    std::vector<Field> fields;
+    add(fields, models_text(run.models), 1);
+    add(fields, dim(tokens_text(run)), 0);
+    add(fields, dim(cost_text(run.cost, false)), 2);
+    if (!run.resumes_at.empty() || !run.waits_for.empty()) {
+        add(fields, style.paint(Tone::yellow, fuel_text(run)), 0);
+    }
+    drop_to_fit(fields, width > 1 ? width - 1 : 0);
+    auto line = " " + join(fields, style);
+    if (text::width(line) > width) {
+        return text::truncate(text::strip_ansi(line), width);
+    }
+    return line;
+}
+
 std::string flight_map(const RunView& run, std::size_t width, const Style& style) {
     if (run.stages.empty()) {
         return {};

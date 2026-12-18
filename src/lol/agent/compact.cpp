@@ -1,13 +1,20 @@
 #include "lol/agent/compact.hpp"
 
+#include "lol/agent/commands.hpp"
 #include "lol/agent/history.hpp"
 #include "lol/tools/todo_list.hpp"
 
+#include <boost/json/serialize.hpp>
+
 #include <algorithm>
+#include <cctype>
 #include <charconv>
+#include <deque>
 #include <format>
 #include <map>
+#include <memory_resource>
 #include <ranges>
+#include <unordered_map>
 
 namespace lol::agent {
 
@@ -57,18 +64,60 @@ void cut_to(provider::Message& m, std::int64_t budget) {
     }
 }
 
-// The newest part of `msgs` (history only, no compact prompt) that fits `budget` tokens, starting
-// at a boundary, with a note in front saying what was left out. When not even the last message
-// fits, it is cut down rather than sent whole.
+// Every message as text, for a part sent out of its context (no tool call without its result).
+std::string flat_text(const provider::Message& m) {
+    std::string out;
+    for (const auto& part : m.parts) {
+        if (const auto* t = std::get_if<provider::Text>(&part)) {
+            out += t->text;
+        } else if (const auto* c = std::get_if<provider::ToolCall>(&part)) {
+            out += std::format("[call {} {}]", c->name, boost::json::serialize(c->args));
+        } else if (const auto* r = std::get_if<provider::ToolResult>(&part)) {
+            out += r->content;
+        } else {
+            continue;
+        }
+        out += '\n';
+    }
+    return out;
+}
+
+// A user message in front of `msgs`: the text is folded into the first one when that is a user
+// message, since two user turns in a row are not allowed everywhere.
+void lead_with(std::vector<provider::Message>& msgs, std::string text) {
+    if (!msgs.empty() && msgs.front().role == provider::Role::user &&
+        !is_tool_result_turn(msgs.front())) {
+        msgs.front().parts.insert(msgs.front().parts.begin(),
+                                  provider::Part{provider::Text{std::move(text) + "\n\n"}});
+        return;
+    }
+    msgs.insert(msgs.begin(), user_message(std::move(text)));
+}
+
+// What fits `budget` tokens of `msgs` (history only, no compact prompt): message 0, the summary of
+// the compactions before, always; then the newest part that fits, starting at a boundary, with a
+// note saying how much of the middle was left out. When not even the last message fits, it is cut
+// down rather than sent whole.
 std::vector<provider::Message> fit_input(std::vector<provider::Message> msgs, std::int64_t budget) {
     if (budget <= 0 || msgs.empty() || bytes_tokens(msgs) <= budget) {
         return msgs;
     }
     constexpr std::int64_t kNoteTokens = 64;
-    const auto room = std::max<std::int64_t>(budget - kNoteTokens, 0);
+    auto room = std::max<std::int64_t>(budget - kNoteTokens, 0);
+    // The first message, as text, at most a third of the room: the summary that came before.
+    std::string first;
+    if (msgs.size() > 1) {
+        first = flat_text(msgs.front());
+        const auto share = static_cast<std::size_t>(room / 3) * 4;
+        if (first.size() > share) {
+            first = std::string(utf8_prefix(first, share)) +
+                    "\n[… cut to fit the compact model's input]";
+        }
+        room -= bytes_to_tokens(first.size());
+    }
     std::optional<std::size_t> start;
     std::int64_t used = 0;
-    for (std::size_t i = msgs.size(); i-- > 0;) {
+    for (std::size_t i = msgs.size(); i-- > 1;) {
         used += bytes_to_tokens(wire_bytes(msgs[i]));
         if (used > room) {
             break;
@@ -92,23 +141,86 @@ std::vector<provider::Message> fit_input(std::vector<provider::Message> msgs, st
         }
         cut_to(msgs.back(), room);
     }
-    std::vector<provider::Message> out;
-    out.push_back(user_message(std::format(
-        "[{} earlier messages are left out: they do not fit the compact model's input. Summarise "
-        "what follows; the goal and done-when are pinned separately.]",
-        *start)));
-    auto first = *start;
-    if (msgs[first].role == provider::Role::user) {
-        // Two user turns in a row are not allowed everywhere: fold the note into the first.
-        out.back().parts.insert(out.back().parts.end(),
-                                std::make_move_iterator(msgs[first].parts.begin()),
-                                std::make_move_iterator(msgs[first].parts.end()));
-        ++first;
-    }
-    out.insert(out.end(),
-               std::make_move_iterator(msgs.begin() + static_cast<std::ptrdiff_t>(first)),
-               std::make_move_iterator(msgs.end()));
+    std::vector<provider::Message> out(
+        std::make_move_iterator(msgs.begin() + static_cast<std::ptrdiff_t>(*start)),
+        std::make_move_iterator(msgs.end()));
+    const auto left_out = *start - (first.empty() ? 0 : 1);
+    std::string note =
+        first.empty()
+            ? std::format("[{} earlier messages are left out: they do not fit the compact model's "
+                          "input. Summarise what follows; the goal and done-when are pinned "
+                          "separately.]",
+                          left_out)
+            : std::format("[The session's first message follows, then {} earlier messages are "
+                          "left out: they do not fit the compact model's input. Summarise all "
+                          "that is shown; the goal and done-when are pinned separately.]\n\n{}",
+                          left_out,
+                          first);
+    lead_with(out, std::move(note));
     return out;
+}
+
+// Consecutive parts of `msgs`, each at most `room` tokens where a part can be, cut only where a
+// request may start (a tool call stays with its result). A single exchange larger than `room`
+// is a part of its own, cut later by fit_input.
+std::vector<std::vector<provider::Message>> split_parts(std::vector<provider::Message> msgs,
+                                                        std::int64_t room) {
+    std::vector<std::vector<provider::Message>> parts;
+    std::vector<provider::Message> unit;
+    std::int64_t unit_tokens = 0;
+    std::int64_t part_tokens = 0;
+    auto close_unit = [&] {
+        if (unit.empty()) {
+            return;
+        }
+        if (parts.empty() || part_tokens + unit_tokens > room) {
+            parts.emplace_back();
+            part_tokens = 0;
+        }
+        for (auto& m : unit) {
+            parts.back().push_back(std::move(m));
+        }
+        part_tokens += unit_tokens;
+        unit.clear();
+        unit_tokens = 0;
+    };
+    for (auto& m : msgs) {
+        if (tail_boundary(m)) {
+            close_unit();
+        }
+        unit_tokens += bytes_to_tokens(wire_bytes(m));
+        unit.push_back(std::move(m));
+    }
+    close_unit();
+    return parts;
+}
+
+// summary + pins first, then the kept tail from `tail` on (usage readings dropped), never ending
+// on the assistant.
+void rebuild(std::vector<provider::Message>& history, std::string head, std::size_t tail) {
+    std::vector<provider::Message> next;
+    next.push_back(user_message(std::move(head)));
+    if (tail == history.size() || history[tail].role != provider::Role::assistant) {
+        provider::Message ack;
+        ack.role = provider::Role::assistant;
+        ack.parts.emplace_back(provider::Text{"Understood; continuing from the summary."});
+        next.push_back(std::move(ack));
+    }
+    const auto kept = next.size();
+    for (auto i = tail; i < history.size(); ++i) {
+        next.push_back(std::move(history[i]));
+    }
+    forget_usage(std::span(next).subspan(kept));
+    if (next.back().role == provider::Role::assistant) {
+        next.push_back(user_message("Continue from the summary."));
+    }
+    history = std::move(next);
+}
+
+// `path` of a read/edit/write call, as written (`file_path` is how some models name it).
+std::string path_of(const provider::ToolCall& call) {
+    auto path = string_arg(call, "path");
+    return path.empty() ? string_arg(call, "file_path") : path;
 }
 
 } // namespace
@@ -154,10 +266,10 @@ compact_threshold(const CompactPolicy& policy, std::int64_t window, std::int64_t
     case CompactPolicy::Mode::automatic:
         break;
     }
-    if (window > kLongWindow) {
-        return window * 70 / 100; // long windows get slow and blurry past 70 %
+    if (window > kBigWindow) {
+        return static_cast<std::int64_t>(static_cast<double>(window) * kBigWindowRatio);
     }
-    // Only at the limit: the next request plus its output plus a 5 % margin would not fit.
+    // Only when full: the next request plus its output plus a 5 % margin would not fit.
     return window - max_output - window * 5 / 100;
 }
 
@@ -216,6 +328,132 @@ std::size_t elide_old_tool_output(std::vector<provider::Message>& history, std::
     return elided;
 }
 
+namespace {
+
+bool same_word(std::string_view a, std::string_view b) {
+    return std::ranges::equal(
+        a, b, [](unsigned char x, unsigned char y) { return std::tolower(x) == std::tolower(y); });
+}
+
+constexpr std::string_view kSupersededHead = "[superseded: a later read of ";
+constexpr std::string_view kSupersededTail = " shows it]";
+constexpr std::string_view kDroppedHead = "[dropped: ";
+constexpr std::string_view kDroppedTail = " was edited after this read; read it again if needed]";
+
+} // namespace
+
+std::int64_t elide_superseded_reads(std::vector<provider::Message>& history,
+                                    std::int64_t min_tokens,
+                                    std::pmr::memory_resource& arena) {
+    enum class Kind : std::uint8_t { read, change };
+
+    struct Call {
+        Kind kind;
+        std::pmr::string path; // lexically normal
+        std::pmr::string key;  // path + the args: the same range of the same file
+    };
+
+    struct Read {
+        provider::ToolResult* result;
+        const Call* call;
+        std::size_t at; // message index
+    };
+
+    // Only reads and changes are kept; every other call costs nothing. A deque never moves what
+    // it holds, so the views below stay valid; an id a provider reused points at its newest call.
+    std::pmr::deque<Call> seen(&arena);
+    std::pmr::unordered_map<std::string_view, const Call*> calls(&arena);
+    std::pmr::vector<Read> reads(&arena);
+    std::pmr::unordered_map<std::string_view, std::size_t> last_read(&arena);   // key → read no.
+    std::pmr::unordered_map<std::string_view, std::size_t> last_change(&arena); // path → at
+    for (std::size_t i = 0; i < history.size(); ++i) {
+        for (auto& part : history[i].parts) {
+            if (const auto* c = std::get_if<provider::ToolCall>(&part)) {
+                const bool read = same_word(c->name, "read");
+                if (!read && !same_word(c->name, "edit") && !same_word(c->name, "write")) {
+                    continue;
+                }
+                auto path = path_of(*c);
+                if (path.empty()) {
+                    continue;
+                }
+                Call call{read ? Kind::read : Kind::change,
+                          std::pmr::string(std::filesystem::path(path).lexically_normal().native(),
+                                           &arena),
+                          std::pmr::string(&arena)};
+                if (read) {
+                    call.key = call.path;
+                    call.key += '\x1f';
+                    call.key += boost::json::serialize(c->args);
+                }
+                calls.insert_or_assign(c->id, &seen.emplace_back(std::move(call)));
+            } else if (auto* r = std::get_if<provider::ToolResult>(&part)) {
+                const auto it = calls.find(r->call_id);
+                if (it == calls.end() || r->is_error) {
+                    continue;
+                }
+                const auto& call = *it->second;
+                if (call.kind == Kind::read) {
+                    last_read[call.key] = reads.size();
+                    reads.push_back(Read{r, &call, i});
+                } else {
+                    last_change[call.path] = i;
+                }
+            }
+        }
+    }
+    // Measured first, formatted only when the batch is worth it.
+    std::size_t saved = 0;
+    std::pmr::vector<std::pair<std::size_t, bool>> changes(&arena); // read no., dropped (vs stub)
+    for (std::size_t k = 0; k < reads.size(); ++k) {
+        const auto& read = reads[k];
+        const auto& content = read.result->content;
+        if (content.starts_with(kSupersededHead) || content.starts_with(kDroppedHead)) {
+            continue;
+        }
+        const auto w = last_change.find(read.call->path);
+        const bool dropped = w != last_change.end() && w->second > read.at;
+        if (!dropped && last_read.at(read.call->key) == k) {
+            continue;
+        }
+        const auto stub =
+            read.call->path.size() + (dropped ? kDroppedHead.size() + kDroppedTail.size()
+                                              : kSupersededHead.size() + kSupersededTail.size());
+        if (stub < content.size()) {
+            saved += content.size() - stub;
+            changes.emplace_back(k, dropped);
+        }
+    }
+    const auto tokens = bytes_to_tokens(saved);
+    if (changes.empty() || tokens < min_tokens) {
+        return 0;
+    }
+    for (const auto& [k, dropped] : changes) {
+        const auto& path = reads[k].call->path;
+        reads[k].result->content =
+            dropped ? std::format("{}{}{}", kDroppedHead, path, kDroppedTail)
+                    : std::format("{}{}{}", kSupersededHead, path, kSupersededTail);
+    }
+    forget_usage(history);
+    return tokens;
+}
+
+void pin_without_summary(std::vector<provider::Message>& history,
+                         const Pins& pins,
+                         std::int64_t keep,
+                         std::string_view why) {
+    const auto tail = verbatim_tail_start(history, keep);
+    std::string head = std::format(
+        "Compacted without a summary ({}): the earlier messages are gone. What is pinned below, "
+        "the plan's status.yml and `git log` say where the work stands: read them before the next "
+        "step.",
+        why);
+    if (!pins.empty()) {
+        head += "\n\n" + pins.render();
+    }
+    rebuild(history, std::move(head), tail);
+}
+
 std::string Pins::render() const {
     std::string out;
     if (!goal.empty()) {
@@ -231,6 +469,24 @@ std::string Pins::render() const {
         out += "The judge's last gaps:\n";
         for (const auto& gap : gaps) {
             out += std::format("- {}\n", gap);
+        }
+    }
+    if (!plan_dir.empty()) {
+        out += std::format("Plan: {}/ is the memory of this run: read it again (overview.md, "
+                           "status.yml) before the next slice; where this summary and the plan "
+                           "disagree, the plan is right.\n",
+                           plan_dir);
+        if (!plan_status.empty()) {
+            out += std::format("Its status.yml now:\n{}\n", plan_status);
+        }
+    }
+    if (!done.empty()) {
+        out += "What is done (git diff since the run started):\n" + done;
+    }
+    if (!ledger.empty()) {
+        out += "The run's PRs:\n";
+        for (const auto& line : ledger) {
+            out += std::format("- {}\n", line);
         }
     }
     if (!todo.empty()) {
@@ -266,21 +522,58 @@ std::size_t verbatim_tail_start(std::span<const provider::Message> history, std:
     return start;
 }
 
+boost::asio::awaitable<std::expected<std::string, Failure>> Compactor::ask(provider::Request req) {
+    for (int attempt = 0;; ++attempt) {
+        provider::NullSink sink; // the summary goes into the history: nobody watches it type
+        auto reply = co_await provider_.stream(req, sink);
+        if (!reply) {
+            co_return std::unexpected(failure_of(reply.error(), "compaction failed: "));
+        }
+        if (reply->stop == provider::StopReason::max_tokens && attempt == 0) {
+            // Once, shorter: the plan and git keep the detail a summary need not repeat.
+            req.messages.back().parts.emplace_back(provider::Text{std::format(
+                "\n\nA summary written for this was cut at the output limit. Write it again, "
+                "each section at most {} lines: the plan's status.yml and `git log` hold the "
+                "rest, so point to them instead of repeating them.",
+                kConciseSectionLines)});
+            continue;
+        }
+        if (reply->stop == provider::StopReason::max_tokens ||
+            reply->stop == provider::StopReason::error) {
+            // An incomplete or failed summary never replaces the history it was to stand for.
+            co_return std::unexpected(
+                Failure{.message = std::format("compaction failed: the compact model's reply {}",
+                                               reply->stop == provider::StopReason::error
+                                                   ? "ended with an error"
+                                                   : "was cut at its output limit twice"),
+                        .cause = cause_of(reply->stop)});
+        }
+        auto summary = provider::text_of(*reply);
+        if (summary.empty()) {
+            co_return std::unexpected(
+                Failure{.message = "compaction failed: the compact model returned no text"});
+        }
+        co_return summary;
+    }
+}
+
 boost::asio::awaitable<std::expected<void, Failure>>
 Compactor::summarise(std::vector<provider::Message>& history,
                      std::string_view system,
                      const Pins& pins,
                      std::int64_t keep) {
-    auto tail = verbatim_tail_start(history, keep);
-    // The summary request: the history (the cached prefix; past the compact model's input, the
-    // newest part that fits next to the prompt and system text), then the compact prompt last.
+    const auto tail = verbatim_tail_start(history, keep);
+    // The summary request: the history (the cached prefix), then the compact prompt last. Past the
+    // compact model's input, one request per part that fits, then one that merges their summaries.
     const auto reserved = bytes_to_tokens(prompt_.size() + system.size()) + 16;
     provider::Request req;
-    const auto model = model_();
+    req.model = model_();
+    req.system = std::string(system);
+    req.agent = "compact";
     auto budget = input_budget_;
     bool sees = false; // pictures go only to a model known to take them: a refusal ends the run
     if (budget == 0) {
-        const auto limits = co_await provider_.limits(model);
+        const auto limits = co_await provider_.limits(req.model);
         sees = limits.images == true;
         if (limits.max_output > 0) {
             req.max_tokens = std::min(req.max_tokens, limits.max_output);
@@ -291,63 +584,156 @@ Compactor::summarise(std::vector<provider::Message>& history,
             budget = std::max<std::int64_t>(limits.window * 9 / 10 - req.max_tokens, reserved + 1);
         }
     }
-    auto request_msgs =
-        fit_input(history, budget <= 0 ? 0 : std::max<std::int64_t>(budget - reserved, 1));
-    if (!sees) {
-        for (auto& m : request_msgs) {
-            (void)drop_images(m, "[image left out of what is summarised]");
+    const auto room = budget <= 0 ? 0 : std::max<std::int64_t>(budget - reserved, 1);
+    auto request = [&](std::vector<provider::Message> msgs, std::string_view prompt) {
+        msgs = fit_input(std::move(msgs), room);
+        if (!sees) {
+            for (auto& m : msgs) {
+                (void)drop_images(m, "[image left out of what is summarised]");
+            }
         }
-    }
-    if (!request_msgs.empty() && request_msgs.back().role == provider::Role::user) {
-        request_msgs.back().parts.emplace_back(provider::Text{"\n\n" + prompt_});
+        if (!msgs.empty() && msgs.back().role == provider::Role::user) {
+            msgs.back().parts.emplace_back(provider::Text{std::format("\n\n{}", prompt)});
+        } else {
+            msgs.push_back(user_message(std::string(prompt)));
+        }
+        auto r = req;
+        r.messages = std::move(msgs);
+        return r;
+    };
+    auto parts = room > 0 && bytes_tokens(history) > room
+                     ? split_parts(history, room)
+                     : std::vector<std::vector<provider::Message>>{};
+    std::expected<std::string, Failure> summary;
+    if (parts.size() <= 1) {
+        summary = co_await ask(request(history, prompt_));
     } else {
-        request_msgs.push_back(user_message(prompt_));
+        std::string merged;
+        for (std::size_t i = 0; i < parts.size(); ++i) {
+            auto part = std::move(parts[i]);
+            lead_with(
+                part,
+                std::format("[Part {} of {} of the session, oldest first: the other parts are "
+                            "summarised separately.]",
+                            i + 1,
+                            parts.size()));
+            auto one = co_await ask(
+                request(std::move(part),
+                        std::format("{}\n\nThis is part {} of {}: summarise only what it shows.",
+                                    prompt_,
+                                    i + 1,
+                                    parts.size())));
+            if (!one) {
+                co_return std::unexpected(std::move(one.error()));
+            }
+            merged += std::format("# Part {} of {}\n\n{}\n\n", i + 1, parts.size(), *one);
+        }
+        std::vector<provider::Message> msgs;
+        msgs.push_back(user_message(std::format(
+            "The session was too long to summarise at once. Below are the summaries of its {} "
+            "parts, oldest first; where they disagree, the later part is right.\n\n{}",
+            parts.size(),
+            merged)));
+        summary = co_await ask(request(
+            std::move(msgs),
+            std::format("{}\n\nMerge the parts' summaries into this one summary.", prompt_)));
     }
-    req.model = model;
-    req.system = std::string(system);
-    req.messages = std::move(request_msgs);
-    provider::NullSink sink; // the summary goes into the history: nobody watches it type
-    auto reply = co_await provider_.stream(req, sink);
-    if (!reply) {
-        co_return std::unexpected(failure_of(reply.error(), "compaction failed: "));
+    if (!summary) {
+        co_return std::unexpected(std::move(summary.error()));
     }
-    if (reply->stop == provider::StopReason::max_tokens ||
-        reply->stop == provider::StopReason::error) {
-        // An incomplete or failed summary never replaces the history it was to stand for.
-        co_return std::unexpected(
-            Failure{.message = std::format("compaction failed: the compact model's reply {}",
-                                           reply->stop == provider::StopReason::error
-                                               ? "ended with an error"
-                                               : "was cut at its output limit"),
-                    .cause = cause_of(reply->stop)});
-    }
-    auto summary = provider::text_of(*reply);
-    if (summary.empty()) {
-        co_return std::unexpected(
-            Failure{.message = "compaction failed: the compact model returned no text"});
-    }
-    std::vector<provider::Message> next;
-    std::string head = "Summary of the session so far (compacted):\n\n" + summary;
+    std::string head = "Summary of the session so far (compacted):\n\n" + *summary;
     if (!pins.empty()) {
         head += "\n\n" + pins.render();
     }
-    next.push_back(user_message(std::move(head)));
-    if (tail == history.size() || history[tail].role != provider::Role::assistant) {
-        provider::Message ack;
-        ack.role = provider::Role::assistant;
-        ack.parts.emplace_back(provider::Text{"Understood; continuing from the summary."});
-        next.push_back(std::move(ack));
-    }
-    const auto kept = next.size();
-    for (auto i = tail; i < history.size(); ++i) {
-        next.push_back(std::move(history[i]));
-    }
-    forget_usage(std::span(next).subspan(kept));
-    if (next.back().role == provider::Role::assistant) {
-        next.push_back(user_message("Continue from the summary."));
-    }
-    history = std::move(next);
+    rebuild(history, std::move(head), tail);
     co_return std::expected<void, Failure>{};
+}
+
+std::string diffstat_by_dir(std::string_view numstat) {
+    struct Dir {
+        std::size_t files = 0;
+        std::uint64_t added = 0;
+        std::uint64_t removed = 0;
+    };
+
+    std::map<std::string, Dir, std::less<>> dirs;
+    for (auto line : numstat | std::views::split('\n')) {
+        const std::string_view l(line.begin(), line.end());
+        const auto t1 = l.find('\t');
+        const auto t2 = t1 == std::string_view::npos ? t1 : l.find('\t', t1 + 1);
+        if (t2 == std::string_view::npos) {
+            continue;
+        }
+        const auto number = [](std::string_view text) {
+            std::uint64_t n = 0; // `-` for a binary file: no lines
+            (void)std::from_chars(text.data(), text.data() + text.size(), n);
+            return n;
+        };
+        const std::filesystem::path file(l.substr(t2 + 1));
+        std::string dir;
+        int depth = 0;
+        for (const auto& piece : file.parent_path()) {
+            if (++depth > 3) {
+                break;
+            }
+            dir += piece.string() + "/";
+        }
+        auto& d = dirs[dir.empty() ? std::string("./") : dir];
+        ++d.files;
+        d.added += number(l.substr(0, t1));
+        d.removed += number(l.substr(t1 + 1, t2 - t1 - 1));
+    }
+    std::vector<std::pair<std::string, Dir>> sorted(dirs.begin(), dirs.end());
+    std::ranges::stable_sort(sorted, std::greater<>{}, [](const auto& kv) {
+        return kv.second.added + kv.second.removed;
+    });
+    std::string out;
+    for (std::size_t i = 0; i < sorted.size() && i < kDiffstatMaxDirs; ++i) {
+        const auto& [dir, d] = sorted[i];
+        out += std::format("- {}: {} file{}, +{} -{}\n",
+                           dir,
+                           d.files,
+                           d.files == 1 ? "" : "s",
+                           d.added,
+                           d.removed);
+    }
+    if (sorted.size() > kDiffstatMaxDirs) {
+        out += std::format("- … {} more directories (git diff --stat)\n",
+                           sorted.size() - kDiffstatMaxDirs);
+    }
+    return out;
+}
+
+boost::asio::awaitable<void> RunProgress::fill(Pins& pins) {
+    if (sources_.plan_dir) {
+        pins.plan_dir = sources_.plan_dir();
+    }
+    if (!pins.plan_dir.empty()) {
+        // Through the shell, like git: no disk read on the agent's strand. One byte past the cap
+        // says the file goes on.
+        const auto file = (std::filesystem::path(pins.plan_dir) / "status.yml").string();
+        const auto status = co_await shell_.run(
+            std::format("head -c {} -- {}", kPlanStatusMaxBytes + 1, shell_quote(file)), root_);
+        if (status && status->exit_code == 0) {
+            pins.plan_status = status->output;
+            if (pins.plan_status.size() > kPlanStatusMaxBytes) {
+                pins.plan_status = std::format("{}\n[… cut: read {} for the rest]",
+                                               utf8_prefix(pins.plan_status, kPlanStatusMaxBytes),
+                                               file);
+            }
+        }
+    }
+    const auto start = sources_.start ? sources_.start() : std::string{};
+    if (!start.empty()) {
+        const auto diff = co_await shell_.run(
+            std::format("git diff --numstat --no-renames {} --", shell_quote(start)), root_);
+        if (diff && diff->exit_code == 0) {
+            pins.done = diffstat_by_dir(diff->output);
+        }
+    }
+    if (sources_.ledger != nullptr) {
+        pins.ledger = sources_.ledger->lines();
+    }
 }
 
 } // namespace lol::agent

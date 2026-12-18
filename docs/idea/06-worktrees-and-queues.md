@@ -4,11 +4,12 @@
 | Rule | Why |
 |---|---|
 | Default: work in the checkout you're in | a worktree elsewhere is work nobody sees; `git status` lies |
-| A worktree only for a **second branch in flight** (two independent PRs) | not for parallel agents: those share one tree on disjoint files |
+| A worktree only when a **second branch must be live** (two independent PRs at once, a stacked PR while its base is in CI, a long build beside edits, a throwaway experiment) | not for parallel agents: those share one tree on disjoint files |
+| `task {worktree: "<name>"}` runs a worker in one, the same way `lol -w` does; live worktrees capped at one per heavy slot, 2 to 4 ([05](05-subagents.md) § Worktree workers, [decision 015](../decisions/015-worktree-workers.md)) | many PRs in flight from one ask, without a build dir per agent |
 | Always `<repo>/.claude/worktrees/<name>` | sibling copies (`../repo-x`) were never cleaned up: GBs and stale branches |
 | `lol -w <name>` creates it (`git worktree add .claude/worktrees/<name> -b lol/<name>`), runs there | one command, nothing to remember |
-| Cold start handled: copies `.env*` (gitignored ones) from the main checkout, runs the repo's setup if CLAUDE.md names one | a worktree without deps fails its first gate for the wrong reason |
-| Removed when its PR merges (lol checks on start of any session in the repo) | no rot |
+| Cold start handled: copies `.env*` (gitignored ones) from the main checkout, runs the repo's setup if CLAUDE.md names one, in a heavy slot, with a 30 min limit | a worktree without deps fails its first gate for the wrong reason; a setup is a build |
+| Pruned when its branch is merged (or the forge says its PR merged), pushed, unlocked, with no process inside and nothing but regenerable files: moved to `.claude/worktrees/.trash/`, removed after 7 days once every check passes again; checked by the daily maintenance ([07](07-storage.md)). Never pruned: a worktree a live agent holds (a shared lock on it), or a branch with no commits of its own yet | no rot, and no work lost to a process still inside or to work not started |
 | `git worktree add` to any other path through `bash` → refused, with the right command | the hygiene guard ([09](09-hygiene.md)) |
 
 `.claude/worktrees/` is added to `.gitignore` by `/init`.
@@ -19,10 +20,10 @@ Typing while the agent works never interrupts it; it's mail to `main` ([05](05-s
 
 ### 2. Heavy queue (machine-wide)
 Full test suites, typechecks, builds: one box, many repos, many agents. Without a queue they all run at once and time out as fake failures.
-- lol classifies a `bash` call as heavy when it matches the repo's gate commands or the built-in pattern list (`test`, `check`, `verify`, `build`, `tsc`, `cargo`, `ctest`…).
+- lol classifies a `bash` call by the program of each simple command (after env assignments and launchers like `time`, `timeout`, `nice`, `heavy`, `npx`, `uv run`, `python -m`): build tools, `cmake --build`, `cargo|go|dotnet … build|check|test` and suite scripts are heavy; a test runner aimed at one file or one filter is small and takes a slot of a second, larger pool of `max(2, min(cores / 2, (RAM GB − 4) / 2))`; arguments never count (`grep -r test` is light). Full rules: [15 § 3](15-contracts.md).
 - Heavy calls take a slot from a machine-wide ledger in `~/.lol/lol.db` (`heavy_slots`, SQLite `BEGIN IMMEDIATE`, PID liveness check so a dead holder frees its slot). Slots = f(RAM, cores).
 - If an external `heavy` command exists on PATH, lol defers to it instead (one ledger per machine, shared with Claude Code sessions).
-- Waiting is free: the agent is parked, not polling.
+- Waiting is free: the agent is parked; lol checks the ledger every 2 s, no model call.
 
 ## Limits
-The heavy classifier is pattern-based; a heavy command it misses runs unqueued. Cross-machine queues are out of scope.
+The heavy classifier reads command words, not what a script does inside: a heavy command behind an unknown wrapper runs unqueued. Cross-machine queues are out of scope.

@@ -1,0 +1,4 @@
+HTTP/1.1 400 Bad Request
+content-type: application/json
+
+[{"error": {"code": 400, "message": "* GenerateContentRequest.contents[2].parts[0].function_response.name: Name cannot be empty.\n", "status": "INVALID_ARGUMENT"}}]

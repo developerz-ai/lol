@@ -69,12 +69,25 @@ private:
     std::optional<store::heavy::Slot> slot_;
 };
 
-HeavyQueue::HeavyQueue(store::Db db, std::string repo, int slots)
-    : ledger_(std::make_shared<Ledger>(std::move(db))), repo_(std::move(repo)), slots_(slots) {
+HeavyQueue::HeavyQueue(store::Db db, std::string repo, int slots, int small_slots)
+    : ledger_(std::make_shared<Ledger>(std::move(db)))
+    , repo_(std::move(repo))
+    , slots_(slots)
+    , small_slots_(small_slots) {
 }
 
 asio::awaitable<std::expected<std::unique_ptr<tools::HeavyLease>, std::string>>
 HeavyQueue::acquire(std::string label) {
+    return wait_in(store::heavy::kHeavyPool, slots_, std::move(label));
+}
+
+asio::awaitable<std::expected<std::unique_ptr<tools::HeavyLease>, std::string>>
+HeavyQueue::acquire_small(std::string label) {
+    return wait_in(store::heavy::kSmallPool, small_slots_, std::move(label));
+}
+
+asio::awaitable<std::expected<std::unique_ptr<tools::HeavyLease>, std::string>>
+HeavyQueue::wait_in(std::string_view pool, int slots, std::string label) {
     constexpr auto kRetry = std::chrono::seconds{2};
 
     // The place in the queue, left under the lock however the wait ends (Esc included).
@@ -97,10 +110,11 @@ HeavyQueue::acquire(std::string label) {
 
     {
         const std::scoped_lock lock(ledger_->mutex);
-        auto queued = store::heavy::Ticket::enqueue(ledger_->db,
-                                                    {.repo = repo_, .cmd = std::move(label)},
-                                                    slots_,
-                                                    std::chrono::system_clock::now());
+        auto queued = store::heavy::Ticket::enqueue(
+            ledger_->db,
+            {.repo = repo_, .cmd = std::move(label), .pool = std::string{pool}},
+            slots,
+            std::chrono::system_clock::now());
         if (!queued) {
             co_return std::unexpected(queued.error().message);
         }

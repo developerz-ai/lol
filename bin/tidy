@@ -3,32 +3,32 @@
 # ...) over lol's own sources, one clang-tidy per file in parallel, with a configured preset's
 # compile database.
 #
-# Usage: bin/tidy [--preset <name>] [--all] [file...] | bin/tidy --self-test
-#   file...        exactly these files
-#   --all          every src/, tests/ and bench/ .cpp (the default on main)
-#   (neither)      the .cpp files changed against the base: the PR's base in CI, the merge base
-#                  with origin/main locally; a changed header widens the run to --all
+# Usage: bin/tidy [--preset <name>] (--all | file...) | bin/tidy --self-test | bin/tidy -h
+#   file...        exactly these files (bin/check passes the change's scope: bin/check -h)
+#   --all          every src/, tests/ and bench/ .cpp
 #   --preset       compile database to use (default: debug); configure it first
 #   --self-test    prove the third-party filter below keeps our own errors (also run before
 #                  every check): a null dereference planted in a src/ file must stay red
-# Env:   LOL_TIDY=all|changed overrides the scope · LOL_JOBS parallel jobs (default 4)
+# Env:   LOL_JOBS parallel clang-tidy processes (default: nproc)
 #
-# Exit codes: 0 clean · 75 no clang-tidy of CI's major, or no compile database · other: findings
+# Exit codes: 0 clean · 64 bad usage · 75 no clang-tidy of CI's major, or no compile database ·
+# other: findings
 set -euo pipefail
+case ${1:-} in -h | --help) sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0 ;; esac
 cd "$(dirname "$0")/.."
 source bin/lib.sh
 
 preset=debug
 self_test_only=0
-scope=${LOL_TIDY:-}
+all=0
 files=()
 explicit=0
 while [[ $# -gt 0 ]]; do
     case $1 in
         --preset) preset=${2:?--preset needs a name}; shift 2 ;;
-        --all) scope=all; shift ;;
+        --all) all=1; shift ;;
         --self-test) self_test_only=1; shift ;;
-        -*) echo "bin/tidy: unknown option $1" >&2; exit 2 ;;
+        -*) echo "bin/tidy: unknown option $1 (bin/tidy -h)" >&2; exit 64 ;;
         *) files+=("$(realpath -m --relative-to=. -- "$1")"); explicit=1; shift ;;
     esac
 done
@@ -107,37 +107,16 @@ db=build/$preset
 # Our translation units; boost_impl.cpp only includes Boost's implementation.
 all_sources() { git ls-files -- 'src/*.cpp' 'tests/*.cpp' 'bench/*.cpp' | grep -vxF src/boost_impl.cpp || true; }
 
-if [[ ${#files[@]} -eq 0 ]]; then
-    if [[ -z $scope ]]; then
-        branch=${GITHUB_REF:-refs/heads/$(git rev-parse --abbrev-ref HEAD)}
-        if [[ $branch == refs/heads/main ]]; then scope=all; else scope=changed; fi
-    fi
-    if [[ $scope == changed ]]; then
-        if [[ ${GITHUB_EVENT_NAME:-} == pull_request ]]; then
-            base=HEAD^1 # a pull_request checkout is the merge commit; its first parent is the base
-        else
-            base=$(git merge-base HEAD origin/main 2>/dev/null || true)
-        fi
-        if [[ -z $base ]]; then
-            scope=all
-        else
-            mapfile -t changed < <({
-                git diff --name-only --diff-filter=d "$base" -- src tests bench .clang-tidy
-                git ls-files --others --exclude-standard -- src tests bench
-            } | sort -u)
-            # A header or the rules themselves reach every translation unit.
-            if printf '%s\n' "${changed[@]}" | grep -qE '\.hpp$|^\.clang-tidy$'; then
-                scope=all
-            else
-                mapfile -t files < <(printf '%s\n' "${changed[@]}" | grep -E '\.cpp$' | grep -vxF src/boost_impl.cpp || true)
-            fi
-        fi
-    fi
-    [[ $scope == all ]] && mapfile -t files < <(all_sources)
+if [[ $all -eq 1 ]]; then
+    [[ $explicit -eq 0 ]] || { echo "bin/tidy: --all and files do not mix" >&2; exit 64; }
+    mapfile -t files < <(all_sources)
+elif [[ $self_test_only -eq 0 && $explicit -eq 0 ]]; then
+    echo "bin/tidy: name the files, or --all (bin/check <paths> picks a change's scope)" >&2
+    exit 64
 fi
 
 if [[ ${#files[@]} -eq 0 ]]; then
-    echo "bin/tidy: no C++ source changed, nothing to check" >&2
+    echo "bin/tidy: no C++ source to check" >&2
     exit 0
 fi
 
@@ -166,7 +145,7 @@ out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 # shellcheck disable=SC2016 # the inner sh expands these, with $tidy from the environment
 for i in "${!targets[@]}"; do printf '%s\0%s\0' "$i" "${targets[$i]}"; done |
-    xargs -0 -n 2 -P "${LOL_JOBS:-4}" sh -c \
+    xargs -0 -n 2 -P "${LOL_JOBS:-$(nproc)}" sh -c \
         '"$tidy" -p "$0" --quiet --extra-arg=-Wno-unknown-warning-option "$3" >"$1/$2.log" 2>&1
          echo $? >"$1/$2.status"' "$db" "$out"
 

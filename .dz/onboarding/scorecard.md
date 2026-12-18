@@ -31,8 +31,7 @@
 - bin/setup already present, left alone
 - bin/dev already present, left alone
 - bin/check already present, left alone
-- bin/stop established
-- down: ./bin/stop (bin)
+- bin/stop established, then removed (v1): bin/dev runs in the foreground, so a session leaves nothing to stop
 - ./bin/setup exited 0 at head (0.0s)
 
 ## `wiring` — ok

@@ -2,6 +2,7 @@
 
 #include <boost/asio/bind_cancellation_slot.hpp>
 #include <boost/asio/co_spawn.hpp>
+#include <boost/asio/steady_timer.hpp>
 #include <boost/asio/this_coro.hpp>
 #include <boost/asio/use_awaitable.hpp>
 #include <boost/json.hpp>
@@ -174,22 +175,154 @@ boost::asio::awaitable<std::expected<T, std::string>> on_behalf(Agent& agent,
 
 constexpr int kIdleWaits = 3;
 // In all, whatever progress the judge sees: a server restarted again and again, each time called
-// progress, is no endless run either.
+// progress, is no endless run either. Progress in the evidence itself starts the count again.
 constexpr int kMostWaits = 2 * kIdleWaits;
+// However often the work moved between them: a run is never held by waits for ever.
+constexpr int kWaitsInAll = 4 * kMostWaits;
+
+boost::asio::awaitable<bool> sleep_for(std::chrono::milliseconds how_long) {
+    boost::asio::steady_timer timer(co_await boost::asio::this_coro::executor, how_long);
+    co_await timer.async_wait(boost::asio::use_awaitable);
+    co_return true;
+}
+
+double median(std::vector<double> values) {
+    std::ranges::sort(values);
+    const auto mid = values.size() / 2;
+    return values.size() % 2 == 1 ? values[mid] : (values[mid - 1] + values[mid]) / 2;
+}
+
+// Keeps the agent's own models once the piece went to the strongest one: the next request of the
+// session is the user's again.
+class ModelsBack {
+public:
+    explicit ModelsBack(Agent& agent) : agent_(agent), models_(agent.spec().models) {}
+
+    ModelsBack(const ModelsBack&) = delete;
+    ModelsBack& operator=(const ModelsBack&) = delete;
+    ModelsBack(ModelsBack&&) = delete;
+    ModelsBack& operator=(ModelsBack&&) = delete;
+
+    ~ModelsBack() {
+        if (moved_) {
+            agent_.use_models(models_);
+        }
+    }
+
+    void move_to(std::string model) {
+        moved_ = true;
+        agent_.use_models({std::move(model)});
+    }
+
+    [[nodiscard]] bool moved() const { return moved_; }
+
+private:
+    Agent& agent_;
+    std::vector<std::string> models_;
+    bool moved_ = false;
+};
+
+// The judge's verdict, asked again after a cut or failed reply with a growing pause: never a
+// failed run. Unset: Esc. An error: it never answered.
+boost::asio::awaitable<std::optional<std::expected<Verdict, Failure>>>
+verdict_of(Agent& agent, Judging& judging, const Pins& pins, const Evidence& evidence) {
+    std::expected<Verdict, Failure> verdict = std::unexpected(Failure{});
+    auto pause = judging.judge_backoff;
+    for (int attempt = 0; attempt < kJudgeTries && !agent.cancelled(); ++attempt) {
+        if (attempt > 0) {
+            (void)co_await on_behalf(agent, sleep_for(pause));
+            pause *= 2;
+            if (agent.cancelled()) {
+                break;
+            }
+        }
+        auto judged =
+            co_await on_behalf(agent, judging.judge.judge(pins.goal, pins.done_when, evidence));
+        if (judged && *judged) {
+            co_return std::move(*judged);
+        }
+        verdict = std::unexpected(judged ? judged->error() : Failure{.message = judged.error()});
+    }
+    if (agent.cancelled()) {
+        co_return std::nullopt;
+    }
+    co_return verdict;
+}
+
+// The proofs the judge named, kept beyond the evidence window. Returns how many items are newly
+// proved.
+std::size_t keep_proofs(CommandLog& log, const Pins& pins, const Verdict& verdict) {
+    if (!pins.done_when.empty()) {
+        log.keep_proofs_of(pins.done_when);
+    }
+    std::size_t fresh = 0;
+    for (const auto& p : verdict.proved) {
+        const auto item =
+            p.item > 0 && p.item <= pins.done_when.size() ? pins.done_when[p.item - 1] : p.text;
+        if (item.empty()) {
+            continue;
+        }
+        fresh += log.prove(item, p.call) == CommandLog::Proved::first ? 1U : 0U;
+    }
+    return fresh;
+}
 
 } // namespace
+
+void Watchdog::close(Sample now) {
+    walls_.push_back(std::chrono::duration<double>(now.at - open_since_.at).count());
+    spends_.push_back(now.spent - open_since_.spent);
+    open_since_ = now;
+    scale_ = 1;
+}
+
+std::optional<std::string> Watchdog::overdue(Sample now) {
+    if (walls_.size() < kMinClosed) {
+        return std::nullopt;
+    }
+    const auto wall = std::chrono::duration<double>(now.at - open_since_.at).count();
+    const auto spend = now.spent - open_since_.spent;
+    const auto wall_median = median(walls_);
+    const auto spend_median = median(spends_);
+    const auto bound = kFactor * scale_;
+    std::string why;
+    if (wall_median > 0 && wall > bound * wall_median) {
+        why = std::format("{:.0f}x the median wall time", wall / wall_median);
+    } else if (spend_median > 0 && spend > bound * spend_median) {
+        why = std::format("{:.0f}x the median spend", spend / spend_median);
+    } else {
+        return std::nullopt;
+    }
+    scale_ *= 2;
+    return std::format("Watchdog: the open done-when items have taken {} of the {} items closed so "
+                       "far. Stop and change approach.",
+                       why,
+                       walls_.size());
+}
 
 boost::asio::awaitable<RunResult>
 drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& observer) {
     RunResult result;
     Ladder ladder;
+    ModelsBack models(agent);
     std::optional<std::uint64_t> last_fingerprint;
-    int idle_waits = 0; // in a row, with no progress between them
-    int waits = 0;      // in all, where the judge asked for one
-    int last_waits = 0; // in all, where the run would have ended
+    std::optional<std::uint64_t> wait_work; // Evidence::work() at the last wait
+    int idle_waits = 0;                     // in a row, with no progress between them
+    int waits = 0;          // since the work last moved, where the judge asked for one
+    int all_waits = 0;      // in all, where the judge asked for one
+    int last_waits = 0;     // in all, where the run would have ended
+    std::string strong_try; // set while the strongest model has its one try: what came before
     std::string last_text;
     std::vector<std::string> last_gaps;
     bool talked = false;
+    const auto sample = [judging] {
+        return Watchdog::Sample{.at = judging->now(),
+                                .spent = judging->spent ? judging->spent() : 0.0};
+    };
+    std::optional<Watchdog> watchdog;
+    if (judging != nullptr) {
+        watchdog.emplace(sample());
+    }
 
     const auto conversation = judging == nullptr ? std::string{} : said_before(agent.history());
     for (;;) {
@@ -228,41 +361,47 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
         }
         collected->conversation = conversation;
         const auto& evidence = *collected;
-        std::expected<Verdict, Failure> verdict = std::unexpected(Failure{});
-
-        for (int attempt = 0; attempt < 2 && !verdict && !agent.cancelled(); ++attempt) {
-            // One retry: a judge that answered prose instead of JSON usually complies next time.
-            auto judged = co_await on_behalf(
-                agent, judging->judge.judge(pins.goal, pins.done_when, evidence));
-            if (judged) {
-                verdict = std::move(*judged);
-            } else {
-                verdict = std::unexpected(Failure{.message = judged.error()});
-            }
-        }
-        if (agent.cancelled()) {
+        auto judged = co_await verdict_of(agent, *judging, pins, evidence);
+        if (!judged) {
             result.status = RunResult::Status::cancelled;
             co_return result;
         }
-        if (!verdict) {
-            result.status = RunResult::Status::failed;
-            result.report =
-                end.text + "\n\nlol: the judge failed twice: " + verdict.error().message;
-            result.cause = verdict.error().cause;
+        if (!*judged) {
+            // The work stands; only its proof is missing. A failed run would throw it away.
+            result.status = RunResult::Status::deferred;
+            result.report = std::format(
+                "{}\n\nDeferred: the judge gave no verdict after {} tries ({}); the work above is "
+                "not proven. Run the goal again to have it judged.",
+                end.text,
+                kJudgeTries,
+                judged->error().message);
             co_return result;
         }
-        observer.on_judge(*verdict);
-        result.verdicts.push_back(*verdict);
-        if (verdict->met) {
+        auto verdict = std::move(**judged);
+        if (keep_proofs(judging->commands, pins, verdict) > 0) {
+            watchdog->close(sample());
+        }
+        observer.on_judge(verdict);
+        result.verdicts.push_back(verdict);
+        if (verdict.met) {
             result.report = with_all_sections(std::move(result.report));
             result.status = RunResult::Status::met;
             co_return result;
         }
+        const auto fp = evidence.fingerprint();
+        // Only the work counts the waits again: a server's new output, or a check run once more,
+        // is no step towards the goal.
+        if (const auto work = evidence.work(); wait_work != work) {
+            waits = 0;
+            wait_work = work;
+        }
         // Waiting costs nothing, and what comes is the next turn. A server that is started again
         // and again brings news for ever, though: then the ladder takes over.
-        idle_waits = !verdict->wait.value_or(false) || verdict->progress ? 0 : idle_waits + 1;
-        if (verdict->wait.value_or(false) && idle_waits <= kIdleWaits && waits < kMostWaits) {
+        idle_waits = !verdict.wait.value_or(false) || verdict.progress ? 0 : idle_waits + 1;
+        if (verdict.wait.value_or(false) && idle_waits <= kIdleWaits && waits < kMostWaits &&
+            all_waits < kWaitsInAll) {
             ++waits;
+            ++all_waits;
             // For a while: a judge that took a server for a suite would wait for ever.
             prompt = co_await agent.news(Agent::Since::session, judging->end_wait);
             if (agent.cancelled()) {
@@ -274,28 +413,59 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
                 continue;
             }
         }
-        goal.set_gaps(verdict->gaps);
+        goal.set_gaps(verdict.gaps);
         // No new fact, and the same words or the same gaps again: another round would bring the
         // same.
-        const auto fp = evidence.fingerprint();
-        const bool repeats = end.text == last_text || verdict->gaps == last_gaps;
+        const bool repeats = end.text == last_text || verdict.gaps == last_gaps;
         const bool stuck = last_fingerprint == fp && (repeats || talked);
         talked = last_fingerprint == fp; // one round of mere rewording may fix an answer
         last_text = end.text;
-        last_gaps = verdict->gaps;
+        last_gaps = verdict.gaps;
         last_fingerprint = fp;
         std::string why; // the run ends here
+        // An item far slower than the run's others climbs as if nothing moved.
+        const auto overdue = stuck ? std::optional<std::string>{} : watchdog->overdue(sample());
+        const bool moved = verdict.progress && !overdue;
         if (stuck) {
-            why = not_proven(verdict->gaps);
+            why = not_proven(verdict.gaps);
+        } else if (!strong_try.empty() && !moved) {
+            // The strongest model had its one try (rung 3) and got no further either.
+            why = std::format("{}\n- once more on {}: still open: {}",
+                              strong_try,
+                              agent.model(),
+                              verdict.gaps.empty() ? std::string("(none named)")
+                                                   : verdict.gaps.front());
         } else {
-            auto climb = ladder.next(*verdict, verdict->progress, end.text);
+            strong_try.clear(); // it got somewhere: the ladder goes on as usual
+            auto climb = ladder.next(verdict, moved, end.text);
+            if (overdue && !climb.turn.empty()) {
+                climb.turn += "\n" + *overdue;
+            }
+            const auto strongest = judging->strongest ? judging->strongest() : std::string{};
+            if (climb.exhausted && !models.moved() && !strongest.empty() &&
+                strongest != agent.model()) {
+                // Rung 3's promise: one strong try before a human hears of it. What runs beside
+                // this piece goes on.
+                models.move_to(strongest);
+                ladder = Ladder{};
+                strong_try = climb.deferred;
+                observer.on_notice(std::format(
+                    "lol: no progress after every rung; one more try on {}", strongest));
+                prompt = std::format("{}\n\nEvery escalation rung ran out without progress, so "
+                                     "this piece now runs once more on {}, the strongest model of "
+                                     "the staff. What was tried:\n{}",
+                                     gaps_turn(verdict.gaps),
+                                     strongest,
+                                     climb.deferred);
+                continue;
+            }
             if (!climb.exhausted || climb.deferred.empty()) {
                 prompt = std::move(climb.turn);
                 continue;
             }
             why = std::move(climb.deferred);
         }
-        if (verdict->wait.value_or(true) && ++last_waits <= kIdleWaits) {
+        if (verdict.wait.value_or(true) && ++last_waits <= kIdleWaits) {
             // The judge did not say that nothing is needed from a command that still runs. Ending
             // would stop it in `lol -p`, so what it brings comes first; for a while, as a server
             // that keeps printing never reports.

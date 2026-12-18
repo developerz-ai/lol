@@ -1,0 +1,24 @@
+# 016 — Failover: a model ref takes a fallback list, in words or in the config
+
+**Context.** The router has carried a target list since v0.1 (retry before the first byte, then the next target, then the error; never across profiles), but every router was built with one target, so a provider that went down stopped the role until it came back. An outage is the most common reason a long unattended run stands still. A failover needs a way for the user to say which model stands in for which, and CLAUDE.md asks for a decision record before a new concept or config key.
+
+**Decision.**
+- **Words, not a flag.** `/model glm 5.1, then openrouter/z-ai/glm-5.1` (and the same words in `-m` or a command file's `model:`) makes the first ref the model and the rest its fallbacks, in order. The separator is ` then `, with or without a comma; each part resolves like any other name (exact, then fuzzy). Words for a ref replace its list; a name without `then` leaves it as it is. The words are resolved first and applied only after the switch to the first ref succeeded. They last for this lol process: the saved default is the first ref alone, and the reply says "fallbacks: this session only" (the config's `[fallback]` is what lasts).
+- **Config for what lasts.** One optional table, `[fallback]`, maps a full ref to a list of full refs:
+  ```toml
+  [fallback]
+  "zai/glm-5.1" = ["openrouter/z-ai/glm-5.1"]
+  ```
+  Full refs only: the config is read before any model list, so nothing fuzzy can resolve there. `fallback`, like `search`, can no longer name a provider. Words for a ref replace the config's list for it.
+- **One router per chain.** `ModelHub` builds the router of a ref with every target in its chain (`Router::create` gets them all). A fallback in another profile is refused when it is set, with the reason: a work key never spends a personal account. Under `--max-cost` a fallback without a known price is left out of the chain, logged, because the cap could not count its replies.
+- **Reasoning per target.** Each target of a chain is asked for reasoning only when the model list says it can reason, so a fallback that cannot is never sent a parameter it would refuse with a 400 (which no fallback cures).
+- **A host that never answered is a target that failed.** When a fallback's (or the first ref's) provider cannot even be probed, the chain goes on without it for this call and asks again next call; the switch is reported like any other.
+- **Every switch is told.** The hub, which already tells the screen when a provider is down, shows one line per switch: `▶ failover: zai/glm-5.1 → openrouter/z-ai/glm-5.1 (503)` (on stderr under `-p`, a notice in `--json`). `Ledger::on_failover` counts the run's switches, and the run's `models:` line ends with them (`· 1 failover`).
+
+**Consequences.**
+- No new flag and no new command; one config table and one word (`then`).
+- Retry still happens only before the first byte; after that the reply is lost on any target, as before.
+- Thinking parts still replay only to the provider that wrote them, so a switch drops them (encoders already key on `Message::provider`).
+- Not built here: fuel pools and provider credit, and an automatic "same model on another provider" without the user naming it. Both build on this list.
+
+2026-12-18

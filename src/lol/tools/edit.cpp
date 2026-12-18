@@ -1,17 +1,29 @@
 // edit (contracts § 3): edits[] of old → new, matched against the ORIGINAL file, non-overlapping,
 // all or nothing. Exact first, then the looser rungs of the ladder; line endings, BOM and the
-// trailing newline kept; a miss returns the nearest numbered lines or "already applied".
+// trailing newline kept; a miss returns the nearest numbered lines or "already applied". A file
+// over 5 MiB takes exact matches, found through a mapped view and written as splices. `paths`,
+// `regex` or `dry_run` select the replace mode (decision 013): every match in every file of a
+// glob, literal or regex, staged and renamed in together or not at all.
 
+#include "lol/simd/simd.hpp"
 #include "lol/tools/builtin.hpp"
 #include "lol/tools/edit_match.hpp"
 #include "lol/tools/fs.hpp"
+#include "lol/tools/near.hpp"
+#include "lol/tools/regex_guard.hpp"
 #include "lol/tools/services.hpp"
 #include "lol/tools/state.hpp"
+#include "lol/tools/walk.hpp"
+#include "lol/tools/workers.hpp"
+
+#include <boost/regex.hpp>
 
 #include <algorithm>
+#include <deque>
 #include <format>
 #include <memory>
 #include <optional>
+#include <stop_token>
 #include <string>
 #include <system_error>
 #include <vector>
@@ -171,7 +183,804 @@ std::expected<std::vector<Planned>, std::string> plan(std::string_view text,
     return planned;
 }
 
+// The near path when the model mistyped one, else how to create the file.
+std::string does_not_exist(const std::filesystem::path& path) {
+    if (const auto near = nearest_path(path)) {
+        return std::format("{} does not exist; did you mean {}? (to create it, use write)",
+                           path.string(),
+                           near->string());
+    }
+    return std::format("{} does not exist; use write to create it", path.string());
+}
+
+// A splice and the 1-based edit it came from, so an overlap can name both edits.
+struct Tagged {
+    Splice splice;
+    std::size_t edit = 0;
+};
+
+struct Overlap {
+    std::size_t first = 0;
+    std::size_t second = 0;
+    std::uint64_t at = 0; // where the second begins
+};
+
+// The splices in file order, or the first two that overlap.
+std::expected<std::vector<Splice>, Overlap> ordered(std::vector<Tagged> tagged) {
+    std::ranges::sort(tagged, {}, [](const Tagged& t) { return t.splice.begin; });
+    std::vector<Splice> out;
+    out.reserve(tagged.size());
+    for (std::size_t i = 0; i < tagged.size(); ++i) {
+        if (i > 0 && tagged[i].splice.begin < tagged[i - 1].splice.end) {
+            return std::unexpected(Overlap{.first = tagged[i - 1].edit,
+                                           .second = tagged[i].edit,
+                                           .at = tagged[i].splice.begin});
+        }
+        out.push_back(tagged[i].splice);
+    }
+    return out;
+}
+
+// A file over kInMemoryEditBytes, mapped: its conventions from its head, and checked against what
+// this agent last saw when it saw it.
+struct BigText {
+    MappedFile file;
+    bool binary = false;
+    bool crlf = false;
+};
+
+std::expected<BigText, std::string> open_big(const std::filesystem::path& path,
+                                             const std::optional<FileState::Seen>& seen) {
+    constexpr std::size_t kHead = 64UZ * 1024;
+    auto file = MappedFile::open(path);
+    if (!file) {
+        return std::unexpected(file.error());
+    }
+    auto head = head_of(*file, kHead);
+    if (!head) {
+        return std::unexpected(head.error());
+    }
+    if (looks_binary(*head)) {
+        return BigText{.file = std::move(*file), .binary = true, .crlf = false};
+    }
+    if (seen) {
+        auto index = line_index(*file);
+        if (!index) {
+            return std::unexpected(index.error());
+        }
+        if (auto current = fresh(path, *seen, (*index)->hash); !current) {
+            return std::unexpected(current.error());
+        }
+    }
+    return BigText{
+        .file = std::move(*file), .binary = false, .crlf = edit::conventions_of(*head).crlf};
+}
+
+// Every non-overlapping occurrence of `needle`, in order, through the mapping.
+std::expected<std::vector<std::uint64_t>, std::string> literal_hits(const MappedFile& file,
+                                                                    std::string_view needle) {
+    std::vector<std::uint64_t> hits;
+    for (std::uint64_t from = 0;;) {
+        auto at = file.find(needle, from);
+        if (!at) {
+            return std::unexpected(at.error());
+        }
+        if (*at == MappedFile::npos) {
+            return hits;
+        }
+        hits.push_back(*at);
+        from = *at + needle.size();
+    }
+}
+
+// What a worker wrote, for the strand to record in the agent's file state, and what to answer.
+struct EditDone {
+    ToolResult result{};
+    std::vector<std::pair<std::filesystem::path, Written>> written{};
+};
+
+void recorded(Ctx& ctx, const EditDone& done) {
+    for (const auto& [path, w] : done.written) {
+        record_write(ctx.agent, path, w);
+    }
+}
+
+// Where an `old` that is not in a mapped file comes closest: its most distinctive line (the
+// longest, trimmed) found exactly, and the numbered lines around it. Empty when no line of it is
+// there.
+std::expected<std::string, std::string> big_miss(const MappedFile& file, std::string_view old) {
+    constexpr std::size_t kMinLine = 8;
+    constexpr std::size_t kTries = 4;
+    constexpr std::size_t kBefore = 5;
+    constexpr std::size_t kShown = 12;
+    constexpr std::uint64_t kWindow = 4096;
+    std::vector<std::string_view> lines;
+    for (std::size_t pos = 0; pos <= old.size();) {
+        const auto nl = old.find('\n', pos);
+        auto line = old.substr(pos, nl == std::string_view::npos ? old.size() - pos : nl - pos);
+        const auto first = line.find_first_not_of(" \t\r");
+        if (first != std::string_view::npos) {
+            line = line.substr(first, line.find_last_not_of(" \t\r") - first + 1);
+            if (line.size() >= kMinLine) {
+                lines.push_back(line);
+            }
+        }
+        if (nl == std::string_view::npos) {
+            break;
+        }
+        pos = nl + 1;
+    }
+    std::ranges::sort(lines, std::greater{}, &std::string_view::size);
+    for (std::size_t i = 0; i < lines.size() && i < kTries; ++i) {
+        auto at = file.find(lines[i], 0);
+        if (!at) {
+            return std::unexpected(at.error());
+        }
+        if (*at == MappedFile::npos) {
+            continue;
+        }
+        auto index = line_index(file);
+        if (!index) {
+            return std::unexpected(index.error());
+        }
+        auto line = line_of(file, **index, *at);
+        if (!line) {
+            return std::unexpected(line.error());
+        }
+        const auto from = *at > kWindow ? *at - kWindow : 0;
+        auto bytes = file.copy(from, 2 * kWindow);
+        if (!bytes) {
+            return std::unexpected(bytes.error());
+        }
+        // The start of the hit's line, then of up to kBefore whole lines before it in the window.
+        const std::string_view text = *bytes;
+        const std::size_t hit = *at - from;
+        const auto own = hit == 0 ? std::string_view::npos : text.rfind('\n', hit - 1);
+        std::size_t start = own == std::string_view::npos ? 0 : own + 1;
+        std::size_t back = 0;
+        while (back < kBefore && start > 0) {
+            const auto prev = start >= 2 ? text.rfind('\n', start - 2) : std::string_view::npos;
+            if (prev == std::string_view::npos) {
+                if (from == 0) { // the file's first line, whole in the window
+                    start = 0;
+                    ++back;
+                }
+                break;
+            }
+            start = prev + 1;
+            ++back;
+        }
+        std::string out = std::format("the closest place is line {}:", *line);
+        auto n = *line - back;
+        for (std::size_t shown = 0; shown < kShown && start < text.size(); ++shown, ++n) {
+            const auto nl = text.find('\n', start);
+            auto content =
+                text.substr(start, (nl == std::string_view::npos ? text.size() : nl) - start);
+            if (content.ends_with('\r')) {
+                content.remove_suffix(1);
+            }
+            out += std::format("\n{}: {}", n, content);
+            if (nl == std::string_view::npos) {
+                break;
+            }
+            start = nl + 1;
+        }
+        return out;
+    }
+    return std::string{};
+}
+
+// A file over kInMemoryEditBytes: exact matches only (the ladder needs the whole text), found
+// through the mapping and written as splices. A worker for the blocking pool: it takes the path's
+// lock on its own thread and judges freshness on `seen`, the strand's snapshot.
+std::expected<EditDone, std::string> edit_mapped(const std::filesystem::path& path,
+                                                 std::span<const Spec> specs,
+                                                 const std::optional<FileState::Seen>& seen) {
+    const bool never_read = !seen;
+    auto big = open_big(path, seen);
+    if (!big) {
+        return std::unexpected(big.error());
+    }
+    if (big->binary) {
+        return std::unexpected(
+            std::format("{} is binary; edit works on text files", path.string()));
+    }
+    const auto& file = big->file;
+    std::deque<std::string> owned; // what the splices point into
+    std::vector<Tagged> tagged;
+    std::size_t added = 0;
+    std::size_t removed = 0;
+    for (std::size_t i = 0; i < specs.size(); ++i) {
+        const auto& s = specs[i];
+        const auto n = i + 1;
+        if (s.old.empty()) {
+            return std::unexpected(std::format(
+                "{}: edit {}: old is empty; use write to create a file", path.string(), n));
+        }
+        if (s.old == s.replacement) {
+            return std::unexpected(
+                std::format("{}: edit {}: old and new are identical", path.string(), n));
+        }
+        const auto& old = owned.emplace_back(edit::with_endings(s.old, big->crlf));
+        const auto& with = owned.emplace_back(edit::with_endings(s.replacement, big->crlf));
+        std::vector<std::uint64_t> hits;
+        if (s.all) {
+            auto all = literal_hits(file, old);
+            if (!all) {
+                return std::unexpected(all.error());
+            }
+            hits = std::move(*all);
+        } else {
+            auto first = file.find(old, 0);
+            if (!first) {
+                return std::unexpected(first.error());
+            }
+            if (*first != MappedFile::npos) {
+                hits.push_back(*first);
+                // A second occurrence, even one overlapping the first, makes old ambiguous.
+                auto again = file.find(old, *first + 1);
+                if (!again) {
+                    return std::unexpected(again.error());
+                }
+                if (*again != MappedFile::npos) {
+                    auto index = line_index(file);
+                    if (!index) {
+                        return std::unexpected(index.error());
+                    }
+                    auto a = line_of(file, **index, *first);
+                    auto b = line_of(file, **index, *again);
+                    if (!a || !b) {
+                        return std::unexpected(!a ? a.error() : b.error());
+                    }
+                    return std::unexpected(std::format(
+                        "{}: edit {}: old matches more than one place (lines {}, {}); add "
+                        "surrounding lines to make it unique, or set all:true",
+                        path.string(),
+                        n,
+                        *a,
+                        *b));
+                }
+            }
+        }
+        if (hits.empty()) {
+            auto near = big_miss(file, s.old);
+            if (!near) {
+                return std::unexpected(near.error());
+            }
+            return std::unexpected(std::format(
+                "{}: edit {}: old is not in the file{}{}\nA file over {} bytes takes exact "
+                "matches only: copy old from those lines, without the `N: ` prefix",
+                path.string(),
+                n,
+                near->empty() ? "" : "; ",
+                *near,
+                kInMemoryEditBytes));
+        }
+        if (never_read && hits.size() > 1) {
+            return std::unexpected(
+                std::format("{}: edit {}: only a unique exact match may edit a file you "
+                            "have not read; read it first",
+                            path.string(),
+                            n));
+        }
+        for (const auto at : hits) {
+            tagged.push_back(
+                Tagged{.splice = {.begin = at, .end = at + old.size(), .with = with}, .edit = n});
+        }
+        removed += hits.size() * edit::count_lines(s.old);
+        added += hits.size() * edit::count_lines(s.replacement);
+    }
+    auto splices = ordered(std::move(tagged));
+    if (!splices) {
+        return std::unexpected(std::format("{}: edits {} and {} overlap; merge them into one edit",
+                                           path.string(),
+                                           splices.error().first,
+                                           splices.error().second));
+    }
+    auto written = write_spliced(path, ByteSource{.fd = file.fd(), .size = file.size()}, *splices);
+    if (!written) {
+        return std::unexpected(written.error());
+    }
+    return EditDone{.result =
+                        ok(std::format("ok: {} edits, +{} −{}", splices->size(), added, removed)),
+                    .written = {{path, std::move(*written)}}};
+}
+
+// One file's edit under its lock, judged on `seen` (the strand's snapshot): in RAM with the whole
+// matching ladder up to kInMemoryEditBytes, through the mapping above. For the blocking pool.
+std::expected<EditDone, std::string> edit_one(PathLocks& locks,
+                                              const std::filesystem::path& path,
+                                              std::span<const Spec> specs,
+                                              const std::optional<FileState::Seen>& seen) {
+    const auto guard = locks.lock(path);
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(path, ec)) {
+        return std::unexpected(std::filesystem::exists(path, ec)
+                                   ? std::format("{} is not a regular file", path.string())
+                                   : does_not_exist(path));
+    }
+    auto raw = read_file_upto(path, kInMemoryEditBytes);
+    if (!raw) {
+        return std::unexpected(raw.error());
+    }
+    const std::optional<std::string>& loaded = *raw;
+    if (!loaded) {
+        return edit_mapped(path, specs, seen);
+    }
+    const std::string& bytes = *loaded;
+    if (looks_binary(bytes)) {
+        return std::unexpected(
+            std::format("{} is binary; edit works on text files", path.string()));
+    }
+    const bool never_read = !seen;
+    if (seen) {
+        // Judged on the bytes the edit is planned on, not on a second read that could differ.
+        if (auto current = fresh(path, *seen, hash_bytes(bytes)); !current) {
+            return std::unexpected(current.error());
+        }
+    }
+    const edit::Normalized norm(bytes);
+    std::vector<std::string> notes;
+    auto planned = plan(norm.text(), specs, never_read, notes);
+    if (!planned) {
+        return std::unexpected(std::format("{}: {}", path.string(), planned.error()));
+    }
+    const bool crlf = norm.conventions().crlf;
+    // One encoded replacement per edit, shared by its spans; the new file is streamed from the
+    // old bytes and these, never built whole. Sized once, never grown: the splices' views into it
+    // stay valid.
+    std::vector<std::optional<std::string>> encoded(specs.size());
+    std::vector<Splice> splices;
+    splices.reserve(planned->size());
+    std::size_t added = 0;
+    std::size_t removed = 0;
+    for (const auto& p : *planned) {
+        auto& with = encoded[p.edit - 1];
+        if (!with) {
+            with = edit::with_endings(*p.replacement, crlf);
+        }
+        splices.push_back(Splice{.begin = norm.raw_offset(p.span.begin),
+                                 .end = norm.raw_offset(p.span.end),
+                                 .with = *with});
+        removed += edit::count_lines(norm.text().substr(p.span.begin, p.span.end - p.span.begin));
+        added += edit::count_lines(*p.replacement);
+    }
+    auto written = write_spliced(path, ByteSource{.bytes = bytes}, splices);
+    if (!written) {
+        return std::unexpected(written.error());
+    }
+    std::string text = std::format("ok: {} edits, +{} −{}", planned->size(), added, removed);
+    for (const auto& n : notes) {
+        text += "\n" + n;
+    }
+    return EditDone{.result = ok(std::move(text)), .written = {{path, std::move(*written)}}};
+}
+
+// ---- replace mode (decision 013) ----------------------------------------------------------
+
+constexpr std::size_t kMaxReplaceFiles = 20'000;
+constexpr std::size_t kListedFiles = 20;
+
+struct Rule {
+    std::string old;
+    std::string with;
+    std::optional<boost::regex> re;
+};
+
+std::expected<std::vector<Rule>, std::string> rules_of(const Args& args) {
+    std::vector<Rule> out;
+    std::size_t n = 0;
+    for (const auto& e : args.at("edits").as_array()) {
+        ++n;
+        const auto& o = e.as_object();
+        Rule r{.old = std::string(o.at("old").as_string()),
+               .with = std::string(o.at("new").as_string()),
+               .re = std::nullopt};
+        if (r.old.empty()) {
+            return std::unexpected(std::format("edit {}: old is empty", n));
+        }
+        if (o.contains("regex") && o.at("regex").as_bool()) {
+            if (auto safe = search::check_regex(r.old); !safe) {
+                return std::unexpected(std::format("edit {}: {}", n, safe.error()));
+            }
+            try {
+                r.re.emplace(r.old, boost::regex::perl);
+            } catch (const boost::regex_error& err) {
+                return std::unexpected(
+                    std::format("edit {}: bad regex {:?}: {}", n, r.old, err.what()));
+            }
+        } else {
+            r.old = edit::with_endings(r.old, false);
+            r.with = edit::with_endings(r.with, false);
+        }
+        out.push_back(std::move(r));
+    }
+    if (out.empty()) {
+        return std::unexpected(std::string("edits is empty"));
+    }
+    return out;
+}
+
+// One brace alternative of `paths`: a root resolved on the strand (Ctx::resolve), the rest
+// matched by the walk.
+struct GlobRoot {
+    std::filesystem::path root;
+    std::string rest; // empty: the root is the file itself
+    bool prefixed = false;
+};
+
+std::expected<std::vector<GlobRoot>, std::string> glob_roots(const std::string& pattern,
+                                                             const Ctx& ctx) {
+    auto alternatives = search::expand_braces(pattern);
+    if (!alternatives) {
+        return std::unexpected(alternatives.error());
+    }
+    std::vector<GlobRoot> roots;
+    roots.reserve(alternatives->size());
+    for (const auto& alt : *alternatives) {
+        auto split = search::split_glob(alt);
+        roots.push_back(GlobRoot{.root = split.prefix.empty() ? ctx.cwd : ctx.resolve(split.prefix),
+                                 .rest = std::move(split.rest),
+                                 .prefixed = !split.prefix.empty()});
+    }
+    return roots;
+}
+
+// The files the roots name, as the glob tool finds them (.gitignore honoured, lol's scratch
+// skipped), sorted and unique. A worker for the blocking pool.
+std::expected<std::vector<std::filesystem::path>, std::string>
+walk_roots(const std::vector<GlobRoot>& roots,
+           const std::string& pattern,
+           const std::filesystem::path& cwd,
+           const std::filesystem::path& scratch,
+           const std::stop_token& stop) {
+    std::vector<std::filesystem::path> found;
+    bool too_many = false;
+    for (const auto& r : roots) {
+        std::error_code ec;
+        if (r.rest.empty()) {
+            if (std::filesystem::is_regular_file(r.root, ec)) {
+                found.push_back(r.root);
+            }
+            continue;
+        }
+        if (!std::filesystem::is_directory(r.root, ec)) {
+            continue;
+        }
+        (void)search::walk(search::WalkOptions{.root = r.root,
+                                               .skip = {scratch},
+                                               .gitignore = true,
+                                               .root_may_be_ignored = r.prefixed,
+                                               .ignore_base = cwd},
+                           [&](const search::WalkEntry& e) {
+                               if (search::wildmatch(r.rest, e.rel)) {
+                                   found.push_back(e.path);
+                               }
+                               too_many = found.size() > kMaxReplaceFiles;
+                               return !too_many && !stop.stop_requested();
+                           });
+        if (stop.stop_requested()) {
+            return std::unexpected(std::string("cancelled"));
+        }
+        if (too_many) {
+            return std::unexpected(std::format("{} matches more than {} files; narrow it (one "
+                                               "directory or extension per call)",
+                                               pattern,
+                                               kMaxReplaceFiles));
+        }
+    }
+    std::ranges::sort(found);
+    const auto dup = std::ranges::unique(found);
+    found.erase(dup.begin(), dup.end());
+    return found;
+}
+
+struct FileCount {
+    std::filesystem::path path;
+    std::size_t matches = 0;
+};
+
+// Every match of every rule in `text` (raw bytes), as splices; `owned` keeps regex replacements.
+std::expected<std::vector<Splice>, std::string> matches_in(std::string_view text,
+                                                           std::span<const Rule> rules,
+                                                           bool crlf,
+                                                           std::deque<std::string>& owned,
+                                                           std::size_t& added,
+                                                           std::size_t& removed) {
+    std::vector<Tagged> found;
+    for (std::size_t i = 0; i < rules.size(); ++i) {
+        const auto& r = rules[i];
+        if (r.re) {
+            try {
+                for (boost::cregex_iterator it(text.data(), text.data() + text.size(), *r.re), end;
+                     it != end;
+                     ++it) {
+                    const auto& m = *it;
+                    if (m.length() == 0) {
+                        continue; // an empty match replaces nothing a reader could see
+                    }
+                    const auto& with = owned.emplace_back(m.format(r.with, boost::format_perl));
+                    const auto begin = static_cast<std::uint64_t>(m.position());
+                    const auto len = static_cast<std::uint64_t>(m.length());
+                    found.push_back(
+                        Tagged{.splice = {.begin = begin, .end = begin + len, .with = with},
+                               .edit = i + 1});
+                    removed += edit::count_lines(text.substr(begin, len));
+                    added += edit::count_lines(with);
+                }
+            } catch (const std::runtime_error& err) {
+                return std::unexpected(
+                    std::format("edit {}: the regex gave up: {}", i + 1, err.what()));
+            }
+            continue;
+        }
+        const auto& old = owned.emplace_back(edit::with_endings(r.old, crlf));
+        const auto& with = owned.emplace_back(edit::with_endings(r.with, crlf));
+        std::size_t from = 0;
+        while (from <= text.size()) {
+            const auto at = simd::find_literal(text.substr(from), old);
+            if (at == simd::kNpos) {
+                break;
+            }
+            const auto begin = from + at;
+            found.push_back(
+                Tagged{.splice = {.begin = begin, .end = begin + old.size(), .with = with},
+                       .edit = i + 1});
+            removed += edit::count_lines(r.old);
+            added += edit::count_lines(r.with);
+            from = begin + old.size();
+        }
+    }
+    auto out = ordered(std::move(found));
+    if (!out) {
+        return std::unexpected(std::format("edits {} and {} overlap at line {}; merge them",
+                                           out.error().first,
+                                           out.error().second,
+                                           edit::line_of(text, out.error().at)));
+    }
+    return std::move(*out);
+}
+
+// Everything the replace worker needs, owned: it runs on the blocking pool and never touches
+// the agent's state. `seen[i]` is the strand's snapshot of what the agent last saw of `files[i]`.
+struct ReplaceJob {
+    std::vector<std::filesystem::path> files;
+    std::vector<std::optional<FileState::Seen>> seen;
+    std::vector<Rule> rules;
+    bool dry = false;
+    bool globbed = false;
+    std::string what; // the glob or the path, as the model wrote it
+    std::filesystem::path cwd;
+};
+
+// Plans every file, stages each new content, then renames them all in or none (FileBatch).
+std::expected<EditDone, std::string>
+replace_files(PathLocks& locks, const ReplaceJob& job, const std::stop_token& stop) {
+    const auto guard = locks.lock_all(job.files);
+    FileBatch batch;
+    std::vector<FileCount> changed;
+    std::size_t total = 0;
+    std::size_t added = 0;
+    std::size_t removed = 0;
+    std::size_t binary = 0;
+    for (std::size_t fi = 0; fi < job.files.size(); ++fi) {
+        if (stop.stop_requested()) {
+            return std::unexpected(std::string("cancelled; no file was changed"));
+        }
+        const auto& f = job.files[fi];
+        const auto& seen = job.seen[fi];
+        const auto stamp = stamp_of(f);
+        if (!stamp) {
+            if (!job.globbed) {
+                return std::unexpected(does_not_exist(f));
+            }
+            continue;
+        }
+        std::deque<std::string> owned;
+        std::size_t a = 0;
+        std::size_t r = 0;
+        std::expected<std::vector<Splice>, std::string> splices;
+        std::optional<std::string> raw;
+        std::optional<MappedFile> mapped;
+        if (stamp->size <= kInMemoryEditBytes) {
+            auto loaded = read_file(f, kInMemoryEditBytes * 2);
+            if (!loaded) {
+                return std::unexpected(loaded.error());
+            }
+            raw = std::move(*loaded);
+            if (looks_binary(*raw)) {
+                ++binary;
+                continue;
+            }
+            if (seen) {
+                if (auto current = fresh(f, *seen, hash_bytes(*raw)); !current) {
+                    return std::unexpected(current.error());
+                }
+            }
+            splices = matches_in(*raw, job.rules, edit::conventions_of(*raw).crlf, owned, a, r);
+        } else {
+            if (std::ranges::any_of(job.rules,
+                                    [](const Rule& rule) { return rule.re.has_value(); })) {
+                return std::unexpected(
+                    std::format("{} is over {} bytes: a regex replace works on files up "
+                                "to that size; use a literal old for it",
+                                f.string(),
+                                kInMemoryEditBytes));
+            }
+            auto big = open_big(f, seen);
+            if (!big) {
+                return std::unexpected(big.error());
+            }
+            if (big->binary) {
+                ++binary;
+                continue;
+            }
+            std::vector<Tagged> found;
+            for (std::size_t i = 0; i < job.rules.size(); ++i) {
+                const auto& rule = job.rules[i];
+                const auto& old = owned.emplace_back(edit::with_endings(rule.old, big->crlf));
+                const auto& with = owned.emplace_back(edit::with_endings(rule.with, big->crlf));
+                auto hits = literal_hits(big->file, old);
+                if (!hits) {
+                    return std::unexpected(hits.error());
+                }
+                for (const auto at : *hits) {
+                    found.push_back(
+                        Tagged{.splice = {.begin = at, .end = at + old.size(), .with = with},
+                               .edit = i + 1});
+                }
+                r += hits->size() * edit::count_lines(rule.old);
+                a += hits->size() * edit::count_lines(rule.with);
+            }
+            auto in_order = ordered(std::move(found));
+            if (!in_order) {
+                return std::unexpected(std::format("{}: edits {} and {} overlap; merge them",
+                                                   f.string(),
+                                                   in_order.error().first,
+                                                   in_order.error().second));
+            }
+            splices = std::move(*in_order);
+            mapped = std::move(big->file);
+        }
+        if (!splices) {
+            return std::unexpected(std::format("{}: {}", f.string(), splices.error()));
+        }
+        if (splices->empty()) {
+            continue;
+        }
+        if (!job.dry) {
+            const auto source = raw ? ByteSource{.bytes = *raw}
+                                    : ByteSource{.fd = mapped->fd(), .size = mapped->size()};
+            if (auto staged = batch.stage(f, source, *splices); !staged) {
+                return std::unexpected(std::format("{}; no file was changed", staged.error()));
+            }
+        }
+        changed.push_back(FileCount{.path = f, .matches = splices->size()});
+        total += splices->size();
+        added += a;
+        removed += r;
+    }
+    if (total == 0) {
+        return std::unexpected(
+            std::format("no edit matched in {} ({} files{}); nothing was changed",
+                        job.what,
+                        job.files.size(),
+                        binary > 0 ? std::format(", {} binary skipped", binary) : ""));
+    }
+    std::string list;
+    for (std::size_t i = 0; i < changed.size() && i < kListedFiles; ++i) {
+        list += std::format(
+            "\n  {}: {}", search::display_path(changed[i].path, job.cwd), changed[i].matches);
+    }
+    if (changed.size() > kListedFiles) {
+        list += std::format("\n  … and {} more files", changed.size() - kListedFiles);
+    }
+    if (job.dry) {
+        return EditDone{
+            .result = ok(std::format(
+                "dry run: {} replacements in {} files, +{} −{}; nothing written{}\nThe same call "
+                "without dry_run applies it, to every file or none.",
+                total,
+                changed.size(),
+                added,
+                removed,
+                list)),
+            .written = {}};
+    }
+    auto written = batch.commit();
+    if (!written) {
+        return std::unexpected(written.error());
+    }
+    EditDone done{.result = ok(std::format("ok: {} replacements in {} files, +{} −{}{}",
+                                           total,
+                                           changed.size(),
+                                           added,
+                                           removed,
+                                           list)),
+                  .written = {}};
+    done.written.reserve(written->size());
+    for (std::size_t i = 0; i < written->size(); ++i) {
+        done.written.emplace_back(changed[i].path, std::move((*written)[i]));
+    }
+    return done;
+}
+
+boost::asio::awaitable<ToolResult> run_replace(const Args& args, Ctx& ctx) {
+    ReplaceJob job;
+    job.dry = args.contains("dry_run") && args.at("dry_run").as_bool();
+    job.globbed = args.contains("paths");
+    job.cwd = ctx.cwd;
+    auto rules = rules_of(args);
+    if (!rules) {
+        co_return fail(rules.error());
+    }
+    job.rules = std::move(*rules);
+    if (job.globbed) {
+        job.what = std::string(args.at("paths").as_string());
+        auto roots = glob_roots(job.what, ctx);
+        if (!roots) {
+            co_return fail(roots.error());
+        }
+        // Named locals: GCC ICEs on a braced temporary inside co_await.
+        auto walk = [roots = std::move(*roots),
+                     what = job.what,
+                     cwd = ctx.cwd,
+                     scratch = ctx.scratch_dir](const std::stop_token& stop) {
+            return walk_roots(roots, what, cwd, scratch, stop);
+        };
+        auto globbed = co_await offload(ctx.services.blocking, std::move(walk));
+        if (!globbed) {
+            co_return fail(globbed.error());
+        }
+        job.files = std::move(*globbed);
+        if (job.files.empty()) {
+            co_return fail(std::format("no files match {}", job.what));
+        }
+    } else {
+        job.files.push_back(ctx.resolve(args.at("path").as_string()));
+        job.what = job.files.front().string();
+    }
+    // Every refusal comes before anything is staged: all or nothing.
+    job.seen.reserve(job.files.size());
+    for (const auto& f : job.files) {
+        if (auto refused = edit::refuse_path(f)) {
+            co_return fail(std::move(*refused));
+        }
+        if (ctx.may_write) {
+            for (const auto& target : edit::write_targets(f)) {
+                if (auto allowed = ctx.may_write(target); !allowed) {
+                    co_return fail(allowed.error());
+                }
+            }
+        }
+        job.seen.push_back(ctx.agent.files.seen_as(f));
+    }
+    auto work = [job = std::move(job), &locks = ctx.services.locks](const std::stop_token& stop) {
+        return replace_files(locks, job, stop);
+    };
+    auto done = co_await offload(ctx.services.blocking, std::move(work));
+    if (!done) {
+        co_return fail(done.error());
+    }
+    recorded(ctx, *done);
+    co_return std::move(done->result);
+}
+
 boost::asio::awaitable<ToolResult> run_edit(const Args& args, Ctx& ctx) {
+    const bool has_path = args.contains("path");
+    const bool has_paths = args.contains("paths");
+    if (has_path == has_paths) {
+        co_return fail("edit needs path (one file) or paths (a glob), not both");
+    }
+    const bool replace_mode =
+        has_paths || (args.contains("dry_run") && args.at("dry_run").as_bool()) ||
+        std::ranges::any_of(args.at("edits").as_array(), [](const boost::json::value& e) {
+            const auto* o = e.if_object();
+            return o != nullptr && o->contains("regex") && o->at("regex").as_bool();
+        });
+    if (replace_mode) {
+        co_return co_await run_replace(args, ctx);
+    }
     const auto path = ctx.resolve(args.at("path").as_string());
     if (auto refused = edit::refuse_path(path)) {
         co_return fail(std::move(*refused));
@@ -187,83 +996,20 @@ boost::asio::awaitable<ToolResult> run_edit(const Args& args, Ctx& ctx) {
     if (!specs) {
         co_return fail(specs.error());
     }
-    const auto guard = ctx.services.locks.lock(path);
-    std::error_code ec;
-    if (!std::filesystem::is_regular_file(path, ec)) {
-        co_return fail(
-            std::filesystem::exists(path, ec)
-                ? std::format("{} is not a regular file", path.string())
-                : std::format("{} does not exist; use write to create it", path.string()));
+    // The locked part runs on the blocking pool: a path lock may be held there for minutes (a
+    // codemod), and the agent's strand must never wait on it.
+    auto work = [&locks = ctx.services.locks,
+                 path,
+                 specs = std::move(*specs),
+                 seen = ctx.agent.files.seen_as(path)](const std::stop_token&) {
+        return edit_one(locks, path, specs, seen);
+    };
+    auto done = co_await offload(ctx.services.blocking, std::move(work));
+    if (!done) {
+        co_return fail(done.error());
     }
-    const auto size = std::filesystem::file_size(path, ec);
-    if (ec) {
-        co_return fail(std::format("{}: {}", path.string(), ec.message()));
-    }
-    if (size > kMaxEditableBytes) {
-        co_return fail(std::format("{} is {} bytes; edit refuses files over {} bytes",
-                                   path.string(),
-                                   size,
-                                   kMaxEditableBytes));
-    }
-    auto raw = read_file(path, kMaxEditableBytes);
-    if (!raw) {
-        co_return fail(raw.error());
-    }
-    if (looks_binary(*raw)) {
-        co_return fail(std::format("{} is binary; edit works on text files", path.string()));
-    }
-    const bool never_read = !ctx.agent.files.seen(path);
-    if (!never_read) {
-        // Judged on the bytes the edit is planned on, not on a second read that could differ.
-        if (auto fresh = ctx.agent.files.check_fresh(path, *raw); !fresh) {
-            co_return fail(fresh.error());
-        }
-    }
-    const edit::Normalized norm(*raw);
-    std::vector<std::string> notes;
-    auto planned = plan(norm.text(), *specs, never_read, notes);
-    if (!planned) {
-        co_return fail(std::format("{}: {}", path.string(), planned.error()));
-    }
-
-    const bool crlf = norm.conventions().crlf;
-    // Exact: the raw bytes each span removes and the bytes its encoded replacement adds.
-    std::size_t projected = raw->size();
-    for (const auto& p : *planned) {
-        projected -= norm.raw_offset(p.span.end) - norm.raw_offset(p.span.begin);
-        projected += edit::with_endings(*p.replacement, crlf).size();
-    }
-    if (projected > kMaxEditableBytes) {
-        co_return fail(std::format("{}: the edit would make the file about {} bytes; edit refuses "
-                                   "results over {} bytes (use bash for generated content)",
-                                   path.string(),
-                                   projected,
-                                   kMaxEditableBytes));
-    }
-    std::string out;
-    out.reserve(projected);
-    std::size_t raw_pos = 0;
-    std::size_t added = 0;
-    std::size_t removed = 0;
-    for (const auto& p : *planned) {
-        const auto begin = norm.raw_offset(p.span.begin);
-        const auto end = norm.raw_offset(p.span.end);
-        out.append(*raw, raw_pos, begin - raw_pos);
-        out += edit::with_endings(*p.replacement, crlf);
-        raw_pos = end;
-        removed += edit::count_lines(norm.text().substr(p.span.begin, p.span.end - p.span.begin));
-        added += edit::count_lines(*p.replacement);
-    }
-    out.append(*raw, raw_pos);
-    if (auto w = write_atomic(path, out); !w) {
-        co_return fail(w.error());
-    }
-    ctx.agent.files.record(path, out, FileOp::write);
-    std::string text = std::format("ok: {} edits, +{} −{}", planned->size(), added, removed);
-    for (const auto& n : notes) {
-        text += "\n" + n;
-    }
-    co_return ok(std::move(text));
+    recorded(ctx, *done);
+    co_return std::move(done->result);
 }
 
 } // namespace
@@ -274,11 +1020,13 @@ Tool edit_tool() {
         .description =
             "Replace text in a file you have read. `old` must match exactly once, copied "
             "without the `N: ` prefix, or set all. Every edit matches the file as it was "
-            "before the call; all apply or none.",
+            "before the call; all apply or none. `paths`: every match in every file of a glob.",
         .schema = schema(R"json({
             "type": "object",
             "properties": {
                 "path": {"type": "string"},
+                "paths": {"type": "string", "description": "glob, instead of path"},
+                "dry_run": {"type": "boolean", "description": "count, write nothing"},
                 "edits": {
                     "type": "array",
                     "minItems": 1,
@@ -287,13 +1035,14 @@ Tool edit_tool() {
                         "properties": {
                             "old": {"type": "string"},
                             "new": {"type": "string"},
-                            "all": {"type": "boolean", "description": "replace every match"}
+                            "all": {"type": "boolean", "description": "replace every match"},
+                            "regex": {"type": "boolean", "description": "old is a regex, new may use $1"}
                         },
                         "required": ["old", "new"]
                     }
                 }
             },
-            "required": ["path", "edits"]
+            "required": ["edits"]
         })json"),
         .run = run_edit,
     };

@@ -7,7 +7,13 @@ import { join } from 'node:path';
 const root = join(import.meta.dir, '../..');
 const read = (path: string) => readFileSync(join(root, path), 'utf8');
 
-const help = read('src/lol/cli.cpp').split('R"(')[1]?.split(')"')[0] ?? '';
+// The main help: the one raw string that starts with the program's name (the subcommands have
+// their own -h strings beside it).
+const help =
+  read('src/lol/cli.cpp')
+    .split('R"(')
+    .find((s) => s.startsWith('lol — '))
+    ?.split(')"')[0] ?? '';
 const usage = help.split('\n').filter((line) => line.startsWith('  lol '));
 const flags = new Set(usage.flatMap((line) => line.match(/(?<= \[?)--?[a-z][\w-]*/g) ?? []));
 const subcommands = new Set(usage.flatMap((line) => line.match(/^ {2}lol ([a-z]+) /)?.[1] ?? []));
@@ -50,6 +56,11 @@ const pages = readdirSync(join(root, 'docs/guide')).map((file) => ({
   file,
   md: read(`docs/guide/${file}`),
 }));
+
+test('the main help was found: an empty one would let every check below pass', () => {
+  expect(usage.length).toBeGreaterThan(3);
+  expect(flags.size).toBeGreaterThan(3);
+});
 
 describe('the guide', () => {
   test('what is read from the sources is there', () => {

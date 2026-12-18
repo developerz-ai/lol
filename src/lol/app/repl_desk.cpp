@@ -17,6 +17,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <format>
 #include <iterator>
@@ -213,6 +214,10 @@ void ReplDesk::submit(ui::Input input) {
         mail(input.name, input.text);
         return;
     case K::command:
+        if (input.name == "exit") { // the line editor quits on its own; this is `lol "/exit"`
+            quit_ = true;
+            return;
+        }
         if (housekeeping(input.name, input.text)) {
             return;
         }
@@ -688,38 +693,76 @@ void ReplDesk::choose_model(const std::string& text) {
     for (const auto& why : listing.failed) {
         say("no model list from " + why);
     }
-    std::expected<std::string, Error> ref;
+    // The model, then what stands in for it ("glm 5.1, then openrouter/z-ai/glm-5.1").
+    std::expected<std::vector<std::string>, Error> chain;
     if (text.empty()) {
         auto picked = pick_model(listing);
         if (!picked && picked.error().code == ui::Code::cancelled) {
             say("model: " + session_.model() + " (unchanged)");
-            if (const auto staff = session_.staff_line(); !staff.empty()) {
-                say(staff);
-            }
+            say(staff_text());
             return;
         }
         if (picked) {
-            ref = picked->provider + "/" + picked->model;
+            chain = std::vector{picked->provider + "/" + picked->model};
         } else {
-            ref = std::unexpected(Error{.exit = Exit::stopped,
-                                        .message = std::move(picked.error().message),
-                                        .fix = std::move(picked.error().fix)});
+            chain = std::unexpected(Error{.exit = Exit::stopped,
+                                          .message = std::move(picked.error().message),
+                                          .fix = std::move(picked.error().fix)});
         }
     } else {
-        ref = session_.models().match(text, listing);
+        chain = session_.models().match_chain(text, listing);
     }
-    if (ref) {
-        if (auto ok = session_.switch_model(*ref); !ok) {
-            ref = std::unexpected(std::move(ok.error()));
+    if (chain) {
+        // The fallbacks only once the switch went through: a refused model gets none.
+        if (auto ok = session_.switch_model(chain->front()); !ok) {
+            chain = std::unexpected(std::move(ok.error()));
+        } else if (auto used = session_.models().use_chain(*chain); !used) {
+            say("/model: fallbacks not used: " + with_fix(used.error()));
         }
     }
-    if (!ref) {
-        say("/model: " + with_fix(ref.error()));
+    if (!chain) {
+        say("/model: " + with_fix(chain.error()));
         return;
     }
-    say(std::format("model: {}{} · saved as the default",
-                    text.empty() || text == *ref ? "" : text + " → ",
-                    *ref));
+    const auto& first = chain->front();
+    if (chain->size() > 1) {
+        std::string rest;
+        for (const auto& ref : std::span{*chain}.subspan(1)) {
+            rest += (rest.empty() ? "" : ", ") + ref;
+        }
+        say(std::format("model: {} · then {} · saved as the default (fallbacks: this session only)",
+                        first,
+                        rest));
+    } else {
+        say(std::format("model: {}{} · saved as the default",
+                        text.empty() || text == first ? "" : text + " → ",
+                        first));
+    }
+    say(staff_text()); // who does what now: the pick moved main, and the roles that follow it
+}
+
+// Auto staff's own line when it picked; else who runs each role, which is main unless words
+// moved one.
+std::string ReplDesk::staff_text() const {
+    if (auto line = session_.staff_line(); !line.empty()) {
+        return line;
+    }
+    const auto staff = session_.staff_now(); // the views below point into it
+    const auto main = ui::show::model(staff.main);
+    const std::array<std::pair<std::string_view, std::string_view>, 4> roles{{
+        {"worker", ui::show::model(staff.worker.empty() ? staff.main : staff.worker.front())},
+        {"explore", ui::show::model(staff.explore)},
+        {"judge", ui::show::model(staff.judge)},
+        {"compact", ui::show::model(staff.compact)},
+    }};
+    std::string others;
+    for (const auto& [role, model] : roles) {
+        if (!model.empty() && model != main) {
+            others += std::format(" · {} {}", role, model);
+        }
+    }
+    return others.empty() ? std::format("staff: every role on {}", main)
+                          : std::format("staff: main {}{}", main, others);
 }
 
 std::expected<ui::ModelChoice, ui::Error> ReplDesk::pick_model(const ModelListing& listing) {
@@ -1049,6 +1092,8 @@ std::vector<std::string> ReplDesk::frame_locked(const ui::RunView& view) const {
         frame.push_back(ui::status_line(view, width(), style_));
     } else if (paused_) {
         frame.push_back(ui::paused_line(brief(*paused_), width(), style_));
+    } else {
+        frame.push_back(ui::idle_line(view, width(), style_));
     }
     if (shell_command_) {
         const auto took = std::chrono::duration_cast<std::chrono::seconds>(
@@ -1135,14 +1180,26 @@ std::vector<std::string> ReplDesk::commands() const {
 void ReplDesk::tick() {
     auto view = board_.view(session_.ledger().totals(), session_.compact_at());
     view.fuel = session_.fuel();
-    if (view.models.empty()) {
-        view.models.push_back(session_.model());
+    // The live staff, main first: what an idle REPL or a run before its first agent shows.
+    std::vector<std::string> staff_models;
+    {
+        const auto staff = session_.staff_now();
+        staff_models.emplace_back(
+            ui::show::model(staff.main.empty() ? session_.model() : staff.main));
+        for (const auto& worker : staff.worker) {
+            staff_models.emplace_back(ui::show::model(worker));
+        }
     }
     auto agents = session_.agents();
     bool changed = false;
     {
         const std::scoped_lock lock(mutex_);
         sync_locked();
+        // Idle, the last run's agents are not what the next one runs on; a run shows its agents
+        // once it has some.
+        if (!has_run_locked() || view.models.empty()) {
+            view.models = std::move(staff_models);
+        }
         if (!picking_) { // a picker owns the rows while it is open
             screen_.set_frame(frame_locked(view));
         }

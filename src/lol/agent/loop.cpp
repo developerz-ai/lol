@@ -3,11 +3,12 @@
 #include "lol/agent/files.hpp"
 #include "lol/agent/history.hpp"
 #include "lol/agent/judge.hpp"
-#include "lol/agent/ownership.hpp"
 #include "lol/agent/toolset.hpp"
 #include "lol/guards/guards.hpp"
 #include "lol/provider/catalog.hpp"
+#include "lol/tools/executor.hpp"
 #include "lol/tools/state.hpp"
+#include "lol/tools/workers.hpp"
 
 #include <boost/asio/as_tuple.hpp>
 #include <boost/asio/bind_cancellation_slot.hpp>
@@ -25,6 +26,7 @@
 #include <cstdint>
 #include <format>
 #include <limits>
+#include <numeric>
 
 namespace lol::agent {
 
@@ -85,11 +87,10 @@ void canonical(const boost::json::value& v,
     }
 }
 
-std::string string_arg(const provider::ToolCall& call, std::string_view key) {
-    if (const auto* v = call.args.if_contains(key); v != nullptr && v->is_string()) {
-        return std::string(v->get_string());
-    }
-    return {};
+// Read-only calls of one step that run at once: one per core, at most 8, as the blocking pool's
+// crews (tools/workers.hpp) size themselves.
+std::size_t parallel_calls() {
+    return tools::crew_helpers() + 1;
 }
 
 std::string safe_name(std::string_view name) {
@@ -154,6 +155,29 @@ constexpr std::string_view kNoImages =
 
 provider::ToolResult error_result(const std::string& call_id, std::string text) {
     return provider::ToolResult{call_id, std::move(text), true};
+}
+
+// The tool that ran the call: its repaired name (`Edit`, `str_replace` → `edit`) when the toolbox
+// says it, else the name as called. Whatever keys on the kind of a call keys on this.
+std::string_view ran_as(const provider::ToolCall& call, const CallOutcome& outcome) {
+    return outcome.tool.empty() ? std::string_view(call.name) : std::string_view(outcome.tool);
+}
+
+std::string in_one(const std::vector<std::string>& lines) {
+    std::string text;
+    for (const auto& line : lines) {
+        text += text.empty() ? line : "\n" + line;
+    }
+    return text;
+}
+
+// Text on the message a request ends with: the next tool result, or the user turn.
+void tell(std::vector<provider::Message>& history, const std::string& text) {
+    if (history.empty() || history.back().role == provider::Role::assistant) {
+        history.push_back(user_message(text));
+    } else if (!append_to_last_result(history.back(), text)) {
+        history.back().parts.emplace_back(provider::Text{"\n\n" + text});
+    }
 }
 
 } // namespace
@@ -254,7 +278,7 @@ void Agent::cancel() {
     }
 }
 
-std::vector<std::string> Agent::collect_mail() {
+std::vector<std::string> Agent::collect_mail(std::vector<std::string>* from_user) {
     std::vector<std::string> out;
     std::vector<Mail> taken;
     {
@@ -264,7 +288,8 @@ std::vector<std::string> Agent::collect_mail() {
         }
     }
     for (auto& mail : taken) {
-        out.push_back(render_mail(mail));
+        (from_user != nullptr && mail.from == "user" ? *from_user : out)
+            .push_back(render_mail(mail));
         if (mail.from == "user") {
             repeats_.clear(); // they may have asked for just that
             unsent_.push_back(std::move(mail));
@@ -307,33 +332,77 @@ Agent::wait_for_news(Hold hold, Since since, std::chrono::steady_clock::time_poi
 }
 
 asio::awaitable<std::expected<void, Failure>> Agent::compact_now() {
-    co_return co_await maybe_compact(true);
+    co_return co_await maybe_compact(Why::user);
 }
 
-asio::awaitable<std::expected<void, Failure>> Agent::maybe_compact(bool force) {
+std::int64_t Agent::window() const {
+    return limits_.window > 0 ? limits_.window : spec_.window;
+}
+
+std::optional<std::int64_t> Agent::threshold() const {
+    return compact_threshold(spec_.compact, window(), reply_room(limits_, spec_.max_tokens));
+}
+
+std::size_t Agent::step_budget() const {
+    return tools::step_cap_bytes(static_cast<std::size_t>(std::max<std::int64_t>(window(), 0)));
+}
+
+asio::awaitable<Pins> Agent::gather_pins() {
+    auto pins = services_.pins ? services_.pins() : Pins{};
+    if (services_.progress != nullptr) {
+        co_await services_.progress->fill(pins);
+    }
+    co_return pins;
+}
+
+asio::awaitable<std::expected<void, Failure>> Agent::maybe_compact(Why why) {
     limits_ = co_await services_.model.limits(std::string(model()));
-    const auto before = estimate_tokens(history_);
-    const auto window = limits_.window > 0 ? limits_.window : spec_.window;
-    const auto threshold =
-        compact_threshold(spec_.compact, window, reply_room(limits_, spec_.max_tokens));
-    if (!force && (!threshold || before < *threshold)) {
+    auto before = estimate_tokens(history_);
+    const auto window = this->window();
+    const auto threshold = this->threshold();
+    // Relative to where it compacts (the window itself when that is off).
+    const auto point = threshold.value_or(window);
+    if (why == Why::due && before * 100 >= point * kEarlyElidePercent) {
+        // Early and in batches (a twentieth of the window at least): the cached prefix changes
+        // rarely, and the threshold comes later or never.
+        std::pmr::monotonic_buffer_resource arena(&pool_);
+        if (elide_superseded_reads(history_, std::max<std::int64_t>(window / 20, 1), arena) > 0) {
+            before = estimate_tokens(history_);
+        }
+    }
+    if (why == Why::due && (!threshold || before < *threshold)) {
         co_return std::expected<void, Failure>{};
     }
-    if (force && services_.compactor == nullptr) {
+    if (why == Why::user && services_.compactor == nullptr) {
         // Refused before anything changes: a failed /compact leaves the transcript as it was.
         co_return std::unexpected(
             Failure{.message = "no compact model configured: cannot summarise"});
     }
-    elide_old_tool_output(history_);
+    elide_old_tool_output(history_, elide_hard_ ? 1 : kElideAfterTurns);
     auto after = estimate_tokens(history_);
-    if (force || (threshold && after >= *threshold)) {
+    if (why != Why::due || (threshold && after >= *threshold)) {
         if (services_.compactor != nullptr) {
-            const auto pins = services_.pins ? services_.pins() : Pins{};
-            auto done = co_await services_.compactor->summarise(
-                history_, spec_.system, pins, verbatim_budget(window));
+            const auto pins = co_await gather_pins();
+            const auto keep = verbatim_budget(window);
+            auto done = co_await services_.compactor->summarise(history_, spec_.system, pins, keep);
             if (!done) {
-                co_return std::unexpected(std::move(done.error()));
+                if (why == Why::user || cancelled_) {
+                    co_return std::unexpected(std::move(done.error()));
+                }
+                // Compaction never ends a run: the pins, the plan and git hold what is dropped.
+                pin_without_summary(history_, pins, keep, done.error().message);
+                services_.observer.on_notice(
+                    std::format("{}: {}; kept the pins and the newest messages",
+                                spec_.name,
+                                done.error().message));
             }
+            after = estimate_tokens(history_);
+        }
+        // Still near the threshold: the next turns would compact again at once. Elide harder,
+        // now and at the next threshold, so that elision alone may do then.
+        elide_hard_ = threshold && after * 100 > *threshold * kAfterCompactPercent;
+        if (elide_hard_) {
+            elide_old_tool_output(history_, 1);
             after = estimate_tokens(history_);
         }
     }
@@ -343,13 +412,13 @@ asio::awaitable<std::expected<void, Failure>> Agent::maybe_compact(bool force) {
 }
 
 // Bound to Esc like the stream, and checked again: compaction may be what Esc hit.
-asio::awaitable<std::optional<TurnEnd>> Agent::compact_for_request(bool force) {
+asio::awaitable<std::optional<TurnEnd>> Agent::compact_for_request(Why why) {
     const auto sig = signal();
     std::expected<void, Failure> compacted;
     try {
         compacted =
             co_await asio::co_spawn(strand_,
-                                    maybe_compact(force),
+                                    maybe_compact(why),
                                     asio::bind_cancellation_slot(sig->slot(), asio::use_awaitable));
     } catch (const std::exception& e) {
         compacted =
@@ -359,10 +428,49 @@ asio::awaitable<std::optional<TurnEnd>> Agent::compact_for_request(bool force) {
         co_return TurnEnd{TurnEnd::Status::cancelled, {}};
     }
     if (!compacted) {
-        auto& why = compacted.error();
-        co_return TurnEnd{TurnEnd::Status::failed, std::move(why.message), why.cause};
+        auto& why_not = compacted.error();
+        co_return TurnEnd{TurnEnd::Status::failed, std::move(why_not.message), why_not.cause};
     }
     co_return std::nullopt;
+}
+
+asio::awaitable<void> Agent::begin_step() {
+    co_await services_.tools.begin_step(spec_.name);
+    std::vector<std::string> notes;
+    if (const auto reminders = services_.tools.reminders(spec_.name); reminders && !cancelled_) {
+        for (const auto& text : reminders->drain()) {
+            notes.push_back(std::format("<lol-reminder>{}</lol-reminder>", text));
+        }
+    }
+    if (auto note = context_note()) {
+        notes.push_back(std::move(*note));
+    }
+    if (!notes.empty()) {
+        tell(history_, in_one(notes));
+    }
+}
+
+std::optional<std::string> Agent::context_note() {
+    const auto threshold = this->threshold();
+    const auto point = threshold.value_or(window()); // where it compacts; off: where it is full
+    const auto used = estimate_tokens(history_);
+    if (point <= 0 || used * 100 < point * kContextNotePercent) {
+        context_noted_ = false; // below again (a compaction): the next crossing is told too
+        return std::nullopt;
+    }
+    if (std::exchange(context_noted_, true)) {
+        return std::nullopt;
+    }
+    return std::format(
+        "<lol-reminder>context is at {} % of {} ({} of {} tokens). {} Keep tool output small "
+        "(page reads, narrow greps), and keep the todo list current: it is pinned word for word, "
+        "the conversation is not.</lol-reminder>",
+        used * 100 / point,
+        threshold ? "where it compacts" : "the window",
+        used,
+        point,
+        threshold ? "A compaction comes soon and keeps the goal, the plan and the todo list."
+                  : "/autocompact is off: when it is full, the run stops.");
 }
 
 asio::awaitable<void> Agent::hand_over() {
@@ -374,7 +482,7 @@ asio::awaitable<void> Agent::hand_over() {
     if (!brief || before < kHandOverTokens) {
         co_return;
     }
-    auto pins = services_.pins ? services_.pins() : Pins{};
+    auto pins = co_await gather_pins();
     pins.brief = *brief;
     // Changes the history only once the whole summary is there.
     auto done = co_await services_.compactor->summarise(
@@ -421,23 +529,16 @@ std::optional<provider::ToolResult> Agent::guard(const provider::ToolCall& call)
                         call.name,
                         count));
     }
-    if (services_.ownership != nullptr && (call.name == "edit" || call.name == "write")) {
-        auto path = string_arg(call, "path");
-        if (!path.empty()) {
-            const auto abs = services_.tools.cwd(spec_.name, services_.cwd) / path;
-            if (auto ok = services_.ownership->check_write(spec_.name, abs); !ok) {
-                return error_result(call.id, ok.error());
-            }
-        }
-    }
     return std::nullopt;
 }
 
 void Agent::record_call(const provider::ToolCall& call,
                         const CallOutcome& outcome,
                         std::uint64_t started) {
-    const bool bash = call.name == "bash";
-    auto output = excerpt(call.name, outcome.result.content);
+    // The tool that ran, not the name as written: `Bash {command}` is a command with an exit code.
+    const std::string tool(ran_as(call, outcome));
+    const bool bash = tool == "bash";
+    auto output = excerpt(tool, outcome.result.content);
     if (outcome.image) {
         output += limits_.images == false ? "\n[the model cannot see pictures: not shown to it]"
                   : limits_.images        ? "\n[the picture itself was shown to the model]"
@@ -447,7 +548,7 @@ void Agent::record_call(const provider::ToolCall& call,
     // `exit=0 (12 ms)`: the same result took another time.
     const std::string_view text = outcome.result.content;
     const auto timed = bash ? std::min(text.size(), text.find('\n')) : 0;
-    const bool looked = call.name == "read" || call.name == "grep" || call.name == "glob" || bash;
+    const bool looked = tool == "read" || tool == "grep" || tool == "glob" || bash;
     const auto code = bash ? bash_exit_code(outcome.result.content) : std::nullopt;
     services_.commands->record(CommandRecord{
         .agent = spec_.name,
@@ -456,7 +557,7 @@ void Agent::record_call(const provider::ToolCall& call,
         // Only what was looked up in the tree, or ran on it, can be out of date.
         .epoch = looked ? started : std::numeric_limits<std::uint64_t>::max(),
         // A command that went to the background has no exit code yet.
-        .tool = bash && !code ? "bash (no exit code)" : call.name,
+        .tool = bash && !code ? std::string("bash (no exit code)") : tool,
         .output = std::move(output),
         .result = fnv1a(text.substr(timed))});
 }
@@ -474,7 +575,8 @@ asio::awaitable<CallOutcome> Agent::run_one(const provider::ToolCall& call) {
         // The tree a command checks is the one it started on: an edit landing while it runs
         // (another agent's) makes its result stale, not current.
         const auto started_epoch = services_.commands != nullptr ? services_.commands->epoch() : 0;
-        outcome = co_await services_.tools.call(call, CallContext{spec_.name, services_.cwd});
+        outcome = co_await services_.tools.call(
+            call, CallContext{.agent = spec_.name, .cwd = services_.cwd, .window = window()});
         outcome.result.call_id = call.id;
         if (services_.commands != nullptr) {
             record_call(call, outcome, started_epoch);
@@ -482,7 +584,7 @@ asio::awaitable<CallOutcome> Agent::run_one(const provider::ToolCall& call) {
         // A successful state-changing call starts a new situation at once: identical reads or
         // test runs after it, even later in the same reply, are not a loop.
         // Only a file change counts as one: a serial `bash true` changes nothing it can prove.
-        if (!outcome.result.is_error && is_edit_tool(call.name)) {
+        if (!outcome.result.is_error && is_edit_tool(ran_as(call, outcome))) {
             std::pmr::monotonic_buffer_resource arena(&pool_);
             const auto fp = call_fingerprint(call, arena);
             std::erase_if(repeats_, [fp](const auto& kv) { return kv.first != fp; });
@@ -531,10 +633,13 @@ Agent::run_calls(const std::vector<const provider::ToolCall*>& calls,
             ++i;
             continue;
         }
-        // A run of read-only calls goes out together; anything that writes runs alone, in order.
+        // A run of read-only calls goes out together, at most parallel_calls() at a time (their
+        // disk work shares the blocking pool); anything that writes runs alone, in order, so a read
+        // after a write sees it.
         auto j = i + 1;
         if (services_.tools.parallel_safe(*calls[i])) {
-            while (j < calls.size() && services_.tools.parallel_safe(*calls[j]) && !stopped(j)) {
+            while (j < calls.size() && j - i < parallel_calls() &&
+                   services_.tools.parallel_safe(*calls[j]) && !stopped(j)) {
                 ++j;
             }
         }
@@ -549,7 +654,7 @@ Agent::run_calls(const std::vector<const provider::ToolCall*>& calls,
             }
             // The batch's later calls were written expecting this change.
             if (batch_of[i] != kNoBatch && outcomes[i].result.is_error &&
-                is_edit_tool(calls[i]->name)) {
+                is_edit_tool(ran_as(*calls[i], outcomes[i]))) {
                 failed.emplace(batch_of[i], number_in_batch(i));
             }
         } else {
@@ -578,7 +683,8 @@ Agent::run_calls(const std::vector<const provider::ToolCall*>& calls,
 void Agent::after_call(const provider::ToolCall& call,
                        const CallOutcome& outcome,
                        std::vector<std::string>& reminders) {
-    if (is_edit_tool(call.name) && !outcome.result.is_error && services_.commands != nullptr) {
+    if (is_edit_tool(ran_as(call, outcome)) && !outcome.result.is_error &&
+        services_.commands != nullptr) {
         services_.commands->note_change();               // earlier test runs checked an older tree
         counted_at_epoch_ = services_.commands->epoch(); // run_one kept the count of this edit
     }
@@ -606,16 +712,35 @@ std::expected<std::filesystem::path, std::string> Agent::spill(std::string_view 
 
 void Agent::apply_output_budget(std::vector<CallOutcome>& outcomes, std::size_t reserved) {
     // Everything the model sees inline counts: notices, and the `reserved` bytes of reminders
-    // and mail that follow. Each result still to come keeps room for its notice.
-    const auto cap = kStepOutputBudget - std::min(kStepOutputBudget, reserved);
+    // and mail that follow. Each result not shown whole keeps room for its notice.
+    const auto budget = step_budget();
+    const auto cap = budget - std::min(budget, reserved);
+    // Fair between parallel calls: the smallest results are shown whole first (ties in call
+    // order), so one huge result early in the step never pushes out the small ones after it.
+    std::vector<std::size_t> order(outcomes.size());
+    std::iota(order.begin(), order.end(), std::size_t{0});
+    std::ranges::stable_sort(
+        order, {}, [&](std::size_t i) { return outcomes[i].result.content.size(); });
+    std::vector<bool> whole(outcomes.size());
     std::size_t shown = 0;
+    for (std::size_t k = 0; k < order.size(); ++k) {
+        const auto size = outcomes[order[k]].result.content.size();
+        const auto notices = (order.size() - k - 1) * kSpillNoticeMax;
+        if (shown + size + notices > cap) {
+            break; // the rest are as large or larger
+        }
+        whole[order[k]] = true;
+        shown += size;
+    }
+    auto spilled_left = static_cast<std::size_t>(std::ranges::count(whole, false));
     for (std::size_t i = 0; i < outcomes.size(); ++i) {
-        auto& r = outcomes[i].result;
-        const auto later = (outcomes.size() - i - 1) * kSpillNoticeMax;
-        if (shown + r.content.size() + later <= cap) {
-            shown += r.content.size();
+        if (whole[i]) {
             continue;
         }
+        auto& r = outcomes[i].result;
+        const auto later = (--spilled_left) * kSpillNoticeMax;
+        // Not shown whole: what the call recorded as read was not read (an edit reads it first).
+        services_.tools.forget_reads(spec_.name, outcomes[i].forget_paths);
         if (auto saved =
                 spill(std::format("{}-{}", safe_name(spec_.name), safe_name(r.call_id)), r.content);
             saved) {
@@ -624,22 +749,24 @@ void Agent::apply_output_budget(std::vector<CallOutcome>& outcomes, std::size_t 
             const auto head_len =
                 std::min(kSpillPreview, room > kSpillNoticeMax ? room - kSpillNoticeMax : 0);
             const auto head = utf8_prefix(r.content, head_len);
-            r.content = std::format("{}{}[… output saved: {} ({} lines, {} bytes) — page it with "
-                                    "read/grep]",
+            // The next page starts at the line the head breaks off in: nothing is skipped.
+            const auto next = static_cast<std::size_t>(std::ranges::count(head, '\n')) + 1;
+            r.content = std::format("{}{}[… output saved: {} ({} lines, {} bytes). Next: {}]",
                                     head,
                                     head.empty() ? "" : "\n",
                                     saved->string(),
                                     line_count(r.content),
-                                    r.content.size());
-            shown += r.content.size();
+                                    r.content.size(),
+                                    tools::page_call(*saved, next));
         } else {
             r.content = std::format(
-                "output dropped: this step passed the 60 KB output budget and saving it failed "
+                "output dropped: this step passed its {} KB output budget and saving it failed "
                 "({}); rerun the call on its own",
+                budget / 1024,
                 saved.error());
             r.is_error = true;
-            shown += r.content.size();
         }
+        shown += r.content.size();
     }
 }
 
@@ -651,18 +778,6 @@ std::expected<void, std::string> Agent::restore(std::vector<provider::Message> h
     history_ = std::move(history);
     return {};
 }
-
-namespace {
-
-std::string in_one(const std::vector<std::string>& lines) {
-    std::string text;
-    for (const auto& line : lines) {
-        text += text.empty() ? line : "\n" + line;
-    }
-    return text;
-}
-
-} // namespace
 
 asio::awaitable<TurnEnd> Agent::run(std::string user_text) {
     // The turn runs on the strand cancel() emits on, so a cancellation check and the slot a
@@ -724,8 +839,12 @@ asio::awaitable<TurnEnd> Agent::run_on_strand(std::string user_text) {
                 co_return TurnEnd{TurnEnd::Status::cancelled, {}};
             }
         }
-        if (auto end = co_await compact_for_request(false)) {
+        if (auto end = co_await compact_for_request(Why::due)) {
             co_return std::move(*end);
+        }
+        co_await begin_step();
+        if (cancelled_) {
+            co_return TurnEnd{TurnEnd::Status::cancelled, {}};
         }
         if (limits_.images == false) {
             (void)drop_all_images(history_, kNoImages); // taken in by a model that could see them
@@ -739,7 +858,8 @@ asio::awaitable<TurnEnd> Agent::run_on_strand(std::string user_text) {
         req.messages = history_;
         req.tools = defs;
         req.max_tokens = reply_room(limits_, spec_.max_tokens);
-        req.cache_key = spec_.name;
+        req.agent = spec_.name;
+        req.cache_key = spec_.session.empty() ? spec_.name : spec_.session + ":" + spec_.name;
         ForwardSink sink(services_.observer, spec_.name);
         std::optional<std::expected<provider::Message, provider::Error>> streamed;
         std::string internal_error;
@@ -767,9 +887,13 @@ asio::awaitable<TurnEnd> Agent::run_on_strand(std::string user_text) {
             const bool overflow = overflowed(reply.error()); // the pictures are not to blame
             const bool again = !overflow && may_refuse_images(reply.error()) &&
                                limits_.images != true && drop_all_images(history_, kNoImages);
+            if (overflow && spec_.compact.mode == CompactPolicy::Mode::off) {
+                // The user turned compaction off: say what to do, not what the provider said.
+                co_return TurnEnd{TurnEnd::Status::failed, std::string(kContextFull)};
+            }
             if (overflow && !std::exchange(overflow_tried_, true) &&
-                spec_.compact.mode != CompactPolicy::Mode::off && services_.compactor != nullptr) {
-                if (auto end = co_await compact_for_request(true)) {
+                services_.compactor != nullptr) {
+                if (auto end = co_await compact_for_request(Why::overflow)) {
                     co_return std::move(*end);
                 }
                 --turns_;
@@ -879,12 +1003,12 @@ asio::awaitable<TurnEnd> Agent::run_on_strand(std::string user_text) {
                 kMalformedSwitch,
                 model()));
         }
-        auto mail = collect_mail();
+        // What the user typed goes whole, never to a file: a line the model is only pointed at is a
+        // line it may never read, and the run would end with it unanswered and gone.
+        std::vector<std::string> said;
+        auto mail = collect_mail(&said);
         reminders.insert(reminders.end(), mail.begin(), mail.end());
-        std::string joined;
-        for (const auto& r : reminders) {
-            joined += joined.empty() ? r : "\n" + r;
-        }
+        auto joined = in_one(reminders);
         if (joined.size() > kReminderReserve) {
             // Mail is never dropped: past its share of the step it is saved and pointed at.
             auto saved = spill(std::format("{}-reminders", safe_name(spec_.name)), joined);
@@ -927,6 +1051,9 @@ asio::awaitable<TurnEnd> Agent::run_on_strand(std::string user_text) {
             for (auto& image : closed.images) {
                 results.parts.emplace_back(std::move(image));
             }
+        }
+        if (!said.empty()) {
+            joined += (joined.empty() ? "" : "\n") + in_one(said);
         }
         if (!joined.empty()) {
             append_to_last_result(results, joined);

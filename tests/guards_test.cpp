@@ -503,28 +503,72 @@ TEST_CASE("guards: removing a skip or an ordinary change is not loosening", "[gu
     CHECK(loosened(diff).empty());
 }
 
-// ---- .git/info/exclude ---------------------------------------------------------------------
-
-TEST_CASE("guards: excludes fail outside a git repo", "[guards]") {
-    const lol::test::TempDir dir;
-    CHECK_FALSE(ensure_git_excludes(dir.path()));
+TEST_CASE("guards: the secret scanner finds the same hits however the diff is sliced", "[guards]") {
+    const std::string diff = "diff --git a/k.py b/k.py\n--- a/k.py\n+++ b/k.py\n@@ -0,0 +1,3 @@\n"
+                             "+x = 1\n+K = 'sk-or-v1-a83b5c71d9e24f6a8b0c2d4e6f80a1b3'\n+y = 2\n"
+                             "diff --git a/.env b/.env\nnew file mode 100644\n--- /dev/null\n"
+                             "+++ b/.env\n@@ -0,0 +1 @@\n+A=1";
+    const auto whole = scan_diff(diff);
+    REQUIRE(whole.size() == 2);
+    CHECK(whole[0].file == "k.py");
+    CHECK(whole[0].line == 2);
+    for (const std::size_t step : {1UZ, 3UZ, 17UZ, 64UZ}) {
+        SecretScanner scanner;
+        for (std::size_t i = 0; i < diff.size(); i += step) {
+            scanner.feed(std::string_view(diff).substr(i, step));
+        }
+        const auto sliced = std::move(scanner).finish();
+        INFO(step);
+        REQUIRE(sliced.size() == whole.size());
+        for (std::size_t i = 0; i < sliced.size(); ++i) {
+            CHECK(sliced[i].file == whole[i].file);
+            CHECK(sliced[i].line == whole[i].line);
+            CHECK(sliced[i].kind == whole[i].kind);
+        }
+    }
+    CHECK(allowed(secrets_verdict({})));
+    CHECK_FALSE(allowed(secrets_verdict(whole)));
 }
 
-TEST_CASE("guards: excludes are appended once and existing lines kept", "[guards]") {
-    const lol::test::TempDir repo;
-    put(repo, ".git/info/exclude", "# user line\n*.swp");
-    REQUIRE(ensure_git_excludes(repo.path()));
-    REQUIRE(ensure_git_excludes(repo.path()));
-    CHECK(slurp(repo, ".git/info/exclude") == "# user line\n*.swp\ntmp/lol/\n.claude/worktrees/\n");
+TEST_CASE("guards: an added line too long to hold is a hit, not a silent pass", "[guards]") {
+    // A minified bundle with a key in the middle: no newline for MiBs. The scanner keeps at most
+    // kMaxLine of it, reports the line it could not check, and the hunk count stays right.
+    const std::string huge(SecretScanner::kMaxLine + 4096, 'x');
+    const std::string head = "diff --git a/app.js b/app.js\n--- a/app.js\n+++ b/app.js\n"
+                             "@@ -0,0 +1,3 @@\n+";
+    const std::string tail =
+        "\n+const ok = 1;\n+const k = \"sk-or-v1-a83b5c71d9e24f6a8b0c2d4e6f80a1b3\";\n";
+    for (const std::size_t step : {4096UZ, SecretScanner::kMaxLine * 2}) {
+        SecretScanner scanner;
+        scanner.feed(head);
+        for (std::size_t i = 0; i < huge.size(); i += step) {
+            scanner.feed(std::string_view(huge).substr(i, step));
+        }
+        scanner.feed(tail);
+        const auto hits = std::move(scanner).finish();
+        INFO(step);
+        REQUIRE(hits.size() == 2);
+        CHECK(hits[0].file == "app.js");
+        CHECK(hits[0].line == 1);
+        CHECK(hits[0].kind.find("too long to check") != std::string::npos);
+        CHECK(hits[1].line == 3); // the count went on past the skipped line
+        CHECK_FALSE(allowed(secrets_verdict(hits)));
+    }
+    SecretScanner unended; // the diff ends inside the long line
+    unended.feed(head);
+    unended.feed(huge);
+    const auto hits = std::move(unended).finish();
+    REQUIRE(hits.size() == 1);
+    CHECK(hits[0].kind.find("too long to check") != std::string::npos);
 }
 
-TEST_CASE("guards: a worktree's excludes go to the common git dir", "[guards]") {
-    const lol::test::TempDir root;
-    put(root, "main/.git/HEAD", "ref: refs/heads/main\n");
-    put(root, "main/.git/worktrees/w/commondir", "../..\n");
-    put(root, "w/.git", "gitdir: " + (root.path() / "main/.git/worktrees/w").string() + "\n");
-    REQUIRE(ensure_git_excludes(root.path() / "w"));
-    CHECK(slurp(root, "main/.git/info/exclude") == "tmp/lol/\n.claude/worktrees/\n");
+TEST_CASE("guards: command_words skips assignments and wrappers, splits simple commands",
+          "[guards]") {
+    const auto words = command_words("CI=1 time make -j8 && cd x; sudo env A=b pytest -k 'a b'");
+    REQUIRE(words.size() == 3);
+    CHECK(words[0] == std::vector<std::string>{"make", "-j8"});
+    CHECK(words[1] == std::vector<std::string>{"cd", "x"});
+    CHECK(words[2] == std::vector<std::string>{"pytest", "-k", "a b"});
 }
 
 TEST_CASE("guards: a staged .env under a directory with a space is found", "[guards]") {

@@ -134,7 +134,7 @@ probe(Transport& transport, KvCache& cache, const Endpoint& endpoint) {
     }
     if (list->status == 400 || list->status == 401 || list->status == 403) {
         auto other = co_await transport.request(
-            http_get(url, auth_headers(Dialect::anthropic, endpoint.key)));
+            http_get(url, auth_headers(Dialect::anthropic, endpoint.key, endpoint.bearer)));
         if (!other) {
             co_return std::unexpected(transport_error(other.error(), endpoint));
         }
@@ -178,7 +178,7 @@ probe(Transport& transport, KvCache& cache, const Endpoint& endpoint) {
                 {"model", claude},
                 {"max_tokens", 1},
                 {"messages", boost::json::array{{{"role", "user"}, {"content", "hi"}}}}};
-            auto h = auth_headers(Dialect::anthropic, endpoint.key);
+            auto h = auth_headers(Dialect::anthropic, endpoint.key, endpoint.bearer);
             h.push_back({"content-type", "application/json"});
             auto one = co_await transport.request(
                 net::Request{.method = net::Method::post,

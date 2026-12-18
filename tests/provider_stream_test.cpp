@@ -1,5 +1,6 @@
 // Provider::stream failure paths, quirk learning and fuel readings.
 
+#include "lol/provider/catalog.hpp"
 #include "lol/provider/provider.hpp"
 
 #include "support/provider_fakes.hpp"
@@ -440,4 +441,113 @@ TEST_CASE("stream: an error keeps only the headers retries and quotas read", "[p
     REQUIRE_FALSE(r.has_value());
     REQUIRE(r.error().headers.size() == 1);
     CHECK(r.error().headers[0].name == "retry-after");
+}
+
+TEST_CASE("stream: an in-stream error type maps onto the status the router decides by",
+          "[provider][stream]") {
+    struct Case {
+        Dialect dialect;
+        const char* fixture;
+        int status;
+        bool retryable;
+        bool fails_over;
+    };
+
+    const auto c = GENERATE(
+        // Before: an unknown type was a 500, retried four times and waited out for an hour.
+        Case{Dialect::anthropic, "anthropic/unknown_error.sse", 400, false, false},
+        Case{Dialect::anthropic, "anthropic/not_found.sse", 404, false, true},
+        Case{Dialect::anthropic, "anthropic/billing.sse", 402, false, true},
+        Case{Dialect::anthropic, "anthropic/request_too_large.sse", 413, false, false},
+        Case{Dialect::anthropic, "anthropic/overflow.sse", 400, false, false},
+        Case{Dialect::anthropic, "anthropic/error.sse", 529, true, true},
+        Case{Dialect::openai_chat, "openrouter/overflow.sse", 413, false, false},
+        Case{Dialect::openai_chat, "openrouter/error.sse", 502, true, true},
+        Case{Dialect::openai_responses, "openai/context_length.sse", 413, false, false},
+        Case{Dialect::openai_responses, "openai/insufficient_quota.sse", 402, false, true},
+        Case{Dialect::openai_responses, "openai/error.sse", 500, true, true});
+    CAPTURE(c.fixture);
+    FakeTransport transport;
+    transport.push_fixture(c.fixture);
+    Provider p(Endpoint{.name = "p",
+                        .base_url = "https://llm.example.test/v1",
+                        .key = "k",
+                        .dialect = c.dialect},
+               {.transport = transport});
+    RecordingSink sink;
+    const auto r = run(p.stream(hello(), sink));
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().kind == ErrorKind::stream);
+    CHECK(r.error().status == c.status);
+    CHECK(is_retryable(r.error()) == c.retryable);
+    CHECK(can_fail_over(r.error()) == c.fails_over);
+    CHECK(transport.requests.size() == 1);
+    // The provider's own words reach the user, not just "error event in stream".
+    CHECK_FALSE(describe(r.error()).ends_with("error event in stream"));
+}
+
+TEST_CASE("stream: an overflow reported in-stream states the window, as a 400 body does",
+          "[provider][stream]") {
+    for (const auto* name : {"anthropic/overflow.sse", "openrouter/overflow.sse"}) {
+        CAPTURE(name);
+        FakeTransport transport;
+        transport.push_fixture(name);
+        Provider p(Endpoint{.name = "p",
+                            .base_url = "https://llm.example.test/v1",
+                            .key = "k",
+                            .dialect = std::string_view{name}.starts_with("anthropic")
+                                           ? Dialect::anthropic
+                                           : Dialect::openai_chat},
+                   {.transport = transport});
+        RecordingSink sink;
+        const auto r = run(p.stream(hello(), sink));
+        REQUIRE_FALSE(r.has_value());
+        CHECK((r.error().status == 400 || r.error().status == 413));
+        CHECK(context_limit_from_error(r.error().body).has_value());
+    }
+}
+
+TEST_CASE("stream: a 400 asking for what the history needs turns its quirk on for the re-send",
+          "[provider][stream][quirks]") {
+    struct Case {
+        const char* fixture;
+        bool Quirks::* flag;
+    };
+
+    const auto c =
+        GENERATE(Case{"router/400-tools-required.http", &Quirks::tools_with_tool_history},
+                 Case{"router/400-toolconfig.http", &Quirks::tools_with_tool_history},
+                 Case{"router/400-tool-result-name.http", &Quirks::tool_result_name},
+                 Case{"router/400-user-after-tool.http", &Quirks::assistant_after_tool_result});
+    CAPTURE(c.fixture);
+    FakeTransport transport;
+    MemoryKv kv;
+    transport.push_fixture(c.fixture);
+    transport.push_fixture("vllm/text.sse");
+    Provider p(chat_endpoint(), {.transport = transport, .cache = &kv});
+    REQUIRE_FALSE(p.endpoint().quirks.*c.flag);
+    // A compaction call: a tool history, no tools, then the user's turn.
+    Request request = hello();
+    request.messages.push_back(
+        Message{.role = Role::assistant, .parts = {ToolCall{.id = "call_1", .name = "read"}}});
+    request.messages.push_back(
+        Message{.role = Role::tool, .parts = {ToolResult{.call_id = "call_1", .content = "data"}}});
+    request.messages.push_back(Message{.role = Role::user, .parts = {Text{"summarise"}}});
+    RecordingSink sink;
+    REQUIRE(run(p.stream(request, sink)).has_value());
+    REQUIRE(transport.requests.size() == 2);
+    CHECK(p.endpoint().quirks.*c.flag);
+    CHECK(transport.requests[0].body != transport.requests[1].body);
+    const auto sent = boost::json::parse(transport.requests[1].body).as_object();
+    const auto& messages = sent.at("messages").as_array();
+    if (c.flag == &Quirks::tools_with_tool_history) {
+        CHECK(sent.at("tools").as_array().empty());
+    } else if (c.flag == &Quirks::tool_result_name) {
+        CHECK(messages.at(2).at("name") == "read");
+    } else {
+        CHECK(messages.at(3).at("role") == "assistant");
+        CHECK(messages.at(4).at("role") == "user");
+    }
+    const Provider again(chat_endpoint(), {.transport = transport, .cache = &kv});
+    CHECK(again.endpoint().quirks.*c.flag);
 }

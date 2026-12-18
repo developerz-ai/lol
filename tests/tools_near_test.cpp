@@ -1,0 +1,42 @@
+// Near-miss suggestions: the closest names and paths to one a tool call got slightly wrong.
+
+#include "lol/tools/near.hpp"
+
+#include "support/tools_fakes.hpp"
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <string>
+#include <vector>
+
+using lol::test::put;
+using lol::test::TempDir;
+using namespace lol::tools;
+
+TEST_CASE("near: distance counts edits and a swap, ignores case, stops at the limit",
+          "[tools][near]") {
+    CHECK(near_distance("walker", "walker", 2) == 0U);
+    CHECK(near_distance("walker", "Walker", 2) == 0U);
+    CHECK(near_distance("walker", "wlaker", 2) == 1U); // one swap
+    CHECK(near_distance("walk", "walker", 2) == 2U);
+    CHECK_FALSE(near_distance("walk", "talker_long", 2));
+    CHECK_FALSE(near_distance("abc", "xyz", 2));
+}
+
+TEST_CASE("near: closest first, typos before prefixes, exact left out", "[tools][near]") {
+    const std::vector<std::string> names{
+        "render_grep", "render_glob", "grep_rg", "render", "rendering_helper", "render_grep"};
+    CHECK(nearest("rendr_grep", names) == std::vector<std::string>{"render_grep"});
+    // `render` shares a prefix: after the typo match; `rendering_helper` shares too little
+    CHECK(nearest("render_grep", names, 5) == std::vector<std::string>{"render_glob", "render"});
+    CHECK(nearest("zzz", names).empty());
+}
+
+TEST_CASE("near: a missing path is mended one component at a time", "[tools][near]") {
+    const TempDir t;
+    (void)put(t, "src/tools/walk.cpp", "x");
+    CHECK(nearest_path(t / "src/tool/walk.cpp") == t / "src/tools/walk.cpp");
+    CHECK(nearest_path(t / "src/tools/wlak.cpp") == t / "src/tools/walk.cpp");
+    CHECK_FALSE(nearest_path(t / "qqqqqq/x"));
+    CHECK_FALSE(nearest_path(t / "src")); // it exists: nothing to mend
+}

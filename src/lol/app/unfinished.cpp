@@ -193,6 +193,9 @@ std::string to_json(const WorkState& state) {
         if (run->user_work) {
             o["run"].as_object()["user_work"] = json_of(*run->user_work);
         }
+        if (!run->prs.empty()) { // a run without PRs reads as it always did
+            o["run"].as_object()["prs"] = agent::to_json(run->prs);
+        }
     }
     json::array todo;
     for (const auto& item : state.todo) {
@@ -237,6 +240,9 @@ WorkState work_state_from(std::string_view text) {
                                    .user_work = user_work_at(run),
                                    .start_commit = text_at(run, "start_commit"),
                                    .stop_commit = text_at(run, "stop_commit")};
+            if (const auto* prs = run.if_contains("prs"); prs != nullptr) {
+                state.run->prs = agent::pr_entries_from(*prs);
+            }
             if (const auto* list = run.if_contains("decided");
                 list != nullptr && list->is_array()) {
                 for (const auto& entry : list->get_array()) {

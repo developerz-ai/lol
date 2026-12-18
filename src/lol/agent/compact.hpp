@@ -1,6 +1,7 @@
 #pragma once
 
 #include "lol/agent/ports.hpp"
+#include "lol/agent/pr_ledger.hpp"
 #include "lol/provider/message.hpp"
 #include "lol/tools/state.hpp"
 
@@ -10,6 +11,7 @@
 #include <cstdint>
 #include <expected>
 #include <functional>
+#include <memory_resource>
 #include <optional>
 #include <span>
 #include <string>
@@ -30,11 +32,23 @@ struct CompactPolicy {
     [[nodiscard]] std::string str() const;
 };
 
-inline constexpr std::int64_t kLongWindow = 800'000;
+// A window past this compacts at kBigWindowRatio of it: long contexts get slow and blurry before
+// they are full. A smaller one compacts only when full, less the next reply and a 5 % margin.
+inline constexpr std::int64_t kBigWindow = 500'000;
+inline constexpr double kBigWindowRatio = 0.60;
 inline constexpr std::int64_t kKeepVerbatimTokens = 20'000;
 inline constexpr std::size_t kElideAfterTurns = 10;
 // A hand-over compacts from here on; below, the summary costs more than it saves (contracts § 11).
 inline constexpr std::int64_t kHandOverTokens = 50'000;
+// A summary cut at the output limit is asked again once, each section at most this many lines.
+inline constexpr int kConciseSectionLines = 8;
+// The shares below are of the compaction threshold, not of the window, so on a big window they
+// still come before the compaction they lead up to.
+// After a compaction the history should sit below this share of the threshold (in %): above it,
+// the next turns would compact again at once, so tool output is elided harder instead.
+inline constexpr std::int64_t kAfterCompactPercent = 60;
+// From this share of the threshold (in %), superseded and stale reads are elided early.
+inline constexpr std::int64_t kEarlyElidePercent = 50;
 
 // Tokens at which this window compacts; nullopt = never (`off`).
 [[nodiscard]] std::optional<std::int64_t>
@@ -49,8 +63,18 @@ compact_threshold(const CompactPolicy& policy, std::int64_t window, std::int64_t
 std::size_t elide_old_tool_output(std::vector<provider::Message>& history,
                                   std::size_t keep_turns = kElideAfterTurns);
 
+// Early, cache-friendly elision (from kEarlyElidePercent of the threshold): a `read` result that a
+// later read of the same path and range supersedes becomes a stub, and one an edit or write of
+// its path made stale later is dropped. Applied only when it saves at least `min_tokens`, so the
+// cached prefix changes in rare batches, never a little every step. Returns the tokens saved
+// (0 = nothing changed); when any were, every usage reading is dropped.
+// Scratch comes from `arena` (the turn's): it runs before each request past 50 %.
+std::int64_t elide_superseded_reads(std::vector<provider::Message>& history,
+                                    std::int64_t min_tokens,
+                                    std::pmr::memory_resource& arena);
+
 // What survives every compaction word for word: the goal, the done-when list, the judge's last
-// gaps and the todo list (docs/idea/03 § Compaction).
+// gaps, the plan, what is done, the run's PRs and the todo list (docs/idea/03 § Compaction).
 // NOLINTBEGIN(readability-redundant-member-init): designated initializers may omit fields
 struct Pins {
     std::string goal{};
@@ -59,12 +83,62 @@ struct Pins {
     std::vector<std::string> done_when{};
     std::vector<std::string> gaps{};
     std::vector<tools::TodoItem> todo{};
-    std::string brief{}; // at a hand-over: what the next phase starts from
+    std::string brief{};               // at a hand-over: what the next phase starts from
+    std::string plan_dir{};            // the run's plan, the memory of a long run; empty = none
+    std::string plan_status{};         // its status.yml, read again at this compaction
+    std::string done{};                // per-directory diffstat since the run started
+    std::vector<std::string> ledger{}; // ledger_line() of each of the run's PRs
 
-    [[nodiscard]] bool empty() const { return goal.empty() && todo.empty() && brief.empty(); }
+    [[nodiscard]] bool empty() const {
+        return goal.empty() && todo.empty() && brief.empty() && plan_dir.empty() && done.empty() &&
+               ledger.empty();
+    }
 
     [[nodiscard]] std::string render() const;
 };
+
+// What a compaction pins beyond the goal, asked again at every one: a long run's plan, the work
+// done and its PRs change between compactions, and a stale pin misleads more than none.
+class Progress {
+public:
+    Progress() = default;
+    Progress(const Progress&) = delete;
+    Progress& operator=(const Progress&) = delete;
+    Progress(Progress&&) = delete;
+    Progress& operator=(Progress&&) = delete;
+    virtual ~Progress() = default;
+
+    // Fills plan_dir, plan_status, done and ledger. A failing probe leaves its pin empty.
+    virtual boost::asio::awaitable<void> fill(Pins& pins) = 0;
+};
+
+// The run's own progress, from git and the ledger, never from what a model says.
+class RunProgress final : public Progress {
+public:
+    struct Sources {
+        std::function<std::string()> plan_dir{}; // relative to the root; empty = no plan
+        std::function<std::string()> start{};    // the commit the run started from; empty = unknown
+        const PrLedger* ledger = nullptr;
+    };
+
+    RunProgress(Shell& shell, std::filesystem::path root, Sources sources)
+        : shell_(shell), root_(std::move(root)), sources_(std::move(sources)) {}
+
+    boost::asio::awaitable<void> fill(Pins& pins) override;
+
+private:
+    Shell& shell_;
+    std::filesystem::path root_;
+    Sources sources_;
+};
+
+inline constexpr std::size_t kPlanStatusMaxBytes = 4096;
+inline constexpr std::size_t kDiffstatMaxDirs = 25;
+
+// `git diff --numstat` output as one line per directory (three levels deep at most), the most
+// churned first: `- src/lol/agent/: 4 files, +320 -41`. Past kDiffstatMaxDirs, one line says how
+// many more. Empty when nothing changed.
+[[nodiscard]] std::string diffstat_by_dir(std::string_view numstat);
 
 // What a model with this window (0 = unknown) keeps verbatim: a quarter of it at most, so the
 // summary, the prompt and the reply fit beside it.
@@ -91,8 +165,9 @@ public:
         , input_budget_(input_budget) {}
 
     // Step 2: the summary call, sent as the last message of the full history (a cache hit) or,
-    // past the compact model's input budget, of the newest part that fits; then history =
-    // summary + pins + the last `keep` tokens verbatim, with their stale usage readings dropped.
+    // past the compact model's input budget, one call per part that fits and then one that merges
+    // their summaries; then history = summary + pins + the last `keep` tokens verbatim, with their
+    // stale usage readings dropped. A summary cut at the output limit is asked again once, shorter.
     [[nodiscard]] boost::asio::awaitable<std::expected<void, Failure>>
     summarise(std::vector<provider::Message>& history,
               std::string_view system,
@@ -100,11 +175,21 @@ public:
               std::int64_t keep = kKeepVerbatimTokens);
 
 private:
+    // One summary request; asked again once, concise, when the reply was cut at its limit.
+    boost::asio::awaitable<std::expected<std::string, Failure>> ask(provider::Request req);
+
     Model& provider_;
     std::function<std::string()> model_;
     std::string prompt_;
     std::int64_t input_budget_;
 };
+
+// When no summary could be written: history = a note saying why + pins + the last `keep` tokens
+// verbatim. Compaction never ends a run; the plan, status.yml and git log hold what is dropped.
+void pin_without_summary(std::vector<provider::Message>& history,
+                         const Pins& pins,
+                         std::int64_t keep,
+                         std::string_view why);
 
 // The tokens from the last reply on: what it asked for, the results and the mail with them. No
 // request has carried those to the model yet, so as a `keep` this loses nothing unread.

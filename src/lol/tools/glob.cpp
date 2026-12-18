@@ -1,13 +1,21 @@
-// glob (contracts § 3): paths matching a pattern, newest first, max 500. The walk starts at the
-// pattern's longest literal directory prefix (`src/api/**/*.ts` walks only src/api) and follows
-// the same rules as grep: .gitignore honoured, .git and dependency dirs never entered.
+// glob (contracts § 3): paths matching a pattern, newest first, max 500. One walk serves every
+// brace alternative and enters only their literal directory prefixes (`src/api/**/*.ts` walks only
+// src/api); it follows the same rules as grep: .gitignore honoured, .git and dependency dirs never
+// entered, untracked build output pruned with a note.
 
 #include "lol/tools/builtin.hpp"
+#include "lol/tools/index_git.hpp"
+#include "lol/tools/near.hpp"
+#include "lol/tools/services.hpp"
 #include "lol/tools/walk.hpp"
+#include "lol/tools/workers.hpp"
 
 #include <algorithm>
+#include <cstdint>
 #include <format>
 #include <map>
+#include <optional>
+#include <stop_token>
 #include <system_error>
 #include <utility>
 #include <vector>
@@ -22,28 +30,42 @@ constexpr std::size_t kMaxResults = 500;
 
 struct Found {
     std::filesystem::path path;
-    std::filesystem::file_time_type mtime;
+    std::int64_t mtime_ns = 0;
 };
 
-// A literal prefix below `base` that passes through a symlink: the walk never follows one, so
-// `src/link/*.ts` must not list what `src/**/*.ts` skips.
-bool through_symlink(const std::filesystem::path& base, const std::filesystem::path& root) {
-    const auto rel = root.lexically_relative(base);
-    if (rel.empty() || rel.begin()->string() == "..") {
-        return false; // an absolute prefix elsewhere: the caller named it
-    }
-    auto at = base;
-    for (const auto& part : rel) {
-        if (part == ".") {
+// The alternatives that start under the walk base share one walk from it: it enters only the
+// directories on the way to, or below, their literal prefixes, and one file is matched against
+// every pattern. An alternative whose prefix leaves the base (`../x/*.ts`, `/abs/*.ts`) walks from
+// its own prefix, skipped when an enclosing .gitignore ignores it, as a walk from the top would.
+struct Plan {
+    std::vector<std::string> patterns; // from the base
+    std::vector<std::string> prefixes; // their literal directory prefixes ("" = the base)
+    std::map<std::filesystem::path, std::vector<std::string>> outside; // root → its patterns
+};
+
+Plan plan_of(const std::vector<std::string>& alternatives, const std::filesystem::path& base) {
+    Plan plan;
+    for (const auto& alt : alternatives) {
+        const auto split = search::split_glob(alt);
+        if (split.prefix.empty()) {
+            plan.patterns.push_back(split.rest);
+            plan.prefixes.emplace_back();
             continue;
         }
-        at /= part;
-        std::error_code ec;
-        if (std::filesystem::is_symlink(std::filesystem::symlink_status(at, ec))) {
-            return true;
+        const std::filesystem::path prefix(split.prefix);
+        const auto root = (prefix.is_absolute() ? prefix : base / prefix).lexically_normal();
+        auto rel = root.lexically_relative(base).generic_string();
+        if (rel.empty() || rel.starts_with("..")) {
+            plan.outside[root].push_back(split.rest);
+            continue;
         }
+        if (rel == ".") {
+            rel.clear();
+        }
+        plan.patterns.push_back(rel.empty() ? split.rest : rel + "/" + split.rest);
+        plan.prefixes.push_back(std::move(rel));
     }
-    return false;
+    return plan;
 }
 
 asio::awaitable<ToolResult> run_glob(const Args& args, Ctx& ctx) {
@@ -54,46 +76,95 @@ asio::awaitable<ToolResult> run_glob(const Args& args, Ctx& ctx) {
     const auto base = args.contains("path") ? ctx.resolve(args.at("path").as_string()) : ctx.cwd;
     std::error_code ec;
     if (!std::filesystem::is_directory(base, ec)) {
-        co_return fail(std::format("{}: not a directory", base.string()));
+        const auto near = std::filesystem::exists(base, ec) ? std::nullopt : nearest_path(base);
+        co_return fail(std::format(
+            "{}: not a directory{}",
+            search::display_path(base, ctx.cwd),
+            near ? std::format("; did you mean path \"{}\"?", search::display_path(*near, ctx.cwd))
+                 : std::string()));
     }
     auto alternatives = search::expand_braces(pattern);
     if (!alternatives) {
         co_return fail(alternatives.error());
     }
-    std::map<std::filesystem::path, std::filesystem::file_time_type> hits;
-    std::size_t unreadable = 0;
-    for (const auto& alt : *alternatives) {
-        const auto split = search::split_glob(alt);
-        const auto root = split.prefix.empty() ? base
-                                               : (std::filesystem::path(split.prefix).is_absolute()
-                                                      ? std::filesystem::path(split.prefix)
-                                                      : base / split.prefix)
-                                                     .lexically_normal();
-        if (!std::filesystem::is_directory(root, ec) || through_symlink(base, root)) {
+    const auto plan = plan_of(*alternatives, base);
+
+    // Every walk the pattern needs, with what git tracks under its root (asked first: git runs
+    // as a child process, the walks then run on the blocking pool).
+    struct Job {
+        search::WalkOptions options;
+        const std::vector<std::string>* patterns;
+        std::string shown; // the root as displayed, prefixed to its pruned dirs ("" = the base)
+    };
+
+    std::vector<Job> jobs;
+    if (!plan.patterns.empty()) {
+        const search::PrefixGate gate(plan.prefixes);
+        // awaited apart: GCC mishandles co_await inside a braced initializer
+        auto tracked = co_await gitq::tracked_prunables(base, ctx);
+        if (!tracked) {
+            co_return fail(tracked.error());
+        }
+        Job job{.options = {.root = base,
+                            .skip = {ctx.scratch_dir},
+                            .gitignore = true,
+                            .tracked = std::move(*tracked),
+                            .mtime = true},
+                .patterns = &plan.patterns,
+                .shown = {}};
+        if (!gate.everything()) {
+            job.options.enter = gate;
+        }
+        jobs.push_back(std::move(job));
+    }
+    for (const auto& [root, patterns] : plan.outside) {
+        if (!std::filesystem::is_directory(root, ec)) {
             continue;
         }
-        const auto stats = search::walk(
-            search::WalkOptions{.root = root,
-                                .skip = {ctx.scratch_dir},
-                                .gitignore = true,
-                                .root_may_be_ignored = !split.prefix.empty(),
-                                .ignore_base = base},
-            [&](const search::WalkEntry& e) {
-                if (search::wildmatch(split.rest, e.rel)) {
-                    std::error_code mec;
-                    hits.emplace(e.path, std::filesystem::last_write_time(e.path, mec));
-                }
-                return true;
-            });
-        unreadable += stats.unreadable_dirs;
+        auto tracked = co_await gitq::tracked_prunables(root, ctx);
+        if (!tracked) {
+            co_return fail(tracked.error());
+        }
+        jobs.push_back(Job{.options = {.root = root,
+                                       .skip = {ctx.scratch_dir},
+                                       .gitignore = true,
+                                       .root_may_be_ignored = true,
+                                       .ignore_base = base,
+                                       .tracked = std::move(*tracked),
+                                       .mtime = true},
+                           .patterns = &patterns,
+                           .shown = search::display_path(root, ctx.cwd)});
     }
     std::vector<Found> found;
-    found.reserve(hits.size());
-    for (auto& [p, t] : hits) {
-        found.push_back(Found{.path = p, .mtime = t});
-    }
+    std::size_t unreadable = 0;
+    std::vector<std::string> pruned;
+    const auto& pool = ctx.services.blocking;
+    co_await offload(pool, [&](std::stop_token stop) {
+        for (auto& job : jobs) {
+            job.options.pool = pool;
+            job.options.stop = stop;
+            job.options.keep = [patterns = job.patterns](std::string_view rel) {
+                return std::ranges::any_of(
+                    *patterns, [rel](const std::string& p) { return search::wildmatch(p, rel); });
+            };
+            auto stats = search::walk(job.options, [&](const search::WalkEntry& e) {
+                found.push_back(Found{.path = e.path, .mtime_ns = e.mtime_ns});
+                return true;
+            });
+            unreadable += stats.unreadable_dirs;
+            for (auto& p : stats.pruned) {
+                pruned.push_back(job.shown.empty() ? std::move(p)
+                                                   : std::format("{}/{}", job.shown, p));
+            }
+        }
+        return true;
+    });
+    // two walks (an outside root under the base) may list a file twice
+    std::ranges::sort(found, {}, &Found::path);
+    const auto dup = std::ranges::unique(found, {}, &Found::path);
+    found.erase(dup.begin(), dup.end());
     std::ranges::sort(found, [](const Found& a, const Found& b) {
-        return a.mtime != b.mtime ? a.mtime > b.mtime : a.path < b.path;
+        return a.mtime_ns != b.mtime_ns ? a.mtime_ns > b.mtime_ns : a.path < b.path;
     });
     std::string out;
     for (std::size_t i = 0; i < found.size() && i < kMaxResults; ++i) {
@@ -102,11 +173,20 @@ asio::awaitable<ToolResult> run_glob(const Args& args, Ctx& ctx) {
     }
     if (found.empty()) {
         out = std::format("no files match {}\n", pattern);
+        if (pattern.find('/') == std::string::npos) { // `*.ts` looks in this directory only
+            out += std::format("[in subdirectories too: glob {{pattern: \"**/{}\"}}]\n", pattern);
+        }
     } else if (found.size() > kMaxResults) {
-        out += std::format("{} more; narrow the pattern\n", found.size() - kMaxResults);
+        out += std::format("{} more; narrow the pattern (a directory prefix, an extension) or "
+                           "search inside one: glob {{pattern: \"{}\", path: \"<dir>\"}}\n",
+                           found.size() - kMaxResults,
+                           pattern);
     }
     if (unreadable > 0) {
         out += std::format("[{} directories could not be read]\n", unreadable);
+    }
+    if (const auto note = search::pruned_note(pruned); !note.empty()) {
+        out += std::format("[{}]\n", note);
     }
     out.pop_back();
     co_return ok(std::move(out));

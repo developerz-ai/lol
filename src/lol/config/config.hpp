@@ -30,16 +30,26 @@ struct Search {
     friend bool operator==(const Search&, const Search&) = default;
 };
 
+// One row of the optional `[fallback]` table: a full model ref and the refs that stand in for it,
+// in order, when its provider is down or refuses it (decision 016).
+struct Fallback {
+    std::string ref;               // "zai/glm-5.1"
+    std::vector<std::string> then; // ["openrouter/z-ai/glm-5.1"]
+
+    friend bool operator==(const Fallback&, const Fallback&) = default;
+};
+
 struct Config {
     std::vector<Provider> providers; // file order
     std::optional<Search> search;
+    std::vector<Fallback> fallbacks; // file order
 };
 
 // Profile name reserved for providers implied by the environment (env_profile.hpp).
 inline constexpr std::string_view kEnvProfile = "env";
 
 // Parses config text. `source` names the file in errors: `<source>:4:1: unknown key "dialect" —
-// only url and key are read`. Anything but providers and [search] is an error.
+// only url and key are read`. Anything but providers, [fallback] and [search] is an error.
 [[nodiscard]] std::expected<Config, Error> parse(std::string_view text, std::string_view source);
 
 // Loads a config file. A missing file is an empty config (no file at all is a valid setup).

@@ -137,7 +137,8 @@ TEST_CASE("app: re-running init shows providers and can delete one", "[app]") {
                     .providers =
                         {{.name = "a", .profile = {}, .url = "https://a.example", .key = "k1"},
                          {.name = "b", .profile = {}, .url = "https://b.example", .key = "k2"}},
-                    .search = std::nullopt})
+                    .search = std::nullopt,
+                    .fallbacks = {}})
                 .has_value());
     User user{.answers = {"d a", ""}, .prompts = {}, .said = {}, .secrets = 0};
     REQUIRE(run_init(file,
@@ -161,7 +162,8 @@ TEST_CASE("app: a provider added or replaced, then deleted, is never saved as th
             file,
             lol::config::Config{
                 .providers = {{.name = "b", .profile = {}, .url = "https://b.example", .key = "k"}},
-                .search = std::nullopt})
+                .search = std::nullopt,
+                .fallbacks = {}})
             .has_value());
     // Add `mar` (checked), replace `b` (checked), then delete both: nothing checked is left, so
     // no default is asked for or saved.
@@ -246,7 +248,8 @@ TEST_CASE("app: deleting the default's provider forgets the default, another one
                         .providers =
                             {{.name = "a", .profile = {}, .url = "https://a.example", .key = "k1"},
                              {.name = "b", .profile = {}, .url = "https://b.example", .key = "k2"}},
-                        .search = std::nullopt})
+                        .search = std::nullopt,
+                        .fallbacks = {}})
                     .has_value());
         User user{.answers = {"d a", ""}, .prompts = {}, .said = {}, .secrets = 0};
         std::vector<std::string> stored;

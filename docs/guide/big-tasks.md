@@ -37,7 +37,7 @@ To choose yourself:
 - `/planx <goal>` stops after the plan, so you can read it.
 - `/feature <goal>` builds without a separate plan. Give it a plan's directory to build that plan: `/feature docs/plans/2026/12/17/101-discount-codes/`.
 
-Independent parts run at the same time, each by its own agent on its own files, at most 6 at once (`lol --width 3` lowers that).
+Independent parts run at the same time, each by its own agent on its own files, as many at once as the machine can take, from 6 to 32 (`lol --width 3` sets your own cap).
 
 ## While it works
 ```

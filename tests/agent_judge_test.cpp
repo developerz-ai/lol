@@ -64,7 +64,6 @@ struct Rig {
                         nullptr,
                         &commands,
                         nullptr,
-                        nullptr,
                         [this] { return goal.pins(); }};
     }
 };
@@ -79,6 +78,7 @@ RunResult drive_with_judge(Rig& rig, std::string prompt) {
             Judge judge(r.judge_model, "judge-model", std::string(kJudgePrompt));
             EvidenceCollector ev(r.shell, r.dir.path(), "abc123");
             Judging judging{judge, ev, r.commands};
+            judging.judge_backoff = std::chrono::milliseconds{1};
             co_return co_await drive(agent, r.goal, std::move(p), &judging, r.observer);
         }(ex, rig, std::move(prompt));
     });
@@ -275,7 +275,7 @@ TEST_CASE("evidence: probes that fail are reported, not dropped", "[agent][judge
     REQUIRE(ev.commands.size() == 80);
     CHECK(ev.commands.front().command == "cmd5");
     auto text = ev.render();
-    CHECK(text.find("- [main] cmd84 → exit 0") != std::string::npos);
+    CHECK(text.find("- #85 [main] cmd84 → exit 0") != std::string::npos);
 }
 
 TEST_CASE("evidence: diff stat, untracked files, PR states, plan status.yml", "[agent][judge]") {
@@ -297,7 +297,8 @@ TEST_CASE("evidence: diff stat, untracked files, PR states, plan status.yml", "[
         dir,
         log);
     CHECK(ev.diff_stat == "a.cpp | +1 -1\nnew file new.cpp");
-    CHECK(ev.pr_states == "[{\"number\":3,\"state\":\"OPEN\"}]");
+    CHECK(ev.pr_states ==
+          "(this run opened no PR; your newest 10)\n[{\"number\":3,\"state\":\"OPEN\"}]");
     CHECK(ev.status_yml == "percent: 40\n");
     CHECK(ev.render().find("(none: no command was run in this session)") != std::string::npos);
 }
@@ -336,14 +337,16 @@ TEST_CASE("evidence: an untracked name is shown on one line; a root ending in a 
     TempDir dir;
     const auto root = dir.path() / "repo ";
     dir.write("repo /f.txt", "one");
-    auto collect = [&root] {
+    std::vector<std::string> hashed; // git's answer stands for the content
+    auto collect = [&root, &hashed](std::string blob) {
         FakeShell shell;
+        shell.on("printf", 0, std::move(blob));
         shell.on("git diff", 0, "");
         shell.on("git status --porcelain", 0, porcelain_z({"?? f.txt", "?? a\nb.txt"}));
         shell.on("git rev-parse --show-toplevel", 0, root.string() + "\n");
         shell.on("command -v gh", 127, "");
         CommandLog log;
-        return run_co(
+        auto ev = run_co(
             [](FakeShell& sh,
                const std::filesystem::path& r,
                CommandLog& l) -> asio::awaitable<Evidence> {
@@ -353,12 +356,21 @@ TEST_CASE("evidence: an untracked name is shown on one line; a root ending in a 
             shell,
             root,
             log);
+        for (const auto& c : shell.commands()) {
+            if (c.contains("hash-object")) {
+                hashed.push_back(c);
+            }
+        }
+        return ev;
     };
-    const auto before = collect();
+    const auto before = collect("1111\n");
     CHECK(before.diff_stat.find("new file a\\nb.txt") != std::string::npos);
     CHECK(before.render().find("\nb.txt") == std::string::npos); // no line of its own
+    // The file is found under the root with its space: git is asked for its blob.
+    REQUIRE_FALSE(hashed.empty());
+    CHECK(hashed.front().contains("'f.txt'"));
     dir.write("repo /f.txt", "two");
-    CHECK(collect().fingerprint() != before.fingerprint());
+    CHECK(collect("2222\n").fingerprint() != before.fingerprint());
 }
 
 TEST_CASE("ladder: no progress climbs rung by rung, rung 4 failing stops with Deferred",
@@ -425,7 +437,6 @@ TEST_CASE("run: the judge says not_met, its gaps become the next turn, then met"
                                 s.inbox,
                                 s.commands,
                                 s.compactor,
-                                s.ownership,
                                 s.pins};
             Agent agent(ex2, spec, with_tools);
             Judge judge(r.judge_model, "judge-model", std::string(kJudgePrompt));
@@ -444,7 +455,7 @@ TEST_CASE("run: the judge says not_met, its gaps become the next turn, then met"
     REQUIRE(jreqs.size() == 2);
     CHECK(jreqs[0].model == "judge-model");
     CHECK(last_text(jreqs[0]).find("ITEMS=- make test exits 0") != std::string::npos);
-    CHECK(last_text(jreqs[1]).find("- [main] true → exit 0") != std::string::npos);
+    CHECK(last_text(jreqs[1]).find("- #2 [main] true → exit 0") != std::string::npos);
     CHECK(rig.observer.saw("judge not_met"));
     CHECK(rig.observer.saw("judge met"));
 }
@@ -481,8 +492,8 @@ TEST_CASE("run: a false claim of passing tests is caught by the evidence", "[age
     auto jreqs = rig.judge_model.requests();
     CHECK(last_text(jreqs[0]).find("(none: no command was run in this session)") !=
           std::string::npos);
-    CHECK(last_text(jreqs[1]).find("- [main] sh test.sh → exit 1") != std::string::npos);
-    CHECK(last_text(jreqs[2]).find("- [main] sh test.sh → exit 0") != std::string::npos);
+    CHECK(last_text(jreqs[1]).find("- #1 [main] sh test.sh → exit 1") != std::string::npos);
+    CHECK(last_text(jreqs[2]).find("- #3 [main] sh test.sh → exit 0") != std::string::npos);
 }
 
 TEST_CASE("run: no progress climbs the ladder; each rung's turn is injected; rung 4 stops",
@@ -550,11 +561,11 @@ TEST_CASE("evidence: every tool call is a fact, with what came back", "[agent][j
     CHECK(drive_with_judge(rig, "look").status == RunResult::Status::met);
     const auto seen = last_text(rig.judge_model.requests().at(0));
     INFO(seen);
-    CHECK(seen.contains("\n- [main] read {\"path\":\"calc.py\"} → ok\n  | 1: def clamp(x):\n"));
-    CHECK(seen.contains("\n- [main] grep {\"pattern\":\"(\"} → failed\n  | bad pattern\n"));
-    CHECK(seen.contains("\n- [main] task {\"prompt\":\"count the functions\"} → ok\n"));
+    CHECK(seen.contains("\n- #1 [main] read {\"path\":\"calc.py\"} → ok\n  | 1: def clamp(x):\n"));
+    CHECK(seen.contains("\n- #2 [main] grep {\"pattern\":\"(\"} → failed\n  | bad pattern\n"));
+    CHECK(seen.contains("\n- #3 [main] task {\"prompt\":\"count the functions\"} → ok\n"));
     CHECK(seen.contains("  | There are 3 functions.\n"));
-    CHECK(seen.contains("\n- [main] echo out; exit 3 → exit 3\n"));
+    CHECK(seen.contains("\n- #4 [main] echo out; exit 3 → exit 3\n"));
     CHECK(seen.contains("  | out\n"));
 }
 
@@ -578,7 +589,7 @@ TEST_CASE("evidence: output is bounded, failed calls and the newest keep theirs"
     CHECK(text.contains("tail99\n"));
     CHECK_FALSE(text.contains("head99"));
     CHECK_FALSE(text.contains("tail30\n"));
-    CHECK(text.contains("- [main] cmd30 → exit 0\n  | [left out: no room]\n"));
+    CHECK(text.contains("- #31 [main] cmd30 → exit 0\n  | [left out: no room]\n"));
     // A file's start says more than its end; no cut inside a character.
     std::string wide;
     while (wide.size() < 3000) {
@@ -755,8 +766,8 @@ TEST_CASE("evidence: calls of earlier requests are told apart from this one's", 
     ev.commands = log.shown(9);
     ev.earlier = log.earlier();
     const auto text = ev.render();
-    const auto old = text.find("From earlier requests:\n- [main] make test");
-    const auto now = text.find("From this request:\n- [main] ls");
+    const auto old = text.find("From earlier requests:\n- #1 [main] make test");
+    const auto now = text.find("From this request:\n- #2 [main] ls");
     CHECK(old != std::string::npos);
     CHECK(now != std::string::npos);
     CHECK(old < now);
@@ -876,14 +887,15 @@ TEST_CASE("report: what changed and what proves it make a text the report", "[ag
     CHECK_FALSE(is_final_report("Waiting for the suite.\nNext: report its result"));
 }
 
-TEST_CASE("run: a judge that fails twice stops the run with the reason", "[agent][judge]") {
+TEST_CASE("run: a judge that never gives a verdict defers the run with the reason",
+          "[agent][judge]") {
     Rig rig;
     rig.model.push(say(std::string(kReport)));
-    rig.judge_model.push(say("looks good to me"));
-    rig.judge_model.push(say("really, it is fine"));
+    rig.judge_model.respond(
+        [](const auto&) { return FakeProvider::Reply(say("looks good to me")); });
     auto result = drive_with_judge(rig, "goal");
-    CHECK(result.status == RunResult::Status::failed);
-    CHECK(result.report.find("lol: the judge failed twice: no JSON object") != std::string::npos);
+    CHECK(result.status == RunResult::Status::deferred);
+    CHECK(result.report.contains("the judge gave no verdict after 5 tries (no JSON object"));
 }
 
 TEST_CASE("run: done_when rejects a malformed list", "[agent][judge]") {
@@ -1103,13 +1115,275 @@ TEST_CASE("evidence: a pass recorded before a later edit is marked stale; a new 
     ev.commands = log.last(40);
     ev.epoch = log.epoch();
     const auto text = ev.render();
-    CHECK(text.find("- [main] make test → exit 0 (stale: files were edited after it ran)") !=
+    CHECK(text.find("- #1 [main] make test → exit 0 (stale: files were edited after it ran)") !=
           std::string::npos);
-    CHECK(text.find("- [main] make lint → exit 0\n") != std::string::npos);
+    CHECK(text.find("- #2 [main] make lint → exit 0\n") != std::string::npos);
     Evidence a;
     a.diff_stat = " a.cpp | 2 +-";
     a.diff_hash = 1;
     Evidence b = a;
     b.diff_hash = 2;
     CHECK(a.fingerprint() != b.fingerprint());
+}
+
+TEST_CASE("fingerprint: a deleted tracked file changes it, and no missing path is hashed",
+          "[agent][judge]") {
+    const std::string zero(40, '0');
+    const auto rec = [&](std::string_view dst, char status, std::string_view path) {
+        return std::format(":100644 {} {} {} {}",
+                           dst == zero ? "100644" : "000000",
+                           std::string(40, 'a'),
+                           dst,
+                           status) +
+               std::string(1, '\0') + std::string(path) + std::string(1, '\0');
+    };
+    const auto none = read_raw_diff("");
+    const auto deleted = read_raw_diff(rec(zero, 'D', "gone.txt"));
+    CHECK(deleted.hash != none.hash);
+    CHECK(deleted.unhashed.empty());
+    // Changed in the work tree: no blob id yet, so its content is to be hashed; a staged one has
+    // its id.
+    // The records outlive the result: its paths are views into them.
+    const auto raw = rec(zero, 'M', "src/a.cpp") + rec(zero, 'D', "gone.txt");
+    const auto edited = read_raw_diff(raw);
+    REQUIRE(edited.unhashed == std::vector<std::string_view>{"src/a.cpp"});
+    CHECK(read_raw_diff(rec(std::string(40, 'b'), 'M', "src/a.cpp")).unhashed.empty());
+
+    // Through the collector: the deletion is news, and no hash-object names the missing path.
+    FakeShell shell;
+    TempDir dir;
+    CommandLog log;
+    shell.on("git diff --numstat", 0, "");
+    shell.on("git status --porcelain", 0, "");
+    shell.on("command -v gh", 127, "");
+    shell.on("git rev-parse --show-toplevel", 0, dir.path().string() + "\n");
+    shell.on("printf", 0, "0123\n");
+    const auto fingerprint = [&](std::string raw) {
+        shell.on("git diff --raw", 0, std::move(raw));
+        return run_co(
+            [](FakeShell& sh, TempDir& d, CommandLog& l) -> asio::awaitable<std::uint64_t> {
+                EvidenceCollector ev(sh, d.path(), "abc123");
+                co_return (co_await ev.collect("done", l, "goal")).fingerprint();
+            },
+            shell,
+            dir,
+            log);
+    };
+    const auto clean = fingerprint("");
+    CHECK(fingerprint(rec(zero, 'D', "gone.txt")) != clean);
+    CHECK(fingerprint(rec(zero, 'M', "src/a.cpp") + rec(zero, 'D', "gone.txt")) != clean);
+    std::size_t hashes = 0;
+    for (const auto& c : shell.commands()) {
+        CHECK_FALSE((c.contains("hash-object") && c.contains("gone.txt")));
+        hashes += c.contains("hash-object") ? 1U : 0U;
+    }
+    CHECK(hashes == 1);
+}
+
+TEST_CASE("fingerprint: hash-object commands are bounded, and a path is one word whatever it holds",
+          "[agent][judge]") {
+    std::vector<std::string> names;
+    for (int i = 0; i < 5000; ++i) {
+        names.push_back(std::format("dir/{:0100}.txt", i));
+    }
+    names.emplace_back("it's here");
+    names.emplace_back("two\nlines");
+    std::vector<std::string_view> paths(names.begin(), names.end());
+    const auto commands = hash_object_commands(paths);
+    REQUIRE(commands.size() >= 5);
+    std::size_t words = 0;
+    for (const auto& c : commands) {
+        CHECK(c.size() <= kHashBatch);
+        words += static_cast<std::size_t>(std::ranges::count(c, '\'')) / 2;
+    }
+    CHECK(
+        commands[commands.size() - 2].ends_with("'it'\\''s here' | git hash-object --stdin-paths"));
+    CHECK(commands.back() == "git hash-object -- 'two\nlines'");
+    CHECK(words >= 5002);
+}
+
+namespace {
+
+// The harness's shell as lol runs it: output past 4 MiB is cut, and says so.
+class CappedShell final : public Shell {
+public:
+    asio::awaitable<std::expected<ShellResult, std::string>> run(std::string command,
+                                                                 fs::path cwd) override {
+        constexpr std::size_t kCap = std::size_t{4} * 1024 * 1024;
+        auto r = run_sh(cwd, command);
+        if (r.output.size() > kCap) {
+            r.output.resize(kCap);
+            r.truncated = true;
+        }
+        co_return r;
+    }
+};
+
+} // namespace
+
+TEST_CASE("evidence: in a 10 MB diff a late file's edits are progress, each of them",
+          "[agent][judge][slow]") {
+    CappedShell shell;
+    TempDir dir;
+    REQUIRE(run_sh(dir.path(), "git init -q && git config user.email t@t && git config user.name t")
+                .exit_code == 0);
+    // 100 files of 100 KB: the whole change is 10 MB, more than lol ever reads of one diff.
+    const std::string line(99, 'x');
+    std::string body;
+    for (int i = 0; i < 1000; ++i) {
+        body += line + "\n";
+    }
+    for (int f = 0; f < 100; ++f) {
+        dir.write(std::format("f{:03}.txt", f), body);
+    }
+    REQUIRE(run_sh(dir.path(), "git add -A && git commit -qm base").exit_code == 0);
+    const auto start = run_sh(dir.path(), "git rev-parse HEAD").output.substr(0, 40);
+    std::string changed;
+    for (int i = 0; i < 1000; ++i) {
+        changed += std::string(99, 'y') + "\n";
+    }
+    for (int f = 0; f < 100; ++f) {
+        dir.write(std::format("f{:03}.txt", f), changed);
+    }
+    CommandLog log;
+    const auto fingerprint = [&] {
+        return run_co(
+            [](CappedShell& sh, TempDir& d, CommandLog& l, std::string s)
+                -> asio::awaitable<std::uint64_t> {
+                EvidenceCollector ev(sh, d.path(), std::move(s));
+                co_return (co_await ev.collect("done", l, "goal")).fingerprint();
+            },
+            shell,
+            dir,
+            log,
+            start);
+    };
+    const auto first = fingerprint();
+    // Two unstaged replacements in the last file, each keeping its line count.
+    std::string one = changed;
+    one[0] = 'z';
+    dir.write("f099.txt", one);
+    const auto second = fingerprint();
+    CHECK(second != first);
+    std::string two = changed;
+    two[1] = 'z';
+    dir.write("f099.txt", two);
+    const auto third = fingerprint();
+    CHECK(third != second);
+    CHECK(third != first);
+}
+
+TEST_CASE("evidence: a deleted tracked file in a real checkout changes the fingerprint",
+          "[agent][judge]") {
+    RealShell shell;
+    TempDir dir;
+    REQUIRE(run_sh(dir.path(),
+                   "git init -q && git config user.email t@t && git config user.name "
+                   "t && printf 'a\\n' > a.txt && printf 'b\\n' > b.txt && git add -A "
+                   "&& git commit -qm base")
+                .exit_code == 0);
+    const auto start = run_sh(dir.path(), "git rev-parse HEAD").output.substr(0, 40);
+    CommandLog log;
+    const auto collect = [&] {
+        return run_co(
+            [](RealShell& sh, TempDir& d, CommandLog& l, std::string s)
+                -> asio::awaitable<Evidence> {
+                EvidenceCollector ev(sh, d.path(), std::move(s));
+                co_return co_await ev.collect("done", l, "goal");
+            },
+            shell,
+            dir,
+            log,
+            start);
+    };
+    const auto before = collect().fingerprint();
+    fs::remove(dir.path() / "b.txt");
+    const auto after = collect();
+    CHECK(after.fingerprint() != before);
+    CHECK(after.diff_stat.contains("b.txt | +0 -1"));
+}
+
+TEST_CASE("evidence: a big change shows its size, the top files and the rest by directory",
+          "[agent][judge]") {
+    std::string numstat;
+    for (int i = 0; i < 300; ++i) {
+        numstat += std::format("{}\t1\t{}/f{}.cpp", i, i % 2 == 0 ? "src/a" : "tests", i);
+        numstat += '\0';
+    }
+    numstat += std::string("-\t-\tlogo.png") + '\0';
+    const auto size = change_size(numstat, 200);
+    CHECK(size.files == 301);
+    CHECK(size.removed == 300);
+    CHECK(size.tests == 150);
+    CHECK(size.text.starts_with("Size: 301 files, +44850 -300 (45150 lines changed); test files: "
+                                "150 of 301 (49%)"));
+    CHECK(size.text.contains("The other 101 files, by directory:\n  tests/ | 50 files"));
+    CHECK(size.text.contains("  ./ | 1 files +0 -0"));
+    CHECK(change_size("", 200).text.empty());
+}
+
+TEST_CASE("command log: a ring of the newest 400, counted in full", "[agent][judge]") {
+    CommandLog log;
+    for (int i = 0; i < 1000; ++i) {
+        log.record(CommandRecord{"main", std::format("cmd {}", i), 0});
+    }
+    CHECK(log.size() == 1000);
+    const auto last = log.last(1000);
+    REQUIRE(last.size() == CommandLog::kRecordsKept);
+    CHECK(last.front().seq == 601);
+    CHECK(last.back().seq == 1000);
+    CHECK(log.prove("item", 5) == CommandLog::Proved::not_kept);
+    CHECK(log.prove("item", 999) == CommandLog::Proved::first);
+    CHECK(log.prove("item", 1000) == CommandLog::Proved::again);
+    log.begin_request();
+    log.record(CommandRecord{"main", "after", 0});
+    const auto shown = log.shown(80);
+    CHECK(std::ranges::count_if(shown, [](const auto& c) { return !c.earlier; }) == 1);
+    log.keep_proofs_of({"other"});
+    CHECK(log.proofs().empty());
+}
+
+TEST_CASE("verdict: proofs name items by number or text, bad ones are skipped", "[agent][judge]") {
+    const auto v = parse_verdict(R"({"verdict": "met", "proved": [{"item": 2, "call": 7},
+        {"item": "tests pass", "call": 3}, {"item": 1}, {"item": 0, "call": 4}, {"call": 9},
+        "x"]})");
+    REQUIRE(v);
+    REQUIRE(v->proved.size() == 2);
+    CHECK(v->proved[0] == Verdict::Proof{.item = 2, .call = 7});
+    CHECK(v->proved[1] == Verdict::Proof{.text = "tests pass", .call = 3});
+}
+
+TEST_CASE("evidence: an untracked file's content is hashed by git, never read on the strand",
+          "[agent][judge]") {
+    FakeShell shell;
+    TempDir dir;
+    CommandLog log;
+    dir.write("data/big.bin", "pretend this is 2 GB");
+    fs::create_symlink("data/big.bin", dir.path() / "link");
+    shell.on("git diff --numstat", 0, "");
+    shell.on("git diff --raw", 0, "");
+    shell.on("command -v gh", 127, "");
+    shell.on("git rev-parse --show-toplevel", 0, dir.path().string() + "\n");
+    shell.on("git status --porcelain", 0, porcelain_z({"?? data/big.bin", "?? link"}));
+    const auto fingerprint = [&](std::string blob) {
+        shell.on("printf", 0, std::move(blob));
+        return run_co(
+            [](FakeShell& sh, TempDir& d, CommandLog& l) -> asio::awaitable<std::uint64_t> {
+                EvidenceCollector ev(sh, d.path(), "abc123");
+                co_return (co_await ev.collect("done", l, "goal")).fingerprint();
+            },
+            shell,
+            dir,
+            log);
+    };
+    const auto first = fingerprint("1111\n");
+    CHECK(fingerprint("2222\n") != first); // git says the content changed
+    std::vector<std::string> hashed;
+    for (const auto& c : shell.commands()) {
+        if (c.contains("hash-object")) {
+            hashed.push_back(c);
+        }
+    }
+    REQUIRE(hashed.size() == 2);
+    CHECK(hashed[0] == "printf '%s\\n' 'data/big.bin' | git hash-object --stdin-paths");
 }

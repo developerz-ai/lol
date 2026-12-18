@@ -19,12 +19,19 @@ If nothing is piped in, add `</dev/null`. lol reads stdin to its end, and some C
 lol: waiting for stdin to close (its text is part of the prompt); if nothing is piped in, start lol with </dev/null
 ```
 
+## Progress
+On a terminal, `lol -p` prints the status line on stderr every 30 seconds, and a progress pulse every 10 minutes:
+```
+ average of an empty list crashes · 30s · ETA ? · 42.1k tok · $0.07
+```
+Into a pipe or a file, stderr gets only the pulses. `--json` sends both as `status` and `pulse` events.
+
 ## Exit codes
 | Code | Means |
 |---|---|
 | 0 | done: the task is finished, or the question answered |
 | 1 | stopped, the report says why |
-| 2 | setup or provider problem: no key, a refused key, wrong model name, a provider that never answered |
+| 2 | setup or provider problem: no key, a refused key, wrong model name, a provider that never answered; or a wrong argument, with the usage line |
 | 3 | `--max-cost` or `--max-turns` reached |
 
 A provider that goes down after it has answered makes `lol -p` wait until it is back (it says so on stderr, and `--json` sends `wait`). Wrap lol in `timeout` when a script needs a bound.

@@ -5,9 +5,15 @@
 
 #include <unistd.h>
 
+#include <boost/asio/steady_timer.hpp>
+#include <boost/asio/this_coro.hpp>
+#include <boost/asio/use_awaitable.hpp>
 #include <boost/json/parse.hpp>
 
 #include <algorithm>
+#include <array>
+#include <cctype>
+#include <charconv>
 #include <format>
 #include <system_error>
 #include <utility>
@@ -99,18 +105,15 @@ std::optional<Blame> ForgeState::judged(std::int64_t job) const {
     return it == judged_.end() ? std::nullopt : std::optional{it->second};
 }
 
-void ForgeState::note_absent(std::int64_t pr, const std::string& bot, bool absent) {
+void ForgeState::note_repo(const std::filesystem::path& cwd, RepoInfo info) {
     const std::scoped_lock lock(mutex_);
-    if (absent) {
-        absent_.emplace(pr, bot);
-    } else {
-        absent_.erase({pr, bot});
-    }
+    repos_.insert_or_assign(cwd, std::move(info));
 }
 
-bool ForgeState::was_absent(std::int64_t pr, const std::string& bot) const {
+std::optional<RepoInfo> ForgeState::repo(const std::filesystem::path& cwd) const {
     const std::scoped_lock lock(mutex_);
-    return absent_.contains({pr, bot});
+    const auto it = repos_.find(cwd);
+    return it == repos_.end() ? std::nullopt : std::optional{it->second};
 }
 
 std::shared_ptr<WaitHandle> ForgeState::add_wait(std::string id) {
@@ -304,10 +307,82 @@ std::string plain_text(std::string_view raw) {
     return out;
 }
 
+std::optional<RateLimit> rate_limited(const GhOutput& out) {
+    if (out.exit_code == 0) {
+        return std::nullopt;
+    }
+    std::string text = out.err + "\n" + out.out;
+    std::ranges::transform(text, text.begin(), [](char c) {
+        return static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    });
+    constexpr std::array<std::string_view, 5> kSigns{"secondary rate limit",
+                                                     "rate limit exceeded",
+                                                     "http 429",
+                                                     "abuse detection",
+                                                     "too many requests"};
+    if (std::ranges::none_of(kSigns, [&text](std::string_view s) { return text.contains(s); })) {
+        return std::nullopt;
+    }
+    RateLimit limit;
+    constexpr std::string_view kHeader = "retry-after:";
+    if (const auto at = text.find(kHeader); at != std::string::npos) {
+        auto rest = std::string_view(text).substr(at + kHeader.size());
+        rest.remove_prefix(std::min(rest.size(), rest.find_first_not_of(' ')));
+        std::int64_t seconds = 0;
+        if (std::from_chars(rest.data(), rest.data() + rest.size(), seconds).ec == std::errc{} &&
+            seconds > 0) {
+            constexpr std::int64_t kMostSeconds =
+                std::int64_t{15} * 60; // a bigger ask is a broken header
+            limit.retry_after = std::chrono::seconds(std::min(seconds, kMostSeconds));
+        }
+    }
+    return limit;
+}
+
+namespace {
+
+asio::awaitable<void> pause(ForgeState& state, std::chrono::milliseconds d) {
+    if (state.sleep) {
+        co_await state.sleep(d);
+        co_return;
+    }
+    asio::steady_timer timer(co_await asio::this_coro::executor, d);
+    co_await timer.async_wait(asio::use_awaitable); // cancelled with the call
+}
+
+// gh.run, waiting out GitHub's rate limits (bounded: ForgeState::rate_retries).
+asio::awaitable<std::expected<GhOutput, std::string>>
+run_paced(GhRunner& gh, const std::vector<std::string>& args, const std::filesystem::path& cwd) {
+    auto& state = gh.state();
+    for (int tried = 0;; ++tried) {
+        auto r = co_await gh.run(args, {}, cwd);
+        const auto limit = r ? rate_limited(*r) : std::nullopt;
+        if (!limit || tried >= state.rate_retries) {
+            if (limit) {
+                r->err += std::format("\n(GitHub's rate limit held through {} waits; try again "
+                                      "in a few minutes)",
+                                      tried);
+            }
+            co_return r;
+        }
+        auto wait = limit->retry_after;
+        if (wait.count() == 0) {
+            wait = state.rate_backoff * (1LL << tried);
+            // Jitter, so parallel agents that hit the limit together do not return together.
+            const auto spread = std::chrono::steady_clock::now().time_since_epoch().count();
+            wait +=
+                wait * (static_cast<std::int64_t>(static_cast<std::uint64_t>(spread) % 200)) / 1000;
+        }
+        co_await pause(state, wait);
+    }
+}
+
+} // namespace
+
 asio::awaitable<std::expected<std::string, std::string>>
 run_text(GhRunner& gh, std::vector<std::string> args, const std::filesystem::path& cwd) {
     const auto label = describe(args);
-    auto r = co_await gh.run(std::move(args), {}, cwd);
+    auto r = co_await run_paced(gh, args, cwd);
     co_return text_of(label, std::move(r));
 }
 
@@ -316,11 +391,11 @@ run_raw(GhRunner& gh, std::string path, const std::filesystem::path& cwd) {
     // gh refuses a raw body with escape sequences since 2.97.0, and every Actions log has some.
     std::vector<std::string> args{"api", path, "--allow-escape-sequences"};
     const auto label = describe(args);
-    auto r = co_await gh.run(std::move(args), {}, cwd);
+    auto r = co_await run_paced(gh, args, cwd);
     if (r && r->exit_code != 0 &&
         r->err.contains("unknown flag: --allow-escape-sequences")) { // an older gh prints it as is
         std::vector<std::string> plain{"api", std::move(path)};
-        r = co_await gh.run(std::move(plain), {}, cwd);
+        r = co_await run_paced(gh, plain, cwd);
     }
     co_return text_of(label, std::move(r)).transform([](const std::string& s) {
         return plain_text(s);
@@ -330,7 +405,7 @@ run_raw(GhRunner& gh, std::string path, const std::filesystem::path& cwd) {
 asio::awaitable<std::expected<json::value, std::string>>
 run_json(GhRunner& gh, std::vector<std::string> args, const std::filesystem::path& cwd) {
     const auto label = describe(args);
-    auto r = co_await gh.run(std::move(args), {}, cwd);
+    auto r = co_await run_paced(gh, args, cwd);
     if (!r) {
         co_return std::unexpected(std::format("{}: {}", label, r.error()));
     }
@@ -388,6 +463,37 @@ const json::value* at(const json::value& v, std::initializer_list<std::string_vi
 std::string str_at(const json::value& v, std::initializer_list<std::string_view> path) {
     const auto* p = at(v, path);
     return p != nullptr && p->is_string() ? std::string(p->as_string()) : std::string();
+}
+
+asio::awaitable<std::expected<RepoInfo, std::string>> repo_info(GhRunner& gh,
+                                                                const std::filesystem::path& cwd) {
+    if (auto known = gh.state().repo(cwd)) {
+        co_return std::move(*known);
+    }
+    constexpr std::string_view kRepoQuery =
+        "query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { "
+        "nameWithOwner defaultBranchRef { name } viewerPermission } }";
+    std::vector<std::string> argv{"api",
+                                  "graphql",
+                                  "-F",
+                                  "owner={owner}",
+                                  "-F",
+                                  "name={repo}",
+                                  "-f",
+                                  std::format("query={}", kRepoQuery)};
+    auto v = co_await run_json(gh, std::move(argv), cwd);
+    if (!v) {
+        co_return std::unexpected(std::format("the repository could not be read: {}", v.error()));
+    }
+    RepoInfo info{.name_with_owner = str_at(*v, {"data", "repository", "nameWithOwner"}),
+                  .default_branch = str_at(*v, {"data", "repository", "defaultBranchRef", "name"}),
+                  .viewer_permission = str_at(*v, {"data", "repository", "viewerPermission"})};
+    if (info.name_with_owner.empty()) {
+        co_return std::unexpected(std::string("the repository could not be read: no repository "
+                                              "in GitHub's answer"));
+    }
+    gh.state().note_repo(cwd, info); // only a whole answer is kept: a failure is asked again
+    co_return info;
 }
 
 } // namespace lol::tools::forge

@@ -15,6 +15,8 @@
 #include <chrono>
 #include <exception>
 #include <expected>
+#include <filesystem>
+#include <format>
 #include <string>
 
 namespace asio = boost::asio;
@@ -85,4 +87,86 @@ TEST_CASE("shell: a cancel that meets a starting command is not a data race",
     }
     blocking.join();
     CHECK(ended == 200);
+}
+
+TEST_CASE("shell: output past the cap is cut and says so", "[app]") {
+    asio::io_context io;
+    asio::thread_pool blocking{1};
+    lol::app::ProcessShell shell{blocking.get_executor()};
+    auto result = asio::co_spawn(
+        io,
+        [](lol::app::ProcessShell* sh) -> asio::awaitable<ShellRun> {
+            co_return co_await sh->run("head -c 5000000 /dev/zero; echo small >&2", {});
+        }(&shell),
+        asio::use_future);
+    io.run();
+    blocking.join();
+    const auto ran = result.get();
+    REQUIRE(ran);
+    CHECK(ran->truncated);
+    CHECK(ran->output.size() == lol::app::kOutputCap + 6);
+}
+
+TEST_CASE("diff scan: a check loosened late in a huge diff is found, in bounded pieces", "[app]") {
+    lol::app::DiffScanner scanner;
+    // A 3 MB file, one hunk of added lines, the skip in its last line; fed in odd chunks.
+    std::string diff = "diff --git a/t.py b/t.py\n--- a/t.py\n+++ b/t.py\n@@ -0,0 +1,30001 @@\n";
+    for (int i = 0; i < 30000; ++i) {
+        diff += "+x = " + std::string(90, 'a') + "\n";
+    }
+    diff += "+@pytest.mark.skip\n";
+    diff += "diff --git a/b.js b/b.js\n--- a/b.js\n+++ b/b.js\n@@ -4,1 +4,2 @@\n-ok()\n+ok()\n"
+            "+it.only('x')\n";
+    for (std::size_t at = 0; at < diff.size(); at += 7777) {
+        scanner.feed(std::string_view(diff).substr(at, 7777));
+    }
+    const auto found = scanner.finish();
+    REQUIRE(found.size() == 2);
+    CHECK(found[0].file == "t.py");
+    CHECK(found[0].line == 30001);
+    CHECK(found[1].file == "b.js");
+    CHECK(found[1].line == 5);
+    CHECK(scanner.pieces() >= 3);
+}
+
+TEST_CASE("diff scan: the whole diff of a real checkout, streamed", "[app]") {
+    const auto dir =
+        std::filesystem::temp_directory_path() /
+        std::format("lol-scan-{}", std::chrono::steady_clock::now().time_since_epoch().count());
+    std::filesystem::create_directories(dir);
+
+    struct Gone {
+        std::filesystem::path p;
+
+        ~Gone() {
+            std::error_code ec;
+            std::filesystem::remove_all(p, ec);
+        }
+    } gone{dir};
+
+    const auto sh = [&dir](const std::string& cmd) {
+        const std::vector<std::string> argv{"sh", "-c", cmd};
+        const auto ran = lol::app::run_command(argv, dir);
+        return ran ? ran->exit : -1;
+    };
+    REQUIRE(sh("git init -q && git config user.email t@t && git config user.name t && "
+               "printf 'a\\n' > a.js && git add -A && git commit -qm base") == 0);
+    REQUIRE(sh("printf 'a\\n// eslint-disable-next-line\\n' > a.js") == 0);
+    asio::io_context io;
+    asio::thread_pool blocking{1};
+    lol::app::ProcessShell shell{blocking.get_executor()};
+    auto result = asio::co_spawn(
+        io,
+        [](lol::app::ProcessShell* s, std::filesystem::path d)
+            -> asio::awaitable<std::expected<std::vector<lol::guards::Loosening>, std::string>> {
+            co_return co_await s->loosened("HEAD", d);
+        }(&shell, dir),
+        asio::use_future);
+    io.run();
+    blocking.join();
+    const auto found = result.get();
+    REQUIRE(found);
+    REQUIRE(found->size() == 1);
+    CHECK(found->front().file == "a.js");
+    CHECK(found->front().line == 2);
 }

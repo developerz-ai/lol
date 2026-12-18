@@ -3,7 +3,7 @@
 **Tell lol where your tokens come from. Everything else is automatic or said in words.**
 
 ## Config: optional, providers only
-No file at all works: a key in the env (`ANTHROPIC_API_KEY`, or `ANTHROPIC_BASE_URL` + `ANTHROPIC_AUTH_TOKEN`; `OPENAI_API_KEY` [+ `OPENAI_BASE_URL`]; `OPENROUTER_API_KEY`; `ZAI_API_KEY`) becomes a provider.
+No file at all works: a key in the env (`ANTHROPIC_API_KEY`, or `ANTHROPIC_BASE_URL` + `ANTHROPIC_AUTH_TOKEN`; `OPENAI_API_KEY` [+ `OPENAI_BASE_URL`]; `OPENROUTER_API_KEY`; `ZAI_API_KEY`) becomes a provider. `ANTHROPIC_AUTH_TOKEN` (also as a config `key = "$ANTHROPIC_AUTH_TOKEN"`) is sent as `Authorization: Bearer`, as the gateways that hand out such tokens expect; every other Anthropic key as `x-api-key`.
 
 More than one source → run `lol init` (interactive: presets, live key check, default model; [01](01-cli.md) § Install), which writes `~/.lol/config.toml`. Hand-editing works too; it holds **only providers**:
 ```toml
@@ -23,15 +23,16 @@ That is the whole format: `url` + `key` per provider. Optional profile = the par
 
 What that covers: a configured key in what models, tools and messages produce. A key the user put in a directory name, or typed as a model ref, is not treated as a secret on this machine: it is already in plain form on their disk or in their shell history, and lol needs the real path and the real ref to resume a session, so `lol.db`, the terminal title and the status line may show it. The system prompt names the directory, its files and the branch and goes to every provider in use, so it is scrubbed. Tool output goes to the model as it is: a command that prints a key, or a path that holds one, shows it to the model's provider.
 
-Optional, only if wanted: `[search] url = "…"` (a SearXNG) or `[search] brave = "$BRAVE_KEY"` ([15 § 3a](15-contracts.md)). Nothing else is configurable: no aliases, teams, model tables, guards, queue sizes or UI options.
+Optional, only if wanted: `[search] url = "…"` (a SearXNG) or `[search] brave = "$BRAVE_KEY"` ([15 § 3a](15-contracts.md)), and `[fallback]`: full refs mapped to the refs that stand in when one fails (§ Mixing, [decision 016](../decisions/016-provider-failover-words.md)). `search` and `fallback` cannot name a provider. Nothing else is configurable: no aliases, teams, model tables, guards, queue sizes or UI options.
 
 ## Everything else, automatic
 | Thing | How lol knows |
 |---|---|
-| API format (Anthropic Messages / OpenAI Chat / OpenAI Responses) | probed once per provider (`/v1/models` shape, then a 1-token request), cached in `lol.db`; routers that speak both → Anthropic format for Claude-family models, OpenAI for the rest |
+| API format (Anthropic Messages / OpenAI Chat / OpenAI Responses) | probed once per provider (`/v1/models` shape, then a 1-token request), cached in `lol.db`; routers that speak both → Anthropic format for Claude-family models, OpenAI for the rest. Responses is used on `api.openai.com` only: no other host serves it reliably |
 | Endpoint quirks | from the host ([15 § 2](15-contracts.md)); learned and cached on the first 400 that names a parameter |
 | **Models** | `GET /v1/models` per provider, kept in `lol.db` and refreshed every 6 h (§ Fresh without waiting). **Names are never hard-coded**: whatever a provider lists today is usable the day it ships: a model the cached list lacks, or a changed URL or key, refetches at once. A name a fresh list lacked is not asked for again for a minute |
 | Context size, max output, pricing, tool support, reasoning | 1) the provider's own model list (`context_length`, `max_completion_tokens`, OpenRouter `pricing`, `supported_parameters`); 2) else the public [models.dev](https://models.dev) catalog, matched by model id, refreshed every 6 h too; a model still without a price has both asked again, at most hourly: the list only if its provider prices models or models.dev does not know the provider, answered or not; models.dev until it answers; 3) else learned: a context-overflow error records the real limit for that model. Unknown cost → blank, never `$0` |
+| Reasoning | asked of every model the catalog says can reason: high effort for `judge`, `plan` and `review`, medium for the rest; the plan's eval A/B (deferred, paid) decides whether it stays on. A thinking part replays only to the provider that wrote it |
 | Default model | your last `/model` pick, in `lol.db`; first run → the provider's strongest coding model (by family + recency, informed by models.dev metadata) |
 | Subagent models | main, unless your words name one; with `LOL_AUTO_STAFF=1`, auto staff from the same profile: capability from Epoch's open index, price from the lists ([04](04-commands.md) § Auto staff) |
 | Capability | the Epoch Capabilities Index (Epoch AI, CC BY 4.0), fetched without a key and only when auto staff needs it, every 6 h; a model it does not name exactly has no score. If it goes away or changes its format, every role runs on main and the log says so ([decision 012](../decisions/012-auto-staff-on-an-open-index.md)) |
@@ -49,11 +50,15 @@ Anywhere a model is named (`/model …`, `lol -m …`, plain words) lol matches 
 - `opus` → the newest `*opus*` a provider in the current profile serves.
 - `glm 5.4` → `glm-5.4`; "glm 5.4 from z.ai" narrows to provider `zai` (or a router's `zai/…` ids).
 - "kimi k3 from the router's openrouter" → `moonshotai/kimi-k3` on `mar`.
-- A full ref is exact: `mar/claude-opus-5-5`, `personal.zai/glm-5.4`.
+- A full ref is exact: `mar/claude-opus-5-5`, `personal.zai/glm-5.4`. The two-part `provider/model` is canonical; `profile/provider/model` is accepted as an alias (`personal/zai/glm-5.4` = `personal.zai/glm-5.4`, `default/` the unnamed profile).
 Ties → the default profile, then the newest version. The resolution is shown in one line (`opus → mar/claude-opus-5-5`).
 
 ## Mixing providers in one run
-Any mix, in words ([04](04-commands.md) § Dynamic): "using glm 5.4 from z.ai" sets the workers; the orchestrator stays your `/model`. A 429/5xx before any output → retry. Planned: then the same model on another provider that serves it (it needs a per-target price check so that `--max-cost` still counts every reply), then the role's auto pick. Never across profiles: a work key never spends a personal account.
+Any mix, in words ([04](04-commands.md) § Dynamic): "using glm 5.4 from z.ai" sets the workers; the orchestrator stays your `/model`. A 429/5xx before any output → retry, then the ref's fallbacks, in order ([decision 016](../decisions/016-provider-failover-words.md)):
+- In words: `/model glm 5.1, then openrouter/z-ai/glm-5.1` (also in `-m` and a command file's `model:`); each part resolves like any name. Words last for this lol process; the saved default is the first ref alone.
+- In the config, for what lasts: `[fallback]` with full refs, `"zai/glm-5.1" = ["openrouter/z-ai/glm-5.1"]`. Words for a ref replace its list.
+- Each switch is one line, `▶ failover: zai/glm-5.1 → openrouter/z-ai/glm-5.1 (503)`, and the run's `models:` line counts them. Under `--max-cost` a fallback without a known price is left out of the chain, so the cap still counts every reply.
+- Planned: the same model on another provider without the user naming it, then the role's auto pick. Never across profiles: a work key never spends a personal account; a fallback in another profile is refused when it is set.
 
 ## Fuel: how much is left
 lol reads what each source exposes, no config. Built: the rate-limit headers; the two fetches have a parser and no caller yet:
@@ -63,7 +68,7 @@ lol reads what each source exposes, no config. Built: the rate-limit headers; th
 | **planned**: OpenRouter (`GET /api/v1/key`) | `limit_remaining`, `limit_reset`; credits | `OR $41 left` |
 | Any provider's rate-limit headers (`anthropic-ratelimit-*`, `x-ratelimit-remaining-*`) | requests/tokens left in the window, reset time | `82% left` |
 - **Usage-limit notices count as fuel**: a subscription answering "session limit · resets 1pm" (or a 429 with a reset) is an account condition, not a task failure: no retry burn, no task marked done or failed; the account is treated as exhausted until the stated reset.
-- **Out of fuel is a pause, not a failure**: every account in the pool exhausted (or the credit limit hit) → the run parks with `⏸ resumes 14:05` (on stderr in `-p`, a `park` event in `--json`), sleeps until the earliest reset (one timer, no polling) and continues by itself. Planned: failing over inside the profile first ([§ Mixing](#mixing-providers-in-one-run)), and the router's `/events` stream.
+- **Out of fuel is a pause, not a failure**: every account in the pool exhausted (or the credit limit hit) → the run parks with `⏸ resumes 14:05` (on stderr in `-p`, a `park` event in `--json`), sleeps until the earliest reset (one timer, no polling) and continues by itself. A ref with fallbacks switches to them first ([§ Mixing](#mixing-providers-in-one-run)); planned: the router's `/events` stream.
 - **A `!command` key that ran out** is fetched again: on a 401 lol runs the command once more and goes on with what it prints, when that is another key.
 - **A provider that is down is a pause too**: `⏸ waiting for openrouter since 14:05` (on stderr in `-p`, a `wait` event in `--json`), and the run goes on by itself when it answers. Rules: [15 § 2](15-contracts.md).
 - Subscription pools are the sweet spot: 40 lols on one pool of subs cost a flat fee; the router rotates accounts, lol shows tokens (`2.4M tok · sub ≈ $9 API`) and the pool's state.

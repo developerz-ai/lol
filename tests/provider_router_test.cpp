@@ -9,6 +9,7 @@
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/steady_timer.hpp>
+#include <boost/json/parse.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 
@@ -447,4 +448,27 @@ TEST_CASE("router: a dialect-prefixed model id is priced from the plain listing"
     REQUIRE(w.listener.usage.size() == 1);
     CHECK_THAT(must(w.listener.usage[0].cost_usd),
                Catch::Matchers::WithinAbs((12 * 1.0 + 5 * 2.0 + 100 * 0.1) / 1e6, 1e-12));
+}
+
+TEST_CASE("router: reasoning goes only to a target that reasons, decided per target",
+          "[provider][router][reasoning][failover]") {
+    World w;
+    for (int i = 0; i < 5; ++i) {
+        w.transport.push(status(503));
+    }
+    w.transport.push_fixture("openrouter/text.sse");
+    // a reasons, b does not: b would refuse the parameter with a 400, which fails over nowhere.
+    auto router = w.router({{.provider = &w.first, .model = "glm-a", .reasons = true},
+                            {.provider = &w.second, .model = "glm-b", .reasons = false}});
+    auto request = hello();
+    request.reasoning = Reasoning::high;
+    RecordingSink sink;
+    REQUIRE(run(router.stream(request, sink)).has_value());
+    REQUIRE(w.transport.requests.size() == 6);
+    const auto effort = [&](std::size_t i) {
+        const auto body = boost::json::parse(w.transport.requests[i].body).as_object();
+        return body.contains("reasoning_effort");
+    };
+    CHECK(effort(0));
+    CHECK_FALSE(effort(5));
 }

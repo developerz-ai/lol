@@ -43,6 +43,59 @@ boost::asio::awaitable<bool> PlanHandover::committed(std::string dir) {
 }
 
 boost::asio::awaitable<std::optional<std::string>> PlanHandover::due() {
+    if (ledger_ != nullptr && !std::exchange(seeded_, true)) {
+        // What had merged before the first look (a resumed run's ledger) was handed over by the
+        // run that saw it merge, or never needs one: only merges from here on hand over.
+        for (const auto& entry : ledger_->entries()) {
+            if (entry.state == "merged") {
+                handed_.insert(entry.number);
+            }
+        }
+    }
+    if (auto brief = co_await plan_due()) {
+        phase_ = "the plan has landed";
+        co_return brief;
+    }
+    co_return merge_due();
+}
+
+std::optional<std::string> PlanHandover::merge_due() {
+    if (ledger_ == nullptr) {
+        return std::nullopt;
+    }
+    const auto plan = facts_.plan();
+    handed_.insert(plan.merged_prs.begin(), plan.merged_prs.end()); // the plan's hand-over's
+    std::vector<agent::PrEntry> merged;
+    for (auto& entry : ledger_->entries()) {
+        if (entry.state == "merged" && handed_.insert(entry.number).second) {
+            merged.push_back(std::move(entry));
+        }
+    }
+    if (merged.empty()) {
+        return std::nullopt;
+    }
+    std::vector<int> numbers_of;
+    std::string lines;
+    for (const auto& entry : merged) {
+        numbers_of.push_back(entry.number);
+        lines += std::format("- {}\n", agent::ledger_line(entry));
+    }
+    phase_ = std::format("PR {} merged", numbers(numbers_of));
+    return std::format(
+        "PR {} merged: its work is on the default branch, and from here on each merged PR is its "
+        "ledger line below, nothing more: do not carry its detail.{}\nMerged:\n{}{}",
+        numbers(numbers_of),
+        plan.dir.empty()
+            ? std::string{}
+            : std::format(" Read the plan again from the updated default branch before the next "
+                          "slice: {}/ is the memory of this run, and where this summary and the "
+                          "plan disagree, the plan is right.",
+                          plan.dir),
+        lines,
+        live_());
+}
+
+boost::asio::awaitable<std::optional<std::string>> PlanHandover::plan_due() {
     const auto plan = facts_.plan();
     if (plan.dir.empty() || plan.built || plan.handed_over) {
         co_return std::nullopt;
@@ -69,18 +122,26 @@ boost::asio::awaitable<std::optional<std::string>> PlanHandover::due() {
 }
 
 void PlanHandover::done(std::int64_t before, std::expected<std::int64_t, agent::Failure> after) {
+    const bool plan = phase_ == "the plan has landed";
     if (!after) {
-        log::warn("compacting after the plan: {}", after.error().message);
-        told_("the plan has landed; could not compact before the build, going on with the full "
-              "history");
+        if (plan) {
+            log::warn("compacting after the plan: {}", after.error().message);
+        } else {
+            log::warn("compacting after a merge: {}", after.error().message);
+        }
+        told_(std::format("{}; could not compact {}, going on with the full history",
+                          phase_,
+                          plan ? "before the build" : "at the hand-over"));
         return;
     }
     const auto shown = [](std::int64_t n) {
         return ui::show::tokens(static_cast<std::uint64_t>(std::max<std::int64_t>(n, 0)));
     };
-    told_(std::format("the plan has landed: compacted {} to {} tokens before the build",
+    told_(std::format("{}: compacted {} to {} tokens{}",
+                      phase_,
                       shown(before),
-                      shown(*after)));
+                      shown(*after),
+                      plan ? " before the build" : ""));
 }
 
 } // namespace lol::app

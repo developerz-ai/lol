@@ -137,7 +137,37 @@ void v2(SQLite::Database& db) {
     db.exec("ALTER TABLE sessions ADD COLUMN run_json TEXT NOT NULL DEFAULT ''");
 }
 
-constexpr std::array<Migration, 2> kMigrations{&v1, &v2};
+// v3: what a compaction rewrote away (messages::clear moves it here), so a long run's transcript
+// survives its summaries. `batch` numbers the clears of a session: the next clear finds in the last
+// batch the tail the compaction kept, and stores it once. Capped per session by messages::clear;
+// goes with its session.
+void v3(SQLite::Database& db) {
+    db.exec(R"sql(
+CREATE TABLE messages_archive (
+    id            INTEGER PRIMARY KEY,
+    session_id    INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    batch         INTEGER NOT NULL,              -- the session's clear that archived it, from 1
+    seq           INTEGER NOT NULL,              -- its seq in messages when it was cleared
+    role          TEXT    NOT NULL,
+    content_json  TEXT    NOT NULL,
+    model         TEXT    NOT NULL DEFAULT '',
+    tokens_in     INTEGER NOT NULL DEFAULT 0,
+    tokens_out    INTEGER NOT NULL DEFAULT 0,
+    tokens_cached INTEGER NOT NULL DEFAULT 0,
+    created_at    INTEGER NOT NULL
+);
+CREATE INDEX messages_archive_by_batch ON messages_archive(session_id, batch);
+)sql");
+}
+
+// v4: heavy slots come in pools ('heavy', and a bigger one for light work such as a single-file
+// test): a row counts against its own pool's limit. Older rows are heavy ones.
+void v4(SQLite::Database& db) {
+    db.exec("ALTER TABLE heavy_slots ADD COLUMN pool TEXT NOT NULL DEFAULT 'heavy';"
+            "ALTER TABLE heavy_queue ADD COLUMN pool TEXT NOT NULL DEFAULT 'heavy';");
+}
+
+constexpr std::array<Migration, 4> kMigrations{&v1, &v2, &v3, &v4};
 
 } // namespace
 

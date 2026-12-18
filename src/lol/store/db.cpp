@@ -29,6 +29,10 @@ Error from_sqlite(const SQLite::Exception& e) {
     case SQLITE_LOCKED:
         return Error{
             .code = Code::busy, .message = std::format("lol.db is busy: {}", e.what()), .fix = {}};
+    case SQLITE_INTERRUPT:
+        return Error{.code = Code::interrupted,
+                     .message = std::format("lol.db work stopped: {}", e.what()),
+                     .fix = {}};
     case SQLITE_CORRUPT:
     case SQLITE_NOTADB:
         return Error{.code = Code::corrupt,
@@ -57,7 +61,11 @@ constexpr std::string_view kPragmas = "PRAGMA journal_mode = WAL;"
                                       "PRAGMA foreign_keys = ON;"
                                       "PRAGMA temp_store = MEMORY;"
                                       "PRAGMA mmap_size = 67108864;"
-                                      "PRAGMA cache_size = -8000;";
+                                      "PRAGMA cache_size = -8000;"
+                                      // PRAGMA optimize (every close) samples 400 rows a
+                                      // table instead of reading all: a close of a big lol.db
+                                      // never holds an exit.
+                                      "PRAGMA analysis_limit = 400;";
 
 constexpr int kBusyTimeoutMs = 5000;
 

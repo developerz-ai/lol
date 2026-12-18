@@ -22,6 +22,7 @@
 #include <cstdio>
 #include <format>
 #include <mutex>
+#include <optional>
 #include <thread>
 
 namespace lol::app {
@@ -29,6 +30,20 @@ namespace lol::app {
 namespace {
 
 constexpr std::size_t kMaxStdin = 8UZ * 1024 * 1024;
+
+// A run of days must not end on one bad hour: a run that failed (not one the judge deferred, which
+// is an answer) goes on by itself from where it stopped, this many times, before `-p` exits 1.
+constexpr int kSelfResumes = 3;
+
+// Whether the run that ended with `outcome` goes on by itself: it failed with work left, and
+// nothing a resume cannot fix stopped it. Not after an Esc or a signal (paused), a cap (budget), a
+// provider's refusal (config) or what only a person can fix (blocked).
+bool resumes_itself(const Outcome& outcome,
+                    bool over_budget,
+                    const std::optional<Unfinished>& left) {
+    return outcome.exit == Exit::stopped && !outcome.paused && outcome.blocked.empty() &&
+           !over_budget && left.has_value() && !left->paused;
+}
 
 void print_error(const Error& e) {
     tell_stderr(std::format("lol: {}\n", e.message));
@@ -268,6 +283,18 @@ int run_headless(const cli::Run& run, const std::filesystem::path& cwd) {
     {
         Beacon beacon(**session, board, run.json ? &json : nullptr); // gone before the session
         outcome = (*session)->run_line(prompt);
+        for (int again = 1;
+             again <= kSelfResumes &&
+             resumes_itself(outcome, (*session)->over_budget(), (*session)->unfinished());
+             ++again) {
+            const auto why = (*session)->scrubber().scrub(agent::first_line(outcome.report, 120));
+            log::warn("run failed ({}); resuming it, {} of {}", why, again, kSelfResumes);
+            tell_stderr(std::format("lol: the run stopped ({}); resuming it ({} of {})\n",
+                                    ui::text::sanitize(why),
+                                    again,
+                                    kSelfResumes));
+            outcome = (*session)->continue_run();
+        }
         (*session)->stop_agents(); // nothing speaks after the report or the `done` event
         beacon.end();
     }

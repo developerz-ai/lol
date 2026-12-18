@@ -9,6 +9,8 @@
 
 #include <algorithm>
 #include <format>
+#include <iterator>
+#include <limits>
 #include <set>
 #include <utility>
 
@@ -26,10 +28,63 @@ constexpr std::string_view kQuery =
     "query($owner: String!, $name: String!, $number: Int!, $cursor: String) { repository(owner: "
     "$owner, name: $name) { pullRequest(number: $number) { reviewThreads(first: 100, after: "
     "$cursor) { pageInfo { hasNextPage endCursor } nodes { id isResolved isOutdated path line "
-    "originalLine comments(first: 50) { totalCount nodes { author { login } body diffHunk } } } } "
+    "originalLine comments(first: 50) { totalCount nodes { author { __typename login } "
+    "viewerDidAuthor body diffHunk } } last: comments(last: 1) { nodes { viewerDidAuthor } } } } "
     "reviews(last: 50) { nodes { author { __typename login } viewerDidAuthor state body "
-    "commit { oid } } } comments(last: 30) { nodes { author { __typename login } viewerDidAuthor "
-    "body } } } } }";
+    "commit { oid } } } comments(first: 100) { pageInfo { hasNextPage endCursor } nodes { author "
+    "{ __typename login } viewerDidAuthor body } } } } }";
+
+// The rest of the conversation, past its first 100 comments.
+constexpr std::string_view kCommentsQuery =
+    "query($owner: String!, $name: String!, $number: Int!, $cursor: String) { repository(owner: "
+    "$owner, name: $name) { pullRequest(number: $number) { comments(first: 100, after: $cursor) { "
+    "pageInfo { hasNextPage endCursor } nodes { author { __typename login } viewerDidAuthor body "
+    "} } } } }";
+
+// Follows the conversation's cursors from `cursor` to its end, appending to `out`.
+asio::awaitable<std::expected<void, std::string>>
+page_conversation(GhRunner& gh,
+                  std::int64_t pr,
+                  const std::filesystem::path& cwd,
+                  std::string cursor,
+                  std::vector<ConversationComment>& out) {
+    std::set<std::string> cursors{cursor};
+    for (int page = 1;; ++page) {
+        if (page == kMaxPages) {
+            co_return std::unexpected(
+                std::format("PR #{}: more than {} pages of conversation; stopped", pr, kMaxPages));
+        }
+        std::vector<std::string> argv{"api",
+                                      "graphql",
+                                      "-F",
+                                      "owner={owner}",
+                                      "-F",
+                                      "name={repo}",
+                                      "-F",
+                                      std::format("number={}", pr),
+                                      "-f",
+                                      "query=" + std::string(kCommentsQuery),
+                                      "-f",
+                                      "cursor=" + cursor};
+        auto v = co_await run_json(gh, std::move(argv), cwd);
+        if (!v) {
+            co_return std::unexpected(v.error());
+        }
+        auto parsed = parse_comment_page(*v);
+        if (!parsed) {
+            co_return std::unexpected(std::format("PR #{}: {}", pr, parsed.error()));
+        }
+        std::ranges::move(parsed->comments, std::back_inserter(out));
+        if (!parsed->has_next) {
+            co_return std::expected<void, std::string>{};
+        }
+        if (parsed->end_cursor.empty() || !cursors.insert(parsed->end_cursor).second) {
+            co_return std::unexpected(std::format(
+                "PR #{}: conversation pagination did not advance (cursor repeated); stopped", pr));
+        }
+        cursor = parsed->end_cursor;
+    }
+}
 
 std::string last_lines(std::string_view text, std::size_t n) {
     std::size_t count = 0;
@@ -49,9 +104,14 @@ std::string last_lines(std::string_view text, std::size_t n) {
 
 } // namespace
 
-asio::awaitable<std::expected<std::vector<ReviewThread>, std::string>> fetch_threads(
-    GhRunner& gh, std::int64_t pr, const std::filesystem::path& cwd, std::vector<Said>* said) {
+asio::awaitable<std::expected<std::vector<ReviewThread>, std::string>>
+fetch_threads(GhRunner& gh,
+              std::int64_t pr,
+              const std::filesystem::path& cwd,
+              std::vector<Said>* said,
+              std::vector<ConversationComment>* conversation) {
     std::vector<ReviewThread> threads;
+    std::string more_comments; // the conversation's next cursor, when its first page was not all
     std::set<std::string> ids;
     std::set<std::string> cursors;
     std::string cursor;
@@ -80,6 +140,20 @@ asio::awaitable<std::expected<std::vector<ReviewThread>, std::string>> fetch_thr
         if (said != nullptr && page == 0) {
             *said = parse_said(*v);
         }
+        if (conversation != nullptr && page == 0) {
+            auto first = parse_comment_page(*v);
+            if (!first) {
+                co_return std::unexpected(std::format("PR #{}: {}", pr, first.error()));
+            }
+            *conversation = std::move(first->comments);
+            if (first->has_next) {
+                if (first->end_cursor.empty()) {
+                    co_return std::unexpected(std::format(
+                        "PR #{}: the conversation has more pages but no cursor; stopped", pr));
+                }
+                more_comments = std::move(first->end_cursor);
+            }
+        }
         auto parsed = parse_thread_page(*v);
         if (!parsed) {
             co_return std::unexpected(std::format("PR #{}: {}", pr, parsed.error()));
@@ -99,6 +173,12 @@ asio::awaitable<std::expected<std::vector<ReviewThread>, std::string>> fetch_thr
                             pr));
         }
         cursor = parsed->end_cursor;
+    }
+    if (conversation != nullptr && !more_comments.empty()) {
+        if (auto rest = co_await page_conversation(gh, pr, cwd, more_comments, *conversation);
+            !rest) {
+            co_return std::unexpected(rest.error());
+        }
     }
     co_return threads;
 }
@@ -155,9 +235,14 @@ std::expected<ThreadPage, std::string> parse_thread_page(const json::value& resp
                     t.diff_hunk = str_at(c, {"diffHunk"});
                 }
                 auto author = str_at(c, {"author", "login"});
+                const auto* own = at(c, {"viewerDidAuthor"});
+                if (t.comments.empty()) {
+                    t.bot = str_at(c, {"author", "__typename"}) == "Bot";
+                }
                 t.comments.push_back(
                     ThreadComment{.author = author.empty() ? "ghost" : std::move(author),
-                                  .body = str_at(c, {"body"})});
+                                  .body = str_at(c, {"body"}),
+                                  .ours = own != nullptr && own->is_bool() && own->as_bool()});
             }
         }
         t.comments_total = t.comments.size();
@@ -165,6 +250,16 @@ std::expected<ThreadPage, std::string> parse_thread_page(const json::value& resp
             total != nullptr && total->is_int64() && total->as_int64() > 0) {
             t.comments_total =
                 std::max(t.comments_total, static_cast<std::size_t>(total->as_int64()));
+        }
+        // The newest comment, also past the first 50 (a reviewer may answer after us there);
+        // without it, only a list read whole tells.
+        if (const auto* last = at(n, {"last", "nodes"});
+            last != nullptr && last->is_array() && !last->as_array().empty()) {
+            const auto* own = at(last->as_array().back(), {"viewerDidAuthor"});
+            t.last_ours = own != nullptr && own->is_bool() && own->as_bool();
+        } else {
+            t.last_ours = !t.comments.empty() && t.comments.back().ours &&
+                          t.comments_total == t.comments.size();
         }
         page.threads.push_back(std::move(t));
     }
@@ -198,26 +293,99 @@ std::vector<Said> parse_said(const json::value& response) {
                            .body = std::move(body)});
         }
     };
-    read("reviews");
-    read("comments");
+    read("reviews"); // the conversation's comments have a section of their own
+    return out;
+}
+
+std::expected<CommentPage, std::string> parse_comment_page(const json::value& response) {
+    const auto* list = at(response, {"data", "repository", "pullRequest", "comments"});
+    const auto* nodes = list == nullptr ? nullptr : at(*list, {"nodes"});
+    if (nodes == nullptr || !nodes->is_array()) {
+        return std::unexpected(std::string("no PR comments in the response"));
+    }
+    CommentPage page;
+    if (const auto* next = at(*list, {"pageInfo", "hasNextPage"}); next != nullptr) {
+        if (!next->is_bool()) {
+            return std::unexpected(std::string("comments.pageInfo.hasNextPage is not a bool"));
+        }
+        page.has_next = next->as_bool();
+        page.end_cursor = str_at(*list, {"pageInfo", "endCursor"});
+    }
+    page.comments.reserve(nodes->as_array().size());
+    for (const auto& n : nodes->as_array()) {
+        auto author = str_at(n, {"author", "login"});
+        const auto* own = at(n, {"viewerDidAuthor"});
+        page.comments.push_back(
+            ConversationComment{.author = author.empty() ? "ghost" : std::move(author),
+                                .body = visible_text(str_at(n, {"body"})),
+                                .bot = str_at(n, {"author", "__typename"}) == "Bot",
+                                .ours = own != nullptr && own->is_bool() && own->as_bool()});
+    }
+    return page;
+}
+
+namespace {
+
+// `body` cut to kSaidMax bytes on a UTF-8 boundary, with what was cut, unless `all`.
+std::string cut_said(std::string_view body, bool all) {
+    std::size_t end = all ? body.size() : std::min(body.size(), kSaidMax);
+    while (end < body.size() && end > 0 &&
+           (static_cast<unsigned char>(body[end]) & 0xC0U) == 0x80U) {
+        --end; // not inside a UTF-8 character
+    }
+    return std::format(
+        "{}{}",
+        body.substr(0, end),
+        end < body.size() ? std::format(" [… {} more bytes: all: true]", body.size() - end) : "");
+}
+
+} // namespace
+
+std::string
+render_conversation(const std::vector<ConversationComment>& comments, std::int64_t pr, bool all) {
+    if (comments.empty()) {
+        return {};
+    }
+    const auto bots = std::ranges::count_if(comments, &ConversationComment::bot);
+    const auto& last = comments.back();
+    // What came after our last word is what may still need an answer.
+    const auto ours =
+        std::ranges::find_if(comments.rbegin(), comments.rend(), &ConversationComment::ours);
+    const auto since = all || ours == comments.rend()
+                           ? comments.begin()
+                           : ours.base(); // the first comment after our last one
+    auto out = std::format("\n\nconversation: {} comments ({} by bots); last word: {}",
+                           comments.size(),
+                           bots,
+                           last.ours ? std::string("yours")
+                                     : std::format("{} ({}): answer it in the conversation "
+                                                   "(`gh pr comment {} --body-file <file>`) or "
+                                                   "list it in the report",
+                                                   last.author,
+                                                   last.bot ? "bot" : "human",
+                                                   pr));
+    if (!all && since != comments.begin()) {
+        out += std::format("; {} before your last word not shown (all: true)",
+                           std::distance(comments.begin(), since));
+    }
+    for (auto it = since; it != comments.end(); ++it) {
+        if (it->body.empty() || (it->ours && !all)) {
+            continue;
+        }
+        out += std::format("\n- {}{}: {}",
+                           it->author,
+                           it->bot    ? " [bot]"
+                           : it->ours ? " [you]"
+                                      : "",
+                           cut_said(it->body, all));
+    }
     return out;
 }
 
 std::string render_said(const std::vector<Said>& said, bool all) {
     std::string out;
     for (const auto& s : said) {
-        std::size_t end = all ? s.body.size() : std::min(s.body.size(), kSaidMax);
-        while (end < s.body.size() && end > 0 &&
-               (static_cast<unsigned char>(s.body[end]) & 0xC0U) == 0x80U) {
-            --end; // not inside a UTF-8 character
-        }
-        out += std::format("\n\n- {} ({}): {}{}",
-                           s.author,
-                           s.what,
-                           std::string_view{s.body}.substr(0, end),
-                           end < s.body.size()
-                               ? std::format(" [… {} more bytes: all: true]", s.body.size() - end)
-                               : "");
+        out += std::format("\n\n- {} ({}): {}", s.author, s.what, cut_said(s.body, all));
     }
     return out.empty() ? out
                        : "\n\nsaid outside threads (nothing to resolve: check each claim, fix what "
@@ -225,48 +393,173 @@ std::string render_said(const std::vector<Said>& said, bool all) {
                              out;
 }
 
-std::string render_threads(const std::vector<ReviewThread>& threads, bool all) {
+namespace {
+
+constexpr std::size_t kSummaryFiles = 30; // a summary longer than this is a page of its own
+constexpr std::int64_t kMaxThreadPage = 200;
+
+bool under(std::string_view file, std::string_view path) {
+    if (path.empty() || file == path) {
+        return true;
+    }
+    if (path.ends_with('/')) {
+        return file.starts_with(path);
+    }
+    return file.starts_with(path) && file.size() > path.size() && file[path.size()] == '/';
+}
+
+void render_thread(const ReviewThread& t, std::string& out) {
+    out += std::format("\nthread {} · {}:{}{}{}{}\n",
+                       t.id,
+                       t.path,
+                       t.line,
+                       t.outdated ? " [outdated]" : "",
+                       t.resolved    ? " [resolved]"
+                       : t.last_ours ? " [answered]"
+                                     : "",
+                       t.bot ? " [bot]" : "");
+    if (!t.diff_hunk.empty()) {
+        out += "  hunk:\n";
+        const auto hunk = last_lines(t.diff_hunk, kHunkLines);
+        std::string_view rest(hunk);
+        while (!rest.empty()) {
+            const auto nl = rest.find('\n');
+            out += "    ";
+            out += rest.substr(0, nl);
+            out += '\n';
+            rest = nl == std::string_view::npos ? std::string_view{} : rest.substr(nl + 1);
+        }
+    }
+    for (const auto& c : t.comments) {
+        out += std::format("  - {}: {}\n", c.author, c.body);
+    }
+    if (t.comments_total > t.comments.size()) {
+        out += std::format("  ({} later comment(s) not shown: only the first {} are read)\n",
+                           t.comments_total - t.comments.size(),
+                           t.comments.size());
+    }
+}
+
+// "by file: a.cpp 3, b.cpp 1": the most threads first, so a long list starts where the work is.
+std::string by_file(const std::vector<const ReviewThread*>& picked) {
+    std::vector<std::string_view> paths;
+    paths.reserve(picked.size());
+    for (const auto* t : picked) {
+        paths.push_back(t->path);
+    }
+    std::ranges::sort(paths);
+    std::vector<std::pair<std::string_view, std::size_t>> files; // run lengths of the sorted paths
+    for (const auto p : paths) {
+        if (files.empty() || files.back().first != p) {
+            files.emplace_back(p, 0);
+        }
+        ++files.back().second;
+    }
+    if (files.size() < 2) {
+        return {};
+    }
+    std::ranges::stable_sort(files, std::ranges::greater{}, [](const auto& f) { return f.second; });
+    std::string out = "\nby file:";
+    for (std::size_t i = 0; i < files.size() && i < kSummaryFiles; ++i) {
+        out += std::format("{} {} {}", i == 0 ? "" : ",", files[i].first, files[i].second);
+    }
+    if (files.size() > kSummaryFiles) {
+        out += std::format(", … {} more files (narrow with path)", files.size() - kSummaryFiles);
+    }
+    return out;
+}
+
+// Where threads are, when `path` holds none: the thread paths with its file name, else the ones
+// sharing the longest leading directories with it. Empty when no thread has a path.
+std::string near_paths(const std::vector<ReviewThread>& threads, std::string_view path) {
+    constexpr std::size_t kMost = 3;
+    constexpr std::size_t kSameName = 1'000; // above any count of shared directories
+    const auto base = [](std::string_view p) { return p.substr(p.rfind('/') + 1); };
+    const auto shared = [](std::string_view a, std::string_view b) {
+        std::size_t dirs = 0;
+        for (std::size_t i = 0; i < a.size() && i < b.size() && a[i] == b[i]; ++i) {
+            dirs += a[i] == '/' ? 1U : 0U;
+        }
+        return dirs;
+    };
+    std::vector<std::string_view> paths;
+    paths.reserve(threads.size());
+    for (const auto& t : threads) {
+        if (!t.path.empty()) {
+            paths.emplace_back(t.path);
+        }
+    }
+    std::ranges::sort(paths);
+    paths.erase(std::ranges::unique(paths).begin(), paths.end());
+    std::vector<std::pair<std::size_t, std::string_view>> ranked; // (score, path)
+    ranked.reserve(paths.size());
+    for (const auto p : paths) {
+        const auto same_name = !base(path).empty() && base(p) == base(path);
+        ranked.emplace_back((same_name ? kSameName : 0) + shared(p, path), p);
+    }
+    std::ranges::stable_sort(ranked, std::ranges::greater{}, [](const auto& r) { return r.first; });
     std::string out;
-    std::size_t shown = 0;
+    for (std::size_t i = 0; i < ranked.size() && i < kMost; ++i) {
+        out += std::format(
+            "{}`{}`", i == 0 ? "; no thread there; threads are on " : ", ", ranked[i].second);
+    }
+    return out;
+}
+
+} // namespace
+
+std::string render_threads(const std::vector<ReviewThread>& threads, const ThreadView& view) {
+    std::vector<const ReviewThread*> picked;
     std::size_t unresolved = 0;
     for (const auto& t : threads) {
-        unresolved += t.resolved ? 0 : 1;
-        if (!all && t.resolved) {
+        if (!under(t.path, view.path)) {
             continue;
         }
-        ++shown;
-        out += std::format("\nthread {} · {}:{}{}{}\n",
-                           t.id,
-                           t.path,
-                           t.line,
-                           t.outdated ? " [outdated]" : "",
-                           t.resolved ? " [resolved]" : "");
-        if (!t.diff_hunk.empty()) {
-            out += "  hunk:\n";
-            const auto hunk = last_lines(t.diff_hunk, kHunkLines);
-            std::string_view rest(hunk);
-            while (!rest.empty()) {
-                const auto nl = rest.find('\n');
-                out += "    ";
-                out += rest.substr(0, nl);
-                out += '\n';
-                rest = nl == std::string_view::npos ? std::string_view{} : rest.substr(nl + 1);
-            }
-        }
-        for (const auto& c : t.comments) {
-            out += std::format("  - {}: {}\n", c.author, c.body);
-        }
-        if (t.comments_total > t.comments.size()) {
-            out += std::format("  ({} later comment(s) not shown: only the first {} are read)\n",
-                               t.comments_total - t.comments.size(),
-                               t.comments.size());
+        unresolved += t.resolved ? 0 : 1;
+        if (view.all || !t.resolved) {
+            picked.push_back(&t);
         }
     }
-    auto head =
-        std::format("{} unresolved of {} threads; showing {}", unresolved, threads.size(), shown);
-    if (shown > 0 && !all) {
+    // Work first: open and unanswered, then open with our answer last (only to resolve), then
+    // resolved ones (all: true).
+    const auto rank = [](const ReviewThread* t) { return t->resolved ? 2 : t->last_ours ? 1 : 0; };
+    std::ranges::stable_sort(picked, {}, rank);
+    const auto answered = static_cast<std::size_t>(std::ranges::count_if(
+        picked, [](const ReviewThread* t) { return !t->resolved && t->last_ours; }));
+    const auto from = std::min(view.offset, picked.size());
+    const auto to = std::min(picked.size(), from + std::max<std::size_t>(view.limit, 1));
+    std::string out;
+    for (auto i = from; i < to; ++i) {
+        render_thread(*picked[i], out);
+    }
+    const auto shown = to - from;
+    auto head = std::format("{} unresolved of {} threads{}; showing ",
+                            unresolved,
+                            threads.size(),
+                            view.path.empty() ? "" : " under " + view.path);
+    head += from == 0 && to == picked.size() ? std::to_string(shown)
+            : shown == 0                     ? std::string("0")
+                                             : std::format("{}-{}", from + 1, to);
+    if (to < picked.size()) {
+        head += std::format("; next: pr {{action: \"threads\", pr: {}{}{}{}, offset: {}}}",
+                            view.pr,
+                            view.all ? ", all: true" : "",
+                            view.path.empty() ? "" : std::format(", path: \"{}\"", view.path),
+                            view.limit == kThreadPage ? "" : std::format(", limit: {}", view.limit),
+                            to);
+    }
+    if (answered > 0) {
+        head += std::format("; {} answered by you, nobody wrote since: resolve them with pr_write "
+                            "{{action: \"reply\", replies: [{{thread_id}}]}}",
+                            answered);
+    }
+    if (picked.empty() && !view.path.empty()) {
+        head += near_paths(threads, view.path);
+    }
+    if (shown > 0 && !view.all) {
         head += "; answer them with pr_write {action: \"reply\"}, at most 50 replies per call";
     }
+    head += by_file(picked);
     if (!out.empty() && out.back() == '\n') {
         out.pop_back();
     }
@@ -280,14 +573,25 @@ asio::awaitable<ToolResult> pr_threads_action(const Args& args, Ctx& ctx) {
         co_return fail(pr.error());
     }
     std::vector<Said> said;
-    auto threads = co_await fetch_threads(*gh, *pr, ctx.cwd, &said);
+    std::vector<ConversationComment> conversation;
+    auto threads = co_await fetch_threads(*gh, *pr, ctx.cwd, &said, &conversation);
     if (!threads) {
         co_return fail(threads.error());
     }
-    co_return ok(std::format("PR #{}\n{}{}",
+    const auto page = [&args](std::string_view key, std::int64_t fallback, std::int64_t most) {
+        return static_cast<std::size_t>(
+            std::clamp<std::int64_t>(opt_int(args, key).value_or(fallback), 0, most));
+    };
+    const ThreadView view{.pr = *pr,
+                          .all = opt_bool(args, "all"),
+                          .path = opt_str(args, "path"),
+                          .offset = page("offset", 0, std::numeric_limits<std::int32_t>::max()),
+                          .limit = page("limit", kThreadPage, kMaxThreadPage)};
+    co_return ok(std::format("PR #{}\n{}{}{}",
                              *pr,
-                             render_threads(*threads, opt_bool(args, "all")),
-                             render_said(said, opt_bool(args, "all"))));
+                             render_threads(*threads, view),
+                             render_said(said, view.all),
+                             render_conversation(conversation, *pr, view.all)));
 }
 
 } // namespace lol::tools::forge

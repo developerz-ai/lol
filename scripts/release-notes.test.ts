@@ -46,6 +46,17 @@ beforeAll(async () => {
   await release('v0.2.0-rc.1', 'feat(ui): panel');
   await release('v0.2.0-rc.2', 'fix(net): retry');
   await release('v0.2.0', 'docs: words', 'perf: faster');
+  await release('v0.2.1', 'fix: small');
+  await git(
+    'commit',
+    '-q',
+    '--allow-empty',
+    '-m',
+    'feat(cli): new flag',
+    '-m',
+    'BREAKING CHANGE: --old is gone',
+  );
+  await release('v1.0.0', 'feat!: drop the old config', 'ci: faster legs', 'feat: shiny');
 });
 afterAll(() => rmSync(scratch, { recursive: true, force: true }));
 
@@ -68,7 +79,7 @@ test('a release covers everything since the last release, its candidates include
   expect(text).toContain('* net: retry');
   expect(text).toContain('* faster');
   expect(text).not.toContain('* first');
-  expect(text).not.toContain('words');
+  expect(text).toContain('## Docs\n\n* words');
   expect(text).toContain('compare/v0.1.0...v0.2.0');
   expect(text).toContain('install.sh | sh ');
 });
@@ -86,4 +97,23 @@ test('the first release has no changelog link', async () => {
   const text = await notes('v0.1.0');
   expect(text).toContain('* first');
   expect(text).not.toContain('Full changelog');
+});
+
+test('Breaking comes first, from a ! or a BREAKING CHANGE footer, and lists a commit once', async () => {
+  const text = await notes('v1.0.0');
+  expect(text.indexOf('## Breaking')).toBe(0);
+  const breaking = text.split('## Features')[0] ?? '';
+  expect(breaking).toContain('* drop the old config');
+  expect(breaking).toContain('* cli: new flag');
+  expect(text.match(/new flag/g)?.length).toBe(1);
+  expect(text).toContain('## Features\n\n* shiny');
+  expect(text).toContain('## Other\n\n* faster legs');
+});
+
+test('a new major covers the whole line before it, from its first release', async () => {
+  const text = await notes('v1.0.0');
+  expect(text).toContain('* small');
+  expect(text).toContain('* ui: panel');
+  expect(text).not.toContain('* first');
+  expect(text).toContain('compare/v0.1.0...v1.0.0');
 });

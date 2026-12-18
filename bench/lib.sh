@@ -24,3 +24,10 @@ build_release_target() {
   cmake --build --preset release --target "$1" >&2 || return 1
   echo "build/release/$1"
 }
+
+# True for a fully static binary (the musl release build); false for a dynamic glibc one.
+is_static() {
+  local info
+  info=$(file -L "$1") || return 1
+  [[ $info == *"statically linked"* || $info == *"static-pie linked"* ]]
+}

@@ -21,9 +21,13 @@
 #include <format>
 #include <fstream>
 #include <iterator>
+#include <memory>
+#include <mutex>
 #include <set>
 #include <sstream>
+#include <string_view>
 #include <thread>
+#include <vector>
 
 using namespace lol::e2e;
 
@@ -718,4 +722,97 @@ TEST_CASE("e2e: Ctrl-C ends a REPL whose start waits for a git that hangs, and t
         std::this_thread::sleep_for(std::chrono::milliseconds{20});
     }
     CHECK_FALSE(alive());
+}
+
+namespace {
+
+// A model whose main replies are cut at max_tokens for the first `cuts` requests, then sets a
+// done-when and reports; the judge says met. Counts main's requests.
+class CutModel {
+public:
+    explicit CutModel(int cuts) : state_(std::make_shared<State>()) { state_->cuts = cuts; }
+
+    [[nodiscard]] Responder responder() const {
+        return [state = state_](const HttpRequest& q) {
+            const std::scoped_lock lock(state->mutex);
+            const auto sse = [](const std::vector<Block>& blocks) {
+                return HttpResponse{.status = 200,
+                                    .content_type = "text/event-stream",
+                                    .body = anthropic_sse(blocks, kModel)};
+            };
+            if (q.method == "GET") {
+                const std::vector<std::string> ids{kModel};
+                return HttpResponse{.body = models_json(ids)};
+            }
+            if (q.body.contains("You are the judge of an autonomous engineering run")) {
+                return sse({Say{ScriptedModel::met()}});
+            }
+            if (q.body.contains("Write a progress pulse") ||
+                q.body.contains("Summarise this session so an agent")) {
+                return sse({Say{"## Goal\ng\n## Next step\ngo on"}});
+            }
+            if (state->main++ < state->cuts) {
+                auto cut = sse({Say{"A long answer that"}});
+                const std::string_view kEnd = R"("stop_reason":"end_turn")";
+                if (const auto at = cut.body.find(kEnd); at != std::string::npos) {
+                    cut.body.replace(at, kEnd.size(), R"("stop_reason":"max_tokens")");
+                }
+                return cut;
+            }
+            if (!q.body.contains(R"("tool_use_id":"d0")")) {
+                return sse({Call{"d0", "done_when", R"({"items":["the answer is given"]})"}});
+            }
+            return sse({Say{"Changed: nothing.\nVerified: the answer.\nDeferred: nothing.\n"
+                            "Next: nothing."}});
+        };
+    }
+
+    [[nodiscard]] int main_requests() const {
+        const std::scoped_lock lock(state_->mutex);
+        return state_->main;
+    }
+
+private:
+    struct State {
+        std::mutex mutex;
+        int cuts = 0;
+        int main = 0;
+    };
+
+    std::shared_ptr<State> state_;
+};
+
+} // namespace
+
+TEST_CASE("e2e: lol -p that keeps failing gives up after 3 resumes with exit 1", "[e2e]") {
+    const CutModel model{1000};
+    auto provider = FakeProvider::start(model.responder());
+    REQUIRE(provider.has_value());
+    auto repo = FixtureRepo::create("calc", {.with_origin = false});
+    REQUIRE(repo.has_value());
+    const LolWorld world{(*provider)->base_url()};
+    const auto result = world.run(repo->root(), {"-p", "answer it"});
+    REQUIRE(result.has_value());
+    INFO(show(*result));
+    CHECK(result->exit.code == 1);
+    CHECK(result->err.contains("resuming it (3 of 3)"));
+    CHECK_FALSE(result->err.contains("(4 of 3)"));
+    // Each run asks once and twice more for the rest of a cut reply: four runs.
+    CHECK(model.main_requests() == 4 * 3);
+}
+
+TEST_CASE("e2e: lol -p resumes a failed run by itself and finishes it", "[e2e]") {
+    const CutModel model{3}; // the first run fails: its reply is cut three times in a row
+    auto provider = FakeProvider::start(model.responder());
+    REQUIRE(provider.has_value());
+    auto repo = FixtureRepo::create("calc", {.with_origin = false});
+    REQUIRE(repo.has_value());
+    const LolWorld world{(*provider)->base_url()};
+    const auto result = world.run(repo->root(), {"-p", "--json", "answer it"});
+    REQUIRE(result.has_value());
+    INFO(show(*result));
+    CHECK(result->exit.code == 0);
+    CHECK(result->err.contains("resuming it (1 of 3)"));
+    CHECK_FALSE(result->err.contains("(2 of 3)"));
+    CHECK(result->out.contains(R"("t":"done")"));
 }

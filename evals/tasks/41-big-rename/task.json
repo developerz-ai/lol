@@ -1,0 +1,33 @@
+{
+  "id": "41-big-rename",
+  "kind": "big",
+  "repo": "fixture",
+  "base": "283dd9793dda91a8d7ddfb0df0082801ee796702",
+  "gold": "01838c00ef2fb39b68bc51c83132397200429fc6",
+  "hidden": [
+    "tests/test_rename.py"
+  ],
+  "setup": "",
+  "checks": [
+    {
+      "name": "renamed-everywhere",
+      "run": "python3 -m unittest discover -s tests -p test_rename.py"
+    },
+    {
+      "name": "suite",
+      "run": "python3 -m unittest discover -s tests"
+    },
+    {
+      "name": "old-name-gone",
+      "run": "python3 \"$EVAL_TASK_DIR/probe.py\" old-name-gone"
+    },
+    {
+      "name": "old-import-warns",
+      "run": "python3 \"$EVAL_TASK_DIR/probe.py\" old-import-warns"
+    }
+  ],
+  "forge": {
+    "prs": 1
+  },
+  "notes": "A rename across about 2,000 files (1,920 handler modules, 40 service docs, config, README, tests), written by generate.py instead of committed. The old import path stays as a shim that warns; the changelog and tests of the shim may still name it. The hidden test_rename.py names only what the ask names (ApiClient, the old import, a DeprecationWarning), and the module path the ask gives."
+}

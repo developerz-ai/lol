@@ -214,8 +214,9 @@ TEST_CASE("e2e: cd in bash persists, and the file tools follow it", "[e2e]") {
     CHECK(std::filesystem::exists(r.repo.root() / "sub" / "here"));
 }
 
+// `make` is a build, whatever its arguments: heavy (tools/bash.cpp weigh).
 TEST_CASE("e2e: a heavy command goes through the box's own `heavy` when there is one", "[e2e]") {
-    auto r = rig({{Call{"h", "bash", R"({"command":"echo build"})"}}, {report("done")}});
+    auto r = rig({{Call{"h", "bash", R"({"command":"make -v"})"}}, {report("done")}});
     const auto bin = r.world.home() / "bin";
     std::filesystem::create_directories(bin);
     std::ofstream(bin / "heavy") << "#!/bin/sh\necho \"QUEUED-AS $2\"\nshift 2\nexec \"$@\"\n";
@@ -228,7 +229,7 @@ TEST_CASE("e2e: a heavy command goes through the box's own `heavy` when there is
 }
 
 TEST_CASE("e2e: without one, a heavy command waits for a slot of lol's own queue", "[e2e]") {
-    const auto r = rig({{Call{"h", "bash", R"({"command":"echo build"})"}}, {report("done")}});
+    const auto r = rig({{Call{"h", "bash", R"({"command":"make -v"})"}}, {report("done")}});
     REQUIRE(r.run({"-p", "warm up"}).exit.code == 0); // makes lol.db
 
     namespace heavy = lol::store::heavy;
@@ -742,15 +743,40 @@ TEST_CASE("e2e: a skip moved to another test of the same file is reported", "[e2
     CHECK(result.out.contains("- mine.test.js:2 test skipped"));
 }
 
+TEST_CASE("e2e: a codemod that loosens many gates gets a report section of one screen", "[e2e]") {
+    const auto r = rig({
+        {Call{
+            "b",
+            "bash",
+            R"j({"command":"for i in $(seq 50); do echo \"x$i=1 # NOLINT\" >> calc.sh; done"})j"}},
+        {report("done")},
+    });
+    const auto result = r.run({"-p", "go"});
+    INFO(show(result));
+    const auto& out = result.out;
+    REQUIRE(out.contains("Gate loosened by this run:"));
+    const auto from = out.find("Gate loosened by this run:");
+    const auto to = out.find("- … and", from);
+    REQUIRE(to != std::string::npos);
+    const auto section = out.substr(from, to - from); // the first one, should it show twice
+    std::size_t lines = 0;
+    for (auto at = section.find("\n- calc.sh:"); at != std::string::npos;
+         at = section.find("\n- calc.sh:", at + 1)) {
+        ++lines;
+    }
+    CHECK(lines == 40);
+    CHECK(out.substr(to).starts_with("- … and 10 more: git diff -U0 shows every one"));
+}
+
 TEST_CASE("e2e: a finished run is not done again when lol dies in its last git call", "[e2e]") {
     auto r = rig({{report("ALL-DONE")}, {report("hello to you")}});
     const auto bin = r.world.home() / "bin";
     std::filesystem::create_directories(bin);
     const char* path = std::getenv("PATH"); // NOLINT(concurrency-mt-unsafe): tests never setenv
     const std::string real = path ? path : "/usr/bin:/bin";
-    const auto asked = bin / "asked"; // the gate check's diff: first the baseline, then the last
+    const auto asked = bin / "asked"; // the gate scan's `git diff -U0`: the baseline, then the last
     std::ofstream(bin / "git") << std::format("#!/bin/sh\n"
-                                              "if [ \"$2\" = --no-color ]; then\n"
+                                              "if [ \"$1 $2\" = 'diff -U0' ]; then\n"
                                               "  [ -e '{0}' ] && touch '{0}.again' && sleep 20\n"
                                               "  touch '{0}'\n"
                                               "fi\n"
@@ -786,7 +812,7 @@ TEST_CASE("e2e: a gate loosened by the first edit is reported however slow git i
     std::filesystem::create_directories(bin);
     const char* path = std::getenv("PATH"); // NOLINT(concurrency-mt-unsafe): tests never setenv
     const std::string real = path ? path : "/usr/bin:/bin";
-    std::ofstream(bin / "git") << std::format("#!/bin/sh\n[ \"$2\" = --no-color ] && sleep 2\n"
+    std::ofstream(bin / "git") << std::format("#!/bin/sh\n[ \"$1 $2\" = 'diff -U0' ] && sleep 2\n"
                                               "PATH='{}' exec git \"$@\"\n",
                                               real);
     std::filesystem::permissions(bin / "git", std::filesystem::perms::owner_all);

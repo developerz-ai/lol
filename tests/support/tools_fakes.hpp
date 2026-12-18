@@ -11,6 +11,7 @@
 #include "lol/tools/tasks.hpp"
 #include "lol/tools/tool.hpp"
 
+#include "support/process_state.hpp"
 #include "support/temp_dir.hpp"
 
 #include <boost/asio/co_spawn.hpp>
@@ -57,37 +58,6 @@ put(const TempDir& dir, std::string_view rel, std::string_view content) {
     auto r = tools::read_file(dir / rel);
     return r ? *r : std::string("<missing: ") + r.error() + ">";
 }
-
-// Sets environment variables for one test and puts the old values back when it ends. setenv is not
-// thread safe; it runs here before the test starts any thread, and only here.
-class ScopedEnv {
-public:
-    ScopedEnv(std::initializer_list<std::pair<const char*, const char*>> vars) {
-        for (const auto& [k, v] : vars) {
-            const char* old = std::getenv(k); // NOLINT(concurrency-mt-unsafe)
-            old_.emplace_back(k, old == nullptr ? std::nullopt : std::optional<std::string>(old));
-            ::setenv(k, v, 1); // NOLINT(concurrency-mt-unsafe)
-        }
-    }
-
-    ScopedEnv(const ScopedEnv&) = delete;
-    ScopedEnv& operator=(const ScopedEnv&) = delete;
-    ScopedEnv(ScopedEnv&&) = delete;
-    ScopedEnv& operator=(ScopedEnv&&) = delete;
-
-    ~ScopedEnv() {
-        for (const auto& [k, v] : old_) {
-            if (v) {
-                ::setenv(k.c_str(), v->c_str(), 1); // NOLINT(concurrency-mt-unsafe)
-            } else {
-                ::unsetenv(k.c_str()); // NOLINT(concurrency-mt-unsafe)
-            }
-        }
-    }
-
-private:
-    std::vector<std::pair<std::string, std::optional<std::string>>> old_;
-};
 
 // Runs one awaitable to completion on io (and anything it spawned that finishes with it).
 template <typename T>

@@ -94,8 +94,8 @@ TEST_CASE("todo: work for several PRs comes back by PR, a dropped item with its 
                                  {"text":"one per order","status":"pending","pr":"invoices",
                                   "needs":["chart page"]}])");
     REQUIRE_FALSE(r.is_error);
-    CHECK(r.content == "PR orders API: 1/1 done\n"
-                       "  [x] list orders\n"
+    // A finished PR is one line: the list stays small over a long program.
+    CHECK(r.content == "PR orders API: done (1 item)\n"
                        "PR chart page: 0/1 done\n"
                        "  [~] revenue per month\n"
                        "  [-] export as CSV (dropped: the API has it)\n"

@@ -1,5 +1,7 @@
 #include "lol/cli.hpp"
 
+#include <algorithm>
+#include <array>
 #include <charconv>
 #include <cmath>
 #include <format>
@@ -37,35 +39,107 @@ std::expected<T, ParseError> positive(std::string_view flag, std::string_view te
     return out;
 }
 
+bool is_help(std::string_view arg) {
+    return arg == "-h" || arg == "--help";
+}
+
+// The subcommands: their name, the arguments they take, and what `lol <name> -h` prints.
+struct Subcommand {
+    std::string_view name;
+    std::string_view usage; // `usage: …` line, also the tail of every argument error
+    std::string_view help;  // the whole of `lol <name> -h`
+};
+
+constexpr std::array kSubcommands{
+    Subcommand{.name = "init", .usage = "usage: lol init", .help = R"(usage: lol init
+
+  Add providers (URL + key) and pick the default model.
+  Saved to ~/.lol/config.toml, mode 0600; run it again to change or remove one.
+
+  A key in the environment needs no init: ANTHROPIC_API_KEY, OPENAI_API_KEY,
+  OPENROUTER_API_KEY, ZAI_API_KEY.
+)"},
+    Subcommand{.name = "models",
+               .usage = "usage: lol models [profile]",
+               .help = R"(usage: lol models [profile]
+
+  lol models              every provider/model ref, one per line
+  lol models work         only the providers of profile "work"
+  lol models | grep glm   find a name for -m or /model
+
+  How old each list is goes to stderr.
+)"},
+    Subcommand{
+        .name = "update", .usage = "usage: lol update [--pre]", .help = R"(usage: lol update [--pre]
+
+  lol update          the latest release, when it is newer
+  lol update --pre    pre-releases too
+
+  The signed SHA256SUMS are checked before this binary is replaced.
+)"},
+    Subcommand{.name = "bug", .usage = "usage: lol bug [text]", .help = R"(usage: lol bug [text]
+
+  lol bug                  a report: version, system, models, recent runs, log lines
+  lol bug "hangs on exit"  the same, with what went wrong
+
+  Keys and home paths are taken out. Nothing is sent: attach it to a new issue.
+)"},
+};
+
+const Subcommand* subcommand(std::string_view name) {
+    const auto* it = std::ranges::find(kSubcommands, name, &Subcommand::name);
+    return it == kSubcommands.end() ? nullptr : it;
+}
+
+std::unexpected<ParseError> usage_error(const Subcommand& sub, std::string_view what) {
+    return std::unexpected(ParseError{std::format("{} {}\n{}", sub.name, what, sub.usage)});
+}
+
+std::expected<Command, ParseError> parse_subcommand(const Subcommand& sub,
+                                                    std::span<const std::string_view> rest) {
+    if (sub.name == "bug") {
+        if (rest.size() == 1 && is_help(rest.front())) {
+            return Help{.topic = std::string{sub.name}};
+        }
+        Bug bug;
+        for (const auto word : rest) { // `lol bug -p hangs`: flags are words here
+            append_word(bug.text, word);
+        }
+        return bug;
+    }
+    if (std::ranges::any_of(rest, is_help)) {
+        return Help{.topic = std::string{sub.name}};
+    }
+    if (sub.name == "update") {
+        if (rest.empty()) {
+            return Update{};
+        }
+        if (rest.size() == 1 && rest.front() == "--pre") {
+            return Update{.pre = true};
+        }
+        return usage_error(sub, "takes only --pre");
+    }
+    if (sub.name == "models") {
+        if (rest.empty()) {
+            return Models{};
+        }
+        if (rest.size() == 1 && !rest.front().starts_with('-')) {
+            return Models{.profile = std::string{rest.front()}};
+        }
+        return usage_error(sub, "takes at most one profile name");
+    }
+    if (!rest.empty()) { // init
+        return usage_error(sub, "takes no arguments");
+    }
+    return Init{};
+}
+
 } // namespace
 
 std::expected<Command, ParseError> parse(std::span<const std::string_view> args) {
     if (!args.empty()) {
-        const auto first = args.front();
-        if (first == "update") {
-            if (args.size() == 1) {
-                return Update{};
-            }
-            if (args.size() == 2 && args[1] == "--pre") {
-                return Update{.pre = true};
-            }
-            return std::unexpected(ParseError{"lol update takes only --pre"});
-        }
-        if (first == "init") {
-            return Init{};
-        }
-        if (first == "models") {
-            return Models{.profile = args.size() > 1 ? std::string{args[1]} : std::string{}};
-        }
-        if (first == "bug") {
-            if (args.size() == 2 && (args[1] == "-h" || args[1] == "--help")) {
-                return Help{};
-            }
-            Bug bug;
-            for (const auto word : args.subspan(1)) { // `lol bug -p hangs`: flags are words here
-                append_word(bug.text, word);
-            }
-            return bug;
+        if (const auto* sub = subcommand(args.front())) {
+            return parse_subcommand(*sub, args.subspan(1));
         }
     }
 
@@ -79,7 +153,7 @@ std::expected<Command, ParseError> parse(std::span<const std::string_view> args)
             return std::string{args[++i]};
         };
 
-        if (arg == "-h" || arg == "--help") {
+        if (is_help(arg)) {
             return Help{};
         }
         if (arg == "-v" || arg == "--version") {
@@ -144,7 +218,10 @@ std::expected<Command, ParseError> parse(std::span<const std::string_view> args)
     return run;
 }
 
-std::string_view help_text() {
+std::string_view help_text(std::string_view topic) {
+    if (const auto* sub = subcommand(topic)) {
+        return sub->help;
+    }
     return R"(lol — the coding agent CLI for busy devs
 
   lol [prompt]            REPL in this dir (prompt sent first if given)
@@ -156,12 +233,13 @@ std::string_view help_text() {
   lol --json              with -p: JSON event stream
   lol --max-cost <usd>    stop at this spend (off unless passed)
   lol --max-turns <n>     stop after n model turns (off unless passed)
-  lol --width <n>         at most n subagents at once (default 6)
+  lol --width <n>         at most n subagents at once (default: by machine)
   lol init                add providers (url + key), pick the default model
   lol models [profile]    list models each provider serves
   lol update [--pre]      self-update from GitHub Releases (--pre: include pre-releases)
   lol bug [text]          write a bug report for a GitHub issue (sends nothing)
   lol -v                  version
+  lol <subcommand> -h     help for init, models, update or bug
 
 In the REPL: /planx  /feature  /init  /resume  /model
 )";

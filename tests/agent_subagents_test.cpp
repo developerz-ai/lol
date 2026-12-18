@@ -17,8 +17,9 @@ using namespace lol::agent;
 using namespace lol::agent::test;
 using namespace std::chrono_literals;
 
-constexpr std::string_view kBrief =
-    "ROLE={{role}} WHY={{why}}\nTASK={{task}}\nFILES={{files_owned}}\nROSTER={{roster}}";
+// prompts/subagent.md's stand-in: a member's system prompt. Its task is its first message.
+constexpr std::string_view kBrief = "ROLE={{role}} WHY={{why}}\nFILES={{files_owned}}\nROSTER={{"
+                                    "roster}}\nWT={{worktree}}\nENV={{environment}}";
 
 class Resolver final : public ModelResolver {
 public:
@@ -30,12 +31,12 @@ public:
     }
 };
 
-// The brief's TASK line names what each scripted agent does.
+// The task's first line (after `TASK=`, when it has one) names what each scripted agent does.
 std::string task_of(std::span<const lol::provider::Message> messages) {
     auto first = text_of(messages.front());
     auto at = first.find("TASK=");
-    return at == std::string::npos ? std::string{}
-                                   : first.substr(at + 5, first.find('\n', at) - at - 5);
+    at = at == std::string::npos ? 0 : at + 5;
+    return first.substr(at, first.find('\n', at) - at);
 }
 
 std::string task_of(const lol::provider::Request& req) {
@@ -73,7 +74,6 @@ struct Hive_ {
     std::shared_ptr<Hive> make(asio::any_io_executor ex) {
         HiveSetup setup;
         setup.width = width;
-        setup.system = "SYSTEM";
         setup.brief_template = std::string(kBrief);
         setup.plan_brief = "PLAN WELL";
         return Hive::create(ex,
@@ -164,7 +164,13 @@ TEST_CASE("task: two workers with disjoint sets edit in parallel; a collision is
     std::atomic<bool> overlapped{false};
     h.tools.add(
         "edit",
-        [&](const auto& c, const auto&) {
+        [&](const auto& c, const auto& ctx) {
+            // As RegistryToolbox's may_write does.
+            if (auto allowed = h.ownership.authorize(
+                    ctx.agent, h.dir.path() / std::string(c.args.at("path").as_string()));
+                !allowed) {
+                return lol::provider::ToolResult{c.id, allowed.error(), true};
+            }
             if (c.id == "n1" || c.id == "u1") {
                 ++first_edits;
                 for (int i = 0; i < 1000 && first_edits.load() < 2; ++i) {
@@ -245,7 +251,8 @@ TEST_CASE("task: two workers with disjoint sets edit in parallel; a collision is
     std::set<std::string> models;
     for (const auto& r : reqs) {
         models.insert(r.model);
-        CHECK(r.system == "SYSTEM");
+        CHECK(r.system.starts_with("ROLE=worker WHY="));
+        CHECK(r.system.contains("- model: " + r.model));            // its own model, not main's
         CHECK(std::ranges::find(r.tools, "task") == r.tools.end()); // depth 1
     }
     CHECK(models == std::set<std::string>{"worker-a", "worker-b"}); // round-robin
@@ -266,7 +273,7 @@ TEST_CASE("task: overlapping file sets are refused at spawn", "[agent][subagents
                                 "agents never write one file");
 }
 
-TEST_CASE("task: after a staff change new members use the new prompt; the hive stays",
+TEST_CASE("task: a member's system prompt is prompts/subagent.md with its own model",
           "[agent][subagents]") {
     Hive_ h;
     std::mutex mutex;
@@ -280,13 +287,15 @@ TEST_CASE("task: after a staff change new members use the new prompt; the hive s
     with_hive(h, [&compactor](std::shared_ptr<Hive> hive) {
         return [](std::shared_ptr<Hive> held, Compactor& next) -> asio::awaitable<CallOutcome> {
             (void)co_await task(held, {{"role", "explore"}, {"prompt", "TASK=before"}});
-            held->use(next, "NEW SYSTEM");
-            co_return co_await task(held, {{"role", "explore"}, {"prompt", "TASK=after"}}, "t2");
+            held->use(next);
+            co_return co_await task(held, {{"role", "worker"}, {"prompt", "TASK=after"}}, "t2");
         }(std::move(hive), compactor);
     });
     REQUIRE(systems.size() == 2);
-    CHECK(systems[0].starts_with("SYSTEM"));
-    CHECK(systems[1].starts_with("NEW SYSTEM"));
+    CHECK(systems[0].starts_with("ROLE=explore WHY=not stated"));
+    CHECK(systems[0].contains("- model: cheap"));
+    CHECK(systems[1].starts_with("ROLE=worker"));
+    CHECK(systems[1].contains("- model: worker-a"));
 }
 
 TEST_CASE("task: the width cap holds", "[agent][subagents][concurrency]") {
@@ -395,7 +404,7 @@ TEST_CASE("task: read-only roles never see edit tools; repo roles narrow tools",
     CHECK(reqs[1].tools == std::vector<std::string>{"read", "send"});
     CHECK(reqs[1].model == "worker-a"); // unknown vendor id → the staff's worker
     CHECK(task_of(reqs[1]) == "You audit.");
-    auto brief = text_of(reqs[1].messages.front());
+    const auto& brief = reqs[1].system;
     CHECK(brief.starts_with("ROLE=auditor WHY=not stated by the coordinator"));
     CHECK(brief.find("FILES=none: you are read-only") != std::string::npos);
 }
@@ -418,7 +427,7 @@ TEST_CASE("task: explore and review get the read-only tier, a worker every tool"
     CHECK(reqs[0].tools == std::vector<std::string>{"read", "send"});
     CHECK(reqs[1].tools == std::vector<std::string>{"read", "send"});
     CHECK(std::ranges::find(reqs[2].tools, "bash") != reqs[2].tools.end());
-    CHECK(reading.turns("explore:1") == 1);
+    CHECK(reading.turns("explore:auth") == 1); // named by what it looks into
 }
 
 TEST_CASE("task: a follow-up keeps the agent's context; an unknown one is named",
@@ -441,7 +450,7 @@ TEST_CASE("task: a follow-up keeps the agent's context; an unknown one is named"
         });
     CHECK(outs[0].ends_with("turn with 1 messages"));
     CHECK(outs[1].ends_with("turn with 3 messages"));
-    auto first = text_of(h.provider.requests()[0].messages.front());
+    const auto first = h.provider.requests()[0].system; // a copy: requests() is a temporary
     CHECK(first.find("WHY=feeds the plan") != std::string::npos);
     CHECK(first.find("FILES=lib/**") != std::string::npos);
 }
@@ -483,13 +492,13 @@ TEST_CASE("task: background agents report by mail; agents mail each other",
     auto [started, mail] = with_hive(h, [main_box](std::shared_ptr<Hive> hive) {
         return start_and_collect(std::move(hive), main_box);
     });
-    CHECK(started.starts_with("started agent explore:1 in the background"));
+    CHECK(started.starts_with("started agent explore:auth in the background"));
     REQUIRE(mail.size() == 2);
-    CHECK(mail[0].from == "explore:1");
+    CHECK(mail[0].from == "explore:auth");
     CHECK(mail[0].text == "bug is in retry.cpp:88");
-    CHECK(mail[1].text.starts_with("finished:\nagent explore:1 · "));
+    CHECK(mail[1].text.starts_with("finished:\nagent explore:auth · "));
     CHECK(mail[1].text.ends_with("auth mapped"));
-    CHECK(h.observer.saw("✉ explore:1 → main: bug is in retry.cpp:88"));
+    CHECK(h.observer.saw("✉ explore:auth → main: bug is in retry.cpp:88"));
 }
 
 TEST_CASE("task: files a command changed outside the set are reported", "[agent][subagents]") {
@@ -510,9 +519,8 @@ TEST_CASE("task: files a command changed outside the set are reported", "[agent]
                           {{"prompt", "gen"}, {"files_owned", boost::json::array{"src/net/**"}}}))
             .result.content;
     });
-    CHECK(out.find("lol: files changed outside worker:src/net's set while it ran (by a command, or "
-                   "by another agent): "
-                   "gen/out.txt, old, src/ui/moved.cpp") != std::string::npos);
+    CHECK(out.find("lol: files changed outside worker:src/net's set while it ran, not by another "
+                   "agent's edit: gen/out.txt, old, src/ui/moved.cpp") != std::string::npos);
 }
 
 TEST_CASE("hive: cancel_all stops a running member", "[agent][subagents][concurrency]") {
@@ -533,11 +541,13 @@ TEST_CASE("ownership: main writes anything unclaimed, never into a claim", "[age
     REQUIRE(own.claim("worker:a", {"src/a/**"}));
     CHECK(own.check_write("main", d.path() / "README.md"));
     CHECK(own.check_write("main", "src/a/x.cpp").error() ==
-          "src/a/x.cpp is owned by worker:a, report the collision instead");
+          "src/a/x.cpp is owned by worker:a, report the collision instead: send {\"to\": "
+          "\"worker:a\", \"text\": \"need src/a/x.cpp changed: <the change>\"}");
     CHECK(own.check_write("worker:a", "src/a/x.cpp"));
     REQUIRE(own.claim("worker:b", {"docs/*.md"}));
     CHECK(own.check_write("worker:b", "README.md").error() ==
-          "README.md is owned by main, report the collision instead");
+          "README.md is owned by main, report the collision instead: send {\"to\": \"main\", "
+          "\"text\": \"need README.md changed: <the change>\"}");
     CHECK(own.roster("worker:a") == "worker:b: docs/*.md");
     CHECK_FALSE(own.claim("worker:c", {"docs/x.md"}));
     CHECK_FALSE(own.claim("worker:d", {"src"}));
@@ -664,7 +674,7 @@ TEST_CASE("task: a read-only agent whose command rewrites a dirty file is report
     auto out = with_hive(h, [](std::shared_ptr<Hive> hive) -> asio::awaitable<CallOutcome> {
         co_return co_await task(hive, {{"role", "explore"}, {"prompt", "look around"}});
     });
-    CHECK(out.result.content.find("files changed outside explore:1's set while it ran") !=
+    CHECK(out.result.content.find("files changed outside explore:around's set while it ran") !=
           std::string::npos);
     CHECK(out.result.content.find("a.txt") != std::string::npos);
 }
@@ -801,7 +811,7 @@ TEST_CASE("task: the audit sees a commit, and a rename flagged in the worktree c
         co_return co_await task(hive,
                                 {{"prompt", "x"}, {"files_owned", boost::json::array{"dst.txt"}}});
     });
-    CHECK(out.result.content.find("set while it ran (by a command, or by another agent): "
+    CHECK(out.result.content.find("set while it ran, not by another agent's edit: "
                                   "README.md, a") != std::string::npos);
 }
 
@@ -825,7 +835,7 @@ TEST_CASE("task: the audit sees the first commit of a new repo, both sides of a 
         co_return co_await task(hive,
                                 {{"prompt", "x"}, {"files_owned", boost::json::array{"new.txt"}}});
     });
-    CHECK(out.result.content.find("set while it ran (by a command, or by another agent): "
+    CHECK(out.result.content.find("set while it ran, not by another agent's edit: "
                                   "old.txt") != std::string::npos);
 }
 

@@ -1,0 +1,287 @@
+// The wave C integration gate (plan 2026/12/18/101): one recorded run that ships three PRs of
+// ~100k changed lines each, made by a fixture codemod, through at least five compactions. Each PR
+// is opened, read back, gated, merged, and proved to the judge; the proof of the first PRs must
+// survive every compaction that follows, and the judge reaches `met` on all three.
+#include "support/anthropic_sse.hpp"
+#include "support/fake_provider.hpp"
+#include "support/fixture_repo.hpp"
+#include "support/lol.hpp"
+#include "support/long_run.hpp"
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <algorithm>
+#include <array>
+#include <charconv>
+#include <chrono>
+#include <filesystem>
+#include <format>
+#include <fstream>
+#include <iterator>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <vector>
+
+using namespace lol::e2e;
+using namespace std::chrono_literals;
+
+namespace {
+
+constexpr auto kModel = "claude-scale-1";
+constexpr int kPrs = 3;
+constexpr int kLinesPerPr = 100'000;
+constexpr int kWindow = 24'000; // tokens: the big outputs below fill it every few steps
+constexpr int kBigSteps = 12;   // per PR
+constexpr std::string_view kJudgeMarker = "You are the judge of an autonomous engineering run";
+constexpr std::string_view kCompactMarker = "Summarise this session so an agent";
+
+// What one PR's run does, step by step; the step after the last of a PR says it merged.
+enum class Act { codemod, commit, big, create, status, gate, merge, land, report };
+
+constexpr int kStepsPerPr = kBigSteps + 8;
+
+struct Step {
+    int pr = 0; // 1-based
+    Act act = Act::report;
+};
+
+Step step_of(int step) { // step 1 sets the done-when list
+    const int i = step - 2;
+    const int pr = (i / kStepsPerPr) + 1;
+    const int at = i % kStepsPerPr;
+    if (at == 0) {
+        return {pr, Act::codemod};
+    }
+    if (at == 1) {
+        return {pr, Act::commit};
+    }
+    if (at <= kBigSteps + 1) {
+        return {pr, Act::big};
+    }
+    constexpr std::array kTail{
+        Act::create, Act::status, Act::gate, Act::merge, Act::land, Act::report};
+    return {pr, kTail[static_cast<std::size_t>(at - kBigSteps - 2)]};
+}
+
+// The highest step a request carries: a tool result's id, a report's marker, or what a summary
+// kept. A compaction keeps no ids: its summary names the step.
+int last_step(std::string_view body) {
+    int last = 0;
+    for (const std::string_view mark : {R"("tool_use_id":"s)", "SCALE-STEP-"}) {
+        for (auto at = body.find(mark); at != std::string_view::npos;
+             at = body.find(mark, at + 1)) {
+            int step = 0;
+            const auto digits = body.substr(at + mark.size(), 9);
+            (void)std::from_chars(digits.data(), digits.data() + digits.size(), step);
+            last = std::max(last, step);
+        }
+    }
+    return last;
+}
+
+// `#37` of the evidence row whose command holds `what`: rows are `- #37 [main] …`.
+int call_number(std::string_view body, std::string_view what) {
+    const auto at = body.find(what);
+    if (at == std::string_view::npos) {
+        return 0;
+    }
+    const auto row = body.rfind("- #", at);
+    if (row == std::string_view::npos) {
+        return 0;
+    }
+    int n = 0;
+    const auto digits = body.substr(row + 3, 9);
+    (void)std::from_chars(digits.data(), digits.data() + digits.size(), n);
+    return n;
+}
+
+std::string item(int pr) {
+    return std::format("PR {} is merged and its gate passed", pr);
+}
+
+class Program {
+public:
+    HttpResponse answer(const HttpRequest& q) {
+        const std::scoped_lock lock(mutex_);
+        if (q.method == "GET") {
+            return HttpResponse{
+                .body =
+                    std::format(R"({{"data":[{{"id":"{}","type":"model","context_length":{}}}]}})",
+                                kModel,
+                                kWindow)};
+        }
+        if (q.body.contains(kJudgeMarker)) {
+            return judge(q.body);
+        }
+        if (q.body.contains(kCompactMarker)) {
+            // A history past the compact model's input goes in parts, then one merge: one
+            // compaction is the request that is no part.
+            compactions_ += q.body.contains("This is part ") ? 0 : 1;
+            return sse({Say{std::format("## Goal\nship three PRs\n## Next step\nSCALE-STEP-{}",
+                                        last_step(q.body))}});
+        }
+        if (q.body.contains("Write a progress pulse")) {
+            return sse({Say{"done PRs\nnow the next\nnext the rest\nETA ~30 min (±5)"}});
+        }
+        return sse(turn(last_step(q.body) + 1), q.body.size());
+    }
+
+    struct Seen {
+        int compactions = 0;
+        int judged = 0;
+        bool met = false;
+        // Judge requests after PR k's proof that still listed it in "Proved earlier".
+        std::vector<int> kept_proofs;
+        std::string last_judge;
+    };
+
+    [[nodiscard]] Seen seen() const {
+        const std::scoped_lock lock(mutex_);
+        return {compactions_, judged_, met_, kept_proofs_, last_judge_};
+    }
+
+private:
+    static HttpResponse sse(const std::vector<Block>& blocks, std::size_t request_bytes = 0) {
+        return sized_sse(blocks, kModel, request_bytes);
+    }
+
+    static std::vector<Block> turn(int step) {
+        const auto id = std::format("s{}", step);
+        if (step == 1) {
+            std::string items;
+            for (int pr = 1; pr <= kPrs; ++pr) {
+                items += std::format(R"({}"{}")", pr == 1 ? "" : ",", item(pr));
+            }
+            return {Call{id, "done_when", std::format(R"({{"items":[{}]}})", items)}};
+        }
+        const auto [pr, act] = step_of(step);
+        if (pr > kPrs) {
+            return {
+                Say{std::format("All {} PRs merged. SCALE-STEP-{}\nChanged: gen/.\n"
+                                "Verified: ./test.sh per PR.\nDeferred: nothing.\nNext: nothing.",
+                                kPrs,
+                                step)}};
+        }
+        const auto bash = [&id](const std::string& command) {
+            return std::vector<Block>{
+                Call{id, "bash", std::format(R"({{"command":{}}})", json_quote(command))}};
+        };
+        switch (act) {
+        case Act::codemod:
+            return bash(std::format(
+                "git checkout -q -b pr{0} && sh tools/codemod.sh {0} && git add -A", pr));
+        case Act::commit: // alone in its call: lol scans what it commits
+            return bash(std::format("git commit -qm 'codemod {}'", pr));
+        case Act::big:
+            return bash(std::format("seq {} {}", step * 100'000LL, (step * 100'000LL) + 1500));
+        case Act::create:
+            return {Call{id,
+                         "pr_write",
+                         std::format(R"({{"action":"create","title":"codemod {0}","body":)"
+                                     R"("Generated by tools/codemod.sh {0}."}})",
+                                     pr)}};
+        case Act::status:
+            return {Call{id, "pr", std::format(R"({{"pr":{}}})", pr)}};
+        case Act::gate:
+            return bash(std::format("./test.sh && echo PR-GATE-{}", pr));
+        case Act::merge:
+            return {Call{id, "pr_write", std::format(R"({{"action":"merge","pr":{}}})", pr)}};
+        case Act::land:
+            return bash(std::format("git checkout -q main && git merge -q --no-edit pr{}", pr));
+        case Act::report:
+            return {Say{std::format("PR {} is merged. SCALE-STEP-{}", pr, step)}};
+        }
+        return {};
+    }
+
+    // Proves each PR whose gate row it sees; met once every PR is proved, now or earlier.
+    HttpResponse judge(std::string_view body) {
+        ++judged_;
+        last_judge_ = std::string{body};
+        std::string proved;
+        bool all = true;
+        for (int pr = 1; pr <= kPrs; ++pr) {
+            const auto earlier = body.contains(std::format(R"(item \"{}\": #)", item(pr)));
+            if (earlier) {
+                kept_proofs_.push_back(pr);
+            }
+            if (const int call = call_number(body, std::format("PR-GATE-{}", pr)); call > 0) {
+                proved += std::format(
+                    R"({}{{"item":{},"call":{}}})", proved.empty() ? "" : ",", pr, call);
+            } else if (!earlier) {
+                all = false;
+            }
+        }
+        met_ = all;
+        return sse(
+            {Say{std::format(R"({{"verdict":"{}","gaps":[{}],"progress":true,"proved":[{}]}})",
+                             all ? "met" : "not_met",
+                             all ? "" : R"("the next PR")",
+                             proved)}});
+    }
+
+    mutable std::mutex mutex_;
+    int compactions_ = 0;
+    int judged_ = 0;
+    bool met_ = false;
+    std::vector<int> kept_proofs_;
+    std::string last_judge_;
+};
+
+} // namespace
+
+TEST_CASE("e2e: a program of three 100k-line PRs through compactions reaches met",
+          "[e2e][slow][scale]") {
+    Program program;
+    auto provider =
+        FakeProvider::start([&program](const HttpRequest& q) { return program.answer(q); });
+    REQUIRE(provider.has_value());
+    auto repo = FixtureRepo::create("calc", {.with_origin = false});
+    REQUIRE(repo.has_value());
+    // The fixture codemod: 100k generated lines a PR.
+    std::filesystem::create_directories(repo->root() / "tools");
+    std::ofstream(repo->root() / "tools" / "codemod.sh")
+        << std::format("#!/bin/sh\nmkdir -p gen\n"
+                       "seq 1 {} | sed \"s/^/pr$1 generated line /\" > gen/pr$1.txt\n",
+                       kLinesPerPr);
+    REQUIRE(repo->git({"add", "-A"}));
+    REQUIRE(repo->git({"commit", "-qm", "the codemod"}));
+    REQUIRE(repo->git({"remote", "add", "origin", "https://github.com/acme/widget.git"}));
+    LolWorld world{(*provider)->base_url()};
+    (void)with_fake_gh(world);
+
+    const auto ran = world.run(repo->root(),
+                               {"-p", "--json", "ship the codemod as three PRs"},
+                               {},
+                               std::chrono::minutes{4});
+    REQUIRE(ran.has_value());
+    const auto seen = program.seen();
+    INFO(ran->err.substr(ran->err.size() - std::min<std::size_t>(3000, ran->err.size())));
+    INFO(ran->out.substr(ran->out.size() - std::min<std::size_t>(3000, ran->out.size())));
+    INFO(seen.last_judge.substr(seen.last_judge.size() -
+                                std::min<std::size_t>(4000, seen.last_judge.size())));
+    WARN(std::format("scale: {} PRs of {} lines, {} compactions, {} verdicts",
+                     kPrs,
+                     kLinesPerPr,
+                     seen.compactions,
+                     seen.judged));
+    CHECK(ran->exit.code == 0);
+    CHECK(seen.met);
+    CHECK(seen.compactions >= 5);
+    // The proofs of PR 1 and 2 were still there at the last verdict, after the compactions.
+    CHECK(std::ranges::count(seen.kept_proofs, 1) >= 1);
+    CHECK(std::ranges::count(seen.kept_proofs, 2) >= 1);
+    CHECK(seen.last_judge.contains("Proved earlier in this run"));
+
+    // Each PR is ~100k changed lines, all of them on main now.
+    for (int pr = 1; pr <= kPrs; ++pr) {
+        INFO("PR " << pr);
+        const auto file = repo->root() / "gen" / std::format("pr{}.txt", pr);
+        REQUIRE(std::filesystem::exists(file));
+        std::ifstream in(file);
+        const auto lines =
+            std::count(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>(), '\n');
+        CHECK(lines == kLinesPerPr);
+    }
+}

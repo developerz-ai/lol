@@ -18,6 +18,13 @@ If one of these is set in your shell, you are done; each one that is set becomes
 | OpenRouter | `OPENROUTER_API_KEY` |
 | z.ai | `ZAI_API_KEY` |
 
+Without any, lol says so and how to fix it:
+```
+$ lol
+lol: no provider configured
+fix: export OPENROUTER_API_KEY=… (or ANTHROPIC_API_KEY, OPENAI_API_KEY, ZAI_API_KEY), or run: lol init
+```
+
 For any other provider, run `lol init`. Any URL that speaks the OpenAI or the Anthropic API works, a local one too:
 ```
 $ lol init
@@ -32,6 +39,8 @@ $ lol init
   ✓ saved /home/me/.lol/config.toml (0600) — run `lol` in any repo
 ```
 The key is not shown while you type. Instead of the key itself you can enter `$MY_KEY` (an environment variable) or `!pass show my-key` (a command that prints it). Run `lol init` again to add, replace or delete a provider.
+
+`lol init -h` says what it does; every subcommand (`init`, `models`, `update`, `bug`) has its own `-h`.
 
 `~/.lol` holds your keys, sessions and logs. lol creates it closed to other users of the machine, and closes an older one that is open.
 
@@ -67,6 +76,8 @@ The `✗` is not a problem: lol wrote the failing test first, then the fix.
 **lol never asks for permission.** It runs commands, edits files, commits, pushes and merges with your rights. Commit your own work before you start: [there is no undo](trouble.md#there-is-no-undo).
 
 A task can be longer than one line: paste it. A paste stays text until you press Enter, and a long one shows as `[pasted #1: 40 lines]` and is sent whole. `/help` lists every command, and Tab after `/` completes them.
+
+Between tasks the row under the prompt shows the model and what this session has spent: `claude-opus-5-5 · 90.7k tok · $0.15`.
 
 `/exit` or Ctrl-C twice leaves. `lol -c` goes on where you stopped.
 

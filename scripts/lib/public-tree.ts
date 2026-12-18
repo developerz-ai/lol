@@ -56,7 +56,8 @@ const hostRe = new RegExp(`([a-z0-9-]+\\.)+${domainRe}(\\.[a-z0-9-]+)*`, 'gim');
 const hostOkRe = new RegExp(`^www\\.${domainRe}$`, 'i');
 const repoRe = new RegExp(`(github\\.com/|^|[^A-Za-z0-9_./-])${orgsRe}/[A-Za-z0-9_.-]+`, 'gim');
 const repoTailRe = new RegExp(`${orgsRe}/[a-z0-9_.-]+$`);
-const emailRe = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
+// A local part starts with a letter or digit: `+@pytest.mark.skip` in a diff fixture is no address.
+const emailRe = /[A-Za-z0-9][A-Za-z0-9._%+-]*@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
 const emailOkRe =
   /(@(example\.(com|org|net)|users\.noreply\.github\.com)|^no-?reply@[a-z0-9.-]+|^git@github\.com)$/;
 /**

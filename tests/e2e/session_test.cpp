@@ -309,7 +309,16 @@ TEST_CASE("session: Esc stops a foreground subagent and its command", "[app][e2e
 
 TEST_CASE("session: Esc stops a background subagent, a background command goes on", "[app][e2e]") {
     EscOnBash esc{"worker"};
-    Rig r({{Call{"b", "bash", R"({"command":"sleep 2; echo OUTLIVES-ESC","background":true})"}},
+    // The command ends when the test writes its fifo, after the Esc: under load a fixed sleep could
+    // end while the first run still waits for its worker, and its news would take a turn there.
+    const TempDir gates{"gate"}; // outside the repo: no git status or evidence opens the fifo
+    const auto gate = gates.path() / "esc-done";
+    REQUIRE(::mkfifo(gate.c_str(), 0600) == 0);
+    Rig r({{Call{"b",
+                 "bash",
+                 std::format(R"({{"command":"cat {} > /dev/null; echo OUTLIVES-ESC",)"
+                             R"("background":true}})",
+                             gate.string())}},
            {Call{"t", "task", R"({"prompt":"SLOW-ONE","why":"test","background":true})"}},
            {Say{"waiting"}},
            {report("done")},
@@ -322,13 +331,25 @@ TEST_CASE("session: Esc stops a background subagent, a background command goes o
     session->stop_agents();
     CHECK(std::chrono::steady_clock::now() - start < 30s);
     CHECK(esc.failed.starts_with("worker"));
-    std::this_thread::sleep_for(3s);
+    std::ofstream(gate).put('\n');
+    for (int i = 0; i < 2000 && !session->at_work().empty(); ++i) {
+        std::this_thread::sleep_for(10ms); // it has ended, and reported, before the next run
+    }
     CHECK(session->run_line("go on").exit == app::Exit::done);
     CHECK(r.requests_with("OUTLIVES-ESC\\n") >= 1);
 }
 
 TEST_CASE("session: a command that ends between runs wakes main", "[app][e2e]") {
-    const Rig r({{Call{"b", "bash", R"({"command":"sleep 2; echo IT-ENDED","background":true})"}},
+    // The command ends when the test writes its fifo, after the first run: a fixed sleep could end
+    // inside it, and then its news is heard there and its output is also in the judge's evidence.
+    const TempDir gates{"gate"}; // outside the repo: no git status or evidence opens the fifo
+    const auto gate = gates.path() / "run-done";
+    REQUIRE(::mkfifo(gate.c_str(), 0600) == 0);
+    const Rig r({{Call{"b",
+                       "bash",
+                       std::format(R"({{"command":"cat {} > /dev/null; echo IT-ENDED",)"
+                                   R"("background":true}})",
+                                   gate.string())}},
                  {report("started it")},
                  {report("heard it")}});
     const auto session = open_session(r.repo.root());
@@ -340,6 +361,7 @@ TEST_CASE("session: a command that ends between runs wakes main", "[app][e2e]") 
         }
     });
     REQUIRE(session->run_line("start it").exit == app::Exit::done);
+    std::ofstream(gate).put('\n');
     REQUIRE(woken.try_acquire_for(20s));
     CHECK(session->run_wake().exit == app::Exit::done);
     CHECK(r.requests_with("IT-ENDED\\n") == 1);

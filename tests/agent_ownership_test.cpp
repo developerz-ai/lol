@@ -1,0 +1,168 @@
+// Ownership: real glob overlap, claims in worktrees, who wrote a path, and a roster that stays
+// short however many paths are claimed.
+#include "lol/agent/glob.hpp"
+#include "lol/agent/ownership.hpp"
+
+#include "support/agent_fakes.hpp"
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <atomic>
+#include <cstdint>
+#include <format>
+#include <string>
+#include <thread>
+#include <vector>
+
+using namespace lol::agent;
+using lol::agent::test::TempDir;
+
+TEST_CASE("ownership: globs overlap only where some path matches both", "[agent][ownership]") {
+    // Failure first: the old prefix test refused every claim against `**/…`.
+    CHECK(globs_overlap("**/*.test.ts", "src/**/*.cpp") == false);
+    CHECK(globs_overlap("**/*.test.ts", "src/**") == true);
+    CHECK(globs_overlap("tests/**/*.test.ts", "src/**") == false);
+    CHECK(globs_overlap("src/*.ts", "src/net/*.ts") == false); // `*` stays in one segment
+    CHECK(globs_overlap("src/**/*.ts", "src/net/*.ts") == true);
+    CHECK(globs_overlap("src/net", "src/net/a.cpp") == true); // a literal dir owns what is below
+    CHECK(globs_overlap("src/net", "src/network/a.cpp") == false);
+    CHECK(globs_overlap("src/{net,ui}/**", "src/ui/x.cpp") == true);
+    CHECK(globs_overlap("src/{net,ui}/**", "src/db/x.cpp") == false);
+    CHECK(globs_overlap("src/[ab].cpp", "src/c.cpp") == false);
+    CHECK(globs_overlap("src/[ab].cpp", "src/?.cpp") == true);
+    CHECK(globs_overlap("**/a/**", "x/**/b") == true); // x/a/b
+    CHECK(globs_overlap("docs/**", "./docs/plans/**") == true);
+    CHECK(globs_overlap("README.md", "docs/README.md") == false); // anchored at the root
+
+    // More alternatives than are expanded: the caller decides on the files.
+    std::string bomb;
+    for (int i = 0; i < 5; ++i) {
+        bomb += "{a,b,c,d}";
+    }
+    CHECK_FALSE(globs_overlap(bomb, "x").has_value());
+}
+
+TEST_CASE("ownership: a claim is refused only on a real overlap", "[agent][ownership]") {
+    TempDir dir;
+    Ownership own{dir.path()};
+    REQUIRE(own.claim("worker:src", {"src/**/*.cpp"}));
+    CHECK(own.claim("worker:tests", {"**/*.test.ts"}));
+    const auto refused = own.claim("worker:all", {"src/**"});
+    REQUIRE_FALSE(refused);
+    CHECK(refused.error().contains("overlaps"));
+    CHECK(own.owner_of("src/net/a.test.ts") == "worker:tests");
+    CHECK(own.owner_of("src/net/a.cpp") == "worker:src");
+}
+
+TEST_CASE("ownership: a glob past the alternatives it expands is refused, never walked",
+          "[agent][ownership]") {
+    TempDir dir;
+    Ownership own{dir.path()};
+    std::string bomb;
+    for (int i = 0; i < 5; ++i) {
+        bomb += "{a,b,c,d}/";
+    }
+    bomb += "*.cpp";
+    const auto refused = own.claim("worker:bomb", {bomb});
+    REQUIRE_FALSE(refused);
+    CHECK(refused.error() == std::format("files_owned {} has more than 256 {{a,b}} alternatives: "
+                                         "split the braces into several globs",
+                                         bomb));
+    CHECK(own.roster("main") == "none");
+    CHECK(own.claim("worker:split", {"{a,b,c,d}/{a,b,c,d}/*.cpp"})); // 16: decided exactly
+}
+
+TEST_CASE("ownership: a worktree's claim never meets the checkout's or another worktree's",
+          "[agent][ownership]") {
+    TempDir dir;
+    Ownership own{dir.path()};
+    REQUIRE(own.claim("worker:auth", {".claude/worktrees/auth"}));
+    REQUIRE(own.claim("worker:billing", {".claude/worktrees/billing/src/**"}));
+    REQUIRE(own.claim("worker:src", {"src/**"}));
+    CHECK(own.owner_of(".claude/worktrees/auth/src/a.cpp") == "worker:auth");
+    CHECK(own.owner_of(".claude/worktrees/billing/src/a.cpp") == "worker:billing");
+    CHECK(own.owner_of("src/a.cpp") == "worker:src");
+    // Two workers in one worktree still never share a file.
+    CHECK_FALSE(own.claim("worker:auth2", {".claude/worktrees/auth/src/**"}));
+    // The refusal says whom to mail, and how.
+    const auto refused = own.check_write("worker:src", ".claude/worktrees/auth/README.md");
+    REQUIRE_FALSE(refused);
+    CHECK(refused.error() ==
+          ".claude/worktrees/auth/README.md is owned by worker:auth, report the collision "
+          "instead: send {\"to\": \"worker:auth\", \"text\": \"need "
+          ".claude/worktrees/auth/README.md changed: <the change>\"}");
+    CHECK_FALSE(own.check_write("main", ".claude/worktrees/auth/README.md"));
+}
+
+TEST_CASE("ownership: an allowed write is remembered, a refused one is not", "[agent][ownership]") {
+    TempDir dir;
+    Ownership own{dir.path()};
+    REQUIRE(own.claim("worker:src", {"src/**"}));
+    CHECK(own.authorize("worker:src", dir.path() / "src/a.cpp"));
+    CHECK_FALSE(own.authorize("worker:src", dir.path() / "lib/b.cpp"));
+    CHECK(own.authorize("main", "lib/b.cpp"));
+    CHECK(own.last_writer("src/a.cpp") == "worker:src");
+    CHECK(own.last_writer(dir.path() / "lib/b.cpp") == "main");
+    CHECK_FALSE(own.last_writer("src/c.cpp"));
+}
+
+TEST_CASE("ownership: a roster of thousands of paths is one short line", "[agent][ownership]") {
+    TempDir dir;
+    Ownership own{dir.path()};
+    std::vector<std::string> many;
+    for (int i = 0; i < 3000; ++i) {
+        many.push_back(std::format("src/net/f{}.cpp", i));
+    }
+    many.emplace_back("docs/net.md");
+    REQUIRE(own.claim("worker:net", many));
+    REQUIRE(own.claim("worker:ui", {"src/ui/**"}));
+    const auto line = own.roster("main");
+    CHECK(line == "worker:net: docs/net.md, src/net/ (3000 paths); worker:ui: src/ui/**");
+
+    for (int i = 0; i < 400; ++i) {
+        REQUIRE(own.claim(std::format("worker:{}", i), {std::format("pkg{}/very/long/dir/**", i)}));
+    }
+    const auto capped = own.roster("main");
+    CHECK(capped.size() < kRosterBytes + 64);
+    CHECK(capped.ends_with("more agents"));
+}
+
+TEST_CASE("ownership: claims, writes and releases from many threads keep one owner per path",
+          "[agent][ownership][concurrency]") {
+    TempDir dir;
+    Ownership own{dir.path()};
+    constexpr int kThreads = 8;
+    constexpr int kRounds = 200;
+    std::atomic<int> won{0};
+    std::atomic<int> refused{0}; // writes inside its own live claim: never refused
+    {
+        std::vector<std::jthread> threads;
+        for (int t = 0; t < kThreads; ++t) {
+            threads.emplace_back([&own, &won, &refused, t] {
+                const auto me = std::format("worker:{}", t);
+                for (int i = 0; i < kRounds; ++i) {
+                    // Everyone wants `shared/**` now and then: at most one holds it at a time.
+                    if (i % 10 == 0 && own.claim(me, {"shared/**"})) {
+                        ++won;
+                        refused += own.authorize(me, std::format("shared/{}.txt", t)) ? 0 : 1;
+                        own.release(me);
+                    }
+                    if (own.claim(me, {std::format("own{}/**", t)})) {
+                        refused += own.authorize(me, std::format("own{}/{}.cpp", t, i)) ? 0 : 1;
+                        (void)own.owner_of(std::format("own{}/x.cpp", t));
+                        (void)own.roster(me);
+                        own.release(me);
+                    }
+                }
+            });
+        }
+    }
+    CHECK(won.load() >= 1);
+    CHECK(refused.load() == 0);
+    CHECK(own.roster("main") == "none");
+    for (int t = 0; t < kThreads; ++t) {
+        CHECK(own.last_writer(std::format("own{}/{}.cpp", t, kRounds - 1)) ==
+              std::format("worker:{}", t));
+    }
+    CHECK(own.writes() >= static_cast<std::uint64_t>(kThreads * kRounds));
+}

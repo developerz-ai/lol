@@ -1,8 +1,8 @@
 # lol
 
-The coding agent CLI for busy devs: one C++23 binary, any OpenAI/Anthropic-compatible provider, five commands (`/planx`, `/feature`, `/init`, `/resume`, `/model`), yolo only, asks at most once, at the start.
+The coding agent CLI built for elite devs, with full access: it gets things done, efficient, fast, good to build with. Yolo by design (no permission prompts), unattended from one ask to merged PRs. One C++23 binary, any OpenAI/Anthropic-compatible provider, five commands (`/planx`, `/feature`, `/init`, `/resume`, `/model`), yolo only, asks at most once, at the start; one ask from a 100-line fix to a program of many large PRs.
 
-**Status `As of 2026-12-16`:** v0.1: every module is on main and wired in `src/lol/app/` (REPL, `-p`, `--json`, `-w`, resume, the five commands, MCP, `lol update`). Auto model staff is built but off unless `LOL_AUTO_STAFF=1`. Not built yet, marked "planned" where the spec covers it: provider failover and fuel pools, suggesting or pruning merged worktrees, the `ask` tool. Known gaps: `docs/idea/00-thesis.md` § Limits. Never describe unbuilt behaviour as existing.
+**Status `As of 2026-12-18`:** v0.1.x on main, every module wired in `src/lol/app/`; v1.0.0 in progress (plan `docs/plans/2026/12/18/101-v1-production-ready/`). What is not built or not met is in `docs/idea/00-thesis.md` § Limits, the one list: read it, and never describe unbuilt behaviour as existing.
 
 ## Response rules
 Execute, no preamble. Read before speculating. Disagree when wrong. Terse. Final report: changed · verified · PRs · deferred · next.
@@ -17,7 +17,7 @@ Execute, no preamble. Read before speculating. Disagree when wrong. Terse. Final
 | RAII everything | processes, fds, temp files, SQLite txns, worktrees, heavy slots: owned by an object, released in its destructor |
 | `std::expected` for failure | no exceptions on hot paths; never swallow an error |
 | Arena per turn | per-turn allocations through `std::pmr` / Boost.JSON monotonic resources |
-| Budgets are tests | RSS, startup, binary size checked by `bench/` (from M1) |
+| Budgets are tests | RSS, startup, binary size, first token checked by `bench/` against `bench/budgets.json` |
 | Tests next to behaviour | `tests/<module>_test.cpp`, failure case first |
 | Prompts are product | `prompts/` and `skills/` are reviewed like code; provider-neutral, each rule with its why |
 | No private names | no private repo, client, person, host or key in any file: this repo is public |
@@ -36,7 +36,7 @@ Execute, no preamble. Read before speculating. Disagree when wrong. Terse. Final
 | `docs/decisions/` | one-way doors |
 | `docs/research/` | distilled prior art and stack research |
 | `docs/plans/` | `/planx` output |
-| `.claude/` | AI tooling for working on lol: `commands/` (/feature, /planx), `agents/` (one specialist per module + cpp-reviewer, memory-hunter), `skills/` (verify-change, new-module, fakes-and-fixtures, add-tool, memory-debugging, release) |
+| `.claude/` | AI tooling for working on lol: `commands/` (/feature, /planx), `agents/` (one specialist per area + cpp-reviewer, memory-hunter), `skills/` (verify-change, new-module, fakes-and-fixtures, add-tool, memory-debugging, perf-budgets, evals-and-ab, release), `settings.json` (allowlist) |
 | `.dz/` | developerz.ai maintainer + reviewer config (`maintainer/reviewer.md` is the review-time distillation of this file) |
 
 ## Commands
@@ -46,7 +46,8 @@ bin/doctor [--prune]                       # after a reboot or a weird failure: 
 bin/dev -v                                 # debug build + run with args
 bin/test [--changed] [ctest args]          # inner loop: debug build (shared ccache, mold), fast tests; --changed = touched modules only
 bin/check <paths>                          # scoped gate: those files + their modules' tests; exit 79 = passed, CI grades the rest
-bin/check                                  # THE gate (queues itself through heavy): public tree, format, scripts, ASan+UBSan+LSan -Werror, tidy, TSan
+bin/check                                  # THE gate (queues itself through heavy): public tree, format, scripts, ASan+UBSan+LSan -Werror, tidy, TSan, bench
+bin/check-public-tree [--self-test]        # no private names, secrets or third-party source in the tree (a stage of bin/check)
 bin/ci <leg>                               # one CI leg locally, exactly (bin/ci --list): same compiler, stages, tidy shard
 bin/integrate [branches|PRs]               # do the open PRs build and pass together? conflicts and breaking merges, per branch
 bin/pr-wait <pr> [--timeout 30m]           # wait for the verdict (pr_status vocabulary) without polling; 0 green, 1 other, 2 timeout
@@ -54,19 +55,19 @@ bin/pr-merge <pr> [--timeout 2h]           # the only way to merge: lands a gree
 bin/pr-reply <pr> --file replies.json      # answer (and resolve) review threads, 10 per GraphQL mutation; bodies from JSON, never a heredoc
 bin/pr-resolve <pr> [--list]               # resolve the review threads whose last word is your reply, batched
 bin/revert-guard [<pr>]                    # does the PR, merged, delete lines main added since it forked? (CI job; `revert-ok: <reason>` in the body overrides)
-bin/tidy [--preset p] <files>              # clang-tidy, one process per file in parallel, over a preset's compile database
+bin/tidy [--preset p] --all|<files>        # clang-tidy, one process per file in parallel, over a preset's compile database
 bin/mem <args>                             # valgrind / heaptrack on the debug binary, reports under tmp/lol/
 bin/soak [--steps N]                       # the long soak by hand: a run of days through outages, cut replies, a kill -9; RSS/fds must stay flat
 ```
 The scripts' logic is Bun TypeScript in `scripts/` (tests beside each module, `bun test scripts`); `bin/*` are thin entry points ([decision 008](docs/decisions/008-dev-scripts-in-bun.md)).
 Exit codes of every gate script: 0 pass · 75 a precondition is missing (refused to grade) · 79 scoped pass · anything else red. Every script has `-h`; output is one summary line plus the error lines, full logs under `tmp/lol/<script>/`.
 Tag every Catch2 test case with its module (`[net]`, `[store]`, …) and `[slow]`/`[e2e]`/`[concurrency]` where it applies: the scoped gate and the inner loop select by tag.
-Toolchain: GCC 14+ or Clang 19+, CMake 3.28+, Ninja, Bun, and clang-format/clang-tidy **19** (CI's LLVM major, pinned in `scripts/lib/llvm.ts`; `bin/check` refuses another with exit 75); the scripts pick a C++23-capable compiler by probe. (GCC 13 lacks `<print>`; Clang 18 can't use `std::expected` with newer libstdc++.)
+Toolchain: GCC 14+ or Clang 19+, CMake 3.28+, Ninja, Bun, python3 (bench and evals), and clang-format/clang-tidy **19** (CI's LLVM major, pinned in `scripts/lib/llvm.ts`; `bin/check` refuses another with exit 75); the scripts pick a C++23-capable compiler by probe. (GCC 13 lacks `<print>`; Clang 18 can't use `std::expected` with newer libstdc++.)
 
 ## Preventive rules
 - **`bin/check` is the only gate**: CI runs exactly it, split into legs `bin/ci <leg>` reproduces. No git hooks.
-- **Never poll CI in a loop**: `bin/pr-wait <pr>` sleeps on GitHub's event stream and prints one summary; merge with the `--match-head-commit` line it prints.
-- **Don't add a dependency outside `vcpkg.json`** (from M1). M0 has none on purpose; the stack is in `docs/idea/12-architecture.md`.
+- **Never poll CI in a loop**: `bin/pr-wait <pr>` sleeps on GitHub's event stream and prints one summary; merge only with `bin/pr-merge <pr>`.
+- **Don't add a dependency outside `vcpkg.json`**: the stack, each pick with its why, is in `docs/idea/12-architecture.md` § Stack.
 - **Never log to stdout/stderr in REPL mode**: it corrupts the status line. Logs go to `~/.lol/logs/`.
 - **Never write a `.lol/` dir into a repo**: project state is `.claude/`, scratch is `tmp/lol/` ([decision 004](docs/decisions/004-claude-dir-is-home.md)).
 

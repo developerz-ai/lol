@@ -23,6 +23,13 @@ std::vector<const provider::ToolCall*> tool_calls_of(const provider::Message& me
     return out;
 }
 
+std::string string_arg(const provider::ToolCall& call, std::string_view key) {
+    if (const auto* v = call.args.if_contains(key); v != nullptr && v->is_string()) {
+        return std::string(v->get_string());
+    }
+    return {};
+}
+
 bool is_tool_result_turn(const provider::Message& message) {
     return !message.parts.empty() &&
            std::ranges::all_of(message.parts, [](const provider::Part& p) {

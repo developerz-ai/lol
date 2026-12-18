@@ -71,13 +71,7 @@ public:
         if (q_.prompt_cache_key && !request_.cache_key.empty()) {
             body["prompt_cache_key"] = request_.cache_key;
         }
-        if (q_.require_parameters || !endpoint_.openrouter_routing.empty()) {
-            boost::json::object routing = endpoint_.openrouter_routing;
-            if (q_.require_parameters) {
-                routing["require_parameters"] = true;
-            }
-            body["provider"] = std::move(routing);
-        }
+        detail::add_routing(body, endpoint_);
         detail::add_data_policy(body, endpoint_, request_);
         return detail::json_post(api_url(endpoint_.base_url, "/chat/completions"),
                                  body,
@@ -308,10 +302,18 @@ public:
             return;
         }
         if (const auto* error = json::object_at(*o, "error")) {
+            // An HTTP status as the code (OpenRouter), else the code word, which is the more
+            // precise ("context_length_exceeded" beside "invalid_request_error"), else the type.
             const auto code = json::int_at(*error, "code");
-            const int status = code && *code >= 400 && *code < 600
-                                   ? static_cast<int>(*code)
-                                   : detail::status_for_error_type(json::string_at(*error, "type"));
+            int status = 0;
+            if (code && *code >= 400 && *code < 600) {
+                status = static_cast<int>(*code);
+            } else {
+                status = detail::status_for_error_type(json::string_at(*error, "code"));
+                if (status == 400) { // a code nobody listed: the type may say more
+                    status = detail::status_for_error_type(json::string_at(*error, "type"));
+                }
+            }
             out.on_event(ProviderError{status, data});
             return;
         }

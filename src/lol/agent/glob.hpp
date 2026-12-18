@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstddef>
+#include <optional>
 #include <string_view>
 
 namespace lol::agent {
@@ -15,5 +17,13 @@ namespace lol::agent {
 // `glob_match` without the basename rule: every pattern is anchored at the root, so `README.md`
 // names only the root file. For ownership, where `README.md` must not claim `docs/README.md`.
 [[nodiscard]] bool glob_match_anchored(std::string_view pattern, std::string_view path);
+
+// Is there a path both patterns match (glob_match_anchored)? Exact: the two patterns' automata
+// are walked side by side, so `**/*.test.ts` and `src/**/*.cpp` never meet while `**/*.test.ts`
+// and `src/**` do. nullopt when a pattern has more `{a,b}` alternatives than are expanded
+// (kOverlapAlternatives): the caller decides on the files that exist instead.
+[[nodiscard]] std::optional<bool> globs_overlap(std::string_view a, std::string_view b);
+
+inline constexpr std::size_t kOverlapAlternatives = 256;
 
 } // namespace lol::agent

@@ -1,5 +1,6 @@
 #include "lol/config/private_dir.hpp"
 
+#include "support/process_state.hpp"
 #include "support/temp_dir.hpp"
 #include <sys/stat.h>
 
@@ -7,7 +8,9 @@
 
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <system_error>
+#include <utility>
 
 namespace fs = std::filesystem;
 using lol::config::close_to_others;
@@ -37,9 +40,9 @@ TEST_CASE("create_private_dir makes every missing directory 0700 and leaves the 
     const lol::test::TempDir dir;
     REQUIRE(::mkdir((dir / "home").c_str(), 0700) == 0);
     REQUIRE(::chmod((dir / "home").c_str(), 0755) == 0);
-    const auto umask = ::umask(0177); // takes the owner's x away
+    std::optional<lol::test::ScopedUmask> mask(std::in_place, 0177); // takes the owner's x away
     const auto failed = create_private_dir(dir / "home/.lol/logs");
-    ::umask(umask);
+    mask.reset();
     REQUIRE_FALSE(failed);
     REQUIRE_FALSE(create_private_dir(dir / "home/.lol/logs")); // there already: fine
     CHECK(mode_of(dir / "home") == 0755);

@@ -8,6 +8,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace lol::tools::mcp {
 
@@ -32,6 +33,11 @@ resolve_server(std::string_view input, std::span<const ServerRef> servers);
 // For a tool name that was not found: when it looks like `<server>.<tool>` or `<server>__<tool>`,
 // the hint to split it; else empty.
 [[nodiscard]] std::string split_hint(std::string_view tool);
+
+// Up to 3 of `names` a typo away from `want` (edit distance, case ignored, at most a third of its
+// length and at least 2), closest first: the "did you mean" of an unknown tool.
+[[nodiscard]] std::vector<std::string> near_names(std::string_view want,
+                                                  std::span<const std::string_view> names);
 
 // A `server` argument that is a placeholder rather than an id.
 [[nodiscard]] std::expected<void, std::string> check_server_name(std::string_view server);

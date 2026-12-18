@@ -1,0 +1,33 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-settings.json",
+  "permissions": {
+    "allow": [
+      "Bash(bin/check:*)",
+      "Bash(bin/check-public-tree:*)",
+      "Bash(bin/ci:*)",
+      "Bash(bin/dev:*)",
+      "Bash(bin/doctor:*)",
+      "Bash(bin/integrate:*)",
+      "Bash(bin/mem:*)",
+      "Bash(bin/pr-merge:*)",
+      "Bash(bin/pr-reply:*)",
+      "Bash(bin/pr-resolve:*)",
+      "Bash(bin/pr-wait:*)",
+      "Bash(bin/revert-guard:*)",
+      "Bash(bin/setup:*)",
+      "Bash(bin/soak:*)",
+      "Bash(bin/test:*)",
+      "Bash(bin/tidy:*)",
+      "Bash(heavy bin/check:*)",
+      "Bash(heavy bin/test:*)",
+      "Bash(ctest:*)",
+      "Bash(gh run view:*)",
+      "Bash(gh run list:*)",
+      "Bash(gh run watch:*)",
+      "Bash(gh pr view:*)",
+      "Bash(gh pr list:*)",
+      "Bash(gh pr diff:*)",
+      "Bash(gh pr checks:*)"
+    ]
+  }
+}

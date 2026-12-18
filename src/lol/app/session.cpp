@@ -6,6 +6,7 @@
 #include "lol/app/init.hpp"
 #include "lol/app/log.hpp"
 #include "lol/app/plan_handover.hpp"
+#include "lol/app/plan_status.hpp"
 #include "lol/app/reaper.hpp"
 #include "lol/app/record_gate.hpp"
 #include "lol/app/redact.hpp"
@@ -35,6 +36,7 @@
 
 #include <boost/asio/as_tuple.hpp>
 #include <boost/asio/experimental/awaitable_operators.hpp>
+#include <boost/asio/post.hpp>
 #include <boost/asio/steady_timer.hpp>
 #include <boost/json/parse.hpp>
 #include <boost/json/serialize.hpp>
@@ -48,7 +50,7 @@
 #include <future>
 #include <iterator>
 #include <ranges>
-#include <set>
+#include <unordered_map>
 #include <utility>
 
 namespace lol::app {
@@ -266,28 +268,48 @@ std::vector<guards::Loosening> loosened_in_new_files(std::string_view listing) {
     return out;
 }
 
+// Stands for the new files a listing past its cap left out: reported, never silently skipped.
+guards::Loosening unscanned_new_files() {
+    return {.file = "new files",
+            .line = 0,
+            .what =
+                std::format("not all scanned: git's list of them passed {} MiB", kOutputCap >> 20U),
+            .text = {}};
+}
+
 // The checks the tree loosens against `commit` (09 § No gate loosening), nullopt when git does
-// not say.
+// not say. The diff is scanned file by file as git streams it, however large; the new files one
+// at a time.
 asio::awaitable<std::optional<std::vector<guards::Loosening>>>
-loosened_since(agent::Shell& shell, fs::path cwd, std::string commit) {
+loosened_since(ProcessShell& shell, fs::path cwd, std::string commit) {
     if (commit.empty()) {
         co_return std::vector<guards::Loosening>{};
     }
-    const auto diff =
-        co_await shell.run(std::format("git diff --no-color --no-ext-diff {}", commit), cwd);
+    auto out = co_await shell.loosened(commit, cwd);
+    if (!out) {
+        log::warn("gate check: git diff: {}", out.error());
+        co_return std::nullopt;
+    }
     const auto fresh = co_await shell.run("cd \"$(git rev-parse --show-toplevel)\" && pwd && "
                                           "git ls-files -z --others --exclude-standard",
                                           cwd);
-    for (const auto* asked : {&diff, &fresh}) {
-        if (!*asked || (*asked)->exit_code != 0) {
-            log::warn("gate check: git: {}", *asked ? (*asked)->output : asked->error());
-            co_return std::nullopt;
-        }
+    if (!fresh || fresh->exit_code != 0) {
+        log::warn("gate check: git: {}", fresh ? fresh->output : fresh.error());
+        co_return std::nullopt;
     }
-    auto out = guards::loosened(diff->output);
-    std::ranges::move(loosened_in_new_files(fresh->output), std::back_inserter(out));
-    co_return out;
+    std::string_view listing = fresh->output;
+    if (fresh->truncated) {
+        // The last name may be cut: only whole ones are read, and the report says the rest.
+        listing = listing.substr(0, listing.rfind('\0') + 1);
+        out->push_back(unscanned_new_files());
+    }
+    std::ranges::move(loosened_in_new_files(listing), std::back_inserter(*out));
+    co_return std::move(*out);
 }
+
+// At most this many lines in the report's section: a codemod that skips a thousand tests is told
+// in a screenful, with the count of the rest.
+constexpr std::size_t kLoosenedShown = 40;
 
 // The section the report gets, empty when the run loosened nothing. What was already there is
 // matched by file, kind and text, since its line may have moved.
@@ -296,17 +318,26 @@ std::string loosened_section(const std::vector<guards::Loosening>& before,
     const auto key = [](const guards::Loosening& l) {
         return l.file + '\0' + l.what + '\0' + l.text;
     };
-    std::multiset<std::string> seen;
+    std::unordered_map<std::string, int> seen; // how often each was there already
+    seen.reserve(before.size());
     for (const auto& l : before) {
-        seen.insert(key(l));
+        ++seen[key(l)];
     }
     std::string out;
+    std::size_t found = 0;
     for (const auto& l : after) {
-        if (const auto it = seen.find(key(l)); it != seen.end()) {
-            seen.erase(it);
+        if (const auto it = seen.find(key(l)); it != seen.end() && it->second > 0) {
+            --it->second;
             continue;
         }
-        out += std::format("\n- {}:{} {}", l.file, l.line, l.what);
+        if (++found <= kLoosenedShown) {
+            out += l.line == 0 ? std::format("\n- {}: {}", l.file, l.what)
+                               : std::format("\n- {}:{} {}", l.file, l.line, l.what);
+        }
+    }
+    if (found > kLoosenedShown) {
+        out +=
+            std::format("\n- … and {} more: git diff -U0 shows every one", found - kLoosenedShown);
     }
     return out.empty() ? out : "\n\nGate loosened by this run:" + out;
 }
@@ -486,7 +517,7 @@ std::expected<void, Error> Session::open_config() {
     }
     providers_ = config::all_providers(config_, env);
     if (providers_.empty()) {
-        return std::unexpected(setup_error("no provider configured", "run: lol init"));
+        return std::unexpected(setup_error("no provider configured", std::string{kNoProviderFix}));
     }
     keys_ = std::make_unique<config::KeyResolver>(
         env, config::shell_runner(guard_watch(guard_ ? &*guard_ : nullptr)));
@@ -620,7 +651,8 @@ std::expected<void, Error> Session::open_net() {
                 .priced_only = launch_.run.max_cost_usd.has_value(),
                 .observer = &fanout_,
                 .on_new_key = [this] { learn_keys(); },
-                .on_stale = [this](const std::string& provider) { refresh_list(provider); }});
+                .on_stale = [this](const std::string& provider) { refresh_list(provider); },
+                .fallbacks = config_.fallbacks});
     refresher_ = std::make_unique<ListRefresher>(io_.get_executor());
     models_ =
         std::make_unique<Models>(ModelsDeps{.providers = providers_,
@@ -681,11 +713,15 @@ std::expected<void, Error> Session::choose_models() {
                 "check the key, or run: lol init"));
         }
         if (!wanted.empty()) {
-            auto found = config::resolve(wanted, listed, "");
-            if (!found) {
-                return std::unexpected(setup_error(found.error().message, found.error().fix));
+            // `-m "glm 5.1 then openrouter/z-ai/glm-5.1"`: the first, with the rest as fallbacks.
+            auto chain = models_->match_chain(wanted, listing);
+            if (!chain) {
+                return std::unexpected(setup_error(chain.error().message, chain.error().fix));
             }
-            main_model_ = found->ref();
+            main_model_ = chain->front();
+            if (auto used = models_->use_chain(*chain); !used) {
+                return std::unexpected(setup_error(used.error().message, used.error().fix));
+            }
         } else {
             // The first provider that lists anything: an empty catalog is skipped, not fatal.
             const auto first = std::ranges::find_if(
@@ -705,6 +741,13 @@ std::expected<void, Error> Session::choose_models() {
     if (!resuming() || !launch_.run.model.empty()) {
         if (auto ok = models_->check_price(main_model_); !ok) {
             return ok;
+        }
+    }
+    // While the user types: the first request finds its connection open (16 § Startup).
+    if (const auto ref = split_ref(main_model_)) {
+        const auto provider = std::ranges::find(providers_, ref->provider, &config::Provider::name);
+        if (provider != providers_.end() && !provider->url.empty()) {
+            prewarm_.emplace(*http_client_, io_, provider->url);
         }
     }
     return {};
@@ -735,7 +778,8 @@ std::expected<void, Error> Session::open_tools() {
     }
     heavy_ = std::make_unique<HeavyQueue>(std::move(*heavy_db),
                                           (repo_root_.empty() ? cwd_ : repo_root_).string(),
-                                          store::heavy::machine_slots());
+                                          store::heavy::machine_slots(),
+                                          store::heavy::machine_small_slots());
 
     tool_services_ = std::make_unique<tools::Services>(tools::Services{
         .executor = io_.get_executor(),
@@ -751,7 +795,8 @@ std::expected<void, Error> Session::open_tools() {
         .gh = gh_.get(),
         .on_spawn = [this](pid_t pgid, std::string_view cmd) { return on_spawn(pgid, cmd); },
         .on_exit = [this](std::uint64_t token) { on_exit(token); },
-        .user_work = [this] { return user_work(); }});
+        .user_work = [this] { return user_work(); },
+        .blocking = blocking_.get_executor()});
 
     const bool forge = repo_probe_.forge.get();
     log::info("forge tools {}", forge ? "on" : "off");
@@ -796,6 +841,11 @@ std::expected<void, Error> Session::open_tools() {
                     return name != "mcp" || !mcp_->servers().empty();
                 }});
     }
+    // A server that comes up is news to main at its next step. The reminders, not the session:
+    // the manager may call after the session has begun to go.
+    mcp_->on_up([reminders = main_tools_.toolbox->reminders("main")](std::string text) {
+        reminders->push(std::move(text));
+    });
     return {};
 }
 
@@ -1053,6 +1103,23 @@ std::expected<void, Error> Session::open_agent(agent::Observer* ui) {
     post_ = std::make_unique<agent::PostOffice>(fanout_);
     inbox_ = post_->join("main");
     ownership_ = std::make_unique<agent::Ownership>(repo_root_.empty() ? cwd_ : repo_root_);
+    // The one place a worker's files_owned holds: every edit goes through these toolboxes.
+    for (auto* tier : {&main_tools_, &read_only_tools_}) {
+        if (tier->toolbox) {
+            tier->toolbox->set_ownership(*ownership_);
+        }
+    }
+    if (!repo_root_.empty()) { // `task {worktree}` needs git
+        worktrees_ = std::make_unique<GitWorktrees>(
+            repo_root_,
+            // Owned by the session: an exit stops a git that hangs, and the guard reaps it.
+            [owner = command_owner()](std::span<const std::string> argv, const fs::path& cwd) {
+                return run_command(argv, cwd, kCommandTimeout, owner);
+            },
+            blocking_.get_executor(),
+            heavy_.get(), // a worktree's setup waits for a heavy slot like any build
+            tools::ChildEnv{.strip = tool_services_->secret_env}); // no provider key in it
+    }
     auto crew = crew_for(staff(), staff_board_->brief());
     if (!crew) {
         return std::unexpected(std::move(crew.error()));
@@ -1083,16 +1150,27 @@ std::expected<void, Error> Session::open_agent(agent::Observer* ui) {
                         .scratch_dir = scratch_dir_,
                         .commands = &commands_,
                         .compactor = compactors_.back().get(),
-                        .read_only_tools = read_only_tools_.toolbox.get()},
+                        .read_only_tools = read_only_tools_.toolbox.get(),
+                        .worktrees = worktrees_.get(),
+                        .ledger = &facts_->ledger(),
+                        .blocking = blocking_.get_executor()},
         agent::HiveSetup{.width = launch_.run.width ? static_cast<std::size_t>(*launch_.run.width)
                                                     : agent::kDefaultWidth,
-                         .system = system_,
                          .brief_template = std::string{*subagent_md},
                          .plan_brief = std::string{*plan_md},
                          .max_tokens = 32000,
                          .window = 128'000,
                          .compact = autocompact_,
-                         .instructions = project_->instructions});
+                         .instructions = project_->instructions,
+                         .session = std::to_string(session_id_)});
+    // A merge of the run's PRs: the worktrees stacked on it move onto its base. The hand-over and
+    // status.yml read the ledger on main's strand.
+    facts_->ledger().set_on_merged(
+        [hive = std::weak_ptr<agent::Hive>(hive_)](const agent::PrEntry& entry) {
+            if (const auto live = hive.lock()) {
+                live->merged(entry);
+            }
+        });
     listen_for_news();
     return {};
 }
@@ -1145,7 +1223,7 @@ void Session::install(Crew crew, agent::Staff staff) {
     compactors_.push_back(std::move(crew.compactor));
     judge_ = std::move(crew.judge);
     system_ = std::move(crew.system);
-    hive_->use(*compactors_.back(), system_);
+    hive_->use(*compactors_.back());
     {
         const std::scoped_lock lock(agent_mutex_);
         main_model_ = staff.main;
@@ -1223,28 +1301,11 @@ void Session::start_background() {
                 fanout_.on_notice(std::format("{} failed: {}", task, err));
             }
         });
-    const auto paths = paths_;
-    background_->start("maintenance", [paths](const std::stop_token&) -> std::string {
-        auto db = store::Db::open(paths.db());
-        if (!db) {
-            return db.error().message;
-        }
-        store::Maintenance maintenance(*db, paths, store::system_now());
-        auto claimed = maintenance.claim();
-        if (!claimed) {
-            return claimed.error().message;
-        }
-        if (!*claimed) {
-            return {}; // another start ran it in the last 24 h
-        }
-        std::string errors;
-        for (const auto& job : maintenance.run()) {
-            if (job.error) {
-                errors += std::format("{}: {}; ", job.job, job.error->message);
-            }
-        }
-        return errors;
-    });
+    // Now and every 24 h while lol lives, at idle priority; exit stops it, a VACUUM included.
+    background_->start_periodic(
+        "maintenance",
+        std::chrono::duration_cast<std::chrono::milliseconds>(store::Maintenance::kEvery),
+        maintenance_task(paths_));
 }
 
 void Session::finish_background() {
@@ -1396,6 +1457,34 @@ std::string Session::fuel() const {
 std::optional<Unfinished> Session::unfinished() const {
     const std::scoped_lock lock(agent_mutex_);
     return unfinished_;
+}
+
+// status.yml of the run's plan, its mechanical fields brought up to what the tools reported (12 §
+// 5). Called on main's strand, which owns its todo list: the facts are taken here, the file is
+// read and written on the blocking pool. Nothing without a plan of the run's own.
+void Session::keep_plan_status() {
+    const auto dir = facts_->plan().dir;
+    if (dir.empty()) {
+        return;
+    }
+    PlanStatusFacts facts{
+        .todo = todo(),
+        .prs = facts_->ledger().entries(),
+        .evidence = evidence_of(commands_.proofs(), *scrubber_), // no key, no token
+        .today = std::format(
+            "{:%F}", std::chrono::floor<std::chrono::days>(std::chrono::system_clock::now()))};
+    asio::post(plan_status_,
+               [path = (repo_root_.empty() ? cwd_ : repo_root_) / dir / "status.yml",
+                facts = std::move(facts),
+                locks = &locks_] { // outlives the pool: the destructor joins it first
+                   std::error_code ec;
+                   if (!fs::is_regular_file(path, ec)) {
+                       return; // the plan keeps none
+                   }
+                   if (const auto written = update_plan_status(path, facts, locks); !written) {
+                       log::warn("plan status {}: {}", path.string(), written.error());
+                   }
+               });
 }
 
 void Session::set_unfinished(std::optional<Unfinished> run) {
@@ -1607,11 +1696,11 @@ asio::awaitable<bool> builds_on(agent::Shell& shell, fs::path cwd, std::string c
 
 } // namespace
 
-std::shared_ptr<Session::PendingGate> Session::look_at_gate(agent::Shell& shell) {
+std::shared_ptr<Session::PendingGate> Session::look_at_gate(ProcessShell& shell) {
     auto gate = std::make_shared<PendingGate>(io_.get_executor());
     asio::co_spawn(
         asio::make_strand(io_),
-        [](agent::Shell& git, fs::path cwd) -> asio::awaitable<GateBefore> {
+        [](ProcessShell& git, fs::path cwd) -> asio::awaitable<GateBefore> {
             auto commit = co_await agent::EvidenceCollector::start_commit(git, cwd);
             auto loosened = co_await loosened_since(git, std::move(cwd), commit);
             co_return GateBefore{.commit = std::move(commit), .loosened = std::move(loosened)};
@@ -1638,7 +1727,7 @@ bool Session::others_may_write() const {
 
 asio::awaitable<agent::EvidenceCollector::Start>
 Session::record_start(Unfinished& run, std::shared_ptr<PendingGate> gate, GateBefore& before) {
-    agent::Shell& git = run_shell();
+    ProcessShell& git = run_shell();
     co_await gate->ready.async_receive(asio::use_awaitable);
     gate->ready.try_send(boost::system::error_code{}); // for whoever asks after an Esc
     auto found = gate->value;
@@ -1793,14 +1882,18 @@ std::string Session::command_model(const std::string& named) {
     if (!provider.empty() && listing.providers.empty()) {
         return named; // a full ref, and its provider has no list or did not answer
     }
-    const auto found = models_->match(named, listing);
-    if (!found) {
+    const auto chain = models_->match_chain(named, listing);
+    if (!chain) {
         // Another tool's id, in a file written for that tool (08 § Commands).
         fanout_.on_notice(std::format(
             "this command's model {} is not served here: using {}", named, main_model_));
         return main_model_;
     }
-    return *found;
+    if (auto used = models_->use_chain(*chain); !used) {
+        fanout_.on_notice(
+            std::format("{}: no fallbacks: {}", chain->front(), used.error().message));
+    }
+    return chain->front();
 }
 
 namespace {
@@ -1839,7 +1932,7 @@ Outcome Session::run(Work work) {
     agent::Goal goal(work.run.goal);
     goal.set_done_when(work.run.done_when);
     goal.set_gaps(work.run.gaps);
-    facts_->begin(work.run.plan);
+    facts_->begin(work.run.plan, work.run.prs); // a run that goes on keeps the PRs it had
     const bool judged = work.run.judged;
     const auto model = command_model(work.run.model);
     // Its own model goes with the run until it is done, however often it stops.
@@ -1874,7 +1967,8 @@ Outcome Session::run(Work work) {
             }
             return out;
         },
-        [this](const std::string& line) { fanout_.on_notice(line); });
+        [this](const std::string& line) { fanout_.on_notice(line); },
+        &facts_->ledger()); // a hand-over at every merge of the run's PRs
     const auto mark = [&](const std::vector<std::string>& gaps) {
         if (work.wake) {
             return;
@@ -1892,7 +1986,8 @@ Outcome Session::run(Work work) {
                                   .user_work = work.run.user_work,
                                   .start_commit = work.run.start_commit,
                                   .stop_commit = work.run.stop_commit,
-                                  .decided = decided()});
+                                  .decided = decided(),
+                                  .prs = facts_->ledger().entries()});
     };
     std::vector<agent::LocalTool> local{models_->with_catalog(hive_->task_tool()),
                                         hive_->send_tool("main")};
@@ -1920,19 +2015,34 @@ Outcome Session::run(Work work) {
                         save_work();
                     });
     });
+    // On main's strand, like its todo list: a PR the ledger learned of reaches status.yml at
+    // main's next exchange, a judge round at once.
+    std::vector<agent::PrEntry> ledger_seen = facts_->ledger().entries();
     Checkpointing observer(
         fanout_,
         [&](const std::vector<provider::Message>& history) {
             mark(goal.pins().gaps);
             (void)save_messages(history, work_json()); // logged; the next one saves it too
+            if (auto prs = facts_->ledger().entries(); prs != ledger_seen) {
+                ledger_seen = std::move(prs);
+                keep_plan_status();
+            }
         },
         [this] { compacted_ = true; },
         [&](const agent::Verdict& verdict) {
             mark(verdict.gaps);
             save_work();
+            keep_plan_status();
         });
+    // What a compaction pins of the run's progress: its plan, what changed, its PRs.
+    agent::RunProgress progress(*shell_,
+                                repo_root_.empty() ? cwd_ : repo_root_,
+                                {.plan_dir = [this] { return facts_->plan().dir; },
+                                 .start = [&work] { return work.run.start_commit; },
+                                 .ledger = &facts_->ledger()});
     agent::AgentSpec spec;
     spec.models = {model};
+    spec.session = std::to_string(session_id_); // the cache key: `<session>:<agent>`
     spec.system = system_;
     spec.instructions = project_->instructions;
     spec.compact = autocompact_;
@@ -1949,14 +2059,14 @@ Outcome Session::run(Work work) {
                                        .inbox = inbox_,
                                        .commands = &commands_,
                                        .compactor = compactors_.back().get(),
-                                       .ownership = ownership_.get(),
                                        .pins =
                                            [this, &goal] {
                                                auto pins = goal.pins();
                                                pins.todo = todo();
                                                return pins;
                                            },
-                                       .hand_over = &hand_over});
+                                       .hand_over = &hand_over,
+                                       .progress = &progress});
     agent.on_cancel([this] { hive_->cancel_all(); });
     if (auto ok = agent.restore(history_); !ok) {
         listen_for_news(); // the agent had taken it over
@@ -2038,8 +2148,24 @@ Outcome Session::run(Work work) {
             // An answer that called nothing is judged too.
             const auto start = [&record, &from] { return evidence_start(record, from); };
             agent::EvidenceCollector evidence(*s.shell_, s.cwd_, start);
+            evidence.use_ledger(&s.facts_->ledger()); // the judge asks about the run's own PRs
+            const double spent_before = s.ledger_->totals().cost_usd.value_or(0.0);
             agent::Judging judging{
-                *s.judge_, evidence, s.commands_, [&s] { return s.background_work(); }};
+                .judge = *s.judge_,
+                .evidence = evidence,
+                .commands = s.commands_,
+                .running = [&s] { return s.background_work(); },
+                // Ladder rung 3: the planner's model, the strongest auto staff picks. One that is
+                // main's already has had its tries.
+                .strongest =
+                    [&s] {
+                        const auto staff = s.staff_now();
+                        return staff.plan == staff.main ? std::string{} : staff.plan;
+                    },
+                .spent =
+                    [&s, spent_before] {
+                        return s.ledger_->totals().cost_usd.value_or(0.0) - spent_before;
+                    }};
             co_return co_await agent::drive(a, g, std::move(prompt), &judging, o);
         }(*this, agent, goal, observer, std::move(work.prompt), judged, tools, started));
 
@@ -2114,7 +2240,8 @@ Outcome Session::run(Work work) {
                         .paused = out.paused || out.exit == Exit::budget,
                         .user_work = work.run.user_work,
                         .start_commit = work.run.start_commit,
-                        .decided = decided()};
+                        .decided = decided(),
+                        .prs = facts_->ledger().entries()};
         if (!work.wake) {
             set_unfinished(std::move(left));
         } else if (auto open = unfinished(); open && out.paused) {
@@ -2123,6 +2250,7 @@ Outcome Session::run(Work work) {
         }
     }
     if (auto open = unfinished()) {
+        open->prs = facts_->ledger().entries(); // what news did to its PRs is the run's, too
         if (work.wake) {
             open->user_work = work.run.user_work; // what this one changed is not the user's
             if (!open->stop_commit.empty() && open->stop_commit != before.commit) {

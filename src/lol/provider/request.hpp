@@ -34,6 +34,7 @@ struct Request {
     // another model to turn to (an automatic pick, which main replaces; docs/idea/15 § 2).
     bool wait_out_outages = true;
     std::string cache_key{}; // session id; OpenAI-compat `prompt_cache_key` when the quirk says so
+    std::string agent{};     // the asking agent's name ("main", a subagent's); empty = unnamed
 };
 
 } // namespace lol::provider

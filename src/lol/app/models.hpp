@@ -88,6 +88,13 @@ public:
     // `opus`, `glm 5.4 from z.ai` or a full ref → `provider/model`; ties go to the profile in use.
     [[nodiscard]] std::expected<std::string, Error> match(std::string_view text,
                                                           const ModelListing& listing) const;
+    // "a, then b" (decision 016) → [a's ref, b's ref]; one name → one ref. Changes nothing: the
+    // caller switches to the first, and only then calls use_chain.
+    [[nodiscard]] std::expected<std::vector<std::string>, Error>
+    match_chain(std::string_view text, const ModelListing& listing) const;
+    // The rest of `refs` stand in for the first, for this lol process (replacing its list); one
+    // ref changes nothing. The config's [fallback] is what lasts.
+    [[nodiscard]] std::expected<void, Error> use_chain(std::span<const std::string> refs);
     // Refuses `model` under --max-cost when its price is unknown.
     [[nodiscard]] std::expected<void, Error> check_price(const std::string& model);
 

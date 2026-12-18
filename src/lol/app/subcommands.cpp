@@ -238,7 +238,7 @@ int run_models(const cli::Models& models) {
     }
     const auto providers = config::all_providers(*cfg, config::process_env());
     if (providers.empty()) {
-        print_error("no provider configured", "run: lol init");
+        print_error("no provider configured", kNoProviderFix);
         return code(Exit::config);
     }
     auto kit = NetKit::open();

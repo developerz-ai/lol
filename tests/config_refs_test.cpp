@@ -163,3 +163,20 @@ TEST_CASE("refs: the resolution is one line", "[config][refs]") {
     const lol::config::Resolution resolution{.provider = "mar", .model = "claude-opus-5-5"};
     CHECK(lol::config::describe(" opus ", resolution) == "opus → mar/claude-opus-5-5");
 }
+
+TEST_CASE("refs: profile/provider/model, as the picker shows it, is the same full ref",
+          "[config][refs]") {
+    const auto providers = catalog();
+    // Before: "personal" names no provider, and the fuzzy levels found nothing.
+    const auto missing = resolve("personal/zai/glm-9", providers, "");
+    REQUIRE_FALSE(missing.has_value());
+    CHECK_THAT(missing.error().message, ContainsSubstring("personal.zai lists no model"));
+    CHECK(ref("personal/zai/glm-5.1") == "personal.zai/glm-5.1");
+    CHECK(ref("Personal/ZAI/glm-5.1") == "personal.zai/glm-5.1");
+    CHECK(ref("env/anthropic/claude-opus-5-5") == "env.anthropic/claude-opus-5-5");
+    CHECK(ref("default/mar/claude-sonnet-5") == "mar/claude-sonnet-5");
+    CHECK(ref("default/openrouter/openai/gpt-6") == "openrouter/openai/gpt-6");
+    // Two parts still win when the first names a provider: a router's own slashed ids.
+    CHECK(ref("mar/zai/glm-5.4") == "mar/zai/glm-5.4");
+    CHECK(ref("personal.zai/glm-5.4") == "personal.zai/glm-5.4");
+}

@@ -3,7 +3,9 @@
 #include "lol/agent/ports.hpp"
 
 #include <functional>
+#include <map>
 #include <set>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -30,11 +32,22 @@ public:
     void allow_only(std::set<std::string, std::less<>> names);
     // These names are hidden and refused (`task` for subagents, edits for read-only roles).
     void deny(std::set<std::string, std::less<>> names);
+    // Hidden like a denied one; a call still made gets `why`, the next step, as its error.
+    void refuse(std::string name, std::string why);
 
     [[nodiscard]] std::vector<provider::ToolDef> defs() const override;
     [[nodiscard]] bool parallel_safe(const provider::ToolCall& call) const override;
 
     void begin_turn(std::string_view agent) override { base_.begin_turn(agent); }
+
+    boost::asio::awaitable<void> begin_step(std::string_view agent) override {
+        co_await base_.begin_step(agent);
+    }
+
+    void forget_reads(std::string_view agent,
+                      std::span<const std::filesystem::path> paths) override {
+        base_.forget_reads(agent, paths);
+    }
 
     [[nodiscard]] std::filesystem::path cwd(std::string_view agent,
                                             const std::filesystem::path& start) override {
@@ -49,14 +62,18 @@ public:
                                              const CallContext& ctx) override;
 
 private:
+    // Both match a name by any spelling the executor's repair accepts (case, separators).
     [[nodiscard]] bool visible(std::string_view name) const;
+    [[nodiscard]] const LocalTool* local(std::string_view name) const;
 
     Toolbox& base_;
     // Taken once: the tool block is part of the cached prefix, so it never changes mid-run.
     std::vector<provider::ToolDef> base_defs_;
     std::vector<LocalTool> local_;
+    // Kept folded (lower case, no separators), as `visible` compares them.
     std::set<std::string, std::less<>> allow_;
     std::set<std::string, std::less<>> deny_;
+    std::map<std::string, std::string, std::less<>> refused_; // name → why
 };
 
 // Tool names that change files; read-only roles never see them.

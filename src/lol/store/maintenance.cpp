@@ -5,6 +5,7 @@
 #include "lol/store/sessions.hpp"
 #include "lol/store/sql.hpp"
 
+#include <sqlite3.h>
 #include <sys/stat.h>
 
 #include <algorithm>
@@ -13,6 +14,7 @@
 #include <format>
 #include <iterator>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -53,9 +55,27 @@ bool real_dir(const fs::path& path) {
     return fs::symlink_status(path, ec).type() == fs::file_type::directory;
 }
 
-// Deletes entries older than `cutoff` under `root`, then empty dirs below it. Never follows a
-// directory symlink, so nothing outside `root` is reachable.
-Result<int> sweep_old(const fs::path& root, TimePoint cutoff) {
+// Every path under one of `dirs` that `text` names, as written: up to the first character no
+// spill path holds (a quote, a space, a bracket, JSON's escape).
+void paths_named(std::string_view text,
+                 const std::vector<std::string>& dirs,
+                 std::set<std::string, std::less<>>& out) {
+    constexpr std::string_view kEnds = "\"'`<>()[]{}\\ \t\n\r,;";
+    for (const std::string& dir : dirs) {
+        for (auto at = text.find(dir); at != std::string_view::npos; at = text.find(dir, at + 1)) {
+            const auto end = text.find_first_of(kEnds, at);
+            out.emplace(text.substr(at, end == std::string_view::npos ? end : end - at));
+        }
+    }
+}
+
+// Deletes entries older than `cutoff` under `root`, then empty dirs below it, except `exempt`
+// files. Never follows a directory symlink, so nothing outside `root` is reachable. A stop request
+// ends the walk before anything is deleted.
+Result<int> sweep_old(const fs::path& root,
+                      TimePoint cutoff,
+                      const std::set<std::string, std::less<>>& exempt,
+                      const std::stop_token& stop) {
     std::error_code ec;
     if (!fs::is_directory(fs::symlink_status(root, ec))) {
         return 0;
@@ -63,6 +83,9 @@ Result<int> sweep_old(const fs::path& root, TimePoint cutoff) {
     std::vector<fs::path> files;
     std::vector<fs::path> dirs;
     for (fs::recursive_directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
+        if (stop.stop_requested()) {
+            return fail(Code::interrupted, std::format("stopped walking {}", root.string()));
+        }
         const auto type = it->symlink_status(ec).type();
         if (type == fs::file_type::directory) {
             if (it->path().filename() == "kept") {
@@ -70,7 +93,8 @@ Result<int> sweep_old(const fs::path& root, TimePoint cutoff) {
                 continue;
             }
             dirs.push_back(it->path());
-        } else if (const auto at = modified(it->path()); at && *at < cutoff) {
+        } else if (const auto at = modified(it->path());
+                   at && *at < cutoff && !exempt.contains(it->path().string())) {
             files.push_back(it->path());
         }
     }
@@ -118,10 +142,23 @@ Result<bool> Maintenance::claim() {
             return false;
         }
     }
-    return kv::replace_if(*db_, kStampKey, previous, std::to_string(to_ms(now)));
+    auto stamped = std::to_string(to_ms(now));
+    auto won = kv::replace_if(*db_, kStampKey, previous, stamped);
+    if (won && *won) {
+        claimed_ = Claim{.previous = previous.value_or("0"), .stamped = std::move(stamped)};
+    }
+    return won;
 }
 
-std::vector<JobResult> Maintenance::run() {
+Result<bool> Maintenance::unclaim() {
+    const auto claim = std::exchange(claimed_, std::nullopt);
+    if (!claim) {
+        return false;
+    }
+    return kv::replace_if(*db_, kStampKey, claim->stamped, claim->previous);
+}
+
+std::vector<JobResult> Maintenance::run(const std::stop_token& stop) {
     using Job = Result<std::string> (Maintenance::*)();
     // The database last: it vacuums what the others freed.
     constexpr std::array<std::pair<std::string_view, Job>, 4> kJobs{{
@@ -131,7 +168,15 @@ std::vector<JobResult> Maintenance::run() {
         {"database", &Maintenance::database},
     }};
     std::vector<JobResult> report;
+    stop_ = stop; // for the walks and the statements of the jobs
+    // From any thread, at once: SQLite ends the statement in flight with SQLITE_INTERRUPT. One
+    // that lands between two statements is lost, so the jobs look at stop_ before each long one.
+    sqlite3* const handle = db_->raw().getHandle();
+    const std::stop_callback interrupt(stop, [handle] { sqlite3_interrupt(handle); });
     for (const auto& [name, job] : kJobs) {
+        if (stop.stop_requested()) {
+            break;
+        }
         auto done = (this->*job)();
         report.push_back(JobResult{.job = std::string(name),
                                    .summary = done ? *done : std::string(),
@@ -163,7 +208,7 @@ Result<std::string> Maintenance::sessions() {
     std::size_t gone = 0;
     for (const std::string& scope : *scopes) {
         // Claimed like a new session's retention: a session open in a window survives.
-        auto dropped = sessions::prune(*db_, scope, kSessionsKept, paths_.locks());
+        auto dropped = sessions::prune(*db_, scope, now_(), kSessionsKept, paths_.locks());
         if (!dropped) {
             return std::unexpected(dropped.error());
         }
@@ -204,16 +249,48 @@ Result<std::string> Maintenance::scratch() {
         }
     }
     dirs.push_back(paths_.cache);
+    const auto keep = referenced(dirs);
+    if (!keep) {
+        return std::unexpected(keep.error());
+    }
     const TimePoint cutoff = now_() - kScratchAge;
     int removed = 0;
     for (const fs::path& dir : dirs) {
-        auto swept = sweep_old(dir, cutoff);
+        auto swept = sweep_old(dir, cutoff, *keep, stop_);
         if (!swept) {
             return std::unexpected(swept.error());
         }
         removed += *swept;
     }
     return std::format("removed {} scratch files", removed);
+}
+
+Result<std::set<std::string, std::less<>>>
+Maintenance::referenced(const std::vector<fs::path>& dirs) {
+    std::vector<std::string> roots;
+    for (const fs::path& dir : dirs) {
+        roots.push_back(dir.string() + "/");
+    }
+    // Its subagents' messages count with it.
+    auto live = sessions::held(*db_, paths_.locks());
+    if (!live) {
+        return std::unexpected(live.error());
+    }
+    return detail::guard([&] {
+        std::set<std::string, std::less<>> named;
+        auto q = db_->stmt("WITH RECURSIVE tree(id) AS (SELECT ?1"
+                           " UNION SELECT s.id FROM sessions s JOIN tree ON s.parent_id = tree.id)"
+                           " SELECT content_json FROM messages WHERE session_id IN tree");
+        for (const Session& session : *live) {
+            q->reset();
+            q->bind(1, session.id);
+            while (q->executeStep()) {
+                const auto* text = q->getColumn(0).getText();
+                paths_named(text, roots, named);
+            }
+        }
+        return named;
+    });
 }
 
 Result<std::string> Maintenance::heavy() {
@@ -225,14 +302,24 @@ Result<std::string> Maintenance::heavy() {
 }
 
 Result<std::string> Maintenance::database() {
-    auto stats = detail::guard([&] {
-        db_->raw().exec("PRAGMA wal_checkpoint(TRUNCATE)");
-        db_->raw().exec("PRAGMA optimize");
-        const auto free_pages = db_->raw().execAndGet("PRAGMA freelist_count").getInt64();
-        const auto pages = db_->raw().execAndGet("PRAGMA page_count").getInt64();
+    const auto stopped = [] {
+        return fail(Code::interrupted, "stopped before the next statement");
+    };
+    auto stats = detail::guard([&]() -> Result<std::string> {
+        auto& db = db_->raw();
+        db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+        if (stop_.stop_requested()) {
+            return stopped();
+        }
+        db.exec("PRAGMA optimize");
+        const auto free_pages = db.execAndGet("PRAGMA freelist_count").getInt64();
+        const auto pages = db.execAndGet("PRAGMA page_count").getInt64();
         const bool vacuum = pages > 0 && free_pages * 4 > pages;
         if (vacuum) {
-            db_->raw().exec("VACUUM");
+            if (stop_.stop_requested()) {
+                return stopped();
+            }
+            db.exec("VACUUM");
         }
         return std::format("checkpointed, optimized{}", vacuum ? ", vacuumed" : "");
     });

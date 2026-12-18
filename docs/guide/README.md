@@ -13,5 +13,6 @@ You give lol one task, big or small, and walk away. These pages say how to do th
 | [Scripts](scripts.md) | run lol without a terminal |
 | [Project setup](project-setup.md) | give lol your rules, commands, skills and MCP servers |
 | [When something goes wrong](trouble.md) | fix an error, find the log, update, or know the limits |
+| [Upgrading](upgrading.md) | go from 0.1 to 1.0 |
 
 Why lol works the way it does is in the [design docs](../idea/README.md).

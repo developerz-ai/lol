@@ -2,8 +2,8 @@
 # developerz.ai maintainer policy: developerz-ai/lol
 #
 # AI-maintained: the agent triages, answers, reviews and closes what has stalled, and merges on
-# green for its own and the dependency bots' pull requests. Nothing here publishes: releases are
-# cut by pushing a `v*` tag (release.yml, once it exists).
+# green for its own and the dependency bots' pull requests. Releases are cut by pushing a `v*` tag
+# (release.yml); the weekly release-due brief below decides when, through the `release` skill.
 version: 1
 
 tone:
@@ -25,6 +25,7 @@ triage:
     - "A full-screen TUI: line editor plus status line only (docs/idea/12-architecture.md)"
     - "A .lol/ directory written into a user's repo: project state is .claude/ (docs/decisions/004-claude-dir-is-home.md)"
     - "A dependency outside vcpkg.json, or a second build system"
+    - "A fake green: a skipped or loosened gate, a disabled test, warning or clang-tidy check, or a budget raised to pass (CLAUDE.md)"
 
 handoff:
   mode: fleet
@@ -35,17 +36,22 @@ pr:
   # Named so the agent knows which red check is the author's to fix. Re-check against the
   # repo's protection and `.github/workflows/ci.yml` when either changes; this list is not the ruleset.
   # `check` is ci.yml's aggregate job: it always runs (also when the path filter skips the build)
-  # and is red when any compiler leg of `bin/check` is red.
+  # and is red when any leg of `bin/check` (compilers, tidy shards, TSan), revert-guard or the
+  # public-tree scan (run on every PR, docs-only ones too) is red.
+  # The legs report as `bin/check (<leg>)`; `bin/ci --list` names them. Only the aggregate is required.
   required_checks:
     - "check"
   auto_merge: true
   # An outside contributor's pull request and a member's wait for a member.
   auto_merge_scope: own_and_dependency_bots
-  require_review: true
+  # No approval is required to merge (decision 007, changed 2026-12-18): the AI review below runs on
+  # every PR, and its comments are answered and resolved before the merge, like any other thread.
+  require_review: false
   close_awaiting_author_after_days: 30
 
 review:
   force: true # without this the native review defers to CodeRabbit where CodeRabbit is active
+  # Its findings are threads to answer and resolve; the review is not an approval gate.
 
 release:
   # `none`: there is no release manager. Empty channels: the agent publishes nothing itself.
@@ -70,3 +76,31 @@ devops:
 
 care:
   docs_drift: "off"
+
+# Weekly maintenance by developerz.ai. Each brief (.dz/briefs/) states what it may change, its spend
+# cap and what it reports. UTC; spread over the week so two never share the box.
+schedules:
+  - name: improve
+    days: [mon]
+    hours_utc: [6]
+    brief_file: .dz/briefs/improve.md
+    mode: devops
+    outcome: pr
+  - name: spec-drift
+    days: [tue]
+    hours_utc: [6]
+    brief_file: .dz/briefs/spec-drift.md
+    mode: devops
+    outcome: pr
+  - name: evals-dry
+    days: [wed]
+    hours_utc: [3]
+    brief_file: .dz/briefs/evals-dry.md
+    mode: devops
+    outcome: pr # the results and the budget line are committed; a quiet week owes none
+  - name: release-due
+    days: [thu]
+    hours_utc: [9]
+    brief_file: .dz/briefs/release-due.md
+    mode: devops
+    outcome: report

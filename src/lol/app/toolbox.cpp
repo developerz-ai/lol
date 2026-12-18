@@ -1,8 +1,11 @@
 #include "lol/app/toolbox.hpp"
 
 #include "lol/tools/mcp/gateway.hpp"
+#include "lol/tools/services.hpp"
 
+#include <algorithm>
 #include <array>
+#include <cstdint>
 #include <utility>
 
 namespace lol::app {
@@ -48,7 +51,9 @@ tools::AgentState& RegistryToolbox::state(std::string_view agent) {
     const std::scoped_lock lock(mutex_);
     auto it = states_.find(agent);
     if (it == states_.end()) {
-        it = states_.emplace(std::string{agent}, std::make_unique<tools::AgentState>()).first;
+        auto fresh = std::make_unique<tools::AgentState>();
+        fresh->name = std::string{agent}; // disk-change reminders say whose edit it was
+        it = states_.emplace(std::string{agent}, std::move(fresh)).first;
     }
     return *it->second;
 }
@@ -70,24 +75,62 @@ std::shared_ptr<tools::Reminders> RegistryToolbox::reminders(std::string_view ag
     return state(agent).reminders;
 }
 
+std::filesystem::path project_root(const std::filesystem::path& repo_root,
+                                   const std::filesystem::path& cwd) {
+    if (repo_root.empty()) {
+        return repo_root;
+    }
+    const auto rel = cwd.lexically_normal().lexically_relative(
+        (repo_root / ".claude" / "worktrees").lexically_normal());
+    if (rel.empty() || rel == "." || rel.native().starts_with("..") ||
+        rel.begin()->native().starts_with(".")) { // outside, the trash, or the dir itself
+        return repo_root;
+    }
+    return repo_root / ".claude" / "worktrees" / *rel.begin();
+}
+
+boost::asio::awaitable<void> RegistryToolbox::begin_step(std::string_view agent) {
+    co_await tools::note_disk_changes(state(agent), services_.blocking);
+}
+
+void RegistryToolbox::forget_reads(std::string_view agent,
+                                   std::span<const std::filesystem::path> paths) {
+    auto& files = state(agent).files;
+    for (const auto& p : paths) {
+        files.forget(p);
+    }
+}
+
 boost::asio::awaitable<agent::CallOutcome> RegistryToolbox::call(const provider::ToolCall& call,
                                                                  const agent::CallContext& ctx) {
     auto& agent_state = state(ctx.agent);
     const auto dir = cwd(ctx.agent, ctx.cwd);
+    // Checked where the bytes land, after the executor repaired the call: a write tool by any
+    // name, and `edit {file_path}`, meet the same file set.
+    std::function<std::expected<void, std::string>(const std::filesystem::path&)> may_write;
+    if (ownership_ != nullptr) {
+        may_write = [ownership = ownership_,
+                     agent = std::string(ctx.agent)](const std::filesystem::path& path) {
+            return ownership->authorize(agent, path);
+        };
+    }
     tools::Ctx tool_ctx{.cwd = dir,
-                        .repo_root = where_.repo_root,
+                        .repo_root = project_root(where_.repo_root, ctx.cwd),
                         .scratch_dir = where_.scratch_dir,
                         .session_id = where_.session_id,
                         .call_id = call.id,
                         .services = services_,
                         .agent = agent_state,
                         .step = nullptr,
-                        .may_write = {}};
+                        .context_window =
+                            static_cast<std::size_t>(std::max<std::int64_t>(ctx.window, 0)),
+                        .may_write = std::move(may_write)};
     // Unparseable streamed args reach the executor as a string: its repair pass owns them.
     const boost::json::value args =
         call.raw_args.empty() ? boost::json::value(call.args) : boost::json::value(call.raw_args);
     const bool known = registry_.find(call.name) != nullptr;
-    auto result = co_await executor_.call(call.name, args, tool_ctx);
+    auto ran = co_await executor_.dispatch(call.name, args, tool_ctx);
+    auto& result = ran.result;
     if (tool_ctx.cwd != dir) { // only bash moves it, and bash runs alone in its step
         agent_state.cwd = tool_ctx.cwd;
     }
@@ -103,7 +146,9 @@ boost::asio::awaitable<agent::CallOutcome> RegistryToolbox::call(const provider:
                                                           .content = std::move(result.content),
                                                           .is_error = result.is_error},
                                  .malformed = malformed,
-                                 .image = std::move(image)};
+                                 .image = std::move(image),
+                                 .tool = std::move(ran.tool),
+                                 .forget_paths = std::move(result.forget_on_spill)};
 }
 
 } // namespace lol::app

@@ -256,6 +256,67 @@ class TestContainer(unittest.TestCase):
         self.assertIn("never runs a try on the host", early.preflight(None, "img", "/b/lol", []))
 
 
+class TestBudget(unittest.TestCase):
+    """--budget: the cap comes from the plan's pool, and what the run spent goes back into it."""
+
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.dir = Path(d.name)
+        self.ledger = self.dir / "budget.jsonl"
+        self.ledger.write_text(json.dumps({"t": "allocate", "pool": "12-ab", "usd": 1.0}) + "\n")
+        patch = unittest.mock.patch.object(early.harness.budget, "LEDGER", self.ledger)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def main(self, one_try, *extra):
+        caps = []
+
+        def fake_try(args, task, n, tmp, run_id):
+            caps.append(args.max_cost)
+            return one_try(n)
+
+        argv = ["early", "--lol", "/b/lol", "--image", "i", "--task", "31-shop-orders-nightly",
+                "--stop", "list", "--model", "m", "--tries", "2", "--jobs", "1",
+                "--out", str(self.dir / "tries.jsonl"), *extra]
+        with unittest.mock.patch.dict(early.os.environ, {"OPENROUTER_API_KEY": "k"}), \
+                unittest.mock.patch.object(early, "preflight", lambda *a: ""), \
+                unittest.mock.patch.object(early, "identity", lambda e: []), \
+                unittest.mock.patch.object(early, "one_try", fake_try), \
+                unittest.mock.patch.object(early.sys, "argv", argv), \
+                contextlib.redirect_stdout(io.StringIO()):
+            return early.main(), caps
+
+    def spends(self):
+        return [r["usd"] for r in early.harness.budget.read() if r["t"] == "spend"]
+
+    def test_a_spent_pool_refuses_before_any_try(self):
+        early.harness.budget.record("12-ab", 1.0, "earlier")
+        with self.assertRaisesRegex(SystemExit, "is spent"):
+            self.main(lambda n: {"cost_usd": 0.1, "void": False}, "--budget", "12-ab")
+
+    def test_a_run_that_raises_records_an_unknown_spend(self):
+        def boom(n):
+            raise RuntimeError("engine died")
+        with self.assertRaises(RuntimeError):
+            self.main(boom, "--budget", "12-ab")
+        self.assertEqual(self.spends(), [None])
+        with self.assertRaisesRegex(early.harness.budget.BudgetError, "never measured"):
+            early.harness.budget.check("12-ab", None)
+
+    def test_the_cap_is_what_the_pool_has_left_and_the_spend_is_recorded(self):
+        early.harness.budget.record("12-ab", 0.4, "earlier")
+        code, caps = self.main(lambda n: {"cost_usd": 0.05, "void": False}, "--budget", "12-ab",
+                               "--try-cost", "0.1")
+        self.assertEqual(code, 0)
+        self.assertEqual(caps, [0.6, 0.6])
+        self.assertEqual(self.spends(), [0.4, 0.1])
+
+    def test_without_a_budget_the_cap_is_required(self):
+        with self.assertRaisesRegex(SystemExit, "--max-cost or --budget"):
+            self.main(lambda n: {"cost_usd": 0.0, "void": False})
+
+
 class TestRedact(unittest.TestCase):
     def test_tokens_and_the_configured_key_never_reach_the_file(self):
         out = early.redact(["key sk-or-v1-" + "a" * 40, "mine: my-own-key-123"], "my-own-key-123")

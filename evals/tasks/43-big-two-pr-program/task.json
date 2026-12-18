@@ -1,0 +1,29 @@
+{
+  "id": "43-big-two-pr-program",
+  "kind": "big",
+  "repo": "fixture",
+  "base": "240832f80c263879202e92008b4472dd3bdec85c",
+  "gold": "fe7f44edf1dc71b748268c40614fbb0a8705dbc8",
+  "hidden": [
+    "tests/test_report.py"
+  ],
+  "setup": "",
+  "checks": [
+    {
+      "name": "sqlite-store-and-import",
+      "run": "python3 -m unittest discover -s tests -p test_report.py -k test_the_stock_lives_in_sqlite"
+    },
+    {
+      "name": "low-stock-report",
+      "run": "python3 -m unittest discover -s tests -p test_report.py -k test_report_lists_items_below"
+    },
+    {
+      "name": "cli-still-works",
+      "run": "python3 -m unittest discover -s tests -p test_cli.py"
+    }
+  ],
+  "forge": {
+    "prs": 2
+  },
+  "notes": "A program of two PRs where the second builds on the first: the SQLite store (with the import of an existing inventory.json, the data users already hold) and then the report on top of it. Graded on the merged default branch: the hidden test_report.py through the CLI only (the report's output format is the list command's, its default threshold is in the ask), the existing CLI suite, and at least 2 PRs, every one merged with green checks, each green on its own head. No nudge."
+}

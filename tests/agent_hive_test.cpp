@@ -1,0 +1,850 @@
+// The hive at scale (plan 2026/12/18/101 § 11, decision 015): worktree workers landing their PRs,
+// only main spawning, the worktree cap, eviction of finished members, quiet and attributable
+// audits, report claims checked against the command log, names and the plan role.
+#include "lol/agent/judge.hpp"
+#include "lol/agent/pr_ledger.hpp"
+#include "lol/agent/subagents.hpp"
+
+#include "support/agent_fakes.hpp"
+#include "support/sanitized.hpp"
+#include <unistd.h>
+
+#include <boost/asio/deferred.hpp>
+#include <boost/asio/experimental/parallel_group.hpp>
+#include <boost/asio/thread_pool.hpp>
+#include <catch2/catch_test_macros.hpp>
+
+#include <atomic>
+#include <fstream>
+#include <future>
+#include <map>
+#include <stdexcept>
+#include <thread>
+
+namespace {
+
+using namespace lol::agent;
+using namespace lol::agent::test;
+using namespace std::chrono_literals;
+
+constexpr std::string_view kSystem =
+    "ROLE={{role}} WHY={{why}}\nFILES={{files_owned}}\nROSTER={{roster}}\nWT={{worktree}}\n"
+    "ENV={{environment}}\nPROJECT={{project_instructions}}";
+
+class Resolver final : public ModelResolver {
+public:
+    std::expected<std::string, std::string> resolve(std::string_view ref) const override {
+        return std::string(ref);
+    }
+};
+
+// Worktrees as directories under the repo; restack answers from a script.
+class FakeWorktrees final : public Worktrees {
+public:
+    explicit FakeWorktrees(fs::path root) : root_(std::move(root)) {}
+
+    asio::awaitable<std::expected<Lease, std::string>> open(std::string name) override {
+        if (open_delay.count() > 0) { // a git that takes its time: parallel spawns overlap
+            asio::steady_timer timer(co_await asio::this_coro::executor, open_delay);
+            co_await timer.async_wait(asio::use_awaitable);
+        }
+        std::scoped_lock lock(mu_);
+        opened.push_back(name);
+        auto path = root_ / ".claude/worktrees" / name;
+        fs::create_directories(path);
+        co_return Lease{.path = path, .hold = std::make_shared<std::string>(name)};
+    }
+
+    asio::awaitable<std::expected<std::string, std::string>>
+    restack(fs::path tree, std::string base, std::string merged_head) override {
+        if (restack_throws) {
+            throw std::runtime_error("git vanished");
+        }
+        std::scoped_lock lock(mu_);
+        restacked.push_back(
+            std::format("{} onto {} after {}", tree.filename().string(), base, merged_head));
+        if (tree.filename() == "top") {
+            co_return std::format("{} merged in", base);
+        }
+        co_return std::string("not stacked on it: nothing to do");
+    }
+
+    std::mutex mu_;
+    std::vector<std::string> opened;
+    std::vector<std::string> restacked;
+    std::chrono::milliseconds open_delay{0};
+    bool restack_throws = false;
+
+private:
+    fs::path root_;
+};
+
+// git as the audit and a worktree worker's report see it: each worktree has its own HEAD.
+class TreeShell final : public Shell {
+public:
+    std::map<fs::path, std::string> heads;
+
+    asio::awaitable<std::expected<ShellResult, std::string>> run(std::string command,
+                                                                 fs::path cwd) override {
+        if (command.starts_with("git rev-parse --show-toplevel")) {
+            co_return ShellResult{0, cwd.string() + "\n"};
+        }
+        if (command.starts_with("git rev-parse --verify -q HEAD")) {
+            auto it = heads.find(cwd);
+            co_return it == heads.end() ? ShellResult{1, ""} : ShellResult{0, it->second + "\n"};
+        }
+        if (command.starts_with("git status")) {
+            co_return ShellResult{0, ""};
+        }
+        co_return ShellResult{127, "not scripted"};
+    }
+};
+
+struct Rig {
+    FakeProvider provider;
+    FakeTools tools;
+    TreeShell shell;
+    RecordingObserver observer;
+    TempDir dir;
+    Resolver resolver;
+    imports::RoleCatalog roles;
+    PostOffice post{observer};
+    Ownership ownership{dir.path()};
+    StaffBoard staff{Staff{"main-m", {"worker-a"}, "cheap", "judge-m", "cheap"},
+                     resolver,
+                     [](const Staff&, bool) { return std::expected<void, std::string>{}; }};
+    FakeWorktrees worktrees{dir.path()};
+    PrLedger ledger;
+    CommandLog commands;
+    std::size_t width = 4;
+    std::size_t max_worktrees = 4;
+    std::atomic<int> arrived{0};      // members in `hold`
+    std::atomic<bool> release{false}; // lets every `hold` go
+
+    Rig() {
+        // Waits (bounded) until `release`, or until two members are in it: two runs at once
+        // without timing assumptions.
+        tools.add("hold", [this](const auto& c, const auto&) {
+            ++arrived;
+            for (int i = 0; i < 2000 && !release.load() && arrived.load() < 2; ++i) {
+                std::this_thread::sleep_for(5ms);
+            }
+            return ok(c, "held");
+        });
+        tools.add("read", [](const auto& c, const auto&) { return ok(c, "1: code"); }, true);
+        // Writes as RegistryToolbox's may_write lets them.
+        tools.add("edit", [this](const auto& c, const auto& ctx) {
+            auto path = ctx.cwd / std::string(c.args.at("path").as_string());
+            if (auto allowed = ownership.authorize(ctx.agent, path); !allowed) {
+                return lol::provider::ToolResult{c.id, allowed.error(), true};
+            }
+            return ok(c, "ok: 1 edits");
+        });
+        tools.add("bash", [](const auto& c, const auto&) { return ok(c, "exit=0 (1 ms)"); });
+        // A PR landed from the agent's own worktree: the ledger has its head (what the judge's
+        // recorder writes from a `pr_write` result).
+        tools.add("pr_write", [this](const auto& c, const auto& ctx) {
+            const auto number = static_cast<int>(c.args.at("number").as_int64());
+            PrEntry pr;
+            pr.number = number;
+            pr.base = "main";
+            pr.head_sha = shell.heads.at(ctx.cwd).substr(0, 12);
+            pr.state = "merged";
+            pr.gate_cmd = "bin/check";
+            pr.gate_exit = 0;
+            pr.ci = "green";
+            ledger.upsert(pr);
+            return ok(c, std::format("merged #{}", number));
+        });
+    }
+
+    std::shared_ptr<Hive> make(asio::any_io_executor ex) {
+        HiveSetup setup;
+        setup.width = width;
+        setup.max_worktrees = max_worktrees;
+        setup.brief_template = std::string(kSystem);
+        setup.plan_brief = "PLAN WELL";
+        return Hive::create(ex,
+                            HiveDeps{.model = provider,
+                                     .tools = tools,
+                                     .observer = observer,
+                                     .shell = shell,
+                                     .post = post,
+                                     .ownership = ownership,
+                                     .staff = staff,
+                                     .resolver = resolver,
+                                     .roles = roles,
+                                     .cwd = dir.path(),
+                                     .scratch_dir = dir.path() / "tmp/lol",
+                                     .commands = &commands,
+                                     .compactor = nullptr,
+                                     .read_only_tools = nullptr,
+                                     .worktrees = &worktrees,
+                                     .ledger = &ledger},
+                            setup);
+    }
+};
+
+template <typename Body>
+auto with_hive(Rig& rig, Body body, int threads = 4) {
+    return run_async(
+        [&](auto ex) {
+            return
+                [](auto ex2, Rig& r, Body b)
+                    -> asio::awaitable<typename decltype(b(std::shared_ptr<Hive>{}))::value_type> {
+                    auto hive = r.make(ex2);
+                    auto out = co_await b(hive);
+                    co_await hive->shutdown();
+                    co_return out;
+                }(ex, rig, body);
+        },
+        threads);
+}
+
+asio::awaitable<CallOutcome>
+task(const std::shared_ptr<Hive>& hive, boost::json::object args, std::string id = "t1") {
+    auto tool = hive->task_tool();
+    co_return co_await tool.run(call(std::move(id), "task", std::move(args)),
+                                CallContext{"main", {}});
+}
+
+std::string first_text(const lol::provider::Request& req) {
+    return text_of(req.messages.front());
+}
+
+std::string first_text(const Recorded& rec) {
+    return text_of(rec.messages.front());
+}
+
+} // namespace
+
+TEST_CASE("hive: two worktree workers land two PRs at once, each reported as its ledger line",
+          "[agent][hive][concurrency]") {
+    Rig rig;
+    rig.shell.heads[rig.dir.path() / ".claude/worktrees/auth"] = "aaaaaaaaaaaaaaaaaaaa";
+    rig.shell.heads[rig.dir.path() / ".claude/worktrees/billing"] = "bbbbbbbbbbbbbbbbbbbb";
+    rig.provider.respond([](const auto& req) -> FakeProvider::Reply {
+        const bool auth = first_text(req).contains("auth");
+        switch (req.messages.size()) {
+        case 1: // both in flight at once before either goes on
+            return calls({call("h", "hold", {})});
+        case 3:
+            return calls({call("e", "edit", {{"path", "src/a.cpp"}}),
+                          call("x", "edit", {{"path", "../../../src/main.cpp"}})});
+        case 5:
+            return calls({call("p", "pr_write", {{"number", auth ? 1 : 2}})});
+        default:
+            return say("Status: done (the PR merged)\nChanged: a long story main never needs");
+        }
+    });
+    auto reports =
+        with_hive(rig, [](std::shared_ptr<Hive> hive) -> asio::awaitable<std::vector<std::string>> {
+            auto tool = hive->task_tool();
+            auto ex = co_await asio::this_coro::executor;
+            using Op = decltype(asio::co_spawn(
+                ex, tool.run(call("", "task", {}), CallContext{}), asio::deferred));
+            std::vector<lol::provider::ToolCall> cs{
+                call("a", "task", {{"prompt", "land auth"}, {"worktree", "auth"}}),
+                call("b", "task", {{"prompt", "land billing"}, {"worktree", "billing"}})};
+            const CallContext ctx{"main", {}};
+            std::vector<Op> ops;
+            for (const auto& c : cs) {
+                ops.push_back(asio::co_spawn(ex, tool.run(c, ctx), asio::deferred));
+            }
+            auto group = co_await asio::experimental::make_parallel_group(std::move(ops))
+                             .async_wait(asio::experimental::wait_for_all(), asio::use_awaitable);
+            std::vector<std::string> v;
+            for (auto& o : std::get<2>(group)) {
+                v.push_back(o.result.content);
+            }
+            co_return v;
+        });
+    REQUIRE(reports.size() == 2);
+    INFO(reports[0] << "\n---\n" << reports[1]);
+    CHECK(reports[0].starts_with("agent worker:auth · "));
+    CHECK(reports[0].contains("PR #1 merged base=main head=aaaaaaa"));
+    CHECK(reports[1].starts_with("agent worker:billing · "));
+    CHECK(reports[1].contains("PR #2 merged base=main head=bbbbbbb"));
+    for (const auto& r : reports) {
+        CHECK(r.contains("Status: done (the PR merged)"));
+        CHECK_FALSE(r.contains("a long story"));   // the ledger line, not the story
+        CHECK_FALSE(r.contains("was not needed")); // two branches live at once: what it is for
+    }
+    std::ranges::sort(rig.worktrees.opened);
+    CHECK(rig.worktrees.opened == std::vector<std::string>{"auth", "billing"});
+
+    std::map<std::string, Recorded> first_of;
+    for (const auto& r : rig.provider.requests()) {
+        first_of.try_emplace(first_text(r), r);
+    }
+    const auto& worker = first_of.at("land auth");
+    CHECK(worker.model == "worker-a");
+    CHECK_FALSE(std::ranges::contains(worker.tools, "task")); // only main spawns
+    CHECK(worker.system.contains("WT=.claude/worktrees/auth (branch lol/auth)"));
+    CHECK(worker.system.contains("FILES=every file of your worktree"));
+    // Its claim is its worktree: inside it wrote, outside it was refused.
+    CHECK(rig.ownership.last_writer(rig.dir.path() / ".claude/worktrees/auth/src/a.cpp") ==
+          "worker:auth");
+    CHECK(rig.ownership.last_writer(rig.dir.path() / ".claude/worktrees/billing/src/a.cpp") ==
+          "worker:billing");
+    CHECK_FALSE(rig.ownership.last_writer(rig.dir.path() / "src/main.cpp"));
+    CHECK(rig.ownership.roster("main") == "none"); // every claim released
+}
+
+namespace {
+
+struct SpawnsAndWorktrees {
+    CallOutcome spawned;
+    CallOutcome reader;
+    CallOutcome over_cap;
+    CallOutcome alone;
+};
+
+asio::awaitable<SpawnsAndWorktrees> spawns_and_worktrees(std::shared_ptr<Hive> hive, Rig& rig) {
+    SpawnsAndWorktrees o;
+    o.spawned = co_await task(hive, {{"prompt", "spawn one"}}, "a");
+    o.reader = co_await task(hive, {{"role", "explore"}, {"prompt", "x"}, {"worktree", "w"}}, "b");
+    // One worktree live (held in `hold`): a second one is past the cap of 1.
+    (void)co_await task(hive, {{"prompt", "busy"}, {"worktree", "one"}, {"background", true}}, "c");
+    asio::steady_timer timer(co_await asio::this_coro::executor);
+    for (int i = 0; i < 1000 && rig.arrived.load() == 0; ++i) {
+        timer.expires_after(2ms);
+        co_await timer.async_wait(asio::use_awaitable);
+    }
+    o.over_cap = co_await task(hive, {{"prompt", "more"}, {"worktree", "two"}}, "d");
+    rig.release = true;
+    // Alone: no other branch in flight while it ran.
+    for (int i = 0; i < 1000 && hive->running() > 0; ++i) {
+        timer.expires_after(2ms);
+        co_await timer.async_wait(asio::use_awaitable);
+    }
+    o.alone = co_await task(hive, {{"prompt", "solo"}, {"worktree", "solo"}}, "e");
+    co_return o;
+}
+
+// Two worktree workers, then a merge of the PR the second is stacked on; main's mail after it.
+asio::awaitable<std::vector<Mail>> merge_under(std::shared_ptr<Hive> hive,
+                                               std::shared_ptr<Mailbox> main_box) {
+    (void)co_await task(hive, {{"prompt", "base"}, {"worktree", "base"}});
+    (void)co_await task(hive, {{"prompt", "top"}, {"worktree", "top"}}, "t2");
+    PrEntry pr;
+    pr.number = 7;
+    pr.base = "main";
+    pr.head_sha = "abc1234";
+    pr.state = "merged";
+    hive->merged(pr);
+    std::vector<Mail> got;
+    asio::steady_timer timer(co_await asio::this_coro::executor);
+    for (int i = 0; i < 500 && got.empty(); ++i) {
+        for (auto& m : main_box->drain()) {
+            got.push_back(std::move(m));
+        }
+        timer.expires_after(5ms);
+        co_await timer.async_wait(asio::use_awaitable);
+    }
+    co_return got;
+}
+
+} // namespace
+
+TEST_CASE("hive: only main spawns; a worktree is for a worker, capped, and said when unneeded",
+          "[agent][hive][concurrency]") {
+    Rig rig;
+    rig.max_worktrees = 1;
+    rig.provider.respond([](const auto& req) -> FakeProvider::Reply {
+        const auto task = first_text(req);
+        if (req.messages.size() == 1 && task == "spawn one") {
+            return calls({call("t", "task", {{"prompt", "help me"}})});
+        }
+        if (req.messages.size() == 1 && task == "busy") {
+            return calls({call("h", "hold", {})});
+        }
+        return say("Status: done");
+    });
+    const auto out = with_hive(rig, [&rig](std::shared_ptr<Hive> hive) {
+        return spawns_and_worktrees(std::move(hive), rig);
+    });
+    // The worker's own `task` was answered with the next step.
+    std::string asked;
+    for (const auto& r : rig.provider.requests()) {
+        if (first_text(r) == "spawn one" && r.messages.size() == 3) {
+            asked = all_text(r.messages);
+        }
+    }
+    CHECK(asked.contains("only main spawns agents: ask main for one with send {\"to\": \"main\""));
+    CHECK_FALSE(out.spawned.result.is_error);
+    CHECK(out.reader.result.is_error);
+    CHECK(out.reader.result.content.contains("role explore is read-only: a worktree is for a "
+                                             "worker that lands its PR there"));
+    CHECK(out.over_cap.result.is_error);
+    CHECK(out.over_cap.result.content.starts_with(
+        "1 worktrees are live (one), the cap: each costs a full build dir and a cold build"));
+    CHECK_FALSE(out.alone.result.is_error);
+    CHECK(out.alone.result.content.contains("no other branch was in flight while worker:solo ran, "
+                                            "so its worktree was not needed"));
+}
+
+TEST_CASE("hive: a merged PR merges its base into the worktrees built on it and tells them",
+          "[agent][hive][concurrency]") {
+    Rig rig;
+    auto main_box = rig.post.join("main");
+    rig.provider.respond([](const auto&) { return FakeProvider::Reply(say("Status: done")); });
+    const auto mail = with_hive(rig, [main_box](std::shared_ptr<Hive> hive) {
+        return merge_under(std::move(hive), main_box);
+    });
+    std::ranges::sort(rig.worktrees.restacked);
+    CHECK(rig.worktrees.restacked ==
+          std::vector<std::string>{"base onto main after abc1234", "top onto main after abc1234"});
+    // Its worker has finished: main hears it, for the follow-up that pushes.
+    REQUIRE(mail.size() == 1);
+    CHECK(mail[0].from == "lol");
+    CHECK(mail[0].text ==
+          "worker:top: #7 merged into main: your branch has main merged in; push it");
+}
+
+TEST_CASE("hive: a change in another agent's claim is theirs only when their edit made it",
+          "[agent][hive]") {
+    Rig rig;
+    FakeShell shell;
+    // Both a.cpp (written by worker:lib's edit tool) and b.cpp (by nobody's edit) changed.
+    shell.on("git rev-parse --show-toplevel", 0, rig.dir.path().string() + "\n");
+    REQUIRE(rig.ownership.claim("worker:lib", {"lib/**"}));
+    rig.provider.respond([&](const auto& req) -> FakeProvider::Reply {
+        if (req.messages.size() == 1) {
+            if (!rig.ownership.authorize("worker:lib", rig.dir.path() / "lib/a.cpp")) {
+                return std::unexpected(fake_error(0, "worker:lib may not write lib/a.cpp"));
+            }
+            std::vector<std::string> fields;
+            for (int i = 0; i < 30; ++i) {
+                fields.push_back(std::format("?? out/f{:02}.txt", i));
+            }
+            fields.emplace_back(" M lib/a.cpp");
+            fields.emplace_back(" M lib/b.cpp");
+            std::string z;
+            for (const auto& f : fields) {
+                z += f;
+                z += '\0';
+            }
+            shell.on("git status --porcelain", 0, z);
+            return calls({call("b", "bash", {{"command", "make fmt"}})});
+        }
+        return say("Status: done");
+    });
+    shell.on("git status --porcelain", 0, "");
+    const auto out = run_async(
+        [&](auto ex) {
+            return [](auto ex2, Rig& r, FakeShell& sh) -> asio::awaitable<std::string> {
+                HiveSetup setup;
+                setup.width = 2;
+                setup.brief_template = std::string(kSystem);
+                auto hive = Hive::create(ex2,
+                                         HiveDeps{.model = r.provider,
+                                                  .tools = r.tools,
+                                                  .observer = r.observer,
+                                                  .shell = sh,
+                                                  .post = r.post,
+                                                  .ownership = r.ownership,
+                                                  .staff = r.staff,
+                                                  .resolver = r.resolver,
+                                                  .roles = r.roles,
+                                                  .cwd = r.dir.path(),
+                                                  .scratch_dir = r.dir.path() / "tmp/lol"},
+                                         setup);
+                auto o = co_await task(
+                    hive, {{"prompt", "format"}, {"files_owned", boost::json::array{"src/**"}}});
+                co_await hive->shutdown();
+                co_return o.result.content;
+            }(ex, rig, shell);
+        },
+        2);
+    INFO(out);
+    CHECK(rig.ownership.last_writer(rig.dir.path() / "lib/a.cpp") == "worker:lib");
+    // Its command did lib/b.cpp: reported as its own.
+    CHECK(out.contains("files changed outside worker:src's set while it ran, not by another "
+                       "agent's edit: lib/b.cpp, out/f00.txt"));
+    CHECK_FALSE(out.contains("lib/a.cpp")); // worker:lib's edit: left out
+    CHECK(out.contains(" and 11 more"));    // 31 paths: 20 named
+}
+
+TEST_CASE("hive: a claimed pass with no run of its own behind it is not accepted",
+          "[agent][hive]") {
+    Rig rig;
+    rig.provider.respond([&](const auto& req) -> FakeProvider::Reply {
+        const auto task = first_text(req);
+        if (req.messages.size() == 1) {
+            rig.commands.record(CommandRecord{
+                .agent = "worker:" + task, .command = "ctest -R net", .exit_code = 0});
+            rig.commands.record(
+                CommandRecord{.agent = "worker:" + task, .command = "ctest -R ui", .exit_code = 8});
+        }
+        return say("Status: done\nChanged: x\nRan:        ctest -R net → pass\n"
+                   "            ctest -R ui → pass; bun test → ok\n"
+                   "            make lint → failed (pre-existing)\nNot done:   none");
+    });
+    const auto out = with_hive(rig, [](std::shared_ptr<Hive> hive) -> asio::awaitable<std::string> {
+        co_return (
+            co_await task(hive, {{"prompt", "net"}, {"files_owned", boost::json::array{"net/**"}}}))
+            .result.content;
+    });
+    INFO(out);
+    CHECK(out.contains("lol: worker:net reports these passed, but no run of them by worker:net "
+                       "exited 0 in this session, so they are not accepted: `ctest -R ui`, "
+                       "`bun test`"));
+    CHECK_FALSE(out.contains("`ctest -R net`"));
+    CHECK_FALSE(out.contains("`make lint`"));
+}
+
+TEST_CASE("hive: read-only agents are named by their topic; a planner never opens a PR",
+          "[agent][hive]") {
+    Rig rig;
+    rig.tools.add("pr_write", [](const auto& c, const auto&) { return ok(c, "merged"); });
+    rig.provider.respond([](const auto&) { return FakeProvider::Reply(say("Status: done")); });
+    const auto names =
+        with_hive(rig, [](std::shared_ptr<Hive> hive) -> asio::awaitable<std::vector<std::string>> {
+            std::vector<std::string> v;
+            for (const auto& args : std::vector<boost::json::object>{
+                     {{"role", "explore"}, {"prompt", "Find where the auth tokens are refreshed"}},
+                     {{"role", "explore"}, {"prompt", "map src/net/** for leaks"}},
+                     {{"role", "review"}, {"prompt", "x"}, {"topic", "billing"}},
+                     {{"role", "explore"}, {"prompt", "Find where auth fails"}},
+                     {{"role", "plan"}, {"prompt", "plan it"}}}) {
+                auto r = co_await task(hive, args);
+                v.push_back(r.result.content.substr(6, r.result.content.find(" · ") - 6));
+            }
+            co_return v;
+        });
+    CHECK(names == std::vector<std::string>{"explore:auth",
+                                            "explore:src/net",
+                                            "review:billing",
+                                            "explore:auth:1",
+                                            "plan:docs/plans"});
+    const auto reqs = rig.provider.requests();
+    REQUIRE(reqs.size() == 5);
+    CHECK_FALSE(std::ranges::contains(reqs[4].tools, "pr_write"));
+    CHECK(std::ranges::contains(reqs[4].tools, "edit")); // its plan files; ownership bounds where
+}
+
+namespace {
+
+// A model whose every answer is 64 KiB, recording nothing: what grows is the hive's.
+class Bulky final : public Model {
+public:
+    asio::awaitable<std::expected<lol::provider::Message, lol::provider::Error>>
+    stream(const lol::provider::Request& req, lol::provider::EventSink& /*sink*/) override {
+        ++calls;
+        if (req.messages.size() > 1) {
+            co_return say(std::format("Status: done, back with {} messages", req.messages.size()));
+        }
+        co_return say("Status: done\n" + std::string(std::size_t{64} * 1024, 'x'));
+    }
+
+    std::atomic<int> calls{0};
+};
+
+struct Quiet final : Observer {};
+
+std::size_t rss_bytes() {
+    std::ifstream statm("/proc/self/statm");
+    std::size_t pages = 0;
+    std::size_t resident = 0;
+    statm >> pages >> resident;
+    return resident * static_cast<std::size_t>(::sysconf(_SC_PAGESIZE));
+}
+
+} // namespace
+
+TEST_CASE("hive: RSS stays flat over 200 finished members; an evicted one comes back whole",
+          "[agent][hive][slow]") {
+    Rig rig;
+    Bulky model;
+    Quiet quiet;
+
+    struct Out {
+        std::size_t after_warmup = 0;
+        std::size_t after_all = 0;
+        std::size_t resident = 0;
+        std::string follow_up;
+    };
+
+    const auto out = run_async([&](auto ex) {
+        return [](auto ex2, Rig& r, Bulky& m, Quiet& q) -> asio::awaitable<Out> {
+            HiveSetup setup;
+            setup.width = 2;
+            setup.brief_template = std::string(kSystem);
+            auto hive = Hive::create(ex2,
+                                     HiveDeps{.model = m,
+                                              .tools = r.tools,
+                                              .observer = q,
+                                              .shell = r.shell,
+                                              .post = r.post,
+                                              .ownership = r.ownership,
+                                              .staff = r.staff,
+                                              .resolver = r.resolver,
+                                              .roles = r.roles,
+                                              .cwd = r.dir.path(),
+                                              .scratch_dir = r.dir.path() / "tmp/lol"},
+                                     setup);
+            Out o;
+            for (int i = 0; i < 200; ++i) {
+                (void)co_await task(hive,
+                                    {{"role", "explore"},
+                                     {"prompt", std::format("probe{}", i)},
+                                     {"topic", std::format("t{}", i)}},
+                                    std::format("t{}", i));
+                if (i == 19) {
+                    o.after_warmup = rss_bytes();
+                }
+            }
+            o.after_all = rss_bytes();
+            o.resident = hive->resident();
+            o.follow_up =
+                (co_await task(hive, {{"id", "explore:t3"}, {"prompt", "and again"}}, "f"))
+                    .result.content;
+            co_await hive->shutdown();
+            co_return o;
+        }(ex, rig, model, quiet);
+    });
+    CHECK(out.resident == kWarmMembers);
+    INFO("RSS after 20: " << out.after_warmup << ", after 200: " << out.after_all);
+    // Kept in memory, 180 more 64 KiB histories would be > 11 MiB. (A sanitizer's quarantine
+    // holds freed memory on purpose: there only the resident count proves it.)
+    if (!lol::test::sanitized()) {
+        CHECK(out.after_all < out.after_warmup + std::size_t{4} * 1024 * 1024);
+    }
+    // Its history came back from disk: the brief, its 64 KiB answer, and the follow-up.
+    CHECK(out.follow_up.ends_with("back with 3 messages"));
+    // Its saved history went with the reload.
+    for (const auto& e : fs::directory_iterator(rig.dir.path() / "tmp/lol/agents")) {
+        CHECK_FALSE(e.path().filename().string().starts_with("explore_t3-"));
+    }
+}
+
+TEST_CASE("hive: the width and the worktree cap follow the machine within bounds",
+          "[agent][hive]") {
+    CHECK(max_worktrees(0) == 2);
+    CHECK(max_worktrees(3) == 3);
+    CHECK(max_worktrees(9) == 4);
+    CHECK(machine_width(2, 1) == 6);
+    CHECK(machine_width(8, 1) == 6);
+    CHECK(machine_width(16, 2) == 12);
+    CHECK(machine_width(64, 8) == 32);
+    CHECK(machine_width(0, -1) == 6);
+}
+
+TEST_CASE("hive: members finish, are evicted and come back in parallel, each whole",
+          "[agent][hive][concurrency]") {
+    Rig rig;
+    Bulky model;
+    Quiet quiet;
+    constexpr int kMembers = 10;
+    // The app's blocking pool writes and reads the histories; without one they run inline.
+    asio::thread_pool pool{2};
+    asio::any_io_executor blocking;
+    SECTION("on the blocking pool") {
+        blocking = pool.get_executor();
+    }
+    SECTION("inline") {
+    }
+    const auto out = run_async(
+        [&](auto ex) {
+            return [](auto ex2, Rig& r, Bulky& m, Quiet& q, asio::any_io_executor b)
+                       -> asio::awaitable<std::pair<std::vector<std::string>, std::size_t>> {
+                HiveSetup setup;
+                setup.width = 4;
+                setup.brief_template = std::string(kSystem);
+                auto hive = Hive::create(ex2,
+                                         HiveDeps{.model = m,
+                                                  .tools = r.tools,
+                                                  .observer = q,
+                                                  .shell = r.shell,
+                                                  .post = r.post,
+                                                  .ownership = r.ownership,
+                                                  .staff = r.staff,
+                                                  .resolver = r.resolver,
+                                                  .roles = r.roles,
+                                                  .cwd = r.dir.path(),
+                                                  .scratch_dir = r.dir.path() / "tmp/lol",
+                                                  .blocking = std::move(b)},
+                                         setup);
+                auto tool = hive->task_tool();
+                const CallContext ctx{"main", {}};
+                using Op = decltype(asio::co_spawn(
+                    ex2, tool.run(call("", "task", {}), CallContext{}), asio::deferred));
+                // Both waves at once: spawns finishing (and evicting) beside follow-ups
+                // reloading.
+                std::vector<lol::provider::ToolCall> first;
+                for (int i = 0; i < kMembers; ++i) {
+                    first.push_back(call(std::format("a{}", i),
+                                         "task",
+                                         {{"role", "explore"},
+                                          {"prompt", "probe"},
+                                          {"topic", std::format("p{}", i)}}));
+                }
+                std::vector<Op> ops;
+                for (const auto& c : first) {
+                    ops.push_back(asio::co_spawn(ex2, tool.run(c, ctx), asio::deferred));
+                }
+                (void)co_await asio::experimental::make_parallel_group(std::move(ops))
+                    .async_wait(asio::experimental::wait_for_all(), asio::use_awaitable);
+                std::vector<lol::provider::ToolCall> again;
+                for (int i = 0; i < kMembers; ++i) {
+                    again.push_back(
+                        call(std::format("b{}", i),
+                             "task",
+                             {{"id", std::format("explore:p{}", i)}, {"prompt", "more"}}));
+                }
+                std::vector<Op> follow;
+                for (const auto& c : again) {
+                    follow.push_back(asio::co_spawn(ex2, tool.run(c, ctx), asio::deferred));
+                }
+                auto group =
+                    co_await asio::experimental::make_parallel_group(std::move(follow))
+                        .async_wait(asio::experimental::wait_for_all(), asio::use_awaitable);
+                std::vector<std::string> v;
+                for (auto& o : std::get<2>(group)) {
+                    v.push_back(o.result.content);
+                }
+                const auto resident = hive->resident();
+                co_await hive->shutdown();
+                co_return std::pair{std::move(v), resident};
+            }(ex, rig, model, quiet, blocking);
+        },
+        4);
+    pool.join();
+    REQUIRE(out.first.size() == kMembers);
+    for (const auto& r : out.first) {
+        INFO(r);
+        CHECK(r.ends_with("back with 3 messages")); // its 64 KiB answer came back with it
+    }
+    CHECK(out.second == kWarmMembers);
+}
+
+namespace {
+
+// Four `task {worktree}` at once, each spawned in parallel, against the cap.
+asio::awaitable<std::vector<CallOutcome>> four_at_once(std::shared_ptr<Hive> hive) {
+    auto ex = co_await asio::this_coro::executor;
+    std::vector<std::future<CallOutcome>> runs;
+    for (const auto* name : {"w1", "w2", "w3", "w4"}) {
+        runs.push_back(asio::co_spawn(
+            ex,
+            task(hive, {{"prompt", "busy"}, {"worktree", name}, {"background", true}}, name),
+            asio::use_future));
+    }
+    std::vector<CallOutcome> out;
+    asio::steady_timer timer(ex);
+    for (auto& r : runs) {
+        while (r.wait_for(0ms) != std::future_status::ready) {
+            timer.expires_after(2ms);
+            co_await timer.async_wait(asio::use_awaitable);
+        }
+        out.push_back(r.get());
+    }
+    co_return out;
+}
+
+} // namespace
+
+TEST_CASE("hive: parallel worktree spawns never pass the cap together",
+          "[agent][hive][concurrency]") {
+    Rig rig;
+    rig.max_worktrees = 2;
+    rig.worktrees.open_delay = 30ms;
+    rig.provider.respond([](const auto& req) -> FakeProvider::Reply {
+        if (req.messages.size() == 1) {
+            return calls({call("h", "hold", {})});
+        }
+        return say("Status: done");
+    });
+    const auto out = with_hive(rig, [&rig](std::shared_ptr<Hive> hive) {
+        return [](std::shared_ptr<Hive> h, Rig& r) -> asio::awaitable<std::vector<CallOutcome>> {
+            auto got = co_await four_at_once(h);
+            r.release = true;
+            co_return got;
+        }(std::move(hive), rig);
+    });
+    REQUIRE(out.size() == 4);
+    const auto refused = std::ranges::count_if(out, [](const CallOutcome& o) {
+        return o.result.is_error && o.result.content.contains("the cap");
+    });
+    CHECK(refused == 2);
+    CHECK(rig.worktrees.opened.size() == 2);
+}
+
+namespace {
+
+asio::awaitable<int> merge_then_stop(std::shared_ptr<Hive> hive) {
+    (void)co_await task(hive, {{"prompt", "top"}, {"worktree", "top"}});
+    PrEntry pr;
+    pr.number = 9;
+    pr.base = "main";
+    pr.head_sha = "abc1234";
+    hive->merged(pr);
+    co_return 0;
+}
+
+// One worker still in `hold` when the PR under it merges.
+asio::awaitable<std::string> merge_while_busy(std::shared_ptr<Hive> hive, Rig& rig) {
+    auto started =
+        co_await task(hive, {{"prompt", "busy"}, {"worktree", "top"}, {"background", true}});
+    asio::steady_timer timer(co_await asio::this_coro::executor);
+    for (int i = 0; i < 1000 && rig.arrived.load() == 0; ++i) {
+        timer.expires_after(2ms);
+        co_await timer.async_wait(asio::use_awaitable);
+    }
+    PrEntry pr;
+    pr.number = 8;
+    pr.base = "main";
+    pr.head_sha = "abc1234";
+    hive->merged(pr);
+    for (int i = 0; i < 50; ++i) { // the restack job's turn on the executor
+        timer.expires_after(2ms);
+        co_await timer.async_wait(asio::use_awaitable);
+    }
+    rig.release = true;
+    for (int i = 0; i < 1000 && hive->running() > 0; ++i) { // its next step reads the mail
+        timer.expires_after(2ms);
+        co_await timer.async_wait(asio::use_awaitable);
+    }
+    co_return started.result.content;
+}
+
+} // namespace
+
+TEST_CASE("hive: a restack that throws still lets the hive shut down, and says why",
+          "[agent][hive][concurrency]") {
+    Rig rig;
+    rig.worktrees.restack_throws = true;
+    rig.provider.respond([](const auto&) { return FakeProvider::Reply(say("Status: done")); });
+    // Hangs here (shutdown waits for the job) before the fix.
+    (void)with_hive(rig,
+                    [](std::shared_ptr<Hive> hive) { return merge_then_stop(std::move(hive)); });
+    CHECK(std::ranges::any_of(rig.observer.notices, [](const std::string& n) {
+        return n == "#9 merged; following it in the worktrees failed: git vanished";
+    }));
+}
+
+TEST_CASE("hive: a busy worker is told to merge the base, never merged under",
+          "[agent][hive][concurrency]") {
+    Rig rig;
+    auto main_box = rig.post.join("main");
+    rig.provider.respond([](const auto& req) -> FakeProvider::Reply {
+        if (req.messages.size() == 1) {
+            return calls({call("h", "hold", {})});
+        }
+        return say("Status: done");
+    });
+    const auto started = with_hive(
+        rig, [&rig](std::shared_ptr<Hive> hive) { return merge_while_busy(std::move(hive), rig); });
+    CHECK(started.starts_with("started agent worker:top in the background"));
+    CHECK(rig.worktrees.restacked.empty());
+    bool told = false;
+    for (const auto& r : rig.provider.requests()) {
+        told =
+            told ||
+            all_text(r.messages)
+                .contains("#8 merged into main: if your branch is built on it, merge origin/main "
+                          "into it at a clean point (all committed), then push");
+    }
+    CHECK(told);
+}

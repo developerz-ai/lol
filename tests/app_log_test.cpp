@@ -1,6 +1,7 @@
 #include "lol/app/log.hpp"
 #include "lol/config/scrub.hpp"
 
+#include "support/process_state.hpp"
 #include "support/temp_dir.hpp"
 #include <fcntl.h>
 #include <sys/file.h>
@@ -20,9 +21,11 @@
 #include <format>
 #include <fstream>
 #include <iterator>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -309,26 +312,23 @@ TEST_CASE("log: a full disk loses lines, never stderr; the next line that fits s
     applog::info("before");
 
     // Files may not grow past a few bytes into the next line: what a disk filling up looks like.
-    (void)::signal(SIGXFSZ, SIG_IGN); // ctest runs each case in its own process
-    rlimit old{};
-    REQUIRE(::getrlimit(RLIMIT_FSIZE, &old) == 0);
-    const int saved = ::dup(STDERR_FILENO);
+    // Each change to the process is a guard: a shard runs many cases in this process, and a
+    // failed REQUIRE must not leave stderr in a file or the next case's writes capped.
     const auto captured = (dir / "stderr").string();
-    REQUIRE(std::freopen(captured.c_str(), "w", stderr) != nullptr);
-    rlimit full = old;
-    full.rlim_cur = fs::file_size(dir / "lol.log") + 10;
-    REQUIRE(::setrlimit(RLIMIT_FSIZE, &full) == 0);
-    applog::info("lost one");
-    applog::info("lost two");
-    // Room for one short line, not for the note about the lost ones: the line wins.
-    full.rlim_cur = fs::file_size(dir / "lol.log") + 60;
-    REQUIRE(::setrlimit(RLIMIT_FSIZE, &full) == 0);
-    applog::info("fits");
-    REQUIRE(::setrlimit(RLIMIT_FSIZE, &old) == 0);
-    applog::info("after");
-    (void)std::fflush(stderr);
-    (void)::dup2(saved, STDERR_FILENO);
-    (void)::close(saved);
+    {
+        const lol::test::ScopedSignal no_sigxfsz(SIGXFSZ, SIG_IGN);
+        const lol::test::ScopedStderr into_file(captured);
+        std::optional<lol::test::ScopedRlimit> fsize(
+            std::in_place, RLIMIT_FSIZE, fs::file_size(dir / "lol.log") + 10);
+        REQUIRE((no_sigxfsz.ok() && into_file.ok() && fsize->ok()));
+        applog::info("lost one");
+        applog::info("lost two");
+        // Room for one short line, not for the note about the lost ones: the line wins.
+        REQUIRE(fsize->set(fs::file_size(dir / "lol.log") + 60));
+        applog::info("fits");
+        fsize.reset();
+        applog::info("after");
+    }
 
     CHECK(slurp(captured).empty());
     const auto lines = lines_of(dir / "lol.log");

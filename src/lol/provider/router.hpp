@@ -1,9 +1,10 @@
 #pragma once
 
-// One role's model list (e.g. worker: [glm-5.4 on zai, glm-5.4 on openrouter]) behind one call.
-// Contracts § 2 Retry: 429/500/502/503/504/529 and connect errors → backoff 1 s, 2 s, 4 s, 8 s
-// (retry-after honoured), only before the first byte of output; then the next model in the
-// list; then the error. Never across profiles: a work key never spends a personal account.
+// One model ref and its fallbacks (e.g. [zai/glm-5.4, openrouter/z-ai/glm-5.4], decision 016)
+// behind one call. Contracts § 2 Retry: 408, 429, every 5xx but 501 and 505, and connect errors →
+// backoff 1 s, 2 s, 4 s, 8 s (retry-after honoured), only before the first byte of output; then
+// the next model in the list (also after 401, 403, 404 and 402); then the error. Never across
+// profiles: a work key never spends a personal account.
 // Out of fuel everywhere → park until the earliest reset, then start over (docs/idea/02 § Fuel).
 
 #include "lol/provider/catalog.hpp"
@@ -28,6 +29,9 @@ namespace lol::provider {
 struct Target {
     Provider* provider = nullptr;
     std::string model{};
+    // Takes a reasoning request. False: the request's reasoning is dropped for this target, so a
+    // fallback that cannot reason gets no parameter it would refuse with a 400.
+    bool reasons = true;
 };
 
 struct UsageRecord {
@@ -87,7 +91,8 @@ public:
 
     [[nodiscard]] const std::vector<Target>& targets() const { return targets_; }
 
-    // `request.model` is replaced by each target's model in turn.
+    // `request.model` is replaced by each target's model in turn, and its reasoning is sent only
+    // to a target that reasons.
     [[nodiscard]] boost::asio::awaitable<std::expected<Message, Error>> stream(Request request,
                                                                                EventSink& sink);
 

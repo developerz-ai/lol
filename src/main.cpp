@@ -32,8 +32,8 @@ constexpr int kClosedPipe = 128 + SIGPIPE;
 
 int run(const lol::cli::Command& command, const std::filesystem::path& cwd) {
     return std::visit(Overloaded{
-                          [](const lol::cli::Help&) {
-                              std::print("{}", lol::cli::help_text());
+                          [](const lol::cli::Help& h) {
+                              std::print("{}", lol::cli::help_text(h.topic));
                               return 0;
                           },
                           [](const lol::cli::Version&) {

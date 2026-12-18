@@ -2,7 +2,23 @@ cmake_minimum_required(VERSION 3.28)
 
 include(cmake/vcpkg_installed.cmake) # before project(): the vcpkg toolchain reads it there
 
-project(lol VERSION 0.1.0 DESCRIPTION "the coding agent CLI for busy devs" LANGUAGES CXX)
+# The version is the last release tag's, so a dev build says what it was built after
+# (`<tag>-dev`); a release passes its own with -DLOL_VERSION_STRING. 0.0.0 without tags (a shallow
+# CI checkout, a source archive). The "version-semver" in vcpkg.json is not read by anything.
+execute_process(
+  COMMAND git describe --tags --abbrev=0 --match "v[0-9]*.[0-9]*.[0-9]*"
+  WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+  OUTPUT_VARIABLE lol_last_tag OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET
+  RESULT_VARIABLE lol_describe)
+if(lol_describe EQUAL 0 AND lol_last_tag MATCHES "^v(([0-9]+\\.[0-9]+\\.[0-9]+).*)$")
+  set(lol_tag_version "${CMAKE_MATCH_1}")
+  set(lol_project_version "${CMAKE_MATCH_2}")
+else()
+  set(lol_tag_version "0.0.0")
+  set(lol_project_version "0.0.0")
+endif()
+
+project(lol VERSION ${lol_project_version} DESCRIPTION "the coding agent CLI for busy devs" LANGUAGES CXX)
 
 # Sources and tests are globbed: a slice adds src/lol/<module>/*.cpp or tests/<name>_test.cpp and
 # never edits this file. Dependencies come only from the vcpkg manifest (vcpkg.json).
@@ -15,7 +31,7 @@ option(LOL_SPLIT_DWARF "Debug info in .dwo files beside the objects (Debug)" OFF
 option(LOL_FULLY_STATIC "Fully static binary (musl/Alpine only)" OFF)
 option(LOL_PCH "Precompile heavy third-party headers (cmake/pch.cmake; measured, off by default)" OFF)
 set(LOL_SANITIZE "" CACHE STRING "Sanitizers, e.g. address,undefined or thread")
-set(LOL_VERSION_STRING "${PROJECT_VERSION}-dev" CACHE STRING "Version baked into the binary (CI passes the tag)")
+set(LOL_VERSION_STRING "${lol_tag_version}-dev" CACHE STRING "Version baked into the binary (CI passes the tag)")
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

@@ -5,6 +5,7 @@
 #include "lol/guards/guards.hpp"
 #include "lol/tools/builtin.hpp"
 #include "lol/tools/heavy.hpp"
+#include "lol/tools/process.hpp"
 #include "lol/tools/services.hpp"
 #include "lol/tools/state.hpp"
 #include "lol/tools/tasks.hpp"
@@ -15,28 +16,245 @@
 
 #include <algorithm>
 #include <format>
+#include <initializer_list>
+#include <memory>
+#include <span>
 #include <utility>
+#include <vector>
 
 namespace lol::tools {
 
 namespace asio = boost::asio;
 using std::chrono::milliseconds;
 
-bool is_heavy(std::string_view command, std::span<const std::string> gate_commands) {
-    static const boost::regex kPattern(
-        R"(\b(test|check|verify|build|tsc|typecheck|cargo (test|build)|ctest|pytest|rspec|jest|vitest|go test|make)\b)");
-    if (boost::regex_search(command.begin(), command.end(), kPattern)) {
-        return true;
+namespace {
+
+using Words = std::vector<std::string>;
+
+std::string_view base_of(std::string_view w) {
+    const auto slash = w.rfind('/');
+    return slash == std::string_view::npos ? w : w.substr(slash + 1);
+}
+
+bool one_of(std::string_view w, std::initializer_list<std::string_view> set) {
+    return std::ranges::find(set, w) != set.end();
+}
+
+// Past the launchers in front of the program that runs: `timeout 5m`, `nice -n 5`,
+// `heavy --label x`, `npx`, `uv run`, `bundle exec`, `python -m` and the like.
+std::size_t program_index(const Words& w) {
+    std::size_t i = 0;
+    while (i < w.size()) {
+        const auto b = base_of(w[i]);
+        if (one_of(b,
+                   {"timeout",
+                    "nice",
+                    "ionice",
+                    "heavy",
+                    "npx",
+                    "bunx",
+                    "pnpx",
+                    "stdbuf",
+                    "env",
+                    "xargs",
+                    "chronic"})) {
+            for (++i; i < w.size() && w[i].starts_with('-'); ++i) {
+                if (one_of(w[i],
+                           {"-n",
+                            "-s",
+                            "-k",
+                            "-c",
+                            "-o",
+                            "-e",
+                            "-I",
+                            "--label",
+                            "--signal",
+                            "--kill-after",
+                            "--adjustment"})) {
+                    ++i; // the option's value
+                }
+            }
+            if (b == "timeout" && i < w.size()) {
+                ++i; // the duration
+            }
+            continue;
+        }
+        if (i + 1 < w.size() &&
+            ((one_of(b, {"uv", "poetry", "pipenv", "pdm", "hatch", "rye"}) && w[i + 1] == "run") ||
+             (b == "bundle" && w[i + 1] == "exec") ||
+             (b.starts_with("python") && w[i + 1] == "-m"))) {
+            i += 2;
+            continue;
+        }
+        break;
     }
-    return std::ranges::any_of(gate_commands, [command](const std::string& gate) {
-        return !gate.empty() && command.find(gate) != std::string_view::npos;
-    });
+    return i;
+}
+
+// The first word after `from` that is not an option.
+std::string_view operand(const Words& w, std::size_t from) {
+    for (auto i = from; i < w.size(); ++i) {
+        if (!w[i].starts_with('-')) {
+            return w[i];
+        }
+    }
+    return {};
+}
+
+// A program or script named for a suite: bin/check, run_tests.sh, build.sh, `npm run typecheck`.
+bool suite_name(std::string_view name) {
+    static const boost::regex kWord(
+        R"((^|[-_./:])(test|tests|spec|check|verify|build|typecheck|tsc)([-_./:]|$))");
+    return boost::regex_search(name.begin(), name.end(), kWord);
+}
+
+bool names_tests(std::string_view name) {
+    return name.find("test") != std::string_view::npos ||
+           name.find("spec") != std::string_view::npos;
+}
+
+// A test run aimed at one file, one filter or one named test is small; the whole suite is heavy.
+Weight test_run(const Words& w, std::size_t args_from) {
+    std::size_t targets = 0;
+    for (auto i = args_from; i < w.size(); ++i) {
+        const std::string_view a = w[i];
+        if (one_of(a,
+                   {"-k",
+                    "-R",
+                    "-run",
+                    "--run",
+                    "-t",
+                    "--filter",
+                    "--testNamePattern",
+                    "--test",
+                    "-E",
+                    "--grep",
+                    "-g"})) {
+            return Weight::small;
+        }
+        if (a.find_first_of("<>") != std::string_view::npos) {
+            if (a.ends_with('>') || a.ends_with('<')) {
+                ++i; // `> out.log`: the next word is where output goes, not a target
+            }
+            continue;
+        }
+        if (a.starts_with('-') ||
+            std::ranges::all_of(a, [](char c) { return c >= '0' && c <= '9'; })) {
+            continue; // an option, or what is left of `2>&1` once `&` split it
+        }
+        if (a.find("...") != std::string_view::npos || a == "." || a == "./") {
+            return Weight::heavy; // every package below
+        }
+        ++targets;
+    }
+    return targets == 1 ? Weight::small : Weight::heavy;
+}
+
+Weight weigh_one(const Words& w) {
+    const auto p = program_index(w);
+    if (p >= w.size()) {
+        return Weight::light;
+    }
+    const auto prog = base_of(w[p]);
+    // The shell's own `test` (spelled bare: `bin/test` is a script) and the readers: their
+    // arguments may say "test" or "build".
+    if (one_of(w[p],
+               {"test",
+                "[",
+                "[[",
+                "echo",
+                "printf",
+                "cat",
+                "grep",
+                "rg",
+                "ls",
+                "find",
+                "git",
+                "sed",
+                "awk",
+                "head",
+                "tail",
+                "wc"})) {
+        return Weight::light;
+    }
+    if (one_of(prog,
+               {"pytest",
+                "py.test",
+                "jest",
+                "vitest",
+                "mocha",
+                "rspec",
+                "phpunit",
+                "ava",
+                "karma",
+                "playwright",
+                "cypress",
+                "ctest"})) {
+        return test_run(w, p + 1);
+    }
+    if (one_of(prog,
+               {"make",
+                "gmake",
+                "ninja",
+                "tsc",
+                "mvn",
+                "mvnw",
+                "gradle",
+                "gradlew",
+                "bazel",
+                "bazelisk",
+                "sbt",
+                "tox",
+                "nox",
+                "msbuild",
+                "xcodebuild"})) {
+        return Weight::heavy;
+    }
+    if (prog == "cmake") {
+        return std::ranges::find(w, "--build") != w.end() ? Weight::heavy : Weight::light;
+    }
+    const auto sub = operand(w, p + 1);
+    if (one_of(prog, {"cargo", "go", "dotnet", "swift", "mix", "zig", "deno", "flutter"})) {
+        if (sub == "test") {
+            return test_run(w, static_cast<std::size_t>(std::ranges::find(w, sub) - w.begin()) + 1);
+        }
+        return one_of(sub, {"build", "check", "bench", "clippy", "vet", "compile"}) ? Weight::heavy
+                                                                                    : Weight::light;
+    }
+    if (one_of(prog, {"npm", "pnpm", "yarn", "bun"})) {
+        if (sub == "test" || sub == "t") {
+            return test_run(w, static_cast<std::size_t>(std::ranges::find(w, sub) - w.begin()) + 1);
+        }
+        // `npm run test:unit` runs a whole script: never known to be one file
+        const auto at = static_cast<std::size_t>(std::ranges::find(w, sub) - w.begin());
+        const auto script = sub == "run" ? operand(w, at + 1) : sub;
+        return suite_name(script) ? Weight::heavy : Weight::light;
+    }
+    if (suite_name(prog)) {
+        return names_tests(prog) ? test_run(w, p + 1) : Weight::heavy;
+    }
+    return Weight::light;
+}
+
+} // namespace
+
+Weight weigh(std::string_view command, std::span<const std::string> gate_commands) {
+    if (std::ranges::any_of(gate_commands, [command](const std::string& gate) {
+            return !gate.empty() && command.find(gate) != std::string_view::npos;
+        })) {
+        return Weight::heavy;
+    }
+    auto worst = Weight::light;
+    for (const auto& words : guards::command_words(command)) {
+        worst = std::max(worst, weigh_one(words));
+    }
+    return worst;
 }
 
 namespace {
 
-constexpr std::size_t kDiffCap = 8UZ * 1024 * 1024;
-constexpr milliseconds kGitDeadline{30'000};
+constexpr milliseconds kGitDeadline{30'000}; // a probe: answers at once or never
+constexpr milliseconds kGitSilence{120'000}; // a diff of any size, as long as git writes
 constexpr std::size_t kTailLines = 20;
 constexpr std::size_t kTailBytes = 3000;
 constexpr std::size_t kNameBytes = 80;
@@ -82,18 +300,28 @@ std::string wrap(std::string_view command) {
     return std::format("trap 'pwd -P >&3 2>/dev/null' EXIT\n{}", command);
 }
 
-// One `git diff` of the commit candidate; a refusal when it cannot be read whole.
-asio::awaitable<std::expected<std::string, std::string>> read_diff(std::vector<std::string> argv,
-                                                                   const guards::CommitPlan& plan,
-                                                                   const Ctx& ctx,
-                                                                   std::vector<std::string> env) {
+// One `git diff -U0` of the commit candidate streamed through the secret scanner: no size limit
+// and no deadline, only the silence window (a git that stops writing is stuck). A refusal when it
+// cannot be read whole.
+asio::awaitable<std::expected<std::vector<guards::SecretHit>, std::string>>
+scan_diff_of(std::vector<std::string> argv,
+             const guards::CommitPlan& plan,
+             const Ctx& ctx,
+             std::vector<std::string> env) {
     SpawnSpec spec{
         .argv = std::move(argv),
         .cwd = plan.dir,
         .env = std::move(env),
         .hooks = {.on_spawn = ctx.services.on_spawn, .on_exit = ctx.services.on_exit},
     };
-    auto diff = co_await run_command(std::move(spec), kDiffCap, kGitDeadline);
+    guards::SecretScanner scanner;
+    auto diff = co_await stream_command(
+        std::move(spec),
+        [&scanner](std::string_view chunk) { // the stream ends before this frame does
+            scanner.feed(chunk);
+            return true;
+        },
+        kGitSilence);
     if (!diff) {
         co_return std::unexpected(std::format(
             "not run: the commit could not be checked for secrets first ({})", diff.error()));
@@ -104,13 +332,7 @@ asio::awaitable<std::expected<std::string, std::string>> read_diff(std::vector<s
             diff->exit_code,
             diff->err));
     }
-    if (diff->truncated) {
-        co_return std::unexpected(std::format(
-            "not run: the diff to commit is over {} MiB, too large to check for secrets in full. "
-            "Commit it in smaller parts.",
-            kDiffCap / (1024UZ * 1024UZ)));
-    }
-    co_return std::move(diff->out);
+    co_return std::move(scanner).finish();
 }
 
 // The secret scan before a commit runs. A commit runs alone in its call (guards::commit_plan), so
@@ -147,21 +369,27 @@ scan_commit(std::string_view command, const Ctx& ctx, std::vector<std::string> e
     // Every byte the commit can take, since nothing else runs in the call. The index against HEAD
     // (an unborn branch: against nothing); for -a, --include, --only and pathspecs also the
     // working tree against the index: together, everything that differs from HEAD in either, a
-    // superset of the candidate.
+    // superset of the candidate. -U0: added lines are all the scan reads.
     std::vector<std::vector<std::string>> diffs{
-        {"git", "diff", "--no-color", "--no-ext-diff", "--cached"}};
+        {"git", "diff", "--no-color", "--no-ext-diff", "-U0", "--cached"}};
     if (plan.scope == guards::CommitScope::all) {
-        diffs.push_back({"git", "diff", "--no-color", "--no-ext-diff"});
+        diffs.push_back({"git", "diff", "--no-color", "--no-ext-diff", "-U0"});
     }
-    std::string candidate;
+    std::vector<guards::SecretHit> hits;
     for (auto& argv : diffs) {
-        auto diff = co_await read_diff(std::move(argv), plan, ctx, env);
-        if (!diff) {
-            co_return std::move(diff.error());
+        auto found = co_await scan_diff_of(std::move(argv), plan, ctx, env);
+        if (!found) {
+            co_return std::move(found.error());
         }
-        candidate += *diff;
+        for (auto& h : *found) {
+            if (std::ranges::find_if(hits, [&](const guards::SecretHit& have) {
+                    return have.file == h.file && have.line == h.line && have.kind == h.kind;
+                }) == hits.end()) {
+                hits.push_back(std::move(h));
+            }
+        }
     }
-    const auto verdict = guards::check_commit_diff(candidate);
+    const auto verdict = guards::secrets_verdict(hits);
     if (const auto* r = std::get_if<guards::Redirect>(&verdict)) {
         co_return r->message;
     }
@@ -218,13 +446,16 @@ asio::awaitable<ToolResult> run_bash(const Args& args, Ctx& ctx) {
         co_return fail(std::move(*refused));
     }
 
-    const bool heavy = is_heavy(command, svc.bash.gate_commands);
+    const auto weight = weigh(command, svc.bash.gate_commands);
+    const bool heavy = weight != Weight::light;
     std::vector<std::string> argv{"bash", "-c", wrap(command)};
     std::unique_ptr<HeavyLease> lease;
-    if (heavy && svc.bash.external_heavy) {
+    if (weight == Weight::heavy && svc.bash.external_heavy) {
         argv.insert(argv.begin(), {"heavy", "--label", "lol"});
-    } else if (heavy && svc.heavy != nullptr) {
-        auto got = co_await svc.heavy->acquire("lol");
+    } else if (heavy && svc.heavy != nullptr && !svc.bash.external_heavy) {
+        auto pending =
+            weight == Weight::small ? svc.heavy->acquire_small("lol") : svc.heavy->acquire("lol");
+        auto got = co_await std::move(pending);
         if (!got) {
             co_return fail(std::format("heavy queue: {}", got.error()));
         }

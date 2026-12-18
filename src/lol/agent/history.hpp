@@ -15,6 +15,9 @@ namespace lol::agent {
 [[nodiscard]] std::vector<const provider::ToolCall*>
 tool_calls_of(const provider::Message& message);
 
+// A call's string argument; empty when it is missing or not a string.
+[[nodiscard]] std::string string_arg(const provider::ToolCall& call, std::string_view key);
+
 // True when every part is a ToolResult (the user turn that answers a tool step).
 [[nodiscard]] bool is_tool_result_turn(const provider::Message& message);
 

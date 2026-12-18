@@ -1,5 +1,5 @@
-// `lol -w <name>` end to end: creates the worktree, runs there, reuses it, and a later start
-// removes it once its branch is merged (fixture with a bare remote).
+// `lol -w <name>` end to end: creates the worktree, runs there, reuses it; a later start moves a
+// merged, clean one to the trash and never deletes one (fixture with a bare remote).
 #include "support/fake_provider.hpp"
 #include "support/fixture_repo.hpp"
 #include "support/lol.hpp"
@@ -8,6 +8,9 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <fstream>
+#include <optional>
+#include <string>
+#include <vector>
 
 using namespace lol::e2e;
 
@@ -95,38 +98,71 @@ TEST_CASE("e2e: a key in a directory's name is not in the prompt sent to a provi
     }
 }
 
-TEST_CASE("e2e: a start leaves a merged worktree and its branch alone", "[e2e]") {
+namespace {
+
+// Where the merged worktree is now: in place, or moved whole into the trash by a start's pruning.
+std::optional<std::filesystem::path> find_worktree(const std::filesystem::path& root,
+                                                   const std::string& name) {
+    const auto home = root / ".claude" / "worktrees";
+    if (std::filesystem::exists(home / name)) {
+        return home / name;
+    }
+    std::error_code ec;
+    for (const auto& e : std::filesystem::directory_iterator(home / ".trash", ec)) {
+        if (e.path().filename().string().ends_with("-" + name)) {
+            return e.path();
+        }
+    }
+    return std::nullopt;
+}
+
+} // namespace
+
+TEST_CASE("e2e: a start never deletes a merged worktree or its branch; one with work of its own "
+          "stays put",
+          "[e2e]") {
     auto model = pwd_script();
     auto provider = FakeProvider::start(model.responder());
     REQUIRE(provider.has_value());
     auto repo = FixtureRepo::create("calc", {.with_origin = true});
     REQUIRE(repo.has_value());
     const LolWorld world{(*provider)->base_url()};
-    REQUIRE(world.run(repo->root(), {"-w", "done1", "-p", "where am I"})->exit.code == 0);
+    for (const auto* name : {"done1", "kept1"}) {
+        REQUIRE(world.run(repo->root(), {"-w", name, "-p", "where am I"})->exit.code == 0);
+    }
     const auto wt = repo->root() / ".claude" / "worktrees" / "done1";
+    const auto kept = repo->root() / ".claude" / "worktrees" / "kept1";
     std::ofstream(wt / "NOTES") << "merged work\n";
-    // Merged into origin/main, its remote branch deleted: what a cleanup would look for.
+    // Merged into origin/main, its remote branch deleted: what a cleanup looks for.
     for (const auto& args : std::vector<std::vector<std::string>>{
              {"-C", wt.string(), "add", "NOTES"},
              {"-C", wt.string(), "commit", "-q", "-m", "work"},
              {"-C", wt.string(), "push", "-q", "-u", "origin", "lol/done1"},
              {"-C", wt.string(), "push", "-q", "origin", "lol/done1:main"},
              {"push", "-q", "origin", "--delete", "lol/done1"},
+             {"fetch", "-q", "origin"},
+             {"-C", kept.string(), "reset", "-q", "--hard", "origin/main"},
          }) {
         const auto r = repo->git(args);
         INFO(r.error_or(""));
         REQUIRE(r.has_value());
     }
-    // The second start has a HOME of its own: its daily maintenance has not run yet.
+    // Merged too, but a file of its own would be lost with it.
+    std::ofstream(kept / "LOCAL-NOTES") << "not in git\n";
+    // The second start has a HOME of its own: its daily maintenance (the pruning) runs.
     const LolWorld fresh{(*provider)->base_url()};
     for (const auto* from : {&world, &fresh}) {
         const auto ran = from->run(repo->root(), {"-p", "where am I"});
         REQUIRE(ran.has_value());
         INFO(show(*ran));
         REQUIRE(ran->exit.code == 0);
-        CHECK(std::filesystem::exists(wt / "NOTES"));
+        // In place, or quarantined whole in .claude/worktrees/.trash/: never deleted.
+        const auto now = find_worktree(repo->root(), "done1").value_or(std::filesystem::path{});
+        REQUIRE_FALSE(now.empty());
+        CHECK(std::filesystem::exists(now / "NOTES"));
         const auto branches = repo->git({"branch", "--list", "lol/done1"});
         REQUIRE(branches.has_value());
         CHECK(branches->contains("lol/done1"));
+        CHECK(std::filesystem::exists(kept / "LOCAL-NOTES"));
     }
 }

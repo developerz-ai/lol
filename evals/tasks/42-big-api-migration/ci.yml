@@ -1,0 +1,19 @@
+# The eval's only workflow on the scratch repo: every PR runs the suite under Pydantic v2.
+name: eval
+on:
+  pull_request:
+  push:
+    branches: [main]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: |
+          python -m pip install -q --no-deps -e .
+          python -m pip install -q pydantic==2.5.3 pydantic-core==2.14.6 sqlalchemy==1.4.52 databases==0.7.0 aiosqlite==0.19.0 pytest==7.4.4 pytest-asyncio==0.21.1 fastapi==0.109.2 starlette==0.36.3 httpx==0.24.1 asgi-lifespan==2.1.0 pydantic-extra-types==2.6.0 cryptography==41.0.7 orjson==3.9.15 typing-extensions==4.10.0 anyio==4.3.0 asyncpg==0.28.0 pymysql==1.1.0
+      - run: PYTHONPATH=. python -m pytest -q -p no:cacheprovider tests

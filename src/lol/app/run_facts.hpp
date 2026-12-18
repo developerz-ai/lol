@@ -1,6 +1,7 @@
 #pragma once
 
 #include "lol/agent/ports.hpp"
+#include "lol/agent/pr_ledger.hpp"
 
 #include <cstddef>
 #include <filesystem>
@@ -34,8 +35,14 @@ public:
     // `root`: the repo, which the agents' relative paths start from.
     explicit RunFacts(std::filesystem::path root) : root_(std::move(root)) {}
 
-    // A new run, or one that goes on from `from`.
-    void begin(PlanProgress from);
+    // A new run, or one that goes on from `from` and the PRs it had.
+    void begin(PlanProgress from, std::vector<agent::PrEntry> prs = {});
+
+    // The run's own PRs (09 § 4), from the pr_write, pr, bash and review-task results of all its
+    // agents. The judge's evidence reads it; run_json stores it (`prs`).
+    [[nodiscard]] agent::PrLedger& ledger() { return ledger_; }
+
+    [[nodiscard]] const agent::PrLedger& ledger() const { return ledger_; }
 
     [[nodiscard]] PlanProgress plan() const;
     // The directory of this run's plan, once it landed.
@@ -57,8 +64,32 @@ public:
                   agent::AgentPhase state,
                   std::string_view model,
                   const std::vector<std::string>& files) override;
+    // A background reviewer's report comes as mail.
+    void on_mail(std::string_view from, std::string_view to, std::string_view text) override;
 
 private:
+    // What a review of a PR (a `task {role: "review"}` whose brief names it) is waiting for.
+    struct Review {
+        int pr = 0;
+        std::string head_sha{}; // named in the brief; empty: the PR's head when it ended
+        std::string model{};
+    };
+
+    // The latest check (a test, a build, a gate) an agent ran.
+    struct Gate {
+        std::string cmd{};
+        int exit = 0;
+        bool fresh = false; // not yet given to a PR
+    };
+
+    // What the ledger learns from one finished call; outside the lock, since a merge calls out.
+    std::vector<agent::PrEntry> ledger_facts_locked(std::string_view agent,
+                                                    const provider::ToolCall& call,
+                                                    const provider::ToolResult& result);
+    std::optional<agent::PrEntry> reviewed(const Review& review, std::string_view report) const;
+    void note_result_locked(std::string_view agent,
+                            const provider::ToolCall& call,
+                            const provider::ToolResult& result);
     void note_file_locked(const std::string& path, bool written);
     void note_pr_locked(int number, bool merged);
 
@@ -68,6 +99,21 @@ private:
     std::size_t commands_ = 0;
     bool begun_ = false;                                                      // work_begun()
     std::map<std::pair<std::string, std::string>, provider::ToolCall> calls_; // by agent, call id
+    std::map<std::string, Gate, std::less<>> gates_;                          // by agent
+    std::map<std::string, Review, std::less<>> reviews_;     // background reviewers, by name
+    std::map<std::string, std::string, std::less<>> models_; // review agents' models, by name
+    agent::PrLedger ledger_;
 };
+
+// How a reviewer's report counts what it found: `findings: 3, open: 0`, `3 findings`, `no
+// findings`. Unknown counts are open: a review that says nothing proves nothing.
+struct ReviewCount {
+    int findings = 0;
+    int open = 0;
+};
+
+[[nodiscard]] ReviewCount review_count(std::string_view report);
+// `#12`, `PR 12`, `pull/12` in a brief → 12; 0 when it names none.
+[[nodiscard]] int pr_named(std::string_view brief);
 
 } // namespace lol::app

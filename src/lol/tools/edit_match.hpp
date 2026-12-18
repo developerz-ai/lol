@@ -60,6 +60,10 @@ struct Conventions {
     bool crlf = false;
 };
 
+// The conventions alone, in one pass over the bytes and with no copy of them (Normalized also
+// builds the LF text).
+[[nodiscard]] Conventions conventions_of(std::string_view raw) noexcept;
+
 // Splits raw file bytes into conventions + LF text, and remembers where each removed CR was, so
 // unedited regions are copied back byte for byte.
 class Normalized {

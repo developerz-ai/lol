@@ -1,14 +1,17 @@
 #pragma once
 
 #include "lol/agent/ports.hpp"
+#include "lol/agent/pr_ledger.hpp"
 #include "lol/guards/user_work.hpp"
 
 #include <boost/asio/awaitable.hpp>
 
 #include <cstdint>
+#include <deque>
 #include <expected>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -28,6 +31,17 @@ struct Verdict {
     // Not met, and the goal needs the result of something that still runs; unset: the judge did not
     // say.
     std::optional<bool> wait{};
+
+    // Which call proved which done-when item: `"proved": [{"item": 1, "call": 37}]`, the item by
+    // its number in the list (or its text), the call by its `#n` in the evidence.
+    struct Proof {
+        std::size_t item = 0; // 1-based; 0: by text
+        std::string text{};
+        std::uint64_t call = 0;
+        bool operator==(const Proof&) const = default;
+    };
+
+    std::vector<Proof> proved{};
 };
 
 // The judge's JSON, tolerant of prose or a code fence around it.
@@ -43,6 +57,7 @@ struct CommandRecord {
     std::string output{};     // bounded (excerpt())
     std::uint64_t result = 0; // hash of what came back, without how long it took: a new fact or not
     bool earlier = false;     // from before the current request
+    std::uint64_t seq = 0;    // `#n` in the evidence, set by CommandLog; 0: not logged
 };
 
 inline constexpr std::size_t kExcerptMax = 1200;
@@ -51,9 +66,19 @@ inline constexpr std::size_t kExcerptMax = 1200;
 // verdict is, and the start of anything else.
 [[nodiscard]] std::string excerpt(std::string_view tool, std::string_view result);
 
-// Every tool call of the session, from every agent.
+// A done-when item and the call that proved it: kept for the whole run, whatever the evidence
+// window shows (09 § 5), so a run of 20 PRs can still be shown to be met.
+struct ProofRecord {
+    std::string item{};
+    CommandRecord call{};
+};
+
+// Every tool call of the session, from every agent. Keeps the newest kRecordsKept of them (a
+// ring: a run of days stays bounded) and the proof records.
 class CommandLog {
 public:
+    static constexpr std::size_t kRecordsKept = 400;
+
     void record(CommandRecord record);
     // A file edit succeeded: commands recorded before it checked an older tree.
     void note_change();
@@ -70,13 +95,23 @@ public:
     void begin_request();
     // How many of the records are from before the current request.
     [[nodiscard]] std::size_t earlier() const;
+    // The call `#seq` proved `item`: kept until another call proves it. `not_kept` when that call
+    // has left the ring, or never was.
+    enum class Proved : std::uint8_t { not_kept, again, first };
+    Proved prove(const std::string& item, std::uint64_t seq);
+    // In the order the items were proved.
+    [[nodiscard]] std::vector<ProofRecord> proofs() const;
+    // A new done-when list: proofs of items no longer on it go.
+    void keep_proofs_of(const std::vector<std::string>& items);
 
 private:
     mutable std::mutex mu_;
-    std::vector<CommandRecord> records_;
-    std::set<std::uint64_t> facts_; // of this request's records
-    std::size_t earlier_ = 0;
+    std::deque<CommandRecord> records_; // the newest kRecordsKept
+    std::size_t dropped_ = 0;           // records that left the ring
+    std::set<std::uint64_t> facts_;     // of this request's records
+    std::size_t earlier_ = 0;           // absolute: records before the current request
     std::uint64_t epoch_ = 0;
+    std::vector<ProofRecord> proofs_;
 };
 
 // `exit=<n> (…)` → n, the bash tool's result head (contracts § 3); nullopt for anything else
@@ -98,15 +133,52 @@ struct Evidence {
     std::string user_work;                // what was uncommitted before it, and what became of it
     std::string pr_states;                // `gh pr list --author @me …`, or why it is missing
     std::string status_yml;               // of a plan named in the goal
-    std::vector<std::string> running; // background commands and agents, at work or ended; what one
-                                      // printed from its second line on
-    std::uint64_t epoch = 0;          // the log's change epoch at collection
-    std::uint64_t diff_hash = 0;      // of the full diff: a new attempt the stat cannot show
+    std::vector<std::string> running;  // background commands and agents, at work or ended; what one
+                                       // printed from its second line on
+    std::uint64_t epoch = 0;           // the log's change epoch at collection
+    std::uint64_t diff_hash = 0;       // of the full diff: a new attempt the stat cannot show
+    std::vector<ProofRecord> proofs{}; // CommandLog::proofs()
+    std::string size{};   // files, lines, test share, and the rest by directory past the top
+    std::string ledger{}; // this run's PRs as its own tools saw them (ledger_line)
 
     [[nodiscard]] std::string render() const;
     // Over everything but the final text and what was said before: a new fact, or none.
     [[nodiscard]] std::uint64_t fingerprint() const;
+    // Over the work alone: the change (its content included) and the proofs. What only ran or
+    // printed (a server's new output, a check run again) leaves it as it was.
+    [[nodiscard]] std::uint64_t work() const;
 };
+
+// `git diff --raw -z --no-abbrev` vs the start commit (09 § 2): blob ids stand for the content, so
+// a 10 MB diff costs a few bytes per file. `hash` covers every record; `unhashed` lists the paths
+// with no blob id yet (changed in the work tree, not staged), whose content must be hashed too. A
+// deletion (`D`) is not among them: its record says it all, and a missing path is never hashed.
+struct RawDiff {
+    std::uint64_t hash = 0;
+    std::vector<std::string_view> unhashed; // root-relative, views into the raw text
+};
+
+[[nodiscard]] RawDiff read_raw_diff(std::string_view raw);
+
+// Shell commands that print the blob id of each path, in order, run from the checkout's top:
+// `printf '%s\n' … | git hash-object --stdin-paths`, each at most kHashBatch bytes long; a path
+// with a line break in it gets a `git hash-object -- '<path>'` of its own. Run on the shell's
+// blocking pool, never the agent's strand.
+inline constexpr std::size_t kHashBatch = std::size_t{128} * 1024;
+[[nodiscard]] std::vector<std::string>
+hash_object_commands(std::span<const std::string_view> paths);
+
+// The size of a change from `git diff --numstat -z` (09 § 6): files, lines, the share of test
+// files, the top `top` files by churn and the rest rolled up per directory. Empty for no change.
+struct ChangeSize {
+    std::size_t files = 0;
+    std::size_t added = 0;
+    std::size_t removed = 0;
+    std::size_t tests = 0;
+    std::string text{}; // the evidence section
+};
+
+[[nodiscard]] ChangeSize change_size(std::string_view numstat, std::size_t top);
 
 // Gathers the non-transcript evidence with the harness's own shell. A failing probe is
 // reported inside the evidence ("unavailable: <why>"), never dropped.
@@ -141,13 +213,32 @@ public:
     [[nodiscard]] boost::asio::awaitable<Evidence>
     collect(std::string final_text, const CommandLog& log, std::string_view goal);
 
+    // The run's own PRs: the judge asks about exactly these.
+    // Without one (or while it is empty) it lists the user's newest PRs.
+    void use_ledger(const PrLedger* ledger) { ledger_ = ledger; }
+
 private:
+    [[nodiscard]] boost::asio::awaitable<std::string> pr_states(const std::vector<PrEntry>& prs);
+    // `hash` with the blob id of each path (root-relative, under `top`), by `git hash-object`
+    // through the shell: the content is read on its pool, never on the agent's strand.
+    [[nodiscard]] boost::asio::awaitable<std::uint64_t> blob_hash(
+        std::span<const std::string_view> paths, std::filesystem::path top, std::uint64_t hash);
+
     Shell& shell_;
     std::filesystem::path cwd_;
     std::function<boost::asio::awaitable<Start>()> start_{}; // empty once the next two are known
     std::string start_commit_{};
     guards::UserWork user_work_{};
+    const PrLedger* ledger_ = nullptr;
 };
+
+// `gh api graphql` asking for exactly these PRs (at most kPrsPerQuery), and its answer projected
+// to one line each: `#12 MERGED merged=… head=abc1234 failing: none`, at most kPrStatesMax bytes.
+inline constexpr std::size_t kPrsPerQuery = 50;
+inline constexpr std::size_t kPrStatesMax = std::size_t{16} * 1024;
+[[nodiscard]] std::string pr_query(std::span<const int> numbers);
+[[nodiscard]] std::expected<std::vector<std::string>, std::string>
+pr_state_lines(std::string_view graphql_answer);
 
 // A plan dir named in the goal (`docs/plans/…/101-x/` or a file inside it) → its status.yml.
 [[nodiscard]] std::optional<std::filesystem::path> plan_status_in(std::string_view goal,

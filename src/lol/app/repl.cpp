@@ -102,7 +102,8 @@ run_session(Window& w, Session& session, RunBoard& board, const std::string& pro
     }
     editor = repl->get();
     desk.begin(prompt);
-    if (!desk.leaving()) { // `lol "/clear"` goes on in another session at once
+    // `lol "/clear"` goes on in another session at once; `lol "/exit"` quits before the editor.
+    if (!desk.leaving()) {
         const std::jthread ticker([&w, &desk](const std::stop_token& stop) {
             while (!stop.stop_requested()) {
                 if (ui::TerminalGuard::take_resize()) {

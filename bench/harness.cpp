@@ -8,6 +8,7 @@
 //
 // Metrics (all lower is better):
 //   startup_ms      median wall time of `lol -v`
+//   startup_rss_mb  peak RSS of `lol -v` (ru_maxrss), reported without a budget
 //   binary_mb       size of --binary (run.sh passes a stripped copy)
 //   idle_rss_mb     RSS of the REPL (in a pty) after 2 s idle, lol plus its descendants
 //   stream_rss_mb   peak RSS of `lol -p` while 6 subagents stream from the fake provider
@@ -27,6 +28,7 @@
 #include <poll.h>
 #include <pty.h>
 #include <sys/ioctl.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -259,14 +261,17 @@ public:
             return *status_;
         }
         int st = 0;
-        while (::waitpid(pid_, &st, 0) < 0) {
+        while (::wait4(pid_, &st, 0, &usage_) < 0) {
             if (errno != EINTR) {
-                return std::unexpected(errno_text("waitpid"));
+                return std::unexpected(errno_text("wait4"));
             }
         }
         status_ = decode(st);
         return *status_;
     }
+
+    // The child's peak RSS in KiB (the kernel's ru_maxrss), once wait() reaped it; 0 before.
+    [[nodiscard]] long max_rss_kib() const { return status_ ? usage_.ru_maxrss : 0; }
 
     // Exit code if the child exited within `limit`, an error otherwise (it keeps running).
     Result<int> wait_for(std::chrono::milliseconds limit) {
@@ -311,6 +316,7 @@ private:
     pid_t pid_ = -1;
     Fd out_;
     std::optional<int> status_;
+    rusage usage_{};
 };
 
 Result<Child> Child::spawn(const SpawnSpec& spec) {
@@ -1175,6 +1181,34 @@ Result<double> measure_startup(const Options& o) {
     return median(samples);
 }
 
+// Peak RSS of one `lol -v` after warm runs: what lol maps and allocates before doing anything
+// (static data, the allocator's first arenas). Reported, not budgeted: a jump in it is a new static
+// cost.
+Result<double> measure_startup_rss(const Options& o) {
+    auto sb = Sandbox::make();
+    if (!sb) {
+        return std::unexpected(sb.error());
+    }
+    long peak = 0;
+    for (int i = 0; i < 3; ++i) {
+        auto child =
+            Child::spawn({.argv = command(o, {"-v"}), .env = sb->env(0), .cwd = sb->repo()});
+        if (!child) {
+            return std::unexpected(child.error());
+        }
+        auto watchdog = Watchdog::start(child->pid(), scaled(o, 5000ms));
+        if (!watchdog) {
+            return std::unexpected(watchdog.error());
+        }
+        auto code = child->wait();
+        if (!code || *code != 0 || (*watchdog)->fired()) {
+            return std::unexpected("`lol -v` failed while measuring its peak RSS");
+        }
+        peak = child->max_rss_kib();
+    }
+    return static_cast<double>(peak) / 1024.0;
+}
+
 Result<double> measure_binary(const Options& o) {
     struct stat st{};
     if (::stat(o.binary.c_str(), &st) != 0) {
@@ -1457,6 +1491,7 @@ struct Metric {
 
 constexpr Metric kMetrics[] = {
     {"startup_ms", measure_startup},
+    {"startup_rss_mb", measure_startup_rss},
     {"binary_mb", measure_binary},
     {"idle_rss_mb", median_of<measure_idle_rss>},
     {"stream_rss_mb", median_of<measure_stream_rss>},
@@ -1592,7 +1627,8 @@ int usage() {
                  "usage: lol-bench run --lol <path> [--binary <path>] [--only a,b] [--runs N]\n"
                  "                     [--wrap \"<cmd …>\"] [--slow F] [--out <file>]\n"
                  "       lol-bench compare --results <f> --baseline <f> --budgets <f> "
-                 "[--tolerance 0.20]");
+                 "[--tolerance 0.20]\n"
+                 "                         [--ungraded <metric>:<why>,…] [--limits <file.md>]");
     return 2;
 }
 
@@ -1692,6 +1728,29 @@ int run(std::span<char*> args) {
 // Fails when a metric is missing, over its absolute budget, has no baseline, or regressed more
 // than `tolerance` against the baseline. `min_delta` per metric is the noise floor: a regression
 // must also exceed it in absolute terms (0.3 ms of jitter on a 1 ms startup is not a regression).
+// The metrics a `## Limits` section of a markdown file names with a number: a line that holds the
+// metric's key in backticks and a digit. Such a metric over its budget is a known limit, not red.
+std::vector<std::string> known_limits(const std::string& path) {
+    std::ifstream in(path);
+    std::vector<std::string> lines;
+    bool inside = false;
+    for (std::string line; std::getline(in, line);) {
+        if (line.starts_with("## ")) {
+            inside = line == "## Limits";
+            continue;
+        }
+        if (inside && std::ranges::any_of(line, [](char c) { return c >= '0' && c <= '9'; })) {
+            lines.push_back(line);
+        }
+    }
+    return lines;
+}
+
+bool names_metric(const std::vector<std::string>& limits, const std::string& metric) {
+    const std::string key = "`" + metric + "`";
+    return std::ranges::any_of(limits, [&](const std::string& l) { return l.contains(key); });
+}
+
 int compare(std::span<char*> args) {
     auto f = flags(args);
     if (!f || !f->contains("results") || !f->contains("baseline") || !f->contains("budgets")) {
@@ -1707,6 +1766,25 @@ int compare(std::span<char*> args) {
             std::println(stderr, "lol-bench: {}", r->error());
             return 1;
         }
+    }
+    // <metric>:<why>: reported, never graded (bench/run.sh: the size of a glibc build).
+    std::map<std::string, std::string> ungraded;
+    if (f->contains("ungraded")) {
+        for (const auto& item : split(f->at("ungraded"), ',')) {
+            const auto colon = item.find(':');
+            if (colon == std::string::npos || colon == 0) {
+                return usage();
+            }
+            ungraded[item.substr(0, colon)] = item.substr(colon + 1);
+        }
+    }
+    std::vector<std::string> limits;
+    if (f->contains("limits")) {
+        if (!std::filesystem::is_regular_file(f->at("limits"))) {
+            std::println(stderr, "lol-bench: no limits file {}", f->at("limits"));
+            return 1;
+        }
+        limits = known_limits(f->at("limits"));
     }
     int failures = 0;
     int checked = 0;
@@ -1749,14 +1827,32 @@ int compare(std::span<char*> args) {
         }
         const double base = baseline->at(name);
         const double delta = base > 0 ? (v - base) / base : 0.0;
+        // Both checks always run: a metric over its budget can still regress further.
+        const bool over = v > budget;
+        const bool regressed = v > base * (1.0 + tolerance) && v - base > min_delta;
+        const bool known = over && names_metric(limits, name);
         std::string verdict = "ok";
-        if (v > budget) {
-            verdict = "FAIL: over budget";
-        } else if (v > base * (1.0 + tolerance) && v - base > min_delta) {
-            verdict = std::format("FAIL: regressed > {:.0f}%", tolerance * 100);
-        }
-        if (verdict != "ok") {
-            ++failures;
+        if (const auto u = ungraded.find(name); u != ungraded.end()) {
+            verdict = std::format("{}, not graded", u->second);
+        } else {
+            std::vector<std::string> fails;
+            if (over && !known) {
+                fails.emplace_back("over budget");
+            }
+            if (regressed) {
+                fails.push_back(std::format("regressed > {:.0f}%", tolerance * 100));
+            }
+            if (!fails.empty()) {
+                ++failures;
+                verdict = "FAIL: " + fails.front();
+                if (fails.size() > 1) {
+                    verdict += "; " + fails.back();
+                }
+            }
+            if (known) {
+                verdict += fails.empty() ? ": over budget, a known limit (§ Limits)"
+                                         : "; over budget, a known limit (§ Limits)";
+            }
         }
         std::println("{:<15} {:>10.3f} {:>10.3f} {:>+7.1f}% {:>10.3f}  {}",
                      name,

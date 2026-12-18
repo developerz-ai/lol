@@ -277,6 +277,18 @@ std::string render_todo(const std::vector<TodoItem>& items) {
     const auto groups = by_pr(items);
     const bool flat = groups.size() == 1 && groups.front().pr.empty();
     for (const auto& g : groups) {
+        if (!g.pr.empty() && g.finished()) {
+            // A finished PR is one line: a long program's list stays small, and its items are
+            // settled (left out of the next call, they go without a word).
+            const auto dropped =
+                std::ranges::count(g.items, TodoStatus::dropped, &TodoItem::status);
+            out += std::format("PR {}: done ({} item{}{})\n",
+                               g.pr,
+                               g.items.size(),
+                               g.items.size() == 1 ? "" : "s",
+                               dropped == 0 ? std::string{} : std::format(", {} dropped", dropped));
+            continue;
+        }
         if (!flat) {
             const auto done = std::ranges::count(g.items, TodoStatus::done, &TodoItem::status);
             const auto counted = std::ranges::count_if(

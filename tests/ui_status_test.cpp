@@ -77,6 +77,24 @@ TEST_CASE("ui status: fuel, parking and compaction", "[ui]") {
     CHECK(status_line(run, 200, Style{}).ends_with("ctx ↻"));
 }
 
+TEST_CASE("ui status: an idle REPL still shows the model, the session's tokens and cost", "[ui]") {
+    RunView idle;
+    idle.models = {"opus"};
+    CHECK(idle_line(idle, 100, Style{}) == " opus · 0 tok"); // unpriced: no money, never $0
+    idle.tokens = 214'000;
+    idle.cost.usd = 0.84;
+    CHECK(idle_line(idle, 100, Style{}) == " opus · 214k tok · $0.84");
+    // Narrow: the cost goes before the model, the tokens stay.
+    CHECK(idle_line(idle, 18, Style{}) == " opus · 214k tok");
+    CHECK(idle_line(idle, 10, Style{}) == " 214k tok");
+    idle.waits_for = "openrouter since 14:05";
+    CHECK(idle_line(idle, 200, Style{}).ends_with("⏸ waiting for openrouter since 14:05"));
+    idle.models = {std::string(300, 'm')};
+    for (const std::size_t w : {80UZ, 30UZ, 5UZ, 0UZ}) {
+        CHECK(text::width(idle_line(idle, w, Style{.color = true})) <= w);
+    }
+}
+
 TEST_CASE("ui status: the paused line keeps its hint and cuts the goal", "[ui]") {
     CHECK(paused_line("fix it", 100, Style{}) ==
           " ⏸ paused · fix it · your next line continues it, /clear drops it");

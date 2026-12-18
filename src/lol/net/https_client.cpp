@@ -159,10 +159,16 @@ Error to_error(const boost::system::error_code& ec, std::string_view what, Code 
     return make_error(fallback, std::format("{}: {}", what, ec.message()));
 }
 
-// True when an idle pooled socket is still usable: no EOF and no unexpected bytes.
-bool idle_socket_alive(tcp::socket& socket) {
+// True when an idle pooled socket is still usable: no EOF and no unexpected bytes. A connection
+// that was opened and never used (a pre-warm) may hold the TLS 1.3 session tickets the server
+// sent after the handshake, which look like any other record from outside OpenSSL: bytes are
+// expected there, and the next request's read takes them in.
+bool idle_socket_alive(tcp::socket& socket, bool unused_tls) {
     char byte = 0;
     const auto n = ::recv(socket.native_handle(), &byte, 1, MSG_PEEK | MSG_DONTWAIT);
+    if (n == 1) {
+        return unused_tls;
+    }
     return n < 0 && errno == EAGAIN; // EWOULDBLOCK is the same value on Linux
 }
 
@@ -205,6 +211,7 @@ struct Connection {
     // that request's strand and reads the stream's state when it runs: on a pooled connection, the
     // next request's strand writes that state. Never pooled.
     bool late = false;
+    bool unused = false; // warmed, no request sent on it yet
 
     void expires_after(std::chrono::milliseconds timeout) {
         deadline = Clock::now() + timeout; // not after Beast's own
@@ -469,7 +476,8 @@ std::unique_ptr<Connection> ClientCore::take_idle(const std::string& key) {
         }
         discard(stale);
         // The liveness probe is a syscall: made outside the lock.
-        if (!conn || idle_socket_alive(conn->tcp().socket())) {
+        if (!conn ||
+            idle_socket_alive(conn->tcp().socket(), conn->unused && conn->tls() != nullptr)) {
             return conn;
         }
         stale.push_back(std::move(conn));
@@ -1070,6 +1078,7 @@ ClientCore::open_once(std::shared_ptr<ClientCore> self, const Url& url, const Re
         const bool was_reused = conn != nullptr;
         if (was_reused) {
             ++reused;
+            conn->unused = false;
         } else {
             auto fresh = co_await connect(url, via, key, owner);
             if (!fresh) {
@@ -1245,6 +1254,38 @@ asio::awaitable<std::expected<Stream, Error>> HttpsClient::open(Request request)
         url = std::move(next);
         // `stream` dies here: its unread body closes that connection.
     }
+}
+
+asio::awaitable<std::expected<void, Error>> HttpsClient::warm(std::string url_text) {
+    auto url = parse_url(url_text);
+    if (!url) {
+        co_return std::unexpected(std::move(url.error()));
+    }
+    auto proxy = proxy_for(impl_->options.proxy, *url);
+    if (!proxy) {
+        co_return std::unexpected(std::move(proxy.error()));
+    }
+    const auto ex = co_await asio::this_coro::executor;
+    asio::execution_context* const owner = &asio::query(ex, asio::execution::context);
+    std::string key = pool_key(*url, *proxy, owner);
+    if (auto idle = impl_->take_idle(key)) {
+        impl_->release(std::move(idle));
+        co_return std::expected<void, Error>{};
+    }
+    auto conn = co_await impl_->connect(*url, *proxy, std::move(key), owner);
+    if (!conn) {
+        co_return std::unexpected(std::move(conn.error()));
+    }
+    if ((co_await asio::this_coro::cancellation_state).cancelled() !=
+        asio::cancellation_type::none) {
+        (*conn)->close();
+        co_return std::unexpected(make_error(Code::cancelled, "pre-warm cancelled"));
+    }
+    if (!(*conn)->late) { // see Connection::late: never pooled
+        (*conn)->unused = true;
+        impl_->release(std::move(*conn));
+    }
+    co_return std::expected<void, Error>{};
 }
 
 asio::awaitable<std::expected<Response, Error>> HttpsClient::request(Request request) {

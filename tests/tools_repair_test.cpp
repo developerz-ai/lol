@@ -59,11 +59,25 @@ TEST_CASE("an unknown tool lists the available ones", "[tools][repair]") {
           "unknown tool launch_rocket; available: bash, read, edit, web_search, todo");
 }
 
-TEST_CASE("unrepairable args return the error with the schema", "[tools][repair]") {
+TEST_CASE("unrepairable args return the error with a corrected call", "[tools][repair]") {
     const auto r = registry();
     auto rep = repair(r, "read", json::parse(R"({"path": 12})"));
     REQUIRE_FALSE(rep);
-    CHECK(rep.error().starts_with("read: path must be string; schema: {"));
+    CHECK(rep.error() ==
+          R"(read: path must be string; you sent {"path":12}. Try: read {"path":"…"})");
+    // A long call is cut on a character boundary, never inside a UTF-8 sequence.
+    std::string accents;
+    for (int i = 0; i < 200; ++i) {
+        accents += "\u00e9"; // é: two bytes, so a 300-byte cut lands inside one
+    }
+    auto wide = repair(r, "read", json::object{{"path", 12}, {"note", accents}});
+    REQUIRE_FALSE(wide);
+    CHECK(wide.error().find("\xC3\xE2\x80\xA6") == std::string::npos);     // no lone lead byte
+    CHECK(wide.error().find("\xC3\xA9\xE2\x80\xA6") != std::string::npos); // whole é, then …
+    // A stray key whose value fits the missing field is offered as that field.
+    auto stray = repair(r, "read", json::parse(R"({"file": "a.cpp"})"));
+    REQUIRE_FALSE(stray);
+    CHECK(stray.error().ends_with(R"(Try: read {"path":"a.cpp"})"));
     CHECK_FALSE(repair(r, "read", json::parse(R"({})")));
     CHECK_FALSE(repair(r, "read", json::value("{not json")));
     CHECK_FALSE(repair(r, "read", json::parse("[1,2]")));

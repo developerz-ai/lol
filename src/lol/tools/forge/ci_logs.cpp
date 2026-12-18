@@ -37,12 +37,33 @@ std::string_view strip_stamp(std::string_view line) {
 
 bool interesting(std::string_view line) {
     static constexpr std::array<std::string_view, 4> kWords{"error", "failed", "panic", "assert"};
+    // Words that only look like a failure: a zero count in a summary, an expected failure, a
+    // compiler flag. Blanked before the words are looked for.
+    static constexpr std::array<std::string_view, 13> kQuiet{" 0 failed",
+                                                             " 0 errors",
+                                                             " 0 error",
+                                                             "failed: 0",
+                                                             "failures: 0",
+                                                             "errors: 0",
+                                                             "failed=0",
+                                                             "errors=0",
+                                                             "xfailed",
+                                                             "xfail",
+                                                             "expected failure",
+                                                             "-werror",
+                                                             "error_reporting"};
     if (line.find("✗") != std::string_view::npos) {
         return true;
     }
-    std::string l(line);
+    std::string l = " ";
+    l += line;
     std::ranges::transform(
         l, l.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    for (const auto q : kQuiet) {
+        for (auto at = l.find(q); at != std::string::npos; at = l.find(q, at)) {
+            l.replace(at, q.size(), q.size(), ' ');
+        }
+    }
     return std::ranges::any_of(kWords,
                                [&l](std::string_view w) { return l.find(w) != std::string::npos; });
 }

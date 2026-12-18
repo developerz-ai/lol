@@ -11,7 +11,7 @@ description: "Use before every commit or PR in lol: prove the change with the re
 | inner loop | `bin/test --changed` or `bin/test -R <name>` | the touched modules only; a ccache shared by every worktree, mold. One summary line; the logs are in `tmp/lol/test/last/` |
 | run | `bin/dev <args>` | debug build + run: `bin/dev -v`, `bin/dev -p "…"` |
 | scoped gate | `bin/check <paths>` | your files, the `.cpp` files including a header you touched, and the tests of every module those files belong to (a header in A included from B runs A's and B's); every fast test for a `prompts/` or `skills/` path; the `scripts` stage for `bin/` and `scripts/`. 79 = pass |
-| gate | `bin/check` | public tree, format, scripts, ASan+UBSan+LSan `-Werror` build and every test, clang-tidy, TSan concurrency tests. CI runs exactly this, split in legs |
+| gate | `bin/check` | stages (`bin/check -h`): public-tree, format, scripts, asan (ASan+UBSan+LSan `-Werror`, every test), tidy, tsan, bench. CI runs exactly this, split in legs: you rarely need it locally |
 | one CI leg | `bin/ci <leg>` | `bin/ci --list`; the leg's compiler, stages and tidy shard, read from `ci.yml` |
 | together | `bin/integrate <branches>` | when your PR depends on another open one: merges them on `origin/main` and builds after each merge |
 | before the PR | `bin/revert-guard` | your branch, merged onto origin/main, must not delete lines main added since you forked (a stale checkout copied over a rebase); CI runs it too |
@@ -45,10 +45,8 @@ Never write `until gh pr checks …; sleep` loops: dozens of agents doing it bur
 ## Merging: `bin/pr-merge`
 Two PRs can each pass CI alone and break `main` together when they merge minutes apart: one changes a signature, the other adds a caller, and no run saw both. `bin/pr-merge <pr> [--timeout 2h]` merges only a head that contains `main`'s current tip, so the CI that passed was built on top of `main` as it is now. When `main` moved, it runs `gh pr update-branch` (a merge commit, never a force-push), waits for green again by `bin/pr-wait`'s rule, and checks again. It merges with `--match-head-commit`, so a push in between makes GitHub refuse the merge. Exit 0 merged (it prints the merge sha), 1 not green or refused, 2 timed out.
 
-`bin/pr-wait` and `bin/pr-resolve` are bootstrap helpers: once lol v0.1.0 ships, this repo's PR loop uses lol's own forge tools and they go.
-
 ## Several agents in one checkout or box
-Each agent runs the inner loop on its own paths. `bin/check` is the whole-repo gate: run it once at the end by whoever owns the branch. Never use a check that diffs the working tree to decide what to run: it would grade the other agents' half-written files.
+Each agent runs `bin/test --changed`, then `bin/check <its paths>`, never the full gate. The full `bin/check` is the whole-repo gate: CI runs it on every push; whoever owns the branch runs it locally at most once, at the end. Never use a check that diffs the working tree to decide what to run: it would grade the other agents' half-written files.
 
 ## Rules
 1. Write the failing test first; a green that never went red proves nothing.

@@ -10,9 +10,13 @@ One record per one-way door. Format: context · decision · consequences · date
 | [004](004-claude-dir-is-home.md) | `.claude/` is the project dir; `~/.lol/lol.db` is the user state |
 | [005](005-linux-first.md) | Linux first; macOS after v1 |
 | [006](006-site-generator.md) | The Pages site is a dependency-free Bun script, not an Ultimate app |
-| [007](007-admin-merge-opt-in.md) | lol never merges past the owner's gates (`gh --admin` is never used), and reviews by itself when the repo's review bot does not come |
+| [007](007-admin-merge-opt-in.md) | lol merges when CI is green and every review thread and comment is answered and resolved, no approval required; `--admin` only past a remaining rule (a required approval) and only for an admin user, never past a red or pending check or an open thread |
 | [008](008-dev-scripts-in-bun.md) | The bin/ scripts' logic is Bun TypeScript (scripts/), tested and type-checked; bin/ stays thin |
 | [009](009-few-parameterized-tools.md) | Few parameterized tools split by effect (`pr`/`pr_write`, `web`, a 4-tool MCP gateway) behind a byte budget |
 | [010](010-no-undo.md) | No `/undo` and no copies of edited files: git, branches and PRs protect the work |
 | [011](011-bug-report.md) | `/bug` and `lol bug` write a report from an allowlist; the user sends it, lol never does |
 | [012](012-auto-staff-on-an-open-index.md) | Auto staff picks models on Epoch's open index (CC BY 4.0): quality is the floor, cost is optimised above it |
+| [013](013-multi-file-edit.md) | `edit` takes several files in one call (`paths`): one tool, a param rather than a new verb |
+| [014](014-v1-stability.md) | What v1 promises: flags and exit codes, `--json` events, config keys, `lol.db` upgrades and the `.claude/` paths lol reads; prompts, tools and the screen stay free to change |
+| [015](015-worktree-workers.md) | Worktree workers, one PR each, spawned only by main: `task {worktree}`, a param, not a new tool or role |
+| [016](016-provider-failover-words.md) | Failover: a model ref takes fallbacks in words (`, then`) or a `[fallback]` config table; every switch is told |

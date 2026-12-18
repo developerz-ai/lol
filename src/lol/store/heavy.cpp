@@ -21,15 +21,35 @@ int slots_for(unsigned cores, std::uint64_t ram_bytes) {
     return static_cast<int>(std::max<std::int64_t>(1, std::min(by_cores, by_ram)));
 }
 
-int machine_slots() {
+int small_slots_for(unsigned cores, std::uint64_t ram_bytes) {
+    constexpr std::uint64_t kGiB = 1024ULL * 1024ULL * 1024ULL;
+    const std::uint64_t ram_gb = ram_bytes / kGiB;
+    const auto by_cores = static_cast<std::int64_t>(cores / 2);
+    const auto by_ram = ram_gb > 4 ? static_cast<std::int64_t>((ram_gb - 4) / 2) : 0;
+    return static_cast<int>(std::max<std::int64_t>(2, std::min(by_cores, by_ram)));
+}
+
+namespace {
+
+int for_this_machine(int (*rule)(unsigned, std::uint64_t), int fallback) {
     const long cores = sysconf(_SC_NPROCESSORS_ONLN);
     const long pages = sysconf(_SC_PHYS_PAGES);
     const long page_size = sysconf(_SC_PAGE_SIZE);
     if (cores <= 0 || pages <= 0 || page_size <= 0) {
-        return 1;
+        return fallback;
     }
-    return slots_for(static_cast<unsigned>(cores),
-                     static_cast<std::uint64_t>(pages) * static_cast<std::uint64_t>(page_size));
+    return rule(static_cast<unsigned>(cores),
+                static_cast<std::uint64_t>(pages) * static_cast<std::uint64_t>(page_size));
+}
+
+} // namespace
+
+int machine_slots() {
+    return for_this_machine(slots_for, 1);
+}
+
+int machine_small_slots() {
+    return for_this_machine(small_slots_for, 2);
 }
 
 namespace {
@@ -111,14 +131,15 @@ Ticket::~Ticket() {
 Result<Ticket> Ticket::enqueue(Db& db, const Request& request, int slots, TimePoint now) {
     const ProcessId me = self();
     auto id = guard([&] {
-        auto q = db.stmt("INSERT INTO heavy_queue (pid, pid_start, host, repo, cmd, requested_at)"
-                         " VALUES (?, ?, ?, ?, ?, ?)");
+        auto q = db.stmt("INSERT INTO heavy_queue (pid, pid_start, host, repo, cmd, requested_at,"
+                         " pool) VALUES (?, ?, ?, ?, ?, ?, ?)");
         q->bind(1, static_cast<std::int64_t>(me.pid));
         q->bind(2, static_cast<std::int64_t>(me.start));
         q->bind(3, hostname());
         q->bind(4, request.repo);
         q->bind(5, request.cmd);
         q->bind(6, to_ms(now));
+        q->bind(7, request.pool);
         q->exec();
         return db.raw().getLastInsertRowid();
     });
@@ -139,11 +160,13 @@ Result<std::optional<Slot>> Ticket::try_take(TimePoint now) {
     const std::string host = hostname();
     auto taken = guard([&]() -> Result<std::optional<std::int64_t>> {
         sweep_in_txn(*db_, host);
-        auto count = db_->stmt("SELECT (SELECT COUNT(*) FROM heavy_slots WHERE host = ?1),"
-                               " (SELECT COUNT(*) FROM heavy_queue WHERE host = ?1 AND id < ?2),"
-                               " (SELECT COUNT(*) FROM heavy_queue WHERE id = ?2)");
+        auto count = db_->stmt(
+            "SELECT (SELECT COUNT(*) FROM heavy_slots WHERE host = ?1 AND pool = ?3),"
+            " (SELECT COUNT(*) FROM heavy_queue WHERE host = ?1 AND pool = ?3 AND id < ?2),"
+            " (SELECT COUNT(*) FROM heavy_queue WHERE id = ?2)");
         count->bind(1, host);
         count->bind(2, id_);
+        count->bind(3, request_.pool);
         count->executeStep();
         const auto running = count->getColumn(0).getInt64();
         const auto queued_ahead = count->getColumn(1).getInt64();
@@ -158,13 +181,14 @@ Result<std::optional<Slot>> Ticket::try_take(TimePoint now) {
         leave->exec();
         const ProcessId me = self();
         auto hold = db_->stmt("INSERT INTO heavy_slots (pid, pid_start, host, repo, cmd,"
-                              " started_at) VALUES (?, ?, ?, ?, ?, ?)");
+                              " started_at, pool) VALUES (?, ?, ?, ?, ?, ?, ?)");
         hold->bind(1, static_cast<std::int64_t>(me.pid));
         hold->bind(2, static_cast<std::int64_t>(me.start));
         hold->bind(3, host);
         hold->bind(4, request_.repo);
         hold->bind(5, request_.cmd);
         hold->bind(6, to_ms(now));
+        hold->bind(7, request_.pool);
         hold->exec();
         return db_->raw().getLastInsertRowid();
     });
@@ -187,9 +211,11 @@ Result<int> Ticket::ahead() {
         return fail(Code::invalid, "heavy ticket already used");
     }
     return guard([&] {
-        auto q = db_->stmt("SELECT COUNT(*) FROM heavy_queue WHERE host = ? AND id < ?");
+        auto q =
+            db_->stmt("SELECT COUNT(*) FROM heavy_queue WHERE host = ? AND pool = ? AND id < ?");
         q->bind(1, hostname());
-        q->bind(2, id_);
+        q->bind(2, request_.pool);
+        q->bind(3, id_);
         q->executeStep();
         return q->getColumn(0).getInt();
     });

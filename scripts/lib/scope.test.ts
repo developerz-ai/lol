@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { parseShard, shardOf, testScope, tidyScope } from './scope';
+import { parseShard, shardOf, testScope, tidyScope, tidyScopeKind } from './scope';
 
 const sources = new Map([
   ['src/lol/a/a.hpp', '#pragma once\n'],
@@ -9,6 +9,27 @@ const sources = new Map([
   ['tests/c_test.cpp', '\n'],
 ]);
 const all = ['src/lol/a/a.cpp', 'src/lol/b/b.cpp', 'src/lol/c/c.cpp', 'tests/c_test.cpp'];
+
+describe('tidyScopeKind', () => {
+  const main = 'refs/heads/main';
+  test('a push to main tidies its merge, not the whole tree', () => {
+    expect(tidyScopeKind({ GITHUB_EVENT_NAME: 'push' }, main)).toBe('changed');
+  });
+  test('the nightly and main outside CI tidy everything', () => {
+    expect(tidyScopeKind({ GITHUB_EVENT_NAME: 'schedule' }, main)).toBe('all');
+    expect(tidyScopeKind({}, main)).toBe('all');
+  });
+  test('a branch tidies its change; LOL_TIDY wins', () => {
+    expect(tidyScopeKind({ GITHUB_EVENT_NAME: 'pull_request' }, 'refs/pull/9/merge')).toBe(
+      'changed',
+    );
+    expect(tidyScopeKind({}, 'refs/heads/x')).toBe('changed');
+    expect(tidyScopeKind({ LOL_TIDY: 'all' }, 'refs/heads/x')).toBe('all');
+    expect(tidyScopeKind({ LOL_TIDY: 'changed', GITHUB_EVENT_NAME: 'schedule' }, main)).toBe(
+      'changed',
+    );
+  });
+});
 
 describe('tidyScope', () => {
   test('a deleted .clang-tidy or a vcpkg-configuration change reaches every file', () => {
