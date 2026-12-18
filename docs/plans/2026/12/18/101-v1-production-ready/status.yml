@@ -1,11 +1,11 @@
-plan: 101-power-pass-close-gaps
-title: "Power pass: close the gaps between the spec and v0.1.3"
+plan: 101-v1-production-ready
+title: "lol v1.0.0: production ready"
 status: not_started
-created_by: claude (opus 5.5; audit by 5 fable explore agents)
+created_by: claude (opus 5.5; audit by 6 fable explore agents)
 worked_by: ""
 owner: developerz-ai
 percent: 0
-current_focus: "wave A 01-spec; then wave B 02-07; wave C 09-14 (scale); wave D 15 (M7 eval)"
+current_focus: "wave A 01-spec; then wave B 02-07; wave C 09-14 (scale) + 16 (devex, dz weekly); wave D 15 (M7 eval); wave E 17 (v1.0.0)"
 slices:
   - { file: 01-spec.md, status: not_started, percent: 0 }
   - { file: 02-agent.md, status: not_started, percent: 0 }
@@ -20,7 +20,9 @@ slices:
   - { file: 12-pr-program-prompts.md, status: not_started, percent: 0 }
   - { file: 13-tools-at-scale.md, status: not_started, percent: 0 }
   - { file: 14-long-run-ops.md, status: not_started, percent: 0 }
+  - { file: 16-devex-and-maintenance.md, status: not_started, percent: 0 }
   - { file: 15-evals-m7.md, status: not_started, percent: 0 }
+  - { file: 17-release-v1.md, status: not_started, percent: 0 }
 evidence: []
 works: []
 tried_failed: []

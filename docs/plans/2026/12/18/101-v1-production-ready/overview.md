@@ -1,16 +1,16 @@
-# Power pass: close the gaps between the spec and v0.1.3
+# lol v1.0.0: production ready
 
 ## Goal
-Make lol a coding CLI that is powerful, fast, efficient and smart: it works smart, not hard, and it delivers anything from one terse ask. That range runs from a 100-line PR to a program of many large PRs of about 100k changed lines each, unattended, over days, to a very high bar. The plan does three things:
+Ship lol v1.0.0, production ready: a coding CLI that is powerful, fast, efficient and smart. It it works smart, not hard, and it delivers anything from one terse ask. That range runs from a 100-line PR to a program of many large PRs of about 100k changed lines each, unattended, over days, to a very high bar. The plan does three things:
 - Fix what five audits found.
 - Build what the spec promises but the code lacks.
 - Remove every limit that only bites at scale.
 
-M7 proves the result: lol against Claude Code, with a big-task track.
+M7 proves the result: lol against Claude Code, with a big-task track. The dev loop, the CI and the weekly maintenance by developerz.ai keep it that way after v1.
 
 ## Context
 - v0.1.3 is on main, CI green (`gh run list --branch main`: 12b4136 success). Known gaps: `docs/idea/00-thesis.md:41-70`.
-- This plan comes from five audits by fable Explore agents (spec against code in three areas, plus big repos and big diffs, plus long runs and many PRs), on 2026-12-18, of `docs/idea/` against `src/lol/`. Every finding below was read in code, not just grepped. Spot-checked here:
+- This plan comes from six audits by fable Explore agents (spec against code in three areas, big repos and big diffs, long runs and many PRs, dev experience and CI), on 2026-12-18, of `docs/idea/` against `src/lol/`. Every finding below was read in code, not just grepped. Spot-checked here:
   - `src/lol/agent/loop.cpp:424`: ownership checks only the exact names `edit`/`write`.
   - `src/lol/app/toolbox.cpp:85`: `.may_write = {}`.
   - `src/lol/agent/loop.cpp:742`: `cache_key = spec_.name`.
@@ -91,9 +91,24 @@ A slice owns its files exclusively within its wave. Waves run in order, so a fil
     - a watchdog and self-resume
     - a soak with the hive
 
+14. [16-devex-and-maintenance.md](16-devex-and-maintenance.md):
+    - CI that is correct and fast: PR ≤ 7 min, main ≤ 10 min
+    - an inner loop that skips needless builds
+    - `.claude/` agents, skills and commands made current
+    - CLAUDE.md, kept true by a test
+    - a README that sells it
+    - weekly developerz.ai maintenance: improve, spec-drift, release-due, a dry eval run
+
 **Wave D: proof**
-14. [15-evals-m7.md](15-evals-m7.md): lol against Claude Code on 20 tasks, plus a big-task track (a 2k-file codemod, a migration of more than 10k lines, a stacked two-PR program).
-15. Close (coordinator): flip the markers, then update § Limits, roadmap M1–M7 and the CLAUDE.md status line.
+15. [15-evals-m7.md](15-evals-m7.md): lol against Claude Code on 20 tasks, plus a big-task track (a 2k-file codemod, a migration of more than 10k lines, a stacked two-PR program).
+**Wave E: v1.0.0**
+16. [17-release-v1.md](17-release-v1.md):
+    - the v1 promise (decision 014)
+    - an upgrade test from 0.1 databases
+    - `SECURITY.md` and upgrade notes
+    - the readiness gate
+    - the `v1.0.0` tag
+17. Close (coordinator): flip the markers, then update § Limits, roadmap M1–M7 and the CLAUDE.md status line.
 
 ## Decisions
 - **The spec follows the code** where the code is the better product: 3 blocking threads, pidfd reaping, hand-written fork/exec, head 8 KiB / tail 50 KiB caps, two-part `provider/model` refs, `41m` in the report. Why: those have shipped and been measured. Rewriting them would add risk and no gain.
@@ -133,6 +148,9 @@ A slice owns its files exclusively within its wave. Waves run in order, so a fil
   - 300 compactions keep their pins and decisions (slice 10).
   - `bin/soak --steps 2000` with the hive stays flat on RSS and fds (slice 14).
 - M7's big-task track: every PR merged green, with no human message.
+- CI: the PR long pole is ≤ 7 min warm, and main's verdict ≤ 10 min (slice 16).
+- The weekly `improve` schedule has opened a PR and merged it green.
+- `v1.0.0` is published, and `lol update` from v0.1.3 reaches it (slice 17).
 
 ## Risks
 - **Line-range ownership in wave B.** Slice 06 owns the maintenance lines of `app/session.cpp` and `app/repl.cpp`, and slice 05 owns the rest of those files. Land 06's change to those lines first, or hand both to 05 if the change is more than about 30 lines.
