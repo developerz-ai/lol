@@ -214,20 +214,26 @@ struct Prewarm::State {
 
 Prewarm::Prewarm(net::HttpsClient& client, asio::io_context& io, std::string url)
     : state_(std::make_shared<State>(io)) {
+    // The coroutine records the outcome and completes with nothing: a completion carrying the
+    // expected<void, net::Error> trips GCC 14's -Wmaybe-uninitialized inside co_spawn.
+    // Captureless: its state comes in as parameters, which the coroutine frame owns.
+    constexpr auto warm_into = [](net::HttpsClient& c,
+                                  std::string u,
+                                  std::shared_ptr<State> state) -> asio::awaitable<void> {
+        const auto done = co_await c.warm(std::move(u));
+        const std::scoped_lock lock(state->mutex);
+        state->outcome = done ? std::string{} : done.error().message;
+    };
     asio::co_spawn(state_->strand,
-                   client.warm(std::move(url)),
-                   asio::bind_cancellation_slot(
-                       state_->cancel.slot(),
-                       [state = state_](const std::exception_ptr& thrown,
-                                        std::expected<void, net::Error> done) {
-                           {
-                               const std::scoped_lock lock(state->mutex);
-                               state->outcome = thrown ? std::string{"the pre-warm threw"}
-                                                : done ? std::string{}
-                                                       : done.error().message;
-                           }
-                           state->ended = true;
-                       }));
+                   warm_into(client, std::move(url), state_),
+                   asio::bind_cancellation_slot(state_->cancel.slot(),
+                                                [state = state_](const std::exception_ptr& thrown) {
+                                                    if (thrown) {
+                                                        const std::scoped_lock lock(state->mutex);
+                                                        state->outcome = "the pre-warm threw";
+                                                    }
+                                                    state->ended = true;
+                                                }));
 }
 
 Prewarm::~Prewarm() {

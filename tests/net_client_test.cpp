@@ -1241,13 +1241,16 @@ TEST_CASE("prewarm: a cancelled warm stops in its lookup and pools nothing",
     HttpsClient client(ClientOptions{.resolver = dns.resolver(), .connect_timeout = 10s});
     asio::cancellation_signal cancel;
     std::optional<std::expected<void, lol::net::Error>> result;
-    asio::co_spawn(
-        ioc,
-        client.warm("http://slow.test:9/"),
-        asio::bind_cancellation_slot(
-            cancel.slot(), [&](std::exception_ptr, std::expected<void, lol::net::Error> r) {
-                result.emplace(std::move(r));
-            }));
+    // Completes with nothing: a completion carrying the expected trips GCC 14's
+    // -Wmaybe-uninitialized inside co_spawn. Captureless; its state comes in as parameters.
+    constexpr auto warm_into =
+        [](HttpsClient& c,
+           std::optional<std::expected<void, lol::net::Error>>& out) -> asio::awaitable<void> {
+        out.emplace(co_await c.warm("http://slow.test:9/"));
+    };
+    asio::co_spawn(ioc,
+                   warm_into(client, result),
+                   asio::bind_cancellation_slot(cancel.slot(), [](const std::exception_ptr&) {}));
     std::jthread canceller([&] {
         dns.wait_for_calls("slow.test", 1);
         asio::post(ioc, [&] { cancel.emit(asio::cancellation_type::terminal); });
