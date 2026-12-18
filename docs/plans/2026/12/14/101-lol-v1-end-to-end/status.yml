@@ -1,11 +1,11 @@
 plan: 101-lol-v1-end-to-end
 title: lol v1 end to end
-status: in_progress
+status: done
 created_by: claude
 worked_by: "claude (coordinator + 12 slice agents)"
 owner: developerz-ai
-percent: 55
-current_focus: "landing config (#16), provider (#19), tools (#18), agent (#21); then app (#14) wires them end to end; then release v0.1.0"
+percent: 100
+current_focus: "shipped as v0.1.x; M7 eval moved to plans/2026/12/18/101-power-pass-close-gaps"
 slices:
   - { file: 01-build-and-deps.md, status: done, percent: 100 }
   - { file: 02-net.md, status: done, percent: 100 }

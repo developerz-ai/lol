@@ -1,0 +1,4 @@
+# Single checklist of "planned (plan 2026/12/18/101)" markers (01-spec.md § Done when).
+# Slice 01 fills it: one entry per planned item: {id, slice, at: docs/idea/<file>:<line>}.
+# Each later slice deletes its own entries when it flips its markers. Empty = done.
+markers: []

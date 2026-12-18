@@ -1,0 +1,31 @@
+plan: 101-v1-production-ready
+title: "lol v1.0.0: production ready"
+status: not_started
+created_by: claude (opus 5.5; audit by 6 fable explore agents)
+worked_by: ""
+owner: developerz-ai
+percent: 0
+current_focus: "wave A 01-spec; then wave B 02-07; wave C 09-14 (scale) + 16 (devex, dz weekly); wave D 15 (M7 eval); wave E 17 (v1.0.0)"
+slices:
+  - { file: 01-spec.md, status: not_started, percent: 0 }
+  - { file: 02-agent.md, status: not_started, percent: 0 }
+  - { file: 03-provider.md, status: not_started, percent: 0 }
+  - { file: 04-reminders.md, status: not_started, percent: 0 }
+  - { file: 05-cli-ui.md, status: not_started, percent: 0 }
+  - { file: 06-runtime-speed.md, status: not_started, percent: 0 }
+  - { file: 07-gates.md, status: not_started, percent: 0 }
+  - { file: 09-judge-at-scale.md, status: not_started, percent: 0 }
+  - { file: 10-long-horizon-context.md, status: not_started, percent: 0 }
+  - { file: 11-hive-at-scale.md, status: not_started, percent: 0 }
+  - { file: 12-pr-program-prompts.md, status: not_started, percent: 0 }
+  - { file: 13-tools-at-scale.md, status: not_started, percent: 0 }
+  - { file: 14-long-run-ops.md, status: not_started, percent: 0 }
+  - { file: 16-devex-and-maintenance.md, status: not_started, percent: 0 }
+  - { file: 15-evals-m7.md, status: not_started, percent: 0 }
+  - { file: 17-release-v1.md, status: not_started, percent: 0 }
+evidence: []
+works: []
+tried_failed: []
+deviations: []
+next_step: "/feature on 01-spec.md"
+last_updated: 2026-12-18
