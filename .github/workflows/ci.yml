@@ -108,13 +108,14 @@ jobs:
           case "$LEG" in
             gcc-14) extra="$lint" ;;
             tidy-*) extra="clang-19 $lint" ;;
-            tsan) extra="clang-19 libclang-rt-19-dev $lint" ;;
+            tsan) extra="clang-19 libclang-rt-19-dev llvm-19 $lint" ;;
             *) extra="shellcheck $llvm" ;;
           esac
           sudo apt-get update -qq
           # shellcheck disable=SC2086 # a word list
           sudo apt-get install -y -qq --no-install-recommends ninja-build ccache mold $extra
-          for tool in clang-format clang-tidy; do
+          # llvm-symbolizer too: without it sanitizer frames are <null> and no suppression matches.
+          for tool in clang-format clang-tidy llvm-symbolizer; do
             if [[ -x /usr/bin/$tool-19 ]]; then sudo ln -sf "/usr/bin/$tool-19" "/usr/local/bin/$tool"; fi
           done
           # TSan maps fixed shadow ranges; the runner's 32-bit mmap ASLR entropy breaks older runtimes.

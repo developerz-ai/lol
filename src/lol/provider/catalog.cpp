@@ -1,5 +1,6 @@
 #include "lol/provider/catalog.hpp"
 
+#include "lol/net/digest.hpp"
 #include "lol/provider/fuel.hpp"
 #include "lol/provider/json_util.hpp"
 
@@ -193,7 +194,7 @@ std::string key_digest(const Endpoint& endpoint) {
                    endpoint.key.size(),
                    digest.data(),
                    &size,
-                   EVP_sha256(),
+                   net::sha256(),
                    nullptr) != 1) {
         return "unhashable"; // never the key
     }

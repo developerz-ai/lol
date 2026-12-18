@@ -1,5 +1,6 @@
 #include "lol/tools/index.hpp"
 
+#include "lol/net/digest.hpp"
 #include "lol/tools/fs.hpp"
 #include "lol/tools/near.hpp"
 #include "lol/tools/state.hpp"
@@ -173,9 +174,9 @@ std::string blob_id(std::string_view bytes, std::size_t hex_size) {
     constexpr std::size_t kSha256Hex = 64;
     const EVP_MD* md = nullptr;
     if (hex_size == kSha1Hex) {
-        md = EVP_sha1();
+        md = net::sha1();
     } else if (hex_size == kSha256Hex) {
-        md = EVP_sha256();
+        md = net::sha256();
     } else {
         return {};
     }

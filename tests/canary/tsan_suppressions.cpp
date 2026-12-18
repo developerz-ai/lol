@@ -1,7 +1,9 @@
 // The only race reports the tsan preset drops. Compiled into every binary it builds, because the
 // end-to-end tests start lol with an environment of their own: TSAN_OPTIONS never reaches it.
 // Add a line only for a false alarm proven in the library's source: one function, never a whole
-// library. TSan drops a report when any frame of either stack matches.
+// library. TSan drops a report when any frame of either stack matches, which takes a symbolizer:
+// without llvm-symbolizer every frame is <null> and no line here matches anything. So lol's own
+// code keeps out of the reported paths where it can (net/digest.hpp: digests fetched once).
 
 extern "C" const char*
 __tsan_default_suppressions(); // NOLINT(bugprone-reserved-identifier): TSan's hook
