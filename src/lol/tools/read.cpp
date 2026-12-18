@@ -447,7 +447,7 @@ read_diff(const Args& args, Ctx& ctx, std::string range, std::int64_t offset, st
     if (range.empty() || range.starts_with('-') || std::ranges::any_of(range, [](char c) {
             return std::isspace(static_cast<unsigned char>(c)) != 0;
         })) {
-        co_return fail(std::format("diff {:?}: give a range like main..HEAD or HEAD~3", range));
+        co_return fail(std::format("diff \"{}\": give a range like main..HEAD or HEAD~3", range));
     }
     const auto page = page_bytes(ctx);
     if (page < kMinPage) {

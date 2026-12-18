@@ -49,7 +49,9 @@ struct Rig {
         shell.on("git status --porcelain", 0, "");
         shell.on("command -v gh", 127, "");
         tools.add("bash", [](const auto& c, const auto&) {
-            return ok(c, std::format("exit=0 (1 ms)\n{}", c.args.at("command").as_string()));
+            return ok(c,
+                      std::format("exit=0 (1 ms)\n{}",
+                                  std::string_view(c.args.at("command").as_string())));
         });
     }
 

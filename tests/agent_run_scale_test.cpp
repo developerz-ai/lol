@@ -86,7 +86,8 @@ TEST_CASE("run: twelve merged PRs reach met", "[agent][run][e2e]") {
     });
     tools.add("edit", [](const auto& c, const auto&) { return ok(c, "edited: +300 −0"); });
     tools.add("bash", [](const auto& c, const auto&) {
-        return ok(c, std::format("exit=0 (2 s)\n{}", c.args.at("command").as_string()));
+        return ok(
+            c, std::format("exit=0 (2 s)\n{}", std::string_view(c.args.at("command").as_string())));
     });
 
     model.push(calls({call(

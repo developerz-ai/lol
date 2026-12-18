@@ -587,7 +587,7 @@ std::expected<std::vector<Rule>, std::string> rules_of(const Args& args) {
                 r.re.emplace(r.old, boost::regex::perl);
             } catch (const boost::regex_error& err) {
                 return std::unexpected(
-                    std::format("edit {}: bad regex {:?}: {}", n, r.old, err.what()));
+                    std::format("edit {}: bad regex \"{}\": {}", n, r.old, err.what()));
             }
         } else {
             r.old = edit::with_endings(r.old, false);
