@@ -10,7 +10,7 @@ C++23, one binary, low memory, fast everything. **Linux first** ([decision 005](
 | JSON | **Boost.JSON** | tool args are arbitrary JSON; `stream_parser`; allocator-aware (arenas) |
 | URL | Boost.URL | base_url, proxies, redirects |
 | SQLite | **SQLiteCpp** + sqlite 3.53 (WAL) | thin RAII: `Database`, `Statement`, `Transaction` |
-| CLI args | hand-written, `src/lol/cli.cpp` | five commands and a short flag table need no library; `cli11` and `boost-process` are still in `vcpkg.json` but nothing includes them (to drop) |
+| CLI args | hand-written, `src/lol/cli.cpp` | five commands and a short flag table need no library |
 | line editing | **isocline** (vcpkg overlay port `vcpkg-ports/isocline`, MIT) | history, completion, multiline, no deps; replxx/linenoise-ng are dead |
 | formatting | `std::format` | in the standard library; a second formatter would only add size |
 | markdown | **md4c** → own ANSI renderer | streaming-friendly SAX; no full-screen TUI |

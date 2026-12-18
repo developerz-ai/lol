@@ -46,10 +46,9 @@ endif()
 
 # ---- dependencies (all from the vcpkg manifest) -------------------------------
 find_package(Boost 1.92 CONFIG REQUIRED
-  COMPONENTS asio beast json process regex container describe url)
+  COMPONENTS asio beast json regex container describe url)
 find_package(OpenSSL REQUIRED)
 find_package(SQLiteCpp CONFIG REQUIRED)
-find_package(CLI11 CONFIG REQUIRED)
 find_package(tomlplusplus CONFIG REQUIRED)
 find_package(md4c CONFIG REQUIRED)
 find_package(hwy CONFIG REQUIRED)
@@ -114,11 +113,11 @@ add_library(lol_core STATIC src/boost_impl.cpp ${LOL_CORE_SOURCES} ${lol_embedde
 target_include_directories(lol_core PUBLIC src ${CMAKE_BINARY_DIR}/generated)
 target_link_libraries(lol_core
   PUBLIC lol_options
-         Boost::asio Boost::beast Boost::json Boost::process Boost::regex
+         Boost::asio Boost::beast Boost::json Boost::regex
          Boost::container Boost::describe Boost::url
          OpenSSL::SSL OpenSSL::Crypto
          SQLiteCpp tomlplusplus::tomlplusplus md4c::md4c hwy::hwy
-         CLI11::CLI11 isocline::isocline)
+         isocline::isocline)
 
 # ---- executable ---------------------------------------------------------------------
 add_executable(lol src/main.cpp)

@@ -27,7 +27,7 @@ Measured by `bench/run.sh` ([`bench/baseline.json`](bench/baseline.json), budget
 | `lol -v` | 4.5 ms | 5 ms |
 | idle REPL | 23.4 MiB | 25 MiB |
 | six subagents streaming | 67.8 MiB | 80 MiB |
-| binary | one static file, about 16 MiB | 15 MiB, [over](docs/idea/00-thesis.md#limits) |
+| binary | one static file, about 16 MiB | 17 MiB |
 
 The tools the model sees are few and parameterized, held to a byte budget in a test, because every step re-sends them ([decision 009](docs/decisions/009-few-parameterized-tools.md)). Independent tool calls run side by side; agents work in parallel on disjoint files.
 

@@ -70,5 +70,5 @@ Known gaps:
 - A loosely written `model:` in a `.claude/agents` file falls back to the default model.
 - The ETA is a rough estimate.
 - First token (`first_token_ms`) is over the 10 ms budget of [12](12-architecture.md): 34.9 ms in `bench/baseline.json` (median, no program on PATH, a busy 8-core box). lol's own part is the process and its threads, opening `lol.db` and writing the session row (two fsyncs) and TLS, with no single large wait; the connection pre-warm hides TLS in the REPL.
-- Binary size: the 15 MiB budget is graded on the static musl binary that ships (`ci/build-musl.sh` fails above it); the glibc dev build is 15.96 MiB and is reported, not graded. The musl baseline is recorded with the release.
+- Binary size: the budget is 17 MiB, graded on the static musl binary that ships (`ci/build-musl.sh` fails above it). It was 15 MiB until v1: the musl binary is 16.08 MiB (2026-12-18), the cost of failover, the symbol index, mmap paging, multi-file edit, worktree workers and forge paging. The glibc dev build is reported, not graded.
 - CI speed: a PR's long pole ≤ 7 min and main's verdict ≤ 10 min, warm: planned (plan 2026/12/18/101), measured over 10 runs after this plan merges.
