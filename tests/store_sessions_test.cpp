@@ -611,7 +611,9 @@ TEST_CASE("archive: a tail kept by several compactions is archived once", "[stor
     history({"S1", "B", "C", "D"}); // kept B C
     history({"S2", "C", "D", "E"}); // kept C D: C was kept twice
     std::vector<std::string> texts;
-    for (const auto& m : messages::archived(f.db, id).value()) {
+    const auto kept =
+        messages::archived(f.db, id).value(); // named: the loop must not borrow a temporary
+    for (const auto& m : kept) {
         texts.push_back(m.content_json);
     }
     CHECK(texts == std::vector<std::string>{R"({"t":"A"})",
@@ -639,7 +641,8 @@ TEST_CASE("archive: the cap counts bytes, not characters", "[store]") {
         REQUIRE(messages::clear(f.db, id));
     }
     std::int64_t bytes = 0;
-    for (const auto& m : messages::archived(f.db, id).value()) {
+    const auto stored = messages::archived(f.db, id).value(); // named: no borrowed temporary
+    for (const auto& m : stored) {
         bytes += static_cast<std::int64_t>(m.content_json.size());
     }
     CHECK(bytes <= kArchiveBytes); // 4 × 3 MB does not fit; counted in characters it would
