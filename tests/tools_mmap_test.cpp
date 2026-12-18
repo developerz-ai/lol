@@ -394,39 +394,71 @@ TEST_CASE("mmap: the cached line index is rebuilt after an in-place rewrite that
     CHECK(after->hash != before->hash);
 }
 
-TEST_CASE("a write cancelled while it waits for a path lock writes nothing",
+TEST_CASE("a write or edit cancelled while it waits for a path lock changes nothing",
           "[tools][mmap][concurrency]") {
+    struct Call {
+        const char* name;
+        Tool tool;
+        boost::json::object args;
+    };
+
     ToolHarness h;
-    boost::asio::thread_pool pool(2);
-    h.services.blocking = pool.get_executor();
     const auto p = put(h.dir, "a.txt", "alpha\n");
-    REQUIRE_FALSE(h.call(read_tool(), {{"path", p.string()}}).is_error);
-    std::promise<void> release;
-    std::promise<void> holding;
-    boost::asio::post(pool, [&] {
-        const auto held = h.locks.lock(p);
-        holding.set_value();
-        release.get_future().wait();
-    });
-    holding.get_future().wait();
-    auto ctx = h.ctx();
-    const boost::json::object args{{"path", p.string()}, {"content", "overwritten\n"}};
-    boost::asio::cancellation_signal esc;
-    auto write = boost::asio::co_spawn(
-        h.io,
-        write_tool().run(args, ctx),
-        boost::asio::bind_cancellation_slot(esc.slot(), boost::asio::use_future));
-    bool waiting = false;
-    boost::asio::post(h.io, [&] { waiting = true; });
-    REQUIRE(lol::test::run_until(h.io, [&] { return waiting; }));
-    esc.emit(boost::asio::cancellation_type::terminal); // Esc
-    release.set_value();
-    REQUIRE(lol::test::run_until(h.io, [&] {
-        return write.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
-    }));
-    const auto r = write.get();
-    CHECK(r.is_error);
-    CHECK(r.content.find("cancelled") != std::string::npos);
-    CHECK(slurp(h.dir, "a.txt") == "alpha\n");
-    pool.join();
+    const std::array<Call, 3> calls{
+        Call{.name = "write",
+             .tool = write_tool(),
+             .args = {{"path", p.string()}, {"content", "overwritten\n"}}},
+        Call{
+            .name = "edit",
+            .tool = edit_tool(),
+            .args = {{"path", p.string()},
+                     {"edits",
+                      boost::json::array{boost::json::object{{"old", "alpha"}, {"new", "beta"}}}}}},
+        Call{.name = "edit paths",
+             .tool = edit_tool(),
+             .args = {
+                 {"paths", "*.txt"},
+                 {"edits",
+                  boost::json::array{boost::json::object{{"old", "alpha"}, {"new", "beta"}}}}}}};
+    for (const auto& call : calls) {
+        INFO(call.name);
+        boost::asio::thread_pool pool(2);
+        h.services.blocking = pool.get_executor();
+        REQUIRE_FALSE(h.call(read_tool(), {{"path", p.string()}}).is_error);
+        std::promise<void> release;
+        std::promise<void> holding;
+        boost::asio::post(pool, [&] {
+            const auto held = h.locks.lock(p);
+            holding.set_value();
+            release.get_future().wait();
+        });
+        holding.get_future().wait();
+        auto ctx = h.ctx();
+        boost::asio::cancellation_signal esc;
+        auto run = boost::asio::co_spawn(
+            h.io,
+            call.tool.run(call.args, ctx),
+            boost::asio::bind_cancellation_slot(esc.slot(), boost::asio::use_future));
+        // Parked on the held lock (on a pool thread) before the Esc: deterministic.
+        REQUIRE(lol::test::run_until(h.io, [&] { return h.locks.waiting() == 1; }));
+        // The Esc, on the agent's thread as a real one comes; the lock frees in the same handler,
+        // before the cancelled coroutine runs again: the pool job must know already.
+        bool esc_sent = false;
+        boost::asio::post(h.io, [&] {
+            esc.emit(boost::asio::cancellation_type::terminal);
+            release.set_value();
+            esc_sent = true;
+        });
+        REQUIRE(lol::test::run_until(h.io, [&] {
+            return run.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+        }));
+        CHECK(esc_sent);
+        const auto r = run.get();
+        INFO(r.content);
+        CHECK(r.is_error);
+        CHECK(r.content.find("cancelled") != std::string::npos);
+        CHECK(slurp(h.dir, "a.txt") == "alpha\n");
+        pool.join();
+        h.services.blocking = {};
+    }
 }

@@ -1000,8 +1000,25 @@ PathLocks::Held PathLocks::lock_all(std::span<const std::filesystem::path> paths
         }
     }
     Held held;
-    for (const auto& k : keys) {
-        held.guards.push_back(lock_one(k));
+
+    struct Waiting {
+        std::atomic<std::size_t>& count;
+
+        explicit Waiting(std::atomic<std::size_t>& c) : count(c) { count.fetch_add(1); }
+
+        Waiting(const Waiting&) = delete;
+        Waiting& operator=(const Waiting&) = delete;
+        Waiting(Waiting&&) = delete;
+        Waiting& operator=(Waiting&&) = delete;
+
+        ~Waiting() { count.fetch_sub(1); }
+    };
+
+    {
+        const Waiting parked(waiting_);
+        for (const auto& k : keys) {
+            held.guards.push_back(lock_one(k));
+        }
     }
     return held;
 }
@@ -1011,6 +1028,10 @@ void PathLocks::release(const std::string& key) {
     if (const auto it = locks_.find(key); it != locks_.end() && it->second.expired()) {
         locks_.erase(it);
     }
+}
+
+std::size_t PathLocks::waiting() const noexcept {
+    return waiting_.load();
 }
 
 std::size_t PathLocks::size() const {

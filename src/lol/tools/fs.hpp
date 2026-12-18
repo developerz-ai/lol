@@ -4,6 +4,7 @@
 // big file with its line index, the atomic durable write (whole, spliced, or several files as one),
 // and per-path mutation locks.
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -309,6 +310,9 @@ public:
     // overlapping sets never deadlock.
     [[nodiscard]] Held lock_all(std::span<const std::filesystem::path> paths);
     [[nodiscard]] std::size_t size() const;
+    // How many calls are inside lock()/lock_all() and do not hold their locks yet (blocked on one
+    // another holds): what a test waits for to know a call is parked.
+    [[nodiscard]] std::size_t waiting() const noexcept;
 
 private:
     friend class Guard;
@@ -317,6 +321,7 @@ private:
 
     mutable std::mutex mutex_;
     std::map<std::string, std::weak_ptr<std::mutex>> locks_;
+    std::atomic<std::size_t> waiting_{0};
 };
 
 // realpath of the deepest existing ancestor + the rest: the identity of a path that may not exist.

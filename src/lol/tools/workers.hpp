@@ -122,8 +122,28 @@ offload(const boost::asio::any_io_executor& pool, Fn fn) {
             s.error = std::current_exception();
         }
     });
-    auto [ec] = co_await shared->done.async_receive(asio::as_tuple(asio::use_awaitable));
-    if (ec) { // the caller was cancelled: ask fn to stop, then wait it out
+    // The Esc reaches fn the moment it is emitted, not when this coroutine next runs: fn may be
+    // about to commit (a lock it waited for just came free) while the cancelled receive is still
+    // queued on the caller's executor. request_stop() is thread-safe; the handler then cancels
+    // the receive as the slot would have.
+    auto state = co_await asio::this_coro::cancellation_state;
+    if (state.cancelled() != asio::cancellation_type::none) {
+        shared->stop.request_stop(); // cancelled before it got here
+    }
+    asio::cancellation_signal receive_cancel;
+    auto slot = state.slot();
+    if (slot.is_connected()) {
+        slot.assign([&stop = shared->stop, &receive_cancel](asio::cancellation_type type) {
+            stop.request_stop();
+            receive_cancel.emit(type);
+        });
+    }
+    auto [ec] = co_await shared->done.async_receive(
+        asio::bind_cancellation_slot(receive_cancel.slot(), asio::as_tuple(asio::use_awaitable)));
+    if (slot.is_connected()) {
+        slot.clear();
+    }
+    if (ec) { // the caller was cancelled: fn was asked to stop, wait it out
         shared->stop.request_stop();
         // the coroutine is marked cancelled: cleared, or the wait below would throw at once
         co_await asio::this_coro::reset_cancellation_state();
