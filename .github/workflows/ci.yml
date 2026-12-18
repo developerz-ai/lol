@@ -100,10 +100,12 @@ jobs:
           LEG: ${{ matrix.name }}
         run: |
           llvm="clang-19 libclang-rt-19-dev clang-format-19 clang-tidy-19 llvm-19"
+          # bin/setup refuses (75) without clang-format-19 and clang-tidy-19, on every leg.
+          lint="clang-format-19 clang-tidy-19"
           case "$LEG" in
-            gcc-14) extra="" ;;
-            tidy-*) extra="clang-19 clang-tidy-19" ;;
-            tsan) extra="clang-19 libclang-rt-19-dev" ;;
+            gcc-14) extra="$lint" ;;
+            tidy-*) extra="clang-19 $lint" ;;
+            tsan) extra="clang-19 libclang-rt-19-dev $lint" ;;
             *) extra="shellcheck $llvm" ;;
           esac
           sudo apt-get update -qq
