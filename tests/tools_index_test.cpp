@@ -144,11 +144,24 @@ TEST_CASE("index: git's file lists parse", "[tools][index]") {
     REQUIRE(staged.size() == 2);
     CHECK(staged[0].path == "src/a.cpp");
     CHECK(staged[0].oid == "aaa");
-    CHECK(staged[1].oid == "ddd"); // ours, in a conflict
+    CHECK(staged[1].path == "c.cpp"); // in conflict: once, read from disk
+    CHECK(staged[1].oid.empty());
+    // modify/delete: only stages 1 and 3 (DU), or 1 and 2 (UD); the survivor is still listed
+    const auto du = gitq::parse_ls_files_stage("100644 a1 1\td.cpp\0"s
+                                               "100644 a3 3\td.cpp\0"s
+                                               "100644 b1 1\tu.cpp\0"s
+                                               "100644 b2 2\tu.cpp\0"s);
+    REQUIRE(du.size() == 2);
+    CHECK(du[0].path == "d.cpp");
+    CHECK(du[1].path == "u.cpp");
 
     const auto changes = gitq::parse_status(" M a.cpp\0D  gone.cpp\0 D rm.cpp\0?? new.cpp\0"
-                                            "MM both.cpp\0UU conflict.cpp\0M  staged.cpp\0"s);
-    CHECK(changes.modified == std::vector<std::string>{"a.cpp", "both.cpp", "conflict.cpp"});
+                                            "MM both.cpp\0UU conflict.cpp\0M  staged.cpp\0"
+                                            "UD theirs-gone.cpp\0DU ours-gone.cpp\0"s);
+    // Before: UD (deleted by them, ours still on disk) was taken for deleted.
+    CHECK(changes.modified ==
+          std::vector<std::string>{
+              "a.cpp", "both.cpp", "conflict.cpp", "ours-gone.cpp", "theirs-gone.cpp"});
     CHECK(changes.deleted == std::vector<std::string>{"gone.cpp", "rm.cpp"});
     CHECK(changes.untracked == std::vector<std::string>{"new.cpp"});
 
@@ -217,11 +230,14 @@ TEST_CASE("grep {def}: an unstaged rename is found at once, the old name is gone
     r = h.call(grep_tool(), {{"refs", "area_of"}});
     CHECK(r.content == "src/use.cpp:1:int x = area_of(3);");
 
-    // rename the function and move the file, nothing staged
+    // rename the function and move the file on disk alone: git sees nothing staged
     REQUIRE_FALSE(h.call(bash_tool(),
-                         cmd("git mv -k src/shapes.cpp src/geo.cpp 2>/dev/null; mv src/shapes.cpp "
-                             "src/geo.cpp 2>/dev/null; sed -i 's/area_of/surface_of/' src/geo.cpp"))
+                         cmd("mv src/shapes.cpp src/geo.cpp && "
+                             "sed -i 's/area_of/surface_of/' src/geo.cpp"))
                       .is_error);
+    const auto status = h.call(bash_tool(), cmd("git status --porcelain --untracked-files=all"));
+    CHECK(status.content.find(" D src/shapes.cpp") != std::string::npos);
+    CHECK(status.content.find("?? src/geo.cpp") != std::string::npos);
     r = h.call(grep_tool(), {{"def", "surface_of"}});
     CHECK(r.content == "src/geo.cpp:1:int surface_of(int w) {");
     r = h.call(grep_tool(), {{"def", "area_of"}});
@@ -334,4 +350,87 @@ TEST_CASE("index: refreshes on the pool while lookups run, no race",
     symbols::Index fresh(t / "other/symbols.tsv");
     CHECK(fresh.refresh(t.path(), files, pool.get_executor(), stop.get_token()) == 0);
     CHECK(fresh.refresh(t.path(), files, pool.get_executor()) == 300);
+}
+
+TEST_CASE("index: the same bytes as Python and as C++ keep their own definitions",
+          "[tools][index]") {
+    const TempDir t;
+    // one text in both files: `def area():` is a Python definition, `int volume() {` a C++ one
+    const std::string text = "def area():\n    pass\nint volume() {\n}\n";
+    (void)put(t, "demo.py", text);
+    (void)put(t, "demo.cpp", text);
+    symbols::Index index(t / "cache/symbols.tsv");
+    const std::vector<symbols::Source> files{{.path = "demo.cpp", .oid = {}},
+                                             {.path = "demo.py", .oid = {}}};
+    CHECK(index.refresh(t.path(), files) == 2); // before: 1, the second taken from the first
+    // Only the C++ table knows `int volume() {`: before, demo.py shared its definitions, or
+    // demo.cpp got the Python ones.
+    const auto volume = index.find("volume");
+    REQUIRE(volume.size() == 1);
+    CHECK(volume[0].path == "demo.cpp");
+    const auto area = index.find("area");
+    CHECK(std::ranges::any_of(area, [](const symbols::Hit& h) { return h.path == "demo.py"; }));
+}
+
+TEST_CASE("index: a blob id that no longer names the bytes on disk never caches them",
+          "[tools][index]") {
+    ToolHarness h;
+    (void)put(h.dir, "a.py", "def stale():\n    pass\n");
+    // "exit=0 (<ms> ms)\n<oid>\n": the oid is the line after the first
+    const auto said = h.call(bash_tool(), cmd("git hash-object a.py")).content;
+    const auto from = said.find('\n') + 1;
+    const auto oid = said.substr(from, said.find('\n', from) - from);
+    REQUIRE(oid.size() == 40);
+    // staged meanwhile: the file on disk is new, the oid git gave is the old blob's
+    (void)put(h.dir, "a.py", "def fresh():\n    pass\n");
+    symbols::Index index(h.dir / "cache/symbols.tsv");
+    const std::vector<symbols::Source> files{{.path = "a.py", .oid = oid}};
+    CHECK(index.refresh(h.dir.path(), files) == 1);
+    CHECK(index.find("fresh").size() == 1);
+    // back to the old content: the old blob gives its own definitions, not the fresh ones
+    (void)put(h.dir, "a.py", "def stale():\n    pass\n");
+    CHECK(index.refresh(h.dir.path(), files) == 1);
+    CHECK(index.find("stale").size() == 1);
+    CHECK(index.find("fresh").empty());
+}
+
+TEST_CASE("index: unchanged untracked files are read but never parsed again", "[tools][index]") {
+    const TempDir t;
+    std::vector<symbols::Source> files;
+    for (int i = 0; i < 200; ++i) {
+        const auto path = std::format("u{}.py", i);
+        (void)put(t, path, std::format("def f{}():\n    pass\n", i));
+        files.push_back({.path = path, .oid = {}});
+    }
+    symbols::Index index(t / "cache/symbols.tsv");
+    CHECK(index.refresh(t.path(), files) == 200);
+    CHECK(index.refresh(t.path(), files) == 0);
+    CHECK(index.find("f7").size() == 1);
+}
+
+TEST_CASE("index: the open checkouts are bounded, the most recent kept", "[tools][index]") {
+    const TempDir t;
+    const auto first = symbols::index_for(t / "0/symbols.tsv");
+    for (int i = 1; i <= 20; ++i) {
+        (void)symbols::index_for(t / std::format("{}/symbols.tsv", i));
+    }
+    // the first was dropped from the registry (its caller still holds it): a new one now
+    CHECK(symbols::index_for(t / "0/symbols.tsv") != first);
+    const auto recent = symbols::index_for(t / "20/symbols.tsv");
+    CHECK(symbols::index_for(t / "20/symbols.tsv") == recent);
+}
+
+TEST_CASE("grep: a vendor dir with one handwritten file among generated ones is searched",
+          "[tools][index][grep]") {
+    ToolHarness h;
+    h.repo_root = h.dir.path();
+    const std::string id = "-c user.name=t -c user.email=t@example.com";
+    (void)put(h.dir, "vendor/a.cpp", "int needle_a = 1;\n");
+    (void)put(h.dir, "vendor/z.cpp", "int needle_z = 1;\n");
+    (void)put(h.dir, ".gitattributes", "vendor/a.cpp linguist-generated\n");
+    REQUIRE_FALSE(h.call(bash_tool(), cmd("git init -q && git add -A")).is_error);
+    REQUIRE_FALSE(h.call(bash_tool(), cmd("git " + id + " commit -qm base")).is_error);
+    const auto r = h.call(grep_tool(), {{"pattern", "needle_"}});
+    // before: vendor/a.cpp alone was asked, and the whole of vendor/ was pruned
+    CHECK(r.content.find("vendor/z.cpp") != std::string::npos);
 }

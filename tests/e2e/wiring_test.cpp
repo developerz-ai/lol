@@ -765,7 +765,8 @@ TEST_CASE("e2e: a codemod that loosens many gates gets a report section of one s
         ++lines;
     }
     CHECK(lines == 40);
-    CHECK(out.substr(to).starts_with("- … and 10 more: git diff -U0 shows every one"));
+    CHECK(out.substr(to).starts_with("- … and 10 more: `git diff -U0 "));
+    CHECK(out.substr(to).contains("` and the untracked files show every one"));
 }
 
 TEST_CASE("e2e: a finished run is not done again when lol dies in its last git call", "[e2e]") {

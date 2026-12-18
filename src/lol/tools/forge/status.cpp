@@ -190,6 +190,52 @@ std::expected<void, std::string> refuse_partial(const json::value& response) {
     return {};
 }
 
+// Every check name `base` requires: its rulesets' required status checks and its classic branch
+// protection's. Read before a blocked green head is called green: a required check that never
+// registered is in neither the rollup nor GitHub's mergeability words.
+asio::awaitable<std::expected<std::vector<std::string>, std::string>>
+required_checks(GhRunner& gh, const std::string& base, const std::filesystem::path& cwd) {
+    std::vector<std::string> names;
+    std::vector<std::string> rules_args{
+        "api", std::format("repos/{{owner}}/{{repo}}/rules/branches/{}", url_segment(base))};
+    auto rules = co_await run_json(gh, std::move(rules_args), cwd);
+    if (!rules) {
+        co_return std::unexpected(std::format("rules of {}: {}", base, rules.error()));
+    }
+    if (rules->is_array()) {
+        for (const auto& rule : rules->as_array()) {
+            const auto* list = at(rule, {"parameters", "required_status_checks"});
+            if (str_at(rule, {"type"}) != "required_status_checks" || list == nullptr ||
+                !list->is_array()) {
+                continue;
+            }
+            for (const auto& check : list->as_array()) {
+                if (auto name = str_at(check, {"context"}); !name.empty()) {
+                    names.push_back(std::move(name));
+                }
+            }
+        }
+    }
+    std::vector<std::string> branch_args{
+        "api", std::format("repos/{{owner}}/{{repo}}/branches/{}", url_segment(base))};
+    auto branch = co_await run_json(gh, std::move(branch_args), cwd);
+    if (!branch) {
+        co_return std::unexpected(std::format("protection of {}: {}", base, branch.error()));
+    }
+    if (const auto* contexts = at(*branch, {"protection", "required_status_checks", "contexts"});
+        contexts != nullptr && contexts->is_array()) {
+        for (const auto& c : contexts->as_array()) {
+            if (c.is_string() && !c.as_string().empty()) {
+                names.emplace_back(c.as_string().data(), c.as_string().size());
+            }
+        }
+    }
+    std::ranges::sort(names);
+    const auto dup = std::ranges::unique(names);
+    names.erase(dup.begin(), dup.end());
+    co_return names;
+}
+
 } // namespace
 
 std::string status_query(bool by_branch) {
@@ -264,6 +310,20 @@ fetch_status(GhRunner& gh, std::optional<std::int64_t> pr, const std::filesystem
     }
     Status s{.facts = std::move(*facts), .decision = {}};
     s.decision = decide(s.facts, gh.state().now());
+    if (s.decision.verdict == Verdict::green && !s.decision.rule.empty()) {
+        // Green, yet GitHub blocks it: a required check that never registered must not be the
+        // rule an admin merge goes past. Unreadable requirements give no verdict.
+        auto required = co_await required_checks(gh, s.facts.base_ref, cwd);
+        if (!required) {
+            co_return std::unexpected(std::format(
+                "GitHub holds {} against a green head, and the required checks could not be "
+                "read ({}): no verdict without them",
+                s.decision.rule,
+                required.error()));
+        }
+        s.facts.required_checks = std::move(*required);
+        s.decision = decide(s.facts, gh.state().now());
+    }
     co_return s;
 }
 

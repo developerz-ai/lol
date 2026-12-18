@@ -6,6 +6,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
+#include <catch2/generators/catch_generators_range.hpp>
 
 #include <algorithm>
 #include <optional>
@@ -228,6 +229,47 @@ TEST_CASE("summary: history at 3x the compact input is summarised in parts, then
     }
     CHECK(text_of(h.front()).starts_with(
         "Summary of the session so far (compacted):\n\n## Goal\nmerged"));
+}
+
+TEST_CASE("summary: a part that fills its share keeps every exchange once its header is added",
+          "[agent][compact]") {
+    // Bodies of many sizes: some pack a part to its last token, where the part's header and
+    // prompt used to push it over and drop an exchange that fit when the parts were planned.
+    const auto body = GENERATE(range(1800, 2200, 9));
+    FakeProvider p;
+    p.respond([&](const lol::provider::Request& req) -> FakeProvider::Reply {
+        if (last_text(req).contains("Merge the parts' summaries")) {
+            return say("## Goal\nmerged");
+        }
+        return say("part");
+    });
+    std::vector<Message> h{user_message("start")};
+    for (int i = 0; i < 40; ++i) { // each output marked, to find it again
+        auto id = std::format("c{}", i);
+        h.push_back(calls({call(id, "bash", {{"command", "step"}})}));
+        h.push_back(tool_turn(
+            id, std::format("R{:02}:{}", i, std::string(static_cast<std::size_t>(body), 'w'))));
+    }
+    auto r = run_co(
+        [](FakeProvider& model,
+           std::vector<Message>& history) -> asio::awaitable<std::expected<void, Failure>> {
+            Compactor c(model, "cheap", "SUMMARISE", 8'000);
+            co_return co_await c.summarise(history, "sys", Pins{});
+        },
+        p,
+        h);
+    REQUIRE(r);
+    std::string seen;
+    for (const auto& req : p.requests()) {
+        const auto text = all_text(req.messages);
+        INFO("body " << body);
+        CHECK_FALSE(text.contains("left out: they do not fit"));
+        seen += text;
+    }
+    for (int i = 0; i < 40; ++i) {
+        INFO("body " << body << ", step " << i);
+        CHECK(seen.contains(std::format("R{:02}:", i)));
+    }
 }
 
 TEST_CASE("summary: a summary cut at its limit is asked again once, shorter", "[agent][compact]") {

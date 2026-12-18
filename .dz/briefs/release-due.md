@@ -2,6 +2,11 @@
 
 Every Thursday. Decide whether main deserves a release, and if so cut it. `release.manager` stays `none` in `maintainer.yml`: this brief is the release manager, and it follows the `release` skill (`.claude/skills/release/SKILL.md`) step by step.
 
+## Rows
+
+- `release-needed`: since the last release main holds a user-visible `feat` or `fix` in `src/`, `prompts/` or `skills/`, its head is green and the docs are true for it: a patch or minor tag is pushed.
+- `release-blocked`: a release is due but main is red or a doc is false for what ships: no tag, the reason is reported.
+
 ## Decide
 1. `git fetch origin --tags`; the last release is the newest tag without a `-` (`git describe --tags --abbrev=0 --exclude '*-*' origin/main`).
 2. List what changed since: `sh ci/release-notes.sh` on a local tag (never pushed) shows it grouped by type.

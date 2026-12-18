@@ -34,8 +34,13 @@ std::expected<WriteDone, std::string> write_locked(PathLocks& locks,
                                                    const std::filesystem::path& path,
                                                    const std::filesystem::path& parent,
                                                    std::string content,
-                                                   const std::optional<FileState::Seen>& seen) {
+                                                   const std::optional<FileState::Seen>& seen,
+                                                   const std::stop_token& stop) {
     const auto guard = locks.lock(path);
+    // A call cancelled while it waited for the lock (Esc during a codemod) writes nothing.
+    if (stop.stop_requested()) {
+        return std::unexpected(std::format("cancelled; {} was not written", path.string()));
+    }
     std::error_code ec;
     const bool exists = std::filesystem::exists(path, ec);
     std::string old;
@@ -133,8 +138,8 @@ boost::asio::awaitable<ToolResult> run_write(const Args& args, Ctx& ctx) {
                  path,
                  parent = target->parent_path(),
                  content = std::move(content),
-                 seen = ctx.agent.files.seen_as(path)](const std::stop_token&) mutable {
-        return write_locked(locks, path, parent, std::move(content), seen);
+                 seen = ctx.agent.files.seen_as(path)](const std::stop_token& stop) mutable {
+        return write_locked(locks, path, parent, std::move(content), seen, stop);
     };
     auto done = co_await offload(ctx.services.blocking, std::move(work));
     if (!done) {

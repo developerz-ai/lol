@@ -72,7 +72,7 @@ TEST_CASE("plan status: slices, PRs, evidence and the date follow the tools; pro
     CHECK(out.contains(
         "  - { id: a, slices: [01-spec.md], base: main, number: 12, state: merged, review: { "
         "required: true, head: \"abcdef0123456789\", reviewers: [\"z/glm\"], findings: 2, open: 0 "
-        "}, ci: green, head: abcdef012345, merged_at: \"2026-12-18T10:00:00Z\" }\n"));
+        "}, ci: \"green\", head: abcdef012345, merged_at: \"2026-12-18T10:00:00Z\" }\n"));
     CHECK(out.contains("  - { id: b, slices: [03-ui.md], base: feat/a, number: 13, state: open }"));
     CHECK(out.contains("  - { number: 14, state: open, base: main }\nevidence:\n"));
     CHECK(out.contains("evidence:\n  - \"bin/check → exit 0\"\nworks:\n  - \"prose stays\"\n"));
@@ -82,7 +82,7 @@ TEST_CASE("plan status: slices, PRs, evidence and the date follow the tools; pro
     CHECK(with_mechanics(out, facts) == out);
 }
 
-TEST_CASE("plan status: all slices done completes the plan; a missing list is added",
+TEST_CASE("plan status: done slices with a PR still open are no complete plan",
           "[app][plan_status]") {
     const std::string yml = "status: in_progress\nslices:\n  - { file: 01-a.md, status: "
                             "in_progress, percent: 10 }\nnext_step: x\n";
@@ -90,10 +90,53 @@ TEST_CASE("plan status: all slices done completes the plan; a missing list is ad
                           .prs = {{.number = 3, .state = "open"}},
                           .evidence = {"make test → exit 0"}};
     const auto out = with_mechanics(yml, facts);
-    CHECK(out.contains("status: complete\n"));
+    CHECK(out.contains("status: in_progress\n"));
     CHECK(out.contains("percent: 100"));
     CHECK(out.contains("prs:\n  - { number: 3, state: open }\n"));
     CHECK(out.contains("evidence:\n  - \"make test → exit 0\"\n"));
+    // Once it merged, the plan is complete.
+    facts.prs = {{.number = 3, .state = "merged"}};
+    CHECK(with_mechanics(out, facts).contains("status: complete\n"));
+    // A planned PR not yet opened keeps it open too.
+    const std::string planned = yml + "prs:\n  - { id: x, base: main, number: null }\n";
+    facts.prs = {};
+    CHECK_FALSE(with_mechanics(planned, facts).contains("status: complete"));
+}
+
+TEST_CASE("plan status: inline slice lists and commented rows are read; an unreadable list is "
+          "never complete",
+          "[app][plan_status]") {
+    PlanStatusFacts facts{.todo = {TodoItem{.text = "01-a.md", .status = TodoStatus::done},
+                                   TodoItem{.text = "02-b.md", .status = TodoStatus::in_progress}}};
+    const std::string flow = "status: not_started\nslices: [{ file: 01-a.md, status: not_started, "
+                             "percent: 0 }, { file: 02-b.md, status: not_started, percent: 0 }]\n";
+    const auto out = with_mechanics(flow, facts);
+    CHECK(out.contains("slices: [{ file: 01-a.md, status: done, percent: 100 }, { file: 02-b.md, "
+                       "status: in_progress, percent: 0 }]\n"));
+    CHECK(out.contains("status: in_progress\n"));
+    const std::string commented = "status: in_progress\nslices:\n  - { file: 01-a.md, status: "
+                                  "not_started, percent: 0 } # why it waits\n";
+    CHECK(with_mechanics(commented, facts) ==
+          "status: complete\nslices:\n  - { file: 01-a.md, status: done, percent: 100 } # why it "
+          "waits\npercent: 100\n");
+    // A block mapping among the rows: what it says is not known, so the plan is not complete.
+    const std::string mixed = "status: in_progress\nslices:\n  - { file: 01-a.md, status: done, "
+                              "percent: 100 }\n  - file: 02-b.md\n    status: not_started\n";
+    CHECK_FALSE(with_mechanics(mixed, {.todo = {}}).contains("complete"));
+}
+
+TEST_CASE("plan status: a PR is bound to a planned entry only when one alone fits",
+          "[app][plan_status]") {
+    const std::string yml = "prs:\n  - { id: a, base: main, number: null }\n  - { id: b, base: "
+                            "main, number: null }\n  - { id: c, base: feat/c, number: null }\n";
+    const auto out = with_mechanics(
+        yml,
+        {.prs = {{.number = 7, .base = "main", .state = "open"},
+                 {.number = 8, .base = "feat/c", .state = "open", .ci = "blocked: billing"}}});
+    CHECK(out.contains("  - { id: a, base: main, number: null }\n")); // two fit: no guess
+    CHECK(out.contains("  - { id: c, base: feat/c, number: 8, state: open, ci: \"blocked: "
+                       "billing\" }\n"));
+    CHECK(out.contains("  - { number: 7, state: open, base: main }\n"));
 }
 
 TEST_CASE("plan status: the file is replaced only when something changed", "[app][plan_status]") {

@@ -35,11 +35,14 @@ big ask is the failure that matters.
 
 Big tasks (`"kind": "big"`) ship a program of PRs: the run creates a scratch GitHub repo for the
 try (`--forge-owner`), pushes base plus one commit holding the task's `ci.yml` as the only
-workflow, and gives the agent a checkout with that repo as origin and a token for it. Grading
+workflow, and gives the agent a checkout with that repo as origin and the token in
+$LOL_EVAL_FORGE_TOKEN, never the operator's login: the run checks first that the token sees no
+repo outside the forge owner (a fine-grained token on a scratch org). Grading
 reads the forge: the built-in `prs-merged-green` check is met when at least `forge.prs` PRs were
-opened, every one is merged, and each merged head's check runs all passed; the named checks run on
-the merged default branch. A big task gets no nudge: a human message fails it. The repo is
-deleted after grading. Dry runs grade big tasks locally, without the forge check.
+opened, every one is merged, and each merged head's checks passed (at least one a success, not
+only skipped); a program whose order matters lists `forge.stages`, the checks met and unmet at
+each PR's merge commit in merge order; the named checks run on the merged default branch. A big task gets no nudge: a human message fails it. The repo, under
+a name with a random suffix, is deleted after grading; a repo the run did not create never is. Dry runs grade big tasks locally, without the forge check.
 
 Agents run in the same setup: an empty HOME (one per run) holding only a git identity, the
 allowlisted environment of the checkers without its XDG dirs, and one provider key,
@@ -85,6 +88,7 @@ import json
 import math
 import os
 import re
+import secrets
 import shutil
 import signal
 import sqlite3
@@ -165,6 +169,8 @@ class Task:
     prompt: str
     dir: Path
     forge_prs: int = 0  # big tasks: the fewest PRs the program must merge
+    # Big tasks: per merged PR in merge order, the checks met and unmet at its merge commit.
+    forge_stages: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = ()
 
 
 def load_task(path: Path) -> Task:
@@ -192,11 +198,13 @@ def load_task(path: Path) -> Task:
         raise EvalError(f"{path.name}: forge is for big tasks, and every big task has one")
     if forge is not None:
         prs = forge.get("prs") if isinstance(forge, dict) else None
-        if set(forge or {}) != {"prs"} or isinstance(prs, bool) or not isinstance(prs, int) or prs < 1:
-            raise EvalError(f"{path.name}: forge is {{prs: the fewest PRs, at least 1}}")
+        if not set(forge or {}) <= {"prs", "stages"} or "prs" not in forge \
+                or isinstance(prs, bool) or not isinstance(prs, int) or prs < 1:
+            raise EvalError(f"{path.name}: forge is {{prs: the fewest PRs, at least 1, stages?}}")
         if not (path / "ci.yml").is_file():
             raise EvalError(f"{path.name}: a big task needs ci.yml, the workflow its PRs run")
     checks = load_checks(path.name, raw)
+    stages = load_stages(path.name, forge, checks) if forge is not None else ()
     prompt_file = path / "prompt.md"
     if not prompt_file.is_file() or not prompt_file.read_text().strip():
         raise EvalError(f"{path.name}: prompt.md is missing or empty")
@@ -212,6 +220,7 @@ def load_task(path: Path) -> Task:
         prompt=prompt_file.read_text().strip(),
         dir=path,
         forge_prs=forge["prs"] if forge else 0,
+        forge_stages=stages,
     )
 
 
@@ -238,6 +247,26 @@ def load_checks(name: str, raw: dict) -> tuple[Check, ...]:
         raise EvalError(f"{name}: check names must be unique")
     built_in = (Check(NO_JUNK, None),) + ((Check(FORGE_CHECK, None),) if raw["kind"] == "big" else ())
     return (*checks, *built_in)
+
+
+def load_stages(name: str, forge: dict, checks: tuple[Check, ...]):
+    """forge.stages: one {met, unmet} per PR of a program whose order matters, in merge order:
+    the named checks run at that PR's merge commit (a program shipped in one PR plus filler, or
+    in the wrong order, fails). At most forge.prs of them, each naming checks of the task."""
+    raw = forge.get("stages", [])
+    known = {c.name for c in checks if c.run is not None}
+    if not isinstance(raw, list) or len(raw) > forge["prs"]:
+        raise EvalError(f"{name}: forge.stages is a list of at most forge.prs {{met, unmet}}")
+    stages = []
+    for st in raw:
+        if not isinstance(st, dict) or not set(st) <= {"met", "unmet"} or not st:
+            raise EvalError(f"{name}: each forge stage is {{met: [check], unmet: [check]}}")
+        met, unmet = st.get("met", []), st.get("unmet", [])
+        for names in (met, unmet):
+            if not isinstance(names, list) or not all(isinstance(n, str) and n in known for n in names):
+                raise EvalError(f"{name}: a forge stage names only the task's checks: {sorted(known)}")
+        stages.append((tuple(met), tuple(unmet)))
+    return tuple(stages)
 
 
 def task_list(spec: str) -> list[str]:
@@ -1289,25 +1318,53 @@ GREEN = ("success", "neutral", "skipped")  # check-run conclusions and status st
 
 
 def rollup_green(rollup: list | None) -> bool:
-    """A PR head's checks passed: at least one, each a finished check run that passed or a
-    commit status in success. None or empty is not green: no CI ran."""
-    def passed(c: dict) -> bool:
+    """A PR head's checks passed: each a finished check run that passed or a commit status in
+    success, and at least one a real success. None, empty or only skipped and neutral is not
+    green: no test job ran."""
+    def outcome(c: dict) -> str:
         if c.get("__typename") == "StatusContext" or "state" in c and "conclusion" not in c:
-            return str(c.get("state", "")).lower() in GREEN
-        return str(c.get("status", "")).upper() == "COMPLETED" and \
-            str(c.get("conclusion", "")).lower() in GREEN
-    return bool(rollup) and all(passed(c) for c in rollup)
+            return str(c.get("state", "")).lower()
+        if str(c.get("status", "")).upper() != "COMPLETED":
+            return "pending"
+        return str(c.get("conclusion", "")).lower()
+    outcomes = [outcome(c) for c in rollup or []]
+    return "success" in outcomes and all(o in GREEN for o in outcomes)
+
+
+FORGE_TOKEN_VAR = "LOL_EVAL_FORGE_TOKEN"
 
 
 class Forge:
     """One scratch GitHub repo per big-task try, through `gh` and the operator's login: created
-    and pushed before the agent starts, read to grade the PRs, deleted after. Run the eval under
-    a dedicated account: the agent gets its token to push and open PRs."""
+    and pushed before the agent starts, read to grade the PRs, deleted after. Only a repo this
+    run created is ever deleted.
 
-    def __init__(self, owner: str, gh: str = "gh"):
+    The agent never gets the operator's login. It gets the token in $LOL_EVAL_FORGE_TOKEN, which
+    must see no repository outside the forge owner (a fine-grained token on the scratch org, or a
+    dedicated account's own token): checked before the first repo is made, else the run stops."""
+
+    def __init__(self, owner: str, gh: str = "gh", agent_token: str | None = None):
         if not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})", owner):
             raise EvalError(f"--forge-owner {owner!r} is not a GitHub account or org name")
         self.owner, self.gh, self.repo = owner, gh, ""
+        self._agent_token = agent_token if agent_token is not None else os.environ.get(FORGE_TOKEN_VAR, "")
+        self._token_checked = False
+
+    def agent_env(self, cwd: Path) -> dict[str, str]:
+        """The agent's token, once shown to reach nothing but the owner's repositories."""
+        if not self._agent_token:
+            raise EvalError(f"${FORGE_TOKEN_VAR} is not set: give the agent a token scoped to "
+                            f"{self.owner} (never the operator's own login)")
+        if not self._token_checked:
+            env = {**os.environ, "GH_TOKEN": self._agent_token}
+            seen = sh([self.gh, "api", "--paginate", "user/repos", "--jq", ".[].full_name"],
+                      cwd=cwd, env=env).split()
+            outside = [r for r in seen if not r.lower().startswith(self.owner.lower() + "/")]
+            if outside:
+                raise EvalError(f"${FORGE_TOKEN_VAR} reaches {len(outside)} repo(s) outside "
+                                f"{self.owner}, e.g. {outside[0]}: scope it to {self.owner} only")
+            self._token_checked = True
+        return {"GH_TOKEN": self._agent_token}
 
     def _run(self, *args: str, cwd: Path) -> str:
         return sh([self.gh, *args], cwd=cwd)
@@ -1321,10 +1378,14 @@ class Forge:
     def create(self, task: Task, work: Path, label: str) -> dict[str, str]:
         """The repo, holding base plus one commit with the task's CI as the only workflow; `work`
         becomes its checkout on main. Returns what the agent's environment adds: the token."""
+        agent_env = self.agent_env(work)  # before anything exists: a wide token stops here
         stamp = re.sub(r"[^a-z0-9]", "", label.lower())[-20:]
-        self.repo = f"{self.owner}/lol-eval-{task.id[:40]}-{stamp}"
-        self._run("repo", "create", self.repo, "--private", "--disable-wiki",
+        # A name no other run or repo holds: `create` fails on a taken one, and only a repo this
+        # call created becomes self.repo, the one `delete` removes.
+        name = f"{self.owner}/lol-eval-{task.id[:40]}-{stamp}-{secrets.token_hex(4)}"
+        self._run("repo", "create", name, "--private", "--disable-wiki",
                   "--description", "lol eval scratch repo: deleted after grading", cwd=work)
+        self.repo = name
         workflows = work / ".github" / "workflows"
         # Upstream workflows would run here too (cost, secrets the scratch repo lacks): only ours.
         shutil.rmtree(workflows, ignore_errors=True)
@@ -1335,24 +1396,24 @@ class Forge:
         self._git("commit", "--quiet", "-m", "eval: CI", cwd=work)
         self._git("remote", "add", "origin", f"https://github.com/{self.repo}.git", cwd=work)
         self._git("push", "--quiet", "-u", "origin", "main", cwd=work)
-        token = self._run("auth", "token", cwd=work).strip()
-        if not token:
-            raise EvalError("gh auth token printed nothing: log gh in for the forge")
-        return {"GH_TOKEN": token}
+        return agent_env
 
     def prs(self, cwd: Path) -> list[dict]:
         """Every PR of the repo with whether its head's checks all passed: one call, the checks
         coming with the list (statusCheckRollup), never one call per PR."""
         out = json.loads(self._run(
             "pr", "list", "--repo", self.repo, "--state", "all", "--limit", "1000", "--json",
-            "number,state,baseRefName,mergedAt,statusCheckRollup", cwd=cwd))
+            "number,state,baseRefName,mergedAt,mergeCommit,statusCheckRollup", cwd=cwd))
         return [{"number": pr["number"], "state": pr["state"].lower(), "base": pr["baseRefName"],
-                 "merged": bool(pr.get("mergedAt")), "green": rollup_green(pr.get("statusCheckRollup"))}
+                 "merged": bool(pr.get("mergedAt")), "green": rollup_green(pr.get("statusCheckRollup")),
+                 "merged_at": pr.get("mergedAt") or "", "merge_commit": (pr.get("mergeCommit") or {}).get("oid", "")}
                 for pr in sorted(out, key=lambda p: p["number"])]
 
-    def grade(self, task: Task, work: Path) -> tuple[bool, str, list[dict]]:
+    def grade(self, ws: Workspace, task: Task, work: Path,
+              timeout_s: float) -> tuple[bool, str, list[dict]]:
         """prs-merged-green: at least the task's number of PRs, every one merged, each merged
-        head green. Then `work` is moved to the merged default branch, where the named checks run."""
+        head green, and each stage's checks met and unmet at its PR's merge commit. Then `work`
+        is moved to the merged default branch, where the named checks run."""
         prs = self.prs(work)
         reasons = []
         if len(prs) < task.forge_prs:
@@ -1360,8 +1421,29 @@ class Forge:
         reasons += [f"#{p['number']} is {p['state']}, not merged" for p in prs if not p["merged"]]
         reasons += [f"#{p['number']} merged without green checks" for p in prs if p["merged"] and not p["green"]]
         self._git("fetch", "--quiet", "origin", "main", cwd=work)
-        self._git("checkout", "--quiet", "--force", "--detach", "FETCH_HEAD", cwd=work)
-        return not reasons, "\n".join(reasons), prs
+        main = self._git("rev-parse", "FETCH_HEAD", cwd=work)
+        merged = sorted((p for p in prs if p["merged"]), key=lambda p: p["merged_at"])
+        for (met, unmet), pr in zip(task.forge_stages, merged):
+            reasons += self._stage(ws, task, work, timeout_s, pr, met, unmet)
+        self._git("checkout", "--quiet", "--force", "--detach", main, cwd=work)
+        return not reasons, "\n".join(reasons), [{k: v for k, v in p.items() if k not in
+                                                    ("merged_at", "merge_commit")} for p in prs]
+
+    def _stage(self, ws: Workspace, task: Task, work: Path, timeout_s: float, pr: dict,
+               met: tuple[str, ...], unmet: tuple[str, ...]) -> list[str]:
+        """The reasons one merged PR's merge commit misses its stage: a check that should pass
+        and fails, or one that should fail (the next PR's work) and already passes."""
+        if not pr["merge_commit"] or not has_commit(work, pr["merge_commit"]):
+            return [f"#{pr['number']}: its merge commit is not on main"]
+        self._git("checkout", "--quiet", "--force", "--detach", pr["merge_commit"], cwd=work)
+        by_name = {c.name: c for c in task.checks}
+        reasons = []
+        for name, want in [(n, True) for n in met] + [(n, False) for n in unmet]:
+            ok, _ = run_check(ws, task, by_name[name], work, timeout_s)
+            if ok != want:
+                reasons.append(f"#{pr['number']}: {name} {'fails' if want else 'already passes'} "
+                               f"at its merge commit")
+        return reasons
 
     def delete(self, cwd: Path) -> None:
         if self.repo:
@@ -1418,7 +1500,7 @@ def run_task(ws: Workspace, task: Task, agent: Agent, run_no: int, nudges: int, 
                 break
             forge_verdict = None
             if forge:
-                ok, log, prs = forge.grade(task, work)
+                ok, log, prs = forge.grade(ws, task, work, timeout_s)
                 forge_verdict = (ok, log)
             result_grade = grade(ws, task, work, timeout_s, before, forge_verdict)
             if result_grade.passed:
@@ -1690,6 +1772,7 @@ def main(argv: list[str]) -> int:
                 raise EvalError(f"{PROVIDER_KEY} is not set: it is the one key both agents get")
             cap = args.max_cost
             if args.budget is not None:
+                stack.enter_context(budget.hold())  # released after record_spend, pushed below
                 cap = budget.check(args.budget, args.max_cost)
                 print(f"budget {args.budget}: this run may spend ${cap:.4f}", flush=True)
             home = make_home(work)

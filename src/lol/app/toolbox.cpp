@@ -1,5 +1,6 @@
 #include "lol/app/toolbox.hpp"
 
+#include "lol/agent/files.hpp"
 #include "lol/tools/mcp/gateway.hpp"
 #include "lol/tools/services.hpp"
 
@@ -108,10 +109,15 @@ boost::asio::awaitable<agent::CallOutcome> RegistryToolbox::call(const provider:
     // Checked where the bytes land, after the executor repaired the call: a write tool by any
     // name, and `edit {file_path}`, meet the same file set.
     std::function<std::expected<void, std::string>(const std::filesystem::path&)> may_write;
+    auto allowed = std::make_shared<std::vector<std::filesystem::path>>();
     if (ownership_ != nullptr) {
-        may_write = [ownership = ownership_,
-                     agent = std::string(ctx.agent)](const std::filesystem::path& path) {
-            return ownership->authorize(agent, path);
+        may_write = [ownership = ownership_, agent = std::string(ctx.agent), allowed](
+                        const std::filesystem::path& path) {
+            auto ok = ownership->authorize(agent, path);
+            if (ok) {
+                allowed->push_back(path);
+            }
+            return ok;
         };
     }
     tools::Ctx tool_ctx{.cwd = dir,
@@ -131,6 +137,10 @@ boost::asio::awaitable<agent::CallOutcome> RegistryToolbox::call(const provider:
     const bool known = registry_.find(call.name) != nullptr;
     auto ran = co_await executor_.dispatch(call.name, args, tool_ctx);
     auto& result = ran.result;
+    // What each allowed write left: an audit tells it apart from a later change by a command.
+    for (const auto& path : *allowed) {
+        ownership_->landed(ctx.agent, path, agent::entry_fingerprint(path));
+    }
     if (tool_ctx.cwd != dir) { // only bash moves it, and bash runs alone in its step
         agent_state.cwd = tool_ctx.cwd;
     }

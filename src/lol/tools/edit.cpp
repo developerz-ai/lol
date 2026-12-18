@@ -257,10 +257,30 @@ std::expected<BigText, std::string> open_big(const std::filesystem::path& path,
 }
 
 // Every non-overlapping occurrence of `needle`, in order, through the mapping.
+// One file's match plan is held in RAM until it is staged: past these it is refused, and the error
+// says what to use instead. Equal regex replacements are stored once, so the text cap only binds
+// a plan of distinct expansions.
+constexpr std::size_t kMaxMatches = 1'000'000;
+constexpr std::size_t kMaxPlanBytes = 256UZ * 1024 * 1024;
+
+std::string too_many(std::string_view what) {
+    return std::format("{}: more than {} matches, or over {} MiB of replacement text, in one file: "
+                       "a rewrite this size is a byte-level job (bash: `sed -i`, `perl -pi`), or "
+                       "make old more specific",
+                       what,
+                       kMaxMatches,
+                       kMaxPlanBytes / (1024UZ * 1024));
+}
+
+// Every non-overlapping occurrence of `needle`, in order, through the mapping; more than
+// kMaxMatches is an error (too_many), never a plan that exhausts RAM.
 std::expected<std::vector<std::uint64_t>, std::string> literal_hits(const MappedFile& file,
                                                                     std::string_view needle) {
     std::vector<std::uint64_t> hits;
     for (std::uint64_t from = 0;;) {
+        if (hits.size() > kMaxMatches) {
+            return std::unexpected(too_many(file.path().string()));
+        }
         auto at = file.find(needle, from);
         if (!at) {
             return std::unexpected(at.error());
@@ -491,8 +511,13 @@ std::expected<EditDone, std::string> edit_mapped(const std::filesystem::path& pa
 std::expected<EditDone, std::string> edit_one(PathLocks& locks,
                                               const std::filesystem::path& path,
                                               std::span<const Spec> specs,
-                                              const std::optional<FileState::Seen>& seen) {
+                                              const std::optional<FileState::Seen>& seen,
+                                              const std::stop_token& stop) {
     const auto guard = locks.lock(path);
+    // A call cancelled while it waited for the lock (Esc during a codemod) changes nothing.
+    if (stop.stop_requested()) {
+        return std::unexpected(std::format("cancelled; {} was not changed", path.string()));
+    }
     std::error_code ec;
     if (!std::filesystem::is_regular_file(path, ec)) {
         return std::unexpected(std::filesystem::exists(path, ec)
@@ -688,6 +713,7 @@ std::expected<std::vector<Splice>, std::string> matches_in(std::string_view text
                                                            std::size_t& added,
                                                            std::size_t& removed) {
     std::vector<Tagged> found;
+    std::size_t plan_bytes = 0; // distinct regex expansions held
     for (std::size_t i = 0; i < rules.size(); ++i) {
         const auto& r = rules[i];
         if (r.re) {
@@ -699,7 +725,19 @@ std::expected<std::vector<Splice>, std::string> matches_in(std::string_view text
                     if (m.length() == 0) {
                         continue; // an empty match replaces nothing a reader could see
                     }
-                    const auto& with = owned.emplace_back(m.format(r.with, boost::format_perl));
+                    if (found.size() >= kMaxMatches) {
+                        return std::unexpected(too_many(std::format("edit {}", i + 1)));
+                    }
+                    // Stored once while the expansion repeats (a constant replacement).
+                    auto expanded = m.format(r.with, boost::format_perl);
+                    if (owned.empty() || owned.back() != expanded) {
+                        plan_bytes += expanded.size();
+                        if (plan_bytes > kMaxPlanBytes) {
+                            return std::unexpected(too_many(std::format("edit {}", i + 1)));
+                        }
+                        owned.push_back(std::move(expanded));
+                    }
+                    const auto& with = owned.back();
                     const auto begin = static_cast<std::uint64_t>(m.position());
                     const auto len = static_cast<std::uint64_t>(m.length());
                     found.push_back(
@@ -721,6 +759,9 @@ std::expected<std::vector<Splice>, std::string> matches_in(std::string_view text
             const auto at = simd::find_literal(text.substr(from), old);
             if (at == simd::kNpos) {
                 break;
+            }
+            if (found.size() >= kMaxMatches) {
+                return std::unexpected(too_many(std::format("edit {}", i + 1)));
             }
             const auto begin = from + at;
             found.push_back(
@@ -887,6 +928,9 @@ replace_files(PathLocks& locks, const ReplaceJob& job, const std::stop_token& st
                 list)),
             .written = {}};
     }
+    if (stop.stop_requested()) {
+        return std::unexpected(std::string("cancelled; no file was changed"));
+    }
     auto written = batch.commit();
     if (!written) {
         return std::unexpected(written.error());
@@ -1001,8 +1045,8 @@ boost::asio::awaitable<ToolResult> run_edit(const Args& args, Ctx& ctx) {
     auto work = [&locks = ctx.services.locks,
                  path,
                  specs = std::move(*specs),
-                 seen = ctx.agent.files.seen_as(path)](const std::stop_token&) {
-        return edit_one(locks, path, specs, seen);
+                 seen = ctx.agent.files.seen_as(path)](const std::stop_token& stop) {
+        return edit_one(locks, path, specs, seen, stop);
     };
     auto done = co_await offload(ctx.services.blocking, std::move(work));
     if (!done) {

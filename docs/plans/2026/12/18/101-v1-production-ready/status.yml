@@ -5,7 +5,7 @@ created_by: claude (opus 5.5; audit by 6 fable explore agents)
 worked_by: "claude (opus 5.5): a coordinator and 10 agents in one checkout, one PR"
 owner: developerz-ai
 percent: 85
-current_focus: "waves A–C, 16 and 17 prep landed in one PR; left: the paid M7 and A/B runs, the CI timing proof, the rc and the v1.0.0 tag"
+current_focus: "waves A–C, 16 and 17 prep implemented in PR #126 (not merged yet); left: merging it, the paid M7 and A/B runs, the CI timing proof, the rc and the v1.0.0 tag"
 slices:
   - { file: 01-spec.md, status: done, percent: 100 }
   - { file: 02-agent.md, status: done, percent: 95 } # paid A/B of the reasoning default deferred

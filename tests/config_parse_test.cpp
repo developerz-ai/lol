@@ -263,6 +263,23 @@ TEST_CASE("config: no HOME is an error with a fix", "[config]") {
     CHECK_FALSE(path.error().fix.empty());
 }
 
+TEST_CASE("config: a provider or profile named fallback from before the rules still loads",
+          "[config][failover]") {
+    const auto provider =
+        parse("[fallback]\nurl = \"https://x.example\"\nkey = \"$K\"\n", "config.toml");
+    REQUIRE(provider.has_value());
+    REQUIRE(provider->providers.size() == 1);
+    CHECK(provider->providers[0].name == "fallback");
+    CHECK(provider->fallbacks.empty());
+
+    const auto profile =
+        parse("[fallback.router]\nurl = \"https://x.example\"\nkey = \"$K\"\n", "config.toml");
+    REQUIRE(profile.has_value());
+    REQUIRE(profile->providers.size() == 1);
+    CHECK(profile->providers[0].profile == "fallback");
+    CHECK(profile->fallbacks.empty());
+}
+
 TEST_CASE("config: [fallback] takes full refs only, each with a list", "[config][failover]") {
     CHECK_THAT(error_of("[fallback]\n\"glm 5.1\" = [\"or/z-ai/glm-5.1\"]\n"),
                ContainsSubstring("config.toml:2:1: \"glm 5.1\" in [fallback] is not a full ref"));

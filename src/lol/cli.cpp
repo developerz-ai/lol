@@ -123,7 +123,7 @@ std::expected<Command, ParseError> parse_subcommand(const Subcommand& sub,
         if (rest.empty()) {
             return Models{};
         }
-        if (rest.size() == 1 && !rest.front().starts_with('-')) {
+        if (rest.size() == 1) { // `-work` is a profile name TOML allows too
             return Models{.profile = std::string{rest.front()}};
         }
         return usage_error(sub, "takes at most one profile name");

@@ -102,6 +102,8 @@ private:
     std::map<std::string, Gate, std::less<>> gates_;                          // by agent
     std::map<std::string, Review, std::less<>> reviews_;     // background reviewers, by name
     std::map<std::string, std::string, std::less<>> models_; // review agents' models, by name
+    // A review task's PR head when it started, by agent and call id (its brief named no sha).
+    std::map<std::pair<std::string, std::string>, std::string> review_heads_;
     agent::PrLedger ledger_;
 };
 

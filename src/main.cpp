@@ -1,3 +1,4 @@
+#include "lol/app/error.hpp"
 #include "lol/app/run.hpp"
 #include "lol/app/startup.hpp"
 #include "lol/cli.hpp"
@@ -6,7 +7,6 @@
 #include <poll.h>
 #include <unistd.h>
 
-#include <csignal>
 #include <filesystem>
 #include <print>
 #include <string_view>
@@ -26,9 +26,6 @@ bool stdout_widowed() {
     pollfd out{.fd = STDOUT_FILENO, .events = 0, .revents = 0};
     return ::poll(&out, 1, 0) == 1 && (out.revents & POLLERR) != 0;
 }
-
-// The status a shell gives a process that a closed pipe killed.
-constexpr int kClosedPipe = 128 + SIGPIPE;
 
 int run(const lol::cli::Command& command, const std::filesystem::path& cwd) {
     return std::visit(Overloaded{
@@ -77,7 +74,7 @@ int main(int argc, char** argv) {
         // EIO from an older libstdc++). An end the reader chose, so quiet, and no abort that leaves
         // a core dump. A full disk is no such end.
         if (stdout_widowed()) {
-            return kClosedPipe;
+            return lol::app::kClosedPipe;
         }
         throw;
     }

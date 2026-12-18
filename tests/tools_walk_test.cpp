@@ -15,6 +15,8 @@
 #include <optional>
 #include <stop_token>
 #include <string>
+#include <thread>
+#include <utility>
 #include <vector>
 
 using lol::test::put;
@@ -279,11 +281,13 @@ TEST_CASE("walk: many workers give the files in the order one gives them",
     }
     auto listed = [&](std::size_t threads) {
         std::vector<std::string> out;
+        // The pool: without it every walk is the caller's alone, and nothing runs in parallel.
         const auto stats =
-            walk(WalkOptions{.root = t.path(), .threads = threads}, [&](const WalkEntry& e) {
-                out.push_back(e.rel);
-                return true;
-            });
+            walk(WalkOptions{.root = t.path(), .pool = pool.get_executor(), .threads = threads},
+                 [&](const WalkEntry& e) {
+                     out.push_back(e.rel);
+                     return true;
+                 });
         CHECK(stats.files == out.size());
         return out;
     };
@@ -435,6 +439,7 @@ TEST_CASE("walk: a 100k-file tree, many workers and one agree", "[tools][walk][s
         const auto stats = walk(
             WalkOptions{.root = t.path(),
                         .keep = [](std::string_view rel) { return wildmatch("**/*.cpp", rel); },
+                        .pool = pool.get_executor(),
                         .threads = threads},
             [&](const WalkEntry&) {
                 ++hits;
@@ -448,4 +453,50 @@ TEST_CASE("walk: a 100k-file tree, many workers and one agree", "[tools][walk][s
     };
     CHECK(timed(1) == 90'000);
     CHECK(timed(0) == 90'000);
+}
+
+TEST_CASE("wildmatch: a star in the pattern still matches a name that starts with a star",
+          "[tools][walk]") {
+    CHECK(wildmatch("*.txt", "*report.txt"));
+    CHECK(wildmatch("*.txt", "**.txt"));
+    CHECK(wildmatch("a*b", "a*xb"));
+    CHECK_FALSE(wildmatch("*.txt", "*report.md"));
+}
+
+TEST_CASE("walk: a root with a trailing slash still skips lol's scratch dir", "[tools][walk]") {
+    const TempDir t;
+    (void)put(t, "src/a.cpp", "x");
+    (void)put(t, "tmp/lol/scratch.txt", "x");
+    const auto root = t.path().string() + "/";
+    CHECK(walked(root, {t.path() / "tmp/lol"}) == std::vector<std::string>{"src/a.cpp"});
+    CHECK(walked(root, {t.path().string() + "/tmp/lol/"}) == std::vector<std::string>{"src/a.cpp"});
+}
+
+TEST_CASE("walk: a slow callback does not let the helpers list the whole tree ahead of it",
+          "[tools][walk][concurrency][slow]") {
+    boost::asio::thread_pool pool(4);
+    const TempDir t;
+    constexpr int kDirs = 300;
+    constexpr int kPerDir = 400; // 120k entries: past kWalkAhead
+    for (int a = 0; a < kDirs; ++a) {
+        const auto dir = t / std::format("d{:03}", a);
+        std::filesystem::create_directories(dir);
+        for (int b = 0; b < kPerDir; ++b) {
+            std::ofstream(dir / std::format("f{}", b)) << "x";
+        }
+    }
+    bool first = true;
+    const auto stats =
+        walk(WalkOptions{.root = t.path(), .pool = pool.get_executor()}, [&](const WalkEntry&) {
+            if (std::exchange(first, false)) {
+                // the first file is a big one to scan: helpers run ahead
+                std::this_thread::sleep_for(std::chrono::milliseconds{300});
+            }
+            return true;
+        });
+    CHECK(stats.files == std::size_t{kDirs} * kPerDir);
+    // Before: every directory listed while the first file was scanned (120k entries held).
+    // Each lister (the 4 helpers and the emitting thread, which also lists) may finish the
+    // directory it started past the bound: one directory each.
+    CHECK(stats.peak_ahead <= kWalkAhead + (std::size_t{4 + 1} * (kPerDir + 1)) + kDirs);
 }

@@ -1137,8 +1137,9 @@ TEST_CASE("fingerprint: a deleted tracked file changes it, and no missing path i
                            status) +
                std::string(1, '\0') + std::string(path) + std::string(1, '\0');
     };
-    const auto none = read_raw_diff("");
-    const auto deleted = read_raw_diff(rec(zero, 'D', "gone.txt"));
+    const auto none = read_raw_diff(std::string_view{});
+    const auto gone = rec(zero, 'D', "gone.txt");
+    const auto deleted = read_raw_diff(gone);
     CHECK(deleted.hash != none.hash);
     CHECK(deleted.unhashed.empty());
     // Changed in the work tree: no blob id yet, so its content is to be hashed; a staged one has
@@ -1147,7 +1148,8 @@ TEST_CASE("fingerprint: a deleted tracked file changes it, and no missing path i
     const auto records = rec(zero, 'M', "src/a.cpp") + rec(zero, 'D', "gone.txt");
     const auto edited = read_raw_diff(records);
     REQUIRE(edited.unhashed == std::vector<std::string_view>{"src/a.cpp"});
-    CHECK(read_raw_diff(rec(std::string(40, 'b'), 'M', "src/a.cpp")).unhashed.empty());
+    const auto staged = rec(std::string(40, 'b'), 'M', "src/a.cpp");
+    CHECK(read_raw_diff(staged).unhashed.empty());
 
     // Through the collector: the deletion is news, and no hash-object names the missing path.
     FakeShell shell;
@@ -1386,4 +1388,65 @@ TEST_CASE("evidence: an untracked file's content is hashed by git, never read on
     }
     REQUIRE(hashed.size() == 2);
     CHECK(hashed[0] == "printf '%s\\n' 'data/big.bin' | git hash-object --stdin-paths");
+}
+
+TEST_CASE("fingerprint: a tracked symlink counts by its target, a bad path spoils no batch",
+          "[agent][judge]") {
+    const std::string zero(40, '0');
+    const auto rec = [&](std::string_view mode, std::string_view path) {
+        return std::format(":{0} {0} {1} {2} M", mode, std::string(40, 'a'), zero) +
+               std::string(1, '\0') + std::string(path) + std::string(1, '\0');
+    };
+    // The records outlive the result: its paths are views into them.
+    const auto records = rec("120000", "a-link") + rec("100644", "b.cpp");
+    const auto read = read_raw_diff(records);
+    CHECK(read.links == std::vector<std::string_view>{"a-link"});
+    CHECK(read.unhashed == std::vector<std::string_view>{"b.cpp"});
+
+    FakeShell shell;
+    TempDir dir;
+    CommandLog log;
+    shell.on("git diff --numstat", 0, "");
+    shell.on("git status --porcelain", 0, "");
+    shell.on("command -v gh", 127, "");
+    shell.on("git rev-parse --show-toplevel", 0, dir.path().string() + "\n");
+    shell.on("git diff --raw",
+             0,
+             rec("120000", "a-link") + rec("100644", "gone.cpp") + rec("100644", "b.cpp"));
+    // gone.cpp vanished: the batch fails; each path alone then.
+    shell.on("printf '%s\\n' 'gone.cpp' 'b.cpp'", 128, "fatal: could not open 'gone.cpp'");
+    shell.on("printf '%s\\n' 'gone.cpp' |", 128, "fatal: could not open 'gone.cpp'");
+    fs::create_symlink("one", dir.path() / "a-link");
+    const auto fingerprint = [&](std::string blob) {
+        shell.on("printf '%s\\n' 'b.cpp' |", 0, std::move(blob));
+        return run_co(
+            [](FakeShell& sh, TempDir& d, CommandLog& l) -> asio::awaitable<std::uint64_t> {
+                EvidenceCollector ev(sh, d.path(), "abc123");
+                co_return (co_await ev.collect("done", l, "goal")).fingerprint();
+            },
+            shell,
+            dir,
+            log);
+    };
+    const auto first = fingerprint("1111\n");
+    CHECK(fingerprint("2222\n") != first); // b.cpp's edit counts despite gone.cpp
+    const auto before = fingerprint("2222\n");
+    fs::remove(dir.path() / "a-link");
+    fs::create_symlink("two", dir.path() / "a-link"); // retargeted, same diff record
+    CHECK(fingerprint("2222\n") != before);
+    for (const auto& c : shell.commands()) {
+        CHECK_FALSE(c.contains("'a-link'")); // never followed by hash-object
+    }
+}
+
+TEST_CASE("evidence: a kept proof shows what came back, not only its exit", "[agent][judge]") {
+    Evidence ev;
+    ev.proofs = {{.item = "the new version is live",
+                  .call = {.agent = "main",
+                           .command = "curl -s https://x/health",
+                           .output = "{\"version\": \"1.2.3\"}",
+                           .seq = 4}}};
+    const auto text = ev.render();
+    CHECK(text.contains("- item \"the new version is live\": #4 [main] curl -s https://x/health "
+                        "→ exit 0\n  | {\"version\": \"1.2.3\"}\n"));
 }

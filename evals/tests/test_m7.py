@@ -12,6 +12,7 @@ import os
 import re
 import shutil
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import textwrap
@@ -190,6 +191,17 @@ class TestBudget(Base):
         with self.ledger.open("a") as f:
             f.write(json.dumps({"t": "allocate", "pool": pool, "usd": usd}) + "\n")
 
+    def test_a_second_paid_run_refuses_while_one_holds_the_ledger(self):
+        self.allocate(usd=5.0)
+        with budget.hold():
+            self.assertEqual(budget.check("m7", None), 5.0)
+            with self.assertRaisesRegex(budget.BudgetError, "another paid run holds"):
+                with budget.hold():
+                    pass
+            budget.record("m7", 4.0, "first")
+        with budget.hold():  # released: the next run sees what the first left
+            self.assertEqual(budget.check("m7", None), 1.0)
+
     def test_a_spent_pool_or_an_unknown_one_refuses(self):
         self.allocate(usd=1.0)
         budget.record("m7", 1.0, "r1")
@@ -282,9 +294,16 @@ log = open(os.path.join(root, "calls"), "a")
 log.write(" ".join(args) + "\\n")
 if args[:2] == ["repo", "create"]:
     import subprocess
-    subprocess.run(["git", "init", "--quiet", "--bare", os.path.join(root, args[2] + ".git")], check=True)
-elif args[:2] == ["auth", "token"]:
-    print("fake-token")
+    path = os.path.join(root, args[2] + ".git")
+    if os.path.exists(path):
+        sys.exit("GraphQL: Name already exists on this account (createRepository)")
+    subprocess.run(["git", "init", "--quiet", "--bare", path], check=True)
+elif args[:2] == ["api", "--paginate"]:
+    # What the agent's token sees: the scratch repos, plus a repo outside when told to.
+    assert os.environ.get("GH_TOKEN") == "fake-token", "the scope check runs with the agent's token"
+    print("owner/lol-eval-x")
+    if os.path.exists(os.path.join(root, "wide-token")):
+        print("someone/private-repo")
 elif args[:2] == ["pr", "list"]:
     repo = args[args.index("--repo") + 1]
     path = os.path.join(root, repo + ".prs.json")
@@ -319,7 +338,7 @@ class TestForge(Base):
         os.environ |= GIT_ENV
         with (self.home / ".gitconfig").open("a") as f:
             f.write(f'[url "{self.gh_root.as_uri()}/owner/"]\n\tinsteadOf = {rewrite[1]}\n')
-        self.forge = harness.Forge("owner", gh)
+        self.forge = harness.Forge("owner", gh, agent_token="fake-token")
         self.fx.add_task("41-big", kind="big", check=None, forge={"prs": 1}, checks=[
             {"name": "hidden-tests", "run": f"{sys.executable} -m unittest test_calc"},
             {"name": "fixed", "run": "grep -q 'a + b' calc.py"},
@@ -348,6 +367,7 @@ class TestForge(Base):
                         "conclusion": "SUCCESS" if {green!r} else "FAILURE"}}]
             prs = [{{"number": 1, "state": "MERGED" if {merge!r} else "OPEN", "headRefOid": head,
                      "baseRefName": "main", "mergedAt": "2026-12-18T00:00:00Z" if {merge!r} else None,
+                     "mergeCommit": {{"oid": head}} if {merge!r} else None,
                      "statusCheckRollup": checks}}]
             open(os.path.join({root!r}, repo + ".prs.json"), "w").write(json.dumps(prs))
             git("checkout", "-q", "main")
@@ -364,7 +384,8 @@ class TestForge(Base):
         status = {"__typename": "StatusContext", "state": "SUCCESS"}
         self.assertTrue(harness.rollup_green([run, status, {**run, "conclusion": "SKIPPED"}]))
         for bad in (None, [], [{**run, "status": "IN_PROGRESS", "conclusion": ""}],
-                    [run, {**run, "conclusion": "FAILURE"}], [{**status, "state": "PENDING"}]):
+                    [run, {**run, "conclusion": "FAILURE"}], [{**status, "state": "PENDING"}],
+                    [{**run, "conclusion": "SKIPPED"}], [{**run, "conclusion": "NEUTRAL"}]):
             self.assertFalse(harness.rollup_green(bad), bad)
 
     def test_a_big_task_needs_a_forge_and_a_workflow(self):
@@ -427,6 +448,56 @@ class TestForge(Base):
             row = self.run_big(self.shipping_lol())
         self.assertTrue(row["forge_left"].startswith("owner/lol-eval-41-big-"))
         self.assertIn("was not deleted", err.getvalue())
+
+    def test_a_repo_the_run_did_not_create_is_never_deleted(self):
+        # Another run's repo already holds the name this try draws: create refuses, and nothing
+        # is deleted, the other run's work included.
+        taken = self.gh_root / "owner" / "lol-eval-41-big-lolt1-same.git"
+        subprocess.run(["git", "init", "--quiet", "--bare", str(taken)], check=True)
+        real = harness.secrets.token_hex
+        harness.secrets.token_hex = lambda n: "same"
+        try:
+            row = self.run_big(self.shipping_lol())
+        finally:
+            harness.secrets.token_hex = real
+        self.assertIn("Name already exists", row["error"])
+        self.assertNotIn("forge_left", row)
+        self.assertNotIn("repo delete", (self.gh_root / "calls").read_text())
+        self.assertTrue(taken.exists())
+
+    def test_the_agent_never_gets_a_token_that_reaches_beyond_the_owner(self):
+        (self.gh_root / "wide-token").touch()
+        row = self.run_big(self.shipping_lol())
+        self.assertIn("outside owner", row["error"])
+        self.assertNotIn("repo create", (self.gh_root / "calls").read_text())
+        unset = harness.Forge("owner", self.forge.gh, agent_token="")
+        with self.assertRaisesRegex(harness.EvalError, "LOL_EVAL_FORGE_TOKEN is not set"):
+            unset.agent_env(self.fx.tmp)
+
+    def stage(self, **stage):
+        raw = json.loads((self.fx.tasks / "41-big/task.json").read_text())
+        raw["forge"]["stages"] = [stage]
+        (self.fx.tasks / "41-big/task.json").write_text(json.dumps(raw))
+        self.big = harness.load_tasks(self.fx.tasks, ["41-big"])[0]
+
+    def test_a_stage_is_graded_at_its_prs_merge_commit(self):
+        # The one PR must leave `fixed` unmet: it fixed it, so the program shipped out of order.
+        self.stage(met=["still-a-module"], unmet=["fixed"])
+        row = self.run_big(self.shipping_lol())
+        self.assertFalse(row["checks"][harness.FORGE_CHECK])
+        self.assertIn("#1: fixed already passes at its merge commit", row["check_tail"])
+        self.stage(met=["fixed", "hidden-tests"])
+        row = self.run_big(self.shipping_lol())
+        self.assertTrue(row["pass"], row)
+
+    def test_stages_name_the_tasks_checks_and_fit_its_prs(self):
+        for stages in ([{"met": ["nope"]}], [{"met": ["fixed"]}, {"met": ["fixed"]}], [{}],
+                       [{"met": ["fixed"], "later": []}], {"met": ["fixed"]}):
+            raw = json.loads((self.fx.tasks / "41-big/task.json").read_text())
+            raw["forge"]["stages"] = stages
+            (self.fx.tasks / "41-big/task.json").write_text(json.dumps(raw))
+            with self.assertRaisesRegex(harness.EvalError, "stage"):
+                harness.load_tasks(self.fx.tasks, ["41-big"])
 
     def test_a_dry_run_grades_a_big_task_without_the_forge(self):
         with contextlib.redirect_stdout(io.StringIO()) as out:

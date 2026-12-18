@@ -177,9 +177,10 @@ append(Db& db, std::int64_t session_id, const NewMessage& message, TimePoint now
                                   TimePoint now);
 
 // Deletes a session's messages (a compacted history replaces them, in the caller's Txn). The
-// complete ones move to messages_archive first, except the tail the last compaction kept, which
-// the last clear archived already (found as the end of that batch, by content); a message said
-// twice at different points is archived twice. Past kArchiveBytes the session's oldest go.
+// complete ones move to messages_archive first. The tail the last compaction kept (found as the
+// end of the history the last clear archived) is not stored again, however many compactions keep
+// it; a message said twice at different points is archived twice. Past kArchiveBytes of JSON the
+// session's oldest go.
 [[nodiscard]] Result<void> clear(Db& db, std::int64_t session_id);
 
 // A session's messages in seq order, partial ones included (complete == false).

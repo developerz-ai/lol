@@ -695,6 +695,7 @@ void ReplDesk::choose_model(const std::string& text) {
     }
     // The model, then what stands in for it ("glm 5.1, then openrouter/z-ai/glm-5.1").
     std::expected<std::vector<std::string>, Error> chain;
+    bool fallbacks_refused = false; // `text` names them: the reply leaves it out
     if (text.empty()) {
         auto picked = pick_model(listing);
         if (!picked && picked.error().code == ui::Code::cancelled) {
@@ -718,6 +719,8 @@ void ReplDesk::choose_model(const std::string& text) {
             chain = std::unexpected(std::move(ok.error()));
         } else if (auto used = session_.models().use_chain(*chain); !used) {
             say("/model: fallbacks not used: " + with_fix(used.error()));
+            chain->resize(1); // the confirmation names only what is in use
+            fallbacks_refused = true;
         }
     }
     if (!chain) {
@@ -735,7 +738,7 @@ void ReplDesk::choose_model(const std::string& text) {
                         rest));
     } else {
         say(std::format("model: {}{} · saved as the default",
-                        text.empty() || text == first ? "" : text + " → ",
+                        text.empty() || text == first || fallbacks_refused ? "" : text + " → ",
                         first));
     }
     say(staff_text()); // who does what now: the pick moved main, and the roles that follow it

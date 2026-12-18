@@ -541,12 +541,22 @@ std::string render_threads(const std::vector<ReviewThread>& threads, const Threa
             : shown == 0                     ? std::string("0")
                                              : std::format("{}-{}", from + 1, to);
     if (to < picked.size()) {
-        head += std::format("; next: pr {{action: \"threads\", pr: {}{}{}{}, offset: {}}}",
-                            view.pr,
-                            view.all ? ", all: true" : "",
-                            view.path.empty() ? "" : std::format(", path: \"{}\"", view.path),
-                            view.limit == kThreadPage ? "" : std::format(", limit: {}", view.limit),
-                            to);
+        const auto call = [&](std::size_t offset) {
+            return std::format("pr {{action: \"threads\", pr: {}{}{}{}{}}}",
+                               view.pr,
+                               view.all ? ", all: true" : "",
+                               view.path.empty() ? "" : std::format(", path: \"{}\"", view.path),
+                               view.limit == kThreadPage ? ""
+                                                         : std::format(", limit: {}", view.limit),
+                               offset == 0 ? "" : std::format(", offset: {}", offset));
+        };
+        // Resolving drops threads out of the open list, so an offset counted before the replies
+        // would skip as many: the open view restarts from the top once these are resolved.
+        head += view.all ? std::format("; next: {}", call(to))
+                         : std::format("; next: once these are answered and resolved, {} again "
+                                       "(resolved ones drop out); to read ahead first: {}",
+                                       call(0),
+                                       call(to));
     }
     if (answered > 0) {
         head += std::format("; {} answered by you, nobody wrote since: resolve them with pr_write "

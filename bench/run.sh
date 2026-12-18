@@ -37,15 +37,16 @@ if [[ -z $lol ]]; then
   # The kernels are this tree's code, not the --lol binary's: graded only when building the tree.
   kernels=$(build_release_target lol_bench_kernels)
   "$kernels" --check bench/kernels.json
-  if [[ -x build/dist-linux/lol ]]; then
-    lol=build/dist-linux/lol # ci/build-musl.sh's output: what ships
+  musl=build/dist-linux/lol # ci/build-musl.sh's output: what ships
+  if [[ -x $musl && -z $(find src cmake CMakeLists.txt vcpkg.json -newer "$musl" -print -quit) ]]; then
+    lol=$musl
   else
+    [[ -x $musl ]] && echo "bench: $musl is older than the source: not graded (run ci/build-musl.sh, or pass --lol)" >&2
     lol=$(build_release_lol)
   fi
 fi
 [[ -x $lol ]] || { echo "bench: $lol is not an executable" >&2; exit 2; }
 compare_args=(--limits docs/idea/00-thesis.md)
-((budgets_only)) && compare_args+=(--tolerance inf) # no regression is "> inf"
 if is_static "$lol"; then
   echo "bench: grading $lol (static, as shipped)"
 else
@@ -68,5 +69,9 @@ if ((record)); then
   echo "bench: recorded bench/baseline.json"
   exit 0
 fi
-"$bench_harness" compare --results "$bench_out/results.json" --baseline bench/baseline.json \
+# Budgets only (a release runner is not the baseline's box): the results are their own baseline,
+# so nothing regresses and a metric the baseline lacks still grades against its budget.
+baseline=bench/baseline.json
+((budgets_only)) && baseline=$bench_out/results.json
+"$bench_harness" compare --results "$bench_out/results.json" --baseline "$baseline" \
   --budgets bench/budgets.json "${compare_args[@]}"

@@ -12,7 +12,9 @@
 #include "support/lol.hpp"
 #include "support/requests.hpp"
 #include "support/scripted_model.hpp"
+#include <fcntl.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include <boost/asio/any_io_executor.hpp>
 #include <boost/asio/awaitable.hpp>
@@ -27,6 +29,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <filesystem>
 #include <format>
@@ -46,6 +49,24 @@ using namespace boost::asio::experimental::awaitable_operators;
 namespace asio = boost::asio;
 
 namespace {
+
+// Opens the fifo's writing end and writes one line, giving up after `within`: when the command
+// that reads it has ended first, a plain open would block the test for good.
+bool release_fifo(const std::filesystem::path& fifo, std::chrono::milliseconds within = 20s) {
+    const auto end = std::chrono::steady_clock::now() + within;
+    for (;;) {
+        const int fd = ::open(fifo.c_str(), O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+        if (fd >= 0) {
+            const bool wrote = ::write(fd, "\n", 1) == 1;
+            ::close(fd);
+            return wrote;
+        }
+        if (errno != ENXIO || std::chrono::steady_clock::now() >= end) {
+            return false; // ENXIO: no reader yet
+        }
+        std::this_thread::sleep_for(10ms);
+    }
+}
 
 Say report(std::string_view first) {
     return Say{std::string{first} + "\nChanged: nothing.\nVerified: nothing to run.\nDeferred: "
@@ -331,7 +352,7 @@ TEST_CASE("session: Esc stops a background subagent, a background command goes o
     session->stop_agents();
     CHECK(std::chrono::steady_clock::now() - start < 30s);
     CHECK(esc.failed.starts_with("worker"));
-    std::ofstream(gate).put('\n');
+    REQUIRE(release_fifo(gate));
     for (int i = 0; i < 2000 && !session->at_work().empty(); ++i) {
         std::this_thread::sleep_for(10ms); // it has ended, and reported, before the next run
     }
@@ -361,7 +382,7 @@ TEST_CASE("session: a command that ends between runs wakes main", "[app][e2e]") 
         }
     });
     REQUIRE(session->run_line("start it").exit == app::Exit::done);
-    std::ofstream(gate).put('\n');
+    REQUIRE(release_fifo(gate));
     REQUIRE(woken.try_acquire_for(20s));
     CHECK(session->run_wake().exit == app::Exit::done);
     CHECK(r.requests_with("IT-ENDED\\n") == 1);

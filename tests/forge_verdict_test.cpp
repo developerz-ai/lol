@@ -210,6 +210,28 @@ TEST_CASE("verdict table", "[tools][forge][verdict]") {
          [](PrFacts& f) { f.merge_state = "BLOCKED"; },
          Verdict::green,
          "a branch rule (BLOCKED)"},
+        {"a required check that never registered is no rule to merge past: pending",
+         [](PrFacts& f) {
+             f.merge_state = "BLOCKED";
+             f.required_checks = std::vector<std::string>{"build", "deploy"};
+         },
+         Verdict::pending,
+         "required check(s) not reported on this head yet: deploy"},
+        {"... and stalled once the head is 15 min old",
+         [](PrFacts& f) {
+             f.review_decision = "REVIEW_REQUIRED";
+             f.required_checks = std::vector<std::string>{"deploy"};
+             f.head_committed = t("2026-12-14T09:30:00Z");
+         },
+         Verdict::stalled,
+         "never reported on this head for 15 min: deploy"},
+        {"every required check passed: green, the rule named",
+         [](PrFacts& f) {
+             f.review_decision = "REVIEW_REQUIRED";
+             f.required_checks = std::vector<std::string>{"build", "test"};
+         },
+         Verdict::green,
+         "GitHub still holds a required review (REVIEW_REQUIRED)"},
         {"skipped checks still green",
          [](PrFacts& f) { f.checks[1].state = CheckState::skipped; },
          Verdict::green,

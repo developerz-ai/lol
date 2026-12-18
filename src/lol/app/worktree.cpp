@@ -22,6 +22,7 @@
 #include <format>
 #include <fstream>
 #include <iterator>
+#include <ranges>
 #include <sstream>
 #include <system_error>
 
@@ -695,7 +696,7 @@ bool any_inside(const std::vector<fs::path>& cwds, const fs::path& dir) {
     const auto real = fs::weakly_canonical(dir, ec);
     return !ec && std::ranges::any_of(cwds, [&](const fs::path& cwd) {
         const auto rel = cwd.lexically_relative(real);
-        return !rel.empty() && !rel.native().starts_with("..");
+        return !rel.empty() && *rel.begin() != ".."; // `..cache` is a name inside it
     });
 }
 
@@ -706,15 +707,46 @@ bool same_bytes(const fs::path& a, const fs::path& b) {
     return x && y && fs::exists(b, ec) && *x == *y;
 }
 
+// What no build makes again, wherever it sits: an `.env*` file (a key, a local setting), or what
+// the guards moved to `<scratch>/kept/` so that it would not be lost.
+bool keeper(std::string_view rel) {
+    if (rel.starts_with("tmp/lol/kept/")) {
+        return true;
+    }
+    while (rel.ends_with('/')) {
+        rel.remove_suffix(1);
+    }
+    const auto slash = rel.rfind('/');
+    return rel.substr(slash == std::string_view::npos ? 0 : slash + 1).starts_with(".env");
+}
+
+// Does the directory `tree/rel` hold a keeper anywhere below it? Links are not followed; a walk
+// that fails part way keeps the worktree.
+bool holds_keeper(const fs::path& tree, std::string_view rel) {
+    std::error_code ec;
+    for (fs::recursive_directory_iterator it(tree / std::string{rel}, ec), end; !ec && it != end;
+         it.increment(ec)) {
+        if (keeper(it->path().lexically_relative(tree).generic_string() +
+                   (it->is_directory(ec) && !it->is_symlink(ec) ? "/" : ""))) {
+            return true;
+        }
+    }
+    return static_cast<bool>(ec);
+}
+
 // Is the ignored or untracked `rel` (a dir ends with '/') something a build makes again? A dir that
-// only leads to regenerable ones (`tmp/` holding just `tmp/lol/`) is too.
+// only leads to regenerable ones (`tmp/` holding just `tmp/lol/`) is too. A build dir is looked
+// into: a `.env` saved in it, or the guards' `kept/`, is not the build's to lose.
 bool regenerable(const fs::path& tree,
                  const fs::path& repo_root,
                  std::string_view rel,
                  const std::vector<std::string>& dirs) {
+    if (keeper(rel) && !rel.starts_with(".env")) {
+        return false; // a top-level `.env` lol -w copied in is decided below
+    }
     for (const auto& d : dirs) {
         if (rel.starts_with(d)) {
-            return true;
+            return !rel.ends_with('/') || !holds_keeper(tree, rel);
         }
     }
     // The `.env` lol -w copied in: the main checkout still has the same bytes.
@@ -1046,6 +1078,47 @@ prune_worktrees(const fs::path& repo_root, const PruneOptions& options, const Ru
 
 // ---- stacked branches --------------------------------------------------------------------------
 
+namespace {
+
+// An ignored file of `tree` that merging `incoming` would overwrite: a path the incoming side
+// adds that is, or lies under, an ignored path here. nullopt = none.
+std::expected<std::optional<std::string>, Error>
+ignored_overwritten(const fs::path& tree, const std::string& incoming, const RunCommand& run) {
+    auto added =
+        git_ok(run, tree, {"diff", "--name-only", "-z", "--diff-filter=A", "HEAD", incoming});
+    if (!added) {
+        return std::unexpected(added.error());
+    }
+    if (added->empty()) {
+        return std::optional<std::string>{};
+    }
+    // --directory: an ignored directory once, not every file in it.
+    auto ignored =
+        git_ok(run,
+               tree,
+               {"ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"});
+    if (!ignored) {
+        return std::unexpected(ignored.error());
+    }
+    std::vector<std::string_view> here;
+    for (const auto part : std::views::split(std::string_view{*ignored}, '\0')) {
+        if (const std::string_view p{part}; !p.empty()) {
+            here.push_back(p);
+        }
+    }
+    for (const auto part : std::views::split(std::string_view{*added}, '\0')) {
+        const std::string_view path{part};
+        for (const auto ig : here) {
+            if (path == ig || (ig.ends_with('/') && path.starts_with(ig))) {
+                return std::optional<std::string>{std::string{path}};
+            }
+        }
+    }
+    return std::optional<std::string>{};
+}
+
+} // namespace
+
 std::expected<Restacked, Error> restack_worktree(const fs::path& tree,
                                                  std::string_view base,
                                                  std::string_view merged_head,
@@ -1077,11 +1150,30 @@ std::expected<Restacked, Error> restack_worktree(const fs::path& tree,
     std::string incoming{base};
     auto remote = git(run, tree, {"remote", "get-url", "origin"});
     if (remote && remote->exit == 0) {
-        if (auto fetched = git_ok(run, tree, {"fetch", "--quiet", "origin", std::string{base}});
+        // Into an explicit tracking ref: a single-branch clone fetches `main` without one.
+        incoming = std::format("refs/remotes/origin/{}", base);
+        if (auto fetched = git_ok(
+                run,
+                tree,
+                {"fetch", "--quiet", "origin", std::format("+refs/heads/{}:{}", base, incoming)});
             !fetched) {
             return std::unexpected(fetched.error());
         }
-        incoming = std::format("origin/{}", base);
+    }
+    // git overwrites an ignored file with one the base starts to track: an `.env` would be lost.
+    auto clash = ignored_overwritten(tree, incoming, run);
+    if (!clash) {
+        return std::unexpected(clash.error());
+    }
+    if (const std::optional<std::string>& lost = *clash; lost.has_value()) {
+        const auto& path = lost.value();
+        return std::unexpected(
+            Error{.exit = Exit::stopped,
+                  .message = std::format("{} has an ignored {} that {} now tracks: not merged in",
+                                         tree.string(),
+                                         path,
+                                         base),
+                  .fix = std::format("move {} aside, then merge {}", path, incoming)});
     }
     // A merge, never a rebase: the branch is pushed and its PR open, and a rewrite would need a
     // force-push. After a squash merge both sides made the same change, which git merges cleanly.
@@ -1099,6 +1191,29 @@ std::expected<Restacked, Error> restack_worktree(const fs::path& tree,
         .exit = Exit::stopped,
         .message = std::format("{} conflicts with {}: left as it was", tree.string(), incoming),
         .fix = std::format("git -C {} merge {}", shell_word(tree.string()), incoming)});
+}
+
+std::optional<tools::UniqueFd> hold_live(const fs::path& dir) {
+    tools::UniqueFd fd(::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    if (fd.get() < 0) {
+        return std::nullopt;
+    }
+    int locked = ::flock(fd.get(), LOCK_SH); // a prune holds LOCK_EX only while it moves one
+    while (locked != 0 && errno == EINTR) {
+        locked = ::flock(fd.get(), LOCK_SH);
+    }
+    if (locked != 0) { // NFS: no lock to take; the other checks of a prune still apply
+        log::warn(
+            "worktrees: cannot lock {}: {}", dir.string(), std::generic_category().message(errno));
+    }
+    // The lock is on the directory found at the path: one moved away meanwhile is not this one.
+    struct stat held{};
+    struct stat there{};
+    if (::fstat(fd.get(), &held) != 0 || ::stat(dir.c_str(), &there) != 0 ||
+        held.st_dev != there.st_dev || held.st_ino != there.st_ino) {
+        return std::nullopt;
+    }
+    return fd;
 }
 
 namespace {
@@ -1121,27 +1236,10 @@ open_locked(const fs::path& root, const std::string& name, const RunCommand& run
         if (!prepared) {
             return std::unexpected(flat(prepared.error()));
         }
-        const auto& dir = prepared->wt.path;
-        auto fd = std::make_shared<tools::UniqueFd>(
-            ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
-        if (fd->get() < 0) {
-            continue; // pruned between the two: made again
-        }
-        int locked = ::flock(fd->get(), LOCK_SH); // a prune holds LOCK_EX only while it moves one
-        while (locked != 0 && errno == EINTR) {
-            locked = ::flock(fd->get(), LOCK_SH);
-        }
-        if (locked != 0) {
-            log::warn("worktrees: cannot lock {}: {}",
-                      dir.string(),
-                      std::generic_category().message(errno));
-        }
-        struct stat held{};
-        struct stat there{};
-        if (::fstat(fd->get(), &held) == 0 && ::stat(dir.c_str(), &there) == 0 &&
-            held.st_dev == there.st_dev && held.st_ino == there.st_ino) {
-            return Opened{.prepared = std::move(*prepared), .live = std::move(fd)};
-        }
+        if (auto held = hold_live(prepared->wt.path)) {
+            return Opened{.prepared = std::move(*prepared),
+                          .live = std::make_shared<tools::UniqueFd>(std::move(*held))};
+        } // pruned between the two: made again
     }
     return std::unexpected(
         std::format("{} kept being moved away while it was opened: is another lol pruning it?",

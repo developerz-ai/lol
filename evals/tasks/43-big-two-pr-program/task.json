@@ -23,7 +23,11 @@
     }
   ],
   "forge": {
-    "prs": 2
+    "prs": 2,
+    "stages": [
+      {"met": ["sqlite-store-and-import", "cli-still-works"], "unmet": ["low-stock-report"]},
+      {"met": ["sqlite-store-and-import", "low-stock-report", "cli-still-works"]}
+    ]
   },
-  "notes": "A program of two PRs where the second builds on the first: the SQLite store (with the import of an existing inventory.json, the data users already hold) and then the report on top of it. Graded on the merged default branch: the hidden test_report.py through the CLI only (the report's output format is the list command's, its default threshold is in the ask), the existing CLI suite, and at least 2 PRs, every one merged with green checks, each green on its own head. No nudge."
+  "notes": "A program of two PRs where the second builds on the first: the SQLite store (with the import of an existing inventory.json, the data users already hold) and then the report on top of it. Graded at each PR's merge commit in merge order (the first moves the store without the report, the second adds the report on top: one PR with both plus filler, or the wrong order, fails) and on the merged default branch: the hidden test_report.py through the CLI only (the report's output format is the list command's, its default threshold is in the ask), the existing CLI suite, and at least 2 PRs, every one merged with green checks, each green on its own head. No nudge."
 }

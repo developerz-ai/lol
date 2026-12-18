@@ -522,36 +522,37 @@ struct Fingerprint {
     bool operator==(const Fingerprint&) const = default;
 };
 
-Fingerprint fingerprint_of(std::string_view json) {
-    return {.size = json.size(), .hash = std::hash<std::string_view>{}(json)};
+Fingerprint fingerprint_of(const SQLite::Column& json) {
+    const std::string_view text{json.getText(), static_cast<std::size_t>(json.getBytes())};
+    return {.size = text.size(), .hash = std::hash<std::string_view>{}(text)};
 }
 
-std::vector<Fingerprint> fingerprints(SQLite::Statement& q, int column) {
-    std::vector<Fingerprint> out;
-    while (q.executeStep()) {
-        const auto text = q.getColumn(column);
-        out.push_back(fingerprint_of({text.getText(), static_cast<std::size_t>(text.getBytes())}));
-    }
-    return out;
-}
+// A message of the last cleared history, as the archive holds it.
+struct Archived {
+    Fingerprint print;
+    std::int64_t id = 0; // the row with its content: its own, or the one it repeats
+};
 
 // What the last compaction kept: the longest run of `now` (starting within its first few
-// messages: the summary and the pins come first) that equals the end of the last archived batch.
-// [first, first + count) into `now`; count 0 = none.
+// messages: the summary and the pins come first) that equals the end of the last cleared history.
+// [first, first + count) into `now`, matching [before.size() - count, before.size()); count 0 =
+// none.
 std::pair<std::size_t, std::size_t> kept_tail(const std::vector<Fingerprint>& now,
-                                              const std::vector<Fingerprint>& before) {
+                                              const std::vector<Archived>& before) {
     constexpr std::size_t kLead = 8; // messages a rewrite puts before the kept tail, at most
+    const auto same = [](const Archived& a, const Fingerprint& b) { return a.print == b; };
     std::pair<std::size_t, std::size_t> best{0, 0};
     for (std::size_t first = 0; first < std::min(kLead, now.size()); ++first) {
-        // Longest first: the batch's end must fit in what follows `first`.
+        // Longest first: the history's end must fit in what follows `first`.
         const std::size_t room = now.size() - first;
         for (std::size_t from = before.size() - std::min(before.size(), room);
              from < before.size() && before.size() - from > best.second;
              ++from) {
-            if (before[from] == now[first] &&
+            if (same(before[from], now[first]) &&
                 std::equal(before.begin() + static_cast<std::ptrdiff_t>(from),
                            before.end(),
-                           now.begin() + static_cast<std::ptrdiff_t>(first))) {
+                           now.begin() + static_cast<std::ptrdiff_t>(first),
+                           same)) {
                 best = {first, before.size() - from};
                 break;
             }
@@ -568,16 +569,25 @@ Result<void> clear(Db& db, std::int64_t session_id) {
         return std::unexpected(txn.error());
     }
     auto done = guard([&]() -> Result<void> {
-        auto last =
-            db.stmt("SELECT COALESCE(MAX(batch), 0) FROM messages_archive WHERE session_id = ?");
-        last->bind(1, session_id);
-        last->executeStep();
-        const std::int64_t batch = last->getColumn(0).getInt64();
-        auto before_q = db.stmt("SELECT content_json FROM messages_archive"
-                                " WHERE session_id = ? AND batch = ? ORDER BY id");
+        const std::int64_t batch = [&] {
+            auto last = db.stmt(
+                "SELECT COALESCE(MAX(batch), 0) FROM messages_archive WHERE session_id = ?");
+            last->bind(1, session_id);
+            last->executeStep();
+            return last->getColumn(0).getInt64();
+        }();
+        // The last cleared history, whole: a kept message is a row that names the one it repeats.
+        auto before_q =
+            db.stmt("SELECT COALESCE(o.id, a.id), COALESCE(o.content_json, a.content_json)"
+                    " FROM messages_archive a LEFT JOIN messages_archive o ON o.id = a.same_as"
+                    " WHERE a.session_id = ? AND a.batch = ? ORDER BY a.id");
         before_q->bind(1, session_id);
         before_q->bind(2, batch);
-        const auto before = fingerprints(*before_q, 0);
+        std::vector<Archived> before;
+        while (before_q->executeStep()) {
+            before.push_back({.print = fingerprint_of(before_q->getColumn(1)),
+                              .id = before_q->getColumn(0).getInt64()});
+        }
         auto now_q = db.stmt("SELECT seq, content_json FROM messages"
                              " WHERE session_id = ? AND complete = 1 ORDER BY seq");
         now_q->bind(1, session_id);
@@ -585,27 +595,36 @@ Result<void> clear(Db& db, std::int64_t session_id) {
         std::vector<Fingerprint> now;
         while (now_q->executeStep()) {
             seqs.push_back(now_q->getColumn(0).getInt64());
-            const auto text = now_q->getColumn(1);
-            now.push_back(
-                fingerprint_of({text.getText(), static_cast<std::size_t>(text.getBytes())}));
+            now.push_back(fingerprint_of(now_q->getColumn(1)));
         }
-        // The tail the last compaction kept is in the archive already: the rest goes in, repeats
-        // of a message elsewhere in the transcript included.
+        // In seq order, so the batch is the history as it was: the tail the last compaction kept
+        // goes in as rows that name what they repeat, every other message with its content (a
+        // message said again elsewhere included).
         const auto [first, count] = kept_tail(now, before);
-        auto keep = db.stmt(
+        const std::size_t offset = before.size() - count;
+        auto copy = db.stmt(
             "INSERT INTO messages_archive (session_id, batch, seq, role, content_json, model,"
-            " tokens_in, tokens_out, tokens_cached, created_at)"
-            " SELECT session_id, ?2, seq, role, content_json, model, tokens_in, tokens_out,"
-            " tokens_cached, created_at FROM messages WHERE session_id = ?1 AND complete = 1"
-            " AND seq NOT BETWEEN ?3 AND ?4 ORDER BY seq");
-        keep->bind(1, session_id);
-        keep->bind(2, batch + 1);
-        keep->bind(3, count == 0 ? std::int64_t{1} : seqs[first]);
-        keep->bind(4, count == 0 ? std::int64_t{0} : seqs[first + count - 1]);
-        keep->exec();
-        auto cap = db.stmt("DELETE FROM messages_archive WHERE id IN (SELECT id FROM"
-                           " (SELECT id, SUM(length(content_json)) OVER (ORDER BY id DESC) AS upto"
-                           " FROM messages_archive WHERE session_id = ?1) WHERE upto > ?2)");
+            " tokens_in, tokens_out, tokens_cached, created_at, same_as)"
+            " SELECT session_id, ?2, seq, role, CASE WHEN ?4 IS NULL THEN content_json ELSE ''"
+            " END, model, tokens_in, tokens_out, tokens_cached, created_at, ?4 FROM messages"
+            " WHERE session_id = ?1 AND seq = ?3");
+        for (std::size_t i = 0; i < seqs.size(); ++i) {
+            copy->reset();
+            copy->bind(1, session_id);
+            copy->bind(2, batch + 1);
+            copy->bind(3, seqs[i]);
+            if (i >= first && i < first + count) {
+                copy->bind(4, before[offset + (i - first)].id);
+            } else {
+                copy->bind(4);
+            }
+            copy->exec();
+        }
+        // In bytes, not characters: CJK text is three bytes a character.
+        auto cap =
+            db.stmt("DELETE FROM messages_archive WHERE id IN (SELECT id FROM (SELECT id,"
+                    " SUM(length(CAST(content_json AS BLOB))) OVER (ORDER BY id DESC) AS upto"
+                    " FROM messages_archive WHERE session_id = ?1) WHERE upto > ?2)");
         cap->bind(1, session_id);
         cap->bind(2, kArchiveBytes);
         cap->exec();
@@ -660,7 +679,7 @@ Result<std::vector<StoredMessage>> archived(Db& db, std::int64_t session_id) {
     return guard([&] {
         auto q = db.stmt("SELECT id, seq, role, content_json, model, tokens_in, tokens_out,"
                          " tokens_cached, 1, created_at FROM messages_archive"
-                         " WHERE session_id = ? ORDER BY id");
+                         " WHERE session_id = ? AND same_as IS NULL ORDER BY id");
         q->bind(1, session_id);
         return read_messages(*q);
     });

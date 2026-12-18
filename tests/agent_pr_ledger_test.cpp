@@ -34,8 +34,17 @@ TEST_CASE("ledger: upsert merges what each tool saw, and a merge is announced on
     CHECK(e.head_sha == "fff9999aaa");
     CHECK(e.gate_cmd == "bin/check");
     CHECK(e.review_round == 1);
-    CHECK(ledger_line(e) == "#7 merged base=main head=fff9999aaa gate=\"bin/check\"→0 ci=green "
-                            "round=1 merged=2026-12-18T10:00:00Z");
+    CHECK(e.gate_sha == "abc1234def"); // the head it was opened with
+    // Pushed since without a new gate: the old pass proves the old head only.
+    CHECK(ledger_line(e) == "#7 merged base=main head=fff9999aaa gate=\"bin/check\"→0 (stale: "
+                            "ran on abc1234def) ci=green round=1 merged=2026-12-18T10:00:00Z");
+    ledger.upsert({.number = 7,
+                   .head_sha = "fff9999aaa",
+                   .gate_cmd = "bin/check",
+                   .gate_exit = 0}); // run again on the new head
+    CHECK(ledger_line(ledger.entries()[1]) ==
+          "#7 merged base=main head=fff9999aaa gate=\"bin/check\"→0 ci=green round=1 "
+          "merged=2026-12-18T10:00:00Z");
     CHECK(ledger.lines().size() == 2);
 }
 
@@ -110,15 +119,38 @@ TEST_CASE("ledger: the judge asks about exactly the run's 25 PRs, projected and 
                                 {"contexts", boost::json::object{{"nodes", contexts}}}}}}}}}}}}};
     }
     repo["p999"] = nullptr;
+    // Still running, and no check at all: neither reads as passing.
+    repo["p130"] = boost::json::object{
+        {"number", 130},
+        {"state", "OPEN"},
+        {"headRefOid", "abcdef0123456789"},
+        {"commits",
+         boost::json::object{
+             {"nodes",
+              boost::json::array{boost::json::object{
+                  {"commit",
+                   boost::json::object{
+                       {"statusCheckRollup",
+                        boost::json::object{
+                            {"contexts",
+                             boost::json::object{
+                                 {"nodes",
+                                  boost::json::array{boost::json::object{
+                                      {"name", "ci"}, {"conclusion", nullptr}}}}}}}}}}}}}}}};
+    repo["p131"] =
+        boost::json::object{{"number", 131}, {"state", "OPEN"}, {"headRefOid", "abcdef0123456789"}};
     const auto answer = boost::json::serialize(
         boost::json::object{{"data", boost::json::object{{"repository", repo}}}});
     const auto lines = pr_state_lines(answer);
     REQUIRE(lines);
-    REQUIRE(lines->size() == 26);
-    CHECK((*lines)[0] == "999: not found");
-    CHECK((*lines)[1] ==
-          "#101 MERGED merged=2026-12-18T00:00:00Z head=abcdef012345 failing checks: none");
-    CHECK((*lines)[25] == "#125 OPEN head=abcdef012345 failing checks: ci");
+    const auto rows = lines.value_or(std::vector<std::string>{});
+    REQUIRE(rows.size() == 28);
+    CHECK(rows[0] == "999: not found");
+    CHECK(rows[1] == "#101 MERGED merged=2026-12-18T00:00:00Z head=abcdef012345 checks: 2 "
+                     "passed, 0 pending, 0 failing");
+    CHECK(rows[25] == "#125 OPEN head=abcdef012345 checks: 1 passed, 0 pending, 1 failing (ci)");
+    CHECK(rows[26] == "#130 OPEN head=abcdef012345 checks: 0 passed, 1 pending, 0 failing");
+    CHECK(rows[27] == "#131 OPEN head=abcdef012345 checks: none");
     CHECK_FALSE(pr_state_lines("not json"));
     CHECK_FALSE(pr_state_lines(R"({"data": {}})"));
 }

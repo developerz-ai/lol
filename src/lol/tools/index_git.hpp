@@ -34,7 +34,8 @@ namespace lol::tools::gitq {
     std::expected<std::shared_ptr<const search::Tracked>, std::string>>
 tracked_prunables(std::filesystem::path root, const Ctx& ctx);
 
-// One tracked file of `git ls-files -s -z`: its blob id and its path from the repo root.
+// One tracked file of `git ls-files -s -z`: its blob id and its path from the repo root. No oid
+// for a path in conflict: its contents are the working tree's.
 struct IndexedFile {
     std::string oid;
     std::string path;

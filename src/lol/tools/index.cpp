@@ -5,6 +5,8 @@
 #include "lol/tools/state.hpp"
 #include "lol/tools/workers.hpp"
 
+#include <openssl/evp.h>
+
 #include <boost/regex.hpp>
 
 #include <algorithm>
@@ -13,6 +15,7 @@
 #include <charconv>
 #include <format>
 #include <map>
+#include <memory>
 #include <stdexcept>
 #include <tuple>
 #include <unordered_set>
@@ -23,13 +26,17 @@ namespace lol::tools::symbols {
 namespace {
 
 // Bumped whenever a pattern below changes: an older cache is then rebuilt, never trusted.
-constexpr std::string_view kTableVersion = "lol-symbols\t1";
+// 2: every key names the language the bytes were parsed as.
+constexpr std::string_view kTableVersion = "lol-symbols\t2";
 // Bigger files are generated or data: never parsed.
 constexpr std::size_t kMaxSourceBytes = 2UZ * 1024 * 1024;
 // A definition line is short; a longer one is minified code and is skipped.
 constexpr std::size_t kMaxLineChars = 400;
 // The cache keeps content no current file has (another branch's) up to this many times the tree.
 constexpr std::size_t kKeepFactor = 2;
+// Checkouts whose index stays in memory (the main one and the worktrees in use); the least
+// recently used one past this is dropped, and its cache file read again if it is asked for.
+constexpr std::size_t kOpenIndexes = 8;
 
 struct Pattern {
     std::string_view hint; // a word the line must hold before the regex runs ("" = none)
@@ -150,8 +157,45 @@ std::string_view last_component(std::string_view name) {
     return at == std::string_view::npos ? name : name.substr(at + 1);
 }
 
-std::string key_of_bytes(std::string_view bytes) {
-    return std::format("w{:016x}:{}", hash_bytes(bytes), bytes.size());
+// Keys name the language: the same bytes in demo.py and demo.cpp have different definitions.
+std::string key_of_bytes(Lang lang, std::string_view bytes) {
+    return std::format("w{}:{:016x}:{}", std::to_underlying(lang), hash_bytes(bytes), bytes.size());
+}
+
+std::string key_of_blob(Lang lang, std::string_view oid) {
+    return std::format("g{}:{}", std::to_underlying(lang), oid);
+}
+
+// Git's id of a blob with these bytes: SHA-1 (40 hex) or SHA-256 (64 hex) of "blob <size>\0"
+// and the bytes. Empty for another length.
+std::string blob_id(std::string_view bytes, std::size_t hex_size) {
+    constexpr std::size_t kSha1Hex = 40;
+    constexpr std::size_t kSha256Hex = 64;
+    const EVP_MD* md = nullptr;
+    if (hex_size == kSha1Hex) {
+        md = EVP_sha1();
+    } else if (hex_size == kSha256Hex) {
+        md = EVP_sha256();
+    } else {
+        return {};
+    }
+    const auto header = std::format("blob {}", bytes.size());
+    std::array<unsigned char, EVP_MAX_MD_SIZE> digest{};
+    unsigned int size = 0;
+    const std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> ctx(EVP_MD_CTX_new(),
+                                                                      &EVP_MD_CTX_free);
+    if (!ctx || EVP_DigestInit_ex(ctx.get(), md, nullptr) != 1 ||
+        EVP_DigestUpdate(ctx.get(), header.data(), header.size() + 1) != 1 || // with its NUL
+        EVP_DigestUpdate(ctx.get(), bytes.data(), bytes.size()) != 1 ||
+        EVP_DigestFinal_ex(ctx.get(), digest.data(), &size) != 1) {
+        return {};
+    }
+    std::string hex;
+    hex.reserve(std::size_t{size} * 2);
+    for (unsigned int i = 0; i < size; ++i) {
+        hex += std::format("{:02x}", digest.at(i));
+    }
+    return hex;
 }
 
 } // namespace
@@ -340,7 +384,8 @@ std::size_t Index::refresh(const std::filesystem::path& root,
     struct Todo {
         std::string path;
         Lang lang;
-        std::string key; // empty: from the bytes
+        std::string oid; // empty: keyed by the bytes on disk
+        // its key, and its definitions unless the cache had that key (then nothing is parsed)
         std::optional<std::pair<std::string, std::vector<Def>>> got;
     };
 
@@ -353,14 +398,14 @@ std::size_t Index::refresh(const std::filesystem::path& root,
             continue;
         }
         if (!f.oid.empty()) {
-            auto key = "g" + f.oid;
+            auto key = key_of_blob(*lang, f.oid);
             if (by_key_.contains(key)) {
                 tree.emplace_back(f.path, std::move(key));
                 continue;
             }
-            todo.push_back(Todo{.path = f.path, .lang = *lang, .key = std::move(key), .got = {}});
+            todo.push_back(Todo{.path = f.path, .lang = *lang, .oid = f.oid, .got = {}});
         } else {
-            todo.push_back(Todo{.path = f.path, .lang = *lang, .key = {}, .got = {}});
+            todo.push_back(Todo{.path = f.path, .lang = *lang, .oid = {}, .got = {}});
         }
     }
     // Files are claimed one at a time from a shared cursor: the caller and up to one helper per
@@ -374,8 +419,17 @@ std::size_t Index::refresh(const std::filesystem::path& root,
             if (!bytes || !*bytes || looks_binary(**bytes)) {
                 continue; // gone, unreadable, too big or binary: no definitions to offer
             }
-            auto key = t.key.empty() ? key_of_bytes(**bytes) : t.key;
-            t.got.emplace(std::move(key), parse_defs(t.lang, **bytes));
+            // A blob id is trusted only for the bytes it names: a file edited (or staged) between
+            // git's answer and this read is keyed by its bytes, so the blob never holds another
+            // content's definitions.
+            const std::string_view text = **bytes;
+            auto key = !t.oid.empty() && blob_id(text, t.oid.size()) == t.oid
+                           ? key_of_blob(t.lang, t.oid)
+                           : key_of_bytes(t.lang, text);
+            // Read without a lock: workers only read by_key_, and this refresh alone writes it,
+            // after the crew is done. Unchanged content is never parsed again.
+            auto defs = by_key_.contains(key) ? std::vector<Def>{} : parse_defs(t.lang, text);
+            t.got.emplace(std::move(key), std::move(defs));
         }
     };
     {
@@ -464,14 +518,24 @@ std::vector<std::string> Index::near_names(std::string_view name, std::size_t n)
 }
 
 std::shared_ptr<Index> index_for(const std::filesystem::path& cache_file) {
+    struct Open {
+        std::filesystem::path file;
+        std::shared_ptr<Index> index;
+    };
+
     static std::mutex m;
-    static std::map<std::filesystem::path, std::shared_ptr<Index>> open;
+    static std::vector<Open> open; // most recently used last; at most kOpenIndexes
     const std::scoped_lock lock(m);
-    auto& slot = open[cache_file];
-    if (!slot) {
-        slot = std::make_shared<Index>(cache_file);
+    const auto it = std::ranges::find(open, cache_file, &Open::file);
+    if (it != open.end()) {
+        std::rotate(it, it + 1, open.end());
+        return open.back().index;
     }
-    return slot;
+    if (open.size() == kOpenIndexes) {
+        open.erase(open.begin()); // a caller still holding it keeps it alive until done
+    }
+    open.push_back(Open{.file = cache_file, .index = std::make_shared<Index>(cache_file)});
+    return open.back().index;
 }
 
 } // namespace lol::tools::symbols

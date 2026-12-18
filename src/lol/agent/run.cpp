@@ -269,9 +269,14 @@ std::size_t keep_proofs(CommandLog& log, const Pins& pins, const Verdict& verdic
 
 } // namespace
 
-void Watchdog::close(Sample now) {
-    walls_.push_back(std::chrono::duration<double>(now.at - open_since_.at).count());
-    spends_.push_back(now.spent - open_since_.spent);
+void Watchdog::close(Sample now, std::size_t items) {
+    const auto n = static_cast<double>(std::max<std::size_t>(items, 1));
+    const auto wall = std::chrono::duration<double>(now.at - open_since_.at).count() / n;
+    const auto spend = (now.spent - open_since_.spent) / n;
+    for (std::size_t i = 0; i < std::max<std::size_t>(items, 1); ++i) {
+        walls_.push_back(wall);
+        spends_.push_back(spend);
+    }
     open_since_ = now;
     scale_ = 1;
 }
@@ -378,8 +383,8 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
             co_return result;
         }
         auto verdict = std::move(**judged);
-        if (keep_proofs(judging->commands, pins, verdict) > 0) {
-            watchdog->close(sample());
+        if (const auto fresh = keep_proofs(judging->commands, pins, verdict); fresh > 0) {
+            watchdog->close(sample(), fresh);
         }
         observer.on_judge(verdict);
         result.verdicts.push_back(verdict);

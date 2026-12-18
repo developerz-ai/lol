@@ -31,7 +31,6 @@ TEST_CASE("cli: a subcommand with an extra argument is a usage error", "[cli]") 
     using lol::cli::parse;
     for (const auto& args : {Args{"init", "now"},
                              Args{"models", "work", "home"},
-                             Args{"models", "--all"},
                              Args{"update", "--nope"},
                              Args{"update", "--pre", "x"}}) {
         INFO(args.front() << " " << args[1]);
@@ -106,6 +105,8 @@ TEST_CASE("cli: subcommands and info flags", "[cli]") {
     REQUIRE(models.has_value());
     REQUIRE(std::holds_alternative<Models>(*models));
     CHECK(std::get<Models>(*models).profile == "work");
+    // A profile's name may start with a dash, as a TOML table `[-work.api]` may.
+    CHECK(std::get<Models>(*parse(Args{"models", "-work"})).profile == "-work");
 }
 
 TEST_CASE("cli: a run takes flags and joins the prompt", "[cli]") {

@@ -284,6 +284,57 @@ TEST_CASE("maintenance: a spill a live session names outlives the 7-day sweep", 
     CHECK_FALSE(fs::exists(out / "main-1.txt.bak"));
 }
 
+TEST_CASE("maintenance: a checkout whose path has a space keeps its named spills", "[store]") {
+    Fixture f;
+    const auto repo = make_repo(f.dir.path() / "my repo");
+    const fs::path out = repo / "tmp" / "lol" / "out";
+    const auto live = f.session_in(repo);
+    REQUIRE(messages::append(
+        f.db,
+        live,
+        {.role = "tool",
+         .content_json = std::format(R"({{"role":"tool","content":"[saved to {}]"}})",
+                                     (out / "main-1.txt").string())},
+        f.clock.at()));
+    for (const auto* name : {"main-1.txt", "other.txt"}) {
+        write_file(out / name, "x");
+        set_mtime(out / name, f.clock.at() - std::chrono::days(9));
+    }
+    const auto window = SessionLock::acquire(f.paths.locks(), live).value();
+    CHECK(f.maintenance.scratch().value() == "removed 1 scratch files");
+    CHECK(fs::exists(out / "main-1.txt"));
+    CHECK_FALSE(fs::exists(out / "other.txt"));
+}
+
+TEST_CASE("maintenance: a stop as the VACUUM starts keeps it from running", "[store][slow]") {
+    Fixture f;
+    REQUIRE(f.db.exec("CREATE TABLE junk (b BLOB)"));
+    REQUIRE(
+        f.db.exec("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2000)"
+                  " INSERT INTO junk SELECT randomblob(4096) FROM n"));
+    REQUIRE(f.db.exec("DROP TABLE junk"));
+    std::stop_source stop;
+    sqlite3_trace_v2(
+        f.db.raw().getHandle(),
+        SQLITE_TRACE_STMT,
+        [](unsigned, void* context, void* statement, void*) -> int {
+            const char* sql = sqlite3_sql(static_cast<sqlite3_stmt*>(statement));
+            if (sql != nullptr && std::string_view{sql} == "VACUUM") {
+                static_cast<std::stop_source*>(context)->request_stop();
+            }
+            return 0;
+        },
+        &stop);
+    const auto report = f.maintenance.run(stop.get_token());
+    sqlite3_trace_v2(f.db.raw().getHandle(), 0, nullptr, nullptr);
+    REQUIRE_FALSE(report.empty());
+    const auto& last = report.back();
+    CHECK(last.job == "database");
+    const auto code = last.error.transform([](const Error& e) { return e.code; });
+    CHECK(code == std::optional{Code::interrupted});
+    CHECK(f.db.raw().execAndGet("PRAGMA freelist_count").getInt64() > 1000); // not vacuumed
+}
+
 TEST_CASE("maintenance: retention keeps an unfinished judged run of the last 14 days", "[store]") {
     Fixture f;
     const auto repo = make_repo(f.dir.path() / "repo");

@@ -149,6 +149,10 @@ TEST_CASE("glob: a tracked build/ is listed, an untracked dist/ is pruned and sa
     CHECK(r.content.find("[1 dirs pruned: dist") != std::string::npos);
     // named as the prefix, the untracked dir is walked
     CHECK(h.call(glob_tool(), {{"pattern", "dist/*.cpp"}}).content == "dist/out.cpp");
+    // ... also beside an alternative that covers everything
+    const auto mixed = h.call(glob_tool(), {{"pattern", "{dist/*.cpp,*.hpp}"}});
+    INFO(mixed.content);
+    CHECK(mixed.content.find("dist/out.cpp") != std::string::npos);
 }
 
 TEST_CASE("glob: errors and empty results name the call to try next", "[tools][glob]") {

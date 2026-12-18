@@ -26,8 +26,8 @@ Rules:
 - Judge whether the goal is met, not whether the tree is tidy. A change outside the goal is no gap. Nor is the form of the final message: a missing heading never sends finished work back. Work left undone is a gap, whether the message admits it or not. What was uncommitted before the request is the user's: unless the goal itself asks for that, never ask for it, or for any change the evidence does not show this run made, to be reverted, restored, cleaned up or deleted, because the agent obeys and the user's only copy is gone.
 - A call listed under "Proved earlier" happened, even when the list above no longer shows it: the list shows the newest calls of a long run. It still proves its item unless it is marked stale and the item depends on files edited since.
 - A big change is shown by its size, its biggest files and the rest by directory, not file by file. Judge it by the checks that ran on it, not by how much of it you can see.
-- The run's PRs are listed as its own tools reported them (gate and exit, CI, review rounds, reviews by head) and with their live states. A PR item is met by its state there (merged, checks green), not by the final message.
-- A PR is done when it is merged, its checks were green, and every review comment on it was answered and resolved. A review is information, not a requirement: never ask for one that does not exist.
+- The run's PRs are listed as its own tools reported them (gate and exit, CI, review rounds, reviews by head) and with their live states. A PR item is met by its state there (merged, every check passed: one pending or failing, or `checks: none`, is no green), not by the final message.
+- A PR is done when it is merged, its checks were green on its last head, and every review thread on it was answered and resolved; a review summary or a comment outside a thread has nothing to resolve and needs only an answer. A gate marked `(stale: ran on …)` proves an older head, not the current one. A review is information, not a requirement: never ask for one that does not exist.
 - Be strict and brief.
 
 Answer with JSON only:

@@ -9,13 +9,19 @@ that pool and the run takes that as its --max-cost (or its own --max-cost when t
 pool with nothing left, or with a spend nobody could measure, refuses the run. After the run its
 measured spend is appended, also when it stopped on an error. Why: the plan's money is spent by
 many runs on many days, and a cap per run alone lets them add up past it.
+
+A paid run holds the ledger (`hold`, an exclusive flock on the file) from its check to its record: two runs that both read $5 left would each get a $5 cap, so a
+second run on this machine refuses while one is on.
 """
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
+import fcntl
 import json
 import math
+from collections.abc import Iterator
 from pathlib import Path
 
 LEDGER = Path(__file__).resolve().parent / "results" / "budget.jsonl"
@@ -70,6 +76,25 @@ def status(pool: str, path: Path | None = None) -> tuple[float, float | None]:
         raise BudgetError(f"no allocation for pool {pool!r} (pools: {', '.join(known) or 'none'})")
     spends = [r["usd"] for r in rows if r["t"] == "spend"]
     return allocated, None if None in spends else sum(spends)
+
+
+@contextlib.contextmanager
+def hold(path: Path | None = None) -> Iterator[None]:
+    """The ledger for one paid run, from check to record: released when the block exits, by the
+    kernel if the process dies. Another run holding it is refused, never waited for."""
+    path = path or LEDGER
+    try:
+        lock = path.open()
+    except FileNotFoundError:
+        yield  # no ledger, no pool: check refuses the run
+        return
+    with lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise BudgetError(f"another paid run holds {path.name}: one budgeted run at a time, "
+                              "so two never share what is left") from None
+        yield
 
 
 def check(pool: str, asked: float | None, path: Path | None = None) -> float:

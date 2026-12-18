@@ -138,8 +138,9 @@ void v2(SQLite::Database& db) {
 }
 
 // v3: what a compaction rewrote away (messages::clear moves it here), so a long run's transcript
-// survives its summaries. `batch` numbers the clears of a session: the next clear finds in the last
-// batch the tail the compaction kept, and stores it once. Capped per session by messages::clear;
+// survives its summaries. `batch` numbers the clears of a session and holds the whole history it
+// cleared: the tail a compaction kept, archived before, is a row naming that one (`same_as`), so
+// the next clear finds it and nothing is stored twice. Capped per session by messages::clear;
 // goes with its session.
 void v3(SQLite::Database& db) {
     db.exec(R"sql(
@@ -154,7 +155,8 @@ CREATE TABLE messages_archive (
     tokens_in     INTEGER NOT NULL DEFAULT 0,
     tokens_out    INTEGER NOT NULL DEFAULT 0,
     tokens_cached INTEGER NOT NULL DEFAULT 0,
-    created_at    INTEGER NOT NULL
+    created_at    INTEGER NOT NULL,
+    same_as       INTEGER                        -- a kept message: the row with its content ('' here)
 );
 CREATE INDEX messages_archive_by_batch ON messages_archive(session_id, batch);
 )sql");

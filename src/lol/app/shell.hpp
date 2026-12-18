@@ -50,7 +50,7 @@ private:
 class DiffScanner {
 public:
     static constexpr std::size_t kScanPiece = std::size_t{1} << 20U;
-    static constexpr std::size_t kLineMax = std::size_t{1} << 20U; // longer: the rest is dropped
+    static constexpr std::size_t kLineMax = std::size_t{1} << 20U; // longer: reported unscanned
 
     void feed(std::string_view chunk);
     [[nodiscard]] std::vector<guards::Loosening> finish();
@@ -61,6 +61,8 @@ public:
 private:
     void line(std::string_view text);
     void flush();
+    // A Loosening that says the added line being cut was not scanned whole.
+    void unscanned();
 
     std::string partial_;
     bool dropping_ = false; // inside a line past kLineMax

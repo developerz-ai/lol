@@ -293,7 +293,11 @@ std::expected<Config, Error> parse_root(std::string_view source, const toml::tab
             config.search = std::move(*search);
             continue;
         }
-        if (name == "fallback") {
+        // `[fallback]` holds failover rules, unless it is what it could be before them: a
+        // provider named fallback (it has a url) or a profile (only sub-tables).
+        const bool legacy_table =
+            table->contains("url") || (!table->empty() && has_table_values_only(*table));
+        if (name == "fallback" && !legacy_table) {
             auto fallbacks = parse_fallbacks(source, *table);
             if (!fallbacks) {
                 return std::unexpected(std::move(fallbacks.error()));

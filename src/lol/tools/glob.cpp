@@ -112,9 +112,9 @@ asio::awaitable<ToolResult> run_glob(const Args& args, Ctx& ctx) {
                             .mtime = true},
                 .patterns = &plan.patterns,
                 .shown = {}};
-        if (!gate.everything()) {
-            job.options.enter = gate;
-        }
+        // Always gated, even when one alternative covers everything: a prefix another
+        // alternative names (`{dist/*.cpp,*.hpp}`) must still be `named`, or it is pruned.
+        job.options.enter = gate;
         jobs.push_back(std::move(job));
     }
     for (const auto& [root, patterns] : plan.outside) {

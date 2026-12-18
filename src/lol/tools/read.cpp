@@ -345,7 +345,9 @@ SpawnSpec git_spec(const Ctx& ctx, std::vector<std::string> argv) {
     spec.argv = std::move(argv);
     spec.cwd = ctx.repo_root.empty() ? ctx.cwd : ctx.repo_root;
     spec.separate_stderr = true; // git's complaint is the error; stdout is data (or a file)
-    spec.env = child_environment(ChildEnv{.strip = ctx.services.secret_env, .set = {}});
+    // A path is a path: `[id].tsx` must not match `i.tsx` as a pathspec pattern would.
+    spec.env = child_environment(
+        ChildEnv{.strip = ctx.services.secret_env, .set = {"GIT_LITERAL_PATHSPECS=1"}});
     spec.hooks = {.on_spawn = ctx.services.on_spawn, .on_exit = ctx.services.on_exit};
     return spec;
 }
@@ -515,14 +517,12 @@ read_diff(const Args& args, Ctx& ctx, std::string range, std::int64_t offset, st
         dir / std::format("{:016x}.diff",
                           hash_bytes(std::format(
                               "{}\n{}\n{}", ctx.repo_root.string(), range, path.string())));
-    auto spec = git_spec(ctx,
-                         {"sh",
-                          "-c",
-                          R"(exec git diff --no-color --no-ext-diff "$1" -- "$2" > "$3")",
-                          "sh",
-                          range,
-                          path.string(),
-                          saved.string()});
+    // Written whole to a name of this shell's own, then renamed in: a concurrent read of the same
+    // diff only ever sees a complete file.
+    static constexpr std::string_view kDiffToFile =
+        R"(git diff --no-color --no-ext-diff "$1" -- "$2" > "$3.$$" && exec mv -f "$3.$$" "$3" || { rm -f "$3.$$"; exit 1; })";
+    auto spec = git_spec(
+        ctx, {"sh", "-c", std::string(kDiffToFile), "sh", range, path.string(), saved.string()});
     auto out = co_await run_command(std::move(spec), 64UZ * 1024, kGitDeadline);
     if (!out) {
         co_return fail(out.error());

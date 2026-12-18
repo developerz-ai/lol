@@ -73,8 +73,9 @@ public:
 
     explicit Watchdog(Sample start) : open_since_(start) {}
 
-    // An item closed at `now`: what it took joins the closed ones; the next starts now.
-    void close(Sample now);
+    // `items` closed at `now` (one verdict may prove several): what they took is shared out
+    // evenly and joins the closed ones; the next starts now.
+    void close(Sample now, std::size_t items = 1);
     // The open item is past kFactor × the median (wall time or spend); once per doubling after
     // that, so one slow item is escalated rung by rung, not every round. Says how far, or nothing.
     [[nodiscard]] std::optional<std::string> overdue(Sample now);

@@ -500,9 +500,21 @@ TEST_CASE("app: a merged worktree with something of its own is kept", "[app][wor
     const auto changed = p.worktree("changed");
     p.land(changed);
     write_file(changed / "changed.txt", "edited\n");
+    // In a build dir, but no build makes it again: a key saved there, what the guards kept.
+    const auto buildenv = p.worktree("buildenv");
+    p.land(buildenv);
+    write_file(buildenv / "build/debug/lol", "binary");
+    write_file(buildenv / "build/.env", "TOKEN=only-here\n");
+    const auto kept = p.worktree("kept");
+    p.land(kept);
+    write_file(kept / "tmp/lol/kept/calc.py", "the user's file, moved aside by a guard\n");
 
     const auto r = p.prune();
     CHECK(r.quarantined.empty());
+    CHECK(p.kept_why(r, buildenv) == "ignored build/ would be lost");
+    CHECK(p.kept_why(r, kept).contains("tmp/"));
+    CHECK(std::filesystem::exists(buildenv / "build/.env"));
+    CHECK(std::filesystem::exists(kept / "tmp/lol/kept/calc.py"));
     CHECK(p.kept_why(r, notes) == "untracked NOTES would be lost");
     CHECK(p.kept_why(r, secret) == "ignored .env would be lost");
     CHECK(p.kept_why(r, scratch).contains("tmp/"));
@@ -589,6 +601,31 @@ TEST_CASE("app: a branch stacked on a merged PR gets the base merged in", "[app]
     // No history rewritten (no force-push), and the PR's diff against main is its own change.
     CHECK(p.git.git(top, {"merge-base", "--is-ancestor", "origin/main", "HEAD"}).empty());
     CHECK(p.git.git(top, {"diff", "--name-only", "origin/main", "HEAD"}) == "top.txt\n");
+}
+
+TEST_CASE("app: a base that starts tracking a file the stack ignores is not merged over it",
+          "[app][worktree]") {
+    Pruning p;
+    const auto base = p.worktree("base");
+    p.git.git(base, {"push", "-q", "origin", "lol/base"});
+    const auto merged_head = p.head(base);
+    const auto top = p.worktree("top");
+    p.git.git(top, {"reset", "-q", "--hard", "lol/base"});
+    write_file(top / "top.txt", "top\n");
+    p.git.git(top, {"add", "-A"});
+    p.git.git(top, {"commit", "-q", "-m", "top"});
+    write_file(top / "out/settings.json", "the stack's own, ignored\n");
+    // main lands base and, beside it, starts tracking out/settings.json.
+    p.git.git(p.root, {"merge", "-q", "--squash", "lol/base"});
+    write_file(p.root / "out/settings.json", "main's\n");
+    p.git.git(p.root, {"add", "-f", "out/settings.json"});
+    p.git.git(p.root, {"commit", "-q", "-m", "base (#1)"});
+    p.git.git(p.root, {"push", "-q", "origin", "main"});
+
+    const auto refused = restack_worktree(top, "main", merged_head, p.git.runner());
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error().message.contains("ignored out/"));
+    CHECK(slurp(top / "out/settings.json") == "the stack's own, ignored\n");
 }
 
 TEST_CASE("app: two prunes at once move a worktree once and lose nothing",

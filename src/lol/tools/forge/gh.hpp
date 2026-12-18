@@ -204,6 +204,9 @@ repo_info(GhRunner& gh, const std::filesystem::path& cwd);
 [[nodiscard]] boost::asio::awaitable<std::expected<std::int64_t, std::string>>
 resolve_pr(GhRunner& gh, std::optional<std::int64_t> pr, const std::filesystem::path& cwd);
 
+// A branch name as one path segment of a REST URL: '/' stays, as GitHub's own endpoints read it.
+[[nodiscard]] std::string url_segment(std::string_view name);
+
 // The text of a JSON value at a path of keys, or "" (GitHub omits null branches freely).
 [[nodiscard]] std::string str_at(const boost::json::value& v,
                                  std::initializer_list<std::string_view> path);

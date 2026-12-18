@@ -2,6 +2,11 @@
 
 Every Wednesday. Keep the evals honest and cheap: the free suites run every week, a paid run only within the cap below. The `evals-and-ab` skill (`.claude/skills/evals-and-ab/SKILL.md`) has the commands and rules.
 
+## Rows
+
+- `dry-suite-broken`: a dry suite, the judge dry run or the harness's own tests fail: the suite gets fixed, never loosened.
+- `paid-run-due`: `prompts/`, `skills/`, the judge or the tool surface changed on main since the last paid run and the month's cap has room for one capped run.
+
 ## Run (free)
 1. `evals/run.sh validate`, `heavy evals/run.sh run --dry-run`, `evals/run.sh tools --dry-run`.
 2. The judge suite with the scripted judge: `evals/run.sh judge --dry-run --lol <a release build of main>`.

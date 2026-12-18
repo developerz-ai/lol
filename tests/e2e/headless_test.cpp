@@ -104,25 +104,28 @@ TEST_CASE("e2e: lol -p with no provider says how to set one up and exits 2", "[e
     CHECK(child->err().contains("lol init"));
 }
 
-TEST_CASE("e2e: lol models into a pipe closed early ends quietly", "[e2e]") {
-    auto model = fix_calc_script();
-    for (int i = 0; i < 300; ++i) { // more than stdio buffers: a write fails before the exit
-        model.also_lists(std::format("claude-e2e-listed-{}", i));
+TEST_CASE("e2e: lol models into a pipe closed early ends quietly, long list or short", "[e2e]") {
+    for (const int extra : {300, 0}) { // past stdio's buffer, and one flush at the end
+        INFO("models listed: " << extra + 1);
+        auto model = fix_calc_script();
+        for (int i = 0; i < extra; ++i) {
+            model.also_lists(std::format("claude-e2e-listed-{}", i));
+        }
+        auto r = rig(std::move(model));
+        // stdout is a pipe whose reader is gone before lol starts: lol ignores SIGPIPE, so its
+        // writes fail.
+        const auto result = run_capture({"bash",
+                                         "-c",
+                                         "exec 3>&1; exec 1> >(true); sleep 0.5; \"$0\" models "
+                                         "2>err.txt; echo \"status=$?\" >&3; cat err.txt >&3",
+                                         lol_binary().string()},
+                                        r.repo.root(),
+                                        r.world.env());
+        REQUIRE(result.has_value());
+        INFO(show(*result));
+        CHECK(result->out.starts_with("status=141\n"));
+        CHECK_FALSE(result->out.contains("terminate"));
     }
-    auto r = rig(std::move(model));
-    // stdout is a pipe whose reader is gone before lol starts: lol ignores SIGPIPE, so its
-    // writes fail.
-    const auto result = run_capture({"bash",
-                                     "-c",
-                                     "exec 3>&1; exec 1> >(true); sleep 0.5; \"$0\" models "
-                                     "2>err.txt; echo \"status=$?\" >&3; cat err.txt >&3",
-                                     lol_binary().string()},
-                                    r.repo.root(),
-                                    r.world.env());
-    REQUIRE(result.has_value());
-    INFO(show(*result));
-    CHECK(result->out.starts_with("status=141\n"));
-    CHECK_FALSE(result->out.contains("terminate"));
 }
 
 TEST_CASE("e2e: a broken .mcp.json is named on stderr with where it breaks", "[e2e]") {

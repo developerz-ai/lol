@@ -460,6 +460,20 @@ const json::value* at(const json::value& v, std::initializer_list<std::string_vi
     return cur;
 }
 
+// A branch name as one path segment of a REST URL: '/' stays, as GitHub's compare reads it.
+std::string url_segment(std::string_view name) {
+    std::string out;
+    for (const char ch : name) {
+        const auto c = static_cast<unsigned char>(ch);
+        if ((std::isalnum(c) != 0) || ch == '-' || ch == '_' || ch == '.' || ch == '/') {
+            out += ch;
+        } else {
+            out += std::format("%{:02X}", c);
+        }
+    }
+    return out;
+}
+
 std::string str_at(const json::value& v, std::initializer_list<std::string_view> path) {
     const auto* p = at(v, path);
     return p != nullptr && p->is_string() ? std::string(p->as_string()) : std::string();

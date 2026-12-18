@@ -36,6 +36,6 @@ To verify a download by hand:
 
 ```bash
 sed -n '/BEGIN PUBLIC KEY/,/END PUBLIC KEY/p' install.sh | tr -d "'" | sed 's/^pubkey=//' > lol-release.pem
-openssl pkeyutl -verify -pubin -inkey lol-release.pem -rawin -in SHA256SUMS -sigfile SHA256SUMS.sig
-sha256sum -c --ignore-missing SHA256SUMS
+openssl pkeyutl -verify -pubin -inkey lol-release.pem -rawin -in SHA256SUMS -sigfile SHA256SUMS.sig &&
+  sha256sum -c --ignore-missing SHA256SUMS
 ```

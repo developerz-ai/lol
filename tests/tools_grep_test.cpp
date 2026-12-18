@@ -420,3 +420,101 @@ TEST_CASE("grep: a missing path names the closest one", "[tools][grep]") {
     CHECK(r.is_error);
     CHECK(r.content == "src/tool: no such file or directory; did you mean path \"src/tools\"?");
 }
+
+namespace {
+
+// Both engines: rg when installed, then the fallback (a PATH holding git and sh but no rg).
+template <class Check>
+void with_each_engine(Check check) {
+    const lol::test::TempDir only_git;
+    for (const auto* tool : {"git", "sh"}) {
+        std::filesystem::create_symlink(find_program(tool), only_git / tool);
+    }
+    const char* env_path = std::getenv("PATH"); // NOLINT(concurrency-mt-unsafe)
+    const std::string full_path = env_path == nullptr ? "" : env_path;
+    for (const bool with_rg : {true, false}) {
+        if (with_rg && find_program("rg").empty()) {
+            continue;
+        }
+        const lol::test::ScopedEnv path(
+            {{"PATH", with_rg ? full_path.c_str() : only_git.path().c_str()}});
+        check(with_rg);
+    }
+}
+
+} // namespace
+
+TEST_CASE("grep: a glob prefix a .gitignore hides is not searched, by either engine",
+          "[tools][grep]") {
+    ToolHarness h;
+    (void)put(h.dir, ".gitignore", "gen/\n");
+    (void)put(h.dir, "gen/x.txt", "needle\n");
+    (void)put(h.dir, "src/y.txt", "needle\n");
+    REQUIRE_FALSE(h.call(bash_tool(), {{"command", "git init -q"}}).is_error);
+    with_each_engine([&](bool with_rg) {
+        const auto r = h.call(grep_tool(), {{"pattern", "needle"}, {"glob", "{gen,src}/*.txt"}});
+        INFO(with_rg << ": " << r.content);
+        CHECK(r.content == "src/y.txt:1:needle");
+    });
+}
+
+TEST_CASE("grep: a prefix one alternative names is entered beside one that covers everything",
+          "[tools][grep]") {
+    ToolHarness h;
+    (void)put(h.dir, "dist/out.cpp", "needle\n");
+    (void)put(h.dir, "src/a.hpp", "needle\n");
+    REQUIRE_FALSE(h.call(bash_tool(), {{"command", "git init -q && git add src"}}).is_error);
+    with_each_engine([&](bool with_rg) {
+        const auto r = h.call(grep_tool(), {{"pattern", "needle"}, {"glob", "{dist/*.cpp,*.hpp}"}});
+        INFO(with_rg << ": " << r.content);
+        CHECK(r.content.find("dist/out.cpp:1:needle") != std::string::npos);
+        CHECK(r.content.find("src/a.hpp:1:needle") != std::string::npos);
+    });
+}
+
+TEST_CASE("grep: max is bounded whatever the call asks", "[tools][grep]") {
+    ToolHarness h;
+    std::string many;
+    for (int i = 0; i < 20'001; ++i) {
+        many += "needle\n";
+    }
+    (void)put(h.dir, "many.txt", many);
+    with_each_engine([&](bool with_rg) {
+        const auto r = h.call(grep_tool(), {{"pattern", "needle"}, {"max", 1'000'000}});
+        INFO(with_rg);
+        CHECK(r.content.find("the first 20000 shown") != std::string::npos);
+    });
+}
+
+TEST_CASE("grep: an rg record past the cap says the result is incomplete", "[tools][grep]") {
+    if (find_program("rg").empty()) {
+        SKIP("rg is not installed");
+    }
+    ToolHarness h;
+    // one 1 MiB line of x: as rg JSON, one submatch record per byte, far past 32 MiB
+    (void)put(h.dir, "a.txt", "x\n");
+    (void)put(h.dir, "z.txt", std::string(1024UZ * 1024, 'x') + "\n");
+    const auto r = h.call(grep_tool(), {{"pattern", "x"}});
+    INFO(r.content.substr(0, 300));
+    CHECK(r.content.find("the search stopped early") != std::string::npos);
+    CHECK(r.content.find("incomplete") != std::string::npos);
+}
+
+TEST_CASE("grep {refs}: a qualified name drops the lines that name another scope",
+          "[tools][grep][index]") {
+    ToolHarness h;
+    h.repo_root = h.dir.path();
+    (void)put(h.dir, "src/foo.cpp", "struct Foo {\n  void bar();\n};\nvoid Foo::bar() {}\n");
+    (void)put(h.dir,
+              "src/use.cpp",
+              "void a(Foo& f) { f.bar(); }\nvoid b() { Other::bar(); }\nvoid c() { Foo::bar(); "
+              "}\nvoid d(Other* o) { o->bar(); }\n");
+    REQUIRE_FALSE(h.call(bash_tool(), {{"command", "git init -q && git add src"}}).is_error);
+    const auto r = h.call(grep_tool(), {{"refs", "Foo::bar"}});
+    INFO(r.content);
+    CHECK(r.content.find("use.cpp:1:") != std::string::npos); // unqualified: a candidate
+    CHECK(r.content.find("use.cpp:3:") != std::string::npos); // Foo::bar
+    CHECK(r.content.find("use.cpp:2:") == std::string::npos); // Other::bar
+    CHECK(r.content.find("use.cpp:4:") != std::string::npos); // o->bar: its type is unknown
+    CHECK(r.content.find("candidate, not a resolved use") != std::string::npos);
+}

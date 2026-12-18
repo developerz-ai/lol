@@ -537,6 +537,7 @@ private:
                                                                 // agent may hold an earlier one
     std::unique_ptr<agent::Judge> judge_;
     agent::CommandLog commands_;
+    std::optional<tools::UniqueFd> worktree_hold_; // lol -w: its worktree, held live
     std::unique_ptr<GitWorktrees> worktrees_; // null outside git; outlives hive_, which uses it
     std::shared_ptr<agent::Hive> hive_;       // set once, in open_agent
     std::string system_;

@@ -3,6 +3,7 @@
 #include "lol/agent/subagents.hpp"
 #include "lol/app/command.hpp"
 #include "lol/app/error.hpp"
+#include "lol/tools/fs.hpp"
 #include "lol/tools/heavy.hpp"
 #include "lol/tools/process.hpp"
 
@@ -63,6 +64,11 @@ struct SetupCommand {
 [[nodiscard]] std::expected<Worktree, Error> ensure_worktree(const std::filesystem::path& repo_root,
                                                              std::string_view name,
                                                              const RunCommand& run);
+
+// The shared flock of the worktree at `dir` that marks it live: a prune never moves one while it is
+// held (it takes the exclusive lock first). nullopt when `dir` was moved away before the lock
+// took, or is gone: make it again (ensure_worktree) and hold that. Held until the fd closes.
+[[nodiscard]] std::optional<tools::UniqueFd> hold_live(const std::filesystem::path& dir);
 
 // ---- pruning (07-storage.md § worktrees) -------------------------------------------------------
 

@@ -129,6 +129,21 @@ TEST_CASE("diff scan: a check loosened late in a huge diff is found, in bounded 
     CHECK(scanner.pieces() >= 3);
 }
 
+TEST_CASE("diff scan: an added line over 1 MiB is said to be unscanned, not passed over", "[app]") {
+    lol::app::DiffScanner scanner;
+    std::string diff = "diff --git a/gen.cpp b/gen.cpp\n--- a/gen.cpp\n+++ b/gen.cpp\n"
+                       "@@ -0,0 +1,2 @@\n+int ok;\n+";
+    diff += std::string(lol::app::DiffScanner::kLineMax + 10, 'x') + " // NOLINT\n";
+    for (std::size_t at = 0; at < diff.size(); at += 65536) {
+        scanner.feed(std::string_view(diff).substr(at, 65536));
+    }
+    const auto found = scanner.finish();
+    REQUIRE(found.size() == 1);
+    CHECK(found[0].file == "gen.cpp");
+    CHECK(found[0].line == 2);
+    CHECK(found[0].what.starts_with("not scanned past its first 1 MiB"));
+}
+
 TEST_CASE("diff scan: the whole diff of a real checkout, streamed", "[app]") {
     const auto dir =
         std::filesystem::temp_directory_path() /

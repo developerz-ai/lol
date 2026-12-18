@@ -63,6 +63,9 @@ struct FileStamp {
     std::uint64_t ino = 0;
     std::uint64_t size = 0;
     std::int64_t mtime_ns = 0;
+    // Set by the kernel on every change and settable by no one: a rewrite that keeps the size and
+    // puts the old mtime back still moves it.
+    std::int64_t ctime_ns = 0;
 
     bool operator==(const FileStamp&) const = default;
 };

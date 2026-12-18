@@ -70,6 +70,9 @@ jobs:
       CC: ${{ matrix.cc }}
       CXX: ${{ matrix.cxx }}
       LOL_TIDY_SHARD: ${{ matrix.shard || '1/1' }}
+      # A push to main compares with the tip before it (every commit it carries); with fetch-depth 2
+      # an older tip is not in the clone, and then everything is linted (scripts/lib/git.ts).
+      LOL_PUSH_BEFORE: ${{ github.event.before }}
       # The asan stage runs lol_tests as 4 Catch2 shards (a runner's cores), not one ctest process
       # per test case: scripts/lib/shards.ts. The rest (e2e, canaries) still goes through ctest.
       LOL_TEST_SHARDS: 4

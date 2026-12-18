@@ -56,6 +56,12 @@ Known gaps:
 - A provider that answers one certain request with a 5xx every time looks like one that is down, so the run waits; the line that says it waits names the status (on screen, on stderr, in the `wait` event).
 - A provider that is down makes a run wait without end, `lol -p` too (it says so on stderr and with a `wait` event in `--json`): wrap it in `timeout` when a script needs a bound. A provider that has not answered once in this process (a new run, no cached model list) is not waited for: after the quick tries the run ends with an error that names the host ([15 § 2](15-contracts.md)).
 - Out of credit (402) without a reset time ends the run; `lol -c` goes on after the top-up.
+- PR conversation comments (outside review threads) carry no resolved state on GitHub, so the merge gate cannot prove they were answered: `pr` lists them and the land skill answers them.
+- `pr_write reply` re-reads every thread for each batch of replies; past ~100 threads that is wasted reads (capped at 50 pages). Fetching only the named threads is not built.
+- Fallback models are looked up when the model is chosen, not when the router first needs them: an unreachable fallback's catalog probe can delay a run's first request, bounded by the probe timeout.
+- A child branch stacked on an earlier head of its parent is left as it is, not restacked, when the parent gains commits before it lands; nothing is lost, the child's PR shows the older base.
+- A primary skipped because an earlier turn found it out of quota shows no failover notice; the run goes on with the fallback.
+- A plan's `status.yml` edited by a shell or an editor in the instant between lol's check and its rename loses that edit; lol's own tools lock it. Closing it needs an exchange-and-verify rename, more than a file each round rewrites is worth.
 - Once a reply was cut off, the shown cost stays blank for the run; `--max-cost` counts the most the cut reply can have cost. Six cuts in a row end the run.
 - `--json`: the `usage` events add up to less than the run cost ([15 § 6](15-contracts.md)).
 - `/clear` and `/resume` end the background commands and subagents of the session you leave.

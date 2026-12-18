@@ -135,6 +135,31 @@ TEST_CASE("stream_command has no deadline, only a silence window", "[tools][proc
     CHECK(zombie_children().empty());
 }
 
+TEST_CASE("stream_command: output on stderr alone keeps the silence window open",
+          "[tools][process]") {
+    // A helper that reports progress on stderr only (git's "Receiving objects"): not silent.
+    const lol::test::TempDir t;
+    const auto path = t / "talk";
+    REQUIRE(::mkfifo(path.c_str(), 0600) == 0);
+    UniqueFd talk(
+        ::open(path.c_str(), O_RDWR | O_CLOEXEC)); // NOLINT(cppcoreguidelines-pro-type-vararg)
+    REQUIRE(talk);
+    boost::asio::io_context io;
+    constexpr milliseconds kWindow(2000);
+    boost::asio::co_spawn(io, talk_into(&talk, kWindow / 8), boost::asio::detached);
+    const auto start = std::chrono::steady_clock::now();
+    auto r = lol::test::run(io,
+                            stream_command(
+                                sh("exec cat " + path.string() + " >&2"),
+                                [](std::string_view) { return true; },
+                                kWindow));
+    REQUIRE(r);
+    CHECK(r->exit_code == 0);
+    CHECK(r->err == "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n");
+    CHECK(std::chrono::steady_clock::now() - start > kWindow);
+    CHECK(zombie_children().empty());
+}
+
 TEST_CASE("run_command feeds its input to stdin, then closes it", "[tools][process]") {
     boost::asio::io_context io;
     const auto r =

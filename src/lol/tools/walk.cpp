@@ -226,12 +226,13 @@ bool segment_match(std::string_view p, std::string_view s) noexcept {
     std::size_t star = std::string_view::npos;
     std::size_t mark = 0;
     while (si < s.size()) {
-        if (pi < p.size() && (p[pi] == '?' || p[pi] == s[si])) {
-            ++pi;
-            ++si;
-        } else if (pi < p.size() && p[pi] == '*') {
+        // The star first: a literal `*` in the name must not use it up as an equal character.
+        if (pi < p.size() && p[pi] == '*') {
             star = pi++;
             mark = si;
+        } else if (pi < p.size() && (p[pi] == '?' || p[pi] == s[si])) {
+            ++pi;
+            ++si;
         } else if (star != std::string_view::npos) {
             pi = star + 1;
             si = ++mark;
@@ -345,7 +346,30 @@ struct Node {
 
     std::vector<Item> items;
     std::atomic<bool> ready{false}; // set once, after items: the emitter reads them only then
+    // Its task is in a lane: a worker may write it from now on. Set and read by its parent's
+    // lister only, so a parent that fails mid-listing knows which children nobody will list.
+    bool queued = false;
 };
+
+// A directory's path below `dir` ("/" alone is the root, not a separator to double).
+std::string child_path(std::string_view dir, std::string_view name) {
+    std::string out(dir);
+    if (!out.ends_with('/')) {
+        out += '/';
+    }
+    out += name;
+    return out;
+}
+
+// One spelling for a path that is compared as a string: lexically normal, no trailing slash
+// ("/repo/" and "/repo//tmp/lol" are "/repo" and "/repo/tmp/lol").
+std::string normal_path(const std::filesystem::path& p) {
+    auto out = p.lexically_normal().string();
+    while (out.size() > 1 && out.ends_with('/')) {
+        out.pop_back();
+    }
+    return out;
+}
 
 struct Task {
     Node* node = nullptr;
@@ -359,7 +383,7 @@ public:
     Walker(const WalkOptions& options, const std::function<bool(const WalkEntry&)>& on_file)
         : opt_(options), on_file_(on_file) {
         for (const auto& s : opt_.skip) {
-            skip_.push_back(s.lexically_normal().string());
+            skip_.push_back(normal_path(s));
         }
     }
 
@@ -392,10 +416,11 @@ public:
         for (std::size_t i = 0; i <= helpers; ++i) {
             lanes_.push_back(std::make_unique<Lane>());
         }
-        push(
-            0,
-            Task{
-                .node = &root_, .abs = opt_.root.string(), .rel = {}, .scopes = std::move(scopes)});
+        push(0,
+             Task{.node = &root_,
+                  .abs = normal_path(opt_.root),
+                  .rel = {},
+                  .scopes = std::move(scopes)});
         on_stop_.emplace(opt_.stop, std::function<void()>([this] {
                              stop_.store(true);
                              wake();
@@ -404,6 +429,7 @@ public:
         WalkStats stats;
         (void)emit(root_, opt_.root, "", stats);
         halt();
+        stats.peak_ahead = peak_ahead_.load();
         stats.unreadable_dirs = unreadable_.load();
         stats.pruned = std::move(pruned_);
         std::ranges::sort(stats.pruned);
@@ -512,7 +538,10 @@ private:
         wake(); // all: the emitter waits on the same signal, and must not take a helper's wake-up
     }
 
-    // Own lane from the back (depth first, warm caches), else steal the oldest from another.
+    // Own lane from the back (depth first, warm caches), else steal the oldest from another. The
+    // emitter (lane 0) takes the newest everywhere: it lists only while it waits, and the newest
+    // task is the one it needs next; the oldest would list the far end of the tree ahead of it,
+    // past the bound the helpers keep.
     std::optional<Task> take(std::size_t self) {
         for (std::size_t k = 0; k < lanes_.size(); ++k) {
             auto& lane = *lanes_[(self + k) % lanes_.size()];
@@ -521,7 +550,7 @@ private:
                 continue;
             }
             Task t;
-            if (k == 0) {
+            if (k == 0 || self == 0) {
                 t = std::move(lane.tasks.back());
                 lane.tasks.pop_back();
             } else {
@@ -557,17 +586,31 @@ private:
     }
 
     // A helper's loop: list until every directory is done or the walk stops.
+    // A helper lists ahead of the emitter only while fewer than kWalkAhead entries wait to be
+    // emitted: a slow callback (a big file scanned) must not let the helpers hold the whole tree.
     void work(std::size_t self) {
         while (!stopping()) {
-            if (step(self)) {
+            if (!too_far_ahead() && step(self)) {
                 continue;
             }
             std::unique_lock lock(idle_m_);
-            idle_.wait(lock,
-                       [this] { return stopping() || pending_.load() == 0 || queued_.load() > 0; });
+            idle_.wait(lock, [this] {
+                return stopping() || pending_.load() == 0 ||
+                       (queued_.load() > 0 && !too_far_ahead());
+            });
             if (pending_.load() == 0) {
                 return;
             }
+        }
+    }
+
+    [[nodiscard]] bool too_far_ahead() const noexcept { return held_.load() > kWalkAhead; }
+
+    // `n` listed entries were emitted and freed: a helper held back may list again.
+    void release(std::size_t n) {
+        const auto before = held_.fetch_sub(n);
+        if (before > kWalkAhead && before - n <= kWalkAhead) {
+            wake();
         }
     }
 
@@ -606,7 +649,14 @@ private:
         try {
             list_into(self, task);
         } catch (...) {
-            node.items.clear(); // out of memory mid-listing: reported as unreadable, never a hang
+            // Out of memory mid-listing: reported as unreadable, never a hang and never a free of
+            // a child a worker may hold. A child already queued stays (it is listed as usual); one
+            // never queued is published empty, so the emitter does not wait for it for ever.
+            for (auto& item : node.items) {
+                if (item.dir && !item.dir->queued) {
+                    item.dir->ready.store(true, std::memory_order_release);
+                }
+            }
             unreadable_.fetch_add(1);
         }
         node.ready.store(true, std::memory_order_release);
@@ -649,7 +699,7 @@ private:
             rel += '/';
         }
         const auto rel_base = rel.size();
-        std::string abs = task.abs + "/";
+        std::string abs = child_path(task.abs, "");
         const auto abs_base = abs.size();
         // NOLINTNEXTLINE(concurrency-mt-unsafe): one DIR stream per thread, which readdir allows
         while (const auto* ent = ::readdir(dir.get())) {
@@ -710,20 +760,29 @@ private:
                 Node::Item{.name = std::string(name), .dir = nullptr, .mtime_ns = mtime});
         }
         std::ranges::sort(items, {}, &Node::Item::name);
+        const auto held = held_.fetch_add(items.size()) + items.size();
+        for (auto peak = peak_ahead_.load(); held > peak;) {
+            if (peak_ahead_.compare_exchange_weak(peak, held)) {
+                break;
+            }
+        }
+        // What can fail (the pruned list, building each task) is done before any child is
+        // published: a worker may hold a queued child from then on.
+        if (!pruned.empty()) {
+            const std::scoped_lock lock(pruned_m_);
+            std::ranges::move(pruned, std::back_inserter(pruned_));
+        }
         // Last pushed is taken first by this worker: queue in reverse, so the first subdirectory
         // (the one the emitting thread waits for next) is listed first.
         for (auto& item : std::views::reverse(items)) {
             if (item.dir) {
                 push(self,
                      Task{.node = item.dir.get(),
-                          .abs = task.abs + "/" + item.name,
+                          .abs = child_path(task.abs, item.name),
                           .rel = task.rel.empty() ? item.name : task.rel + "/" + item.name,
                           .scopes = scopes});
+                item.dir->queued = true;
             }
-        }
-        if (!pruned.empty()) {
-            const std::scoped_lock lock(pruned_m_);
-            std::ranges::move(pruned, std::back_inserter(pruned_));
         }
     }
 
@@ -741,6 +800,7 @@ private:
                 if (!emit(*item.dir, child_abs, child_rel, stats)) {
                     return false;
                 }
+                release(item.dir->items.size());
                 std::vector<Node::Item>().swap(item.dir->items);
                 continue;
             }
@@ -778,6 +838,8 @@ private:
     std::atomic<std::size_t> queued_{0};  // tasks in a lane
     std::atomic<bool> stop_{false};
     std::atomic<std::size_t> unreadable_{0};
+    std::atomic<std::size_t> held_{0};       // entries listed and not yet emitted
+    std::atomic<std::size_t> peak_ahead_{0}; // the most held_ reached
     std::mutex pruned_m_;
     std::vector<std::string> pruned_;
     std::mutex idle_m_;

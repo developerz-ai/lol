@@ -55,15 +55,16 @@ bool real_dir(const fs::path& path) {
     return fs::symlink_status(path, ec).type() == fs::file_type::directory;
 }
 
-// Every path under one of `dirs` that `text` names, as written: up to the first character no
-// spill path holds (a quote, a space, a bracket, JSON's escape).
+// Every path under one of `dirs` that `text` names, as written: the dir (whatever it holds, a
+// space included), then up to the first character no spill name holds (a quote, a space, a
+// bracket, JSON's escape).
 void paths_named(std::string_view text,
                  const std::vector<std::string>& dirs,
                  std::set<std::string, std::less<>>& out) {
     constexpr std::string_view kEnds = "\"'`<>()[]{}\\ \t\n\r,;";
     for (const std::string& dir : dirs) {
         for (auto at = text.find(dir); at != std::string_view::npos; at = text.find(dir, at + 1)) {
-            const auto end = text.find_first_of(kEnds, at);
+            const auto end = text.find_first_of(kEnds, at + dir.size());
             out.emplace(text.substr(at, end == std::string_view::npos ? end : end - at));
         }
     }
@@ -121,6 +122,32 @@ Result<int> sweep_old(const fs::path& root,
     return removed;
 }
 
+// While it lives, the SQL on `db` stops with SQLITE_INTERRUPT within kSteps VM instructions of a
+// stop request.
+class Interruptible {
+public:
+    // `stop` outlives this object.
+    Interruptible(sqlite3* db, std::stop_token& stop) : db_(db) {
+        sqlite3_progress_handler(db_, kSteps, &stopped, &stop);
+    }
+
+    Interruptible(const Interruptible&) = delete;
+    Interruptible& operator=(const Interruptible&) = delete;
+    Interruptible(Interruptible&&) = delete;
+    Interruptible& operator=(Interruptible&&) = delete;
+
+    ~Interruptible() { sqlite3_progress_handler(db_, 0, nullptr, nullptr); }
+
+private:
+    static constexpr int kSteps = 16;
+
+    static int stopped(void* stop) {
+        return static_cast<const std::stop_token*>(stop)->stop_requested() ? 1 : 0;
+    }
+
+    sqlite3* db_;
+};
+
 } // namespace
 
 Maintenance::Maintenance(Db& db, Paths paths, Now now)
@@ -169,10 +196,12 @@ std::vector<JobResult> Maintenance::run(const std::stop_token& stop) {
     }};
     std::vector<JobResult> report;
     stop_ = stop; // for the walks and the statements of the jobs
-    // From any thread, at once: SQLite ends the statement in flight with SQLITE_INTERRUPT. One
-    // that lands between two statements is lost, so the jobs look at stop_ before each long one.
+    // From any thread, at once: SQLite ends the statement in flight with SQLITE_INTERRUPT.
     sqlite3* const handle = db_->raw().getHandle();
     const std::stop_callback interrupt(stop, [handle] { sqlite3_interrupt(handle); });
+    // An interrupt that lands between two statements is lost: the next one (a VACUUM) would run to
+    // its end. The progress handler sees the token at that statement's start, and every few steps.
+    const Interruptible checked(handle, stop_);
     for (const auto& [name, job] : kJobs) {
         if (stop.stop_requested()) {
             break;

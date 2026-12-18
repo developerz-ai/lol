@@ -59,6 +59,7 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
         int failures = 0;
         Clock::time_point retry_at{};
         std::uint64_t gen = 0;
+        std::uint64_t entry = 0; // this entry's identity: a reload's replacement gets a new one
         std::vector<asio::steady_timer*> waiters; // calls waiting for this connect
         // Set when this entry replaced a running server: expires once that one has closed. The
         // dial waits for it, since both may need the same port or lock file.
@@ -72,13 +73,15 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
     // that call's answer, not news. Released when the call has read it, or when it is cancelled.
     class Watch {
     public:
-        Watch(Impl& impl, Server& s) : impl_(&impl), name_(s.config.name) { ++s.watchers; }
+        Watch(Impl& impl, Server& s) : impl_(&impl), name_(s.config.name), entry_(s.entry) {
+            ++s.watchers;
+        }
 
         Watch(const Watch&) = delete;
         Watch& operator=(const Watch&) = delete;
 
         Watch(Watch&& o) noexcept
-            : impl_(std::exchange(o.impl_, nullptr)), name_(std::move(o.name_)) {}
+            : impl_(std::exchange(o.impl_, nullptr)), name_(std::move(o.name_)), entry_(o.entry_) {}
 
         Watch& operator=(Watch&&) = delete;
 
@@ -94,9 +97,11 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
             if (impl_ == nullptr) {
                 return;
             }
-            // A server replaced by a reload starts at 0: a stale release must not go below it.
-            if (const auto it = impl_->servers.find(name_);
-                it != impl_->servers.end() && it->second.watchers > 0) {
+            // Only the entry this watch counted on: a reload's replacement under the same name
+            // keeps its own count, which a stale release must never touch.
+            if (const auto it = impl_->servers.find(name_); it != impl_->servers.end() &&
+                                                            it->second.entry == entry_ &&
+                                                            it->second.watchers > 0) {
                 --it->second.watchers;
             }
             impl_ = nullptr;
@@ -105,6 +110,7 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
     private:
         Impl* impl_;
         std::string name_;
+        std::uint64_t entry_;
     };
 
     Impl(const asio::any_io_executor& ex, ManagerOptions o, CatalogCache* c, web::Http* h)
@@ -146,6 +152,7 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
     bool dirty = false;
     bool stopped = false;
     std::uint64_t next_gen = 0;
+    std::uint64_t next_entry = 0;
 
     // ---- connect -------------------------------------------------------------------------------
 
@@ -482,6 +489,7 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
                         self->servers.erase(it);
                     }
                     Server s;
+                    s.entry = ++self->next_entry;
                     s.config = c;
                     s.fp = fp;
                     s.hash = config_hash(c);

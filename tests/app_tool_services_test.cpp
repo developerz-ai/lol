@@ -82,8 +82,14 @@ TEST_CASE("heavy queue: a single test file waits in the small pool, never behind
     boost::asio::io_context io;
     auto gate = test::run(io, queue.acquire("bin/check"));
     REQUIRE(gate.has_value());
-    // The heavy pool is full; the small one is not.
-    auto one = test::run(io, queue.acquire_small("pytest tests/test_a.py"));
+    // The heavy pool is full; the small one is not. Polled with a deadline: a small run that
+    // waited behind the gate would fail here, not hang the shard.
+    auto first_small = boost::asio::co_spawn(
+        io, queue.acquire_small("pytest tests/test_a.py"), boost::asio::use_future);
+    REQUIRE(test::run_until(io, [&] {
+        return first_small.wait_for(std::chrono::seconds{0}) == std::future_status::ready;
+    }));
+    auto one = first_small.get();
     REQUIRE(one.has_value());
     const auto in_pool = [&](std::string_view table, std::string_view pool) {
         SQLite::Statement q(ledger.raw(),

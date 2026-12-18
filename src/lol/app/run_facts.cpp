@@ -205,6 +205,16 @@ bool RunFacts::work_begun() const {
 void RunFacts::on_tool(std::string_view agent, const provider::ToolCall& call) {
     const std::scoped_lock lock(mutex_);
     calls_.insert_or_assign({std::string{agent}, call.id}, call);
+    // A review whose brief names no sha inspects the head the PR has now, not the one it has
+    // when the report comes: a push meanwhile makes it a review of an older head.
+    if (call.name == "task" && text_arg(call, "role") == "review") {
+        const auto brief = text_arg(call, "prompt");
+        if (const auto pr = pr_named(brief); pr != 0 && sha_in(brief).empty()) {
+            const auto known = ledger_.find(pr);
+            review_heads_.insert_or_assign({std::string{agent}, call.id},
+                                           known ? known->head_sha : std::string{});
+        }
+    }
 }
 
 void RunFacts::on_tool_result(std::string_view agent, const provider::ToolResult& result) {
@@ -216,6 +226,7 @@ void RunFacts::on_tool_result(std::string_view agent, const provider::ToolResult
             return;
         }
         learned = ledger_facts_locked(agent, node.mapped(), result);
+        review_heads_.erase({std::string{agent}, result.call_id});
         note_result_locked(agent, node.mapped(), result);
     }
     for (const auto& entry : learned) {
@@ -279,7 +290,8 @@ std::vector<agent::PrEntry> RunFacts::ledger_facts_locked(std::string_view agent
                        .state = "merged",
                        .merged_at = now_iso()});
     } else if (call.name == "pr") {
-        if (auto entry = agent::pr_entry_of_status(said)) {
+        // A look at a PR is no claim to it: only one this run opened or merged is updated.
+        if (auto entry = agent::pr_entry_of_status(said); entry && ledger_.find(entry->number)) {
             out.push_back(with_gate(std::move(*entry)));
         }
     } else if (const auto pr = pr_event(call, result); pr && pr->number > 0) {
@@ -291,6 +303,10 @@ std::vector<agent::PrEntry> RunFacts::ledger_facts_locked(std::string_view agent
         const auto brief = text_arg(call, "prompt");
         Review review{
             .pr = pr_named(brief), .head_sha = sha_in(brief), .model = text_arg(call, "model")};
+        if (const auto at = review_heads_.find({std::string{agent}, call.id});
+            review.head_sha.empty() && at != review_heads_.end()) {
+            review.head_sha = at->second; // empty when the PR's head was not known yet
+        }
         if (review.pr == 0) {
             return out;
         }
@@ -312,14 +328,10 @@ std::vector<agent::PrEntry> RunFacts::ledger_facts_locked(std::string_view agent
 
 std::optional<agent::PrEntry> RunFacts::reviewed(const Review& review,
                                                  std::string_view report) const {
-    auto head = review.head_sha;
-    if (head.empty()) { // the head it had when the review ended
-        const auto known = ledger_.find(review.pr);
-        head = known ? known->head_sha : std::string{};
-    }
+    // The head it was asked to inspect, or unknown: never the head the PR has once it ends.
     const auto count = review_count(report);
     return agent::PrEntry{.number = review.pr,
-                          .reviews = {{.head_sha = head,
+                          .reviews = {{.head_sha = review.head_sha,
                                        .reviewer_model = review.model,
                                        .findings = count.findings,
                                        .open = count.open}}};

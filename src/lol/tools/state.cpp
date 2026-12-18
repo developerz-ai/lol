@@ -367,8 +367,9 @@ std::vector<FileState::Change> FileState::absorb(std::span<const Found> found) {
             continue; // forgotten, or recorded again since the probe: newer than this scan
         }
         if (!f.now) {
-            if (e->stamp && !e->reported) {
-                e->reported = true;
+            // A stamp means it was there when last seen: its going is said once (the stamp is
+            // dropped), whatever was said about its content before.
+            if (e->stamp) {
                 e->stamp.reset();
                 out.push_back(
                     Change{.path = f.probe.path, .op = e->op, .deleted = true, .by = std::nullopt});

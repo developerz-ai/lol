@@ -8,6 +8,7 @@
 #include <chrono>
 #include <expected>
 #include <format>
+#include <span>
 #include <utility>
 
 namespace lol::tools::gitq {
@@ -146,12 +147,20 @@ tracked_prunables(std::filesystem::path root, const Ctx& ctx) {
         co_return nullptr; // outside a repo
     }
     auto tracked = parse_tracked(*listed);
-    // Tracked but generated (vendored code, bundles): pruned all the same. One file stands for its
-    // directory: the first tracked path below it, found by binary search in the sorted list.
+    // Tracked but generated (vendored code, bundles): pruned all the same. A vendor dir goes only
+    // when every tracked file below it is marked: one handwritten file keeps the whole dir in
+    // the search. All are asked in one check-attr; `paths` is sorted, so each dir's files are one
+    // range found by binary search.
     std::vector<std::string_view> paths;
     fields(*listed, [&](std::string_view path) { paths.push_back(path); });
     std::ranges::sort(paths);
-    std::vector<std::pair<std::string_view, std::string_view>> probe_of; // probe → dir or file
+
+    struct Probe {
+        std::string_view target; // the dir or file that goes when all its files are marked
+        std::span<const std::string_view> files; // its tracked files, in `paths`
+    };
+
+    std::vector<Probe> probes;
     for (const auto& d : tracked.dirs) {
         const auto name = std::string_view(d).substr(d.rfind('/') + 1);
         if (name != "vendor" && name != "third_party") {
@@ -159,19 +168,26 @@ tracked_prunables(std::filesystem::path root, const Ctx& ctx) {
         }
         const auto below = d + "/";
         const auto first = std::ranges::lower_bound(paths, std::string_view(below));
-        if (first != paths.end() && first->starts_with(below)) {
-            probe_of.emplace_back(*first, d);
+        const auto last = std::find_if(
+            first, paths.end(), [&](std::string_view p) { return !p.starts_with(below); });
+        if (first != last) {
+            probes.push_back(Probe{.target = d, .files = std::span(first, last)});
         }
     }
     for (const auto& f : tracked.files) {
-        probe_of.emplace_back(f, f);
+        const auto at = std::ranges::lower_bound(paths, std::string_view(f));
+        if (at != paths.end() && *at == f) {
+            probes.push_back(Probe{.target = f, .files = std::span(at, at + 1)});
+        }
     }
     std::string ask;
-    if (!probe_of.empty()) {
-        for (const auto& [probe, _] : probe_of) {
-            ask += probe;
+    for (const auto& probe : probes) {
+        for (const auto file : probe.files) {
+            ask += file;
             ask += '\0';
         }
+    }
+    if (!ask.empty()) {
         std::vector<std::string> check{
             "check-attr", "-z", "--stdin", "linguist-generated", "linguist-vendored"};
         auto attrs = co_await git(std::move(check), root, ctx, std::move(ask));
@@ -181,9 +197,11 @@ tracked_prunables(std::filesystem::path root, const Ctx& ctx) {
         if (const std::optional<std::string> marked = std::move(*attrs); marked) {
             const auto generated = parse_generated(*marked);
             std::vector<std::string> gone;
-            for (const auto& [probe, target] : probe_of) {
-                if (std::ranges::binary_search(generated, probe)) {
-                    gone.emplace_back(target); // copied: target views into the lists below
+            for (const auto& probe : probes) {
+                if (std::ranges::all_of(probe.files, [&](std::string_view file) {
+                        return std::ranges::binary_search(generated, file);
+                    })) {
+                    gone.emplace_back(probe.target); // copied: target views into the lists below
                 }
             }
             for (const auto& g : gone) {
@@ -196,8 +214,9 @@ tracked_prunables(std::filesystem::path root, const Ctx& ctx) {
 }
 
 std::vector<IndexedFile> parse_ls_files_stage(std::string_view ls_files_s_z) {
-    // "<mode> <oid> <stage>\t<path>"; gitlinks (160000) and conflict stages other than 0 and 2
-    // (ours) are left out: neither has one blob to read.
+    // "<mode> <oid> <stage>\t<path>"; gitlinks (160000) are left out: no blob to read. A path in
+    // conflict (stages 1-3, any of which may be missing) is listed once without an oid: what it
+    // holds is in the working tree, read from disk (both deleted: nothing there, nothing read).
     std::vector<IndexedFile> out;
     fields(ls_files_s_z, [&](std::string_view rec) {
         const auto tab = rec.find('\t');
@@ -211,11 +230,13 @@ std::vector<IndexedFile> parse_ls_files_stage(std::string_view ls_files_s_z) {
             return;
         }
         const auto stage = meta.substr(s2 + 1);
-        if (stage != "0" && stage != "2") {
-            return;
+        const auto path = rec.substr(tab + 1);
+        if (stage == "0") {
+            out.push_back(IndexedFile{.oid = std::string(meta.substr(s1 + 1, s2 - s1 - 1)),
+                                      .path = std::string(path)});
+        } else if (out.empty() || out.back().path != path) { // a conflict's stages are adjacent
+            out.push_back(IndexedFile{.oid = {}, .path = std::string(path)});
         }
-        out.push_back(IndexedFile{.oid = std::string(meta.substr(s1 + 1, s2 - s1 - 1)),
-                                  .path = std::string(rec.substr(tab + 1))});
     });
     return out;
 }
@@ -235,11 +256,14 @@ WorkingChanges parse_status(std::string_view porcelain_z) {
         const char y = rec[1];
         std::string path(rec.substr(3));
         skip_next = x == 'R' || x == 'C';
+        // Unmerged (DD AU UD UA DU AA UU): whatever side survived is in the working tree.
+        const bool unmerged =
+            x == 'U' || y == 'U' || (x == 'A' && y == 'A') || (x == 'D' && y == 'D');
         if (x == '?' && y == '?') {
             out.untracked.push_back(std::move(path));
-        } else if (y == 'D' || (x == 'D' && y == ' ')) {
+        } else if (!unmerged && (y == 'D' || (x == 'D' && y == ' '))) {
             out.deleted.push_back(std::move(path));
-        } else if (y != ' ' || x == 'U' || (x == 'A' && y == 'A')) {
+        } else if (unmerged || y != ' ') {
             out.modified.push_back(std::move(path)); // the working tree differs from the index
         }
     });

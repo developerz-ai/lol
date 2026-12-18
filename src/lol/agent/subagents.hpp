@@ -225,6 +225,10 @@ private:
     // Paths committed between two HEADs (git diff --name-only -z).
     boost::asio::awaitable<std::vector<std::string>> committed_between(const TreeState& before,
                                                                        const TreeState& after);
+    // Why a worker may not make `worktree` live now (one worker per worktree, the cap); nullopt =
+    // it may. `self`: the member asking again (a follow-up), not counted. Under mu_.
+    [[nodiscard]] std::optional<std::string> worktree_refusal_locked(std::string_view worktree,
+                                                                     const Member* self) const;
     // A name no member holds; the caller holds mu_ and inserts the member under the same lock.
     std::string unique_name_locked(std::string_view role, std::string label);
 

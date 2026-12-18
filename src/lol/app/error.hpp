@@ -1,5 +1,6 @@
 #pragma once
 
+#include <csignal>
 #include <string>
 #include <string_view>
 
@@ -12,6 +13,10 @@ enum class Exit : int {
     config = 2,  // config / provider / usage error
     budget = 3,  // --max-cost or --max-turns reached
 };
+
+// The status a shell gives a process that a closed pipe killed: what `lol models | head -1` exits
+// with once its reader is gone.
+inline constexpr int kClosedPipe = 128 + SIGPIPE;
 
 [[nodiscard]] constexpr int code(Exit e) noexcept {
     return static_cast<int>(e);

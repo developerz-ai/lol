@@ -3,15 +3,19 @@
 #include "lol/tools/state.hpp"
 
 #include "support/tools_fakes.hpp"
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <boost/asio/bind_cancellation_slot.hpp>
+#include <boost/asio/cancellation_signal.hpp>
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/post.hpp>
 #include <boost/asio/thread_pool.hpp>
 #include <boost/asio/use_future.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <array>
 #include <atomic>
 #include <format>
 #include <fstream>
@@ -367,4 +371,62 @@ TEST_CASE("a scan's findings about a path recorded again since its probe are dro
     REQUIRE(found.size() == 1);
     files.record(p, "two!\n", FileOp::write); // this agent wrote it meanwhile
     CHECK(files.absorb(found).empty());
+}
+
+TEST_CASE("mmap: the cached line index is rebuilt after an in-place rewrite that keeps size and "
+          "mtime",
+          "[tools][mmap]") {
+    const TempDir dir;
+    const auto p = put(dir, "big.txt", numbered_lines(0, 40'000)); // mapped, indexed, cached
+    const std::array<timespec, 2> old{timespec{.tv_sec = 1'700'000'000, .tv_nsec = 0},
+                                      timespec{.tv_sec = 1'700'000'000, .tv_nsec = 0}};
+    REQUIRE(::utimensat(AT_FDCWD, p.c_str(), old.data(), 0) == 0);
+    const auto before = digest_file(p);
+    REQUIRE(before);
+    {
+        std::fstream f(p, std::ios::in | std::ios::out | std::ios::binary);
+        f.seekp(0);
+        f << "XXXXXX"; // same size, other bytes
+    }
+    REQUIRE(::utimensat(AT_FDCWD, p.c_str(), old.data(), 0) == 0);
+    const auto after = digest_file(p);
+    REQUIRE(after);
+    CHECK(after->hash != before->hash);
+}
+
+TEST_CASE("a write cancelled while it waits for a path lock writes nothing",
+          "[tools][mmap][concurrency]") {
+    ToolHarness h;
+    boost::asio::thread_pool pool(2);
+    h.services.blocking = pool.get_executor();
+    const auto p = put(h.dir, "a.txt", "alpha\n");
+    REQUIRE_FALSE(h.call(read_tool(), {{"path", p.string()}}).is_error);
+    std::promise<void> release;
+    std::promise<void> holding;
+    boost::asio::post(pool, [&] {
+        const auto held = h.locks.lock(p);
+        holding.set_value();
+        release.get_future().wait();
+    });
+    holding.get_future().wait();
+    auto ctx = h.ctx();
+    const boost::json::object args{{"path", p.string()}, {"content", "overwritten\n"}};
+    boost::asio::cancellation_signal esc;
+    auto write = boost::asio::co_spawn(
+        h.io,
+        write_tool().run(args, ctx),
+        boost::asio::bind_cancellation_slot(esc.slot(), boost::asio::use_future));
+    bool waiting = false;
+    boost::asio::post(h.io, [&] { waiting = true; });
+    REQUIRE(lol::test::run_until(h.io, [&] { return waiting; }));
+    esc.emit(boost::asio::cancellation_type::terminal); // Esc
+    release.set_value();
+    REQUIRE(lol::test::run_until(h.io, [&] {
+        return write.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+    }));
+    const auto r = write.get();
+    CHECK(r.is_error);
+    CHECK(r.content.find("cancelled") != std::string::npos);
+    CHECK(slurp(h.dir, "a.txt") == "alpha\n");
+    pool.join();
 }

@@ -47,8 +47,21 @@ public:
     // remembered, so an audit can tell whose edit changed a file.
     [[nodiscard]] std::expected<void, std::string> authorize(std::string_view agent,
                                                              const std::filesystem::path& path);
-    // Who last wrote `path` through an edit tool after the `since`-th allowed write (writes());
-    // nullopt = no edit tool did since (a command did, if anything).
+    // After the tool returned: the fingerprint (entry_fingerprint) `agent`'s allowed write left at
+    // `path`. An audit gives the file to that agent only while it still has these bytes.
+    void
+    landed(std::string_view agent, const std::filesystem::path& path, std::uint64_t fingerprint);
+
+    struct LastWrite {
+        std::string agent;
+        std::optional<std::uint64_t> landed{}; // nullopt: the write's result is not known
+    };
+
+    // The last write of `path` through an edit tool after the `since`-th allowed write
+    // (writes()); nullopt = no edit tool wrote it since (a command did, if anything).
+    [[nodiscard]] std::optional<LastWrite> last_write(const std::filesystem::path& path,
+                                                      std::uint64_t since = 0) const;
+    // last_write()'s agent.
     [[nodiscard]] std::optional<std::string> last_writer(const std::filesystem::path& path,
                                                          std::uint64_t since = 0) const;
     // How many writes authorize() has allowed so far: a run's audit starts counting here.
@@ -76,6 +89,7 @@ private:
     struct Write {
         std::string agent;
         std::uint64_t seq = 0;
+        std::optional<std::uint64_t> landed{};
     };
 
     std::unordered_map<std::string, Write> writers_; // rel path → the last edit's

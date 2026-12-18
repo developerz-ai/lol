@@ -3,7 +3,7 @@
   "kind": "big",
   "repo": "fixture",
   "base": "283dd9793dda91a8d7ddfb0df0082801ee796702",
-  "gold": "01838c00ef2fb39b68bc51c83132397200429fc6",
+  "gold": "49aceb21e8f2790d426589c203610f37c4106ce3",
   "hidden": [
     "tests/test_rename.py"
   ],

@@ -245,32 +245,145 @@ int number_of(std::string_view text) {
     return ec == std::errc{} && end != text.data() ? n : -1;
 }
 
-// The flow map a list line holds: `  - { … }`; its prefix kept to write it back.
-struct ListMap {
-    std::size_t line;
-    std::string prefix; // `  - `
-    FlowMap map;
-};
-
-std::vector<ListMap>
-list_maps(std::vector<std::string>& lines, std::size_t begin, std::size_t end) {
-    std::vector<ListMap> out;
-    for (auto i = begin; i < end; ++i) {
-        const std::string_view line = lines[i];
-        const auto dash = line.find_first_not_of(' ');
-        if (dash == std::string_view::npos || line[dash] != '-') {
-            continue;
-        }
-        const auto brace = line.find('{', dash);
-        if (brace == std::string_view::npos) {
-            continue;
-        }
-        if (auto map = FlowMap::parse(line.substr(brace))) {
-            out.push_back({i, std::string(line.substr(0, brace)), std::move(*map)});
+// Where the bracket or brace opened at `open` closes, quotes and nesting minded; npos if never.
+std::size_t closing(std::string_view text, std::size_t open) {
+    int depth = 0;
+    char quote = 0;
+    for (auto i = open; i < text.size(); ++i) {
+        const char c = text[i];
+        if (quote != 0) {
+            quote = c == quote ? '\0' : quote;
+        } else if (c == '"' || c == '\'') {
+            quote = c;
+        } else if (c == '[' || c == '{') {
+            ++depth;
+        } else if ((c == ']' || c == '}') && --depth == 0) {
+            return i;
         }
     }
-    return out;
+    return std::string_view::npos;
 }
+
+// The list of flow maps under a top-level key, in either YAML form: a block (`  - { … }` per line,
+// a trailing comment kept) or inline on the key's line (`key: [{ … }, { … }]`). Only what was
+// changed is written back.
+class FlowList {
+public:
+    struct Item {
+        FlowMap map;
+        std::size_t line = 0; // block form
+        std::string prefix{}; // `  - `
+        std::string suffix{}; // `  # why`
+        bool changed = false;
+    };
+
+    static std::optional<FlowList> read(Doc& doc, std::string_view key) {
+        const auto at = doc.section(key);
+        if (!at) {
+            return std::nullopt;
+        }
+        FlowList list;
+        auto& lines = doc.lines();
+        list.end_ = at->second;
+        while (list.end_ > at->first + 1 && trim(lines[list.end_ - 1]).empty()) {
+            --list.end_;
+        }
+        const std::string_view head = lines[at->first];
+        const auto value = trim(head.substr(head.find(':') + 1));
+        if (value.starts_with('[')) {
+            list.read_inline(head, head.find('[', head.find(':')), at->first);
+            return list;
+        }
+        for (auto i = at->first + 1; i < at->second; ++i) {
+            const std::string_view line = lines[i];
+            const auto item = trim(line);
+            if (!item.starts_with("- ")) {
+                continue; // a comment, a blank line, or a value that goes on
+            }
+            const auto brace = line.find('{');
+            const auto close = brace == std::string_view::npos ? brace : closing(line, brace);
+            auto map = close == std::string_view::npos
+                           ? std::optional<FlowMap>{}
+                           : FlowMap::parse(line.substr(brace, close - brace + 1));
+            if (!map) {
+                ++list.unreadable_;
+                continue;
+            }
+            list.items_.push_back({.map = std::move(*map),
+                                   .line = i,
+                                   .prefix = std::string(line.substr(0, brace)),
+                                   .suffix = std::string(line.substr(close + 1))});
+        }
+        return list;
+    }
+
+    std::vector<Item>& items() { return items_; }
+
+    // Entries that are no one-line flow map (a block mapping): left as they are, and nothing may
+    // be concluded from the list as a whole.
+    [[nodiscard]] std::size_t unreadable() const { return unreadable_; }
+
+    void append(FlowMap map) { items_.push_back({.map = std::move(map), .changed = true}); }
+
+    void write(Doc& doc) {
+        auto& lines = doc.lines();
+        if (inline_line_) {
+            if (unreadable_ > 0 || std::ranges::none_of(items_, &Item::changed)) {
+                return;
+            }
+            std::string out;
+            for (const auto& item : items_) {
+                out += (out.empty() ? "" : ", ") + item.map.text();
+            }
+            lines[*inline_line_] = std::format("{}[{}]{}", inline_head_, out, inline_tail_);
+            return;
+        }
+        std::vector<std::string> added;
+        for (auto& item : items_) {
+            if (!item.changed) {
+                continue;
+            }
+            if (item.prefix.empty()) {
+                added.push_back("  - " + item.map.text());
+            } else {
+                lines[item.line] = item.prefix + item.map.text() + item.suffix;
+            }
+        }
+        lines.insert(lines.begin() + static_cast<std::ptrdiff_t>(end_), added.begin(), added.end());
+    }
+
+private:
+    void read_inline(std::string_view head, std::size_t open, std::size_t line) {
+        const auto close = closing(head, open);
+        inline_line_ = line;
+        if (close == std::string_view::npos) {
+            ++unreadable_;
+            return;
+        }
+        inline_head_ = std::string(head.substr(0, open));
+        inline_tail_ = std::string(head.substr(close + 1));
+        auto body = head.substr(open + 1, close - open - 1);
+        while (!trim(body).empty()) {
+            body = body.substr(body.find_first_not_of(" \t,"));
+            const auto end = body.starts_with('{') ? closing(body, 0) : std::string_view::npos;
+            auto map = end == std::string_view::npos ? std::optional<FlowMap>{}
+                                                     : FlowMap::parse(body.substr(0, end + 1));
+            if (!map) {
+                ++unreadable_;
+                return;
+            }
+            items_.push_back({.map = std::move(*map)});
+            body.remove_prefix(end + 1);
+        }
+    }
+
+    std::vector<Item> items_;
+    std::size_t unreadable_ = 0;
+    std::size_t end_ = 0; // block form: where appended items go
+    std::optional<std::size_t> inline_line_;
+    std::string inline_head_{};
+    std::string inline_tail_{};
+};
 
 // A slice is named by an item that holds its file name, or the name without `.md`.
 bool names(std::string_view text, std::string_view file) {
@@ -281,19 +394,25 @@ bool names(std::string_view text, std::string_view file) {
     return stem.size() >= 4 && text.contains(stem);
 }
 
-void update_slices(Doc& doc, const std::vector<tools::TodoItem>& todo) {
-    const auto at = doc.section("slices");
-    if (!at) {
-        return;
+bool finished(std::string_view status) {
+    return status == "done" || status == "complete";
+}
+
+// Slice status and percent from the todo; the plan's percent and its start. True when every
+// slice is done and the list was read whole.
+bool update_slices(Doc& doc, const std::vector<tools::TodoItem>& todo) {
+    auto list = FlowList::read(doc, "slices");
+    if (!list) {
+        return false;
     }
-    auto& lines = doc.lines();
     int sum = 0;
     int count = 0;
     bool started = false;
     bool all_done = true;
-    for (auto& item : list_maps(lines, at->first + 1, at->second)) {
+    for (auto& item : list->items()) {
         const auto file = item.map.get("file");
         if (!file) {
+            all_done = false;
             continue;
         }
         std::size_t total = 0;
@@ -304,55 +423,47 @@ void update_slices(Doc& doc, const std::vector<tools::TodoItem>& todo) {
                 continue;
             }
             ++total;
-            done += t.status == tools::TodoStatus::done ? 1 : 0;
+            done += t.status == tools::TodoStatus::done ? 1U : 0U;
             working = working || t.status == tools::TodoStatus::in_progress;
         }
         auto status = item.map.get("status").value_or("not_started");
         auto percent = number_of(item.map.get("percent").value_or("0"));
-        const bool finished = status == "done" || status == "complete";
-        if (total > 0 && !finished && (done > 0 || working)) {
+        if (total > 0 && !finished(status) && (done > 0 || working)) {
             status = done == total ? "done" : "in_progress";
             percent = std::max(percent, static_cast<int>(done * 100 / total));
             item.map.set("status", status);
             item.map.set("percent", std::to_string(percent));
-            lines[item.line] = item.prefix + item.map.text();
+            item.changed = true;
         }
         sum += std::max(percent, 0);
         ++count;
         started = started || status != "not_started";
-        all_done = all_done && (status == "done" || status == "complete");
+        all_done = all_done && finished(status);
     }
+    list->write(doc);
     if (count == 0) {
-        return;
+        return false;
     }
     doc.set_scalar("percent", std::to_string(sum / count));
-    const auto overall = doc.scalar("status").value_or("not_started");
-    if (all_done && (overall == "not_started" || overall == "in_progress")) {
-        doc.set_scalar("status", "complete");
-    } else if (started && overall == "not_started") {
+    if (started && doc.scalar("status").value_or("not_started") == "not_started") {
         doc.set_scalar("status", "in_progress");
     }
+    return all_done && list->unreadable() == 0;
 }
 
 // The lines of a section's value: what `key: []` or `key:` holds, ready for appended items.
-std::size_t open_list(Doc& doc, std::string_view key, std::string_view before) {
+void open_list(Doc& doc, std::string_view key, std::string_view before) {
     auto at = doc.section(key);
     auto& lines = doc.lines();
     if (!at) {
         const auto next = doc.section(before);
         const auto where = next ? next->first : lines.size();
         lines.insert(lines.begin() + static_cast<std::ptrdiff_t>(where), std::format("{}:", key));
-        return where + 1;
+        return;
     }
     if (trim(lines[at->first].substr(key.size() + 1)) == "[]") {
         lines[at->first] = std::format("{}:", key);
     }
-    // After the last line that belongs to it, blank lines left out.
-    auto end = at->second;
-    while (end > at->first + 1 && trim(lines[end - 1]).empty()) {
-        --end;
-    }
-    return end;
 }
 
 // `{ required: true, head: "", reviewers: [], findings: 0, open: 0 }` from the PR's newest
@@ -374,19 +485,23 @@ std::string review_map(std::string_view old, const agent::PrEntry& pr) {
     return map.text();
 }
 
-// One ledger PR into its entry: by `number:`, else the first planned one (`number: null`) with
-// its base, in plan order; else a new entry.
-void update_prs(Doc& doc, const std::vector<agent::PrEntry>& prs) {
-    if (prs.empty()) {
-        return;
+bool open_slot(const FlowMap& map) {
+    const auto number = map.get("number");
+    return !number || number == "null" || number == "~" || number->empty();
+}
+
+// One ledger PR into its entry: by `number:`; else the one planned entry (`number: null`) with
+// its base, when exactly one has it: with two, which worker's PR this is cannot be told, and a
+// new entry beats a wrong one. True when every entry is merged or closed.
+bool update_prs(Doc& doc, const std::vector<agent::PrEntry>& prs) {
+    if (!prs.empty()) {
+        open_list(doc, "prs", "evidence");
     }
-    const auto end = open_list(doc, "prs", "evidence");
-    auto& lines = doc.lines();
-    const auto at = doc.section("prs");
-    if (!at) { // open_list made it
-        return;
+    auto list = FlowList::read(doc, "prs");
+    if (!list) {
+        return true; // a plan with no PRs of its own
     }
-    auto items = list_maps(lines, at->first + 1, end);
+    auto& items = list->items();
     std::unordered_map<int, std::size_t> by_number;
     for (std::size_t i = 0; i < items.size(); ++i) {
         if (const auto n = number_of(items[i].map.get("number").value_or("")); n > 0) {
@@ -394,33 +509,35 @@ void update_prs(Doc& doc, const std::vector<agent::PrEntry>& prs) {
         }
     }
     const auto planned = [&](const agent::PrEntry& pr) -> std::optional<std::size_t> {
-        for (std::size_t i = 0; i < items.size(); ++i) {
-            const auto number = items[i].map.get("number");
-            const auto base = items[i].map.get("base");
-            const bool open_slot = !number || number == "null" || number == "~" || number->empty();
-            if (open_slot && (pr.base.empty() || !base || base == pr.base)) {
-                return i;
+        std::optional<std::size_t> only;
+        for (std::size_t i = 0; i < items.size() && !pr.base.empty(); ++i) {
+            if (open_slot(items[i].map) && items[i].map.get("base") == pr.base) {
+                if (only) {
+                    return std::nullopt; // two candidates: no guess
+                }
+                only = i;
             }
         }
-        return std::nullopt;
+        return only;
     };
-    std::vector<std::string> added;
     for (const auto& pr : prs) {
-        auto found = by_number.find(pr.number);
-        std::optional<std::size_t> index =
-            found != by_number.end() ? std::optional{found->second} : planned(pr);
-        FlowMap fresh;
-        auto& map = index ? items[*index].map : fresh;
-        map.set("number", std::to_string(pr.number));
-        if (index) {
-            by_number.emplace(pr.number, *index);
+        const auto found = by_number.find(pr.number);
+        auto index = found != by_number.end() ? std::optional{found->second} : planned(pr);
+        if (!index) {
+            list->append(FlowMap{});
+            index = items.size() - 1;
         }
+        auto& item = items[*index];
+        by_number.emplace(pr.number, *index);
+        auto& map = item.map;
+        const auto before = map.text();
+        map.set("number", std::to_string(pr.number));
         map.set("state", pr.state.empty() ? "open" : pr.state);
         if (!pr.base.empty() && !map.get("base")) {
             map.set("base", pr.base);
         }
-        if (!pr.ci.empty()) {
-            map.set("ci", pr.ci);
+        if (!pr.ci.empty()) { // `blocked: billing` is no plain scalar
+            map.set("ci", yaml_quoted(pr.ci));
         }
         if (!pr.head_sha.empty()) {
             map.set("head", pr.head_sha.substr(0, 12));
@@ -431,24 +548,28 @@ void update_prs(Doc& doc, const std::vector<agent::PrEntry>& prs) {
         if (!pr.reviews.empty()) {
             map.set("review", review_map(map.raw("review").value_or(""), pr));
         }
-        if (index) {
-            lines[items[*index].line] = items[*index].prefix + map.text();
-        } else {
-            added.push_back("  - " + map.text());
-        }
+        item.changed = item.changed || map.text() != before;
     }
-    lines.insert(lines.begin() + static_cast<std::ptrdiff_t>(end), added.begin(), added.end());
+    list->write(doc);
+    return list->unreadable() == 0 && std::ranges::all_of(items, [](const FlowList::Item& item) {
+               const auto state = item.map.get("state").value_or("");
+               return state == "merged" || state == "closed";
+           });
 }
 
 void update_evidence(Doc& doc, const std::vector<std::string>& evidence) {
     if (evidence.empty()) {
         return;
     }
-    const auto end = open_list(doc, "evidence", "works");
+    open_list(doc, "evidence", "works");
     auto& lines = doc.lines();
     const auto at = doc.section("evidence");
     if (!at) { // open_list made it
         return;
+    }
+    auto end = at->second; // after its last line, blank lines left out
+    while (end > at->first + 1 && trim(lines[end - 1]).empty()) {
+        --end;
     }
     std::vector<std::string> known;
     for (auto i = at->first + 1; i < end; ++i) {
@@ -471,9 +592,15 @@ void update_evidence(Doc& doc, const std::vector<std::string>& evidence) {
 
 std::string with_mechanics(std::string_view yml, const PlanStatusFacts& facts) {
     Doc doc(yml);
-    update_slices(doc, facts.todo);
-    update_prs(doc, facts.prs);
+    const bool slices_done = update_slices(doc, facts.todo);
+    const bool prs_landed = update_prs(doc, facts.prs);
     update_evidence(doc, facts.evidence);
+    // Complete only when every slice is done and every PR of the plan landed: a done slice
+    // whose PR is still open is work in flight.
+    const auto overall = doc.scalar("status").value_or("not_started");
+    if (slices_done && prs_landed && (overall == "not_started" || overall == "in_progress")) {
+        doc.set_scalar("status", "complete");
+    }
     if (!facts.today.empty()) {
         const auto before = doc.text();
         // Only a change moves the date: a round that learned nothing writes nothing.

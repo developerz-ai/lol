@@ -559,11 +559,19 @@ struct ErrTail {
     asio::steady_timer signal;
 };
 
-asio::awaitable<void> drain_tail(std::shared_ptr<Child> child, std::shared_ptr<ErrTail> tail) {
+// Keeps the tail of stderr. `silence`, when given, is the silence window's timer: output on
+// stderr is output too, and pushes it back by `limit` like stdout does.
+asio::awaitable<void> drain_tail(std::shared_ptr<Child> child,
+                                 std::shared_ptr<ErrTail> tail,
+                                 std::shared_ptr<asio::steady_timer> silence,
+                                 std::chrono::milliseconds limit) {
     std::array<char, 4096> buf{};
     for (;;) {
         auto [ec, n] = co_await child->err()->async_read_some(asio::buffer(buf),
                                                               asio::as_tuple(asio::use_awaitable));
+        if (n > 0 && silence) {
+            silence->expires_after(limit);
+        }
         tail->text.append(buf.data(), n);
         if (tail->text.size() > 2 * kErrTail) {
             tail->text.erase(0, tail->text.size() - kErrTail);
@@ -643,7 +651,8 @@ asio::awaitable<std::expected<Ran, std::string>> run_on_strand(
     const RunGuard guard(std::shared_ptr<Child>(std::move(*spawned)),
                          std::make_shared<asio::steady_timer>(ex, limit));
     auto err = std::make_shared<ErrTail>(ex);
-    asio::co_spawn(ex, drain_tail(guard.child, err), asio::detached);
+    asio::co_spawn(
+        ex, drain_tail(guard.child, err, idle ? guard.deadline : nullptr, limit), asio::detached);
     asio::co_spawn(ex, deadline_kill(guard.child, guard.deadline, guard.done), asio::detached);
     if (spec.stdin_pipe) {
         asio::co_spawn(

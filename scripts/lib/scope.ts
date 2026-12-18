@@ -99,3 +99,18 @@ export function targetsFor(ctestArgs: readonly string[], userArgs: boolean): str
   if (ctestArgs.includes('-L')) return ['lol_tests'];
   return ['lol_tests', 'lol', 'lol_bench_kernels'];
 }
+
+/** The executables whose own translation unit lol_tests never compiles. */
+const ENTRY_POINTS: Readonly<Record<string, string>> = {
+  'src/main.cpp': 'lol',
+  'bench/kernels.cpp': 'lol_bench_kernels',
+};
+
+/**
+ * What a scoped gate builds: `targets`, plus each executable whose entry point the change
+ * reaches (`reached`: the touched files and their includers), so a broken `main` links red.
+ */
+export function withEntryPoints(targets: readonly string[], reached: readonly string[]): string[] {
+  const entries = reached.flatMap((f) => ENTRY_POINTS[f] ?? []);
+  return [...new Set([...targets, ...entries])];
+}

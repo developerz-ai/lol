@@ -22,9 +22,11 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <expected>
 #include <format>
 #include <limits>
+#include <ranges>
 #include <set>
 #include <span>
 #include <stdexcept>
@@ -253,6 +255,9 @@ bool RgCollector::feed(std::string_view chunk) {
             return true;
         }
         bool go_on = true;
+        if (partial_.size() + nl > kMaxJsonLine) {
+            return false; // the record ends here, but whole it is past the cap all the same
+        }
         if (partial_.empty()) {
             go_on = line(chunk.substr(0, nl));
         } else {
@@ -419,9 +424,9 @@ std::expected<GrepFindings, std::string> grep_fallback(const GrepQuery& q) {
                             .keep = [&filter](std::string_view rel) { return filter.keep(rel); },
                             .pool = q.pool,
                             .stop = q.stop};
-        if (!gate.everything()) {
-            options.enter = gate;
-        }
+        // Always gated, even when one alternative covers everything: a prefix another
+        // alternative names (`{dist/*.cpp,*.hpp}`) must still be `named`, or it is pruned.
+        options.enter = gate;
         const auto stats = walk(options, [&](const WalkEntry& e) { return search_file(e.path); });
         unreadable += stats.unreadable_dirs;
         if (const auto note = pruned_note(stats.pruned); !note.empty()) {
@@ -544,6 +549,7 @@ namespace asio = boost::asio;
 // rg is killed after this long without output (no wall-clock limit: a big tree may take long).
 constexpr std::chrono::milliseconds kRgSilence{60'000};
 constexpr std::int64_t kDefaultMax = 200;
+constexpr std::int64_t kMaxMax = 20'000;
 constexpr std::int64_t kMaxContext = 20;
 
 // Whether git tracks a directory called `name` anywhere under the root.
@@ -571,6 +577,31 @@ std::vector<std::string> pruned_at_top(const search::GrepQuery& q) {
         .pruned;
 }
 
+// Whether a walk from `root` (a glob's literal prefix) reaches any file: false when an enclosing
+// .gitignore ignores the prefix, as a walk from the top would never enter it (or when it holds no
+// visible file, where rg would find nothing either). Stops at the first file.
+bool reachable(const std::filesystem::path& root, const search::GrepQuery& q) {
+    std::error_code ec;
+    if (!std::filesystem::exists(root, ec)) {
+        return false;
+    }
+    if (!std::filesystem::is_directory(root, ec)) {
+        return true; // a file named outright is searched, as rg does
+    }
+    bool any = false;
+    (void)search::walk(search::WalkOptions{.root = root,
+                                           .skip = {q.scratch},
+                                           .gitignore = true,
+                                           .root_may_be_ignored = true,
+                                           .ignore_base = q.root,
+                                           .tracked = q.tracked},
+                       [&any](const search::WalkEntry&) {
+                           any = true;
+                           return false;
+                       });
+    return any;
+}
+
 asio::awaitable<std::expected<search::GrepFindings, std::string>>
 grep_rg(const search::GrepQuery& q, const std::filesystem::path& rg, const Ctx& ctx) {
     std::vector<std::string> argv{rg.string(),
@@ -580,9 +611,11 @@ grep_rg(const search::GrepQuery& q, const std::filesystem::path& rg, const Ctx& 
                                   "--no-require-git",
                                   "--max-filesize",
                                   "5M"};
+    std::vector<std::string_view> excluded; // directory names rg never enters below a root
     for (const auto name : search::pruned_names()) {
         argv.emplace_back("--glob");
         argv.push_back(std::format("!{}/", name));
+        excluded.push_back(name);
     }
     // A prunable name is excluded only when git tracks no directory of that name; a tracked one is
     // searched (an untracked twin elsewhere then is too: rg's globs go by name).
@@ -590,6 +623,7 @@ grep_rg(const search::GrepQuery& q, const std::filesystem::path& rg, const Ctx& 
         if (!tracks_dir_named(q.tracked.get(), name)) {
             argv.emplace_back("--glob");
             argv.push_back(std::format("!{}/", name));
+            excluded.push_back(name);
         }
     }
     if (!q.tracked || q.tracked->files.empty()) {
@@ -632,7 +666,27 @@ grep_rg(const search::GrepQuery& q, const std::filesystem::path& rg, const Ctx& 
             argv.emplace_back("--type");
             argv.emplace_back("lolglob");
         }
-        if (!search::PrefixGate(narrow.prefixes).everything()) {
+        if (search::PrefixGate(narrow.prefixes).everything()) {
+            // One alternative covers everything, but a prefix another one names through an
+            // excluded directory (`{dist/*.cpp,*.hpp}`) is not reached from the root: it is
+            // searched as a root of its own, as a walk enters a named prefix.
+            std::ranges::sort(narrow.prefixes);
+            std::string_view outer; // a prefix already added covers every one below it
+            for (const auto& p : narrow.prefixes) {
+                if (!outer.empty() && p.starts_with(outer) &&
+                    (p.size() == outer.size() || p[outer.size()] == '/')) {
+                    continue;
+                }
+                const bool through_excluded = std::ranges::any_of(
+                    std::views::split(std::string_view(p), '/'), [&excluded](auto part) {
+                        return std::ranges::contains(excluded, std::string_view(part));
+                    });
+                if (!p.empty() && through_excluded && reachable(q.root / p, q)) {
+                    roots.push_back(q.root / p);
+                    outer = p;
+                }
+            }
+        } else {
             roots.clear();
             std::ranges::sort(narrow.prefixes);
             std::string_view outer; // a prefix already searched covers every one below it
@@ -640,8 +694,9 @@ grep_rg(const search::GrepQuery& q, const std::filesystem::path& rg, const Ctx& 
                 const bool covered =
                     !roots.empty() &&
                     (p == outer || (p.starts_with(outer) && p[outer.size()] == '/'));
-                std::error_code ec;
-                if (!covered && std::filesystem::exists(q.root / p, ec)) {
+                // rg searches a root it is given even when an enclosing .gitignore ignores it;
+                // only a prefix a walk would enter is one (the fallback's rule).
+                if (!covered && reachable(q.root / p, q)) {
                     roots.push_back(q.root / p);
                     outer = p;
                 }
@@ -673,16 +728,29 @@ grep_rg(const search::GrepQuery& q, const std::filesystem::path& rg, const Ctx& 
                    .cwd = q.cwd,
                    .env = child_environment({.strip = ctx.services.secret_env, .set = {}}),
                    .hooks = {.on_spawn = ctx.services.on_spawn, .on_exit = ctx.services.on_exit}};
+    // feed() stops for one of two reasons: the window after the last kept match is complete
+    // (findings.more says so), or one rg record was past kMaxJsonLine. Only the second leaves
+    // `more` unset, and the result must then say it is incomplete.
+    bool stopped = false;
     auto run = co_await stream_command(
         std::move(spec),
         // by reference: the stream ends before this frame does
-        [&collector](std::string_view chunk) { return collector.feed(chunk); },
+        [&collector, &stopped](std::string_view chunk) {
+            stopped = !collector.feed(chunk);
+            return !stopped;
+        },
         kRgSilence);
     if (!run) {
         co_return std::unexpected(
             std::format("grep: {}; narrow the path or the pattern", run.error()));
     }
     auto findings = std::move(collector).finish();
+    if (stopped && !findings.more) {
+        findings.notes.push_back(std::format(
+            "the search stopped early: one matching line is over {} MiB; the results above are "
+            "incomplete; narrow the path or the glob to skip that file",
+            search::kMaxJsonLine / (1024UZ * 1024)));
+    }
     if (!run->stopped && run->exit_code >= 2) {
         if (findings.files.empty()) {
             co_return std::unexpected(std::format("rg failed: {}", search::first_line(run->err)));
@@ -819,6 +887,50 @@ std::string word_pattern(std::string_view name) {
     return out;
 }
 
+// For a scope-qualified name (`Foo::bar`): whether every occurrence of `bar` in `line` is
+// qualified by another scope (`Other::bar`), so the line is certainly not a use of it. An
+// unqualified occurrence, or a member access (`x.bar`, `p->bar`: the object's type is unknown
+// here), may be one and keeps the line.
+bool only_other_scopes(std::string_view line, std::string_view name) {
+    const auto at = name.rfind("::");
+    if (at == std::string_view::npos) {
+        return false;
+    }
+    const auto last = name.substr(at + 2);
+    auto scope = name.substr(0, at);
+    if (const auto cut = scope.rfind("::"); cut != std::string_view::npos) {
+        scope.remove_prefix(cut + 2);
+    }
+    if (last.empty() || scope.empty()) {
+        return false;
+    }
+    const auto ident = [](char c) {
+        return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '_';
+    };
+    bool any = false;
+    for (auto pos = line.find(last); pos != std::string_view::npos;
+         pos = line.find(last, pos + 1)) {
+        const auto end = pos + last.size();
+        if ((pos > 0 && ident(line[pos - 1])) || (end < line.size() && ident(line[end]))) {
+            continue; // part of a longer word
+        }
+        auto before = line.substr(0, pos);
+        if (!before.ends_with("::")) {
+            return false; // unqualified or a member access: may be it
+        }
+        before.remove_suffix(2);
+        auto from = before.size();
+        while (from > 0 && ident(before[from - 1])) {
+            --from;
+        }
+        if (before.substr(from) == scope) {
+            return false;
+        }
+        any = true;
+    }
+    return any;
+}
+
 // The same call with twice the max: what a cut result tells the model to run next.
 std::string next_call(const Args& args, std::string_view key, std::size_t max) {
     boost::json::object next;
@@ -871,8 +983,11 @@ asio::awaitable<ToolResult> symbol_lookup(
     }
     for (auto& f : found->files) {
         for (auto& line : f.lines) {
-            if (line.match && at_def.contains({f.path, line.number})) {
-                line.match = false; // a definition, shown as context when inside a window
+            // A definition is shown as context when inside a window; `Other::bar` is not a use
+            // of `Foo::bar`.
+            if (line.match &&
+                (at_def.contains({f.path, line.number}) || only_other_scopes(line.text, name))) {
+                line.match = false;
             }
         }
         if (!found->context) {
@@ -882,6 +997,11 @@ asio::awaitable<ToolResult> symbol_lookup(
     std::erase_if(found->files, [](const search::FileHits& f) {
         return std::ranges::none_of(f.lines, &search::HitLine::match);
     });
+    if (name.find("::") != std::string::npos) {
+        found->notes.emplace_back(
+            "matched by name: a line naming another scope is dropped, an unqualified one is a "
+            "candidate, not a resolved use");
+    }
     co_return ok(
         search::render_grep(std::move(*found), shown_max, next_call(args, "refs", shown_max)));
 }
@@ -916,8 +1036,9 @@ asio::awaitable<ToolResult> run_grep(const Args& args, Ctx& ctx) {
     if (auto globs = search::expand_braces(q.glob); !globs) {
         co_return fail(globs.error());
     }
-    q.max = static_cast<std::size_t>(
-        std::max<std::int64_t>(args.contains("max") ? args.at("max").as_int64() : kDefaultMax, 1));
+    // Bounded whatever the call asks: every kept line is held until rendering (500 chars each).
+    q.max = static_cast<std::size_t>(std::clamp<std::int64_t>(
+        args.contains("max") ? args.at("max").as_int64() : kDefaultMax, 1, kMaxMax));
     std::error_code ec;
     if (!std::filesystem::exists(q.root, ec)) {
         const auto near = nearest_path(q.root);

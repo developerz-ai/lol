@@ -141,10 +141,16 @@ struct WalkEntry {
     std::int64_t mtime_ns = 0;  // with WalkOptions::mtime
 };
 
+// Helpers stop listing ahead of the callback once this many entries wait to be emitted (each
+// listing in flight may still add one directory's entries): memory stays bounded however slow
+// the callback is.
+inline constexpr std::size_t kWalkAhead = std::size_t{1} << 16U;
+
 struct WalkStats {
     std::size_t files = 0;
     std::size_t unreadable_dirs = 0;   // reported to the model, never silently dropped
     std::vector<std::string> pruned{}; // prunable dirs left out because git tracks nothing there
+    std::size_t peak_ahead = 0;        // the most entries ever listed and not yet emitted
 };
 
 // Calls on_file for every regular, non-ignored file in a deterministic (sorted) order, on the

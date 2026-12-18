@@ -10,6 +10,14 @@ Every Monday. Make lol measurably better in at most three small, finished pull r
 5. Dependency drift: the vcpkg `builtin-baseline` in `vcpkg.json` against upstream, the pinned toolchain (`scripts/lib/llvm.ts`, the compilers in `.github/workflows/ci.yml`, the Bun version), `bun.lock`.
 6. `docs/idea/00-thesis.md` § Limits.
 
+## Rows
+
+- `main-red`: main's CI is red, or a test is flaky on it (signal 1, pick 1).
+- `bug-repro`: an open issue labelled bug has a repro this run can turn into a failing test (signal 4, pick 1).
+- `dep-drift`: the vcpkg baseline, the pinned toolchain or `bun.lock` is behind upstream and one bump lands green (signal 5, pick 2).
+- `speed-or-size`: a CI minute, a build second or a bench metric can be won, with before and after numbers (signals 2 and 3, pick 3).
+- `limits-gap`: a gap named in `docs/idea/00-thesis.md` § Limits small enough to finish this week (signal 6, pick 4).
+
 ## Pick at most three, in this order
 1. Something broken: a red or flaky main, a bug with a repro.
 2. Dependency drift: one bump per PR, with the gate green and, for the toolchain, the reason the new version is safe.
@@ -23,7 +31,7 @@ Nothing qualifies: open no PR, and say so in the report.
 - Never: a loosened warning, test, tidy check or budget (a fake green is a non-goal); a new flag, command or dependency without a decision record; `docs/decisions/` one-way doors; release tags; secrets.
 
 ## Ship
-Each PR: failing test first where there is behaviour, `bin/test --changed`, `bin/check <paths>`, then push, `bin/pr-wait <pr>`, answer every review thread, and merge only through `bin/pr-merge <pr>`. One PR not green by the end of the run is closed with its reason, not left open.
+Each PR: failing test first where there is behaviour, `bin/test --changed`, `bin/check <paths>`, then push, `bin/pr-wait <pr>`, answer and resolve every review thread (a bot's too: an unanswered finding blocks the merge), and merge only through `bin/pr-merge <pr>`. One PR not green by the end of the run is closed with its reason, not left open.
 
 ## Spend cap
 No paid eval or live provider call: $0 of eval spend. A change that needs a paid A/B is reported as a proposal instead.

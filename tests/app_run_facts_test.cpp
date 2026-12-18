@@ -118,7 +118,7 @@ TEST_CASE("run facts: the run's PRs are in its ledger, with gate, head, merge an
     CHECK(pr.head_sha == "abcdef0123456789abcdef0123456789abcdef01");
     CHECK_FALSE(pr.merged_at.empty());
     REQUIRE(pr.reviews.size() == 1);
-    CHECK(pr.reviews[0].head_sha == pr.head_sha); // the head it had when the review ended
+    CHECK(pr.reviews[0].head_sha == pr.head_sha); // the head it had when the review started
     CHECK(pr.reviews[0].findings == 2);
     CHECK(pr.reviews[0].open == 0);
     CHECK(prs[1].number == 13);
@@ -147,6 +147,36 @@ TEST_CASE("run facts: a background reviewer's mail is its review; a sha in the b
     CHECK(pr.reviews[0].head_sha == "0aaaaaa");
     CHECK(pr.reviews[0].reviewer_model == "z/glm");
     CHECK(pr.reviews[0].open == 0);
+}
+
+TEST_CASE("run facts: looking at another run's PR does not make it this run's", "[app][ledger]") {
+    RunFacts facts{"/repo"};
+    facts.begin({});
+    std::vector<int> merged;
+    facts.ledger().set_on_merged([&](const agent::PrEntry& e) { merged.push_back(e.number); });
+    ran(facts,
+        "main",
+        with_args("1", "pr", {{"pr", 40}}),
+        "verdict: merged — landed\npr: #40 (MERGED) https://x/pull/40\nhead: "
+        "abcdef0123456789abcdef0123456789abcdef01\n");
+    CHECK(facts.ledger().entries().empty());
+    CHECK(merged.empty());
+}
+
+TEST_CASE("run facts: a review is of the head it started on, not of a later push",
+          "[app][ledger]") {
+    RunFacts facts{"/repo"};
+    facts.begin({}, {{.number = 7, .head_sha = "1111111aaaa", .state = "open"}});
+    ran(facts,
+        "main",
+        with_args(
+            "1", "task", {{"role", "review"}, {"prompt", "Review PR 7"}, {"background", true}}),
+        "started agent review:3 in the background; its report arrives as mail.");
+    facts.ledger().upsert({.number = 7, .head_sha = "2222222bbbb"}); // pushed meanwhile
+    facts.on_mail("review:3", "main", "No findings.");
+    const auto pr = facts.ledger().entries()[0];
+    REQUIRE(pr.reviews.size() == 1);
+    CHECK(pr.reviews[0].head_sha == "1111111aaaa");
 }
 
 TEST_CASE("run facts: a review whose report says nothing countable is open", "[app][ledger]") {

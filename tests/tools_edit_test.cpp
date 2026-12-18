@@ -240,6 +240,29 @@ TEST_CASE("edit: a mistyped path names the near one", "[tools][edit]") {
     CHECK(has(r.content, "does not exist; did you mean " + (h.dir / "src/config.cpp").string()));
 }
 
+TEST_CASE("edit: a match plan too big to hold is refused, nothing written", "[tools][edit]") {
+    ToolHarness h;
+    const std::string xs(2UZ * 1024 * 1024, 'x'); // 2 M one-byte matches
+    put(h.dir, "x.txt", xs);
+    auto r = h.call(lol::tools::edit_tool(),
+                    json::object{{"paths", "x.txt"},
+                                 {"edits", json::array{json::object{{"old", "x"}, {"new", "y"}}}}});
+    CHECK(r.is_error);
+    CHECK(has(r.content, "more than 1000000 matches"));
+    CHECK(has(r.content, "sed -i"));
+    CHECK(slurp(h.dir, "x.txt") == xs);
+    // A constant regex replacement is held once, however often it applies.
+    put(h.dir, "y.txt", std::string(10'000, 'x'));
+    r = h.call(
+        lol::tools::edit_tool(),
+        json::object{{"paths", "y.txt"},
+                     {"edits",
+                      json::array{json::object{
+                          {"old", "x"}, {"new", std::string(1024, 'z')}, {"regex", true}}}}});
+    REQUIRE_FALSE(r.is_error);
+    CHECK(std::filesystem::file_size(h.dir / "y.txt") == 10'000UZ * 1024);
+}
+
 TEST_CASE("edit: path and paths are exclusive, one is required", "[tools][edit]") {
     ToolHarness h;
     const json::array edits{json::object{{"old", "a"}, {"new", "b"}}};

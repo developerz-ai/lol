@@ -1,6 +1,7 @@
 // The hive at scale (plan 2026/12/18/101 § 11, decision 015): worktree workers landing their PRs,
 // only main spawning, the worktree cap, eviction of finished members, quiet and attributable
 // audits, report claims checked against the command log, names and the plan role.
+#include "lol/agent/files.hpp"
 #include "lol/agent/judge.hpp"
 #include "lol/agent/pr_ledger.hpp"
 #include "lol/agent/subagents.hpp"
@@ -60,6 +61,15 @@ public:
         if (restack_throws) {
             throw std::runtime_error("git vanished");
         }
+        if (restack_gate) { // a slow merge: held until the test lets it go
+            ++restacking;
+            auto done = restack_gate->get_future().share();
+            asio::steady_timer timer(co_await asio::this_coro::executor);
+            while (done.wait_for(0ms) != std::future_status::ready) {
+                timer.expires_after(2ms);
+                co_await timer.async_wait(asio::use_awaitable);
+            }
+        }
         std::scoped_lock lock(mu_);
         restacked.push_back(
             std::format("{} onto {} after {}", tree.filename().string(), base, merged_head));
@@ -74,6 +84,8 @@ public:
     std::vector<std::string> restacked;
     std::chrono::milliseconds open_delay{0};
     bool restack_throws = false;
+    std::shared_ptr<std::promise<void>> restack_gate;
+    std::atomic<int> restacking{0};
 
 private:
     fs::path root_;
@@ -118,6 +130,8 @@ struct Rig {
     CommandLog commands;
     std::size_t width = 4;
     std::size_t max_worktrees = 4;
+    std::string session;
+    asio::any_io_executor blocking{}; // none: spills and reloads run inline
     std::atomic<int> arrived{0};      // members in `hold`
     std::atomic<bool> release{false}; // lets every `hold` go
 
@@ -162,6 +176,7 @@ struct Rig {
         HiveSetup setup;
         setup.width = width;
         setup.max_worktrees = max_worktrees;
+        setup.session = session;
         setup.brief_template = std::string(kSystem);
         setup.plan_brief = "PLAN WELL";
         return Hive::create(ex,
@@ -180,7 +195,8 @@ struct Rig {
                                      .compactor = nullptr,
                                      .read_only_tools = nullptr,
                                      .worktrees = &worktrees,
-                                     .ledger = &ledger},
+                                     .ledger = &ledger,
+                                     .blocking = blocking},
                             setup);
     }
 };
@@ -411,15 +427,25 @@ TEST_CASE("hive: a change in another agent's claim is theirs only when their edi
     REQUIRE(rig.ownership.claim("worker:lib", {"lib/**"}));
     rig.provider.respond([&](const auto& req) -> FakeProvider::Reply {
         if (req.messages.size() == 1) {
-            if (!rig.ownership.authorize("worker:lib", rig.dir.path() / "lib/a.cpp")) {
-                return std::unexpected(fake_error(0, "worker:lib may not write lib/a.cpp"));
+            // worker:lib's edit tool writes a.cpp and c.cpp; then this worker's formatter
+            // rewrites c.cpp: a.cpp still holds lib's bytes, c.cpp no longer does.
+            fs::create_directories(rig.dir.path() / "lib");
+            for (const auto* f : {"lib/a.cpp", "lib/c.cpp"}) {
+                const auto path = rig.dir.path() / f;
+                if (!rig.ownership.authorize("worker:lib", path)) {
+                    return std::unexpected(fake_error(0, "worker:lib may not write it"));
+                }
+                std::ofstream(path) << "lib's\n";
+                rig.ownership.landed("worker:lib", path, entry_fingerprint(path));
             }
+            std::ofstream(rig.dir.path() / "lib/c.cpp") << "formatted\n";
             std::vector<std::string> fields;
             for (int i = 0; i < 30; ++i) {
                 fields.push_back(std::format("?? out/f{:02}.txt", i));
             }
             fields.emplace_back(" M lib/a.cpp");
             fields.emplace_back(" M lib/b.cpp");
+            fields.emplace_back(" M lib/c.cpp");
             std::string z;
             for (const auto& f : fields) {
                 z += f;
@@ -461,9 +487,9 @@ TEST_CASE("hive: a change in another agent's claim is theirs only when their edi
     CHECK(rig.ownership.last_writer(rig.dir.path() / "lib/a.cpp") == "worker:lib");
     // Its command did lib/b.cpp: reported as its own.
     CHECK(out.contains("files changed outside worker:src's set while it ran, not by another "
-                       "agent's edit: lib/b.cpp, out/f00.txt"));
-    CHECK_FALSE(out.contains("lib/a.cpp")); // worker:lib's edit: left out
-    CHECK(out.contains(" and 11 more"));    // 31 paths: 20 named
+                       "agent's edit: lib/b.cpp, lib/c.cpp, out/f00.txt"));
+    CHECK_FALSE(out.contains("lib/a.cpp")); // worker:lib's edit, as it left it: left out
+    CHECK(out.contains(" and 12 more"));    // 32 paths: 20 named
 }
 
 TEST_CASE("hive: a claimed pass with no run of its own behind it is not accepted",
@@ -476,10 +502,17 @@ TEST_CASE("hive: a claimed pass with no run of its own behind it is not accepted
                 .agent = "worker:" + task, .command = "ctest -R net", .exit_code = 0});
             rig.commands.record(
                 CommandRecord{.agent = "worker:" + task, .command = "ctest -R ui", .exit_code = 8});
+            // A scoped run is not the whole gate.
+            rig.commands.record(CommandRecord{.agent = "worker:" + task,
+                                              .command = "cd net && heavy bin/check src/a.cpp",
+                                              .exit_code = 0});
         }
-        return say("Status: done\nChanged: x\nRan:        ctest -R net → pass\n"
-                   "            ctest -R ui → pass; bun test → ok\n"
-                   "            make lint → failed (pre-existing)\nNot done:   none");
+        return say(
+            "Status: done\nChanged: x\nRan:        ctest -R net → 12 tests passed, 0 failed\n"
+            "            ctest -R ui → pass; bun test → ok\n"
+            "            bin/check → passed\n"
+            "            bun x → 3 passed, 0 failures\n"
+            "            make lint → failed (pre-existing)\nNot done:   none");
     });
     const auto out = with_hive(rig, [](std::shared_ptr<Hive> hive) -> asio::awaitable<std::string> {
         co_return (
@@ -489,7 +522,7 @@ TEST_CASE("hive: a claimed pass with no run of its own behind it is not accepted
     INFO(out);
     CHECK(out.contains("lol: worker:net reports these passed, but no run of them by worker:net "
                        "exited 0 in this session, so they are not accepted: `ctest -R ui`, "
-                       "`bun test`"));
+                       "`bun test`, `bin/check`, `bun x`"));
     CHECK_FALSE(out.contains("`ctest -R net`"));
     CHECK_FALSE(out.contains("`make lint`"));
 }
@@ -848,4 +881,191 @@ TEST_CASE("hive: a busy worker is told to merge the base, never merged under",
                           "into it at a clean point (all committed), then push");
     }
     CHECK(told);
+}
+
+TEST_CASE("hive: a blocked worker's PR line keeps the cause beside it", "[agent][hive]") {
+    Rig rig;
+    rig.shell.heads[rig.dir.path() / ".claude/worktrees/auth"] = "aaaaaaaaaaaaaaaaaaaa";
+    rig.provider.respond([](const auto& req) -> FakeProvider::Reply {
+        if (req.messages.size() == 1) {
+            return calls({call("p", "pr_write", {{"number", 4}})});
+        }
+        return say("Status: blocked\nChanged: auth\nNot done:   the deploy key lacks the scope; "
+                   "collided with worker:billing on src/b.cpp");
+    });
+    const auto out = with_hive(rig, [](std::shared_ptr<Hive> hive) -> asio::awaitable<std::string> {
+        co_return (co_await task(hive, {{"prompt", "land auth"}, {"worktree", "auth"}}))
+            .result.content;
+    });
+    INFO(out);
+    CHECK(out.contains("PR #4 merged base=main head=aaaaaaa"));
+    CHECK(out.contains("Status: blocked"));
+    CHECK(
+        out.contains("the deploy key lacks the scope; collided with worker:billing on src/b.cpp"));
+}
+
+namespace {
+
+// Two worktree workers finish one after the other, then both get a follow-up at once.
+asio::awaitable<std::vector<CallOutcome>> follow_up_both(std::shared_ptr<Hive> hive, Rig& rig) {
+    (void)co_await task(hive, {{"prompt", "one"}, {"worktree", "w1"}}, "a");
+    (void)co_await task(hive, {{"prompt", "two"}, {"worktree", "w2"}}, "b");
+    rig.arrived = 0;
+    auto ex = co_await asio::this_coro::executor;
+    std::vector<std::future<CallOutcome>> runs;
+    for (const auto* id : {"worker:w1", "worker:w2"}) {
+        runs.push_back(
+            asio::co_spawn(ex,
+                           task(hive, {{"id", id}, {"prompt", "again"}, {"background", true}}, id),
+                           asio::use_future));
+    }
+    std::vector<CallOutcome> out;
+    asio::steady_timer timer(ex);
+    for (auto& r : runs) {
+        while (r.wait_for(0ms) != std::future_status::ready) {
+            timer.expires_after(2ms);
+            co_await timer.async_wait(asio::use_awaitable);
+        }
+        out.push_back(r.get());
+    }
+    rig.release = true;
+    co_return out;
+}
+
+} // namespace
+
+TEST_CASE("hive: a follow-up in a worktree counts against the cap like a spawn",
+          "[agent][hive][concurrency]") {
+    Rig rig;
+    rig.max_worktrees = 1;
+    rig.provider.respond([](const auto& req) -> FakeProvider::Reply {
+        if (last_text(req).contains("again")) {
+            return calls({call("h", "hold", {})});
+        }
+        return say("Status: done");
+    });
+    const auto out = with_hive(
+        rig, [&rig](std::shared_ptr<Hive> hive) { return follow_up_both(std::move(hive), rig); });
+    REQUIRE(out.size() == 2);
+    const auto refused = std::ranges::count_if(out, [](const CallOutcome& o) {
+        return o.result.is_error && o.result.content.contains("the cap");
+    });
+    CHECK(refused == 1);
+}
+
+namespace {
+
+// A worktree worker finishes; while its branch is being merged with the base, main follows up.
+asio::awaitable<CallOutcome> follow_up_while_restacking(std::shared_ptr<Hive> hive, Rig& rig) {
+    (void)co_await task(hive, {{"prompt", "top"}, {"worktree", "top"}});
+    rig.worktrees.restack_gate = std::make_shared<std::promise<void>>();
+    PrEntry pr;
+    pr.number = 5;
+    pr.base = "main";
+    pr.head_sha = "abc1234";
+    hive->merged(pr);
+    asio::steady_timer timer(co_await asio::this_coro::executor);
+    for (int i = 0; i < 1000 && rig.worktrees.restacking.load() == 0; ++i) {
+        timer.expires_after(2ms);
+        co_await timer.async_wait(asio::use_awaitable);
+    }
+    auto during = co_await task(hive, {{"id", "worker:top"}, {"prompt", "more"}});
+    rig.worktrees.restack_gate->set_value();
+    co_return during;
+}
+
+} // namespace
+
+TEST_CASE("hive: no follow-up starts while a merged base is merged into the worker's branch",
+          "[agent][hive][concurrency]") {
+    Rig rig;
+    rig.provider.respond([](const auto&) { return FakeProvider::Reply(say("Status: done")); });
+    const auto during = with_hive(rig, [&rig](std::shared_ptr<Hive> hive) {
+        return follow_up_while_restacking(std::move(hive), rig);
+    });
+    CHECK(during.result.is_error);
+    CHECK(
+        during.result.content.starts_with("worker:top is having its base merged into its branch"));
+}
+
+namespace {
+
+// Seven members finish (the first ones are evicted); the modes of the spill dir and its files,
+// read while the hive still holds them.
+asio::awaitable<std::vector<fs::perms>> spill_modes(std::shared_ptr<Hive> hive, fs::path dir) {
+    for (int i = 0; i < 7; ++i) {
+        (void)co_await task(hive, {{"prompt", std::format("job {}", i)}});
+    }
+    std::vector<fs::perms> modes;
+    if (fs::is_directory(dir)) {
+        modes.push_back(fs::status(dir).permissions() & fs::perms::all);
+        for (const auto& e : fs::directory_iterator(dir)) {
+            modes.push_back(e.status().permissions() & fs::perms::all);
+        }
+    }
+    co_return modes;
+}
+
+} // namespace
+
+TEST_CASE("hive: an evicted member's history is saved private to its owner, per session",
+          "[agent][hive]") {
+    Rig rig;
+    rig.session = "s-1";
+    rig.provider.respond([](const auto&) { return FakeProvider::Reply(say("Status: done")); });
+    const auto dir = rig.dir.path() / "tmp/lol/agents/s-1";
+    const auto modes = with_hive(
+        rig, [dir](std::shared_ptr<Hive> hive) { return spill_modes(std::move(hive), dir); });
+    REQUIRE(modes.size() >= 2); // the directory, then at least one spill
+    CHECK(modes.front() == fs::perms::owner_all);
+    for (std::size_t i = 1; i < modes.size(); ++i) {
+        CHECK(modes[i] == (fs::perms::owner_read | fs::perms::owner_write));
+    }
+}
+
+namespace {
+
+// Six members finish, so the first is evicted; then the one pool thread is held, so its
+// follow-up waits for its history, and an Esc lands while it waits.
+asio::awaitable<CallOutcome> esc_during_reload(std::shared_ptr<Hive> hive,
+                                               asio::thread_pool& pool,
+                                               std::shared_ptr<std::promise<void>> held) {
+    for (int i = 0; i < 6; ++i) {
+        (void)co_await task(hive, {{"prompt", std::format("job {}", i)}});
+    }
+    auto gate = held->get_future().share();
+    asio::post(pool, [gate] { gate.wait(); });
+    auto ex = co_await asio::this_coro::executor;
+    auto follow =
+        asio::co_spawn(ex, task(hive, {{"id", "worker:1"}, {"prompt", "more"}}), asio::use_future);
+    asio::steady_timer timer(ex);
+    for (int i = 0; i < 50; ++i) { // a no-op until the follow-up is admitted, then its Esc
+        hive->cancel_all();
+        timer.expires_after(2ms);
+        co_await timer.async_wait(asio::use_awaitable);
+    }
+    held->set_value();
+    while (follow.wait_for(0ms) != std::future_status::ready) {
+        timer.expires_after(2ms);
+        co_await timer.async_wait(asio::use_awaitable);
+    }
+    co_return follow.get();
+}
+
+} // namespace
+
+TEST_CASE("hive: an Esc while an evicted member's history is read back stops its follow-up",
+          "[agent][hive][concurrency]") {
+    Rig rig;
+    asio::thread_pool pool{1};
+    auto held = std::make_shared<std::promise<void>>();
+    rig.blocking = pool.get_executor();
+    rig.provider.respond([](const auto&) { return FakeProvider::Reply(say("Status: done")); });
+    const auto out = with_hive(rig, [&pool, held](std::shared_ptr<Hive> hive) {
+        return esc_during_reload(std::move(hive), pool, held);
+    });
+    pool.join();
+    INFO(out.result.content);
+    CHECK(out.result.is_error);
+    CHECK(out.result.content.contains("cancelled"));
 }

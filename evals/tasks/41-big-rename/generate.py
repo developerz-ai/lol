@@ -108,7 +108,8 @@ class RenameTest(unittest.TestCase):
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
             from acme.core.legacy_client import LegacyClient
-        self.assertIs(LegacyClient, ApiClient)
+        # Backward compatible: the same class or a subclass, as probe.py old-import-warns accepts.
+        self.assertTrue(LegacyClient is ApiClient or issubclass(LegacyClient, ApiClient), LegacyClient)
         self.assertTrue(any(issubclass(w.category, DeprecationWarning) for w in caught))
 
 

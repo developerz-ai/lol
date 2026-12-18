@@ -19,6 +19,7 @@
 #include <initializer_list>
 #include <memory>
 #include <span>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -127,10 +128,20 @@ Weight test_run(const Words& w, std::size_t args_from) {
                     "--filter",
                     "--testNamePattern",
                     "--test",
-                    "-E",
                     "--grep",
                     "-g"})) {
             return Weight::small;
+        }
+        // An option whose value is a place, a config or a count, or one that only excludes
+        // (ctest -E, -LE): its value is no target, and alone it still runs the whole suite.
+        if (one_of(
+                a,
+                {"--test-dir", "--preset",     "-C", "--build-config",  "-j",        "--parallel",
+                 "-L",         "-LE",          "-E", "--exclude-regex", "-O",        "--output-log",
+                 "--timeout",  "--repeat",     "-c", "--config",        "--rootdir", "-p",
+                 "-n",         "--maxWorkers", "-w"})) {
+            ++i;
+            continue;
         }
         if (a.find_first_of("<>") != std::string_view::npos) {
             if (a.ends_with('>') || a.ends_with('<')) {
@@ -376,15 +387,14 @@ scan_commit(std::string_view command, const Ctx& ctx, std::vector<std::string> e
         diffs.push_back({"git", "diff", "--no-color", "--no-ext-diff", "-U0"});
     }
     std::vector<guards::SecretHit> hits;
+    std::unordered_set<std::string> seen; // file, line, kind of each hit: the two diffs overlap
     for (auto& argv : diffs) {
         auto found = co_await scan_diff_of(std::move(argv), plan, ctx, env);
         if (!found) {
             co_return std::move(found.error());
         }
         for (auto& h : *found) {
-            if (std::ranges::find_if(hits, [&](const guards::SecretHit& have) {
-                    return have.file == h.file && have.line == h.line && have.kind == h.kind;
-                }) == hits.end()) {
+            if (seen.insert(std::format("{}\n{}\n{}", h.file, h.line, h.kind)).second) {
                 hits.push_back(std::move(h));
             }
         }

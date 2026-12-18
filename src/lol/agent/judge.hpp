@@ -155,10 +155,15 @@ struct Evidence {
 // deletion (`D`) is not among them: its record says it all, and a missing path is never hashed.
 struct RawDiff {
     std::uint64_t hash = 0;
-    std::vector<std::string_view> unhashed; // root-relative, views into the raw text
+    std::vector<std::string_view> unhashed{}; // root-relative, views into the raw text
+    // Symlinks (mode 120000) with no blob id yet: their content is the target's name, read with
+    // readlink; git hash-object would follow them, or fail on a dangling one.
+    std::vector<std::string_view> links{};
 };
 
 [[nodiscard]] RawDiff read_raw_diff(std::string_view raw);
+// The result views into raw: a temporary string would dangle, so it does not compile.
+RawDiff read_raw_diff(std::string&& raw) = delete;
 
 // Shell commands that print the blob id of each path, in order, run from the checkout's top:
 // `printf '%s\n' … | git hash-object --stdin-paths`, each at most kHashBatch bytes long; a path

@@ -594,6 +594,58 @@ TEST_CASE("archive: a message said twice at different points is archived twice",
                                             R"({"text":"Y"})"});
 }
 
+TEST_CASE("archive: a tail kept by several compactions is archived once", "[store]") {
+    Fixture f;
+    const auto id = sessions::create(f.db, in_repo("/r"), f.clock.at()).value().id;
+    const auto history = [&](std::initializer_list<std::string_view> said) {
+        for (const auto text : said) {
+            REQUIRE(messages::append(
+                f.db,
+                id,
+                {.role = "user", .content_json = std::format(R"({{"t":"{}"}})", text)},
+                f.clock.at()));
+        }
+        REQUIRE(messages::clear(f.db, id));
+    };
+    history({"A", "B", "C"});
+    history({"S1", "B", "C", "D"}); // kept B C
+    history({"S2", "C", "D", "E"}); // kept C D: C was kept twice
+    std::vector<std::string> texts;
+    for (const auto& m : messages::archived(f.db, id).value()) {
+        texts.push_back(m.content_json);
+    }
+    CHECK(texts == std::vector<std::string>{R"({"t":"A"})",
+                                            R"({"t":"B"})",
+                                            R"({"t":"C"})",
+                                            R"({"t":"S1"})",
+                                            R"({"t":"D"})",
+                                            R"({"t":"S2"})",
+                                            R"({"t":"E"})"});
+}
+
+TEST_CASE("archive: the cap counts bytes, not characters", "[store]") {
+    Fixture f;
+    const auto id = sessions::create(f.db, in_repo("/r"), f.clock.at()).value().id;
+    std::string cjk;
+    for (int i = 0; i < 1'000'000; ++i) {
+        cjk += "\u4e2d"; // 中: 3 bytes in UTF-8, one character
+    }
+    for (int round = 0; round < 4; ++round) {
+        REQUIRE(messages::append(
+            f.db,
+            id,
+            {.role = "tool", .content_json = std::format(R"({{"n":{},"t":"{}"}})", round, cjk)},
+            f.clock.at()));
+        REQUIRE(messages::clear(f.db, id));
+    }
+    std::int64_t bytes = 0;
+    for (const auto& m : messages::archived(f.db, id).value()) {
+        bytes += static_cast<std::int64_t>(m.content_json.size());
+    }
+    CHECK(bytes <= kArchiveBytes); // 4 × 3 MB does not fit; counted in characters it would
+    CHECK(bytes > 0);
+}
+
 TEST_CASE("archive: past the cap per session the oldest goes first", "[store]") {
     Fixture f;
     const auto id = used(f, in_repo("/r"));

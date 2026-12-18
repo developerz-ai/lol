@@ -184,19 +184,36 @@ std::expected<void, std::string> Ownership::authorize(std::string_view agent,
     if (allowed) {
         auto rel = relative(path);
         std::scoped_lock lock(mu_);
-        writers_.insert_or_assign(std::move(rel), Write{std::string(agent), ++writes_});
+        writers_.insert_or_assign(std::move(rel),
+                                  Write{std::string(agent), ++writes_, std::nullopt});
     }
     return allowed;
 }
 
-std::optional<std::string> Ownership::last_writer(const std::filesystem::path& path,
-                                                  std::uint64_t since) const {
+void Ownership::landed(std::string_view agent,
+                       const std::filesystem::path& path,
+                       std::uint64_t fingerprint) {
+    auto rel = relative(path);
+    std::scoped_lock lock(mu_);
+    if (auto it = writers_.find(rel); it != writers_.end() && it->second.agent == agent) {
+        it->second.landed = fingerprint;
+    }
+}
+
+std::optional<Ownership::LastWrite> Ownership::last_write(const std::filesystem::path& path,
+                                                          std::uint64_t since) const {
     auto rel = relative(path);
     std::scoped_lock lock(mu_);
     if (auto it = writers_.find(rel); it != writers_.end() && it->second.seq > since) {
-        return it->second.agent;
+        return LastWrite{.agent = it->second.agent, .landed = it->second.landed};
     }
     return std::nullopt;
+}
+
+std::optional<std::string> Ownership::last_writer(const std::filesystem::path& path,
+                                                  std::uint64_t since) const {
+    auto w = last_write(path, since);
+    return w ? std::optional<std::string>(std::move(w->agent)) : std::nullopt;
 }
 
 std::uint64_t Ownership::writes() const {

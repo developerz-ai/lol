@@ -18,6 +18,12 @@ std::string short_sha(std::string_view sha) {
     return std::string(sha.substr(0, 12));
 }
 
+// Two spellings of one commit: one is a prefix of the other, of at least 7 hex digits.
+bool same_commit(std::string_view a, std::string_view b) {
+    const auto n = std::min(a.size(), b.size());
+    return n >= 7 && a.substr(0, n) == b.substr(0, n);
+}
+
 // A set field wins over an unset one.
 void take(std::string& into, const std::string& from) {
     if (!from.empty()) {
@@ -83,6 +89,10 @@ std::string ledger_line(const PrEntry& e) {
     }
     if (!e.gate_cmd.empty()) {
         out += std::format(" gate=\"{}\"→{}", e.gate_cmd, e.gate_exit);
+        // A result proves the head it ran on, not one pushed since.
+        if (!e.gate_sha.empty() && !e.head_sha.empty() && !same_commit(e.gate_sha, e.head_sha)) {
+            out += std::format(" (stale: ran on {})", short_sha(e.gate_sha));
+        }
     }
     if (!e.ci.empty()) {
         out += " ci=" + e.ci;
@@ -132,14 +142,19 @@ void PrLedger::upsert(const PrEntry& entry) {
         }
         take(e.ci, entry.ci);
         take(e.merged_at, entry.merged_at);
-        if (!entry.head_sha.empty() && entry.head_sha != e.head_sha) {
-            // A new head after the first is another round of review and fixes.
-            e.review_round += e.head_sha.empty() ? 0 : 1;
-            e.head_sha = entry.head_sha;
-        }
         if (!entry.gate_cmd.empty()) {
             e.gate_cmd = entry.gate_cmd;
             e.gate_exit = entry.gate_exit;
+            // The head it was read with is the one it ran on; none yet: the first one seen.
+            e.gate_sha = !entry.gate_sha.empty() ? entry.gate_sha : entry.head_sha;
+        }
+        if (!entry.head_sha.empty() && entry.head_sha != e.head_sha) {
+            // A new head after the first is another round of review and fixes.
+            e.review_round += e.head_sha.empty() ? 0 : 1;
+            if (e.head_sha.empty() && e.gate_sha.empty() && !e.gate_cmd.empty()) {
+                e.gate_sha = entry.head_sha; // the gate ran before the PR was opened on it
+            }
+            e.head_sha = entry.head_sha;
         }
         e.review_round = std::max(e.review_round, entry.review_round);
         union_into(e.dependents, entry.dependents);
@@ -206,6 +221,7 @@ json::array to_json(const std::vector<PrEntry>& entries) {
                          {"state", e.state},
                          {"gate_cmd", e.gate_cmd},
                          {"gate_exit", e.gate_exit},
+                         {"gate_sha", e.gate_sha},
                          {"ci", e.ci},
                          {"review_round", e.review_round},
                          {"merged_at", e.merged_at},
@@ -232,6 +248,7 @@ std::vector<PrEntry> pr_entries_from(const json::value& value) {
                   .state = text_at(*o, "state"),
                   .gate_cmd = text_at(*o, "gate_cmd"),
                   .gate_exit = int_at(*o, "gate_exit", -1),
+                  .gate_sha = text_at(*o, "gate_sha"),
                   .ci = text_at(*o, "ci"),
                   .review_round = int_at(*o, "review_round", 0),
                   .merged_at = text_at(*o, "merged_at")};

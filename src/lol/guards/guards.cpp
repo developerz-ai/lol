@@ -1965,10 +1965,14 @@ public:
     }
 
 private:
+    // Hits come in diff order, so a repeat of (file, line, kind) can only sit among the last hits
+    // of that same line: only those are compared, never the whole list.
     void add(std::string_view file, std::uint64_t line, std::string_view kind) {
-        const bool dup = std::ranges::any_of(hits_, [&](const SecretHit& h) {
-            return h.file == file && h.line == line && h.kind == kind;
-        });
+        bool dup = false;
+        for (auto h = hits_.rbegin(); h != hits_.rend() && h->file == file && h->line == line;
+             ++h) {
+            dup = dup || h->kind == kind;
+        }
         if (!dup) {
             hits_.push_back(
                 SecretHit{.file = std::string(file), .line = line, .kind = std::string(kind)});

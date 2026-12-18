@@ -448,7 +448,11 @@ TEST_CASE("run_command: a stop with a grace lets the command end, and keeps its 
         source.request_stop();
     });
     const std::vector<std::string> argv{
-        "sh", "-c", "trap 'echo asked; exit 0' TERM; echo before; touch up; sleep 1000 & wait"};
+        // The helper starts before "up": a stop that came first would miss it, and it would hold
+        // the output for the whole grace (helpers may write within it).
+        "sh",
+        "-c",
+        "trap 'echo asked; exit 0' TERM; sleep 1000 & echo before; touch up; wait"};
     const auto begun = std::chrono::steady_clock::now();
     const auto ran = run_command(argv, dir.path(), 60s, {.stop = source.get_token(), .grace = 20s});
     REQUIRE(ran.has_value());

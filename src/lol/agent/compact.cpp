@@ -601,8 +601,25 @@ Compactor::summarise(std::vector<provider::Message>& history,
         r.messages = std::move(msgs);
         return r;
     };
+    const auto part_header = [](std::size_t i, std::size_t n) {
+        return std::format("[Part {} of {} of the session, oldest first: the other parts are "
+                           "summarised separately.]",
+                           i,
+                           n);
+    };
+    const auto part_prompt = [this](std::size_t i, std::size_t n) {
+        return std::format(
+            "{}\n\nThis is part {} of {}: summarise only what it shows.", prompt_, i, n);
+    };
+    // A part also carries its header and a prompt longer than `reserved` counted: packed to
+    // `room` less those, it is never cut by fit_input once they are added.
+    constexpr std::size_t kMost = 99'999;
+    const auto part_extra =
+        bytes_to_tokens(part_header(kMost, kMost).size() + 2 +
+                        (part_prompt(kMost, kMost).size() - prompt_.size()) + 2) +
+        8; // the joins, and the per-message rounding of the header
     auto parts = room > 0 && bytes_tokens(history) > room
-                     ? split_parts(history, room)
+                     ? split_parts(history, std::max<std::int64_t>(room - part_extra, 1))
                      : std::vector<std::vector<provider::Message>>{};
     std::expected<std::string, Failure> summary;
     if (parts.size() <= 1) {
@@ -611,18 +628,8 @@ Compactor::summarise(std::vector<provider::Message>& history,
         std::string merged;
         for (std::size_t i = 0; i < parts.size(); ++i) {
             auto part = std::move(parts[i]);
-            lead_with(
-                part,
-                std::format("[Part {} of {} of the session, oldest first: the other parts are "
-                            "summarised separately.]",
-                            i + 1,
-                            parts.size()));
-            auto one = co_await ask(
-                request(std::move(part),
-                        std::format("{}\n\nThis is part {} of {}: summarise only what it shows.",
-                                    prompt_,
-                                    i + 1,
-                                    parts.size())));
+            lead_with(part, part_header(i + 1, parts.size()));
+            auto one = co_await ask(request(std::move(part), part_prompt(i + 1, parts.size())));
             if (!one) {
                 co_return std::unexpected(std::move(one.error()));
             }

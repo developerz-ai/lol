@@ -92,8 +92,10 @@ FileStamp stamp_from(const struct stat& st) {
     return FileStamp{.dev = static_cast<std::uint64_t>(st.st_dev),
                      .ino = static_cast<std::uint64_t>(st.st_ino),
                      .size = static_cast<std::uint64_t>(st.st_size),
-                     .mtime_ns = static_cast<std::int64_t>(st.st_mtim.tv_sec) * 1'000'000'000 +
-                                 st.st_mtim.tv_nsec};
+                     .mtime_ns = (static_cast<std::int64_t>(st.st_mtim.tv_sec) * 1'000'000'000) +
+                                 st.st_mtim.tv_nsec,
+                     .ctime_ns = (static_cast<std::int64_t>(st.st_ctim.tv_sec) * 1'000'000'000) +
+                                 st.st_ctim.tv_nsec};
 }
 
 std::string temp_name(const std::filesystem::path& target) {
@@ -488,14 +490,23 @@ std::expected<std::vector<Written>, std::string> FileBatch::commit() {
     };
 
     std::vector<Backup> done;
+    // Puts back every file already replaced; returns the ones it could not (a directory moved
+    // meanwhile, a disk error), each with where its old content still is.
     const auto undo = [&] {
+        std::vector<std::string> stuck;
         for (auto it = done.rbegin(); it != done.rend(); ++it) {
-            if (it->saved.empty()) {
-                (void)::unlink(it->target.c_str());
-            } else {
-                (void)::rename(it->saved.c_str(), it->target.c_str());
+            const bool back = it->saved.empty()
+                                  ? ::unlink(it->target.c_str()) == 0
+                                  : ::rename(it->saved.c_str(), it->target.c_str()) == 0;
+            if (!back) {
+                stuck.push_back(it->saved.empty()
+                                    ? std::format("{} (new; delete it)", it->target.string())
+                                    : std::format("{} (its old content is at {})",
+                                                  it->target.string(),
+                                                  it->saved.string()));
             }
         }
+        return stuck;
     };
     std::string failure;
     for (const auto& s : staged_) {
@@ -517,8 +528,16 @@ std::expected<std::vector<Written>, std::string> FileBatch::commit() {
         done.push_back(Backup{.target = s.target, .saved = std::move(saved)});
     }
     if (!failure.empty()) {
-        undo();
-        return std::unexpected(std::format("{}; no file of the batch was changed", failure));
+        const auto stuck = undo();
+        if (stuck.empty()) {
+            return std::unexpected(std::format("{}; no file of the batch was changed", failure));
+        }
+        std::string list;
+        for (const auto& each : stuck) {
+            list += std::format("\n  {}", each);
+        }
+        return std::unexpected(std::format(
+            "{}; {} files of the batch could not be put back:{}", failure, stuck.size(), list));
     }
     std::vector<Written> out;
     std::set<std::filesystem::path> dirs;

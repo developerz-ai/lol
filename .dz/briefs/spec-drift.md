@@ -2,6 +2,12 @@
 
 Every Tuesday. Read `docs/idea/` against `src/lol/` and make them agree. The spec is the product's contract: a line that describes code that does not exist, or code the spec does not describe, is drift.
 
+## Rows
+
+- `doc-drift`: a line of `docs/idea/` describes code that does not exist or differs from it, and the code is the shipped, better product: the doc changes.
+- `code-drift`: the code broke a promise the doc makes: the code changes, failing test first.
+- `drift-for-owner`: drift on a one-way door (`docs/decisions/`) or where it is unclear which side is right: reported, nothing changed.
+
 ## How
 1. One area per run, rotating through `docs/idea/` file by file (start after the area the previous run's report names). Read the doc's claims and confirm each in code: read it, do not grep and assume.
 2. For every drift, decide which side is right:

@@ -609,8 +609,18 @@ std::string Evidence::render() const {
     }
     if (!proofs.empty()) {
         out += "\nProved earlier in this run (kept whatever the list above shows; stale when "
-               "files were edited after it ran):\n";
-        for (const auto& p : proofs) {
+               "files were edited after it ran), with what came back:\n";
+        // What came back is the proof (a health check's body): shown, the newest first when it
+        // does not all fit.
+        auto room = kEvidenceOutput / 4;
+        std::vector<bool> fits(proofs.size(), false);
+        for (std::size_t i = proofs.size(); i-- > 0;) {
+            const auto bytes = proofs[i].call.output.size();
+            fits[i] = bytes <= room;
+            room -= fits[i] ? bytes : 0;
+        }
+        for (std::size_t i = 0; i < proofs.size(); ++i) {
+            const auto& p = proofs[i];
             const auto& c = p.call;
             out += std::format("- item \"{}\": #{} [{}] {}{} → {}{}\n",
                                one_line(p.item),
@@ -622,6 +632,9 @@ std::string Evidence::render() const {
                                : c.exit_code == 0 ? "ok"
                                                   : "failed",
                                c.epoch < epoch ? " (stale: files were edited after it ran)" : "");
+            if (!c.output.empty()) {
+                out += fits[i] ? quoted_output(c.output) : "  | [left out: no room]\n";
+            }
         }
     }
     out += "\nDiff vs the run's start commit:\n";
@@ -736,7 +749,7 @@ boost::asio::awaitable<std::string> EvidenceCollector::start_commit(Shell& shell
 }
 
 RawDiff read_raw_diff(std::string_view raw) {
-    RawDiff out{.hash = fnv1a("raw"), .unhashed = {}};
+    RawDiff out{.hash = fnv1a("raw"), .unhashed = {}, .links = {}};
     // `:<mode> <mode> <src> <dst> <status>\0<path>\0`
     while (!raw.empty()) {
         const auto meta = raw.substr(0, raw.find('\0'));
@@ -753,7 +766,7 @@ RawDiff read_raw_diff(std::string_view raw) {
         }
         // Not in the index yet: the work tree has the content. A deletion has none.
         if (n == fields.size() && null_oid(fields[3]) && !fields[4].starts_with('D')) {
-            out.unhashed.push_back(path);
+            (fields[1] == "120000" ? out.links : out.unhashed).push_back(path);
         }
     }
     return out;
@@ -887,8 +900,9 @@ std::string json_text(const boost::json::object& o, std::string_view key) {
     return v != nullptr && v->is_string() ? std::string(v->get_string()) : std::string{};
 }
 
-// The names of the checks that failed on a PR's last commit.
-std::vector<std::string> failing_checks(const boost::json::object& pr) {
+// What the checks on a PR's last commit came to: `checks: 3 passed, 1 pending, 1 failing (ci)`,
+// `checks: none`. Pending and missing never read as passing.
+std::string check_summary(const boost::json::object& pr) {
     static constexpr std::array<std::string_view, 7> kFailed{"FAILURE",
                                                              "TIMED_OUT",
                                                              "CANCELLED",
@@ -896,16 +910,15 @@ std::vector<std::string> failing_checks(const boost::json::object& pr) {
                                                              "STARTUP_FAILURE",
                                                              "ERROR",
                                                              "STALE"};
-    std::vector<std::string> out;
-    const auto* commits = pr.if_contains("commits");
-    const auto* nodes = commits != nullptr && commits->is_object()
-                            ? commits->get_object().if_contains("nodes")
-                            : nullptr;
-    if (nodes == nullptr || !nodes->is_array()) {
-        return out;
-    }
-    for (const auto& node : nodes->get_array()) {
-        boost::system::error_code ec;
+    static constexpr std::array<std::string_view, 3> kPassed{"SUCCESS", "NEUTRAL", "SKIPPED"};
+    std::size_t passed = 0;
+    std::size_t pending = 0;
+    std::vector<std::string> failed;
+    boost::system::error_code ec;
+    const auto* history = pr.if_contains("commits");
+    const auto* nodes = history != nullptr ? history->find_pointer("/nodes", ec) : nullptr;
+    const auto* commits = nodes != nullptr ? nodes->if_array() : nullptr;
+    for (const auto& node : commits != nullptr ? *commits : boost::json::array{}) {
         const auto* contexts = node.find_pointer("/commit/statusCheckRollup/contexts/nodes", ec);
         if (contexts == nullptr || !contexts->is_array()) {
             continue;
@@ -915,13 +928,32 @@ std::vector<std::string> failing_checks(const boost::json::object& pr) {
             if (o == nullptr) {
                 continue;
             }
+            // A check run has a conclusion once it completed; a status context has a state.
             const auto verdict = json_text(*o, "conclusion") + json_text(*o, "state");
             if (std::ranges::contains(kFailed, std::string_view(verdict))) {
-                out.push_back(json_text(*o, "name") + json_text(*o, "context"));
+                failed.push_back(json_text(*o, "name") + json_text(*o, "context"));
+            } else if (std::ranges::contains(kPassed, std::string_view(verdict))) {
+                ++passed;
+            } else {
+                ++pending; // queued, in progress, expected
             }
         }
     }
-    return out;
+    if (passed == 0 && pending == 0 && failed.empty()) {
+        return "checks: none";
+    }
+    std::string names;
+    for (const auto& f : failed | std::views::take(8)) {
+        names += (names.empty() ? "" : ", ") + f;
+    }
+    if (failed.size() > 8) {
+        names += std::format(" and {} more", failed.size() - 8);
+    }
+    return std::format("checks: {} passed, {} pending, {} failing{}",
+                       passed,
+                       pending,
+                       failed.size(),
+                       names.empty() ? std::string{} : " (" + names + ")");
 }
 
 } // namespace
@@ -943,23 +975,15 @@ std::expected<std::vector<std::string>, std::string> pr_state_lines(std::string_
             rows.emplace_back(0, std::format("{}: not found", std::string_view(alias).substr(1)));
             continue;
         }
-        const auto failing = failing_checks(*o);
-        std::string failed;
-        for (const auto& f : failing | std::views::take(8)) {
-            failed += (failed.empty() ? "" : ", ") + f;
-        }
-        if (failing.size() > 8) {
-            failed += std::format(" and {} more", failing.size() - 8);
-        }
         const auto merged = json_text(*o, "mergedAt");
         const auto number = o->contains("number") ? o->at("number").to_number<int>() : 0;
         rows.emplace_back(number,
-                          std::format("#{} {}{} head={} failing checks: {}",
+                          std::format("#{} {}{} head={} {}",
                                       number,
                                       json_text(*o, "state"),
                                       merged.empty() ? "" : " merged=" + merged,
                                       json_text(*o, "headRefOid").substr(0, 12),
-                                      failed.empty() ? "none" : failed));
+                                      check_summary(*o)));
     }
     std::ranges::sort(rows);
     std::vector<std::string> out;
@@ -1031,12 +1055,30 @@ boost::asio::awaitable<std::string> EvidenceCollector::pr_states(const std::vect
 
 boost::asio::awaitable<std::uint64_t> EvidenceCollector::blob_hash(
     std::span<const std::string_view> paths, fs::path top, std::uint64_t hash) {
-    // What git says on failure is hashed as well, so nothing is dropped.
+    auto h = hash;
+    bool whole = true;
     for (const auto& command : hash_object_commands(paths)) {
         auto blobs = co_await shell_.run(command, top);
-        hash = fnv1a(blobs ? blobs->output : blobs.error(), hash);
+        if (!blobs || blobs->exit_code != 0 || blobs->truncated) {
+            whole = false;
+            break;
+        }
+        h = fnv1a(blobs->output, h);
     }
-    co_return hash;
+    if (whole) {
+        co_return h;
+    }
+    // One path git cannot hash (it went, or is no file) stops a whole batch: each path alone
+    // then, so an edit to the others still counts. What git says about a failure is hashed too.
+    h = hash;
+    for (const auto path : paths) {
+        const std::array one{path};
+        for (const auto& command : hash_object_commands(one)) {
+            auto blob = co_await shell_.run(command, top);
+            h = fnv1a(blob ? blob->output : blob.error(), fnv1a(path, h));
+        }
+    }
+    co_return h;
 }
 
 boost::asio::awaitable<Evidence>
@@ -1085,9 +1127,16 @@ EvidenceCollector::collect(std::string final_text, const CommandLog& log, std::s
     if (raw && raw->exit_code == 0) {
         const auto read = read_raw_diff(raw->output);
         ev.diff_hash = mix(read.hash, ev.diff_hash);
-        if (!read.unhashed.empty()) { // an edit that keeps the line count is progress too
+        if (!read.unhashed.empty() || !read.links.empty()) {
             top = co_await top_of(shell_, cwd_);
-            ev.diff_hash = co_await blob_hash(read.unhashed, *top, ev.diff_hash);
+        }
+        if (!read.unhashed.empty()) { // an edit that keeps the line count is progress too
+            ev.diff_hash = co_await blob_hash(read.unhashed, top.value_or(cwd_), ev.diff_hash);
+        }
+        for (const auto link : read.links) { // a retargeted link is progress, never followed
+            std::error_code ec;
+            const auto target = fs::read_symlink(top.value_or(cwd_) / link, ec);
+            ev.diff_hash = fnv1a(ec ? ec.message() : target.native(), fnv1a(link, ev.diff_hash));
         }
     }
     // -z: raw root-relative paths (no quoting of non-ASCII); a rename or copy is `XY to\0from\0`.
@@ -1138,7 +1187,7 @@ EvidenceCollector::collect(std::string final_text, const CommandLog& log, std::s
             for (const auto& f : fresh) {
                 ev.diff_hash = fnv1a(f, ev.diff_hash);
                 std::error_code ec;
-                const auto path = *top / f;
+                const auto path = top.value_or(cwd_) / f;
                 const auto status = fs::symlink_status(path, ec);
                 if (fs::is_symlink(status)) {
                     ev.diff_hash = fnv1a(fs::read_symlink(path, ec).native(), ev.diff_hash);
@@ -1146,7 +1195,7 @@ EvidenceCollector::collect(std::string final_text, const CommandLog& log, std::s
                     files.emplace_back(f);
                 }
             }
-            ev.diff_hash = co_await blob_hash(files, *top, ev.diff_hash);
+            ev.diff_hash = co_await blob_hash(files, top.value_or(cwd_), ev.diff_hash);
         }
     }
 

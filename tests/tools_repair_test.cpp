@@ -91,6 +91,30 @@ TEST_CASE("unrepairable args return the error with a corrected call", "[tools][r
     CHECK_FALSE(repair(r, "web_search", json::parse(R"({"queries":[]})")));
 }
 
+TEST_CASE("a corrected call keeps the valid optional fields that were sent", "[tools][repair]") {
+    const auto r = registry();
+    // A typo beside a valid offset: the retry still reads from line 40, not from the top.
+    auto typo = repair(r, "read", json::parse(R"({"path":"a.cpp","offset":40,"typo":1})"));
+    REQUIRE_FALSE(typo);
+    CHECK(typo.error().ends_with(R"(Try: read {"path":"a.cpp","offset":40})"));
+    // An optional sent invalid is left out, never offered back.
+    auto bad = repair(r, "read", json::parse(R"({"path":12,"offset":"x"})"));
+    REQUIRE_FALSE(bad);
+    CHECK(bad.error().ends_with(R"(Try: read {"path":"…"})"));
+}
+
+TEST_CASE("a corrected call shows a huge value cut, and never offers it back cut",
+          "[tools][repair]") {
+    const auto r = registry();
+    const std::string big(4UZ * 1024 * 1024, 'x');
+    auto rep = repair(r, "bash", json::object{{"command", big}, {"typo", 1}});
+    REQUIRE_FALSE(rep);
+    INFO(rep.error().substr(0, 600));
+    CHECK(rep.error().size() < 1024);
+    CHECK(rep.error().find(std::string(120, 'x') + "…") != std::string::npos);
+    CHECK(rep.error().ends_with(R"(Try: bash {"command":"…"})"));
+}
+
 TEST_CASE("tool names repair by alias, case and separators", "[tools][repair]") {
     const auto r = registry();
     for (const auto* n : {"Bash", "shell", "run_shell_command", "BASH"}) {

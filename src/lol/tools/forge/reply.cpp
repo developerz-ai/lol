@@ -269,10 +269,15 @@ asio::awaitable<ToolResult> pr_reply_action(const Args& args, Ctx& ctx) {
             }
             continue;
         }
-        // A re-run after a failure never posts the same answer twice.
-        const bool said = std::ranges::any_of(t.comments, [&o](const ThreadComment& c) {
+        // A re-run after a failure never posts the same answer twice; but only an answer that is
+        // still the last word counts: after a reviewer's follow-up, the same words are a new
+        // answer. Past the first page of comments only the newest one's author is known.
+        const auto same = [&o](const ThreadComment& c) {
             return c.ours && trim(c.body) == o.reply->body;
-        });
+        };
+        const bool whole = t.comments.size() >= t.comments_total;
+        const bool said = t.last_ours && (whole ? !t.comments.empty() && same(t.comments.back())
+                                                : std::ranges::any_of(t.comments, same));
         if (said) {
             o.said = Outcome::Said::already;
         } else {

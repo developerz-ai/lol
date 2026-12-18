@@ -31,7 +31,11 @@ option(LOL_SPLIT_DWARF "Debug info in .dwo files beside the objects (Debug)" OFF
 option(LOL_FULLY_STATIC "Fully static binary (musl/Alpine only)" OFF)
 option(LOL_PCH "Precompile heavy third-party headers (cmake/pch.cmake; measured, off by default)" OFF)
 set(LOL_SANITIZE "" CACHE STRING "Sanitizers, e.g. address,undefined or thread")
-set(LOL_VERSION_STRING "${lol_tag_version}-dev" CACHE STRING "Version baked into the binary (CI passes the tag)")
+set(LOL_VERSION_STRING "" CACHE STRING "Version baked into the binary; empty = <last tag>-dev (CI passes the tag)")
+if(LOL_VERSION_STRING STREQUAL "")
+  # Not cached: a reconfigure after fetching a newer tag picks it up.
+  set(LOL_VERSION_STRING "${lol_tag_version}-dev")
+endif()
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

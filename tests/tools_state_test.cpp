@@ -116,20 +116,52 @@ TEST_CASE("note_disk_changes: one reminder per changed path, said once", "[tools
     CHECK(gone[0].find(b.string() + " was deleted since you wrote it") != std::string::npos);
 }
 
-TEST_CASE("note_disk_changes: stat first, the bytes are hashed only when size or mtime moved",
+TEST_CASE("note_disk_changes: a file changed, then deleted, gets both reminders",
           "[tools][state]") {
     lol::test::TempDir dir;
     AgentState agent;
     const auto a = put(dir, "a.txt", "one\n");
     set_mtime(a, kLongAgo);
     agent.files.record(a, "one\n", FileOp::read);
-    // Same size, same mtime: stat says nothing moved, so nothing is read or said.
-    put(dir, "a.txt", "six\n");
-    set_mtime(a, kLongAgo);
+    put(dir, "a.txt", "two!\n");
+    set_mtime(a, kLongAgo + 10);
+    note_disk_changes(agent);
+    REQUIRE(agent.reminders->drain().size() == 1);
+    std::filesystem::remove(a);
+    note_disk_changes(agent);
+    const auto gone = agent.reminders->drain();
+    REQUIRE(gone.size() == 1);
+    CHECK(gone[0].find("was deleted since you read it") != std::string::npos);
     note_disk_changes(agent);
     CHECK(agent.reminders->empty());
-    // The mtime moves: now it is hashed and said.
+}
+
+TEST_CASE("note_disk_changes: stat first, the bytes are hashed only when the stamp moved",
+          "[tools][state]") {
+    lol::test::TempDir dir;
+    AgentState agent;
+    const auto a = put(dir, "a.txt", "one\n");
+    set_mtime(a, kLongAgo);
+    // Recorded with a hash the disk does not have, under the stamp the disk does have: stat says
+    // nothing moved, so the bytes are never read and nothing is said.
+    agent.files.record(a, hash_bytes("not what is on disk"), stamp_of(a), FileOp::read);
+    note_disk_changes(agent);
+    CHECK(agent.reminders->empty());
+    // The stamp moves (here the mtime): now it is hashed, and the difference is said.
     set_mtime(a, kLongAgo + 1);
+    note_disk_changes(agent);
+    CHECK(agent.reminders->drain().size() == 1);
+}
+
+TEST_CASE("a rewrite that keeps the size and puts the mtime back still moves the stamp",
+          "[tools][state]") {
+    lol::test::TempDir dir;
+    AgentState agent;
+    const auto a = put(dir, "a.txt", "one\n");
+    set_mtime(a, kLongAgo);
+    agent.files.record(a, "one\n", FileOp::read);
+    put(dir, "a.txt", "six\n"); // same size
+    set_mtime(a, kLongAgo);     // the old mtime: only ctime tells
     note_disk_changes(agent);
     CHECK(agent.reminders->drain().size() == 1);
 }

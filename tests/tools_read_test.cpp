@@ -193,6 +193,30 @@ TEST_CASE("read: the page grows with the model's window", "[tools][read]") {
     CHECK(has(wide.content, "continue with offset=2001")); // the line limit still holds
 }
 
+TEST_CASE("read: diff takes the path literally and leaves only whole snapshots", "[tools][read]") {
+    ToolHarness h;
+    const auto git = [&](const std::string& args) {
+        const auto command =
+            std::format("cd '{}' && git {} >/dev/null 2>&1", h.dir.path().string(), args);
+        REQUIRE(std::system(command.c_str()) == 0); // NOLINT(concurrency-mt-unsafe)
+    };
+    git("init -q -b main");
+    git("-c user.email=t@t -c user.name=t commit -q --allow-empty -m base");
+    put(h.dir, "[id].tsx", "bracket\n");
+    put(h.dir, "i.tsx", "plain\n"); // what `[id].tsx` matches as a glob pathspec
+    git("add -A");
+    git("-c user.email=t@t -c user.name=t commit -q -m change");
+    h.repo_root = h.dir.path();
+    const auto hunks =
+        h.call(lol::tools::read_tool(), {{"diff", "HEAD~1..HEAD"}, {"path", "[id].tsx"}});
+    REQUIRE_FALSE(hunks.is_error);
+    CHECK(has(hunks.content, "+bracket"));
+    CHECK_FALSE(has(hunks.content, "+plain"));
+    for (const auto& e : std::filesystem::directory_iterator(h.dir / "tmp/lol/diff")) {
+        CHECK(e.path().extension() == ".diff"); // no half-written `<name>.<pid>` left
+    }
+}
+
 TEST_CASE("read: diff lists a range's files by churn, then pages one file's hunks",
           "[tools][read]") {
     ToolHarness h;

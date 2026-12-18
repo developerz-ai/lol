@@ -472,6 +472,33 @@ Decision decide(const PrFacts& f, TimePoint now) {
                                     "approval or a timer: {}. Say so in the report",
                                     f.checks.size() - waiting.size(),
                                     join_names(waiting));
+    if (!rule.empty() && f.required_checks) {
+        std::vector<std::string_view> missing;
+        for (const auto& name : *f.required_checks) {
+            const bool passed = std::ranges::any_of(f.checks, [&](const Check& c) {
+                return c.name == name &&
+                       (c.state == CheckState::success || c.state == CheckState::skipped);
+            });
+            if (!passed) {
+                missing.emplace_back(name);
+            }
+        }
+        if (!missing.empty()) {
+            std::string names;
+            for (const auto name : missing) {
+                names += names.empty() ? "" : ", ";
+                names += name;
+            }
+            if (head_since && now - *head_since > kNoChecksStall) {
+                return {.verdict = Verdict::stalled,
+                        .reason = std::format(
+                            "required check(s) never reported on this head for 15 min: {}", names)};
+            }
+            return {.verdict = Verdict::pending,
+                    .reason =
+                        std::format("required check(s) not reported on this head yet: {}", names)};
+        }
+    }
     if (!rule.empty()) {
         reason +=
             std::format(". GitHub still holds {} against it: pr_write merge merges past it as "

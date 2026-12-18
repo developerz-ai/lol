@@ -576,6 +576,12 @@ TEST_CASE("heavy: the program after launchers and read-only commands decides", "
              {.command = "npm run typecheck", .want = Weight::heavy},
              {.command = "bun run dev", .want = Weight::light},
              {.command = "ctest --test-dir build -R walk", .want = Weight::small},
+             // whole suites: a directory, a preset or an exclusion selects no single test
+             {.command = "ctest --test-dir build", .want = Weight::heavy},
+             {.command = "ctest --preset debug", .want = Weight::heavy},
+             {.command = "ctest -E flaky", .want = Weight::heavy},
+             {.command = "ctest --test-dir build -j 8 -E flaky", .want = Weight::heavy},
+             {.command = "pytest -n 4 tests/test_api.py", .want = Weight::small},
              {.command = "bin/test -R grep", .want = Weight::small},
              {.command = "./scripts/build.sh", .want = Weight::heavy},
              {.command = "cmake --build build", .want = Weight::heavy},

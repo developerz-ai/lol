@@ -323,3 +323,13 @@ TEST_CASE("run: a server that restarts every round holds the run for a while onl
     CHECK(drive_rig(rig, "go").status == RunResult::Status::met);
     CHECK(asked == 8); // six waits, then the ladder's turn, then the verdict
 }
+
+TEST_CASE("watchdog: two items proved by one verdict count as two, each with half the time",
+          "[agent][run]") {
+    const auto t0 = std::chrono::steady_clock::time_point{};
+    Watchdog dog({.at = t0, .spent = 0});
+    dog.close({.at = t0 + 20s, .spent = 2}, 2);
+    CHECK(dog.closed() == 2); // the median exists: a third item is watched from now on
+    CHECK_FALSE(dog.overdue({.at = t0 + 49s, .spent = 2}));
+    CHECK(dog.overdue({.at = t0 + 51s, .spent = 2}).value_or("").contains("3x the median"));
+}

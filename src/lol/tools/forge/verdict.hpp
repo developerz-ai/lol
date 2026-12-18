@@ -76,6 +76,10 @@ struct PrFacts {
     std::vector<std::string> changed; // the paths it changes; empty when not all were read
     std::string
         files_cursor; // non-empty: `changed` holds a first page; fetch_status pages the rest
+    // The check names the base branch requires (branch protection and rulesets). Read only when
+    // the rest is green and GitHub still blocks the merge: a required check that never registered
+    // on this head is absent from `checks`, and must not read as passed. nullopt: not read.
+    std::optional<std::vector<std::string>> required_checks;
 };
 
 struct Decision {

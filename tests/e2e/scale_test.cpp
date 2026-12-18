@@ -195,7 +195,9 @@ private:
         return {};
     }
 
-    // Proves each PR whose gate row it sees; met once every PR is proved, now or earlier.
+    // Proves each PR whose gate passed and whose forge merge was confirmed (pr_write's `PR #n
+    // merged` read back from the forge); met once every PR is proved, now or earlier. A refused
+    // merge, landed by hand, proves nothing.
     HttpResponse judge(std::string_view body) {
         ++judged_;
         last_judge_ = std::string{body};
@@ -206,7 +208,8 @@ private:
             if (earlier) {
                 kept_proofs_.push_back(pr);
             }
-            if (const int call = call_number(body, std::format("PR-GATE-{}", pr)); call > 0) {
+            const int call = call_number(body, std::format("PR-GATE-{}", pr));
+            if (call > 0 && body.contains(std::format("PR #{} merged", pr))) {
                 proved += std::format(
                     R"({}{{"item":{},"call":{}}})", proved.empty() ? "" : ",", pr, call);
             } else if (!earlier) {
@@ -249,7 +252,7 @@ TEST_CASE("e2e: a program of three 100k-line PRs through compactions reaches met
     REQUIRE(repo->git({"commit", "-qm", "the codemod"}));
     REQUIRE(repo->git({"remote", "add", "origin", "https://github.com/acme/widget.git"}));
     LolWorld world{(*provider)->base_url()};
-    (void)with_fake_gh(world);
+    const auto gh_log = with_fake_gh(world);
 
     const auto ran = world.run(repo->root(),
                                {"-p", "--json", "ship the codemod as three PRs"},
@@ -273,6 +276,22 @@ TEST_CASE("e2e: a program of three 100k-line PRs through compactions reaches met
     CHECK(std::ranges::count(seen.kept_proofs, 1) >= 1);
     CHECK(std::ranges::count(seen.kept_proofs, 2) >= 1);
     CHECK(seen.last_judge.contains("Proved earlier in this run"));
+
+    // Each PR was merged by the forge, not only landed locally.
+    std::ifstream gh(gh_log);
+    std::vector<std::string> merges;
+    for (std::string line; std::getline(gh, line);) {
+        if (line.starts_with("pr merge ")) {
+            merges.push_back(line);
+        }
+    }
+    for (int pr = 1; pr <= kPrs; ++pr) {
+        INFO("PR " << pr);
+        const auto number = std::format("pr merge {}", pr);
+        CHECK(std::ranges::any_of(merges, [&](const std::string& m) {
+            return m == number || m.starts_with(number + " ");
+        }));
+    }
 
     // Each PR is ~100k changed lines, all of them on main now.
     for (int pr = 1; pr <= kPrs; ++pr) {

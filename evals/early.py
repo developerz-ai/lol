@@ -316,14 +316,20 @@ def main() -> int:
     args = p.parse_args()
     if not os.environ.get("OPENROUTER_API_KEY"):
         sys.exit("early: OPENROUTER_API_KEY is not set")
-    if args.budget is not None:
-        try:
-            args.max_cost = harness.budget.check(args.budget, args.max_cost)
-        except harness.budget.BudgetError as e:
-            sys.exit(f"early: {e}")
-        print(f"early: budget {args.budget}: this run may spend ${args.max_cost:.4f}", flush=True)
-    elif args.max_cost is None:
+    if args.budget is None and args.max_cost is None:
         sys.exit("early: --max-cost or --budget is required: a paid run is capped before it starts")
+    try:
+        with harness.budget.hold() if args.budget is not None else contextlib.nullcontext():
+            return budgeted(args)
+    except harness.budget.BudgetError as e:
+        sys.exit(f"early: {e}")
+
+
+def budgeted(args) -> int:
+    """main past its arguments, with the ledger held when the run spends from a pool."""
+    if args.budget is not None:
+        args.max_cost = harness.budget.check(args.budget, args.max_cost)
+        print(f"early: budget {args.budget}: this run may spend ${args.max_cost:.4f}", flush=True)
     args.lol = str(Path(args.lol).resolve())
     args.engine = shutil.which("docker") or shutil.which("podman")
     args.user = identity(args.engine) if args.engine else []

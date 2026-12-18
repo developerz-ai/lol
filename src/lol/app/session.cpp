@@ -314,7 +314,8 @@ constexpr std::size_t kLoosenedShown = 40;
 // The section the report gets, empty when the run loosened nothing. What was already there is
 // matched by file, kind and text, since its line may have moved.
 std::string loosened_section(const std::vector<guards::Loosening>& before,
-                             const std::vector<guards::Loosening>& after) {
+                             const std::vector<guards::Loosening>& after,
+                             std::string_view record) {
     const auto key = [](const guards::Loosening& l) {
         return l.file + '\0' + l.what + '\0' + l.text;
     };
@@ -336,8 +337,10 @@ std::string loosened_section(const std::vector<guards::Loosening>& before,
         }
     }
     if (found > kLoosenedShown) {
-        out +=
-            std::format("\n- … and {} more: git diff -U0 shows every one", found - kLoosenedShown);
+        out += std::format("\n- … and {} more: `git diff -U0 {}` and the untracked files show "
+                           "every one",
+                           found - kLoosenedShown,
+                           record.substr(0, 12));
     }
     return out.empty() ? out : "\n\nGate loosened by this run:" + out;
 }
@@ -566,9 +569,23 @@ std::expected<void, Error> Session::open_config() {
         if (repo_root_.empty()) {
             return std::unexpected(setup_error("-w needs a git repository", "cd into the repo"));
         }
+        // Held for the session: a maintenance prune in another lol never moves it while it
+        // works here. A prune that moved it before the hold took makes it be made again.
         auto wt = ensure_worktree(repo_root_, launch_.run.worktree, within(kCommandTimeout));
+        for (int again = 0; wt && !worktree_hold_ && again < 2; ++again) {
+            worktree_hold_ = hold_live(wt->path);
+            if (!worktree_hold_) {
+                wt = ensure_worktree(repo_root_, launch_.run.worktree, within(kCommandTimeout));
+            }
+        }
         if (!wt) {
             return std::unexpected(std::move(wt.error()));
+        }
+        if (!worktree_hold_) {
+            return std::unexpected(
+                setup_error(std::format("{} kept being moved away: is another lol pruning it?",
+                                        wt->path.string()),
+                            "start lol -w again"));
         }
         cwd_ = wt->path;
         repo_root_ = wt->path;
@@ -2273,7 +2290,8 @@ Outcome Session::run(Work work) {
     // Last: a lol that dies while git answers must not leave a finished run to be done again.
     if (recorded && before.loosened && !closing) {
         const auto now = block_on(loosened_since(*shell_, cwd_, before.commit));
-        if (const auto section = now ? loosened_section(*before.loosened, *now) : std::string{};
+        if (const auto section =
+                now ? loosened_section(*before.loosened, *now, before.commit) : std::string{};
             !section.empty()) {
             out.report += section;
             fanout_.on_text("main", section);

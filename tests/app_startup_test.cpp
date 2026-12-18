@@ -255,16 +255,48 @@ TEST_CASE("app: exit stops maintenance without waiting for its VACUUM, and gives
     CHECK(next.claim().value());
 }
 
+namespace {
+
+// A test's io thread, stopped and joined on every way out (a failed REQUIRE included) before
+// anything declared ahead of it goes: declare the client first.
+struct IoThread {
+    boost::asio::io_context io;
+    boost::asio::executor_work_guard<boost::asio::io_context::executor_type> work{
+        boost::asio::make_work_guard(io)};
+    std::jthread runner{[this] { io.run(); }};
+
+    IoThread() = default;
+    IoThread(const IoThread&) = delete;
+    IoThread& operator=(const IoThread&) = delete;
+    IoThread(IoThread&&) = delete;
+    IoThread& operator=(IoThread&&) = delete;
+
+    // Lets the context run out of work, and waits for it: what is left on it shows as a hang.
+    void drain() {
+        work.reset();
+        runner.join();
+    }
+
+    ~IoThread() {
+        work.reset();
+        io.stop();
+        if (runner.joinable()) {
+            runner.join();
+        }
+    }
+};
+
+} // namespace
+
 TEST_CASE("app: a pre-warm pools a connection that the first request reuses",
           "[app][net][concurrency]") {
     const lol::test::net::FakeServer server([](const lol::test::net::Received&) {
         return lol::test::net::Script{
             lol::test::net::Send{lol::test::net::http_response(200, "ok", {})}};
     });
-    boost::asio::io_context io;
-    auto work = boost::asio::make_work_guard(io);
-    std::jthread runner([&io] { io.run(); });
-    lol::net::HttpsClient client;
+    lol::net::HttpsClient client; // outlives the io thread below
+    IoThread thread;
+    auto& io = thread.io;
     {
         const lol::app::Prewarm warm(client, io, server.url());
         const auto give_up = std::chrono::steady_clock::now() + 5s;
@@ -279,8 +311,6 @@ TEST_CASE("app: a pre-warm pools a connection that the first request reuses",
     REQUIRE(answer.get().has_value());
     CHECK(client.stats().connects == 1);
     CHECK(client.stats().reused == 1);
-    work.reset();
-    io.stop();
 }
 
 TEST_CASE("app: ending the run cancels a pre-warm still in flight", "[app][net][concurrency]") {
@@ -288,9 +318,8 @@ TEST_CASE("app: ending the run cancels a pre-warm still in flight", "[app][net][
     dns.hold("slow.test");
     lol::net::ClientOptions options{.resolver = dns.resolver(), .connect_timeout = 30s};
     lol::net::HttpsClient client(options);
-    boost::asio::io_context io;
-    auto work = boost::asio::make_work_guard(io);
-    std::jthread runner([&io] { io.run(); });
+    IoThread thread;
+    auto& io = thread.io;
     {
         lol::app::Prewarm warm(client, io, "https://slow.test/");
         dns.wait_for_calls("slow.test", 1); // in its lookup, which never answers
@@ -305,8 +334,7 @@ TEST_CASE("app: ending the run cancels a pre-warm still in flight", "[app][net][
     }
     CHECK(client.stats().connects == 0);
     // Nothing is left on the io_context: it runs out once the guard goes.
-    work.reset();
-    runner.join();
+    thread.drain();
     // The analyzer loses the resolver std::function moved into the client and calls it leaked;
     // LSan runs this test in the gate (detect_leaks=1) and finds nothing.
 } // NOLINT(clang-analyzer-cplusplus.NewDeleteLeaks)

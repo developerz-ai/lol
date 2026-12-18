@@ -116,6 +116,9 @@ void DiffScanner::feed(std::string_view chunk) {
             return;
         }
         chunk.remove_prefix(eol + 1);
+        if (dropping_ && !in_header_ && partial_.starts_with('+')) {
+            unscanned(); // what it adds past its first MiB is not seen: said, not hidden
+        }
         line(partial_);
         partial_.clear();
         dropping_ = false;
@@ -165,6 +168,19 @@ void DiffScanner::line(std::string_view text) {
     }
 }
 
+void DiffScanner::unscanned() {
+    // `diff --git a/x b/x`: the new side's name.
+    const auto at = header_.find(" b/");
+    const auto name = at == std::string::npos
+                          ? std::string_view{}
+                          : std::string_view{header_}.substr(at + 3, header_.find('\n') - at - 3);
+    out_.push_back({.file = std::string{name},
+                    .line = new_line_,
+                    .what = std::format("not scanned past its first {} MiB: a line that long",
+                                        kLineMax >> 20U),
+                    .text = {}});
+}
+
 void DiffScanner::flush() {
     if (body_.empty()) {
         return;
@@ -181,6 +197,9 @@ void DiffScanner::flush() {
 
 std::vector<guards::Loosening> DiffScanner::finish() {
     if (!partial_.empty()) {
+        if (dropping_ && !in_header_ && partial_.starts_with('+')) {
+            unscanned();
+        }
         line(partial_);
         partial_.clear();
     }

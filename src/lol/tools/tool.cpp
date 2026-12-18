@@ -497,7 +497,9 @@ bool fits(const json::value& v, std::string_view type) {
 json::value placeholder(const json::object& schema);
 
 // The smallest valid call: every required field, from what was sent when it fits (a stray key
-// whose value fits a missing field is taken as that field: `file` → `path`), else a placeholder.
+// whose value fits a missing field is taken as that field: `file` → `path`), else a placeholder;
+// then every optional field that was sent valid (the PR a merge names), so the retry still means
+// what the call meant.
 json::object example_of(const json::object& schema, const json::object& sent) {
     json::object out;
     const auto* props = schema.if_contains("properties");
@@ -534,7 +536,53 @@ json::object example_of(const json::object& schema, const json::object& sent) {
         }
         out[name] = placeholder(sub);
     }
+    for (const auto& [k, v] : sent) {
+        if (const auto* field = declared.if_contains(k);
+            field != nullptr && !out.contains(k) && check(v, *field, std::string(k))) {
+            out[k] = v;
+        }
+    }
     return out;
+}
+
+// What was sent, small enough to show: strings past kShownString bytes cut (on a character
+// boundary, then …; `elide`: replaced by "…" whole, so a suggested call never carries a cut value
+// as if it were the real one), arrays past kShownItems items cut. Built without copying what is
+// cut, so a call with megabytes of content costs a preview, not a copy.
+json::value preview(const json::value& v, bool elide, int depth = 0) {
+    constexpr std::size_t kShownString = 120;
+    constexpr std::size_t kShownItems = 8;
+    constexpr int kDeepest = 8;
+    if (v.is_string()) {
+        const std::string_view s = v.get_string();
+        if (s.size() <= kShownString) {
+            return v;
+        }
+        return elide ? json::value("…")
+                     : json::value(std::string(utf8_prefix(s, kShownString)) + "…");
+    }
+    if (depth >= kDeepest && (v.is_array() || v.is_object())) {
+        return "…";
+    }
+    if (v.is_array()) {
+        json::array out;
+        for (const auto& item : v.get_array()) {
+            if (out.size() == kShownItems) {
+                out.emplace_back("…");
+                break;
+            }
+            out.push_back(preview(item, elide, depth + 1));
+        }
+        return out;
+    }
+    if (v.is_object()) {
+        json::object out;
+        for (const auto& [k, item] : v.get_object()) {
+            out[k] = preview(item, elide, depth + 1);
+        }
+        return out;
+    }
+    return v;
 }
 
 json::value placeholder(const json::object& schema) {
@@ -564,12 +612,13 @@ json::value placeholder(const json::object& schema) {
 // "<tool>: <why>; you sent <args>. Try: <tool> <a valid call>": the fix, not the schema.
 std::string corrected(const Tool& t, std::string_view why, const json::value& sent) {
     constexpr std::size_t kShownArgs = 300;
-    auto shown = json::serialize(sent);
+    auto shown = json::serialize(preview(sent, false));
     if (shown.size() > kShownArgs) {
         shown = std::string(utf8_prefix(shown, kShownArgs)) + "…";
     }
+    const auto elided = preview(sent, true);
     const auto example =
-        example_of(t.schema, sent.is_object() ? sent.get_object() : json::object{});
+        example_of(t.schema, elided.is_object() ? elided.get_object() : json::object{});
     return std::format(
         "{}: {}; you sent {}. Try: {} {}", t.name, why, shown, t.name, json::serialize(example));
 }

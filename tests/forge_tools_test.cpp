@@ -529,12 +529,25 @@ TEST_CASE("pr_write merge reports the forge's refusal with the current verdict",
 
 namespace {
 
+// What main requires: a ruleset's required check and a classic protection's, both passed by
+// status_green.json's checks unless `extra` names one it lacks.
+void require_checks(lol::test::FakeGhRunner& gh, std::string_view extra = {}) {
+    gh.on_json(
+        {"api", "repos/{owner}/{repo}/rules/branches/main"},
+        std::format(R"([{{"type":"pull_request"}},{{"type":"required_status_checks",)"
+                    R"("parameters":{{"required_status_checks":[{{"context":"build"}}{}]}}}}])",
+                    extra.empty() ? std::string() : std::format(R"(,{{"context":"{}"}})", extra)));
+    gh.on_json({"api", "repos/{owner}/{repo}/branches/main"},
+               R"({"name":"main","protection":{"required_status_checks":{"contexts":["test"]}}})");
+}
+
 // A green PR whose merge GitHub refuses for a rule (a required review), merged with this
 // permission; `fresh` is the status read after the refusal.
 struct RuleMerge {
     ForgeHarness f;
 
     explicit RuleMerge(std::string_view permission, const std::string& fresh = {}) {
+        require_checks(f.gh);
         const auto blocked = green_with("reviewDecision", "REVIEW_REQUIRED");
         f.gh.on_json({"api", "graphql", "number=12"}, blocked);
         f.gh.on_json({"api", "graphql", "number=12"}, fresh.empty() ? blocked : fresh);
@@ -577,6 +590,31 @@ TEST_CASE("pr_write merge goes past a branch rule as an admin, and only then", "
               "(REVIEW_REQUIRED) against a green head (the gh login is WRITE, "
               "not ADMIN)"));
     CHECK(writer.f.gh.count("--admin") == 0);
+}
+
+TEST_CASE("pr_write merge never takes a missing required check for a rule to go past",
+          "[tools][forge]") {
+    // GitHub blocks the head because the required "deploy" never registered on it.
+    ForgeHarness f;
+    require_checks(f.gh, "deploy");
+    f.gh.on_json({"api", "graphql", "number=12"}, green_with("mergeStateStatus", "BLOCKED"));
+    f.gh.on({"--admin"}, {.exit_code = 0, .out = "", .err = {}});
+    const auto r = f.h.call(forge::pr_write_tool(), {{"action", "merge"}, {"pr", 12}});
+    INFO(r.content);
+    CHECK(r.is_error);
+    CHECK(has(r.content, "required check(s) not reported on this head yet: deploy"));
+    CHECK(f.gh.count("pr merge 12") == 0);
+    CHECK(f.gh.count("--admin") == 0);
+
+    // Requirements that cannot be read: no verdict, so no merge either.
+    ForgeHarness g;
+    g.gh.on({"api", "repos/{owner}/{repo}/rules/branches/main"},
+            {.exit_code = 1, .out = "", .err = "HTTP 502: Bad Gateway"});
+    g.gh.on_json({"api", "graphql", "number=12"}, green_with("mergeStateStatus", "BLOCKED"));
+    const auto unread = g.h.call(forge::pr_write_tool(), {{"action", "merge"}, {"pr", 12}});
+    CHECK(unread.is_error);
+    CHECK(has(unread.content, "the required checks could not be read"));
+    CHECK(g.gh.count("pr merge 12") == 0);
 }
 
 TEST_CASE("pr_write merge never goes past a rule once the fresh status is not green",
@@ -644,8 +682,9 @@ namespace {
 struct ThreadSpec {
     std::string id;
     bool resolved = false;
-    bool last_ours = false; // our reply is the newest comment
-    bool bot = false;       // a review bot opened it
+    bool last_ours = false;   // our reply is the newest comment
+    bool bot = false;         // a review bot opened it
+    bool followed_up = false; // our "on it", then the reviewer again: the last word is theirs
 };
 
 // One reviewThreads page holding these threads, each opened by a reviewer's comment; a thread whose
@@ -658,11 +697,17 @@ std::string threads_of(const std::vector<ThreadSpec>& specs) {
              {{"__typename", t.bot ? "Bot" : "User"}, {"login", t.bot ? "rev[bot]" : "ann"}}},
             {"viewerDidAuthor", false},
             {"body", "please fix " + t.id}}};
-        if (t.last_ours) {
+        if (t.last_ours || t.followed_up) {
             comments.push_back(
                 boost::json::object{{"author", {{"__typename", "User"}, {"login", "me"}}},
                                     {"viewerDidAuthor", true},
                                     {"body", "on it"}});
+        }
+        if (t.followed_up) {
+            comments.push_back(
+                boost::json::object{{"author", {{"__typename", "User"}, {"login", "ann"}}},
+                                    {"viewerDidAuthor", false},
+                                    {"body", "still broken"}});
         }
         nodes.push_back(boost::json::object{
             {"id", t.id},
@@ -821,6 +866,20 @@ TEST_CASE("pr_write reply re-run does not post an answer twice", "[tools][forge]
     CHECK_FALSE(r.is_error);
     CHECK(has(r.content, "PRRT_1 (src/a.cpp:3): already replied, resolved"));
     CHECK(f.gh.count("addPullRequestReviewThreadReply") == 0);
+}
+
+TEST_CASE("pr_write reply answers a follow-up even with the words it used before",
+          "[tools][forge]") {
+    // Our "on it", then the reviewer wrote again: the same words are a new answer, posted.
+    ForgeHarness f;
+    f.gh.on_json({"reviewThreads"}, threads_of({{.id = "PRRT_1", .followed_up = true}}));
+    f.gh.on_json({"addPullRequestReviewThreadReply"}, batch_ok('r', 1));
+    f.gh.on_json({"resolveReviewThread"}, batch_ok('s', 1));
+    const auto r = reply_call(f, replies_for({"PRRT_1"}, "on it"));
+    INFO(r.content);
+    CHECK_FALSE(r.is_error);
+    CHECK(has(r.content, "PRRT_1 (src/a.cpp:3): replied, resolved"));
+    CHECK(f.gh.count("addPullRequestReviewThreadReply") == 1);
 }
 
 TEST_CASE("pr_write reply reports a resolve that GitHub did not confirm", "[tools][forge]") {
@@ -1505,6 +1564,7 @@ TEST_CASE("pr threads reads the whole conversation, page by page, and says who h
 TEST_CASE("pr status reads the repository and the login's role once per session",
           "[tools][forge]") {
     ForgeHarness f;
+    require_checks(f.gh);
     f.gh.on_json({"api", "graphql", "number=12"}, green_with("reviewDecision", "REVIEW_REQUIRED"));
     f.gh.on_json({"viewerPermission"},
                  R"({"data":{"repository":{"nameWithOwner":"o/r","defaultBranchRef":)"
@@ -1701,8 +1761,9 @@ TEST_CASE("pr threads pages a long list and sums it up by file first", "[tools][
     f.gh.on_json({"reviewThreads"}, threads_on_files(120, 3));
     const auto first = f.h.call(forge::pr_tool(), {{"action", "threads"}, {"pr", 12}}).content;
     CHECK(has(first,
-              "120 unresolved of 120 threads; showing 1-50; next: pr {action: \"threads\", "
-              "pr: 12, offset: 50}"));
+              "120 unresolved of 120 threads; showing 1-50; next: once these are answered and "
+              "resolved, pr {action: \"threads\", pr: 12} again (resolved ones drop out); to "
+              "read ahead first: pr {action: \"threads\", pr: 12, offset: 50}"));
     CHECK(has(first, "by file: src/f0.cpp 40, src/f1.cpp 40, src/f2.cpp 40"));
     CHECK(has(first, "thread PRRT_49 ·"));
     CHECK_FALSE(has(first, "thread PRRT_50 ·"));

@@ -34,6 +34,7 @@ struct PrEntry {
     std::string state{};    // open | merged | closed
     std::string gate_cmd{}; // the gate that last ran on its head, and its exit
     int gate_exit = -1;     // -1 = no gate seen
+    std::string gate_sha{}; // the head the gate ran on; another head makes it stale
     std::string ci{};       // the `pr` verdict: green | pending | failing | threads | …
     int review_round = 0;   // how many review rounds it went through
     std::string merged_at{};
@@ -44,6 +45,7 @@ struct PrEntry {
 };
 
 // One line: `#12 merged base=main head=abc1234 gate="bin/check"→0 ci=green round=2 merged=…
+// …`; a gate that ran on another head than the current one says `(stale: ran on <sha>)`.
 // deps=#13,#14 reviews=1 (open 0 @abc1234)`. Used by compaction pins, the hand-over, the judge.
 [[nodiscard]] std::string ledger_line(const PrEntry& entry);
 

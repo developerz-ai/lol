@@ -12,7 +12,14 @@ import { Git } from './lib/git';
 import { includers, isTooling, moduleOf } from './lib/includes';
 import { LLVM_MAJOR, llvmTool } from './lib/llvm';
 import { Steps } from './lib/log';
-import { parseShard, shardOf, targetsFor, tidyScope, tidyScopeKind } from './lib/scope';
+import {
+  parseShard,
+  shardOf,
+  targetsFor,
+  tidyScope,
+  tidyScopeKind,
+  withEntryPoints,
+} from './lib/scope';
 import { shardCount, splitCtest, UNIT_BINARY } from './lib/shards';
 import { jobs, needCxx, needTools, needVcpkg } from './lib/toolchain';
 
@@ -275,21 +282,18 @@ export async function scoped(c: Ctx, paths: readonly string[]): Promise<number> 
     const cxx = await needCxx(c.run, SCRIPT, c.env);
     await c.steps.markCcache();
     await configure(c.steps, c.root, 'debug', cxx);
-    // Only what is graded: the module tests live in lol_tests; prompts/skills run every fast test.
-    await build(
-      c.steps,
-      c.root,
-      'debug',
-      targetsFor(embedded ? ['-LE', 'slow|e2e'] : ['-L'], false) ?? [],
+    const reached = includers(cpp, await c.git.sources()).filter(
+      (f) => f !== 'src/boost_impl.cpp' && f.endsWith('.cpp'),
     );
+    // Only what is graded: the module tests live in lol_tests; prompts/skills run every fast test;
+    // an entry point the change reaches (src/main.cpp) links its executable.
+    const targets = targetsFor(embedded ? ['-LE', 'slow|e2e'] : ['-L'], false) ?? [];
+    await build(c.steps, c.root, 'debug', withEntryPoints(targets, reached));
     const built = compiledFiles(c.root, 'debug');
     if (built.size === 0)
       throw refuse(
         `${SCRIPT}: no build/debug/compile_commands.json, so nothing can be linted: reconfigure the debug preset`,
       );
-    const reached = includers(cpp, await c.git.sources()).filter(
-      (f) => f !== 'src/boost_impl.cpp' && f.endsWith('.cpp'),
-    );
     // A translation unit the debug build should compile but does not list is a broken compile
     // database, not "nothing to lint". Only the sanitizer canaries are absent by design.
     const absent = reached.filter((f) => !built.has(f) && !f.startsWith('tests/canary/'));
