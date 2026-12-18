@@ -34,10 +34,14 @@ Depends on: every earlier slice merged, M7 (slice 15) committed, and main green 
    - M7 results committed. lol is at least level with Claude Code on the 20 tasks, and the big-task track passes.
    - `00-thesis.md` § Limits holds only what v1 knowingly ships with. Each item is a deliberate choice or carries a number.
    - No "planned (plan 2026/12/18/101)" marker is left in `docs/idea/`.
-   - A fresh box runs `curl … | sh && lol init && lol -p …` and `lol update` from v0.1.3 to v1.0.0.
+   - A release candidate, `v1.0.0-rc.1`, is tagged and published as a prerelease. On a fresh box:
+     - `curl … | sh && lol init && lol -p …` works.
+     - `lol update --pre` takes v0.1.3 to the rc.
+     - The rc runs the upgrade test against that box's real `lol.db`.
 7. **Cut it.**
    - Run the `release` skill: tag `v1.0.0` from green main, watch `release.yml`, verify the assets, the signature and `install.sh`.
    - Update the site changelog.
+   - After publication, on a fresh box, `lol update` (without `--pre`) takes v0.1.3 to 1.0.0.
    - Update the status line in `CLAUDE.md`, `README.md` and `docs/idea/README.md`.
 
 ## Done when

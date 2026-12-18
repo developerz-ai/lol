@@ -1,6 +1,6 @@
 # 01 — spec first
 
-Depends on: none. Owns `docs/idea/**`, `docs/README.md`.
+Depends on: none. Owns `docs/idea/**`, `docs/README.md`, and `markers.yml` (new; later slices delete only their own entries).
 
 ## Drift: spec follows code
 - `01-cli.md:11`: with one candidate, `-r` opens it directly; `-p -r` with several exits 2 and lists them (code: `app/session.cpp:830-847`).
@@ -48,4 +48,7 @@ Add a marker for every behaviour that slices 02–08 build. Each marker sits on 
 ## Done when
 - `bin/check docs/idea` exits 79 or 0.
 - `bun test scripts/lib/guide.test.ts` passes.
-- `rg -c "planned \(plan 2026/12/18/101\)" docs/idea` equals the number of items built in slices 02–08.
+- `markers.yml` in this plan's directory is the single checklist: one entry per planned item of slices 02–17 (id, slice, spec `file:line`).
+  - `rg -n "planned \(plan 2026/12/18/101\)" docs/idea` finds one marker at each listed location, and none elsewhere.
+  - The coordinator checks the list item by item and does not compare counts per file.
+  - Each slice deletes its own entries as it flips its markers, so an empty `markers.yml` means wave E's check passes.

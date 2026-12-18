@@ -20,7 +20,7 @@ Depends on: 01. Owns:
    - `cache_key` = session id + agent name (`agent/loop.cpp:742`; spec `15:34`).
 3. **Reasoning.**
    - Set `Request::reasoning` from the catalog's `reasoning` flag (`provider/catalog.cpp:125,340`). Effort per role: high for judge, plan and review; medium for others.
-   - Gate: `evals/tool_selection.py` and `evals/early.py` A/B on glm-5.1, cap $8. Ship if the score is ≥ and the cost is ≤ 1.3×. Otherwise revert and leave the spec saying "not requested".
+   - Gate: `evals/tool_selection.py` and `evals/early.py` A/B on glm-5.1, from the plan's eval budget (overview § Preflight: $5 for this slice). Ship if the score is ≥ and the cost is ≤ 1.3×. Otherwise revert and leave the spec saying "not requested".
 4. **Judge clamp.** `judge.cpp:763` uses `reply_room(limits, 8192)`, as the compactor does.
 5. **Plan role.** `subagents.cpp:443-446` denies `pr_write` and writes outside `docs/plans/**` for `plan` (spec `05:27`).
 6. **Naming.** Read-only agents are named from their brief's first noun phrase or the `topic` argument, e.g. `explore:auth` (`subagents.cpp:250-271`; spec `05:16`).

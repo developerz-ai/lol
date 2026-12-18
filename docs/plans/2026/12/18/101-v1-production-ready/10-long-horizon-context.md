@@ -1,6 +1,6 @@
 # 10 — compaction and memory over days (wave C)
 
-Depends on: wave B merged. Owns:
+Depends on: wave B merged. Steps 3 (ledger lines) and 7 (hand-over per merge) also wait for slice 09's ledger: land steps 1, 2, 4, 5 and 6 first if 09 is not in yet. Owns:
 - `src/lol/agent/{compact,loop}.*`
 - `src/lol/tools/todo_list.*`
 - `src/lol/app/plan_handover.*`
@@ -31,4 +31,5 @@ Depends on: wave B merged. Owns:
 
 ## Done when
 - The tests above pass.
-- `tests/e2e/soak_test.cpp` (slice 14) shows no run failed by compaction.
+- This slice's own 300-compaction test passes.
+- The overview's wave C integration gate (the soak and the scale e2e) is not this slice's gate.

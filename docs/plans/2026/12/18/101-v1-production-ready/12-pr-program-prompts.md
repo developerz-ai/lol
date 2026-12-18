@@ -22,7 +22,7 @@ Depends on: wave B merged. Owns:
 5. **lol writes `status.yml` itself.**
    - `app/plan_status.cpp` updates the mechanical fields on each PR event and judge round: slice status from the todo, PR numbers, evidence commands.
    - The model writes only the prose fields.
-6. **Eval gate.** Before and after, run `evals/early.py` plus the lazy tasks. Prompt changes ship only if scores are no lower (memory: lazy path, big tasks).
+6. **Eval gate.** Before and after, run `evals/early.py` plus the lazy tasks, $5 from the plan's eval budget. Prompt changes ship only if scores are no lower (memory: lazy path, big tasks).
 
 ## Tests
 - `ctest -R plan_status`. `bun test scripts` covers any embedded-prompt token budgets.

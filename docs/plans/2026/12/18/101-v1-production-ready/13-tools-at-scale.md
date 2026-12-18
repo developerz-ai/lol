@@ -42,6 +42,8 @@ Depends on: wave B merged (06's mmap read and parallel walk). Owns:
 12. **Symbol index.**
     - A lazy definitions and references index, keyed by blob oid, cached under `tmp/lol/index/`, so no `lol.db` migration is needed.
     - It is a per-language regex table first (no new dependency), rebuilt incrementally from `git ls-files -s`.
+    - Files that `git status --porcelain` reports dirty or untracked are keyed by their working-tree content hash, so an unstaged rename is found at once.
+    - Test: `grep {def}` finds the new name and not the old right after an unstaged edit.
     - Exposed as `grep {def: "Name"}` and `grep {refs: "Name"}` (params over verbs).
     - Keep it only if the eval tasks show fewer steps and lower cost. tree-sitter through vcpkg is a later option.
 

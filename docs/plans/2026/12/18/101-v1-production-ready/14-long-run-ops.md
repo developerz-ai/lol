@@ -4,7 +4,7 @@ Depends on: wave B merged. Owns:
 - `src/lol/agent/context.*`
 - `src/lol/store/**` except `heavy.*`
 - `src/lol/app/headless.*`
-- `tests/e2e/soak_test.cpp`, `scripts/lib/soak*`, `tests/store_*`, `tests/agent_context_*`
+- `tests/e2e/soak_test.cpp`, `tests/e2e/scale_test.cpp` (new; the wave C integration gate, after slices 09–13), `scripts/lib/soak*`, `tests/store_*`, `tests/agent_context_*`
 
 ## Steps
 1. **Startup tree.** The tree comes from `git ls-tree`, honours ignore rules, and lists every top-level name before sharing the rest round-robin (`context.cpp:80-113`).
