@@ -1144,8 +1144,8 @@ TEST_CASE("fingerprint: a deleted tracked file changes it, and no missing path i
     // Changed in the work tree: no blob id yet, so its content is to be hashed; a staged one has
     // its id.
     // The records outlive the result: its paths are views into them.
-    const auto raw = rec(zero, 'M', "src/a.cpp") + rec(zero, 'D', "gone.txt");
-    const auto edited = read_raw_diff(raw);
+    const auto records = rec(zero, 'M', "src/a.cpp") + rec(zero, 'D', "gone.txt");
+    const auto edited = read_raw_diff(records);
     REQUIRE(edited.unhashed == std::vector<std::string_view>{"src/a.cpp"});
     CHECK(read_raw_diff(rec(std::string(40, 'b'), 'M', "src/a.cpp")).unhashed.empty());
 

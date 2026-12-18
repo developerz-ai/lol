@@ -579,7 +579,10 @@ TEST_CASE("archive: a message said twice at different points is archived twice",
     REQUIRE(messages::clear(f.db, id));
 
     std::vector<std::string> texts;
-    for (const auto& m : messages::archived(f.db, id).value()) {
+    const auto archived =
+        messages::archived(f.db, id); // named: the loop must not borrow a temporary
+    REQUIRE(archived);
+    for (const auto& m : archived.value()) {
         texts.push_back(m.content_json);
     }
     // The kept tail once; every other "continue" where it was said.

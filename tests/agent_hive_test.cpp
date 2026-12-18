@@ -597,9 +597,10 @@ TEST_CASE("hive: RSS stays flat over 200 finished members; an evicted one comes 
             }
             o.after_all = rss_bytes();
             o.resident = hive->resident();
-            o.follow_up =
-                (co_await task(hive, {{"id", "explore:t3"}, {"prompt", "and again"}}, "f"))
-                    .result.content;
+            // Named first: GCC 14 cannot type a braced argument inside a parenthesised co_await.
+            const boost::json::object again{{"id", "explore:t3"}, {"prompt", "and again"}};
+            auto reply = co_await task(hive, again, "f");
+            o.follow_up = std::move(reply.result.content);
             co_await hive->shutdown();
             co_return o;
         }(ex, rig, model, quiet);
