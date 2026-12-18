@@ -29,11 +29,12 @@ Depends on: wave B merged. Owns:
    - Prune only a worktree that meets all of these:
      - its branch is merged
      - no live session lock holds it
-     - `git status --porcelain` is empty (no untracked or ignored-but-unbuilt work)
+     - `git status --porcelain --ignored` lists nothing outside the regenerable set. That set is the build directories of `CMakePresets.json`, `tmp/lol/` and `node_modules/`, declared in one constant with a test.
+     - An ignored `.env` or a local notes file keeps the worktree.
      - every commit is reachable from the remote's merged base
    - A dirty or unpushed worktree is never deleted. It is reported and left.
-   - Quarantine moves it to `.claude/worktrees/.trash/` for 7 days before removal.
-   - Test: a merged branch with one untracked file is kept.
+   - Quarantine is a move to `.claude/worktrees/.trash/`, so the content stays recoverable. Removal after 7 days runs every check again first.
+   - Tests: a merged branch with one untracked file is kept, and so is one with an ignored `.env`. A worktree holding only `build/` is pruned.
    - When a dependent branch's base merges, rebase or merge the base into it.
 8. **`prompts/subagent.md`.** Add a rule for lead and worktree workers: git is allowed only inside their own worktree.
 

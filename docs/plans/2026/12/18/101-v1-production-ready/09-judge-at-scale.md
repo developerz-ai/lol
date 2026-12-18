@@ -12,7 +12,10 @@ Depends on: wave B merged. Owns:
 2. **Diff fingerprint.**
    - Hash `git diff --raw -z <start>` (blob oids) instead of the whole diff, which is capped at 4 MiB (`judge.cpp:636-639`).
    - Fingerprint the full numstat, not the 200 rows shown.
-   - An entry with a null destination oid (an unstaged change) is hashed from its working-tree content with `git hash-object --stdin-paths`, so an edit that keeps the line count still counts as progress.
+   - An entry with a null destination oid is handled by its status:
+     - A deletion (`D`) keeps its raw record as is.
+     - Any other status, for a path that still exists, is hashed from its working-tree content with `git hash-object --stdin-paths`, so an edit that keeps the line count still counts as progress.
+   - Test: deleting a tracked file changes the fingerprint and runs no hash of a missing path.
 3. **Gate-loosening scan per file.** The scan in `session.cpp:277-287` runs per file over `git diff -U0`, streamed, with no cap. Bound the size of its report section (`:304-310`).
 4. **The run's own PR ledger.**
    - Fields: number, base, head sha, gate command and exit, CI verdict, review round, merged-at, dependents.

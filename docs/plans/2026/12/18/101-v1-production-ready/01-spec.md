@@ -43,7 +43,7 @@ Depends on: none. Owns `docs/idea/**`, `docs/README.md`, and `markers.yml` (new;
 - `docs/README.md` § Plans: the 2026/12/14 plan shipped; this plan is added.
 
 ## Planned markers
-Add a marker for every behaviour that slices 02–08 build. Each marker sits on its own line.
+Add a marker for every behaviour that slices 02–17 build, including the scale work of wave C, the dev experience of slice 16 and the v1 promise. Record each one in `markers.yml`, so the creation step and the check cover the same items. Each marker sits on its own line.
 
 ## Done when
 - `bin/check docs/idea` exits 79 or 0.
