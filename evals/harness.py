@@ -1221,6 +1221,9 @@ def agent_env(work: Path, home: Path, extra: dict[str, str] | None = None) -> di
     """The same environment for every agent: the allowlist, an empty HOME, the provider key."""
     env = {k: v for k, v in clean_env(work).items() if not AGENT_DROP.match(k)}
     env["HOME"] = str(home)
+    # The operator's Python is shared: a bare `pip install -e .` would leave a .pth in it that
+    # outlives the run. pip refuses outside a venv; the agent makes one, as a dev would.
+    env["PIP_REQUIRE_VIRTUALENV"] = "1"
     if os.environ.get(PROVIDER_KEY):
         env[PROVIDER_KEY] = os.environ[PROVIDER_KEY]
     env.update(extra or {})

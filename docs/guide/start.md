@@ -1,6 +1,6 @@
 # Start
 
-You need Linux (x86_64 or aarch64), `git`, and a key for a model provider. For pull requests, also [`gh`](https://cli.github.com), logged in.
+You need Linux (x86_64 or aarch64), `git`, and a model provider: an OpenAI- or Anthropic-compatible endpoint, with its key when it asks for one. For pull requests, also [`gh`](https://cli.github.com), logged in.
 
 ## Install
 ```bash
@@ -38,7 +38,7 @@ $ lol init
   default model [claude-opus-5-5] >
   ✓ saved /home/me/.lol/config.toml (0600) — run `lol` in any repo
 ```
-The key is not shown while you type. Instead of the key itself you can enter `$MY_KEY` (an environment variable) or `!pass show my-key` (a command that prints it). Run `lol init` again to add, replace or delete a provider.
+The key is not shown while you type. Leave it empty for a server that needs none, a local one or a free gateway: lol then sends no key at all. Instead of the key itself you can enter `$MY_KEY` (an environment variable) or `!pass show my-key` (a command that prints it). Run `lol init` again to add, replace or delete a provider.
 
 `lol init -h` says what it does; every subcommand (`init`, `models`, `update`, `bug`) has its own `-h`.
 

@@ -380,6 +380,17 @@ TEST_CASE("hub: a provider that never replied is not waited for", "[app][provide
     CHECK(ask(hub, "openrouter/z-ai/glm-5.3").has_value());
 }
 
+TEST_CASE("hub: a provider whose first answer is 429 is waited for", "[app][provider]") {
+    Rig r;
+    auto hub = r.hub(false);
+    for (int i = 0; i < 7; ++i) { // past the quick tries: a free tier rate-limited upstream
+        r.net.script.emplace_back(response(429, "temporarily rate-limited upstream"));
+    }
+    REQUIRE(ask(hub, "openrouter/z-ai/glm-5.3").has_value());
+    CHECK(slept(r) > std::chrono::seconds{15});
+    CHECK(r.seen.events().front() == "wait openrouter 429");
+}
+
 TEST_CASE("hub: once the resumed run gives way, its provider must answer again first",
           "[app][provider]") {
     Rig r;

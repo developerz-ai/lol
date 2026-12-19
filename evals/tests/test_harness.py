@@ -123,6 +123,13 @@ class TestHarness(unittest.TestCase):
     def home(self):
         return harness.make_home(self.fx.tmp / "agent")
 
+    def test_agent_pip_installs_only_into_a_venv(self):
+        # A bare `pip install -e .` once left a .pth in the operator's shared Python.
+        home = self.home()
+        env = harness.agent_env(self.fx.work, home)
+        self.assertEqual(env["PIP_REQUIRE_VIRTUALENV"], "1")
+        self.assertEqual(env["HOME"], str(home))
+
     # -- failure cases first --
 
     def test_empty_suite_is_never_green(self):

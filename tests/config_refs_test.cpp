@@ -180,3 +180,68 @@ TEST_CASE("refs: profile/provider/model, as the picker shows it, is the same ful
     CHECK(ref("mar/zai/glm-5.4") == "mar/zai/glm-5.4");
     CHECK(ref("personal.zai/glm-5.4") == "personal.zai/glm-5.4");
 }
+
+TEST_CASE("refs: a provider's bare name reaches its key from the env", "[config][refs]") {
+    const auto providers = catalog();
+    // OPENROUTER_API_KEY alone makes `env.openrouter`; people write `openrouter/…`.
+    CHECK(ref("anthropic/claude-opus-5-5") == "env.anthropic/claude-opus-5-5");
+    CHECK(ref("ANTHROPIC/claude-opus-5-5") == "env.anthropic/claude-opus-5-5");
+    // A provider of that name in the config still wins.
+    CHECK(ref("openrouter/openai/gpt-6") == "openrouter/openai/gpt-6");
+    // Only an exact model: anything else is the usual resolution's answer.
+    const auto missing = resolve("anthropic/claude-opus-9", providers, "");
+    REQUIRE_FALSE(missing.has_value());
+    CHECK_THAT(missing.error().message, ContainsSubstring("no model matches"));
+
+    // Slashed ids from the env alone; then a configured provider of that name wins.
+    std::vector<CatalogProvider> env_only{
+        {.name = "env.openrouter",
+         .profile = "env",
+         .url = "https://openrouter.ai/api/v1",
+         .models = {{.id = "vendor/model:free", .created = 0}}},
+        {.name = "env.openai",
+         .profile = "env",
+         .url = "https://api.openai.com/v1",
+         .models = {{.id = "gpt-6", .created = 0}}},
+    };
+    const auto via_env = resolve("openrouter/vendor/model:free", env_only, "");
+    REQUIRE(via_env.has_value());
+    CHECK(via_env->ref() == "env.openrouter/vendor/model:free");
+    env_only.push_back({.name = "openrouter",
+                        .profile = "",
+                        .url = "https://openrouter.ai/api/v1",
+                        .models = {{.id = "vendor/model:free", .created = 0}}});
+    const auto own = resolve("openrouter/vendor/model:free", env_only, "");
+    REQUIRE(own.has_value());
+    CHECK(own->ref() == "openrouter/vendor/model:free");
+
+    // A router's exact id beats the shorthand: `openai/gpt-6` stays the router's.
+    env_only.push_back({.name = "mar",
+                        .profile = "",
+                        .url = "https://router.example.com",
+                        .models = {{.id = "openai/gpt-6", .created = 0}}});
+    const auto router = resolve("openai/gpt-6", env_only, "");
+    REQUIRE(router.has_value());
+    CHECK(router->ref() == "mar/openai/gpt-6");
+    // "from" words that rule the env provider out leave the fuzzy levels to answer.
+    const std::vector<CatalogProvider> with_router{
+        {.name = "env.openai",
+         .profile = "env",
+         .url = "https://api.openai.com/v1",
+         .models = {{.id = "gpt-6", .created = 0}}},
+        {.name = "router",
+         .profile = "",
+         .url = "https://gateway.example.com",
+         .models = {{.id = "openai/gpt-6-preview", .created = 0}}},
+    };
+    const auto from_router = resolve("openai/gpt-6 from router", with_router, "");
+    REQUIRE(from_router.has_value());
+    CHECK(from_router->ref() == "router/openai/gpt-6-preview");
+    // A loose name still reaches the router's model by the fuzzy levels.
+    const auto loose = resolve("openai/gpt", env_only, "");
+    REQUIRE(loose.has_value());
+    CHECK(loose->ref() == "mar/openai/gpt-6");
+    const auto explicit_env = resolve("env.openai/gpt-6", env_only, "");
+    REQUIRE(explicit_env.has_value());
+    CHECK(explicit_env->ref() == "env.openai/gpt-6");
+}

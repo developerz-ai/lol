@@ -44,9 +44,6 @@ constexpr std::array<Preset, 7> kPresets{{
     {.name = {}, .label = "other (any URL)", .url = {}, .key_hint = {}},
 }};
 
-// Ollama ignores the key, but the config format requires one.
-constexpr std::string_view kNoKey = "ollama";
-
 Error cancelled() {
     return Error{
         .exit = Exit::stopped, .message = "init cancelled; nothing saved", .fix = "lol init"};
@@ -113,13 +110,8 @@ std::expected<Checked, Error> ask_key(const InitIo& io,
         if (provider.key.empty()) {
             if (!hint.empty()) {
                 provider.key = std::format("${}", hint);
-            } else if (provider.url.starts_with("http://localhost") ||
-                       provider.url.starts_with("http://127.0.0.1")) {
-                provider.key = kNoKey;
-            } else {
-                io.say("  a key is needed (or $ENV_VAR, or !command)");
-                continue;
             }
+            // Else keyless (a local server, a free gateway): the live check below decides.
         }
         auto models = list_models(provider);
         if (!models) {

@@ -48,7 +48,6 @@ TEST_CASE("config: every rule fails with a positioned message", "[config]") {
     CHECK_THAT(error_of("model = \"opus\"\n"),
                ContainsSubstring("config.toml:1:1: \"model\" is not a provider table"));
     CHECK_THAT(error_of("[mar]\nkey = \"k\"\n"), ContainsSubstring("[mar] needs url"));
-    CHECK_THAT(error_of("[mar]\nurl = \"https://x\"\n"), ContainsSubstring("[mar] needs key"));
     CHECK_THAT(error_of("[mar]\nurl = 3\nkey = \"k\"\n"),
                ContainsSubstring("config.toml:2:7: url must be a string"));
     CHECK_THAT(error_of("[mar]\nurl = \"ftp://x\"\nkey = \"k\"\n"),
@@ -97,6 +96,13 @@ TEST_CASE("config: providers keep file order across profiles", "[config]") {
 TEST_CASE("config: the env profile is reserved whatever its case", "[config]") {
     CHECK_THAT(error_of("[Env.openai]\nurl = \"https://x\"\nkey = \"k\"\n"),
                ContainsSubstring("profile \"env\" is reserved"));
+}
+
+TEST_CASE("config: a provider with no key line is keyless", "[config]") {
+    const auto parsed = parse("[free]\nurl = \"https://gateway.example.com\"\n", "config.toml");
+    REQUIRE(parsed.has_value());
+    REQUIRE(parsed->providers.size() == 1);
+    CHECK(parsed->providers[0].key.empty());
 }
 
 TEST_CASE("config: the README example loads, in file order, with profiles", "[config]") {

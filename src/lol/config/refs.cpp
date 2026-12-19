@@ -1,5 +1,7 @@
 #include "lol/config/refs.hpp"
 
+#include "lol/config/config.hpp"
+
 #include <algorithm>
 #include <array>
 #include <format>
@@ -314,6 +316,24 @@ std::expected<Resolution, Error> resolve(std::string_view name,
                 catalog, [&](const CatalogProvider& p) { return iequals(p.name, full); });
             if (provider != catalog.end()) {
                 id = id.substr(second + 1);
+            }
+        }
+        if (provider == catalog.end() && candidates_for(exact_id).empty()) {
+            // A key from the env only: `openrouter/…` names `env.openrouter`, as people write it.
+            // Only for a model it lists exactly: a router's exact id (`openai/gpt-6`) and the
+            // fuzzy levels below (`openai/gpt`) keep their answer.
+            const auto from_env = std::format("{}.{}", kEnvProfile, provider_name);
+            const auto env = std::ranges::find_if(
+                catalog, [&](const CatalogProvider& p) { return iequals(p.name, from_env); });
+            if (env != catalog.end()) {
+                const auto model = std::ranges::find_if(
+                    env->models, [&](const CatalogModel& m) { return iequals(m.id, id); });
+                // "from <words>" that rule it out leave the levels below to answer.
+                if (model != env->models.end() &&
+                    !narrow({Candidate{.provider = &*env, .model = &*model, .order = 0}}, words)
+                         .empty()) {
+                    provider = env;
+                }
             }
         }
         if (provider != catalog.end()) {

@@ -184,6 +184,14 @@ TEST_CASE("endpoint URL helpers", "[provider][endpoint]") {
     CHECK(auth_headers(Dialect::openai_chat, "k").front().value == "Bearer k");
 }
 
+TEST_CASE("endpoint: a keyless provider gets no credential header", "[provider][endpoint]") {
+    // A free gateway refuses `Authorization: Bearer ` with an empty token as invalid.
+    CHECK(auth_headers(Dialect::openai_chat, "").empty());
+    const auto a = auth_headers(Dialect::anthropic, "", true);
+    REQUIRE(a.size() == 1);
+    CHECK(a[0].name == "anthropic-version");
+}
+
 TEST_CASE("endpoint: plain http is refused except to a local model", "[provider][endpoint]") {
     const auto at = [](std::string base) {
         return check_endpoint(Endpoint{.name = "p", .base_url = std::move(base), .key = "k"});
