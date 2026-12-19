@@ -188,9 +188,10 @@ TEST_CASE("refs: a provider's bare name reaches its key from the env", "[config]
     CHECK(ref("ANTHROPIC/claude-opus-5-5") == "env.anthropic/claude-opus-5-5");
     // A provider of that name in the config still wins.
     CHECK(ref("openrouter/openai/gpt-6") == "openrouter/openai/gpt-6");
+    // Only an exact model: anything else is the usual resolution's answer.
     const auto missing = resolve("anthropic/claude-opus-9", providers, "");
     REQUIRE_FALSE(missing.has_value());
-    CHECK_THAT(missing.error().message, ContainsSubstring("env.anthropic lists no model"));
+    CHECK_THAT(missing.error().message, ContainsSubstring("no model matches"));
 
     // Slashed ids from the env alone; then a configured provider of that name wins.
     std::vector<CatalogProvider> env_only{
@@ -222,6 +223,10 @@ TEST_CASE("refs: a provider's bare name reaches its key from the env", "[config]
     const auto router = resolve("openai/gpt-6", env_only, "");
     REQUIRE(router.has_value());
     CHECK(router->ref() == "mar/openai/gpt-6");
+    // A loose name still reaches the router's model by the fuzzy levels.
+    const auto loose = resolve("openai/gpt", env_only, "");
+    REQUIRE(loose.has_value());
+    CHECK(loose->ref() == "mar/openai/gpt-6");
     const auto explicit_env = resolve("env.openai/gpt-6", env_only, "");
     REQUIRE(explicit_env.has_value());
     CHECK(explicit_env->ref() == "env.openai/gpt-6");

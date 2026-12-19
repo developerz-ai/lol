@@ -320,10 +320,16 @@ std::expected<Resolution, Error> resolve(std::string_view name,
         }
         if (provider == catalog.end() && candidates_for(exact_id).empty()) {
             // A key from the env only: `openrouter/…` names `env.openrouter`, as people write it.
-            // A router's exact id (`openai/gpt-6`) still wins over this shorthand.
+            // Only for a model it lists exactly: a router's exact id (`openai/gpt-6`) and the
+            // fuzzy levels below (`openai/gpt`) keep their answer.
             const auto from_env = std::format("{}.{}", kEnvProfile, provider_name);
-            provider = std::ranges::find_if(
+            const auto env = std::ranges::find_if(
                 catalog, [&](const CatalogProvider& p) { return iequals(p.name, from_env); });
+            if (env != catalog.end() &&
+                std::ranges::any_of(env->models,
+                                    [&](const CatalogModel& m) { return iequals(m.id, id); })) {
+                provider = env;
+            }
         }
         if (provider != catalog.end()) {
             const auto model = std::ranges::find_if(
