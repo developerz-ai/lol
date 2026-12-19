@@ -192,7 +192,7 @@ jobs:
         with: { fetch-depth: 0 } # the previous release's install.sh names the key it was signed with
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
-          bun-version: 1.4.5
+          bun-version: 1.5.0
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { name: candidates, path: candidates }
       - name: The previous release's lol update takes which candidates
