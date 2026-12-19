@@ -1,6 +1,6 @@
 # Start
 
-You need Linux (x86_64 or aarch64), `git`, and a key for a model provider. For pull requests, also [`gh`](https://cli.github.com), logged in.
+You need Linux (x86_64 or aarch64), `git`, and a model provider: an OpenAI- or Anthropic-compatible endpoint, with its key when it asks for one. For pull requests, also [`gh`](https://cli.github.com), logged in.
 
 ## Install
 ```bash

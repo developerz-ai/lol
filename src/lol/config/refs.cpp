@@ -318,8 +318,9 @@ std::expected<Resolution, Error> resolve(std::string_view name,
                 id = id.substr(second + 1);
             }
         }
-        if (provider == catalog.end()) {
+        if (provider == catalog.end() && candidates_for(exact_id).empty()) {
             // A key from the env only: `openrouter/…` names `env.openrouter`, as people write it.
+            // A router's exact id (`openai/gpt-6`) still wins over this shorthand.
             const auto from_env = std::format("{}.{}", kEnvProfile, provider_name);
             provider = std::ranges::find_if(
                 catalog, [&](const CatalogProvider& p) { return iequals(p.name, from_env); });

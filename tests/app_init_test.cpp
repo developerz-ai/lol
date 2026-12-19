@@ -132,6 +132,34 @@ TEST_CASE("app: init takes no key as keyless when the live check passes", "[app]
     CHECK(text.find("\nkey =") == std::string::npos); // keyless: no key line
 }
 
+TEST_CASE("app: init saves a remote gateway that takes no key as keyless", "[app]") {
+    TempDir dir;
+    const auto file = dir.path() / "config.toml";
+    User user{.answers = {"7", "free", "https://gateway.example.com/v1", "", "n", ""},
+              .prompts = {},
+              .said = {},
+              .secrets = 0};
+    // A free gateway: any key at all is refused.
+    const ListModels keyless_only =
+        [](const lol::config::Provider& p) -> std::expected<std::vector<std::string>, std::string> {
+        if (!p.key.empty()) {
+            return std::unexpected(std::string{"401 invalid token"});
+        }
+        return std::vector<std::string>{"auto/free"};
+    };
+    REQUIRE(run_init(file,
+                     user.io(),
+                     keyless_only,
+                     [](std::string_view) -> std::expected<void, std::string> { return {}; })
+                .has_value());
+    CHECK(user.heard("✓ free: 1 models"));
+    const auto cfg = lol::config::load(file);
+    REQUIRE(cfg.has_value());
+    REQUIRE(cfg->providers.size() == 1);
+    CHECK(cfg->providers[0].url == "https://gateway.example.com/v1");
+    CHECK(cfg->providers[0].key.empty());
+}
+
 TEST_CASE("app: init presets fill the url and an empty key means the usual env var", "[app]") {
     TempDir dir;
     const auto file = dir.path() / "config.toml";

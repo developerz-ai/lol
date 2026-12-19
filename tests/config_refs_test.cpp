@@ -191,4 +191,38 @@ TEST_CASE("refs: a provider's bare name reaches its key from the env", "[config]
     const auto missing = resolve("anthropic/claude-opus-9", providers, "");
     REQUIRE_FALSE(missing.has_value());
     CHECK_THAT(missing.error().message, ContainsSubstring("env.anthropic lists no model"));
+
+    // Slashed ids from the env alone; then a configured provider of that name wins.
+    std::vector<CatalogProvider> env_only{
+        {.name = "env.openrouter",
+         .profile = "env",
+         .url = "https://openrouter.ai/api/v1",
+         .models = {{.id = "vendor/model:free", .created = 0}}},
+        {.name = "env.openai",
+         .profile = "env",
+         .url = "https://api.openai.com/v1",
+         .models = {{.id = "gpt-6", .created = 0}}},
+    };
+    const auto via_env = resolve("openrouter/vendor/model:free", env_only, "");
+    REQUIRE(via_env.has_value());
+    CHECK(via_env->ref() == "env.openrouter/vendor/model:free");
+    env_only.push_back({.name = "openrouter",
+                        .profile = "",
+                        .url = "https://openrouter.ai/api/v1",
+                        .models = {{.id = "vendor/model:free", .created = 0}}});
+    const auto own = resolve("openrouter/vendor/model:free", env_only, "");
+    REQUIRE(own.has_value());
+    CHECK(own->ref() == "openrouter/vendor/model:free");
+
+    // A router's exact id beats the shorthand: `openai/gpt-6` stays the router's.
+    env_only.push_back({.name = "mar",
+                        .profile = "",
+                        .url = "https://router.example.com",
+                        .models = {{.id = "openai/gpt-6", .created = 0}}});
+    const auto router = resolve("openai/gpt-6", env_only, "");
+    REQUIRE(router.has_value());
+    CHECK(router->ref() == "mar/openai/gpt-6");
+    const auto explicit_env = resolve("env.openai/gpt-6", env_only, "");
+    REQUIRE(explicit_env.has_value());
+    CHECK(explicit_env->ref() == "env.openai/gpt-6");
 }
