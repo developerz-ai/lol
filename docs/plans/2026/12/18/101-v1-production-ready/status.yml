@@ -4,8 +4,8 @@ status: in_progress
 created_by: claude (opus 5.5; audit by 6 fable explore agents)
 worked_by: "claude (opus 5.5): a coordinator and 10 agents in one checkout, one PR"
 owner: developerz-ai
-percent: 85
-current_focus: "waves A–C, 16 and 17 prep implemented in PR #126 (not merged yet); left: merging it, the paid M7 and A/B runs, the CI timing proof, the rc and the v1.0.0 tag"
+percent: 95
+current_focus: "merged (#126, #128, #129, #130, #132) and released as v1.0.0; left: the paid M7 and A/B runs (owner's budget), the musl bench re-baseline, CI timing over 10 runs and the first scheduled improve run"
 slices:
   - { file: 01-spec.md, status: done, percent: 100 }
   - { file: 02-agent.md, status: done, percent: 95 } # paid A/B of the reasoning default deferred
@@ -19,11 +19,13 @@ slices:
   - { file: 11-hive-at-scale.md, status: done, percent: 100 } # the lead role was dropped: only main spawns (decision 015)
   - { file: 12-pr-program-prompts.md, status: done, percent: 95 } # paid A/B deferred
   - { file: 13-tools-at-scale.md, status: done, percent: 100 }
-  - { file: 14-long-run-ops.md, status: done, percent: 95 } # bin/soak --steps 2000 not run yet
+  - { file: 14-long-run-ops.md, status: done, percent: 100 }
   - { file: 16-devex-and-maintenance.md, status: done, percent: 85 } # CI timing over 10 runs and the first improve run need merges
   - { file: 15-evals-m7.md, status: in_progress, percent: 50 } # harness, tasks and dry runs built; paid runs deferred
-  - { file: 17-release-v1.md, status: in_progress, percent: 60 } # steps 1-5 done; rc and tag after merge
+  - { file: 17-release-v1.md, status: done, percent: 100 } # v1.0.0-rc.1, then v1.0.0
 evidence:
+  - "cli11 and boost-process dropped from vcpkg.json and CMakeLists.txt (#126, a5ee91e)"
+  - "bin/soak --steps 2000 --preset release (2026-12-19): green, 395 compactions, 44 outages, 10 PRs; RSS 43,856 → 44,560 KiB, fds 26 → 27, lol.db 10,444 KiB"
   - "bun test scripts: 285 pass (devex); scripts gate: tsc, biome, shellcheck, actionlint, bin/check-public-tree, bun scripts/deps.ts all green"
   - "ctest per agent build: loop 148/148 (-L agent 341/341), judge 145/145, hive 123, provider 313 cases, search 270/270, files 275/275, store 119/119"
   - "tests/e2e/scale_test.cpp: three ~100k-line PRs through 13 compactions reach met (store)"
@@ -47,8 +49,5 @@ deferred:
   - "paid runs: 02 A/B $5, 12 A/B $5, M7 $20, big-task track $10 (commands in evals/run.sh)"
   - "bench re-baseline on the musl binary (docker build)"
   - "CI timing over 10 runs; the first scheduled improve run"
-  - "bin/soak --steps 2000 with the hive (LOL_SOAK_STEPS=2000)"
-  - "v1.0.0-rc.1, then v1.0.0 (17 steps 6-7)"
-  - "drop cli11 and boost-process from vcpkg.json and CMakeLists.txt: linked, never included"
-next_step: "merge this PR with bin/pr-merge; then the paid M7 and A/B runs within budget, the musl bench baseline, the soak at 2000 steps, and 17 step 6 (rc)"
-last_updated: 2026-12-18
+next_step: "the paid M7 and A/B eval runs (about $40) once the owner gives the budget; the musl bench re-baseline from a docker build; read CI timing after 10 main runs and the first scheduled improve run"
+last_updated: 2026-12-19
