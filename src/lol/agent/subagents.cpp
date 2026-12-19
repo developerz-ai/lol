@@ -551,6 +551,7 @@ LocalTool Hive::task_tool() {
         "level more.";
     t.def.schema = task_schema();
     t.parallel_safe = true; // agents own disjoint files, so siblings may run side by side
+    t.own_bound = true;     // the gate holds them to the width: one step's tasks all start
     t.run = [weak = weak_from_this()](const provider::ToolCall& call, const CallContext& ctx) {
         auto self = weak.lock();
         if (!self) {

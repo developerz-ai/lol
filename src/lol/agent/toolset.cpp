@@ -84,6 +84,11 @@ bool ToolSet::parallel_safe(const provider::ToolCall& call) const {
     return t != nullptr ? t->parallel_safe : base_.parallel_safe(call);
 }
 
+bool ToolSet::own_bound(const provider::ToolCall& call) const {
+    const auto* t = local(call.name);
+    return t != nullptr ? t->own_bound : base_.own_bound(call);
+}
+
 boost::asio::awaitable<CallOutcome> ToolSet::call(const provider::ToolCall& call,
                                                   const CallContext& ctx) {
     if (auto why = refused_.find(fold(call.name)); why != refused_.end()) {

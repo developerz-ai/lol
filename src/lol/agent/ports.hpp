@@ -113,6 +113,11 @@ public:
     [[nodiscard]] virtual std::vector<provider::ToolDef> defs() const = 0;
     // Calls that only read may run beside each other inside one model step.
     [[nodiscard]] virtual bool parallel_safe(const provider::ToolCall& call) const = 0;
+
+    // Of those, calls bounded by a gate of their own (`task`: the hive's width): they wait on a
+    // model, not on the blocking pool, so the per-core cap on a step's parallel calls skips them.
+    [[nodiscard]] virtual bool own_bound(const provider::ToolCall& /*call*/) const { return false; }
+
     virtual boost::asio::awaitable<CallOutcome> call(const provider::ToolCall& call,
                                                      const CallContext& ctx) = 0;
 
