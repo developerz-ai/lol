@@ -206,6 +206,17 @@ const errorsByAlias = (r: GraphqlResponse): Map<string, string> => {
 
 const SECONDARY_LIMIT = /secondary rate limit|abuse|HTTP 403|was submitted too quickly/i;
 
+/**
+ * A gh command aimed at `repo` (owner/name) instead of the repo gh finds from its cwd: the
+ * `{owner}/{repo}` of an api path filled in, `--repo` added to pr and run commands. Unchanged
+ * when repo is undefined.
+ */
+export function withRepo(args: readonly string[], repo: string | undefined): string[] {
+  if (repo === undefined) return [...args];
+  const out = args.map((a) => a.replaceAll('{owner}/{repo}', repo));
+  return args[0] === 'pr' || args[0] === 'run' ? [...out, '--repo', repo] : out;
+}
+
 /** The run and job ids in an Actions job URL. */
 export function actionsJob(link: string): { run: string; job: string } | undefined {
   const match = /\/actions\/runs\/(\d+)\/job\/(\d+)/.exec(link);
@@ -221,12 +232,14 @@ export class Gh {
     private readonly run: Runner,
     private readonly cwd: string = process.cwd(),
     private readonly left: () => number | undefined = () => undefined,
+    /** owner/name: every call goes to this repo; undefined = the repo of `cwd` (lol's own). */
+    private readonly repo?: string,
   ) {}
 
   private async exec(args: readonly string[], extra: RunOptions = {}): Promise<RunResult> {
     const ms = this.left();
     if (ms !== undefined && ms <= 0) throw new ScriptExit(EXIT.timeout, 'bin/pr-wait: timed out');
-    const result = await this.run(['gh', ...args], {
+    const result = await this.run(['gh', ...withRepo(args, this.repo)], {
       cwd: this.cwd,
       ...extra,
       ...(ms === undefined ? {} : { timeoutMs: ms }),
@@ -378,9 +391,9 @@ export class Gh {
     connection: string,
     jq: string,
   ): Promise<string> {
-    const repo = (
-      await this.call(['repo', 'view', '--json', 'nameWithOwner', '-q', '.nameWithOwner'])
-    ).trim();
+    const repo =
+      this.repo ??
+      (await this.call(['repo', 'view', '--json', 'nameWithOwner', '-q', '.nameWithOwner'])).trim();
     const [owner, name] = repo.split('/');
     return this.call([
       'api',

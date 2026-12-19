@@ -4,7 +4,7 @@
 
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { flagBool, flagString, onlyFlags, parseArgs } from './lib/args';
+import { flagBool, flagRepo, flagString, onlyFlags, parseArgs } from './lib/args';
 import { run } from './lib/exec';
 import { EXIT, main, red, refuse, usage } from './lib/exit';
 import { Gh } from './lib/gh';
@@ -19,7 +19,7 @@ import {
 } from './lib/threads';
 
 export const HELP = `Usage: bin/pr-threads <pr> [--json] [--split <rules.json>] [--out <dir>] [--all]
-                       [--allow-unassigned]
+                       [--allow-unassigned] [--repo <owner/name>]
 
 Lists what the round has to answer, one line each: the unresolved review threads
   <id> <path>:<line> <severity> <first line>
@@ -38,6 +38,7 @@ GraphQL request).
   --out <dir>          default tmp/lol/pr-threads/<pr>/ (answers go beside, in <out>/replies/)
   --all                resolved threads and answered comments and reviews too
   --allow-unassigned   a thread no rule matches is not an error
+  --repo <owner/name>  the PR's repo (default: lol's own; the bin/ wrapper runs from lol's root)
 
 The round: bin/pr-threads <pr> --split owners.json · each owner writes
 <out>/replies/<owner>.json · bin/pr-reply <pr> --file <out>/replies --expect <out> · push.
@@ -110,7 +111,8 @@ export async function listThreads(
 if (import.meta.main) {
   await main(async () => {
     const args = parseArgs(process.argv.slice(2), ['json', 'all', 'allow-unassigned']);
-    onlyFlags(args, ['json', 'all', 'allow-unassigned', 'split', 'out']);
+    onlyFlags(args, ['json', 'all', 'allow-unassigned', 'split', 'out', 'repo']);
+    const repo = flagRepo(args);
     if (args.flags.has('help')) {
       process.stdout.write(`${HELP}\n`);
       return EXIT.ok;
@@ -133,7 +135,7 @@ if (import.meta.main) {
       rules = parseRules(text);
     }
     return listThreads(
-      new Gh(run, root),
+      new Gh(run, root, undefined, repo),
       pr,
       {
         json: flagBool(args, 'json'),

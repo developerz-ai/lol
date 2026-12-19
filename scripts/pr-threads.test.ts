@@ -166,3 +166,22 @@ test('--allow-unassigned: the same files, exit 0', async () => {
   expect(await listThreads(w.gh, 7, options({ rules, allowUnassigned: true }), w.write)).toBe(0);
   expect(w.out.join('')).not.toContain('error:');
 });
+
+test('--repo: every call reads that repo, never the checkout gh runs in', async () => {
+  const calls: string[] = [];
+  const w = world([thread(1)]);
+  const gh = new Gh(
+    async (argv, o) => {
+      calls.push(line(argv));
+      return w.fake.run(argv, o);
+    },
+    '.',
+    undefined,
+    'acme/app',
+  );
+  expect(await listThreads(gh, 51, options(), w.write)).toBe(0);
+  expect(calls.some((c) => c.startsWith('gh repo view'))).toBe(false);
+  const graphql = calls.filter((c) => c.startsWith('gh api graphql'));
+  expect(graphql).toHaveLength(3);
+  expect(graphql.every((c) => c.includes('owner=acme') && c.includes('name=app'))).toBe(true);
+});

@@ -19,7 +19,7 @@ interface Job {
 }
 
 /** A PR whose head has one ci run; `after` is what its jobs look like once the run ended. */
-const world = (jobs: Job[], status = 'completed', after?: Job[]) => {
+const world = (jobs: Job[], status = 'completed', after?: Job[], repo?: string) => {
   const state = { status, jobs, logReads: 0, watched: 0, reruns: [] as string[] };
   const fake = fakeRunner((argv) => {
     const cmd = line(argv);
@@ -85,14 +85,29 @@ const world = (jobs: Job[], status = 'completed', after?: Job[]) => {
   const dir = mkdtempSync(join(tmpdir(), 'ci-failures-test-'));
   dirs.push(dir);
   const out: string[] = [];
+  const calls: string[] = [];
   const deps: Deps = {
-    gh: new Gh(fake.run),
+    // With a repo, every call is recorded and answered as the same world.
+    gh: new Gh(
+      async (argv, o) => {
+        calls.push(argv.join(' '));
+        return fake.run(
+          argv.map((a) =>
+            repo === undefined ? a : a.replace(`repos/${repo}/`, 'repos/{owner}/{repo}/'),
+          ),
+          o,
+        );
+      },
+      '.',
+      undefined,
+      repo,
+    ),
     dir,
     root: dir,
     legs: ['gcc-14', 'clang-19', 'tsan', 'tidy-1', 'tidy-2', 'tidy-3', 'tidy-4'],
     write: (t) => out.push(t),
   };
-  return { deps, state, out, text: () => out.join('') };
+  return { deps, state, out, calls, text: () => out.join('') };
 };
 
 const dirs: string[] = [];
@@ -195,4 +210,16 @@ test('--rerun-infra: a job that failed for real while it waited stops the re-run
   expect(await ciFailures(w.deps, { pr: 7 }, { json: false, rerunInfra: true })).toBe(1);
   expect(w.text()).toContain('run 41 ended with bin/check (tsan) code: no re-run');
   expect(w.state.reruns).toEqual([]);
+});
+
+test('--repo: the PR, the runs, the logs, the watch and the re-run are all that repo', async () => {
+  const w = world([cancelled], 'in_progress', undefined, 'acme/app');
+  expect(await ciFailures(w.deps, { pr: 7 }, { json: false, rerunInfra: true })).toBe(3);
+  const gh = w.calls.filter((c) => c.startsWith('gh '));
+  expect(gh.filter((c) => c.startsWith('gh pr ') || c.startsWith('gh run ')).length).toBe(3);
+  for (const c of gh) {
+    if (c.startsWith('gh pr ') || c.startsWith('gh run '))
+      expect(c.endsWith(' --repo acme/app')).toBe(true);
+    else expect(c).toContain('repos/acme/app/');
+  }
 });

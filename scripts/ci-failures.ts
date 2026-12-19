@@ -5,7 +5,7 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { CI_SCRIPT_JOBS, WORKFLOW } from './ci';
-import { flagBool, flagString, onlyFlags, parseArgs } from './lib/args';
+import { flagBool, flagRepo, flagString, onlyFlags, parseArgs } from './lib/args';
 import { Causes, classify, cleanLine, type JobClass } from './lib/ci-log';
 import { run } from './lib/exec';
 import { EXIT, main, refuse, ScriptExit, usage } from './lib/exit';
@@ -13,7 +13,7 @@ import { Gh, type JobInfo, type RunInfo } from './lib/gh';
 import { eachLine } from './lib/log';
 import { parseLegs } from './lib/workflow';
 
-export const HELP = `Usage: bin/ci-failures [<pr> | --run <id>] [--rerun-infra] [--json]
+export const HELP = `Usage: bin/ci-failures [<pr> | --run <id>] [--rerun-infra] [--json] [--repo <owner/name>]
 
 Every failed or cancelled job of the newest run of each workflow on the PR's head (no argument:
 the checked-out branch's PR), or of one run:
@@ -30,6 +30,8 @@ fetch failed while nothing compiled or tested red: a re-run can pass).
   --rerun-infra   when every failed job is infra: wait for the run to end (gh run watch), read
                   its jobs again, then gh run rerun <id> --failed; refused when any is code or setup
   --json          [{run, workflow, job, name, conclusion, class, why, stage, cause, repro, log}]
+  --repo <o/n>    the repo (default: lol's own; the bin/ wrapper runs from lol's root); with it,
+                  give <pr> or --run: the checked-out branch is lol's
 
 Exit codes: 0 no failed job · 1 a code or setup failure (or a gh call failed) · 3 infra only (with
 --rerun-infra: the re-run started) · 64 bad usage · 75 gh or bun is missing`;
@@ -213,7 +215,8 @@ export async function ciFailures(
 if (import.meta.main) {
   await main(async () => {
     const args = parseArgs(process.argv.slice(2), ['rerun-infra', 'json']);
-    onlyFlags(args, ['run', 'rerun-infra', 'json']);
+    onlyFlags(args, ['run', 'rerun-infra', 'json', 'repo']);
+    const repo = flagRepo(args);
     if (args.flags.has('help')) {
       process.stdout.write(`${HELP}\n`);
       return EXIT.ok;
@@ -226,13 +229,15 @@ if (import.meta.main) {
     const text = args.positional[0];
     const pr = text === undefined ? undefined : Number(text.replace(/^#/, ''));
     if (pr !== undefined && (!Number.isInteger(pr) || pr <= 0)) throw usage(HELP);
+    if (repo !== undefined && pr === undefined && runId === undefined)
+      throw usage('bin/ci-failures: --repo needs a <pr> or a --run <id>');
     if (Bun.which('gh') === null)
       throw refuse('bin/ci-failures: gh not found: install the GitHub CLI');
     const root = join(import.meta.dir, '..');
     const legs = parseLegs(readFileSync(join(root, WORKFLOW), 'utf8')).map((l) => l.name);
     return ciFailures(
       {
-        gh: new Gh(run, root),
+        gh: new Gh(run, root, undefined, repo),
         dir: join(root, 'tmp/lol/ci-failures'),
         root,
         legs,

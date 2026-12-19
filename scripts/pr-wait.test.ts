@@ -31,7 +31,13 @@ const world = (over: Partial<World> = {}): World => ({
 function deps(
   w: World,
   listen?: Listen,
-): { deps: Deps; out: string[]; listens: number[]; calls: (readonly string[])[] } {
+): {
+  deps: Deps;
+  out: string[];
+  listens: number[];
+  calls: (readonly string[])[];
+  run: ReturnType<typeof fakeRunner>['run'];
+} {
   const out: string[] = [];
   const listens: number[] = [];
   let clock = 0;
@@ -81,6 +87,7 @@ function deps(
     out,
     listens,
     calls: fake.calls,
+    run: fake.run,
   };
 }
 
@@ -288,6 +295,35 @@ describe('waitPr: bounded and consistent', () => {
       (e: unknown) => e,
     )) as ScriptExit;
     expect(error).toBeInstanceOf(ScriptExit);
+  });
+
+  test('--repo: the policy and every gh call of the wait go to that repo', async () => {
+    const seen = fakeRunner((argv) =>
+      line(argv).startsWith('gh api') ? { stdout: 'pr:\n' } : undefined,
+    );
+    await basePolicy(seen.run, '.', 'acme/app');
+    expect(seen.calls[0]).toContain('repos/acme/app/contents/.dz/maintainer/maintainer.yml');
+    const d = deps(world());
+    const calls: string[] = [];
+    const gh = new Gh(
+      async (argv, o) => {
+        calls.push(line(argv));
+        return d.run(
+          argv.map((a) => a.replace('repos/acme/app/', 'repos/{owner}/{repo}/')),
+          o,
+        );
+      },
+      process.cwd(),
+      undefined,
+      'acme/app',
+    );
+    expect(await waitPr({ ...d.deps, gh }, 7, 60_000)).toBe(0);
+    expect(
+      calls.filter((c) => c.startsWith('gh pr ')).every((c) => c.endsWith(' --repo acme/app')),
+    ).toBe(true);
+    expect(calls.some((c) => c.includes('repos/acme/app/pulls/7/reviews'))).toBe(true);
+    expect(calls.some((c) => c.startsWith('gh repo view'))).toBe(false);
+    expect(calls.some((c) => c.includes('owner=acme') && c.includes('name=app'))).toBe(true);
   });
 
   test("a push between the reads never pairs one head with another head's review", async () => {

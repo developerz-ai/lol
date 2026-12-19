@@ -5,13 +5,13 @@
 
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
-import { flagBool, flagString, onlyFlags, parseArgs } from './lib/args';
+import { flagBool, flagRepo, flagString, onlyFlags, parseArgs } from './lib/args';
 import { run } from './lib/exec';
 import { EXIT, main, red, ScriptExit, usage } from './lib/exit';
 import { Gh, type ReplyItem, sameBody } from './lib/gh';
 
 export const HELP = `Usage: bin/pr-reply <pr> --file <replies.json|dir> [<file|dir> ...] [--expect <threads.json|dir>]
-                     [--no-resolve]
+                     [--no-resolve] [--repo <owner/name>]
 
 replies: [{ "thread": "<id>", "body": "<markdown>", "resolve": true }, ...]; several files, or a
 directory of *.json files (one per agent), are merged
@@ -26,6 +26,7 @@ one already holding that reply passes: a re-run). Each gap is listed.
   --expect  bin/pr-threads output (--json saved, or its --split directory): the threads the round
             planned; default: the open threads of <pr>, read now. Comments and reviews in it
             ("kind" not "thread") are skipped: bin/pr-reply answers threads.
+  --repo    owner/name of the PR's repo (default: lol's own; the bin/ wrapper runs from lol's root)
 
 Posts every reply, 10 per GraphQL mutation, then resolves the posted ones that asked for it (a
 thread is never resolved without its answer). A reply whose body is already on its thread is not
@@ -224,7 +225,8 @@ export function readExpected(path: string): string[] {
 if (import.meta.main) {
   await main(async () => {
     const args = parseArgs(process.argv.slice(2), ['no-resolve']);
-    onlyFlags(args, ['file', 'no-resolve', 'expect']);
+    onlyFlags(args, ['file', 'no-resolve', 'expect', 'repo']);
+    const repo = flagRepo(args);
     if (args.flags.has('help')) {
       process.stdout.write(`${HELP}\n`);
       return EXIT.ok;
@@ -236,7 +238,7 @@ if (import.meta.main) {
     const entries = readReplies([file, ...args.positional.slice(1)], !flagBool(args, 'no-resolve'));
     const expect = flagString(args, 'expect');
     return replyPr(
-      new Gh(run, join(import.meta.dir, '..')),
+      new Gh(run, join(import.meta.dir, '..'), undefined, repo),
       pr,
       entries,
       (t) => process.stdout.write(t),

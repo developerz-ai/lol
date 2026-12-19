@@ -67,3 +67,14 @@ export function parseDuration(text: string): number | undefined {
   const unit = match[2] === 'h' ? 3_600_000 : match[2] === 'm' ? 60_000 : 1000;
   return n * unit;
 }
+
+/**
+ * --repo owner/name: the repo a PR script works on, undefined for lol's own (the bin/ wrappers run
+ * from lol's root, so gh would otherwise always find lol). Malformed is exit 64.
+ */
+export function flagRepo(args: Args): string | undefined {
+  const repo = flagString(args, 'repo');
+  if (repo !== undefined && !/^[\w.-]+\/[\w.-]+$/.test(repo))
+    throw usage(`--repo wants owner/name, not ${repo}`);
+  return repo;
+}

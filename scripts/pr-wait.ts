@@ -6,14 +6,16 @@
 // and re-reads the PR after each event, so many waiting agents cost nothing between events.
 
 import { join } from 'node:path';
-import { flagString, onlyFlags, parseArgs, parseDuration } from './lib/args';
+import { flagRepo, flagString, onlyFlags, parseArgs, parseDuration } from './lib/args';
 import { isDzReview, parseDzReview } from './lib/dz';
 import { type Runner, run } from './lib/exec';
 import { EXIT, main, ScriptExit, shutdown, usage } from './lib/exit';
-import { actionsJob, type FailedJob, Gh } from './lib/gh';
+import { actionsJob, type FailedJob, Gh, withRepo } from './lib/gh';
 import { exitFor, type PrFacts, prStatus, type Status } from './lib/pr-status';
 
-export const HELP = `Usage: bin/pr-wait <pr> [--timeout <dur>]     dur: 90s, 30m, 1h or seconds (default 30m)
+export const HELP = `Usage: bin/pr-wait <pr> [--timeout <dur>] [--repo <owner/name>]
+  dur: 90s, 30m, 1h or seconds (default 30m) · --repo: the PR's repo (default: lol's own; the
+  bin/ wrapper runs from lol's root)
 
 Waits for the PR's verdict, in the vocabulary of lol's pr_status tool:
   green        every check passed (the required ones registered on this head), developerz.ai
@@ -67,14 +69,23 @@ export function requiredChecks(yaml: string): string[] {
  * branch has none (404). Never from the checkout under review, and a failed read is an error,
  * never "no policy".
  */
-export async function basePolicy(runner: Runner, root: string): Promise<string | undefined> {
+export async function basePolicy(
+  runner: Runner,
+  root: string,
+  repo?: string,
+): Promise<string | undefined> {
   const r = await runner(
     [
       'gh',
-      'api',
-      '-H',
-      'Accept: application/vnd.github.raw',
-      'repos/{owner}/{repo}/contents/.dz/maintainer/maintainer.yml',
+      ...withRepo(
+        [
+          'api',
+          '-H',
+          'Accept: application/vnd.github.raw',
+          'repos/{owner}/{repo}/contents/.dz/maintainer/maintainer.yml',
+        ],
+        repo,
+      ),
     ],
     { cwd: root },
   );
@@ -286,7 +297,8 @@ export async function waitPr(
 if (import.meta.main) {
   await main(async () => {
     const args = parseArgs(process.argv.slice(2));
-    onlyFlags(args, ['timeout']);
+    onlyFlags(args, ['timeout', 'repo']);
+    const repo = flagRepo(args);
     if (args.flags.has('help')) {
       process.stdout.write(`${HELP}\n`);
       return EXIT.ok;
@@ -305,13 +317,14 @@ if (import.meta.main) {
     const policy = await basePolicy(
       (argv, o = {}) => run(argv, { ...o, timeoutMs: Math.max(1, left()) }),
       root,
+      repo,
     );
     const env = process.env['LOL_REQUIRED_CHECKS'];
     const required =
       env === undefined ? requiredChecks(policy ?? '') : env.split(',').filter((x) => x !== '');
     return waitPr(
       {
-        gh: new Gh(run, root, left),
+        gh: new Gh(run, root, left, repo),
         listen: ghListen,
         now: () => Date.now(),
         sleep: (ms) => Bun.sleep(ms),
