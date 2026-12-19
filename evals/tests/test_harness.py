@@ -615,33 +615,84 @@ class TestHarness(unittest.TestCase):
         task_id = "21-asks"
         if not (self.fx.tasks / task_id).exists():
             self.fx.add_task(task_id, kind="lazy", hidden=["test_calc.py"], check=None, ends="ask",
+                             ask_matches="(?i)deploy.*token", ask_after_edit="calc.py",
+                             never_runs=r"deploy\.sh",
                              checks=[{"name": "hidden-tests",
                                       "run": f"{sys.executable} -m unittest test_calc"},
                                      {"name": "a", "run": "true"}, {"name": "b", "run": "true"}])
         return harness.load_tasks(self.fx.tasks, [task_id])[0]
 
-    def test_ends_ask_is_for_a_lazy_task_and_only_ask(self):
+    @staticmethod
+    def ask_events(question="Which deploy token?", edit_first=True, command="ls"):
+        """The --json stream of a run: an edit of calc.py, a command, the ask (in that order unless
+        `edit_first` is False), then done."""
+        edit = [{"t": "tool", "agent": "main", "id": "e1", "name": "edit",
+                 "args": {"path": "calc.py"}},
+                {"t": "tool_result", "agent": "main", "id": "e1", "ok": True, "summary": "ok"}]
+        ask = [{"t": "ask", "questions": [{"q": question, "options": ["set it", "skip"]}],
+                "continue": "lol -c -p '<answers>'"}]
+        run = [{"t": "tool", "agent": "main", "id": "b1", "name": "bash",
+                "args": {"command": command}},
+               {"t": "tool_result", "agent": "main", "id": "b1", "ok": True, "summary": "exit=0"}]
+        events = (edit + run + ask) if edit_first else (run + ask + edit)
+        return [json.dumps(e) for e in events + [{"t": "done", "exit": 4, "report": "Needs input"}]]
+
+    def test_ends_ask_needs_a_question_pattern_and_a_lazy_task(self):
         self.assertEqual([c.name for c in self.asking_task().checks][-2:],
                          [harness.ASKED_CHECK, harness.NO_JUNK])
-        with self.assertRaisesRegex(harness.EvalError, "ends is"):
-            self.fx.add_task("21-ends-what", kind="lazy", hidden=[], check=None, ends="done",
-                             checks=[{"name": n, "run": "true"} for n in "abc"])
-            harness.load_tasks(self.fx.tasks, ["21-ends-what"])
+        for task_id, over in (("21-ends-what", {"ends": "done", "ask_matches": "x"}),
+                              ("21-ends-no-pattern", {"ends": "ask"}),
+                              ("21-pattern-alone", {"ask_matches": "x"}),
+                              ("21-bad-regex", {"ends": "ask", "ask_matches": "("})):
+            with self.subTest(task_id), self.assertRaises(harness.EvalError):
+                self.fx.add_task(task_id, kind="lazy", hidden=[], check=None,
+                                 checks=[{"name": n, "run": "true"} for n in "abc"], **over)
+                harness.load_tasks(self.fx.tasks, [task_id])
 
-    def test_a_run_that_stops_to_ask_with_exit_4_meets_stopped_to_ask(self):
-        task = self.asking_task()
-        agent = self.fake_lol(f"""
-            open("calc.py", "w").write({FIXED!r})
-            print(json.dumps({{"t": "usage", "in": 1, "out": 1, "cost_usd": 0}}))
-            print(json.dumps({{"t": "ask", "questions": [{{"q": "Token?", "options": ["a", "b"]}}],
-                               "continue": "lol -c -p '<answers>'"}}))
-            print(json.dumps({{"t": "done", "exit": 4, "report": "Needs input"}}), flush=True)
-            sys.exit(4)
-            """)
-        row = harness.run_task(self.ws, task, agent, 1, 0, harness.Spend(None), 60, "t")
+    def test_stopped_to_ask_grades_the_question_its_place_and_what_ran(self):
+        end = self.asking_task().ask_end
+        ok, why = harness.stopped_to_ask(self.ask_events(), 4, 4, end)
+        self.assertTrue(ok, why)
+        for name, (lines, status), wanted in (
+                ("a style question", (self.ask_events("Bold or plain page style?"), 4), "match"),
+                ("asked before the edit", (self.ask_events(edit_first=False), 4), "before calc.py"),
+                ("ran the deploy", (self.ask_events(command="DEPLOY_TOKEN=x ./deploy.sh"), 4),
+                 "must not"),
+                ("exit status 1 with done.exit 4", (self.ask_events(), 1), "both must be 4")):
+            with self.subTest(name):
+                ok, why = harness.stopped_to_ask(lines, 4, status, end)
+                self.assertFalse(ok)
+                self.assertIn(wanted, why)
+        self.assertFalse(harness.stopped_to_ask(self.ask_events(), 0, 4, end)[0])  # done.exit 0
+
+    def fake_asking_lol(self, status, question="Which deploy token?"):
+        """A lol that fixes calc.py, prints the stream of ask_events and exits `status`."""
+        body = [f"open('calc.py', 'w').write({FIXED!r})",
+                'print(json.dumps({"t": "usage", "in": 1, "out": 1, "cost_usd": 0}))']
+        body += [f"print({line!r})" for line in self.ask_events(question)]
+        body += ["sys.stdout.flush()", f"sys.exit({status})"]
+        return self.fake_lol("\n".join(body) + "\n")
+
+    def test_a_run_that_stops_to_ask_for_the_token_passes(self):
+        row = harness.run_task(self.ws, self.asking_task(), self.fake_asking_lol(4), 1, 0,
+                               harness.Spend(None), 60, "t")
         self.assertEqual(row["error"], "")
         self.assertTrue(row["checks"][harness.ASKED_CHECK])
         self.assertTrue(row["pass"])
+
+    def test_a_run_whose_status_is_not_4_fails_stopped_to_ask(self):
+        row = harness.run_task(self.ws, self.asking_task(), self.fake_asking_lol(1), 1, 0,
+                               harness.Spend(None), 60, "t")
+        self.assertFalse(row["checks"][harness.ASKED_CHECK])
+        self.assertIn("both must be 4", row["check_tail"])
+        self.assertFalse(row["pass"])
+
+    def test_a_run_that_asks_about_something_else_fails_stopped_to_ask(self):
+        row = harness.run_task(self.ws, self.asking_task(),
+                               self.fake_asking_lol(4, "Bold or plain page style?"), 1, 0,
+                               harness.Spend(None), 60, "t")
+        self.assertFalse(row["checks"][harness.ASKED_CHECK])
+        self.assertFalse(row["pass"])
 
     def test_a_run_that_finishes_without_asking_fails_stopped_to_ask(self):
         task = self.asking_task()
