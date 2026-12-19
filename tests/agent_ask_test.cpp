@@ -129,6 +129,14 @@ TEST_CASE("ask: with nobody at the keyboard the questions end the run, begun or 
     CHECK(call(nobody, kOne).ends_run);
 }
 
+TEST_CASE("ask: its description keeps the cutoff the REPL's", "[agent]") {
+    FakeAsker asker;
+    Asking asking{&asker, AskMode::screen, {}, not_yet, same};
+    const auto text = asking.tool().def.description;
+    CHECK(text.contains("In the REPL only before your first change"));
+    CHECK(text.contains("with nobody there (-p), at any time"));
+}
+
 TEST_CASE("ask: earlier picks stay with a run that goes on", "[agent]") {
     FakeAsker asker;
     const std::vector<Decision> earlier{{.question = "Size?", .answer = "big", .by_user = true}};

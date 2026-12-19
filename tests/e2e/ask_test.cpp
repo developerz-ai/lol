@@ -6,10 +6,12 @@
 #include <boost/json/serialize.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <fstream>
 #include <iterator>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 using namespace lol::e2e;
@@ -260,9 +262,56 @@ TEST_CASE("e2e: lol -p stops to ask with exit 4, and -c -p goes on with the answ
     INFO(show(*went_on));
     CHECK(went_on->exit.code == 0);
     CHECK(went_on->out.contains("BUILT"));
-    CHECK(world.asked_with("The user answers the questions you stopped to ask") > 0);
-    CHECK(world.asked_with("yes, and bold") > 0);
-    CHECK(world.asked_with("the run stops after this step") > 0); // its own ask, in context
+    // One resumed request holds the questions, their options, the stop and the answers.
+    const auto bodies = world.asked();
+    const auto resumed = std::ranges::find_if(
+        bodies, [](const std::string& body) { return body.contains("yes, and bold"); });
+    REQUIRE(resumed != bodies.end());
+    for (const std::string_view held : {R"("q":"Pay for a plan?")",
+                                        R"("options":["no, use the router","yes"])",
+                                        R"("q":"Page style?")",
+                                        R"("options":["match the docs","bold"])",
+                                        "the run stops after this step",
+                                        "The user answers the questions you stopped to ask"}) {
+        INFO(held);
+        CHECK(resumed->contains(held));
+    }
+}
+
+TEST_CASE("e2e: a run woken by background news stops to ask; the next line answers it", "[e2e]") {
+    ScriptedModel model{kModel};
+    model.main({{Call{"t0",
+                      "task",
+                      R"({"role":"worker","prompt":"AGENT-A","why":"test","background":true})"}},
+                {Call{"t1", "ask", kTwo}}, // on A's news, with nobody at the screen
+                {Say{report("BUILT")}}});
+    model.refuses_once(1, "no such thing"); // the typed run ends; its agent works on
+    const Gate gate{"", "agent"};
+    model.agent("AGENT-A", {{Call{"a0", "bash", gate.bash()}}, {Say{"A-REPORT"}}});
+    model.judge({ScriptedModel::met()});
+    Repl repl{model};
+    const Gate here{repl.root(), "agent"};
+    repl.start({"a bigger goal"});
+    REQUIRE(repl.shows("no such thing"));
+    REQUIRE(repl.reaches(here));
+    here.open();
+    REQUIRE(repl.shows("Needs input: lol stopped to ask."));
+    CHECK(repl.shows("Your next line answers them and goes on."));
+    CHECK_FALSE(repl.out().contains("Before I start")); // no screen: nobody was asked to be there
+    repl.type("yes, and bold");
+    REQUIRE(repl.done());
+    const auto bodies = repl.asked();
+    const auto resumed = std::ranges::find_if(
+        bodies, [](const std::string& body) { return body.contains("yes, and bold"); });
+    REQUIRE(resumed != bodies.end());
+    for (const std::string_view held : {R"("q":"Pay for a plan?")",
+                                        R"("options":["no, use the router","yes"])",
+                                        R"("q":"Page style?")",
+                                        "The user answers the questions you stopped to ask"}) {
+        INFO(held);
+        CHECK(resumed->contains(held));
+    }
+    CHECK(repl.quit());
 }
 
 TEST_CASE("e2e: lol -p --json sends the questions as an ask event before done", "[e2e]") {

@@ -98,11 +98,14 @@ TEST_CASE("embed: the prompts carry the big-vague-ask and ignore-hygiene rules",
              "You are lol, an ELITE autonomous proactive software engineer working for the user");
     // `ask` before main's first change, in rounds; headless it stops the run (decision 017).
     contains("prompts/system.md", "goes into `ask` before your first change");
-    contains("prompts/system.md", "Under `lol -p`, `ask` ends the run: ask, never guess.");
+    // The cutoff is the REPL's: headless, a gap found after the first change is still an `ask`.
+    contains("prompts/system.md", "so in the REPL you ask only at the start");
+    contains("prompts/system.md",
+             "Under `lol -p` a gap, then or later, is an `ask` that ends the run");
     contains("prompts/system.md", "`ask` what only the user can settle");
     contains("prompts/commands/planx.md", "another round if an answer raises a new question");
     contains("prompts/commands/feature.md", "another round if an answer raises a new question");
-    contains("prompts/system.md", "`ask` comes only before your first change");
+    contains("prompts/system.md", "In the REPL `ask` comes only before your first change");
     contains("prompts/system.md", "never ask for a secret's value");
     // Measured (evals/results/2026-12-17-early-readiness.md): with this proof, in an arm that also
     // carried a second item, a cheap model named the missing key before its first edit in 8 of

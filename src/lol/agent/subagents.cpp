@@ -1567,10 +1567,9 @@ asio::awaitable<CallOutcome> Hive::task(const provider::ToolCall& call, const Ca
                            : error(call, sent.error());
         }
         brief = prompt; // it keeps its context; the follow-up is just the next user turn
-        if (*thinking) {
-            member->thinking = *thinking;
-            member->agent->use_thinking(*thinking); // between its runs: it is not busy
-        }
+        // Per call: a follow-up without `thinking` is back on the tier and role default.
+        member->thinking = *thinking;
+        member->agent->use_thinking(*thinking); // between its runs: it is not busy
         if (++member->sent_back == kFailedChecks && !member->read_only) {
             escalate(*member);
         }

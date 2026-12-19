@@ -475,21 +475,22 @@ TEST_CASE("task: thinking goes to the worker's requests; unset leaves the defaul
                 hive, {{"prompt", "TASK=plain"}, {"role", "explore"}, {"topic", "t2"}}));
             v.push_back(co_await task(
                 hive, {{"prompt", "TASK=again"}, {"id", "explore:t1"}, {"thinking", "high"}}));
+            v.push_back(co_await task(hive, {{"prompt", "TASK=back"}, {"id", "explore:t1"}}));
             v.push_back(co_await task(hive, {{"prompt", "x"}, {"thinking", "max"}}));
             v.push_back(co_await task(hive, {{"prompt", "x"}, {"thinking", 3}}));
             co_return v;
         });
-    REQUIRE(outs.size() == 5);
-    for (std::size_t i = 0; i < 3; ++i) {
+    REQUIRE(outs.size() == 6);
+    for (std::size_t i = 0; i < 4; ++i) {
         CHECK_FALSE(outs[i].result.is_error);
         CHECK_FALSE(outs[i].result.content.contains("thinking ignored"));
     }
-    for (std::size_t i = 3; i < 5; ++i) {
+    for (std::size_t i = 4; i < 6; ++i) {
         CHECK(outs[i].result.is_error);
         CHECK(outs[i].result.content == "thinking must be one of: off, low, medium, high");
     }
     const auto requests = h.provider.requests();
-    REQUIRE(requests.size() == 3);
+    REQUIRE(requests.size() == 4);
     CHECK(task_of(requests[0]) == "low");
     CHECK(requests[0].reasoning == Reasoning::low);
     CHECK(requests[0].reasoning_chosen);
@@ -497,6 +498,9 @@ TEST_CASE("task: thinking goes to the worker's requests; unset leaves the defaul
     CHECK_FALSE(requests[1].reasoning_chosen);       // the tier and role default, decided later
     CHECK(requests[2].reasoning == Reasoning::high); // the follow-up's own
     CHECK(requests[2].reasoning_chosen);
+    // The next follow-up names none: the override does not stick, the default is back.
+    CHECK(last_text(requests[3]).contains("TASK=back"));
+    CHECK_FALSE(requests[3].reasoning_chosen);
     // How main picks it (00 § Principles 1: value per dollar), in the tool it picks it with.
     boost::asio::io_context io;
     CHECK(h.make(io.get_executor())

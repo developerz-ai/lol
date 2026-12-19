@@ -2267,10 +2267,13 @@ Outcome Session::run(Work work) {
                         .prs = facts_->ledger().entries(),
                         .begun = begun(),
                         .asked = needs_input};
-        if (!work.wake) {
+        auto open = work.wake ? unfinished() : std::nullopt;
+        if (!work.wake || (needs_input && !open)) {
+            // A woken run that stopped to ask waits for its answers like any other (017).
             set_unfinished(std::move(left));
-        } else if (auto open = unfinished(); open && out.paused) {
-            open->paused = true; // the Esc holds for the run that waits, too
+        } else if (open && (out.paused || needs_input)) {
+            open->paused = true; // the Esc, or the questions, hold for the run that waits, too
+            open->asked = open->asked || needs_input; // the next line is their answers
             set_unfinished(std::move(open));
         }
     }
@@ -2292,8 +2295,9 @@ Outcome Session::run(Work work) {
         set_unfinished(std::move(open));
     }
     // Together or not at all: a run whose last messages did not fit on the disk is not done.
-    // An Esc on news paused the run beside it, and that is what its status says from now on.
-    save_end(aside && !out.paused ? std::string{} : status);
+    // An Esc on news paused the run beside it, and so do questions asked on news: that is what
+    // its status says from now on.
+    save_end(aside && !out.paused && !needs_input ? std::string{} : status);
 
     // Last: a lol that dies while git answers must not leave a finished run to be done again.
     if (recorded && before.loosened && !closing) {

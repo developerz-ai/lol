@@ -213,9 +213,10 @@ LocalTool Asking::tool() {
     LocalTool tool;
     tool.def.name = "ask";
     tool.def.description =
-        "Ask the user, before your first change, what the repo cannot answer and would change the "
-        "result (money, access, a real taste choice); never approval. A screen takes the first "
-        "options after 60 s; with nobody there the run stops for the answers.";
+        "Ask the user what the repo cannot answer and would change the result (money, access, a "
+        "real taste choice); never approval. In the REPL only before your first change, and a "
+        "screen takes the first options after 60 s; with nobody there (-p), at any time, and the "
+        "run stops for the answers.";
     tool.def.schema = ask_schema();
     tool.run = [this](const provider::ToolCall& call, const CallContext& /*ctx*/) {
         return answer(call);
