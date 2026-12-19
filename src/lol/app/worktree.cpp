@@ -937,33 +937,12 @@ struct PruneScope {
     const RunCommand& run;
 };
 
-// What any process of this user could still change under `dir` through: an open fd, its working
+// What any process, of any user, could still change under `dir` through: an open fd, its working
 // directory, or a file mapping (`/proc/<pid>/{fd,cwd,maps}` under `proc`), but `skip`, this
-// process's own lock on it. The first such hold; else, when a process of this user could not be
-// looked into (a non-dumpable one: EACCES, EPERM), that: the scan is inconclusive and the caller
-// keeps the worktree. nullopt = nothing can write there. A process that exits meanwhile holds
-// nothing.
-// The real, effective, saved and filesystem uids on the `Uid:` line of /proc/<pid>/status.
-std::expected<std::vector<uid_t>, std::error_code> process_uids(const fs::path& pid_dir) {
-    std::ifstream status(pid_dir / "status");
-    if (!status) {
-        const int err = errno;
-        return std::unexpected(std::error_code{err != 0 ? err : ENOENT, std::generic_category()});
-    }
-    for (std::string line; std::getline(status, line);) {
-        if (!line.starts_with("Uid:")) {
-            continue;
-        }
-        std::vector<uid_t> uids;
-        std::istringstream fields(line.substr(4));
-        for (unsigned long long id = 0; fields >> id;) {
-            uids.push_back(static_cast<uid_t>(id));
-        }
-        return uids;
-    }
-    return std::unexpected(std::make_error_code(std::errc::io_error));
-}
-
+// process's own lock on it. The first such hold; else, when a process could not be looked into
+// (another user's, or a non-dumpable one: EACCES, EPERM), that: the scan is inconclusive and the
+// caller keeps the worktree. nullopt = nothing can write there. A process that exits meanwhile
+// holds nothing.
 std::optional<std::string> held_inside(const fs::path& dir, const fs::path& proc, int skip) {
     const auto inside = [&dir](std::string_view p) {
         const auto rel = fs::path{p}.lexically_relative(dir);
@@ -981,25 +960,8 @@ std::optional<std::string> held_inside(const fs::path& dir, const fs::path& proc
         if (pid.empty() || !std::ranges::all_of(pid, [](char c) { return c >= '0' && c <= '9'; })) {
             continue;
         }
-        // The owner is the process's uids from `status`, not the /proc entry's: a non-dumpable
-        // process's entry is owned by root. An unreadable status is inconclusive, not "another
-        // user's"; a process that is gone holds nothing.
-        const auto uids = process_uids(entry.path());
-        if (!uids) {
-            if (uids.error() == std::errc::no_such_file_or_directory) {
-                continue;
-            }
-            if (!unreadable) {
-                unreadable = std::format("process {} cannot be looked into (status: {}): what it "
-                                         "holds is unknown",
-                                         pid,
-                                         uids.error().message());
-            }
-            continue;
-        }
-        if (!std::ranges::contains(*uids, ::geteuid())) {
-            continue; // another user's: it cannot write this user's files
-        }
+        // Every process, whoever runs it: a root editor can hold an ignored file of this user's
+        // open too. One that cannot be looked into makes the scan inconclusive.
         const auto cannot = [&](std::string_view what, const std::error_code& why) {
             if (denied(why) && !unreadable) {
                 unreadable = std::format(

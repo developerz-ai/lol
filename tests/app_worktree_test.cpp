@@ -791,35 +791,36 @@ TEST_CASE("app: a process of this user that cannot be looked into keeps the tras
     CHECK(fs::exists(trashed / "build/debug/lol"));
 }
 
-TEST_CASE("app: a process whose status cannot be read keeps a trashed worktree",
+TEST_CASE("app: another user's process that cannot be looked into keeps a trashed worktree",
           "[app][worktree]") {
     namespace fs = std::filesystem;
     if (::geteuid() == 0) {
         SKIP("root reads every /proc entry: no denial to fake");
     }
     Pruning p;
-    const auto trashed = trashed_build(p, "nostatus");
-    // A non-dumpable process's /proc entry is root's: its owner says nothing, its status is
-    // the only word on whose it is, and an unreadable one is inconclusive.
+    const auto trashed = trashed_build(p, "otheruser");
+    // A root editor could hold this user's file open: its uid is no reason to skip it, and its
+    // unreadable fds make the scan inconclusive.
     const auto proc = p.dir.path() / "fakeproc";
-    write_file(proc / "4343/status", "Uid:\t0\n");
-    fs::permissions(proc / "4343/status", fs::perms::none);
+    fs::create_directories(proc / "4343/fd");
+    write_file(proc / "4343/status", "Name:\teditor\nUid:\t0\t0\t0\t0\n");
+    fs::permissions(proc / "4343/fd", fs::perms::none);
 
     struct Restore {
-        fs::path file;
+        fs::path dir;
 
         ~Restore() {
             std::error_code ec;
-            fs::permissions(file, fs::perms::owner_read | fs::perms::owner_write, ec);
+            fs::permissions(dir, fs::perms::owner_all, ec);
         }
-    } restore{proc / "4343/status"};
+    } restore{proc / "4343/fd"};
 
     auto later = eight_days_on();
     later.proc = proc;
 
     const auto r = p.prune(later, true);
     CHECK(r.removed.empty());
-    CHECK(p.kept_why(r, trashed).contains("process 4343 cannot be looked into (status"));
+    CHECK(p.kept_why(r, trashed).contains("process 4343 cannot be looked into"));
     CHECK(fs::exists(trashed / "build/debug/lol"));
 }
 

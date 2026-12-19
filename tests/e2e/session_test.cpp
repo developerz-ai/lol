@@ -585,11 +585,18 @@ TEST_CASE("session: an Esc as news wakes main pauses the run that had stopped", 
     const auto pipe = r.repo.root() / "pipe"; // the next request gets a 501
     REQUIRE(::mkfifo(pipe.c_str(), 0600) == 0);
     const auto session = open_session(r.repo.root());
+    // Waits for the news itself, not for the command to end: under load its reminder lags the
+    // end, and a wake with nothing to hear returns before it can pause.
+    std::binary_semaphore woken{0};
+    std::atomic_flag once; // it may be called more than once
+    session->on_wake([&] {
+        if (!once.test_and_set()) {
+            woken.release();
+        }
+    });
     REQUIRE(session->run_line("THE-GOAL").exit == app::Exit::config);
     std::ofstream(pipe) << "LATE\n";
-    for (int i = 0; i < 2000 && !session->at_work().empty(); ++i) {
-        std::this_thread::sleep_for(10ms);
-    }
+    REQUIRE(woken.try_acquire_for(20s));
     session->cancel();
     CHECK(session->run_wake().paused);
     const auto open = session->unfinished();
