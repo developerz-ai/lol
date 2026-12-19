@@ -20,6 +20,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdlib>
+#include <expected>
 #include <format>
 #include <fstream>
 #include <iterator>
@@ -728,7 +729,9 @@ bool lol_scratch(std::string_view rel) {
 // Never let go, wherever it sits, scratch or build tree: a secret (`.env*`) or what the guards
 // kept.
 bool never_disposable(const fs::path& rel) {
-    return rel.filename().string().starts_with(".env") ||
+    // Any component: a file under `.env.d/` is as secret as `.env` itself.
+    return std::ranges::any_of(
+               rel, [](const fs::path& part) { return part.string().starts_with(".env"); }) ||
            rel.generic_string().starts_with("tmp/lol/kept/");
 }
 
@@ -940,6 +943,27 @@ struct PruneScope {
 // looked into (a non-dumpable one: EACCES, EPERM), that: the scan is inconclusive and the caller
 // keeps the worktree. nullopt = nothing can write there. A process that exits meanwhile holds
 // nothing.
+// The real, effective, saved and filesystem uids on the `Uid:` line of /proc/<pid>/status.
+std::expected<std::vector<uid_t>, std::error_code> process_uids(const fs::path& pid_dir) {
+    std::ifstream status(pid_dir / "status");
+    if (!status) {
+        const int err = errno;
+        return std::unexpected(std::error_code{err != 0 ? err : ENOENT, std::generic_category()});
+    }
+    for (std::string line; std::getline(status, line);) {
+        if (!line.starts_with("Uid:")) {
+            continue;
+        }
+        std::vector<uid_t> uids;
+        std::istringstream fields(line.substr(4));
+        for (unsigned long long id = 0; fields >> id;) {
+            uids.push_back(static_cast<uid_t>(id));
+        }
+        return uids;
+    }
+    return std::unexpected(std::make_error_code(std::errc::io_error));
+}
+
 std::optional<std::string> held_inside(const fs::path& dir, const fs::path& proc, int skip) {
     const auto inside = [&dir](std::string_view p) {
         const auto rel = fs::path{p}.lexically_relative(dir);
@@ -954,10 +978,27 @@ std::optional<std::string> held_inside(const fs::path& dir, const fs::path& proc
     std::error_code ec;
     for (const auto& entry : fs::directory_iterator(proc, ec)) {
         const auto pid = entry.path().filename().string();
-        struct stat owner{};
-        if (pid.empty() || !std::ranges::all_of(pid, [](char c) { return c >= '0' && c <= '9'; }) ||
-            ::stat(entry.path().c_str(), &owner) != 0 || owner.st_uid != ::geteuid()) {
-            continue; // not a process, gone, or another user's: it cannot write this user's files
+        if (pid.empty() || !std::ranges::all_of(pid, [](char c) { return c >= '0' && c <= '9'; })) {
+            continue;
+        }
+        // The owner is the process's uids from `status`, not the /proc entry's: a non-dumpable
+        // process's entry is owned by root. An unreadable status is inconclusive, not "another
+        // user's"; a process that is gone holds nothing.
+        const auto uids = process_uids(entry.path());
+        if (!uids) {
+            if (uids.error() == std::errc::no_such_file_or_directory) {
+                continue;
+            }
+            if (!unreadable) {
+                unreadable = std::format("process {} cannot be looked into (status: {}): what it "
+                                         "holds is unknown",
+                                         pid,
+                                         uids.error().message());
+            }
+            continue;
+        }
+        if (!std::ranges::contains(*uids, ::geteuid())) {
+            continue; // another user's: it cannot write this user's files
         }
         const auto cannot = [&](std::string_view what, const std::error_code& why) {
             if (denied(why) && !unreadable) {

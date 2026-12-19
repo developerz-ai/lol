@@ -517,6 +517,9 @@ TEST_CASE("app: a merged worktree with something of its own is kept", "[app][wor
     const auto scratchenv = p.worktree("scratchenv"); // a secret in lol's scratch: never scratch
     p.land(scratchenv);
     write_file(scratchenv / "tmp/lol/.env", "TOKEN=only-here\n");
+    const auto envdir = p.worktree("envdir"); // under a `.env*` directory: as secret as `.env`
+    p.land(envdir);
+    write_file(envdir / "tmp/lol/.env.d/settings", "TOKEN=only-here\n");
     const auto testenv =
         p.worktree("testenv"); // a secret in a build tree's Testing/: not a product
     p.land(testenv);
@@ -536,6 +539,8 @@ TEST_CASE("app: a merged worktree with something of its own is kept", "[app][wor
     CHECK(std::filesystem::exists(guarded / "tmp/lol/kept/x"));
     CHECK(p.kept_why(r, scratchenv).contains("tmp/"));
     CHECK(std::filesystem::exists(scratchenv / "tmp/lol/.env"));
+    CHECK(p.kept_why(r, envdir).contains("tmp/"));
+    CHECK(std::filesystem::exists(envdir / "tmp/lol/.env.d/settings"));
     CHECK(p.kept_why(r, testenv) == "ignored build/debug/Testing/.env would be lost");
     CHECK(std::filesystem::exists(testenv / "build/debug/Testing/.env"));
     CHECK(p.kept_why(r, notes) == "untracked NOTES would be lost");
@@ -764,6 +769,8 @@ TEST_CASE("app: a process of this user that cannot be looked into keeps the tras
     // A non-dumpable process: its fds are there, but not to be read.
     const auto proc = p.dir.path() / "fakeproc";
     fs::create_directories(proc / "4242/fd");
+    const auto me = std::to_string(::geteuid());
+    write_file(proc / "4242/status", std::format("Name:\tx\nUid:\t{0}\t{0}\t{0}\t{0}\n", me));
     fs::permissions(proc / "4242/fd", fs::perms::none);
 
     struct Restore {
@@ -781,6 +788,38 @@ TEST_CASE("app: a process of this user that cannot be looked into keeps the tras
     const auto r = p.prune(later, true);
     CHECK(r.removed.empty());
     CHECK(p.kept_why(r, trashed).contains("process 4242 cannot be looked into"));
+    CHECK(fs::exists(trashed / "build/debug/lol"));
+}
+
+TEST_CASE("app: a process whose status cannot be read keeps a trashed worktree",
+          "[app][worktree]") {
+    namespace fs = std::filesystem;
+    if (::geteuid() == 0) {
+        SKIP("root reads every /proc entry: no denial to fake");
+    }
+    Pruning p;
+    const auto trashed = trashed_build(p, "nostatus");
+    // A non-dumpable process's /proc entry is root's: its owner says nothing, its status is
+    // the only word on whose it is, and an unreadable one is inconclusive.
+    const auto proc = p.dir.path() / "fakeproc";
+    write_file(proc / "4343/status", "Uid:\t0\n");
+    fs::permissions(proc / "4343/status", fs::perms::none);
+
+    struct Restore {
+        fs::path file;
+
+        ~Restore() {
+            std::error_code ec;
+            fs::permissions(file, fs::perms::owner_read | fs::perms::owner_write, ec);
+        }
+    } restore{proc / "4343/status"};
+
+    auto later = eight_days_on();
+    later.proc = proc;
+
+    const auto r = p.prune(later, true);
+    CHECK(r.removed.empty());
+    CHECK(p.kept_why(r, trashed).contains("process 4343 cannot be looked into (status"));
     CHECK(fs::exists(trashed / "build/debug/lol"));
 }
 
