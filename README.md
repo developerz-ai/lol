@@ -10,7 +10,7 @@ No permission prompts. If it must ask, it asks at the start, before it changes a
 <a href="LICENSE"><img alt="MIT" src="https://img.shields.io/badge/license-MIT-blue.svg"></a>
 </p>
 
-> **Status `As of 2026-12-18`:** v0.1.x, on Linux x86_64 and aarch64; v1.0.0 is in progress. What it doesn't do yet: [known limits](docs/idea/00-thesis.md#limits) · [roadmap](docs/idea/13-roadmap.md).
+> **Status `As of 2026-12-19`:** v1.0.0, on Linux x86_64 and aarch64. What it doesn't do yet: [known limits](docs/idea/00-thesis.md#limits) · [roadmap](docs/idea/13-roadmap.md).
 
 ## Install
 ```bash
@@ -36,7 +36,7 @@ Say what you want to be true, in one line. lol reads the code, docs, tests and i
 
 - **A small fix:** it does it, tests it, ships it.
 - **A big goal:** it writes a plan to `docs/plans/`, merges the plan as its own PR, then builds it part by part, several agents at once on their own files. A run goes on through outages, cut replies and restarts ([long runs](docs/guide/long-runs.md)).
-- **A program of many large PRs** from one ask is the v1 target: a PR in flight per worktree, each with its own worker and proof. A recorded run of three PRs of about 100k changed lines each, through repeated context compaction, is a test ([`tests/e2e/scale_test.cpp`](tests/e2e/scale_test.cpp), scripted model); results with real models against Claude Code come with v1 in [`evals/results/`](evals/results/).
+- **A program of many large PRs** from one ask: a PR in flight per worktree, each with its own worker and proof. A recorded run of three PRs of about 100k changed lines each, through repeated context compaction, is a test ([`tests/e2e/scale_test.cpp`](tests/e2e/scale_test.cpp), scripted model). The comparison with Claude Code on real models (M7) is built and dry-run, not yet run: see [known limits](docs/idea/00-thesis.md#limits).
 
 A judge checks every done-when item against proof from the run (a command and its exit code) before it stops. The report ends with what really ran.
 
