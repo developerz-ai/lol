@@ -8,6 +8,7 @@
 
 #include "support/agent_fakes.hpp"
 
+#include <boost/asio/detached.hpp>
 #include <boost/asio/steady_timer.hpp>
 #include <catch2/catch_test_macros.hpp>
 
@@ -382,6 +383,19 @@ TEST_CASE("batch: an agent without the batch tool opens none", "[agent][loop]") 
     CHECK(res[0]->content == "unknown tool batch");
 }
 
+namespace {
+
+asio::awaitable<void> esc_once_a_tool_runs(Rig& rig, Agent& agent) {
+    asio::steady_timer tick(co_await asio::this_coro::executor);
+    while (rig.tools.log().empty()) {
+        tick.expires_after(1ms);
+        co_await tick.async_wait(asio::use_awaitable);
+    }
+    agent.cancel();
+}
+
+} // namespace
+
 TEST_CASE("batch: Esc during a batch still answers it once", "[agent][loop]") {
     Rig rig;
     rig.tools.add(
@@ -392,9 +406,9 @@ TEST_CASE("batch: Esc during a batch still answers it once", "[agent][loop]") {
     auto end = run_async([&](auto ex) {
         return [](auto ex2, Rig& r, std::vector<Message>& h) -> asio::awaitable<TurnEnd> {
             Agent agent(ex2, Rig::spec(), r.services());
-            asio::steady_timer t(ex2);
-            t.expires_after(20ms);
-            t.async_wait([&agent](auto) { agent.cancel(); });
+            // Esc once the batch's first command runs, not after a fixed time: under load
+            // a 20 ms timer fired before the batch started, and the run had nothing to answer.
+            asio::co_spawn(ex2, esc_once_a_tool_runs(r, agent), asio::detached);
             auto e = co_await agent.run("run");
             h = agent.history();
             co_return e;
