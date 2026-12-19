@@ -1010,9 +1010,14 @@ TEST_CASE("hub: a retry after a key renewal takes the chain the config has now",
     net.on_alt = [&] { hub.reconfigure(both, {}); };
     const auto reply = ask(hub, "alt/z-ai/glm-5.3");
     CHECK_FALSE(reply.has_value()); // alt alone, as the config says now
-    CHECK(std::ranges::count_if(net.streamed, [&](const std::string& url) {
-              return url.starts_with(kBase);
-          }) == 1); // before: the retry went to the dropped fallback, and it answered
+    // The fallback's 401 renewed its key (two keys read at start, the third is the renewal)...
+    CHECK(keys_given == 3);
+    // ...and the retry went to alt, the chain the config has now, not to the dropped fallback
+    // a second time. Before: alt, openrouter, openrouter (and the fallback answered).
+    REQUIRE(net.streamed.size() == 3);
+    CHECK(net.streamed[0].starts_with(kAlt));
+    CHECK(net.streamed[1].starts_with(kBase));
+    CHECK(net.streamed[2].starts_with(kAlt));
 }
 
 TEST_CASE("hub: a renewed key reaches every dialect of the provider", "[app][provider]") {
