@@ -180,3 +180,15 @@ TEST_CASE("refs: profile/provider/model, as the picker shows it, is the same ful
     CHECK(ref("mar/zai/glm-5.4") == "mar/zai/glm-5.4");
     CHECK(ref("personal.zai/glm-5.4") == "personal.zai/glm-5.4");
 }
+
+TEST_CASE("refs: a provider's bare name reaches its key from the env", "[config][refs]") {
+    const auto providers = catalog();
+    // OPENROUTER_API_KEY alone makes `env.openrouter`; people write `openrouter/…`.
+    CHECK(ref("anthropic/claude-opus-5-5") == "env.anthropic/claude-opus-5-5");
+    CHECK(ref("ANTHROPIC/claude-opus-5-5") == "env.anthropic/claude-opus-5-5");
+    // A provider of that name in the config still wins.
+    CHECK(ref("openrouter/openai/gpt-6") == "openrouter/openai/gpt-6");
+    const auto missing = resolve("anthropic/claude-opus-9", providers, "");
+    REQUIRE_FALSE(missing.has_value());
+    CHECK_THAT(missing.error().message, ContainsSubstring("env.anthropic lists no model"));
+}

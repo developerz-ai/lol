@@ -7,6 +7,9 @@
 
 #include <algorithm>
 #include <deque>
+#include <fstream>
+#include <iterator>
+#include <string>
 
 using namespace lol::app;
 using lol::app::test::TempDir;
@@ -45,11 +48,12 @@ struct User {
     }
 };
 
-// The live check: "good-key" works, anything else is a 401.
+// The live check: "good-key" works, and no key on localhost; anything else is a 401.
 ListModels fake_catalog() {
     return
         [](const lol::config::Provider& p) -> std::expected<std::vector<std::string>, std::string> {
-            if (p.key != "good-key" && !p.key.starts_with('$') && p.key != "ollama") {
+            if (p.key != "good-key" && !p.key.starts_with('$') &&
+                !(p.key.empty() && p.url.starts_with("http://localhost"))) {
                 return std::unexpected(std::string{"401 unauthorized: invalid key"});
             }
             return std::vector<std::string>{"glm-5.4", "claude-opus-5-5", "claude-sonnet-5"};
@@ -104,6 +108,28 @@ TEST_CASE("app: init retries a bad key, then saves 0600 with the default model",
     struct stat st{};
     REQUIRE(::stat(file.c_str(), &st) == 0);
     CHECK((st.st_mode & 0777) == 0600);
+}
+
+TEST_CASE("app: init takes no key as keyless when the live check passes", "[app]") {
+    TempDir dir;
+    const auto file = dir.path() / "config.toml";
+    User user{.answers = {"7", "local", "http://localhost:8080/v1", "", "n", ""},
+              .prompts = {},
+              .said = {},
+              .secrets = 0};
+    REQUIRE(run_init(file,
+                     user.io(),
+                     fake_catalog(),
+                     [](std::string_view) -> std::expected<void, std::string> { return {}; })
+                .has_value());
+    CHECK(user.heard("✓ local: 3 models"));
+    const auto cfg = lol::config::load(file);
+    REQUIRE(cfg.has_value());
+    REQUIRE(cfg->providers.size() == 1);
+    CHECK(cfg->providers[0].key.empty());
+    std::ifstream in{file};
+    const std::string text{std::istreambuf_iterator<char>{in}, {}};
+    CHECK(text.find("\nkey =") == std::string::npos); // keyless: no key line
 }
 
 TEST_CASE("app: init presets fill the url and an empty key means the usual env var", "[app]") {

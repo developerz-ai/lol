@@ -1,5 +1,7 @@
 #include "lol/config/refs.hpp"
 
+#include "lol/config/config.hpp"
+
 #include <algorithm>
 #include <array>
 #include <format>
@@ -315,6 +317,12 @@ std::expected<Resolution, Error> resolve(std::string_view name,
             if (provider != catalog.end()) {
                 id = id.substr(second + 1);
             }
+        }
+        if (provider == catalog.end()) {
+            // A key from the env only: `openrouter/…` names `env.openrouter`, as people write it.
+            const auto from_env = std::format("{}.{}", kEnvProfile, provider_name);
+            provider = std::ranges::find_if(
+                catalog, [&](const CatalogProvider& p) { return iequals(p.name, from_env); });
         }
         if (provider != catalog.end()) {
             const auto model = std::ranges::find_if(

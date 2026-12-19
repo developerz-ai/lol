@@ -240,6 +240,9 @@ KeyResolver::KeyResolver(EnvLookup env, CommandRunner run)
 }
 
 std::expected<std::string, Error> KeyResolver::resolve(std::string_view spec) {
+    if (spec.empty()) {
+        return std::string{}; // a keyless provider: nothing to fetch or scrub
+    }
     std::string value;
     if (spec.starts_with('$')) {
         const auto name = spec.substr(1);

@@ -395,6 +395,13 @@ std::expected<void, Error> check_endpoint(const Endpoint& endpoint) {
 }
 
 std::vector<net::Header> auth_headers(Dialect dialect, std::string_view key, bool bearer) {
+    // A keyless gateway refuses any credential, an empty one too: send none.
+    if (key.empty()) {
+        if (dialect == Dialect::anthropic) {
+            return {{"anthropic-version", "2023-06-01"}};
+        }
+        return {};
+    }
     if (dialect == Dialect::anthropic) {
         if (bearer) {
             return {{"authorization", "Bearer " + std::string{key}},

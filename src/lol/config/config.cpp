@@ -57,7 +57,7 @@ bool valid_env_name(std::string_view name) {
 // A key spec: a literal, `$ENV_VAR` or `!command`.
 std::optional<std::string> key_spec_problem(std::string_view key) {
     if (key.empty()) {
-        return "key is empty";
+        return "key is empty (a keyless provider has no key line)";
     }
     if (key.front() == '$' && !valid_env_name(key.substr(1))) {
         return "key \"$…\" must name an environment variable ([A-Za-z_][A-Za-z0-9_]*)";
@@ -112,13 +112,17 @@ std::expected<Provider, Error> parse_provider(std::string_view source,
                                        // Never echo the url: it may carry user:password.
                                        "url must start with https:// or http://"));
     }
-    auto key = string_field(source, table, table.source(), name, "key");
-    if (!key) {
-        return std::unexpected(std::move(key.error()));
-    }
-    if (auto problem = key_spec_problem(*key)) {
-        // The message never echoes the key: it may be a literal secret.
-        return std::unexpected(invalid(source, table.get("key")->source(), *problem));
+    // No `key` line: a keyless gateway (a free one, a local server), sent no auth header.
+    StringField key{std::string{}};
+    if (table.contains("key")) {
+        key = string_field(source, table, table.source(), name, "key");
+        if (!key) {
+            return std::unexpected(std::move(key.error()));
+        }
+        if (auto problem = key_spec_problem(*key)) {
+            // The message never echoes the key: it may be a literal secret.
+            return std::unexpected(invalid(source, table.get("key")->source(), *problem));
+        }
     }
     return Provider{.name = std::move(name),
                     .profile = std::move(profile),
@@ -455,13 +459,13 @@ std::string quoted(const std::string& value) {
 
 // Provider tables in vector order (their priority), then [fallback], then [search].
 std::string serialize(const Config& config) {
-    std::string out =
-        "# lol providers: url + key per [name]; key = literal, \"$ENV_VAR\" or \"!command\"\n";
+    std::string out = "# lol providers: url + key per [name]; key = literal, \"$ENV_VAR\" or "
+                      "\"!command\" (none: keyless)\n";
     for (const auto& provider : config.providers) {
-        out += std::format("\n[{}]\nurl = {}\nkey = {}\n",
-                           provider.name,
-                           quoted(provider.url),
-                           quoted(provider.key));
+        out += std::format("\n[{}]\nurl = {}\n", provider.name, quoted(provider.url));
+        if (!provider.key.empty()) { // keyless: no key line
+            out += std::format("key = {}\n", quoted(provider.key));
+        }
     }
     if (!config.fallbacks.empty()) {
         out += "\n[fallback]\n";
