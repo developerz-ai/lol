@@ -35,8 +35,8 @@ Never write `until gh pr checks …; sleep` loops: dozens of agents doing it bur
 | Verdict | Exit | Do |
 |---|---|---|
 | green | 0 | every check passed (the required ones on this head), developerz.ai reviewed this head with no critical or major finding, no unresolved thread: merge with the printed `bin/pr-merge <pr>`, never a raw `gh pr merge` (below) |
-| failing | 1 | run the `bin/ci-failures <pr>` it prints: each failed job's stage, cause lines (compiler and tidy errors, Catch2 blocks, sanitizer reports), class and `bin/ci <leg>` repro. Fix the code ones, push, wait again; exit 3 means infra only |
-| infra | 1 | the failed jobs never ran: `bin/ci-failures <pr> --rerun-infra` waits for the run to end and re-runs them (refused if any job is code), nothing to fix |
+| failing | 1 | run the `bin/ci-failures <pr>` it prints: each failed job's conclusion, the steps that did not succeed, stage, cause lines (compiler and tidy errors, Catch2 blocks, sanitizer reports) and `bin/ci <leg>` repro. Fix what the change broke, push, wait again; when a job failed for the runner or the network, re-run it with the `gh run rerun <run> --job <id>` line it prints |
+| infra | 1 | the failed jobs never ran: re-run them (`bin/ci-failures <pr>` prints each job's `gh run rerun` line), nothing to fix |
 | threads | 1 | findings or unresolved review threads: run the round below, push |
 | unmergeable | 1 | conflicts (rebase onto `origin/main`) or the PR is closed |
 | stalled | 1 | no check registered for 15 minutes, or pending for 2 hours: look at the Actions tab |

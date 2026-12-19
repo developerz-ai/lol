@@ -145,10 +145,8 @@ export interface JobInfo {
   readonly status: string;
   /** failure · cancelled · timed_out · success · skipped · '' while it runs */
   readonly conclusion: string;
-  readonly steps: number;
-  readonly failedSteps: number;
-  /** The first step that failed, by name ('' when none did). */
-  readonly failedStep: string;
+  /** Its steps that neither succeeded nor were skipped: failure, cancelled, still running. */
+  readonly steps: readonly { readonly name: string; readonly conclusion: string }[];
 }
 
 /** `--jq '… | @json'` output: one JSON value a line. */
@@ -701,15 +699,18 @@ export class Gh {
     return info;
   }
 
-  /** Every job of a run's latest attempt, with its step counts. */
-  async jobsOf(run: string): Promise<JobInfo[]> {
+  /**
+   * Every job of one attempt of a run, the one this command saw (never "the latest": a re-run
+   * started meanwhile is another attempt), with each step that neither succeeded nor was skipped.
+   */
+  async jobsOf(run: string, attempt: number): Promise<JobInfo[]> {
     return jsonLines<JobInfo>(
       await this.call([
         'api',
         '--paginate',
-        `repos/{owner}/{repo}/actions/runs/${run}/jobs?per_page=100`,
+        `repos/{owner}/{repo}/actions/runs/${run}/attempts/${attempt}/jobs?per_page=100`,
         '--jq',
-        '.jobs[] | {id: (.id | tostring), name, status, conclusion: (.conclusion // ""), steps: (.steps | length), failedSteps: ([.steps[] | select(.conclusion == "failure")] | length), failedStep: ([.steps[] | select(.conclusion == "failure") | .name][0] // "")} | @json',
+        '.jobs[] | {id: (.id | tostring), name, status, conclusion: (.conclusion // ""), steps: [.steps[] | select(.conclusion != "success" and .conclusion != "skipped") | {name, conclusion: (.conclusion // .status)}]} | @json',
       ]),
     );
   }
@@ -720,16 +721,6 @@ export class Gh {
       ['api', '--allow-escape-sequences', `repos/{owner}/{repo}/actions/jobs/${job}/logs`],
       { logFile: file },
     );
-  }
-
-  /** Blocks until the run completes: gh's own wait, its progress written to `file`. */
-  async watchRun(run: string, file: string): Promise<void> {
-    await this.call(['run', 'watch', run, '--interval', '30'], { logFile: file });
-  }
-
-  /** Re-runs the failed (and cancelled) jobs of a completed run. */
-  async rerunFailed(run: string): Promise<void> {
-    await this.call(['run', 'rerun', run, '--failed']);
   }
 
   /** The failed jobs of an Actions run, with how many steps each recorded. */

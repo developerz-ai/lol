@@ -7,6 +7,7 @@ import { flagBool, onlyFlags, parseArgs } from './lib/args';
 import { type Runner, run } from './lib/exec';
 import { EXIT, main, usage } from './lib/exit';
 import { Git } from './lib/git';
+import { shq } from './lib/terminal';
 import { pickCxx, vcpkgRoot } from './lib/toolchain';
 
 export const HELP = `Usage: bin/doctor [--prune]
@@ -183,9 +184,6 @@ interface PrHead {
   readonly state: string;
   readonly head: string;
 }
-
-/** A word for a POSIX shell: pasted, a path with metacharacters stays one argument. */
-export const shq = (word: string): string => `'${word.replaceAll("'", "'\\''")}'`;
 
 /**
  * Output the tooling regenerates (cmake builds, bun install, the scripts' own logs). Anything else

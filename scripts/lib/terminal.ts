@@ -11,6 +11,9 @@ const SEQUENCES =
 // biome-ignore lint/suspicious/noControlCharactersInRegex: control characters are what it escapes
 const CONTROLS = /[\x00-\x08\x0a-\x1f\x7f-\x9f]/g;
 
+/** A word for a POSIX shell: pasted, a path with metacharacters stays one argument. */
+export const shq = (word: string): string => `'${word.replaceAll("'", "'\\''")}'`;
+
 /** One line, safe to print: escape sequences dropped, other controls (newline too) as \xNN. */
 export const printable = (text: string): string =>
   text

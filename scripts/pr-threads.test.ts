@@ -48,9 +48,16 @@ afterEach(() => {
   for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
 });
 const options = (over: Partial<Options> = {}): Options => {
-  const out = mkdtempSync(join(tmpdir(), 'pr-threads-test-'));
-  dirs.push(out);
-  return { json: false, all: false, out, root: out, allowUnassigned: false, ...over };
+  const root = mkdtempSync(join(tmpdir(), 'pr-threads-test-'));
+  dirs.push(root);
+  return {
+    json: false,
+    all: false,
+    out: join(root, 'round'),
+    root,
+    allowUnassigned: false,
+    ...over,
+  };
 };
 
 test('every page is read: 250 threads over three pages, a repeated node once', async () => {
@@ -210,7 +217,7 @@ test('each --split makes a fresh round dir per owner, name and PR; earlier round
   expect(await listThreads(gh('acme/app'), 7, o('acme/app'), w.write)).toBe(0);
   const first = join(root, 'tmp/lol/pr-threads/acme/app/7/20261219T083106Z');
   expect(w.out.join('')).toContain(
-    `next: answer into ${first}/replies/<owner>.json, then bin/pr-reply 7 --repo acme/app --file ${first}/replies --expect ${first}\n`,
+    `next: answer into '${first}/replies'/<owner>.json, then bin/pr-reply 7 --repo acme/app --file '${first}/replies' --expect '${first}'\n`,
   );
   // A draft answer of the first round survives the second split, made in the same second.
   mkdirSync(join(first, 'replies'));
@@ -228,13 +235,42 @@ test('each --split makes a fresh round dir per owner, name and PR; earlier round
   expect(readdirSync(join(root, 'tmp/lol/pr-threads/acme')).sort()).toEqual(['app', 'tools-app']);
 });
 
-test('--out: a non-empty directory is refused and left as it was', async () => {
+test('--out: an existing directory, even empty, is refused and left as it was', async () => {
   const w = world([thread(2)]);
   const o = options({ rules });
+  mkdirSync(o.out ?? '');
   writeFileSync(join(o.out ?? '', 'mine.txt'), 'keep');
-  writeFileSync(join(o.out ?? '', '.pr-threads-round'), '');
-  await expect(listThreads(w.gh, 7, o, w.write)).rejects.toThrow('is not empty');
-  expect(readdirSync(o.out ?? '').sort()).toEqual(['.pr-threads-round', 'mine.txt']);
+  await expect(listThreads(w.gh, 7, o, w.write)).rejects.toThrow('exists: give a new path');
+  expect(readdirSync(o.out ?? '')).toEqual(['mine.txt']);
+  const empty = options({ rules });
+  mkdirSync(empty.out ?? '');
+  await expect(listThreads(w.gh, 7, empty, w.write)).rejects.toThrow('exists');
+});
+
+test('two splits into one --out: the second is refused, the first plan stays whole', async () => {
+  const w = world([thread(2)]);
+  const o = options({ rules, allowUnassigned: true });
+  const [a, b] = await Promise.allSettled([
+    listThreads(w.gh, 7, o, w.write),
+    listThreads(w.gh, 7, o, w.write),
+  ]);
+  expect([a.status, b.status].sort()).toEqual(['fulfilled', 'rejected']);
+  expect(readdirSync(o.out ?? '').sort()).toEqual([
+    'conversation.json',
+    'net.json',
+    'unassigned.json',
+  ]);
+});
+
+test('the printed bin/pr-reply line quotes its paths: a space or a quote stays one word', async () => {
+  const w = world([thread(2)]);
+  const base = options({ rules, allowUnassigned: true });
+  const out = join(base.root, "review round's");
+  await listThreads(w.gh, 7, { ...base, out }, w.write);
+  const replies = `'${join(base.root, "review round'\\''s")}/replies'`;
+  expect(w.out.join('')).toContain(
+    `bin/pr-reply 7 --file ${replies} --expect '${join(base.root, "review round'\\''s")}'\n`,
+  );
 });
 
 test('a resolved thread is filtered in the query: its body is never read', async () => {

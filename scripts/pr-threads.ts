@@ -2,13 +2,13 @@
 // owner into one file per agent. The read side of the round bin/pr-reply posts. A bootstrap helper
 // until lol's own forge tools (pr_threads, pr_reply) replace it.
 
-import { existsSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { flagBool, flagRepo, flagString, onlyFlags, parseArgs } from './lib/args';
 import { run } from './lib/exec';
 import { EXIT, main, red, refuse, usage } from './lib/exit';
 import { Gh } from './lib/gh';
-import { printable } from './lib/terminal';
+import { printable, shq } from './lib/terminal';
 import {
   CONVERSATION,
   type Entry,
@@ -38,7 +38,7 @@ GraphQL request); a resolved thread's body is not, unless --all.
                        each thread goes to the first rule with a matching glob; writes
                        <out>/<owner>.json for every owner (an empty [] too), <out>/unassigned.json
                        and <out>/conversation.json (the comments and reviews), same shape as --json
-  --out <dir>          a new or empty directory (a non-empty one is refused); default: a fresh
+  --out <dir>          a new directory, created here (an existing one is refused); default: a fresh
                        tmp/lol/pr-threads/<owner>/<name>/<pr>/<UTC stamp>/ each --split, printed
                        with the bin/pr-reply line that uses it. Answers go in <out>/replies/.
                        Nothing is deleted: remove old rounds by hand
@@ -78,11 +78,19 @@ export function newRound(base: string, at: Date): string {
   }
 }
 
-/** --out: a new or empty directory only; one holding anything is refused, never cleared. */
-export function emptyOut(dir: string): string {
-  if (existsSync(dir) && readdirSync(dir).length > 0)
-    throw usage(`bin/pr-threads: --out ${dir} is not empty: give a new or empty directory`);
-  mkdirSync(dir, { recursive: true });
+/**
+ * --out: a directory created here, exclusively (its parent may be made): an existing one, even
+ * empty, is refused, so two splits never write into the same directory.
+ */
+export function newOut(dir: string): string {
+  mkdirSync(dirname(dir), { recursive: true });
+  try {
+    mkdirSync(dir);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST')
+      throw usage(`bin/pr-threads: --out ${dir} exists: give a new path`);
+    throw error;
+  }
   return dir;
 }
 
@@ -132,7 +140,7 @@ export async function listThreads(
   const out =
     o.out === undefined
       ? newRound(join(o.root, roundsDir(await gh.repoName(), pr)), o.now?.() ?? new Date())
-      : emptyOut(o.out);
+      : newOut(o.out);
   const split = splitEntries(entries, o.rules);
   for (const [owner, list] of split) {
     writeFileSync(join(out, `${owner}.json`), `${JSON.stringify(list, null, 2)}\n`);
@@ -146,7 +154,8 @@ export async function listThreads(
     write(`${o.allowUnassigned ? '' : 'error: '}unassigned: ${lineOf(e)}`);
   const on = `${pr}${o.repo === undefined ? '' : ` --repo ${o.repo}`}`;
   write(
-    `next: answer into ${join(out, 'replies')}/<owner>.json, then bin/pr-reply ${on} --file ${join(out, 'replies')} --expect ${out}\n`,
+    // Paths quoted: the line is pasted into a shell, and a path may hold a space or a quote.
+    `next: answer into ${shq(join(out, 'replies'))}/<owner>.json, then bin/pr-reply ${on} --file ${shq(join(out, 'replies'))} --expect ${shq(out)}\n`,
   );
   write(`bin/pr-threads: ${tally}; ${unassigned.length} unassigned; round in ${out}\n`);
   return unassigned.length > 0 && !o.allowUnassigned ? EXIT.red : EXIT.ok;

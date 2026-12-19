@@ -119,7 +119,8 @@ describe('waitPr: failures first', () => {
     const d = deps(w);
     expect(await waitPr(d.deps, 7, 60_000)).toBe(1);
     expect(d.out.join('')).toContain(': infra');
-    expect(d.out.join('')).toContain('  next: bin/ci-failures 7 --rerun-infra\n');
+    expect(d.out.join('')).toContain('  next: bin/ci-failures 7\n');
+    expect(d.out.join('')).not.toContain('--rerun-infra');
   });
 
   test('major findings or an unresolved thread are threads', async () => {

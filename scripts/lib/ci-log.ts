@@ -1,7 +1,6 @@
-// What broke in one CI job, from its log: the bin/check stage that went red, and the cause, deduped
-// and capped. Then whether a re-run can fix it (infra), a runner lacked a tool (setup), or the
-// change is wrong (code): decided from the job's step metadata, never from a log line that only
-// looks like a network error. Pure and line by line: bin/ci-failures streams the log through it.
+// What broke in one CI job, from its log: the bin/check stage that went red, the cause, deduped and
+// capped, and the log's last lines. It says what the log shows, never whether a re-run would pass:
+// that is the reader's call. Pure and line by line: bin/ci-failures streams the log through it.
 
 import { printable } from './terminal';
 
@@ -35,20 +34,6 @@ const STAGE = /^bin\/check: .*(?: is red after | refused to grade )/;
 const BOUNDARY = /^bin\/check: |^##\[/;
 const SETUP_MISSING = /^bin\/setup: missing: /;
 const GH_ERROR = /^##\[error\]/;
-const EXIT_CODE = /Process completed with exit code (\d+)/;
-
-export type JobClass = 'code' | 'infra' | 'setup';
-
-/**
- * A step that prepares the job rather than build or test the change: its failure is the runner's,
- * the network's or a registry's (bin/setup's own exit 75 aside, which is setup).
- */
-export const SETUP_STEP =
-  /^(?:Set up job|Set up |Run actions\/(?:checkout|cache|setup-[\w-]+)@|Run oven-sh\/setup-bun@|Restore |Save |Cache |Install |Checkout|Run bin\/setup$)/i;
-
-/** Heads that prove the change failed: a compile, a test or a sanitizer. */
-const EVIDENCE = (head: string): boolean =>
-  COMPILER.test(head) || CATCH_FAILED.test(head) || SANITIZER.test(head) || head === CTEST_HEADER;
 
 /** Heads remembered for dedupe once the cause is full: enough for the digest's repeats. */
 const SEEN_CAP = 1000;
@@ -56,6 +41,8 @@ const SEEN_CAP = 1000;
 const KEY_CHARS = 300;
 /** A raw line is read up to this long: a megabyte-long line costs no more than this. */
 const LINE_CHARS = 4096;
+/** The log's last lines kept. */
+const TAIL = 15;
 /** Lines one report keeps: a Catch2 expansion, a ctest list. */
 const GROUP_CAP = 12;
 
@@ -66,8 +53,7 @@ interface Group {
 /**
  * Fed a job's clean lines in order. Groups are deduped on their first line (trimmed): bin/check
  * prints the raw output, then its own digest of the same lines, and the first one has the context.
- * Memory is bounded by the caps, not the log: past CAUSE_CAP lines a new cause is only counted,
- * and whether the log proved a code failure is kept apart from what is shown.
+ * Memory is bounded by the caps, not the log: past CAUSE_CAP lines a new cause is only counted.
  */
 export class Causes {
   private readonly groups: Group[] = [];
@@ -78,15 +64,12 @@ export class Causes {
   private sanitizer: { group: Group; frames: string[]; lol: string[]; left: number } | undefined;
   private inCtest: Group | undefined;
   stage = '';
-  exitCode: number | undefined;
-  missing = false;
-  /** A compile, test or sanitizer failure was seen, shown or not. */
-  evidence = false;
+  /** The log's last lines (clipped), for a job whose cause no extractor recognised. */
+  private readonly last: string[] = [];
 
   /** A new cause: undefined when it repeats one, or when the cause is full (then counted). */
   private open(head: string): Group | undefined {
     const key = head.trim().slice(0, KEY_CHARS);
-    if (EVIDENCE(key)) this.evidence = true;
     if (this.seen.has(key)) return undefined;
     if (this.stored >= CAUSE_CAP) {
       if (this.seen.size < SEEN_CAP) this.seen.add(key);
@@ -108,17 +91,17 @@ export class Causes {
 
   push(raw: string): void {
     const text = cleanLine(raw.slice(0, LINE_CHARS)).replace(CHECKOUT, '').trim();
+    if (text !== '') {
+      this.last.push(clip(text));
+      if (this.last.length > TAIL) this.last.shift();
+    }
     if (this.followCatch(text) || this.followSanitizer(text) || this.followCtest(text)) return;
     if (STAGE.test(text)) this.stage = text;
     if (GH_ERROR.test(text)) {
-      const message = text.replace(GH_ERROR, '');
-      const code = EXIT_CODE.exec(message)?.[1];
-      if (code !== undefined && this.exitCode === undefined) this.exitCode = Number(code);
-      this.open(message);
+      this.open(text.replace(GH_ERROR, ''));
       return;
     }
     if (SETUP_MISSING.test(text)) {
-      this.missing = true;
       this.open(text);
       return;
     }
@@ -197,6 +180,11 @@ export class Causes {
     return false;
   }
 
+  /** The log's last non-empty lines, at most TAIL. */
+  tail(): string[] {
+    return [...this.last];
+  }
+
   /** The cause, a line each, capped: a "… N more" line says what the cap left out. */
   lines(): string[] {
     const all = this.groups.flatMap((g) => g.lines);
@@ -212,37 +200,3 @@ export class Causes {
 
 const clip = (text: string): string =>
   text.length > WIDTH ? `${text.slice(0, WIDTH - 1)}…` : text;
-
-export interface JobFacts {
-  /** GitHub's conclusion: failure · cancelled · timed_out · … */
-  readonly conclusion: string;
-  /** Steps the job recorded, and how many of them failed. */
-  readonly steps: number;
-  readonly failedSteps: number;
-  /** The first failed step's name ('' when none failed). */
-  readonly failedStep: string;
-}
-
-/**
- * From the job's steps, then its log. setup: bin/setup or bin/check refused (exit 75), a re-run
- * will not install the tool. infra, only while the log shows no compile, test or sanitizer
- * failure: the job never ran, no step failed (cancelled, or the runner was lost), or the failed
- * step prepares the job (checkout, cache, install, bin/setup). code: anything else, a build or
- * test step's failure whatever its log says about the network.
- */
-export function classify(job: JobFacts, c: Causes): { class: JobClass; why: string } {
-  if (job.steps === 0) return { class: 'infra', why: 'never ran (no step recorded)' };
-  if (c.missing || c.exitCode === 75 || /refused to grade/.test(c.stage))
-    return { class: 'setup', why: 'a tool or precondition is missing (exit 75)' };
-  if (!c.evidence && job.failedSteps === 0)
-    return {
-      class: 'infra',
-      why: `${job.conclusion} with no failed step (cancelled, or the runner was lost)`,
-    };
-  if (!c.evidence && SETUP_STEP.test(job.failedStep))
-    return { class: 'infra', why: `the setup step "${printable(job.failedStep)}" failed` };
-  return {
-    class: 'code',
-    why: c.stage === '' ? `the step "${printable(job.failedStep)}" failed` : c.stage,
-  };
-}

@@ -22,7 +22,8 @@ Waits for the PR's verdict, in the vocabulary of lol's pr_status tool:
                reviewed this head with no critical or major finding, no unresolved thread
   pending      still running (exit 2 at the timeout: call it again)
   failing      a check failed: bin/ci-failures <pr> (the line it prints) shows each job's cause
-  infra        every failed job never ran: bin/ci-failures <pr> --rerun-infra, nothing to fix
+  infra        every failed job never ran: re-run it (bin/ci-failures <pr> prints each job's
+               gh run rerun line), nothing to fix
   threads      findings or unresolved review threads: it prints the round's commands
                (bin/pr-threads, bin/pr-reply); fix, reply, push
   unmergeable  conflicts, or the PR is closed
@@ -228,9 +229,9 @@ function summary(deps: Deps, f: PrFacts, status: Status, note?: string): void {
       `  next: bin/pr-threads ${on} --split <rules.json> (it prints the round directory and the bin/pr-reply line that posts the answers)\n`,
     );
   }
-  // Each failed job's cause, its class and its local repro: bin/ci-failures reads the logs.
-  if (status.verdict === 'failing') w(`  next: bin/ci-failures ${on}\n`);
-  if (status.verdict === 'infra') w(`  next: bin/ci-failures ${on} --rerun-infra\n`);
+  // Each failed job's steps, cause, local repro and rerun line: bin/ci-failures reads the logs.
+  if (status.verdict === 'failing' || status.verdict === 'infra')
+    w(`  next: bin/ci-failures ${on}\n`);
   if (status.verdict === 'green' && f.pr.state !== 'MERGED') {
     // Not a raw gh pr merge: green checks on a head the base moved past never ran on top of the
     // base's new commits. bin/pr-merge merges only a head that contains the base's tip.
