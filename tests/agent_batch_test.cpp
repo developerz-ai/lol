@@ -385,13 +385,26 @@ TEST_CASE("batch: an agent without the batch tool opens none", "[agent][loop]") 
 
 namespace {
 
-asio::awaitable<void> esc_once_a_tool_runs(Rig& rig, Agent& agent) {
+// Presses Esc once a tool has started; stops without pressing when the run ends first, so a
+// run that never dispatched a tool fails the test instead of keeping the poll alive.
+struct EscGate {
+    bool run_over = false;
+    bool pressed = false;
+};
+
+asio::awaitable<void> esc_once_a_tool_runs(Rig& rig, Agent& agent, EscGate& gate) {
     asio::steady_timer tick(co_await asio::this_coro::executor);
     while (rig.tools.log().empty()) {
+        if (gate.run_over) {
+            co_return;
+        }
         tick.expires_after(1ms);
         co_await tick.async_wait(asio::use_awaitable);
     }
-    agent.cancel();
+    if (!gate.run_over) {
+        gate.pressed = true;
+        agent.cancel();
+    }
 }
 
 } // namespace
@@ -403,17 +416,23 @@ TEST_CASE("batch: Esc during a batch still answers it once", "[agent][loop]") {
     rig.provider.push(calls(
         {batch("b1", {inner("bash", {{"command", "sleep"}}), inner("bash", {{"command", "x"}})})}));
     std::vector<Message> history;
+    EscGate gate;
     auto end = run_async([&](auto ex) {
-        return [](auto ex2, Rig& r, std::vector<Message>& h) -> asio::awaitable<TurnEnd> {
+        return [](auto ex2,
+                  Rig& r,
+                  std::vector<Message>& h,
+                  EscGate& gate) -> asio::awaitable<TurnEnd> {
             Agent agent(ex2, Rig::spec(), r.services());
             // Esc once the batch's first command runs, not after a fixed time: under load
             // a 20 ms timer fired before the batch started, and the run had nothing to answer.
-            asio::co_spawn(ex2, esc_once_a_tool_runs(r, agent), asio::detached);
+            asio::co_spawn(ex2, esc_once_a_tool_runs(r, agent, gate), asio::detached);
             auto e = co_await agent.run("run");
+            gate.run_over = true;
             h = agent.history();
             co_return e;
-        }(ex, rig, history);
+        }(ex, rig, history, gate);
     });
+    REQUIRE(gate.pressed); // a tool started, and the Esc came while the batch ran
     CHECK(end.status == TurnEnd::Status::cancelled);
     REQUIRE(history.size() == 3);
     const auto res = results_of(history[2]);
