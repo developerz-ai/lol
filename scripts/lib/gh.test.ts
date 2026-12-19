@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import { ScriptExit } from './exit';
 import { fakeRunner, line, reviewLines } from './fake-runner';
-import { actionsJob, Gh } from './gh';
+import { actionsJob, Gh, withRepo } from './gh';
 
 describe('Gh', () => {
   test('a failed call ends the script naming the command, never reads as empty', async () => {
@@ -275,5 +275,47 @@ describe('Gh', () => {
       job: '6',
     });
     expect(actionsJob('https://www.example.com')).toBeUndefined();
+  });
+});
+
+describe('withRepo', () => {
+  test('no repo: the command as is, gh finds the repo from its cwd', () => {
+    expect(withRepo(['pr', 'view', '7'], undefined)).toEqual(['pr', 'view', '7']);
+  });
+
+  test('a repo: api paths filled in, --repo on pr and run commands, nothing else touched', () => {
+    expect(withRepo(['api', 'repos/{owner}/{repo}/pulls/7/reviews'], 'acme/app')).toEqual([
+      'api',
+      'repos/acme/app/pulls/7/reviews',
+    ]);
+    expect(withRepo(['pr', 'checks', '7', '--json', 'name'], 'acme/app')).toEqual([
+      'pr',
+      'checks',
+      '7',
+      '--json',
+      'name',
+      '--repo',
+      'acme/app',
+    ]);
+    expect(withRepo(['run', 'rerun', '9', '--failed'], 'acme/app').slice(-2)).toEqual([
+      '--repo',
+      'acme/app',
+    ]);
+    expect(withRepo(['api', 'user', '--jq', '.login'], 'acme/app')).toEqual([
+      'api',
+      'user',
+      '--jq',
+      '.login',
+    ]);
+  });
+
+  test('the GraphQL owner and name come from the repo, not from gh repo view', async () => {
+    const fake = fakeRunner((argv) =>
+      line(argv).startsWith('gh api graphql --paginate') ? { stdout: '' } : undefined,
+    );
+    await new Gh(fake.run, '.', undefined, 'acme/app').threads(7);
+    expect(fake.calls).toHaveLength(1);
+    expect(fake.calls[0]).toContain('owner=acme');
+    expect(fake.calls[0]).toContain('name=app');
   });
 });

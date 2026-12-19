@@ -25,6 +25,10 @@ export function parseArgs(argv: readonly string[], booleans: readonly string[] =
     }
     const body = token.slice(2);
     const eq = body.indexOf('=');
+    // One value per flag: a second --file would silently replace the first.
+    const name = eq === -1 ? body : body.slice(0, eq);
+    if (flags.has(name) && name !== 'help')
+      throw usage(`--${name} given twice: give it once (bin/pr-reply takes more files after it)`);
     if (eq !== -1) {
       flags.set(body.slice(0, eq), body.slice(eq + 1));
       continue;
@@ -66,4 +70,15 @@ export function parseDuration(text: string): number | undefined {
   const n = Number(match[1]);
   const unit = match[2] === 'h' ? 3_600_000 : match[2] === 'm' ? 60_000 : 1000;
   return n * unit;
+}
+
+/**
+ * --repo owner/name: the repo a PR script works on, undefined for lol's own (the bin/ wrappers run
+ * from lol's root, so gh would otherwise always find lol). Malformed is exit 64.
+ */
+export function flagRepo(args: Args): string | undefined {
+  const repo = flagString(args, 'repo');
+  if (repo !== undefined && !/^[\w.-]+\/[\w.-]+$/.test(repo))
+    throw usage(`--repo wants owner/name, not ${repo}`);
+  return repo;
 }

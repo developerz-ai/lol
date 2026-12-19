@@ -14,7 +14,6 @@ interface World {
   reviews: { user: { login: string }; body: string }[];
   threads: { id: string; isResolved: boolean; path: string; line: number; comments: number }[];
   jobs: { databaseId: number; name: string; conclusion: string; steps: unknown[] }[];
-  log: string;
 }
 
 const world = (over: Partial<World> = {}): World => ({
@@ -26,11 +25,19 @@ const world = (over: Partial<World> = {}): World => ({
   reviews: [{ user: { login: 'developerz-ai[bot]' }, body: review(head) }],
   threads: [],
   jobs: [],
-  log: '',
   ...over,
 });
 
-function deps(w: World, listen?: Listen): { deps: Deps; out: string[]; listens: number[] } {
+function deps(
+  w: World,
+  listen?: Listen,
+): {
+  deps: Deps;
+  out: string[];
+  listens: number[];
+  calls: (readonly string[])[];
+  run: ReturnType<typeof fakeRunner>['run'];
+} {
   const out: string[] = [];
   const listens: number[] = [];
   let clock = 0;
@@ -58,7 +65,6 @@ function deps(w: World, listen?: Listen): { deps: Deps; out: string[]; listens: 
     if (cmd.startsWith('gh api graphql'))
       return { stdout: w.threads.map((t) => JSON.stringify({ ...t })).join('\n') };
     if (cmd.startsWith('gh run view 5 --json')) return { stdout: JSON.stringify({ jobs: w.jobs }) };
-    if (cmd.startsWith('gh run view 5 --job')) return { stdout: w.log };
     return undefined;
   });
   const timeoutListen: Listen = (_url, seconds) => {
@@ -80,28 +86,26 @@ function deps(w: World, listen?: Listen): { deps: Deps; out: string[]; listens: 
     },
     out,
     listens,
+    calls: fake.calls,
+    run: fake.run,
   };
 }
 
 describe('waitPr: failures first', () => {
-  test('a failed check is failing at once, with the deduped error lines of its job', async () => {
+  test('a failed check is failing at once, and ends with the bin/ci-failures line', async () => {
     const w = world({
       checks: [
         { name: 'check', bucket: 'fail', link: 'https://github.com/o/r/actions/runs/5/job/6' },
       ],
       jobs: [{ databaseId: 6, name: 'bin/check (gcc-14)', conclusion: 'failure', steps: [{}] }],
-      log: [
-        'build\tstep\t2026-12-15T02:00:00.0000000Z src/a.cpp:1:2: error: boom',
-        'build\tstep\t2026-12-15T02:00:01.0000000Z src/a.cpp:1:2: error: boom',
-        'build\tstep\t2026-12-15T02:00:02.0000000Z unrelated chatter',
-      ].join('\n'),
     });
     const d = deps(w);
     expect(await waitPr(d.deps, 7, 60_000)).toBe(1);
     const text = d.out.join('');
     expect(text).toContain('#7 feat/x at ddddddddd: failing');
-    expect(text.match(/error: boom/g)).toHaveLength(1);
-    expect(text).not.toContain('unrelated chatter');
+    expect(text.endsWith('  next: bin/ci-failures 7\n')).toBe(true);
+    // The logs are bin/ci-failures' to read: pr-wait downloads none.
+    expect(d.calls.some((c) => c.includes('--log-failed'))).toBe(false);
     expect(d.listens).toEqual([]);
   });
 
@@ -115,6 +119,8 @@ describe('waitPr: failures first', () => {
     const d = deps(w);
     expect(await waitPr(d.deps, 7, 60_000)).toBe(1);
     expect(d.out.join('')).toContain(': infra');
+    expect(d.out.join('')).toContain('  next: bin/ci-failures 7\n');
+    expect(d.out.join('')).not.toContain('--rerun-infra');
   });
 
   test('major findings or an unresolved thread are threads', async () => {
@@ -123,11 +129,17 @@ describe('waitPr: failures first', () => {
     );
     expect(await waitPr(d1.deps, 7, 60_000)).toBe(1);
     expect(d1.out.join('')).toContain(': threads');
+    // The reviewer's counts on this head, the open threads and the exact next commands.
+    expect(d1.out.join('')).toContain(
+      'developerz.ai: Commented. on this head; Critical 0 · Major 2 · Minor 0 · Nit 0\n  unresolved threads: 0\n  next: bin/pr-threads 7 --split <rules.json> (it prints the round directory and the bin/pr-reply line that posts the answers)\n',
+    );
     const d2 = deps(
       world({ threads: [{ id: 'T', isResolved: false, path: 'a', line: 1, comments: 1 }] }),
     );
     expect(await waitPr(d2.deps, 7, 60_000)).toBe(1);
-    expect(d2.out.join('')).toContain('unresolved threads: 1');
+    expect(d2.out.join('')).toContain(
+      'unresolved threads: 1 (bin/pr-threads 7)\n  next: bin/pr-threads 7',
+    );
   });
 
   test('a review of an older head waits on events, then times out with 2', async () => {
@@ -284,6 +296,67 @@ describe('waitPr: bounded and consistent', () => {
       (e: unknown) => e,
     )) as ScriptExit;
     expect(error).toBeInstanceOf(ScriptExit);
+  });
+
+  test('--repo: the policy and every gh call of the wait go to that repo', async () => {
+    const seen = fakeRunner((argv) =>
+      line(argv).startsWith('gh api') ? { stdout: 'pr:\n' } : undefined,
+    );
+    await basePolicy(seen.run, '.', 'acme/app');
+    expect(seen.calls[0]).toContain('repos/acme/app/contents/.dz/maintainer/maintainer.yml');
+    const d = deps(world());
+    const calls: string[] = [];
+    const gh = new Gh(
+      async (argv, o) => {
+        calls.push(line(argv));
+        return d.run(
+          argv.map((a) => a.replace('repos/acme/app/', 'repos/{owner}/{repo}/')),
+          o,
+        );
+      },
+      process.cwd(),
+      undefined,
+      'acme/app',
+    );
+    expect(await waitPr({ ...d.deps, gh }, 7, 60_000)).toBe(0);
+    expect(
+      calls.filter((c) => c.startsWith('gh pr ')).every((c) => c.endsWith(' --repo acme/app')),
+    ).toBe(true);
+    expect(calls.some((c) => c.includes('repos/acme/app/pulls/7/reviews'))).toBe(true);
+    expect(calls.some((c) => c.startsWith('gh repo view'))).toBe(false);
+    expect(calls.some((c) => c.includes('owner=acme') && c.includes('name=app'))).toBe(true);
+  });
+
+  test('--repo: every command printed for a next step names that repo, whatever the verdict', async () => {
+    const fail = {
+      name: 'check',
+      bucket: 'fail',
+      link: 'https://github.com/o/r/actions/runs/5/job/6',
+    };
+    const verdicts: [string, Partial<World>][] = [
+      ['green', {}],
+      ['threads', { reviews: [{ user: { login: 'developerz-ai[bot]' }, body: review(head, 2) }] }],
+      [
+        'failing',
+        {
+          checks: [fail],
+          jobs: [{ databaseId: 6, name: 'x', conclusion: 'failure', steps: [{}] }],
+        },
+      ],
+      [
+        'infra',
+        { checks: [fail], jobs: [{ databaseId: 6, name: 'x', conclusion: 'failure', steps: [] }] },
+      ],
+    ];
+    for (const [verdict, over] of verdicts) {
+      const d = deps(world(over));
+      await waitPr({ ...d.deps, repo: 'acme/app' }, 7, 60_000);
+      const text = d.out.join('');
+      expect(text).toContain(`: ${verdict}\n`);
+      const commands = [...text.matchAll(/bin\/[a-z-]+ 7\b[^,\n]*/g)].map((m) => m[0]);
+      expect(commands.length).toBeGreaterThan(0);
+      for (const c of commands) expect(c).toContain('7 --repo acme/app');
+    }
   });
 
   test("a push between the reads never pairs one head with another head's review", async () => {

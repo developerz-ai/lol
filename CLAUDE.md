@@ -51,8 +51,10 @@ bin/check-public-tree [--self-test]        # no private names, secrets or third-
 bin/ci <leg>                               # one CI leg locally, exactly (bin/ci --list): same compiler, stages, tidy shard
 bin/integrate [branches|PRs]               # do the open PRs build and pass together? conflicts and breaking merges, per branch
 bin/pr-wait <pr> [--timeout 30m]           # wait for the verdict (pr_status vocabulary) without polling; 0 green, 1 other, 2 timeout
+bin/ci-failures [<pr>|--run <id>]          # why CI is red: per failed job its conclusion, failed steps, stage, cause lines, bin/ci repro and gh run rerun line
 bin/pr-merge <pr> [--timeout 2h]           # the only way to merge: lands a green head only when it contains main's tip, else updates the branch and waits again
-bin/pr-reply <pr> --file replies.json      # answer (and resolve) review threads, 10 per GraphQL mutation; bodies from JSON, never a heredoc
+bin/pr-threads <pr> [--split owners.json]  # what the round must answer: open threads (severity, path:line), unanswered comments; --split = a JSON per owner
+bin/pr-reply <pr> --file <f|dir> [more...] # answer (and resolve) review threads, 10 per GraphQL mutation; more files after --file (never --file twice); posts nothing unless each open thread has one reply
 bin/pr-resolve <pr> [--list]               # resolve the review threads whose last word is your reply, batched
 bin/revert-guard [<pr>]                    # does the PR, merged, delete lines main added since it forked? (CI job; `revert-ok: <reason>` in the body overrides)
 bin/tidy [--preset p] --all|<files>        # clang-tidy, one process per file in parallel, over a preset's compile database

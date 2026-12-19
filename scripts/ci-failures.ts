@@ -1,0 +1,231 @@
+// bin/ci-failures [<pr>|--run <id>]: why CI is red, per failed job: its conclusion, the steps that
+// did not succeed, its bin/check stage, the cause lines from its log, and the bin/ci leg that
+// reproduces it locally. It reports; whether to re-run is the reader's call.
+
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { CI_SCRIPT_JOBS, WORKFLOW } from './ci';
+import { flagBool, flagRepo, flagString, onlyFlags, parseArgs } from './lib/args';
+import { Causes, cleanLine } from './lib/ci-log';
+import { run } from './lib/exec';
+import { EXIT, main, refuse, ScriptExit, usage } from './lib/exit';
+import { Gh, type JobInfo, type RunInfo } from './lib/gh';
+import { eachLine } from './lib/log';
+import { printable } from './lib/terminal';
+import { parseLegs } from './lib/workflow';
+
+export const HELP = `Usage: bin/ci-failures [<pr> | --run <id>] [--json] [--save <dir>] [--repo <owner/name>]
+
+Every failed, cancelled or timed-out job of the newest run of each workflow on the PR's head (no
+argument: the checked-out branch's PR), or of one run; the jobs of the attempt it read, never a
+later one:
+  <job> (<workflow>) · <conclusion> · repro: bin/ci <leg>
+    step <name>: <conclusion>   each step that neither succeeded nor was skipped
+    bin/check: <stage> is red after …
+    the cause, deduped, at most 40 lines: compiler and clang-tidy errors (file:line: message),
+    Catch2 FAILED blocks (assertion and expansion), ctest's failed list, sanitizer reports (the
+    report line, three frames, SUMMARY), bin/setup missing: lines, GitHub's error annotations;
+    when none of these is found, the log's last 15 lines
+    rerun: gh run rerun <run> --job <job>
+It says what failed, never whether a re-run would pass: that is your call. Logs are read per
+invocation, streamed and dropped (only the lines above are kept); nothing is cached.
+  --run <id>      one run (its current attempt) instead of the PR's
+  --json          stdout is only [{run, attempt, workflow, job, name, conclusion, steps, stage,
+                  cause, tail, repro, log}]; the summary goes to stderr
+  --save <dir>    also write each job's log there, cleaned (no colour, controls or timestamps), as
+                  <run>-<attempt>-<job>.log; <dir> must not exist (it is created here)
+  --repo <o/n>    the repo (default: lol's own; the bin/ wrapper runs from lol's root); with it,
+                  give <pr> or --run: the checked-out branch is lol's
+
+Exit codes: 0 no failed job · 1 a job failed (or a gh call failed) · 64 bad usage · 75 gh or bun
+is missing`;
+
+const FAILED = new Set(['failure', 'cancelled', 'timed_out', 'startup_failure']);
+
+export interface Failure {
+  readonly run: string;
+  readonly attempt: number;
+  readonly workflow: string;
+  readonly job: string;
+  readonly name: string;
+  readonly conclusion: string;
+  readonly steps: JobInfo['steps'];
+  readonly stage: string;
+  readonly cause: readonly string[];
+  /** The log's last lines: shown when no cause was recognised. */
+  readonly tail: readonly string[];
+  readonly repro: string;
+  /** Where --save wrote the log, '' without it. */
+  readonly log: string;
+}
+
+/** The local command that runs what a CI job runs, from bin/ci's legs; '' when there is none. */
+export function reproFor(job: string, legs: readonly string[], pr: number | undefined): string {
+  const leg = /^bin\/check \((.+)\)$/.exec(job)?.[1];
+  if (leg !== undefined && legs.includes(leg)) return `bin/ci ${leg}`;
+  if (CI_SCRIPT_JOBS[job] === undefined) return '';
+  return job === 'revert-guard' && pr !== undefined ? `bin/ci ${job} ${pr}` : `bin/ci ${job}`;
+}
+
+export interface Deps {
+  readonly gh: Gh;
+  readonly legs: readonly string[];
+  /** The repo is another than lol (--repo): its jobs have no bin/ci leg. */
+  readonly otherRepo?: boolean;
+  /** --save: a directory this invocation created, the logs written there. */
+  readonly save?: string;
+  /** stdout: the report (pure JSON with --json). */
+  readonly write: (text: string) => void;
+  /** stderr: the summary with --json. */
+  readonly note: (text: string) => void;
+}
+
+/**
+ * One job's log, fetched now into a private temporary file that is removed before this returns,
+ * streamed through the extractors: only their bounded lines stay in memory.
+ */
+async function readJob(deps: Deps, r: RunInfo, j: JobInfo, pr?: number): Promise<Failure> {
+  const causes = new Causes();
+  const scratch = mkdtempSync(join(tmpdir(), 'lol-ci-failures-'));
+  const saved = deps.save === undefined ? '' : join(deps.save, `${r.id}-${r.attempt}-${j.id}.log`);
+  let unavailable = '';
+  try {
+    const raw = join(scratch, 'job.log');
+    try {
+      await deps.gh.jobLog(j.id, raw);
+    } catch (error) {
+      // An expired or failed log read hides this job's cause, not the other jobs'.
+      if (!(error instanceof ScriptExit) || error.code !== EXIT.red) throw error;
+      unavailable = `log unavailable: ${error.message}`;
+    }
+    if (unavailable === '') {
+      const out = saved === '' ? undefined : Bun.file(saved).writer();
+      await eachLine(raw, (line) => {
+        out?.write(`${cleanLine(line)}\n`);
+        causes.push(line);
+      });
+      await out?.end();
+    }
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+  return {
+    run: r.id,
+    attempt: r.attempt,
+    workflow: r.workflow,
+    job: j.id,
+    name: j.name,
+    conclusion: j.conclusion,
+    steps: j.steps,
+    stage: causes.stage,
+    cause: unavailable === '' ? causes.lines() : [unavailable],
+    tail: causes.tail(),
+    repro: deps.otherRepo === true ? '' : reproFor(j.name, deps.legs, pr),
+    log: unavailable === '' ? saved : '',
+  };
+}
+
+/** A job for the terminal: every field GitHub or a log supplied goes through printable(). */
+const show = (f: Failure): string => {
+  const head = `${printable(f.name)} (${printable(f.workflow)}) · ${printable(f.conclusion)} · repro: ${f.repro || '-'}`;
+  const lines = [
+    ...f.steps.map((s) => `step ${s.name}: ${s.conclusion}`),
+    ...(f.stage === '' ? [] : [f.stage]),
+    ...(f.cause.length > 0 ? f.cause : ['(no cause recognised; the log ends:)', ...f.tail]),
+    `rerun: gh run rerun ${f.run} --job ${f.job}`,
+    ...(f.log === '' ? [] : [`log: ${f.log}`]),
+  ].map((l) => `  ${printable(l)}`);
+  return `${[head, ...lines].join('\n')}\n`;
+};
+
+export interface Target {
+  readonly pr?: number;
+  readonly run?: string;
+}
+
+export async function ciFailures(
+  deps: Deps,
+  target: Target,
+  options: { json: boolean },
+): Promise<number> {
+  let runs: RunInfo[];
+  let where: string;
+  let pr = target.pr;
+  if (target.run !== undefined) {
+    runs = [await deps.gh.runInfo(target.run)];
+    where = `run ${target.run}`;
+  } else {
+    pr = target.pr ?? (await deps.gh.currentPr());
+    const view = await deps.gh.prView(pr);
+    runs = await deps.gh.runsOf(view.head);
+    where = `#${pr} at ${view.head.slice(0, 9)}`;
+  }
+  const failures: Failure[] = [];
+  for (const r of runs) {
+    // The attempt read above, pinned: a re-run started since is another attempt's jobs.
+    const failed = (await deps.gh.jobsOf(r.id, r.attempt)).filter((j) => FAILED.has(j.conclusion));
+    for (const j of failed) failures.push(await readJob(deps, r, j, pr));
+  }
+  if (options.json) deps.write(`${JSON.stringify(failures, null, 2)}\n`);
+  else for (const f of failures) deps.write(show(f));
+  const going = runs.filter((r) => r.status !== 'completed').length;
+  (options.json ? deps.note : deps.write)(
+    `bin/ci-failures: ${where}: ${failures.length} failed job(s)${going > 0 ? `, ${going} run(s) still going` : ''}${deps.save === undefined ? '' : `; logs in ${deps.save}`}\n`,
+  );
+  return failures.length === 0 ? EXIT.ok : EXIT.red;
+}
+
+/** --save's directory: created here, never an existing one (two runs never mix their logs). */
+export function claimSave(dir: string): string {
+  try {
+    mkdirSync(dir);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'EEXIST') throw usage(`bin/ci-failures: --save ${dir} exists: give a new path`);
+    throw usage(`bin/ci-failures: cannot create --save ${dir}: ${code ?? String(error)}`);
+  }
+  return dir;
+}
+
+if (import.meta.main) {
+  await main(async () => {
+    const args = parseArgs(process.argv.slice(2), ['json']);
+    onlyFlags(args, ['run', 'json', 'save', 'repo']);
+    const repo = flagRepo(args);
+    if (args.flags.has('help')) {
+      process.stdout.write(`${HELP}\n`);
+      return EXIT.ok;
+    }
+    const runId = flagString(args, 'run');
+    if (args.positional.length > 1 || (runId !== undefined && args.positional.length > 0))
+      throw usage(HELP);
+    if (runId !== undefined && !/^\d+$/.test(runId))
+      throw usage(`bin/ci-failures: --run wants a run id, not ${runId}`);
+    const text = args.positional[0];
+    const pr = text === undefined ? undefined : Number(text.replace(/^#/, ''));
+    if (pr !== undefined && (!Number.isInteger(pr) || pr <= 0)) throw usage(HELP);
+    if (repo !== undefined && pr === undefined && runId === undefined)
+      throw usage('bin/ci-failures: --repo needs a <pr> or a --run <id>');
+    if (Bun.which('gh') === null)
+      throw refuse('bin/ci-failures: gh not found: install the GitHub CLI');
+    const root = join(import.meta.dir, '..');
+    const legs = parseLegs(readFileSync(join(root, WORKFLOW), 'utf8')).map((l) => l.name);
+    const save = flagString(args, 'save');
+    return ciFailures(
+      {
+        gh: new Gh(run, root, undefined, repo),
+        legs,
+        write: (t) => process.stdout.write(t),
+        note: (t) => process.stderr.write(t),
+        otherRepo: repo !== undefined,
+        ...(save === undefined ? {} : { save: claimSave(save) }),
+      },
+      {
+        ...(pr === undefined ? {} : { pr }),
+        ...(runId === undefined ? {} : { run: runId }),
+      },
+      { json: flagBool(args, 'json') },
+    );
+  });
+}

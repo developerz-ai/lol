@@ -15,7 +15,7 @@ description: "Use before every commit or PR in lol: prove the change with the re
 | one CI leg | `bin/ci <leg>` | `bin/ci --list`; the leg's compiler, stages and tidy shard, read from `ci.yml` |
 | together | `bin/integrate <branches>` | when your PR depends on another open one: merges them on `origin/main` and builds after each merge |
 | before the PR | `bin/revert-guard` | your branch, merged onto origin/main, must not delete lines main added since you forked (a stale checkout copied over a rebase); CI runs it too |
-| after the push | `bin/pr-wait <pr>`, then `bin/pr-resolve <pr>` | waits on GitHub events, not a poll; see below |
+| after the push | `bin/pr-wait <pr>`, then what its verdict prints (`bin/ci-failures`, `bin/pr-threads`) | waits on GitHub events, not a poll; see below |
 
 The build and test steps queue through `heavy` by themselves on a shared box (`heavy bin/check` is fine too: a nested call does not queue twice).
 
@@ -35,12 +35,24 @@ Never write `until gh pr checks …; sleep` loops: dozens of agents doing it bur
 | Verdict | Exit | Do |
 |---|---|---|
 | green | 0 | every check passed (the required ones on this head), developerz.ai reviewed this head with no critical or major finding, no unresolved thread: merge with the printed `bin/pr-merge <pr>`, never a raw `gh pr merge` (below) |
-| failing | 1 | fix from the error lines it prints (each failed job's, deduped), push, wait again |
-| infra | 1 | the failed jobs never ran: re-run them (`gh run rerun --failed`), nothing to fix |
-| threads | 1 | findings or unresolved review threads: fix each valid finding, write every answer (fixed, or why not) into a JSON file and post them all with `bin/pr-reply <pr> --file replies.json` (batched; one REST call per reply trips GitHub's secondary rate limit), push |
+| failing | 1 | run the `bin/ci-failures <pr>` it prints: each failed job's conclusion, the steps that did not succeed, stage, cause lines (compiler and tidy errors, Catch2 blocks, sanitizer reports) and `bin/ci <leg>` repro. Fix what the change broke, push, wait again; when a job failed for the runner or the network, re-run it with the `gh run rerun <run> --job <id>` line it prints |
+| infra | 1 | the failed jobs never ran: re-run them (`bin/ci-failures <pr>` prints each job's `gh run rerun` line), nothing to fix |
+| threads | 1 | findings or unresolved review threads: run the round below, push |
 | unmergeable | 1 | conflicts (rebase onto `origin/main`) or the PR is closed |
 | stalled | 1 | no check registered for 15 minutes, or pending for 2 hours: look at the Actions tab |
 | pending | 2 | still running at the timeout: call it again |
+
+## A review round: `bin/pr-threads`, `bin/pr-reply`
+One round of findings, however many threads, in four commands (`<out>` = the fresh `tmp/lol/pr-threads/<owner>/<name>/<pr>/<UTC stamp>/` the split prints, with the exact `bin/pr-reply` line; nothing there is deleted automatically):
+
+```bash
+bin/pr-threads <pr> --split owners.json   # <out>/<owner>.json per agent, unassigned.json, conversation.json; red on an unassigned thread
+# each owner fixes its findings and writes <out>/replies/<owner>.json: [{"thread": "PRRT_…", "body": "Fixed: … / Why not: …"}]
+bin/pr-reply <pr> --file <out>/replies --expect <out>   # merged; posts nothing unless every planned open thread has exactly one reply
+bin/pr-wait <pr>                          # the next verdict: the reviewer's counts on the new head, the open threads
+```
+
+`owners.json` is `[{"owner": "net", "paths": ["src/lol/net/**", "tests/net_*"]}, …]`, first match wins. `bin/pr-threads <pr>` alone lists the round, one line a thread (id, path:line, severity, first line), with the conversation comments and review summaries nobody answered marked `[comment]`/`[review]`: answer those in the conversation, `bin/pr-reply` answers threads only. A coverage gap (a thread without a reply, one with two, a reply to a thread not open) is listed and nothing is posted.
 
 ## Merging: `bin/pr-merge`
 Two PRs can each pass CI alone and break `main` together when they merge minutes apart: one changes a signature, the other adds a caller, and no run saw both. `bin/pr-merge <pr> [--timeout 2h]` merges only a head that contains `main`'s current tip, so the CI that passed was built on top of `main` as it is now. When `main` moved, it runs `gh pr update-branch` (a merge commit, never a force-push), waits for green again by `bin/pr-wait`'s rule, and checks again. It merges with `--match-head-commit`, so a push in between makes GitHub refuse the merge. Exit 0 merged (it prints the merge sha), 1 not green or refused, 2 timed out.

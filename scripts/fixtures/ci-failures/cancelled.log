@@ -1,0 +1,12 @@
+2026-12-18T21:17:22.7797750Z -- Generating done (0.0s)
+2026-12-18T21:17:22.7800569Z -- Build files have been written to: /home/runner/work/lol/lol/build/asan
+2026-12-18T21:17:22.7856683Z ##[endgroup]
+2026-12-18T21:17:22.7860360Z ##[group]bin/check: generated headers
+2026-12-18T21:17:22.7927347Z [0/2] Re-checking globbed directories...
+2026-12-18T21:17:22.8003682Z [1/2] Embedding 20 prompts and skills
+2026-12-18T21:17:22.8010930Z ##[endgroup]
+2026-12-18T21:17:22.8660978Z ##[group]bin/check: clang-tidy 19
+2026-12-18T21:17:23.0456104Z bin/tidy: 97 file(s), asan database
+2026-12-18T21:17:23.0734999Z bin/tidy self-test: a planted src/ error stays red, the vendor finding is dropped
+2026-12-18T21:24:58.1371951Z ##[error]The operation was canceled.
+2026-12-18T21:24:58.1815095Z ##[group]Run {

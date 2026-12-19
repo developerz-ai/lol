@@ -9,13 +9,14 @@
 // the merge pins the head that went green.
 
 import { join } from 'node:path';
-import { flagString, onlyFlags, parseArgs, parseDuration } from './lib/args';
+import { flagRepo, flagString, onlyFlags, parseArgs, parseDuration } from './lib/args';
 import { run } from './lib/exec';
 import { EXIT, main, ScriptExit, usage } from './lib/exit';
 import { Gh } from './lib/gh';
 import { basePolicy, type Deps, ghListen, remaining, requiredChecks, waitPr } from './pr-wait';
 
-export const HELP = `Usage: bin/pr-merge <pr> [--timeout <dur>]   dur: 90s, 30m, 2h or seconds (default 2h)
+export const HELP = `Usage: bin/pr-merge <pr> [--timeout <dur>] [--repo <owner/name>]
+  dur: 90s, 30m, 2h or seconds (default 2h) · --repo: the PR's repo (default: lol's own)
 
 Merges the PR (squash, branch deleted) only when its head is green by bin/pr-wait's rule AND
 contains the base branch's current tip, so the CI that passed was built on top of the base as it
@@ -95,7 +96,8 @@ async function newHead(deps: Deps, pr: number, old: string): Promise<void> {
 if (import.meta.main) {
   await main(async () => {
     const args = parseArgs(process.argv.slice(2));
-    onlyFlags(args, ['timeout']);
+    onlyFlags(args, ['timeout', 'repo']);
+    const repo = flagRepo(args);
     if (args.flags.has('help')) {
       process.stdout.write(`${HELP}\n`);
       return EXIT.ok;
@@ -113,20 +115,21 @@ if (import.meta.main) {
     const policy = await basePolicy(
       (argv, o = {}) => run(argv, { ...o, timeoutMs: Math.max(1, left()) }),
       root,
+      repo,
     );
     const env = process.env['LOL_REQUIRED_CHECKS'];
     const required =
       env === undefined ? requiredChecks(policy ?? '') : env.split(',').filter((x) => x !== '');
     return mergePr(
       {
-        gh: new Gh(run, root, left),
-        logs: new Gh(run, root, () => 60_000),
+        gh: new Gh(run, root, left, repo),
         listen: ghListen,
         now: () => Date.now(),
         sleep: (ms) => Bun.sleep(ms),
         write: (t) => process.stdout.write(t),
         required,
         requireDz: policy !== undefined,
+        ...(repo === undefined ? {} : { repo }),
       },
       pr,
       budget,

@@ -3,18 +3,20 @@
 // helper: once v0.1.0 ships, lol's pr_threads / pr_reply tools replace it.
 
 import { join } from 'node:path';
-import { flagBool, onlyFlags, parseArgs } from './lib/args';
+import { flagBool, flagRepo, onlyFlags, parseArgs } from './lib/args';
 import { run } from './lib/exec';
 import { EXIT, main, usage } from './lib/exit';
 import { Gh } from './lib/gh';
+import { printable } from './lib/terminal';
 
-export const HELP = `Usage: bin/pr-resolve <pr> [--list]
+export const HELP = `Usage: bin/pr-resolve <pr> [--list] [--repo <owner/name>]
 
 Resolves every unresolved review thread on the PR whose newest comment is yours (the gh login),
 10 threads per GraphQL mutation (smaller when GitHub refuses the size) with backoff on GitHub's secondary rate limit:
 answer a finding (fixed, or why not) first, then run this. A thread nobody answered, or where the
 reviewer wrote after your reply, stays open.
   --list   only print the unresolved threads: id, path:line, replies
+  --repo   owner/name of the PR's repo (default: lol's own; the bin/ wrapper runs from lol's root)
 
 Exit codes: 0 no unresolved thread left · 1 some are still open (unanswered) or a call failed ·
             64 bad usage · 75 gh or bun is missing`;
@@ -26,7 +28,8 @@ export async function resolvePr(
   write: (text: string) => void,
 ): Promise<number> {
   const open = (await gh.threads(pr)).filter((t) => !t.resolved);
-  const where = (t: { path: string; line: number | null }): string => `${t.path}:${t.line ?? '?'}`;
+  const where = (t: { path: string; line: number | null }): string =>
+    printable(`${t.path}:${t.line ?? '?'}`);
   if (list) {
     for (const t of open) write(`${t.id} ${where(t)} replies=${t.comments - 1}\n`);
     write(`bin/pr-resolve: ${open.length} unresolved thread(s) on #${pr}\n`);
@@ -58,15 +61,19 @@ export async function resolvePr(
 if (import.meta.main) {
   await main(async () => {
     const args = parseArgs(process.argv.slice(2), ['list']);
-    onlyFlags(args, ['list']);
+    onlyFlags(args, ['list', 'repo']);
+    const repo = flagRepo(args);
     if (args.flags.has('help')) {
       process.stdout.write(`${HELP}\n`);
       return EXIT.ok;
     }
     const pr = Number((args.positional[0] ?? '').replace(/^#/, ''));
     if (args.positional.length !== 1 || !Number.isInteger(pr) || pr <= 0) throw usage(HELP);
-    return resolvePr(new Gh(run, join(import.meta.dir, '..')), pr, flagBool(args, 'list'), (t) =>
-      process.stdout.write(t),
+    return resolvePr(
+      new Gh(run, join(import.meta.dir, '..'), undefined, repo),
+      pr,
+      flagBool(args, 'list'),
+      (t) => process.stdout.write(t),
     );
   });
 }

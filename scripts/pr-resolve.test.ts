@@ -51,3 +51,21 @@ test('--list resolves nothing and shows the unresolved threads', async () => {
     'T1 a.cpp:3 replies=1\nT2 b.cpp:9 replies=0\nT4 d.cpp:5 replies=2\nbin/pr-resolve: 3 unresolved thread(s) on #7\n',
   );
 });
+
+test("a thread's path is printed without its control characters", async () => {
+  threads.push({
+    id: 'T5',
+    isResolved: false,
+    path: 'e\x1b]0;x\x07.cpp',
+    line: 1,
+    comments: 1,
+    lastAuthor: 'bot',
+  });
+  try {
+    const s = setup();
+    await resolvePr(s.gh, 7, true, s.write);
+    expect(s.out.join('')).toContain('T5 e.cpp:1 replies=0\n');
+  } finally {
+    threads.pop();
+  }
+});

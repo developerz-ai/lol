@@ -2,8 +2,9 @@ import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { doctor, shq } from './doctor';
+import { doctor } from './doctor';
 import { type Runner, run } from './lib/exec';
+import { shq } from './lib/terminal';
 
 // A throwaway repo with an origin: every worktree state doctor tells apart. gh is absent (its
 // auth check fails), so only git decides; HOME and vcpkg point into the temp dir.

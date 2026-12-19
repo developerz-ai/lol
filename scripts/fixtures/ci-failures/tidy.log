@@ -1,0 +1,8 @@
+2026-12-18T21:40:01.0000000Z ##[group]bin/check: clang-tidy 19
+2026-12-18T21:40:01.1000000Z bin/tidy: 4 file(s), asan database
+2026-12-18T21:41:12.2000000Z /home/runner/work/lol/lol/src/lol/net/http.cpp:88:10: error: the parameter 'body' is copied for each invocation but only used as a const reference [performance-unnecessary-value-param,-warnings-as-errors]
+2026-12-18T21:41:12.2000100Z    88 |     std::string body) {
+2026-12-18T21:41:12.3000000Z /home/runner/work/lol/lol/src/lol/net/http.cpp:88:10: error: the parameter 'body' is copied for each invocation but only used as a const reference [performance-unnecessary-value-param,-warnings-as-errors]
+2026-12-18T21:41:13.0000000Z ##[endgroup]
+2026-12-18T21:41:13.1000000Z bin/check: tidy is red after 72s · log tmp/lol/check/20261218T214001-1-abcd/04-tidy.log
+2026-12-18T21:41:13.2000000Z ##[error]Process completed with exit code 1.

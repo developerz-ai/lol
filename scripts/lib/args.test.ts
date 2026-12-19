@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { flagBool, flagString, onlyFlags, parseArgs, parseDuration } from './args';
+import { flagBool, flagRepo, flagString, onlyFlags, parseArgs, parseDuration } from './args';
 import { ScriptExit } from './exit';
 
 describe('parseArgs', () => {
@@ -47,4 +47,34 @@ test('a value flag given without its value is a usage error, never "absent"', ()
   expect(() => flagString(parseArgs(['--only']), 'only')).toThrow('--only needs a value');
   expect(() => flagString(parseArgs(['--only=']), 'only')).toThrow('--only needs a value');
   expect(flagString(parseArgs([]), 'only')).toBeUndefined();
+});
+
+describe('flagRepo', () => {
+  test('owner/name, absent, or a usage error', () => {
+    expect(flagRepo(parseArgs(['--repo', 'acme/app.js']))).toBe('acme/app.js');
+    expect(flagRepo(parseArgs([]))).toBeUndefined();
+    for (const bad of ['acme', 'acme/app/x', 'https://github.com/acme/app']) {
+      try {
+        flagRepo(parseArgs([`--repo=${bad}`]));
+        throw new Error(`accepted ${bad}`);
+      } catch (error) {
+        expect((error as ScriptExit).code).toBe(64);
+      }
+    }
+  });
+});
+
+test('a flag given twice is refused, never silently replaced', () => {
+  for (const argv of [
+    ['--file', 'a.json', '--file', 'b.json'],
+    ['--file=a.json', '--file', 'b.json'],
+    ['--json', '--json'],
+  ]) {
+    try {
+      parseArgs(argv, ['json']);
+      throw new Error(`accepted ${argv.join(' ')}`);
+    } catch (error) {
+      expect((error as ScriptExit).code).toBe(64);
+    }
+  }
 });
