@@ -8,6 +8,8 @@
 
 #include <algorithm>
 #include <array>
+#include <format>
+#include <string>
 
 namespace {
 
@@ -611,7 +613,7 @@ TEST_CASE("imports: an instruction file nobody touched during a run brings no re
     const Repo r;
     r.dir.write("CLAUDE.md", "Use bin/check.");
     const auto roots = r.roots();
-    imports::InstructionEdits edits(roots);
+    imports::InstructionEdits edits(roots, imports::InstructionSet::discover(roots));
     r.dir.write("src/main.cpp", "int main() {}"); // not an instruction file
     CHECK(edits.reminders().empty());
 }
@@ -622,7 +624,7 @@ TEST_CASE("imports: an instruction file edited during a run is a reminder with i
     r.dir.write("CLAUDE.md", "Use bin/check.");
     r.home.write(".lol/AGENTS.md", "Be terse.");
     const auto roots = r.roots();
-    imports::InstructionEdits edits(roots);
+    imports::InstructionEdits edits(roots, imports::InstructionSet::discover(roots));
 
     r.dir.write("CLAUDE.md", "Use bin/check, then bin/ship.");
     auto told = edits.reminders();
@@ -645,7 +647,7 @@ TEST_CASE("imports: an instruction file over the budget is named by size, not in
     const Repo r;
     r.dir.write("CLAUDE.md", "small");
     const auto roots = r.roots();
-    imports::InstructionEdits edits(roots);
+    imports::InstructionEdits edits(roots, imports::InstructionSet::discover(roots));
     r.dir.write("CLAUDE.md", std::string(imports::kInstructionBudget + 1, 'x'));
     const auto told = edits.reminders();
     REQUIRE(told.size() == 1);
@@ -675,7 +677,7 @@ TEST_CASE("imports: a config that names instructions is never quoted as an edit"
     r.dir.write("opencode.json", R"({"instructions": ["STYLE.md"]})");
     r.dir.write(".aider.conf.yml", "read: [STYLE.md]\n");
     const auto roots = r.roots();
-    imports::InstructionEdits edits(roots);
+    imports::InstructionEdits edits(roots, imports::InstructionSet::discover(roots));
     // An MCP header with a key lol does not know: never into the model's context.
     r.dir.write("opencode.json",
                 R"({"instructions": ["STYLE.md"], "mcp": {"x": {"type": "remote",)"
@@ -704,4 +706,51 @@ TEST_CASE("imports: a command nested deeper than four dirs is watched", "[agent]
     lol::tools::FileWatch commands(imports::command_paths(roots));
     r.dir.write(".claude/commands/a/b/c/d/run.md", "the new body"); // `/a:b:c:d:run`
     CHECK(commands.changed() == std::vector{r.dir.path() / ".claude/commands"});
+}
+
+TEST_CASE("imports: a file aider imports, edited during a run, is a reminder; its config is not",
+          "[agent][imports]") {
+    const Repo r;
+    r.dir.write(".aider.conf.yml", "read: [STYLE.md]\n");
+    r.dir.write("STYLE.md", "Tabs.");
+    const auto roots = r.roots();
+    imports::InstructionEdits edits(roots, imports::InstructionSet::discover(roots));
+    r.dir.write("STYLE.md", "Spaces, four.");
+    r.dir.write(".aider.conf.yml", "read: [STYLE.md]\napi-key: SECRET-IN-CONFIG\n");
+    auto told = edits.reminders();
+    REQUIRE(told.size() == 1);
+    CHECK(told[0].contains("Spaces, four."));
+    CHECK_FALSE(told[0].contains("SECRET-IN-CONFIG"));
+    std::filesystem::remove(r.dir.path() / "STYLE.md");
+    told = edits.reminders();
+    REQUIRE(told.size() == 1);
+    CHECK(told[0].contains("was removed since this run began"));
+}
+
+TEST_CASE("imports: the first file a configured glob matches is seen", "[agent][imports]") {
+    const Repo r;
+    r.dir.write("opencode.json", R"({"instructions": ["guides/*.md", "deep/**/*.md"]})");
+    fs::create_directories(r.dir.path() / "guides");
+    const auto roots = r.roots();
+    const auto set = imports::InstructionSet::discover(roots);
+    lol::tools::FileWatch watch(imports::instruction_paths(roots, set));
+    r.dir.write("guides/style.md", "Short lines.");
+    CHECK(watch.changed() == std::vector{r.dir.path() / "guides"});
+    r.dir.write("deep/a/b/rules.md", "No globals.");
+    CHECK(watch.changed() == std::vector{r.dir.path() / "deep"});
+}
+
+TEST_CASE("imports: a config naming 20,000 files is watched once each", "[agent][imports]") {
+    const Repo r;
+    std::string list;
+    for (int i = 0; i < 20'000; ++i) {
+        list += std::format("{}\"docs/f{}.md\"", i == 0 ? "" : ",", i % 10'000); // half repeat
+    }
+    r.dir.write("opencode.json", std::format(R"({{"instructions": [{}]}})", list));
+    const auto roots = r.roots();
+    const auto paths = imports::instruction_paths(roots, imports::InstructionSet::discover(roots));
+    const auto named = std::ranges::count_if(paths, [](const lol::tools::Watched& w) {
+        return w.path.filename().string().starts_with("f");
+    });
+    CHECK(named == 10'000);
 }

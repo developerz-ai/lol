@@ -1300,7 +1300,7 @@ void Session::reload_at_run_start() {
     // a reminder at main's next step.
     const auto now = project();
     const std::scoped_lock lock(step_mutex_);
-    edits_ = agent::imports::InstructionEdits(roots_);
+    edits_ = agent::imports::InstructionEdits(roots_, now->instructions);
 }
 
 void Session::reload_project(bool new_keys) {

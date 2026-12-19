@@ -101,6 +101,13 @@ std::string system_of(const HttpRequest& request) {
     return system == nullptr ? std::string{} : boost::json::serialize(*system);
 }
 
+// The request's tool block, as sent.
+std::string tools_block(const HttpRequest& request) {
+    const auto body = boost::json::parse(request.body);
+    const auto* tools = body.as_object().if_contains("tools");
+    return tools == nullptr ? std::string{} : boost::json::serialize(*tools);
+}
+
 // The names of the tools the request offered.
 std::vector<std::string> tools_of(const HttpRequest& request) {
     std::vector<std::string> out;
@@ -234,7 +241,8 @@ TEST_CASE("hot reload: a role file written during a run is the role of the next 
     CHECK(with_role >= 1);
 }
 
-TEST_CASE("hot reload: .mcp.json written during a run is reconciled at main's next step",
+TEST_CASE("hot reload: a server added to a configured .mcp.json during a run is reconciled at the "
+          "next step",
           "[app][e2e]") {
     const auto server = [](std::string_view name) {
         return std::format(R"("{}":{{"command":"{}"}})", name, std::string_view{LOL_E2E_FAKE_MCP});
@@ -255,6 +263,32 @@ TEST_CASE("hot reload: .mcp.json written during a run is reconciled at main's ne
     INFO(sent.text);
     CHECK_FALSE(sent.is_error); // `fake` was added mid-run, and is there at the next step
     CHECK(sent.text.contains("pong"));
+}
+
+TEST_CASE("hot reload: the first MCP server added during a run is called at once, offered next run",
+          "[app][e2e]") {
+    const auto first = std::format(R"({{"mcpServers":{{"fake":{{"command":"{}"}}}}}})",
+                                   std::string_view{LOL_E2E_FAKE_MCP});
+    const Rig r({{writes("w", ".mcp.json", first)},
+                 {Call{"m", "mcp", R"({"action":"call","server":"fake","tool":"ping"})"}},
+                 {report("pinged")},
+                 {report("next")}});
+    const auto session = open_session(r.repo.root());
+    REQUIRE(session->run_line("ping it").exit == app::Exit::done);
+    const auto during = main_requests(*r.provider);
+    REQUIRE(during.size() >= 3);
+    // The tool block is the cached prefix: byte for byte the same through the run, no `mcp`.
+    for (const auto& request : during) {
+        CHECK(tools_block(request) == tools_block(during.front()));
+        CHECK_FALSE(std::ranges::contains(tools_of(request), "mcp"));
+    }
+    const auto sent = sent_tool_result(r.provider->requests(), "m").value_or(SentToolResult{});
+    INFO(sent.text);
+    CHECK_FALSE(sent.is_error); // a call by name works at the next step
+    CHECK(sent.text.contains("pong"));
+
+    REQUIRE(session->run_line("again").exit == app::Exit::done);
+    CHECK(std::ranges::contains(tools_of(main_requests(*r.provider).back()), "mcp"));
 }
 
 TEST_CASE("hot reload: config.toml swaps a provider at the next run; a broken one changes nothing",

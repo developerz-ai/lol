@@ -65,6 +65,10 @@ public:
     // or not: one that appears later is a change.
     [[nodiscard]] std::span<const std::filesystem::path> declared() const { return declared_; }
 
+    // The dirs a config's globs (opencode's `guides/*.md`) search, to their depth: a first match
+    // that appears later changes one of them.
+    [[nodiscard]] std::span<const tools::Watched> glob_roots() const { return glob_roots_; }
+
     // `<instructions path="…">…</instructions>` blocks, then the listed files.
     [[nodiscard]] std::string render() const;
 
@@ -91,6 +95,7 @@ private:
     std::vector<ScopedRule> scoped_;
     std::vector<bool> scoped_shown_;
     std::vector<std::filesystem::path> declared_;
+    std::vector<tools::Watched> glob_roots_;
     std::set<std::filesystem::path> scanned_dirs_;
     std::set<std::filesystem::path> seen_paths_; // canonical paths already loaded
     std::set<std::uint64_t> seen_paragraphs_;
@@ -102,8 +107,10 @@ private:
 [[nodiscard]] std::vector<tools::Watched> instruction_paths(const Roots& roots,
                                                             const InstructionSet& set);
 // The instruction files alone, never a config that names some (opencode.json, .aider.conf.yml):
-// the only ones whose text goes to the model as an edit reminder.
-[[nodiscard]] std::vector<tools::Watched> instruction_files(const Roots& roots);
+// the only ones whose text goes to the model as an edit reminder. The files a config imports are
+// instructions too (their text is in the prompt): `set`'s loaded and declared files are in it.
+[[nodiscard]] std::vector<tools::Watched> instruction_files(const Roots& roots,
+                                                            const InstructionSet& set);
 [[nodiscard]] std::vector<tools::Watched> command_paths(const Roots& roots);
 [[nodiscard]] std::vector<tools::Watched> role_paths(const Roots& roots);
 [[nodiscard]] std::vector<tools::Watched> skill_paths(const Roots& roots);
@@ -115,8 +122,8 @@ class InstructionEdits {
 public:
     InstructionEdits() = default;
 
-    explicit InstructionEdits(const Roots& roots)
-        : roots_(roots), watch_(instruction_files(roots)) {}
+    InstructionEdits(const Roots& roots, const InstructionSet& set)
+        : roots_(roots), watch_(instruction_files(roots, set)) {}
 
     // One reminder per path that changed since the last call: a file's new text (over the 32 KB
     // budget: its size, to read), or that it is gone.

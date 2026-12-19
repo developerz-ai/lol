@@ -12,7 +12,9 @@
 #include <expected>
 #include <format>
 #include <optional>
+#include <string>
 #include <system_error>
+#include <unordered_set>
 
 namespace lol::agent::imports {
 
@@ -293,6 +295,19 @@ std::vector<fs::path> expand_glob(const fs::path& base, std::string_view pattern
     return out;
 }
 
+// Where a glob searches: the dir before its first wildcard, to as many levels as the pattern has
+// after it (every level with `**`).
+tools::Watched glob_root(const fs::path& base, std::string_view pattern, std::size_t wildcard) {
+    const auto slash = pattern.rfind('/', wildcard);
+    const auto prefix =
+        slash == std::string_view::npos ? std::string_view{} : pattern.substr(0, slash);
+    const auto rest = slash == std::string_view::npos ? pattern : pattern.substr(slash + 1);
+    const auto levels = static_cast<int>(std::ranges::count(rest, '/')) + 1;
+    return tools::Watched{.path = prefix.empty() ? base : base / prefix,
+                          .depth = levels,
+                          .recursive = rest.contains("**")};
+}
+
 // Directories from `root` down to `leaf` inclusive; just `leaf` when it is not under `root`.
 std::vector<fs::path> chain(const fs::path& root, const fs::path& leaf) {
     auto rel = leaf.lexically_relative(root);
@@ -550,8 +565,11 @@ void InstructionSet::load_dir(const fs::path& dir, std::vector<Loaded>& out) {
                         continue;
                     }
                     const std::string_view named{item.get_string()};
-                    if (named.find_first_of("*?[{") == std::string_view::npos) {
+                    if (const auto glob = named.find_first_of("*?[{");
+                        glob == std::string_view::npos) {
                         declared_.push_back(dir / named);
+                    } else {
+                        glob_roots_.push_back(glob_root(dir, named, glob));
                     }
                     for (const auto& f : expand_glob(dir, std::string_view(item.get_string()))) {
                         load_file(f, src.ecosystem, roots_.git_root, dir, out);
@@ -788,23 +806,30 @@ CommandCatalog discover_commands(const Roots& roots) {
 
 namespace {
 
-void add_watched(std::vector<tools::Watched>& out,
-                 fs::path path,
-                 int depth,
-                 bool recursive = false) {
-    tools::Watched w{.path = std::move(path), .depth = depth, .recursive = recursive};
-    if (std::ranges::find(out, w) == out.end()) {
-        out.push_back(std::move(w));
+// Paths in the order added, each once: a set, so 20,000 a config names cost no pairwise compare.
+class WatchList {
+public:
+    void add(fs::path path, int depth, bool recursive = false) {
+        add(tools::Watched{.path = std::move(path), .depth = depth, .recursive = recursive});
     }
-}
 
-} // namespace
+    void add(tools::Watched w) {
+        if (seen_.insert(std::format("{}\n{}\n{}", w.path.string(), w.depth, w.recursive)).second) {
+            out_.push_back(std::move(w));
+        }
+    }
 
-std::vector<tools::Watched> instruction_files(const Roots& roots) {
-    std::vector<tools::Watched> out;
+    [[nodiscard]] std::vector<tools::Watched> take() { return std::move(out_); }
+
+private:
+    std::vector<tools::Watched> out_;
+    std::unordered_set<std::string> seen_;
+};
+
+void add_instruction_rows(WatchList& out, const Roots& roots) {
     if (!roots.home.empty()) {
         for (const auto& src : kUserInstructions) {
-            add_watched(out, roots.home / src.path, 0);
+            out.add(roots.home / src.path, 0);
         }
     }
     for (const auto& dir : chain(roots.git_root, roots.cwd)) {
@@ -813,78 +838,94 @@ std::vector<tools::Watched> instruction_files(const Roots& roots) {
                 continue; // a config, not instructions: it may hold keys
             }
             const bool many = src.shape == Shape::dir_files || src.shape == Shape::file_or_dir;
-            add_watched(out, dir / src.path, many ? 1 : 0);
+            out.add(dir / src.path, many ? 1 : 0);
         }
     }
-    return out;
+}
+
+// What a config imports (aider's `read:`, opencode's `"instructions"`), there or not yet, and
+// what discovery loaded: instruction text, never the config itself.
+void add_imported(WatchList& out, const InstructionSet& set) {
+    for (const auto& d : set.declared()) {
+        out.add(d, 0);
+    }
+    for (const auto& g : set.glob_roots()) {
+        out.add(g);
+    }
+    for (const auto& i : set.always()) {
+        out.add(i.path, 0);
+    }
+}
+
+} // namespace
+
+std::vector<tools::Watched> instruction_files(const Roots& roots, const InstructionSet& set) {
+    WatchList out;
+    add_instruction_rows(out, roots);
+    add_imported(out, set);
+    return out.take();
 }
 
 std::vector<tools::Watched> instruction_paths(const Roots& roots, const InstructionSet& set) {
-    auto out = instruction_files(roots);
+    WatchList out;
+    add_instruction_rows(out, roots);
     for (const auto& dir : chain(roots.git_root, roots.cwd)) {
         for (const auto& src : kInstructionSources) {
             if (src.shape == Shape::aider_conf || src.shape == Shape::opencode_json) {
-                add_watched(out, dir / src.path, 0);
+                out.add(dir / src.path, 0); // read again at the next run, never quoted
             }
         }
     }
-    // What a config names (aider's `read:`, opencode's `"instructions"`), there or not yet, and
-    // what was loaded.
-    for (const auto& d : set.declared()) {
-        add_watched(out, d, 0);
-    }
-    for (const auto& i : set.always()) {
-        add_watched(out, i.path, 0);
-    }
+    add_imported(out, set);
     for (const auto& l : set.listed()) {
-        add_watched(out, l.path, 0);
+        out.add(l.path, 0);
     }
-    return out;
+    return out.take();
 }
 
 std::vector<tools::Watched> command_paths(const Roots& roots) {
-    std::vector<tools::Watched> out;
+    WatchList out;
     for (const auto& dir : project_dirs(roots)) {
         for (const auto& src : kProjectCommands) {
-            add_watched(out, dir / src.dir, 1, src.recursive); // as deep as discovery reads
+            out.add(dir / src.dir, 1, src.recursive); // as deep as discovery reads
         }
     }
     if (!roots.home.empty()) {
         for (const auto& src : kUserCommands) {
-            add_watched(out, roots.home / src.dir, 1, src.recursive);
+            out.add(roots.home / src.dir, 1, src.recursive);
         }
     }
-    return out;
+    return out.take();
 }
 
 std::vector<tools::Watched> role_paths(const Roots& roots) {
-    std::vector<tools::Watched> out;
+    WatchList out;
     for (const auto& dir : project_dirs(roots)) {
         for (const auto d : kRoleDirs) {
-            add_watched(out, dir / d, 1);
+            out.add(dir / d, 1);
         }
     }
     if (!roots.home.empty()) {
         for (const auto d : kUserRoleDirs) {
-            add_watched(out, roots.home / d, 1);
+            out.add(roots.home / d, 1);
         }
     }
-    return out;
+    return out.take();
 }
 
 std::vector<tools::Watched> skill_paths(const Roots& roots) {
-    std::vector<tools::Watched> out;
+    WatchList out;
     for (const auto& dir : project_dirs(roots)) {
         for (const auto d : kSkillDirs) {
-            add_watched(out, dir / d, 2); // each skill's dir, and its SKILL.md
+            out.add(dir / d, 2); // each skill's dir, and its SKILL.md
         }
     }
     if (!roots.home.empty()) {
         for (const auto d : kUserSkillDirs) {
-            add_watched(out, roots.home / d, 2);
+            out.add(roots.home / d, 2);
         }
     }
-    return out;
+    return out.take();
 }
 
 std::vector<std::string> InstructionEdits::reminders() {
