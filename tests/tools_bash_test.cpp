@@ -269,6 +269,9 @@ TEST_CASE("background returns a task id and a reminder wakes the agent on exit",
 
 TEST_CASE("a background command that dies at once returns its exit, not a task", "[tools][bash]") {
     lol::test::ToolHarness h;
+    // The window ends when the command exits; a long one keeps a loaded machine from
+    // seeing a slow start as a running task (1 s flaked under the full gate).
+    h.services.bash.fast_fail_window = std::chrono::seconds(60);
     auto args = cmd("echo bad flag; exit 2");
     args["background"] = true;
     auto r = h.call(bash_tool(), args);

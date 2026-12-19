@@ -99,7 +99,7 @@ It needs no provider, no network, no readable `config.toml` and no healthy `lol.
 If the last run in this repo was cut off (a crash, a kill, a closed window), the REPL says so once: `lol stopped unexpectedly last time: /bug makes a report`.
 
 ## Exit codes (`-p`)
-`0` done and verified · `1` stopped with a reason · `2` config/provider error, at the start or in the middle of a run · `3` budget exhausted.
+`0` done and verified · `1` stopped with a reason · `2` config/provider error, at the start or in the middle of a run · `3` budget exhausted · `4` needs input: the run stopped to ask; the questions are on stdout (`ask` in `--json`), and `lol -c -p '<answers>'` goes on with them ([decision 017](../decisions/017-ask-at-the-start.md)).
 
 A run that failed with work left (not paused by Esc or a signal, not over a cap, not blocked on what only a person can fix) resumes itself, up to 3 times (`app/headless.cpp`), before it exits 1.
 

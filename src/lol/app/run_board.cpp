@@ -98,7 +98,10 @@ bool RunBoard::take_checklist_news() {
 
 void RunBoard::decide(std::vector<std::string> lines) {
     const std::scoped_lock lock(mutex_);
-    run_.decided = std::move(lines);
+    // Each round of picks adds to the run's (decision 017); begin() starts a run with none.
+    run_.decided.insert(run_.decided.end(),
+                        std::make_move_iterator(lines.begin()),
+                        std::make_move_iterator(lines.end()));
 }
 
 void RunBoard::stop() {

@@ -15,7 +15,7 @@ Once 1.0 has opened `lol.db`, keep using 1.0 or newer: the database only moves f
 ## What 1.0 promises
 From 1.0, these only break in a major version (2.0), never in a 1.x update ([decision 014](../decisions/014-v1-stability.md)):
 
-- every flag and exit code of `lol` (`0` done and verified, `1` stopped with a reason, `2` config or provider error, `3` budget exhausted);
+- every flag and exit code of `lol` (`0` done and verified, `1` stopped with a reason, `2` config or provider error, `3` budget exhausted, `4` needs input);
 - the `--json` events and their fields; new events and fields may appear, so a script should skip what it does not know;
 - the keys of `~/.lol/config.toml`;
 - `lol.db`: every 1.x opens what an earlier one wrote;

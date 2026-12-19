@@ -1,9 +1,11 @@
+#include "lol/agent/ask.hpp"
 #include "lol/agent/judge.hpp"
 #include "lol/agent/pr_ledger.hpp"
 #include "lol/agent/run.hpp"
 
 #include "support/agent_fakes.hpp"
 
+#include <boost/json/parse.hpp>
 #include <catch2/catch_test_macros.hpp>
 
 #include <chrono>
@@ -332,4 +334,58 @@ TEST_CASE("watchdog: two items proved by one verdict count as two, each with hal
     CHECK(dog.closed() == 2); // the median exists: a third item is watched from now on
     CHECK_FALSE(dog.overdue({.at = t0 + 49s, .spent = 2}));
     CHECK(dog.overdue({.at = t0 + 51s, .spent = 2}).value_or("").contains("3x the median"));
+}
+
+TEST_CASE("run: an ask with nobody at the keyboard ends the run after its step, unjudged",
+          "[agent][run]") {
+    Rig rig;
+    rig.model.push(calls(
+        {call("a1",
+              "ask",
+              boost::json::parse(R"({"questions":[{"q":"Host?","options":["pages","netlify"]}]})")
+                  .as_object()),
+         call("b1", "bash", {{"command", "ls"}})}));
+    rig.model.push(say(std::string(kReport))); // never asked for: the run stopped
+    Asking asking(
+        nullptr,
+        AskMode::stop,
+        {},
+        [] { return false; },
+        [](std::string_view t) { return std::string(t); });
+    std::vector<lol::provider::Message> history;
+    const auto result = run_async([&](auto ex) {
+        return [](auto ex2, Rig& r, Asking& a, auto& kept) -> asio::awaitable<RunResult> {
+            AgentSpec spec;
+            spec.models = {"main-model"};
+            spec.waits_for_commands = false;
+            ToolSet tools(r.tools, {a.tool()});
+            Services s = r.services();
+            Agent agent(ex2,
+                        spec,
+                        Services{s.model,
+                                 tools,
+                                 s.observer,
+                                 s.cwd,
+                                 s.scratch_dir,
+                                 s.inbox,
+                                 s.commands,
+                                 s.compactor,
+                                 s.pins});
+            Judge judge(r.judge_model, "judge-model", std::string(kJudgePrompt));
+            EvidenceCollector ev(r.shell, r.dir.path(), "abc123");
+            Judging judging{judge, ev, r.commands};
+            auto out = co_await drive(agent, r.goal, "go", &judging, r.observer);
+            kept = agent.history();
+            co_return out;
+        }(ex, rig, asking, history);
+    });
+    CHECK(result.status == RunResult::Status::asked);
+    CHECK(rig.model.requests().size() == 1);
+    CHECK(rig.judge_model.requests().empty());
+    REQUIRE(asking.pending().size() == 1);
+    CHECK(asking.pending()[0].text == "Host?");
+    // Both calls of the step ran, and their results are in the history the next run goes on with.
+    const auto said = last_text(history);
+    CHECK(said.contains("the run stops after this step"));
+    CHECK(said.contains("exit=0 (1 ms)\nls"));
 }

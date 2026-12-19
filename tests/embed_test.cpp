@@ -96,17 +96,22 @@ TEST_CASE("embed: the prompts carry the big-vague-ask and ignore-hygiene rules",
     // The owner's own words.
     contains("prompts/system.md",
              "You are lol, an ELITE autonomous proactive software engineer working for the user");
-    // `ask` is missing in -p, --json and subagents: every mention holds without the tool too.
-    contains("prompts/system.md", "one `ask` call, when you have that tool");
-    contains("prompts/commands/planx.md", "one `ask` call, when you have that tool");
-    contains("prompts/commands/feature.md", "one `ask` when you have that tool");
-    contains("prompts/system.md", "The one `ask` comes before the first change");
+    // `ask` before main's first change, in rounds; headless it stops the run (decision 017).
+    contains("prompts/system.md", "goes into `ask` before your first change");
+    // The cutoff is the REPL's: headless, a gap found after the first change is still an `ask`.
+    contains("prompts/system.md", "so in the REPL you ask only at the start");
+    contains("prompts/system.md",
+             "Under `lol -p` a gap, then or later, is an `ask` that ends the run");
+    contains("prompts/system.md", "`ask` what only the user can settle");
+    contains("prompts/commands/planx.md", "another round if an answer raises a new question");
+    contains("prompts/commands/feature.md", "another round if an answer raises a new question");
+    contains("prompts/system.md", "In the REPL `ask` comes only before your first change");
     contains("prompts/system.md", "never ask for a secret's value");
     // Measured (evals/results/2026-12-17-early-readiness.md): with this proof, in an arm that also
     // carried a second item, a cheap model named the missing key before its first edit in 8 of
     // 10 tries (4 of 12 without); a probable effect, none on glm-5.1.
     contains("prompts/system.md", "each with the command whose output showed it is there");
-    contains("prompts/subagent.md", "Never ask a question");
+    contains("prompts/subagent.md", "Never ask the user: you have no `ask`");
     // system.md leaves these out of the briefs because the wrapper puts them in every one.
     contains("prompts/subagent.md", "No git commands, no spawning agents");
     contains("prompts/subagent.md", "at concurrency 1");

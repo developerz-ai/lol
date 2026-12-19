@@ -4,20 +4,23 @@
 
 #include <boost/asio/awaitable.hpp>
 
+#include <cstdint>
 #include <functional>
 #include <mutex>
 #include <string>
 #include <string_view>
 #include <vector>
 
-// `ask` (contracts § 3, 10-ui § Up-front picks): the one way to ask the user, once per run and
-// before its first change.
+// `ask` (contracts § 3, 10-ui § Up-front picks, decision 017): main's one way to ask the user, in
+// as many rounds as it takes before its first change. With nobody at the keyboard it ends the run.
 namespace lol::agent {
 
 struct Question {
     std::string text;
     std::vector<std::string> options; // 2 to 4, the recommended one first
     std::string why;
+
+    bool operator==(const Question&) const = default;
 };
 
 struct Decision {
@@ -30,6 +33,10 @@ struct Decision {
 
 // `Pricing page style: match the docs site (default)`
 [[nodiscard]] std::string decision_line(const Decision& decision);
+
+// The questions as a reader without the screen gets them: numbered, the options (the recommended
+// one marked) and why, one block each.
+[[nodiscard]] std::string questions_text(const std::vector<Question>& questions);
 
 // Where the user is. Cancelling `ask` (Esc) takes the questions off the screen.
 class Asker {
@@ -47,14 +54,20 @@ public:
     virtual void decided(const std::vector<Decision>& decisions) = 0;
 };
 
+// Who answers `ask` in this run.
+enum class AskMode : std::uint8_t {
+    screen, // the user is at the keyboard: asked on the screen, until main's first change
+    stop,   // nobody is (-p, --json, a woken run): the questions end the run, whenever they come
+};
+
 // The state of `ask` in one run. Any thread.
 class Asking {
 public:
-    // `work_begun`: too late to ask. `may_ask`: the user just started this run. Otherwise the
-    // recommended options are taken at once, or `earlier`, when this run was asked before. `scrub`
-    // takes keys out of the answers.
-    Asking(Asker& asker,
-           bool may_ask,
+    // `asker`: where `screen` asks; unused by `stop`. `earlier`: the picks this run had before it
+    // stopped. `work_begun`: main's first change came, so the start phase is over. `scrub` takes
+    // keys out of questions and answers.
+    Asking(Asker* asker,
+           AskMode mode,
            std::vector<Decision> earlier,
            std::function<bool()> work_begun,
            std::function<std::string(std::string_view)> scrub);
@@ -62,17 +75,24 @@ public:
     [[nodiscard]] LocalTool tool();
 
     [[nodiscard]] std::vector<Decision> decisions() const;
+    // What the run stopped to ask (`stop`), scrubbed; empty when it did not.
+    [[nodiscard]] std::vector<Question> pending() const;
 
 private:
     boost::asio::awaitable<CallOutcome> answer(provider::ToolCall call);
 
-    Asker& asker_;
-    bool may_ask_;
+    Asker* asker_;
+    AskMode mode_;
     std::function<bool()> work_begun_;
     std::function<std::string(std::string_view)> scrub_;
     mutable std::mutex mutex_;
     std::vector<Decision> decisions_;
-    bool asked_ = false; // in this run, since it last started
+    std::vector<Question> pending_;
 };
+
+// The tool error a worker's `ask` gets: main talks to the user (decision 017).
+inline constexpr std::string_view kWorkerAsk =
+    "workers never ask the user: report the gap to main (Status: blocked, the question under "
+    "Not done), or decide it and say so";
 
 } // namespace lol::agent

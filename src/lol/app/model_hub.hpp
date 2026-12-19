@@ -219,10 +219,19 @@ private:
 // False turns it off everywhere: the one switch if the eval A/B says it does not pay.
 inline constexpr bool kReasonByDefault = true;
 
-// The effort an agent's role asks for: high where a judgment is the work (judge, plan, review),
-// medium for the rest (main, workers, explore, compaction). Agents are named by role: "plan",
-// "review:src/net", "worker:2".
-[[nodiscard]] provider::Reasoning effort_for(std::string_view agent);
+// Under this input price (USD per million tokens, the catalog's Pricing::in) a model is cheap
+// (02 § Reasoning): good value at more thinking. Frontier models cost more; an unknown price is
+// taken as smart.
+inline constexpr double kCheapInputUsdPerMtok = 1.0;
+
+enum class Tier : std::uint8_t { smart, cheap };
+
+[[nodiscard]] Tier tier_of(const std::optional<provider::Pricing>& pricing);
+
+// The effort an agent asks for by default: a smart model thinks little (low; medium where a
+// judgment is the work: judge, plan, review), a cheap one a level more (medium; high for those).
+// Agents are named by role: "plan", "review:src/net", "worker:2".
+[[nodiscard]] provider::Reasoning effort_for(std::string_view agent, Tier tier);
 
 // "▶ failover: zai/glm-5.1 → openrouter/z-ai/glm-5.1 (503)": the line a switch shows.
 [[nodiscard]] std::string failover_line(const provider::Error& error, const provider::Target& next);

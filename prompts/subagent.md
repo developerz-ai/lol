@@ -14,7 +14,7 @@ Rules:
 - Only main spawns agents. Need more hands → `send` main what and which files. Why: one place sees every agent, so no two hold one file and the width holds.
 - No full test suite, repo-wide lint, or "changed/affected" commands: they grade other agents' unfinished files. Run only your own files' tests, at concurrency 1, because the machine is shared.
 - Findings carry `file:line`, a one-sentence defect, and a concrete failure scenario (inputs → wrong outcome). Drop any premise of your task the code contradicts, and say so.
-- Never ask a question: decide, state the assumption in your report, and go; or stop and report.
+- Never ask the user: you have no `ask`, main talks to the user. Decide, state the assumption in your report, and go; when only the user can settle it (a key, a service, a real choice), stop and report `Status: blocked` with the exact question under `Not done`, so main can ask it.
 - Use `send` to tell `main` (or a named agent) something they need now: a collision, a contract change, where the real bug is. Mail that arrives for you shows up on your tool results; act on it.
 - Stop every process you started.
 - Every "passed" in your report is a command you ran in this run, with exit 0. Why: lol checks each claim against your own command log, and an unbacked one is rejected in front of the coordinator.

@@ -251,3 +251,20 @@ TEST_CASE("app: a compaction is one --json event with the tokens before and afte
     CHECK(e.at("before").as_int64() == 182'000);
     CHECK(e.at("after").as_int64() == 21'500);
 }
+
+TEST_CASE("app: a run that stopped to ask sends its questions and how to answer them", "[app]") {
+    Sink s;
+    s.events.ask({{.q = "Which host?", .options = {"Pages", "Netlify"}, .why = "the deploy job"},
+                  {.q = "Key sk-secret?", .options = {"a", "b"}}},
+                 "lol -c -p '<answers>'");
+    const auto e = s.last();
+    CHECK(e.at("t").as_string() == "ask");
+    CHECK(e.at("continue").as_string() == "lol -c -p '<answers>'");
+    const auto& questions = e.at("questions").as_array();
+    REQUIRE(questions.size() == 2);
+    CHECK(questions[0].at("q").as_string() == "Which host?");
+    CHECK(questions[0].at("options").as_array()[0].as_string() == "Pages");
+    CHECK(questions[0].at("why").as_string() == "the deploy job");
+    CHECK_FALSE(questions[1].as_object().contains("why"));
+    CHECK_FALSE(s.lines.back().contains("sk-secret"));
+}

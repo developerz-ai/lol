@@ -336,6 +336,10 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
             result.status = RunResult::Status::cancelled;
             co_return result;
         }
+        if (end.status == TurnEnd::Status::asked) {
+            result.status = RunResult::Status::asked; // never judged: the answers come first
+            co_return result;
+        }
         if (end.status == TurnEnd::Status::failed) {
             result.status = RunResult::Status::failed;
             result.report = std::move(end.text);

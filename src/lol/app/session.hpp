@@ -99,6 +99,7 @@ struct Outcome {
     std::string report;
     bool paused = false;   // Esc ended the step: the next plain line goes on with the same run
     std::string blocked{}; // only a person can fix it (payment, a refused key), and what it is
+    std::vector<agent::Question> asked{}; // Exit::input: what the run stopped to ask
 };
 
 // The composition root of one lol session: config, keys, lol.db, the network, the model hub,
@@ -128,7 +129,8 @@ public:
     // The run in progress, or the one that Esc, an error, a cap or a crash left. Any thread.
     [[nodiscard]] std::optional<Unfinished> unfinished() const;
 
-    // Where the runs may ask the user (the REPL); nullptr = nowhere, and main has no `ask`.
+    // Where the runs may ask the user (the REPL); nullptr = nowhere, so an `ask` ends the run
+    // with exit 4 (decision 017).
     // Between runs.
     void ask_at(agent::Asker* asker) { asker_ = asker; }
 
@@ -334,8 +336,7 @@ private:
     struct Work {
         std::string prompt;
         Unfinished run;
-        bool wake = false;  // run_wake(): never takes the place of an unfinished run
-        bool fresh = false; // the user just typed this goal: it may ask, once
+        bool wake = false; // run_wake(): never takes the place of an unfinished run
     };
 
     [[nodiscard]] Outcome run(Work work);

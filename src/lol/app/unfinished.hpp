@@ -29,8 +29,12 @@ struct Unfinished {
     std::optional<guards::UserWork> user_work{};
     std::string start_commit{};             // what its changes are measured from
     std::string stop_commit{};              // HEAD when it stopped; empty: not known
-    std::vector<agent::Decision> decided{}; // the picks at its start: it is not asked again
+    std::vector<agent::Decision> decided{}; // the picks at its start, kept when it goes on
     std::vector<agent::PrEntry> prs{};      // its PR ledger (09 § 4): a resume goes on with it
+    // main's first change came: the start phase is over, and `ask` is refused (decision 017).
+    bool begun = false;
+    // It stopped to ask with nobody at the keyboard: the next line holds the answers.
+    bool asked = false;
 
     bool operator==(const Unfinished&) const = default;
 };

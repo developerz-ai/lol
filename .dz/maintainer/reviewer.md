@@ -21,7 +21,7 @@ The gate is `bin/check`; CI runs exactly it, on GCC 14 and Clang 19. A change th
 
 **Yolo only (decision 002)**
 - Any permission system, approval prompt, allow/deny list, ask-user tool other than `ask` (decision 002), hook mechanism, settings UI, prompt-injection filter or "safe mode". The only brakes are the hygiene guards (`docs/idea/09-hygiene.md`) and the one stop: spending money.
-- A mid-run question to the user, or a code path where a run can stall waiting on a human (the only exception: the one early `ask` of decision 002: before the first change, once per run, defaults after 60 s, never in `-p`, `--json` or subagents).
+- A mid-run question to the user, or a code path where a run can stall waiting on a human (the only exception: main's `ask` of decisions 002 and 017: before its first change, defaults after 60 s in the REPL; with no user at the keyboard it ends the run with exit 4 instead of waiting; workers never ask).
 
 **Resource lifetimes (RAII everything)**
 - A process, fd, pipe, temp file or dir, SQLite transaction, worktree, heavy slot, terminal mode or cancellation registration not owned by an object that releases it in its destructor. A bare `close()`, `free()`, `delete`, `kill()` or `rollback` in business code is a finding.

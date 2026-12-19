@@ -57,9 +57,9 @@ bool not_yet() {
 
 } // namespace
 
-TEST_CASE("ask: what is no question is refused and leaves the one chance", "[agent]") {
+TEST_CASE("ask: what is no question is refused and asks nobody", "[agent]") {
     FakeAsker asker;
-    Asking asking{asker, true, {}, not_yet, same};
+    Asking asking{&asker, AskMode::screen, {}, not_yet, same};
     for (const std::string_view bad :
          {R"({})",
           R"({"questions":[]})",
@@ -75,49 +75,92 @@ TEST_CASE("ask: what is no question is refused and leaves the one chance", "[age
         const auto out = call(asking, bad);
         CHECK(out.result.is_error);
         CHECK(out.malformed);
+        CHECK_FALSE(out.ends_run);
     }
     CHECK(asker.asked == 0);
     CHECK_FALSE(call(asking, kOne).result.is_error);
 }
 
-TEST_CASE("ask: once, and not after a change", "[agent]") {
+TEST_CASE("ask: round after round in the start phase, refused once the work has begun", "[agent]") {
     FakeAsker asker;
-    Asking asking{asker, true, {}, not_yet, same};
-    const auto first = call(asking, kOne);
-    CHECK(first.result.content.starts_with("1. Color?: red (chosen by the user)"));
-    CHECK(asking.decisions().size() == 1);
-    const auto second = call(asking, kOne);
-    CHECK(second.result.is_error);
-    CHECK_FALSE(second.malformed);
-    CHECK(second.result.content.contains("a run asks once"));
-    CHECK(second.result.content.contains("1. Color?: red (chosen by the user)"));
+    bool begun = false;
+    Asking asking{&asker, AskMode::screen, {}, [&begun] { return begun; }, same};
+    for (int round = 1; round <= 3; ++round) {
+        const auto out = call(asking, kOne);
+        INFO(round);
+        CHECK_FALSE(out.result.is_error);
+        CHECK_FALSE(out.ends_run);
+        CHECK(out.result.content.starts_with("1. Color?: red (chosen by the user)"));
+    }
+    CHECK(asker.asked == 3);
+    CHECK(asking.decisions().size() == 3); // each round adds to the run's picks
+    CHECK(asker.last.size() == 1);         // the screen is told of the new ones only
 
-    Asking late{asker, true, {}, [] { return true; }, same};
-    CHECK(call(late, kOne).result.content.contains("the work has begun"));
-    CHECK(asker.asked == 1);
-    CHECK(late.decisions().empty());
+    begun = true;
+    const auto late = call(asking, kOne);
+    CHECK(late.result.is_error);
+    CHECK_FALSE(late.malformed);
+    CHECK_FALSE(late.ends_run);
+    CHECK(late.result.content.starts_with("not asked: the work has begun"));
+    CHECK(late.result.content.contains("say why in the report"));
+    CHECK(late.result.content.contains("Already decided:\n1. Color?: red (chosen by the user)"));
+    CHECK(asker.asked == 3);
+    CHECK(asking.pending().empty());
 }
 
-TEST_CASE("ask: a run nobody just started takes the first options, or the earlier answers",
-          "[agent]") {
+TEST_CASE("ask: with nobody at the keyboard the questions end the run, begun or not", "[agent]") {
+    for (const bool begun : {false, true}) {
+        INFO(begun);
+        FakeAsker asker;
+        Asking asking{&asker, AskMode::stop, {}, [begun] { return begun; }, same};
+        const auto out =
+            call(asking,
+                 R"({"questions":[{"q":"Host?","options":["pages","netlify"],"why":"deploy"}]})");
+        CHECK_FALSE(out.result.is_error);
+        CHECK(out.ends_run);
+        CHECK(out.result.content.contains("the run stops after this step"));
+        CHECK(asker.asked == 0); // never blocks, never takes the first options
+        CHECK(asking.decisions().empty());
+        REQUIRE(asking.pending().size() == 1);
+        CHECK(asking.pending()[0] ==
+              Question{.text = "Host?", .options = {"pages", "netlify"}, .why = "deploy"});
+    }
+    Asking nobody{nullptr, AskMode::screen, {}, not_yet, same}; // no screen to ask on: the same
+    CHECK(call(nobody, kOne).ends_run);
+}
+
+TEST_CASE("ask: its description keeps the cutoff the REPL's", "[agent]") {
     FakeAsker asker;
-    Asking wake{asker, false, {}, not_yet, same};
-    CHECK(call(wake, kOne).result.content.starts_with("1. Color?: blue (default, no answer)"));
-    CHECK(asker.last == wake.decisions());
+    Asking asking{&asker, AskMode::screen, {}, not_yet, same};
+    const auto text = asking.tool().def.description;
+    CHECK(text.contains("In the REPL only before your first change"));
+    CHECK(text.contains("with nobody there (-p), at any time"));
+}
+
+TEST_CASE("ask: earlier picks stay with a run that goes on", "[agent]") {
+    FakeAsker asker;
     const std::vector<Decision> earlier{{.question = "Size?", .answer = "big", .by_user = true}};
-    Asking resumed{asker, false, earlier, not_yet, same};
-    const auto again = call(resumed, kOne); // another question: no answer from the earlier one
-    CHECK(again.result.is_error);
-    CHECK(again.result.content.contains("a run asks once"));
-    CHECK(again.result.content.contains("1. Size?: big (chosen by the user)"));
+    Asking resumed{&asker, AskMode::screen, earlier, [] { return true; }, same};
     CHECK(resumed.decisions() == earlier);
-    CHECK(asker.asked == 0);
+    CHECK(call(resumed, kOne).result.content.contains("1. Size?: big (chosen by the user)"));
 }
 
-TEST_CASE("ask: an answer is scrubbed before anyone gets it", "[agent]") {
+TEST_CASE("ask: questions read without the screen", "[agent]") {
+    CHECK(questions_text({{.text = "Host?", .options = {"pages", "netlify"}, .why = "deploy"},
+                          {.text = "Tone?", .options = {"plain", "bold"}, .why = {}}}) ==
+          "1. Host?\n   options: pages (recommended) · netlify\n   why: deploy\n"
+          "2. Tone?\n   options: plain (recommended) · bold\n");
+}
+
+TEST_CASE("ask: questions and answers are scrubbed before anyone gets them", "[agent]") {
     FakeAsker asker;
-    Asking asking{asker, true, {}, not_yet, [](std::string_view) { return std::string{"CLEAN"}; }};
+    const auto clean = [](std::string_view) { return std::string{"CLEAN"}; };
+    Asking asking{&asker, AskMode::screen, {}, not_yet, clean};
     CHECK_FALSE(call(asking, kOne).result.content.contains("red"));
     CHECK(asker.last.at(0).answer == "CLEAN");
     CHECK(asking.decisions().at(0).answer == "CLEAN");
+    Asking stopped{&asker, AskMode::stop, {}, not_yet, clean};
+    (void)call(stopped, kOne);
+    CHECK(stopped.pending().at(0) ==
+          Question{.text = "CLEAN", .options = {"CLEAN", "CLEAN"}, .why = {}});
 }

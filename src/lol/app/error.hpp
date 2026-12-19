@@ -12,6 +12,7 @@ enum class Exit : int {
     stopped = 1, // stopped with a reason
     config = 2,  // config / provider / usage error
     budget = 3,  // --max-cost or --max-turns reached
+    input = 4,   // needs input: main asked with nobody at the keyboard (decision 017)
 };
 
 // The status a shell gives a process that a closed pipe killed: what `lol models | head -1` exits

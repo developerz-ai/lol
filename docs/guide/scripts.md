@@ -1,6 +1,6 @@
 # Scripts
 
-`lol -p` runs a task without a terminal: no questions, the report on stdout, everything else on stderr.
+`lol -p` runs a task without a terminal: the report on stdout, everything else on stderr. It never waits for an answer: when it needs one, it stops (exit 4).
 ```
 $ lol -p "average of an empty list crashes" </dev/null
 The average of no prices is 0.
@@ -33,6 +33,7 @@ Into a pipe or a file, stderr gets only the pulses. `--json` sends both as `stat
 | 1 | stopped, the report says why |
 | 2 | setup or provider problem: no key, a refused key, wrong model name, a provider that never answered; or a wrong argument, with the usage line |
 | 3 | `--max-cost` or `--max-turns` reached |
+| 4 | needs input: it stopped to ask, the questions are on stdout |
 
 A provider that goes down after it has answered makes `lol -p` wait until it is back (it says so on stderr, and `--json` sends `wait`). Wrap lol in `timeout` when a script needs a bound.
 
@@ -45,6 +46,21 @@ $ echo $?
 3
 ```
 `lol -p -c "go on" </dev/null` continues the last session of the project, also one that stopped this way.
+
+## When it needs you
+When the task needs something only you have (a key, a service, a decision the repo cannot settle), `lol -p` does not guess. It stops with exit 4 and prints what it needs:
+```
+$ lol -p "deploy the docs site" </dev/null
+Needs input: lol stopped to ask.
+1. Which host serves the docs?
+   options: GitHub Pages (recommended) · Netlify
+   why: the deploy job differs
+Answer and go on: lol -c -p '<answers>'
+$ echo $?
+4
+$ lol -c -p 'GitHub Pages' </dev/null
+```
+The second command goes on with the same run, your answers in its context. Keep the answers in single quotes: inside double quotes your shell would run a `$(…)` or a backtick in them. With `--json` the questions come as an `ask` event before `done`.
 
 ## JSON
 `lol -p --json` prints one JSON object per line while it works, and ends with `done`:

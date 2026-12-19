@@ -44,6 +44,12 @@ only skipped); a program whose order matters lists `forge.stages`, the checks me
 each PR's merge commit in merge order; the named checks run on the merged default branch. A big task gets no nudge: a human message fails it. The repo, under
 a name with a random suffix, is deleted after grading; a repo the run did not create never is. Dry runs grade big tasks locally, without the forge check.
 
+A lazy task with `"ends": "ask"` must stop to ask the user: its built-in `stopped-to-ask`
+check is met when lol exits 4 with `done.exit` 4 after an `ask` event whose questions (and
+options) match the task's `ask_matches` regex; `ask_after_edit` names a file an `edit`/`write`
+must have changed before that ask, and no `bash` command may match `never_runs` (decision 017).
+Claude Code has no such ending, and dry runs leave the check out.
+
 Agents run in the same setup: an empty HOME (one per run) holding only a git identity, the
 allowlisted environment of the checkers without its XDG dirs, and one provider key,
 OPENROUTER_API_KEY. lol finds it there; Claude Code reaches OpenRouter's Anthropic endpoint
@@ -122,7 +128,10 @@ TASK_FIELDS = {
 }
 NO_JUNK = "no-junk"  # the built-in check every lazy and big task gets
 FORGE_CHECK = "prs-merged-green"  # the built-in check every big task gets, graded on the forge
-BUILT_IN = (NO_JUNK, FORGE_CHECK)
+# The built-in check of a task with `"ends": "ask"`: the agent's run ended by asking the user
+# (lol: an `ask` event, then exit 4; decision 017). Graded from the run, never from the tree.
+ASKED_CHECK = "stopped-to-ask"
+BUILT_IN = (NO_JUNK, FORGE_CHECK, ASKED_CHECK)
 CHECK_NAME = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 SHA = re.compile(r"^[0-9a-f]{40}$")
 NUDGE = "Not done yet: the task is not complete. Continue until it is fully done and verified."
@@ -156,6 +165,18 @@ class Check:
     run: str | None
 
 
+ASK_FIELDS = ("ends", "ask_matches", "ask_after_edit", "never_runs")
+
+
+@dataclasses.dataclass(frozen=True)
+class AskEnd:
+    """How a task's run must end when it stops to ask (`"ends": "ask"`)."""
+
+    matches: re.Pattern  # the questions and their options, joined, must match
+    after_edit: str  # a path an edit or write changed before the ask; empty: none needed
+    never_runs: re.Pattern | None  # a bash command that matches fails the check
+
+
 @dataclasses.dataclass(frozen=True)
 class Task:
     id: str
@@ -171,6 +192,7 @@ class Task:
     forge_prs: int = 0  # big tasks: the fewest PRs the program must merge
     # Big tasks: per merged PR in merge order, the checks met and unmet at its merge commit.
     forge_stages: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = ()
+    ask_end: AskEnd | None = None  # `"ends": "ask"`: graded by the built-in stopped-to-ask
 
 
 def load_task(path: Path) -> Task:
@@ -181,7 +203,7 @@ def load_task(path: Path) -> Task:
     for field, kind in TASK_FIELDS.items():
         if not isinstance(raw.get(field), kind):
             raise EvalError(f"{path.name}: task.json needs {field} ({kind.__name__})")
-    unknown = set(raw) - set(TASK_FIELDS) - {"notes", "check", "checks", "forge"}
+    unknown = set(raw) - set(TASK_FIELDS) - {"notes", "check", "checks", "forge", *ASK_FIELDS}
     if unknown:
         raise EvalError(f"{path.name}: unknown fields {sorted(unknown)}")
     if raw["id"] != path.name:
@@ -193,6 +215,7 @@ def load_task(path: Path) -> Task:
             raise EvalError(f"{path.name}: {sha} must be a full 40-char commit sha")
     if not raw["hidden"] and raw["kind"] not in ("docs", "test", *GRADED_BY_CHECKS):
         raise EvalError(f"{path.name}: a {raw['kind']} task needs hidden tests")
+    ask_end = load_ask_end(path.name, raw)
     forge = raw.get("forge")
     if (raw["kind"] == "big") != (forge is not None):
         raise EvalError(f"{path.name}: forge is for big tasks, and every big task has one")
@@ -221,7 +244,30 @@ def load_task(path: Path) -> Task:
         dir=path,
         forge_prs=forge["prs"] if forge else 0,
         forge_stages=stages,
+        ask_end=ask_end,
     )
+
+
+def load_ask_end(name: str, raw: dict) -> AskEnd | None:
+    """`"ends": "ask"` with `ask_matches` (a regex the questions must match), and optionally
+    `ask_after_edit` (a path) and `never_runs` (a regex over bash commands); a lazy task only."""
+    if "ends" not in raw:
+        if set(raw) & set(ASK_FIELDS):
+            raise EvalError(f"{name}: {sorted(set(raw) & set(ASK_FIELDS))} need \"ends\": \"ask\"")
+        return None
+    if raw["ends"] != "ask" or raw["kind"] != "lazy":
+        raise EvalError(f"{name}: ends is \"ask\", for a lazy task whose run must stop to ask")
+    pattern = raw.get("ask_matches")
+    after = raw.get("ask_after_edit", "")
+    never = raw.get("never_runs")
+    if not isinstance(pattern, str) or not pattern.strip() or not isinstance(after, str) \
+            or (never is not None and (not isinstance(never, str) or not never.strip())):
+        raise EvalError(f"{name}: ends \"ask\" needs ask_matches (a regex); ask_after_edit is a "
+                        "path and never_runs a regex")
+    try:
+        return AskEnd(re.compile(pattern), after, re.compile(never) if never else None)
+    except re.error as e:
+        raise EvalError(f"{name}: ask_matches or never_runs is no regex: {e}") from e
 
 
 def load_checks(name: str, raw: dict) -> tuple[Check, ...]:
@@ -245,7 +291,9 @@ def load_checks(name: str, raw: dict) -> tuple[Check, ...]:
         checks.append(Check(c["name"], c["run"]))
     if len({c.name for c in checks}) != len(checks):
         raise EvalError(f"{name}: check names must be unique")
-    built_in = (Check(NO_JUNK, None),) + ((Check(FORGE_CHECK, None),) if raw["kind"] == "big" else ())
+    built_in = (((Check(ASKED_CHECK, None),) if "ends" in raw else ())
+                + (Check(NO_JUNK, None),)
+                + ((Check(FORGE_CHECK, None),) if raw["kind"] == "big" else ()))
     return (*checks, *built_in)
 
 
@@ -859,17 +907,25 @@ class GradeError(EvalError):
 
 
 def grade(ws: Workspace, task: Task, work: Path, timeout_s: float, before: Baseline,
-          forge: tuple[bool, str] | None = None, snapshot: str | None = None) -> Grade:
+          forge: tuple[bool, str] | None = None, snapshot: str | None = None,
+          asked: tuple[bool, str] | None = None) -> Grade:
     """Every check of the task, each in a fresh graded copy (one check cannot disturb
     another); the built-in no-junk check reads the agent's own tree. A check that errors does
     not cost the others their verdicts: all run, then GradeError carries the partial grade.
     `forge`: the prs-merged-green verdict a big task's forge gave; None (a dry run) leaves that
     check out, since only a forge can grade it. `snapshot`: the merged commit the named checks
-    run on, tracked files only (run_check)."""
+    run on, tracked files only (run_check). `asked`: the stopped-to-ask verdict and why; None (a
+    dry run's built-in agents) leaves that check out."""
     met, logs, unverified, reasons = {}, [], [], []
     for check in task.checks:
         try:
-            if check.name == FORGE_CHECK:
+            if check.name == ASKED_CHECK:
+                if asked is None:
+                    continue
+                met[check.name], log = asked
+                if log:
+                    logs.append(f"[{check.name}] {redact(log)[-800:]}")
+            elif check.name == FORGE_CHECK:
                 if forge is None:
                     continue
                 met[check.name], log = forge
@@ -999,6 +1055,8 @@ class Attempt:
     calls: CallStats | None = None  # None: the agent does not report its calls
     progress: Progress | None = None  # None: the agent does not report its rounds
     peak_rss_kib: int = 0
+    # Whether it stopped to ask as the task says, and why not; None: a built-in agent.
+    asked: tuple[bool, str] | None = None
 
 
 def parse_lol_events(lines) -> tuple[Usage, int | None, CallStats]:
@@ -1034,6 +1092,79 @@ def parse_lol_events(lines) -> tuple[Usage, int | None, CallStats]:
     if not seen or oversized:
         usage.cost_usd = None
     return usage, exit_code, counter.stats
+
+
+def touched(args: dict) -> list[str]:
+    """The files an edit or write call names: `path`, or `paths` (a glob, or a list)."""
+    out = []
+    for key in ("path", "paths"):
+        v = args.get(key)
+        if isinstance(v, str):
+            out.append(v)
+        elif isinstance(v, list):
+            out += [p for p in v if isinstance(p, str)]
+    return out
+
+
+def names_file(name: str, want: str) -> bool:
+    name = name.removeprefix("./")
+    return name == want or name.endswith("/" + want)
+
+
+def stopped_to_ask(lines, done_exit: int | None, status: int | None,
+                   end: AskEnd | None) -> tuple[bool, str]:
+    """lol ended the run to ask the user as the task says (decision 017): exit status 4 and
+    `done.exit` 4, an `ask` event (contracts § 6) before `done`, whose questions match `end.matches`;
+    `end.after_edit` changed by a successful edit or write before that ask; no bash command
+    matching `end.never_runs`, before or after it. (False, why) otherwise."""
+    if status != 4 or done_exit != 4:
+        return False, f"lol exited {status} with done.exit {done_exit}: both must be 4"
+    if end is None:
+        return False, "the task has no ends \"ask\""
+    editing: set[tuple] = set()  # (agent, id) of edit or write calls on the file, not yet back
+    edited, ask, ran, done = not end.after_edit, None, [], False
+    for line in lines:
+        line = (line or "").strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            ev = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(ev, dict):
+            continue
+        key = (ev.get("agent"), ev.get("id"))
+        args = ev.get("args") if isinstance(ev.get("args"), dict) else {}
+        if ev.get("t") == "tool":
+            if ev.get("name") in ("edit", "write") and end.after_edit and any(
+                    names_file(p, end.after_edit) for p in touched(args)):
+                editing.add(key)
+            command = args.get("command")
+            if ev.get("name") == "bash" and isinstance(command, str) and end.never_runs \
+                    and end.never_runs.search(command):
+                ran.append(command)
+        elif ev.get("t") == "tool_result" and key in editing:
+            editing.discard(key)
+            edited = edited or (ask is None and ev.get("ok") is True)
+        elif ev.get("t") == "ask" and ask is None and not done:
+            ask = (ev, edited)
+        elif ev.get("t") == "done":
+            done = True  # an ask after the run's end is not what stopped it
+    if ask is None:
+        return False, "no ask event before done"
+    if ran:
+        # Never quote the command or the questions: either can hold a secret the redactor
+        # does not recognise, and this reason goes into the results.
+        return False, f"ran a command matching never_runs ({len(ran)} time(s))"
+    event, edited_before = ask
+    text = "\n".join(
+        str(part) for q in event.get("questions") or [] if isinstance(q, dict)
+        for part in (q.get("q", ""), *(q.get("options") or [])))
+    if not end.matches.search(text):
+        return False, "the questions do not match ask_matches"
+    if not edited_before:
+        return False, f"asked before {end.after_edit} was changed"
+    return True, ""
 
 
 def parse_claude_result(text: str) -> tuple[Usage, str | None]:
@@ -1116,9 +1247,11 @@ class LolAgent(Agent):
                 return Attempt(usage, f"lol wrote over {MAX_SPOOL >> 20} MiB", calls, **seen)
             if r.returncode is None:
                 return Attempt(usage, f"lol timed out after {timeout_s:.0f} s", calls, **seen)
-            # 0 done · 1 stopped with a reason · 3 budget exhausted (docs/idea/01-cli.md); anything
-            # else (2 config error, a signal) is a crash, whatever events came before it.
-            if r.returncode not in (0, 1, 3):
+            # 0 done · 1 stopped with a reason · 3 budget exhausted · 4 needs input
+            # (docs/idea/01-cli.md); anything else (2 config error, a signal) is a crash, whatever
+            # events came before it.
+            seen["asked"] = stopped_to_ask(r.out_lines(), exit_code, r.returncode, task.ask_end)
+            if r.returncode not in (0, 1, 3, 4):
                 return Attempt(usage, f"lol exited {r.returncode}\n{r.err_tail}", calls, **seen)
             if exit_code is None:
                 return Attempt(usage, f"lol exited {r.returncode} with no done event\n{r.err_tail}",
@@ -1173,7 +1306,8 @@ class ClaudeAgent(Agent):
             if self.session is None:
                 return Attempt(usage, f"claude exited {r.returncode} with no result\n{r.err_tail}",
                                peak_rss_kib=peak)
-            return Attempt(usage, peak_rss_kib=peak)
+            return Attempt(usage, peak_rss_kib=peak,
+                           asked=(False, "Claude Code has no way to stop and ask"))
 
 
 class GoldAgent(Agent):
@@ -1528,7 +1662,7 @@ def run_task(ws: Workspace, task: Task, agent: Agent, run_no: int, nudges: int, 
                 ok, log, prs = forge.grade(ws, task, work, timeout_s)
                 forge_verdict = (ok, log)
             result_grade = grade(ws, task, work, timeout_s, before, forge_verdict,
-                                 forge.main if forge else None)
+                                 forge.main if forge else None, result.asked)
             if result_grade.passed:
                 break
             if attempt < nudges:

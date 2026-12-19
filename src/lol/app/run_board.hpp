@@ -48,7 +48,7 @@ public:
     void begin(std::string goal, std::string_view command, const Ledger::Totals& spent);
     // The run goes on after a pause: its facts and its time stay.
     void go_on();
-    // The picks at the start of the run, for the report.
+    // A round of picks at the start of the run, added to the earlier ones, for the report.
     void decide(std::vector<std::string> lines);
     // The checklist main already has when a run starts.
     void seed_todo(const std::vector<tools::TodoItem>& items);

@@ -4,10 +4,12 @@
 
 ## The `task` tool
 ```json
-{ "role": "worker", "prompt": "…", "why": "…", "files_owned": ["src/net/**"], "model": "glm", "topic": "auth", "worktree": "pr-2", "background": false }
+{ "role": "worker", "prompt": "…", "why": "…", "files_owned": ["src/net/**"], "model": "glm", "topic": "auth", "worktree": "pr-2", "thinking": "low", "background": false }
 ```
 - Runs a full agent loop with the same tools, minus `task`: only main spawns, two levels ([decision 015](../decisions/015-worktree-workers.md)), so the coordinator sees everything and the width holds. A worker that needs more hands asks main by mail.
 - Its system prompt is `prompts/subagent.md`, rendered for its role; the task text is its first message.
+- Main orchestrates: it is the one agent that talks to the user, and delegates only when it pays ([00](00-thesis.md) § Principles 1). A worker never asks the user (its `ask` is refused): it reports the gap to main (`Status: blocked`, the question under `Not done`), and main asks, stops or decides ([decision 017](../decisions/017-ask-at-the-start.md)).
+- `thinking: off | low | medium | high` sets the worker's reasoning for this spawn or follow-up: low for mechanical work (renames, moving code, running gates), raised for hard decisions (design, a hard bug, review); a cheap model needs one level more. Unset: the tier and role default ([02](02-providers-and-profiles.md) § Reasoning). A model that cannot reason ignores it, and the result says so once.
 - Returns only its final message. That message **is** the deliverable: file:line findings, what it changed, what it ran, what it couldn't do.
 - `background: true` → returns an id; the coordinator is woken when it finishes. Many in parallel.
 - `files_owned` is enforced: a write outside the set fails with "<path> is owned by <agent>, report the collision instead: send {…}", checked where the bytes land, whatever name the tool was called by. Overlap between claims is decided glob against glob, in memory; a glob of more than 256 `{a,b}` alternatives is refused (split it). The one hard guard inside a hive.

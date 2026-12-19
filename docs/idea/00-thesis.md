@@ -1,6 +1,6 @@
 # 00 — Thesis
 
-**lol is a terminal coding agent for busy devs who don't have time to answer an AI.** You give it a goal; it plans, builds, verifies, ships, and tells you what it did. If only you can settle something, it asks once, at the start; then never again.
+**lol is a terminal coding agent for busy devs who don't have time to answer an AI.** You give it a goal; it plans, builds, verifies, ships, and tells you what it did. If only you can settle something, it asks at the start, before its first change; then never again. Without you at the keyboard (`lol -p`) it stops and says what it needs instead of guessing.
 
 ## Why another one
 | They do | lol does |
@@ -19,7 +19,7 @@
 
 ## Principles
 0. **The dev decides; the agent executes.** The human is the boss and their time is the scarcest resource in the loop. The agent works for them: never makes them wait, answer, or redo; an explicit instruction from the dev always wins; they can redirect at any moment (queued message, Esc) and the agent folds it in without friction.
-1. **Output above all.** The measure is shipped, verified work per hour of the dev's attention. Tokens, turns and model calls are spent freely to get more of it: parallel agents, a second model to judge, a full gate every time. lol never trades output for token savings.
+1. **Good value per dollar.** The measure is shipped, verified work per dollar and per hour of the dev's attention; tokens, turns, parallel agents and a second model are spent where they buy more of it, not by default: a cheap model with more thinking for routine work, a smart model with little thinking where judgment matters, delegation only when it pays, and never a skipped check or an early stop to save tokens.
 2. **Signal, not noise.** The dev looks for two seconds and only at what matters: results, decisions, blocks, PRs, ETA. Routine steps never reach the screen; they're one keypress away. Every line lol prints must earn the glance.
 3. **Yolo is the only mode.** Full shell, full filesystem, full network. No permission system, no allow-lists, no approval prompts, no `settings.json` to tune. There is no flag to turn asking on, because nobody chose lol to be asked.
 4. **Autonomy.** Ambiguity → the most defensible reading, stated in the output, acted on. No question once the work has begun. The one stop: spending money.
@@ -47,11 +47,11 @@ Not built, by choice for v1:
 - MCP servers from other agents' configs ([08](08-prompts-and-skills.md)) and `/mcp add`: servers come from `.mcp.json`, `~/.lol/mcp.json` and Claude Code's config; `/mcp` lists them.
 - The M7 comparison with Claude Code, and the paid A/B runs of the reasoning default and the PR-program prompts: planned (plan 2026/12/18/101). The harness and its dry runs are built; the paid runs wait for the owner's budget.
 - The `v1.0.0` tag and its release: planned (plan 2026/12/18/101).
-- Reasoning is requested by default for models the catalog marks as able to reason (medium, high for judge, plan and review), before the A/B above has shown it costs at most 1.3×.
+- Reasoning is requested by default for models the catalog marks as able to reason, by the model's tier ([02](02-providers-and-profiles.md) § Reasoning: a smart model low, medium for judge, plan and review; a cheap one a level more), before the A/B above has shown it costs at most 1.3×.
 
 Known gaps:
 - Auto staff ([04](04-commands.md)) is off unless `LOL_AUTO_STAFF=1`: in the one comparison so far it cost more and took longer than main alone.
-- `ask` is in the REPL only: `-p`, `--json` and subagents never ask, and a woken or continued run takes the first options ([10](10-ui.md)).
+- A headless run that stops to ask (exit `4`) waits for `lol -c -p '<answers>'`: nothing notifies anyone, so a script has to act on the exit code ([10](10-ui.md) § Up-front picks).
 - `--max-cost` can't count a reply that comes without token usage or one that you stop with Esc, and refuses to run on a model without a price. A provider that starts publishing prices is noticed when its cached model list is refreshed: lists are asked again once they are 6 h old, in the background. If the cost of any reply is unknown, the total stays blank.
 - A provider that answers one certain request with a 5xx every time looks like one that is down, so the run waits; the line that says it waits names the status (on screen, on stderr, in the `wait` event).
 - A provider that is down makes a run wait without end, `lol -p` too (it says so on stderr and with a `wait` event in `--json`): wrap it in `timeout` when a script needs a bound. A provider that has not answered once in this process (a new run, no cached model list) is not waited for: after the quick tries the run ends with an error that names the host ([15 § 2](15-contracts.md)).
