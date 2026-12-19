@@ -219,6 +219,11 @@ TEST_CASE("embed: the prompts carry the general-and-corps hive rules", "[embed]"
     contains("prompts/system.md", "no named slice is left undispatched at the end");
     contains("prompts/commands/feature.md", "up to the free slots minus one kept in reserve");
     contains("skills/hive/SKILL.md", "up to the free slots minus one kept in reserve");
+    // A hive of one keeps no reserve, or no worker would ever start.
+    for (const auto* file :
+         {"prompts/system.md", "prompts/commands/feature.md", "skills/hive/SKILL.md"}) {
+        contains(file, "no reserve when the hive holds one");
+    }
     // Proof is any tool result; a pass needs its exit 0.
     contains("prompts/subagent.md", "Mark \"not verified\" what no tool result of this run backs");
     contains("prompts/judge.md", "otherwise name the missing deliverable");
