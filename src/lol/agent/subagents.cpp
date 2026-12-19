@@ -274,13 +274,12 @@ bool claims_pass(std::string_view result) {
                                 [&](std::string_view w) { return rest.contains(w); });
 }
 
-// The words of a shell command, without the wrappers that do not change what it runs (`heavy`,
-// `time`, `nice`, `env`, `VAR=value`).
+// The words of a plain command (no quotes, see ran_exactly), without the wrappers that do not
+// change what it runs (`heavy`, `time`, `nice`, `env`, `VAR=value`).
 std::vector<std::string_view> command_words(std::string_view command) {
     std::vector<std::string_view> words;
     for (auto rest = command; !rest.empty();) {
-        auto word = next_piece(rest, ' ');
-        if (!word.empty() && !word.contains('>') && !word.contains('<')) { // not redirections
+        if (auto word = next_piece(rest, ' '); !word.empty()) {
             words.push_back(word);
         }
     }
@@ -293,30 +292,40 @@ std::vector<std::string_view> command_words(std::string_view command) {
     return {first, words.end()};
 }
 
-// Is `recorded`'s exit (a bash call's) the exit of `claimed` itself? Only when the claimed command
-// is its last `&&` step, word for word (`cd x && bin/check`): every step before it succeeded, and
-// the call's exit is its own. Any `;`, `||`, `|`, `&` or newline makes another command's exit the
-// call's (`bin/check; git status`, `false && bin/check; true`): no proof of the claim.
+// Is a bash call's recorded line, and so its exit, the claimed command's own? The shell is not
+// parsed: only a plain line counts, the claimed command word for word, optionally after `cd <dir>
+// &&` steps and wrappers (heavy, env), optionally ending in `2>&1`. A quote, `#`, `;`, `|`, `<`,
+// `>`, a lone `&`, `$` or a backtick anywhere makes it no evidence: the worker can run the
+// command plainly.
 bool ran_exactly(std::string_view recorded, std::string_view claimed) {
     const auto want = command_words(claimed);
-    if (want.empty() || recorded.find_first_of(";|\n") != std::string_view::npos) {
+    auto line = trim_chars(recorded, " \t");
+    if (constexpr std::string_view kMerged = " 2>&1"; line.ends_with(kMerged)) {
+        line = trim_chars(line.substr(0, line.size() - kMerged.size()), " \t");
+    }
+    if (want.empty() || line.find_first_of("'\"`#;|<>$\\\n\r") != std::string_view::npos) {
         return false;
     }
-    std::string_view last = recorded;
-    for (auto at = recorded.find('&'); at != std::string_view::npos;
-         at = recorded.find('&', at + 1)) {
-        const bool redirect = (at > 0 && (recorded[at - 1] == '>' || recorded[at - 1] == '<')) ||
-                              (at + 1 < recorded.size() && recorded[at + 1] == '>');
-        if (redirect) { // `2>&1`, `&>log`: where output goes, not what runs
-            continue;
+    std::vector<std::string_view> steps;
+    for (auto rest = line;;) {
+        const auto at = rest.find('&');
+        if (at == std::string_view::npos) {
+            steps.push_back(rest);
+            break;
         }
-        if (at + 1 >= recorded.size() || recorded[at + 1] != '&') {
+        if (rest.substr(at, 2) != "&&") {
             return false; // a background `&`: its exit is not waited for
         }
-        last = recorded.substr(at + 2);
-        ++at;
+        steps.push_back(rest.substr(0, at));
+        rest.remove_prefix(at + 2);
     }
-    return std::ranges::equal(command_words(last), want);
+    for (std::size_t i = 0; i + 1 < steps.size(); ++i) {
+        const auto words = command_words(steps[i]);
+        if (words.size() != 2 || words[0] != "cd") {
+            return false; // only `cd <dir>` may come first
+        }
+    }
+    return std::ranges::equal(command_words(steps.back()), want);
 }
 
 } // namespace

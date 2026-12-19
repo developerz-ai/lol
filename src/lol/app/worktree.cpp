@@ -12,7 +12,6 @@
 #include <boost/asio/strand.hpp>
 #include <boost/asio/this_coro.hpp>
 #include <boost/asio/use_awaitable.hpp>
-#include <boost/json.hpp>
 
 #include <algorithm>
 #include <array>
@@ -22,6 +21,7 @@
 #include <format>
 #include <fstream>
 #include <iterator>
+#include <map>
 #include <ranges>
 #include <sstream>
 #include <system_error>
@@ -588,61 +588,7 @@ constexpr std::string_view kTrash = ".trash";
 // merged then (`ancestor` or `forge`).
 constexpr std::string_view kTrashed = "lol-trashed";
 
-// `${sourceDir}/build/${presetName}` → `build/`; nullopt outside the tree or without a fixed part.
-std::optional<std::string> preset_dir(std::string_view binary_dir) {
-    constexpr std::string_view kSource = "${sourceDir}/";
-    if (!binary_dir.starts_with(kSource)) {
-        return std::nullopt; // absolute or elsewhere: not inside the worktree
-    }
-    binary_dir.remove_prefix(kSource.size());
-    auto fixed = binary_dir.substr(0, binary_dir.find('$'));
-    auto slash = fixed.rfind('/');
-    if (fixed.size() == binary_dir.size()) {
-        slash = fixed.size(); // no macro: the whole dir
-    } else if (slash == std::string_view::npos) {
-        return std::nullopt; // `${sourceDir}/${presetName}`: no fixed directory to name
-    }
-    auto dir = std::string{fixed.substr(0, slash)};
-    while (dir.ends_with('/')) {
-        dir.pop_back();
-    }
-    if (dir.empty() || dir.contains("..")) {
-        return std::nullopt;
-    }
-    return dir + "/";
-}
-
 } // namespace
-
-std::vector<std::string> regenerable_dirs(const fs::path& tree) {
-    std::vector<std::string> out(kRegenerable.begin(), kRegenerable.end());
-    for (const auto* file : {"CMakePresets.json", "CMakeUserPresets.json"}) {
-        auto text = read_if_exists(tree / file);
-        if (!text || text->empty()) {
-            continue;
-        }
-        boost::system::error_code ec;
-        auto doc = boost::json::parse(*text, ec);
-        if (ec || !doc.is_object()) {
-            continue;
-        }
-        const auto* presets = doc.as_object().if_contains("configurePresets");
-        if (presets == nullptr || !presets->is_array()) {
-            continue;
-        }
-        for (const auto& p : presets->as_array()) {
-            const auto* dir = p.is_object() ? p.as_object().if_contains("binaryDir") : nullptr;
-            if (dir == nullptr || !dir->is_string()) {
-                continue;
-            }
-            if (auto d = preset_dir(dir->as_string());
-                d && std::ranges::find(out, *d) == out.end()) {
-                out.push_back(std::move(*d));
-            }
-        }
-    }
-    return out;
-}
 
 namespace {
 
@@ -708,64 +654,102 @@ bool same_bytes(const fs::path& a, const fs::path& b) {
     return x && y && fs::exists(b, ec) && *x == *y;
 }
 
-// What no build makes again, wherever it sits: an `.env*` file (a key, a local setting), or what
-// the guards moved to `<scratch>/kept/` so that it would not be lost.
-bool keeper(std::string_view rel) {
-    if (rel.starts_with("tmp/lol/kept/")) {
-        return true;
-    }
-    while (rel.ends_with('/')) {
-        rel.remove_suffix(1);
-    }
-    const auto slash = rel.rfind('/');
-    return rel.substr(slash == std::string_view::npos ? 0 : slash + 1).starts_with(".env");
-}
+// CMake's and Ninja's own files at the top of a build tree: a configure or a build writes each.
+constexpr std::array<std::string_view, 7> kBuildFiles{"CMakeCache.txt",
+                                                      "build.ninja",
+                                                      ".ninja_deps",
+                                                      ".ninja_log",
+                                                      "cmake_install.cmake",
+                                                      "compile_commands.json",
+                                                      "CTestTestfile.cmake"};
 
-// Does the directory `tree/rel` hold a keeper anywhere below it? Links are not followed; a walk
-// that fails part way keeps the worktree.
-bool holds_keeper(const fs::path& tree, std::string_view rel) {
-    std::error_code ec;
-    for (fs::recursive_directory_iterator it(tree / std::string{rel}, ec), end; !ec && it != end;
-         it.increment(ec)) {
-        if (keeper(it->path().lexically_relative(tree).generic_string() +
-                   (it->is_directory(ec) && !it->is_symlink(ec) ? "/" : ""))) {
-            return true;
+// What the build trees of one worktree make again, each tree's .ninja_log read once. A build tree
+// is a directory holding CMakeCache.txt or build.ninja; a file outside one is made by nothing.
+class BuildProducts {
+public:
+    explicit BuildProducts(fs::path tree) : tree_(std::move(tree)) {}
+
+    // Is the worktree's file `rel` a product of the nearest build tree above it: one of CMake's
+    // or Ninja's own files, under its CMakeFiles/ or Testing/, or an output its .ninja_log lists?
+    bool made(const fs::path& rel) {
+        std::error_code ec;
+        for (auto dir = rel.parent_path();; dir = dir.parent_path()) {
+            const auto at = tree_ / dir;
+            if (fs::is_regular_file(at / "CMakeCache.txt", ec) ||
+                fs::is_regular_file(at / "build.ninja", ec)) {
+                const auto inside = dir.empty() ? rel : rel.lexically_relative(dir);
+                const auto name = inside.generic_string();
+                const auto first = inside.begin()->string();
+                return std::ranges::find(kBuildFiles, name) != kBuildFiles.end() ||
+                       (first != name && (first == "CMakeFiles" || first == "Testing")) ||
+                       outputs(dir).contains(name);
+            }
+            if (dir.empty()) {
+                return false;
+            }
         }
     }
-    return static_cast<bool>(ec);
+
+private:
+    // The outputs .ninja_log names (its 4th tab-separated field), relative to the build tree.
+    const std::unordered_set<std::string>& outputs(const fs::path& dir) {
+        auto [it, fresh] = logs_.try_emplace(dir);
+        if (!fresh) {
+            return it->second;
+        }
+        std::ifstream log(tree_ / dir / ".ninja_log");
+        for (std::string line; std::getline(log, line);) {
+            if (line.starts_with('#')) {
+                continue;
+            }
+            std::string_view rest = line;
+            for (int field = 0; field < 3 && rest.contains('\t'); ++field) {
+                rest.remove_prefix(rest.find('\t') + 1);
+            }
+            const auto output = rest.substr(0, rest.find('\t'));
+            if (!output.empty() && output.size() < rest.size()) { // a 5th field: a whole line
+                it->second.insert(fs::path{output}.lexically_normal().generic_string());
+            }
+        }
+        return it->second;
+    }
+
+    fs::path tree_;
+    std::map<fs::path, std::unordered_set<std::string>> logs_;
+};
+
+// lol's own scratch (decision 004): its logs and leftovers, made again by the next run. Not what
+// the guards moved to `kept/` so that it would not be lost.
+bool lol_scratch(std::string_view rel) {
+    return rel.starts_with("tmp/lol/") && !rel.starts_with("tmp/lol/kept/");
 }
 
-// Is the ignored or untracked `rel` (a dir ends with '/') something a build makes again? A dir that
-// only leads to regenerable ones (`tmp/` holding just `tmp/lol/`) is too. A build dir is looked
-// into: a `.env` saved in it, or the guards' `kept/`, is not the build's to lose.
+// Is the ignored `rel` (a dir ends with '/') something lol may let go? Every file in it must be a
+// build product or lol's scratch, links not followed; a walk that fails part way keeps it. The one
+// other: the top-level `.env*` lol -w copied in, while the main checkout still has the same bytes.
 bool regenerable(const fs::path& tree,
                  const fs::path& repo_root,
                  std::string_view rel,
-                 const std::vector<std::string>& dirs) {
-    if (keeper(rel) && !rel.starts_with(".env")) {
-        return false; // a top-level `.env` lol -w copied in is decided below
-    }
-    for (const auto& d : dirs) {
-        if (rel.starts_with(d)) {
-            return !rel.ends_with('/') || !holds_keeper(tree, rel);
-        }
-    }
-    // The `.env` lol -w copied in: the main checkout still has the same bytes.
+                 BuildProducts& products) {
     if (!rel.contains('/') && rel.starts_with(".env") && tree != repo_root &&
         same_bytes(tree / std::string{rel}, repo_root / std::string{rel})) {
         return true;
     }
-    if (!rel.ends_with('/') ||
-        std::ranges::none_of(dirs, [&](const std::string& d) { return d.starts_with(rel); })) {
-        return false;
+    if (!rel.ends_with('/')) {
+        return lol_scratch(rel) || products.made(fs::path{rel});
     }
     std::error_code ec;
-    for (const auto& child : fs::directory_iterator(tree / std::string{rel}, ec)) {
-        auto name = std::string{rel} + child.path().filename().string();
-        if (child.is_directory(ec) && !child.is_symlink(ec)) {
-            name += '/';
+    for (fs::recursive_directory_iterator it(tree / std::string{rel}, ec), end; !ec && it != end;
+         it.increment(ec)) {
+        const bool dir = it->is_directory(ec) && !it->is_symlink(ec);
+        if (ec) {
+            return false;
         }
-        if (!regenerable(tree, repo_root, name, dirs)) {
+        if (dir) {
+            continue;
+        }
+        const auto file = it->path().lexically_relative(tree);
+        if (!lol_scratch(file.generic_string()) && !products.made(file)) {
             return false;
         }
     }
@@ -871,7 +855,7 @@ std::expected<std::optional<std::string>, Error> keep_reason(const fs::path& rep
     if (!status) {
         return std::unexpected(status.error());
     }
-    const auto dirs = regenerable_dirs(wt.path);
+    BuildProducts products{wt.path};
     std::string_view rest = *status;
     while (!rest.empty()) {
         const auto record = rest.substr(0, rest.find('\0'));
@@ -884,7 +868,7 @@ std::expected<std::optional<std::string>, Error> keep_reason(const fs::path& rep
         if (code[0] == 'R' || code[0] == 'C') {
             rest.remove_prefix(std::min(rest.size(), rest.find('\0') + 1)); // the old side
         }
-        if (code == "!!" && regenerable(wt.path, repo_root, rel, dirs)) {
+        if (code == "!!" && regenerable(wt.path, repo_root, rel, products)) {
             continue;
         }
         const auto* what = code == "!!" ? "ignored" : code == "??" ? "untracked" : "changed";

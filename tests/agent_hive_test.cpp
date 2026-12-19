@@ -511,6 +511,12 @@ TEST_CASE("hive: a claimed pass with no run of its own behind it is not accepted
                 .agent = "worker:" + task, .command = "bin/check; git status", .exit_code = 0});
             rig.commands.record(CommandRecord{
                 .agent = "worker:" + task, .command = "false && bun x; true", .exit_code = 0});
+            // Not plain lines: a quoted argument, a comment hiding the `&&`.
+            rig.commands.record(CommandRecord{.agent = "worker:" + task,
+                                              .command = "grep -F '<ready>' report.xml",
+                                              .exit_code = 0});
+            rig.commands.record(CommandRecord{
+                .agent = "worker:" + task, .command = "true # then && bin/check", .exit_code = 0});
             // Its own exit: the last `&&` step, output redirected.
             rig.commands.record(CommandRecord{.agent = "worker:" + task,
                                               .command = "cd net && make -C net 2>&1",
@@ -522,6 +528,7 @@ TEST_CASE("hive: a claimed pass with no run of its own behind it is not accepted
             "            bin/check → passed\n"
             "            bun x → 3 passed, 0 failures\n"
             "            make -C net → ok\n"
+            "            grep -F '<healthy>' report.xml → pass\n"
             "            make lint → failed (pre-existing)\nNot done:   none");
     });
     const auto out = with_hive(rig, [](std::shared_ptr<Hive> hive) -> asio::awaitable<std::string> {
@@ -532,7 +539,7 @@ TEST_CASE("hive: a claimed pass with no run of its own behind it is not accepted
     INFO(out);
     CHECK(out.contains("lol: worker:net reports these passed, but no run of them by worker:net "
                        "exited 0 in this session, so they are not accepted: `ctest -R ui`, "
-                       "`bun test`, `bin/check`, `bun x`"));
+                       "`bun test`, `bin/check`, `bun x`, `grep -F '<healthy>' report.xml`"));
     CHECK_FALSE(out.contains("`ctest -R net`"));
     CHECK_FALSE(out.contains("`make -C net`"));
     CHECK_FALSE(out.contains("`make lint`"));

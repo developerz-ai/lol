@@ -258,7 +258,7 @@ std::expected<BigText, std::string> open_big(const std::filesystem::path& path,
         .file = std::move(*file), .binary = false, .crlf = edit::conventions_of(*head).crlf};
 }
 
-// An output iterator into `out` that keeps at most `room` bytes and sets `over` past them.
+// An output iterator into `out` that keeps at most `room` bytes and throws Full past them.
 struct BoundedSink {
     using iterator_category = std::output_iterator_tag;
     using value_type = void;
@@ -266,16 +266,18 @@ struct BoundedSink {
     using pointer = void;
     using reference = void;
 
+    // Thrown at the first byte past `room`: it unwinds out of format() at once, so an expansion
+    // of 1 GiB stops after `room` bytes instead of being formatted to its end.
+    struct Full {};
+
     std::string* out = nullptr;
     std::size_t room = 0;
-    bool* over = nullptr;
 
     BoundedSink& operator=(char c) {
-        if (out->size() < room) {
-            out->push_back(c);
-        } else {
-            *over = true;
+        if (out->size() == room) {
+            throw Full{};
         }
+        out->push_back(c);
         return *this;
     }
 
@@ -764,11 +766,11 @@ std::expected<std::vector<Splice>, std::string> matches_in(std::string_view text
                     std::string expanded;
                     const auto room = std::max(kMaxPlanBytes - plan_bytes,
                                                owned.empty() ? 0 : owned.back().size());
-                    bool over = false;
-                    (void)m.format(BoundedSink{.out = &expanded, .room = room, .over = &over},
-                                   r.with,
-                                   boost::format_perl);
-                    if (over) {
+                    try {
+                        (void)m.format(BoundedSink{.out = &expanded, .room = room},
+                                       r.with,
+                                       boost::format_perl);
+                    } catch (const BoundedSink::Full&) {
                         return std::unexpected(too_many(std::format("edit {}", i + 1)));
                     }
                     if (owned.empty() || owned.back() != expanded) {

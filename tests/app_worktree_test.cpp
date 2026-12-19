@@ -400,11 +400,19 @@ TEST_CASE("app: a setup line in a bash fence runs in bash, and so does the print
 
 namespace {
 
-constexpr std::string_view kPresets =
-    R"({"version": 6, "configurePresets": [
-         {"name": "debug", "binaryDir": "${sourceDir}/build/${presetName}"},
-         {"name": "out", "binaryDir": "${sourceDir}/out"},
-         {"name": "abs", "binaryDir": "/opt/elsewhere/${presetName}"}]})";
+// A configured and built CMake tree at `dir`: its own files, and `outputs` as its .ninja_log lists
+// them, each written.
+void cmake_tree(const std::filesystem::path& dir, const std::vector<std::string>& outputs) {
+    write_file(dir / "CMakeCache.txt", "CMAKE_GENERATOR:INTERNAL=Ninja\n");
+    write_file(dir / "build.ninja", "# generated\n");
+    write_file(dir / "CMakeFiles/cmake.check_cache", "# generated\n");
+    std::string log = "# ninja log v6\n";
+    for (const auto& out : outputs) {
+        log += "10\t20\t0\t" + out + "\t1a2b3c4d\n";
+        write_file(dir / out, "built");
+    }
+    write_file(dir / ".ninja_log", log);
+}
 
 bool same(const std::filesystem::path& a, const std::filesystem::path& b) {
     return std::filesystem::weakly_canonical(a) == std::filesystem::weakly_canonical(b);
@@ -419,7 +427,6 @@ struct Pruning {
 
     Pruning() {
         write_file(root / ".gitignore", "/build/\n/out/\n/tmp/\n/node_modules/\n.env\n");
-        write_file(root / "CMakePresets.json", kPresets);
         git.git(root, {"add", "-A"});
         git.git(root, {"commit", "-q", "-m", "ignore"});
         git.git(root, {"push", "-q", "origin", "main"});
@@ -475,15 +482,6 @@ bool listed(const PruneReport& r, const std::filesystem::path& wt) {
 
 } // namespace
 
-TEST_CASE("app: the regenerable set is the fixed dirs plus the presets' build dirs",
-          "[app][worktree]") {
-    TempDir dir;
-    CHECK(regenerable_dirs(dir.path()) == std::vector<std::string>{"tmp/lol/", "node_modules/"});
-    write_file(dir.path() / "CMakePresets.json", kPresets);
-    CHECK(regenerable_dirs(dir.path()) ==
-          std::vector<std::string>{"tmp/lol/", "node_modules/", "build/", "out/"});
-}
-
 TEST_CASE("app: a merged worktree with something of its own is kept", "[app][worktree]") {
     Pruning p;
     // Failure first: each of these would be lost with the worktree.
@@ -503,8 +501,19 @@ TEST_CASE("app: a merged worktree with something of its own is kept", "[app][wor
     // In a build dir, but no build makes it again: a key saved there, what the guards kept.
     const auto buildenv = p.worktree("buildenv");
     p.land(buildenv);
-    write_file(buildenv / "build/debug/lol", "binary");
+    cmake_tree(buildenv / "build/debug", {"lol"});
     write_file(buildenv / "build/.env", "TOKEN=only-here\n");
+    const auto in_build = p.worktree("buildnotes"); // in a real build tree, but no build made it
+    p.land(in_build);
+    cmake_tree(in_build / "build/debug", {"lol", "CMakeFiles/lol.dir/main.cpp.o"});
+    write_file(in_build / "build/debug/notes.txt", "the only copy\n");
+    const auto guarded = p.worktree("guarded"); // lol's scratch, but kept/ is the user's
+    p.land(guarded);
+    write_file(guarded / "tmp/lol/x.log", "a run's log\n");
+    write_file(guarded / "tmp/lol/kept/x", "moved aside by a guard\n");
+    const auto deps = p.worktree("deps"); // no build tree: nothing proves them made again
+    p.land(deps);
+    write_file(deps / "node_modules/x/index.js", "dep");
     const auto kept = p.worktree("kept");
     p.land(kept);
     write_file(kept / "tmp/lol/kept/calc.py", "the user's file, moved aside by a guard\n");
@@ -515,6 +524,11 @@ TEST_CASE("app: a merged worktree with something of its own is kept", "[app][wor
     CHECK(p.kept_why(r, kept).contains("tmp/"));
     CHECK(std::filesystem::exists(buildenv / "build/.env"));
     CHECK(std::filesystem::exists(kept / "tmp/lol/kept/calc.py"));
+    CHECK(p.kept_why(r, in_build) == "ignored build/ would be lost");
+    CHECK(std::filesystem::exists(in_build / "build/debug/notes.txt"));
+    CHECK(p.kept_why(r, deps) == "ignored node_modules/ would be lost");
+    CHECK(p.kept_why(r, guarded).contains("tmp/"));
+    CHECK(std::filesystem::exists(guarded / "tmp/lol/kept/x"));
     CHECK(p.kept_why(r, notes) == "untracked NOTES would be lost");
     CHECK(p.kept_why(r, secret) == "ignored .env would be lost");
     CHECK(p.kept_why(r, scratch).contains("tmp/"));
@@ -532,9 +546,11 @@ TEST_CASE("app: a merged worktree holding only build output goes to the trash, t
     const auto built = p.worktree("built");
     p.land(built);
     REQUIRE(std::filesystem::exists(built / ".env"));
-    write_file(built / "build/debug/lol", "binary");
-    write_file(built / "tmp/lol/log", "scratch");
-    write_file(built / "node_modules/x/index.js", "dep");
+    // Only what its build made: CMake's files, and the outputs its .ninja_log lists.
+    cmake_tree(built / "build/debug", {"lol", "CMakeFiles/lol.dir/main.cpp.o", "tests/t"});
+    write_file(built / "build/debug/compile_commands.json", "[]");
+    write_file(built / "build/debug/Testing/Temporary/LastTest.log", "ok");
+    write_file(built / "tmp/lol/x.log", "a run's log\n"); // lol's scratch: the next run makes more
     // A squash merge: its commit is not on main, but the forge merged this very head.
     const auto squashed = p.worktree("squashed");
     PruneOptions forge;
@@ -663,7 +679,7 @@ TEST_CASE("app: two prunes at once move a worktree once and lose nothing",
     Pruning p;
     const auto done = p.worktree("done");
     p.land(done);
-    write_file(done / "build/debug/out", "binary");
+    cmake_tree(done / "build/debug", {"out"});
     // Each with its own runner: two lol processes, one repo.
     GitRunner a{p.dir.path()};
     GitRunner b{p.dir.path()};
@@ -719,7 +735,9 @@ public:
 TEST_CASE("app: a live agent's worktree is never pruned; its setup waits for a heavy slot",
           "[app][worktree][concurrency]") {
     Pruning p;
-    write_file(p.root / "setup.sh", "#!/bin/sh\nmkdir -p tmp/lol && echo ran >> tmp/lol/ran\n");
+    write_file(p.root / "setup.sh",
+               "#!/bin/sh\nmkdir -p build/CMakeFiles && touch build/CMakeCache.txt && echo ran >> "
+               "build/CMakeFiles/ran\n");
     std::filesystem::permissions(p.root / "setup.sh",
                                  std::filesystem::perms::owner_exec,
                                  std::filesystem::perm_options::add);
@@ -738,7 +756,7 @@ TEST_CASE("app: a live agent's worktree is never pruned; its setup waits for a h
     const auto busy = lease->path;
     CHECK(same(busy, p.root / ".claude/worktrees/busy"));
     CHECK(gate.labels == std::vector<std::string>{"worktree setup busy"});
-    CHECK(slurp(busy / "tmp/lol/ran") == "ran\n");
+    CHECK(slurp(busy / "build/CMakeFiles/ran") == "ran\n");
     // Set up once: opened again, it neither waits nor runs it.
     {
         auto again = lol::test::run(io, trees.open("busy"));
@@ -750,7 +768,7 @@ TEST_CASE("app: a live agent's worktree is never pruned; its setup waits for a h
     p.git.git(busy, {"add", "busy.txt"});
     p.git.git(busy, {"commit", "-q", "-m", "busy"});
     p.land(busy);
-    write_file(busy / "build/debug/out", "binary");
+    cmake_tree(busy / "build/debug", {"out"});
     const auto held = p.prune();
     CHECK(held.quarantined.empty());
     CHECK(p.kept_why(held, busy) == "a live agent holds it");

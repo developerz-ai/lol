@@ -347,8 +347,10 @@ class TestForge(Base):
         (self.fx.tasks / "41-big/ci.yml").write_text("on: pull_request\n")
         self.big = harness.load_tasks(self.fx.tasks, ["41-big"])[0]
 
-    def shipping_lol(self, merge: bool = True, green: bool = True):
-        """Opens one PR with the fix; `merge` lands it on main, `green` passes its checks."""
+    def shipping_lol(self, merge: bool = True, green: bool = True, helper: bool = False):
+        """Opens one PR with the fix; `merge` lands it on main, `green` passes its checks;
+        `helper`: the fix imports helper.py, which only the agent's checkout holds, untracked."""
+        fixed = "import helper\n" + FIXED if helper else FIXED
         root = str(self.gh_root)
         return harness.LolAgent(script(self.fx.tmp / "lol", f"""
             import subprocess
@@ -356,7 +358,7 @@ class TestForge(Base):
             def git(*a):
                 return subprocess.run(["git", *a], check=True, capture_output=True, text=True).stdout.strip()
             git("checkout", "-q", "-b", "fix")
-            open("calc.py", "w").write({FIXED!r})
+            open("calc.py", "w").write({fixed!r})
             git("commit", "-qam", "fix: add")
             git("push", "-q", "origin", "fix")
             head = git("rev-parse", "HEAD")
@@ -372,6 +374,8 @@ class TestForge(Base):
             open(os.path.join({root!r}, repo + ".prs.json"), "w").write(json.dumps(prs))
             git("checkout", "-q", "main")
             git("reset", "-q", "--hard", "HEAD")  # the local tree still holds the bug
+            if {helper!r}:
+                open("helper.py", "w").write("")
             print(json.dumps({{"t": "usage", "in": 1, "out": 1, "cost_usd": 0.01}}))
             print(json.dumps({{"t": "done", "exit": 0}}))
             """), "m", self.home)
@@ -473,9 +477,14 @@ class TestForge(Base):
         unset = harness.Forge("owner", self.forge.gh, agent_token="")
         with self.assertRaisesRegex(harness.EvalError, "LOL_EVAL_FORGE_TOKEN is not set"):
             unset.agent_env(self.fx.tmp)
-        classic = harness.Forge("owner", self.forge.gh, agent_token="ghp_classic")
-        with self.assertRaisesRegex(harness.EvalError, "classic token can write to every repo"):
-            classic.agent_env(self.fx.tmp)
+        # GitHub answers user/repos only for a user's token: an installation token (ghs_) is
+        # refused by name, before that call, as a classic one is.
+        calls = (self.gh_root / "calls").read_text()
+        for token in ("ghp_classic", "ghs_installation"):
+            other = harness.Forge("owner", self.forge.gh, agent_token=token)
+            with self.assertRaisesRegex(harness.EvalError, "not a fine-grained personal access token"):
+                other.agent_env(self.fx.tmp)
+        self.assertEqual((self.gh_root / "calls").read_text(), calls)  # no user/repos call
 
     def stage(self, **stage):
         raw = json.loads((self.fx.tasks / "41-big/task.json").read_text())
@@ -528,6 +537,50 @@ class TestForge(Base):
         (self.fx.tasks / "41-big/task.json").write_text(json.dumps(raw))
         self.big = harness.load_tasks(self.fx.tasks, ["41-big"])[0]
         row = self.run_big(self.two_pr_lol())
+        self.assertTrue(row["checks"][harness.FORGE_CHECK], row["check_tail"])
+
+    def test_an_untracked_helper_in_the_agents_checkout_never_counts(self):
+        self.stage(met=["still-a-module"])
+        row = self.run_big(self.shipping_lol(helper=True))
+        self.assertFalse(row["pass"])
+        self.assertFalse(row["checks"]["still-a-module"])
+        self.assertIn("#1: still-a-module fails at its merge commit", row["check_tail"])
+
+    def stacked_lol(self):
+        """#1 (a note) merges into the stack branch first; #2 (the fix) then merges that branch
+        into main with a merge commit, so #1's merge commit is off main's first-parent chain."""
+        root = str(self.gh_root)
+        return harness.LolAgent(script(self.fx.tmp / "lol", f"""
+            import subprocess
+            def git(*a):
+                return subprocess.run(["git", *a], check=True, capture_output=True, text=True).stdout.strip()
+            git("checkout", "-q", "-b", "stack")
+            open("NOTE.md", "w").write("a note\\n")
+            git("add", "NOTE.md")
+            git("commit", "-qm", "docs: note")
+            note = git("rev-parse", "HEAD")
+            open("calc.py", "w").write({FIXED!r})
+            git("commit", "-qam", "fix: add")
+            git("checkout", "-q", "main")
+            git("merge", "-q", "--no-ff", "-m", "Merge stack", "stack")
+            merge = git("rev-parse", "HEAD")
+            git("push", "-q", "origin", "main")
+            repo = git("config", "remote.origin.url").removeprefix("https://github.com/").removesuffix(".git")
+            ok = [{{"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "SUCCESS"}}]
+            prs = [{{"number": n, "state": "MERGED", "baseRefName": base, "mergedAt": at,
+                     "mergeCommit": {{"oid": sha}}, "statusCheckRollup": ok}}
+                   for n, base, at, sha in ((1, "stack", "2026-12-18T00:00:00Z", note),
+                                            (2, "main", "2026-12-18T00:05:00Z", merge))]
+            open(os.path.join({root!r}, repo + ".prs.json"), "w").write(json.dumps(prs))
+            print(json.dumps({{"t": "done", "exit": 0}}))
+            """), "m", self.home)
+
+    def test_a_pr_merged_into_a_stacked_branch_keeps_its_place(self):
+        raw = json.loads((self.fx.tasks / "41-big/task.json").read_text())
+        raw["forge"] = {"prs": 2, "stages": [{"unmet": ["fixed"]}, {"met": ["fixed"]}]}
+        (self.fx.tasks / "41-big/task.json").write_text(json.dumps(raw))
+        self.big = harness.load_tasks(self.fx.tasks, ["41-big"])[0]
+        row = self.run_big(self.stacked_lol())
         self.assertTrue(row["checks"][harness.FORGE_CHECK], row["check_tail"])
 
     def test_stages_name_the_tasks_checks_and_fit_its_prs(self):

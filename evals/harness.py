@@ -37,8 +37,8 @@ Big tasks (`"kind": "big"`) ship a program of PRs: the run creates a scratch Git
 try (`--forge-owner`), pushes base plus one commit holding the task's `ci.yml` as the only
 workflow, and gives the agent a checkout with that repo as origin and the token in
 $LOL_EVAL_FORGE_TOKEN, never the operator's login: the run checks first that it is a
-fine-grained or app installation token (bound to one owner; a classic one is refused) that sees
-no repo outside the forge owner. Grading reads the forge: the built-in `prs-merged-green` check is met when at least `forge.prs` PRs were
+fine-grained personal access token (bound to one owner; any other kind is refused) that sees no
+repo outside the forge owner. Grading reads the forge: the built-in `prs-merged-green` check is met when at least `forge.prs` PRs were
 opened, every one is merged, and each merged head's checks passed (at least one a success, not
 only skipped); a program whose order matters lists `forge.stages`, the checks met and unmet at
 each PR's merge commit in merge order; the named checks run on the merged default branch. A big task gets no nudge: a human message fails it. The repo, under
@@ -796,14 +796,20 @@ def junk(work: Path, base: str, before: Baseline) -> list[str]:
     return found
 
 
-def run_check(ws: Workspace, task: Task, check: Check, work: Path, timeout_s: float) -> tuple[bool, str]:
+def run_check(ws: Workspace, task: Task, check: Check, work: Path, timeout_s: float,
+              snapshot: str | None = None) -> tuple[bool, str]:
     """Copies the agent's tree, overlays the hidden files from gold, runs one check command.
-    A check that cannot reach a verdict raises: that is an error, not a verdict."""
+    `snapshot`: a commit of the repo; the copy then holds only what it tracks (a file the agent
+    left untracked is not what merged). A check that cannot reach a verdict raises: that is an
+    error, not a verdict."""
     graded = work.parent / f"{task.id}.graded"
     try:
         if graded.exists():
             shutil.rmtree(graded)
         shutil.copytree(work, graded, symlinks=True)
+        if snapshot:
+            git("checkout", "--quiet", "--force", "--detach", snapshot, cwd=graded)
+            git("clean", "--quiet", "-ffdx", cwd=graded)
         for path, data in ws.hidden_files(task).items():
             target = overlay_target(graded, path)
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -853,12 +859,13 @@ class GradeError(EvalError):
 
 
 def grade(ws: Workspace, task: Task, work: Path, timeout_s: float, before: Baseline,
-          forge: tuple[bool, str] | None = None) -> Grade:
+          forge: tuple[bool, str] | None = None, snapshot: str | None = None) -> Grade:
     """Every check of the task, each in a fresh graded copy (one check cannot disturb
     another); the built-in no-junk check reads the agent's own tree. A check that errors does
     not cost the others their verdicts: all run, then GradeError carries the partial grade.
     `forge`: the prs-merged-green verdict a big task's forge gave; None (a dry run) leaves that
-    check out, since only a forge can grade it."""
+    check out, since only a forge can grade it. `snapshot`: the merged commit the named checks
+    run on, tracked files only (run_check)."""
     met, logs, unverified, reasons = {}, [], [], []
     for check in task.checks:
         try:
@@ -873,7 +880,7 @@ def grade(ws: Workspace, task: Task, work: Path, timeout_s: float, before: Basel
                 met[check.name] = not found
                 logs += [f"[{check.name}] {f}" for f in found]
             else:
-                ok, log = run_check(ws, task, check, work, timeout_s)
+                ok, log = run_check(ws, task, check, work, timeout_s, snapshot)
                 met[check.name] = ok
                 if log.strip():
                     logs.append(f"[{check.name}] {redact(log)[-(1500 if not ok else 300):]}")
@@ -1332,7 +1339,7 @@ def rollup_green(rollup: list | None) -> bool:
 
 
 FORGE_TOKEN_VAR = "LOL_EVAL_FORGE_TOKEN"
-SCOPED_TOKEN_PREFIXES = ("github_pat_", "ghs_")  # bound to one resource owner by GitHub
+SCOPED_TOKEN_PREFIX = "github_pat_"  # a fine-grained PAT: bound to one resource owner by GitHub
 
 
 class Forge:
@@ -1341,29 +1348,30 @@ class Forge:
     run created is ever deleted.
 
     The agent never gets the operator's login. It gets the token in $LOL_EVAL_FORGE_TOKEN: a
-    fine-grained or app installation token whose resource owner is the forge owner, and which
+    fine-grained personal access token whose resource owner is the forge owner, and which
     sees no repository outside it. Checked before the first repo is made, else the run stops."""
 
     def __init__(self, owner: str, gh: str = "gh", agent_token: str | None = None):
         if not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})", owner):
             raise EvalError(f"--forge-owner {owner!r} is not a GitHub account or org name")
-        self.owner, self.gh, self.repo = owner, gh, ""
+        self.owner, self.gh, self.repo, self.main = owner, gh, "", ""
         self._agent_token = agent_token if agent_token is not None else os.environ.get(FORGE_TOKEN_VAR, "")
         self._token_checked = False
 
     def agent_env(self, cwd: Path) -> dict[str, str]:
         """The agent's token, once shown to be bound to the owner. Its kind is the proof: a
-        fine-grained token (github_pat_) or an app installation token (ghs_) is issued for one
-        owner and writes nowhere else, whatever it can read; a classic token's scopes span every
-        repo of its user, which no listing can rule out, so it is refused. The listing then
-        checks it was issued for this owner."""
+        fine-grained PAT (github_pat_) is issued for one owner and writes nowhere else, whatever
+        it can read; a classic token's scopes span every repo of its user, which no listing can
+        rule out, and an app installation token (ghs_) cannot list user/repos: both are refused.
+        The listing then checks it was issued for this owner."""
         if not self._agent_token:
             raise EvalError(f"${FORGE_TOKEN_VAR} is not set: give the agent a token scoped to "
                             f"{self.owner} (never the operator's own login)")
-        if not self._agent_token.startswith(SCOPED_TOKEN_PREFIXES):
-            raise EvalError(f"${FORGE_TOKEN_VAR} is not a fine-grained or app installation token: "
-                            f"a classic token can write to every repo of its user; issue a "
-                            f"fine-grained one with {self.owner} as its resource owner")
+        if not self._agent_token.startswith(SCOPED_TOKEN_PREFIX):
+            raise EvalError(f"${FORGE_TOKEN_VAR} is not a fine-grained personal access token "
+                            f"(github_pat_): a classic token can write to every repo of its user, "
+                            f"an app installation token is not supported; issue a fine-grained one "
+                            f"with {self.owner} as its resource owner")
         if not self._token_checked:
             env = {**os.environ, "GH_TOKEN": self._agent_token}
             seen = sh([self.gh, "api", "--paginate", "user/repos", "--jq", ".[].full_name"],
@@ -1388,6 +1396,7 @@ class Forge:
         """The repo, holding base plus one commit with the task's CI as the only workflow; `work`
         becomes its checkout on main. Returns what the agent's environment adds: the token."""
         agent_env = self.agent_env(work)  # before anything exists: a wide token stops here
+        self.main = ""
         stamp = re.sub(r"[^a-z0-9]", "", label.lower())[-20:]
         # A name no other run or repo holds: `create` fails on a taken one, and only a repo this
         # call created becomes self.repo, the one `delete` removes.
@@ -1431,15 +1440,18 @@ class Forge:
         reasons += [f"#{p['number']} merged without green checks" for p in prs if p["merged"] and not p["green"]]
         self._git("fetch", "--quiet", "origin", "main", cwd=work)
         main = self._git("rev-parse", "FETCH_HEAD", cwd=work)
-        # Merge order is main's own history (two merges in one second tie on mergedAt); a merge
-        # commit not on main sorts last, and its stage says so.
+        # Merge order is mergedAt; two merges in one second tie, and main's first-parent history
+        # breaks the tie where it can (a PR merged into a stacked branch is off that chain, but
+        # its earlier mergedAt already orders it).
         history = self._git("rev-list", "--first-parent", "--reverse", main, cwd=work).split()
         on_main = {sha: i for i, sha in enumerate(history)}
         merged = sorted((p for p in prs if p["merged"]),
-                        key=lambda p: (on_main.get(p["merge_commit"], len(history)), p["merged_at"]))
+                        key=lambda p: (p["merged_at"], on_main.get(p["merge_commit"], len(history))))
         for (met, unmet), pr in zip(task.forge_stages, merged):
             reasons += self._stage(ws, task, work, timeout_s, pr, met, unmet)
+        # The agent's tree moves to main for the no-junk check; the named checks read `main` itself.
         self._git("checkout", "--quiet", "--force", "--detach", main, cwd=work)
+        self.main = main
         return not reasons, "\n".join(reasons), [{k: v for k, v in p.items() if k not in
                                                     ("merged_at", "merge_commit")} for p in prs]
 
@@ -1449,11 +1461,10 @@ class Forge:
         and fails, or one that should fail (the next PR's work) and already passes."""
         if not pr["merge_commit"] or not has_commit(work, pr["merge_commit"]):
             return [f"#{pr['number']}: its merge commit is not on main"]
-        self._git("checkout", "--quiet", "--force", "--detach", pr["merge_commit"], cwd=work)
         by_name = {c.name: c for c in task.checks}
         reasons = []
         for name, want in [(n, True) for n in met] + [(n, False) for n in unmet]:
-            ok, _ = run_check(ws, task, by_name[name], work, timeout_s)
+            ok, _ = run_check(ws, task, by_name[name], work, timeout_s, pr["merge_commit"])
             if ok != want:
                 reasons.append(f"#{pr['number']}: {name} {'fails' if want else 'already passes'} "
                                f"at its merge commit")
@@ -1516,7 +1527,8 @@ def run_task(ws: Workspace, task: Task, agent: Agent, run_no: int, nudges: int, 
             if forge:
                 ok, log, prs = forge.grade(ws, task, work, timeout_s)
                 forge_verdict = (ok, log)
-            result_grade = grade(ws, task, work, timeout_s, before, forge_verdict)
+            result_grade = grade(ws, task, work, timeout_s, before, forge_verdict,
+                                 forge.main if forge else None)
             if result_grade.passed:
                 break
             if attempt < nudges:

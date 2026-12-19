@@ -72,15 +72,12 @@ struct SetupCommand {
 
 // ---- pruning (07-storage.md § worktrees) -------------------------------------------------------
 
-// What a pruned worktree may still hold: output a build or a run makes again. regenerable_dirs()
-// adds the build directories of the worktree's CMake presets. Anything else (an untracked file,
-// an ignored `.env`, local notes) keeps the worktree.
-inline constexpr std::array<std::string_view, 2> kRegenerable{"tmp/lol/", "node_modules/"};
-
-// kRegenerable plus each `binaryDir` of `tree`'s CMakePresets.json and CMakeUserPresets.json, cut
-// before its first macro other than ${sourceDir}: `${sourceDir}/build/${presetName}` → `build/`.
-// Each ends with '/'; a binaryDir outside the tree is left out.
-[[nodiscard]] std::vector<std::string> regenerable_dirs(const std::filesystem::path& tree);
+// What a pruned worktree may still hold, ignored: only build products, each in a build tree (a dir
+// holding CMakeCache.txt or build.ninja) and made by it (CMake's and Ninja's own files,
+// CMakeFiles/, Testing/, or an output its .ninja_log lists), and lol's own scratch `tmp/lol/`
+// (decision 004) outside `tmp/lol/kept/`. Anything else ignored
+// (`build/notes.txt`, an `.env`, `tmp/lol/kept/`) keeps the worktree where it is: never trashed,
+// never deleted.
 
 // How long a pruned worktree stays in `.claude/worktrees/.trash/` before it is removed.
 inline constexpr std::chrono::hours kTrashFor{std::chrono::hours{24 * 7}};
@@ -107,8 +104,8 @@ struct PruneReport {
 // and removes what has been in the trash for kTrashFor, after the same checks pass again. Safe =
 // all of: on a branch whose head is merged (reachable from the base, so every commit is on the
 // remote, or the head of a PR the forge merged), no live session lock and no process inside it,
-// and `git status --porcelain --ignored` showing nothing outside the regenerable set. A `.env`
-// that is byte for byte the main checkout's (the copy `lol -w` made) is regenerable too. A dirty,
+// and `git status --porcelain --ignored` showing nothing ignored but build products. A `.env`
+// that is byte for byte the main checkout's (the copy `lol -w` made) may go too. A dirty,
 // unmerged or unpushed worktree is never touched: it is reported and left.
 [[nodiscard]] std::expected<PruneReport, Error> prune_worktrees(
     const std::filesystem::path& repo_root, const PruneOptions& options, const RunCommand& run);

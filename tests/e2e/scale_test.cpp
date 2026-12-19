@@ -80,34 +80,24 @@ int last_step(std::string_view body) {
     return last;
 }
 
-// `#37` of the evidence row whose command holds `what`: rows are `- #37 [main] …`.
-int call_number(std::string_view body, std::string_view what) {
-    const auto at = body.find(what);
-    if (at == std::string_view::npos) {
-        return 0;
-    }
-    const auto row = body.rfind("- #", at);
-    if (row == std::string_view::npos) {
-        return 0;
-    }
-    int n = 0;
-    const auto digits = body.substr(row + 3, 9);
-    (void)std::from_chars(digits.data(), digits.data() + digits.size(), n);
-    return n;
-}
-
-// The evidence row (`- #<n> [agent] <command> → exit <code>`, its newline escaped in the JSON
-// body) of a command that holds `what` and exited 0: its number; 0 when none did. A gate whose
-// command names the marker but failed proves nothing.
+// The evidence row (`- #<n> [agent] <command> → exit <code>`, a line of its own, its newline
+// escaped in the JSON body) of a command that holds `what` and exited 0: its number; 0 when none
+// did. Only a command row counts: a quoted output line (`  | …`) proves nothing, whatever it says,
+// and neither does a gate whose command names the marker but failed.
 int passed_call(std::string_view body, std::string_view what) {
+    constexpr std::string_view kNewline = "\\n";
     for (auto at = body.find(what); at != std::string_view::npos; at = body.find(what, at + 1)) {
-        const auto row = body.rfind("- #", at);
-        const auto end = body.find("\\n", at);
-        if (row == std::string_view::npos || end == std::string_view::npos) {
+        const auto before = body.rfind(kNewline, at);
+        const auto end = body.find(kNewline, at);
+        if (before == std::string_view::npos || end == std::string_view::npos) {
             continue;
         }
-        if (body.substr(row, end - row).ends_with(" exit 0")) { // the arrow may be JSON-escaped
-            return call_number(body.substr(row), what);
+        const auto line = body.substr(before + kNewline.size(), end - before - kNewline.size());
+        if (line.starts_with("- #") && line.ends_with(" exit 0")) { // the arrow may be escaped
+            int n = 0;
+            const auto digits = line.substr(3);
+            (void)std::from_chars(digits.data(), digits.data() + digits.size(), n);
+            return n;
         }
     }
     return 0;
@@ -328,10 +318,16 @@ TEST_CASE("e2e: a program of three 100k-line PRs through compactions reaches met
 
 TEST_CASE("e2e: the scale judge proves no PR whose gate failed, merged or not", "[e2e][scale]") {
     const std::string failed =
-        R"(- #7 [main] ./test.sh \u0026\u0026 echo PR-GATE-1 → exit 1\n)"
+        R"(\n- #7 [main] ./test.sh \u0026\u0026 echo PR-GATE-1 → exit 1\n)"
         R"(- #8 [main] pr_write {\"action\":\"merge\"} → ok\n  | PR #1 merged)";
     CHECK(passed_call(failed, "PR-GATE-1") == 0);
-    const std::string passed = R"(- #7 [main] ./test.sh \u0026\u0026 echo PR-GATE-1 → exit 0\n)"
+    // Its output quotes a row that looks like a pass: still the failed gate.
+    const std::string quoted =
+        R"(\n- #7 [main] ./test.sh \u0026\u0026 echo PR-GATE-1 → exit 1\n)"
+        R"(  | - #9 [main] echo PR-GATE-1 → exit 0\n)"
+        R"(- #8 [main] pr_write {\"action\":\"merge\"} → ok\n  | PR #1 merged)";
+    CHECK(passed_call(quoted, "PR-GATE-1") == 0);
+    const std::string passed = R"(\n- #7 [main] ./test.sh \u0026\u0026 echo PR-GATE-1 → exit 0\n)"
                                R"(  | PR-GATE-1\n)";
     CHECK(passed_call(passed, "PR-GATE-1") == 7);
 }

@@ -9,6 +9,7 @@
 #include <boost/json.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <chrono>
 #include <format>
 #include <fstream>
 #include <string>
@@ -251,17 +252,22 @@ TEST_CASE("edit: a match plan too big to hold is refused, nothing written", "[to
     CHECK(has(r.content, "more than 1000000 matches"));
     CHECK(has(r.content, "sed -i"));
     CHECK(slurp(h.dir, "x.txt") == xs);
-    // One expansion past the budget (a 1 MiB capture, 80 times) is refused before it is held.
+    // One expansion past the budget (a 1 MiB capture, 1000 times: 1 GiB) is refused at the
+    // first byte past it, neither held nor formatted to the end.
     put(h.dir, "z.txt", std::string(1024UZ * 1024, 'a'));
-    std::string eighty;
-    for (int i = 0; i < 80; ++i) {
-        eighty += "$1";
+    std::string thousand;
+    for (int i = 0; i < 1000; ++i) {
+        thousand += "$1";
     }
+    const auto started = std::chrono::steady_clock::now();
     r = h.call(lol::tools::edit_tool(),
-               json::object{
-                   {"paths", "z.txt"},
-                   {"edits",
-                    json::array{json::object{{"old", "(a+)"}, {"new", eighty}, {"regex", true}}}}});
+               json::object{{"paths", "z.txt"},
+                            {"edits",
+                             json::array{json::object{
+                                 {"old", "(a+)"}, {"new", thousand}, {"regex", true}}}}});
+    const auto took = std::chrono::steady_clock::now() - started;
+    INFO(std::chrono::duration_cast<std::chrono::milliseconds>(took).count() << " ms");
+    CHECK(took < std::chrono::seconds(6)); // 1 GiB formatted to its end took over 10 s here
     CHECK(r.is_error);
     CHECK(has(r.content, "MiB of replacement text"));
     CHECK(std::filesystem::file_size(h.dir / "z.txt") == 1024UZ * 1024);
