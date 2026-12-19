@@ -521,6 +521,7 @@ void InstructionSet::load_dir(const fs::path& dir, std::vector<Loaded>& out) {
                     break;
                 }
                 for (const auto& rel : aider_read_list(*text)) {
+                    declared_.push_back(dir / rel); // watched also while it is not there
                     if (is_file(dir / rel)) {
                         load_file(dir / rel, src.ecosystem, roots_.git_root, dir, out);
                     }
@@ -547,6 +548,10 @@ void InstructionSet::load_dir(const fs::path& dir, std::vector<Loaded>& out) {
                 for (const auto& item : list->get_array()) {
                     if (!item.is_string()) {
                         continue;
+                    }
+                    const std::string_view named{item.get_string()};
+                    if (named.find_first_of("*?[{") == std::string_view::npos) {
+                        declared_.push_back(dir / named);
                     }
                     for (const auto& f : expand_glob(dir, std::string_view(item.get_string()))) {
                         load_file(f, src.ecosystem, roots_.git_root, dir, out);
@@ -783,11 +788,11 @@ CommandCatalog discover_commands(const Roots& roots) {
 
 namespace {
 
-// How deep a recursive command dir is watched: `/a:b:name` and no deeper.
-constexpr int kCommandDepth = 4;
-
-void add_watched(std::vector<tools::Watched>& out, fs::path path, int depth) {
-    tools::Watched w{.path = std::move(path), .depth = depth};
+void add_watched(std::vector<tools::Watched>& out,
+                 fs::path path,
+                 int depth,
+                 bool recursive = false) {
+    tools::Watched w{.path = std::move(path), .depth = depth, .recursive = recursive};
     if (std::ranges::find(out, w) == out.end()) {
         out.push_back(std::move(w));
     }
@@ -795,7 +800,7 @@ void add_watched(std::vector<tools::Watched>& out, fs::path path, int depth) {
 
 } // namespace
 
-std::vector<tools::Watched> instruction_paths(const Roots& roots, const InstructionSet& set) {
+std::vector<tools::Watched> instruction_files(const Roots& roots) {
     std::vector<tools::Watched> out;
     if (!roots.home.empty()) {
         for (const auto& src : kUserInstructions) {
@@ -804,11 +809,30 @@ std::vector<tools::Watched> instruction_paths(const Roots& roots, const Instruct
     }
     for (const auto& dir : chain(roots.git_root, roots.cwd)) {
         for (const auto& src : kInstructionSources) {
+            if (src.shape == Shape::aider_conf || src.shape == Shape::opencode_json) {
+                continue; // a config, not instructions: it may hold keys
+            }
             const bool many = src.shape == Shape::dir_files || src.shape == Shape::file_or_dir;
             add_watched(out, dir / src.path, many ? 1 : 0);
         }
     }
-    // What a config named (aider's `read:`, opencode's `"instructions"`) and the lazy loads.
+    return out;
+}
+
+std::vector<tools::Watched> instruction_paths(const Roots& roots, const InstructionSet& set) {
+    auto out = instruction_files(roots);
+    for (const auto& dir : chain(roots.git_root, roots.cwd)) {
+        for (const auto& src : kInstructionSources) {
+            if (src.shape == Shape::aider_conf || src.shape == Shape::opencode_json) {
+                add_watched(out, dir / src.path, 0);
+            }
+        }
+    }
+    // What a config names (aider's `read:`, opencode's `"instructions"`), there or not yet, and
+    // what was loaded.
+    for (const auto& d : set.declared()) {
+        add_watched(out, d, 0);
+    }
     for (const auto& i : set.always()) {
         add_watched(out, i.path, 0);
     }
@@ -822,12 +846,12 @@ std::vector<tools::Watched> command_paths(const Roots& roots) {
     std::vector<tools::Watched> out;
     for (const auto& dir : project_dirs(roots)) {
         for (const auto& src : kProjectCommands) {
-            add_watched(out, dir / src.dir, src.recursive ? kCommandDepth : 1);
+            add_watched(out, dir / src.dir, 1, src.recursive); // as deep as discovery reads
         }
     }
     if (!roots.home.empty()) {
         for (const auto& src : kUserCommands) {
-            add_watched(out, roots.home / src.dir, src.recursive ? kCommandDepth : 1);
+            add_watched(out, roots.home / src.dir, 1, src.recursive);
         }
     }
     return out;

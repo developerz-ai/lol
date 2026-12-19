@@ -1194,23 +1194,25 @@ std::expected<void, Error> Session::open_agent(agent::Observer* ui) {
                         .worktrees = worktrees_.get(),
                         .ledger = &facts_->ledger(),
                         .blocking = blocking_.get_executor()},
-        agent::HiveSetup{.width = launch_.run.width ? static_cast<std::size_t>(*launch_.run.width)
-                                                    : agent::kDefaultWidth,
-                         .brief_template = std::string{*subagent_md},
-                         .plan_brief = std::string{*plan_md},
-                         .max_tokens = 32000,
-                         .window = 128'000,
-                         .compact = autocompact_,
-                         .instructions = project->instructions,
-                         .session = std::to_string(session_id_),
-                         // A role file changed since the last spawn: the next one reads it.
-                         .fresh_roles = [this]() -> std::optional<agent::imports::RoleCatalog> {
-                             const std::scoped_lock lock(roles_mutex_);
-                             if (roles_watch_.changed().empty()) {
-                                 return std::nullopt;
-                             }
-                             return agent::imports::discover_roles(roots_);
-                         }});
+        agent::HiveSetup{
+            .width = launch_.run.width ? static_cast<std::size_t>(*launch_.run.width)
+                                       : agent::kDefaultWidth,
+            .brief_template = std::string{*subagent_md},
+            .plan_brief = std::string{*plan_md},
+            .max_tokens = 32000,
+            .window = 128'000,
+            .compact = autocompact_,
+            .instructions = project->instructions,
+            .session = std::to_string(session_id_),
+            // A role file changed since the last spawn: the next one reads it.
+            .fresh_roles = [this]() -> std::optional<agent::imports::RoleCatalog> {
+                const std::scoped_lock lock(roles_mutex_);
+                if (roles_watch_.changed().empty()) {
+                    return std::nullopt;
+                }
+                return agent::imports::discover_roles(roots_);
+            },
+            .scrub = [this](std::string_view text) { return scrubber_->scrub(text); }});
     // A merge of the run's PRs: the worktrees stacked on it move onto its base. The hand-over and
     // status.yml read the ledger on main's strand.
     facts_->ledger().set_on_merged(
@@ -1287,8 +1289,10 @@ std::shared_ptr<const agent::ProjectContext> Session::project() {
 }
 
 void Session::reload_at_run_start() {
-    reload_project();
-    reload_config();
+    // The config first: a key it adds is masked in everything rendered from here on, the system
+    // prompt and the instruction reminders too.
+    const bool new_keys = reload_config();
+    reload_project(new_keys);
     if (tool_settings_due_ && hive_->running() == 0) {
         apply_tool_settings();
     }
@@ -1296,23 +1300,27 @@ void Session::reload_at_run_start() {
     // a reminder at main's next step.
     const auto now = project();
     const std::scoped_lock lock(step_mutex_);
-    edits_ = agent::imports::InstructionEdits(roots_, now->instructions);
+    edits_ = agent::imports::InstructionEdits(roots_);
 }
 
-void Session::reload_project() {
-    if (context_watch_.changed().empty()) {
+void Session::reload_project(bool new_keys) {
+    std::shared_ptr<const agent::ProjectContext> next;
+    if (!context_watch_.changed().empty()) {
+        next = std::make_shared<const agent::ProjectContext>(
+            agent::ProjectContext::discover(roots_, library_));
+        context_watch_ = tools::FileWatch(next->watched());
+        {
+            const std::scoped_lock lock(project_mutex_);
+            project_ = next;
+        }
+        skills_->use(next->skills);
+        hive_->use(next->instructions); // the subagents spawned from here on
+        tool_settings_due_ = true;      // the gate commands in them
+    } else if (new_keys) {
+        next = project(); // the same files, a key in them now known
+    } else {
         return; // nothing to read: the system prompt stays byte for byte, its cache warm
     }
-    auto next = std::make_shared<const agent::ProjectContext>(
-        agent::ProjectContext::discover(roots_, library_));
-    context_watch_ = tools::FileWatch(next->watched());
-    {
-        const std::scoped_lock lock(project_mutex_);
-        project_ = next;
-    }
-    skills_->use(next->skills);
-    hive_->use(next->instructions); // the subagents spawned from here on
-    tool_settings_due_ = true;      // the gate commands in them
     auto system = system_for(*next, env_);
     if (!system) {
         log::warn("{}: the system prompt in use stays", system.error().message);
@@ -1325,9 +1333,9 @@ void Session::reload_project() {
     }
 }
 
-void Session::reload_config() {
+bool Session::reload_config() {
     if (config_watch_.changed().empty()) {
-        return;
+        return false;
     }
     // Said once per edit: the watch reports the next one only.
     const auto kept = [this](const std::string& why) {
@@ -1335,25 +1343,31 @@ void Session::reload_config() {
         fanout_.on_notice(std::format("{}: lol goes on with the config it read before", why));
     };
     config::Config loaded;
-    if (fs::exists(config_path_)) {
+    std::error_code ec;
+    const bool there = fs::exists(config_path_, ec);
+    if (ec) { // a parent lost its search permission: not the same as no file
+        kept(std::format("{}: {}", config_path_.string(), ec.message()));
+        return false;
+    }
+    if (there) {
         auto read = config::load(config_path_);
         if (!read) {
             kept(read.error().message);
-            return;
+            return false;
         }
         loaded = std::move(*read);
     }
     auto providers = config::all_providers(loaded, config::process_env());
     if (providers.empty()) {
         kept(std::format("{} leaves no provider", config_path_.string()));
-        return;
+        return false;
     }
     std::string search_key;
     if (loaded.search && loaded.search->url.empty() && !loaded.search->brave.empty()) {
         auto key = keys_->resolve(loaded.search->brave);
         if (!key) {
             kept(std::format("[search] brave key: {}", key.error().message));
-            return;
+            return false;
         }
         search_key = std::move(*key);
     }
@@ -1375,6 +1389,7 @@ void Session::reload_config() {
         fanout_.on_notice(
             std::format("{} is no longer configured: /model picks another", main->provider));
     }
+    return true;
 }
 
 void Session::apply_tool_settings() {

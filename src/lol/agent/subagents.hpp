@@ -26,6 +26,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <string_view>
 #include <vector>
 
 // The `task` tool: many agents, one checkout, the file set is the lock (docs/idea/05).
@@ -94,6 +95,9 @@ struct HiveSetup {
     // Asked at each spawn: the roles read again when their files changed, else nullopt (08 § When
     // a change takes effect). Empty = the roles the hive began with, for good.
     std::function<std::optional<imports::RoleCatalog>()> fresh_roles{};
+    // Masks the keys lol knows in a member's system prompt (its instructions may name one).
+    // Empty = as rendered.
+    std::function<std::string(std::string_view)> scrub{};
 };
 
 // Everything a hive borrows; owned by the app (or a test) and outliving the hive.
@@ -228,7 +232,8 @@ private:
 
     boost::asio::awaitable<TreeState> tree_state(std::filesystem::path cwd);
     // Paths committed between two HEADs (git diff --name-only -z).
-    // The roles now: fresh_roles asked first. Not under mu_.
+    // The roles now: fresh_roles asked first, and its answer published, under roles_mutex_: two
+    // spawns at once both see an edit only one of them read.
     [[nodiscard]] std::shared_ptr<const imports::RoleCatalog> roles();
     boost::asio::awaitable<std::vector<std::string>> committed_between(const TreeState& before,
                                                                        const TreeState& after);
@@ -254,7 +259,9 @@ private:
     std::uint64_t spills_ = 0;                   // names each saved history's file
     std::set<std::string, std::less<>> opening_; // worktrees whose spawn is under way
     std::optional<Environment> env_;
-    std::shared_ptr<const imports::RoleCatalog> roles_; // under mu_; a member holds its role's
+    std::mutex roles_mutex_;
+    std::shared_ptr<const imports::RoleCatalog> roles_; // under roles_mutex_; a member holds its
+                                                        // role's
 };
 
 } // namespace lol::agent

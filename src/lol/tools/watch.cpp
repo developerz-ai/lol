@@ -19,25 +19,46 @@ std::int64_t ns_of(const timespec& t) {
     return (static_cast<std::int64_t>(t.tv_sec) * kNs) + t.tv_nsec;
 }
 
-// What FileWatch compares: empty when nothing is at `path`.
-std::string stamp_text(const fs::path& path, int depth) {
+std::string file_stamp(const struct stat& st) {
+    return std::format("f {} {} {} {} {}",
+                       static_cast<std::uint64_t>(st.st_dev),
+                       static_cast<std::uint64_t>(st.st_ino),
+                       static_cast<std::uint64_t>(st.st_size),
+                       ns_of(st.st_mtim),
+                       ns_of(st.st_ctim));
+}
+
+struct Walk {
+    bool recursive = false;
+    std::size_t left = kWatchedEntries; // entries still counted
+};
+
+// What FileWatch compares: empty when nothing is at `path`. `nested`: below the watched path.
+std::string stamp_text(const fs::path& path, int depth, bool nested, Walk& walk) {
     struct stat st{};
-    if (::stat(path.c_str(), &st) != 0) {
+    if (::lstat(path.c_str(), &st) != 0) {
         return {};
     }
+    if (S_ISLNK(st.st_mode)) {
+        std::error_code ec;
+        const auto target = fs::read_symlink(path, ec);
+        struct stat to{};
+        if (::stat(path.c_str(), &to) != 0) {
+            return std::format("l {}", target.string()); // dangling
+        }
+        if (nested && walk.recursive && S_ISDIR(to.st_mode)) {
+            return std::format("l {}", target.string()); // a recursive walk does not enter it
+        }
+        st = to;
+    }
     if (S_ISREG(st.st_mode)) {
-        return std::format("f {} {} {} {} {}",
-                           static_cast<std::uint64_t>(st.st_dev),
-                           static_cast<std::uint64_t>(st.st_ino),
-                           static_cast<std::uint64_t>(st.st_size),
-                           ns_of(st.st_mtim),
-                           ns_of(st.st_ctim));
+        return file_stamp(st);
     }
     if (!S_ISDIR(st.st_mode)) {
         return "o";
     }
     std::string out = "d";
-    if (depth <= 0) {
+    if (depth <= 0 && !walk.recursive) {
         return out;
     }
     std::vector<fs::path> entries;
@@ -52,12 +73,22 @@ std::string stamp_text(const fs::path& path, int depth) {
     }
     std::ranges::sort(entries);
     for (const auto& entry : entries) {
+        if (walk.left == 0) {
+            out += "\n+"; // the rest is not looked at
+            break;
+        }
+        --walk.left;
         const auto name = entry.filename().string();
-        const auto inner = stamp_text(entry, depth - 1);
+        const auto inner = stamp_text(entry, depth - 1, true, walk);
         // Length-prefixed: a name or a nested stamp can hold any byte but NUL.
         out += std::format("\n{}:{}:{}:{}", name.size(), name, inner.size(), inner);
     }
     return out;
+}
+
+std::string stamp_of(const Watched& w) {
+    Walk walk{.recursive = w.recursive};
+    return stamp_text(w.path, w.depth, false, walk);
 }
 
 } // namespace
@@ -65,14 +96,14 @@ std::string stamp_text(const fs::path& path, int depth) {
 FileWatch::FileWatch(std::vector<Watched> paths) : paths_(std::move(paths)) {
     stamps_.reserve(paths_.size());
     for (const auto& w : paths_) {
-        stamps_.push_back(stamp_text(w.path, w.depth));
+        stamps_.push_back(stamp_of(w));
     }
 }
 
 std::vector<fs::path> FileWatch::changed() {
     std::vector<fs::path> out;
     for (std::size_t i = 0; i < paths_.size(); ++i) {
-        auto now = stamp_text(paths_[i].path, paths_[i].depth);
+        auto now = stamp_of(paths_[i]);
         if (now != stamps_[i]) {
             stamps_[i] = std::move(now);
             out.push_back(paths_[i].path);

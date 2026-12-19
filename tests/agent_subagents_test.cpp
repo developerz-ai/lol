@@ -11,6 +11,8 @@
 #include <boost/asio/steady_timer.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <chrono>
+#include <condition_variable>
 #include <functional>
 #include <mutex>
 #include <optional>
@@ -458,6 +460,57 @@ TEST_CASE("task: a role file changed since the last spawn is the next spawn's ro
     REQUIRE(reqs.size() == 2);
     CHECK(task_of(reqs[0]) == "You audit.");
     CHECK(task_of(reqs[1]) == "You audit twice.");
+}
+
+TEST_CASE("task: two spawns racing after a role file appears both get the role",
+          "[agent][subagents][concurrency]") {
+    Hive_ h;
+    std::mutex mutex;
+    std::condition_variable asked;
+    int calls = 0;
+    std::optional<imports::RoleCatalog> changed = [] {
+        imports::RoleCatalog catalog;
+        catalog.roles.push_back(imports::RoleDef{.name = "auditor",
+                                                 .description = "audits",
+                                                 .model = "",
+                                                 .tools = {},
+                                                 .body = "You audit.",
+                                                 .path = ""});
+        return catalog;
+    }();
+    // The spawn that reads the edit waits a moment for the other to look too: before, that one
+    // found the edit taken and the role not yet published, and was refused.
+    h.fresh_roles = [&]() -> std::optional<imports::RoleCatalog> {
+        std::unique_lock lock(mutex);
+        ++calls;
+        asked.notify_all();
+        auto mine = std::exchange(changed, std::nullopt);
+        if (mine) {
+            asked.wait_for(lock, std::chrono::milliseconds{300}, [&] { return calls > 1; });
+        }
+        return mine;
+    };
+    h.provider.respond([](const auto&) { return FakeProvider::Reply(say("report")); });
+    const auto out = with_hive(h, [](std::shared_ptr<Hive> hive) {
+        return [](std::shared_ptr<Hive> held) -> asio::awaitable<std::vector<CallOutcome>> {
+            auto tool = held->task_tool();
+            const CallContext ctx{"main", {}};
+            const auto one = call("t1", "task", {{"role", "auditor"}, {"prompt", "audit db"}});
+            const auto two = call("t2", "task", {{"role", "auditor"}, {"prompt", "audit net"}});
+            auto ex = co_await asio::this_coro::executor;
+            auto [order, e1, first, e2, second] =
+                co_await asio::experimental::make_parallel_group(
+                    asio::co_spawn(ex, tool.run(one, ctx), asio::deferred),
+                    asio::co_spawn(ex, tool.run(two, ctx), asio::deferred))
+                    .async_wait(asio::experimental::wait_for_all(), asio::use_awaitable);
+            co_return std::vector<CallOutcome>{first, second};
+        }(std::move(hive));
+    });
+    REQUIRE(out.size() == 2);
+    for (const auto& o : out) {
+        INFO(o.result.content);
+        CHECK_FALSE(o.result.is_error);
+    }
 }
 
 TEST_CASE("task: explore and review get the read-only tier, a worker every tool",

@@ -8,6 +8,7 @@
 #include "support/lol.hpp"
 #include "support/requests.hpp"
 #include "support/scripted_model.hpp"
+#include <unistd.h>
 
 #include <boost/json/parse.hpp>
 #include <boost/json/serialize.hpp>
@@ -22,6 +23,7 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -99,6 +101,21 @@ std::string system_of(const HttpRequest& request) {
     return system == nullptr ? std::string{} : boost::json::serialize(*system);
 }
 
+// The names of the tools the request offered.
+std::vector<std::string> tools_of(const HttpRequest& request) {
+    std::vector<std::string> out;
+    const auto body = boost::json::parse(request.body);
+    if (const auto* tools = body.as_object().if_contains("tools"); tools && tools->is_array()) {
+        for (const auto& tool : tools->as_array()) {
+            if (const auto* name = tool.as_object().if_contains("name");
+                name && name->is_string()) {
+                out.emplace_back(name->as_string());
+            }
+        }
+    }
+    return out;
+}
+
 std::size_t count(std::string_view text, std::string_view needle) {
     std::size_t n = 0;
     for (auto at = text.find(needle); at != std::string_view::npos;
@@ -161,6 +178,9 @@ TEST_CASE("hot reload: an instruction file edited during a run is one reminder, 
     REQUIRE(session->run_line("first").exit == app::Exit::done);
     const auto sent = main_requests(*r.provider);
     REQUIRE(sent.size() >= 3);
+    CHECK(count(sent[0].body, "changed since this run began") == 0);
+    // The very next request after the call that wrote it, not a later one.
+    CHECK(count(sent[1].body, "changed since this run began") == 1);
     const auto& last = sent.back();
     // Told once, at the step after the edit, and kept in the history from then on.
     CHECK(count(last.body, "changed since this run began") == 1);
@@ -216,23 +236,36 @@ TEST_CASE("hot reload: a role file written during a run is the role of the next 
 
 TEST_CASE("hot reload: .mcp.json written during a run is reconciled at main's next step",
           "[app][e2e]") {
-    const auto mcp = std::format(R"({{"mcpServers":{{"fake":{{"command":"{}"}}}}}})",
-                                 std::string_view{LOL_E2E_FAKE_MCP});
-    const Rig r({{writes("w", ".mcp.json", mcp)},
+    const auto server = [](std::string_view name) {
+        return std::format(R"("{}":{{"command":"{}"}})", name, std::string_view{LOL_E2E_FAKE_MCP});
+    };
+    const auto both = std::format(R"({{"mcpServers":{{{},{}}}}})", server("first"), server("fake"));
+    const Rig r({{writes("w", ".mcp.json", both)},
                  {Call{"m", "mcp", R"({"action":"call","server":"fake","tool":"ping"})"}},
                  {report("pinged")}});
+    // One server at start: the gateway is in the tool block the model sees from the first step.
+    write(r.file(".mcp.json"), std::format(R"({{"mcpServers":{{{}}}}})", server("first")));
     const auto session = open_session(r.repo.root());
     REQUIRE(session->run_line("ping it").exit == app::Exit::done);
+    const auto asked = main_requests(*r.provider);
+    REQUIRE(asked.size() >= 2);
+    CHECK(std::ranges::contains(tools_of(asked[0]), "mcp"));
+    CHECK(std::ranges::contains(tools_of(asked[1]), "mcp")); // the request that called it
     const auto sent = sent_tool_result(r.provider->requests(), "m").value_or(SentToolResult{});
     INFO(sent.text);
-    CHECK_FALSE(sent.is_error);
+    CHECK_FALSE(sent.is_error); // `fake` was added mid-run, and is there at the next step
     CHECK(sent.text.contains("pong"));
 }
 
 TEST_CASE("hot reload: config.toml swaps a provider at the next run; a broken one changes nothing",
           "[app][e2e]") {
     ScriptedModel model("claude-e2e-1");
-    model.main({{report("first")}, {report("second")}, {report("third")}})
+    model
+        .main({{report("first")},
+               {report("second")},
+               {report("rotated")},
+               {report("third")},
+               {report("fourth")}})
         .judge({ScriptedModel::met()});
     const auto a = start(model);
     const auto b = start(model);
@@ -261,11 +294,98 @@ TEST_CASE("hot reload: config.toml swaps a provider at the next run; a broken on
     CHECK_FALSE(session->scrubber().scrub("sent KEY-OLD-0123456789").contains("KEY-OLD"));
     CHECK_FALSE(session->scrubber().scrub("sent KEY-NEW-0123456789").contains("KEY-NEW"));
 
+    // The key alone rotated, at the same URL: the entry connects again with it.
+    write(config,
+          std::format("[alt]\nurl = \"{}\"\nkey = \"KEY-ROT-0123456789\"\n", b->base_url()));
+    REQUIRE(session->run_line("rotated").exit == app::Exit::done);
+    CHECK(main_requests(*b).back().header("x-api-key") == "KEY-ROT-0123456789");
+    CHECK_FALSE(session->scrubber().scrub("sent KEY-NEW-0123456789").contains("KEY-NEW"));
+    CHECK_FALSE(session->scrubber().scrub("sent KEY-ROT-0123456789").contains("KEY-ROT"));
+
     write(config, "[alt\nurl = ");
     const auto on_b = main_requests(*b).size();
     REQUIRE(session->run_line("third").exit == app::Exit::done);
     CHECK(main_requests(*b).size() > on_b); // the config in use goes on
+    // Said once per edit: a later run on the same broken file says nothing more.
+    const auto on_b_later = main_requests(*b).size();
+    REQUIRE(session->run_line("fourth").exit == app::Exit::done);
+    CHECK(main_requests(*b).size() > on_b_later);
+    CHECK(main_requests(*b).back().header("x-api-key") == "KEY-ROT-0123456789");
     CHECK(notices.with("lol goes on with the config it read before") == 1);
     INFO(model.misses_text());
     CHECK(model.misses().empty());
+}
+
+TEST_CASE("hot reload: a key the config adds is masked in the system prompt from the next run",
+          "[app][e2e]") {
+    ScriptedModel model("claude-e2e-1");
+    model.main({{report("first")}, {report("second")}}).judge({ScriptedModel::met()});
+    const auto a = start(model);
+    const auto repo = calc();
+    const LolWorld world(a->base_url());
+    const SealedEnv env{world};
+    const auto config = world.home() / ".lol/config.toml";
+    write(config,
+          std::format("[alt]\nurl = \"{}\"\nkey = \"KEY-OLD-0123456789\"\n", a->base_url()));
+    write(repo.root() / "CLAUDE.md", "deploy with KEY-LATE-0123456789");
+    cli::Run run;
+    run.model = "alt/claude-e2e-1";
+    const auto session = open_session(repo.root(), nullptr, std::move(run));
+    REQUIRE(session->run_line("first").exit == app::Exit::done);
+    CHECK(system_of(main_requests(*a).back()).contains("KEY-LATE-0123456789")); // not a key yet
+
+    // The config makes it a key; CLAUDE.md is not touched, yet the prompt must not carry it.
+    write(config,
+          std::format("[alt]\nurl = \"{}\"\nkey = \"KEY-LATE-0123456789\"\n", a->base_url()));
+    REQUIRE(session->run_line("second").exit == app::Exit::done);
+    const auto sent = main_requests(*a).back();
+    CHECK(sent.header("x-api-key") == "KEY-LATE-0123456789");
+    CHECK_FALSE(system_of(sent).contains("KEY-LATE-0123456789"));
+}
+
+TEST_CASE("hot reload: a config.toml lol may no longer read keeps the old one, said once",
+          "[app][e2e]") {
+    if (::geteuid() == 0) {
+        SKIP("root reads a directory without permission");
+    }
+    ScriptedModel model("claude-e2e-1");
+    model.main({{report("first")}, {report("second")}, {report("third")}})
+        .judge({ScriptedModel::met()});
+    const auto a = start(model);
+    const auto repo = calc();
+    const LolWorld world(a->base_url());
+    const SealedEnv env{world};
+    // config.toml links into a dir whose search permission goes away: stat fails with EACCES.
+    const auto locked = world.home() / "locked";
+    write(locked / "config.toml",
+          std::format("[alt]\nurl = \"{}\"\nkey = \"KEY-OLD-0123456789\"\n", a->base_url()));
+    fs::create_directories(world.home() / ".lol");
+    fs::create_symlink(locked / "config.toml", world.home() / ".lol/config.toml");
+
+    struct Unlock {
+        explicit Unlock(fs::path d) : dir(std::move(d)) {}
+
+        fs::path dir;
+        Unlock(const Unlock&) = delete;
+        Unlock& operator=(const Unlock&) = delete;
+        Unlock(Unlock&&) = delete;
+        Unlock& operator=(Unlock&&) = delete;
+
+        ~Unlock() {
+            std::error_code ignored; // the temp dir's removal reports what is left
+            fs::permissions(dir, fs::perms::owner_all, fs::perm_options::replace, ignored);
+        }
+    } const unlock{locked};
+
+    Notices notices;
+    cli::Run run;
+    run.model = "alt/claude-e2e-1";
+    const auto session = open_session(repo.root(), &notices, std::move(run));
+    REQUIRE(session->run_line("first").exit == app::Exit::done);
+
+    fs::permissions(locked, fs::perms::none, fs::perm_options::replace);
+    REQUIRE(session->run_line("second").exit == app::Exit::done);
+    REQUIRE(session->run_line("third").exit == app::Exit::done);
+    CHECK(main_requests(*a).back().header("x-api-key") == "KEY-OLD-0123456789");
+    CHECK(notices.with("lol goes on with the config it read before") == 1);
 }

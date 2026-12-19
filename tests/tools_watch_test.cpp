@@ -5,7 +5,9 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <cstddef>
 #include <filesystem>
+#include <format>
 #include <vector>
 
 using lol::test::put;
@@ -73,4 +75,41 @@ TEST_CASE("watch: a directory that appears or goes is a change", "[tools]") {
     CHECK(w.changed() == Paths{commands});
     std::filesystem::remove_all(commands);
     CHECK(w.changed() == Paths{commands});
+}
+
+TEST_CASE("watch: a recursive watch does not enter a link to a directory, and sees it moved",
+          "[tools]") {
+    const TempDir dir;
+    put(dir, "big/tree/file.md", "outside");
+    put(dir, "other/file.md", "elsewhere");
+    const auto commands = dir / ".claude/commands";
+    std::filesystem::create_directories(commands);
+    std::filesystem::create_directory_symlink(dir / "big", commands / "big");
+    FileWatch w({{.path = commands, .depth = 1, .recursive = true}});
+    put(dir, "big/tree/file.md", "outside, edited"); // not read by discovery either
+    CHECK(w.changed().empty());
+    std::filesystem::remove(commands / "big");
+    std::filesystem::create_directory_symlink(dir / "other", commands / "big");
+    CHECK(w.changed() == Paths{commands});
+}
+
+TEST_CASE("watch: a recursive watch sees every level", "[tools]") {
+    const TempDir dir;
+    put(dir, "c/a/b/c/d/e/run.md", "one");
+    FileWatch w({{.path = dir / "c", .depth = 1, .recursive = true}});
+    put(dir, "c/a/b/c/d/e/run.md", "one, edited");
+    CHECK(w.changed() == Paths{dir / "c"});
+}
+
+TEST_CASE("watch: one path counts a bounded number of entries", "[tools]") {
+    const TempDir dir;
+    for (std::size_t i = 0; i <= lol::tools::kWatchedEntries; ++i) {
+        put(dir, std::format("many/{:05}.md", i), "x");
+    }
+    FileWatch w({{.path = dir / "many", .depth = 1, .recursive = true}});
+    // Past the bound (sorted last): not looked at, so a look costs the same however big.
+    put(dir, std::format("many/{:05}.md", lol::tools::kWatchedEntries), "edited");
+    CHECK(w.changed().empty());
+    put(dir, "many/00000.md", "edited");
+    CHECK(w.changed() == Paths{dir / "many"});
 }

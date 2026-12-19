@@ -167,16 +167,15 @@ void ModelHub::reconfigure(std::vector<config::Provider> providers,
         };
         for (auto it = live_.begin(); it != live_.end();) {
             if (changed.contains(it->second->name())) {
-                retired_providers_.push_back(std::move(it->second));
-                it = live_.erase(it);
+                it = live_.erase(it); // a route still streaming through it keeps it
+
             } else {
                 ++it;
             }
         }
         for (auto it = routers_.begin(); it != routers_.end();) {
             if (touched(it->first)) {
-                retired_routers_.push_back(std::move(it->second));
-                it = routers_.erase(it);
+                it = routers_.erase(it); // gone with its last stream
             } else {
                 ++it;
             }
@@ -349,11 +348,11 @@ ModelHub::refresh(std::string_view provider_name) {
     co_return co_await deps_.catalog.refresh(*ep);
 }
 
-provider::Provider* ModelHub::live(provider::Endpoint endpoint) {
+std::shared_ptr<provider::Provider> ModelHub::live(provider::Endpoint endpoint) {
     const auto key = std::format("{}|{}", endpoint.name, provider::to_string(endpoint.dialect));
     auto it = live_.find(key);
     if (it == live_.end()) {
-        auto made = std::make_unique<provider::Provider>(
+        auto made = std::make_shared<provider::Provider>(
             std::move(endpoint),
             provider::ProviderDeps{.transport = deps_.transport,
                                    .cache = &deps_.cache,
@@ -361,10 +360,10 @@ provider::Provider* ModelHub::live(provider::Endpoint endpoint) {
                                    .clock = &deps_.clock});
         it = live_.emplace(key, std::move(made)).first;
     }
-    return it->second.get();
+    return it->second;
 }
 
-boost::asio::awaitable<std::expected<provider::Router*, provider::Error>>
+boost::asio::awaitable<std::expected<std::shared_ptr<ModelHub::Route>, provider::Error>>
 ModelHub::router(const ModelRef& ref,
                  std::span<const std::string> names,
                  std::vector<provider::Error>& skipped) {
@@ -372,7 +371,7 @@ ModelHub::router(const ModelRef& ref,
     {
         const std::scoped_lock lock(mutex_);
         if (auto it = routers_.find(router_key(names)); it != routers_.end()) {
-            co_return it->second.get(); // every member connected before: nothing to ask again
+            co_return it->second; // every member connected before: nothing to ask again
         }
         generation = generation_;
     }
@@ -441,12 +440,14 @@ ModelHub::router(const ModelRef& ref,
         co_return co_await router(ref, names, skipped);
     }
     if (auto it = routers_.find(key); it != routers_.end()) {
-        co_return it->second.get(); // made before, or by another agent meanwhile
+        co_return it->second; // made before, or by another agent meanwhile
     }
+    auto route = std::make_shared<Route>();
     std::vector<provider::Target> targets;
     targets.reserve(members.size());
     for (auto& member : members) {
-        targets.push_back(provider::Target{.provider = live(std::move(member.endpoint)),
+        route->providers.push_back(live(std::move(member.endpoint)));
+        targets.push_back(provider::Target{.provider = route->providers.back().get(),
                                            .model = member.ref.model,
                                            .reasons = member.reasons});
     }
@@ -458,10 +459,9 @@ ModelHub::router(const ModelRef& ref,
     if (!made) {
         co_return std::unexpected(std::move(made.error()));
     }
-    auto owned = std::make_unique<provider::Router>(std::move(*made));
-    auto* raw = owned.get();
-    routers_.emplace(key, std::move(owned));
-    co_return raw;
+    route->router = std::make_unique<provider::Router>(std::move(*made));
+    routers_.emplace(key, route);
+    co_return route;
 }
 
 boost::asio::awaitable<std::expected<provider::Message, provider::Error>>
@@ -619,7 +619,7 @@ ModelHub::ask(const ModelRef& ref, const provider::Request& request, provider::E
     }
     if (!skipped.empty()) {
         // The first ref could not even be reached: that is a switch the user should see too.
-        relay_.on_failover(skipped.front(), (*r)->targets().front());
+        relay_.on_failover(skipped.front(), (*r)->router->targets().front());
     }
     const auto key_of = [&](const std::string& provider_name) {
         const std::scoped_lock lock(mutex_);
@@ -630,11 +630,11 @@ ModelHub::ask(const ModelRef& ref, const provider::Request& request, provider::E
         return error.provider.empty() ? ref
                                       : ModelRef{.provider = error.provider, .model = error.model};
     };
-    auto reply = co_await (*r)->stream(sent(), sink);
+    auto reply = co_await (*r)->router->stream(sent(), sink);
     if (!reply && reply.error().status == 401 && !reply.error().output_started) {
         const auto who = failed(reply.error()).provider;
         if (renew_key(who, key_of(who))) {
-            reply = co_await (*r)->stream(sent(), sink);
+            reply = co_await (*r)->router->stream(sent(), sink);
         }
     }
     if (!reply) {

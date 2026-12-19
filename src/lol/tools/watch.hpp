@@ -4,6 +4,7 @@
 // config) by stat at fixed points: no thread, no inotify (docs/idea/08 § When a change takes
 // effect).
 
+#include <cstddef>
 #include <filesystem>
 #include <span>
 #include <string>
@@ -12,16 +13,23 @@
 namespace lol::tools {
 
 // One path a FileWatch looks at. `depth`: how many levels of a directory's entries its stamp
-// covers; 0 = the path alone (is it there, and a file's stamp).
+// covers; 0 = the path alone (is it there, and a file's stamp). `recursive`: every level, as a
+// recursive walk reads it (std::filesystem::recursive_directory_iterator): a link to a directory
+// below the path is not entered, its target named instead.
 struct Watched {
     std::filesystem::path path;
     int depth = 0;
+    bool recursive = false;
 
     friend bool operator==(const Watched&, const Watched&) = default;
 };
 
+// At most this many entries count toward one watched path's stamp: a tree that big is no
+// commands or skills dir, and a look must stay cheap.
+inline constexpr std::size_t kWatchedEntries = 4096;
+
 // A file's stamp is what stat says of its content (FileStamp: device, inode, size, mtime, ctime);
-// a directory's is its entries' names and stamps, `depth` levels down; links are followed. The
+// a directory's is its entries' names and stamps, `depth` levels down (or all, `recursive`). The
 // baseline is taken at construction. One thread at a time.
 class FileWatch {
 public:

@@ -371,8 +371,10 @@ private:
     // commands; ~/.lol/config.toml) is read again, and the system prompt replaced only when its
     // bytes differ. The run's instruction edits are watched from here.
     void reload_at_run_start();
-    void reload_project();
-    void reload_config();
+    // `new_keys`: the config brought keys, so the system prompt is rendered again to mask them.
+    void reload_project(bool new_keys);
+    // True when a config was read and its keys are known to the scrubber now.
+    [[nodiscard]] bool reload_config();
     // Gate commands, secret env names and search: what tools read on every call, so set only while
     // no subagent works; else at a later run start.
     void apply_tool_settings();

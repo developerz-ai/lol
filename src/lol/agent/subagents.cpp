@@ -440,8 +440,8 @@ void Hive::use(imports::InstructionSet instructions) {
 }
 
 std::shared_ptr<const imports::RoleCatalog> Hive::roles() {
+    const std::scoped_lock lock(roles_mutex_);
     auto fresh = setup_.fresh_roles ? setup_.fresh_roles() : std::nullopt;
-    const std::scoped_lock lock(mu_);
     if (fresh) {
         roles_ = std::make_shared<const imports::RoleCatalog>(std::move(*fresh));
     }
@@ -1110,7 +1110,7 @@ Hive::spawn(const boost::json::object& args) {
         deps_.ownership.release(member->name);
         co_return std::unexpected("subagent prompt: " + rendered.error().message);
     }
-    member->system = std::move(*rendered);
+    member->system = setup_.scrub ? setup_.scrub(*rendered) : std::move(*rendered);
     member->inbox = deps_.post.join(member->name);
     {
         std::scoped_lock lock(mu_); // use() may change the compactor and policy meanwhile

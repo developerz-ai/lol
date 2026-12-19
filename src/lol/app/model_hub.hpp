@@ -144,15 +144,23 @@ private:
     // Applies [fallback] rows; one that does not fit is left out, and said so.
     void use_fallbacks(std::vector<config::Fallback> rows);
     [[nodiscard]] std::optional<config::Provider> find(std::string_view name) const;
+
     // The router of `ref`'s chain, over the members that could be connected now. `skipped` gets
     // why each member before the first live one could not be.
+    // A router and the providers its targets point at, kept alive by whoever streams through it:
+    // one reconfigure() dropped goes with its last stream.
+    struct Route {
+        std::vector<std::shared_ptr<provider::Provider>> providers; // declared first: outlive it
+        std::unique_ptr<provider::Router> router;
+    };
+
     // `names` is chain(ref.str()).
-    boost::asio::awaitable<std::expected<provider::Router*, provider::Error>>
+    boost::asio::awaitable<std::expected<std::shared_ptr<Route>, provider::Error>>
     router(const ModelRef& ref,
            std::span<const std::string> names,
            std::vector<provider::Error>& skipped);
     // One provider::Provider per (provider, dialect), under mutex_.
-    provider::Provider* live(provider::Endpoint endpoint);
+    std::shared_ptr<provider::Provider> live(provider::Endpoint endpoint);
 
     // Between the routers and HubDeps::listener: every switch is also told on the screen.
     class Relay final : public provider::RouterListener {
@@ -174,9 +182,9 @@ private:
     HubDeps deps_;
     mutable std::mutex mutex_;
     std::map<std::string, std::string, std::less<>> resolved_keys_;                // provider →
-    std::map<std::string, std::unique_ptr<provider::Provider>, std::less<>> live_; // name|dialect
+    std::map<std::string, std::shared_ptr<provider::Provider>, std::less<>> live_; // name|dialect
     // "a/x|b/y" (the live members of a chain) →
-    std::map<std::string, std::unique_ptr<provider::Router>, std::less<>> routers_;
+    std::map<std::string, std::shared_ptr<Route>, std::less<>> routers_;
     std::map<std::string, std::vector<std::string>, std::less<>> fallbacks_; // ref → then
     std::set<std::string, std::less<>> listed_; // providers asked once for their list
     std::map<std::string, std::shared_ptr<Done>, std::less<>> listing_; // closed when it is there
@@ -184,10 +192,7 @@ private:
     Outages outages_;
     Relay relay_;
     std::set<std::string, std::less<>> resumed_providers_; // under mutex_
-    // What reconfigure() took out of use: a stream may still go through it. Under mutex_.
-    std::vector<std::unique_ptr<provider::Provider>> retired_providers_;
-    std::vector<std::unique_ptr<provider::Router>> retired_routers_;
-    std::uint64_t generation_ = 0; // reconfigure() calls; under mutex_
+    std::uint64_t generation_ = 0;                         // reconfigure() calls; under mutex_
 };
 
 // Reasoning is asked of every model the catalog says can reason, each target of a chain decided
