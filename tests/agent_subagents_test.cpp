@@ -8,8 +8,21 @@
 #include <boost/asio/bind_cancellation_slot.hpp>
 #include <boost/asio/deferred.hpp>
 #include <boost/asio/experimental/parallel_group.hpp>
+#include <boost/asio/post.hpp>
 #include <boost/asio/steady_timer.hpp>
 #include <catch2/catch_test_macros.hpp>
+
+#include <chrono>
+#include <condition_variable>
+#include <exception>
+#include <functional>
+#include <future>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
 
 namespace {
 
@@ -62,6 +75,7 @@ struct Hive_ {
                      [](const Staff&, bool) { return std::expected<void, std::string>{}; }};
     std::size_t width = kDefaultWidth;
     Toolbox* read_only_tools = nullptr;
+    std::function<std::optional<imports::RoleCatalog>()> fresh_roles;
 
     Hive_() {
         shell.on("git status --porcelain", 0, "");
@@ -76,6 +90,7 @@ struct Hive_ {
         setup.width = width;
         setup.brief_template = std::string(kBrief);
         setup.plan_brief = "PLAN WELL";
+        setup.fresh_roles = fresh_roles;
         return Hive::create(ex,
                             HiveDeps{provider,
                                      tools,
@@ -407,6 +422,127 @@ TEST_CASE("task: read-only roles never see edit tools; repo roles narrow tools",
     const auto& brief = reqs[1].system;
     CHECK(brief.starts_with("ROLE=auditor WHY=not stated by the coordinator"));
     CHECK(brief.find("FILES=none: you are read-only") != std::string::npos);
+}
+
+TEST_CASE("task: a role file changed since the last spawn is the next spawn's role",
+          "[agent][subagents]") {
+    Hive_ h;
+    std::mutex mutex;
+    std::optional<imports::RoleCatalog> changed; // what the role files say once edited
+    h.fresh_roles = [&] {
+        const std::scoped_lock lock(mutex);
+        return std::exchange(changed, std::nullopt);
+    };
+    const std::function<void(std::string)> edit = [&](std::string body) {
+        imports::RoleCatalog catalog;
+        catalog.roles.push_back(imports::RoleDef{"auditor", "audits", "", {}, std::move(body), ""});
+        const std::scoped_lock lock(mutex);
+        changed = std::move(catalog);
+    };
+    h.provider.respond([](const auto&) { return FakeProvider::Reply(say("report")); });
+    std::vector<CallOutcome> out;
+    with_hive(h, [&edit, &out](std::shared_ptr<Hive> hive) {
+        return [](std::shared_ptr<Hive> held,
+                  const std::function<void(std::string)>& write,
+                  std::vector<CallOutcome>& seen) -> asio::awaitable<int> {
+            // No such role yet: refused, and the next spawn after its file appears has it.
+            seen.push_back(co_await task(held, {{"role", "auditor"}, {"prompt", "audit db"}}));
+            write("You audit.");
+            seen.push_back(
+                co_await task(held, {{"role", "auditor"}, {"prompt", "audit db"}}, "t2"));
+            write("You audit twice.");
+            seen.push_back(
+                co_await task(held, {{"role", "auditor"}, {"prompt", "audit net"}}, "t3"));
+            co_return 0;
+        }(std::move(hive), edit, out);
+    });
+    REQUIRE(out.size() == 3);
+    CHECK(out[0].result.is_error);
+    CHECK(out[0].result.content.contains("unknown role auditor"));
+    CHECK_FALSE(out[1].result.is_error);
+    const auto reqs = h.provider.requests();
+    REQUIRE(reqs.size() == 2);
+    CHECK(task_of(reqs[0]) == "You audit.");
+    CHECK(task_of(reqs[1]) == "You audit twice.");
+}
+
+TEST_CASE("task: a spawn that comes while another reads a role edit waits for it",
+          "[agent][subagents][concurrency]") {
+    Hive_ h;
+    std::mutex mutex;
+    std::condition_variable entered;
+    bool reading = false;    // the first refresh holds the edit, not yet published
+    bool overlapped = false; // a second refresh began meanwhile (the old order allowed it)
+    std::optional<imports::RoleCatalog> changed = [] {
+        imports::RoleCatalog catalog;
+        catalog.roles.push_back(imports::RoleDef{.name = "auditor",
+                                                 .description = "audits",
+                                                 .model = "",
+                                                 .tools = {},
+                                                 .body = "You audit.",
+                                                 .path = ""});
+        return catalog;
+    }();
+    std::function<void()> start_second;
+    // The interleaving is forced: the refresh that takes the edit starts the second spawn and
+    // gives it the time to come in. Before, it came in, found no edit, and looked the role up in
+    // the catalog not yet published; now it waits for the publication.
+    h.fresh_roles = [&]() -> std::optional<imports::RoleCatalog> {
+        std::unique_lock lock(mutex);
+        if (reading) {
+            overlapped = true;
+            entered.notify_all();
+            return std::nullopt;
+        }
+        auto mine = std::exchange(changed, std::nullopt);
+        if (mine) {
+            reading = true;
+            lock.unlock();
+            start_second();
+            lock.lock();
+            entered.wait_for(lock, std::chrono::milliseconds{500}, [&] { return overlapped; });
+            reading = false;
+        }
+        return mine;
+    };
+    h.provider.respond([](const auto&) { return FakeProvider::Reply(say("report")); });
+    std::future<CallOutcome> second;
+    const auto first = with_hive(h, [&start_second, &second](std::shared_ptr<Hive> hive) {
+        return [](std::shared_ptr<Hive> held,
+                  std::function<void()>& start,
+                  std::future<CallOutcome>& other) -> asio::awaitable<CallOutcome> {
+            const auto ex = co_await asio::this_coro::executor;
+            auto done = std::make_shared<std::promise<CallOutcome>>();
+            other = done->get_future();
+            // Posted, not started here: co_spawn would run it inline, on the thread that reads the
+            // edit, and block that thread on its own lock.
+            start = [held, ex, done] {
+                asio::post(ex, [held, ex, done] {
+                    asio::co_spawn(ex,
+                                   task(held, {{"role", "auditor"}, {"prompt", "audit net"}}, "t2"),
+                                   [done](const std::exception_ptr& error, CallOutcome outcome) {
+                                       if (error) {
+                                           done->set_exception(error);
+                                       } else {
+                                           done->set_value(std::move(outcome));
+                                       }
+                                   });
+                });
+            };
+            auto mine = co_await task(held, {{"role", "auditor"}, {"prompt", "audit db"}});
+            while (other.wait_for(std::chrono::seconds{0}) != std::future_status::ready) {
+                asio::steady_timer turn(ex, std::chrono::milliseconds{5}); // let it run meanwhile
+                co_await turn.async_wait(asio::use_awaitable);
+            }
+            start = nullptr; // it holds the hive, which must go with the run, not after it
+            co_return mine;
+        }(std::move(hive), start_second, second);
+    });
+    CHECK_FALSE(overlapped);
+    CHECK_FALSE(first.result.is_error);
+    const auto later = second.get();
+    INFO(later.result.content);
+    CHECK_FALSE(later.result.is_error); // not "unknown role auditor"
 }
 
 TEST_CASE("task: explore and review get the read-only tier, a worker every tool",

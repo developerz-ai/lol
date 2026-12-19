@@ -14,10 +14,12 @@
 #include <boost/asio/awaitable.hpp>
 #include <boost/asio/experimental/concurrent_channel.hpp>
 
+#include <cstdint>
 #include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <span>
 #include <string>
@@ -67,7 +69,15 @@ class ModelHub final : public agent::Model {
 public:
     ModelHub(std::vector<config::Provider> providers, config::KeyResolver& keys, HubDeps deps);
 
-    [[nodiscard]] const std::vector<config::Provider>& providers() const { return providers_; }
+    // The configured providers now; reconfigure() replaces them. Any thread.
+    [[nodiscard]] std::shared_ptr<const std::vector<config::Provider>> providers() const;
+
+    // The config read again (08 § When a change takes effect): from here on a request goes to
+    // these providers and fallbacks. A provider whose entry changed or went connects again; one in
+    // use keeps its stream (its old connection lives as long as the hub). The [fallback] rows
+    // replace every chain, also one /model set.
+    void reconfigure(std::vector<config::Provider> providers,
+                     std::vector<config::Fallback> fallbacks);
 
     // The endpoint of a configured provider, connected (key + dialect for `model`).
     [[nodiscard]] boost::asio::awaitable<std::expected<provider::Endpoint, provider::Error>>
@@ -123,7 +133,6 @@ private:
     boost::asio::awaitable<std::expected<provider::Message, provider::Error>>
     ask(const ModelRef& ref, const provider::Request& request, provider::EventSink& sink);
     // True when the provider has another key now than `refused`, and a request may try again.
-    [[nodiscard]] bool renew_key(const std::string& provider_name, const std::string& refused);
     // Is an error of it an outage? A provider nothing is known of may as well be a wrong URL.
     [[nodiscard]] bool known_to_work(const ModelRef& ref) const;
     // Loads the list that has the model's price and limits. Once per provider, whatever the answer;
@@ -131,16 +140,48 @@ private:
     boost::asio::awaitable<void> list_once(const ModelRef& ref);
     // A context-overflow error states the real window: remembered for the model.
     boost::asio::awaitable<void> learn(const ModelRef& ref, const provider::Error& error);
-    [[nodiscard]] const config::Provider* find(std::string_view name) const;
+
+    // The providers, the chains over them and their generation, published as one: a request
+    // reads one snapshot, never providers of one config and chains of another.
+    struct HubConfig {
+        std::vector<config::Provider> providers;
+        std::map<std::string, std::vector<std::string>, std::less<>> fallbacks; // ref → then
+        std::uint64_t generation = 0; // reconfigure() calls
+    };
+
+    // The [fallback] rows that fit `providers`; one that does not is left out, and said so.
+    [[nodiscard]] std::map<std::string, std::vector<std::string>, std::less<>>
+    checked_fallbacks(const std::vector<config::Provider>& providers,
+                      std::vector<config::Fallback> rows) const;
+    [[nodiscard]] std::shared_ptr<const HubConfig> snapshot() const;
+    [[nodiscard]] std::optional<config::Provider> find(std::string_view name) const;
+    // As endpoint(), for the entry of one snapshot: a key resolved for it is kept only while that
+    // snapshot is the one in use.
+    [[nodiscard]] boost::asio::awaitable<std::expected<provider::Endpoint, provider::Error>>
+    connect(const HubConfig& snap, const config::Provider& entry, std::string_view model);
+
     // The router of `ref`'s chain, over the members that could be connected now. `skipped` gets
     // why each member before the first live one could not be.
-    // `names` is chain(ref.str()).
-    boost::asio::awaitable<std::expected<provider::Router*, provider::Error>>
-    router(const ModelRef& ref,
-           std::span<const std::string> names,
-           std::vector<provider::Error>& skipped);
+    // A router and the providers its targets point at, kept alive by whoever streams through it:
+    // one reconfigure() dropped goes with its last stream.
+    struct Route {
+        std::vector<std::shared_ptr<provider::Provider>> providers; // declared first: outlive it
+        std::unique_ptr<provider::Router> router;
+        std::uint64_t generation = 0; // of the config it was made from; under mutex_
+    };
+
+    // A request's snapshot, taken once: `ref`'s chain as of one config generation, and the route
+    // over it. A reconfigure meanwhile makes it take both again.
+    boost::asio::awaitable<std::expected<std::shared_ptr<Route>, provider::Error>>
+    router(const ModelRef& ref, std::vector<provider::Error>& skipped);
+    // Still of the config in use: never retired by reconfigure().
+    [[nodiscard]] bool current(const Route& route) const;
+    // Only while `route`, the one that got the 401, is current; then every live connection of
+    // the provider (each dialect) goes on with the new key.
+    [[nodiscard]] bool
+    renew_key(const std::string& provider_name, const std::string& refused, const Route& route);
     // One provider::Provider per (provider, dialect), under mutex_.
-    provider::Provider* live(provider::Endpoint endpoint);
+    std::shared_ptr<provider::Provider> live(provider::Endpoint endpoint);
 
     // Between the routers and HubDeps::listener: every switch is also told on the screen.
     class Relay final : public provider::RouterListener {
@@ -157,15 +198,14 @@ private:
         agent::Observer* observer_;
     };
 
-    std::vector<config::Provider> providers_;
+    std::shared_ptr<const HubConfig> config_; // under mutex_; replaced whole, never changed
     config::KeyResolver& keys_;
     HubDeps deps_;
     mutable std::mutex mutex_;
     std::map<std::string, std::string, std::less<>> resolved_keys_;                // provider →
-    std::map<std::string, std::unique_ptr<provider::Provider>, std::less<>> live_; // name|dialect
+    std::map<std::string, std::shared_ptr<provider::Provider>, std::less<>> live_; // name|dialect
     // "a/x|b/y" (the live members of a chain) →
-    std::map<std::string, std::unique_ptr<provider::Router>, std::less<>> routers_;
-    std::map<std::string, std::vector<std::string>, std::less<>> fallbacks_; // ref → then
+    std::map<std::string, std::shared_ptr<Route>, std::less<>> routers_;
     std::set<std::string, std::less<>> listed_; // providers asked once for their list
     std::map<std::string, std::shared_ptr<Done>, std::less<>> listing_; // closed when it is there
     std::map<std::string, std::int64_t, std::less<>> learned_; // ref → window, listed or not

@@ -85,12 +85,8 @@ struct World {
         {.transport = web, .cache = kv, .clock = clock, .gauge = gauge, .catalog = catalog}};
     boost::asio::io_context io;
     app::ListRefresher refresher{io.get_executor()};
-    app::AutoStaff staff{{.providers = providers,
-                          .hub = hub,
-                          .transport = web,
-                          .cache = kv,
-                          .clock = clock,
-                          .refresher = refresher}};
+    app::AutoStaff staff{
+        {.hub = hub, .transport = web, .cache = kv, .clock = clock, .refresher = refresher}};
 
     agent::StaffPicks pick(const std::string& main) { return run(staff.pick(main)); }
 };

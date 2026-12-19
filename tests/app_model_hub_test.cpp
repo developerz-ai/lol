@@ -28,10 +28,14 @@
 #include <chrono>
 #include <deque>
 #include <format>
+#include <functional>
 #include <iterator>
+#include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -101,8 +105,9 @@ public:
 
     boost::asio::awaitable<std::expected<net::Response, net::Error>>
     stream(net::Request request, std::function<bool(std::span<const char>)> on_chunk) override {
+        const bool anthropic = has(request, "anthropic-version");
         requests.push_back(std::move(request));
-        auto reply = fixture("openrouter/text.sse");
+        auto reply = fixture(anthropic ? "anthropic/text.sse" : "openrouter/text.sse");
         if (!script.empty()) {
             auto next = std::move(script.front());
             script.pop_front();
@@ -685,6 +690,7 @@ class DeadThenRouter final : public provider::Transport {
 public:
     OpenRouter& router;
     std::size_t dead_calls = 0;
+    std::function<void()> on_dead; // runs once, at the next call to the dead host
 
     explicit DeadThenRouter(OpenRouter& r) : router(r) {}
 
@@ -692,6 +698,9 @@ public:
     request(net::Request request) override {
         if (request.url.contains("127.0.0.1:9")) {
             ++dead_calls;
+            if (auto hook = std::exchange(on_dead, nullptr)) {
+                hook();
+            }
             co_return std::unexpected(net_error(net::Code::connect, "connection refused"));
         }
         co_return co_await router.request(std::move(request));
@@ -765,6 +774,268 @@ TEST_CASE("failover: without a fallback a dead host ends the call", "[app][provi
     REQUIRE_FALSE(reply.has_value());
     CHECK(reply.error().kind == provider::ErrorKind::transport);
     CHECK(r.failovers().empty());
+}
+
+TEST_CASE("hub: a provider entry the config changed is used at the next call, its fallbacks too",
+          "[app][provider]") {
+    FailoverRig r;
+    auto hub = r.hub({});
+    REQUIRE_FALSE(ask(hub, "dead/z-ai/glm-5.3").has_value()); // its URL is wrong
+    const auto dead_calls = r.net.dead_calls;
+
+    // The entry now names a host that answers; [fallback] gains a row.
+    hub.reconfigure(
+        {config::Provider{.name = "dead", .profile = "", .url = std::string{kBase}, .key = "k"},
+         config::Provider{
+             .name = "openrouter", .profile = "", .url = std::string{kBase}, .key = "k2"}},
+        {{.ref = "openrouter/z-ai/glm-5.3", .then = {"dead/z-ai/glm-5.3"}}});
+    const auto reply = ask(hub, "dead/z-ai/glm-5.3");
+    REQUIRE(reply.has_value());
+    CHECK(reply->provider == "dead");
+    CHECK(r.net.dead_calls == dead_calls); // the old URL is asked no more
+    CHECK(hub.chain("openrouter/z-ai/glm-5.3") ==
+          std::vector<std::string>{"openrouter/z-ai/glm-5.3", "dead/z-ai/glm-5.3"});
+    CHECK(hub.providers()->front().url == kBase);
+
+    // A provider the config dropped is unknown from then on.
+    hub.reconfigure(
+        {config::Provider{
+            .name = "openrouter", .profile = "", .url = std::string{kBase}, .key = "k2"}},
+        {});
+    const auto gone = ask(hub, "dead/z-ai/glm-5.3");
+    REQUIRE_FALSE(gone.has_value());
+    CHECK(gone.error().kind == provider::ErrorKind::config);
+    CHECK(hub.chain("openrouter/z-ai/glm-5.3").size() == 1);
+}
+
+TEST_CASE("hub: a reload during a request takes its chain again, never the old one",
+          "[app][provider][failover]") {
+    FailoverRig r;
+    auto hub = r.hub(kChain);                           // dead, then openrouter/z-ai/glm-5.3
+    REQUIRE(ask(hub, "dead/z-ai/glm-5.3").has_value()); // the fallback answers; lists read once
+    // While the next request probes `dead`, a reload drops the fallback; both providers stay.
+    bool reloaded = false;
+    r.net.on_dead = [&] {
+        hub.reconfigure(
+            {config::Provider{
+                 .name = "dead", .profile = "", .url = std::string{kDead}, .key = "literal-key"},
+             config::Provider{
+                 .name = "openrouter", .profile = "", .url = std::string{kBase}, .key = "k2"}},
+            {});
+        reloaded = true;
+    };
+    const auto reply = ask(hub, "dead/z-ai/glm-5.3");
+    REQUIRE(reloaded);
+    CHECK_FALSE(reply.has_value()); // before: the old chain's fallback answered it
+}
+
+TEST_CASE("hub: a 401 from an endpoint a reload retired is never sent there again",
+          "[app][provider]") {
+    OpenRouter router;
+    router.script.push_back(response(401, R"({"error":"key revoked"})"));
+
+    // Every request goes to the one fake; which URL each stream was sent to is kept.
+    struct Hooked final : provider::Transport {
+        OpenRouter& to;
+        std::vector<std::string> streamed;
+        std::function<void()> on_stream;
+
+        explicit Hooked(OpenRouter& o) : to(o) {}
+
+        boost::asio::awaitable<std::expected<net::Response, net::Error>>
+        request(net::Request request) override {
+            co_return co_await to.request(std::move(request));
+        }
+
+        boost::asio::awaitable<std::expected<net::Response, net::Error>>
+        stream(net::Request request, std::function<bool(std::span<const char>)> on_chunk) override {
+            streamed.push_back(request.url);
+            if (auto hook = std::exchange(on_stream, nullptr)) {
+                hook();
+            }
+            co_return co_await to.stream(std::move(request), std::move(on_chunk));
+        }
+    } net{router};
+
+    MemoryKv kv;
+    FakeClock clock;
+    provider::FuelGauge gauge;
+    provider::Catalog catalog{net, kv, clock};
+    int keys_given = 0;
+    config::KeyResolver keys{
+        [](std::string_view) -> std::optional<std::string> { return {}; },
+        [&keys_given](std::string_view) -> std::expected<std::string, config::Error> {
+            return std::format("key-{}", ++keys_given); // renewable
+        }};
+    constexpr std::string_view kOld = "https://old.example/api/v1";
+    app::ModelHub hub{
+        {config::Provider{.name = "alt", .profile = "", .url = std::string{kOld}, .key = "!k"}},
+        keys,
+        app::HubDeps{
+            .transport = net, .cache = kv, .clock = clock, .gauge = gauge, .catalog = catalog}};
+    // The first stream reaches the old URL; meanwhile a reload moves `alt`, and the old URL
+    // answers 401.
+    net.on_stream = [&] {
+        hub.reconfigure({config::Provider{
+                            .name = "alt", .profile = "", .url = std::string{kBase}, .key = "!k"}},
+                        {});
+    };
+    REQUIRE(ask(hub, "alt/z-ai/glm-5.3").has_value());
+    REQUIRE(net.streamed.size() == 2);
+    CHECK(net.streamed[0].starts_with(kOld));
+    CHECK(net.streamed[1].starts_with(kBase)); // before: the retired endpoint, a second time
+}
+
+namespace {
+
+// Runs a hook at the next notice: the one place a reload says something before it is done.
+struct OnNotice final : agent::Observer {
+    std::function<void()> hook;
+
+    void on_notice(std::string_view /*text*/) override {
+        if (auto run_it = std::exchange(hook, nullptr)) {
+            run_it();
+        }
+    }
+};
+
+} // namespace
+
+TEST_CASE("hub: a request while a reload publishes has the chain both configs name",
+          "[app][provider][failover]") {
+    FailoverRig r;
+    OnNotice told;
+    const std::vector<config::Provider> both{
+        config::Provider{
+            .name = "dead", .profile = "", .url = std::string{kDead}, .key = "literal-key"},
+        config::Provider{
+            .name = "openrouter", .profile = "", .url = std::string{kBase}, .key = "k2"}};
+    app::ModelHub hub{both,
+                      r.keys,
+                      app::HubDeps{.transport = r.net,
+                                   .cache = r.kv,
+                                   .clock = r.clock,
+                                   .gauge = r.gauge,
+                                   .catalog = r.catalog,
+                                   .observer = &told,
+                                   .fallbacks = kChain}};
+    REQUIRE(ask(hub, "dead/z-ai/glm-5.3").has_value()); // the fallback answers
+    // The new config keeps the row, after one that does not fit: its notice comes mid-reload.
+    std::optional<std::expected<provider::Message, provider::Error>> during;
+    told.hook = [&] { during = ask(hub, "dead/z-ai/glm-5.3"); };
+    hub.reconfigure(both, {{.ref = "nope/x", .then = {"openrouter/z-ai/glm-5.3"}}, kChain[0]});
+    REQUIRE(during.has_value());
+    CHECK((during.has_value() &&
+           during->has_value())); // before: fallbacks cleared until the rows were set again
+    CHECK(hub.chain("dead/z-ai/glm-5.3").size() == 2);
+}
+
+TEST_CASE("hub: a probe that fails while a reload moves the endpoint is tried at the new one",
+          "[app][provider]") {
+    FailoverRig r;
+    auto hub = r.hub({});
+    REQUIRE_FALSE(ask(hub, "dead/z-ai/glm-5.3").has_value()); // its list was asked for once
+    bool reloaded = false;
+    r.net.on_dead = [&] { // the next probe of the old URL, the request's only member
+        hub.reconfigure(
+            {config::Provider{.name = "dead", .profile = "", .url = std::string{kBase}, .key = "k"},
+             config::Provider{
+                 .name = "openrouter", .profile = "", .url = std::string{kBase}, .key = "k2"}},
+            {});
+        reloaded = true;
+    };
+    const auto reply = ask(hub, "dead/z-ai/glm-5.3");
+    REQUIRE(reloaded);
+    CHECK(reply.has_value()); // before: the old URL's probe error, though the new one answers
+}
+
+TEST_CASE("hub: a retry after a key renewal takes the chain the config has now",
+          "[app][provider][failover]") {
+    OpenRouter router;
+    constexpr std::string_view kAlt = "https://alt.example/api/v1";
+
+    // Streams to `alt` are refused (401); the router's refuse the first time, then answer.
+    struct Refusing final : provider::Transport {
+        OpenRouter& to;
+        std::vector<std::string> streamed;
+        std::function<void()> on_alt; // once, at the first stream to `alt`
+
+        explicit Refusing(OpenRouter& o) : to(o) {}
+
+        boost::asio::awaitable<std::expected<net::Response, net::Error>>
+        request(net::Request request) override {
+            co_return co_await to.request(std::move(request));
+        }
+
+        boost::asio::awaitable<std::expected<net::Response, net::Error>>
+        stream(net::Request request, std::function<bool(std::span<const char>)> on_chunk) override {
+            streamed.push_back(request.url);
+            if (request.url.contains("alt.example")) {
+                if (auto hook = std::exchange(on_alt, nullptr)) {
+                    hook();
+                }
+                co_return response(401, R"({"error":"key revoked"})");
+            }
+            co_return co_await to.stream(std::move(request), std::move(on_chunk));
+        }
+    } net{router};
+
+    router.script.push_back(response(401, R"({"error":"key expired"})"));
+
+    MemoryKv kv;
+    FakeClock clock;
+    provider::FuelGauge gauge;
+    provider::Catalog catalog{net, kv, clock};
+    int keys_given = 0;
+    config::KeyResolver keys{
+        [](std::string_view) -> std::optional<std::string> { return {}; },
+        [&keys_given](std::string_view) -> std::expected<std::string, config::Error> {
+            return std::format("key-{}", ++keys_given); // renewable
+        }};
+    const std::vector<config::Provider> both{
+        config::Provider{.name = "alt", .profile = "", .url = std::string{kAlt}, .key = "!a"},
+        config::Provider{
+            .name = "openrouter", .profile = "", .url = std::string{kBase}, .key = "!o"}};
+    app::ModelHub hub{both,
+                      keys,
+                      app::HubDeps{.transport = net,
+                                   .cache = kv,
+                                   .clock = clock,
+                                   .gauge = gauge,
+                                   .catalog = catalog,
+                                   .fallbacks = {{.ref = "alt/z-ai/glm-5.3",
+                                                  .then = {"openrouter/z-ai/glm-5.3"}}}}};
+    // alt refuses; while it does, a reload drops the fallback (both entries stay). The fallback,
+    // already asked, refuses too; its key is renewed.
+    net.on_alt = [&] { hub.reconfigure(both, {}); };
+    const auto reply = ask(hub, "alt/z-ai/glm-5.3");
+    CHECK_FALSE(reply.has_value()); // alt alone, as the config says now
+    // The fallback's 401 renewed its key (two keys read at start, the third is the renewal)...
+    CHECK(keys_given == 3);
+    // ...and the retry went to alt, the chain the config has now, not to the dropped fallback
+    // a second time. Before: alt, openrouter, openrouter (and the fallback answered).
+    REQUIRE(net.streamed.size() == 3);
+    CHECK(net.streamed[0].starts_with(kAlt));
+    CHECK(net.streamed[1].starts_with(kBase));
+    CHECK(net.streamed[2].starts_with(kAlt));
+}
+
+TEST_CASE("hub: a renewed key reaches every dialect of the provider", "[app][provider]") {
+    Rig r;
+    r.key = "!token";
+    auto hub = r.hub(false);
+    REQUIRE(ask(hub, "openrouter/z-ai/glm-5.3").has_value());          // its Chat connection
+    REQUIRE(ask(hub, "openrouter/anthropic/claude-test").has_value()); // its Anthropic one
+    r.printed = "token-2";
+    r.net.script.emplace_back(response(401, "expired"));
+    REQUIRE(ask(hub, "openrouter/z-ai/glm-5.3").has_value()); // renewed on Chat
+    REQUIRE(r.renewed == 1);
+    const auto sent = r.net.requests.size();
+    REQUIRE(ask(hub, "openrouter/anthropic/claude-test").has_value());
+    REQUIRE(r.net.requests.size() == sent + 1); // one try: no 401 of its own
+    CHECK(std::ranges::any_of(r.net.requests.back().headers,
+                              [](const auto& h) { return h.value.contains("token-2"); }));
+    CHECK(r.renewed == 1); // before: Anthropic still sent token-1
 }
 
 TEST_CASE("failover: a host that never answered hands the call to the next ref, and says so",
@@ -980,14 +1251,10 @@ TEST_CASE("failover: the words resolve to a chain that changes nothing until it 
           "[app][provider][failover]") {
     FailoverRig r;
     auto hub = r.hub({});
-    const std::vector<config::Provider> providers{
-        {.name = "dead", .profile = "", .url = std::string{kDead}, .key = "literal-key"},
-        {.name = "openrouter", .profile = "", .url = std::string{kBase}, .key = "k2"}};
     app::LiveScrubber scrubber;
     boost::asio::io_context io;
     boost::asio::thread_pool blocking{1};
-    app::Models models{app::ModelsDeps{.providers = providers,
-                                       .hub = hub,
+    app::Models models{app::ModelsDeps{.hub = hub,
                                        .catalog = r.catalog,
                                        .scrubber = scrubber,
                                        .io = io,

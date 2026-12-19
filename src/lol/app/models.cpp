@@ -40,7 +40,7 @@ void CatalogResolver::use(std::vector<config::CatalogProvider> catalog, std::str
 std::expected<std::string, std::string> CatalogResolver::resolve(std::string_view ref) const {
     const auto split = split_ref(ref);
     if (split &&
-        std::ranges::any_of(providers_, [&](const auto& p) { return p.name == split->provider; })) {
+        std::ranges::contains(*hub_.providers(), split->provider, &config::Provider::name)) {
         return std::string{ref};
     }
     const std::scoped_lock lock(mutex_);
@@ -56,9 +56,8 @@ std::string Models::provider_of(std::string_view text) const {
         return {}; // a model and its fallbacks: no one provider
     }
     const auto ref = split_ref(text);
-    const bool known = ref && std::ranges::any_of(providers_, [&](const auto& p) {
-                           return p.name == ref->provider;
-                       });
+    const bool known =
+        ref && std::ranges::contains(*hub_.providers(), ref->provider, &config::Provider::name);
     return known ? ref->provider : std::string{};
 }
 
@@ -68,7 +67,8 @@ ModelListing Models::list_once(std::string_view only) {
     using Listing = std::expected<std::vector<provider::ModelInfo>, provider::Error>;
     std::vector<std::future<Listing>> pending;
     std::vector<config::Provider> asked;
-    for (const auto& p : providers_) {
+    const auto configured = hub_.providers();
+    for (const auto& p : *configured) {
         if (only.empty() || p.name == only) {
             asked.push_back(p);
         }
@@ -125,7 +125,8 @@ ModelListing Models::list(std::string_view only, std::span<const std::string> wa
         return std::ranges::find(l.providers, name, &config::CatalogProvider::name);
     };
     std::vector<config::CatalogProvider> merged; // in configured order: the selection order
-    for (const auto& p : providers_) {
+    const auto configured = hub_.providers();
+    for (const auto& p : *configured) {
         if (const auto now = from(fresh, p.name); now != fresh.providers.end()) {
             merged.push_back(std::move(*now));
         } else if (const auto old = from(listing, p.name); old != listing.providers.end()) {
@@ -163,8 +164,9 @@ std::expected<void, Error> Models::check_price(const std::string& model) {
 
 std::string Models::profile_in_use() const {
     const auto name = provider_of(main_model_());
-    const auto p = std::ranges::find_if(providers_, [&](const auto& c) { return c.name == name; });
-    return p == providers_.end() ? std::string{} : p->profile;
+    const auto configured = hub_.providers();
+    const auto p = std::ranges::find(*configured, name, &config::Provider::name);
+    return p == configured->end() ? std::string{} : p->profile;
 }
 
 // The refs in the `model` of `task` and `set_models` that are not full ones.

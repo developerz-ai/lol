@@ -511,6 +511,9 @@ std::expected<void, Error> Session::open_config() {
     if (!path) {
         return std::unexpected(setup_error(path.error().message, path.error().fix));
     }
+    config_path_ = *path;
+    // Taken before the read: an edit made while lol starts is seen at the first run.
+    config_watch_ = tools::FileWatch({{.path = config_path_}});
     if (fs::exists(*path)) {
         auto loaded = config::load(*path);
         if (!loaded) {
@@ -672,8 +675,7 @@ std::expected<void, Error> Session::open_net() {
                 .fallbacks = config_.fallbacks});
     refresher_ = std::make_unique<ListRefresher>(io_.get_executor());
     models_ =
-        std::make_unique<Models>(ModelsDeps{.providers = providers_,
-                                            .hub = *hub_,
+        std::make_unique<Models>(ModelsDeps{.hub = *hub_,
                                             .catalog = *catalog_,
                                             .scrubber = scrubber_,
                                             .io = io_,
@@ -770,8 +772,7 @@ std::expected<void, Error> Session::choose_models() {
     return {};
 }
 
-std::expected<void, Error> Session::open_tools() {
-    web_http_ = std::make_unique<NetWebHttp>(*http_client_);
+std::expected<std::unique_ptr<tools::web::SearchBackend>, std::string> Session::make_search() {
     tools::web::SearchConfig search{};
     if (config_.search) {
         if (!config_.search->url.empty()) {
@@ -782,7 +783,12 @@ std::expected<void, Error> Session::open_tools() {
             search.key = search_key_;
         }
     }
-    auto backend = tools::web::make_search_backend(search, *web_http_);
+    return tools::web::make_search_backend(search, *web_http_);
+}
+
+std::expected<void, Error> Session::open_tools() {
+    web_http_ = std::make_unique<NetWebHttp>(*http_client_);
+    auto backend = make_search();
     if (!backend) {
         return std::unexpected(setup_error(std::format("[search]: {}", backend.error())));
     }
@@ -819,6 +825,13 @@ std::expected<void, Error> Session::open_tools() {
     log::info("forge tools {}", forge ? "on" : "off");
     const auto mcp_files =
         tools::mcp::default_files(repo_root_.empty() ? cwd_ : repo_root_, home_dir());
+    std::vector<tools::Watched> mcp_watched;
+    mcp_watched.reserve(mcp_files.size());
+    for (const auto& file : mcp_files) {
+        mcp_watched.push_back({.path = file});
+    }
+    // Before the read: an edit meanwhile is reconciled at main's first step.
+    mcp_watch_ = std::make_unique<tools::FileWatch>(std::move(mcp_watched));
     auto mcp_config = tools::mcp::load(mcp_files, tools::mcp::process_env());
     for (const auto& problem : mcp_config.errors) {
         log::warn("mcp: {}", problem);
@@ -832,8 +845,6 @@ std::expected<void, Error> Session::open_tools() {
     mcp_ = std::make_unique<tools::mcp::Manager>(
         io_.get_executor(), std::move(mcp_options), nullptr, web_http_.get());
     mcp_->start(std::move(mcp_config.servers)); // dials nothing: the first mcp call does
-    mcp_watch_ = std::make_unique<tools::mcp::ConfigWatch>(mcp_files);
-    (void)mcp_watch_->changed(); // the first look is the baseline
 
     // Main and workers get every tool; explore and review agents the reading ones only.
     for (const auto tier : {tools::Tier::main, tools::Tier::read_only}) {
@@ -854,9 +865,16 @@ std::expected<void, Error> Session::open_tools() {
                 .scratch_dir = scratch_dir_,
                 .session_id = {},
                 // Its bytes are paid on every step, so only with a server to use it on.
-                .offered = [this](std::string_view name) {
-                    return name != "mcp" || !mcp_->servers().empty();
-                }});
+                .offered =
+                    [this](std::string_view name) {
+                        return name != "mcp" || !mcp_->servers().empty();
+                    },
+                .at_step =
+                    [this](std::string_view agent) {
+                        if (agent == "main") {
+                            at_main_step();
+                        }
+                    }});
     }
     // A server that comes up is news to main at its next step. The reminders, not the session:
     // the manager may call after the session has begun to go.
@@ -1044,8 +1062,7 @@ void Session::open_staff() {
             staff_board_->keep_all_on_main();
         }
     }
-    auto_staff_ = std::make_unique<AutoStaff>(AutoStaffDeps{.providers = providers_,
-                                                            .hub = *hub_,
+    auto_staff_ = std::make_unique<AutoStaff>(AutoStaffDeps{.hub = *hub_,
                                                             .transport = *transport_,
                                                             .cache = *kv_cache_,
                                                             .clock = clock_,
@@ -1082,20 +1099,22 @@ std::expected<void, Error> Session::open_agent(agent::Observer* ui) {
     if (ui != nullptr) {
         fanout_.add(*ui);
     }
-    const auto roots = agent::imports::find_roots(cwd_, home_dir());
-    project_ =
-        std::make_unique<agent::ProjectContext>(agent::ProjectContext::discover(roots, library_));
+    roots_ = agent::imports::find_roots(cwd_, home_dir());
+    // Stamp, then read: an edit while discovery reads is seen at the next look.
+    roles_watch_ = tools::FileWatch(agent::imports::role_paths(roots_));
+    live_ = std::make_unique<agent::LiveProject>(roots_, library_);
+    const auto project = live_->now();
     const auto reader_md = library_.get("prompts/web.md");
     if (!reader_md) {
         return std::unexpected(setup_error("prompts/web.md is not embedded"));
     }
     open_staff();
-    skills_ = std::make_unique<SkillIndex>(project_->skills, library_);
+    skills_ = std::make_unique<SkillIndex>(project->skills, library_);
     page_reader_ = std::make_unique<PageReader>(
         *staffed_, [this] { return staff_board_->model_for("explore"); }, std::string{*reader_md});
     tool_services_->skills = skills_.get();
     tool_services_->summarizer = page_reader_.get();
-    for (const auto& file : project_->instructions.always()) {
+    for (const auto& file : project->instructions.always()) {
         std::ranges::move(gate_commands(file.body),
                           std::back_inserter(tool_services_->bash.gate_commands));
     }
@@ -1144,6 +1163,7 @@ std::expected<void, Error> Session::open_agent(agent::Observer* ui) {
     compactors_.push_back(std::move(crew->compactor));
     judge_ = std::move(crew->judge);
     system_ = std::move(crew->system);
+    env_ = std::move(crew->env);
     const auto subagent_md = library_.get("prompts/subagent.md");
     if (!subagent_md) {
         return std::unexpected(setup_error("prompts/subagent.md is not embedded"));
@@ -1162,7 +1182,7 @@ std::expected<void, Error> Session::open_agent(agent::Observer* ui) {
                         .ownership = *ownership_,
                         .staff = *staff_board_,
                         .resolver = models_->resolver(),
-                        .roles = project_->roles,
+                        .roles = project->roles,
                         .cwd = cwd_,
                         .scratch_dir = scratch_dir_,
                         .commands = &commands_,
@@ -1171,15 +1191,25 @@ std::expected<void, Error> Session::open_agent(agent::Observer* ui) {
                         .worktrees = worktrees_.get(),
                         .ledger = &facts_->ledger(),
                         .blocking = blocking_.get_executor()},
-        agent::HiveSetup{.width = launch_.run.width ? static_cast<std::size_t>(*launch_.run.width)
-                                                    : agent::kDefaultWidth,
-                         .brief_template = std::string{*subagent_md},
-                         .plan_brief = std::string{*plan_md},
-                         .max_tokens = 32000,
-                         .window = 128'000,
-                         .compact = autocompact_,
-                         .instructions = project_->instructions,
-                         .session = std::to_string(session_id_)});
+        agent::HiveSetup{
+            .width = launch_.run.width ? static_cast<std::size_t>(*launch_.run.width)
+                                       : agent::kDefaultWidth,
+            .brief_template = std::string{*subagent_md},
+            .plan_brief = std::string{*plan_md},
+            .max_tokens = 32000,
+            .window = 128'000,
+            .compact = autocompact_,
+            .instructions = project->instructions,
+            .session = std::to_string(session_id_),
+            // A role file changed since the last spawn: the next one reads it.
+            .fresh_roles = [this]() -> std::optional<agent::imports::RoleCatalog> {
+                const std::scoped_lock lock(roles_mutex_);
+                if (roles_watch_.changed().empty()) {
+                    return std::nullopt;
+                }
+                return agent::imports::discover_roles(roots_);
+            },
+            .scrub = [this](std::string_view text) { return scrubber_->scrub(text); }});
     // A merge of the run's PRs: the worktrees stacked on it move onto its base. The hand-over and
     // status.yml read the ledger on main's strand.
     facts_->ledger().set_on_merged(
@@ -1199,12 +1229,9 @@ std::expected<Session::Crew, Error> Session::crew_for(const agent::Staff& staff,
                    : block_on(agent::probe_environment(*shell_, cwd_, {}, {}));
     env.model = staff.main;
     env.staff = std::move(brief);
-    const auto scratch_rel =
-        scratch_dir_.lexically_relative(repo_root_.empty() ? cwd_ : repo_root_);
-    auto system = agent::system_prompt(library_, env, *project_, scratch_rel.string());
+    auto system = system_for(*project(), env);
     if (!system) {
-        return std::unexpected(
-            setup_error(std::format("system prompt: {}", system.error().message)));
+        return std::unexpected(std::move(system.error()));
     }
 
     auto prompt_of = [&](std::string_view path) -> std::expected<std::string, Error> {
@@ -1228,18 +1255,176 @@ std::expected<Session::Crew, Error> Session::crew_for(const agent::Staff& staff,
         [this](std::string_view text) { return scrubber_->scrub(text); });
     auto compactor = std::make_unique<agent::Compactor>(
         *staffed_, [this] { return staff_board_->compact_now(); }, std::move(*compact_md));
-    return Crew{
-        // It names the directory, its files and the branch, and goes to every provider in use: a
-        // key of one, in such a name, is not for the others.
-        .system = scrubber_->scrub(*system),
-        .judge = std::move(judge),
-        .compactor = std::move(compactor)};
+    return Crew{.system = std::move(*system),
+                .env = std::move(env),
+                .judge = std::move(judge),
+                .compactor = std::move(compactor)};
+}
+
+std::expected<std::string, Error> Session::system_for(const agent::ProjectContext& project,
+                                                      const agent::Environment& env) const {
+    const auto scratch_rel =
+        scratch_dir_.lexically_relative(repo_root_.empty() ? cwd_ : repo_root_);
+    auto system = agent::system_prompt(library_, env, project, scratch_rel.string());
+    if (!system) {
+        return std::unexpected(
+            setup_error(std::format("system prompt: {}", system.error().message)));
+    }
+    // It names the directory, its files and the branch, and goes to every provider in use: a key
+    // of one, in such a name, is not for the others.
+    return scrubber_->scrub(*system);
+}
+
+std::shared_ptr<const agent::ProjectContext> Session::project() {
+    return live_->now();
+}
+
+void Session::reload_at_run_start() {
+    // Stamp, then read: the instruction files are stamped before discovery may read them again,
+    // so an edit during that read is a reminder at main's first step.
+    {
+        const auto before = project();
+        const std::scoped_lock lock(step_mutex_);
+        edits_ = agent::imports::InstructionEdits(roots_, before->instructions);
+    }
+    // The config first: a key it adds is masked in everything rendered from here on, the system
+    // prompt and the instruction reminders too.
+    const bool new_keys = reload_config();
+    reload_project(new_keys);
+    if (tool_settings_due_ && hive_->running() == 0) {
+        apply_tool_settings();
+    }
+    const auto now = project();
+    const std::scoped_lock lock(step_mutex_);
+    // What the new discovery imports, exactly: a file it adds has no baseline (reminded), one it
+    // dropped is no instruction any more (never reminded).
+    edits_.use(now->instructions);
+}
+
+void Session::reload_project(bool new_keys) {
+    auto next = live_->reload();
+    if (next) {
+        skills_->use(next->skills);
+        hive_->use(next->instructions); // the subagents spawned from here on
+        tool_settings_due_ = true;      // the gate commands in them
+    } else if (new_keys) {
+        next = project(); // the same files, a key in them now known
+    } else {
+        return; // nothing to read: the system prompt stays byte for byte, its cache warm
+    }
+    auto system = system_for(*next, env_);
+    if (!system) {
+        log::warn("{}: the system prompt in use stays", system.error().message);
+        return;
+    }
+    // Only bytes that differ cost a cold prefix: a touched file that says the same costs nothing.
+    if (*system != system_) {
+        system_ = std::move(*system);
+        log::info("project files changed: the system prompt is built again");
+    }
+}
+
+bool Session::reload_config() {
+    if (config_watch_.changed().empty()) {
+        return false;
+    }
+    // Said once per edit: the watch reports the next one only.
+    const auto kept = [this](const std::string& why) {
+        log::warn("config: {}", why);
+        fanout_.on_notice(std::format("{}: lol goes on with the config it read before", why));
+    };
+    config::Config loaded;
+    std::error_code ec;
+    const bool there = fs::exists(config_path_, ec);
+    if (ec) { // a parent lost its search permission: not the same as no file
+        kept(std::format("{}: {}", config_path_.string(), ec.message()));
+        return false;
+    }
+    if (there) {
+        auto read = config::load(config_path_);
+        if (!read) {
+            kept(read.error().message);
+            return false;
+        }
+        loaded = std::move(*read);
+    }
+    auto providers = config::all_providers(loaded, config::process_env());
+    if (providers.empty()) {
+        kept(std::format("{} leaves no provider", config_path_.string()));
+        return false;
+    }
+    std::string search_key;
+    if (loaded.search && loaded.search->url.empty() && !loaded.search->brave.empty()) {
+        auto key = keys_->resolve(loaded.search->brave);
+        if (!key) {
+            kept(std::format("[search] brave key: {}", key.error().message));
+            return false;
+        }
+        search_key = std::move(*key);
+    }
+    for (const auto& p : providers) {
+        if (auto key = keys_->resolve(p.key); !key) {
+            log::warn("provider {}: {}", p.name, key.error().message);
+        }
+    }
+    // The resolver keeps every key it ever resolved: an old one stays scrubbed with the new.
+    learn_keys();
+    hub_->reconfigure(providers, loaded.fallbacks);
+    providers_ = std::move(providers);
+    config_ = std::move(loaded);
+    search_key_ = std::move(search_key);
+    tool_settings_due_ = true;
+    log::info("config read again: {} providers", providers_.size());
+    const auto main = split_ref(model());
+    if (main && !std::ranges::contains(providers_, main->provider, &config::Provider::name)) {
+        fanout_.on_notice(
+            std::format("{} is no longer configured: /model picks another", main->provider));
+    }
+    return true;
+}
+
+void Session::apply_tool_settings() {
+    tool_settings_due_ = false;
+    const auto now = project();
+    std::vector<std::string> gates;
+    for (const auto& file : now->instructions.always()) {
+        std::ranges::move(gate_commands(file.body), std::back_inserter(gates));
+    }
+    tool_services_->bash.gate_commands = std::move(gates);
+    // A name once kept from children stays kept: a key the session used is never handed on.
+    auto& secret = tool_services_->secret_env;
+    for (auto& name : secret_env_names(providers_, config_.search)) {
+        if (!std::ranges::contains(secret, name)) {
+            secret.push_back(std::move(name));
+        }
+    }
+    auto backend = make_search();
+    if (!backend) {
+        log::warn("[search]: {}", backend.error());
+        fanout_.on_notice(std::format("[search]: {}: web search stays as it was", backend.error()));
+        return;
+    }
+    search_ = std::move(*backend);
+    tool_services_->search = search_.get();
+}
+
+void Session::at_main_step() {
+    const std::scoped_lock lock(step_mutex_);
+    // A server added, changed or removed (contracts § 9: each turn boundary).
+    if (mcp_->reload_if_changed(*mcp_watch_, tools::mcp::process_env())) {
+        log::info("mcp: configuration reloaded");
+    }
+    const auto reminders = main_tools_.toolbox->reminders("main");
+    for (const auto& text : edits_.reminders()) {
+        reminders->push(scrubber_->scrub(text));
+    }
 }
 
 void Session::install(Crew crew, agent::Staff staff) {
     compactors_.push_back(std::move(crew.compactor));
     judge_ = std::move(crew.judge);
     system_ = std::move(crew.system);
+    env_ = std::move(crew.env);
     hive_->use(*compactors_.back());
     {
         const std::scoped_lock lock(agent_mutex_);
@@ -1428,9 +1613,10 @@ std::optional<std::int64_t> Session::compact_at() const {
                                     agent::reply_room(limits, spec.max_tokens));
 }
 
-std::vector<std::string> Session::command_names() const {
+std::vector<std::string> Session::command_names() {
+    const auto now = project();
     auto names = skills_->names();
-    for (const auto& command : project_->commands.commands) {
+    for (const auto& command : now->commands.commands) {
         names.push_back(command.name);
     }
     std::ranges::sort(names);
@@ -1441,7 +1627,8 @@ std::vector<std::string> Session::command_names() const {
 
 bool Session::has_instructions() const {
     const auto root = (repo_root_.empty() ? cwd_ : repo_root_).string() + "/";
-    return std::ranges::any_of(project_->instructions.always(),
+    const auto now = live_->now();
+    return std::ranges::any_of(now->instructions.always(),
                                [&](const auto& file) { return file.path.starts_with(root); });
 }
 
@@ -1799,14 +1986,19 @@ std::optional<Outcome> Session::refuse_run() {
 }
 
 Outcome Session::run_line(const std::string& line) {
-    return run_input(line, agent::parse_input(line, project_->commands, skills_.get()));
+    const auto now = project(); // a command file added since the last line is one
+    return run_input(line, agent::parse_input(line, now->commands, skills_.get()), now->commands);
 }
 
 Outcome Session::run_text(const std::string& text) {
-    return run_input(text, {.kind = agent::Invocation::Kind::goal, .name = {}, .args = text});
+    const auto now = project();
+    return run_input(
+        text, {.kind = agent::Invocation::Kind::goal, .name = {}, .args = text}, now->commands);
 }
 
-Outcome Session::run_input(const std::string& line, const agent::Invocation& invocation) {
+Outcome Session::run_input(const std::string& line,
+                           const agent::Invocation& invocation,
+                           const agent::imports::CommandCatalog& commands) {
     title_session(line);
     if (auto refused = refuse_run()) {
         return std::move(*refused);
@@ -1826,7 +2018,7 @@ Outcome Session::run_input(const std::string& line, const agent::Invocation& inv
     }
     auto prepared = block_on(agent::prepare(invocation,
                                             library_,
-                                            project_->commands,
+                                            commands,
                                             *shell_,
                                             root,
                                             scratch_dir_.lexically_relative(root).string(),
@@ -1932,6 +2124,7 @@ evidence_start(RecordGate& record, const agent::EvidenceCollector::Start& starte
 } // namespace
 
 Outcome Session::run(Work work) {
+    reload_at_run_start();
     const auto before_run = unfinished();
     catalog_->begin_run();
     staff_board_->begin_run();
@@ -1941,10 +2134,6 @@ Outcome Session::run(Work work) {
         if (catalog_->stale(p.name)) {
             refresh_list(p.name);
         }
-    }
-    // A server added, changed or removed since the last run (contracts § 9 Live, no restart).
-    if (mcp_->reload_if_changed(*mcp_watch_, tools::mcp::process_env())) {
-        log::info("mcp: configuration reloaded");
     }
     agent::Goal goal(work.run.goal);
     goal.set_done_when(work.run.done_when);
@@ -2061,7 +2250,7 @@ Outcome Session::run(Work work) {
     spec.models = {model};
     spec.session = std::to_string(session_id_); // the cache key: `<session>:<agent>`
     spec.system = system_;
-    spec.instructions = project_->instructions;
+    spec.instructions = project()->instructions;
     spec.compact = autocompact_;
     spec.waits_for_commands = !judged;
     // cli parses --max-turns as an int, so the narrowing below never changes the value.

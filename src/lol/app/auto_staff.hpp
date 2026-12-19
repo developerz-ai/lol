@@ -25,8 +25,7 @@ namespace lol::app {
 }
 
 struct AutoStaffDeps {
-    const std::vector<config::Provider>& providers;
-    ModelHub& hub;
+    ModelHub& hub; // its providers are the configured ones
     provider::Transport& transport;
     provider::KvCache& cache;
     const provider::Clock& clock;

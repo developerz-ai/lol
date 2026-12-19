@@ -1,6 +1,7 @@
 #pragma once
 
 #include "lol/prompt/library.hpp"
+#include "lol/tools/watch.hpp"
 
 #include <cstdint>
 #include <filesystem>
@@ -31,7 +32,8 @@ inline constexpr std::size_t kMaxInlineFile = std::size_t{512} * 1024;
 struct Instruction {
     std::string path; // absolute; shown to the model so it can say which rule it followed
     std::string ecosystem;
-    std::string body; // after paragraph dedup
+    std::string body;             // after paragraph dedup
+    std::filesystem::path root{}; // the tree discovery accepted it under: the repo, or home
 };
 
 struct Listed {
@@ -60,6 +62,14 @@ public:
 
     [[nodiscard]] std::span<const ScopedRule> scoped() const { return scoped_; }
 
+    // Files a config names as instructions (aider's `read:`, opencode's literal entries), there
+    // or not: one that appears later is a change.
+    [[nodiscard]] std::span<const std::filesystem::path> declared() const { return declared_; }
+
+    // The dirs a config's globs (opencode's `guides/*.md`) search, to their depth: a first match
+    // that appears later changes one of them.
+    [[nodiscard]] std::span<const tools::Watched> glob_roots() const { return glob_roots_; }
+
     // `<instructions path="…">…</instructions>` blocks, then the listed files.
     [[nodiscard]] std::string render() const;
 
@@ -85,9 +95,49 @@ private:
     std::vector<Listed> listed_;
     std::vector<ScopedRule> scoped_;
     std::vector<bool> scoped_shown_;
+    std::vector<std::filesystem::path> declared_;
+    std::vector<tools::Watched> glob_roots_;
     std::set<std::filesystem::path> scanned_dirs_;
     std::set<std::filesystem::path> seen_paths_; // canonical paths already loaded
     std::set<std::uint64_t> seen_paragraphs_;
+};
+
+// What each discovery reads, for a tools::FileWatch (08 § When a change takes effect): the files
+// and dirs of the tables in imports.cpp, under the roots, whether they exist yet or not. A dir's
+// depth is the depth discovery reads it to.
+[[nodiscard]] std::vector<tools::Watched> instruction_paths(const Roots& roots,
+                                                            const InstructionSet& set);
+// The instruction files alone, never a config that names some (opencode.json, .aider.conf.yml):
+// the only ones whose text goes to the model as an edit reminder. The files a config imports are
+// instructions too (their text is in the prompt): `set`'s loaded and declared files are in it.
+[[nodiscard]] std::vector<tools::Watched> instruction_files(const Roots& roots,
+                                                            const InstructionSet& set);
+[[nodiscard]] std::vector<tools::Watched> command_paths(const Roots& roots);
+[[nodiscard]] std::vector<tools::Watched> role_paths(const Roots& roots);
+[[nodiscard]] std::vector<tools::Watched> skill_paths(const Roots& roots);
+
+// The instruction files as a run found them, and their edits while it runs: each edit reaches the
+// model as a reminder, while the system prompt keeps the text the run began with (the cached
+// prefix) until the next run.
+class InstructionEdits {
+public:
+    InstructionEdits() = default;
+
+    InstructionEdits(const Roots& roots, const InstructionSet& set)
+        : roots_(roots), watch_(instruction_files(roots, set)) {}
+
+    // One reminder per path that changed since the last call: a file's new text (over the 32 KB
+    // budget: its size, to read), or that it is gone.
+    [[nodiscard]] std::vector<std::string> reminders();
+
+    // Stamp, then read: the files of a discovery after the stamps, exactly. One it kept keeps its
+    // stamp; one it added has no baseline, so it is reminded at the next look; one it dropped (a
+    // file a config no longer imports) is never reminded.
+    void use(const InstructionSet& set) { watch_.set(instruction_files(roots_, set)); }
+
+private:
+    Roots roots_;
+    tools::FileWatch watch_;
 };
 
 struct CommandDef {

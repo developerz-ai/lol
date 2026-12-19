@@ -5,7 +5,6 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <map>
-#include <thread>
 
 using namespace lol::tools::mcp;
 
@@ -155,20 +154,4 @@ TEST_CASE("mcp config: an argument and an env key with the same text hash differ
     env.args.clear();
     env.env = {{"MODE", "prod"}};
     CHECK(config_hash(arg) != config_hash(env));
-}
-
-TEST_CASE("mcp config: ConfigWatch sees create, edit and delete", "[tools][mcp]") {
-    const lol::test::TempDir dir;
-    const auto f = dir / ".mcp.json";
-    ConfigWatch w({f});
-    CHECK(w.changed()); // the first call always reports
-    CHECK_FALSE(w.changed());
-    put(dir, ".mcp.json", R"({"mcpServers": {}})");
-    CHECK(w.changed());
-    CHECK_FALSE(w.changed());
-    std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    put(dir, ".mcp.json", R"({"mcpServers": {"a": {"command": "x"}}})");
-    CHECK(w.changed());
-    std::filesystem::remove(f);
-    CHECK(w.changed());
 }

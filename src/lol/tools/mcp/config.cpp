@@ -3,8 +3,6 @@
 #include "lol/tools/fs.hpp"
 #include "lol/tools/state.hpp"
 
-#include <sys/stat.h>
-
 #include <boost/json/error.hpp>
 #include <boost/json/parser.hpp>
 #include <boost/json/value.hpp>
@@ -294,30 +292,6 @@ std::string fingerprint(const ServerConfig& c) {
     }
     mix(acc, c.skip_reason);
     return std::format("{:016x}", hash_bytes(acc));
-}
-
-ConfigWatch::ConfigWatch(std::vector<std::filesystem::path> files)
-    : files_(std::move(files)), stamps_(files_.size()) {
-}
-
-bool ConfigWatch::changed() {
-    bool any = std::exchange(first_, false);
-    for (std::size_t i = 0; i < files_.size(); ++i) {
-        Stamp now;
-        struct stat st{};
-        if (::stat(files_[i].c_str(), &st) == 0) {
-            now = Stamp{.exists = true,
-                        .mtime_ns = (static_cast<std::int64_t>(st.st_mtim.tv_sec) * 1'000'000'000) +
-                                    st.st_mtim.tv_nsec,
-                        .size = static_cast<std::uintmax_t>(st.st_size),
-                        .inode = static_cast<std::uint64_t>(st.st_ino)};
-        }
-        if (now != stamps_[i]) {
-            stamps_[i] = now;
-            any = true;
-        }
-    }
-    return any;
 }
 
 } // namespace lol::tools::mcp
