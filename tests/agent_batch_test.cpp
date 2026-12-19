@@ -418,19 +418,17 @@ TEST_CASE("batch: Esc during a batch still answers it once", "[agent][loop]") {
     std::vector<Message> history;
     EscGate gate;
     auto end = run_async([&](auto ex) {
-        return [](auto ex2,
-                  Rig& r,
-                  std::vector<Message>& h,
-                  EscGate& gate) -> asio::awaitable<TurnEnd> {
-            Agent agent(ex2, Rig::spec(), r.services());
-            // Esc once the batch's first command runs, not after a fixed time: under load
-            // a 20 ms timer fired before the batch started, and the run had nothing to answer.
-            asio::co_spawn(ex2, esc_once_a_tool_runs(r, agent, gate), asio::detached);
-            auto e = co_await agent.run("run");
-            gate.run_over = true;
-            h = agent.history();
-            co_return e;
-        }(ex, rig, history, gate);
+        return
+            [](auto ex2, Rig& r, std::vector<Message>& h, EscGate& g) -> asio::awaitable<TurnEnd> {
+                Agent agent(ex2, Rig::spec(), r.services());
+                // Esc once the batch's first command runs, not after a fixed time: under load
+                // a 20 ms timer fired before the batch started, and the run had nothing to answer.
+                asio::co_spawn(ex2, esc_once_a_tool_runs(r, agent, g), asio::detached);
+                auto e = co_await agent.run("run");
+                g.run_over = true;
+                h = agent.history();
+                co_return e;
+            }(ex, rig, history, gate);
     });
     REQUIRE(gate.pressed); // a tool started, and the Esc came while the batch ran
     CHECK(end.status == TurnEnd::Status::cancelled);
