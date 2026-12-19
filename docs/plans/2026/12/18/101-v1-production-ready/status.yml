@@ -4,7 +4,7 @@ status: done
 created_by: claude (opus 5.5; audit by 6 fable explore agents)
 worked_by: "claude (opus 5.5): a coordinator and 10 agents in one checkout, one PR"
 owner: developerz-ai
-percent: 100 # of the work in scope: the paid runs were dropped by the owner
+percent: 99 # of the work in scope (the paid runs were dropped by the owner); the first improve run is deferred
 current_focus: "done: merged (#126, #128-#135), released as v1.0.0; the first scheduled improve run fires Mon 2026-12-21 06:00 UTC on developerz.ai"
 slices:
   - { file: 01-spec.md, status: done, percent: 100 }
@@ -20,7 +20,7 @@ slices:
   - { file: 12-pr-program-prompts.md, status: done, percent: 100 } # the paid A/B: dropped by the owner
   - { file: 13-tools-at-scale.md, status: done, percent: 100 }
   - { file: 14-long-run-ops.md, status: done, percent: 100 }
-  - { file: 16-devex-and-maintenance.md, status: done, percent: 100 } # CI timing measured (evidence); the first improve run is scheduled
+  - { file: 16-devex-and-maintenance.md, status: done, percent: 95 } # CI timing measured (evidence); its last done-when line, the first improve run merging green, waits for Mon 2026-12-21 (deferred)
   - { file: 15-evals-m7.md, status: dropped, percent: 50 } # harness, tasks and dry runs built; the paid runs dropped by the owner (2026-12-19)
   - { file: 17-release-v1.md, status: done, percent: 100 } # v1.0.0-rc.1, then v1.0.0
 evidence:
