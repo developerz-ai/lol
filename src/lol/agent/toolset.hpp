@@ -16,6 +16,7 @@ namespace lol::agent {
 struct LocalTool {
     provider::ToolDef def;
     bool parallel_safe = false;
+    bool own_bound = false; // Toolbox::own_bound
     std::function<boost::asio::awaitable<CallOutcome>(const provider::ToolCall&,
                                                       const CallContext&)>
         run;
@@ -37,6 +38,7 @@ public:
 
     [[nodiscard]] std::vector<provider::ToolDef> defs() const override;
     [[nodiscard]] bool parallel_safe(const provider::ToolCall& call) const override;
+    [[nodiscard]] bool own_bound(const provider::ToolCall& call) const override;
 
     void begin_turn(std::string_view agent) override { base_.begin_turn(agent); }
 

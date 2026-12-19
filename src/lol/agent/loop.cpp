@@ -633,13 +633,19 @@ Agent::run_calls(const std::vector<const provider::ToolCall*>& calls,
             ++i;
             continue;
         }
-        // A run of read-only calls goes out together, at most parallel_calls() at a time (their
-        // disk work shares the blocking pool); anything that writes runs alone, in order, so a read
-        // after a write sees it.
+        // A run of read-only calls goes out together, at most parallel_calls() of them at a time
+        // (their disk work shares the blocking pool), plus any number bounded on their own (a
+        // `task` waits on a model, and the hive holds it to its width); anything that writes runs
+        // alone, in order, so a read after a write sees it.
         auto j = i + 1;
         if (services_.tools.parallel_safe(*calls[i])) {
-            while (j < calls.size() && j - i < parallel_calls() &&
-                   services_.tools.parallel_safe(*calls[j]) && !stopped(j)) {
+            auto pooled = [&](std::size_t k) {
+                return services_.tools.own_bound(*calls[k]) ? std::size_t{0} : std::size_t{1};
+            };
+            auto in_pool = pooled(i);
+            while (j < calls.size() && services_.tools.parallel_safe(*calls[j]) && !stopped(j) &&
+                   in_pool + pooled(j) <= parallel_calls()) {
+                in_pool += pooled(j);
                 ++j;
             }
         }

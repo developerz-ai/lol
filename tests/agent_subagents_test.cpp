@@ -1,6 +1,7 @@
 #include "lol/agent/compact.hpp"
 #include "lol/agent/history.hpp"
 #include "lol/agent/subagents.hpp"
+#include "lol/tools/workers.hpp"
 
 #include "support/agent_fakes.hpp"
 #include <sys/stat.h>
@@ -10,13 +11,18 @@
 #include <boost/asio/experimental/parallel_group.hpp>
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/post.hpp>
+#include <boost/asio/redirect_error.hpp>
 #include <boost/asio/steady_timer.hpp>
+#include <boost/asio/strand.hpp>
 #include <boost/json/parse.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <exception>
+#include <format>
 #include <functional>
 #include <future>
 #include <memory>
@@ -76,6 +82,7 @@ struct Hive_ {
                      resolver,
                      [](const Staff&, bool) { return std::expected<void, std::string>{}; }};
     std::size_t width = kDefaultWidth;
+    Model* model = nullptr; // the members' model; null = provider
     Toolbox* read_only_tools = nullptr;
     std::function<std::optional<imports::RoleCatalog>()> fresh_roles;
 
@@ -94,7 +101,7 @@ struct Hive_ {
         setup.plan_brief = "PLAN WELL";
         setup.fresh_roles = fresh_roles;
         return Hive::create(ex,
-                            HiveDeps{provider,
+                            HiveDeps{model != nullptr ? *model : provider,
                                      tools,
                                      observer,
                                      shell,
@@ -135,6 +142,59 @@ task(const std::shared_ptr<Hive>& hive, boost::json::object args, std::string id
     co_return co_await tool.run(call(std::move(id), "task", std::move(args)),
                                 CallContext{"main", {}});
 }
+
+// The members' model, holding each stream until `n` are in at once: whether they run side by side
+// shows without a sleep. A stream that waited `patience` in vain goes on, so a cap fails the test
+// instead of hanging it. The count and the timers live on one strand of the run's context, which
+// must outlive it.
+class Rendezvous final : public Model {
+public:
+    Rendezvous(Model& inner,
+               std::size_t n,
+               std::chrono::seconds patience,
+               const asio::any_io_executor& ex)
+        : inner_(inner), n_(n), patience_(patience), strand_(asio::make_strand(ex)) {}
+
+    asio::awaitable<std::expected<lol::provider::Message, lol::provider::Error>>
+    stream(const lol::provider::Request& req, lol::provider::EventSink& sink) override {
+        co_await asio::co_spawn(strand_, arrive(), asio::use_awaitable);
+        auto reply = co_await inner_.stream(req, sink);
+        co_await asio::co_spawn(strand_, leave(), asio::use_awaitable);
+        co_return reply;
+    }
+
+    [[nodiscard]] std::size_t peak() const { return peak_.load(); }
+
+private:
+    asio::awaitable<void> arrive() {
+        peak_ = std::max(peak_.load(), ++in_);
+        if (in_ >= n_) {
+            for (auto* t : waiting_) {
+                t->cancel();
+            }
+            waiting_.clear();
+            co_return;
+        }
+        asio::steady_timer timer(strand_, patience_);
+        waiting_.push_back(&timer);
+        boost::system::error_code ec;
+        co_await timer.async_wait(asio::redirect_error(asio::use_awaitable, ec));
+        std::erase(waiting_, &timer); // gone already when the last one let it go
+    }
+
+    asio::awaitable<void> leave() {
+        --in_;
+        co_return;
+    }
+
+    Model& inner_;
+    std::size_t n_;
+    std::chrono::seconds patience_;
+    asio::strand<asio::any_io_executor> strand_;
+    std::size_t in_ = 0;                         // on the strand
+    std::vector<asio::steady_timer*> waiting_{}; // on the strand
+    std::atomic<std::size_t> peak_{0};
+};
 
 } // namespace
 
@@ -399,6 +459,62 @@ TEST_CASE("task: the width cap holds", "[agent][subagents][concurrency]") {
         4);
     CHECK(reports == 5);
     CHECK(peak.load() == 2);
+}
+
+TEST_CASE("task: one reply's tasks all stream at once, past the per-core cap on parallel reads",
+          "[agent][subagents][concurrency]") {
+    // Read-only calls of one step run at most one per core at once (the blocking pool's crews); a
+    // `task` waits on a model, not on the disk, and its bound is the hive's width. Two more tasks
+    // than that cap, in main's one reply: each member's model call holds until all are in.
+    const auto streams = lol::tools::crew_helpers() + 3;
+    Hive_ h;
+    h.width = streams;
+    h.provider.respond(
+        [](const auto& req) { return FakeProvider::Reply(say("read " + task_of(req))); });
+    FakeProvider main_model;
+    std::vector<lol::provider::ToolCall> tasks;
+    for (std::size_t i = 0; i < streams; ++i) {
+        tasks.push_back(call(std::format("t{}", i),
+                             "task",
+                             {{"role", "explore"}, {"prompt", std::format("TASK=part{}", i)}}));
+    }
+    main_model.push(calls(std::move(tasks)));
+    main_model.push(say("all read"));
+    const auto [status, peak] = run_async(
+        [&](auto ex) {
+            return [](auto ex2,
+                      Hive_& hv,
+                      FakeProvider& m,
+                      std::size_t n) -> asio::awaitable<std::pair<TurnEnd::Status, std::size_t>> {
+                Rendezvous gate(hv.provider, n, 10s, ex2);
+                hv.model = &gate;
+                auto hive = hv.make(ex2);
+                ToolSet tools(hv.tools, {hive->task_tool()});
+                AgentSpec spec;
+                spec.name = "main";
+                spec.models = {"main-m"};
+                spec.system = "system";
+                Agent agent(ex2,
+                            spec,
+                            Services{m,
+                                     tools,
+                                     hv.observer,
+                                     hv.dir.path(),
+                                     hv.dir.path() / "tmp/lol",
+                                     nullptr,
+                                     nullptr,
+                                     nullptr,
+                                     nullptr});
+                const auto end = co_await agent.run("survey it");
+                co_await hive->shutdown();
+                hv.model = nullptr;
+                co_return std::pair{end.status, gate.peak()};
+            }(ex, h, main_model, streams);
+        },
+        4);
+    CHECK(status == TurnEnd::Status::end_turn);
+    CHECK(peak == streams);
+    CHECK(h.provider.requests().size() == streams);
 }
 
 TEST_CASE("task: read-only roles never see edit tools; repo roles narrow tools",

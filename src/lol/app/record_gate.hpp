@@ -38,6 +38,10 @@ public:
         return base_.parallel_safe(call);
     }
 
+    [[nodiscard]] bool own_bound(const provider::ToolCall& call) const override {
+        return base_.own_bound(call);
+    }
+
     boost::asio::awaitable<agent::CallOutcome> call(const provider::ToolCall& call,
                                                     const agent::CallContext& ctx) override;
 
