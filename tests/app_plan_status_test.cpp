@@ -206,3 +206,28 @@ TEST_CASE("plan status: an edit of the model's that holds the file is never lost
     CHECK(text.str().contains("current_focus: \"new focus\""));
     CHECK(text.str().contains("  - \"make → exit 0\""));
 }
+
+TEST_CASE("plan status: block PR rows, deeper indentation, `}, ]` and closed PRs",
+          "[app][plan_status]") {
+    const PlanStatusFacts done{.todo = {TodoItem{.text = "01-a.md", .status = TodoStatus::done}}};
+    const std::string slices =
+        "status: in_progress\nslices:\n  - { file: 01-a.md, status: done, percent: 100 }\n";
+    // An open PR as a block mapping: not read, so never taken for landed.
+    CHECK_FALSE(with_mechanics(slices + "prs:\n  -\n    number: 3\n    state: open\n", done)
+                    .contains("status: complete"));
+    // Items indented by four: an appended one is too, or the YAML breaks.
+    const auto deep = with_mechanics("prs:\n    - { number: 1, state: open }\n",
+                                     {.prs = {{.number = 2, .state = "open"}}});
+    CHECK(deep == "prs:\n    - { number: 1, state: open }\n    - { number: 2, state: open }\n");
+    // A trailing comma before `]` is valid YAML: read, not thrown on.
+    const auto flow =
+        with_mechanics("slices: [{ file: 01-a.md, status: not_started, percent: 0 }, ]\n", done);
+    CHECK(flow.contains("slices: [{ file: 01-a.md, status: done, percent: 100 }]"));
+    // The only PR closed unmerged: nothing landed. Closed beside a merged one: abandoned for it.
+    CHECK_FALSE(with_mechanics(slices + "prs:\n  - { number: 3, state: closed }\n", done)
+                    .contains("status: complete"));
+    CHECK(with_mechanics(slices + "prs:\n  - { number: 3, state: closed }\n  - { number: 4, state: "
+                                  "merged }\n",
+                         done)
+              .contains("status: complete"));
+}

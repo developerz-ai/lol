@@ -500,21 +500,18 @@ TEST_CASE("grep: an rg record past the cap says the result is incomplete", "[too
     CHECK(r.content.find("incomplete") != std::string::npos);
 }
 
-TEST_CASE("grep {refs}: a qualified name drops the lines that name another scope",
+TEST_CASE("grep {refs}: a qualified name keeps every name match and says they are candidates",
           "[tools][grep][index]") {
     ToolHarness h;
     h.repo_root = h.dir.path();
     (void)put(h.dir, "src/foo.cpp", "struct Foo {\n  void bar();\n};\nvoid Foo::bar() {}\n");
     (void)put(h.dir,
               "src/use.cpp",
-              "void a(Foo& f) { f.bar(); }\nvoid b() { Other::bar(); }\nvoid c() { Foo::bar(); "
-              "}\nvoid d(Other* o) { o->bar(); }\n");
+              "using Alias = Foo;\nvoid a() { Alias::bar(); }\nvoid c() { Foo::bar(); }\n");
     REQUIRE_FALSE(h.call(bash_tool(), {{"command", "git init -q && git add src"}}).is_error);
     const auto r = h.call(grep_tool(), {{"refs", "Foo::bar"}});
     INFO(r.content);
-    CHECK(r.content.find("use.cpp:1:") != std::string::npos); // unqualified: a candidate
-    CHECK(r.content.find("use.cpp:3:") != std::string::npos); // Foo::bar
-    CHECK(r.content.find("use.cpp:2:") == std::string::npos); // Other::bar
-    CHECK(r.content.find("use.cpp:4:") != std::string::npos); // o->bar: its type is unknown
+    CHECK(r.content.find("use.cpp:2:") != std::string::npos); // Alias::bar: the same function
+    CHECK(r.content.find("use.cpp:3:") != std::string::npos);
     CHECK(r.content.find("candidate, not a resolved use") != std::string::npos);
 }

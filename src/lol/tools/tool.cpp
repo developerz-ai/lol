@@ -545,21 +545,20 @@ json::object example_of(const json::object& schema, const json::object& sent) {
     return out;
 }
 
+constexpr std::size_t kShownString = 120;
+constexpr std::size_t kShownItems = 8;
+constexpr int kDeepest = 8;
+
 // What was sent, small enough to show: strings past kShownString bytes cut (on a character
-// boundary, then …; `elide`: replaced by "…" whole, so a suggested call never carries a cut value
-// as if it were the real one), arrays past kShownItems items cut. Built without copying what is
-// cut, so a call with megabytes of content costs a preview, not a copy.
-json::value preview(const json::value& v, bool elide, int depth = 0) {
-    constexpr std::size_t kShownString = 120;
-    constexpr std::size_t kShownItems = 8;
-    constexpr int kDeepest = 8;
+// boundary, then …), arrays past kShownItems items cut. Built without copying what is cut, so a
+// call with megabytes of content costs a preview, not a copy. For showing only: a cut value is
+// never offered back as an argument.
+json::value preview(const json::value& v, int depth = 0) {
     if (v.is_string()) {
         const std::string_view s = v.get_string();
-        if (s.size() <= kShownString) {
-            return v;
-        }
-        return elide ? json::value("…")
-                     : json::value(std::string(utf8_prefix(s, kShownString)) + "…");
+        return s.size() <= kShownString
+                   ? v
+                   : json::value(std::string(utf8_prefix(s, kShownString)) + "…");
     }
     if (depth >= kDeepest && (v.is_array() || v.is_object())) {
         return "…";
@@ -571,18 +570,40 @@ json::value preview(const json::value& v, bool elide, int depth = 0) {
                 out.emplace_back("…");
                 break;
             }
-            out.push_back(preview(item, elide, depth + 1));
+            out.push_back(preview(item, depth + 1));
         }
         return out;
     }
     if (v.is_object()) {
         json::object out;
         for (const auto& [k, item] : v.get_object()) {
-            out[k] = preview(item, elide, depth + 1);
+            out[k] = preview(item, depth + 1);
         }
         return out;
     }
     return v;
+}
+
+// Would preview() cut it?
+bool cut(const json::value& v, int depth = 0) {
+    if (v.is_string()) {
+        return v.get_string().size() > kShownString;
+    }
+    if (v.is_array() || v.is_object()) {
+        if (depth >= kDeepest) {
+            return true;
+        }
+    }
+    if (v.is_array()) {
+        return v.get_array().size() > kShownItems ||
+               std::ranges::any_of(v.get_array(),
+                                   [depth](const json::value& i) { return cut(i, depth + 1); });
+    }
+    if (v.is_object()) {
+        return std::ranges::any_of(v.get_object(),
+                                   [depth](const auto& kv) { return cut(kv.value(), depth + 1); });
+    }
+    return false;
 }
 
 json::value placeholder(const json::object& schema) {
@@ -612,15 +633,40 @@ json::value placeholder(const json::object& schema) {
 // "<tool>: <why>; you sent <args>. Try: <tool> <a valid call>": the fix, not the schema.
 std::string corrected(const Tool& t, std::string_view why, const json::value& sent) {
     constexpr std::size_t kShownArgs = 300;
-    auto shown = json::serialize(preview(sent, false));
+    auto shown = json::serialize(preview(sent));
     if (shown.size() > kShownArgs) {
         shown = std::string(utf8_prefix(shown, kShownArgs)) + "…";
     }
-    const auto elided = preview(sent, true);
-    const auto example =
-        example_of(t.schema, elided.is_object() ? elided.get_object() : json::object{});
-    return std::format(
-        "{}: {}; you sent {}. Try: {} {}", t.name, why, shown, t.name, json::serialize(example));
+    // The suggested call is runnable, so it never holds a value it could not show whole: a big
+    // field is left out of it and named, to be sent again as it was.
+    json::object small;
+    std::vector<std::string_view> as_sent;
+    const auto* props = t.schema.if_contains("properties");
+    if (sent.is_object()) {
+        for (const auto& [k, v] : sent.get_object()) {
+            if (!cut(v)) {
+                small[k] = v;
+            } else if (props != nullptr && props->is_object() && props->get_object().contains(k)) {
+                as_sent.push_back(k);
+            }
+        }
+    }
+    auto example = example_of(t.schema, small);
+    std::string rest;
+    for (const auto k : as_sent) {
+        example.erase(k);
+        rest += std::format("{}{}", rest.empty() ? "" : ", ", k);
+    }
+    if (!rest.empty()) {
+        rest = std::format(", with {} as you sent {}", rest, as_sent.size() == 1 ? "it" : "them");
+    }
+    return std::format("{}: {}; you sent {}. Try: {} {}{}",
+                       t.name,
+                       why,
+                       shown,
+                       t.name,
+                       json::serialize(example),
+                       rest);
 }
 
 } // namespace

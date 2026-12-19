@@ -213,7 +213,10 @@ TEST_CASE("read: diff takes the path literally and leaves only whole snapshots",
     CHECK(has(hunks.content, "+bracket"));
     CHECK_FALSE(has(hunks.content, "+plain"));
     for (const auto& e : std::filesystem::directory_iterator(h.dir / "tmp/lol/diff")) {
-        CHECK(e.path().extension() == ".diff"); // no half-written `<name>.<pid>` left
+        CHECK(e.path().extension() == ".diff"); // no half-written temp file left
+        // a patch may hold private lines: readable by its owner alone, whatever the umask
+        CHECK((e.status().permissions() & std::filesystem::perms::all) ==
+              (std::filesystem::perms::owner_read | std::filesystem::perms::owner_write));
     }
 }
 

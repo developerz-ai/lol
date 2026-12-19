@@ -22,7 +22,6 @@
 
 #include <algorithm>
 #include <array>
-#include <cctype>
 #include <expected>
 #include <format>
 #include <limits>
@@ -577,9 +576,9 @@ std::vector<std::string> pruned_at_top(const search::GrepQuery& q) {
         .pruned;
 }
 
-// Whether a walk from `root` (a glob's literal prefix) reaches any file: false when an enclosing
-// .gitignore ignores the prefix, as a walk from the top would never enter it (or when it holds no
-// visible file, where rg would find nothing either). Stops at the first file.
+// Whether `root` (a glob's literal prefix) is one a walk from the search root would enter: false
+// when it is missing or an enclosing .gitignore ignores it (rg searches a root it is given
+// regardless). Reads the enclosing ignore files alone, never the tree below the prefix.
 bool reachable(const std::filesystem::path& root, const search::GrepQuery& q) {
     std::error_code ec;
     if (!std::filesystem::exists(root, ec)) {
@@ -588,18 +587,8 @@ bool reachable(const std::filesystem::path& root, const search::GrepQuery& q) {
     if (!std::filesystem::is_directory(root, ec)) {
         return true; // a file named outright is searched, as rg does
     }
-    bool any = false;
-    (void)search::walk(search::WalkOptions{.root = root,
-                                           .skip = {q.scratch},
-                                           .gitignore = true,
-                                           .root_may_be_ignored = true,
-                                           .ignore_base = q.root,
-                                           .tracked = q.tracked},
-                       [&any](const search::WalkEntry&) {
-                           any = true;
-                           return false;
-                       });
-    return any;
+    return !search::root_ignored(
+        search::WalkOptions{.root = root, .gitignore = true, .ignore_base = q.root});
 }
 
 asio::awaitable<std::expected<search::GrepFindings, std::string>>
@@ -887,50 +876,6 @@ std::string word_pattern(std::string_view name) {
     return out;
 }
 
-// For a scope-qualified name (`Foo::bar`): whether every occurrence of `bar` in `line` is
-// qualified by another scope (`Other::bar`), so the line is certainly not a use of it. An
-// unqualified occurrence, or a member access (`x.bar`, `p->bar`: the object's type is unknown
-// here), may be one and keeps the line.
-bool only_other_scopes(std::string_view line, std::string_view name) {
-    const auto at = name.rfind("::");
-    if (at == std::string_view::npos) {
-        return false;
-    }
-    const auto last = name.substr(at + 2);
-    auto scope = name.substr(0, at);
-    if (const auto cut = scope.rfind("::"); cut != std::string_view::npos) {
-        scope.remove_prefix(cut + 2);
-    }
-    if (last.empty() || scope.empty()) {
-        return false;
-    }
-    const auto ident = [](char c) {
-        return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '_';
-    };
-    bool any = false;
-    for (auto pos = line.find(last); pos != std::string_view::npos;
-         pos = line.find(last, pos + 1)) {
-        const auto end = pos + last.size();
-        if ((pos > 0 && ident(line[pos - 1])) || (end < line.size() && ident(line[end]))) {
-            continue; // part of a longer word
-        }
-        auto before = line.substr(0, pos);
-        if (!before.ends_with("::")) {
-            return false; // unqualified or a member access: may be it
-        }
-        before.remove_suffix(2);
-        auto from = before.size();
-        while (from > 0 && ident(before[from - 1])) {
-            --from;
-        }
-        if (before.substr(from) == scope) {
-            return false;
-        }
-        any = true;
-    }
-    return any;
-}
-
 // The same call with twice the max: what a cut result tells the model to run next.
 std::string next_call(const Args& args, std::string_view key, std::size_t max) {
     boost::json::object next;
@@ -983,11 +928,8 @@ asio::awaitable<ToolResult> symbol_lookup(
     }
     for (auto& f : found->files) {
         for (auto& line : f.lines) {
-            // A definition is shown as context when inside a window; `Other::bar` is not a use
-            // of `Foo::bar`.
-            if (line.match &&
-                (at_def.contains({f.path, line.number}) || only_other_scopes(line.text, name))) {
-                line.match = false;
+            if (line.match && at_def.contains({f.path, line.number})) {
+                line.match = false; // a definition, shown as context when inside a window
             }
         }
         if (!found->context) {
@@ -999,8 +941,8 @@ asio::awaitable<ToolResult> symbol_lookup(
     });
     if (name.find("::") != std::string::npos) {
         found->notes.emplace_back(
-            "matched by name: a line naming another scope is dropped, an unqualified one is a "
-            "candidate, not a resolved use");
+            "matched by the last name alone: each line is a candidate, not a resolved use "
+            "(`Other::bar` may be another function, `Alias::bar` the same one)");
     }
     co_return ok(
         search::render_grep(std::move(*found), shown_max, next_call(args, "refs", shown_max)));

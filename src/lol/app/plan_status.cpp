@@ -297,7 +297,7 @@ public:
         for (auto i = at->first + 1; i < at->second; ++i) {
             const std::string_view line = lines[i];
             const auto item = trim(line);
-            if (!item.starts_with("- ")) {
+            if (item != "-" && !item.starts_with("- ")) {
                 continue; // a comment, a blank line, or a value that goes on
             }
             const auto brace = line.find('{');
@@ -343,8 +343,10 @@ public:
             if (!item.changed) {
                 continue;
             }
-            if (item.prefix.empty()) {
-                added.push_back("  - " + item.map.text());
+            if (item.prefix.empty()) { // as the rows above it are indented: YAML needs the same
+                added.push_back(
+                    (items_.front().prefix.empty() ? std::string("  - ") : items_.front().prefix) +
+                    item.map.text());
             } else {
                 lines[item.line] = item.prefix + item.map.text() + item.suffix;
             }
@@ -363,8 +365,12 @@ private:
         inline_head_ = std::string(head.substr(0, open));
         inline_tail_ = std::string(head.substr(close + 1));
         auto body = head.substr(open + 1, close - open - 1);
-        while (!trim(body).empty()) {
-            body = body.substr(body.find_first_not_of(" \t,"));
+        for (;;) {
+            const auto next = body.find_first_not_of(" \t\r,"); // `{ … }, ]` ends on separators
+            if (next == std::string_view::npos) {
+                break;
+            }
+            body = body.substr(next);
             const auto end = body.starts_with('{') ? closing(body, 0) : std::string_view::npos;
             auto map = end == std::string_view::npos ? std::optional<FlowMap>{}
                                                      : FlowMap::parse(body.substr(0, end + 1));
@@ -492,7 +498,8 @@ bool open_slot(const FlowMap& map) {
 
 // One ledger PR into its entry: by `number:`; else the one planned entry (`number: null`) with
 // its base, when exactly one has it: with two, which worker's PR this is cannot be told, and a
-// new entry beats a wrong one. True when every entry is merged or closed.
+// new entry beats a wrong one. True when the plan's PRs landed: one merged at least, and none
+// open or planned; a PR closed unmerged beside a merged one was abandoned for it.
 bool update_prs(Doc& doc, const std::vector<agent::PrEntry>& prs) {
     if (!prs.empty()) {
         open_list(doc, "prs", "evidence");
@@ -551,10 +558,16 @@ bool update_prs(Doc& doc, const std::vector<agent::PrEntry>& prs) {
         item.changed = item.changed || map.text() != before;
     }
     list->write(doc);
-    return list->unreadable() == 0 && std::ranges::all_of(items, [](const FlowList::Item& item) {
-               const auto state = item.map.get("state").value_or("");
-               return state == "merged" || state == "closed";
-           });
+    const auto state_is = [](std::string_view want) {
+        return [want](const FlowList::Item& item) { return item.map.get("state") == want; };
+    };
+    const auto settled = [](const FlowList::Item& item) {
+        const auto state = item.map.get("state").value_or("");
+        return state == "merged" || state == "closed";
+    };
+    return list->unreadable() == 0 &&
+           (items.empty() || std::ranges::any_of(items, state_is("merged"))) &&
+           std::ranges::all_of(items, settled);
 }
 
 void update_evidence(Doc& doc, const std::vector<std::string>& evidence) {

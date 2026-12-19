@@ -103,7 +103,7 @@ TEST_CASE("a corrected call keeps the valid optional fields that were sent", "[t
     CHECK(bad.error().ends_with(R"(Try: read {"path":"…"})"));
 }
 
-TEST_CASE("a corrected call shows a huge value cut, and never offers it back cut",
+TEST_CASE("a corrected call shows a huge value cut and leaves it out of the retry",
           "[tools][repair]") {
     const auto r = registry();
     const std::string big(4UZ * 1024 * 1024, 'x');
@@ -112,7 +112,21 @@ TEST_CASE("a corrected call shows a huge value cut, and never offers it back cut
     INFO(rep.error().substr(0, 600));
     CHECK(rep.error().size() < 1024);
     CHECK(rep.error().find(std::string(120, 'x') + "…") != std::string::npos);
-    CHECK(rep.error().ends_with(R"(Try: bash {"command":"…"})"));
+    // the suggestion is runnable: never the cut value, nor a placeholder in its place
+    CHECK(rep.error().ends_with(R"(Try: bash {}, with command as you sent it)"));
+}
+
+TEST_CASE("a corrected call names each big field to send again as it was", "[tools][repair]") {
+    const auto r = registry();
+    const std::string body(500, 'y');
+    auto rep =
+        repair(r,
+               "edit",
+               json::object{{"path", "a.cpp"},
+                            {"edits", json::array{json::object{{"old", body}, {"new", "z"}}}},
+                            {"typo", 1}});
+    REQUIRE_FALSE(rep);
+    CHECK(rep.error().ends_with(R"(Try: edit {"path":"a.cpp"}, with edits as you sent it)"));
 }
 
 TEST_CASE("tool names repair by alias, case and separators", "[tools][repair]") {

@@ -13,10 +13,15 @@
 #include "lol/tools/state.hpp"
 #include "lol/tools/workers.hpp"
 
+#include <fcntl.h>
+#include <unistd.h>
+
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cerrno>
 #include <charconv>
+#include <cstdlib>
 #include <format>
 #include <stop_token>
 #include <string>
@@ -517,12 +522,39 @@ read_diff(const Args& args, Ctx& ctx, std::string range, std::int64_t offset, st
         dir / std::format("{:016x}.diff",
                           hash_bytes(std::format(
                               "{}\n{}\n{}", ctx.repo_root.string(), range, path.string())));
-    // Written whole to a name of this shell's own, then renamed in: a concurrent read of the same
-    // diff only ever sees a complete file.
+
+    // Written whole to a file of this call's own, then renamed in: a concurrent read of the same
+    // diff only ever sees a complete file. Created 0600 here (a patch may hold private lines) and
+    // owned by this frame: a failed or cancelled call leaves nothing behind.
+    struct OwnedTemp {
+        std::string path;
+        OwnedTemp() = default;
+        OwnedTemp(const OwnedTemp&) = delete;
+        OwnedTemp& operator=(const OwnedTemp&) = delete;
+        OwnedTemp(OwnedTemp&&) = delete;
+        OwnedTemp& operator=(OwnedTemp&&) = delete;
+
+        ~OwnedTemp() {
+            if (!path.empty()) {
+                (void)::unlink(path.c_str());
+            }
+        }
+    };
+
+    OwnedTemp temp;
+    {
+        std::string name = saved.string() + ".XXXXXX";
+        const int fd = ::mkostemp(name.data(), O_CLOEXEC); // mode 0600, whatever the umask
+        if (fd < 0) {
+            co_return fail(std::format("{}: {}", name, std::generic_category().message(errno)));
+        }
+        (void)::close(fd);
+        temp.path = std::move(name);
+    }
     static constexpr std::string_view kDiffToFile =
-        R"(git diff --no-color --no-ext-diff "$1" -- "$2" > "$3.$$" && exec mv -f "$3.$$" "$3" || { rm -f "$3.$$"; exit 1; })";
+        R"(exec git diff --no-color --no-ext-diff "$1" -- "$2" > "$3")";
     auto spec = git_spec(
-        ctx, {"sh", "-c", std::string(kDiffToFile), "sh", range, path.string(), saved.string()});
+        ctx, {"sh", "-c", std::string(kDiffToFile), "sh", range, path.string(), temp.path});
     auto out = co_await run_command(std::move(spec), 64UZ * 1024, kGitDeadline);
     if (!out) {
         co_return fail(out.error());
@@ -534,6 +566,11 @@ read_diff(const Args& args, Ctx& ctx, std::string range, std::int64_t offset, st
                                    out->exit_code,
                                    out->err));
     }
+    if (::rename(temp.path.c_str(), saved.c_str()) != 0) {
+        co_return fail(
+            std::format("{}: {}", saved.string(), std::generic_category().message(errno)));
+    }
+    temp.path.clear(); // renamed in: no longer ours to remove
     const auto header =
         std::format("diff {} -- {} (saved to {}):\n", range, path.string(), saved.string());
     if (std::filesystem::file_size(saved, ec) == 0 && !ec) {

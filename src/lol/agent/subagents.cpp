@@ -280,7 +280,7 @@ std::vector<std::string_view> command_words(std::string_view command) {
     std::vector<std::string_view> words;
     for (auto rest = command; !rest.empty();) {
         auto word = next_piece(rest, ' ');
-        if (!word.empty()) {
+        if (!word.empty() && !word.contains('>') && !word.contains('<')) { // not redirections
             words.push_back(word);
         }
     }
@@ -293,27 +293,30 @@ std::vector<std::string_view> command_words(std::string_view command) {
     return {first, words.end()};
 }
 
-// Did `recorded` (a bash call, maybe `cd x && a; b`) run exactly `claimed`? One of its commands
-// must be the claimed one word for word: `bin/check src/a.cpp` is not `bin/check`.
+// Is `recorded`'s exit (a bash call's) the exit of `claimed` itself? Only when the claimed command
+// is its last `&&` step, word for word (`cd x && bin/check`): every step before it succeeded, and
+// the call's exit is its own. Any `;`, `||`, `|`, `&` or newline makes another command's exit the
+// call's (`bin/check; git status`, `false && bin/check; true`): no proof of the claim.
 bool ran_exactly(std::string_view recorded, std::string_view claimed) {
     const auto want = command_words(claimed);
-    if (want.empty()) {
+    if (want.empty() || recorded.find_first_of(";|\n") != std::string_view::npos) {
         return false;
     }
-    std::size_t start = 0;
-    for (std::size_t i = 0; i <= recorded.size(); ++i) {
-        const bool cut = i == recorded.size() || recorded[i] == ';' || recorded[i] == '\n' ||
-                         (i + 1 < recorded.size() && recorded.substr(i, 2) == "&&");
-        if (!cut) {
+    std::string_view last = recorded;
+    for (auto at = recorded.find('&'); at != std::string_view::npos;
+         at = recorded.find('&', at + 1)) {
+        const bool redirect = (at > 0 && (recorded[at - 1] == '>' || recorded[at - 1] == '<')) ||
+                              (at + 1 < recorded.size() && recorded[at + 1] == '>');
+        if (redirect) { // `2>&1`, `&>log`: where output goes, not what runs
             continue;
         }
-        if (std::ranges::equal(command_words(recorded.substr(start, i - start)), want)) {
-            return true;
+        if (at + 1 >= recorded.size() || recorded[at + 1] != '&') {
+            return false; // a background `&`: its exit is not waited for
         }
-        start = i + (i < recorded.size() && recorded[i] == '&' ? 2 : 1);
-        i = start - 1;
+        last = recorded.substr(at + 2);
+        ++at;
     }
-    return false;
+    return std::ranges::equal(command_words(last), want);
 }
 
 } // namespace
@@ -532,7 +535,8 @@ std::optional<std::string> Hive::worktree_refusal_locked(std::string_view worktr
                                                          const Member* self) const {
     std::set<std::string_view> live(opening_.begin(), opening_.end());
     for (const auto& [n, m] : members_) {
-        if (m.get() != self && m->busy && !m->worktree.empty()) {
+        // A restack holds the worktree too: git merges into it meanwhile.
+        if (m.get() != self && (m->busy || m->restacking) && !m->worktree.empty()) {
             live.insert(m->worktree);
         }
     }

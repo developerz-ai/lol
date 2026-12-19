@@ -128,6 +128,29 @@ TEST_CASE("e2e: lol models into a pipe closed early ends quietly, long list or s
     }
 }
 
+TEST_CASE("e2e: lol models onto a full disk exits 1 and says so, long list or short", "[e2e]") {
+    for (const int extra : {300, 0}) { // a write fails mid-list, or only the last flush does
+        INFO("models listed: " << extra + 1);
+        auto model = fix_calc_script();
+        for (int i = 0; i < extra; ++i) {
+            model.also_lists(std::format("claude-e2e-listed-{}", i));
+        }
+        auto r = rig(std::move(model));
+        const auto result = run_capture({"bash",
+                                         "-c",
+                                         "\"$0\" models >/dev/full 2>err.txt; echo \"status=$?\"; "
+                                         "cat err.txt",
+                                         lol_binary().string()},
+                                        r.repo.root(),
+                                        r.world.env());
+        REQUIRE(result.has_value());
+        INFO(show(*result));
+        CHECK(result->out.starts_with("status=1\n"));
+        CHECK(result->out.contains("lol: "));
+        CHECK_FALSE(result->out.contains("terminate"));
+    }
+}
+
 TEST_CASE("e2e: a broken .mcp.json is named on stderr with where it breaks", "[e2e]") {
     auto r = rig(fix_calc_script());
     {

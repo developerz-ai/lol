@@ -25,6 +25,7 @@
 #include <ranges>
 #include <sstream>
 #include <system_error>
+#include <unordered_set>
 
 namespace lol::app {
 
@@ -1084,15 +1085,18 @@ namespace {
 // adds that is, or lies under, an ignored path here. nullopt = none.
 std::expected<std::optional<std::string>, Error>
 ignored_overwritten(const fs::path& tree, const std::string& incoming, const RunCommand& run) {
+    // --no-renames: a file the base renames onto an ignored path is an add of that path here.
     auto added =
-        git_ok(run, tree, {"diff", "--name-only", "-z", "--diff-filter=A", "HEAD", incoming});
+        git_ok(run,
+               tree,
+               {"diff", "--name-only", "-z", "--no-renames", "--diff-filter=A", "HEAD", incoming});
     if (!added) {
         return std::unexpected(added.error());
     }
     if (added->empty()) {
         return std::optional<std::string>{};
     }
-    // --directory: an ignored directory once, not every file in it.
+    // --directory: an ignored directory once (with its '/'), not every file in it.
     auto ignored =
         git_ok(run,
                tree,
@@ -1100,16 +1104,21 @@ ignored_overwritten(const fs::path& tree, const std::string& incoming, const Run
     if (!ignored) {
         return std::unexpected(ignored.error());
     }
-    std::vector<std::string_view> here;
+    std::unordered_set<std::string_view> here;
     for (const auto part : std::views::split(std::string_view{*ignored}, '\0')) {
         if (const std::string_view p{part}; !p.empty()) {
-            here.push_back(p);
+            here.insert(p);
         }
     }
+    // Each added path, then each of its directories (`a/`, `a/b/`), looked up: no pair compared.
     for (const auto part : std::views::split(std::string_view{*added}, '\0')) {
         const std::string_view path{part};
-        for (const auto ig : here) {
-            if (path == ig || (ig.ends_with('/') && path.starts_with(ig))) {
+        if (here.contains(path)) {
+            return std::optional<std::string>{std::string{path}};
+        }
+        for (auto slash = path.find('/'); slash != std::string_view::npos;
+             slash = path.find('/', slash + 1)) {
+            if (here.contains(path.substr(0, slash + 1))) {
                 return std::optional<std::string>{std::string{path}};
             }
         }

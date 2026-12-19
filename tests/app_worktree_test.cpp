@@ -628,6 +628,36 @@ TEST_CASE("app: a base that starts tracking a file the stack ignores is not merg
     CHECK(slurp(top / "out/settings.json") == "the stack's own, ignored\n");
 }
 
+TEST_CASE("app: a base that renames a tracked file onto one the stack ignores is not merged",
+          "[app][worktree]") {
+    Pruning p;
+    const auto base = p.worktree("base");
+    write_file(base / "env.example", "TOKEN=fill-me-in\n");
+    p.git.git(base, {"add", "-A"});
+    p.git.git(base, {"commit", "-q", "-m", "template"});
+    p.git.git(base, {"push", "-q", "origin", "lol/base"});
+    const auto merged_head = p.head(base);
+    const auto top = p.worktree("top");
+    p.git.git(top, {"reset", "-q", "--hard", "lol/base"});
+    write_file(top / "top.txt", "top\n");
+    p.git.git(top, {"add", "-A"});
+    p.git.git(top, {"commit", "-q", "-m", "top"});
+    write_file(top / ".env", "TOKEN=the-only-copy\n"); // ignored here
+    // main lands base, then moves the template onto .env as it is: git sees a rename.
+    p.git.git(p.root, {"merge", "-q", "--squash", "lol/base"});
+    p.git.git(p.root, {"commit", "-q", "-m", "base (#1)"});
+    std::filesystem::rename(p.root / "env.example", p.root / ".env");
+    p.git.git(p.root, {"rm", "-q", "--cached", "env.example"});
+    p.git.git(p.root, {"add", "-f", ".env"});
+    p.git.git(p.root, {"commit", "-q", "-m", "track .env"});
+    p.git.git(p.root, {"push", "-q", "origin", "main"});
+
+    const auto refused = restack_worktree(top, "main", merged_head, p.git.runner());
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error().message.contains("ignored .env"));
+    CHECK(slurp(top / ".env") == "TOKEN=the-only-copy\n");
+}
+
 TEST_CASE("app: two prunes at once move a worktree once and lose nothing",
           "[app][worktree][concurrency]") {
     Pruning p;

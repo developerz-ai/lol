@@ -96,6 +96,23 @@ int call_number(std::string_view body, std::string_view what) {
     return n;
 }
 
+// The evidence row (`- #<n> [agent] <command> → exit <code>`, its newline escaped in the JSON
+// body) of a command that holds `what` and exited 0: its number; 0 when none did. A gate whose
+// command names the marker but failed proves nothing.
+int passed_call(std::string_view body, std::string_view what) {
+    for (auto at = body.find(what); at != std::string_view::npos; at = body.find(what, at + 1)) {
+        const auto row = body.rfind("- #", at);
+        const auto end = body.find("\\n", at);
+        if (row == std::string_view::npos || end == std::string_view::npos) {
+            continue;
+        }
+        if (body.substr(row, end - row).ends_with(" exit 0")) { // the arrow may be JSON-escaped
+            return call_number(body.substr(row), what);
+        }
+    }
+    return 0;
+}
+
 std::string item(int pr) {
     return std::format("PR {} is merged and its gate passed", pr);
 }
@@ -208,7 +225,7 @@ private:
             if (earlier) {
                 kept_proofs_.push_back(pr);
             }
-            const int call = call_number(body, std::format("PR-GATE-{}", pr));
+            const int call = passed_call(body, std::format("PR-GATE-{}", pr));
             if (call > 0 && body.contains(std::format("PR #{} merged", pr))) {
                 proved += std::format(
                     R"({}{{"item":{},"call":{}}})", proved.empty() ? "" : ",", pr, call);
@@ -248,8 +265,12 @@ TEST_CASE("e2e: a program of three 100k-line PRs through compactions reaches met
         << std::format("#!/bin/sh\nmkdir -p gen\n"
                        "seq 1 {} | sed \"s/^/pr$1 generated line /\" > gen/pr$1.txt\n",
                        kLinesPerPr);
+    // The fixture's calc subtracts (its bug for the fix tests): fixed here, so each PR's gate,
+    // ./test.sh, really passes, and the judge's proof is a passing gate.
+    std::ofstream(repo->root() / "calc.sh")
+        << "#!/bin/sh\n# usage: calc.sh A B — prints A + B\necho $(($1 + $2))\n";
     REQUIRE(repo->git({"add", "-A"}));
-    REQUIRE(repo->git({"commit", "-qm", "the codemod"}));
+    REQUIRE(repo->git({"commit", "-qm", "the codemod, calc fixed"}));
     REQUIRE(repo->git({"remote", "add", "origin", "https://github.com/acme/widget.git"}));
     LolWorld world{(*provider)->base_url()};
     const auto gh_log = with_fake_gh(world);
@@ -303,4 +324,14 @@ TEST_CASE("e2e: a program of three 100k-line PRs through compactions reaches met
             std::count(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>(), '\n');
         CHECK(lines == kLinesPerPr);
     }
+}
+
+TEST_CASE("e2e: the scale judge proves no PR whose gate failed, merged or not", "[e2e][scale]") {
+    const std::string failed =
+        R"(- #7 [main] ./test.sh \u0026\u0026 echo PR-GATE-1 → exit 1\n)"
+        R"(- #8 [main] pr_write {\"action\":\"merge\"} → ok\n  | PR #1 merged)";
+    CHECK(passed_call(failed, "PR-GATE-1") == 0);
+    const std::string passed = R"(- #7 [main] ./test.sh \u0026\u0026 echo PR-GATE-1 → exit 0\n)"
+                               R"(  | PR-GATE-1\n)";
+    CHECK(passed_call(passed, "PR-GATE-1") == 7);
 }

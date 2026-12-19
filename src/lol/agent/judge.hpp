@@ -170,6 +170,13 @@ RawDiff read_raw_diff(std::string&& raw) = delete;
 // with a line break in it gets a `git hash-object -- '<path>'` of its own. Run on the shell's
 // blocking pool, never the agent's strand.
 inline constexpr std::size_t kHashBatch = std::size_t{128} * 1024;
+
+struct HashBatch {
+    std::string command;
+    std::span<const std::string_view> paths; // what it hashes, in order: views into the caller's
+};
+
+[[nodiscard]] std::vector<HashBatch> hash_object_batches(std::span<const std::string_view> paths);
 [[nodiscard]] std::vector<std::string>
 hash_object_commands(std::span<const std::string_view> paths);
 

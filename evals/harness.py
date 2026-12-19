@@ -36,9 +36,9 @@ big ask is the failure that matters.
 Big tasks (`"kind": "big"`) ship a program of PRs: the run creates a scratch GitHub repo for the
 try (`--forge-owner`), pushes base plus one commit holding the task's `ci.yml` as the only
 workflow, and gives the agent a checkout with that repo as origin and the token in
-$LOL_EVAL_FORGE_TOKEN, never the operator's login: the run checks first that the token sees no
-repo outside the forge owner (a fine-grained token on a scratch org). Grading
-reads the forge: the built-in `prs-merged-green` check is met when at least `forge.prs` PRs were
+$LOL_EVAL_FORGE_TOKEN, never the operator's login: the run checks first that it is a
+fine-grained or app installation token (bound to one owner; a classic one is refused) that sees
+no repo outside the forge owner. Grading reads the forge: the built-in `prs-merged-green` check is met when at least `forge.prs` PRs were
 opened, every one is merged, and each merged head's checks passed (at least one a success, not
 only skipped); a program whose order matters lists `forge.stages`, the checks met and unmet at
 each PR's merge commit in merge order; the named checks run on the merged default branch. A big task gets no nudge: a human message fails it. The repo, under
@@ -1332,6 +1332,7 @@ def rollup_green(rollup: list | None) -> bool:
 
 
 FORGE_TOKEN_VAR = "LOL_EVAL_FORGE_TOKEN"
+SCOPED_TOKEN_PREFIXES = ("github_pat_", "ghs_")  # bound to one resource owner by GitHub
 
 
 class Forge:
@@ -1339,9 +1340,9 @@ class Forge:
     and pushed before the agent starts, read to grade the PRs, deleted after. Only a repo this
     run created is ever deleted.
 
-    The agent never gets the operator's login. It gets the token in $LOL_EVAL_FORGE_TOKEN, which
-    must see no repository outside the forge owner (a fine-grained token on the scratch org, or a
-    dedicated account's own token): checked before the first repo is made, else the run stops."""
+    The agent never gets the operator's login. It gets the token in $LOL_EVAL_FORGE_TOKEN: a
+    fine-grained or app installation token whose resource owner is the forge owner, and which
+    sees no repository outside it. Checked before the first repo is made, else the run stops."""
 
     def __init__(self, owner: str, gh: str = "gh", agent_token: str | None = None):
         if not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})", owner):
@@ -1351,10 +1352,18 @@ class Forge:
         self._token_checked = False
 
     def agent_env(self, cwd: Path) -> dict[str, str]:
-        """The agent's token, once shown to reach nothing but the owner's repositories."""
+        """The agent's token, once shown to be bound to the owner. Its kind is the proof: a
+        fine-grained token (github_pat_) or an app installation token (ghs_) is issued for one
+        owner and writes nowhere else, whatever it can read; a classic token's scopes span every
+        repo of its user, which no listing can rule out, so it is refused. The listing then
+        checks it was issued for this owner."""
         if not self._agent_token:
             raise EvalError(f"${FORGE_TOKEN_VAR} is not set: give the agent a token scoped to "
                             f"{self.owner} (never the operator's own login)")
+        if not self._agent_token.startswith(SCOPED_TOKEN_PREFIXES):
+            raise EvalError(f"${FORGE_TOKEN_VAR} is not a fine-grained or app installation token: "
+                            f"a classic token can write to every repo of its user; issue a "
+                            f"fine-grained one with {self.owner} as its resource owner")
         if not self._token_checked:
             env = {**os.environ, "GH_TOKEN": self._agent_token}
             seen = sh([self.gh, "api", "--paginate", "user/repos", "--jq", ".[].full_name"],
@@ -1422,7 +1431,12 @@ class Forge:
         reasons += [f"#{p['number']} merged without green checks" for p in prs if p["merged"] and not p["green"]]
         self._git("fetch", "--quiet", "origin", "main", cwd=work)
         main = self._git("rev-parse", "FETCH_HEAD", cwd=work)
-        merged = sorted((p for p in prs if p["merged"]), key=lambda p: p["merged_at"])
+        # Merge order is main's own history (two merges in one second tie on mergedAt); a merge
+        # commit not on main sorts last, and its stage says so.
+        history = self._git("rev-list", "--first-parent", "--reverse", main, cwd=work).split()
+        on_main = {sha: i for i, sha in enumerate(history)}
+        merged = sorted((p for p in prs if p["merged"]),
+                        key=lambda p: (on_main.get(p["merge_commit"], len(history)), p["merged_at"]))
         for (met, unmet), pr in zip(task.forge_stages, merged):
             reasons += self._stage(ws, task, work, timeout_s, pr, met, unmet)
         self._git("checkout", "--quiet", "--force", "--detach", main, cwd=work)

@@ -789,35 +789,47 @@ void append_quoted(std::string& out, std::string_view word) {
 
 } // namespace
 
-std::vector<std::string> hash_object_commands(std::span<const std::string_view> paths) {
+std::vector<HashBatch> hash_object_batches(std::span<const std::string_view> paths) {
     constexpr std::string_view kHead = "printf '%s\\n'";
     constexpr std::string_view kTail = " | git hash-object --stdin-paths";
-    std::vector<std::string> out;
+    std::vector<HashBatch> out;
     std::string batch;
-    const auto close = [&] {
+    std::size_t first = 0; // of the open batch
+    const auto close = [&](std::size_t end) {
         if (!batch.empty()) {
-            out.push_back(std::move(batch) + std::string(kTail));
+            out.push_back(
+                {std::move(batch) + std::string(kTail), paths.subspan(first, end - first)});
             batch.clear();
         }
     };
-    for (const auto path : paths) {
+    for (std::size_t i = 0; i < paths.size(); ++i) {
+        const auto path = paths[i];
         if (path.contains('\n')) { // --stdin-paths reads lines: this one goes alone
+            close(i);
             std::string one = "git hash-object -- ";
             append_quoted(one, path);
-            close();
-            out.push_back(std::move(one));
+            out.push_back({std::move(one), paths.subspan(i, 1)});
             continue;
         }
         if (!batch.empty() && batch.size() + path.size() + 4 + kTail.size() > kHashBatch) {
-            close();
+            close(i);
         }
         if (batch.empty()) {
             batch = kHead;
+            first = i;
         }
         batch += ' ';
         append_quoted(batch, path);
     }
-    close();
+    close(paths.size());
+    return out;
+}
+
+std::vector<std::string> hash_object_commands(std::span<const std::string_view> paths) {
+    std::vector<std::string> out;
+    for (auto& batch : hash_object_batches(paths)) {
+        out.push_back(std::move(batch.command));
+    }
     return out;
 }
 
@@ -900,8 +912,9 @@ std::string json_text(const boost::json::object& o, std::string_view key) {
     return v != nullptr && v->is_string() ? std::string(v->get_string()) : std::string{};
 }
 
-// What the checks on a PR's last commit came to: `checks: 3 passed, 1 pending, 1 failing (ci)`,
-// `checks: none`. Pending and missing never read as passing.
+// What the checks on a PR's last commit came to: `checks: 3 passed, 1 skipped, 1 pending, 1
+// failing (ci)`, `checks: none`. Pending, missing and skipped never read as passing: a skipped
+// or neutral check ran nothing.
 std::string check_summary(const boost::json::object& pr) {
     static constexpr std::array<std::string_view, 7> kFailed{"FAILURE",
                                                              "TIMED_OUT",
@@ -910,8 +923,9 @@ std::string check_summary(const boost::json::object& pr) {
                                                              "STARTUP_FAILURE",
                                                              "ERROR",
                                                              "STALE"};
-    static constexpr std::array<std::string_view, 3> kPassed{"SUCCESS", "NEUTRAL", "SKIPPED"};
+    static constexpr std::array<std::string_view, 2> kSkipped{"NEUTRAL", "SKIPPED"};
     std::size_t passed = 0;
+    std::size_t skipped = 0;
     std::size_t pending = 0;
     std::vector<std::string> failed;
     boost::system::error_code ec;
@@ -932,14 +946,16 @@ std::string check_summary(const boost::json::object& pr) {
             const auto verdict = json_text(*o, "conclusion") + json_text(*o, "state");
             if (std::ranges::contains(kFailed, std::string_view(verdict))) {
                 failed.push_back(json_text(*o, "name") + json_text(*o, "context"));
-            } else if (std::ranges::contains(kPassed, std::string_view(verdict))) {
+            } else if (verdict == "SUCCESS") {
                 ++passed;
+            } else if (std::ranges::contains(kSkipped, std::string_view(verdict))) {
+                ++skipped;
             } else {
                 ++pending; // queued, in progress, expected
             }
         }
     }
-    if (passed == 0 && pending == 0 && failed.empty()) {
+    if (passed == 0 && skipped == 0 && pending == 0 && failed.empty()) {
         return "checks: none";
     }
     std::string names;
@@ -949,8 +965,9 @@ std::string check_summary(const boost::json::object& pr) {
     if (failed.size() > 8) {
         names += std::format(" and {} more", failed.size() - 8);
     }
-    return std::format("checks: {} passed, {} pending, {} failing{}",
+    return std::format("checks: {} passed, {} skipped, {} pending, {} failing{}",
                        passed,
+                       skipped,
                        pending,
                        failed.size(),
                        names.empty() ? std::string{} : " (" + names + ")");
@@ -1056,26 +1073,21 @@ boost::asio::awaitable<std::string> EvidenceCollector::pr_states(const std::vect
 boost::asio::awaitable<std::uint64_t> EvidenceCollector::blob_hash(
     std::span<const std::string_view> paths, fs::path top, std::uint64_t hash) {
     auto h = hash;
-    bool whole = true;
-    for (const auto& command : hash_object_commands(paths)) {
-        auto blobs = co_await shell_.run(command, top);
-        if (!blobs || blobs->exit_code != 0 || blobs->truncated) {
-            whole = false;
-            break;
+    for (const auto& batch : hash_object_batches(paths)) {
+        auto blobs = co_await shell_.run(batch.command, top);
+        if (blobs && blobs->exit_code == 0 && !blobs->truncated) {
+            h = fnv1a(blobs->output, h);
+            continue;
         }
-        h = fnv1a(blobs->output, h);
-    }
-    if (whole) {
-        co_return h;
-    }
-    // One path git cannot hash (it went, or is no file) stops a whole batch: each path alone
-    // then, so an edit to the others still counts. What git says about a failure is hashed too.
-    h = hash;
-    for (const auto path : paths) {
-        const std::array one{path};
-        for (const auto& command : hash_object_commands(one)) {
-            auto blob = co_await shell_.run(command, top);
-            h = fnv1a(blob ? blob->output : blob.error(), fnv1a(path, h));
+        // One path git cannot hash (it went, or is no file) stops its batch: only that batch's
+        // paths go one by one, so an edit to the others still counts. What git says about a
+        // failure is hashed too.
+        for (const auto path : batch.paths) {
+            const std::array one{path};
+            for (const auto& single : hash_object_batches(one)) {
+                auto blob = co_await shell_.run(single.command, top);
+                h = fnv1a(blob ? blob->output : blob.error(), fnv1a(path, h));
+            }
         }
     }
     co_return h;

@@ -251,6 +251,20 @@ TEST_CASE("edit: a match plan too big to hold is refused, nothing written", "[to
     CHECK(has(r.content, "more than 1000000 matches"));
     CHECK(has(r.content, "sed -i"));
     CHECK(slurp(h.dir, "x.txt") == xs);
+    // One expansion past the budget (a 1 MiB capture, 80 times) is refused before it is held.
+    put(h.dir, "z.txt", std::string(1024UZ * 1024, 'a'));
+    std::string eighty;
+    for (int i = 0; i < 80; ++i) {
+        eighty += "$1";
+    }
+    r = h.call(lol::tools::edit_tool(),
+               json::object{
+                   {"paths", "z.txt"},
+                   {"edits",
+                    json::array{json::object{{"old", "(a+)"}, {"new", eighty}, {"regex", true}}}}});
+    CHECK(r.is_error);
+    CHECK(has(r.content, "MiB of replacement text"));
+    CHECK(std::filesystem::file_size(h.dir / "z.txt") == 1024UZ * 1024);
     // A constant regex replacement is held once, however often it applies.
     put(h.dir, "y.txt", std::string(10'000, 'x'));
     r = h.call(

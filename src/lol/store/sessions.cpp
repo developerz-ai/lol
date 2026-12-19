@@ -620,6 +620,14 @@ Result<void> clear(Db& db, std::int64_t session_id) {
             }
             copy->exec();
         }
+        // Only the batch just written is matched against by the next clear: older aliases name
+        // nothing anyone reads, and an unchanged history cleared again and again would pile them
+        // up.
+        auto stale = db.stmt("DELETE FROM messages_archive WHERE session_id = ?1 AND batch < ?2"
+                             " AND same_as IS NOT NULL");
+        stale->bind(1, session_id);
+        stale->bind(2, batch + 1);
+        stale->exec();
         // In bytes, not characters: CJK text is three bytes a character.
         auto cap =
             db.stmt("DELETE FROM messages_archive WHERE id IN (SELECT id FROM (SELECT id,"

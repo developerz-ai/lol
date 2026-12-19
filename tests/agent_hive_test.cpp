@@ -506,12 +506,22 @@ TEST_CASE("hive: a claimed pass with no run of its own behind it is not accepted
             rig.commands.record(CommandRecord{.agent = "worker:" + task,
                                               .command = "cd net && heavy bin/check src/a.cpp",
                                               .exit_code = 0});
+            // Exit 0 from the shell line, not from the claimed command.
+            rig.commands.record(CommandRecord{
+                .agent = "worker:" + task, .command = "bin/check; git status", .exit_code = 0});
+            rig.commands.record(CommandRecord{
+                .agent = "worker:" + task, .command = "false && bun x; true", .exit_code = 0});
+            // Its own exit: the last `&&` step, output redirected.
+            rig.commands.record(CommandRecord{.agent = "worker:" + task,
+                                              .command = "cd net && make -C net 2>&1",
+                                              .exit_code = 0});
         }
         return say(
             "Status: done\nChanged: x\nRan:        ctest -R net → 12 tests passed, 0 failed\n"
             "            ctest -R ui → pass; bun test → ok\n"
             "            bin/check → passed\n"
             "            bun x → 3 passed, 0 failures\n"
+            "            make -C net → ok\n"
             "            make lint → failed (pre-existing)\nNot done:   none");
     });
     const auto out = with_hive(rig, [](std::shared_ptr<Hive> hive) -> asio::awaitable<std::string> {
@@ -524,6 +534,7 @@ TEST_CASE("hive: a claimed pass with no run of its own behind it is not accepted
                        "exited 0 in this session, so they are not accepted: `ctest -R ui`, "
                        "`bun test`, `bin/check`, `bun x`"));
     CHECK_FALSE(out.contains("`ctest -R net`"));
+    CHECK_FALSE(out.contains("`make -C net`"));
     CHECK_FALSE(out.contains("`make lint`"));
 }
 
@@ -956,7 +967,8 @@ TEST_CASE("hive: a follow-up in a worktree counts against the cap like a spawn",
 namespace {
 
 // A worktree worker finishes; while its branch is being merged with the base, main follows up.
-asio::awaitable<CallOutcome> follow_up_while_restacking(std::shared_ptr<Hive> hive, Rig& rig) {
+asio::awaitable<std::pair<CallOutcome, CallOutcome>>
+follow_up_while_restacking(std::shared_ptr<Hive> hive, Rig& rig) {
     (void)co_await task(hive, {{"prompt", "top"}, {"worktree", "top"}});
     rig.worktrees.restack_gate = std::make_shared<std::promise<void>>();
     PrEntry pr;
@@ -970,8 +982,10 @@ asio::awaitable<CallOutcome> follow_up_while_restacking(std::shared_ptr<Hive> hi
         co_await timer.async_wait(asio::use_awaitable);
     }
     auto during = co_await task(hive, {{"id", "worker:top"}, {"prompt", "more"}});
+    // A fresh worker in that worktree is refused as well.
+    auto fresh = co_await task(hive, {{"prompt", "other"}, {"worktree", "top"}}, "t3");
     rig.worktrees.restack_gate->set_value();
-    co_return during;
+    co_return std::pair{during, fresh};
 }
 
 } // namespace
@@ -980,9 +994,11 @@ TEST_CASE("hive: no follow-up starts while a merged base is merged into the work
           "[agent][hive][concurrency]") {
     Rig rig;
     rig.provider.respond([](const auto&) { return FakeProvider::Reply(say("Status: done")); });
-    const auto during = with_hive(rig, [&rig](std::shared_ptr<Hive> hive) {
+    const auto [during, fresh] = with_hive(rig, [&rig](std::shared_ptr<Hive> hive) {
         return follow_up_while_restacking(std::move(hive), rig);
     });
+    CHECK(fresh.result.is_error);
+    CHECK(fresh.result.content.starts_with("worktree top is in use by another worker"));
     CHECK(during.result.is_error);
     CHECK(
         during.result.content.starts_with("worker:top is having its base merged into its branch"));

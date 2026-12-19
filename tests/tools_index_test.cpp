@@ -12,8 +12,10 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
 #include <filesystem>
 #include <format>
+#include <ranges>
 #include <stop_token>
 #include <string>
 #include <thread>
@@ -433,4 +435,49 @@ TEST_CASE("grep: a vendor dir with one handwritten file among generated ones is 
     const auto r = h.call(grep_tool(), {{"pattern", "needle_"}});
     // before: vendor/a.cpp alone was asked, and the whole of vendor/ was pruned
     CHECK(r.content.find("vendor/z.cpp") != std::string::npos);
+}
+
+TEST_CASE("grep {def}: an edit staged while git is asked never pairs new bytes with an old blob",
+          "[tools][index][grep]") {
+    ToolHarness h;
+    h.repo_root = h.dir.path();
+    const std::string id = "-c user.name=t -c user.email=t@example.com";
+    (void)put(h.dir, "a.py", "def stale():\n    pass\n");
+    REQUIRE_FALSE(h.call(bash_tool(), cmd("git init -q && git add a.py")).is_error);
+    REQUIRE_FALSE(h.call(bash_tool(), cmd("git " + id + " commit -qm base")).is_error);
+    CHECK(h.call(grep_tool(), {{"def", "stale"}}).content == "a.py:1:def stale():"); // cached
+
+    // A git whose `status` first rewrites and stages a.py, once: the edit lands between lol's two
+    // queries. The real git is found on PATH before PATH is replaced.
+    // NOLINTNEXTLINE(concurrency-mt-unsafe): read before any thread of this test starts
+    const std::string search_path = std::getenv("PATH");
+    std::string real;
+    for (const auto dir : std::views::split(std::string_view(search_path), ':')) {
+        const auto candidate = std::filesystem::path(std::string_view(dir)) / "git";
+        if (std::filesystem::exists(candidate)) {
+            real = candidate.string();
+            break;
+        }
+    }
+    REQUIRE_FALSE(real.empty());
+    const TempDir bin;
+    (void)put(h.dir, "armed", "");
+    const auto git = put(bin,
+                         "git",
+                         std::format("#!/bin/sh\n"
+                                     "for a in \"$@\"; do\n"
+                                     "  if [ \"$a\" = status ] && [ -e armed ]; then\n"
+                                     "    rm armed\n"
+                                     "    printf 'x = 1\\n\\ndef stale():\\n    pass\\n' > a.py\n"
+                                     "    '{0}' add a.py\n"
+                                     "  fi\n"
+                                     "done\n"
+                                     "exec '{0}' \"$@\"\n",
+                                     real));
+    std::filesystem::permissions(git, std::filesystem::perms::owner_all);
+    const auto path_value = bin.path().string() + ":" + search_path;
+    const lol::test::ScopedEnv path({{"PATH", path_value.c_str()}});
+    // Before: ls-files gave the old blob, status saw nothing unstaged, and the cached old blob
+    // put `stale` on line 1 of a file that now holds it on line 3.
+    CHECK(h.call(grep_tool(), {{"def", "stale"}}).content == "a.py:3:def stale():");
 }

@@ -31,7 +31,7 @@ Nothing qualifies: open no PR, and say so in the report.
 - Never: a loosened warning, test, tidy check or budget (a fake green is a non-goal); a new flag, command or dependency without a decision record; `docs/decisions/` one-way doors; release tags; secrets.
 
 ## Ship
-Each PR: failing test first where there is behaviour, `bin/test --changed`, `bin/check <paths>`, then push, `bin/pr-wait <pr>`, answer and resolve every review thread (a bot's too: an unanswered finding blocks the merge), and merge only through `bin/pr-merge <pr>`. One PR not green by the end of the run is closed with its reason, not left open.
+Each PR: failing test first where there is behaviour, `bin/test --changed`, `bin/check <paths>`, then push, `bin/pr-wait <pr>`, answer every review thread, a person's or a bot's, in short (fixed how, or why not: a finding judged wrong gets its reason) and resolve it, since a PR merges only with 0 unresolved, and merge only through `bin/pr-merge <pr>`. One PR not green by the end of the run is closed with its reason, not left open.
 
 ## Spend cap
 No paid eval or live provider call: $0 of eval spend. A change that needs a paid A/B is reported as a proposal instead.

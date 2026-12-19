@@ -19,8 +19,10 @@
 #include <boost/regex.hpp>
 
 #include <algorithm>
+#include <cstddef>
 #include <deque>
 #include <format>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <stop_token>
@@ -256,12 +258,40 @@ std::expected<BigText, std::string> open_big(const std::filesystem::path& path,
         .file = std::move(*file), .binary = false, .crlf = edit::conventions_of(*head).crlf};
 }
 
+// An output iterator into `out` that keeps at most `room` bytes and sets `over` past them.
+struct BoundedSink {
+    using iterator_category = std::output_iterator_tag;
+    using value_type = void;
+    using difference_type = std::ptrdiff_t;
+    using pointer = void;
+    using reference = void;
+
+    std::string* out = nullptr;
+    std::size_t room = 0;
+    bool* over = nullptr;
+
+    BoundedSink& operator=(char c) {
+        if (out->size() < room) {
+            out->push_back(c);
+        } else {
+            *over = true;
+        }
+        return *this;
+    }
+
+    BoundedSink& operator*() { return *this; }
+
+    BoundedSink& operator++() { return *this; }
+
+    BoundedSink operator++(int) { return *this; }
+};
+
 // Every non-overlapping occurrence of `needle`, in order, through the mapping.
 // One file's match plan is held in RAM until it is staged: past these it is refused, and the error
 // says what to use instead. Equal regex replacements are stored once, so the text cap only binds
 // a plan of distinct expansions.
 constexpr std::size_t kMaxMatches = 1'000'000;
-constexpr std::size_t kMaxPlanBytes = 256UZ * 1024 * 1024;
+constexpr std::size_t kMaxPlanBytes = 64UZ * 1024 * 1024; // 12x a 5 MiB file regex mode reads
 
 std::string too_many(std::string_view what) {
     return std::format("{}: more than {} matches, or over {} MiB of replacement text, in one file: "
@@ -728,8 +758,19 @@ std::expected<std::vector<Splice>, std::string> matches_in(std::string_view text
                     if (found.size() >= kMaxMatches) {
                         return std::unexpected(too_many(std::format("edit {}", i + 1)));
                     }
-                    // Stored once while the expansion repeats (a constant replacement).
-                    auto expanded = m.format(r.with, boost::format_perl);
+                    // Expanded into a sink that stops at what the plan has left (or the size of
+                    // the last expansion, which a repeat equals): `$1$1$1…` of a big capture
+                    // is refused before it is held. Stored once while it repeats.
+                    std::string expanded;
+                    const auto room = std::max(kMaxPlanBytes - plan_bytes,
+                                               owned.empty() ? 0 : owned.back().size());
+                    bool over = false;
+                    (void)m.format(BoundedSink{.out = &expanded, .room = room, .over = &over},
+                                   r.with,
+                                   boost::format_perl);
+                    if (over) {
+                        return std::unexpected(too_many(std::format("edit {}", i + 1)));
+                    }
                     if (owned.empty() || owned.back() != expanded) {
                         plan_bytes += expanded.size();
                         if (plan_bytes > kMaxPlanBytes) {

@@ -69,13 +69,14 @@ int main(int argc, char** argv) {
     }
     try {
         return run(*command, cwd);
-    } catch (const std::system_error&) {
+    } catch (const std::system_error& e) {
         // `lol models | head`: with SIGPIPE ignored, printing to the closed pipe throws (EPIPE, or
-        // EIO from an older libstdc++). An end the reader chose, so quiet, and no abort that leaves
-        // a core dump. A full disk is no such end.
+        // EIO from libstdc++). An end the reader chose, so quiet, and no abort that leaves a core
+        // dump. A full disk (`lol models > /dev/full`) is no such end: said, and exit 1.
         if (stdout_widowed()) {
             return lol::app::kClosedPipe;
         }
-        throw;
+        std::println(stderr, "lol: {}", e.what());
+        return lol::app::code(lol::app::Exit::stopped);
     }
 }

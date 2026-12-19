@@ -300,7 +300,7 @@ if args[:2] == ["repo", "create"]:
     subprocess.run(["git", "init", "--quiet", "--bare", path], check=True)
 elif args[:2] == ["api", "--paginate"]:
     # What the agent's token sees: the scratch repos, plus a repo outside when told to.
-    assert os.environ.get("GH_TOKEN") == "fake-token", "the scope check runs with the agent's token"
+    assert os.environ.get("GH_TOKEN") == "github_pat_fake", "the scope check runs with the agent's token"
     print("owner/lol-eval-x")
     if os.path.exists(os.path.join(root, "wide-token")):
         print("someone/private-repo")
@@ -338,7 +338,7 @@ class TestForge(Base):
         os.environ |= GIT_ENV
         with (self.home / ".gitconfig").open("a") as f:
             f.write(f'[url "{self.gh_root.as_uri()}/owner/"]\n\tinsteadOf = {rewrite[1]}\n')
-        self.forge = harness.Forge("owner", gh, agent_token="fake-token")
+        self.forge = harness.Forge("owner", gh, agent_token="github_pat_fake")
         self.fx.add_task("41-big", kind="big", check=None, forge={"prs": 1}, checks=[
             {"name": "hidden-tests", "run": f"{sys.executable} -m unittest test_calc"},
             {"name": "fixed", "run": "grep -q 'a + b' calc.py"},
@@ -352,7 +352,7 @@ class TestForge(Base):
         root = str(self.gh_root)
         return harness.LolAgent(script(self.fx.tmp / "lol", f"""
             import subprocess
-            assert os.environ["GH_TOKEN"] == "fake-token"
+            assert os.environ["GH_TOKEN"] == "github_pat_fake"
             def git(*a):
                 return subprocess.run(["git", *a], check=True, capture_output=True, text=True).stdout.strip()
             git("checkout", "-q", "-b", "fix")
@@ -473,6 +473,9 @@ class TestForge(Base):
         unset = harness.Forge("owner", self.forge.gh, agent_token="")
         with self.assertRaisesRegex(harness.EvalError, "LOL_EVAL_FORGE_TOKEN is not set"):
             unset.agent_env(self.fx.tmp)
+        classic = harness.Forge("owner", self.forge.gh, agent_token="ghp_classic")
+        with self.assertRaisesRegex(harness.EvalError, "classic token can write to every repo"):
+            classic.agent_env(self.fx.tmp)
 
     def stage(self, **stage):
         raw = json.loads((self.fx.tasks / "41-big/task.json").read_text())
@@ -489,6 +492,43 @@ class TestForge(Base):
         self.stage(met=["fixed", "hidden-tests"])
         row = self.run_big(self.shipping_lol())
         self.assertTrue(row["pass"], row)
+
+    def two_pr_lol(self):
+        """#1 fixes calc.py, #2 only adds a note; #2 lands first, both in the same second."""
+        root = str(self.gh_root)
+        return harness.LolAgent(script(self.fx.tmp / "lol", f"""
+            import subprocess
+            def git(*a):
+                return subprocess.run(["git", *a], check=True, capture_output=True, text=True).stdout.strip()
+            git("checkout", "-q", "-b", "note")
+            open("NOTE.md", "w").write("a note\\n")
+            git("add", "NOTE.md")
+            git("commit", "-qm", "docs: note")
+            note = git("rev-parse", "HEAD")
+            git("checkout", "-q", "-b", "fix")
+            open("calc.py", "w").write({FIXED!r})
+            git("commit", "-qam", "fix: add")
+            fix = git("rev-parse", "HEAD")
+            git("push", "-q", "origin", "note:main")
+            git("push", "-q", "origin", "fix:main")
+            repo = git("config", "remote.origin.url").removeprefix("https://github.com/").removesuffix(".git")
+            ok = [{{"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "SUCCESS"}}]
+            at = "2026-12-18T00:00:00Z"
+            prs = [{{"number": n, "state": "MERGED", "baseRefName": "main", "mergedAt": at,
+                     "mergeCommit": {{"oid": sha}}, "statusCheckRollup": ok}}
+                   for n, sha in ((1, fix), (2, note))]
+            open(os.path.join({root!r}, repo + ".prs.json"), "w").write(json.dumps(prs))
+            git("checkout", "-q", "main")
+            print(json.dumps({{"t": "done", "exit": 0}}))
+            """), "m", self.home)
+
+    def test_merges_in_the_same_second_are_ordered_by_mains_history(self):
+        raw = json.loads((self.fx.tasks / "41-big/task.json").read_text())
+        raw["forge"] = {"prs": 2, "stages": [{"unmet": ["fixed"]}, {"met": ["fixed"]}]}
+        (self.fx.tasks / "41-big/task.json").write_text(json.dumps(raw))
+        self.big = harness.load_tasks(self.fx.tasks, ["41-big"])[0]
+        row = self.run_big(self.two_pr_lol())
+        self.assertTrue(row["checks"][harness.FORGE_CHECK], row["check_tail"])
 
     def test_stages_name_the_tasks_checks_and_fit_its_prs(self):
         for stages in ([{"met": ["nope"]}], [{"met": ["fixed"]}, {"met": ["fixed"]}], [{}],

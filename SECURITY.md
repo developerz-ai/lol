@@ -36,6 +36,9 @@ To verify a download by hand:
 
 ```bash
 sed -n '/BEGIN PUBLIC KEY/,/END PUBLIC KEY/p' install.sh | tr -d "'" | sed 's/^pubkey=//' > lol-release.pem
+asset=lol-linux-x86_64.gz # the file you downloaded, by its release name
 openssl pkeyutl -verify -pubin -inkey lol-release.pem -rawin -in SHA256SUMS -sigfile SHA256SUMS.sig &&
-  sha256sum -c --ignore-missing SHA256SUMS
+  awk -v a="$asset" '$2 == a || $2 == "*" a' SHA256SUMS | grep . | sha256sum -c
 ```
+
+The check reads only the signed line of that one asset: no line for it fails (`grep .` finds nothing), so a listed neighbour never stands in for it.

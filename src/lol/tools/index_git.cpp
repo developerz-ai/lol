@@ -275,16 +275,11 @@ WorkingChanges parse_status(std::string_view porcelain_z) {
 
 asio::awaitable<std::expected<std::optional<RepoFiles>, std::string>>
 repo_files(std::filesystem::path repo_root, const Ctx& ctx) {
-    // argument lists built apart: GCC mishandles a braced list inside a co_await expression
-    std::vector<std::string> ls_files{"ls-files", "-s", "-z"};
-    auto staged = co_await git(std::move(ls_files), repo_root, ctx);
-    if (!staged) {
-        co_return std::unexpected(std::move(staged.error()));
-    }
-    const std::optional<std::string> indexed = std::move(*staged);
-    if (!indexed) {
-        co_return std::nullopt;
-    }
+    // status before ls-files: an edit staged between the two then shows in status as a working
+    // tree that differs from the index it saw (read from disk), or not at all when ls-files
+    // already lists its new blob. The other order would pair the new bytes with the old blob id,
+    // and a cached old blob would place definitions in a file that no longer holds them.
+    // Argument lists built apart: GCC mishandles a braced list inside a co_await expression.
     std::vector<std::string> status_args{
         "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames"};
     auto status = co_await git(std::move(status_args), repo_root, ctx);
@@ -293,6 +288,15 @@ repo_files(std::filesystem::path repo_root, const Ctx& ctx) {
     }
     const std::optional<std::string> changes = std::move(*status);
     if (!changes) {
+        co_return std::nullopt;
+    }
+    std::vector<std::string> ls_files{"ls-files", "-s", "-z"};
+    auto staged = co_await git(std::move(ls_files), repo_root, ctx);
+    if (!staged) {
+        co_return std::unexpected(std::move(staged.error()));
+    }
+    const std::optional<std::string> indexed = std::move(*staged);
+    if (!indexed) {
         co_return std::nullopt;
     }
     co_return std::optional<RepoFiles>(

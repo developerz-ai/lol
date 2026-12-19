@@ -157,6 +157,11 @@ struct WalkStats {
 // calling thread; on_file returns false to stop early (the workers stop too).
 WalkStats walk(const WalkOptions& options, const std::function<bool(const WalkEntry&)>& on_file);
 
+// Whether a walk of options.root with root_may_be_ignored would skip it: the enclosing ignore
+// files (from options.ignore_base outside a repo) ignore the root or a directory above it. Reads
+// those files alone, never the tree below the root.
+[[nodiscard]] bool root_ignored(const WalkOptions& options);
+
 // "N dirs pruned: build, a/dist, … (…)" (at most 5 named), or "" when none was; the tools show
 // it in brackets.
 [[nodiscard]] std::string pruned_note(const std::vector<std::string>& pruned);

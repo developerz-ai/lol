@@ -625,6 +625,30 @@ TEST_CASE("archive: a tail kept by several compactions is archived once", "[stor
                                             R"({"t":"E"})"});
 }
 
+TEST_CASE("archive: an unchanged history cleared again and again adds no rows", "[store]") {
+    Fixture f;
+    const auto id = sessions::create(f.db, in_repo("/r"), f.clock.at()).value().id;
+    const auto rows = [&] {
+        return f.db.raw()
+            .execAndGet(
+                std::format("SELECT COUNT(*) FROM messages_archive WHERE session_id = {}", id))
+            .getInt();
+    };
+    int after_two = 0;
+    for (int round = 0; round < 50; ++round) {
+        for (const auto* json : {R"({"t":"A"})", R"({"t":"B"})"}) {
+            REQUIRE(
+                messages::append(f.db, id, {.role = "user", .content_json = json}, f.clock.at()));
+        }
+        REQUIRE(messages::clear(f.db, id));
+        if (round == 1) {
+            after_two = rows();
+        }
+    }
+    CHECK(rows() == after_two); // the content once, the last batch's two aliases
+    CHECK(messages::archived(f.db, id).value().size() == 2);
+}
+
 TEST_CASE("archive: the cap counts bytes, not characters", "[store]") {
     Fixture f;
     const auto id = sessions::create(f.db, in_repo("/r"), f.clock.at()).value().id;

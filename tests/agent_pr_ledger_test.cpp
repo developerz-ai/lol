@@ -137,6 +137,24 @@ TEST_CASE("ledger: the judge asks about exactly the run's 25 PRs, projected and 
                                  {"nodes",
                                   boost::json::array{boost::json::object{
                                       {"name", "ci"}, {"conclusion", nullptr}}}}}}}}}}}}}}}};
+    // Skipped: nothing ran, so it is no pass either.
+    repo["p132"] = boost::json::object{
+        {"number", 132},
+        {"state", "OPEN"},
+        {"headRefOid", "abcdef0123456789"},
+        {"commits",
+         boost::json::object{
+             {"nodes",
+              boost::json::array{boost::json::object{
+                  {"commit",
+                   boost::json::object{
+                       {"statusCheckRollup",
+                        boost::json::object{
+                            {"contexts",
+                             boost::json::object{
+                                 {"nodes",
+                                  boost::json::array{boost::json::object{
+                                      {"name", "ci"}, {"conclusion", "SKIPPED"}}}}}}}}}}}}}}}};
     repo["p131"] =
         boost::json::object{{"number", 131}, {"state", "OPEN"}, {"headRefOid", "abcdef0123456789"}};
     const auto answer = boost::json::serialize(
@@ -144,13 +162,17 @@ TEST_CASE("ledger: the judge asks about exactly the run's 25 PRs, projected and 
     const auto lines = pr_state_lines(answer);
     REQUIRE(lines);
     const auto rows = lines.value_or(std::vector<std::string>{});
-    REQUIRE(rows.size() == 28);
+    REQUIRE(rows.size() == 29);
     CHECK(rows[0] == "999: not found");
     CHECK(rows[1] == "#101 MERGED merged=2026-12-18T00:00:00Z head=abcdef012345 checks: 2 "
-                     "passed, 0 pending, 0 failing");
-    CHECK(rows[25] == "#125 OPEN head=abcdef012345 checks: 1 passed, 0 pending, 1 failing (ci)");
-    CHECK(rows[26] == "#130 OPEN head=abcdef012345 checks: 0 passed, 1 pending, 0 failing");
+                     "passed, 0 skipped, 0 pending, 0 failing");
+    CHECK(rows[25] ==
+          "#125 OPEN head=abcdef012345 checks: 1 passed, 0 skipped, 0 pending, 1 failing (ci)");
+    CHECK(rows[26] ==
+          "#130 OPEN head=abcdef012345 checks: 0 passed, 0 skipped, 1 pending, 0 failing");
     CHECK(rows[27] == "#131 OPEN head=abcdef012345 checks: none");
+    CHECK(rows[28] ==
+          "#132 OPEN head=abcdef012345 checks: 0 passed, 1 skipped, 0 pending, 0 failing");
     CHECK_FALSE(pr_state_lines("not json"));
     CHECK_FALSE(pr_state_lines(R"({"data": {}})"));
 }

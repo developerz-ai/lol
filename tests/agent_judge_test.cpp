@@ -1450,3 +1450,42 @@ TEST_CASE("evidence: a kept proof shows what came back, not only its exit", "[ag
     CHECK(text.contains("- item \"the new version is live\": #4 [main] curl -s https://x/health "
                         "→ exit 0\n  | {\"version\": \"1.2.3\"}\n"));
 }
+
+TEST_CASE("fingerprint: a failed hash-object batch is split alone, the others are kept",
+          "[agent][judge]") {
+    const std::string zero(40, '0');
+    std::string raw;
+    std::vector<std::string> names;
+    for (int i = 0; i < 3000; ++i) {
+        names.push_back(std::format("dir/{:0100}.txt", i));
+        raw += std::format(":100644 100644 {} {} M", std::string(40, 'a'), zero) +
+               std::string(1, '\0') + names.back() + std::string(1, '\0');
+    }
+    const std::vector<std::string_view> paths(names.begin(), names.end());
+    const auto batches = hash_object_batches(paths);
+    REQUIRE(batches.size() >= 2);
+    FakeShell shell;
+    TempDir dir;
+    CommandLog log;
+    shell.on("git diff --numstat", 0, "");
+    shell.on("git status --porcelain", 0, "");
+    shell.on("command -v gh", 127, "");
+    shell.on("git rev-parse --show-toplevel", 0, dir.path().string() + "\n");
+    shell.on("git diff --raw", 0, raw);
+    shell.on("printf", 0, "blob\n");
+    shell.on(batches[0].command, 128, "fatal: could not open one of them");
+    (void)run_co(
+        [](FakeShell& sh, TempDir& d, CommandLog& l) -> asio::awaitable<std::uint64_t> {
+            EvidenceCollector ev(sh, d.path(), "abc123");
+            co_return (co_await ev.collect("done", l, "goal")).fingerprint();
+        },
+        shell,
+        dir,
+        log);
+    std::size_t runs = 0;
+    for (const auto& c : shell.commands()) {
+        runs += c.contains("hash-object") ? 1U : 0U;
+    }
+    // Every batch once, then one command per path of the failed batch alone.
+    CHECK(runs == batches.size() + batches[0].paths.size());
+}

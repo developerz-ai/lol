@@ -12,7 +12,7 @@
 #                                                  M7: lol against Claude Code, same setup, $10 an arm (evals/m7.md)
 #   heavy evals/run.sh run lol --tasks 41-big-rename,… --budget big --forge-owner <org> …
 #                                                  the big-task track: scratch GitHub repos, PRs graded; the
-#                                                  agent gets $LOL_EVAL_FORGE_TOKEN, scoped to <org> only
+#                                                  agent gets $LOL_EVAL_FORGE_TOKEN, a fine-grained token on <org>
 #   evals/run.sh tools --dry-run                   cases match the real surface; scorer discriminates
 #   evals/run.sh tools --model <ref> --max-cost 1  paid: first-call accuracy over OpenRouter
 # Judge suite (evals/judge.py): does lol's judge accept right answers and reject false claims?

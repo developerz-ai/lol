@@ -394,6 +394,13 @@ public:
 
     ~Walker() { halt(); } // every helper returns before the tree they write into goes
 
+    // Whether an enclosing ignore file ignores the root (or a directory between it and the
+    // repo): the ancestors' rules alone, nothing below the root is listed.
+    [[nodiscard]] bool ignores_root() {
+        load_ancestors();
+        return root_ignored();
+    }
+
     WalkStats run() {
         Scopes scopes;
         if (opt_.gitignore) {
@@ -1151,6 +1158,11 @@ Enter PrefixGate::operator()(std::string_view rel_dir) const {
         }
     }
     return verdict;
+}
+
+bool root_ignored(const WalkOptions& options) {
+    const std::function<bool(const WalkEntry&)> none = [](const WalkEntry&) { return false; };
+    return Walker(options, none).ignores_root();
 }
 
 WalkStats walk(const WalkOptions& options, const std::function<bool(const WalkEntry&)>& on_file) {
