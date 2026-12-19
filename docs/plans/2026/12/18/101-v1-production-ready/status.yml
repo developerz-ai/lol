@@ -5,7 +5,7 @@ created_by: claude (opus 5.5; audit by 6 fable explore agents)
 worked_by: "claude (opus 5.5): a coordinator and 10 agents in one checkout, one PR"
 owner: developerz-ai
 percent: 99 # of the work in scope (the paid runs were dropped by the owner); the first improve run is deferred
-current_focus: "done: merged (#126, #128-#135), released as v1.0.0; the first scheduled improve run fires Mon 2026-12-21 06:00 UTC on developerz.ai"
+current_focus: "waiting on the first scheduled improve run; merged (#126, #128-#135), released as v1.0.0; the first scheduled improve run fires Mon 2026-12-21 06:00 UTC on developerz.ai"
 slices:
   - { file: 01-spec.md, status: done, percent: 100 }
   - { file: 02-agent.md, status: done, percent: 100 } # the paid A/B of the reasoning default: dropped by the owner
