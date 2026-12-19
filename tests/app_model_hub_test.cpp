@@ -767,6 +767,38 @@ TEST_CASE("failover: without a fallback a dead host ends the call", "[app][provi
     CHECK(r.failovers().empty());
 }
 
+TEST_CASE("hub: a provider entry the config changed is used at the next call, its fallbacks too",
+          "[app][provider]") {
+    FailoverRig r;
+    auto hub = r.hub({});
+    REQUIRE_FALSE(ask(hub, "dead/z-ai/glm-5.3").has_value()); // its URL is wrong
+    const auto dead_calls = r.net.dead_calls;
+
+    // The entry now names a host that answers; [fallback] gains a row.
+    hub.reconfigure(
+        {config::Provider{.name = "dead", .profile = "", .url = std::string{kBase}, .key = "k"},
+         config::Provider{
+             .name = "openrouter", .profile = "", .url = std::string{kBase}, .key = "k2"}},
+        {{.ref = "openrouter/z-ai/glm-5.3", .then = {"dead/z-ai/glm-5.3"}}});
+    const auto reply = ask(hub, "dead/z-ai/glm-5.3");
+    REQUIRE(reply.has_value());
+    CHECK(reply->provider == "dead");
+    CHECK(r.net.dead_calls == dead_calls); // the old URL is asked no more
+    CHECK(hub.chain("openrouter/z-ai/glm-5.3") ==
+          std::vector<std::string>{"openrouter/z-ai/glm-5.3", "dead/z-ai/glm-5.3"});
+    CHECK(hub.providers()->front().url == kBase);
+
+    // A provider the config dropped is unknown from then on.
+    hub.reconfigure(
+        {config::Provider{
+            .name = "openrouter", .profile = "", .url = std::string{kBase}, .key = "k2"}},
+        {});
+    const auto gone = ask(hub, "dead/z-ai/glm-5.3");
+    REQUIRE_FALSE(gone.has_value());
+    CHECK(gone.error().kind == provider::ErrorKind::config);
+    CHECK(hub.chain("openrouter/z-ai/glm-5.3").size() == 1);
+}
+
 TEST_CASE("failover: a host that never answered hands the call to the next ref, and says so",
           "[app][provider][failover]") {
     FailoverRig r;
@@ -980,14 +1012,10 @@ TEST_CASE("failover: the words resolve to a chain that changes nothing until it 
           "[app][provider][failover]") {
     FailoverRig r;
     auto hub = r.hub({});
-    const std::vector<config::Provider> providers{
-        {.name = "dead", .profile = "", .url = std::string{kDead}, .key = "literal-key"},
-        {.name = "openrouter", .profile = "", .url = std::string{kBase}, .key = "k2"}};
     app::LiveScrubber scrubber;
     boost::asio::io_context io;
     boost::asio::thread_pool blocking{1};
-    app::Models models{app::ModelsDeps{.providers = providers,
-                                       .hub = hub,
+    app::Models models{app::ModelsDeps{.hub = hub,
                                        .catalog = r.catalog,
                                        .scrubber = scrubber,
                                        .io = io,

@@ -54,11 +54,24 @@ List them in `.mcp.json` in the project, or in `~/.lol/mcp.json` for all project
   docs: not connected
   stock: not connected
 ```
-That is normal: lol connects to a server when the model first needs it. A changed file takes effect with your next line.
+That is normal: lol connects to a server when the model first needs it. A changed file takes effect at lol's next step, also in the middle of a task.
 
 If `/mcp` says `no MCP server configured` although the file is there, the file is probably not valid JSON. The [log](trouble.md#the-log) names it:
 ```
 warn mcp: /home/me/shop/.mcp.json: not JSON: syntax error
+```
+
+## Changing them while lol runs
+No restart: lol notices what you edit.
+
+- A new or changed command works on your next line, and Tab shows it.
+- Your rules (`CLAUDE.md`, `AGENTS.md`, …), skills and `~/.lol/config.toml` count from your next message. If you edit a rules file while lol works, it is told at its next step, and keeps to the new text.
+- An agent file counts for the next helper lol starts.
+- MCP servers in `.mcp.json` count from lol's next step.
+
+A `config.toml` that does not parse changes nothing; lol says so once:
+```
+/home/me/.lol/config.toml:4:1: unknown key "model" in [work] — only url and key are read: lol goes on with the config it read before
 ```
 
 ## What lol puts into your project

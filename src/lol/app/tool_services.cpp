@@ -22,8 +22,20 @@ namespace lol::app {
 
 namespace asio = boost::asio;
 
+std::shared_ptr<const agent::imports::SkillCatalog> SkillIndex::skills() const {
+    const std::scoped_lock lock(mutex_);
+    return skills_;
+}
+
+void SkillIndex::use(agent::imports::SkillCatalog skills) {
+    auto made = std::make_shared<const agent::imports::SkillCatalog>(std::move(skills));
+    const std::scoped_lock lock(mutex_);
+    skills_ = std::move(made);
+}
+
 std::optional<tools::SkillBody> SkillIndex::find(std::string_view name) const {
-    const auto* skill = skills_.find(name);
+    const auto catalog = skills();
+    const auto* skill = catalog->find(name);
     if (skill == nullptr) {
         return std::nullopt;
     }
@@ -41,9 +53,10 @@ std::optional<tools::SkillBody> SkillIndex::find(std::string_view name) const {
 }
 
 std::vector<std::string> SkillIndex::names() const {
+    const auto catalog = skills();
     std::vector<std::string> out;
-    out.reserve(skills_.skills.size());
-    for (const auto& skill : skills_.skills) {
+    out.reserve(catalog->skills.size());
+    for (const auto& skill : catalog->skills) {
         out.push_back(skill.name);
     }
     return out;

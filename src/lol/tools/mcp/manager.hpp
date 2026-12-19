@@ -13,6 +13,7 @@
 #include "lol/tools/mcp/ids.hpp"
 #include "lol/tools/mcp/stdio.hpp"
 #include "lol/tools/tool.hpp"
+#include "lol/tools/watch.hpp"
 
 #include <boost/asio/any_io_executor.hpp>
 #include <boost/asio/awaitable.hpp>
@@ -83,9 +84,9 @@ public:
 
     void start(std::vector<ServerConfig> servers) { reconcile(std::move(servers)); }
 
-    // Turn boundary: re-stat the config files; on a change load them and reconcile. true =
-    // reloaded.
-    bool reload_if_changed(ConfigWatch& watch, const EnvLookup& env);
+    // Turn boundary: re-stat the config files `watch` looks at; on a change load them and
+    // reconcile. true = reloaded.
+    bool reload_if_changed(FileWatch& watch, const EnvLookup& env);
 
     // News for the agent (contracts § Reminders channel): a server that comes up while no call
     // waits for it (the call that dialled it gave up waiting or was cancelled) is reported here as

@@ -12,6 +12,7 @@
 #include <filesystem>
 #include <string>
 #include <string_view>
+#include <vector>
 
 // System prompt assembly, cached prefix first (docs/idea/03 § Context assembly):
 // lol's prompt → environment → project instructions → skill index.
@@ -50,7 +51,8 @@ inline constexpr std::string_view kTreeMarker = "--- lol tree ---";
 [[nodiscard]] boost::asio::awaitable<Environment>
 probe_environment(Shell& shell, std::filesystem::path cwd, std::string model, std::string staff);
 
-// Everything discovered in the repo and the user's home, once per session.
+// Everything discovered in the repo and the user's home. Discovered again when what it read
+// changes: commands at the next line, the rest at the next run (08 § When a change takes effect).
 struct ProjectContext {
     imports::Roots roots;
     imports::InstructionSet instructions;
@@ -61,6 +63,9 @@ struct ProjectContext {
 
     [[nodiscard]] static ProjectContext discover(const imports::Roots& roots,
                                                  const prompt::Library& library);
+
+    // Every file and dir discover() reads, for a tools::FileWatch.
+    [[nodiscard]] std::vector<tools::Watched> watched() const;
 };
 
 // `claude-opus-5-5` → `claude`, `z-ai/glm-5.4` → `glm`: picks `prompts/models/<family>.md`.

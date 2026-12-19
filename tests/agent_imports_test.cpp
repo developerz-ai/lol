@@ -605,3 +605,66 @@ TEST_CASE("imports: an opencode MCP server with enabled: false is not registered
     CHECK(has("on"));
     CHECK(has("plain"));
 }
+
+TEST_CASE("imports: an instruction file nobody touched during a run brings no reminder",
+          "[agent][imports]") {
+    const Repo r;
+    r.dir.write("CLAUDE.md", "Use bin/check.");
+    const auto roots = r.roots();
+    imports::InstructionEdits edits(roots, imports::InstructionSet::discover(roots));
+    r.dir.write("src/main.cpp", "int main() {}"); // not an instruction file
+    CHECK(edits.reminders().empty());
+}
+
+TEST_CASE("imports: an instruction file edited during a run is a reminder with its new text, once",
+          "[agent][imports]") {
+    const Repo r;
+    r.dir.write("CLAUDE.md", "Use bin/check.");
+    r.home.write(".lol/AGENTS.md", "Be terse.");
+    const auto roots = r.roots();
+    imports::InstructionEdits edits(roots, imports::InstructionSet::discover(roots));
+
+    r.dir.write("CLAUDE.md", "Use bin/check, then bin/ship.");
+    auto told = edits.reminders();
+    REQUIRE(told.size() == 1);
+    CHECK(told[0].starts_with((r.dir.path() / "CLAUDE.md").string() +
+                              " changed since this run began."));
+    CHECK(told[0].contains("Use bin/check, then bin/ship."));
+    CHECK(edits.reminders().empty()); // told once
+
+    r.dir.write("AGENTS.md", "New rules."); // a file that was not there
+    fs::remove(r.home.path() / ".lol/AGENTS.md");
+    told = edits.reminders();
+    REQUIRE(told.size() == 2);
+    CHECK(told[0].contains("was removed since this run began")); // user level first
+    CHECK(told[1].contains("New rules."));
+}
+
+TEST_CASE("imports: an instruction file over the budget is named by size, not inlined",
+          "[agent][imports]") {
+    const Repo r;
+    r.dir.write("CLAUDE.md", "small");
+    const auto roots = r.roots();
+    imports::InstructionEdits edits(roots, imports::InstructionSet::discover(roots));
+    r.dir.write("CLAUDE.md", std::string(imports::kInstructionBudget + 1, 'x'));
+    const auto told = edits.reminders();
+    REQUIRE(told.size() == 1);
+    CHECK(told[0].contains("KB): read it"));
+    CHECK_FALSE(told[0].contains("xxxx"));
+}
+
+TEST_CASE("imports: the watched paths see a new command, role and skill", "[agent][imports]") {
+    const Repo r;
+    const auto roots = r.roots("pkg");
+    lol::tools::FileWatch commands(imports::command_paths(roots));
+    lol::tools::FileWatch roles(imports::role_paths(roots));
+    lol::tools::FileWatch skills(imports::skill_paths(roots));
+    r.dir.write("pkg/.claude/commands/ops/ship.md", "Ship it."); // nested: `/ops:ship`
+    r.home.write(".claude/agents/auditor.md", "You audit.");
+    r.dir.write(".agents/skills/release/SKILL.md", "---\nname: release\n---\n1. make test");
+    CHECK(commands.changed() == std::vector{r.dir.path() / "pkg/.claude/commands"});
+    CHECK(roles.changed() == std::vector{r.home.path() / ".claude/agents"});
+    CHECK(skills.changed() == std::vector{r.dir.path() / ".agents/skills"});
+    r.dir.write(".agents/skills/release/SKILL.md", "---\nname: release\n---\n1. make test-all");
+    CHECK(skills.changed() == std::vector{r.dir.path() / ".agents/skills"}); // its body, too
+}

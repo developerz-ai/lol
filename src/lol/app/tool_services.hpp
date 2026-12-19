@@ -23,17 +23,25 @@
 namespace lol::app {
 
 // The skills the prompt's index lists, project > user > built-in, read when asked for.
+// Any thread: agents look skills up while use() swaps in a new catalog.
 class SkillIndex final : public tools::SkillSource {
 public:
-    // Both outlive the index.
-    SkillIndex(const agent::imports::SkillCatalog& skills, const prompt::Library& library)
-        : skills_(skills), library_(library) {}
+    // `library` outlives the index.
+    SkillIndex(agent::imports::SkillCatalog skills, const prompt::Library& library)
+        : skills_(std::make_shared<const agent::imports::SkillCatalog>(std::move(skills)))
+        , library_(library) {}
 
     [[nodiscard]] std::optional<tools::SkillBody> find(std::string_view name) const override;
     [[nodiscard]] std::vector<std::string> names() const override;
 
+    // The skills read again (08 § When a change takes effect): every lookup from here on.
+    void use(agent::imports::SkillCatalog skills);
+
 private:
-    const agent::imports::SkillCatalog& skills_;
+    [[nodiscard]] std::shared_ptr<const agent::imports::SkillCatalog> skills() const;
+
+    mutable std::mutex mutex_; // guards skills_
+    std::shared_ptr<const agent::imports::SkillCatalog> skills_;
     const prompt::Library& library_;
 };
 

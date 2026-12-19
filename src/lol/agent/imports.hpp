@@ -1,6 +1,7 @@
 #pragma once
 
 #include "lol/prompt/library.hpp"
+#include "lol/tools/watch.hpp"
 
 #include <cstdint>
 #include <filesystem>
@@ -88,6 +89,34 @@ private:
     std::set<std::filesystem::path> scanned_dirs_;
     std::set<std::filesystem::path> seen_paths_; // canonical paths already loaded
     std::set<std::uint64_t> seen_paragraphs_;
+};
+
+// What each discovery reads, for a tools::FileWatch (08 § When a change takes effect): the files
+// and dirs of the tables in imports.cpp, under the roots, whether they exist yet or not. A dir's
+// depth is the depth discovery reads it to.
+[[nodiscard]] std::vector<tools::Watched> instruction_paths(const Roots& roots,
+                                                            const InstructionSet& set);
+[[nodiscard]] std::vector<tools::Watched> command_paths(const Roots& roots);
+[[nodiscard]] std::vector<tools::Watched> role_paths(const Roots& roots);
+[[nodiscard]] std::vector<tools::Watched> skill_paths(const Roots& roots);
+
+// The instruction files as a run found them, and their edits while it runs: each edit reaches the
+// model as a reminder, while the system prompt keeps the text the run began with (the cached
+// prefix) until the next run.
+class InstructionEdits {
+public:
+    InstructionEdits() = default;
+
+    InstructionEdits(const Roots& roots, const InstructionSet& set)
+        : roots_(roots), watch_(instruction_paths(roots, set)) {}
+
+    // One reminder per path that changed since the last call: a file's new text (over the 32 KB
+    // budget: its size, to read), or that it is gone.
+    [[nodiscard]] std::vector<std::string> reminders();
+
+private:
+    Roots roots_;
+    tools::FileWatch watch_;
 };
 
 struct CommandDef {

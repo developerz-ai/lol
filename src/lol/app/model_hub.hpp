@@ -14,10 +14,12 @@
 #include <boost/asio/awaitable.hpp>
 #include <boost/asio/experimental/concurrent_channel.hpp>
 
+#include <cstdint>
 #include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <span>
 #include <string>
@@ -67,7 +69,15 @@ class ModelHub final : public agent::Model {
 public:
     ModelHub(std::vector<config::Provider> providers, config::KeyResolver& keys, HubDeps deps);
 
-    [[nodiscard]] const std::vector<config::Provider>& providers() const { return providers_; }
+    // The configured providers now; reconfigure() replaces them. Any thread.
+    [[nodiscard]] std::shared_ptr<const std::vector<config::Provider>> providers() const;
+
+    // The config read again (08 § When a change takes effect): from here on a request goes to
+    // these providers and fallbacks. A provider whose entry changed or went connects again; one in
+    // use keeps its stream (its old connection lives as long as the hub). The [fallback] rows
+    // replace every chain, also one /model set.
+    void reconfigure(std::vector<config::Provider> providers,
+                     std::vector<config::Fallback> fallbacks);
 
     // The endpoint of a configured provider, connected (key + dialect for `model`).
     [[nodiscard]] boost::asio::awaitable<std::expected<provider::Endpoint, provider::Error>>
@@ -131,7 +141,9 @@ private:
     boost::asio::awaitable<void> list_once(const ModelRef& ref);
     // A context-overflow error states the real window: remembered for the model.
     boost::asio::awaitable<void> learn(const ModelRef& ref, const provider::Error& error);
-    [[nodiscard]] const config::Provider* find(std::string_view name) const;
+    // Applies [fallback] rows; one that does not fit is left out, and said so.
+    void use_fallbacks(std::vector<config::Fallback> rows);
+    [[nodiscard]] std::optional<config::Provider> find(std::string_view name) const;
     // The router of `ref`'s chain, over the members that could be connected now. `skipped` gets
     // why each member before the first live one could not be.
     // `names` is chain(ref.str()).
@@ -157,7 +169,7 @@ private:
         agent::Observer* observer_;
     };
 
-    std::vector<config::Provider> providers_;
+    std::shared_ptr<const std::vector<config::Provider>> providers_; // under mutex_
     config::KeyResolver& keys_;
     HubDeps deps_;
     mutable std::mutex mutex_;
@@ -172,6 +184,10 @@ private:
     Outages outages_;
     Relay relay_;
     std::set<std::string, std::less<>> resumed_providers_; // under mutex_
+    // What reconfigure() took out of use: a stream may still go through it. Under mutex_.
+    std::vector<std::unique_ptr<provider::Provider>> retired_providers_;
+    std::vector<std::unique_ptr<provider::Router>> retired_routers_;
+    std::uint64_t generation_ = 0; // reconfigure() calls; under mutex_
 };
 
 // Reasoning is asked of every model the catalog says can reason, each target of a chain decided

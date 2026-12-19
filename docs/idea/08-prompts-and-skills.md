@@ -74,7 +74,20 @@ A repo's `planx` / `feature` / `init` overrides the built-in. A command's `model
 |---|---|
 | **project** | `.mcp.json` (written by `/mcp add`), planned: other agents' project configs: `opencode.json` `"mcp"`, `.cursor/mcp.json`, `.gemini/settings.json` `"mcpServers"` |
 | **global** | `~/.lol/mcp.json` (written by `/mcp add --global`), plus `~/.claude.json` `"mcpServers"` (Claude Code's user servers); planned: `~/.codex/config.toml` `[mcp_servers]`, `~/.cursor/mcp.json`, `~/.gemini/settings.json` |
-The planned files are parsed already, but the live reload reads only the built ones and would drop their servers at the first change. Project beats global for the same server name; within a scope, lol's own file first, then Claude Code, then the rest. Changes apply on the next turn, no restart ([15 § 9](15-contracts.md)).
+The planned files are parsed already, but the live reload reads only the built ones and would drop their servers at the first change. Project beats global for the same server name; within a scope, lol's own file first, then Claude Code, then the rest. Changes apply on the next turn, no restart ([15 § 9](15-contracts.md), [§ When a change takes effect](#when-a-change-takes-effect)).
+
+### When a change takes effect
+Everything above is read again when it changes, no restart. lol `stat`s what it loaded (a file by inode, size, mtime and ctime; a directory by its entries, to the depth discovery reads) at fixed points: no file watcher, no thread, a few hundred `stat`s at most.
+
+| Source | Takes effect | Why there |
+|---|---|---|
+| Commands | the next line typed, and tab completion | they cost no tokens |
+| Instructions, the skills index, what could not load | the next run: the system prompt is built again, and replaced only when its bytes differ | the system prompt and the tool block are the cached prefix: a change mid-run would make the whole history a cold read |
+| An instruction file edited during a run | main's next step, as a reminder: `<path> changed since this run began`, with its new text (over 32 KB: its size, to `read`); a file removed is named | the model works by the new rule at once, and the prefix stays warm until the run ends |
+| Roles (subagent files) | the next `task` that spawns, also during a run; a member already spawned keeps its role | a role is the member's own system prompt, built at its spawn |
+| Skill bodies | each `skill` call (read then) | |
+| `~/.lol/config.toml` | the next run: providers, keys, `[fallback]`, `[search]`; a model whose provider entry changed connects again. A key the session used stays scrubbed until it ends. A file that does not parse, or leaves no provider, keeps the config in use, said once per edit. What tools read on every call (the search backend, the env names kept from children, the gate commands `bash` queues as heavy) changes at a run start when no subagent works, so none sees it move under a call | a run, and its subagents, keep the endpoints they started with |
+| MCP servers | main's next step ([15 § 9](15-contracts.md)) | servers are dialled lazily: a change costs nothing until it is used |
 
 ### Ignored on purpose
 Everything that configures *behaviour* rather than *knowledge*: permissions and allow-lists, hooks, sandbox/approval modes, settings UIs, output styles, statusline scripts, plugin manifests, model routing from other tools' configs. lol has no equivalent of any of them ([00](00-thesis.md) § Not building).
@@ -96,4 +109,4 @@ Everything that configures *behaviour* rather than *knowledge*: permissions and 
 A repo skill with the same name overrides the built-in.
 
 ## Limits
-Frontmatter fields beyond `name`, `description`, `argument-hint`, `model`, `tools`, `globs`, `alwaysApply`, `applyTo` are ignored. `allowed-tools` is ignored (yolo: every tool is allowed). New ecosystems are one row in `src/lol/agent/imports` (a table, not code paths) plus a fixture test.
+Frontmatter fields beyond `name`, `description`, `argument-hint`, `model`, `tools`, `globs`, `alwaysApply`, `applyTo` are ignored. `allowed-tools` is ignored (yolo: every tool is allowed). New ecosystems are one row in `src/lol/agent/imports` (a table, not code paths) plus a fixture test. A running lol reads its environment once: a provider from env vars (`ANTHROPIC_API_KEY`, …) or a `$VAR` key changes only with a new lol. An edit that keeps a file's size, inode and mtime and lands in the same clock tick as the last look is missed until the next edit (ctime catches every other rewrite).

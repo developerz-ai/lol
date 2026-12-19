@@ -779,6 +779,132 @@ CommandCatalog discover_commands(const Roots& roots) {
     return cat;
 }
 
+// ---- what discovery reads, watched ----------------------------------------------------------
+
+namespace {
+
+// How deep a recursive command dir is watched: `/a:b:name` and no deeper.
+constexpr int kCommandDepth = 4;
+
+void add_watched(std::vector<tools::Watched>& out, fs::path path, int depth) {
+    tools::Watched w{.path = std::move(path), .depth = depth};
+    if (std::ranges::find(out, w) == out.end()) {
+        out.push_back(std::move(w));
+    }
+}
+
+} // namespace
+
+std::vector<tools::Watched> instruction_paths(const Roots& roots, const InstructionSet& set) {
+    std::vector<tools::Watched> out;
+    if (!roots.home.empty()) {
+        for (const auto& src : kUserInstructions) {
+            add_watched(out, roots.home / src.path, 0);
+        }
+    }
+    for (const auto& dir : chain(roots.git_root, roots.cwd)) {
+        for (const auto& src : kInstructionSources) {
+            const bool many = src.shape == Shape::dir_files || src.shape == Shape::file_or_dir;
+            add_watched(out, dir / src.path, many ? 1 : 0);
+        }
+    }
+    // What a config named (aider's `read:`, opencode's `"instructions"`) and the lazy loads.
+    for (const auto& i : set.always()) {
+        add_watched(out, i.path, 0);
+    }
+    for (const auto& l : set.listed()) {
+        add_watched(out, l.path, 0);
+    }
+    return out;
+}
+
+std::vector<tools::Watched> command_paths(const Roots& roots) {
+    std::vector<tools::Watched> out;
+    for (const auto& dir : project_dirs(roots)) {
+        for (const auto& src : kProjectCommands) {
+            add_watched(out, dir / src.dir, src.recursive ? kCommandDepth : 1);
+        }
+    }
+    if (!roots.home.empty()) {
+        for (const auto& src : kUserCommands) {
+            add_watched(out, roots.home / src.dir, src.recursive ? kCommandDepth : 1);
+        }
+    }
+    return out;
+}
+
+std::vector<tools::Watched> role_paths(const Roots& roots) {
+    std::vector<tools::Watched> out;
+    for (const auto& dir : project_dirs(roots)) {
+        for (const auto d : kRoleDirs) {
+            add_watched(out, dir / d, 1);
+        }
+    }
+    if (!roots.home.empty()) {
+        for (const auto d : kUserRoleDirs) {
+            add_watched(out, roots.home / d, 1);
+        }
+    }
+    return out;
+}
+
+std::vector<tools::Watched> skill_paths(const Roots& roots) {
+    std::vector<tools::Watched> out;
+    for (const auto& dir : project_dirs(roots)) {
+        for (const auto d : kSkillDirs) {
+            add_watched(out, dir / d, 2); // each skill's dir, and its SKILL.md
+        }
+    }
+    if (!roots.home.empty()) {
+        for (const auto d : kUserSkillDirs) {
+            add_watched(out, roots.home / d, 2);
+        }
+    }
+    return out;
+}
+
+std::vector<std::string> InstructionEdits::reminders() {
+    std::vector<std::string> out;
+    for (const auto& path : watch_.changed()) {
+        const auto shown = path.string();
+        if (is_dir(path)) {
+            out.push_back(std::format(
+                "the instruction files in {} changed since this run began; read them: they apply "
+                "now (the system prompt has the old ones until the next run)",
+                shown));
+            continue;
+        }
+        if (!is_file(path)) {
+            out.push_back(std::format(
+                "{} was removed since this run began: its rules no longer apply", shown));
+            continue;
+        }
+        // Read as discovery reads it: a link out of the tree it was found in is never followed.
+        const auto rel = path.lexically_relative(roots_.git_root);
+        const bool in_repo = !rel.empty() && *rel.begin() != "..";
+        auto text = load_inside(path, in_repo ? roots_.git_root : roots_.home, kInstructionBudget);
+        if (!text && text.error().too_large) {
+            out.push_back(
+                std::format("{} changed since this run began ({} KB): read it, its rules apply now",
+                            shown,
+                            size_of(path) / 1024));
+            continue;
+        }
+        if (!text) {
+            out.push_back(std::format(
+                "{} changed since this run began and was not read: {}", shown, text.error().why));
+            continue;
+        }
+        out.push_back(std::format(
+            "{} changed since this run began. It says now (this replaces what the system prompt "
+            "shows of it, until the next run):\n<instructions path=\"{}\">\n{}\n</instructions>",
+            shown,
+            shown,
+            trim(*text)));
+    }
+    return out;
+}
+
 // ---- roles -----------------------------------------------------------------------------------
 
 const RoleDef* RoleCatalog::find(std::string_view name) const {

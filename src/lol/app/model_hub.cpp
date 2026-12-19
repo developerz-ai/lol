@@ -12,12 +12,15 @@
 #include <boost/asio/this_coro.hpp>
 #include <boost/asio/use_awaitable.hpp>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <exception>
 #include <format>
 #include <optional>
 #include <random>
+#include <ranges>
+#include <set>
 #include <utility>
 
 namespace lol::app {
@@ -116,12 +119,16 @@ provider::Error unknown_provider(std::string_view name) {
 }
 
 ModelHub::ModelHub(std::vector<config::Provider> providers, config::KeyResolver& keys, HubDeps deps)
-    : providers_(std::move(providers))
+    : providers_(std::make_shared<const std::vector<config::Provider>>(std::move(providers)))
     , keys_(keys)
     , deps_(std::move(deps))
     , outages_(deps_.observer)
     , relay_(deps_.listener, deps_.observer) {
-    for (auto& row : deps_.fallbacks) {
+    use_fallbacks(std::exchange(deps_.fallbacks, {}));
+}
+
+void ModelHub::use_fallbacks(std::vector<config::Fallback> rows) {
+    for (auto& row : rows) {
         if (auto set = set_fallbacks(row.ref, std::move(row.then)); !set) {
             log::warn("[fallback] {}: {}", row.ref, set.error().message);
             if (deps_.observer != nullptr) {
@@ -129,15 +136,70 @@ ModelHub::ModelHub(std::vector<config::Provider> providers, config::KeyResolver&
             }
         }
     }
-    deps_.fallbacks.clear();
+}
+
+std::shared_ptr<const std::vector<config::Provider>> ModelHub::providers() const {
+    const std::scoped_lock lock(mutex_);
+    return providers_;
+}
+
+void ModelHub::reconfigure(std::vector<config::Provider> providers,
+                           std::vector<config::Fallback> fallbacks) {
+    auto made = std::make_shared<const std::vector<config::Provider>>(std::move(providers));
+    {
+        const std::scoped_lock lock(mutex_);
+        // Changed or gone: its connections, key and list are of the old entry.
+        std::set<std::string, std::less<>> changed;
+        for (const auto& old : *providers_) {
+            if (std::ranges::find(*made, old) == made->end()) {
+                changed.insert(old.name);
+            }
+        }
+        // A router's key is its members' refs, `a/x|b/y`.
+        const auto touched = [&changed](std::string_view key) {
+            for (const auto part : std::views::split(key, '|')) {
+                const std::string_view ref{part};
+                if (changed.contains(ref.substr(0, ref.find('/')))) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        for (auto it = live_.begin(); it != live_.end();) {
+            if (changed.contains(it->second->name())) {
+                retired_providers_.push_back(std::move(it->second));
+                it = live_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        for (auto it = routers_.begin(); it != routers_.end();) {
+            if (touched(it->first)) {
+                retired_routers_.push_back(std::move(it->second));
+                it = routers_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        for (const auto& name : changed) {
+            resolved_keys_.erase(name);
+            if (const auto it = listed_.find(name); it != listed_.end()) {
+                listed_.erase(it);
+            }
+        }
+        fallbacks_.clear();
+        providers_ = std::move(made);
+        ++generation_;
+    }
+    use_fallbacks(std::move(fallbacks));
 }
 
 std::expected<void, provider::Error> ModelHub::set_fallbacks(std::string_view ref,
                                                              std::vector<std::string> then) {
     const auto profile_of = [&](std::string_view r) -> std::expected<std::string, provider::Error> {
         const auto split = split_ref(r);
-        const auto* configured = split ? find(split->provider) : nullptr;
-        if (configured == nullptr) {
+        const auto configured = split ? find(split->provider) : std::nullopt;
+        if (!configured) {
             auto e = unknown_provider(split ? split->provider : r);
             e.message = std::format("{} is no <provider>/<model> of a configured provider", r);
             return std::unexpected(std::move(e));
@@ -206,19 +268,16 @@ void ModelHub::Relay::on_failover(const provider::Error& error, const provider::
     }
 }
 
-const config::Provider* ModelHub::find(std::string_view name) const {
-    for (const auto& p : providers_) {
-        if (p.name == name) {
-            return &p;
-        }
-    }
-    return nullptr;
+std::optional<config::Provider> ModelHub::find(std::string_view name) const {
+    const auto all = providers();
+    const auto it = std::ranges::find(*all, name, &config::Provider::name);
+    return it == all->end() ? std::nullopt : std::optional{*it};
 }
 
 boost::asio::awaitable<std::expected<provider::Endpoint, provider::Error>>
 ModelHub::endpoint(std::string_view provider_name, std::string_view model) {
-    const auto* configured = find(provider_name);
-    if (configured == nullptr) {
+    const auto configured = find(provider_name);
+    if (!configured) {
         co_return std::unexpected(unknown_provider(provider_name));
     }
     std::string key;
@@ -309,11 +368,13 @@ boost::asio::awaitable<std::expected<provider::Router*, provider::Error>>
 ModelHub::router(const ModelRef& ref,
                  std::span<const std::string> names,
                  std::vector<provider::Error>& skipped) {
+    std::uint64_t generation = 0;
     {
         const std::scoped_lock lock(mutex_);
         if (auto it = routers_.find(router_key(names)); it != routers_.end()) {
             co_return it->second.get(); // every member connected before: nothing to ask again
         }
+        generation = generation_;
     }
 
     struct Member {
@@ -372,7 +433,13 @@ ModelHub::router(const ModelRef& ref,
         live_names.push_back(member.ref.str());
     }
     const auto key = router_key(live_names);
-    const std::scoped_lock lock(mutex_);
+    std::unique_lock lock(mutex_);
+    if (generation != generation_) {
+        // The config changed while these endpoints were read: they may be of an old entry.
+        lock.unlock();
+        skipped.clear();
+        co_return co_await router(ref, names, skipped);
+    }
     if (auto it = routers_.find(key); it != routers_.end()) {
         co_return it->second.get(); // made before, or by another agent meanwhile
     }
@@ -431,11 +498,11 @@ ModelHub::stream(const provider::Request& request, provider::EventSink& sink) {
             gap = kCutGaps.at(cuts++);
         } else if (provider::is_retryable(error) && request.wait_out_outages) {
             if (!known_to_work(*ref)) {
-                const auto* configured = find(ref->provider);
+                const auto configured = find(ref->provider);
                 error.message = std::format(
                     "no reply yet from {}, so lol does not wait for it (check the URL and the "
                     "network): {}",
-                    configured != nullptr ? provider::host_of(configured->url) : ref->provider,
+                    configured ? provider::host_of(configured->url) : ref->provider,
                     error.message.empty() ? provider::to_string(error.kind) : error.message);
                 co_return reply;
             }
@@ -458,8 +525,8 @@ ModelHub::stream(const provider::Request& request, provider::EventSink& sink) {
 }
 
 bool ModelHub::renew_key(const std::string& provider_name, const std::string& refused) {
-    const auto* configured = find(provider_name);
-    if (configured == nullptr) {
+    const auto configured = find(provider_name);
+    if (!configured) {
         return false;
     }
     auto fresh = keys_.renew(configured->key, refused);

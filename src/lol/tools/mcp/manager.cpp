@@ -814,11 +814,15 @@ void Manager::reconcile(std::vector<ServerConfig> servers) {
     asio::co_spawn(impl_->strand, Impl::reconcile_loop(impl_), asio::detached);
 }
 
-bool Manager::reload_if_changed(ConfigWatch& watch, const EnvLookup& env) {
-    if (!watch.changed()) {
+bool Manager::reload_if_changed(FileWatch& watch, const EnvLookup& env) {
+    if (watch.changed().empty()) {
         return false;
     }
-    auto loaded = load(watch.files(), env);
+    std::vector<std::filesystem::path> files;
+    for (const auto& w : watch.paths()) {
+        files.push_back(w.path);
+    }
+    auto loaded = load(files, env);
     {
         const std::scoped_lock lock(impl_->mu);
         impl_->load_errors = std::move(loaded.errors);

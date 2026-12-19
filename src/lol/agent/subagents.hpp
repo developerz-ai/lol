@@ -19,6 +19,7 @@
 #include <deque>
 #include <expected>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -90,6 +91,9 @@ struct HiveSetup {
     std::optional<Environment> environment{};
     // Worktrees live at once; 0 = max_worktrees(heavy slots). Each costs a full build dir.
     std::size_t max_worktrees = 0;
+    // Asked at each spawn: the roles read again when their files changed, else nullopt (08 § When
+    // a change takes effect). Empty = the roles the hive began with, for good.
+    std::function<std::optional<imports::RoleCatalog>()> fresh_roles{};
 };
 
 // Everything a hive borrows; owned by the app (or a test) and outliving the hive.
@@ -102,7 +106,7 @@ struct HiveDeps {
     Ownership& ownership;
     StaffBoard& staff;
     const ModelResolver& resolver;
-    const imports::RoleCatalog& roles;
+    imports::RoleCatalog roles; // as the hive starts: it keeps its own, renewed by fresh_roles
     std::filesystem::path cwd;
     std::filesystem::path scratch_dir;
     CommandLog* commands = nullptr;
@@ -135,6 +139,7 @@ public:
     // Members spawned from here on use these; `compactor` must outlive the hive.
     void use(Compactor& compactor);
     void use(CompactPolicy policy);
+    void use(imports::InstructionSet instructions);
 
     // Esc on main: every member stops its model stream and tools.
     void cancel_all();
@@ -223,6 +228,8 @@ private:
 
     boost::asio::awaitable<TreeState> tree_state(std::filesystem::path cwd);
     // Paths committed between two HEADs (git diff --name-only -z).
+    // The roles now: fresh_roles asked first. Not under mu_.
+    [[nodiscard]] std::shared_ptr<const imports::RoleCatalog> roles();
     boost::asio::awaitable<std::vector<std::string>> committed_between(const TreeState& before,
                                                                        const TreeState& after);
     // Why a worker may not make `worktree` live now (one worker per worktree, the cap); nullopt =
@@ -247,6 +254,7 @@ private:
     std::uint64_t spills_ = 0;                   // names each saved history's file
     std::set<std::string, std::less<>> opening_; // worktrees whose spawn is under way
     std::optional<Environment> env_;
+    std::shared_ptr<const imports::RoleCatalog> roles_; // under mu_; a member holds its role's
 };
 
 } // namespace lol::agent

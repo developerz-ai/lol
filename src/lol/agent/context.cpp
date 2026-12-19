@@ -8,6 +8,7 @@
 #include <chrono>
 #include <format>
 #include <functional>
+#include <iterator>
 #include <map>
 #include <ranges>
 #include <string_view>
@@ -282,6 +283,20 @@ ProjectContext ProjectContext::discover(const imports::Roots& roots,
                           imports::discover_roles(roots),
                           imports::discover_skills(roots, library),
                           imports::discover_mcp(roots)};
+}
+
+std::vector<tools::Watched> ProjectContext::watched() const {
+    auto out = imports::instruction_paths(roots, instructions);
+    const auto append = [&out](std::vector<tools::Watched> more) {
+        std::ranges::move(more, std::back_inserter(out));
+    };
+    append(imports::command_paths(roots));
+    append(imports::role_paths(roots));
+    append(imports::skill_paths(roots));
+    for (const auto& source : mcp.sources) {
+        out.push_back({.path = source, .depth = 0});
+    }
+    return out;
 }
 
 std::string model_family(std::string_view model_id) {
