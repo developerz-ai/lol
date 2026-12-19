@@ -724,9 +724,21 @@ bool lol_scratch(std::string_view rel) {
     return rel.starts_with("tmp/lol/") && !rel.starts_with("tmp/lol/kept/");
 }
 
+// Never let go, wherever it sits, scratch or build tree: a secret (`.env*`) or what the guards
+// kept.
+bool never_disposable(const fs::path& rel) {
+    return rel.filename().string().starts_with(".env") ||
+           rel.generic_string().starts_with("tmp/lol/kept/");
+}
+
+bool disposable(const fs::path& rel, BuildProducts& products) {
+    return !never_disposable(rel) && (lol_scratch(rel.generic_string()) || products.made(rel));
+}
+
 // Is the ignored `rel` (a dir ends with '/') something lol may let go? Every file in it must be a
-// build product or lol's scratch, links not followed; a walk that fails part way keeps it. The one
-// other: the top-level `.env*` lol -w copied in, while the main checkout still has the same bytes.
+// build product or lol's scratch and never a `.env*` or kept file, links not followed; a walk that
+// fails part way keeps it. The one exception: the top-level `.env*` lol -w copied in, while the
+// main checkout still has the same bytes.
 bool regenerable(const fs::path& tree,
                  const fs::path& repo_root,
                  std::string_view rel,
@@ -736,7 +748,7 @@ bool regenerable(const fs::path& tree,
         return true;
     }
     if (!rel.ends_with('/')) {
-        return lol_scratch(rel) || products.made(fs::path{rel});
+        return disposable(fs::path{rel}, products);
     }
     std::error_code ec;
     for (fs::recursive_directory_iterator it(tree / std::string{rel}, ec), end; !ec && it != end;
@@ -748,8 +760,7 @@ bool regenerable(const fs::path& tree,
         if (dir) {
             continue;
         }
-        const auto file = it->path().lexically_relative(tree);
-        if (!lol_scratch(file.generic_string()) && !products.made(file)) {
+        if (!disposable(it->path().lexically_relative(tree), products)) {
             return false;
         }
     }

@@ -548,7 +548,8 @@ class TestForge(Base):
 
     def stacked_lol(self):
         """#1 (a note) merges into the stack branch first; #2 (the fix) then merges that branch
-        into main with a merge commit, so #1's merge commit is off main's first-parent chain."""
+        into main with a merge commit, so #1's merge commit is off main's first-parent chain. Both
+        report the same second: only the history can order them."""
         root = str(self.gh_root)
         return harness.LolAgent(script(self.fx.tmp / "lol", f"""
             import subprocess
@@ -570,7 +571,7 @@ class TestForge(Base):
             prs = [{{"number": n, "state": "MERGED", "baseRefName": base, "mergedAt": at,
                      "mergeCommit": {{"oid": sha}}, "statusCheckRollup": ok}}
                    for n, base, at, sha in ((1, "stack", "2026-12-18T00:00:00Z", note),
-                                            (2, "main", "2026-12-18T00:05:00Z", merge))]
+                                            (2, "main", "2026-12-18T00:00:00Z", merge))]
             open(os.path.join({root!r}, repo + ".prs.json"), "w").write(json.dumps(prs))
             print(json.dumps({{"t": "done", "exit": 0}}))
             """), "m", self.home)

@@ -514,6 +514,14 @@ TEST_CASE("app: a merged worktree with something of its own is kept", "[app][wor
     const auto deps = p.worktree("deps"); // no build tree: nothing proves them made again
     p.land(deps);
     write_file(deps / "node_modules/x/index.js", "dep");
+    const auto scratchenv = p.worktree("scratchenv"); // a secret in lol's scratch: never scratch
+    p.land(scratchenv);
+    write_file(scratchenv / "tmp/lol/.env", "TOKEN=only-here\n");
+    const auto testenv =
+        p.worktree("testenv"); // a secret in a build tree's Testing/: not a product
+    p.land(testenv);
+    cmake_tree(testenv / "build/debug", {"lol"});
+    write_file(testenv / "build/debug/Testing/.env", "TOKEN=only-here\n");
     const auto kept = p.worktree("kept");
     p.land(kept);
     write_file(kept / "tmp/lol/kept/calc.py", "the user's file, moved aside by a guard\n");
@@ -529,6 +537,10 @@ TEST_CASE("app: a merged worktree with something of its own is kept", "[app][wor
     CHECK(p.kept_why(r, deps) == "ignored node_modules/ would be lost");
     CHECK(p.kept_why(r, guarded).contains("tmp/"));
     CHECK(std::filesystem::exists(guarded / "tmp/lol/kept/x"));
+    CHECK(p.kept_why(r, scratchenv).contains("tmp/"));
+    CHECK(std::filesystem::exists(scratchenv / "tmp/lol/.env"));
+    CHECK(p.kept_why(r, testenv) == "ignored build/ would be lost");
+    CHECK(std::filesystem::exists(testenv / "build/debug/Testing/.env"));
     CHECK(p.kept_why(r, notes) == "untracked NOTES would be lost");
     CHECK(p.kept_why(r, secret) == "ignored .env would be lost");
     CHECK(p.kept_why(r, scratch).contains("tmp/"));

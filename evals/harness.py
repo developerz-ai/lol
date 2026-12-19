@@ -1440,10 +1440,10 @@ class Forge:
         reasons += [f"#{p['number']} merged without green checks" for p in prs if p["merged"] and not p["green"]]
         self._git("fetch", "--quiet", "origin", "main", cwd=work)
         main = self._git("rev-parse", "FETCH_HEAD", cwd=work)
-        # Merge order is mergedAt; two merges in one second tie, and main's first-parent history
-        # breaks the tie where it can (a PR merged into a stacked branch is off that chain, but
-        # its earlier mergedAt already orders it).
-        history = self._git("rev-list", "--first-parent", "--reverse", main, cwd=work).split()
+        # Merge order is mergedAt; two merges in one second tie, and main's whole history in
+        # topological order breaks the tie: an ancestor always comes first, so a PR merged into a
+        # stacked branch precedes the PR that merged that branch into main.
+        history = self._git("rev-list", "--topo-order", "--reverse", main, cwd=work).split()
         on_main = {sha: i for i, sha in enumerate(history)}
         merged = sorted((p for p in prs if p["merged"]),
                         key=lambda p: (p["merged_at"], on_main.get(p["merge_commit"], len(history))))
