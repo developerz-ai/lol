@@ -1,6 +1,6 @@
 plan: 101-v1-production-ready
 title: "lol v1.0.0: production ready"
-status: done
+status: in_progress
 created_by: claude (opus 5.5; audit by 6 fable explore agents)
 worked_by: "claude (opus 5.5): a coordinator and 10 agents in one checkout, one PR"
 owner: developerz-ai
@@ -20,7 +20,7 @@ slices:
   - { file: 12-pr-program-prompts.md, status: done, percent: 100 } # the paid A/B: dropped by the owner
   - { file: 13-tools-at-scale.md, status: done, percent: 100 }
   - { file: 14-long-run-ops.md, status: done, percent: 100 }
-  - { file: 16-devex-and-maintenance.md, status: done, percent: 95 } # CI timing measured (evidence); its last done-when line, the first improve run merging green, waits for Mon 2026-12-21 (deferred)
+  - { file: 16-devex-and-maintenance.md, status: in_progress, percent: 95 } # CI timing measured (evidence); its last done-when line, the first improve run merging green, waits for Mon 2026-12-21 (deferred)
   - { file: 15-evals-m7.md, status: dropped, percent: 50 } # harness, tasks and dry runs built; the paid runs dropped by the owner (2026-12-19)
   - { file: 17-release-v1.md, status: done, percent: 100 } # v1.0.0-rc.1, then v1.0.0
 evidence:
@@ -52,5 +52,5 @@ deferred:
   - "the first scheduled improve run: Mon 2026-12-21 06:00 UTC on developerz.ai (.dz/maintainer/maintainer.yml); its PR goes through the normal gates"
 dropped:
   - "the paid runs (02 A/B $5, 12 A/B $5, M7 $20, big-task track $10): the owner skipped them for v1 on 2026-12-19; the commands stay in evals/run.sh"
-next_step: "none in this plan; the weekly dz schedules carry maintenance on"
+next_step: "after Mon 2026-12-21 06:00 UTC: confirm the first improve run's PR merged green, then set slice 16 and the plan to done"
 last_updated: 2026-12-19
