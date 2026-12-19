@@ -45,7 +45,7 @@ Not built, by choice for v1:
 - Fuel pools and provider credit ([02](02-providers-and-profiles.md)): failover covers a provider that is down; pooled accounts wait for a plan of their own.
 - `[search]` backends other than `url` and `brave` ([15 § 3a](15-contracts.md)): the others are written and tested, but no config key selects them yet.
 - MCP servers from other agents' configs ([08](08-prompts-and-skills.md)) and `/mcp add`: servers come from `.mcp.json`, `~/.lol/mcp.json` and Claude Code's config; `/mcp` lists them.
-- The M7 comparison with Claude Code, and the paid A/B runs of the reasoning default and the PR-program prompts: planned (plan 2026/12/18/101). The harness and its dry runs are built; the paid runs wait for the owner's budget.
+- The M7 comparison with Claude Code, and the paid A/B runs of the reasoning default and the PR-program prompts: not run. The harness, tasks and dry runs are built (plan 2026/12/18/101); the owner skipped the paid runs for v1.0.0, so lol is not yet measured against Claude Code on real models.
 - The `v1.0.0` tag and its release: planned (plan 2026/12/18/101).
 - Reasoning is requested by default for models the catalog marks as able to reason, by the model's tier ([02](02-providers-and-profiles.md) § Reasoning: a smart model low, medium for judge, plan and review; a cheap one a level more), before the A/B above has shown it costs at most 1.3×.
 
