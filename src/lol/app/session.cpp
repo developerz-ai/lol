@@ -1296,7 +1296,9 @@ void Session::reload_at_run_start() {
     }
     const auto now = project();
     const std::scoped_lock lock(step_mutex_);
-    edits_.extend(now->instructions); // a file the new discovery imports: no baseline, reminded
+    // What the new discovery imports, exactly: a file it adds has no baseline (reminded), one it
+    // dropped is no instruction any more (never reminded).
+    edits_.use(now->instructions);
 }
 
 void Session::reload_project(bool new_keys) {

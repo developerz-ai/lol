@@ -42,7 +42,7 @@ public:
     explicit FileWatch(std::vector<Watched> paths);
 
     // The watched paths that appeared, vanished or changed since the last call (or construction),
-    // in the order given. Each change is reported once.
+    // in the order given. Each change is reported once, a path watched twice once.
     [[nodiscard]] std::vector<std::filesystem::path> changed();
 
     [[nodiscard]] std::span<const Watched> paths() const { return paths_; }
@@ -50,10 +50,11 @@ public:
     // The entry of a path changed() named; null when it is not watched.
     [[nodiscard]] const Watched* find(const std::filesystem::path& path) const;
 
-    // Paths a read named after the stamps were taken (stamp, then read): each has no baseline, so
-    // the next changed() reports it once, and whoever reads reads it again. One already watched is
-    // left as it is.
-    void extend(std::span<const Watched> more);
+    // The paths of the latest read (stamp, then read), in its order: the watch becomes exactly
+    // them. One kept with the same settings keeps its stamp, taken before that read. One new, or
+    // kept with other settings (a glob's depth, a root), has no baseline: the next changed()
+    // reports it once, and whoever reads reads it again. One the read no longer names is dropped.
+    void set(std::span<const Watched> latest);
 
 private:
     std::vector<Watched> paths_;

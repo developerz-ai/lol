@@ -318,7 +318,7 @@ LiveProject::LiveProject(imports::Roots roots,
     if (after_read_) {
         after_read_();
     }
-    context_watch_.extend(found.watched()); // found after the stamps: read again at the next look
+    context_watch_.set(found.watched()); // found after the stamps: what is new is read again
     project_ = std::make_shared<const ProjectContext>(std::move(found));
 }
 
@@ -340,7 +340,9 @@ std::shared_ptr<const ProjectContext> LiveProject::reload() {
     if (after_read_) {
         after_read_();
     }
-    context_watch_.extend(found.watched());
+    // What this discovery reads, exactly: an old glob's dir is dropped, a glob that reads deeper
+    // is watched as deep.
+    context_watch_.set(found.watched());
     const std::scoped_lock lock(mutex_);
     found.commands = project_->commands; // the catalog now() keeps, never an older read
     project_ = std::make_shared<const ProjectContext>(std::move(found));

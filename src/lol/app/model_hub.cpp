@@ -59,6 +59,46 @@ std::string router_key(std::span<const std::string> refs) {
     return key;
 }
 
+// `then` checked against `providers`: each a full ref of one, all of one profile; `ref` itself
+// left out.
+std::expected<std::vector<std::string>, provider::Error>
+check_chain(const std::vector<config::Provider>& providers,
+            std::string_view ref,
+            std::vector<std::string> then) {
+    const auto profile_of = [&](std::string_view r) -> std::expected<std::string, provider::Error> {
+        const auto split = split_ref(r);
+        const auto it = split
+                            ? std::ranges::find(providers, split->provider, &config::Provider::name)
+                            : providers.end();
+        if (it == providers.end()) {
+            auto e = unknown_provider(split ? split->provider : r);
+            e.message = std::format("{} is no <provider>/<model> of a configured provider", r);
+            return std::unexpected(std::move(e));
+        }
+        return it->profile;
+    };
+    auto profile = profile_of(ref);
+    if (!profile) {
+        return std::unexpected(std::move(profile.error()));
+    }
+    std::erase(then, ref);
+    for (const auto& other : then) {
+        auto theirs = profile_of(other);
+        if (!theirs) {
+            return std::unexpected(std::move(theirs.error()));
+        }
+        if (*theirs != *profile) {
+            return std::unexpected(provider::Error{
+                .kind = provider::ErrorKind::config,
+                .message = std::format("{} cannot stand in for {}: another profile, and failover "
+                                       "never crosses profiles",
+                                       other,
+                                       ref)});
+        }
+    }
+    return then;
+}
+
 } // namespace
 
 std::string failover_line(const provider::Error& error, const provider::Target& next) {
@@ -119,131 +159,124 @@ provider::Error unknown_provider(std::string_view name) {
 }
 
 ModelHub::ModelHub(std::vector<config::Provider> providers, config::KeyResolver& keys, HubDeps deps)
-    : providers_(std::make_shared<const std::vector<config::Provider>>(std::move(providers)))
-    , keys_(keys)
+    : keys_(keys)
     , deps_(std::move(deps))
     , outages_(deps_.observer)
     , relay_(deps_.listener, deps_.observer) {
-    use_fallbacks(std::exchange(deps_.fallbacks, {}));
+    auto fallbacks = checked_fallbacks(providers, std::exchange(deps_.fallbacks, {}));
+    config_ = std::make_shared<const HubConfig>(
+        HubConfig{.providers = std::move(providers), .fallbacks = std::move(fallbacks)});
 }
 
-void ModelHub::use_fallbacks(std::vector<config::Fallback> rows) {
+std::map<std::string, std::vector<std::string>, std::less<>>
+ModelHub::checked_fallbacks(const std::vector<config::Provider>& providers,
+                            std::vector<config::Fallback> rows) const {
+    std::map<std::string, std::vector<std::string>, std::less<>> out;
     for (auto& row : rows) {
-        if (auto set = set_fallbacks(row.ref, std::move(row.then)); !set) {
-            log::warn("[fallback] {}: {}", row.ref, set.error().message);
+        auto then = check_chain(providers, row.ref, std::move(row.then));
+        if (!then) {
+            log::warn("[fallback] {}: {}", row.ref, then.error().message);
             if (deps_.observer != nullptr) {
-                deps_.observer->on_notice("[fallback] left out: " + set.error().message);
+                deps_.observer->on_notice("[fallback] left out: " + then.error().message);
             }
+            continue;
+        }
+        if (then->empty()) {
+            out.erase(row.ref);
+        } else {
+            out.insert_or_assign(std::move(row.ref), std::move(*then));
         }
     }
+    return out;
+}
+
+std::shared_ptr<const ModelHub::HubConfig> ModelHub::snapshot() const {
+    const std::scoped_lock lock(mutex_);
+    return config_;
 }
 
 std::shared_ptr<const std::vector<config::Provider>> ModelHub::providers() const {
-    const std::scoped_lock lock(mutex_);
-    return providers_;
+    auto snap = snapshot();
+    return {snap, &snap->providers}; // keeps its snapshot alive
 }
 
 void ModelHub::reconfigure(std::vector<config::Provider> providers,
                            std::vector<config::Fallback> fallbacks) {
-    auto made = std::make_shared<const std::vector<config::Provider>>(std::move(providers));
-    {
-        const std::scoped_lock lock(mutex_);
-        // Changed or gone: its connections, key and list are of the old entry.
-        std::set<std::string, std::less<>> changed;
-        for (const auto& old : *providers_) {
-            if (std::ranges::find(*made, old) == made->end()) {
-                changed.insert(old.name);
-            }
-        }
-        // A router's key is its members' refs, `a/x|b/y`.
-        const auto touched = [&changed](std::string_view key) {
-            for (const auto part : std::views::split(key, '|')) {
-                const std::string_view ref{part};
-                if (changed.contains(ref.substr(0, ref.find('/')))) {
-                    return true;
-                }
-            }
-            return false;
-        };
-        for (auto it = live_.begin(); it != live_.end();) {
-            if (changed.contains(it->second->name())) {
-                it = live_.erase(it); // a route still streaming through it keeps it
-
-            } else {
-                ++it;
-            }
-        }
-        for (auto it = routers_.begin(); it != routers_.end();) {
-            if (touched(it->first)) {
-                it = routers_.erase(it); // gone with its last stream
-            } else {
-                ++it;
-            }
-        }
-        for (const auto& name : changed) {
-            resolved_keys_.erase(name);
-            if (const auto it = listed_.find(name); it != listed_.end()) {
-                listed_.erase(it);
-            }
-        }
-        fallbacks_.clear();
-        providers_ = std::move(made);
-        ++generation_;
-        // A route over untouched entries stays current; but its chain's fallbacks may change, and
-        // routes are found by their chain, so the new rows meet new routes.
-        for (auto& [key, route] : routers_) {
-            route->generation = generation_;
+    // Checked in full first (a row that does not fit is said before anything changes), then
+    // published with the providers in one step: no request sees one without the other.
+    auto chains = checked_fallbacks(providers, std::move(fallbacks));
+    const std::scoped_lock lock(mutex_);
+    auto next = std::make_shared<const HubConfig>(HubConfig{.providers = std::move(providers),
+                                                            .fallbacks = std::move(chains),
+                                                            .generation = config_->generation + 1});
+    // Changed or gone: its connections, key and list are of the old entry.
+    std::set<std::string, std::less<>> changed;
+    for (const auto& old : config_->providers) {
+        if (std::ranges::find(next->providers, old) == next->providers.end()) {
+            changed.insert(old.name);
         }
     }
-    use_fallbacks(std::move(fallbacks));
+    // A router's key is its members' refs, `a/x|b/y`.
+    const auto touched = [&changed](std::string_view key) {
+        for (const auto part : std::views::split(key, '|')) {
+            const std::string_view ref{part};
+            if (changed.contains(ref.substr(0, ref.find('/')))) {
+                return true;
+            }
+        }
+        return false;
+    };
+    for (auto it = live_.begin(); it != live_.end();) {
+        if (changed.contains(it->second->name())) {
+            it = live_.erase(it); // a route still streaming through it keeps it
+        } else {
+            ++it;
+        }
+    }
+    for (auto it = routers_.begin(); it != routers_.end();) {
+        if (touched(it->first)) {
+            it = routers_.erase(it); // gone with its last stream
+        } else {
+            ++it;
+        }
+    }
+    for (const auto& name : changed) {
+        resolved_keys_.erase(name);
+        if (const auto it = listed_.find(name); it != listed_.end()) {
+            listed_.erase(it);
+        }
+    }
+    // A route over untouched entries stays current; routes are found by their chain, so a chain
+    // the new rows changed meets a new route.
+    for (auto& [key, route] : routers_) {
+        route->generation = next->generation;
+    }
+    config_ = std::move(next);
 }
 
 std::expected<void, provider::Error> ModelHub::set_fallbacks(std::string_view ref,
                                                              std::vector<std::string> then) {
-    const auto profile_of = [&](std::string_view r) -> std::expected<std::string, provider::Error> {
-        const auto split = split_ref(r);
-        const auto configured = split ? find(split->provider) : std::nullopt;
-        if (!configured) {
-            auto e = unknown_provider(split ? split->provider : r);
-            e.message = std::format("{} is no <provider>/<model> of a configured provider", r);
-            return std::unexpected(std::move(e));
-        }
-        return configured->profile;
-    };
-    auto profile = profile_of(ref);
-    if (!profile) {
-        return std::unexpected(std::move(profile.error()));
+    const std::scoped_lock lock(mutex_); // checked against the providers it is published with
+    auto checked = check_chain(config_->providers, ref, std::move(then));
+    if (!checked) {
+        return std::unexpected(std::move(checked.error()));
     }
-    std::erase(then, ref);
-    for (const auto& other : then) {
-        auto theirs = profile_of(other);
-        if (!theirs) {
-            return std::unexpected(std::move(theirs.error()));
-        }
-        if (*theirs != *profile) {
-            return std::unexpected(provider::Error{
-                .kind = provider::ErrorKind::config,
-                .message = std::format("{} cannot stand in for {}: another profile, and failover "
-                                       "never crosses profiles",
-                                       other,
-                                       ref)});
-        }
-    }
-    const std::scoped_lock lock(mutex_);
-    if (then.empty()) {
-        if (const auto it = fallbacks_.find(ref); it != fallbacks_.end()) {
-            fallbacks_.erase(it);
+    auto next = std::make_shared<HubConfig>(*config_);
+    if (checked->empty()) {
+        if (const auto it = next->fallbacks.find(ref); it != next->fallbacks.end()) {
+            next->fallbacks.erase(it);
         }
     } else {
-        fallbacks_.insert_or_assign(std::string{ref}, std::move(then));
+        next->fallbacks.insert_or_assign(std::string{ref}, std::move(*checked));
     }
+    config_ = std::move(next);
     return {};
 }
 
 std::vector<std::string> ModelHub::chain(std::string_view ref) const {
     std::vector<std::string> out{std::string{ref}};
-    const std::scoped_lock lock(mutex_);
-    if (const auto it = fallbacks_.find(ref); it != fallbacks_.end()) {
+    const auto snap = snapshot();
+    if (const auto it = snap->fallbacks.find(ref); it != snap->fallbacks.end()) {
         out.insert(out.end(), it->second.begin(), it->second.end());
     }
     return out;
@@ -273,26 +306,34 @@ void ModelHub::Relay::on_failover(const provider::Error& error, const provider::
 }
 
 std::optional<config::Provider> ModelHub::find(std::string_view name) const {
-    const auto all = providers();
-    const auto it = std::ranges::find(*all, name, &config::Provider::name);
-    return it == all->end() ? std::nullopt : std::optional{*it};
+    const auto snap = snapshot();
+    const auto it = std::ranges::find(snap->providers, name, &config::Provider::name);
+    return it == snap->providers.end() ? std::nullopt : std::optional{*it};
 }
 
 boost::asio::awaitable<std::expected<provider::Endpoint, provider::Error>>
 ModelHub::endpoint(std::string_view provider_name, std::string_view model) {
-    const auto configured = find(provider_name);
-    if (!configured) {
+    const auto snap = snapshot();
+    const auto it = std::ranges::find(snap->providers, provider_name, &config::Provider::name);
+    if (it == snap->providers.end()) {
         co_return std::unexpected(unknown_provider(provider_name));
     }
+    co_return co_await connect(*snap, *it, model);
+}
+
+boost::asio::awaitable<std::expected<provider::Endpoint, provider::Error>>
+ModelHub::connect(const HubConfig& snap, const config::Provider& entry, std::string_view model) {
+    const std::string_view provider_name = entry.name;
     std::string key;
     {
         const std::scoped_lock lock(mutex_);
-        if (auto it = resolved_keys_.find(provider_name); it != resolved_keys_.end()) {
-            key = it->second;
+        if (auto it = resolved_keys_.find(provider_name);
+            it != resolved_keys_.end() && snap.generation == config_->generation) {
+            key = it->second; // of this entry: a changed one's key was dropped with it
         }
     }
     if (key.empty()) {
-        auto resolved = keys_.resolve(configured->key);
+        auto resolved = keys_.resolve(entry.key);
         if (!resolved) {
             auto e = unknown_provider(provider_name);
             e.message =
@@ -304,15 +345,17 @@ ModelHub::endpoint(std::string_view provider_name, std::string_view model) {
         }
         key = std::move(*resolved);
         const std::scoped_lock lock(mutex_);
-        resolved_keys_.insert_or_assign(std::string{provider_name}, key);
+        if (snap.generation == config_->generation) { // never an old entry's key for the new
+            resolved_keys_.insert_or_assign(std::string{provider_name}, key);
+        }
     }
-    provider::Endpoint ep{.name = configured->name,
-                          .profile = configured->profile,
-                          .base_url = configured->url,
+    provider::Endpoint ep{.name = entry.name,
+                          .profile = entry.profile,
+                          .base_url = entry.url,
                           .key = std::move(key),
                           .dialect = provider::Dialect::openai_chat,
-                          .bearer = config::sends_bearer(configured->key),
-                          .quirks = provider::quirks_for_host(provider::host_of(configured->url)),
+                          .bearer = config::sends_bearer(entry.key),
+                          .quirks = provider::quirks_for_host(provider::host_of(entry.url)),
                           .openrouter_routing = {}};
     auto caps = co_await provider::probe(deps_.transport, deps_.cache, ep);
     if (!caps) {
@@ -370,106 +413,119 @@ std::shared_ptr<provider::Provider> ModelHub::live(provider::Endpoint endpoint) 
 
 boost::asio::awaitable<std::expected<std::shared_ptr<ModelHub::Route>, provider::Error>>
 ModelHub::router(const ModelRef& ref, std::vector<provider::Error>& skipped) {
-    std::uint64_t generation = 0;
-    std::vector<std::string> names{ref.str()}; // the chain and its generation, read as one
-    {
-        const std::scoped_lock lock(mutex_);
-        if (const auto it = fallbacks_.find(ref.str()); it != fallbacks_.end()) {
-            names.insert(names.end(), it->second.begin(), it->second.end());
-        }
-        generation = generation_;
-        if (auto it = routers_.find(router_key(names)); it != routers_.end()) {
-            co_return it->second; // every member connected before: nothing to ask again
-        }
-    }
-
     struct Member {
         ModelRef ref;
         provider::Endpoint endpoint;
         bool reasons = false;
     };
 
-    std::vector<Member> members;
-    std::optional<provider::Error> first_error;
-    for (const auto& name : names) {
-        const auto member = name == ref.str() ? std::optional{ref} : split_ref(name);
-        if (!member) {
-            continue; // set_fallbacks let only full refs in
+    // Each pass reads one snapshot: the chain, the entries and their generation. A reconfigure
+    // while its endpoints are read makes another pass, on the config now in use.
+    for (;;) {
+        std::shared_ptr<const HubConfig> snap;
+        std::vector<std::string> names{ref.str()};
+        {
+            const std::scoped_lock lock(mutex_);
+            snap = config_;
+            if (const auto it = snap->fallbacks.find(ref.str()); it != snap->fallbacks.end()) {
+                names.insert(names.end(), it->second.begin(), it->second.end());
+            }
+            if (auto it = routers_.find(router_key(names)); it != routers_.end()) {
+                co_return it->second; // every member connected before: nothing to ask again
+            }
         }
-        if (name != ref.str() && deps_.priced_only) {
-            // The cap could not count its replies (the first ref was checked by the caller).
-            const auto info = deps_.catalog.find(member->provider, member->model);
-            if (!info || !info->pricing) {
-                log::warn("--max-cost: {} has no known price, so it stands in for nothing", name);
+
+        std::vector<Member> members;
+        std::optional<provider::Error> first_error;
+        for (const auto& name : names) {
+            const auto member = name == ref.str() ? std::optional{ref} : split_ref(name);
+            if (!member) {
+                continue; // set_fallbacks let only full refs in
+            }
+            if (name != ref.str() && deps_.priced_only) {
+                // The cap could not count its replies (the first ref was checked by the caller).
+                const auto info = deps_.catalog.find(member->provider, member->model);
+                if (!info || !info->pricing) {
+                    log::warn("--max-cost: {} has no known price, so it stands in for nothing",
+                              name);
+                    continue;
+                }
+            }
+            const auto entry =
+                std::ranges::find(snap->providers, member->provider, &config::Provider::name);
+            std::expected<provider::Endpoint, provider::Error> ep =
+                std::unexpected(unknown_provider(member->provider));
+            if (entry != snap->providers.end()) {
+                ep = co_await connect(*snap, *entry, member->model);
+            }
+            if (!ep) {
+                // Never answered at all: the chain goes on without it for this call.
+                log::warn("{} left out of this call: {}", name, provider::describe(ep.error()));
+                if (members.empty()) {
+                    auto told = ep.error();
+                    told.provider = member->provider; // what the switch line names
+                    told.model = member->model;
+                    skipped.push_back(std::move(told));
+                }
+                if (!first_error) {
+                    first_error = std::move(ep.error());
+                }
                 continue;
             }
+            // Only what the list says can reason is asked to: a model nothing is known of may
+            // refuse the parameter with a 400, which no fallback cures. The list was read before
+            // (ask).
+            const auto info = deps_.catalog.find(member->provider, member->model);
+            members.push_back(Member{.ref = *member,
+                                     .endpoint = std::move(*ep),
+                                     .reasons = info && info->reasoning == true});
         }
-        auto ep = co_await endpoint(member->provider, member->model);
-        if (!ep) {
-            // Never answered at all: the chain goes on without it for this call.
-            log::warn("{} left out of this call: {}", name, provider::describe(ep.error()));
-            if (members.empty()) {
-                auto told = ep.error();
-                told.provider = member->provider; // what the switch line names
-                told.model = member->model;
-                skipped.push_back(std::move(told));
-            }
-            if (!first_error) {
-                first_error = std::move(ep.error());
-            }
+        std::vector<std::string> live_names;
+        live_names.reserve(members.size());
+        for (const auto& member : members) {
+            live_names.push_back(member.ref.str());
+        }
+        const auto key = router_key(live_names);
+        const std::scoped_lock lock(mutex_);
+        if (snap->generation != config_->generation) {
+            // Reconfigured while these endpoints were read: what failed or answered was the old
+            // entry's, so neither a route nor an error of it is the answer.
+            skipped.clear();
             continue;
         }
-        // Only what the list says can reason is asked to: a model nothing is known of may refuse
-        // the parameter with a 400, which no fallback cures. The list was read before (ask).
-        const auto info = deps_.catalog.find(member->provider, member->model);
-        members.push_back(Member{.ref = *member,
-                                 .endpoint = std::move(*ep),
-                                 .reasons = info && info->reasoning == true});
+        if (members.empty()) {
+            // Every member was left out: a --max-cost with no priced one, or none could be
+            // reached.
+            co_return std::unexpected(first_error.value_or(provider::Error{
+                .kind = provider::ErrorKind::config,
+                .message = std::format("--max-cost: no model in {}'s chain has a known price",
+                                       ref.str())}));
+        }
+        if (auto it = routers_.find(key); it != routers_.end()) {
+            co_return it->second; // made before, or by another agent meanwhile
+        }
+        auto route = std::make_shared<Route>();
+        route->generation = snap->generation;
+        std::vector<provider::Target> targets;
+        targets.reserve(members.size());
+        for (auto& member : members) {
+            route->providers.push_back(live(std::move(member.endpoint)));
+            targets.push_back(provider::Target{.provider = route->providers.back().get(),
+                                               .model = member.ref.model,
+                                               .reasons = member.reasons});
+        }
+        auto made = provider::Router::create(std::move(targets),
+                                             provider::RouterDeps{.clock = deps_.clock,
+                                                                  .gauge = deps_.gauge,
+                                                                  .catalog = &deps_.catalog,
+                                                                  .listener = &relay_});
+        if (!made) {
+            co_return std::unexpected(std::move(made.error()));
+        }
+        route->router = std::make_unique<provider::Router>(std::move(*made));
+        routers_.emplace(key, route);
+        co_return route;
     }
-    if (members.empty()) {
-        // Every member was left out: a --max-cost with no priced one, or none could be reached.
-        co_return std::unexpected(first_error.value_or(provider::Error{
-            .kind = provider::ErrorKind::config,
-            .message =
-                std::format("--max-cost: no model in {}'s chain has a known price", ref.str())}));
-    }
-    std::vector<std::string> live_names;
-    live_names.reserve(members.size());
-    for (const auto& member : members) {
-        live_names.push_back(member.ref.str());
-    }
-    const auto key = router_key(live_names);
-    std::unique_lock lock(mutex_);
-    if (generation != generation_) {
-        // The config changed while these endpoints were read: chain and endpoints both again.
-        lock.unlock();
-        skipped.clear();
-        co_return co_await router(ref, skipped);
-    }
-    if (auto it = routers_.find(key); it != routers_.end()) {
-        co_return it->second; // made before, or by another agent meanwhile
-    }
-    auto route = std::make_shared<Route>();
-    route->generation = generation;
-    std::vector<provider::Target> targets;
-    targets.reserve(members.size());
-    for (auto& member : members) {
-        route->providers.push_back(live(std::move(member.endpoint)));
-        targets.push_back(provider::Target{.provider = route->providers.back().get(),
-                                           .model = member.ref.model,
-                                           .reasons = member.reasons});
-    }
-    auto made = provider::Router::create(std::move(targets),
-                                         provider::RouterDeps{.clock = deps_.clock,
-                                                              .gauge = deps_.gauge,
-                                                              .catalog = &deps_.catalog,
-                                                              .listener = &relay_});
-    if (!made) {
-        co_return std::unexpected(std::move(made.error()));
-    }
-    route->router = std::make_unique<provider::Router>(std::move(*made));
-    routers_.emplace(key, route);
-    co_return route;
 }
 
 boost::asio::awaitable<std::expected<provider::Message, provider::Error>>
@@ -556,11 +612,13 @@ bool ModelHub::renew_key(const std::string& provider_name,
     }
     log::info("{} refused its key: going on with a new one from its command", provider_name);
     const std::scoped_lock lock(mutex_);
-    if (route.generation != generation_) {
+    if (route.generation != config_->generation) {
         return false; // reconfigured while the command ran: the new entry has its own key
     }
-    for (const auto& live : route.providers) {
-        if (live->name() == provider_name) {
+    // Every dialect of it (its Chat and its Anthropic connection): one key, renewed once.
+    const auto prefix = provider_name + "|";
+    for (const auto& [key, live] : live_) {
+        if (key.starts_with(prefix)) {
             live->set_key(*fresh);
         }
     }
@@ -570,7 +628,7 @@ bool ModelHub::renew_key(const std::string& provider_name,
 
 bool ModelHub::current(const Route& route) const {
     const std::scoped_lock lock(mutex_);
-    return route.generation == generation_;
+    return route.generation == config_->generation;
 }
 
 bool ModelHub::known_to_work(const ModelRef& ref) const {
@@ -655,19 +713,17 @@ ModelHub::ask(const ModelRef& ref, const provider::Request& request, provider::E
     auto reply = co_await route->router->stream(sent(), sink);
     if (!reply && reply.error().status == 401 && !reply.error().output_started) {
         const auto who = failed(reply.error()).provider;
-        // A reload since: the request takes its snapshot again, never a retired route. Else the
-        // key is renewed for this route alone.
-        const bool renewed = current(*route) && renew_key(who, key_of(who), *route);
-        const bool retired = !renewed && !current(*route); // before or during the renewal
-        if (retired) {
+        // The key is renewed only while the route that got the 401 is current. Either way the
+        // retry takes the chain again from the config in use: a reload meanwhile may have moved
+        // the endpoint or dropped a fallback.
+        const bool renewed = renew_key(who, key_of(who), *route);
+        if (renewed || !current(*route)) {
             skipped.clear();
             auto again = co_await router(ref, skipped);
             if (!again) {
                 co_return std::unexpected(std::move(again.error()));
             }
             route = std::move(*again);
-        }
-        if (renewed || retired) {
             reply = co_await route->router->stream(sent(), sink);
         }
     }

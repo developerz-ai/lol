@@ -130,9 +130,10 @@ public:
     // budget: its size, to read), or that it is gone.
     [[nodiscard]] std::vector<std::string> reminders();
 
-    // Stamp, then read: what a discovery after the stamps found is added, with no baseline, so it
-    // is reminded at the next look.
-    void extend(const InstructionSet& set) { watch_.extend(instruction_files(roots_, set)); }
+    // Stamp, then read: the files of a discovery after the stamps, exactly. One it kept keeps its
+    // stamp; one it added has no baseline, so it is reminded at the next look; one it dropped (a
+    // file a config no longer imports) is never reminded.
+    void use(const InstructionSet& set) { watch_.set(instruction_files(roots_, set)); }
 
 private:
     Roots roots_;

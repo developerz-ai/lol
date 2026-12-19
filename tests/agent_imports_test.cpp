@@ -786,3 +786,19 @@ TEST_CASE("imports: a glob's first match is seen though .git holds thousands of 
     r.dir.write("docs/RULES.md", "No globals.");
     CHECK(std::ranges::contains(watch.changed(), r.dir.path()));
 }
+
+TEST_CASE("imports: a file aider no longer imports is no instruction: its edits are not reminded",
+          "[agent][imports]") {
+    const Repo r;
+    r.dir.write(".aider.conf.yml", "read: [STYLE.md]\n");
+    r.dir.write("STYLE.md", "Tabs.");
+    const auto roots = r.roots();
+    // A run start: stamped as the last run found them, then discovered again.
+    imports::InstructionEdits edits(roots, imports::InstructionSet::discover(roots));
+    r.dir.write(".aider.conf.yml", "model: x\n"); // STYLE.md dropped between runs
+    edits.use(imports::InstructionSet::discover(roots));
+    r.dir.write("STYLE.md", "SPACES-NOW, edited during the next run");
+    for (const auto& told : edits.reminders()) {
+        CHECK_FALSE(told.contains("SPACES-NOW")); // before: still watched, so quoted to main
+    }
+}

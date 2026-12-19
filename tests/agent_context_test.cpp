@@ -245,3 +245,29 @@ TEST_CASE("live project: a rediscovery never puts back a command body older than
     REQUIRE(ship != nullptr);
     CHECK(ship->body.contains("NEW-BODY")); // before: OLD-BODY, with both watches caught up
 }
+
+TEST_CASE("live project: a glob that reads deeper is watched as deep", "[agent]") {
+    LiveRig r;
+    r.repo.write("opencode.json", R"({"instructions": ["guides/*.md"]})");
+    std::filesystem::create_directories(r.repo.path() / "guides/team");
+    const auto live = r.open();
+    r.repo.write("opencode.json", R"({"instructions": ["guides/*/*.md"]})");
+    REQUIRE(live->reload() != nullptr);
+    (void)live->reload(); // what that read named first has no baseline: read once more
+    r.repo.write("guides/team/rules.md", "TEAM-RULE"); // in a dir that was there: depth 2
+    const auto next = live->reload();
+    REQUIRE(next != nullptr); // before: `guides` kept depth 1, and the match was never seen
+    CHECK(says(*next, "TEAM-RULE"));
+}
+
+TEST_CASE("live project: a glob's old dir is watched no more", "[agent]") {
+    LiveRig r;
+    r.repo.write("opencode.json", R"({"instructions": ["old/*.md"]})");
+    r.repo.write("old/a.md", "OLD-RULE");
+    const auto live = r.open();
+    r.repo.write("opencode.json", R"({"instructions": ["new/*.md"]})");
+    REQUIRE(live->reload() != nullptr);
+    (void)live->reload();
+    r.repo.write("old/b.md", "nobody reads this");
+    CHECK(live->reload() == nullptr); // before: `old` stayed scanned, and read all again
+}

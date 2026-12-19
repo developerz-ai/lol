@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <format>
 #include <system_error>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 
@@ -101,7 +102,7 @@ std::string stamp_of(const Watched& w) {
 
 } // namespace
 
-// Equal to no stamp: a path added by extend() is a change at the next look.
+// Equal to no stamp: a path set() added, or changed the settings of, is a change at the next look.
 constexpr std::string_view kUnseen = "\x01unseen";
 
 FileWatch::FileWatch(std::vector<Watched> paths) : paths_(std::move(paths)) {
@@ -113,11 +114,14 @@ FileWatch::FileWatch(std::vector<Watched> paths) : paths_(std::move(paths)) {
 
 std::vector<fs::path> FileWatch::changed() {
     std::vector<fs::path> out;
+    std::unordered_set<std::string> told; // a path watched twice is reported once
     for (std::size_t i = 0; i < paths_.size(); ++i) {
         auto now = stamp_of(paths_[i]);
         if (now != stamps_[i]) {
             stamps_[i] = std::move(now);
-            out.push_back(paths_[i].path);
+            if (told.insert(paths_[i].path.string()).second) {
+                out.push_back(paths_[i].path);
+            }
         }
     }
     return out;
@@ -128,17 +132,41 @@ const Watched* FileWatch::find(const fs::path& path) const {
     return it == paths_.end() ? nullptr : &*it;
 }
 
-void FileWatch::extend(std::span<const Watched> more) {
-    std::unordered_set<std::string> watched; // a set: thousands of paths cost no pairwise compare
-    for (const auto& w : paths_) {
-        watched.insert(w.path.string());
+void FileWatch::set(std::span<const Watched> latest) {
+    // By path: thousands of paths cost no pairwise compare. A path may be watched twice, with
+    // other settings (two globs over one dir).
+    std::unordered_multimap<std::string, std::size_t> had;
+    had.reserve(paths_.size());
+    for (std::size_t i = 0; i < paths_.size(); ++i) {
+        had.emplace(paths_[i].path.string(), i);
     }
-    for (const auto& w : more) {
-        if (watched.insert(w.path.string()).second) {
-            paths_.push_back(w);
-            stamps_.emplace_back(kUnseen);
+    std::unordered_multimap<std::string, std::size_t> added;
+    added.reserve(latest.size());
+    std::vector<Watched> paths;
+    std::vector<std::string> stamps;
+    paths.reserve(latest.size());
+    stamps.reserve(latest.size());
+    for (const auto& w : latest) {
+        auto key = w.path.string();
+        const auto [same, end] = added.equal_range(key);
+        if (std::any_of(same, end, [&](const auto& at) { return paths[at.second] == w; })) {
+            continue; // named twice
         }
+        std::string stamp{kUnseen};
+        const auto [first, last] = had.equal_range(key);
+        for (auto it = first; it != last; ++it) {
+            if (paths_[it->second] == w) {
+                stamp = std::move(stamps_[it->second]);
+                had.erase(it); // taken
+                break;
+            }
+        }
+        added.emplace(std::move(key), paths.size());
+        paths.push_back(w);
+        stamps.push_back(std::move(stamp));
     }
+    paths_ = std::move(paths);
+    stamps_ = std::move(stamps);
 }
 
 } // namespace lol::tools

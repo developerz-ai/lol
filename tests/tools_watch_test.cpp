@@ -119,14 +119,45 @@ TEST_CASE("watch: a path added after the stamps is reported once, then watched",
     const TempDir dir;
     const auto old_file = put(dir, "CLAUDE.md", "rules");
     FileWatch w({{.path = old_file}});
+    put(dir, "CLAUDE.md", "edited while the read ran");
     const auto found = put(dir, "STYLE.md", "read after the stamps");
-    const std::vector<lol::tools::Watched> more{{.path = found}, {.path = old_file}};
-    w.extend(more);
-    CHECK(w.changed() == Paths{found}); // no baseline: whoever read it reads it again
+    const std::vector<lol::tools::Watched> latest{
+        {.path = found}, {.path = old_file}, {.path = found}};
+    w.set(latest);
+    // No baseline for the new one: whoever read it reads it again. The kept one keeps the stamp
+    // taken before the read, so the edit during it is seen.
+    CHECK(w.changed() == Paths{found, old_file});
     CHECK(w.changed().empty());
     put(dir, "STYLE.md", "edited");
     CHECK(w.changed() == Paths{found});
-    CHECK(w.paths().size() == 2); // the one already watched is not added twice
+    CHECK(w.paths().size() == 2); // named twice, watched once
+}
+
+TEST_CASE("watch: a path the latest read no longer names is watched no more", "[tools]") {
+    const TempDir dir;
+    const auto kept = put(dir, "CLAUDE.md", "rules");
+    const auto dropped = put(dir, "STYLE.md", "style");
+    FileWatch w({{.path = kept}, {.path = dropped}});
+    const std::vector<lol::tools::Watched> latest{{.path = kept}};
+    w.set(latest);
+    put(dir, "STYLE.md", "edited after it was dropped");
+    CHECK(w.changed().empty());
+    CHECK(w.find(dropped) == nullptr);
+    CHECK(w.paths().size() == 1);
+}
+
+TEST_CASE("watch: a path kept with other settings is stamped with them", "[tools]") {
+    const TempDir dir;
+    put(dir, "guides/team/old.md", "x");
+    FileWatch w({{.path = dir / "guides", .depth = 1}}); // guides/*.md
+    const std::vector<lol::tools::Watched> deeper{{.path = dir / "guides", .depth = 2}};
+    w.set(deeper);                               // guides/*/*.md
+    CHECK(w.changed() == Paths{dir / "guides"}); // no baseline at the new depth: read again
+    CHECK(w.changed().empty());
+    put(dir, "guides/team/rules.md", "in a dir that was there"); // only depth 2 sees it
+    CHECK(w.changed() == Paths{dir / "guides"});
+    REQUIRE(w.paths().size() == 1);
+    CHECK(w.paths().front().depth == 2);
 }
 
 TEST_CASE("watch: dirs a reader skips are left out before they count", "[tools]") {
