@@ -405,7 +405,6 @@ namespace {
 void cmake_tree(const std::filesystem::path& dir, const std::vector<std::string>& outputs) {
     write_file(dir / "CMakeCache.txt", "CMAKE_GENERATOR:INTERNAL=Ninja\n");
     write_file(dir / "build.ninja", "# generated\n");
-    write_file(dir / "CMakeFiles/cmake.check_cache", "# generated\n");
     std::string log = "# ninja log v6\n";
     for (const auto& out : outputs) {
         log += "10\t20\t0\t" + out + "\t1a2b3c4d\n";
@@ -491,9 +490,6 @@ TEST_CASE("app: a merged worktree with something of its own is kept", "[app][wor
     const auto secret = p.worktree("secret");
     p.land(secret);
     write_file(secret / ".env", "TOKEN=only-here\n"); // ignored, and not the main checkout's
-    const auto scratch = p.worktree("scratch");
-    p.land(scratch);
-    write_file(scratch / "tmp/notes.md", "a plan\n"); // ignored, but not lol's scratch
     const auto open = p.worktree("open");             // not merged
     const auto changed = p.worktree("changed");
     p.land(changed);
@@ -503,17 +499,10 @@ TEST_CASE("app: a merged worktree with something of its own is kept", "[app][wor
     p.land(buildenv);
     cmake_tree(buildenv / "build/debug", {"lol"});
     write_file(buildenv / "build/.env", "TOKEN=only-here\n");
-    const auto in_build = p.worktree("buildnotes"); // in a real build tree, but no build made it
-    p.land(in_build);
-    cmake_tree(in_build / "build/debug", {"lol", "CMakeFiles/lol.dir/main.cpp.o"});
-    write_file(in_build / "build/debug/notes.txt", "the only copy\n");
     const auto guarded = p.worktree("guarded"); // lol's scratch, but kept/ is the user's
     p.land(guarded);
     write_file(guarded / "tmp/lol/x.log", "a run's log\n");
     write_file(guarded / "tmp/lol/kept/x", "moved aside by a guard\n");
-    const auto deps = p.worktree("deps"); // no build tree: nothing proves them made again
-    p.land(deps);
-    write_file(deps / "node_modules/x/index.js", "dep");
     const auto scratchenv = p.worktree("scratchenv"); // a secret in lol's scratch: never scratch
     p.land(scratchenv);
     write_file(scratchenv / "tmp/lol/.env", "TOKEN=only-here\n");
@@ -532,9 +521,6 @@ TEST_CASE("app: a merged worktree with something of its own is kept", "[app][wor
     CHECK(p.kept_why(r, kept).contains("tmp/"));
     CHECK(std::filesystem::exists(buildenv / "build/.env"));
     CHECK(std::filesystem::exists(kept / "tmp/lol/kept/calc.py"));
-    CHECK(p.kept_why(r, in_build) == "ignored build/ would be lost");
-    CHECK(std::filesystem::exists(in_build / "build/debug/notes.txt"));
-    CHECK(p.kept_why(r, deps) == "ignored node_modules/ would be lost");
     CHECK(p.kept_why(r, guarded).contains("tmp/"));
     CHECK(std::filesystem::exists(guarded / "tmp/lol/kept/x"));
     CHECK(p.kept_why(r, scratchenv).contains("tmp/"));
@@ -543,10 +529,9 @@ TEST_CASE("app: a merged worktree with something of its own is kept", "[app][wor
     CHECK(std::filesystem::exists(testenv / "build/debug/Testing/.env"));
     CHECK(p.kept_why(r, notes) == "untracked NOTES would be lost");
     CHECK(p.kept_why(r, secret) == "ignored .env would be lost");
-    CHECK(p.kept_why(r, scratch).contains("tmp/"));
     CHECK(p.kept_why(r, open) == "lol/open is not merged into origin/main");
     CHECK(p.kept_why(r, changed) == "changed changed.txt would be lost");
-    for (const auto& wt : {notes, secret, scratch, open, changed}) {
+    for (const auto& wt : {notes, secret, open, changed}) {
         CHECK(std::filesystem::exists(wt / (wt.filename().string() + ".txt")));
     }
 }
@@ -561,7 +546,6 @@ TEST_CASE("app: a merged worktree holding only build output goes to the trash, t
     // Only what its build made: CMake's files, and the outputs its .ninja_log lists.
     cmake_tree(built / "build/debug", {"lol", "CMakeFiles/lol.dir/main.cpp.o", "tests/t"});
     write_file(built / "build/debug/compile_commands.json", "[]");
-    write_file(built / "build/debug/Testing/Temporary/LastTest.log", "ok");
     write_file(built / "tmp/lol/x.log", "a run's log\n"); // lol's scratch: the next run makes more
     // A squash merge: its commit is not on main, but the forge merged this very head.
     const auto squashed = p.worktree("squashed");
@@ -574,6 +558,7 @@ TEST_CASE("app: a merged worktree holding only build output goes to the trash, t
     CHECK(listed(first, built));
     CHECK(listed(first, squashed));
     CHECK_FALSE(std::filesystem::exists(built));
+    CHECK(first.backed_up.empty()); // every ignored file had its proof: nothing to copy
     for (const auto& moved : first.quarantined) {
         CHECK(same(moved.parent_path(), p.root / ".claude/worktrees/.trash"));
         const auto name = moved.filename().string();
@@ -597,6 +582,78 @@ TEST_CASE("app: a merged worktree holding only build output goes to the trash, t
     CHECK_FALSE(std::filesystem::exists(first.quarantined.back()));
     CHECK(p.kept_why(second, first.quarantined.front()) == "untracked LATE would be lost");
     CHECK(std::filesystem::exists(first.quarantined.front() / "LATE"));
+}
+
+TEST_CASE("app: ignored files no build is known to make are copied out before the trash",
+          "[app][worktree]") {
+    namespace fs = std::filesystem;
+    Pruning p;
+    const auto wt = p.worktree("notes");
+    p.land(wt);
+    // Failure first: a directory's name proves nothing; these would go with the worktree.
+    cmake_tree(wt / "build/debug", {"lol"});
+    write_file(wt / "build/debug/Testing/notes.txt", "testing notes\n");
+    write_file(wt / "build/debug/CMakeFiles/notes.txt", "cmake notes\n");
+    write_file(wt / "tmp/plan.md", "a plan\n");
+    write_file(wt / "node_modules/x/index.js", "dep");
+
+    const auto r = p.prune();
+    INFO(p.kept_why(r, wt));
+    REQUIRE(listed(r, wt));
+    const auto saved = p.root / "tmp/lol/kept/pruned/notes";
+    REQUIRE(r.backed_up.size() == 1);
+    CHECK(same(r.backed_up.front().second, saved));
+    CHECK(slurp(saved / "build/debug/Testing/notes.txt") == "testing notes\n");
+    CHECK(slurp(saved / "build/debug/CMakeFiles/notes.txt") == "cmake notes\n");
+    CHECK(slurp(saved / "tmp/plan.md") == "a plan\n");
+    CHECK(slurp(saved / "node_modules/x/index.js") == "dep");
+    CHECK_FALSE(fs::exists(saved / "build/debug/lol")); // its build makes it again
+    CHECK(fs::status(saved / "tmp/plan.md").permissions() ==
+          (fs::perms::owner_read | fs::perms::owner_write));
+    CHECK(fs::status(saved / "build/debug/Testing").permissions() == fs::perms::owner_all);
+}
+
+TEST_CASE("app: a worktree whose backup is too big or fails stays where it is", "[app][worktree]") {
+    namespace fs = std::filesystem;
+    Pruning p;
+    const auto huge = p.worktree("huge");
+    p.land(huge);
+    write_file(huge / "out/data.bin", "");
+    fs::resize_file(huge / "out/data.bin", lol::app::kBackupCap + 1); // sparse: no disk spent
+    const auto blocked = p.worktree("blocked");
+    p.land(blocked);
+    write_file(blocked / "build/notes.txt", "the only copy\n");
+    write_file(p.root / "tmp/lol/kept/pruned/blocked", "a file where the backup dir would go");
+
+    const auto r = p.prune();
+    CHECK(r.quarantined.empty());
+    CHECK(r.backed_up.empty());
+    CHECK(p.kept_why(r, huge).contains("exceed the 64 MiB a prune backs up"));
+    CHECK(p.kept_why(r, blocked).starts_with("backing up ignored build/notes.txt: "));
+    CHECK(fs::file_size(huge / "out/data.bin") == lol::app::kBackupCap + 1);
+    CHECK(slurp(blocked / "build/notes.txt") == "the only copy\n");
+    CHECK_FALSE(fs::exists(p.root / "tmp/lol/kept/pruned/huge"));
+}
+
+TEST_CASE("app: an .env a build tree's .ninja_log names is still never let go", "[app][worktree]") {
+    Pruning p;
+    const auto wt = p.worktree("rootbuild");
+    p.land(wt);
+    // An in-source build at the worktree's top that claims to write `.env`, which the main
+    // checkout does not have: no copy, no proof that outranks a secret.
+    {
+        auto exclude = slurp(p.root / ".git/info/exclude");
+        write_file(p.root / ".git/info/exclude", exclude + "/build.ninja\n/.ninja_log\n");
+    }
+    cmake_tree(wt, {});
+    write_file(wt / ".ninja_log", "# ninja log v6\n10\t20\t0\t.env\t1a2b3c4d\n");
+    write_file(wt / ".env", "TOKEN=only-here\n");
+    std::filesystem::remove(wt / "CMakeCache.txt"); // build.ninja alone makes it a build tree
+
+    const auto r = p.prune();
+    CHECK(r.quarantined.empty());
+    CHECK(p.kept_why(r, wt) == "ignored .env would be lost");
+    CHECK(slurp(wt / ".env") == "TOKEN=only-here\n");
 }
 
 TEST_CASE("app: a branch stacked on a merged PR gets the base merged in", "[app][worktree]") {

@@ -11,6 +11,7 @@
 
 #include <array>
 #include <chrono>
+#include <cstdint>
 #include <expected>
 #include <filesystem>
 #include <functional>
@@ -72,12 +73,12 @@ struct SetupCommand {
 
 // ---- pruning (07-storage.md § worktrees) -------------------------------------------------------
 
-// What a pruned worktree may still hold, ignored: only build products, each in a build tree (a dir
-// holding CMakeCache.txt or build.ninja) and made by it (CMake's and Ninja's own files,
-// CMakeFiles/, Testing/, or an output its .ninja_log lists), and lol's own scratch `tmp/lol/`
-// (decision 004) outside `tmp/lol/kept/`. Anything else ignored
-// (`build/notes.txt`, an `.env`, `tmp/lol/kept/`) keeps the worktree where it is: never trashed,
-// never deleted.
+// What a pruned worktree may hold, ignored. Let go: what there is evidence a build or a run makes
+// again (an output its build tree's .ninja_log lists, one of CMake's or Ninja's own files at that
+// tree's root, lol's scratch `tmp/lol/` outside `tmp/lol/kept/`). Never let go, the worktree
+// stays where it is: an `.env*` anywhere (but the top-level copy lol -w made, same bytes as the
+// main checkout's) and `tmp/lol/kept/`. Anything else is backed up first (PruneReport::backed_up,
+// at most kBackupCap); a backup that fails or is too big keeps the worktree where it is.
 
 // How long a pruned worktree stays in `.claude/worktrees/.trash/` before it is removed.
 inline constexpr std::chrono::hours kTrashFor{std::chrono::hours{24 * 7}};
@@ -98,7 +99,13 @@ struct PruneReport {
     std::vector<std::filesystem::path> quarantined; // moved to .claude/worktrees/.trash/
     std::vector<std::filesystem::path> removed;     // out of the trash after kTrashFor, branch too
     std::vector<std::pair<std::filesystem::path, std::string>> kept; // with why
+    // A worktree, and where its ignored files with no proof a build makes them again were copied
+    // before it went: `<main checkout>/tmp/lol/kept/pruned/<name>/`.
+    std::vector<std::pair<std::filesystem::path, std::filesystem::path>> backed_up;
 };
+
+// The most a prune copies out of one worktree before it goes: more, and the worktree stays.
+inline constexpr std::uintmax_t kBackupCap = std::uintmax_t{64} << 20U;
 
 // Moves every worktree under `<repo_root>/.claude/worktrees/` that is safe to lose to the trash,
 // and removes what has been in the trash for kTrashFor, after the same checks pass again. Safe =

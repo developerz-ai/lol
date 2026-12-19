@@ -669,8 +669,9 @@ class BuildProducts {
 public:
     explicit BuildProducts(fs::path tree) : tree_(std::move(tree)) {}
 
-    // Is the worktree's file `rel` a product of the nearest build tree above it: one of CMake's
-    // or Ninja's own files, under its CMakeFiles/ or Testing/, or an output its .ninja_log lists?
+    // Is there evidence the worktree's file `rel` is made again by the nearest build tree above
+    // it: an output its .ninja_log lists, or one of CMake's or Ninja's own files at its root? A
+    // directory's name is no evidence: `Testing/notes.txt` may be someone's.
     bool made(const fs::path& rel) {
         std::error_code ec;
         for (auto dir = rel.parent_path();; dir = dir.parent_path()) {
@@ -679,9 +680,7 @@ public:
                 fs::is_regular_file(at / "build.ninja", ec)) {
                 const auto inside = dir.empty() ? rel : rel.lexically_relative(dir);
                 const auto name = inside.generic_string();
-                const auto first = inside.begin()->string();
                 return std::ranges::find(kBuildFiles, name) != kBuildFiles.end() ||
-                       (first != name && (first == "CMakeFiles" || first == "Testing")) ||
                        outputs(dir).contains(name);
             }
             if (dir.empty()) {
@@ -731,24 +730,35 @@ bool never_disposable(const fs::path& rel) {
            rel.generic_string().starts_with("tmp/lol/kept/");
 }
 
-bool disposable(const fs::path& rel, BuildProducts& products) {
-    return !never_disposable(rel) && (lol_scratch(rel.generic_string()) || products.made(rel));
+bool proven(const fs::path& rel, BuildProducts& products) {
+    return lol_scratch(rel.generic_string()) || products.made(rel);
 }
 
-// Is the ignored `rel` (a dir ends with '/') something lol may let go? Every file in it must be a
-// build product or lol's scratch and never a `.env*` or kept file, links not followed; a walk that
-// fails part way keeps it. The one exception: the top-level `.env*` lol -w copied in, while the
-// main checkout still has the same bytes.
-bool regenerable(const fs::path& tree,
-                 const fs::path& repo_root,
-                 std::string_view rel,
-                 BuildProducts& products) {
+// Sorts the ignored `rel` (a dir ends with '/'): false when something in it must never go (a
+// `.env*`, a kept file) or the walk failed part way; else each file with no evidence that it is
+// made again is added to `unproven`, to be backed up before the worktree goes. Links are not
+// followed. The one `.env*` that may go: the top-level one lol -w copied in, while the main
+// checkout still has the same bytes.
+bool sort_ignored(const fs::path& tree,
+                  const fs::path& repo_root,
+                  std::string_view rel,
+                  BuildProducts& products,
+                  std::vector<fs::path>& unproven) {
     if (!rel.contains('/') && rel.starts_with(".env") && tree != repo_root &&
         same_bytes(tree / std::string{rel}, repo_root / std::string{rel})) {
         return true;
     }
+    const auto one = [&](const fs::path& file) {
+        if (never_disposable(file)) {
+            return false;
+        }
+        if (!proven(file, products)) {
+            unproven.push_back(file);
+        }
+        return true;
+    };
     if (!rel.ends_with('/')) {
-        return disposable(fs::path{rel}, products);
+        return one(fs::path{rel});
     }
     std::error_code ec;
     for (fs::recursive_directory_iterator it(tree / std::string{rel}, ec), end; !ec && it != end;
@@ -757,10 +767,7 @@ bool regenerable(const fs::path& tree,
         if (ec) {
             return false;
         }
-        if (dir) {
-            continue;
-        }
-        if (!disposable(it->path().lexically_relative(tree), products)) {
+        if (!dir && !one(it->path().lexically_relative(tree))) {
             return false;
         }
     }
@@ -823,15 +830,17 @@ bool has_own_commits(const fs::path& tree, const std::string& branch, const RunC
     return std::ranges::count(log->out, '\n') >= 2;
 }
 
-// Why `wt` must stay; nullopt = nothing in it is lost by removing it. `cwds`: process_cwds().
-// `merged_how`, when given, says why it counted as merged: `ancestor` or `forge`.
+// Why `wt` must stay; nullopt = nothing in it is lost by removing it once the ignored files it
+// adds to `unproven` are backed up. `cwds`: process_cwds(). `merged_how`, when given, says why it
+// counted as merged: `ancestor` or `forge`.
 std::expected<std::optional<std::string>, Error> keep_reason(const fs::path& repo_root,
                                                              const Listed& wt,
                                                              const std::optional<std::string>& base,
                                                              const PruneOptions& options,
                                                              const std::vector<fs::path>& cwds,
                                                              const RunCommand& run,
-                                                             std::string_view* merged_how) {
+                                                             std::string_view* merged_how,
+                                                             std::vector<fs::path>& unproven) {
     if (wt.branch.empty()) {
         return std::optional<std::string>{"a detached HEAD: its commits may be on no branch"};
     }
@@ -879,7 +888,7 @@ std::expected<std::optional<std::string>, Error> keep_reason(const fs::path& rep
         if (code[0] == 'R' || code[0] == 'C') {
             rest.remove_prefix(std::min(rest.size(), rest.find('\0') + 1)); // the old side
         }
-        if (code == "!!" && regenerable(wt.path, repo_root, rel, products)) {
+        if (code == "!!" && sort_ignored(wt.path, repo_root, rel, products, unproven)) {
             continue;
         }
         const auto* what = code == "!!" ? "ignored" : code == "??" ? "untracked" : "changed";
@@ -930,19 +939,104 @@ struct PruneScope {
     const RunCommand& run;
 };
 
-// Moves a worktree that is safe to lose into the trash: its new path, or why it stays.
-std::expected<fs::path, std::string> quarantine(const PruneScope& at, const Listed& wt) {
+// Copies each of the worktree's `files` to `<main checkout>/tmp/lol/kept/pruned/<name>/<rel>`
+// (files 0600, dirs 0700, links copied as links): where they went, or why the worktree stays. Over
+// kBackupCap, or on any failed copy, nothing may go.
+std::expected<fs::path, std::string> back_up(const PruneScope& at,
+                                             const fs::path& tree,
+                                             std::string_view name,
+                                             const std::vector<fs::path>& files) {
+    std::uintmax_t bytes = 0;
+    for (const auto& f : files) {
+        std::error_code ec;
+        const auto st = fs::symlink_status(tree / f, ec);
+        if (!ec && fs::is_regular_file(st)) {
+            bytes += fs::file_size(tree / f, ec);
+        }
+        if (ec) {
+            return std::unexpected(
+                std::format("ignored {} cannot be read: {}", f.generic_string(), ec.message()));
+        }
+    }
+    if (bytes > kBackupCap) {
+        return std::unexpected(std::format("ignored files no build makes again ({} MiB, first {}) "
+                                           "exceed the {} MiB a prune backs up",
+                                           (bytes + (1U << 20U) - 1) >> 20U,
+                                           files.front().generic_string(),
+                                           kBackupCap >> 20U));
+    }
+    auto dest = at.root / "tmp/lol/kept/pruned" / std::string{name}; // returned: moved
+    const auto failed = [](const fs::path& f, const std::error_code& ec) {
+        return std::unexpected(
+            std::format("backing up ignored {}: {}", f.generic_string(), ec.message()));
+    };
+    for (const auto& f : files) {
+        std::error_code ec;
+        // Each directory on the way private: a backup may hold what an `.env` would.
+        auto dir = at.root / "tmp/lol/kept/pruned";
+        fs::create_directories(dir, ec);
+        for (const auto& part : fs::path{name} / f.parent_path()) {
+            if (ec) {
+                break;
+            }
+            dir /= part;
+            fs::create_directory(dir, ec);
+            if (!ec) {
+                fs::permissions(dir, fs::perms::owner_all, fs::perm_options::replace, ec);
+            }
+        }
+        if (ec) {
+            return failed(f, ec);
+        }
+        const auto from = tree / f;
+        const auto to = dest / f;
+        const auto st = fs::symlink_status(from, ec);
+        if (!ec && fs::is_symlink(st)) {
+            fs::remove(to, ec);
+            if (!ec) {
+                fs::copy_symlink(from, to, ec);
+            }
+        } else if (!ec && fs::is_regular_file(st)) {
+            fs::copy_file(from, to, fs::copy_options::overwrite_existing, ec);
+            if (!ec) {
+                fs::permissions(to,
+                                fs::perms::owner_read | fs::perms::owner_write,
+                                fs::perm_options::replace,
+                                ec);
+            }
+        } else if (!ec) {
+            ec = std::make_error_code(std::errc::not_supported); // a fifo, a socket: not copied
+        }
+        if (ec) {
+            return failed(f, ec);
+        }
+    }
+    return dest;
+}
+
+// Moves a worktree that is safe to lose into the trash: its new path, or why it stays. Its
+// ignored files with no proof a build makes them again are backed up first, to `*backup`.
+std::expected<fs::path, std::string>
+quarantine(const PruneScope& at, const Listed& wt, std::optional<fs::path>& backup) {
     const auto held = lock_unless_live(wt.path);
     if (!held) {
         return std::unexpected("a live agent holds it");
     }
     std::string_view how;
-    auto why = keep_reason(at.root, wt, at.base, at.options, at.cwds, at.run, &how);
+    std::vector<fs::path> unproven;
+    auto why = keep_reason(at.root, wt, at.base, at.options, at.cwds, at.run, &how, unproven);
     if (!why) {
         return std::unexpected(why.error().message);
     }
     if (auto reason = std::move(*why)) {
         return std::unexpected(std::move(*reason));
+    }
+    if (!unproven.empty()) {
+        auto saved = back_up(at, wt.path, wt.path.filename().string(), unproven);
+        if (!saved) {
+            return std::unexpected(std::move(saved.error()));
+        }
+        backup = std::move(*saved);
     }
     auto git_dir = own_git_dir(wt.path, at.run);
     if (!git_dir) {
@@ -978,7 +1072,8 @@ std::expected<fs::path, std::string> quarantine(const PruneScope& at, const List
 
 // Removes a worktree whose time in the trash is up, once every check passes again on what is
 // there now; why it stays otherwise.
-std::expected<void, std::string> remove_trashed(const PruneScope& at, const Listed& wt) {
+std::expected<void, std::string>
+remove_trashed(const PruneScope& at, const Listed& wt, std::optional<fs::path>& backup) {
     const auto held = lock_unless_live(wt.path);
     if (!held) {
         return std::unexpected("a live agent holds it");
@@ -1003,12 +1098,22 @@ std::expected<void, std::string> remove_trashed(const PruneScope& at, const List
     if (how == "forge") {
         again.merged_heads.emplace(head);
     }
-    auto why = keep_reason(at.root, wt, at.base, again, at.cwds, at.run, nullptr);
+    std::vector<fs::path> unproven;
+    auto why = keep_reason(at.root, wt, at.base, again, at.cwds, at.run, nullptr, unproven);
     if (!why) {
         return std::unexpected(why.error().message);
     }
     if (auto reason = std::move(*why)) {
         return std::unexpected(std::move(*reason));
+    }
+    if (!unproven.empty()) { // backed up when it went to the trash; again, as it is now
+        const auto name = wt.path.filename().string();
+        auto saved =
+            back_up(at, wt.path, std::string_view{name}.substr(name.find('-') + 1), unproven);
+        if (!saved) {
+            return std::unexpected(std::move(saved.error()));
+        }
+        backup = std::move(*saved);
     }
     // No --force: should anything have appeared since the check, git refuses and it stays.
     if (auto removed = git_ok(at.run, at.root, {"worktree", "remove", wt.path.string()});
@@ -1052,10 +1157,14 @@ prune_worktrees(const fs::path& repo_root, const PruneOptions& options, const Ru
             std::distance(rel.begin(), rel.end()) != 1 || rel.native().starts_with(".")) {
             continue; // the main checkout, a worktree elsewhere, or one already in the trash
         }
-        if (auto moved = quarantine(at, wt)) {
+        std::optional<fs::path> backup;
+        if (auto moved = quarantine(at, wt, backup)) {
             report.quarantined.push_back(std::move(*moved));
         } else {
             report.kept.emplace_back(wt.path, std::move(moved.error()));
+        }
+        if (backup) {
+            report.backed_up.emplace_back(wt.path, std::move(*backup));
         }
     }
     for (const auto& wt : *listed) {
@@ -1063,10 +1172,14 @@ prune_worktrees(const fs::path& repo_root, const PruneOptions& options, const Ru
         if (wt.path.parent_path() != at.trash || !when || options.now - *when < kTrashFor) {
             continue;
         }
-        if (auto gone = remove_trashed(at, wt)) {
+        std::optional<fs::path> backup;
+        if (auto gone = remove_trashed(at, wt, backup)) {
             report.removed.push_back(wt.path);
         } else {
             report.kept.emplace_back(wt.path, std::move(gone.error()));
+        }
+        if (backup) {
+            report.backed_up.emplace_back(wt.path, std::move(*backup));
         }
     }
     return report;
