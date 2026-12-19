@@ -4,26 +4,29 @@ status: in_progress
 created_by: claude (opus 5.5; audit by 6 fable explore agents)
 worked_by: "claude (opus 5.5): a coordinator and 10 agents in one checkout, one PR"
 owner: developerz-ai
-percent: 95
-current_focus: "merged (#126, #128, #129, #130, #132) and released as v1.0.0; left: the paid M7 and A/B runs (owner's budget), the musl bench re-baseline, CI timing over 10 runs and the first scheduled improve run"
+percent: 99 # of the work in scope (the paid runs were dropped by the owner); the first improve run is deferred
+current_focus: "waiting on the first scheduled improve run; merged (#126, #128-#135), released as v1.0.0; the first scheduled improve run fires Mon 2026-12-21 06:00 UTC on developerz.ai"
 slices:
   - { file: 01-spec.md, status: done, percent: 100 }
-  - { file: 02-agent.md, status: done, percent: 95 } # paid A/B of the reasoning default deferred
+  - { file: 02-agent.md, status: done, percent: 100 } # the paid A/B of the reasoning default: dropped by the owner
   - { file: 03-provider.md, status: done, percent: 100 }
   - { file: 04-reminders.md, status: done, percent: 100 }
   - { file: 05-cli-ui.md, status: done, percent: 100 }
   - { file: 06-runtime-speed.md, status: done, percent: 95 } # live pre-warm timing not measured
-  - { file: 07-gates.md, status: done, percent: 90 } # the musl re-baseline needs a docker build
+  - { file: 07-gates.md, status: done, percent: 100 }
   - { file: 09-judge-at-scale.md, status: done, percent: 100 }
   - { file: 10-long-horizon-context.md, status: done, percent: 100 }
   - { file: 11-hive-at-scale.md, status: done, percent: 100 } # the lead role was dropped: only main spawns (decision 015)
-  - { file: 12-pr-program-prompts.md, status: done, percent: 95 } # paid A/B deferred
+  - { file: 12-pr-program-prompts.md, status: done, percent: 100 } # the paid A/B: dropped by the owner
   - { file: 13-tools-at-scale.md, status: done, percent: 100 }
   - { file: 14-long-run-ops.md, status: done, percent: 100 }
-  - { file: 16-devex-and-maintenance.md, status: done, percent: 85 } # CI timing over 10 runs and the first improve run need merges
-  - { file: 15-evals-m7.md, status: in_progress, percent: 50 } # harness, tasks and dry runs built; paid runs deferred
+  - { file: 16-devex-and-maintenance.md, status: in_progress, percent: 95 } # CI timing measured (evidence); its last done-when line, the first improve run merging green, waits for Mon 2026-12-21 (deferred)
+  - { file: 15-evals-m7.md, status: dropped, percent: 50 } # harness, tasks and dry runs built; the paid runs dropped by the owner (2026-12-19)
   - { file: 17-release-v1.md, status: done, percent: 100 } # v1.0.0-rc.1, then v1.0.0
 evidence:
+  - "bench re-baselined on the v1.0.0 musl binary (2026-12-19): startup 4.4 ms, idle RSS 14.3 MiB, 6-subagent stream 56.2 MiB, binary 16.28 MiB; pinned to 4 cores the stream holds 6 at once (57.2 MiB) since #134; first_token_ms stays a § Limits entry"
+  - "CI over the last 10 green runs (job start to end): main's verdict median 10.5 min (warm runs 6.5-7.6, cold-cache runs 13-35); the PR long pole median 7.7 min (6.2-8.3 warm). Targets were <= 10 and <= 7 min warm: main meets it warm, the PR long pole misses by about 0.7 min at the median"
+  - "v1.0.0 released from 0c3fab7: release.yml green (build, bench, sign, old-update, publish, verify on 8 distro/arch pairs); by hand: SHA256SUMS.sig verifies with the committed key, install.sh and the binary match it, lol update reaches 1.0.0 from 0.1.3 and from 1.0.0-rc.2"
   - "cli11 and boost-process dropped from vcpkg.json and CMakeLists.txt (#126, a5ee91e)"
   - "bin/soak --steps 2000 --preset release (2026-12-19): green, 395 compactions, 44 outages, 10 PRs; RSS 43,856 → 44,560 KiB, fds 26 → 27, lol.db 10,444 KiB"
   - "bun test scripts: 285 pass (devex); scripts gate: tsc, biome, shellcheck, actionlint, bin/check-public-tree, bun scripts/deps.ts all green"
@@ -46,8 +49,8 @@ deviations:
   - "test sharding is opt-in from scripts (LOL_TEST_SHARDS), not a CMake change: ctest -R/-L keep selecting per case"
   - "string interning, malloc_trim, the SPSC ring, the xxh3 edit index, std::generator and MSG_NOSIGNAL dropped from the spec (no measured hot spot)"
 deferred:
-  - "paid runs: 02 A/B $5, 12 A/B $5, M7 $20, big-task track $10 (commands in evals/run.sh)"
-  - "bench re-baseline on the musl binary (docker build)"
-  - "CI timing over 10 runs; the first scheduled improve run"
-next_step: "the paid M7 and A/B eval runs (about $40) once the owner gives the budget; the musl bench re-baseline from a docker build; read CI timing after 10 main runs and the first scheduled improve run"
+  - "the first scheduled improve run: Mon 2026-12-21 06:00 UTC on developerz.ai (.dz/maintainer/maintainer.yml); its PR goes through the normal gates"
+dropped:
+  - "the paid runs (02 A/B $5, 12 A/B $5, M7 $20, big-task track $10): the owner skipped them for v1 on 2026-12-19; the commands stay in evals/run.sh"
+next_step: "after Mon 2026-12-21 06:00 UTC: confirm the first improve run's PR merged green, then set slice 16 and the plan to done"
 last_updated: 2026-12-19
