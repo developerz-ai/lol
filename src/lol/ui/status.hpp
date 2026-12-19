@@ -67,6 +67,10 @@ struct RunView {
 // `width` columns: the goal shrinks first, then the least useful fields drop.
 [[nodiscard]] std::string status_line(const RunView& run, std::size_t width, const Style& style);
 
+// ` opus · 214k tok · $0.84`: the status line of an idle REPL, the model and what the session spent
+// so far, cut to `width` columns like status_line. `run.models` names the model.
+[[nodiscard]] std::string idle_line(const RunView& run, std::size_t width, const Style& style);
+
 // ` spec ✓ ── plan ✓ ── build ━━━━━━░░░ ── ship ○   ETA ~40m · PRs 1/4 · 2.4M tok · ~$3.10`.
 // Empty when the run has no stages.
 [[nodiscard]] std::string flight_map(const RunView& run, std::size_t width, const Style& style);

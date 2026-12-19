@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <format>
 #include <future>
+#include <iterator>
 #include <utility>
 
 namespace lol::app {
@@ -51,6 +52,9 @@ std::expected<std::string, std::string> CatalogResolver::resolve(std::string_vie
 }
 
 std::string Models::provider_of(std::string_view text) const {
+    if (split_chain(text).size() > 1) {
+        return {}; // a model and its fallbacks: no one provider
+    }
     const auto ref = split_ref(text);
     const bool known = ref && std::ranges::any_of(providers_, [&](const auto& p) {
                            return p.name == ref->provider;
@@ -99,11 +103,15 @@ ModelListing Models::list_once(std::string_view only) {
 // A name nothing matches may be newer than the cached lists: the providers are asked once more.
 ModelListing Models::list(std::string_view only, std::span<const std::string> wanted) {
     auto listing = list_once(only);
-    const auto unmatched = [&](const std::string& name) {
+    std::vector<std::string_view> names; // "a, then b" is two names
+    for (const auto& text : wanted) {
+        std::ranges::copy(split_chain(text), std::back_inserter(names));
+    }
+    const auto unmatched = [&](std::string_view name) {
         return !config::resolve(name, listing.providers, "");
     };
-    const auto missing = std::ranges::find_if(wanted, unmatched);
-    if (missing == wanted.end() || listing.providers.empty()) {
+    const auto missing = std::ranges::find_if(names, unmatched);
+    if (missing == names.end() || listing.providers.empty()) {
         return listing;
     }
     const auto named = provider_of(*missing);
@@ -193,6 +201,35 @@ Models::run_with_catalog(Models& m, ToolRun run, provider::ToolCall call, agent:
 
 asio::awaitable<ModelListing> Models::list_on_pool(Models& m, std::vector<std::string> wanted) {
     co_return m.list({}, wanted);
+}
+
+std::expected<std::vector<std::string>, Error>
+Models::match_chain(std::string_view text, const ModelListing& listing) const {
+    std::vector<std::string> refs;
+    for (const auto name : split_chain(text)) {
+        auto ref = match(name, listing);
+        if (!ref) {
+            return std::unexpected(std::move(ref.error()));
+        }
+        refs.push_back(std::move(*ref));
+    }
+    if (refs.empty()) {
+        return std::unexpected(config_error("no model named", "name one: /model opus"));
+    }
+    return refs;
+}
+
+std::expected<void, Error> Models::use_chain(std::span<const std::string> refs) {
+    if (refs.size() < 2) {
+        return {}; // no words for fallbacks: the config's, or the last words', stay
+    }
+    if (auto set = hub_.set_fallbacks(refs.front(),
+                                      std::vector<std::string>(refs.begin() + 1, refs.end()));
+        !set) {
+        return std::unexpected(
+            config_error(set.error().message, "name fallbacks from the same profile"));
+    }
+    return {};
 }
 
 std::expected<std::string, Error> Models::match(std::string_view text,

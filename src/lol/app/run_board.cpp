@@ -198,8 +198,7 @@ ui::RunView RunBoard::view(const Ledger::Totals& spent, std::optional<std::int64
     v.goal = run_.goal;
     for (const auto& a : run_.agents) {
         if (!a.row.model.empty()) {
-            // `opus`, not `openrouter/anthropic/opus`: the row is for a glance.
-            v.models.push_back(a.row.model.substr(a.row.model.rfind('/') + 1));
+            v.models.emplace_back(ui::show::model(a.row.model)); // the row is for a glance
         }
     }
     v.elapsed = elapsed_locked();

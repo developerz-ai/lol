@@ -2,6 +2,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <array>
 #include <string>
 #include <vector>
 
@@ -74,4 +75,14 @@ TEST_CASE("mcp ids: exact id, slug, label, then a unique token subset", "[tools]
     CHECK(resolve_server("Docs API", kServers) == "docs_api"); // the label
     CHECK(resolve_server("web", kServers) == "docs_web");      // unique token
     CHECK(resolve_server("api docs", kServers) == "docs_api");
+}
+
+TEST_CASE("mcp ids: near_names offers the names a typo away, closest first", "[tools][mcp]") {
+    const std::array<std::string_view, 5> names{
+        "search_issues", "get_issue", "create_issue", "echo", "list_pull_requests"};
+    CHECK(near_names("serch_issues", names) == std::vector<std::string>{"search_issues"});
+    CHECK(near_names("get_isue", names) == std::vector<std::string>{"get_issue"});
+    CHECK(near_names("ECHO", names) == std::vector<std::string>{"echo"});
+    CHECK(near_names("nope", names).empty()); // nothing close: no guess
+    CHECK(near_names("", names).empty());
 }

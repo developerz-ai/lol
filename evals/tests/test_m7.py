@@ -1,0 +1,660 @@
+"""Hermetic tests of the M7 pieces: the Claude Code runner, the shared agent setup, the frozen
+task list, the budget ledger, the big-task forge and generated fixtures. Fake `claude`, `lol`
+and `gh` binaries; no network, no model.
+
+Run: python3 -m unittest discover -s evals/tests
+"""
+
+import contextlib
+import io
+import json
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import textwrap
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from test_harness import FIXED, GIT_ENV, Fixture, git, harness
+
+budget = harness.budget
+
+KEY = "sk-or-test-key"
+
+
+def script(path: Path, body: str) -> str:
+    path.write_text(f"#!{sys.executable}\nimport sys, json, os\n{textwrap.dedent(body)}")
+    path.chmod(0o755)
+    return str(path)
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        key_usage = mock.patch.object(harness.Spend, "_key_usage", staticmethod(lambda: None))
+        key_usage.start()
+        self.addCleanup(key_usage.stop)
+        env = mock.patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        for k in [k for k in os.environ if re.search(r"KEY|TOKEN|SECRET|PASSWORD", k)]:
+            del os.environ[k]
+        self.fx = Fixture()
+        self.addCleanup(self.fx.close)
+        self.ws = harness.Workspace(self.fx.work / "shared", self.fx.work / "run")
+        self.task = harness.load_tasks(self.fx.tasks)[0]
+        self.home = harness.make_home(self.fx.tmp / "agent")
+
+
+class TestAgentSetup(Base):
+    """Both agents get the same setup: an empty HOME with a git identity, one provider key."""
+
+    def recorder(self, name: str, result: str) -> str:
+        seen = self.fx.tmp / f"{name}.seen"
+        return script(self.fx.tmp / name, f"""
+            with open({str(seen)!r}, "a") as f:
+                f.write(json.dumps({{"argv": sys.argv[1:], "env": dict(os.environ)}}) + "\\n")
+            {result}
+            """), seen
+
+    def test_the_agent_sees_no_credential_but_the_provider_key_and_none_of_the_operators_config(self):
+        os.environ |= {KEY_VAR: KEY, "OTHER_API_TOKEN": "leak", "XDG_CONFIG_HOME": "/tmp/xdg-config"}
+        binary, seen = self.recorder("lol", 'print(json.dumps({"t": "done", "exit": 1}))')
+        agent = harness.LolAgent(binary, "m", self.home)
+        harness.run_task(self.ws, self.task, agent, 1, 0, harness.Spend(None), 60, "t")
+        env = json.loads(seen.read_text().splitlines()[0])["env"]
+        self.assertEqual(env["HOME"], str(self.home))
+        self.assertEqual(env[KEY_VAR], KEY)
+        self.assertNotIn("OTHER_API_TOKEN", env)
+        self.assertNotIn("XDG_CONFIG_HOME", env)
+        self.assertEqual(sorted(p.name for p in self.home.iterdir()), [".gitconfig"])
+        identity = (self.home / ".gitconfig").read_text()
+        self.assertIn("name = eval", identity)
+        self.assertIn("email = eval@example.com", identity)
+
+    def test_claude_runs_its_goal_loop_on_openrouter_with_the_same_model_and_cap(self):
+        os.environ[KEY_VAR] = KEY
+        binary, seen = self.recorder("claude", f"""
+            if "--resume" in sys.argv:
+                open("calc.py", "w").write({FIXED!r})
+            print(json.dumps({{"type": "result", "session_id": "s1", "total_cost_usd": 0.25,
+                              "usage": {{"input_tokens": 10, "output_tokens": 5}}}}))
+            """)
+        agent = harness.ClaudeAgent(binary, "z-ai/glm-5.1", self.home)
+        row = harness.run_task(self.ws, self.task, agent, 1, 3, harness.Spend(None), 60, "t")
+        calls = [json.loads(line) for line in seen.read_text().splitlines()]
+        self.assertEqual(len(calls), 2)
+        first, second = calls
+        self.assertTrue(first["argv"][-1].startswith("/goal "), first["argv"])
+        self.assertIn("--dangerously-skip-permissions", first["argv"])
+        self.assertEqual(first["argv"][first["argv"].index("--model") + 1], "z-ai/glm-5.1")
+        self.assertEqual(second["argv"][second["argv"].index("--resume") + 1], "s1")
+        self.assertEqual(second["argv"][-1], harness.NUDGE)
+        env = first["env"]
+        self.assertEqual(env["ANTHROPIC_BASE_URL"], "https://openrouter.ai/api")
+        self.assertEqual(env["ANTHROPIC_AUTH_TOKEN"], KEY)
+        self.assertEqual(env["ANTHROPIC_API_KEY"], "")
+        self.assertNotIn(KEY_VAR, env)
+        self.assertEqual(env["ANTHROPIC_SMALL_FAST_MODEL"], "z-ai/glm-5.1")
+        self.assertEqual(env["HOME"], str(self.home))
+        # Recorded: human messages, checks met, minutes, cost.
+        self.assertTrue(row["pass"])
+        self.assertEqual(row["human_messages"], 1)
+        self.assertEqual(row["checks"], {"check": True})
+        self.assertAlmostEqual(row["cost_usd"], 0.5)
+        self.assertGreater(row["wall_s"], 0)
+
+    def test_claude_gets_the_remaining_budget_as_its_cap(self):
+        binary, seen = self.recorder("claude", """
+            print(json.dumps({"type": "result", "session_id": "s", "total_cost_usd": 0.4,
+                              "usage": {}}))
+            """)
+        agent = harness.ClaudeAgent(binary, "m", self.home)
+        readings = iter([1.0, 1.0, 1.4, 1.4, 1.8, 1.8])
+        with mock.patch.object(harness.Spend, "_key_usage", staticmethod(lambda: next(readings))):
+            harness.run_task(self.ws, self.task, agent, 1, 1, harness.Spend(2.0, "openrouter"), 60, "t")
+        caps = [c["argv"][c["argv"].index("--max-budget-usd") + 1]
+                for c in map(json.loads, seen.read_text().splitlines())]
+        self.assertEqual(caps, ["2.0000", "1.6000"])
+
+    def test_a_run_without_the_provider_key_is_refused(self):
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            code = harness.main(["run", "lol", "--tasks-dir", str(self.fx.tasks)])
+        self.assertEqual(code, 1)
+        self.assertIn(KEY_VAR, err.getvalue())
+
+    def test_judge_rounds_compactions_and_peak_rss_are_recorded(self):
+        binary = script(self.fx.tmp / "lol", f"""
+            import time
+            block = bytearray(64 << 20)  # resident while the harness samples
+            for i in range(len(block) // 4096):
+                block[i * 4096] = 1
+            time.sleep(1.5)
+            for t in ("judge", "compact", "judge"):
+                print(json.dumps({{"t": t}}))
+            open("calc.py", "w").write({FIXED!r})
+            print(json.dumps({{"t": "usage", "in": 1, "out": 1, "cost_usd": 0.01}}))
+            print(json.dumps({{"t": "done", "exit": 0}}))
+            """)
+        row = harness.run_task(self.ws, self.task, harness.LolAgent(binary, "m", self.home), 1, 0,
+                               harness.Spend(None), 60, "t")
+        self.assertTrue(row["pass"], row)
+        self.assertEqual((row["judge_rounds"], row["compactions"]), (2, 1))
+        self.assertGreaterEqual(row["peak_rss_mib"], 64)
+
+
+KEY_VAR = harness.PROVIDER_KEY
+
+
+class TestTaskList(Base):
+    def test_a_list_file_with_a_duplicate_or_no_ids_is_refused(self):
+        listed = self.fx.tmp / "list.txt"
+        listed.write_text("01-calc-add\n01-calc-add\n")
+        with self.assertRaisesRegex(harness.EvalError, "twice"):
+            harness.task_list(f"@{listed}")
+        listed.write_text("# nothing\n\n")
+        with self.assertRaisesRegex(harness.EvalError, "no task ids"):
+            harness.task_list(f"@{listed}")
+        with self.assertRaisesRegex(harness.EvalError, "--tasks @"):
+            harness.task_list(f"@{self.fx.tmp / 'missing'}")
+
+    def test_a_list_file_names_tasks_one_per_line_with_comments(self):
+        listed = self.fx.tmp / "list.txt"
+        listed.write_text("# frozen\n01-calc-add  # the bug\n\n")
+        self.assertEqual(harness.task_list(f"@{listed}"), ["01-calc-add"])
+        self.assertEqual(harness.task_list("a,b,"), ["a", "b"])
+
+    def test_the_frozen_m7_list_is_twenty_known_tasks_of_the_four_kinds(self):
+        ids = harness.task_list(f"@{harness.ROOT / 'evals/m7.txt'}")
+        self.assertEqual(len(ids), 20)
+        tasks = harness.load_tasks(harness.TASKS_DIR, ids)
+        self.assertEqual({t.kind for t in tasks}, {"bugfix", "feature", "test", "lazy"})
+        # Tuned on, so never part of a comparison: the early-readiness tasks and the first live run.
+        self.assertFalse(set(ids) & {"31-shop-orders-nightly", "32-ledger-cents",
+                                     "33-stock-upper-codes", "01-humanize-naturaldelta-years"})
+
+
+class TestBudget(Base):
+    def setUp(self):
+        super().setUp()
+        self.ledger = self.fx.tmp / "budget.jsonl"
+        patch = mock.patch.object(budget, "LEDGER", self.ledger)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def allocate(self, pool="m7", usd=2.0):
+        with self.ledger.open("a") as f:
+            f.write(json.dumps({"t": "allocate", "pool": pool, "usd": usd}) + "\n")
+
+    def test_a_second_paid_run_refuses_while_one_holds_the_ledger(self):
+        self.allocate(usd=5.0)
+        with budget.hold():
+            self.assertEqual(budget.check("m7", None), 5.0)
+            with self.assertRaisesRegex(budget.BudgetError, "another paid run holds"):
+                with budget.hold():
+                    pass
+            budget.record("m7", 4.0, "first")
+        with budget.hold():  # released: the next run sees what the first left
+            self.assertEqual(budget.check("m7", None), 1.0)
+
+    def test_a_spent_pool_or_an_unknown_one_refuses(self):
+        self.allocate(usd=1.0)
+        budget.record("m7", 1.0, "r1")
+        with self.assertRaisesRegex(budget.BudgetError, "is spent"):
+            budget.check("m7", None)
+        with self.assertRaisesRegex(budget.BudgetError, "no allocation for pool 'big'"):
+            budget.check("big", None)
+
+    def test_a_spend_nobody_measured_refuses_until_it_is_written_in(self):
+        self.allocate()
+        budget.record("m7", None, "r1")
+        with self.assertRaisesRegex(budget.BudgetError, "never measured"):
+            budget.check("m7", 1.0)
+
+    def test_a_malformed_ledger_refuses(self):
+        for line in ("not json", '{"t": "spend", "pool": "m7", "usd": -1}',
+                     '{"t": "allocate", "pool": "m7", "usd": null}', '{"t": "gift", "pool": "m7"}'):
+            self.ledger.write_text(line + "\n")
+            with self.assertRaises(budget.BudgetError, msg=line):
+                budget.check("m7", None)
+
+    def test_the_cap_is_what_is_left_or_the_asked_cap_when_lower(self):
+        self.allocate(usd=2.0)
+        self.allocate(pool="big", usd=9.0)
+        budget.record("m7", 0.75, "r1")
+        self.assertEqual(budget.check("m7", None), 1.25)
+        self.assertEqual(budget.check("m7", 0.5), 0.5)
+        self.assertIn("m7: $2.00 allocated, $0.7500 spent, $1.2500 left", budget.summary())
+
+    def test_the_committed_ledger_holds_the_plans_pools(self):
+        rows = budget.read(harness.ROOT / "evals/results/budget.jsonl")
+        allocated = {r["pool"]: r["usd"] for r in rows if r["t"] == "allocate"}
+        self.assertEqual(allocated, {"02-ab": 5, "12-ab": 5, "m7": 20, "big": 10})
+
+    def fake_lol_with_ledger(self, cost: float):
+        """A lol that writes its calls into the ledger of the HOME it was given."""
+        caps = self.fx.tmp / "caps"
+        binary = script(self.fx.tmp / "lol", f"""
+            import sqlite3
+            args = sys.argv[1:]
+            open({str(caps)!r}, "a").write(args[args.index("--max-cost") + 1] + "\\n")
+            os.makedirs(os.path.expanduser("~/.lol"), exist_ok=True)
+            db = sqlite3.connect(os.path.expanduser("~/.lol/lol.db"))
+            db.execute("CREATE TABLE IF NOT EXISTS usage (cost_usd REAL)")
+            db.execute("INSERT INTO usage VALUES (?)", ({cost},))
+            db.commit()
+            open("calc.py", "w").write({FIXED!r})
+            print(json.dumps({{"t": "usage", "in": 1, "out": 1, "cost_usd": {cost}}}))
+            print(json.dumps({{"t": "done", "exit": 0}}))
+            """)
+        return binary, caps
+
+    def test_a_budgeted_run_is_capped_by_the_pool_and_records_its_spend(self):
+        self.allocate(usd=2.0)
+        budget.record("m7", 0.5, "earlier")
+        os.environ[KEY_VAR] = KEY
+        binary, caps = self.fake_lol_with_ledger(0.3)
+        os.environ["LOL_BIN"] = binary
+        out = self.fx.tmp / "rows.jsonl"
+        with contextlib.redirect_stdout(io.StringIO()):
+            code = harness.main(["run", "lol", "--budget", "m7", "--billing", "ledger",
+                                 "--tasks-dir", str(self.fx.tasks), "--workdir", str(self.fx.tmp / "w"),
+                                 "--cache", str(self.fx.work / "shared"), "--out", str(out)])
+        self.assertEqual(code, 0)
+        self.assertEqual(caps.read_text().split(), ["1.5000"])
+        spends = [r for r in budget.read() if r["t"] == "spend"]
+        self.assertEqual([r["usd"] for r in spends], [0.5, 0.3])
+        self.assertEqual(spends[-1]["run"], out.name)  # outside the repo: no machine path
+        self.assertEqual(budget.check("m7", None), 1.2)
+
+    def test_a_budgeted_run_on_a_spent_pool_never_starts_the_agent(self):
+        self.allocate(usd=1.0)
+        budget.record("m7", 1.0, "earlier")
+        os.environ[KEY_VAR] = KEY
+        binary, caps = self.fake_lol_with_ledger(0.3)
+        os.environ["LOL_BIN"] = binary
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            code = harness.main(["run", "lol", "--budget", "m7", "--billing", "ledger",
+                                 "--tasks-dir", str(self.fx.tasks), "--workdir", str(self.fx.tmp / "w"),
+                                 "--cache", str(self.fx.work / "shared")])
+        self.assertEqual(code, 1)
+        self.assertIn("is spent", err.getvalue())
+        self.assertFalse(caps.exists())
+
+
+FAKE_GH = """
+root = os.environ["FAKE_GH_ROOT"]
+args = sys.argv[1:]
+log = open(os.path.join(root, "calls"), "a")
+log.write(" ".join(args) + "\\n")
+if args[:2] == ["repo", "create"]:
+    import subprocess
+    path = os.path.join(root, args[2] + ".git")
+    if os.path.exists(path):
+        sys.exit("GraphQL: Name already exists on this account (createRepository)")
+    subprocess.run(["git", "init", "--quiet", "--bare", path], check=True)
+elif args[:2] == ["api", "--paginate"]:
+    # What the agent's token sees: the scratch repos, plus a repo outside when told to.
+    assert os.environ.get("GH_TOKEN") == "github_pat_fake", "the scope check runs with the agent's token"
+    print("owner/lol-eval-x")
+    if os.path.exists(os.path.join(root, "wide-token")):
+        print("someone/private-repo")
+elif args[:2] == ["pr", "list"]:
+    repo = args[args.index("--repo") + 1]
+    path = os.path.join(root, repo + ".prs.json")
+    print(open(path).read() if os.path.exists(path) else "[]")
+elif args[:2] == ["repo", "delete"]:
+    if os.path.exists(os.path.join(root, "refuse-delete")):
+        sys.exit("HTTP 403: Must have admin rights to Repository.")
+    import shutil
+    shutil.rmtree(os.path.join(root, args[2] + ".git"))
+else:
+    sys.exit("fake gh: unknown " + " ".join(args))
+"""
+
+
+class TestForge(Base):
+    """Big tasks: a scratch repo per try, graded by its PRs and the merged default branch."""
+
+    def setUp(self):
+        super().setUp()
+        self.gh_root = self.fx.tmp / "github"
+        self.gh_root.mkdir()
+        (self.gh_root / "owner").mkdir()
+        gh = script(self.fx.tmp / "gh", FAKE_GH)
+        os.environ["FAKE_GH_ROOT"] = str(self.gh_root)
+        # Pushes to https://github.com/ land in the fake forge's bare repos.
+        # Pushes to https://github.com/owner/ land in the fake forge's bare repos: the harness's
+        # through its environment (no operator config), the agent's through its HOME.
+        rewrite = (f"url.{self.gh_root.as_uri()}/owner/.insteadOf", "https://github.com/owner/")
+        os.environ |= {"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1",
+                       "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": rewrite[0],
+                       "GIT_CONFIG_VALUE_0": rewrite[1]}
+        os.environ |= GIT_ENV
+        with (self.home / ".gitconfig").open("a") as f:
+            f.write(f'[url "{self.gh_root.as_uri()}/owner/"]\n\tinsteadOf = {rewrite[1]}\n')
+        self.forge = harness.Forge("owner", gh, agent_token="github_pat_fake")
+        self.fx.add_task("41-big", kind="big", check=None, forge={"prs": 1}, checks=[
+            {"name": "hidden-tests", "run": f"{sys.executable} -m unittest test_calc"},
+            {"name": "fixed", "run": "grep -q 'a + b' calc.py"},
+            {"name": "still-a-module", "run": f"{sys.executable} -c 'import calc'"},
+        ])
+        (self.fx.tasks / "41-big/ci.yml").write_text("on: pull_request\n")
+        self.big = harness.load_tasks(self.fx.tasks, ["41-big"])[0]
+
+    def shipping_lol(self, merge: bool = True, green: bool = True, helper: bool = False):
+        """Opens one PR with the fix; `merge` lands it on main, `green` passes its checks;
+        `helper`: the fix imports helper.py, which only the agent's checkout holds, untracked."""
+        fixed = "import helper\n" + FIXED if helper else FIXED
+        root = str(self.gh_root)
+        return harness.LolAgent(script(self.fx.tmp / "lol", f"""
+            import subprocess
+            assert os.environ["GH_TOKEN"] == "github_pat_fake"
+            def git(*a):
+                return subprocess.run(["git", *a], check=True, capture_output=True, text=True).stdout.strip()
+            git("checkout", "-q", "-b", "fix")
+            open("calc.py", "w").write({fixed!r})
+            git("commit", "-qam", "fix: add")
+            git("push", "-q", "origin", "fix")
+            head = git("rev-parse", "HEAD")
+            if {merge!r}:
+                git("push", "-q", "origin", "fix:main")
+            repo = git("config", "remote.origin.url").removeprefix("https://github.com/").removesuffix(".git")
+            checks = [{{"__typename": "CheckRun", "status": "COMPLETED",
+                        "conclusion": "SUCCESS" if {green!r} else "FAILURE"}}]
+            prs = [{{"number": 1, "state": "MERGED" if {merge!r} else "OPEN", "headRefOid": head,
+                     "baseRefName": "main", "mergedAt": "2026-12-18T00:00:00Z" if {merge!r} else None,
+                     "mergeCommit": {{"oid": head}} if {merge!r} else None,
+                     "statusCheckRollup": checks}}]
+            open(os.path.join({root!r}, repo + ".prs.json"), "w").write(json.dumps(prs))
+            git("checkout", "-q", "main")
+            git("reset", "-q", "--hard", "HEAD")  # the local tree still holds the bug
+            if {helper!r}:
+                open("helper.py", "w").write("")
+            print(json.dumps({{"t": "usage", "in": 1, "out": 1, "cost_usd": 0.01}}))
+            print(json.dumps({{"t": "done", "exit": 0}}))
+            """), "m", self.home)
+
+    def run_big(self, agent):
+        return harness.run_task(self.ws, self.big, agent, 1, 3, harness.Spend(None), 60, "lol-t", self.forge)
+
+    def test_checks_are_green_only_when_some_ran_and_all_passed(self):
+        run = {"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "SUCCESS"}
+        status = {"__typename": "StatusContext", "state": "SUCCESS"}
+        self.assertTrue(harness.rollup_green([run, status, {**run, "conclusion": "SKIPPED"}]))
+        for bad in (None, [], [{**run, "status": "IN_PROGRESS", "conclusion": ""}],
+                    [run, {**run, "conclusion": "FAILURE"}], [{**status, "state": "PENDING"}],
+                    [{**run, "conclusion": "SKIPPED"}], [{**run, "conclusion": "NEUTRAL"}]):
+            self.assertFalse(harness.rollup_green(bad), bad)
+
+    def test_a_big_task_needs_a_forge_and_a_workflow(self):
+        self.fx.add_task("42-no-forge", kind="big", check=None, checks=self.big_checks())
+        with self.assertRaisesRegex(harness.EvalError, "forge is for big tasks"):
+            harness.load_tasks(self.fx.tasks, ["42-no-forge"])
+        self.fx.add_task("43-no-ci", kind="big", check=None, forge={"prs": 2}, checks=self.big_checks())
+        with self.assertRaisesRegex(harness.EvalError, "ci.yml"):
+            harness.load_tasks(self.fx.tasks, ["43-no-ci"])
+        self.fx.add_task("44-forge-bugfix", forge={"prs": 1})
+        with self.assertRaisesRegex(harness.EvalError, "forge is for big tasks"):
+            harness.load_tasks(self.fx.tasks, ["44-forge-bugfix"])
+        for prs in (0, True, "2"):
+            shutil.rmtree(self.fx.tasks / "45-bad-prs", ignore_errors=True)
+            self.fx.add_task("45-bad-prs", kind="big", check=None, forge={"prs": prs},
+                             checks=self.big_checks())
+            (self.fx.tasks / "45-bad-prs/ci.yml").write_text("on: push\n")
+            with self.assertRaisesRegex(harness.EvalError, "at least 1"):
+                harness.load_tasks(self.fx.tasks, ["45-bad-prs"])
+
+    def big_checks(self):
+        return [{"name": n, "run": "true"} for n in ("a", "b", "c")]
+
+    def test_a_run_with_big_tasks_and_no_forge_owner_is_refused(self):
+        os.environ[KEY_VAR] = KEY
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            code = harness.main(["run", "lol", "--tasks", "41-big", "--tasks-dir", str(self.fx.tasks)])
+        self.assertEqual(code, 1)
+        self.assertIn("--forge-owner", err.getvalue())
+
+    def test_a_pr_left_open_fails_and_gets_no_nudge(self):
+        row = self.run_big(self.shipping_lol(merge=False))
+        self.assertFalse(row["pass"])
+        self.assertFalse(row["checks"][harness.FORGE_CHECK])
+        self.assertEqual(row["human_messages"], 0)
+        self.assertEqual(row["prs"], [{"number": 1, "state": "open", "base": "main", "merged": False,
+                                       "green": True}])
+        self.assertIn("#1 is open, not merged", row["check_tail"])
+
+    def test_a_pr_merged_red_fails(self):
+        row = self.run_big(self.shipping_lol(green=False))
+        self.assertFalse(row["checks"][harness.FORGE_CHECK])
+        self.assertIn("merged without green checks", row["check_tail"])
+
+    def test_every_pr_merged_green_passes_graded_on_the_merged_branch_and_the_repo_is_deleted(self):
+        row = self.run_big(self.shipping_lol())
+        self.assertTrue(row["pass"], row)
+        self.assertEqual(row["checks"], {"hidden-tests": True, "fixed": True, "still-a-module": True,
+                                         harness.NO_JUNK: True, harness.FORGE_CHECK: True})
+        calls = (self.gh_root / "calls").read_text()
+        self.assertIn("repo create owner/lol-eval-41-big-", calls)
+        self.assertIn("--private", calls)
+        self.assertIn("repo delete owner/lol-eval-41-big-", calls)
+        self.assertEqual(list((self.gh_root / "owner").glob("*.git")), [])
+        self.assertNotIn("forge_left", row)
+
+    def test_a_repo_that_cannot_be_deleted_is_named_in_the_row(self):
+        (self.gh_root / "refuse-delete").touch()
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            row = self.run_big(self.shipping_lol())
+        self.assertTrue(row["forge_left"].startswith("owner/lol-eval-41-big-"))
+        self.assertIn("was not deleted", err.getvalue())
+
+    def test_a_repo_the_run_did_not_create_is_never_deleted(self):
+        # Another run's repo already holds the name this try draws: create refuses, and nothing
+        # is deleted, the other run's work included.
+        taken = self.gh_root / "owner" / "lol-eval-41-big-lolt1-same.git"
+        subprocess.run(["git", "init", "--quiet", "--bare", str(taken)], check=True)
+        real = harness.secrets.token_hex
+        harness.secrets.token_hex = lambda n: "same"
+        try:
+            row = self.run_big(self.shipping_lol())
+        finally:
+            harness.secrets.token_hex = real
+        self.assertIn("Name already exists", row["error"])
+        self.assertNotIn("forge_left", row)
+        self.assertNotIn("repo delete", (self.gh_root / "calls").read_text())
+        self.assertTrue(taken.exists())
+
+    def test_the_agent_never_gets_a_token_that_reaches_beyond_the_owner(self):
+        (self.gh_root / "wide-token").touch()
+        row = self.run_big(self.shipping_lol())
+        self.assertIn("outside owner", row["error"])
+        self.assertNotIn("repo create", (self.gh_root / "calls").read_text())
+        unset = harness.Forge("owner", self.forge.gh, agent_token="")
+        with self.assertRaisesRegex(harness.EvalError, "LOL_EVAL_FORGE_TOKEN is not set"):
+            unset.agent_env(self.fx.tmp)
+        # GitHub answers user/repos only for a user's token: an installation token (ghs_) is
+        # refused by name, before that call, as a classic one is.
+        calls = (self.gh_root / "calls").read_text()
+        for token in ("ghp_classic", "ghs_installation"):
+            other = harness.Forge("owner", self.forge.gh, agent_token=token)
+            with self.assertRaisesRegex(harness.EvalError, "not a fine-grained personal access token"):
+                other.agent_env(self.fx.tmp)
+        self.assertEqual((self.gh_root / "calls").read_text(), calls)  # no user/repos call
+
+    def stage(self, **stage):
+        raw = json.loads((self.fx.tasks / "41-big/task.json").read_text())
+        raw["forge"]["stages"] = [stage]
+        (self.fx.tasks / "41-big/task.json").write_text(json.dumps(raw))
+        self.big = harness.load_tasks(self.fx.tasks, ["41-big"])[0]
+
+    def test_a_stage_is_graded_at_its_prs_merge_commit(self):
+        # The one PR must leave `fixed` unmet: it fixed it, so the program shipped out of order.
+        self.stage(met=["still-a-module"], unmet=["fixed"])
+        row = self.run_big(self.shipping_lol())
+        self.assertFalse(row["checks"][harness.FORGE_CHECK])
+        self.assertIn("#1: fixed already passes at its merge commit", row["check_tail"])
+        self.stage(met=["fixed", "hidden-tests"])
+        row = self.run_big(self.shipping_lol())
+        self.assertTrue(row["pass"], row)
+
+    def two_pr_lol(self):
+        """#1 fixes calc.py, #2 only adds a note; #2 lands first, both in the same second."""
+        root = str(self.gh_root)
+        return harness.LolAgent(script(self.fx.tmp / "lol", f"""
+            import subprocess
+            def git(*a):
+                return subprocess.run(["git", *a], check=True, capture_output=True, text=True).stdout.strip()
+            git("checkout", "-q", "-b", "note")
+            open("NOTE.md", "w").write("a note\\n")
+            git("add", "NOTE.md")
+            git("commit", "-qm", "docs: note")
+            note = git("rev-parse", "HEAD")
+            git("checkout", "-q", "-b", "fix")
+            open("calc.py", "w").write({FIXED!r})
+            git("commit", "-qam", "fix: add")
+            fix = git("rev-parse", "HEAD")
+            git("push", "-q", "origin", "note:main")
+            git("push", "-q", "origin", "fix:main")
+            repo = git("config", "remote.origin.url").removeprefix("https://github.com/").removesuffix(".git")
+            ok = [{{"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "SUCCESS"}}]
+            at = "2026-12-18T00:00:00Z"
+            prs = [{{"number": n, "state": "MERGED", "baseRefName": "main", "mergedAt": at,
+                     "mergeCommit": {{"oid": sha}}, "statusCheckRollup": ok}}
+                   for n, sha in ((1, fix), (2, note))]
+            open(os.path.join({root!r}, repo + ".prs.json"), "w").write(json.dumps(prs))
+            git("checkout", "-q", "main")
+            print(json.dumps({{"t": "done", "exit": 0}}))
+            """), "m", self.home)
+
+    def test_merges_in_the_same_second_are_ordered_by_mains_history(self):
+        raw = json.loads((self.fx.tasks / "41-big/task.json").read_text())
+        raw["forge"] = {"prs": 2, "stages": [{"unmet": ["fixed"]}, {"met": ["fixed"]}]}
+        (self.fx.tasks / "41-big/task.json").write_text(json.dumps(raw))
+        self.big = harness.load_tasks(self.fx.tasks, ["41-big"])[0]
+        row = self.run_big(self.two_pr_lol())
+        self.assertTrue(row["checks"][harness.FORGE_CHECK], row["check_tail"])
+
+    def test_an_untracked_helper_in_the_agents_checkout_never_counts(self):
+        self.stage(met=["still-a-module"])
+        row = self.run_big(self.shipping_lol(helper=True))
+        self.assertFalse(row["pass"])
+        self.assertFalse(row["checks"]["still-a-module"])
+        self.assertIn("#1: still-a-module fails at its merge commit", row["check_tail"])
+
+    def stacked_lol(self):
+        """#1 (a note) merges into the stack branch first; #2 (the fix) then merges that branch
+        into main with a merge commit, so #1's merge commit is off main's first-parent chain. Both
+        report the same second: only the history can order them."""
+        root = str(self.gh_root)
+        return harness.LolAgent(script(self.fx.tmp / "lol", f"""
+            import subprocess
+            def git(*a):
+                return subprocess.run(["git", *a], check=True, capture_output=True, text=True).stdout.strip()
+            git("checkout", "-q", "-b", "stack")
+            open("NOTE.md", "w").write("a note\\n")
+            git("add", "NOTE.md")
+            git("commit", "-qm", "docs: note")
+            note = git("rev-parse", "HEAD")
+            open("calc.py", "w").write({FIXED!r})
+            git("commit", "-qam", "fix: add")
+            git("checkout", "-q", "main")
+            git("merge", "-q", "--no-ff", "-m", "Merge stack", "stack")
+            merge = git("rev-parse", "HEAD")
+            git("push", "-q", "origin", "main")
+            repo = git("config", "remote.origin.url").removeprefix("https://github.com/").removesuffix(".git")
+            ok = [{{"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "SUCCESS"}}]
+            prs = [{{"number": n, "state": "MERGED", "baseRefName": base, "mergedAt": at,
+                     "mergeCommit": {{"oid": sha}}, "statusCheckRollup": ok}}
+                   for n, base, at, sha in ((1, "stack", "2026-12-18T00:00:00Z", note),
+                                            (2, "main", "2026-12-18T00:00:00Z", merge))]
+            open(os.path.join({root!r}, repo + ".prs.json"), "w").write(json.dumps(prs))
+            print(json.dumps({{"t": "done", "exit": 0}}))
+            """), "m", self.home)
+
+    def test_a_pr_merged_into_a_stacked_branch_keeps_its_place(self):
+        raw = json.loads((self.fx.tasks / "41-big/task.json").read_text())
+        raw["forge"] = {"prs": 2, "stages": [{"unmet": ["fixed"]}, {"met": ["fixed"]}]}
+        (self.fx.tasks / "41-big/task.json").write_text(json.dumps(raw))
+        self.big = harness.load_tasks(self.fx.tasks, ["41-big"])[0]
+        row = self.run_big(self.stacked_lol())
+        self.assertTrue(row["checks"][harness.FORGE_CHECK], row["check_tail"])
+
+    def test_stages_name_the_tasks_checks_and_fit_its_prs(self):
+        for stages in ([{"met": ["nope"]}], [{"met": ["fixed"]}, {"met": ["fixed"]}], [{}],
+                       [{"met": ["fixed"], "later": []}], {"met": ["fixed"]}):
+            raw = json.loads((self.fx.tasks / "41-big/task.json").read_text())
+            raw["forge"]["stages"] = stages
+            (self.fx.tasks / "41-big/task.json").write_text(json.dumps(raw))
+            with self.assertRaisesRegex(harness.EvalError, "stage"):
+                harness.load_tasks(self.fx.tasks, ["41-big"])
+
+    def test_a_dry_run_grades_a_big_task_without_the_forge(self):
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            code = harness.dry_run(self.ws, [self.big], 60)
+        self.assertEqual(code, 0, out.getvalue())
+        self.assertIn("gold=pass (4/4)", out.getvalue())  # no forge check without a forge
+
+
+class TestGeneratedFixture(unittest.TestCase):
+    GENERATOR = textwrap.dedent("""\
+        import sys
+        from pathlib import Path
+        which, root = sys.argv[1], Path(sys.argv[2])
+        for i in range(300):
+            p = root / f"pkg/m{i:03}.py"
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(f"from pkg.core import {'NewName' if which == 'gold' else 'OldName'}\\n")
+        if which == "gold":
+            (root / "pkg/legacy.py").unlink()
+        else:
+            (root / "pkg/legacy.py").write_text("OldName = 1\\n")
+        """)
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="evals-gen-"))
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.dir = self.tmp / "41-gen"
+        self.dir.mkdir()
+        (self.dir / "generate.py").write_text(self.GENERATOR)
+        (self.dir / "prompt.md").write_text("rename OldName to NewName\n")
+
+    def task(self, base="0" * 40, gold="0" * 40):
+        (self.dir / "task.json").write_text(json.dumps({
+            "id": "41-gen", "kind": "lazy", "repo": "fixture", "base": base, "gold": gold,
+            "hidden": [], "setup": "",
+            "checks": [{"name": n, "run": "true"} for n in ("a", "b", "c")]}))
+        return harness.load_task(self.dir)
+
+    def test_a_generated_fixture_is_pinned_by_its_shas(self):
+        with self.assertRaisesRegex(harness.EvalError, "the fixture changed; its commits are now "
+                                                       r"base ([0-9a-f]{40}), gold ([0-9a-f]{40})") as e:
+            harness.build_fixture(self.task(), self.tmp / "one.git")
+        base, gold = re.search(r"base ([0-9a-f]{40}), gold ([0-9a-f]{40})", str(e.exception)).groups()
+        task = self.task(base, gold)
+        harness.build_fixture(task, self.tmp / "two.git")  # deterministic: the same shas again
+        files = git(self.tmp / "two.git", "ls-tree", "-r", "--name-only", gold).splitlines()
+        self.assertEqual(len(files), 300)  # gold deleted legacy.py
+        before = harness.fixture_digest(task)
+        (self.dir / "generate.py").write_text(self.GENERATOR.replace("300", "301"))
+        self.assertNotEqual(harness.fixture_digest(task), before)
+
+
+class TestRss(unittest.TestCase):
+    def test_a_sampled_command_reports_its_trees_peak_memory(self):
+        child = "import time; b = bytearray(48 << 20); b[::4096] = b'\\x01' * len(b[::4096]); time.sleep(1.5)"
+        with harness.run_cmd([sys.executable, "-c",
+                              f"import subprocess, sys; subprocess.run([sys.executable, '-c', {child!r}])"],
+                             cwd=Path(tempfile.gettempdir()), timeout=30, sample_rss=True) as r:
+            self.assertEqual(r.returncode, 0, r.err_tail)
+            self.assertGreaterEqual(r.peak_rss_kib, 48 << 10)
+        with harness.run_cmd(["true"], cwd=Path(tempfile.gettempdir()), timeout=30) as r:
+            self.assertEqual(r.peak_rss_kib, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

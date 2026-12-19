@@ -7,6 +7,8 @@
 #include <cctype>
 #include <chrono>
 #include <format>
+#include <functional>
+#include <map>
 #include <ranges>
 #include <string_view>
 #include <system_error>
@@ -52,6 +54,89 @@ Listing list_dir(const fs::path& dir) {
     return l;
 }
 
+bool opaque(std::string_view dir) {
+    return std::ranges::find(kOpaqueDirs, dir) != kOpaqueDirs.end();
+}
+
+// A two-level tree: the top level, and below each dir its own listing.
+struct Tree {
+    Listing top;
+    std::map<std::string, Listing, std::less<>> below; // by top-level dir name
+};
+
+// Every top-level name first; then the room left goes one entry per dir per round, so each dir
+// shows its first entries before any dir shows more.
+std::string render(Tree& tree, std::size_t max_entries) {
+    std::size_t total = tree.top.dirs.size() + tree.top.files.size();
+    for (const auto& d : tree.top.dirs) {
+        if (const auto it = tree.below.find(d); it != tree.below.end() && !opaque(d)) {
+            total += it->second.dirs.size() + it->second.files.size();
+        }
+    }
+    std::size_t room = max_entries;
+    const auto take = [&room](std::size_t want) {
+        const auto got = std::min(want, room);
+        room -= got;
+        return got;
+    };
+    const auto top_dirs = take(tree.top.dirs.size());
+    const auto top_files = take(tree.top.files.size());
+    // sizes[i]: what top dir i holds; shown[i]: how many of those are listed.
+    std::vector<std::size_t> sizes(top_dirs, 0);
+    for (std::size_t i = 0; i < top_dirs; ++i) {
+        const auto& d = tree.top.dirs[i];
+        if (const auto it = tree.below.find(d); it != tree.below.end() && !opaque(d)) {
+            sizes[i] = it->second.dirs.size() + it->second.files.size();
+        }
+    }
+    std::vector<std::size_t> shown(top_dirs, 0);
+    for (bool more = true; more && room > 0;) {
+        more = false;
+        for (std::size_t i = 0; i < top_dirs && room > 0; ++i) {
+            if (shown[i] < sizes[i]) {
+                ++shown[i];
+                --room;
+                more = true;
+            }
+        }
+    }
+    std::string out;
+    std::size_t listed = top_dirs + top_files;
+    for (std::size_t i = 0; i < top_dirs; ++i) {
+        const auto& d = tree.top.dirs[i];
+        out += std::format("  {}/\n", d);
+        if (shown[i] == 0) {
+            continue;
+        }
+        const auto& sub = tree.below.find(d)->second;
+        std::size_t n = 0;
+        for (const auto& sd : sub.dirs) {
+            if (n++ < shown[i]) {
+                out += std::format("    {}/\n", sd);
+            }
+        }
+        for (const auto& sf : sub.files) {
+            if (n++ < shown[i]) {
+                out += std::format("    {}\n", sf);
+            }
+        }
+        listed += shown[i];
+    }
+    for (std::size_t i = 0; i < top_files; ++i) {
+        out += std::format("  {}\n", tree.top.files[i]);
+    }
+    if (total > listed) {
+        out += std::format("  … {} more entries (use glob)\n", total - listed);
+    }
+    return out;
+}
+
+void sort_unique(std::vector<std::string>& names) {
+    std::ranges::sort(names);
+    const auto [first, last] = std::ranges::unique(names);
+    names.erase(first, last);
+}
+
 std::string os_name() {
     utsname u{};
     if (::uname(&u) != 0) {
@@ -78,65 +163,103 @@ std::string Environment::render() const {
 }
 
 std::string list_tree(const fs::path& dir, std::size_t max_entries) {
-    std::string out;
-    std::size_t shown = 0;
-    std::size_t hidden = 0;
-    auto line = [&](std::string_view indent, std::string_view name) {
-        if (shown >= max_entries) {
-            ++hidden;
-            return;
+    Tree tree{.top = list_dir(dir), .below = {}};
+    for (const auto& d : tree.top.dirs) {
+        if (!opaque(d)) {
+            tree.below.emplace(d, list_dir(dir / d));
         }
-        out += std::format("{}{}\n", indent, name);
-        ++shown;
+    }
+    return render(tree, max_entries);
+}
+
+std::string tree_of_paths(std::string_view paths, std::size_t max_entries) {
+    // `sort -u` output: a name repeats on consecutive lines, so each is stored once, and a dir's
+    // listing is looked up once per run of its lines, not once per line.
+    const auto add = [](std::vector<std::string>& names, std::string_view name) {
+        if (names.empty() || names.back() != name) {
+            names.emplace_back(name);
+        }
     };
-    auto top = list_dir(dir);
-    for (const auto& d : top.dirs) {
-        line("  ", d + "/");
-        if (std::ranges::find(kOpaqueDirs, d) != kOpaqueDirs.end()) {
+    Tree tree;
+    Listing* sub = nullptr;
+    std::string_view sub_name;
+    for (const auto part : std::views::split(paths, '\n')) {
+        std::string_view path{part};
+        if (!path.empty() && path.back() == '\r') {
+            path.remove_suffix(1);
+        }
+        const auto slash = path.find('/');
+        if (path.empty()) {
             continue;
         }
-        auto sub = list_dir(dir / d);
-        for (const auto& sd : sub.dirs) {
-            line("    ", sd + "/");
+        if (slash == std::string_view::npos) {
+            add(tree.top.files, path);
+            continue;
         }
-        for (const auto& sf : sub.files) {
-            line("    ", sf);
+        const auto top = path.substr(0, slash);
+        add(tree.top.dirs, top);
+        if (sub == nullptr || sub_name != top) {
+            auto it = tree.below.find(top);
+            if (it == tree.below.end()) {
+                it = tree.below.emplace(std::string{top}, Listing{}).first;
+            }
+            sub = &it->second; // map nodes never move
+            sub_name = top;
+        }
+        const auto rest = path.substr(slash + 1);
+        if (const auto next = rest.find('/'); next != std::string_view::npos) {
+            add(sub->dirs, rest.substr(0, next));
+        } else if (!rest.empty()) {
+            add(sub->files, rest);
         }
     }
-    for (const auto& f : top.files) {
-        line("  ", f);
+    // Unsorted input (another git, a locale) still lists each name once.
+    sort_unique(tree.top.dirs);
+    sort_unique(tree.top.files);
+    for (auto& [name, listing] : tree.below) {
+        sort_unique(listing.dirs);
+        sort_unique(listing.files);
     }
-    if (hidden > 0) {
-        out += std::format("  … {} more entries (use glob)\n", hidden);
-    }
-    return out;
+    return render(tree, max_entries);
 }
 
 boost::asio::awaitable<Environment>
 probe_environment(Shell& shell, fs::path cwd, std::string model, std::string staff) {
     Environment env;
     env.cwd = cwd.string();
-    env.tree = list_tree(cwd);
     env.os = os_name();
     env.date = std::format("{:%Y-%m-%d}",
                            std::chrono::floor<std::chrono::days>(std::chrono::system_clock::now()));
     env.model = std::move(model);
     env.staff = std::move(staff);
-    // One git process for the branch and the counts: the first request waits for it.
-    auto status = co_await shell.run("git status --porcelain=v2 --branch", cwd);
+    // One shell for the branch, the counts and the tree: the first request waits for it. The
+    // paths are cut to three levels in the pipe, so a repo of 100k files sends little.
+    auto status = co_await shell.run(
+        std::format("git status --porcelain=v2 --branch && echo '{}' &&"
+                    " git ls-files --cached --others --exclude-standard | cut -d/ -f1-3 | sort -u",
+                    kTreeMarker),
+        cwd);
     if (!status) {
+        env.tree = list_tree(cwd);
         env.git = std::format("unknown (git status: {})", status.error());
         co_return env;
     }
     if (status->exit_code != 0) {
+        env.tree = list_tree(cwd);
         env.git = "not a git repository";
         co_return env;
     }
+    const std::string_view all{status->output};
+    const auto marker = all.find(std::format("\n{}\n", kTreeMarker));
+    // Paths of a cut output end mid-name: the filesystem's tree is better than a broken one.
+    env.tree = marker == std::string_view::npos || status->truncated
+                   ? list_tree(cwd)
+                   : tree_of_paths(all.substr(marker + kTreeMarker.size() + 2));
     constexpr std::string_view kHead = "# branch.head ";
     std::string_view branch = "HEAD";
     std::size_t modified = 0;
     std::size_t untracked = 0;
-    for (const auto part : std::views::split(std::string_view{status->output}, '\n')) {
+    for (const auto part : std::views::split(all.substr(0, marker), '\n')) {
         const std::string_view line{part};
         if (line.starts_with(kHead)) {
             const auto name = line.substr(kHead.size());

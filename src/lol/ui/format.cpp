@@ -121,4 +121,9 @@ std::string clock_hm(std::chrono::system_clock::time_point t) {
     return std::format("{:02}:{:02}", tm.tm_hour, tm.tm_min);
 }
 
+std::string_view model(std::string_view ref) {
+    const auto slash = ref.rfind('/');
+    return slash == std::string_view::npos ? ref : ref.substr(slash + 1);
+}
+
 } // namespace lol::ui::show

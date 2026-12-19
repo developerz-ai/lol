@@ -113,18 +113,13 @@ TEST_CASE("e2e: /feature fixes a failing test and the judge says met", "[agent][
             AgentSpec spec;
             spec.models = {"main-model"};
             spec.system = *system;
-            Agent agent(ex2,
-                        spec,
-                        Services{m,
-                                 toolset,
-                                 o,
-                                 r.path(),
-                                 r.path() / "tmp/lol",
-                                 nullptr,
-                                 &log,
-                                 nullptr,
-                                 nullptr,
-                                 [&goal] { return goal.pins(); }});
+            Agent agent(
+                ex2,
+                spec,
+                Services{
+                    m, toolset, o, r.path(), r.path() / "tmp/lol", nullptr, &log, nullptr, [&goal] {
+                        return goal.pins();
+                    }});
             auto judge_prompt = lib.get("prompts/judge.md");
             REQUIRE(judge_prompt);
             Judge judge(j, "judge-model", std::string(*judge_prompt));
@@ -146,7 +141,7 @@ TEST_CASE("e2e: /feature fixes a failing test and the judge says met", "[agent][
     auto jreq = judge_model.requests().at(0);
     auto judge_text = text_of(jreq.messages.back());
     CHECK(judge_text.find("- sh test.sh exits 0") != std::string::npos);
-    CHECK(judge_text.find("- [main] sh test.sh → exit 1") != std::string::npos);
-    CHECK(judge_text.find("- [main] sh test.sh → exit 0") != std::string::npos);
+    CHECK(judge_text.find("- #2 [main] sh test.sh → exit 1") != std::string::npos);
+    CHECK(judge_text.find("- #5 [main] sh test.sh → exit 0") != std::string::npos);
     CHECK(model.pending() == 0);
 }

@@ -198,18 +198,40 @@ TEST_CASE("verdict table", "[tools][forge][verdict]") {
          },
          Verdict::threads,
          "unresolved"},
-        {"a required review is missing",
+        {"a required review is missing: green, and the admin merge's business",
          [](PrFacts& f) { f.review_decision = "REVIEW_REQUIRED"; },
-         Verdict::unmergeable,
-         "GitHub requires a review that is missing"},
+         Verdict::green,
+         "GitHub still holds a required review (REVIEW_REQUIRED)"},
         {"a check list that did not page to its end is never green",
          [](PrFacts& f) { f.checks_incomplete = true; },
          Verdict::unmergeable,
          "could not be read in full"},
-        {"blocked by rules",
+        {"blocked by rules on a green head: green, named for the admin merge",
          [](PrFacts& f) { f.merge_state = "BLOCKED"; },
-         Verdict::unmergeable,
-         "branch rules"},
+         Verdict::green,
+         "a branch rule (BLOCKED)"},
+        {"a required check that never registered is no rule to merge past: pending",
+         [](PrFacts& f) {
+             f.merge_state = "BLOCKED";
+             f.required_checks = std::vector<std::string>{"build", "deploy"};
+         },
+         Verdict::pending,
+         "required check(s) not reported on this head yet: deploy"},
+        {"... and stalled once the head is 15 min old",
+         [](PrFacts& f) {
+             f.review_decision = "REVIEW_REQUIRED";
+             f.required_checks = std::vector<std::string>{"deploy"};
+             f.head_committed = t("2026-12-14T09:30:00Z");
+         },
+         Verdict::stalled,
+         "never reported on this head for 15 min: deploy"},
+        {"every required check passed: green, the rule named",
+         [](PrFacts& f) {
+             f.review_decision = "REVIEW_REQUIRED";
+             f.required_checks = std::vector<std::string>{"build", "test"};
+         },
+         Verdict::green,
+         "GitHub still holds a required review (REVIEW_REQUIRED)"},
         {"skipped checks still green",
          [](PrFacts& f) { f.checks[1].state = CheckState::skipped; },
          Verdict::green,

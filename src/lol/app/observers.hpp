@@ -97,8 +97,9 @@ public:
 
     // A run starts: by_model() counts from here.
     void begin_run();
-    // `models: glm-5.4 $0.41 · claude-fable-5.2 $0.62`, the dearest first; empty when the run so
-    // far used one model. A model whose cost is unknown shows its tokens.
+    // `models: glm-5.4 $0.41 · claude-fable-5.2 $0.62 · 1 failover`, the dearest first; empty when
+    // the run so far used one model and never failed over. A model whose cost is unknown shows
+    // its tokens.
     [[nodiscard]] std::string by_model() const;
 
     // What --max-cost still allows; nullopt without a cap. It goes by what the cap counts, which
@@ -106,6 +107,9 @@ public:
     [[nodiscard]] std::optional<double> left_usd() const;
 
     [[nodiscard]] bool over_budget() const { return tripped_; }
+
+    // Switches to a fallback in this run (decision 016); each was told on the screen as it came.
+    [[nodiscard]] std::size_t failovers() const;
 
 private:
     std::optional<double> max_cost_usd_;
@@ -122,6 +126,7 @@ private:
 
     Totals totals_;
     std::map<std::string, PerModel> run_;              // by model id
+    std::size_t failovers_ = 0;                        // in this run
     bool unpriced_ = false;                            // some reply had no known cost
     double ceiling_usd_ = 0;                           // what the cap compares with
     std::optional<provider::SystemTime> parked_until_; // said once, not by every agent that parks
@@ -164,6 +169,7 @@ public:
     void
     on_usage(std::string_view agent, std::string_view model, const provider::Usage& usage) override;
     void on_judge(const agent::Verdict& verdict) override;
+    void on_compact(std::string_view agent, std::int64_t before, std::int64_t after) override;
     void on_park(std::chrono::system_clock::time_point until) override;
     void on_wait(std::string_view provider,
                  std::chrono::system_clock::time_point since,

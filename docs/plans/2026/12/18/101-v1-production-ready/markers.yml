@@ -1,4 +1,11 @@
 # Single checklist of "planned (plan 2026/12/18/101)" markers (01-spec.md § Done when).
-# Slice 01 fills it: one entry per planned item: {id, slice, at: docs/idea/<file>:<line>}.
-# Each later slice deletes its own entries when it flips its markers. Empty = done.
-markers: []
+# Waves A–C, 16 and the prep of 17 are implemented in one PR (#126, not merged yet), so only what that PR could not do is marked:
+# paid evals, the tag, and a CI timing that needs merged runs. Fuel pools and provider credit keep
+# their own "planned" wording: this plan does not build them.
+# Each slice deletes its own entries when it flips its markers. Empty = done.
+markers:
+  - { id: m7-and-paid-ab, slice: 15-evals-m7.md, at: docs/idea/00-thesis.md:48 }
+  - { id: m7-roadmap, slice: 15-evals-m7.md, at: docs/idea/13-roadmap.md:14 }
+  - { id: v1-tag, slice: 17-release-v1.md, at: docs/idea/00-thesis.md:49 }
+  - { id: ci-timing, slice: 16-devex-and-maintenance.md, at: docs/idea/00-thesis.md:74 }
+  - { id: ci-timing-target, slice: 16-devex-and-maintenance.md, at: docs/idea/12-architecture.md:117 }

@@ -2,15 +2,21 @@
 
 // The directory walk grep's fallback and glob share (16 § FS essentials "Walk"): .gitignore scopes
 // loaded as the walk descends (git-exact matching, deepest scope wins), ignored directories never
-// entered, .git never entered, fixed prunes, no symlinks followed.
+// entered, .git never entered, fixed prunes, no symlinks followed. Directories are read by a few
+// worker threads that steal from each other; files still reach the caller one at a time, in the
+// sorted order a single-threaded walk gives.
 
-#include <chrono>
+#include <boost/asio/any_io_executor.hpp>
+
 #include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <optional>
+#include <span>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -46,22 +52,67 @@ public:
     [[nodiscard]] bool empty() const noexcept { return rules_.empty(); }
 
 private:
+    enum class Shape : std::uint8_t {
+        general, // wildmatch
+        literal, // the whole name or path
+        suffix,  // `*.ext`: a basename that ends so
+        prefix,  // `name*`: a basename that starts so
+    };
+
     struct Rule {
         std::string pattern;
+        std::string fixed; // the literal part of a literal/suffix/prefix rule
+        Shape shape = Shape::general;
         bool negate = false;
         bool dir_only = false;
         bool anchored = false;
     };
 
+    [[nodiscard]] static bool hit(const Rule& rule, std::string_view rel);
+
     std::vector<Rule> rules_;
 };
 
-// Directory names never entered below the walk root (heavy, generated or credential dirs).
+// Directory names never entered below the walk root, tracked or not (dependency trees, caches,
+// credential dirs).
+[[nodiscard]] std::span<const std::string_view> pruned_names() noexcept;
 [[nodiscard]] bool pruned_name(std::string_view name) noexcept;
+// Directory names entered only when git tracks something in them (build output, vendored code):
+// untracked, they are pruned and named in WalkStats::pruned.
+[[nodiscard]] std::span<const std::string_view> prunable_names() noexcept;
+[[nodiscard]] bool prunable_name(std::string_view name) noexcept;
+// A minified bundle (`*.min.js`): skipped unless git tracks it.
+[[nodiscard]] bool prunable_file(std::string_view name) noexcept;
+
+// What git tracks among the prunable names, relative to the walk root ('/'-separated): a prunable
+// directory is entered when it is in `dirs`, a prunable file kept when it is in `files`. Both
+// sorted. No Tracked at all (outside a repo, git missing): every prunable is pruned.
+struct Tracked {
+    std::vector<std::string> dirs;
+    std::vector<std::string> files;
+};
+
+// Which directories a walk enters (glob's literal prefixes): `no` never, `yes` by the usual rules,
+// `named` even when its name is pruned (the caller spelled it out; .gitignore still applies).
+enum class Enter : std::uint8_t { no, yes, named };
+
+// The directories on the way to, or below, one of `prefixes` (walk-root-relative, '/'-separated;
+// "" = everything). A prefix and the directories leading to it are `named`.
+class PrefixGate {
+public:
+    explicit PrefixGate(std::vector<std::string> prefixes);
+
+    [[nodiscard]] Enter operator()(std::string_view rel_dir) const;
+
+    [[nodiscard]] bool everything() const noexcept;
+
+private:
+    std::vector<std::string> prefixes_;
+};
 
 struct WalkOptions {
-    std::filesystem::path root;              // a directory
-    std::vector<std::filesystem::path> skip; // absolute dirs never entered (lol's scratch dir)
+    std::filesystem::path root;                // a directory
+    std::vector<std::filesystem::path> skip{}; // absolute dirs never entered (lol's scratch dir)
     bool gitignore = true;
     // The root is a glob's literal prefix, not a path the caller named: skip it when an
     // enclosing .gitignore ignores it (or a directory between it and the repo), as a walk from
@@ -70,21 +121,50 @@ struct WalkOptions {
     // Outside a repo: the directory the caller searched from (a glob's base). Ignore files from it
     // down to the root apply, so `gen/*.ts` hides what `**/*.ts` from the base hides.
     std::filesystem::path ignore_base{};
+    // What git tracks among the prunable names (null: prune them all).
+    std::shared_ptr<const Tracked> tracked{};
+    // Run on the worker threads, so thread-safe: which directories to enter (default: all), which
+    // files to hand to on_file (default: all).
+    std::function<Enter(std::string_view rel_dir)> enter{};
+    std::function<bool(std::string_view rel)> keep{};
+    bool mtime = false; // fill WalkEntry::mtime_ns (one fstatat per kept file, on a worker)
+    // Where helpers list directories (the blocking pool; empty: the caller alone), how many
+    // workers at most counting the caller (0: one per core, at most 8), and the caller's stop.
+    boost::asio::any_io_executor pool{};
+    std::size_t threads = 0;
+    std::stop_token stop{};
 };
 
 struct WalkEntry {
     std::filesystem::path path; // absolute
     std::string rel;            // relative to the walk root, '/'-separated
+    std::int64_t mtime_ns = 0;  // with WalkOptions::mtime
 };
+
+// Helpers stop listing ahead of the callback once this many entries wait to be emitted (each
+// listing in flight may still add one directory's entries): memory stays bounded however slow
+// the callback is.
+inline constexpr std::size_t kWalkAhead = std::size_t{1} << 16U;
 
 struct WalkStats {
     std::size_t files = 0;
-    std::size_t unreadable_dirs = 0; // reported to the model, never silently dropped
+    std::size_t unreadable_dirs = 0;   // reported to the model, never silently dropped
+    std::vector<std::string> pruned{}; // prunable dirs left out because git tracks nothing there
+    std::size_t peak_ahead = 0;        // the most entries ever listed and not yet emitted
 };
 
-// Calls on_file for every regular, non-ignored file in a deterministic (sorted) order; on_file
-// returns false to stop early.
+// Calls on_file for every regular, non-ignored file in a deterministic (sorted) order, on the
+// calling thread; on_file returns false to stop early (the workers stop too).
 WalkStats walk(const WalkOptions& options, const std::function<bool(const WalkEntry&)>& on_file);
+
+// Whether a walk of options.root with root_may_be_ignored would skip it: the enclosing ignore
+// files (from options.ignore_base outside a repo) ignore the root or a directory above it. Reads
+// those files alone, never the tree below the root.
+[[nodiscard]] bool root_ignored(const WalkOptions& options);
+
+// "N dirs pruned: build, a/dist, … (…)" (at most 5 named), or "" when none was; the tools show
+// it in brackets.
+[[nodiscard]] std::string pruned_note(const std::vector<std::string>& pruned);
 
 // Display form of a result path: relative to the session cwd when inside it, else absolute.
 [[nodiscard]] std::string display_path(const std::filesystem::path& abs,
@@ -100,7 +180,10 @@ struct GrepQuery {
     bool case_insensitive = false;
     std::filesystem::path cwd;     // result paths are shown relative to it
     std::filesystem::path scratch; // never searched (lol's own logs)
-    std::size_t max = 0;           // match lines kept (0 = all); later matches are only counted
+    std::size_t max = 0;           // match lines kept (0 = all); the search stops at the next one
+    std::shared_ptr<const Tracked> tracked{}; // what git tracks among the prunable names
+    boost::asio::any_io_executor pool{};      // the walk's helpers (WalkOptions::pool)
+    std::stop_token stop{};
 };
 
 struct HitLine {
@@ -117,17 +200,77 @@ struct FileHits {
 struct GrepFindings {
     std::vector<FileHits> files;
     std::vector<std::string> notes; // partial results, unreadable paths: said, never dropped
-    std::size_t omitted = 0;        // matches counted past GrepQuery::max, their text not kept
+    bool more = false;              // a match past GrepQuery::max exists; the search stopped there
     bool context = false;  // context lines were asked for: gaps get a `--` line, as rg prints them
     int context_lines = 0; // how many: kept after the last match shown when max cuts the rest
+};
+
+// rg --glob semantics: positives whitelist, `!` negatives exclude; no '/' → basename at any depth,
+// a leading '/' anchors at the search root.
+class GlobFilter {
+public:
+    explicit GlobFilter(std::string_view glob);
+
+    [[nodiscard]] bool keep(std::string_view rel) const;
+
+    // What a search may narrow to before it reads a file: the literal directory prefixes the
+    // positives start with ("" = anywhere), and the basename patterns every file they keep must
+    // match (empty: no such pattern covers them all). Both supersets: keep() still decides.
+    struct Narrowing {
+        std::vector<std::string> prefixes;
+        std::vector<std::string> names;
+    };
+
+    [[nodiscard]] Narrowing narrowing() const;
+
+private:
+    std::vector<std::string> positives_;
+    std::vector<std::string> negatives_;
+};
+
+// Streams `rg --json` output into findings: keeps the lines of files `keep` accepts, at most
+// `max` matches (0 = all), and once a match past max is seen, the context after the last kept
+// one; then feed() returns false (enough: the caller kills rg).
+class RgCollector {
+public:
+    RgCollector(std::size_t max, int context, std::function<bool(std::string_view path)> keep);
+
+    // Any slicing of the output; false once nothing more is wanted.
+    bool feed(std::string_view chunk);
+    [[nodiscard]] GrepFindings finish() &&;
+
+private:
+    bool line(std::string_view json);
+
+    std::size_t max_;
+    int context_;
+    std::function<bool(std::string_view)> keep_;
+    std::string partial_;
+    std::vector<FileHits> files_; // rg prints each file's lines together: the last one grows
+    std::size_t kept_ = 0;
+    bool more_ = false;
+    std::string last_path_;
+    std::uint64_t last_line_ = 0;
 };
 
 // The Boost.Regex engine over walk(); used when rg is not on PATH (and by tests directly).
 [[nodiscard]] std::expected<GrepFindings, std::string> grep_fallback(const GrepQuery& query);
 // `rg --json` output → findings (exposed for tests over recorded output).
 [[nodiscard]] GrepFindings parse_rg_json(std::string_view json_lines);
+
+// Findings for lines already known (symbol definitions): `sites` sorted by path then line
+// (1-based); each file is read once and its lines shown as matches with GrepQuery::context around
+// them, at most GrepQuery::max of them.
+struct Site {
+    std::filesystem::path path; // absolute
+    std::uint64_t line = 0;
+};
+
+[[nodiscard]] GrepFindings findings_at(std::span<const Site> sites, const GrepQuery& query);
 // `path:line:text` for matches, `path-line-text` for context, `--` between context groups; at most
-// `max` match lines, then "N more matches; …".
-[[nodiscard]] std::string render_grep(GrepFindings findings, std::size_t max);
+// `max` match lines, then "N+ matches, the first N shown; …" and `next_call`, the call that gets
+// more.
+[[nodiscard]] std::string
+render_grep(GrepFindings findings, std::size_t max, std::string_view next_call = {});
 
 } // namespace lol::tools::search

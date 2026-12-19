@@ -157,6 +157,52 @@ std::expected<Search, Error> parse_search(std::string_view source, const toml::t
     return search;
 }
 
+// A full ref as the config can hold one: nothing is listed yet, so nothing fuzzy resolves.
+bool full_ref(std::string_view ref) {
+    const auto slash = ref.find('/');
+    return slash != std::string_view::npos && slash > 0 && slash + 1 < ref.size() &&
+           ref.find_first_of(" \t,") == std::string_view::npos;
+}
+
+std::expected<std::vector<Fallback>, Error> parse_fallbacks(std::string_view source,
+                                                            const toml::table& table) {
+    std::vector<Fallback> out;
+    const auto bad_ref = [&](const toml::source_region& at, std::string_view ref) {
+        return std::unexpected(
+            invalid(source,
+                    at,
+                    std::format("\"{}\" in [fallback] is not a full ref <provider>/<model>", ref),
+                    "write the ref as `lol models` lists it"));
+    };
+    for (auto&& [key, node] : table) {
+        if (!full_ref(key.str())) {
+            return bad_ref(key.source(), key.str());
+        }
+        const auto* list = node.as_array();
+        if (list == nullptr || list->empty()) {
+            return std::unexpected(invalid(
+                source,
+                node.source(),
+                std::format(R"([fallback] "{}" needs a list of refs: ["<provider>/<model>"])",
+                            key.str())));
+        }
+        Fallback row{.ref = std::string{key.str()}, .then = {}};
+        for (const auto& item : *list) {
+            const auto* ref = item.as_string();
+            if (ref == nullptr || !full_ref(ref->get())) {
+                return bad_ref(item.source(), ref != nullptr ? ref->get() : "a non-string");
+            }
+            row.then.push_back(ref->get());
+        }
+        out.push_back(std::move(row));
+    }
+    std::ranges::sort(out, {}, [&](const Fallback& f) {
+        const auto* node = table.get(f.ref);
+        return std::pair{node->source().begin.line, node->source().begin.column};
+    });
+    return out;
+}
+
 bool has_table_values_only(const toml::table& table) {
     return std::ranges::all_of(table, [](const auto& entry) { return entry.second.is_table(); });
 }
@@ -245,6 +291,18 @@ std::expected<Config, Error> parse_root(std::string_view source, const toml::tab
                 return std::unexpected(std::move(search.error()));
             }
             config.search = std::move(*search);
+            continue;
+        }
+        // `[fallback]` holds failover rules, unless it is what it could be before them: a
+        // provider named fallback (it has a url) or a profile (only sub-tables).
+        const bool legacy_table =
+            table->contains("url") || (!table->empty() && has_table_values_only(*table));
+        if (name == "fallback" && !legacy_table) {
+            auto fallbacks = parse_fallbacks(source, *table);
+            if (!fallbacks) {
+                return std::unexpected(std::move(fallbacks.error()));
+            }
+            config.fallbacks = std::move(*fallbacks);
             continue;
         }
         if (table->empty() || !has_table_values_only(*table)) {
@@ -395,7 +453,7 @@ std::string quoted(const std::string& value) {
     return std::move(out).str();
 }
 
-// Provider tables in vector order (their priority), then [search].
+// Provider tables in vector order (their priority), then [fallback], then [search].
 std::string serialize(const Config& config) {
     std::string out =
         "# lol providers: url + key per [name]; key = literal, \"$ENV_VAR\" or \"!command\"\n";
@@ -404,6 +462,16 @@ std::string serialize(const Config& config) {
                            provider.name,
                            quoted(provider.url),
                            quoted(provider.key));
+    }
+    if (!config.fallbacks.empty()) {
+        out += "\n[fallback]\n";
+        for (const auto& row : config.fallbacks) {
+            std::string list;
+            for (const auto& ref : row.then) {
+                list += (list.empty() ? "" : ", ") + quoted(ref);
+            }
+            out += std::format("{} = [{}]\n", quoted(row.ref), list);
+        }
     }
     if (config.search) {
         out += "\n[search]\n";
@@ -495,7 +563,8 @@ std::expected<void, Error> save(const fs::path& file, const Config& config) {
         return std::unexpected(Error{
             .code = Code::invalid, .message = "not saved: " + reloaded.error().message, .fix = {}});
     }
-    if (reloaded->providers != config.providers || reloaded->search != config.search) {
+    if (reloaded->providers != config.providers || reloaded->search != config.search ||
+        reloaded->fallbacks != config.fallbacks) {
         return std::unexpected(Error{.code = Code::invalid,
                                      .message = "not saved: the providers would not load back as "
                                                 "written (a provider and a profile share a name?)",

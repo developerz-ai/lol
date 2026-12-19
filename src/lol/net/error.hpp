@@ -24,7 +24,7 @@ enum class Code : std::uint8_t {
 };
 
 struct Error {
-    Code code;
+    Code code{};
     std::string message;
     std::string fix; // a command or config line that fixes it, when known
 };

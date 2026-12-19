@@ -22,6 +22,7 @@
 #include <chrono>
 #include <expected>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -56,6 +57,9 @@ struct ManagerOptions {
     std::chrono::milliseconds backoff_max{10'000};
     std::chrono::milliseconds cold_backoff{2'000}; // never connected: 2 s · 4^(n-1), 6 tries
     int cold_tries = 6;
+    // When a reconnect is due (backoff, give-up); I/O deadlines keep the real clock. Tests fake it.
+    // Called under the manager's lock: it must not call back into the manager.
+    std::function<Clock::time_point()> now = [] { return Clock::now(); };
     std::size_t result_cap = 50UZ * 1024;
     StdioOptions stdio;
 };
@@ -83,6 +87,11 @@ public:
     // reloaded.
     bool reload_if_changed(ConfigWatch& watch, const EnvLookup& env);
 
+    // News for the agent (contracts § Reminders channel): a server that comes up while no call
+    // waits for it (the call that dialled it gave up waiting or was cancelled) is reported here as
+    // "mcp server <id> is up: its tools are callable via mcp". Called off the manager's lock.
+    void on_up(std::function<void(std::string reminder)> push);
+
     // One line per server, for the banner: "github: down: connect timeout".
     [[nodiscard]] std::vector<std::string> status() const;
 
@@ -100,9 +109,10 @@ public:
     [[nodiscard]] boost::asio::awaitable<std::vector<Listed>> list(std::vector<std::string> ids);
 
     struct Found {
-        std::string state;            // as Listed::state
-        bool any_tools = false;       // the server's list is not empty
-        std::optional<ToolDef> def{}; // the tool asked for, when it is listed
+        std::string state;               // as Listed::state
+        bool any_tools = false;          // the server's list is not empty
+        std::optional<ToolDef> def{};    // the tool asked for, when it is listed
+        std::vector<std::string> near{}; // else the listed names a typo away from it
     };
 
     // One tool of server `id`, dialled first when it is not connected.

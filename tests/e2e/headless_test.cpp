@@ -21,9 +21,13 @@
 #include <format>
 #include <fstream>
 #include <iterator>
+#include <memory>
+#include <mutex>
 #include <set>
 #include <sstream>
+#include <string_view>
 #include <thread>
+#include <vector>
 
 using namespace lol::e2e;
 
@@ -100,25 +104,51 @@ TEST_CASE("e2e: lol -p with no provider says how to set one up and exits 2", "[e
     CHECK(child->err().contains("lol init"));
 }
 
-TEST_CASE("e2e: lol models into a pipe closed early ends quietly", "[e2e]") {
-    auto model = fix_calc_script();
-    for (int i = 0; i < 300; ++i) { // more than stdio buffers: a write fails before the exit
-        model.also_lists(std::format("claude-e2e-listed-{}", i));
+TEST_CASE("e2e: lol models into a pipe closed early ends quietly, long list or short", "[e2e]") {
+    for (const int extra : {300, 0}) { // past stdio's buffer, and one flush at the end
+        INFO("models listed: " << extra + 1);
+        auto model = fix_calc_script();
+        for (int i = 0; i < extra; ++i) {
+            model.also_lists(std::format("claude-e2e-listed-{}", i));
+        }
+        auto r = rig(std::move(model));
+        // stdout is a pipe whose reader is gone before lol starts: lol ignores SIGPIPE, so its
+        // writes fail.
+        const auto result = run_capture({"bash",
+                                         "-c",
+                                         "exec 3>&1; exec 1> >(true); sleep 0.5; \"$0\" models "
+                                         "2>err.txt; echo \"status=$?\" >&3; cat err.txt >&3",
+                                         lol_binary().string()},
+                                        r.repo.root(),
+                                        r.world.env());
+        REQUIRE(result.has_value());
+        INFO(show(*result));
+        CHECK(result->out.starts_with("status=141\n"));
+        CHECK_FALSE(result->out.contains("terminate"));
     }
-    auto r = rig(std::move(model));
-    // stdout is a pipe whose reader is gone before lol starts: lol ignores SIGPIPE, so its
-    // writes fail.
-    const auto result = run_capture({"bash",
-                                     "-c",
-                                     "exec 3>&1; exec 1> >(true); sleep 0.5; \"$0\" models "
-                                     "2>err.txt; echo \"status=$?\" >&3; cat err.txt >&3",
-                                     lol_binary().string()},
-                                    r.repo.root(),
-                                    r.world.env());
-    REQUIRE(result.has_value());
-    INFO(show(*result));
-    CHECK(result->out.starts_with("status=141\n"));
-    CHECK_FALSE(result->out.contains("terminate"));
+}
+
+TEST_CASE("e2e: lol models onto a full disk exits 1 and says so, long list or short", "[e2e]") {
+    for (const int extra : {300, 0}) { // a write fails mid-list, or only the last flush does
+        INFO("models listed: " << extra + 1);
+        auto model = fix_calc_script();
+        for (int i = 0; i < extra; ++i) {
+            model.also_lists(std::format("claude-e2e-listed-{}", i));
+        }
+        auto r = rig(std::move(model));
+        const auto result = run_capture({"bash",
+                                         "-c",
+                                         "\"$0\" models >/dev/full 2>err.txt; echo \"status=$?\"; "
+                                         "cat err.txt",
+                                         lol_binary().string()},
+                                        r.repo.root(),
+                                        r.world.env());
+        REQUIRE(result.has_value());
+        INFO(show(*result));
+        CHECK(result->out.starts_with("status=1\n"));
+        CHECK(result->out.contains("lol: "));
+        CHECK_FALSE(result->out.contains("terminate"));
+    }
 }
 
 TEST_CASE("e2e: a broken .mcp.json is named on stderr with where it breaks", "[e2e]") {
@@ -718,4 +748,97 @@ TEST_CASE("e2e: Ctrl-C ends a REPL whose start waits for a git that hangs, and t
         std::this_thread::sleep_for(std::chrono::milliseconds{20});
     }
     CHECK_FALSE(alive());
+}
+
+namespace {
+
+// A model whose main replies are cut at max_tokens for the first `cuts` requests, then sets a
+// done-when and reports; the judge says met. Counts main's requests.
+class CutModel {
+public:
+    explicit CutModel(int cuts) : state_(std::make_shared<State>()) { state_->cuts = cuts; }
+
+    [[nodiscard]] Responder responder() const {
+        return [state = state_](const HttpRequest& q) {
+            const std::scoped_lock lock(state->mutex);
+            const auto sse = [](const std::vector<Block>& blocks) {
+                return HttpResponse{.status = 200,
+                                    .content_type = "text/event-stream",
+                                    .body = anthropic_sse(blocks, kModel)};
+            };
+            if (q.method == "GET") {
+                const std::vector<std::string> ids{kModel};
+                return HttpResponse{.body = models_json(ids)};
+            }
+            if (q.body.contains("You are the judge of an autonomous engineering run")) {
+                return sse({Say{ScriptedModel::met()}});
+            }
+            if (q.body.contains("Write a progress pulse") ||
+                q.body.contains("Summarise this session so an agent")) {
+                return sse({Say{"## Goal\ng\n## Next step\ngo on"}});
+            }
+            if (state->main++ < state->cuts) {
+                auto cut = sse({Say{"A long answer that"}});
+                const std::string_view kEnd = R"("stop_reason":"end_turn")";
+                if (const auto at = cut.body.find(kEnd); at != std::string::npos) {
+                    cut.body.replace(at, kEnd.size(), R"("stop_reason":"max_tokens")");
+                }
+                return cut;
+            }
+            if (!q.body.contains(R"("tool_use_id":"d0")")) {
+                return sse({Call{"d0", "done_when", R"({"items":["the answer is given"]})"}});
+            }
+            return sse({Say{"Changed: nothing.\nVerified: the answer.\nDeferred: nothing.\n"
+                            "Next: nothing."}});
+        };
+    }
+
+    [[nodiscard]] int main_requests() const {
+        const std::scoped_lock lock(state_->mutex);
+        return state_->main;
+    }
+
+private:
+    struct State {
+        std::mutex mutex;
+        int cuts = 0;
+        int main = 0;
+    };
+
+    std::shared_ptr<State> state_;
+};
+
+} // namespace
+
+TEST_CASE("e2e: lol -p that keeps failing gives up after 3 resumes with exit 1", "[e2e]") {
+    const CutModel model{1000};
+    auto provider = FakeProvider::start(model.responder());
+    REQUIRE(provider.has_value());
+    auto repo = FixtureRepo::create("calc", {.with_origin = false});
+    REQUIRE(repo.has_value());
+    const LolWorld world{(*provider)->base_url()};
+    const auto result = world.run(repo->root(), {"-p", "answer it"});
+    REQUIRE(result.has_value());
+    INFO(show(*result));
+    CHECK(result->exit.code == 1);
+    CHECK(result->err.contains("resuming it (3 of 3)"));
+    CHECK_FALSE(result->err.contains("(4 of 3)"));
+    // Each run asks once and twice more for the rest of a cut reply: four runs.
+    CHECK(model.main_requests() == 4 * 3);
+}
+
+TEST_CASE("e2e: lol -p resumes a failed run by itself and finishes it", "[e2e]") {
+    const CutModel model{3}; // the first run fails: its reply is cut three times in a row
+    auto provider = FakeProvider::start(model.responder());
+    REQUIRE(provider.has_value());
+    auto repo = FixtureRepo::create("calc", {.with_origin = false});
+    REQUIRE(repo.has_value());
+    const LolWorld world{(*provider)->base_url()};
+    const auto result = world.run(repo->root(), {"-p", "--json", "answer it"});
+    REQUIRE(result.has_value());
+    INFO(show(*result));
+    CHECK(result->exit.code == 0);
+    CHECK(result->err.contains("resuming it (1 of 3)"));
+    CHECK_FALSE(result->err.contains("(2 of 3)"));
+    CHECK(result->out.contains(R"("t":"done")"));
 }

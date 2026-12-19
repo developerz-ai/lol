@@ -12,13 +12,11 @@
 #pragma GCC diagnostic ignored "-Wmismatched-new-delete"
 #endif
 #include "lol/agent/context.hpp"
-#include "lol/agent/run.hpp"
-#include "lol/agent/subagents.hpp"
 #include "lol/tools/builtin.hpp"
 #include "lol/tools/mcp/gateway.hpp"
 #include "lol/tools/mcp/manager.hpp"
 
-#include "support/agent_fakes.hpp"
+#include "support/agent_surface.hpp"
 
 #include <boost/asio/io_context.hpp>
 #include <boost/json/serialize.hpp>
@@ -42,34 +40,6 @@ std::filesystem::path snapshot_path() {
            "tool-selection" / "surface.json";
 }
 
-class NoModels final : public ModelResolver {
-public:
-    std::expected<std::string, std::string> resolve(std::string_view ref) const override {
-        return std::string(ref);
-    }
-};
-
-// The pieces a Hive borrows; only its tool definitions are read, no member ever runs.
-struct HiveRig {
-    FakeProvider provider;
-    FakeTools tools;
-    FakeShell shell;
-    RecordingObserver observer;
-    TempDir dir;
-    NoModels resolver;
-    imports::RoleCatalog roles;
-    PostOffice post{observer};
-    Ownership ownership{dir.path()};
-    StaffBoard staff{Staff{"main-m", {"worker-m"}, "explore-m", "judge-m", "compact-m"},
-                     resolver,
-                     [](const Staff&, bool) { return std::expected<void, std::string>{}; }};
-};
-
-json::object
-tool_json(std::string_view name, std::string_view description, const json::object& schema) {
-    return json::object{{"name", name}, {"description", description}, {"input_schema", schema}};
-}
-
 std::string build_surface() {
     lol::tools::Registry registry;
     auto registered = lol::tools::register_builtins(registry, {.forge = true});
@@ -81,28 +51,9 @@ std::string build_surface() {
     REQUIRE(added.has_value());
 
     json::array tools = registry.definitions();
-    HiveRig rig;
-    HiveSetup setup;
-    setup.system = "SYSTEM";
-    auto hive = Hive::create(io.get_executor(),
-                             HiveDeps{rig.provider,
-                                      rig.tools,
-                                      rig.observer,
-                                      rig.shell,
-                                      rig.post,
-                                      rig.ownership,
-                                      rig.staff,
-                                      rig.resolver,
-                                      rig.roles,
-                                      rig.dir.path(),
-                                      rig.dir.path() / "tmp/lol",
-                                      nullptr,
-                                      nullptr},
-                             setup);
-    Goal goal("eval");
-    for (const auto& local :
-         {hive->task_tool(), hive->send_tool("main"), done_when_tool(goal), rig.staff.tool()}) {
-        tools.push_back(tool_json(local.def.name, local.def.description, local.def.schema));
+    SurfaceRig rig;
+    for (auto& tool : agent_layer_tools(rig, io.get_executor(), /*with_ask=*/false)) {
+        tools.push_back(std::move(tool));
     }
 
     const Environment env{.cwd = "/work/repo",

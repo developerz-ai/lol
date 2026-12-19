@@ -1,7 +1,7 @@
 // bin/ci <leg>: run one CI leg locally, exactly. The compiler, the bin/check stages and the tidy
 // shard come from that leg's line in .github/workflows/ci.yml, so the two cannot drift.
 
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { flagBool, onlyFlags, parseArgs } from './lib/args';
 import { run } from './lib/exec';
@@ -11,7 +11,8 @@ import { type Leg, parseLegs } from './lib/workflow';
 
 export const HELP = `Usage: bin/ci <leg> [--any-compiler] | bin/ci --list
   --list           the legs, one per line
-  <leg>            e.g. gcc-14, clang-19, tidy-1, or a script job: revert-guard [<pr>]
+  <leg>            e.g. gcc-14, clang-19, tidy-1, or a script job: revert-guard [<pr>], or
+                   release-bench (release.yml's bench job, on ci/build-musl.sh's binary)
   --any-compiler   grade with the C++23 compiler bin/setup picks when the leg's is not installed
                    (it says so: the result is then not the leg's)
 
@@ -29,7 +30,32 @@ export const WORKFLOW = '.github/workflows/ci.yml';
 /** CI jobs that are one bin/ script rather than a bin/check leg (ci-parity.test.ts holds them). */
 export const CI_SCRIPT_JOBS: Readonly<Record<string, string>> = {
   'revert-guard': 'bin/revert-guard',
+  'public-tree': 'bin/check-public-tree',
 };
+
+/** The shipped binary release.yml's bench job grades (ci/build-musl.sh writes it). */
+export const MUSL_BINARY = 'build/dist-linux/lol';
+
+/** release.yml jobs bin/ci runs locally, exactly (ci-parity.test.ts compares the workflow). */
+export const RELEASE_JOBS: Readonly<Record<string, readonly string[]>> = {
+  'release-bench': ['bench/run.sh', '--budgets-only', '--lol', MUSL_BINARY],
+};
+
+/** Runs what a job runs, attached to this terminal, and exits with its code; says what it runs. */
+function passThrough(
+  job: string,
+  argv: readonly string[],
+  root: string,
+  env: Readonly<Record<string, string>> = {},
+): Promise<number> {
+  const shown = Object.entries(env).map(([k, v]) => `${k}=${v} `);
+  process.stderr.write(`bin/ci: ${job} = ${shown.join('')}${argv.join(' ')}\n`);
+  return Bun.spawn([...argv], {
+    cwd: root,
+    env: { ...process.env, ...env },
+    stdio: ['inherit', 'inherit', 'inherit'],
+  }).exited;
+}
 
 export interface Plan {
   readonly argv: readonly string[];
@@ -54,23 +80,25 @@ if (import.meta.main) {
     const legs = parseLegs(readFileSync(join(root, WORKFLOW), 'utf8'));
     if (flagBool(args, 'list')) {
       process.stdout.write(
-        `${[...legs.map((l) => l.name), ...Object.keys(CI_SCRIPT_JOBS)].join('\n')}\n`,
+        `${[...legs.map((l) => l.name), ...Object.keys(CI_SCRIPT_JOBS), ...Object.keys(RELEASE_JOBS)].join('\n')}\n`,
       );
       return EXIT.ok;
     }
-    const name = args.positional[0];
-    const script = name === undefined ? undefined : CI_SCRIPT_JOBS[name];
-    if (script !== undefined) {
-      process.stderr.write(`bin/ci: ${name} = ${script}\n`);
-      return Bun.spawn([script, ...args.positional.slice(1)], {
-        cwd: root,
-        stdio: ['inherit', 'inherit', 'inherit'],
-      }).exited;
+    const name = args.positional[0] ?? '';
+    const script = CI_SCRIPT_JOBS[name];
+    if (script !== undefined) return passThrough(name, [script, ...args.positional.slice(1)], root);
+    const release = RELEASE_JOBS[name];
+    if (release !== undefined) {
+      if (!existsSync(join(root, MUSL_BINARY)))
+        throw refuse(
+          `bin/ci: ${name} grades ${MUSL_BINARY}: build it first: docker run --rm -v "$PWD:/src" -w /src -e LOL_VERSION=0.0.0-dev alpine:3.23 sh ci/build-musl.sh`,
+        );
+      return passThrough(name, release, root);
     }
     const leg = legs.find((l) => l.name === name);
     if (args.positional.length !== 1 || leg === undefined) {
       throw usage(
-        `bin/ci: no leg ${name ?? '(none given)'} in ${WORKFLOW}; legs: ${legs.map((l) => l.name).join(' ')}`,
+        `bin/ci: no leg ${name || '(none given)'} in ${WORKFLOW}; legs: ${legs.map((l) => l.name).join(' ')}`,
       );
     }
     let plan = planFor(leg);
@@ -87,16 +115,6 @@ if (import.meta.main) {
       );
       plan = planFor(leg, local.cxx, local.cc);
     }
-    process.stderr.write(
-      `bin/ci: ${leg.name} = ${Object.entries(plan.env)
-        .map(([k, v]) => `${k}=${v}`)
-        .join(' ')} ${plan.argv.join(' ')}\n`,
-    );
-    const child = Bun.spawn([...plan.argv], {
-      cwd: root,
-      env: { ...process.env, ...plan.env },
-      stdio: ['inherit', 'inherit', 'inherit'],
-    });
-    return child.exited;
+    return passThrough(leg.name, plan.argv, root, plan.env);
   });
 }

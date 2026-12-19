@@ -44,6 +44,12 @@ TEST_CASE("learn_from_400 flips the flag the body names", "[provider][quirks]") 
     no_replay.replay_reasoning = false;
     auto replay = generic;
     replay.replay_reasoning = true;
+    auto tools_with_history = generic;
+    tools_with_history.tools_with_tool_history = true;
+    auto result_name = generic;
+    result_name.tool_result_name = true;
+    auto bridge = generic;
+    bridge.assistant_after_tool_result = true;
     auto back_to_max_tokens = openai;
     back_to_max_tokens.max_tokens_field = MaxTokensField::max_tokens;
 
@@ -72,7 +78,20 @@ TEST_CASE("learn_from_400 flips the flag the body names", "[provider][quirks]") 
         Case{"thinking is enabled but reasoning_content is missing in assistant tool call message "
              "at index 2",
              generic,
-             replay});
+             replay},
+        Case{"litellm.UnsupportedParamsError: Anthropic doesn't support tool calling without "
+             "`tools=` param specified.",
+             generic,
+             tools_with_history},
+        Case{"The toolConfig field must be defined when using toolUse and toolResult content "
+             "blocks.",
+             generic,
+             tools_with_history},
+        Case{"* GenerateContentRequest.contents[2].parts[0].function_response.name: Name cannot "
+             "be empty.",
+             generic,
+             result_name},
+        Case{"Unexpected role 'user' after role 'tool'", generic, bridge});
     Quirks q = c.start;
     CAPTURE(c.body);
     CHECK(learn_from_400(c.body, q));

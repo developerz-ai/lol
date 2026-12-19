@@ -13,8 +13,10 @@
 #include <cstdlib>
 #include <format>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <map>
+#include <memory>
 #include <ranges>
 #include <span>
 #include <system_error>
@@ -1274,55 +1276,46 @@ std::pair<std::uint64_t, std::uint64_t> hunk_range(std::string_view s) {
     return {start, count};
 }
 
-// Calls on_line for every added/removed line and on_file for every file the diff touches.
-// Hunk line counts are tracked, so an added "++ x" or a removed "-- sql comment" inside a hunk is
-// never mistaken for a file header.
+// Reads a unified diff one line at a time: on_line for every added/removed line, on_file for every
+// file the diff touches. Hunk line counts are tracked, so an added "++ x" or a removed "-- sql
+// comment" inside a hunk is never mistaken for a file header. Holds one file header, nothing else,
+// so a diff of any size streams through it.
 template <typename OnLine, typename OnFile>
-void walk_diff(std::string_view diff, OnLine on_line, OnFile on_file) {
-    FileHeader file;
-    bool have_file = false;
-    std::uint64_t next_new = 0;
-    std::uint64_t old_left = 0;
-    std::uint64_t new_left = 0;
-    auto flush = [&] {
-        if (have_file) {
-            on_file(file);
-        }
-        file = {};
-        have_file = false;
-    };
-    while (!diff.empty()) {
-        const auto nl = diff.find('\n');
-        auto line = diff.substr(0, nl);
-        diff = nl == std::string_view::npos ? std::string_view{} : diff.substr(nl + 1);
+class DiffReader {
+public:
+    DiffReader(OnLine on_line, OnFile on_file)
+        : on_line_(std::move(on_line)), on_file_(std::move(on_file)) {}
+
+    void line(std::string_view line) {
         if (!line.empty() && line.back() == '\r') {
             line.remove_suffix(1);
         }
-        if (old_left > 0 || new_left > 0) {
+        if (old_left_ > 0 || new_left_ > 0) {
             const char k = line.empty() ? ' ' : line.front();
             const auto text = line.empty() ? line : line.substr(1);
             if (k == '+') {
-                on_line(DiffLine{.file = file.path, .line = next_new++, .kind = '+', .text = text});
-                new_left -= new_left > 0 ? 1 : 0;
+                on_line_(
+                    DiffLine{.file = file_.path, .line = next_new_++, .kind = '+', .text = text});
+                new_left_ -= new_left_ > 0 ? 1 : 0;
             } else if (k == '-') {
-                on_line(DiffLine{.file = file.path, .line = 0, .kind = '-', .text = text});
-                old_left -= old_left > 0 ? 1 : 0;
+                on_line_(DiffLine{.file = file_.path, .line = 0, .kind = '-', .text = text});
+                old_left_ -= old_left_ > 0 ? 1 : 0;
             } else if (k == ' ') {
-                ++next_new;
-                new_left -= new_left > 0 ? 1 : 0;
-                old_left -= old_left > 0 ? 1 : 0;
+                ++next_new_;
+                new_left_ -= new_left_ > 0 ? 1 : 0;
+                old_left_ -= old_left_ > 0 ? 1 : 0;
             }
-            continue; // "\\ No newline at end of file" and friends
+            return; // "\\ No newline at end of file" and friends
         }
         if (line.starts_with("diff --git ")) {
             flush();
             const bool quoted = line.ends_with('"');
             const auto b = line.rfind(quoted ? " \"b/" : " b/");
-            file.path = b == std::string_view::npos
-                            ? std::string()
-                            : git_path(quoted ? "\"" + std::string(line.substr(b + 4))
-                                              : std::string(line.substr(b + 3)));
-            have_file = true;
+            file_.path = b == std::string_view::npos
+                             ? std::string()
+                             : git_path(quoted ? "\"" + std::string(line.substr(b + 4))
+                                               : std::string(line.substr(b + 3)));
+            have_file_ = true;
         } else if (line.starts_with("+++ ")) {
             auto field = line.substr(4);
             if (field.ends_with('\t')) {
@@ -1330,31 +1323,66 @@ void walk_diff(std::string_view diff, OnLine on_line, OnFile on_file) {
             }
             auto p = git_path(field);
             if (p == "/dev/null") {
-                file.deleted = true;
+                file_.deleted = true;
             } else {
                 if (p.starts_with("b/")) {
                     p.erase(0, 2);
                 }
-                file.path = std::move(p);
-                have_file = true;
+                file_.path = std::move(p);
+                have_file_ = true;
             }
         } else if (line.starts_with("deleted file mode")) {
-            file.deleted = true;
+            file_.deleted = true;
         } else if (line.starts_with("@@ -")) {
             const auto space = line.find(' ', 4);
             const auto plus = line.find(" +", 3);
             if (space == std::string_view::npos || plus == std::string_view::npos) {
-                continue;
+                return;
             }
             const auto end_plus = line.find(' ', plus + 2);
             const auto old_range = hunk_range(line.substr(4, space - 4));
             const auto new_range = hunk_range(line.substr(plus + 2, end_plus - (plus + 2)));
-            next_new = new_range.first;
-            old_left = old_range.second;
-            new_left = new_range.second;
+            next_new_ = new_range.first;
+            old_left_ = old_range.second;
+            new_left_ = new_range.second;
         }
     }
-    flush();
+
+    void finish() { flush(); }
+
+    // The file the next line belongs to, and the new-file number of the next added line.
+    [[nodiscard]] const std::string& file() const noexcept { return file_.path; }
+
+    [[nodiscard]] std::uint64_t next_line() const noexcept { return next_new_; }
+
+private:
+    void flush() {
+        if (have_file_) {
+            on_file_(file_);
+        }
+        file_ = {};
+        have_file_ = false;
+    }
+
+    OnLine on_line_;
+    OnFile on_file_;
+    FileHeader file_;
+    bool have_file_ = false;
+    std::uint64_t next_new_ = 0;
+    std::uint64_t old_left_ = 0;
+    std::uint64_t new_left_ = 0;
+};
+
+// The whole diff through a DiffReader.
+template <typename OnLine, typename OnFile>
+void walk_diff(std::string_view diff, OnLine on_line, OnFile on_file) {
+    DiffReader reader(std::move(on_line), std::move(on_file));
+    while (!diff.empty()) {
+        const auto nl = diff.find('\n');
+        reader.line(diff.substr(0, nl));
+        diff = nl == std::string_view::npos ? std::string_view{} : diff.substr(nl + 1);
+    }
+    reader.finish();
 }
 
 struct Shape {
@@ -1509,6 +1537,15 @@ std::string head_stamp(std::filesystem::path dir) {
         stamp += ' ' + read((common.empty() ? git : git / common) / head.substr(kRef.size()));
     }
     return stamp;
+}
+
+std::vector<std::vector<std::string>> command_words(std::string_view command) {
+    auto commands = simple_commands(command);
+    for (auto& w : commands) {
+        w.erase(w.begin(), w.begin() + static_cast<std::ptrdiff_t>(command_index(w)));
+    }
+    std::erase_if(commands, [](const Words& w) { return w.empty(); });
+    return commands;
 }
 
 Verdict inspect_command(std::string_view command, const Where& where) {
@@ -1898,48 +1935,131 @@ CommitPlan commit_plan(std::string_view command, const std::filesystem::path& cw
     return plan;
 }
 
-std::vector<SecretHit> scan_diff(std::string_view unified_diff) {
-    std::vector<SecretHit> hits;
-    auto add = [&hits](std::string_view file, std::uint64_t line, std::string_view kind) {
-        const bool dup = std::ranges::any_of(hits, [&](const SecretHit& h) {
-            return h.file == file && h.line == line && h.kind == kind;
-        });
+// The secret checks of one diff, fed a line at a time: the hits found so far, no diff text kept.
+class SecretScanner::Impl {
+public:
+    Impl()
+        : reader_([this](const DiffLine& added) { on_line(added); },
+                  [this](const FileHeader& f) {
+                      if (!f.deleted && env_file(f.path)) {
+                          add(f.path, 0, ".env file");
+                      }
+                  }) {}
+
+    void line(std::string_view l) { reader_.line(l); }
+
+    // A line too long to hold: an added one is a hit (it cannot be checked), then it counts as the
+    // line it was, by its first character alone, so the hunk numbering stays right.
+    void too_long(char marker) {
+        if (marker == '+') {
+            add(reader_.file(),
+                reader_.next_line(),
+                "a line over 1 MiB, too long to check for secrets (commit it apart, or split it)");
+        }
+        reader_.line(std::string_view(&marker, 1));
+    }
+
+    std::vector<SecretHit> finish() {
+        reader_.finish();
+        return std::move(hits_);
+    }
+
+private:
+    // Hits come in diff order, so a repeat of (file, line, kind) can only sit among the last hits
+    // of that same line: only those are compared, never the whole list.
+    void add(std::string_view file, std::uint64_t line, std::string_view kind) {
+        bool dup = false;
+        for (auto h = hits_.rbegin(); h != hits_.rend() && h->file == file && h->line == line;
+             ++h) {
+            dup = dup || h->kind == kind;
+        }
         if (!dup) {
-            hits.push_back(
+            hits_.push_back(
                 SecretHit{.file = std::string(file), .line = line, .kind = std::string(kind)});
         }
-    };
-    walk_diff(
-        unified_diff,
-        [&](const DiffLine& added) {
-            if (added.kind != '+') {
-                return;
-            }
-            for (const auto& s : shapes()) {
-                boost::cmatch m;
-                const char* begin = added.text.data();
-                const char* end = begin + added.text.size();
-                while (boost::regex_search(begin, end, m, s.re)) {
-                    const std::string_view match(m[0].first,
-                                                 static_cast<std::size_t>(m[0].length()));
-                    if (!s.needs_mixed_body || random_looking(match.substr(s.prefix_len))) {
-                        add(added.file, added.line, s.kind);
-                        break;
-                    }
-                    begin = m[0].second;
+    }
+
+    void on_line(const DiffLine& added) {
+        if (added.kind != '+') {
+            return;
+        }
+        for (const auto& s : shapes()) {
+            boost::cmatch m;
+            const char* begin = added.text.data();
+            const char* end = begin + added.text.size();
+            while (boost::regex_search(begin, end, m, s.re)) {
+                const std::string_view match(m[0].first, static_cast<std::size_t>(m[0].length()));
+                if (!s.needs_mixed_body || random_looking(match.substr(s.prefix_len))) {
+                    add(added.file, added.line, s.kind);
+                    break;
                 }
+                begin = m[0].second;
             }
-        },
-        [&](const FileHeader& f) {
-            if (!f.deleted && env_file(f.path)) {
-                add(f.path, 0, ".env file");
-            }
-        });
-    return hits;
+        }
+    }
+
+    using OnLine = std::function<void(const DiffLine&)>;
+    using OnFile = std::function<void(const FileHeader&)>;
+    DiffReader<OnLine, OnFile> reader_;
+    std::vector<SecretHit> hits_;
+};
+
+SecretScanner::SecretScanner() : impl_(std::make_unique<Impl>()) {
 }
 
-Verdict check_commit_diff(std::string_view unified_diff) {
-    const auto hits = scan_diff(unified_diff);
+SecretScanner::~SecretScanner() = default;
+
+void SecretScanner::feed(std::string_view chunk) {
+    while (!chunk.empty()) {
+        const auto nl = chunk.find('\n');
+        const auto piece = chunk.substr(0, nl);
+        if (overlong_) { // the rest of a line already reported: skipped to its end
+            if (nl == std::string_view::npos) {
+                return;
+            }
+            overlong_ = false;
+            impl_->too_long(marker_);
+        } else if (partial_.size() + piece.size() > kMaxLine) {
+            marker_ = partial_.empty() ? piece.front() : partial_.front();
+            partial_.clear();
+            partial_.shrink_to_fit(); // the memory goes back now, not at the next line
+            if (nl == std::string_view::npos) {
+                overlong_ = true;
+                return;
+            }
+            impl_->too_long(marker_);
+        } else if (nl == std::string_view::npos) {
+            partial_ += chunk;
+            return;
+        } else if (partial_.empty()) {
+            impl_->line(piece);
+        } else {
+            partial_ += piece;
+            impl_->line(partial_);
+            partial_.clear();
+        }
+        chunk.remove_prefix(nl + 1);
+    }
+}
+
+std::vector<SecretHit> SecretScanner::finish() && {
+    if (overlong_) {
+        impl_->too_long(marker_);
+        overlong_ = false;
+    } else if (!partial_.empty()) {
+        impl_->line(partial_);
+        partial_.clear();
+    }
+    return impl_->finish();
+}
+
+std::vector<SecretHit> scan_diff(std::string_view unified_diff) {
+    SecretScanner scanner;
+    scanner.feed(unified_diff);
+    return std::move(scanner).finish();
+}
+
+Verdict secrets_verdict(const std::vector<SecretHit>& hits) {
     if (hits.empty()) {
         return Allow{};
     }
@@ -1951,6 +2071,10 @@ Verdict check_commit_diff(std::string_view unified_diff) {
     msg += "fix: move the value to an env var or secret store, `git restore --staged <file>`, add "
            "files that must never be committed (like .env) to .gitignore, then commit again.";
     return Redirect{std::move(msg)};
+}
+
+Verdict check_commit_diff(std::string_view unified_diff) {
+    return secrets_verdict(scan_diff(unified_diff));
 }
 
 std::optional<std::string> scan_public_text(std::string_view text) {
@@ -2112,80 +2236,6 @@ std::vector<Loosening> loosened(std::string_view unified_diff) {
         },
         [](const FileHeader&) {});
     return out;
-}
-
-std::expected<void, std::string> ensure_git_excludes(const std::filesystem::path& repo_root) {
-    auto git = repo_root / ".git";
-    std::error_code ec;
-    std::filesystem::path common;
-    if (std::filesystem::is_directory(git, ec)) {
-        common = git;
-    } else if (std::filesystem::is_regular_file(git, ec)) {
-        auto f = tools::read_file(git);
-        if (!f) {
-            return std::unexpected(f.error());
-        }
-        if (!f->starts_with("gitdir:")) {
-            return std::unexpected(std::format("{}: not a gitdir file", git.string()));
-        }
-        std::string d = f->substr(7);
-        std::erase_if(d, [](char c) { return c == '\n' || c == '\r'; });
-        d.erase(0, d.find_first_not_of(' '));
-        std::filesystem::path gd(d);
-        gd = gd.is_absolute() ? gd : repo_root / gd;
-        common = gd;
-        if (auto c = tools::read_file(gd / "commondir")) {
-            std::string cd = *c;
-            std::erase_if(cd, [](char ch) { return ch == '\n' || ch == '\r'; });
-            const std::filesystem::path cp(cd);
-            common = (cp.is_absolute() ? cp : gd / cp).lexically_normal();
-        }
-    } else {
-        return std::unexpected(std::format("{}: not a git repository", repo_root.string()));
-    }
-    const auto info = common / "info";
-    std::filesystem::create_directories(info, ec);
-    if (ec) {
-        return std::unexpected(std::format("{}: {}", info.string(), ec.message()));
-    }
-    const auto exclude = info / "exclude";
-    std::string text;
-    if (std::filesystem::exists(exclude, ec)) {
-        auto r = tools::read_file(exclude);
-        if (!r) {
-            return std::unexpected(r.error());
-        }
-        text = std::move(*r);
-    }
-    auto has = [&text](std::string_view entry) {
-        std::string_view rest = text;
-        while (!rest.empty()) {
-            const auto nl = rest.find('\n');
-            auto row = rest.substr(0, nl);
-            while (!row.empty() && (row.back() == ' ' || row.back() == '\r')) {
-                row.remove_suffix(1);
-            }
-            if (row == entry) {
-                return true;
-            }
-            rest = nl == std::string_view::npos ? std::string_view{} : rest.substr(nl + 1);
-        }
-        return false;
-    };
-    const auto before = text.size();
-    for (const std::string_view entry : {"tmp/lol/", ".claude/worktrees/"}) {
-        if (!has(entry)) {
-            if (!text.empty() && text.back() != '\n') {
-                text += '\n';
-            }
-            text += entry;
-            text += '\n';
-        }
-    }
-    if (text.size() == before) {
-        return {};
-    }
-    return tools::write_atomic(exclude, text);
 }
 
 } // namespace lol::guards

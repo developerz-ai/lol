@@ -66,16 +66,25 @@ export class Git {
 
   /**
    * The commit a branch is compared with: the PR's base in a GitHub pull_request run (the checkout
-   * is the merge commit, its first parent is the base), else the merge base with origin/main.
-   * undefined when there is none (a shallow clone): callers then check everything.
+   * is the merge commit, its first parent is the base), the branch's tip before a push
+   * ($LOL_PUSH_BEFORE, from github.event.before), else the merge base with origin/main.
+   * undefined when there is none (a shallow clone, a new branch): callers then check everything.
    */
   async changeBase(
     env: Readonly<Record<string, string | undefined>> = process.env,
   ): Promise<string | undefined> {
+    const event = env['GITHUB_EVENT_NAME'];
+    // A push may carry many commits: all of them since the old tip, never just the last one's.
+    // A new branch (zeros) or an old tip the clone lacks has no base.
+    const before = env['LOL_PUSH_BEFORE'] ?? '';
+    if (event === 'push' && (!/^[0-9a-f]{40}$/.test(before) || /^0+$/.test(before)))
+      return undefined;
     const args =
-      env['GITHUB_EVENT_NAME'] === 'pull_request'
+      event === 'pull_request'
         ? ['rev-parse', '--verify', '--quiet', 'HEAD^1']
-        : ['merge-base', 'HEAD', 'origin/main'];
+        : event === 'push'
+          ? ['rev-parse', '--verify', '--quiet', `${before}^{commit}`]
+          : ['merge-base', 'HEAD', 'origin/main'];
     const result = await this.run(['git', ...args], { cwd: this.cwd });
     const base = result.stdout.trim();
     return result.code === 0 && base !== '' ? base : undefined;

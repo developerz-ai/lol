@@ -609,6 +609,35 @@ def events(raw: bytes) -> list[dict]:
     return out
 
 
+def session_members(sid: int) -> list[int]:
+    """The live (not zombie) processes of session `sid`, from /proc."""
+    pids = []
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        try:
+            stat = Path(f"/proc/{entry}/stat").read_text()
+        except OSError:
+            continue  # gone meanwhile
+        # pid (comm) state ppid pgrp session ...: comm may hold spaces and parentheses.
+        fields = stat[stat.rfind(")") + 2:].split()
+        if len(fields) > 3 and fields[0] != "Z" and int(fields[3]) == sid:
+            pids.append(int(entry))
+    return pids
+
+
+def kill_session(sid: int, within: float = 5.0) -> None:
+    """SIGKILL every process of session `sid` until none is left, or raise after `within` s."""
+    gone_by = time.monotonic() + within
+    while members := session_members(sid):
+        if time.monotonic() > gone_by:
+            raise RuntimeError(f"session {sid} still has {members} after SIGKILL")
+        for pid in members:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)
+        time.sleep(0.01)
+
+
 def run_case(lol: str, case: Case, slot: str, provider: Provider, template: Path,
              scratch: Path, stop: Callable[[], bool], check_work: bool) -> Result:
     if stop():
@@ -642,17 +671,13 @@ def run_case(lol: str, case: Case, slot: str, provider: Provider, template: Path
                     continue  # it waits for what still runs: the run goes on
                 break
         finally:
-            # The whole group: a command lol started can outlive it and still be writing in
-            # the case's home while the directory is removed.
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(proc.pid, signal.SIGKILL)
+            # The whole session, not only lol's group: lol starts each command in a process group
+            # of its own, and one that outlives lol would still be writing in the case's home
+            # while the directory is removed (the flake of run 50155431557: "Directory not
+            # empty"). They all keep the session start_new_session gave lol.
+            kill_session(proc.pid)
             proc.wait()
             timer.cancel()
-            gone_by = time.monotonic() + 5  # the group exists until its last child is reaped
-            with contextlib.suppress(ProcessLookupError):
-                while time.monotonic() < gone_by:
-                    os.killpg(proc.pid, 0)
-                    time.sleep(0.01)
         mark = case.effect(work) if check_work and case.effect else ""
     if wrong := [i for i, ok in case.calls().items() if oks.get(i) != ok]:
         mark = "; ".join(filter(None, [mark, f"scripted call(s) {', '.join(wrong)} did not "

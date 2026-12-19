@@ -9,6 +9,8 @@
 #include <boost/json.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <chrono>
+#include <format>
 #include <fstream>
 #include <string>
 
@@ -113,14 +115,185 @@ TEST_CASE("edit: many matches name ten lines, then a count", "[tools][edit]") {
               "99990 more)"));
 }
 
-TEST_CASE("edit: a result past the size budget is refused before it is built", "[tools][edit]") {
+TEST_CASE("edit: a result of any size is streamed to disk, never built whole", "[tools][edit]") {
     ToolHarness h;
     const auto p = put(h.dir, "a.txt", std::string(4096, 'x'));
     read_it(h, p);
     const auto r = h.call(lol::tools::edit_tool(), one_edit(p, "x", std::string(4096, 'y'), true));
+    CHECK_FALSE(r.is_error);
+    CHECK(std::filesystem::file_size(p) == 4096UZ * 4096);
+    CHECK(h.agent.files.check_fresh(p).has_value());
+}
+
+TEST_CASE("edit: a file over 5 MiB takes exact matches through the mapping", "[tools][edit]") {
+    ToolHarness h;
+    std::string text;
+    for (int i = 0; i < 600'000; ++i) {
+        text += std::format("row {}\r\n", i);
+    }
+    REQUIRE(text.size() > lol::tools::kInMemoryEditBytes);
+    const auto p = put(h.dir, "big.csv", text);
+    // Never read: a unique exact match still edits; CRLF is kept.
+    auto r = h.call(lol::tools::edit_tool(), one_edit(p, "row 150000\n", "ROW\nsplit\n"));
+    REQUIRE_FALSE(r.is_error);
+    CHECK(r.content == "ok: 1 edits, +2 −1");
+    auto now = slurp(h.dir, "big.csv");
+    CHECK(has(now, "row 149999\r\nROW\r\nsplit\r\nrow 150001\r\n"));
+    CHECK(now.size() == text.size()); // 12 bytes out, 12 in
+    // Ambiguous: named by line.
+    r = h.call(lol::tools::edit_tool(), one_edit(p, "row 19999", "x"));
     CHECK(r.is_error);
-    CHECK(has(r.content, "edit refuses results over"));
-    CHECK(slurp(h.dir, "a.txt") == std::string(4096, 'x'));
+    // row 19999, then row 199990 (one line later since the edit above split a line in two)
+    CHECK(has(r.content, "lines 20000, 199992"));
+    // A miss shows where old comes closest, numbered, and why the ladder did not run.
+    r = h.call(lol::tools::edit_tool(), one_edit(p, "row 76543\nrow 76544 typo\n", "x"));
+    CHECK(r.is_error);
+    CHECK(has(r.content,
+              "old is not in the file; the closest place is line 76544:\n76539: row 76538\n"));
+    CHECK(has(r.content, "\n76544: row 76543\n76545: row 76544\n"));
+    CHECK(has(r.content, "\n76550: row 76549\nA file over"));
+    CHECK(has(r.content, "takes exact matches only: copy old from those lines"));
+    // all:true over every match, and the file is fresh for this agent after.
+    r = h.call(lol::tools::edit_tool(), one_edit(p, "row ", "r", true));
+    REQUIRE_FALSE(r.is_error);
+    CHECK(r.content == "ok: 599999 edits, +599999 −599999");
+    CHECK(h.agent.files.check_fresh(p).has_value());
+}
+
+TEST_CASE("edit paths: a codemod across 2,000 files in one call", "[tools][edit]") {
+    ToolHarness h;
+    for (int i = 0; i < 2000; ++i) {
+        put(h.dir,
+            std::format("src/m{}/f{}.cpp", i % 40, i),
+            "#include \"old/api.hpp\"\nold::call();\n");
+    }
+    put(h.dir, "src/notes.md", "old::call();\n"); // outside the glob
+    json::object args{{"paths", "src/**/*.cpp"},
+                      {"edits",
+                       json::array{json::object{{"old", "old::"}, {"new", "neu::"}},
+                                   json::object{{"old", "\"old/"}, {"new", "\"neu/"}}}}};
+    args["dry_run"] = true;
+    auto r = h.call(lol::tools::edit_tool(), args);
+    REQUIRE_FALSE(r.is_error);
+    CHECK(r.content.starts_with(
+        "dry run: 4000 replacements in 2000 files, +4000 −4000; nothing written"));
+    CHECK(has(r.content, "\n  src/m0/f0.cpp: 2"));
+    CHECK(has(r.content, "The same call without dry_run applies it"));
+    CHECK(slurp(h.dir, "src/m0/f0.cpp") == "#include \"old/api.hpp\"\nold::call();\n");
+    args.erase("dry_run");
+    r = h.call(lol::tools::edit_tool(), args);
+    REQUIRE_FALSE(r.is_error);
+    CHECK(r.content.starts_with("ok: 4000 replacements in 2000 files"));
+    CHECK(has(r.content, "… and 1980 more files"));
+    CHECK(slurp(h.dir, "src/m7/f7.cpp") == "#include \"neu/api.hpp\"\nneu::call();\n");
+    CHECK(slurp(h.dir, "src/notes.md") == "old::call();\n");
+    CHECK(h.agent.files.seen(h.dir / "src/m7/f7.cpp"));
+}
+
+TEST_CASE("edit paths: all or nothing when one file changed since it was read", "[tools][edit]") {
+    ToolHarness h;
+    put(h.dir, "a.txt", "foo\n");
+    const auto b = put(h.dir, "b.txt", "foo\n");
+    read_it(h, b);
+    put(h.dir, "b.txt", "foo bar\n"); // changed under the agent
+    json::object args{{"paths", "*.txt"},
+                      {"edits", json::array{json::object{{"old", "foo"}, {"new", "baz"}}}}};
+    const auto r = h.call(lol::tools::edit_tool(), args);
+    CHECK(r.is_error);
+    CHECK(has(r.content, "changed on disk since you read it"));
+    CHECK(slurp(h.dir, "a.txt") == "foo\n");
+    CHECK(slurp(h.dir, "b.txt") == "foo bar\n");
+    // A protected path in the set stops the whole call too.
+    put(h.dir, "package-lock.json", "foo");
+    const auto lock =
+        h.call(lol::tools::edit_tool(),
+               json::object{{"paths", "{a.txt,package-lock.json}"},
+                            {"edits", json::array{json::object{{"old", "foo"}, {"new", "baz"}}}}});
+    CHECK(lock.is_error);
+    CHECK(slurp(h.dir, "a.txt") == "foo\n");
+}
+
+TEST_CASE("edit: regex replace with groups, in one file or many", "[tools][edit]") {
+    ToolHarness h;
+    const auto p = put(h.dir, "a.py", "x = get(1)\r\ny = get(22)\r\n");
+    json::object args{
+        {"path", p.string()},
+        {"edits",
+         json::array{json::object{
+             {"old", R"(get\((\d+)\))"}, {"new", "fetch($1, cache=True)"}, {"regex", true}}}}};
+    auto r = h.call(lol::tools::edit_tool(), args);
+    REQUIRE_FALSE(r.is_error);
+    CHECK(slurp(h.dir, "a.py") == "x = fetch(1, cache=True)\r\ny = fetch(22, cache=True)\r\n");
+    args["edits"] = json::array{json::object{{"old", "(a+)+$"}, {"new", "x"}, {"regex", true}}};
+    r = h.call(lol::tools::edit_tool(), args);
+    CHECK(r.is_error); // the backtracking guard of grep applies here too
+    args["edits"] = json::array{json::object{{"old", "nowhere"}, {"new", "x"}, {"regex", true}}};
+    r = h.call(lol::tools::edit_tool(), args);
+    CHECK(r.is_error);
+    CHECK(has(r.content, "no edit matched"));
+}
+
+TEST_CASE("edit: a mistyped path names the near one", "[tools][edit]") {
+    ToolHarness h;
+    put(h.dir, "src/config.cpp", "x\n");
+    const auto r = h.call(lol::tools::edit_tool(), one_edit(h.dir / "src/confg.cpp", "x", "y"));
+    CHECK(r.is_error);
+    CHECK(has(r.content, "does not exist; did you mean " + (h.dir / "src/config.cpp").string()));
+}
+
+TEST_CASE("edit: a match plan too big to hold is refused, nothing written", "[tools][edit]") {
+    ToolHarness h;
+    const std::string xs(2UZ * 1024 * 1024, 'x'); // 2 M one-byte matches
+    put(h.dir, "x.txt", xs);
+    auto r = h.call(lol::tools::edit_tool(),
+                    json::object{{"paths", "x.txt"},
+                                 {"edits", json::array{json::object{{"old", "x"}, {"new", "y"}}}}});
+    CHECK(r.is_error);
+    CHECK(has(r.content, "more than 1000000 matches"));
+    CHECK(has(r.content, "sed -i"));
+    CHECK(slurp(h.dir, "x.txt") == xs);
+    // One expansion far past the budget (a 1 MiB capture, 20,000 times: 20 GiB) is refused at
+    // the first byte past it, neither held nor formatted to the end: formatted to its end it
+    // would take minutes. The bound is wide: a sanitizer leg on a shared runner is slow.
+    put(h.dir, "z.txt", std::string(1024UZ * 1024, 'a'));
+    std::string copies;
+    for (int i = 0; i < 20'000; ++i) {
+        copies += "$1";
+    }
+    const auto started = std::chrono::steady_clock::now();
+    r = h.call(lol::tools::edit_tool(),
+               json::object{
+                   {"paths", "z.txt"},
+                   {"edits",
+                    json::array{json::object{{"old", "(a+)"}, {"new", copies}, {"regex", true}}}}});
+    const auto took = std::chrono::steady_clock::now() - started;
+    INFO(std::chrono::duration_cast<std::chrono::milliseconds>(took).count() << " ms");
+    CHECK(took < std::chrono::seconds(60));
+    CHECK(r.is_error);
+    CHECK(has(r.content, "MiB of replacement text"));
+    CHECK(std::filesystem::file_size(h.dir / "z.txt") == 1024UZ * 1024);
+    // A constant regex replacement is held once, however often it applies.
+    put(h.dir, "y.txt", std::string(10'000, 'x'));
+    r = h.call(
+        lol::tools::edit_tool(),
+        json::object{{"paths", "y.txt"},
+                     {"edits",
+                      json::array{json::object{
+                          {"old", "x"}, {"new", std::string(1024, 'z')}, {"regex", true}}}}});
+    REQUIRE_FALSE(r.is_error);
+    CHECK(std::filesystem::file_size(h.dir / "y.txt") == 10'000UZ * 1024);
+}
+
+TEST_CASE("edit: path and paths are exclusive, one is required", "[tools][edit]") {
+    ToolHarness h;
+    const json::array edits{json::object{{"old", "a"}, {"new", "b"}}};
+    CHECK(h.call(lol::tools::edit_tool(), json::object{{"edits", edits}}).is_error);
+    CHECK(h.call(lol::tools::edit_tool(),
+                 json::object{{"path", "a"}, {"paths", "*"}, {"edits", edits}})
+              .is_error);
+    CHECK(has(h.call(lol::tools::edit_tool(), json::object{{"paths", "*.none"}, {"edits", edits}})
+                  .content,
+              "no files match"));
 }
 
 TEST_CASE("edit: overlapping edits are refused, nothing written", "[tools][edit]") {

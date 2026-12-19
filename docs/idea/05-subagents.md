@@ -4,16 +4,17 @@
 
 ## The `task` tool
 ```json
-{ "role": "worker", "prompt": "…", "why": "…", "files_owned": ["src/net/**"], "model": "glm", "background": false }
+{ "role": "worker", "prompt": "…", "why": "…", "files_owned": ["src/net/**"], "model": "glm", "topic": "auth", "worktree": "pr-2", "background": false }
 ```
-- Runs a full agent loop with the same tools, minus `task` (no nested spawns: depth 1, so the coordinator sees everything and the width cap holds).
+- Runs a full agent loop with the same tools, minus `task`: only main spawns, two levels ([decision 015](../decisions/015-worktree-workers.md)), so the coordinator sees everything and the width holds. A worker that needs more hands asks main by mail.
+- Its system prompt is `prompts/subagent.md`, rendered for its role; the task text is its first message.
 - Returns only its final message. That message **is** the deliverable: file:line findings, what it changed, what it ran, what it couldn't do.
 - `background: true` → returns an id; the coordinator is woken when it finishes. Many in parallel.
-- `files_owned` is enforced: `edit`/`write` outside the set fails with "owned by <agent>, report the collision instead". The one hard guard inside a hive.
+- `files_owned` is enforced: a write outside the set fails with "<path> is owned by <agent>, report the collision instead: send {…}", checked where the bytes land, whatever name the tool was called by. Overlap between claims is decided glob against glob, in memory; a glob of more than 256 `{a,b}` alternatives is refused (split it). The one hard guard inside a hive.
 - Re-task a live agent with a follow-up (`task {id, prompt}`) instead of spawning a second one on the same paths; it keeps its context.
 
 ## Dynamic, not a roster
-No fixed team. The coordinator spawns what the task needs, when it needs it: zero agents for a one-file fix, three explorers then four workers for a sweep, one reviewer at the end. Each agent is named by role + what it holds (`explore:auth`, `worker:src/net`, `review`), shown in the agent panel with its model and tokens, and gone when its report is in. Width cap 6 at once (`--width N`).
+No fixed team. The coordinator spawns what the task needs, when it needs it: zero agents for a one-file fix, three explorers then four workers for a sweep, one reviewer at the end. Each agent is named by role + what it holds (`explore:auth` from `topic`, else from the prompt; `worker:src/net`; `review`), shown in the agent panel with its model and tokens, and gone when its report is in. Width sized to the machine (cores, heavy slots; § Width); `--width N` caps it.
 
 ## Mailbox: messages between agents (and you)
 Every participant (you, main, each subagent) has a mailbox. One tool: `send {to: "main" | "<agent name>" | "all", text}`. Main's `task {id, prompt}` to an agent that still runs is delivered the same way instead of being refused.
@@ -28,16 +29,23 @@ Every role runs on main, or with `LOL_AUTO_STAFF=1` on the model lol picks for i
 
 **`plan`** is for a bigger goal: the smartest model reads the repo and writes the plan, with slices a weaker model can carry out (exact files, steps, checks, traps). It is a subagent, not a switch of main's model: main keeps its prompt cache and its context stays free of the exploring, and it gets the plan as files plus a short report. Several models named for workers ("using kimi and glm") → round-robin across parallel workers.
 
+## Worktree workers
+`task {worktree: "<name>"}` runs a worker on its own branch `lol/<name>` in `.claude/worktrees/<name>`, created or joined as `lol -w` does ([06](06-worktrees-and-queues.md), [decision 015](../decisions/015-worktree-workers.md)). Only when a second branch must be live at the same time: two independent PRs in flight, a stacked PR built while its base is in CI or review, a long build of one branch while another is edited, a throwaway experiment. Not for one PR, disjoint files, exploration or PRs one after another: each worktree costs a build dir and a cold build.
+- That worker owns its PR end to end: build, gate, push, review, land; git is allowed to it inside its worktree only. Its ownership claim lives under its worktree.
+- Its report is the PR's ledger line plus its status line, so main keeps one line per PR.
+- Live worktrees are capped at one per heavy slot, between 2 and 4; past the cap the spawn is refused with the live names.
+- When a PR merges, its base is merged (never rebased) into every worktree stacked on it, and that worker, else main, is told to push.
+
 ## Width
-Default max 6 concurrent; `--width N`. Machine load is the real limit: heavy commands queue ([06](06-worktrees-and-queues.md)), and each worker runs its **own** files' tests only, at concurrency 1. The repo-wide gate runs once, by the coordinator, at the end.
+By machine: `clamp(cores / 2 + 2 × heavy slots, 6, 32)` at once; `--width N` caps it. Machine load is the real limit: heavy commands queue ([06](06-worktrees-and-queues.md)), and each worker runs its **own** files' tests only, at concurrency 1. The repo-wide gate runs once, by the coordinator, at the end.
 
 ## Rules lol puts in every brief (from the hive doctrine)
 1. Why: what the answer feeds, and the slice's own done-criteria (its share of the whole ask).
 2. Exclusive file set + who else is live on which paths.
 3. Findings as `file:line` + defect + concrete failure scenario.
 4. Permission to drop findings the code contradicts.
-5. No git (no add/commit/branch/stash/push): the coordinator owns git.
-6. No worktrees, no copies of the repo.
+5. No git (no add/commit/branch/stash/push): the coordinator owns git. A worktree worker is the exception, inside its own worktree.
+6. No worktrees of its own making, no copies of the repo.
 7. Own tests only, concurrency 1; no "affected" commands that diff the whole tree.
 8. Stop and report a collision; never edit across the line.
 9. Final message is the report, in a fixed shape (status · findings · changed · ran · assumed · not done · collisions); never end on "waiting".

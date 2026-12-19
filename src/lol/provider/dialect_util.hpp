@@ -100,6 +100,20 @@ json_post(std::string url, const boost::json::value& body, std::vector<net::Head
     return false;
 }
 
+// OpenRouter's `provider` object, in any format: the routing passed through, and
+// require_parameters so it routes only to upstreams that honour tools and every parameter sent
+// (contracts § 2).
+inline void add_routing(boost::json::object& body, const Endpoint& endpoint) {
+    if (!endpoint.quirks.require_parameters && endpoint.openrouter_routing.empty()) {
+        return;
+    }
+    boost::json::object routing = endpoint.openrouter_routing;
+    if (endpoint.quirks.require_parameters) {
+        routing["require_parameters"] = true;
+    }
+    body["provider"] = std::move(routing);
+}
+
 // Request::deny_data_collection, for the one gateway that takes it, in any format.
 inline void
 add_data_policy(boost::json::object& body, const Endpoint& endpoint, const Request& request) {
@@ -113,24 +127,40 @@ add_data_policy(boost::json::object& body, const Endpoint& endpoint, const Reque
     routing.as_object()["data_collection"] = "deny";
 }
 
-// Maps an HTTP-ish error name a stream reports mid-body onto a status the router understands.
+// Maps the error type or code a stream reports mid-body onto the status the router decides by.
+// Only a server that is busy or broken stays 5xx (retried, then failed over); a type nobody
+// listed is the request's fault, a 400 returned at once with the provider's own message.
 [[nodiscard]] inline int status_for_error_type(std::string_view type) {
-    if (type.find("rate_limit") != std::string_view::npos) {
-        return 429;
+    struct Kind {
+        std::string_view word;
+        int status;
+    };
+
+    // First match wins: "insufficient_quota" is about money, not a rate limit.
+    static constexpr std::array<Kind, 16> kKinds{{
+        {.word = "overloaded", .status = 529},
+        {.word = "billing", .status = 402},
+        {.word = "credit", .status = 402},
+        {.word = "insufficient_quota", .status = 402},
+        {.word = "rate_limit", .status = 429},
+        {.word = "too_large", .status = 413},
+        {.word = "context_length", .status = 413},
+        {.word = "not_found", .status = 404},
+        {.word = "authentication", .status = 401},
+        {.word = "invalid_api_key", .status = 401},
+        {.word = "permission", .status = 403},
+        {.word = "timeout", .status = 504},
+        {.word = "unavailable", .status = 503},
+        {.word = "api_error", .status = 500},
+        {.word = "server_error", .status = 500},
+        {.word = "internal", .status = 500},
+    }};
+    for (const auto& kind : kKinds) {
+        if (type.find(kind.word) != std::string_view::npos) {
+            return kind.status;
+        }
     }
-    if (type.find("overloaded") != std::string_view::npos) {
-        return 529;
-    }
-    if (type.find("invalid_request") != std::string_view::npos) {
-        return 400;
-    }
-    if (type.find("authentication") != std::string_view::npos) {
-        return 401;
-    }
-    if (type.find("permission") != std::string_view::npos) {
-        return 403;
-    }
-    return 500;
+    return 400;
 }
 
 } // namespace lol::provider::detail

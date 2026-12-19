@@ -6,7 +6,7 @@ Goal:
 Done-when list:
 {{done_when}}
 
-Evidence from the run (final message, what was said before, every tool call with what came back, background work, what changed, what the user had uncommitted before, PR states, status.yml):
+Evidence from the run (final message, what was said before, every tool call with what came back, the calls that proved items earlier, background work, what changed and its size, what the user had uncommitted before, the run's PRs and their states, status.yml):
 {{evidence}}
 
 First see what the goal asks for:
@@ -24,9 +24,14 @@ Rules:
 - An item the run explicitly deferred with a concrete reason outside the agent's power (spending money, a missing credential it searched for) counts as resolved-deferred. "Later", "a follow-up PR" or "out of time" is not such a reason.
 - A question to the user in the final message is not a valid stop: it is a gap ("decide it yourself").
 - Judge whether the goal is met, not whether the tree is tidy. A change outside the goal is no gap. Nor is the form of the final message: a missing heading never sends finished work back. Work left undone is a gap, whether the message admits it or not. What was uncommitted before the request is the user's: unless the goal itself asks for that, never ask for it, or for any change the evidence does not show this run made, to be reverted, restored, cleaned up or deleted, because the agent obeys and the user's only copy is gone.
+- A call listed under "Proved earlier" happened, even when the list above no longer shows it: the list shows the newest calls of a long run. It still proves its item unless it is marked stale and the item depends on files edited since.
+- A big change is shown by its size, its biggest files and the rest by directory, not file by file. Judge it by the checks that ran on it, not by how much of it you can see.
+- The run's PRs are listed as its own tools reported them (gate and exit, CI, review rounds, reviews by head) and with their live states. A PR item is met by its state there (merged, at least one check passed and none pending or failing; skipped checks ran nothing, and `checks: none` is no green), not by the final message.
+- A PR is done when it is merged, its checks were green on its last head, and every review thread on it was answered and resolved; a review summary or a comment outside a thread has nothing to resolve and needs only an answer. A gate marked `(stale: ran on …)` proves an older head, not the current one. A review is information, not a requirement: never ask for one that does not exist.
 - Be strict and brief.
 
 Answer with JSON only:
-{"verdict": "met" | "not_met", "gaps": ["<what is missing, as an instruction to the agent>", ...], "progress": true | false, "wait": true | false}
+{"verdict": "met" | "not_met", "gaps": ["<what is missing, as an instruction to the agent>", ...], "progress": true | false, "wait": true | false, "proved": [{"item": <number of the done-when item, from 1>, "call": <the #n of the call that proves it>}, ...]}
+`proved` = each done-when item that a call in the list proves now, with that call's `#n`: lol keeps it for the rest of the run, so in a long run the proof never scrolls away. Leave out what is not proven; name each item once.
 `progress` = whether this turn produced new evidence (a diff, a commit, a passing check, a PR state change) compared with the previous judgement.
 `wait` = only with `not_met`: all that is missing is the result of something under "In the background" that still runs and ends by itself (a test run, a build). lol then waits for it, and the agent goes on with what it brings. A final message that already claims that result is wrong: wait. A server or a watcher never ends: when nothing more is needed from it, the goal is `met` while it runs, also when the user asked to leave it running. lol tells the user itself what becomes of it.

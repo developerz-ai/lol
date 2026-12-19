@@ -77,8 +77,23 @@ inline bool ledger_has(std::string_view prompt, std::string_view entry) {
     if (from == std::string_view::npos) {
         return false;
     }
-    const auto section = prompt.substr(from, end + 1 - from); // keeps the last entry's newline
-    return section.find(std::format("\n- {}\n", entry)) != std::string_view::npos;
+    auto section = prompt.substr(from, end + 1 - from); // keeps the last entry's newline
+    // A row is `- #<n> <entry>`: the call's number is no part of what it says.
+    while (!section.empty()) {
+        auto row = section.substr(0, section.find('\n'));
+        section.remove_prefix(std::min(section.size(), row.size() + 1));
+        if (!row.starts_with("- ")) {
+            continue;
+        }
+        row.remove_prefix(2);
+        if (row.starts_with('#')) {
+            row.remove_prefix(std::min(row.size(), row.find(' ') + 1));
+        }
+        if (row == entry) {
+            return true;
+        }
+    }
+    return false;
 }
 
 // `git status --porcelain -z` output: each field NUL-terminated.
@@ -121,6 +136,9 @@ struct Recorded {
     std::vector<Message> messages;
     std::vector<std::string> tools;
     bool wait_out_outages = true;
+    std::string cache_key{};
+    std::string agent{};
+    std::int64_t max_tokens = 0;
 };
 
 // The text the model was just told: the last message's text and tool results.
@@ -213,7 +231,10 @@ public:
                          .system = req.system,
                          .messages = {req.messages.begin(), req.messages.end()},
                          .tools = {},
-                         .wait_out_outages = req.wait_out_outages};
+                         .wait_out_outages = req.wait_out_outages,
+                         .cache_key = req.cache_key,
+                         .agent = req.agent,
+                         .max_tokens = req.max_tokens};
             for (const auto& t : req.tools) {
                 rec.tools.push_back(t.name);
             }
@@ -277,6 +298,27 @@ public:
 
     std::shared_ptr<tools::Reminders> news{}; // what background work reports, when a test has any
 
+    // `from` runs as `to`, as the executor's name repair does (`Edit`, `str_replace` → `edit`).
+    void alias(std::string from, std::string to) { aliases_[std::move(from)] = std::move(to); }
+
+    std::function<void(std::string_view)> on_step{}; // begin_step, when a test watches it
+    std::atomic<std::int64_t> last_window{0};        // the window the last call came with
+
+    asio::awaitable<void> begin_step(std::string_view agent) override {
+        if (on_step) {
+            on_step(agent);
+        }
+        co_return;
+    }
+
+    std::vector<std::filesystem::path> forgotten{}; // forget_reads, in order
+
+    void forget_reads(std::string_view /*agent*/,
+                      std::span<const std::filesystem::path> paths) override {
+        std::scoped_lock lock(mu_);
+        forgotten.insert(forgotten.end(), paths.begin(), paths.end());
+    }
+
     std::shared_ptr<tools::Reminders> reminders(std::string_view /*agent*/) override {
         return news;
     }
@@ -297,7 +339,10 @@ public:
 
     asio::awaitable<CallOutcome> call(const provider::ToolCall& c,
                                       const CallContext& ctx) override {
-        auto it = tools_.find(c.name);
+        last_window = ctx.window;
+        const auto alias = aliases_.find(c.name);
+        const std::string ran = alias == aliases_.end() ? c.name : alias->second;
+        auto it = tools_.find(ran);
         if (it == tools_.end()) {
             co_return CallOutcome{provider::ToolResult{c.id, "unknown tool " + c.name, true}, true};
         }
@@ -321,7 +366,7 @@ public:
         }
         auto r = it->second.handler(c, ctx);
         --in_flight_;
-        co_return CallOutcome{std::move(r)};
+        co_return CallOutcome{.result = std::move(r), .tool = ran};
     }
 
     void begin_turn(std::string_view agent) override {
@@ -350,6 +395,7 @@ private:
     };
 
     std::map<std::string, Entry, std::less<>> tools_;
+    std::map<std::string, std::string, std::less<>> aliases_;
     std::atomic<int> in_flight_{0};
     std::atomic<int> max_in_flight_{0};
     std::map<std::string, int, std::less<>> turns_; // per agent, as the app's toolbox keeps it

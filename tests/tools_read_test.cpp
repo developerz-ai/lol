@@ -5,11 +5,14 @@
 #include <boost/json.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <cstdlib>
+#include <format>
 #include <fstream>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 
 using lol::test::must;
 using lol::test::ToolHarness;
@@ -110,17 +113,155 @@ TEST_CASE("read: big files page by bytes under the result cap", "[tools][read]")
     CHECK(has(r.content, "continue with offset="));
 }
 
-TEST_CASE("read: a file past the load budget names the tools that slice it", "[tools][read]") {
+TEST_CASE("read: a file of any size is paged, never refused for its size", "[tools][read]") {
     ToolHarness h;
     const auto p = h.dir / "huge.log";
     {
-        std::ofstream(p).put('x');
+        // Text past the binary sniff, then a sparse hole: no disk used.
+        std::ofstream(p) << "first line\n" << std::string(10'000, 'a') << "\n";
     }
-    std::filesystem::resize_file(p, 600UZ * 1024 * 1024); // sparse: no disk used
-    const auto r = h.call(lol::tools::read_tool(), {{"path", "huge.log"}});
-    CHECK(r.is_error);
-    CHECK(r.content.find("read loads at most") != std::string::npos);
-    CHECK(r.content.find("sed -n") != std::string::npos);
+    std::filesystem::resize_file(p, 600UZ * 1024 * 1024);
+    const auto r = h.call(lol::tools::read_tool(), {{"path", "huge.log"}, {"limit", 1}});
+    CHECK_FALSE(r.is_error);
+    CHECK(r.content == "1: first line\n… more lines follow; continue with offset=2");
+}
+
+TEST_CASE("read: a mapped file pages exactly as a loaded one", "[tools][read]") {
+    ToolHarness h;
+    std::string text = "\xEF\xBB\xBF"
+                       "bom line\r\n";
+    for (int i = 0; i < 30'000; ++i) {
+        text +=
+            std::format("line {} {}\r\n", i, std::string(static_cast<std::size_t>(i % 50), 'z'));
+    }
+    text += std::string(5000, 'L') + "\n" + "last";
+    REQUIRE(text.size() > lol::tools::kMapAboveBytes);
+    put(h.dir, "big.txt", text);
+    put(h.dir, "small.txt", text.substr(0, 400'000) + "\n" + std::string(5000, 'L') + "\nlast");
+    // The same lines through both paths: the first page, a middle page and the long line.
+    for (const auto& [offset, limit] :
+         std::vector<std::pair<int, int>>{{1, 50}, {1025, 7}, {2048, 3}}) {
+        const auto mapped = read(h, "big.txt", offset, limit);
+        const auto loaded = read(h, "small.txt", offset, limit);
+        CHECK(mapped.content == loaded.content);
+    }
+    const auto tail = read(h, "big.txt", 30'002, 5);
+    CHECK(has(tail.content, "30002: LLLL"));
+    CHECK(has(tail.content, "[line cut at 2000 of 5000 chars]"));
+    CHECK(has(tail.content, "30003: last"));
+}
+
+TEST_CASE("read: pages up to what is left of the step instead of spilling", "[tools][read]") {
+    ToolHarness h;
+    std::string text;
+    for (int i = 0; i < 2000; ++i) {
+        text += std::string(100, 'y') + "\n";
+    }
+    const auto p = put(h.dir, "big.txt", text);
+    lol::tools::StepBudget step(20UZ * 1024);
+    auto ctx = h.ctx();
+    ctx.step = &step;
+    const auto r = lol::test::run(h.io, lol::tools::read_tool().run({{"path", "big.txt"}}, ctx));
+    CHECK(r.content.size() < 18UZ * 1024);
+    CHECK(has(r.content, "continue with offset="));
+    CHECK(h.agent.files.seen(p));
+    // A spilled page is no read: whoever spills it (executor, loop) forgets these paths.
+    CHECK(r.forget_on_spill == std::vector<std::filesystem::path>{p});
+    // Nothing useful left of the step: say so, record nothing.
+    const auto q = put(h.dir, "other.txt", text);
+    lol::tools::StepBudget spent(1024);
+    ctx.step = &spent;
+    const boost::json::object other{{"path", "other.txt"}};
+    const auto none = lol::test::run(h.io, lol::tools::read_tool().run(other, ctx));
+    CHECK(has(none.content, "output budget is spent"));
+    CHECK_FALSE(h.agent.files.seen(q));
+}
+
+TEST_CASE("read: the page grows with the model's window", "[tools][read]") {
+    ToolHarness h;
+    std::string text;
+    for (int i = 0; i < 5000; ++i) {
+        text += std::string(100, 'y') + "\n";
+    }
+    put(h.dir, "big.txt", text);
+    auto ctx = h.ctx();
+    ctx.context_window = 1'000'000;
+    const auto wide = lol::test::run(h.io, lol::tools::read_tool().run({{"path", "big.txt"}}, ctx));
+    const auto narrow = read(h, "big.txt");
+    CHECK(narrow.content.size() < 50UZ * 1024);
+    CHECK(wide.content.size() > 150UZ * 1024);
+    CHECK(has(wide.content, "continue with offset=2001")); // the line limit still holds
+}
+
+TEST_CASE("read: diff takes the path literally and leaves only whole snapshots", "[tools][read]") {
+    ToolHarness h;
+    const auto git = [&](const std::string& args) {
+        const auto command =
+            std::format("cd '{}' && git {} >/dev/null 2>&1", h.dir.path().string(), args);
+        REQUIRE(std::system(command.c_str()) == 0); // NOLINT(concurrency-mt-unsafe)
+    };
+    git("init -q -b main");
+    git("-c user.email=t@t -c user.name=t commit -q --allow-empty -m base");
+    put(h.dir, "[id].tsx", "bracket\n");
+    put(h.dir, "i.tsx", "plain\n"); // what `[id].tsx` matches as a glob pathspec
+    git("add -A");
+    git("-c user.email=t@t -c user.name=t commit -q -m change");
+    h.repo_root = h.dir.path();
+    const auto hunks =
+        h.call(lol::tools::read_tool(), {{"diff", "HEAD~1..HEAD"}, {"path", "[id].tsx"}});
+    REQUIRE_FALSE(hunks.is_error);
+    CHECK(has(hunks.content, "+bracket"));
+    CHECK_FALSE(has(hunks.content, "+plain"));
+    for (const auto& e : std::filesystem::directory_iterator(h.dir / "tmp/lol/diff")) {
+        CHECK(e.path().extension() == ".diff"); // no half-written temp file left
+        // a patch may hold private lines: readable by its owner alone, whatever the umask
+        CHECK((e.status().permissions() & std::filesystem::perms::all) ==
+              (std::filesystem::perms::owner_read | std::filesystem::perms::owner_write));
+    }
+}
+
+TEST_CASE("read: diff lists a range's files by churn, then pages one file's hunks",
+          "[tools][read]") {
+    ToolHarness h;
+    const auto git = [&](const std::string& args) {
+        const auto command =
+            std::format("cd '{}' && git {} >/dev/null 2>&1", h.dir.path().string(), args);
+        REQUIRE(std::system(command.c_str()) == 0); // NOLINT(concurrency-mt-unsafe)
+    };
+    git("init -q -b main");
+    git("-c user.email=t@t -c user.name=t commit -q --allow-empty -m base");
+    put(h.dir, "small.txt", "one\n");
+    std::string many;
+    for (int i = 0; i < 300; ++i) {
+        many += std::format("line {}\n", i);
+    }
+    put(h.dir, "big.txt", many);
+    git("add -A");
+    git("-c user.email=t@t -c user.name=t commit -q -m change");
+    h.repo_root = h.dir.path();
+    const auto list = h.call(lol::tools::read_tool(), {{"diff", "HEAD~1..HEAD"}});
+    REQUIRE_FALSE(list.is_error);
+    CHECK(has(list.content, "diff HEAD~1..HEAD: 2 files, +301 −0, by churn"));
+    CHECK(has(list.content, "1: +300 −0 big.txt\n2: +1 −0 small.txt"));
+    CHECK(has(list.content, R"([a file's hunks: read {diff: "HEAD~1..HEAD", path: "big.txt"}])"));
+    const auto hunks = h.call(lol::tools::read_tool(),
+                              {{"diff", "HEAD~1..HEAD"}, {"path", "big.txt"}, {"limit", 10}});
+    REQUIRE_FALSE(hunks.is_error);
+    CHECK(has(hunks.content, "diff HEAD~1..HEAD -- "));
+    CHECK(has(hunks.content, "+line 0"));
+    CHECK(has(
+        hunks.content,
+        R"(continue with offset=11: read {diff: "HEAD~1..HEAD", path: "big.txt", offset: 11})"));
+    // git's own complaint is the error, for the list and for one file's hunks.
+    const auto no_list = h.call(lol::tools::read_tool(), {{"diff", "nosuchref..HEAD"}});
+    CHECK(no_list.is_error);
+    CHECK(has(no_list.content, "nosuchref"));
+    const auto no_hunks =
+        h.call(lol::tools::read_tool(), {{"diff", "nosuchref..HEAD"}, {"path", "big.txt"}});
+    CHECK(no_hunks.is_error);
+    CHECK(has(no_hunks.content, "nosuchref"));
+    const auto bad = h.call(lol::tools::read_tool(), {{"diff", "--output=/tmp/x"}});
+    CHECK(bad.is_error);
 }
 
 TEST_CASE("read: directory listing is capped", "[tools][read]") {

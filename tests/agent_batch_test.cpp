@@ -47,7 +47,7 @@ struct Rig {
 
     Rig() { offer_batch(tools); }
 
-    Services services(Toolbox* toolbox = nullptr, Ownership* ownership = nullptr) {
+    Services services(Toolbox* toolbox = nullptr) {
         return Services{provider,
                         toolbox != nullptr ? *toolbox : tools,
                         observer,
@@ -56,7 +56,6 @@ struct Rig {
                         nullptr,
                         &commands,
                         nullptr,
-                        ownership,
                         nullptr};
     }
 
@@ -69,16 +68,18 @@ struct Rig {
     }
 
     // Runs one request with the scripted replies; the agent's history after it.
-    std::vector<Message> run(Toolbox* toolbox = nullptr, Ownership* ownership = nullptr) {
+    std::vector<Message> run(Toolbox* toolbox = nullptr) {
         std::vector<Message> history;
         run_async([&](auto ex) {
-            return [](auto ex2, Rig& r, Toolbox* t, Ownership* o, std::vector<Message>& h)
-                       -> asio::awaitable<TurnEnd> {
-                Agent agent(ex2, spec(), r.services(t, o));
+            return [](auto ex2,
+                      Rig& r,
+                      Toolbox* t,
+                      std::vector<Message>& h) -> asio::awaitable<TurnEnd> {
+                Agent agent(ex2, spec(), r.services(t));
                 auto e = co_await agent.run("go");
                 h = agent.history();
                 co_return e;
-            }(ex, *this, toolbox, ownership, history);
+            }(ex, *this, toolbox, history);
         });
         return history;
     }
@@ -92,6 +93,21 @@ std::vector<const lol::provider::ToolResult*> results_of(const Message& m) {
         }
     }
     return out;
+}
+
+// An edit that checks the claim as the real tool's may_write does: ownership is the tool's.
+void add_owned_edit(FakeTools& tools,
+                    Ownership& own,
+                    const std::filesystem::path& root,
+                    int& edits) {
+    tools.add("edit", [&own, root, &edits](const auto& c, const auto& ctx) {
+        const auto path = std::string(c.args.at("path").as_string());
+        if (auto ok = own.check_write(std::string(ctx.agent), root / path); !ok) {
+            return lol::provider::ToolResult{c.id, ok.error(), true};
+        }
+        ++edits;
+        return lol::agent::test::ok(c, "ok");
+    });
 }
 
 void add_reads(FakeTools& tools) {
@@ -220,6 +236,26 @@ TEST_CASE("batch: a failed edit skips the batch's later calls, and nothing outsi
     CHECK(res[1]->call_id == "r9");
 }
 
+TEST_CASE("batch: a failed edit under a name the executor repairs stops the batch too",
+          "[agent][loop]") {
+    Rig rig;
+    add_reads(rig.tools);
+    rig.tools.add("edit", [](const auto& c, const auto&) {
+        return lol::provider::ToolResult{c.id, "no match for old text in a.txt", true};
+    });
+    rig.tools.alias("str_replace", "edit");
+    rig.provider.push(calls({batch(
+        "b1",
+        {inner("str_replace", {{"path", "a.txt"}}), inner("bash", {{"command", "make test"}})})}));
+    rig.provider.push(say("done"));
+    const auto history = rig.run();
+
+    REQUIRE(rig.tools.log().size() == 1); // the bash after it never ran
+    const auto res = results_of(history[2]);
+    REQUIRE(res.size() == 1);
+    CHECK(res[0]->content.contains("[2 bash · skipped]\nskipped: call 1 of this batch failed"));
+}
+
 TEST_CASE("batch: a command that fails does not stop the batch", "[agent][loop]") {
     Rig rig;
     rig.tools.add("bash", [](const auto& c, const auto&) {
@@ -236,25 +272,22 @@ TEST_CASE("batch: a command that fails does not stop the batch", "[agent][loop]"
     CHECK(res[0]->is_error); // every call in it failed
 }
 
-TEST_CASE("batch: a guard refuses a call inside a batch as it refuses it alone", "[agent][loop]") {
+TEST_CASE("batch: a refused edit inside a batch is refused as it is alone", "[agent][loop]") {
     Rig rig;
     Ownership own(rig.dir.path());
     REQUIRE(own.claim("worker:src/net", {"src/net/**"}));
     int edits = 0;
-    rig.tools.add("edit", [&](const auto& c, const auto&) {
-        ++edits;
-        return ok(c, "ok");
-    });
+    add_owned_edit(rig.tools, own, rig.dir.path(), edits);
     rig.provider.push(calls({batch("b1", {inner("edit", {{"path", "src/net/a.cpp"}})})}));
     rig.provider.push(say("done"));
-    const auto history = rig.run(nullptr, &own);
+    const auto history = rig.run();
 
     CHECK(edits == 0);
     const auto res = results_of(history[2]);
     REQUIRE(res.size() == 1);
-    CHECK(res[0]->content ==
-          "[1 edit · error]\nsrc/net/a.cpp is owned by worker:src/net, report the collision "
-          "instead");
+    CHECK(res[0]->content.starts_with(
+        "[1 edit · error]\nsrc/net/a.cpp is owned by worker:src/net, report the collision "
+        "instead"));
 }
 
 TEST_CASE("batch: a tool the agent lacks is refused inside a batch too", "[agent][loop]") {
@@ -312,10 +345,7 @@ TEST_CASE("batch: arguments sent as a JSON string reach the guards as arguments"
     Ownership own(rig.dir.path());
     REQUIRE(own.claim("worker:src/net", {"src/net/**"}));
     int edits = 0;
-    rig.tools.add("edit", [&](const auto& c, const auto&) {
-        ++edits;
-        return ok(c, "ok");
-    });
+    add_owned_edit(rig.tools, own, rig.dir.path(), edits);
     json::array reads;
     for (int i = 0; i < 9; ++i) { // nine different reads are no loop
         reads.push_back(
@@ -325,9 +355,9 @@ TEST_CASE("batch: arguments sent as a JSON string reach the guards as arguments"
     rig.provider.push(calls(
         {batch("b2", {json::object{{"tool", "edit"}, {"args", R"({"path":"src/net/a.cpp"})"}}})}));
     rig.provider.push(say("done"));
-    const auto history = rig.run(nullptr, &own);
+    const auto history = rig.run();
 
-    CHECK(rig.tools.log().size() == 9);
+    CHECK(rig.tools.log().size() == 10); // nine reads, and the edit that refused
     CHECK(edits == 0);
     REQUIRE(history.size() == 6);
     const auto first = results_of(history[2]);

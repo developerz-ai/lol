@@ -47,6 +47,15 @@ constexpr std::string_view kPrSchema = R"json({
             "type": "boolean",
             "description": "threads: include resolved"
         },
+        "path": {
+            "type": "string"
+        },
+        "offset": {
+            "type": "integer"
+        },
+        "limit": {
+            "type": "integer"
+        },
         "run": {
             "type": "integer",
             "description": "logs: a workflow run instead of the PR"
@@ -67,7 +76,7 @@ constexpr std::string_view kPrWriteSchema = R"json({
         },
         "pr": {
             "type": "integer",
-            "description": "merge: default the current branch's PR"
+            "description": "default: the current branch's PR"
         },
         "title": {
             "type": "string"
@@ -91,24 +100,21 @@ constexpr std::string_view kPrWriteSchema = R"json({
                         "type": "string"
                     },
                     "body": {
-                        "type": "string"
+                        "type": "string",
+                        "description": "omit: resolve only"
                     },
                     "resolve": {
                         "type": "boolean",
                         "description": "default true"
                     }
                 },
-                "required": ["thread_id", "body"]
+                "required": ["thread_id"]
             }
         },
         "method": {
             "type": "string",
             "enum": ["squash", "merge", "rebase"],
             "description": "default squash"
-        },
-        "reviewed": {
-            "type": "string",
-            "description": "merge, verdict unreviewed: full sha of the head lol reviewed itself"
         }
     },
     "required": ["action"]

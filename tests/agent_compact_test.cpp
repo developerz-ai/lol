@@ -6,6 +6,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
+#include <catch2/generators/catch_generators_range.hpp>
 
 #include <algorithm>
 #include <optional>
@@ -38,6 +39,16 @@ std::vector<Message> rounds(int n, const std::string& body) {
     return h;
 }
 
+// A ledger entry as `pr` reports it; the rest of its fields unset.
+PrEntry entry(int number, std::string state, std::string base = {}, std::string head = {}) {
+    PrEntry e;
+    e.number = number;
+    e.state = std::move(state);
+    e.base = std::move(base);
+    e.head_sha = std::move(head);
+    return e;
+}
+
 } // namespace
 
 TEST_CASE("autocompact: bad arguments are rejected", "[agent][compact]") {
@@ -51,12 +62,15 @@ TEST_CASE("autocompact: bad arguments are rejected", "[agent][compact]") {
     CHECK(CompactPolicy::parse("auto")->str() == "auto");
 }
 
-TEST_CASE("threshold: 1M window at 70 %, 200k only at the limit, override, off",
+TEST_CASE("threshold: over 500k at 60 %, up to 500k only when full, override, off",
           "[agent][compact]") {
     CompactPolicy automatic;
-    CHECK(compact_threshold(automatic, 1'000'000, 32'000) == 700'000);
+    CHECK(compact_threshold(automatic, 1'000'000, 32'000) == 600'000);
     CHECK(compact_threshold(automatic, 200'000, 32'000) == 200'000 - 32'000 - 10'000);
-    CHECK(compact_threshold(automatic, 800'000, 32'000) == 800'000 - 32'000 - 40'000);
+    CHECK(compact_threshold(automatic, 800'000, 32'000) == 480'000);
+    // The boundary: 500k is still "when full", one token more is a big window.
+    CHECK(compact_threshold(automatic, kBigWindow, 32'000) == 500'000 - 32'000 - 25'000);
+    CHECK(compact_threshold(automatic, kBigWindow + 1, 32'000) == 300'000);
     auto half = *CompactPolicy::parse("50%");
     CHECK(compact_threshold(half, 1'000'000, 32'000) == 500'000);
     CHECK(compact_threshold(half, 200'000, 32'000) == 100'000);
@@ -174,13 +188,20 @@ TEST_CASE("summary: compact prompt last, summary + pins + verbatim tail", "[agen
     CHECK(text_of(h[4]) == "Continue from the summary."); // a request never ends on the assistant
 }
 
-TEST_CASE("summary: input past the compact model's budget sends the newest part that fits",
+TEST_CASE("summary: history at 3x the compact input is summarised in parts, then merged",
           "[agent][compact]") {
     FakeProvider p;
-    p.push(say("summary"));
-    auto h = rounds(40, std::string(4000, 'w')); // ~40k tokens
-    h.back().usage = {};
-    h[h.size() - 2].usage = {40'000, 10, 0, 0};
+    int part = 0;
+    p.respond([&](const lol::provider::Request& req) -> FakeProvider::Reply {
+        const auto last = last_text(req);
+        if (last.contains("Merge the parts' summaries")) {
+            return say("## Goal\nmerged");
+        }
+        return say(std::format("summary of part {}", ++part));
+    });
+    auto h = rounds(48, std::string(2000, 'w')); // ~24k tokens against an 8k input
+    h.insert(h.begin(), user_message("Summary of the session so far (compacted):\n\nDECISION-0"));
+    h.erase(h.begin() + 1); // the old summary is message 0, as after an earlier compaction
     auto r = run_co(
         [](FakeProvider& model,
            std::vector<Message>& history) -> asio::awaitable<std::expected<void, Failure>> {
@@ -190,17 +211,122 @@ TEST_CASE("summary: input past the compact model's budget sends the newest part 
         p,
         h);
     REQUIRE(r);
-    auto req = p.requests().at(0);
-    std::size_t bytes = 0;
-    for (const auto& m : req.messages) {
-        bytes += wire_bytes(m);
+    const auto reqs = p.requests();
+    REQUIRE(reqs.size() >= 4); // three parts at least, and the merge
+    for (const auto& req : reqs) {
+        std::size_t bytes = 0;
+        for (const auto& m : req.messages) {
+            bytes += wire_bytes(m);
+        }
+        CHECK(bytes / 4 <= 8'000);
+        CHECK(req.messages.front().role == Role::user);
     }
-    CHECK(bytes / 4 <= 8'000 + 100);
-    CHECK(text_of(req.messages.front()).find("earlier messages are left out") != std::string::npos);
-    CHECK(text_of(req.messages.back()).find("SUMMARISE") != std::string::npos);
-    for (const auto& m : h) {
-        CHECK(m.usage == lol::provider::Usage{}); // kept tail: stale readings dropped
+    CHECK(all_text(reqs.front().messages).contains("DECISION-0")); // the old summary is in part 1
+    CHECK(last_text(reqs.front()).contains("This is part 1 of"));
+    const auto merge = all_text(reqs.back().messages);
+    for (int i = 1; i <= part; ++i) {
+        CHECK(merge.contains(std::format("summary of part {}", i)));
     }
+    CHECK(text_of(h.front()).starts_with(
+        "Summary of the session so far (compacted):\n\n## Goal\nmerged"));
+}
+
+TEST_CASE("summary: a part that fills its share keeps every exchange once its header is added",
+          "[agent][compact]") {
+    // Bodies of many sizes: some pack a part to its last token, where the part's header and
+    // prompt used to push it over and drop an exchange that fit when the parts were planned.
+    const auto body = GENERATE(range(1800, 2200, 9));
+    FakeProvider p;
+    p.respond([&](const lol::provider::Request& req) -> FakeProvider::Reply {
+        if (last_text(req).contains("Merge the parts' summaries")) {
+            return say("## Goal\nmerged");
+        }
+        return say("part");
+    });
+    std::vector<Message> h{user_message("start")};
+    for (int i = 0; i < 40; ++i) { // each output marked, to find it again
+        auto id = std::format("c{}", i);
+        h.push_back(calls({call(id, "bash", {{"command", "step"}})}));
+        h.push_back(tool_turn(
+            id, std::format("R{:02}:{}", i, std::string(static_cast<std::size_t>(body), 'w'))));
+    }
+    auto r = run_co(
+        [](FakeProvider& model,
+           std::vector<Message>& history) -> asio::awaitable<std::expected<void, Failure>> {
+            Compactor c(model, "cheap", "SUMMARISE", 8'000);
+            co_return co_await c.summarise(history, "sys", Pins{});
+        },
+        p,
+        h);
+    REQUIRE(r);
+    std::string seen;
+    for (const auto& req : p.requests()) {
+        const auto text = all_text(req.messages);
+        INFO("body " << body);
+        CHECK_FALSE(text.contains("left out: they do not fit"));
+        seen += text;
+    }
+    for (int i = 0; i < 40; ++i) {
+        INFO("body " << body << ", step " << i);
+        CHECK(seen.contains(std::format("R{:02}:", i)));
+    }
+}
+
+TEST_CASE("summary: a summary cut at its limit is asked again once, shorter", "[agent][compact]") {
+    FakeProvider p;
+    auto cut = say("## Goal\nhalf");
+    cut.stop = lol::provider::StopReason::max_tokens;
+    p.push(cut);
+    p.push(say("## Goal\nshort"));
+    auto h = rounds(3, "z");
+    auto r = run_co(
+        [](FakeProvider& model,
+           std::vector<Message>& history) -> asio::awaitable<std::expected<void, Failure>> {
+            Compactor c(model, "cheap", "SUMMARISE", 0);
+            co_return co_await c.summarise(history, "sys", Pins{});
+        },
+        p,
+        h);
+    REQUIRE(r);
+    const auto reqs = p.requests();
+    REQUIRE(reqs.size() == 2);
+    CHECK_FALSE(last_text(reqs[0]).contains("cut at the output limit"));
+    CHECK(last_text(reqs[1]).contains(
+        std::format("each section at most {} lines", kConciseSectionLines)));
+    CHECK(last_text(reqs[1]).contains("status.yml"));
+    CHECK(text_of(h.front()).contains("## Goal\nshort"));
+}
+
+TEST_CASE("summary: past the input, message 0 (the summary before) is never trimmed",
+          "[agent][compact]") {
+    FakeProvider p;
+    p.respond([](const auto&) { return FakeProvider::Reply(say("summary")); }); // per part
+    // One exchange too big to split: message 0 still goes, the middle is what is left out.
+    std::vector<Message> h{
+        user_message("Summary of the session so far (compacted):\n\nDECISION-7")};
+    h.push_back(say("ok"));
+    h.push_back(user_message(std::string(100'000, 'm')));
+    auto r = run_co(
+        [](FakeProvider& model,
+           std::vector<Message>& history) -> asio::awaitable<std::expected<void, Failure>> {
+            Compactor c(model, "cheap", "SUMMARISE", 4'000);
+            co_return co_await c.summarise(history, "sys", Pins{});
+        },
+        p,
+        h);
+    REQUIRE(r);
+    const auto reqs = p.requests();
+    REQUIRE_FALSE(reqs.empty());
+    bool kept = false;
+    for (const auto& req : reqs) {
+        kept = kept || all_text(req.messages).contains("DECISION-7");
+        std::size_t bytes = 0;
+        for (const auto& m : req.messages) {
+            bytes += wire_bytes(m);
+        }
+        CHECK(bytes / 4 <= 4'000);
+    }
+    CHECK(kept);
 }
 
 TEST_CASE("agent: compacts before the request that would not fit, and /compact now",
@@ -232,12 +358,11 @@ TEST_CASE("agent: compacts before the request that would not fit, and /compact n
             spec.models = {"main"};
             spec.window = 20'000;
             spec.max_tokens = 2'000;
-            Agent agent(
-                ex2,
-                spec,
-                Services{m, t, o, d.path(), d.path(), nullptr, nullptr, &compactor, nullptr, [&pn] {
-                             return pn;
-                         }});
+            Agent agent(ex2,
+                        spec,
+                        Services{m, t, o, d.path(), d.path(), nullptr, nullptr, &compactor, [&pn] {
+                                     return pn;
+                                 }});
             auto end = co_await agent.run("read a and b");
             CHECK(end.text == "done");
             auto first_pass = c.requests().size();
@@ -272,10 +397,9 @@ TEST_CASE("agent: /compact without a compact model says so and changes nothing",
                   const std::vector<Message>& seed,
                   std::vector<Message>& out) -> asio::awaitable<std::expected<void, Failure>> {
             AgentSpec spec;
-            Agent agent(
-                ex2,
-                spec,
-                Services{m, t, o, d.path(), d.path(), nullptr, nullptr, nullptr, nullptr, nullptr});
+            Agent agent(ex2,
+                        spec,
+                        Services{m, t, o, d.path(), d.path(), nullptr, nullptr, nullptr, nullptr});
             REQUIRE(agent.restore(seed));
             auto done = co_await agent.compact_now();
             out = agent.history();
@@ -347,7 +471,7 @@ TEST_CASE("summary: a last message larger than the compact budget is cut, not se
 TEST_CASE("summary: a last tool result that alone overflows is sent as text, never orphaned",
           "[agent][compact]") {
     FakeProvider p;
-    p.push(say("summary"));
+    p.respond([](const auto&) { return FakeProvider::Reply(say("summary")); }); // per part
     auto h = rounds(1, std::string(100'000, 't')); // start, call, huge result
     auto r = run_co(
         [](FakeProvider& model,
@@ -360,9 +484,11 @@ TEST_CASE("summary: a last tool result that alone overflows is sent as text, nev
     REQUIRE(r);
     const auto sent = p.requests();
     REQUIRE_FALSE(sent.empty());
-    for (const auto& m : sent.front().messages) {
-        CHECK_FALSE(is_tool_result_turn(m));
-        CHECK(m.role != Role::tool);
+    for (const auto& req : sent) {
+        for (const auto& m : req.messages) {
+            CHECK_FALSE(is_tool_result_turn(m));
+            CHECK(m.role != Role::tool);
+        }
     }
 }
 
@@ -374,6 +500,7 @@ TEST_CASE("summary: a reply cut at max_tokens or failed never replaces the histo
     cut.stop =
         broken_off ? lol::provider::StopReason::error : lol::provider::StopReason::max_tokens;
     p.push(cut);
+    p.push(cut); // a cut one is asked again once
     auto h = rounds(3, "z");
     const auto before = h;
     auto r = run_co(
@@ -496,4 +623,260 @@ TEST_CASE("pins: the todo list is kept by PR, with each item's needs and reasons
                            "PR ui: 0/1 done, needs db\n"
                            "  [-] csv (dropped: later)\n"
                            "  [ ] page\n");
+}
+
+TEST_CASE("compaction: 300 in a loop keep pins and decisions, and the size stays flat",
+          "[agent][compact]") {
+    // Each round adds about twice the compact model's input; the compact model keeps every
+    // DECISION-n it is shown, so a decision survives only if the summary before always reaches it.
+    const Pins pins{.goal = "THE-GOAL",
+                    .done_when = {"ctest passes"},
+                    .todo = {{.text = "next slice"}},
+                    .plan_dir = "docs/plans/2026/12/18/101-x",
+                    .ledger = {"#12 merged base=main"}};
+    std::vector<Message> history{user_message("start")};
+    std::vector<std::int64_t> sizes;
+    std::vector<std::string> decided;
+    for (int i = 0; i < 300; ++i) {
+        auto more = rounds(8, std::string(2000, 'x'));
+        if (i % 30 == 0) {
+            decided.push_back(std::format("DECISION-{}", i));
+            more.front() = user_message("we decided " + decided.back() + ", because it is simpler");
+        } else {
+            more.front() = user_message(std::format("round {}", i));
+        }
+        if (history.back().role == Role::user) {
+            history.push_back(say("ok"));
+        }
+        for (auto& m : more) {
+            history.push_back(std::move(m));
+        }
+        FakeProvider provider;
+        provider.respond([](const lol::provider::Request& req) -> FakeProvider::Reply {
+            const auto text = all_text(req.messages);
+            std::string out = "## Decisions made\n";
+            for (std::size_t at = text.find("DECISION-"); at != std::string::npos;
+                 at = text.find("DECISION-", at + 1)) {
+                const auto end = text.find_first_not_of("0123456789", at + 9);
+                const auto word = text.substr(at, end - at);
+                if (!out.contains(word + "\n")) {
+                    out += word + "\n";
+                }
+            }
+            return say(out);
+        });
+        const auto done = run_co(
+            [](FakeProvider& p,
+               std::vector<Message>& h,
+               const Pins& keep) -> asio::awaitable<std::expected<void, Failure>> {
+                Compactor compactor{p, "m", "compact", 3'000};
+                co_return co_await compactor.summarise(h, "sys", keep, 1'000);
+            },
+            provider,
+            history,
+            pins);
+        REQUIRE(done.has_value());
+        const auto head = text_of(history.front());
+        for (const auto& d : decided) {
+            CHECK(head.contains(d + "\n"));
+        }
+        CHECK(head.contains("Goal (still in force after compaction):\nTHE-GOAL"));
+        CHECK(head.contains("Plan: docs/plans/2026/12/18/101-x/"));
+        CHECK(head.contains("- #12 merged base=main"));
+        CHECK(head.ends_with("Todo list, as it stands:\n[ ] next slice\n"));
+        sizes.push_back(estimate_tokens(history));
+    }
+    const auto early = *std::ranges::max_element(sizes.begin(), sizes.begin() + 100);
+    const auto late = *std::ranges::max_element(sizes.end() - 100, sizes.end());
+    CHECK(late <= early + 100); // ten decisions are all that may grow
+    CHECK(late < 2'500);
+}
+
+TEST_CASE("elision: superseded and stale reads become stubs, in batches", "[agent][compact]") {
+    auto read = [](std::string id, std::string path) {
+        return calls({call(std::move(id), "read", {{"path", std::move(path)}})});
+    };
+    std::vector<Message> h{user_message("go")};
+    h.push_back(read("r1", "a.cpp"));
+    h.push_back(tool_turn("r1", std::string(8000, 'a')));
+    h.push_back(read("r2", "b.cpp"));
+    h.push_back(tool_turn("r2", std::string(8000, 'b')));
+    h.push_back(calls({call("e1", "edit", {{"path", "./b.cpp"}})}));
+    h.push_back(tool_turn("e1", "ok: 1 edit"));
+    h.push_back(read("r3", "a.cpp"));
+    h.push_back(tool_turn("r3", std::string(8000, 'A')));
+    h[h.size() - 2].usage = {9'000, 10, 0, 0};
+    const auto copy = h;
+    CHECK(elide_superseded_reads(h, 10'000, *std::pmr::get_default_resource()) ==
+          0); // under the batch: nothing moves
+    CHECK(h == copy);
+    CHECK(elide_superseded_reads(h, 1'000, *std::pmr::get_default_resource()) > 3'000);
+    CHECK(std::get<lol::provider::ToolResult>(h[2].parts[0]).content ==
+          "[superseded: a later read of a.cpp shows it]");
+    CHECK(std::get<lol::provider::ToolResult>(h[4].parts[0]).content ==
+          "[dropped: b.cpp was edited after this read; read it again if needed]");
+    CHECK(std::get<lol::provider::ToolResult>(h[8].parts[0]).content == std::string(8000, 'A'));
+    for (const auto& m : h) {
+        CHECK(m.usage == lol::provider::Usage{});
+    }
+    CHECK(elide_superseded_reads(h, 1, *std::pmr::get_default_resource()) == 0); // once
+}
+
+TEST_CASE("pins: the plan, what is done and the PRs, read again at every compaction",
+          "[agent][compact]") {
+    TempDir dir;
+    FakeShell git;
+    git.on("head -c 4097 -- 'docs/plans/x/status.yml'", 0, "progress: 40\n");
+    git.on("git diff --numstat",
+           0,
+           "10\t2\tsrc/lol/agent/loop.cpp\n5\t0\tsrc/lol/agent/compact.cpp\n-\t-\tlogo.png\n"
+           "1\t1\tREADME.md\n");
+    PrLedger ledger;
+    ledger.upsert(entry(12, "merged", "main"));
+    std::string plan = "docs/plans/x";
+    RunProgress progress(git,
+                         dir.path(),
+                         {.plan_dir = [&] { return plan; },
+                          .start = [] { return std::string("abc123"); },
+                          .ledger = &ledger});
+    Pins pins{.goal = "g"};
+    run_co([](RunProgress& rp, Pins& pn) -> asio::awaitable<void> { co_await rp.fill(pn); },
+           progress,
+           pins);
+    CHECK(pins.plan_dir == "docs/plans/x");
+    CHECK(pins.plan_status == "progress: 40\n");
+    CHECK(pins.done == "- src/lol/agent/: 2 files, +15 -2\n- ./: 2 files, +1 -1\n");
+    REQUIRE(pins.ledger.size() == 1);
+    CHECK(pins.ledger[0] == ledger_line(ledger.find(12).value_or(PrEntry{})));
+    CHECK(git.commands().at(1) == "git diff --numstat --no-renames 'abc123' --");
+    const auto text = pins.render();
+    CHECK(text.contains("Plan: docs/plans/x/ is the memory of this run"));
+    CHECK(text.contains("Its status.yml now:\nprogress: 40\n"));
+    CHECK(text.contains("What is done (git diff since the run started):\n- src/lol/agent/"));
+    CHECK(text.contains("The run's PRs:\n- #12"));
+    // The next compaction reads it again; one past the cap is cut and says where the rest is.
+    git.on("head -c 4097 -- 'docs/plans/x/status.yml'", 0, std::string(4097, 'p'));
+    run_co([](RunProgress& rp, Pins& pn) -> asio::awaitable<void> { co_await rp.fill(pn); },
+           progress,
+           pins);
+    CHECK(pins.plan_status ==
+          std::string(4096, 'p') + "\n[… cut: read docs/plans/x/status.yml for the rest]");
+}
+
+TEST_CASE("pins: a diffstat of many directories names the most churned and counts the rest",
+          "[agent][compact]") {
+    std::string numstat;
+    for (int i = 0; i < 30; ++i) {
+        numstat += std::format("{}\t0\td{}/f.cpp\n", i + 1, i);
+    }
+    const auto out = diffstat_by_dir(numstat);
+    CHECK(out.starts_with("- d29/: 1 file, +30 -0\n"));
+    CHECK(out.ends_with("- … 5 more directories (git diff --stat)\n"));
+    CHECK(diffstat_by_dir("").empty());
+}
+
+TEST_CASE("compaction: with no summary to be had, the pins and the newest messages go on",
+          "[agent][compact]") {
+    auto h = rounds(12, std::string(4000, 'q'));
+    pin_without_summary(h, Pins{.goal = "THE-GOAL"}, 1'500, "the compact model is down");
+    const auto head = text_of(h.front());
+    CHECK(head.starts_with("Compacted without a summary (the compact model is down)"));
+    CHECK(head.contains("THE-GOAL"));
+    CHECK(h.size() < 10);
+    CHECK(h.back().role != Role::assistant);
+}
+
+TEST_CASE("agent: a compaction that fails never ends the run", "[agent][compact]") {
+    FakeProvider model;
+    FakeProvider cheap;
+    FakeTools tools;
+    RecordingObserver obs;
+    TempDir dir;
+    tools.add(
+        "read", [](const auto& c, const auto&) { return ok(c, std::string(40'000, 'r')); }, true);
+    model.push(calls({call("r1", "read", {{"path", "a"}})}));
+    model.push(calls({call("r2", "read", {{"path", "b"}})}));
+    model.push(say("done"));
+    cheap.respond([](const auto&) {
+        return FakeProvider::Reply(std::unexpected(fake_error(503, "compact model down")));
+    });
+    TurnEnd end;
+    std::vector<Message> after;
+    run_async([&](auto ex) {
+        return [](auto ex2,
+                  FakeProvider& m,
+                  FakeProvider& c,
+                  FakeTools& t,
+                  RecordingObserver& o,
+                  TempDir& d,
+                  TurnEnd& out,
+                  std::vector<Message>& h) -> asio::awaitable<void> {
+            Compactor compactor(c, "cheap", "SUMMARISE", 0);
+            AgentSpec spec;
+            spec.models = {"main"};
+            spec.window = 20'000;
+            spec.max_tokens = 2'000;
+            Agent agent(
+                ex2, spec, Services{m, t, o, d.path(), d.path(), nullptr, nullptr, &compactor, [] {
+                                        return Pins{.goal = "THE-GOAL"};
+                                    }});
+            out = co_await agent.run("read a and b");
+            h = agent.history();
+        }(ex, model, cheap, tools, obs, dir, end, after);
+    });
+    CHECK(end.status == TurnEnd::Status::end_turn);
+    CHECK(end.text == "done");
+    REQUIRE_FALSE(after.empty());
+    CHECK(
+        text_of(after.front()).starts_with("Compacted without a summary (compaction failed: 503"));
+    CHECK(text_of(after.front()).contains("THE-GOAL"));
+    CHECK(std::ranges::any_of(obs.notices, [](const std::string& n) {
+        return n.contains("kept the pins and the newest messages");
+    }));
+}
+
+TEST_CASE("agent: a compaction that leaves it near the threshold elides harder",
+          "[agent][compact]") {
+    FakeProvider model;
+    FakeProvider cheap;
+    FakeTools tools;
+    RecordingObserver obs;
+    TempDir dir;
+    tools.add(
+        "read", [](const auto& c, const auto&) { return ok(c, std::string(6'000, 'r')); }, true);
+    for (int i = 0; i < 12; ++i) {
+        model.push(calls({call(std::format("r{}", i), "read", {{"path", std::to_string(i)}})}));
+    }
+    model.push(say("done"));
+    // A summary of ~8k tokens: above 60 % of a ~13k threshold on its own.
+    cheap.respond([](const auto&) { return FakeProvider::Reply(say(std::string(32'000, 's'))); });
+    std::vector<Message> after;
+    run_async([&](auto ex) {
+        return [](auto ex2,
+                  FakeProvider& m,
+                  FakeProvider& c,
+                  FakeTools& t,
+                  RecordingObserver& o,
+                  TempDir& d,
+                  std::vector<Message>& h) -> asio::awaitable<void> {
+            Compactor compactor(c, "cheap", "SUMMARISE", 0);
+            AgentSpec spec;
+            spec.models = {"main"};
+            spec.window = 16'000;
+            spec.max_tokens = 2'000;
+            Agent agent(
+                ex2,
+                spec,
+                Services{m, t, o, d.path(), d.path(), nullptr, nullptr, &compactor, nullptr});
+            (void)co_await agent.run("read them");
+            h = agent.history();
+        }(ex, model, cheap, tools, obs, dir, after);
+    });
+    REQUIRE(cheap.requests().size() >= 1);
+    CHECK(std::ranges::any_of(after, [](const Message& m) {
+        return std::ranges::any_of(m.parts, [](const auto& p) {
+            const auto* r = std::get_if<lol::provider::ToolResult>(&p);
+            return r != nullptr && r->content.starts_with("[elided: ");
+        });
+    }));
 }

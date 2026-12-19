@@ -13,6 +13,7 @@ namespace lol::ui {
 namespace {
 
 constexpr std::size_t kNameMax = 14;
+constexpr std::size_t kModelMax = 16; // `claude-opus-5-1…`: enough to tell two models apart
 constexpr std::size_t kElapsedCols = 5;
 constexpr std::size_t kTokenCols = 6;
 constexpr std::size_t kActionMin = 8;
@@ -39,30 +40,52 @@ std::string one_line(std::string_view s) {
     return out;
 }
 
-std::size_t name_cols(std::span<const AgentRow* const> rows) {
-    std::size_t cols = 0;
-    for (const auto* r : rows) {
-        cols = std::max(cols, text::width(one_line(r->name)));
-    }
-    return std::min(cols, kNameMax);
+// The model as a row shows it: `opus`, not `openrouter/anthropic/opus`.
+std::string short_model(const AgentRow& row) {
+    return one_line(show::model(row.model));
 }
 
-std::string row_line(const AgentRow& row, std::size_t name_w, std::size_t width, const Style& s) {
-    // ` ● name   action …   27m   239k`
+// The widest `text_of(row)` among `rows`, at most `cap` columns: one column for every row.
+template <class TextOf>
+std::size_t column(std::span<const AgentRow* const> rows, TextOf text_of, std::size_t cap) {
+    std::size_t cols = 0;
+    for (const auto* r : rows) {
+        cols = std::max(cols, text::width(text_of(*r)));
+    }
+    return std::min(cols, cap);
+}
+
+// ` ● name   model   action …   27m   239k`. When the row is short the action goes first, then
+// the time and tokens, then the model: the name stays.
+std::string row_line(const AgentRow& row,
+                     std::size_t name_w,
+                     std::size_t model_w,
+                     std::size_t width,
+                     const Style& s) {
     const auto right = " " + text::fit_right(show::duration(row.elapsed), kElapsedCols) + " " +
                        text::fit_right(show::tokens(row.tokens), kTokenCols);
-    const std::size_t fixed = 3 + name_w + 3 + text::width(right);
+    const auto model = model_w == 0
+                           ? std::string{}
+                           : "   " + s.paint(Tone::dim, text::fit(short_model(row), model_w));
+    const std::size_t model_room = model_w == 0 ? 0 : 3 + model_w;
+    const std::size_t fixed = 3 + name_w + model_room + 3 + text::width(right);
     std::string line = " " + glyph(row.state, s) + " " + text::fit(one_line(row.name), name_w);
     if (fixed + kActionMin <= width) {
         const auto action = text::fit(one_line(row.action), std::min(width - fixed, kActionMax));
+        line += model;
         line += "   " + (row.state == AgentState::done ? s.paint(Tone::dim, action) : action);
         line += s.paint(Tone::dim, right);
         return line;
     }
-    if (3 + name_w + text::width(right) <= width) {
-        line += text::repeat(" ", width - 3 - name_w - text::width(right));
+    const std::size_t named = 3 + name_w + model_room;
+    if (named + text::width(right) <= width) {
+        line += model;
+        line += text::repeat(" ", width - named - text::width(right));
         line += s.paint(Tone::dim, right);
         return line;
+    }
+    if (named <= width) {
+        return line + model;
     }
     line = " " + glyph(row.state, s) + " " +
            text::truncate(one_line(row.name), width > 3 ? width - 3 : 0);
@@ -90,11 +113,14 @@ std::vector<std::string> panel(std::span<const AgentRow> rows,
         }
     }
     const auto shown = live.size() > kPanelMaxRows ? kPanelMaxRows : live.size();
-    const auto name_w = name_cols(std::span{live}.first(shown));
+    const auto rows_shown = std::span{live}.first(shown);
+    const auto name_w =
+        column(rows_shown, [](const AgentRow& r) { return one_line(r.name); }, kNameMax);
+    const auto model_w = column(rows_shown, short_model, kModelMax);
     std::vector<std::string> out;
     out.reserve(shown + 1);
     for (std::size_t i = 0; i < shown; ++i) {
-        out.push_back(row_line(*live[i], name_w, width, style));
+        out.push_back(row_line(*live[i], name_w, model_w, width, style));
     }
     if (live.size() > shown) {
         out.push_back(style.paint(
@@ -105,13 +131,13 @@ std::vector<std::string> panel(std::span<const AgentRow> rows,
 
 std::vector<std::string>
 agent_table(std::span<const AgentRow> rows, std::size_t width, const Style& style) {
-    constexpr std::size_t kModelMax = 24;
+    constexpr std::size_t kTableModelMax = 24;
     constexpr std::size_t kTimeCols = 6;
     std::size_t name_w = 5;
     std::size_t model_w = 5;
     for (const auto& r : rows) {
         name_w = std::min(std::max(name_w, text::width(one_line(r.name))), kNameMax);
-        model_w = std::min(std::max(model_w, text::width(one_line(r.model))), kModelMax);
+        model_w = std::min(std::max(model_w, text::width(one_line(r.model))), kTableModelMax);
     }
     // A row wider than the terminal is cut plain: no escape is split, no glyph spills over.
     const auto clip = [&](std::string l) {

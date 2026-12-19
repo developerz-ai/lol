@@ -28,6 +28,9 @@ struct Endpoint {
     std::string base_url{};
     std::string key{};
     Dialect dialect = Dialect::openai_chat;
+    // Anthropic format with `Authorization: Bearer` instead of x-api-key: a token, not an API key
+    // (ANTHROPIC_AUTH_TOKEN, as Claude Code sends it to a gateway).
+    bool bearer = false;
     Quirks quirks{};
     boost::json::object openrouter_routing{}; // order / sort / only / ignore, passed through
 };
@@ -69,8 +72,10 @@ struct Endpoint {
 // Refuses to send the key in clear text: https, or http to a loopback host (a local model).
 [[nodiscard]] std::expected<void, Error> check_endpoint(const Endpoint& endpoint);
 
-// Anthropic dialect: x-api-key + anthropic-version; OpenAI dialects: Bearer.
-[[nodiscard]] std::vector<net::Header> auth_headers(Dialect dialect, std::string_view key);
+// Anthropic dialect: x-api-key + anthropic-version, or Bearer + anthropic-version for a token;
+// OpenAI dialects: Bearer.
+[[nodiscard]] std::vector<net::Header>
+auth_headers(Dialect dialect, std::string_view key, bool bearer = false);
 
 // A GET without a body: model lists, key status, pool status.
 [[nodiscard]] net::Request http_get(std::string url, std::vector<net::Header> headers);

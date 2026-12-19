@@ -31,6 +31,7 @@
 #include <boost/asio/use_future.hpp>
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -41,6 +42,7 @@
 #include <print>
 #include <stop_token>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <type_traits>
 #include <utility>
@@ -57,6 +59,20 @@ void print_error(std::string_view message, std::string_view fix) {
     if (!fix.empty()) {
         std::println(stderr, "fix: {}", fix);
     }
+}
+
+// stdout handed on in full, or the exit that says why not: a reader that closed the pipe chose
+// that end (141, as a shell reports it), anything else is a failure (1). nullopt = written.
+std::optional<int> stdout_failed() {
+    if (std::fflush(stdout) == 0) {
+        return std::nullopt;
+    }
+    const int err = errno;
+    if (err == EPIPE) {
+        return kClosedPipe;
+    }
+    print_error(std::format("stdout: {}", std::generic_category().message(err)), "");
+    return code(Exit::stopped);
 }
 
 // For the commands that keep no log: a ~/.lol that stays open to others is said on stderr.
@@ -238,7 +254,7 @@ int run_models(const cli::Models& models) {
     }
     const auto providers = config::all_providers(*cfg, config::process_env());
     if (providers.empty()) {
-        print_error("no provider configured", "run: lol init");
+        print_error("no provider configured", kNoProviderFix);
         return code(Exit::config);
     }
     auto kit = NetKit::open();
@@ -263,7 +279,9 @@ int run_models(const cli::Models& models) {
         for (const auto& m : listed->models) {
             std::println("{}/{}", p.name, m.id);
         }
-        (void)std::fflush(stdout); // before the age, on a terminal that shows both
+        if (const auto failed = stdout_failed()) { // before the age, as a terminal shows both
+            return *failed;
+        }
         std::println(stderr,
                      "{}: {} models, updated {}{}",
                      p.name,

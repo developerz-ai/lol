@@ -4,6 +4,8 @@
 #include "lol/agent/mailbox.hpp"
 #include "lol/agent/ownership.hpp"
 #include "lol/agent/toolset.hpp"
+#include "lol/tools/executor.hpp"
+#include "lol/tools/workers.hpp"
 
 #include "support/agent_fakes.hpp"
 
@@ -26,7 +28,7 @@ struct Rig {
     TempDir dir;
     CommandLog commands;
 
-    Services services(std::shared_ptr<Mailbox> inbox = nullptr, Ownership* ownership = nullptr) {
+    Services services(std::shared_ptr<Mailbox> inbox = nullptr) {
         return Services{provider,
                         tools,
                         observer,
@@ -35,7 +37,6 @@ struct Rig {
                         std::move(inbox),
                         &commands,
                         nullptr,
-                        ownership,
                         nullptr};
     }
 
@@ -163,7 +164,6 @@ TEST_CASE("loop: each completed tool exchange is reported, so a session can chec
                                  r.dir.path() / "tmp/lol",
                                  nullptr,
                                  &r.commands,
-                                 nullptr,
                                  nullptr,
                                  nullptr});
             co_return co_await agent.run("what is in a.txt?");
@@ -462,6 +462,8 @@ TEST_CASE("loop: past 60 KB in one step, later results spill to a file", "[agent
     CHECK(res[0]->content == big);
     CHECK(res[1]->content.starts_with(big.substr(0, kSpillPreview) + "\n[… output saved: "));
     CHECK(res[1]->content.size() < 4096);
+    // The next page starts on the line the head broke off in (one line here: 1).
+    CHECK(res[1]->content.ends_with("main-r2-1.txt\", \"offset\": 1}]"));
     CHECK(rig.dir.read("tmp/lol/out/main-r2-1.txt") == big);
 }
 
@@ -532,38 +534,211 @@ TEST_CASE("loop: three malformed calls in a row move to the next model", "[agent
     CHECK(last_text(reqs[3]).find("switched to model-b") != std::string::npos);
 }
 
-TEST_CASE("loop: edits into another agent's files are refused before the tool runs",
-          "[agent][loop]") {
+TEST_CASE("loop: an edit under any name the model spells keys on the tool that ran it",
+          "[agent][loop][owner]") {
+    // Ownership lives in edit and write (their may_write), so a name the executor repairs is no
+    // way around it; the loop only follows which tool ran. Here the fake tools check the claim the
+    // way may_write does, and spell four ways to an edit.
     Rig rig;
     Ownership own(rig.dir.path());
     REQUIRE(own.claim("worker:src/net", {"src/net/**"}));
     int edits = 0;
-    rig.tools.add("edit", [&](const auto& c, const auto&) {
+    auto owned = [&](const auto& c, const auto& ctx) {
+        auto path = c.args.contains("path") ? c.args.at("path") : c.args.at("file_path");
+        if (auto ok = own.check_write(std::string(ctx.agent),
+                                      rig.dir.path() / std::string(path.as_string()));
+            !ok) {
+            return lol::provider::ToolResult{c.id, ok.error(), true};
+        }
         ++edits;
-        return ok(c, "ok");
-    });
-    rig.provider.push(calls({call("e1", "edit", {{"path", "src/net/a.cpp"}}),
-                             call("e2", "edit", {{"path", "src/ui/b.cpp"}})}));
+        return lol::agent::test::ok(c, "ok");
+    };
+    rig.tools.add("edit", owned);
+    rig.tools.add("write", owned);
+    rig.tools.alias("Edit", "edit");
+    rig.tools.alias("str_replace", "edit");
+    rig.tools.alias("write_file", "write");
+    rig.provider.push(calls({call("e1", "Edit", {{"path", "src/net/a.cpp"}}),
+                             call("e2", "str_replace", {{"path", "src/net/b.cpp"}}),
+                             call("e3", "write_file", {{"path", "src/net/c.cpp"}}),
+                             call("e4", "edit", {{"file_path", "src/net/d.cpp"}})}));
+    rig.provider.push(calls({call("e5", "str_replace", {{"path", "src/ui/b.cpp"}})}));
     rig.provider.push(say("ok"));
     std::vector<Message> history;
+    std::vector<std::uint64_t> epochs;
     run_async([&](auto ex) {
-        return [](auto ex2,
-                  Rig& r,
-                  Ownership& o,
-                  std::vector<Message>& h) -> asio::awaitable<TurnEnd> {
-            Agent agent(ex2, r.spec(), r.services(nullptr, &o));
+        return [](auto ex2, Rig& r, std::vector<Message>& h) -> asio::awaitable<TurnEnd> {
+            Agent agent(ex2, r.spec(), r.services());
             auto e = co_await agent.run("go");
             h = agent.history();
             co_return e;
-        }(ex, rig, own, history);
+        }(ex, rig, history);
     });
-    auto res = results_of(history[2]);
-    REQUIRE(res.size() == 2);
-    CHECK(res[0]->is_error);
-    CHECK(res[0]->content ==
-          "src/net/a.cpp is owned by worker:src/net, report the collision instead");
-    CHECK_FALSE(res[1]->is_error);
+    const auto refused = results_of(history[2]);
+    REQUIRE(refused.size() == 4);
+    for (const auto* r : refused) {
+        CHECK(r->is_error);
+        CHECK(r->content.contains("is owned by worker:src/net"));
+    }
+    CHECK(rig.commands.epoch() == 1); // only the str_replace that ran counts as a change
     CHECK(edits == 1);
+}
+
+TEST_CASE("loop: a repaired edit that worked is a new situation for the repeat count",
+          "[agent][loop]") {
+    Rig rig;
+    rig.tools.add("read", [](const auto& c, const auto&) { return ok(c, "1: code"); }, true);
+    rig.tools.add("edit", [](const auto& c, const auto&) { return ok(c, "ok: 1 edits"); });
+    rig.tools.alias("str_replace", "edit");
+    for (int i = 0; i < 7; ++i) {
+        rig.provider.push(calls({call(std::format("r{}", i), "read", {{"path", "a.cpp"}})}));
+    }
+    rig.provider.push(calls(
+        {call("e", "str_replace", {{"path", "a.cpp"}}), call("r7", "read", {{"path", "a.cpp"}})}));
+    rig.provider.push(say("done"));
+    std::vector<Message> history;
+    run_async([&](auto ex) {
+        return [](auto ex2, Rig& r, std::vector<Message>& h) -> asio::awaitable<TurnEnd> {
+            Agent agent(ex2, r.spec(), r.services());
+            auto e = co_await agent.run("fix a.cpp");
+            h = agent.history();
+            co_return e;
+        }(ex, rig, history);
+    });
+    auto res = results_of(history[history.size() - 2]);
+    REQUIRE(res.size() == 2);
+    CHECK_FALSE(res[1]->is_error); // the 8th identical read is not refused: the edit came between
+    CHECK(res[1]->content.starts_with("1: code"));
+    CHECK(rig.commands.epoch() == 1);
+}
+
+TEST_CASE("loop: the cache key is the session and the agent, and the request names the agent",
+          "[agent][loop][cache_key]") {
+    Rig rig;
+    rig.provider.push(say("ok"));
+    rig.provider.push(say("ok"));
+    run_async([&](auto ex) {
+        return [](auto ex2, Rig& r) -> asio::awaitable<void> {
+            auto spec = r.spec("worker:src/net");
+            spec.session = "42";
+            Agent agent(ex2, spec, r.services());
+            (void)co_await agent.run("go");
+            Agent bare(ex2, r.spec(), r.services()); // no session known: the name alone
+            (void)co_await bare.run("go");
+        }(ex, rig);
+    });
+    const auto reqs = rig.provider.requests();
+    REQUIRE(reqs.size() == 2);
+    CHECK(reqs[0].cache_key == "42:worker:src/net");
+    CHECK(reqs[0].agent == "worker:src/net");
+    CHECK(reqs[1].cache_key == "main");
+    CHECK(reqs[1].agent == "main");
+}
+
+TEST_CASE("loop: at 75 % of the window the agent is told once per crossing", "[agent][loop]") {
+    Rig rig;
+    rig.tools.add(
+        "read", [](const auto& c, const auto&) { return ok(c, std::string(16'000, 'r')); }, true);
+    // A 20k-token window, compaction off: three 16 KB reads cross 75 % (15k tokens) once.
+    for (int i = 0; i < 4; ++i) {
+        rig.provider.push(
+            calls({call(std::format("r{}", i), "read", {{"path", std::to_string(i)}})}));
+    }
+    rig.provider.push(say("done"));
+    run_async([&](auto ex) {
+        return [](auto ex2, Rig& r) -> asio::awaitable<TurnEnd> {
+            auto spec = r.spec();
+            spec.window = 20'000;
+            spec.max_tokens = 1'000;
+            spec.compact = *CompactPolicy::parse("off");
+            Agent agent(ex2, spec, r.services());
+            co_return co_await agent.run("read them");
+        }(ex, rig);
+    });
+    const auto reqs = rig.provider.requests();
+    int told = 0;
+    for (const auto& req : reqs) {
+        const auto last = last_text(req);
+        if (last.contains("of the window")) {
+            ++told;
+            CHECK(last.contains("/autocompact is off"));
+        }
+    }
+    CHECK(told == 1);
+}
+
+TEST_CASE("loop: with /autocompact off, an overflow says what to do, not the provider's 400",
+          "[agent][loop]") {
+    Rig rig;
+    rig.provider.push(FakeProvider::Reply(std::unexpected(fake_error(
+        400, R"({"error":{"message":"This model's maximum context length is 8192 tokens"}})"))));
+    TurnEnd end;
+    run_async([&](auto ex) {
+        return [](auto ex2, Rig& r, TurnEnd& out) -> asio::awaitable<void> {
+            auto spec = r.spec();
+            spec.compact = *CompactPolicy::parse("off");
+            Agent agent(ex2, spec, r.services());
+            out = co_await agent.run("go");
+        }(ex, rig, end);
+    });
+    CHECK(end.status == TurnEnd::Status::failed);
+    CHECK(end.text == "context full; /compact or /autocompact on");
+}
+
+TEST_CASE("loop: each step looks at the disk first, and what it found goes with the request",
+          "[agent][loop]") {
+    Rig rig;
+    rig.tools.news = std::make_shared<lol::tools::Reminders>();
+    int steps = 0;
+    rig.tools.on_step = [&](std::string_view agent) {
+        CHECK(agent == "main");
+        if (++steps == 2) {
+            rig.tools.news->push("a.cpp changed on disk (by worker:src/net)");
+        }
+    };
+    rig.tools.add("read", [](const auto& c, const auto&) { return ok(c, "1: code"); }, true);
+    rig.provider.push(calls({call("r1", "read", {{"path", "a.cpp"}})}));
+    rig.provider.push(say("done"));
+    run_async([&](auto ex) {
+        return [](auto ex2, Rig& r) -> asio::awaitable<TurnEnd> {
+            Agent agent(ex2, r.spec(), r.services());
+            co_return co_await agent.run("go");
+        }(ex, rig);
+    });
+    CHECK(steps == 2);
+    const auto reqs = rig.provider.requests();
+    REQUIRE(reqs.size() == 2);
+    CHECK(last_text(reqs[1]).contains(
+        "<lol-reminder>a.cpp changed on disk (by worker:src/net)</lol-reminder>"));
+}
+
+TEST_CASE("loop: the step's output cap and the tools' window follow the model's window",
+          "[agent][loop]") {
+    Rig rig;
+    const std::string big(std::size_t{200} * 1024, 'x'); // over 60 KB, under a 1M window's tenth
+    rig.tools.add("read", [&](const auto& c, const auto&) { return ok(c, big); }, true);
+    rig.provider.push(calls({call("r1", "read", {{"path", "a"}})}));
+    rig.provider.push(say("ok"));
+    std::vector<Message> history;
+    run_async([&](auto ex) {
+        return [](auto ex2, Rig& r, std::vector<Message>& h) -> asio::awaitable<TurnEnd> {
+            auto spec = r.spec();
+            spec.window = 1'000'000;
+            spec.max_tokens = 1'000;
+            Agent agent(ex2, spec, r.services());
+            auto e = co_await agent.run("read it");
+            h = agent.history();
+            co_return e;
+        }(ex, rig, history);
+    });
+    CHECK(rig.tools.last_window == 1'000'000);
+    const auto res = results_of(history[2]);
+    REQUIRE(res.size() == 1);
+    CHECK(res[0]->content == big);
+    CHECK(lol::tools::step_cap_bytes(0) == std::size_t{60} * 1024);
+    CHECK(lol::tools::step_cap_bytes(128'000) == std::size_t{60} * 1024);
+    CHECK(lol::tools::step_cap_bytes(1'000'000) == 400'000);
+    CHECK(lol::tools::step_cap_bytes(100'000'000) == std::size_t{1024} * 1024);
 }
 
 TEST_CASE("ownership: claims match anchored at the root, for overlap and for writes",
@@ -584,7 +759,7 @@ TEST_CASE("ownership: only main writes unclaimed paths; a subagent with no claim
     CHECK(own.check_write("main", dir.path() / "README.md"));
     auto refused = own.check_write("worker", dir.path() / "README.md");
     REQUIRE_FALSE(refused);
-    CHECK(refused.error() == "README.md is owned by main, report the collision instead");
+    CHECK(refused.error().starts_with("README.md is owned by main, report the collision instead"));
 }
 
 TEST_CASE("loop: touching a subdir injects its instructions once", "[agent][loop]") {
@@ -848,7 +1023,7 @@ TEST_CASE("loop: notices count against the step cap; spill names never collide",
             paths.insert(r->content.substr(at, r->content.find(" (", at) - at));
         }
     }
-    CHECK(inline_bytes <= kStepOutputBudget);
+    CHECK(inline_bytes <= lol::tools::kStepCapBytes);
     CHECK(paths.size() == 3); // a.b and a_b sanitise alike: the sequence number tells them apart
 }
 
@@ -997,7 +1172,7 @@ TEST_CASE("loop: mail and reminders count against the step cap", "[agent][loop]"
     for (const auto* r : results_of(history[2])) {
         bytes += r->content.size();
     }
-    CHECK(bytes <= kStepOutputBudget);
+    CHECK(bytes <= lol::tools::kStepCapBytes);
     CHECK(all_text(history).find(std::string(4000, 'm')) != std::string::npos); // mail kept
 }
 
@@ -1056,7 +1231,7 @@ TEST_CASE("loop: an edit landing while a command runs makes its result stale", "
 TEST_CASE("loop: a spill preview never ends inside a UTF-8 character", "[agent][loop]") {
     Rig rig;
     std::string big(kSpillPreview - 1, 'a');
-    while (big.size() < 2 * kStepOutputBudget) {
+    while (big.size() < 2 * lol::tools::kStepCapBytes) {
         big += "€";
     }
     rig.tools.add("read", [&](const auto& c, const auto&) { return ok(c, big); }, true);
@@ -1087,7 +1262,8 @@ TEST_CASE("loop: a failed spill's notice counts against the step cap", "[agent][
         [&](const auto& c, const auto&) {
             const auto path = std::string(c.args.at("path").as_string());
             return ok(c,
-                      std::string(path == "a" ? 100 * std::size_t{1024} : kStepOutputBudget, 'x'));
+                      std::string(path == "a" ? 100 * std::size_t{1024} : lol::tools::kStepCapBytes,
+                                  'x'));
         },
         true);
     rig.provider.push(
@@ -1106,7 +1282,7 @@ TEST_CASE("loop: a failed spill's notice counts against the step cap", "[agent][
     for (const auto* r : results_of(history[2])) {
         bytes += r->content.size();
     }
-    CHECK(bytes <= kStepOutputBudget);
+    CHECK(bytes <= lol::tools::kStepCapBytes);
 }
 
 TEST_CASE("loop: a line the user queued stays unread when Esc ends the step", "[agent][loop]") {
@@ -1147,7 +1323,6 @@ TEST_CASE("loop: a line the user queued stays unread when Esc ends the step", "[
                                      services.scratch_dir,
                                      services.inbox,
                                      services.commands,
-                                     nullptr,
                                      nullptr,
                                      nullptr});
                 o.agent = &agent;
@@ -1197,4 +1372,213 @@ TEST_CASE("loop: usage names the ref that was asked for, not the provider's own 
     });
     REQUIRE(end.status == TurnEnd::Status::end_turn);
     CHECK(models.seen == std::vector<std::string>{"openrouter/z-ai/glm-test"});
+}
+
+TEST_CASE("loop: on a big window the 75 % note comes before the compaction, not after it",
+          "[agent][loop]") {
+    // 1M window: compaction at 600k, so the note is due from 450k, long before 75 % of 1M.
+    Rig rig;
+    rig.provider.push(say("ok"));
+    auto earlier = say("earlier");
+    earlier.usage = {460'000, 10, 0, 0};
+    run_async([&](auto ex) {
+        return [](auto ex2, Rig& r, Message seen) -> asio::awaitable<TurnEnd> {
+            auto spec = r.spec();
+            spec.window = 1'000'000;
+            Agent agent(ex2, spec, r.services());
+            auto restored = agent.restore({user_message("start"), std::move(seen)});
+            REQUIRE(restored);
+            co_return co_await agent.run("go on");
+        }(ex, rig, earlier);
+    });
+    const auto reqs = rig.provider.requests();
+    REQUIRE(reqs.size() == 1);
+    CHECK(last_text(reqs[0]).contains("of where it compacts (460"));
+    CHECK(last_text(reqs[0]).contains("of 600000 tokens"));
+}
+
+TEST_CASE("loop: the step's budget is shared fairly: small results whole, the big one saved",
+          "[agent][loop]") {
+    Rig rig;
+    const std::string big(std::size_t{50} * 1024, 'b');
+    const std::string small(std::size_t{4} * 1024, 's');
+    rig.tools.add(
+        "read",
+        [&](const auto& c, const auto&) {
+            return ok(c, c.args.at("path").as_string() == "big" ? big : small);
+        },
+        true);
+    std::vector<lol::provider::ToolCall> step{call("r0", "read", {{"path", "big"}})};
+    for (int i = 1; i <= 5; ++i) {
+        step.push_back(call(std::format("r{}", i), "read", {{"path", std::format("s{}", i)}}));
+    }
+    rig.provider.push(calls(step));
+    rig.provider.push(say("ok"));
+    std::vector<Message> history;
+    run_async([&](auto ex) {
+        return [](auto ex2, Rig& r, std::vector<Message>& h) -> asio::awaitable<TurnEnd> {
+            Agent agent(ex2, r.spec(), r.services());
+            auto e = co_await agent.run("read all");
+            h = agent.history();
+            co_return e;
+        }(ex, rig, history);
+    });
+    const auto res = results_of(history[2]);
+    REQUIRE(res.size() == 6);
+    CHECK(res[0]->content.contains("[… output saved: ")); // first in the step, but the biggest
+    for (std::size_t i = 1; i < 6; ++i) {
+        CHECK(res[i]->content == small);
+    }
+}
+
+TEST_CASE("loop: read-only calls run side by side, at most one per core (8)",
+          "[agent][loop][concurrency]") {
+    Rig rig;
+    rig.tools.add(
+        "read",
+        [](const auto& c, const auto&) { return ok(c, "1: x"); },
+        true,
+        std::chrono::milliseconds(20));
+    std::vector<lol::provider::ToolCall> step;
+    for (int i = 0; i < 20; ++i) {
+        step.push_back(call(std::format("r{}", i), "read", {{"path", std::format("f{}", i)}}));
+    }
+    rig.provider.push(calls(step));
+    rig.provider.push(say("ok"));
+    run_async(
+        [&](auto ex) {
+            return [](auto ex2, Rig& r) -> asio::awaitable<TurnEnd> {
+                Agent agent(ex2, r.spec(), r.services());
+                co_return co_await agent.run("read all");
+            }(ex, rig);
+        },
+        2);
+    const auto limit = static_cast<int>(lol::tools::crew_helpers() + 1);
+    CHECK(rig.tools.max_in_flight() <= limit);
+    CHECK(rig.tools.max_in_flight() == std::min(limit, 20));
+    CHECK(rig.tools.log().size() == 20);
+}
+
+TEST_CASE("loop: `Bash` is recorded as the command it ran, with its exit code",
+          "[agent][loop][owner]") {
+    // The judge and the hive's claim check read commands by tool: a repaired name is still bash.
+    Rig rig;
+    rig.tools.add("bash", [](const auto& c, const auto&) { return ok(c, "exit=3 (5 ms)\nred"); });
+    rig.tools.alias("Bash", "bash");
+    rig.provider.push(calls({call("b1", "Bash", {{"command", "bin/test"}})}));
+    rig.provider.push(say("ok"));
+    run_async([&](auto ex) {
+        return [](auto ex2, Rig& r) -> asio::awaitable<TurnEnd> {
+            Agent agent(ex2, r.spec(), r.services());
+            co_return co_await agent.run("test it");
+        }(ex, rig);
+    });
+    const auto records = rig.commands.last(1);
+    REQUIRE(records.size() == 1);
+    CHECK(records[0].tool == "bash");
+    CHECK(records[0].command == "bin/test");
+    CHECK(records[0].exit_code == 3);
+}
+
+TEST_CASE("loop: a result the step spills un-reads what its call recorded as read",
+          "[agent][loop]") {
+    Rig rig;
+    const std::string huge(std::size_t{100} * 1024, 'y');
+
+    struct Forgetting final : public Toolbox {
+        FakeTools& inner;
+        const std::string& body;
+
+        explicit Forgetting(FakeTools& t, const std::string& b) : inner(t), body(b) {}
+
+        std::vector<lol::provider::ToolDef> defs() const override { return inner.defs(); }
+
+        bool parallel_safe(const lol::provider::ToolCall& c) const override {
+            return inner.parallel_safe(c);
+        }
+
+        asio::awaitable<CallOutcome> call(const lol::provider::ToolCall& c,
+                                          const CallContext&) override {
+            co_return CallOutcome{.result = {c.id, body, false},
+                                  .forget_paths = {std::filesystem::path("/repo/a.cpp")}};
+        }
+
+        void forget_reads(std::string_view agent,
+                          std::span<const std::filesystem::path> paths) override {
+            inner.forget_reads(agent, paths);
+        }
+    };
+
+    rig.tools.add("read", [](const auto& c, const auto&) { return ok(c, ""); }, true);
+    Forgetting box(rig.tools, huge);
+    rig.provider.push(calls({call("r1", "read", {{"path", "a.cpp"}})}));
+    rig.provider.push(say("ok"));
+    run_async([&](auto ex) {
+        return [](auto ex2, Rig& r, Toolbox& t) -> asio::awaitable<TurnEnd> {
+            auto services = r.services();
+            Agent agent(ex2,
+                        r.spec(),
+                        Services{services.model,
+                                 t,
+                                 services.observer,
+                                 services.cwd,
+                                 services.scratch_dir,
+                                 nullptr,
+                                 services.commands,
+                                 nullptr,
+                                 nullptr,
+                                 nullptr});
+            co_return co_await agent.run("read it");
+        }(ex, rig, box);
+    });
+    REQUIRE(rig.tools.forgotten.size() == 1);
+    CHECK(rig.tools.forgotten[0] == "/repo/a.cpp");
+}
+
+TEST_CASE("loop: a long line the user typed while a tool ran reaches the model whole",
+          "[agent][loop]") {
+    // The e2e paste: 2 MB queued while bash waits. Saved to a file, the model was only pointed at
+    // it, ended its turn, and the run ended with the line unread and gone from the queue.
+    Rig rig;
+    auto inbox = std::make_shared<Mailbox>();
+    std::string pasted;
+    for (int i = 1; i <= 20'000; ++i) {
+        pasted += std::format("line {} \n", i);
+    }
+    rig.tools.add("bash", [&](const auto& c, const auto&) {
+        inbox->post(Mail{"user", pasted + " so?"});
+        return ok(c, "exit=0 (1 ms)\nopen");
+    });
+    rig.provider.push(calls({call("t0", "bash", {{"command", "wait for the gate"}})}));
+    rig.provider.push(say("all read"));
+    run_async([&](auto ex) {
+        return [](auto ex2, Rig& r, std::shared_ptr<Mailbox> box) -> asio::awaitable<TurnEnd> {
+            Agent agent(ex2, r.spec(), r.services(std::move(box)));
+            co_return co_await agent.run("start");
+        }(ex, rig, inbox);
+    });
+    const auto reqs = rig.provider.requests();
+    REQUIRE(reqs.size() == 2);
+    const auto sent = last_text(reqs[1]);
+    CHECK(sent.contains("line 20000 \n so?")); // the whole line, its end included
+    CHECK_FALSE(sent.contains("bytes of reminders and mail saved"));
+    CHECK(inbox->count("user") == 0); // read, and read for real
+}
+
+TEST_CASE("loop: a line that comes after the last reply stays unread for the next run",
+          "[agent][loop]") {
+    // The run is over once the model ended its turn and nothing holds it: a line posted then (as
+    // while the judge says met) is not taken, so the REPL takes it back as the next run.
+    Rig rig;
+    auto inbox = std::make_shared<Mailbox>();
+    rig.provider.push(say("done"));
+    run_async([&](auto ex) {
+        return [](auto ex2, Rig& r, std::shared_ptr<Mailbox> box) -> asio::awaitable<TurnEnd> {
+            Agent agent(ex2, r.spec(), r.services(box));
+            auto end = co_await agent.run("go");
+            box->post(Mail{"user", "one more thing"}); // the judge is deciding now
+            co_return end;
+        }(ex, rig, inbox);
+    });
+    CHECK(inbox->count("user") == 1);
 }

@@ -23,10 +23,12 @@ sessions   (id, parent_id, cwd, repo_root, branch, scope, title, models_json, mo
             message_count, tokens_in, tokens_out, tokens_cached, tokens_subs, cost_usd)   -- counter caches
 messages   (id, session_id, seq, role, content_json, model, tokens_in, tokens_out, tokens_cached,
             complete, created_at)
+messages_archive(id, session_id, seq, role, content_json, model, tokens_in, tokens_out, tokens_cached,
+            created_at)   -- what compactions rewrote away, up to 8 MiB of JSON per session, oldest out first
 usage      (id, session_id, profile, provider, model, tokens_in, tokens_out, tokens_cached, cost_usd, at)
 usage_daily(day, profile, provider, model, tokens_in, tokens_out, tokens_cached, cost_usd)  -- rollups of pruned sessions
 catalog    (profile, provider, model_id, context, price_in, price_out, fetched_at)
-kv         (key, value)                 -- default_model, last_session:<repo>, update_check_at, maintenance_at
+kv         (key, value)                 -- default_model, update.checked_at, update.latest, maintenance_at, …
 heavy_slots(id, pid, pid_start, host, repo, cmd, started_at)
 heavy_queue(id, pid, pid_start, host, repo, cmd, requested_at)   -- FIFO waiters for a heavy slot
 procs      (id, owner_pid, owner_start, host, pgid, pid, pid_start, cmd, started_at)  -- child groups to reap after a crash
@@ -35,28 +37,28 @@ procs      (id, owner_pid, owner_start, host, pgid, pid, pid_start, cmd, started
 - `run_json` = the unfinished run (goal, done-when, gaps, its command's model, how far its plan got, paused or not, what was uncommitted before it) and the todo list ([04](04-commands.md) § `/resume`).
 - Messages are saved after every completed tool exchange and at the end of every run, so a crash loses the step in flight and nothing before it. `lol -c` resumes from the DB. Planned, not built: storing a reply while it streams (`complete` = 0 until it ends).
 - Large tool outputs are stored truncated (head + tail + path to the full log in `tmp/lol/`). The DB stays small.
-- Migrations: `PRAGMA user_version`, forward-only, run on open. One that would rewrite a table does not belong there: the user is waiting (so `messages.snapshot_tree` stays, unused). The `catalog` table is unused too: the model lists are in `kv`.
+- Migrations: `PRAGMA user_version`, forward-only, run on open; a database from a newer lol is refused with a pointer to `lol update`. `tests/store_upgrade_test.cpp` opens databases written by v0.1.0 and v0.1.3 with every build ([decision 014](../decisions/014-v1-stability.md)). One that would rewrite a table does not belong there: the user is waiting (so `messages.snapshot_tree` stays, unused). The `catalog` table is unused too: the model lists are in `kv`.
 
 ## One process per session
 Resuming takes a lock: an `flock` on `~/.lol/locks/<session>.lock`, the file holding pid + process start time for the message. Two `lol -r 1` on one session → the second says `session 1 is live in pid 4821 (window: …)` and opens nothing. The kernel drops the lock when its holder dies, so a `kill -9` never leaves a stale lock and PID reuse cannot fake a live one (an `O_EXCL` file would need a racy stale-takeover).
 
 ## Retention: latest 4
-- **Sessions: the latest 4 per repo** (per cwd outside a repo). When a lol starts a new session, the rest goes with its messages. Kept: the newest session, whatever it is, then the newest unfinished runs, then the newest finished ones. So a run left open by a crash or a reboot outlives any number of finished sessions, and goes once the newest session and 3 unfinished runs newer than it are kept. `/resume` and `lol -r` show those 4; `lol -c` takes the newest.
+- **Sessions: the latest 4 per repo** (per cwd outside a repo). When a lol starts a new session, the rest goes with its messages. Kept: the newest session, whatever it is, then the newest unfinished runs, then the newest finished ones. **An unfinished judged run used in the last 14 days is never pruned** and does not count against the 4: it is days of work a resume picks up. Past 14 days unused, it is one of the 4 like any other. `/resume` and `lol -r` show those 4; `lol -c` takes the newest.
 - **Only a session that was used counts**: one with a message or with a run. A lol that was opened and closed without one deletes its session as it exits; after a kill, the next new session in that repo does, unless a running lol holds its lock. So opening lol never costs a conversation.
 - `usage` rows are rolled up into `usage_daily(day, profile, provider, model, tokens…, cost)` before a session is deleted, so `/usage` totals survive pruning.
 
 ## Auto maintenance (no command, no config)
-Runs once a day, on the first lol start after the `kv.maintenance_at` stamp is > 24 h old, in a background coroutine at idle priority; never delays the prompt.
+Runs once a day: on the first lol start after the `kv.maintenance_at` stamp is > 24 h old, then every 24 h while the process lives, on a thread of its own at `SCHED_BATCH`, nice 19 and the lowest I/O priority; never delays the prompt.
 | Job | Does |
 |---|---|
 | sessions | enforce the latest-4 rule across every repo seen; drop sessions whose repo dir no longer exists |
 | db | `PRAGMA wal_checkpoint(TRUNCATE)`, `PRAGMA optimize`; `VACUUM` when free pages > 25 % |
 | logs | no job: the logger itself keeps five files of 5 MB (`lol.log`, `lol.1.log` … `lol.4.log`) in `~/.lol/logs/`, and nothing else there is ever touched |
 | scratch | delete files in each known `tmp/lol/` and the cache dir older than 7 days (clones, full tool logs); never anything outside `tmp/lol/`, nor a `kept/` directory in it: files of yours, moved there instead of deleted ([09](09-hygiene.md)) |
-| worktrees | planned, not built: naming the merged ones in `.claude/worktrees/`, and removing them. Startup never deletes a worktree or a branch; removing first needs a quarantine, because a process still inside a checkout can save there at any moment |
+| worktrees | prune with a quarantine: a worktree under `.claude/worktrees/` whose branch is merged (or whose PR the forge says merged), with no live session lock, no process inside and every ignored file proven regenerable ([06](06-worktrees-and-queues.md) § Worktrees: a `.ninja_log` entry, a CMake/Ninja file at a build tree's root, lol's scratch `tmp/lol/` outside `kept/`, the main checkout's own `.env` copy) moves to `.claude/worktrees/.trash/`, and is removed with its branch after 7 days: renamed out of reach first, kept when any process of this user holds an fd, a mapping or its working dir under it, or cannot be looked into; then checked again. Nothing is copied. A dirty, unmerged or unpushed one, or one holding any ignored file without that evidence (the report names it), is reported and left |
 | heavy | delete `heavy_slots` rows whose pid is dead |
 | catalog | no job: a model list older than 6 h is refreshed in the background when lol uses it ([02](02-providers-and-profiles.md) § Fresh without waiting) |
-| update | passive version check ([11](11-release-and-site.md)) |
+| update | no job: the REPL checks for a new version on a thread of its own, at most daily (`kv` `update.checked_at`, `update.latest`; [11](11-release-and-site.md)) |
 A job's failure is logged and shown once as a dim banner line; it never blocks a session.
 
 ## Limits

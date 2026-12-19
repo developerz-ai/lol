@@ -2,10 +2,13 @@
 #include "lol/tools/mcp/manager.hpp"
 #include "lol/tools/process.hpp"
 
+#include "support/process_state.hpp"
 #include "support/tools_fakes.hpp"
 #include "support/tools_mcp_fakes.hpp"
 #include <sys/resource.h>
 
+#include <boost/asio/bind_cancellation_slot.hpp>
+#include <boost/asio/cancellation_signal.hpp>
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/detached.hpp>
 #include <boost/json/parse.hpp>
@@ -16,6 +19,7 @@
 #include <optional>
 #include <sstream>
 #include <thread>
+#include <utility>
 
 using namespace lol::tools;
 using namespace lol::tools::mcp;
@@ -209,20 +213,14 @@ TEST_CASE("mcp manager: a result that does not fit on disk leaves nothing behind
     Manager m(h.io.get_executor(), fast_options(), nullptr, nullptr);
     const auto dir = h.dir / "mcp";
     // A file size limit stands in for a full disk: the write stops part way, then fails.
-    struct sigaction ign{};
-    struct sigaction old_action{};
-    ign.sa_handler = SIG_IGN;
-    REQUIRE(::sigaction(SIGXFSZ, &ign, &old_action) == 0);
-    rlimit old_limit{};
-    REQUIRE(::getrlimit(RLIMIT_FSIZE, &old_limit) == 0);
-    auto small = old_limit;
-    small.rlim_cur = 100;
-    REQUIRE(::setrlimit(RLIMIT_FSIZE, &small) == 0);
+    // Both go back on every exit: a shard runs many cases in this process.
+    std::optional<lol::test::ScopedSignal> no_sigxfsz(std::in_place, SIGXFSZ, SIG_IGN);
+    std::optional<lol::test::ScopedRlimit> fsize(std::in_place, RLIMIT_FSIZE, 100);
+    REQUIRE((no_sigxfsz->ok() && fsize->ok()));
     const auto too_big = m.keep(dir, std::string(200, 'x'));
     const auto fits = m.keep(dir, "after");
-    const bool restored = ::setrlimit(RLIMIT_FSIZE, &old_limit) == 0 &&
-                          ::sigaction(SIGXFSZ, &old_action, nullptr) == 0;
-    REQUIRE(restored);
+    fsize.reset();
+    no_sigxfsz.reset();
     CHECK_FALSE(too_big);
     CHECK(fits == "r1"); // the space of the failed one was given back
     CHECK(m.read_kept("r1", 0, 99) == "after");
@@ -574,4 +572,91 @@ TEST_CASE("mcp manager: destruction leaves no server process behind", "[tools][m
     }
     CHECK(lol::tools::group_members(pgid).empty());
     CHECK(lol::tools::zombie_children().empty());
+}
+
+TEST_CASE("mcp manager: a server that comes up after its caller stopped waiting is news",
+          "[tools][mcp][concurrency]") {
+    if (lol::test::python3().empty()) {
+        SKIP("python3 not installed");
+    }
+    lol::test::ToolHarness h;
+    std::vector<std::string> news;
+    Manager m(h.io.get_executor(), fast_options(), nullptr, nullptr);
+    m.on_up([&news](std::string text) { news.push_back(std::move(text)); });
+    m.start({fake_stdio("slow", {{"FAKE_MCP_DELAY", "0.5"}}), fake_stdio("quick")});
+    REQUIRE(lol::test::run_until(h.io, [&m] { return m.settled(); }));
+
+    // A call that waits for the dial gets the answer itself: no reminder. The hook may be set from
+    // another thread meanwhile (TSan sees both sides).
+    {
+        const std::jthread setter([&m, &news] {
+            for (int i = 0; i < 100; ++i) {
+                m.on_up([&news](std::string text) { news.push_back(std::move(text)); });
+            }
+        });
+        CHECK(listed_one(h, m, "quick").state == "ready");
+    }
+    CHECK(news.empty());
+
+    // The call that dialled `slow` is cancelled before the handshake ends (Esc, a cancelled
+    // subagent): the server coming up later is told as a reminder, once.
+    boost::asio::cancellation_signal cancel;
+    bool returned = false;
+    boost::asio::co_spawn(h.io,
+                          m.list({"slow"}),
+                          boost::asio::bind_cancellation_slot(
+                              cancel.slot(), [&returned](auto&&...) { returned = true; }));
+    (void)lol::test::run_until(h.io, [] { return false; }, 100ms);
+    REQUIRE_FALSE(returned);
+    cancel.emit(boost::asio::cancellation_type::terminal);
+    REQUIRE(lol::test::run_until(h.io, [&returned] { return returned; }));
+    CHECK(news.empty());
+    REQUIRE(lol::test::run_until(h.io, [&news] { return !news.empty(); }));
+    CHECK(news ==
+          std::vector<std::string>{"mcp server slow is up: its tools are callable via mcp"});
+    CHECK(has_line(m.status(), "slow: 8 tools"));
+    lol::test::run(h.io, m.shutdown());
+}
+
+TEST_CASE("mcp manager: a server that never connects is given up after 6 tries", "[tools][mcp]") {
+    lol::test::ToolHarness h;
+    auto now = Clock::now();
+    auto options = fast_options();
+    options.cold_backoff = 2s; // as shipped: 2 s · 4^(n-1) between the tries
+    options.now = [&now] { return now; };
+    Manager m(h.io.get_executor(), options, nullptr, nullptr);
+    ServerConfig broken;
+    broken.name = "broken";
+    broken.command = "lol-no-such-mcp-server";
+    m.start({broken});
+    REQUIRE(lol::test::run_until(h.io, [&m] { return m.settled(); }));
+    const auto state = [&] { return listed_one(h, m, "broken").state; };
+    auto wait = 2s;
+    for (int tries = 1; tries <= 5; ++tries) {
+        const auto s = state();
+        INFO(s);
+        CHECK(s.starts_with("down: lol-no-such-mcp-server: command not found"));
+        CHECK(s.find("gave up") == std::string::npos);
+        CHECK(s.find(std::format("next reconnect in {} ms",
+                                 std::chrono::milliseconds(wait).count())) != std::string::npos);
+        now += wait - 1ms;
+        CHECK(state() == s.substr(0, s.find("; next")) + "; next reconnect in 1 ms"); // no dial
+        now += 1ms;
+        wait *= 4;
+    }
+    // The sixth failure is the last: what the user sees, and no seventh dial however long one
+    // waits.
+    constexpr std::string_view kGaveUp =
+        "broken: down: lol-no-such-mcp-server: command not found on PATH (gave up after 6 "
+        "tries; edit the config to retry)";
+    CHECK(state() == kGaveUp.substr(std::string_view("broken: ").size()));
+    CHECK(has_line(m.status(), kGaveUp));
+    now += 24h;
+    CHECK(state() == kGaveUp.substr(std::string_view("broken: ").size()));
+
+    // A config write tries again from the start.
+    m.reconcile({broken});
+    REQUIRE(lol::test::run_until(h.io, [&m] { return m.settled(); }));
+    CHECK(has_line(m.status(), "broken: not connected"));
+    CHECK(state().find("gave up") == std::string::npos);
 }

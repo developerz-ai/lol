@@ -1,8 +1,11 @@
 #pragma once
 
+#include <filesystem>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
+#include <vector>
 
 namespace lol::tools {
 
@@ -18,14 +21,34 @@ struct ToolResult {
     std::string content{};
     bool is_error = false;
     std::optional<Image> image{};
+    // The paths this result recorded as read: whoever spills it instead of showing it (the
+    // executor's cap, the loop's step budget) un-reads them, so an edit still asks for a read.
+    std::vector<std::filesystem::path> forget_on_spill{};
 };
 
+// The longest prefix of `text` of at most `max` bytes that ends on a character boundary: a cut
+// never leaves half a UTF-8 sequence.
+[[nodiscard]] inline std::string_view utf8_prefix(std::string_view text, std::size_t max) {
+    if (text.size() <= max) {
+        return text;
+    }
+    auto end = max;
+    while (end > 0 && (static_cast<unsigned char>(text[end]) & 0xC0U) == 0x80U) {
+        --end;
+    }
+    return text.substr(0, end);
+}
+
 [[nodiscard]] inline ToolResult ok(std::string text) {
-    return ToolResult{.content = std::move(text), .is_error = false, .image = std::nullopt};
+    return ToolResult{.content = std::move(text),
+                      .is_error = false,
+                      .image = std::nullopt,
+                      .forget_on_spill = {}};
 }
 
 [[nodiscard]] inline ToolResult fail(std::string text) {
-    return ToolResult{.content = std::move(text), .is_error = true, .image = std::nullopt};
+    return ToolResult{
+        .content = std::move(text), .is_error = true, .image = std::nullopt, .forget_on_spill = {}};
 }
 
 } // namespace lol::tools

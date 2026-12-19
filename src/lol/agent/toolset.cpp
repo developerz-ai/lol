@@ -1,27 +1,65 @@
 #include "lol/agent/toolset.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <format>
 
 namespace lol::agent {
+
+namespace {
+
+// A name as the executor's repair compares it: case and separators do not count, so `PR_Write`
+// and `pr-write` are `pr_write` here too, and a denied tool is denied by any spelling.
+std::string fold(std::string_view name) {
+    std::string out;
+    out.reserve(name.size());
+    for (const char c : name) {
+        if (std::isalnum(static_cast<unsigned char>(c)) != 0) {
+            out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+        }
+    }
+    return out;
+}
+
+std::set<std::string, std::less<>> folded(const std::set<std::string, std::less<>>& names) {
+    std::set<std::string, std::less<>> out;
+    for (const auto& n : names) {
+        out.insert(fold(n));
+    }
+    return out;
+}
+
+} // namespace
 
 ToolSet::ToolSet(Toolbox& base, std::vector<LocalTool> local)
     : base_(base), base_defs_(base.defs()), local_(std::move(local)) {
 }
 
 void ToolSet::allow_only(std::set<std::string, std::less<>> names) {
-    allow_ = std::move(names);
+    allow_ = folded(names);
 }
 
 void ToolSet::deny(std::set<std::string, std::less<>> names) {
-    deny_.insert(names.begin(), names.end());
+    deny_.merge(folded(names));
+}
+
+void ToolSet::refuse(std::string name, std::string why) {
+    refused_.insert_or_assign(fold(name), std::move(why));
 }
 
 bool ToolSet::visible(std::string_view name) const {
-    if (deny_.contains(name)) {
+    const auto key = fold(name);
+    if (deny_.contains(key) || refused_.contains(key)) {
         return false;
     }
-    return allow_.empty() || allow_.contains(name);
+    return allow_.empty() || allow_.contains(key);
+}
+
+const LocalTool* ToolSet::local(std::string_view name) const {
+    const auto key = fold(name);
+    auto it =
+        std::ranges::find_if(local_, [&](const LocalTool& t) { return fold(t.def.name) == key; });
+    return it == local_.end() ? nullptr : &*it;
 }
 
 std::vector<provider::ToolDef> ToolSet::defs() const {
@@ -42,13 +80,15 @@ std::vector<provider::ToolDef> ToolSet::defs() const {
 }
 
 bool ToolSet::parallel_safe(const provider::ToolCall& call) const {
-    auto it = std::ranges::find(
-        local_, call.name, [](const LocalTool& t) -> std::string_view { return t.def.name; });
-    return it != local_.end() ? it->parallel_safe : base_.parallel_safe(call);
+    const auto* t = local(call.name);
+    return t != nullptr ? t->parallel_safe : base_.parallel_safe(call);
 }
 
 boost::asio::awaitable<CallOutcome> ToolSet::call(const provider::ToolCall& call,
                                                   const CallContext& ctx) {
+    if (auto why = refused_.find(fold(call.name)); why != refused_.end()) {
+        co_return CallOutcome{provider::ToolResult{call.id, why->second, true}};
+    }
     if (!visible(call.name)) {
         std::string names;
         for (const auto& d : defs()) {
@@ -62,10 +102,8 @@ boost::asio::awaitable<CallOutcome> ToolSet::call(const provider::ToolCall& call
                 true},
             true};
     }
-    auto it = std::ranges::find(
-        local_, call.name, [](const LocalTool& t) -> std::string_view { return t.def.name; });
-    if (it != local_.end()) {
-        co_return co_await it->run(call, ctx);
+    if (const auto* t = local(call.name); t != nullptr) {
+        co_return co_await t->run(call, ctx);
     }
     co_return co_await base_.call(call, ctx);
 }

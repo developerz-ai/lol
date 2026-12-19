@@ -98,7 +98,9 @@ TEST_CASE("glob: caps at 500 and says how many more", "[tools][glob]") {
         (void)put(h.dir, "many/f" + std::to_string(i) + ".txt", "");
     }
     const auto r = h.call(glob_tool(), {{"pattern", "many/*.txt"}});
-    CHECK(r.content.ends_with("\n3 more; narrow the pattern"));
+    CHECK(
+        r.content.ends_with("\n3 more; narrow the pattern (a directory prefix, an extension) or "
+                            "search inside one: glob {pattern: \"many/*.txt\", path: \"<dir>\"}"));
 }
 
 TEST_CASE("glob: a directory symlink loop is not followed", "[tools][glob]") {
@@ -116,4 +118,49 @@ TEST_CASE("glob: outside a repo, a literal prefix honours the base's .gitignore"
     (void)put(h.dir, "src/a.ts", "x");
     CHECK(h.call(glob_tool(), {{"pattern", "**/*.ts"}}).content == "src/a.ts");
     CHECK(h.call(glob_tool(), {{"pattern", "gen/*.ts"}}).content == "no files match gen/*.ts");
+}
+
+TEST_CASE("glob: brace alternatives share one walk that enters only their prefixes",
+          "[tools][glob]") {
+    ToolHarness h;
+    touch(put(h.dir, "src/a.cpp", "x"), 3);
+    touch(put(h.dir, "tests/b_test.cpp", "x"), 2);
+    touch(put(h.dir, "docs/c.cpp", "x"), 1);
+    touch(put(h.dir, "src/deep/d.hpp", "x"), 4);
+    const auto r = h.call(glob_tool(), {{"pattern", "{src/**/*.{cpp,hpp},tests/*_test.cpp}"}});
+    CHECK(r.content == "tests/b_test.cpp\nsrc/a.cpp\nsrc/deep/d.hpp");
+    // the same file named by two alternatives is listed once
+    CHECK(h.call(glob_tool(), {{"pattern", "{src/a.cpp,**/a.cpp}"}}).content == "src/a.cpp");
+}
+
+TEST_CASE("glob: a tracked build/ is listed, an untracked dist/ is pruned and said",
+          "[tools][glob]") {
+    ToolHarness h;
+    (void)put(h.dir, "build/gen.cpp", "x");
+    (void)put(h.dir, "dist/out.cpp", "x");
+    (void)put(h.dir, "src/a.cpp", "x");
+    REQUIRE_FALSE(
+        h.call(bash_tool(), {{"command", "git init -q && git add build/gen.cpp src/a.cpp"}})
+            .is_error);
+    const auto r = h.call(glob_tool(), {{"pattern", "**/*.cpp"}});
+    INFO(r.content);
+    CHECK(r.content.find("build/gen.cpp") != std::string::npos);
+    CHECK(r.content.find("dist/out.cpp") == std::string::npos);
+    CHECK(r.content.find("[1 dirs pruned: dist") != std::string::npos);
+    // named as the prefix, the untracked dir is walked
+    CHECK(h.call(glob_tool(), {{"pattern", "dist/*.cpp"}}).content == "dist/out.cpp");
+    // ... also beside an alternative that covers everything
+    const auto mixed = h.call(glob_tool(), {{"pattern", "{dist/*.cpp,*.hpp}"}});
+    INFO(mixed.content);
+    CHECK(mixed.content.find("dist/out.cpp") != std::string::npos);
+}
+
+TEST_CASE("glob: errors and empty results name the call to try next", "[tools][glob]") {
+    ToolHarness h;
+    (void)put(h.dir, "src/deep/a.ts", "x");
+    auto r = h.call(glob_tool(), {{"pattern", "*.ts"}, {"path", "srx"}});
+    CHECK(r.is_error);
+    CHECK(r.content == "srx: not a directory; did you mean path \"src\"?");
+    r = h.call(glob_tool(), {{"pattern", "*.ts"}});
+    CHECK(r.content == "no files match *.ts\n[in subdirectories too: glob {pattern: \"**/*.ts\"}]");
 }

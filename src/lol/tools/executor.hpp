@@ -9,6 +9,7 @@
 #include <boost/asio/awaitable.hpp>
 #include <boost/json/value.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <expected>
@@ -20,6 +21,23 @@ namespace lol::tools {
 
 inline constexpr std::size_t kResultCapBytes = 50UZ * 1024; // one result, to the model
 inline constexpr std::size_t kStepCapBytes = 60UZ * 1024;   // all results of one model step
+inline constexpr std::size_t kStepCapMaxBytes = 1024UZ * 1024;
+
+// What one model step may show of tool output, for a window of `window_tokens` (0 = unknown): a
+// tenth of the window (~4 bytes a token), never below the 60 KB a small window gets nor above
+// 1 MiB. A 1M-token model pages a big file in a few steps instead of dozens, and a small one keeps
+// room for its history.
+[[nodiscard]] constexpr std::size_t step_cap_bytes(std::size_t window_tokens) noexcept {
+    const auto share = window_tokens / 10 * 4;
+    return std::clamp(share, kStepCapBytes, kStepCapMaxBytes);
+}
+
+// One result's share of the step: five sixths (50 of 60 KB), at every window.
+[[nodiscard]] constexpr std::size_t result_cap_bytes(std::size_t window_tokens) noexcept {
+    return step_cap_bytes(window_tokens) / 6 * 5;
+}
+
+static_assert(result_cap_bytes(0) == kResultCapBytes);
 
 // The per-step output budget (contracts § 3): parallel calls of one step share it; the first
 // results are shown verbatim, later ones past the cap are spilled whole to a file.
@@ -44,6 +62,17 @@ private:
 [[nodiscard]] std::expected<std::filesystem::path, std::string>
 spill_text(const std::filesystem::path& dir, std::string_view id, std::string_view text);
 
+// The exact call that pages `file` from `from_line` on (1-based): every note that cuts output names
+// it, so the model's next step is one copy away.
+[[nodiscard]] std::string page_call(const std::filesystem::path& file, std::size_t from_line);
+
+// A call as it ran: its result, and the tool that ran it once its name was repaired (`Edit`,
+// `str_replace` → `edit`); the name as called when no tool took it.
+struct Dispatched {
+    ToolResult result;
+    std::string tool;
+};
+
 class Executor {
 public:
     Executor() = default;
@@ -55,16 +84,20 @@ public:
 
     // Repairs and validates the call, runs it, bounds its output and appends pending reminders.
     // Never throws: every failure is an is_error result naming the cause.
-    [[nodiscard]] virtual boost::asio::awaitable<ToolResult>
-    call(std::string_view name, const boost::json::value& args, Ctx& ctx) = 0;
+    [[nodiscard]] virtual boost::asio::awaitable<Dispatched>
+    dispatch(std::string_view name, const boost::json::value& args, Ctx& ctx) = 0;
+
+    // dispatch() for a caller that needs only the result.
+    [[nodiscard]] boost::asio::awaitable<ToolResult>
+    call(std::string_view name, const boost::json::value& args, Ctx& ctx);
 };
 
 class LocalExecutor final : public Executor {
 public:
     explicit LocalExecutor(const Registry& registry) noexcept : registry_(registry) {}
 
-    [[nodiscard]] boost::asio::awaitable<ToolResult>
-    call(std::string_view name, const boost::json::value& args, Ctx& ctx) override;
+    [[nodiscard]] boost::asio::awaitable<Dispatched>
+    dispatch(std::string_view name, const boost::json::value& args, Ctx& ctx) override;
 
 private:
     const Registry& registry_;

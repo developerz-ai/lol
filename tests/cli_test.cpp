@@ -2,6 +2,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <string>
 #include <string_view>
 #include <variant>
 #include <vector>
@@ -24,6 +25,44 @@ TEST_CASE("cli: bad arguments are errors", "[cli]") {
     CHECK_FALSE(parse(Args{"--nope"}).has_value());
     CHECK_FALSE(parse(Args{"-m"}).has_value());
     CHECK_FALSE(parse(Args{"--json", "hi"}).has_value());
+}
+
+TEST_CASE("cli: a subcommand with an extra argument is a usage error", "[cli]") {
+    using lol::cli::parse;
+    for (const auto& args : {Args{"init", "now"},
+                             Args{"models", "work", "home"},
+                             Args{"update", "--nope"},
+                             Args{"update", "--pre", "x"}}) {
+        INFO(args.front() << " " << args[1]);
+        const auto parsed = parse(args);
+        REQUIRE_FALSE(parsed.has_value());
+        // The error ends on the subcommand's usage line, which main prints before exit 2.
+        CHECK(parsed.error().message.find("\nusage: lol " + std::string{args.front()}) !=
+              std::string::npos);
+    }
+}
+
+TEST_CASE("cli: -h after a subcommand is that subcommand's help", "[cli]") {
+    using namespace lol::cli;
+    for (const auto* sub : {"init", "models", "update", "bug"}) {
+        INFO(sub);
+        for (const auto* flag : {"-h", "--help"}) {
+            const auto parsed = parse(Args{sub, flag});
+            REQUIRE(parsed.has_value());
+            REQUIRE(std::holds_alternative<Help>(*parsed));
+            const auto& topic = std::get<Help>(*parsed).topic;
+            CHECK(topic == sub);
+            CHECK(help_text(topic).starts_with(std::string{"usage: lol "} + sub));
+        }
+    }
+    // Anywhere among the subcommand's arguments, as most CLIs take it.
+    CHECK(std::get<Help>(*parse(Args{"update", "--pre", "-h"})).topic == "update");
+    CHECK(std::get<Help>(*parse(Args{"models", "work", "--help"})).topic == "models");
+    // `lol bug` takes flags as words: only a lone -h is help.
+    CHECK(std::get<Bug>(*parse(Args{"bug", "-h", "crashes"})).text == "-h crashes");
+    CHECK(std::get<Help>(*parse(Args{"-h"})).topic.empty());
+    CHECK(help_text("") == help_text("nope"));
+    CHECK(help_text("models") != help_text(""));
 }
 
 TEST_CASE("cli: --json requires -p", "[cli]") {
@@ -66,6 +105,8 @@ TEST_CASE("cli: subcommands and info flags", "[cli]") {
     REQUIRE(models.has_value());
     REQUIRE(std::holds_alternative<Models>(*models));
     CHECK(std::get<Models>(*models).profile == "work");
+    // A profile's name may start with a dash, as a TOML table `[-work.api]` may.
+    CHECK(std::get<Models>(*parse(Args{"models", "-work"})).profile == "-work");
 }
 
 TEST_CASE("cli: a run takes flags and joins the prompt", "[cli]") {

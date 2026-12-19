@@ -15,9 +15,6 @@ namespace lol::tools::forge {
 // counts: a real review also names files it did not look at, further down.
 [[nodiscard]] std::string refusal(std::string_view body);
 
-// Is a refusal() about a review? "Quota exceeded" may be a deployment's.
-[[nodiscard]] bool names_review(std::string_view refusal);
-
 // A bot's placeholder: its review is on the way ("Looking for bugs? Check back in a few minutes").
 [[nodiscard]] bool in_progress(std::string_view body);
 

@@ -128,12 +128,12 @@ void StaffedModel::give_up(std::string_view ref, std::string_view why) {
 boost::asio::awaitable<std::expected<provider::Message, provider::Error>>
 StaffedModel::stream(const provider::Request& request, provider::EventSink& sink) {
     auto sent = request;
-    sent.model = acting(request.model, request.cache_key);
+    sent.model = acting(request.model, request.agent);
     sent.deny_data_collection = deps_.staff.picked(sent.model);
     // A pick has main to turn to: its provider being down is no reason to wait.
     sent.wait_out_outages =
         !deps_.staff.picked(sent.model) || sent.model == deps_.staff.running().main;
-    if (is_planner(request.cache_key) && deps_.staff.picked(sent.model)) {
+    if (is_planner(request.agent) && deps_.staff.picked(sent.model)) {
         say_who_plans(sent.model);
     }
     auto reply = co_await deps_.model.stream(sent, sink);
@@ -151,7 +151,7 @@ StaffedModel::stream(const provider::Request& request, provider::EventSink& sink
         reply = co_await deps_.model.stream(sent, sink);
     }
     if (reply) {
-        count(sent.model, request.cache_key, reply->usage);
+        count(sent.model, request.agent, reply->usage);
     }
     co_return reply;
 }

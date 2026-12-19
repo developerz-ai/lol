@@ -134,3 +134,12 @@ export function compiledFiles(root: string, preset: string): Set<string> {
       .map((f) => f.slice(prefix.length)),
   );
 }
+
+/** The environment a CMakePresets.json test preset sets (the sanitizer options), for a test run
+ * that does not go through ctest. */
+export function testPresetEnv(root: string, preset: string): Record<string, string> {
+  const presets = JSON.parse(readFileSync(join(root, 'CMakePresets.json'), 'utf8')) as {
+    testPresets?: { name: string; environment?: Record<string, string> }[];
+  };
+  return presets.testPresets?.find((p) => p.name === preset)?.environment ?? {};
+}

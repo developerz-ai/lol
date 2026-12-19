@@ -41,3 +41,14 @@ export function jobIds(workflow: string): string[] {
   const jobs = workflow.split(/^jobs:\s*$/m)[1] ?? '';
   return [...jobs.matchAll(/^ {2}([a-z0-9_-]+):\s*$/gm)].map((m) => m[1] ?? '');
 }
+
+/** The text of job `id` under `jobs:`, up to the next job; '' when there is no such job. */
+export function jobBody(workflow: string, id: string): string {
+  return (
+    workflow.split(new RegExp(`^ {2}${id}:\\s*$`, 'm'))[1]?.split(/^ {2}[a-z0-9_-]+:\s*$/m)[0] ?? ''
+  );
+}
+
+/** The one-line `- run: …` commands of a job, in order (a multi-line `run: |` is not one). */
+export const jobRuns = (workflow: string, id: string): string[] =>
+  [...jobBody(workflow, id).matchAll(/^\s+- run: (.*)$/gm)].map((m) => m[1] ?? '');

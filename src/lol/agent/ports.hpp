@@ -13,6 +13,7 @@
 #include <filesystem>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -86,6 +87,8 @@ boost::asio::awaitable<T> ready(T value) {
 struct CallContext {
     std::string_view agent; // the calling agent's name: "main", "worker:src/net"
     std::filesystem::path cwd;
+    std::int64_t window =
+        0; // the calling model's window in tokens, 0 = unknown: caps scale with it
 };
 
 struct CallOutcome {
@@ -94,6 +97,11 @@ struct CallOutcome {
     // move the agent to its role's next model (docs/idea/03 § Errors).
     bool malformed = false;
     std::optional<provider::Image> image{}; // `read` of a picture, for a model that can see it
+    // The tool that ran it, its name repaired (`Edit`, `str_replace` → `edit`); empty = as called.
+    std::string tool{};
+    // What the call recorded as read: shown to the model only when its output is. A result the
+    // loop then spills un-reads them (Toolbox::forget_reads), so an edit asks for a read first.
+    std::vector<std::filesystem::path> forget_paths{};
 };
 
 class Toolbox {
@@ -110,6 +118,14 @@ public:
     // is shared across a hive, so only the named agent's state moves.
     virtual void begin_turn(std::string_view /*agent*/) {}
 
+    // Before each model step of `agent`: what changed on disk under it since (a file it read,
+    // edited by someone else) goes to its reminders. Disk work off the agent's strand.
+    virtual boost::asio::awaitable<void> begin_step(std::string_view /*agent*/) { co_return; }
+
+    // `agent` did not see these after all (its result was spilled): they count as unread again.
+    virtual void forget_reads(std::string_view /*agent*/,
+                              std::span<const std::filesystem::path> /*paths*/) {}
+
     // Where `agent`'s shell is now (`cd` persists between calls); `start` until it has moved.
     [[nodiscard]] virtual std::filesystem::path cwd(std::string_view /*agent*/,
                                                     const std::filesystem::path& start) {
@@ -124,7 +140,8 @@ public:
 
 struct ShellResult {
     int exit_code = 0;
-    std::string output; // stdout + stderr, as the tool shows it
+    std::string output;     // stdout + stderr, as the tool shows it
+    bool truncated = false; // a stream went past its cap: what was hashed or scanned is not all
 };
 
 // Short, non-interactive commands the harness runs itself (git status, diff stat, gh pr list,

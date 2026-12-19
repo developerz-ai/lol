@@ -65,6 +65,9 @@ struct Ctx {
     Services& services;         // process-wide: tasks, path locks, heavy, web, forge, skills
     AgentState& agent;          // this agent run: file state, todo, done-when, reminders
     StepBudget* step = nullptr; // the model step this call belongs to (60 KB shared cap)
+    // The model's context window in tokens (0 = unknown): read's page and the step cap scale with
+    // it.
+    std::size_t context_window = 0;
     // files_owned enforcement for subagents: empty = may write anywhere.
     std::function<std::expected<void, std::string>(const std::filesystem::path&)> may_write{};
 

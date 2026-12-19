@@ -403,6 +403,21 @@ std::string miss_hint(std::string_view text, std::string_view old, std::string_v
     return out;
 }
 
+Conventions conventions_of(std::string_view raw) noexcept {
+    Conventions conv;
+    if (raw.starts_with("\xEF\xBB\xBF")) {
+        conv.bom = true;
+        raw.remove_prefix(3);
+    }
+    std::size_t crlf = 0;
+    std::size_t lf = 0;
+    for (auto at = raw.find('\n'); at != std::string_view::npos; at = raw.find('\n', at + 1)) {
+        ++(at > 0 && raw[at - 1] == '\r' ? crlf : lf);
+    }
+    conv.crlf = crlf > lf;
+    return conv;
+}
+
 Normalized::Normalized(std::string_view raw) {
     if (raw.starts_with("\xEF\xBB\xBF")) {
         conv_.bom = true;

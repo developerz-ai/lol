@@ -193,17 +193,20 @@ void Ledger::add(Totals& totals, bool& unpriced, const provider::UsageRecord& re
 void Ledger::begin_run() {
     const std::scoped_lock lock(mutex_);
     run_.clear();
+    failovers_ = 0;
 }
 
 std::string Ledger::by_model() const {
     std::vector<std::pair<std::string, Totals>> models;
+    std::size_t failovers = 0;
     {
         const std::scoped_lock lock(mutex_);
         for (const auto& [id, m] : run_) {
             models.emplace_back(id.substr(id.rfind('/') + 1), m.totals);
         }
+        failovers = failovers_;
     }
-    if (models.size() < 2) {
+    if (models.size() < 2 && failovers == 0) {
         return {};
     }
     std::ranges::stable_sort(models, std::ranges::greater{}, [](const auto& m) {
@@ -217,6 +220,12 @@ std::string Ledger::by_model() const {
             name,
             spent.cost_usd ? ui::show::money(*spent.cost_usd)
                            : ui::show::tokens(static_cast<std::uint64_t>(spent.tokens)) + " tok");
+    }
+    if (failovers > 0) {
+        out += std::format("{}{} failover{}",
+                           out.empty() ? "models: " : " · ",
+                           failovers,
+                           failovers == 1 ? "" : "s");
     }
     return out;
 }
@@ -254,7 +263,15 @@ void Ledger::on_park(provider::SystemTime until) {
     }
 }
 
+// The screen hears of it from the hub, which knows the screen; here it is counted for the run.
 void Ledger::on_failover(const provider::Error& /*error*/, const provider::Target& /*next*/) {
+    const std::scoped_lock lock(mutex_);
+    ++failovers_;
+}
+
+std::size_t Ledger::failovers() const {
+    const std::scoped_lock lock(mutex_);
+    return failovers_;
 }
 
 Ledger::Totals Ledger::totals() const {
@@ -289,6 +306,11 @@ void JsonObserver::on_agent(std::string_view name,
                             const std::vector<std::string>& files) {
     const std::scoped_lock lock(mutex_);
     events_.agent(name, role, state != agent::AgentPhase::start, files, model);
+}
+
+void JsonObserver::on_compact(std::string_view agent, std::int64_t before, std::int64_t after) {
+    const std::scoped_lock lock(mutex_);
+    events_.compact(agent, before, after);
 }
 
 void JsonObserver::on_usage(std::string_view agent,

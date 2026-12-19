@@ -1,9 +1,9 @@
 width 200
- ● graph-lite   checking huge page grants                                      27m   239k
- ● engine       generating goldens for engine_mcp_tools_test                   26m   217k
- ◐ mcp          waiting: build blocked on graph-lite/src/traversal.cpp         23m   188k
- ● analysis     running goldens and incremental-facts suite                    22m   187k
- ✓ ci           done: ASan 6 shards, macOS nightly                             26m   201k
+ ● graph-lite   opus   checking huge page grants                                      27m   239k
+ ● engine       glm    generating goldens for engine_mcp_tools_test                   26m   217k
+ ◐ mcp          glm    waiting: build blocked on graph-lite/src/traversal.cpp         23m   188k
+ ● analysis     glm    running goldens and incremental-facts suite                    22m   187k
+ ✓ ci           glm    done: ASan 6 shards, macOS nightly                             26m   201k
    agent       model     in    out cached    cost   time
  ● graph-lite  opus    200k    39k   150k   $1.20    27m
  ● engine      glm        0      0      0            26m
@@ -11,11 +11,11 @@ width 200
  ● analysis    glm        0      0      0            22m
  ✓ ci          glm        0      0      0            26m
 width 100
- ● graph-lite   checking huge page grants                                      27m   239k
- ● engine       generating goldens for engine_mcp_tools_test                   26m   217k
- ◐ mcp          waiting: build blocked on graph-lite/src/traversal.cpp         23m   188k
- ● analysis     running goldens and incremental-facts suite                    22m   187k
- ✓ ci           done: ASan 6 shards, macOS nightly                             26m   201k
+ ● graph-lite   opus   checking huge page grants                                      27m   239k
+ ● engine       glm    generating goldens for engine_mcp_tools_test                   26m   217k
+ ◐ mcp          glm    waiting: build blocked on graph-lite/src/traversal.cpp         23m   188k
+ ● analysis     glm    running goldens and incremental-facts suite                    22m   187k
+ ✓ ci           glm    done: ASan 6 shards, macOS nightly                             26m   201k
    agent       model     in    out cached    cost   time
  ● graph-lite  opus    200k    39k   150k   $1.20    27m
  ● engine      glm        0      0      0            26m
@@ -23,11 +23,11 @@ width 100
  ● analysis    glm        0      0      0            22m
  ✓ ci          glm        0      0      0            26m
 width 60
- ● graph-lite   checking huge page grants         27m   239k
- ● engine       generating goldens for engine_…   26m   217k
- ◐ mcp          waiting: build blocked on grap…   23m   188k
- ● analysis     running goldens and incrementa…   22m   187k
- ✓ ci           done: ASan 6 shards, macOS nig…   26m   201k
+ ● graph-lite   opus   checking huge page gran…   27m   239k
+ ● engine       glm    generating goldens for…    26m   217k
+ ◐ mcp          glm    waiting: build blocked…    23m   188k
+ ● analysis     glm    running goldens and inc…   22m   187k
+ ✓ ci           glm    done: ASan 6 shards, ma…   26m   201k
    agent       model     in    out cached    cost   time
  ● graph-lite  opus    200k    39k   150k   $1.20    27m
  ● engine      glm        0      0      0            26m
@@ -35,11 +35,11 @@ width 60
  ● analysis    glm        0      0      0            22m
  ✓ ci          glm        0      0      0            26m
 width 30
- ● graph-lite       27m   239k
- ● engine           26m   217k
- ◐ mcp              23m   188k
- ● analysis         22m   187k
- ✓ ci               26m   201k
+ ● graph-lite   opus
+ ● engine       glm 
+ ◐ mcp          glm 
+ ● analysis     glm 
+ ✓ ci           glm 
    agent       model   time
  ● graph-lite  opus     27m
    in 200k  out 39k

@@ -1,4 +1,4 @@
-# 007 — lol never merges past the owner's gates, and never waits forever for a bot
+# 007 — lol merges when CI is green and every review thread is resolved, with admin only past a rule no agent can satisfy
 
 **Context.** A dev hands a task over and leaves. Two nets catch lol's mistakes while nobody watches: the repo's CI, and the AI reviewer on its PRs. A big task lands many PRs in a row, so an agent that reads a refusal as an obstacle would bypass the very checks the owner set up. But review bots also run out of quota, get rate limited, skip a PR or never start. The first version then stopped at `stalled` until the user asked for the merge in so many words (`admin` plus a `waiver` line): with nobody there, the run ended with finished work unmerged.
 
@@ -15,5 +15,12 @@
 - `reviewed` is the agent's word. The judge sees whether a review agent ran.
 
 **Changed 2026-12-16.** Replaces "admin merge is opt-in": `admin` and `waiver` are gone.
+
+**Changed 2026-12-18.** Replaces "never `--admin`" and the wait for a review bot, above.
+- **Merge = CI green and every existing review thread and comment answered and resolved.** No review or approval is required to merge, and lol no longer waits 15 minutes for a bot nor reviews the diff itself in its place. A review that did come (a bot's or a person's) is answered and resolved like any thread.
+- When those gates pass and a protection rule still blocks the merge (a required approval, say), lol merges with `gh pr merge --admin` if the user has admin permission on the repo; without it, the run reports "blocked" with the rule.
+- Admin never gets past a red or pending check, an open thread or requested changes. The merge pins the head sha, so a push after the checks needs them again. The report names the rule that was bypassed.
+- Why: a dev hands the work over and leaves. Once lol's own gates have passed, a rule only a human can satisfy would end the run with finished work unmerged. A repo that must not be merged that way keeps the user without admin rights, or makes it a required check.
+- So the first consequence above now reads: a repo whose protection needs an approval is merged by an admin user's lol once the gates pass, and reported as such.
 
 2026-12-15

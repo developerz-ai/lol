@@ -39,8 +39,10 @@ namespace forge {
 // under these by tests/tools_surface_test.cpp. Tokens ≈ bytes / 4 is an estimate, not a count.
 // Measured 2026-12-17: 7,531 bytes for 13 tools (was 10,289 for 16). `batch` took 349 of them and
 // the cap from 7,500: on glm-5.1 it raised calls per round trip from 2.3 to 3.3 (decision 009).
+// Measured 2026-12-18: 7,948 bytes for 13 tools. grep {def, refs}, read {diff} and
+// edit {paths, dry_run, regex} took 428 of them, each replacing several calls (decisions 009, 013).
 // Raise these only in a reviewed diff that says what the bytes buy.
-inline constexpr std::size_t kToolBlockBudgetBytes = 7'550;
+inline constexpr std::size_t kToolBlockBudgetBytes = 8'000;
 inline constexpr std::size_t kToolCountBudget = 13;
 
 struct BuiltinOptions {

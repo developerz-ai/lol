@@ -11,6 +11,9 @@
 #include <format>
 #include <optional>
 #include <random>
+#include <string>
+#include <string_view>
+#include <vector>
 
 using namespace lol::store;
 using lol::store::test::FakeClock;
@@ -463,4 +466,235 @@ TEST_CASE("a DB of 4 sessions x 500 messages stays under 20 MB", "[store][slow]"
     }
     REQUIRE(f.db.exec("PRAGMA wal_checkpoint(TRUNCATE)"));
     CHECK(std::filesystem::file_size(f.db.path()) < 20U * 1024U * 1024U);
+}
+
+TEST_CASE("retention: an unfinished judged run under 14 days is kept beyond the cap", "[store]") {
+    Fixture f;
+    const auto add = [&](std::string_view status, std::string_view run) {
+        f.clock.advance(std::chrono::seconds(1));
+        const auto made = sessions::create(f.db, in_repo("/r"), f.clock.at()).value();
+        REQUIRE(sessions::set_status(f.db, made.id, status));
+        REQUIRE(sessions::set_run(f.db, made.id, run));
+        return made.id;
+    };
+    constexpr std::string_view kJudged = R"({"run":{"goal":"days","judged":true},"todo":[]})";
+    std::vector<std::int64_t> runs;
+    for (int i = 0; i < 6; ++i) {
+        runs.push_back(add("paused", kJudged));
+    }
+    std::vector<std::int64_t> finished;
+    for (int i = 0; i < 6; ++i) {
+        finished.push_back(add("done", R"({"todo":[]})"));
+    }
+    REQUIRE(sessions::create(f.db, in_repo("/r"), f.clock.at()));
+    for (const auto id : runs) {
+        CHECK(sessions::get(f.db, id)); // none counts against the 4
+    }
+    // The cap holds on the finished ones: 4 stay.
+    int left = 0;
+    for (const auto id : finished) {
+        left += sessions::get(f.db, id) ? 1 : 0;
+    }
+    CHECK(left == 4);
+
+    // Untouched for 15 days: the runs count again, and the newest 4 sessions stay (the unused one
+    // the last start made goes too).
+    f.clock.advance(std::chrono::days(15));
+    const auto pruned = sessions::prune(f.db, "/r", f.clock.at()).value();
+    CHECK(pruned.size() == 7);
+    CHECK(sessions::latest(f.db, "/r", 100).value().size() == 4);
+}
+
+TEST_CASE("retention: an unfinished run nobody judges is capped like any other", "[store]") {
+    Fixture f;
+    std::vector<std::int64_t> ids;
+    for (int i = 0; i < 6; ++i) {
+        f.clock.advance(std::chrono::seconds(1));
+        const auto id = sessions::create(f.db, in_repo("/r"), f.clock.at()).value().id;
+        REQUIRE(sessions::set_run(f.db, id, R"({"run":{"goal":"chat","judged":false}})"));
+        ids.push_back(id);
+    }
+    // Each start pruned already; what is left is the cap.
+    REQUIRE(sessions::prune(f.db, "/r", f.clock.at()));
+    CHECK(sessions::latest(f.db, "/r", 100).value().size() == 4);
+    CHECK(sessions::get(f.db, ids.front()).error().code == Code::not_found);
+}
+
+TEST_CASE("archive: clear keeps what a compaction took out, once", "[store]") {
+    Fixture f;
+    const auto id = used(f, in_repo("/r")); // message "{}"
+    const auto other = used(f, in_repo("/r"));
+    REQUIRE(messages::append(
+        f.db, id, {.role = "assistant", .content_json = R"({"a":1})"}, f.clock.at()));
+    REQUIRE(messages::append(
+        f.db,
+        id,
+        {.role = "assistant", .content_json = R"({"partial":1})", .complete = false},
+        f.clock.at()));
+    REQUIRE(messages::clear(f.db, id));
+    auto archived = messages::archived(f.db, id).value();
+    REQUIRE(archived.size() == 2); // a partial message is no part of the transcript
+    CHECK(archived[0].content_json == "{}");
+    CHECK(archived[1].content_json == R"({"a":1})");
+    CHECK(archived[1].seq == 2);
+    CHECK(messages::archived(f.db, other).value().empty());
+
+    // The compacted history: a summary and the tail kept. The next compaction archives only the
+    // summary and what came after; the tail is there already.
+    for (const auto* json : {R"({"summary":1})", R"({"a":1})", R"({"b":2})"}) {
+        REQUIRE(messages::append(f.db, id, {.role = "user", .content_json = json}, f.clock.at()));
+    }
+    REQUIRE(messages::clear(f.db, id));
+    archived = messages::archived(f.db, id).value();
+    REQUIRE(archived.size() == 4);
+    CHECK(archived[2].content_json == R"({"summary":1})");
+    CHECK(archived[3].content_json == R"({"b":2})");
+
+    // It goes with its session.
+    REQUIRE(sessions::remove(f.db, id));
+    CHECK(f.db.raw()
+              .execAndGet("SELECT COUNT(*) FROM messages_archive WHERE session_id = " +
+                          std::to_string(id))
+              .getInt() == 0);
+}
+
+TEST_CASE("archive: a message said twice at different points is archived twice", "[store]") {
+    Fixture f;
+    const auto id = sessions::create(f.db, in_repo("/r"), f.clock.at()).value().id;
+    const auto say = [&](std::string_view json) {
+        REQUIRE(messages::append(
+            f.db, id, {.role = "user", .content_json = std::string{json}}, f.clock.at()));
+    };
+    constexpr std::string_view kGoOn = R"({"text":"continue"})";
+    say(kGoOn);
+    say(R"({"text":"X"})");
+    say(kGoOn);
+    REQUIRE(messages::clear(f.db, id));
+    // The compacted history: a summary and the kept tail (the last "continue"), then more work
+    // that says "continue" again.
+    say(R"({"summary":1})");
+    say(kGoOn);
+    say(kGoOn);
+    say(R"({"text":"Y"})");
+    REQUIRE(messages::clear(f.db, id));
+
+    std::vector<std::string> texts;
+    const auto archived =
+        messages::archived(f.db, id); // named: the loop must not borrow a temporary
+    REQUIRE(archived);
+    for (const auto& m : archived.value()) {
+        texts.push_back(m.content_json);
+    }
+    // The kept tail once; every other "continue" where it was said.
+    CHECK(texts == std::vector<std::string>{std::string{kGoOn},
+                                            R"({"text":"X"})",
+                                            std::string{kGoOn},
+                                            R"({"summary":1})",
+                                            std::string{kGoOn},
+                                            R"({"text":"Y"})"});
+}
+
+TEST_CASE("archive: a tail kept by several compactions is archived once", "[store]") {
+    Fixture f;
+    const auto id = sessions::create(f.db, in_repo("/r"), f.clock.at()).value().id;
+    const auto history = [&](std::initializer_list<std::string_view> said) {
+        for (const auto text : said) {
+            REQUIRE(messages::append(
+                f.db,
+                id,
+                {.role = "user", .content_json = std::format(R"({{"t":"{}"}})", text)},
+                f.clock.at()));
+        }
+        REQUIRE(messages::clear(f.db, id));
+    };
+    history({"A", "B", "C"});
+    history({"S1", "B", "C", "D"}); // kept B C
+    history({"S2", "C", "D", "E"}); // kept C D: C was kept twice
+    std::vector<std::string> texts;
+    const auto kept =
+        messages::archived(f.db, id).value(); // named: the loop must not borrow a temporary
+    for (const auto& m : kept) {
+        texts.push_back(m.content_json);
+    }
+    CHECK(texts == std::vector<std::string>{R"({"t":"A"})",
+                                            R"({"t":"B"})",
+                                            R"({"t":"C"})",
+                                            R"({"t":"S1"})",
+                                            R"({"t":"D"})",
+                                            R"({"t":"S2"})",
+                                            R"({"t":"E"})"});
+}
+
+TEST_CASE("archive: an unchanged history cleared again and again adds no rows", "[store]") {
+    Fixture f;
+    const auto id = sessions::create(f.db, in_repo("/r"), f.clock.at()).value().id;
+    const auto rows = [&] {
+        return f.db.raw()
+            .execAndGet(
+                std::format("SELECT COUNT(*) FROM messages_archive WHERE session_id = {}", id))
+            .getInt();
+    };
+    int after_two = 0;
+    for (int round = 0; round < 50; ++round) {
+        for (const auto* json : {R"({"t":"A"})", R"({"t":"B"})"}) {
+            REQUIRE(
+                messages::append(f.db, id, {.role = "user", .content_json = json}, f.clock.at()));
+        }
+        REQUIRE(messages::clear(f.db, id));
+        if (round == 1) {
+            after_two = rows();
+        }
+    }
+    CHECK(rows() == after_two); // the content once, the last batch's two aliases
+    CHECK(messages::archived(f.db, id).value().size() == 2);
+}
+
+TEST_CASE("archive: the cap counts bytes, not characters", "[store]") {
+    Fixture f;
+    const auto id = sessions::create(f.db, in_repo("/r"), f.clock.at()).value().id;
+    std::string cjk;
+    for (int i = 0; i < 1'000'000; ++i) {
+        cjk += "\u4e2d"; // 中: 3 bytes in UTF-8, one character
+    }
+    for (int round = 0; round < 4; ++round) {
+        REQUIRE(messages::append(
+            f.db,
+            id,
+            {.role = "tool", .content_json = std::format(R"({{"n":{},"t":"{}"}})", round, cjk)},
+            f.clock.at()));
+        REQUIRE(messages::clear(f.db, id));
+    }
+    std::int64_t bytes = 0;
+    const auto stored = messages::archived(f.db, id).value(); // named: no borrowed temporary
+    for (const auto& m : stored) {
+        bytes += static_cast<std::int64_t>(m.content_json.size());
+    }
+    CHECK(bytes <= kArchiveBytes); // 4 × 3 MB does not fit; counted in characters it would
+    CHECK(bytes > 0);
+}
+
+TEST_CASE("archive: past the cap per session the oldest goes first", "[store]") {
+    Fixture f;
+    const auto id = used(f, in_repo("/r"));
+    const auto other = used(f, in_repo("/r"));
+    REQUIRE(messages::clear(f.db, other));
+    const std::string big(std::size_t{1} << 20U, 'x'); // 1 MiB a message
+    for (int round = 0; round < 12; ++round) {
+        REQUIRE(messages::append(
+            f.db,
+            id,
+            {.role = "tool", .content_json = std::format(R"({{"n":{},"t":"{}"}})", round, big)},
+            f.clock.at()));
+        REQUIRE(messages::clear(f.db, id));
+    }
+    const auto archived = messages::archived(f.db, id).value();
+    std::int64_t bytes = 0;
+    for (const auto& m : archived) {
+        bytes += static_cast<std::int64_t>(m.content_json.size());
+    }
+    CHECK(bytes <= kArchiveBytes);
+    REQUIRE(archived.size() >= 6);
+    CHECK(archived.back().content_json.starts_with(R"({"n":11,)"));
+    CHECK_FALSE(archived.front().content_json.starts_with(R"({"n":0,)"));
+    CHECK(messages::archived(f.db, other).value().size() == 1); // another session's is its own
 }

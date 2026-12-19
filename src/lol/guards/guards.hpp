@@ -7,8 +7,8 @@
 #include "lol/guards/user_work.hpp"
 
 #include <cstdint>
-#include <expected>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -44,6 +44,11 @@ inline constexpr std::string_view kKeptDir = "kept";
 // loops (`while …; do sleep N; done`, `watch`), and what would lose the user's uncommitted work.
 [[nodiscard]] Verdict inspect_command(std::string_view command, const Where& where);
 
+// The words of each simple command in `command`, from its command word on (keywords, env
+// assignments and the time/sudo/exec/command/nohup/env wrappers skipped), quotes removed;
+// here-document bodies are data, not commands. What a classifier of commands looks at.
+[[nodiscard]] std::vector<std::vector<std::string>> command_words(std::string_view command);
+
 // Does the command create a commit, and from what? The bash tool then scans that diff first.
 enum class CommitScope : std::uint8_t {
     none,   // no `git commit`
@@ -73,7 +78,35 @@ struct SecretHit {
 // Secret shapes in the added lines of a unified diff, plus added `.env` files. Never includes the
 // matched value itself (it would leak into the transcript).
 [[nodiscard]] std::vector<SecretHit> scan_diff(std::string_view unified_diff);
+
+// scan_diff over a diff that arrives in pieces (a `git diff` read as it streams): it holds one line
+// at a time (at most kMaxLine bytes) and the hits, never the diff, so a commit of any size is
+// checked whole. An added line longer than kMaxLine cannot be checked: it is a hit of its own,
+// never a silent pass.
+class SecretScanner {
+public:
+    SecretScanner();
+    SecretScanner(const SecretScanner&) = delete;
+    SecretScanner& operator=(const SecretScanner&) = delete;
+    SecretScanner(SecretScanner&&) = delete;
+    SecretScanner& operator=(SecretScanner&&) = delete;
+    ~SecretScanner();
+
+    static constexpr std::size_t kMaxLine = 1024UZ * 1024;
+
+    void feed(std::string_view chunk); // any slicing
+    [[nodiscard]] std::vector<SecretHit> finish() &&;
+
+private:
+    class Impl;
+    std::unique_ptr<Impl> impl_;
+    std::string partial_;   // the line not ended yet
+    bool overlong_ = false; // inside a line past kMaxLine: skipped to its newline
+    char marker_ = ' ';     // that line's first character (+, -, space)
+};
+
 // Refuses a commit whose diff has hits, naming file:line and the .gitignore fix.
+[[nodiscard]] Verdict secrets_verdict(const std::vector<SecretHit>& hits);
 [[nodiscard]] Verdict check_commit_diff(std::string_view unified_diff);
 
 // Text about to leave the machine (a PR body, a thread reply, a commit message): a secret shape,
@@ -100,11 +133,6 @@ struct Loosening {
 };
 
 [[nodiscard]] std::vector<Loosening> loosened(std::string_view unified_diff);
-
-// 09 § Invisible to git: appends `tmp/lol/` and `.claude/worktrees/` to <git dir>/info/exclude
-// when missing (repo-local, never committed). Idempotent; a worktree's .git file is followed.
-[[nodiscard]] std::expected<void, std::string>
-ensure_git_excludes(const std::filesystem::path& repo_root);
 
 // Changes whenever HEAD of the checkout around `dir` moves: a commit, a checkout, a pull. Cheap
 // (the size of its reflog, HEAD and its branch's loose ref; no process); empty outside a checkout.

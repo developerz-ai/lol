@@ -1,0 +1,1 @@
+rename LegacyClient (acme/core/legacy_client.py) to ApiClient (acme/core/api_client.py) across the whole repo, code, docs and config, keeping the old import working with a deprecation warning for one release

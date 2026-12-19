@@ -1,9 +1,15 @@
 #include "lol/app/shell.hpp"
 
+#include "lol/tools/process.hpp"
+
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/strand.hpp>
 #include <boost/asio/use_awaitable.hpp>
 
+#include <charconv>
+#include <format>
+#include <iterator>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -22,6 +28,28 @@ run_sh(std::string command,
     co_return run_command(argv, cwd, timeout, owner);
 }
 
+using Scan = std::expected<std::vector<guards::Loosening>, std::string>;
+
+// `@@ -12,3 +14,0 @@` → {12, 14}; nullopt when it is no hunk header.
+std::optional<std::pair<std::uint64_t, std::uint64_t>> hunk_start(std::string_view line) {
+    const auto number_after = [line](char sign) -> std::optional<std::uint64_t> {
+        const auto at = line.find(sign, 2);
+        if (at == std::string_view::npos) {
+            return std::nullopt;
+        }
+        std::uint64_t n = 0;
+        const auto* begin = line.data() + at + 1;
+        const auto [end, ec] = std::from_chars(begin, line.data() + line.size(), n);
+        return ec == std::errc{} && end != begin ? std::optional{n} : std::nullopt;
+    };
+    const auto old_start = number_after('-');
+    const auto new_start = number_after('+');
+    if (!old_start || !new_start) {
+        return std::nullopt;
+    }
+    return std::pair{*old_start, *new_start};
+}
+
 } // namespace
 
 boost::asio::awaitable<std::expected<agent::ShellResult, std::string>>
@@ -38,7 +66,145 @@ ProcessShell::run(std::string command, std::filesystem::path cwd) {
     if (!ran) {
         co_return std::unexpected(ran.error());
     }
-    co_return agent::ShellResult{.exit_code = ran->exit, .output = ran->out + ran->err};
+    co_return agent::ShellResult{
+        .exit_code = ran->exit, .output = ran->out + ran->err, .truncated = ran->truncated};
+}
+
+boost::asio::awaitable<Scan> ProcessShell::loosened(std::string commit, std::filesystem::path cwd) {
+    // Asynchronous on the caller's executor: no pool thread is held while git writes, and the
+    // caller's cancellation kills it.
+    tools::SpawnSpec spec{
+        .argv = {"git",
+                 "diff",
+                 "-U0",
+                 "--no-color",
+                 "--no-ext-diff",
+                 "--no-renames",
+                 std::move(commit)},
+        .cwd = std::move(cwd),
+        .env = tools::child_environment({}),
+    };
+    DiffScanner scanner;
+    auto ran = co_await tools::stream_command(
+        std::move(spec),
+        [&scanner](std::string_view chunk) { // the stream ends before this frame does
+            scanner.feed(chunk);
+            return true;
+        },
+        kScanSilence);
+    if (!ran) {
+        co_return std::unexpected(ran.error());
+    }
+    if (ran->exit_code != 0) {
+        co_return std::unexpected(std::format("git diff: exit {}: {}", ran->exit_code, ran->err));
+    }
+    co_return scanner.finish();
+}
+
+// ---- diff scanner ----------------------------------------------------------------------------
+
+void DiffScanner::feed(std::string_view chunk) {
+    while (!chunk.empty()) {
+        const auto eol = chunk.find('\n');
+        const auto part = chunk.substr(0, eol);
+        if (!dropping_) {
+            const auto room = kLineMax - std::min(kLineMax, partial_.size());
+            partial_.append(part.substr(0, room));
+            dropping_ = part.size() > room;
+        }
+        if (eol == std::string_view::npos) {
+            return;
+        }
+        chunk.remove_prefix(eol + 1);
+        if (dropping_ && !in_header_ && partial_.starts_with('+')) {
+            unscanned(); // what it adds past its first MiB is not seen: said, not hidden
+        }
+        line(partial_);
+        partial_.clear();
+        dropping_ = false;
+    }
+}
+
+void DiffScanner::line(std::string_view text) {
+    if (text.starts_with("diff --git ")) {
+        flush();
+        header_.assign(text).push_back('\n');
+        in_header_ = true;
+        return;
+    }
+    if (text.starts_with("@@")) {
+        flush();
+        in_header_ = false;
+        if (const auto start = hunk_start(text)) {
+            old_line_ = start->first;
+            new_line_ = start->second;
+        }
+        return;
+    }
+    if (in_header_) {
+        header_.append(text).push_back('\n');
+        return;
+    }
+    if (body_.empty()) {
+        body_old_ = old_line_;
+        body_new_ = new_line_;
+        olds_ = news_ = 0;
+    }
+    body_.append(text).push_back('\n');
+    const char kind = text.empty() ? ' ' : text.front();
+    if (kind == '\\') { // `\ No newline at end of file` is on neither side
+        return;
+    }
+    if (kind != '+') {
+        ++old_line_;
+        ++olds_;
+    }
+    if (kind != '-') {
+        ++new_line_;
+        ++news_;
+    }
+    if (body_.size() >= kScanPiece) {
+        flush();
+    }
+}
+
+void DiffScanner::unscanned() {
+    // `diff --git a/x b/x`: the new side's name.
+    const auto at = header_.find(" b/");
+    const auto name = at == std::string::npos
+                          ? std::string_view{}
+                          : std::string_view{header_}.substr(at + 3, header_.find('\n') - at - 3);
+    out_.push_back({.file = std::string{name},
+                    .line = new_line_,
+                    .what = std::format("not scanned past its first {} MiB: a line that long",
+                                        kLineMax >> 20U),
+                    .text = {}});
+}
+
+void DiffScanner::flush() {
+    if (body_.empty()) {
+        return;
+    }
+    // One buffer for every piece: a 100 MB diff costs one 1 MiB allocation here, not a hundred.
+    piece_.assign(header_);
+    std::format_to(
+        std::back_inserter(piece_), "@@ -{},{} +{},{} @@\n", body_old_, olds_, body_new_, news_);
+    piece_.append(body_);
+    body_.clear();
+    ++pieces_;
+    std::ranges::move(guards::loosened(piece_), std::back_inserter(out_));
+}
+
+std::vector<guards::Loosening> DiffScanner::finish() {
+    if (!partial_.empty()) {
+        if (dropping_ && !in_header_ && partial_.starts_with('+')) {
+            unscanned();
+        }
+        line(partial_);
+        partial_.clear();
+    }
+    flush();
+    return std::exchange(out_, {});
 }
 
 } // namespace lol::app

@@ -54,8 +54,16 @@ TEST_CASE("chat decoder: malformed chunks and error objects become ProviderError
     decoder->on_event("message", "{oops", sink);
     decoder->on_event("message", R"({"error":{"code":429,"message":"slow down"}})", sink);
     decoder->on_event("message", R"({"error":{"code":"1302","type":"rate_limit_error"}})", sink);
+    // Nothing names a busy or broken server: the request's fault, returned at once with its words.
     decoder->on_event("message", R"({"error":{"message":"boom"}})", sink);
-    CHECK(sink.lines == std::vector<std::string>{"error:0", "error:429", "error:429", "error:500"});
+    decoder->on_event("message", R"({"error":{"message":"x","type":"server_error"}})", sink);
+    decoder->on_event(
+        "message",
+        R"({"error":{"message":"x","type":"invalid_request_error","code":"context_length_exceeded"}})",
+        sink);
+    CHECK(sink.lines ==
+          std::vector<std::string>{
+              "error:0", "error:429", "error:429", "error:400", "error:500", "error:413"});
 }
 
 TEST_CASE("chat decoder: a stream without finish_reason never claims a stop", "[provider][chat]") {

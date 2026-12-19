@@ -1,11 +1,38 @@
 #include "lol/app/startup.hpp"
 
-#include <sys/resource.h>
+#include "lol/app/command.hpp"
+#include "lol/app/worktree.hpp"
+#include "lol/net/https_client.hpp"
+#include "lol/store/db.hpp"
+#include "lol/store/maintenance.hpp"
+#include "lol/store/sessions.hpp"
 
+#include <sched.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+#include <boost/asio/bind_cancellation_slot.hpp>
+#include <boost/asio/cancellation_signal.hpp>
+#include <boost/asio/co_spawn.hpp>
+#include <boost/asio/post.hpp>
+#include <boost/asio/strand.hpp>
+
+#include <algorithm>
+#include <atomic>
+#include <condition_variable>
 #include <csignal>
+#include <exception>
+#include <expected>
+#include <filesystem>
+#include <format>
+#include <span>
 #include <utility>
 
 namespace lol::app {
+
+namespace asio = boost::asio;
+namespace fs = std::filesystem;
 
 void harden_process() {
     std::signal(SIGPIPE, SIG_IGN);
@@ -23,35 +50,210 @@ BackgroundTasks::BackgroundTasks(Report report) : report_(std::move(report)) {
 BackgroundTasks::~BackgroundTasks() {
     const std::scoped_lock lock(mutex_);
     for (auto& t : threads_) {
-        t.request_stop();
+        t.thread.request_stop();
     }
     threads_.clear(); // jthread joins
 }
 
 void BackgroundTasks::start(std::string name, Task task) {
     const std::scoped_lock lock(mutex_);
-    threads_.emplace_back(
-        [this, name = std::move(name), task = std::move(task)](const std::stop_token& stop) {
-            const auto error = task(stop);
-            if (!error.empty()) {
-                report_(name, error);
+    threads_.push_back(
+        Running{.thread = std::jthread([this, name = std::move(name), task = std::move(task)](
+                                           const std::stop_token& stop) {
+                    const auto error = task(stop);
+                    if (!error.empty()) {
+                        report_(name, error);
+                    }
+                }),
+                .periodic = false});
+}
+
+void BackgroundTasks::start_periodic(std::string name, std::chrono::milliseconds every, Task task) {
+    const std::scoped_lock lock(mutex_);
+    threads_.push_back(Running{
+        .thread = std::jthread([this, every, name = std::move(name), task = std::move(task)](
+                                   const std::stop_token& stop) {
+            std::mutex mutex;
+            std::condition_variable_any wait;
+            for (;;) {
+                const auto error = task(stop);
+                if (!error.empty() && !stop.stop_requested()) {
+                    report_(name, error);
+                }
+                std::unique_lock held(mutex);
+                if (wait.wait_for(held, stop, every, [] { return false; }) ||
+                    stop.stop_requested()) {
+                    return;
+                }
             }
-        });
+        }),
+        .periodic = true});
 }
 
 void BackgroundTasks::join() {
-    std::vector<std::jthread> done;
+    std::vector<Running> done;
     {
         const std::scoped_lock lock(mutex_);
         done.swap(threads_);
     }
+    // Periodic tasks never finish by themselves: stopped first, so their round in flight ends
+    // while the others are waited for.
+    for (auto& t : done) {
+        if (t.periodic) {
+            t.thread.request_stop();
+        }
+    }
     // join() before destruction: a jthread's destructor would request stop first, and a task
     // that honours its token would return before finishing the work join() waits for.
     for (auto& t : done) {
-        if (t.joinable()) {
-            t.join();
+        if (t.thread.joinable()) {
+            t.thread.join();
         }
     }
+}
+
+bool run_at_low_priority() {
+    // 0 = the calling thread (Linux schedules threads, not processes). Not SCHED_IDLE nor the
+    // idle I/O class: on a busy box those starve the thread for seconds, with lol.db's write lock
+    // held (the session's own writes wait) and an exit waiting for it to see its stop.
+    const sched_param param{};
+    const bool cpu = ::sched_setscheduler(0, SCHED_BATCH, &param) == 0 &&
+                     ::setpriority(PRIO_PROCESS, static_cast<id_t>(::gettid()), kLowestNice) == 0;
+    // ioprio_set(IOPRIO_WHO_PROCESS, this thread, best effort, lowest level): no glibc wrapper.
+    constexpr int kWhoProcess = 1;
+    constexpr int kClassBestEffort = 2;
+    constexpr int kClassShift = 13;
+    constexpr int kLowestLevel = 7;
+    const bool io =
+        ::syscall(
+            SYS_ioprio_set, kWhoProcess, 0, (kClassBestEffort << kClassShift) | kLowestLevel) == 0;
+    return cpu && io;
+}
+
+BackgroundTasks::Task maintenance_task(store::Paths paths, store::Now now) {
+    return [paths = std::move(paths), now = std::move(now)](const std::stop_token& stop) {
+        (void)run_at_low_priority(); // a refusal only costs the user some CPU share
+        auto db = store::Db::open(paths.db());
+        if (!db) {
+            return db.error().message;
+        }
+        store::Maintenance maintenance(*db, paths, now);
+        auto claimed = maintenance.claim();
+        if (!claimed) {
+            return claimed.error().message;
+        }
+        if (!*claimed) {
+            return std::string{}; // another lol ran it in the last 24 h
+        }
+        std::string errors;
+        for (const auto& job : maintenance.run(stop)) {
+            // A stop is lol exiting: nothing to tell.
+            if (job.error && job.error->code != store::Code::interrupted) {
+                errors += std::format("{}: {}; ", job.job, job.error->message);
+            }
+        }
+        if (!stop.stop_requested()) {
+            errors += prune_merged_worktrees(*db, paths, stop);
+        }
+        if (stop.stop_requested()) {
+            // Cut short (a `-p` run that ended first): the next start runs the day's jobs, not
+            // the one 24 h from now. Every job is idempotent.
+            if (auto given = maintenance.unclaim(); !given) {
+                errors += std::format("maintenance stamp: {}; ", given.error().message);
+            }
+        }
+        return errors;
+    };
+}
+
+std::string
+prune_merged_worktrees(store::Db& db, const store::Paths& paths, const std::stop_token& stop) {
+    auto roots = store::sessions::repo_roots(db);
+    if (!roots) {
+        return std::format("worktrees: {}; ", roots.error().message);
+    }
+    auto live = store::sessions::held(db, paths.locks());
+    if (!live) {
+        return std::format("worktrees: {}; ", live.error().message);
+    }
+    // A worktree a live session works in (a `lol -w` window) stays.
+    const auto in_use = [&live](const fs::path& tree) {
+        const auto inside = [&tree](const store::Session& s) {
+            const auto rel = fs::path(s.cwd).lexically_relative(tree);
+            return !rel.empty() && *rel.begin() != "..";
+        };
+        return std::ranges::any_of(*live, inside);
+    };
+    const CommandOwner owner{.stop = stop};
+    const RunCommand run = [&owner](std::span<const std::string> argv, const fs::path& cwd) {
+        return run_command(argv, cwd, kCommandTimeout, owner);
+    };
+    std::string errors;
+    for (const auto& root : *roots) {
+        std::error_code ec;
+        if (stop.stop_requested() || !fs::is_directory(root, ec)) {
+            continue;
+        }
+        auto pruned = prune_worktrees(root, PruneOptions{.in_use = in_use}, run);
+        if (!pruned) {
+            errors += std::format("worktrees of {}: {}; ", root, pruned.error().message);
+        }
+    }
+    return errors;
+}
+
+struct Prewarm::State {
+    explicit State(asio::io_context& io) : strand(asio::make_strand(io)) {}
+
+    asio::strand<asio::io_context::executor_type> strand;
+    asio::cancellation_signal cancel; // touched on the strand only
+    std::atomic<bool> ended{false};
+    std::mutex mutex;
+    std::string outcome; // under mutex
+};
+
+Prewarm::Prewarm(net::HttpsClient& client, asio::io_context& io, std::string url)
+    : state_(std::make_shared<State>(io)) {
+    // The coroutine records the outcome and completes with nothing: a completion carrying the
+    // expected<void, net::Error> trips GCC 14's -Wmaybe-uninitialized inside co_spawn.
+    // Captureless: its state comes in as parameters, which the coroutine frame owns.
+    constexpr auto warm_into = [](net::HttpsClient& c,
+                                  std::string u,
+                                  std::shared_ptr<State> state) -> asio::awaitable<void> {
+        const auto done = co_await c.warm(std::move(u));
+        const std::scoped_lock lock(state->mutex);
+        state->outcome = done ? std::string{} : done.error().message;
+    };
+    asio::co_spawn(state_->strand,
+                   warm_into(client, std::move(url), state_),
+                   asio::bind_cancellation_slot(state_->cancel.slot(),
+                                                [state = state_](const std::exception_ptr& thrown) {
+                                                    if (thrown) {
+                                                        const std::scoped_lock lock(state->mutex);
+                                                        state->outcome = "the pre-warm threw";
+                                                    }
+                                                    state->ended = true;
+                                                }));
+}
+
+Prewarm::~Prewarm() {
+    cancel();
+}
+
+void Prewarm::cancel() {
+    // On the strand, as the warm's own handlers: a signal is not thread-safe. An io_context that
+    // has stopped runs nothing more, and the warm goes with it.
+    asio::post(state_->strand,
+               [state = state_] { state->cancel.emit(asio::cancellation_type::terminal); });
+}
+
+bool Prewarm::ended() const {
+    return state_->ended;
+}
+
+std::string Prewarm::outcome() const {
+    const std::scoped_lock lock(state_->mutex);
+    return state_->outcome;
 }
 
 } // namespace lol::app

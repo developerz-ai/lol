@@ -535,7 +535,8 @@ read_pool_status(Transport& transport, const Endpoint& endpoint, std::string_vie
         co_return std::unexpected(std::move(safe.error()));
     }
     auto r = co_await transport.request(
-        http_get(pool_url(endpoint, pool, "status"), auth_headers(endpoint.dialect, endpoint.key)));
+        http_get(pool_url(endpoint, pool, "status"),
+                 auth_headers(endpoint.dialect, endpoint.key, endpoint.bearer)));
     if (!r) {
         co_return std::unexpected(fetch_error(r.error(), endpoint));
     }
@@ -559,7 +560,7 @@ boost::asio::awaitable<std::expected<void, Error>> watch_pool_events(Transport& 
             gauge.update(endpoint.name, std::move(*reading));
         }
     };
-    auto headers = auth_headers(endpoint.dialect, endpoint.key);
+    auto headers = auth_headers(endpoint.dialect, endpoint.key, endpoint.bearer);
     headers.push_back({"accept", "text/event-stream"});
     auto request = http_get(pool_url(endpoint, pool, "events"), std::move(headers));
     request.idle_timeout = std::chrono::hours{24}; // events are rare; the stream is meant to idle

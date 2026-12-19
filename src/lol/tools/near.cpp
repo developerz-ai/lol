@@ -1,0 +1,151 @@
+#include "lol/tools/near.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <system_error>
+#include <tuple>
+
+namespace lol::tools {
+
+namespace {
+
+// Names longer than this are compared by their first kMaxChars: suggestions are for typos.
+constexpr std::size_t kMaxChars = 128;
+// A directory listed for a suggestion: at most this many entries are compared.
+constexpr std::size_t kMaxEntries = 4096;
+
+char fold(char c) {
+    return static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+}
+
+// One starts the other (ignoring case), and the shorter has at least 3 characters: `walk` for
+// `walk_test.cpp`, `Walker` for `Walk`.
+bool shares_prefix(std::string_view a, std::string_view b) {
+    const auto n = std::min(a.size(), b.size());
+    constexpr std::size_t kMinPrefix = 3;
+    if (n < kMinPrefix) {
+        return false;
+    }
+    for (std::size_t i = 0; i < n; ++i) {
+        if (fold(a[i]) != fold(b[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::size_t budget_for(std::string_view want) {
+    return std::max<std::size_t>(2, want.size() / 3);
+}
+
+} // namespace
+
+std::optional<std::size_t>
+near_distance(std::string_view a, std::string_view b, std::size_t limit) {
+    a = a.substr(0, kMaxChars);
+    b = b.substr(0, kMaxChars);
+    const auto gap = a.size() > b.size() ? a.size() - b.size() : b.size() - a.size();
+    if (gap > limit) {
+        return std::nullopt;
+    }
+    // Three rows (the swap looks two back), fixed size: no heap.
+    std::array<std::size_t, kMaxChars + 1> before{};
+    std::array<std::size_t, kMaxChars + 1> prev{};
+    std::array<std::size_t, kMaxChars + 1> cur{};
+    for (std::size_t j = 0; j <= b.size(); ++j) {
+        prev.at(j) = j;
+    }
+    for (std::size_t i = 1; i <= a.size(); ++i) {
+        cur[0] = i;
+        std::size_t row_min = cur[0];
+        for (std::size_t j = 1; j <= b.size(); ++j) {
+            const std::size_t cost = fold(a[i - 1]) == fold(b[j - 1]) ? 0 : 1;
+            auto best = std::min({prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost});
+            if (i > 1 && j > 1 && fold(a[i - 1]) == fold(b[j - 2]) &&
+                fold(a[i - 2]) == fold(b[j - 1])) {
+                best = std::min(best, before[j - 2] + 1);
+            }
+            cur[j] = best;
+            row_min = std::min(row_min, best);
+        }
+        if (row_min > limit) {
+            return std::nullopt;
+        }
+        before = prev;
+        prev = cur;
+    }
+    return prev[b.size()] <= limit ? std::optional(prev[b.size()]) : std::nullopt;
+}
+
+std::vector<std::string>
+nearest(std::string_view want, std::span<const std::string> candidates, std::size_t n) {
+    struct Scored {
+        std::size_t distance;
+        const std::string* name;
+    };
+
+    const auto limit = budget_for(want);
+    std::vector<Scored> scored;
+    for (const auto& c : candidates) {
+        if (c == want) {
+            continue;
+        }
+        if (const auto d = near_distance(want, c, limit)) {
+            scored.push_back(Scored{.distance = *d, .name = &c});
+        } else if (shares_prefix(want, c)) {
+            scored.push_back(Scored{.distance = limit + 1, .name = &c}); // after every typo fix
+        }
+    }
+    const auto order = [](const Scored& x, const Scored& y) {
+        return std::tuple(x.distance, x.name->size(), *x.name) <
+               std::tuple(y.distance, y.name->size(), *y.name);
+    };
+    const auto keep = std::min(n, scored.size());
+    std::ranges::partial_sort(scored, scored.begin() + static_cast<std::ptrdiff_t>(keep), order);
+    std::vector<std::string> out;
+    out.reserve(keep);
+    for (std::size_t i = 0; i < keep; ++i) {
+        out.push_back(*scored[i].name);
+    }
+    out.erase(std::ranges::unique(out).begin(), out.end());
+    return out;
+}
+
+std::optional<std::filesystem::path> nearest_path(const std::filesystem::path& missing) {
+    auto path = missing.lexically_normal();
+    std::error_code ec;
+    auto base = path;
+    while (!base.empty() && !std::filesystem::exists(base, ec)) {
+        if (base == base.parent_path()) {
+            return std::nullopt;
+        }
+        base = base.parent_path();
+    }
+    if (base.empty() || base == path) {
+        return std::nullopt;
+    }
+    auto out = base;
+    for (const auto& part : path.lexically_relative(base)) {
+        if (std::filesystem::exists(out / part, ec)) {
+            out /= part; // this component is right; a later one is the typo
+            continue;
+        }
+        std::vector<std::string> names;
+        for (std::filesystem::directory_iterator it(out, ec), end; !ec && it != end;
+             it.increment(ec)) {
+            names.push_back(it->path().filename().string());
+            if (names.size() == kMaxEntries) {
+                break;
+            }
+        }
+        const auto hit = nearest(part.string(), names, 1);
+        if (hit.empty()) {
+            return std::nullopt;
+        }
+        out /= hit.front();
+    }
+    return out;
+}
+
+} // namespace lol::tools

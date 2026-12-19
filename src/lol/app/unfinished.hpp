@@ -1,6 +1,7 @@
 #pragma once
 
 #include "lol/agent/ask.hpp"
+#include "lol/agent/pr_ledger.hpp"
 #include "lol/app/run_facts.hpp"
 #include "lol/guards/user_work.hpp"
 #include "lol/tools/state.hpp"
@@ -29,6 +30,7 @@ struct Unfinished {
     std::string start_commit{};             // what its changes are measured from
     std::string stop_commit{};              // HEAD when it stopped; empty: not known
     std::vector<agent::Decision> decided{}; // the picks at its start: it is not asked again
+    std::vector<agent::PrEntry> prs{};      // its PR ledger (09 § 4): a resume goes on with it
 
     bool operator==(const Unfinished&) const = default;
 };

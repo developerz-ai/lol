@@ -294,13 +294,28 @@ std::expected<Resolution, Error> resolve(std::string_view name,
         return narrow(std::move(candidates), words);
     };
 
-    // 1. A full ref is exact: `<provider>/<id>`, or else an exact id that contains a slash (a
-    //    router's `openai/gpt-6`). Never fuzzy.
+    // 1. A full ref is exact: `<provider>/<id>`, or `<profile>/<provider>/<id>` as the picker
+    //    shows it (`personal/zai/glm-5.1` = `personal.zai/glm-5.1`, `default/` the unnamed
+    //    profile), or else an exact id that contains a slash (a router's `openai/gpt-6`). The
+    //    two-part reading wins when its first part names a provider. Never fuzzy.
     if (const auto slash = model_part.find('/'); slash != std::string_view::npos) {
         const auto provider_name = model_part.substr(0, slash);
-        const auto id = model_part.substr(slash + 1);
-        const auto provider = std::ranges::find_if(
+        auto id = model_part.substr(slash + 1);
+        auto provider = std::ranges::find_if(
             catalog, [&](const CatalogProvider& p) { return iequals(p.name, provider_name); });
+        if (const auto second = id.find('/');
+            provider == catalog.end() && second != std::string_view::npos) {
+            // The provider's own name: "personal.zai", or "mar" in the unnamed profile.
+            const auto bare = id.substr(0, second);
+            const auto full = iequals(provider_name, "default")
+                                  ? std::string{bare}
+                                  : std::format("{}.{}", provider_name, bare);
+            provider = std::ranges::find_if(
+                catalog, [&](const CatalogProvider& p) { return iequals(p.name, full); });
+            if (provider != catalog.end()) {
+                id = id.substr(second + 1);
+            }
+        }
         if (provider != catalog.end()) {
             const auto model = std::ranges::find_if(
                 provider->models, [&](const CatalogModel& m) { return iequals(m.id, id); });

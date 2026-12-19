@@ -224,6 +224,10 @@ void JsonEvents::restart(std::string_view agent) {
     emit({{"t", "restart"}, {"agent", clean(agent)}});
 }
 
+void JsonEvents::compact(std::string_view agent, std::int64_t before, std::int64_t after) {
+    emit({{"t", "compact"}, {"agent", clean(agent)}, {"before", before}, {"after", after}});
+}
+
 void JsonEvents::notice(std::string_view text) {
     emit({{"t", "notice"}, {"text", clean(text)}});
 }

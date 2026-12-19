@@ -2,7 +2,23 @@ cmake_minimum_required(VERSION 3.28)
 
 include(cmake/vcpkg_installed.cmake) # before project(): the vcpkg toolchain reads it there
 
-project(lol VERSION 0.1.0 DESCRIPTION "the coding agent CLI for busy devs" LANGUAGES CXX)
+# The version is the last release tag's, so a dev build says what it was built after
+# (`<tag>-dev`); a release passes its own with -DLOL_VERSION_STRING. 0.0.0 without tags (a shallow
+# CI checkout, a source archive). The "version-semver" in vcpkg.json is not read by anything.
+execute_process(
+  COMMAND git describe --tags --abbrev=0 --match "v[0-9]*.[0-9]*.[0-9]*"
+  WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+  OUTPUT_VARIABLE lol_last_tag OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET
+  RESULT_VARIABLE lol_describe)
+if(lol_describe EQUAL 0 AND lol_last_tag MATCHES "^v(([0-9]+\\.[0-9]+\\.[0-9]+).*)$")
+  set(lol_tag_version "${CMAKE_MATCH_1}")
+  set(lol_project_version "${CMAKE_MATCH_2}")
+else()
+  set(lol_tag_version "0.0.0")
+  set(lol_project_version "0.0.0")
+endif()
+
+project(lol VERSION ${lol_project_version} DESCRIPTION "the coding agent CLI for busy devs" LANGUAGES CXX)
 
 # Sources and tests are globbed: a slice adds src/lol/<module>/*.cpp or tests/<name>_test.cpp and
 # never edits this file. Dependencies come only from the vcpkg manifest (vcpkg.json).
@@ -15,7 +31,11 @@ option(LOL_SPLIT_DWARF "Debug info in .dwo files beside the objects (Debug)" OFF
 option(LOL_FULLY_STATIC "Fully static binary (musl/Alpine only)" OFF)
 option(LOL_PCH "Precompile heavy third-party headers (cmake/pch.cmake; measured, off by default)" OFF)
 set(LOL_SANITIZE "" CACHE STRING "Sanitizers, e.g. address,undefined or thread")
-set(LOL_VERSION_STRING "${PROJECT_VERSION}-dev" CACHE STRING "Version baked into the binary (CI passes the tag)")
+set(LOL_VERSION_STRING "" CACHE STRING "Version baked into the binary; empty = <last tag>-dev (CI passes the tag)")
+if(LOL_VERSION_STRING STREQUAL "")
+  # Not cached: a reconfigure after fetching a newer tag picks it up.
+  set(LOL_VERSION_STRING "${lol_tag_version}-dev")
+endif()
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -30,10 +50,9 @@ endif()
 
 # ---- dependencies (all from the vcpkg manifest) -------------------------------
 find_package(Boost 1.92 CONFIG REQUIRED
-  COMPONENTS asio beast json process regex container describe url)
+  COMPONENTS asio beast json regex container describe url)
 find_package(OpenSSL REQUIRED)
 find_package(SQLiteCpp CONFIG REQUIRED)
-find_package(CLI11 CONFIG REQUIRED)
 find_package(tomlplusplus CONFIG REQUIRED)
 find_package(md4c CONFIG REQUIRED)
 find_package(hwy CONFIG REQUIRED)
@@ -98,11 +117,11 @@ add_library(lol_core STATIC src/boost_impl.cpp ${LOL_CORE_SOURCES} ${lol_embedde
 target_include_directories(lol_core PUBLIC src ${CMAKE_BINARY_DIR}/generated)
 target_link_libraries(lol_core
   PUBLIC lol_options
-         Boost::asio Boost::beast Boost::json Boost::process Boost::regex
+         Boost::asio Boost::beast Boost::json Boost::regex
          Boost::container Boost::describe Boost::url
          OpenSSL::SSL OpenSSL::Crypto
          SQLiteCpp tomlplusplus::tomlplusplus md4c::md4c hwy::hwy
-         CLI11::CLI11 isocline::isocline)
+         isocline::isocline)
 
 # ---- executable ---------------------------------------------------------------------
 add_executable(lol src/main.cpp)

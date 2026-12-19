@@ -11,7 +11,7 @@ const GLOBAL_TIDY_INPUTS =
 const INERT = /^(docs\/|\.claude\/|\.dz\/|\.github\/)|^[^/]*\.md$/;
 
 export interface TidyInputs {
-  /** 'all' on main (or LOL_TIDY=all); 'changed' on a branch. */
+  /** tidyScopeKind's answer. */
   readonly scope: 'all' | 'changed';
   /** Changed (and new) files against the base; undefined when there is no base. */
   readonly changed: readonly string[] | undefined;
@@ -20,7 +20,24 @@ export interface TidyInputs {
 }
 
 /**
- * The .cpp files clang-tidy checks: every one on main; on a branch the changed .cpp files plus
+ * How much clang-tidy checks: LOL_TIDY=all|changed wins; CI's nightly (schedule) run checks
+ * everything; a push to main checks what its merge changed against HEAD^1, which saves the merge's
+ * verdict most of the tidy time (the nightly catches what a header's new check finds elsewhere);
+ * main outside CI checks everything; a branch checks its change.
+ */
+export function tidyScopeKind(
+  env: Readonly<Record<string, string | undefined>>,
+  ref: string,
+): 'all' | 'changed' {
+  const forced = env['LOL_TIDY'];
+  if (forced === 'all' || forced === 'changed') return forced;
+  if (env['GITHUB_EVENT_NAME'] === 'schedule') return 'all';
+  if (ref !== 'refs/heads/main') return 'changed';
+  return env['GITHUB_EVENT_NAME'] === 'push' ? 'changed' : 'all';
+}
+
+/**
+ * The .cpp files clang-tidy checks: every one for 'all'; on a branch the changed .cpp files plus
  * every .cpp that includes a changed header (through other headers too); every one again when a
  * global input changed or was deleted, or when there is no base to diff against.
  */
@@ -68,4 +85,32 @@ export function testScope(
   const reached = [...touched, ...includers(changed, sources)];
   const labels = [...new Set(reached.flatMap((f) => moduleOf(f) ?? []))].sort();
   return labels.length === 0 ? { kind: 'none' } : { kind: 'labels', labels };
+}
+
+/**
+ * The targets a run's ctest arguments need built, so nothing ungraded is built:
+ *   module labels only (--changed) → lol_tests, which holds every labelled case;
+ *   the fast tests → also lol (version_flag, unknown_flag_fails) and the kernel bench (its
+ *     summary self-test), not the e2e binaries the selection leaves out;
+ *   ctest arguments of the caller's → everything (undefined): any test may be picked.
+ */
+export function targetsFor(ctestArgs: readonly string[], userArgs: boolean): string[] | undefined {
+  if (userArgs) return undefined;
+  if (ctestArgs.includes('-L')) return ['lol_tests'];
+  return ['lol_tests', 'lol', 'lol_bench_kernels'];
+}
+
+/** The executables whose own translation unit lol_tests never compiles. */
+const ENTRY_POINTS: Readonly<Record<string, string>> = {
+  'src/main.cpp': 'lol',
+  'bench/kernels.cpp': 'lol_bench_kernels',
+};
+
+/**
+ * What a scoped gate builds: `targets`, plus each executable whose entry point the change
+ * reaches (`reached`: the touched files and their includers), so a broken `main` links red.
+ */
+export function withEntryPoints(targets: readonly string[], reached: readonly string[]): string[] {
+  const entries = reached.flatMap((f) => ENTRY_POINTS[f] ?? []);
+  return [...new Set([...targets, ...entries])];
 }

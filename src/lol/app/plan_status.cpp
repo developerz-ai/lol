@@ -1,0 +1,703 @@
+#include "lol/app/plan_status.hpp"
+
+#include "lol/tools/fs.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <charconv>
+#include <format>
+#include <optional>
+#include <unordered_map>
+#include <utility>
+
+namespace lol::app {
+
+namespace fs = std::filesystem;
+
+namespace {
+
+constexpr std::size_t kStatusMax = std::size_t{1} << 20U; // a status.yml is a few KB
+
+std::string_view trim(std::string_view s) {
+    const auto b = s.find_first_not_of(" \t\r");
+    if (b == std::string_view::npos) {
+        return {};
+    }
+    return s.substr(b, s.find_last_not_of(" \t\r") - b + 1);
+}
+
+std::string unquoted(std::string_view v) {
+    v = trim(v);
+    if (v.size() >= 2 && (v.front() == '"' || v.front() == '\'') && v.back() == v.front()) {
+        std::string out;
+        for (std::size_t i = 1; i + 1 < v.size(); ++i) {
+            if (v[i] == '\\' && v.front() == '"' && i + 2 < v.size()) {
+                ++i;
+            }
+            out += v[i];
+        }
+        return out;
+    }
+    return std::string(v);
+}
+
+std::string yaml_quoted(std::string_view v) {
+    std::string out = "\"";
+    for (const char c : v) {
+        if (c == '"' || c == '\\') {
+            out += '\\';
+        }
+        out += c == '\n' ? ' ' : c;
+    }
+    return out + '"';
+}
+
+// A key line at the top level: `key: value`.
+std::optional<std::string_view> top_key(std::string_view line) {
+    if (line.empty() || line[0] == ' ' || line[0] == '-' || line[0] == '#') {
+        return std::nullopt;
+    }
+    const auto colon = line.find(':');
+    return colon == std::string_view::npos ? std::nullopt : std::optional{line.substr(0, colon)};
+}
+
+class Doc {
+public:
+    explicit Doc(std::string_view text) : ends_with_newline_(text.ends_with('\n')) {
+        if (ends_with_newline_) {
+            text.remove_suffix(1);
+        }
+        while (true) {
+            const auto eol = text.find('\n');
+            lines_.emplace_back(text.substr(0, eol));
+            if (eol == std::string_view::npos) {
+                break;
+            }
+            text.remove_prefix(eol + 1);
+        }
+    }
+
+    [[nodiscard]] std::string text() const {
+        std::string out;
+        for (std::size_t i = 0; i < lines_.size(); ++i) {
+            out += lines_[i];
+            if (i + 1 < lines_.size() || ends_with_newline_) {
+                out += '\n';
+            }
+        }
+        return out;
+    }
+
+    // [begin, end) of a top-level key: its line, and the lines under it.
+    [[nodiscard]] std::optional<std::pair<std::size_t, std::size_t>>
+    section(std::string_view key) const {
+        for (std::size_t i = 0; i < lines_.size(); ++i) {
+            if (top_key(lines_[i]) == key) {
+                auto end = i + 1;
+                while (end < lines_.size() && !top_key(lines_[end])) {
+                    ++end;
+                }
+                return std::pair{i, end};
+            }
+        }
+        return std::nullopt;
+    }
+
+    // The value of a scalar `key: value  # comment`, unquoted.
+    [[nodiscard]] std::optional<std::string> scalar(std::string_view key) const {
+        const auto at = section(key);
+        if (!at) {
+            return std::nullopt;
+        }
+        return unquoted(value_part(lines_[at->first]).first);
+    }
+
+    // Sets a scalar, its comment kept; adds `key: value` at the end when missing.
+    void set_scalar(std::string_view key, std::string_view value) {
+        const auto at = section(key);
+        if (!at) {
+            lines_.push_back(std::format("{}: {}", key, value));
+            return;
+        }
+        auto& line = lines_[at->first];
+        const auto [old, comment] = value_part(line);
+        line = std::format("{}: {}{}", key, value, comment);
+    }
+
+    std::vector<std::string>& lines() { return lines_; }
+
+private:
+    // `key: value   # note` → {"value", "   # note"}.
+    static std::pair<std::string_view, std::string_view> value_part(std::string_view line) {
+        auto rest = line.substr(line.find(':') + 1);
+        auto hash = std::string_view::npos;
+        char quote = 0;
+        for (std::size_t i = 0; i < rest.size(); ++i) {
+            if (quote != 0) {
+                quote = rest[i] == quote ? '\0' : quote;
+            } else if (rest[i] == '"' || rest[i] == '\'') {
+                quote = rest[i];
+            } else if (rest[i] == '#' && i > 0 && (rest[i - 1] == ' ' || rest[i - 1] == '\t')) {
+                hash = i;
+                break;
+            }
+        }
+        auto value = rest.substr(0, hash);
+        auto comment = hash == std::string_view::npos ? std::string_view{} : rest.substr(hash);
+        const auto kept = value.find_last_not_of(" \t");
+        if (!comment.empty() && kept != std::string_view::npos) {
+            comment = rest.substr(kept + 1);
+        }
+        return {trim(value), comment};
+    }
+
+    std::vector<std::string> lines_;
+    bool ends_with_newline_;
+};
+
+// `{ file: a.md, status: done, percent: 100 }`, each value as written.
+class FlowMap {
+public:
+    static std::optional<FlowMap> parse(std::string_view text) {
+        text = trim(text);
+        if (!text.starts_with('{') || !text.ends_with('}')) {
+            return std::nullopt;
+        }
+        text = text.substr(1, text.size() - 2);
+        FlowMap map;
+        int depth = 0;
+        char quote = 0;
+        std::size_t from = 0;
+        for (std::size_t i = 0; i <= text.size(); ++i) {
+            const char c = i < text.size() ? text[i] : ',';
+            if (quote != 0) {
+                quote = c == quote ? '\0' : quote;
+                continue;
+            }
+            if (c == '"' || c == '\'') {
+                quote = c;
+            } else if (c == '[' || c == '{') {
+                ++depth;
+            } else if (c == ']' || c == '}') {
+                --depth;
+            } else if (c == ',' && depth == 0) {
+                const auto part = trim(text.substr(from, i - from));
+                from = i + 1;
+                if (part.empty()) {
+                    continue;
+                }
+                const auto colon = part.find(':');
+                if (colon == std::string_view::npos) {
+                    return std::nullopt;
+                }
+                map.entries_.emplace_back(std::string(trim(part.substr(0, colon))),
+                                          std::string(trim(part.substr(colon + 1))));
+            }
+        }
+        return map;
+    }
+
+    [[nodiscard]] std::optional<std::string> get(std::string_view key) const {
+        for (const auto& [k, v] : entries_) {
+            if (k == key) {
+                return unquoted(v);
+            }
+        }
+        return std::nullopt;
+    }
+
+    // The value as written: a nested map or list kept byte for byte.
+    [[nodiscard]] std::optional<std::string> raw(std::string_view key) const {
+        for (const auto& [k, v] : entries_) {
+            if (k == key) {
+                return v;
+            }
+        }
+        return std::nullopt;
+    }
+
+    void set(std::string_view key, std::string value) {
+        for (auto& [k, v] : entries_) {
+            if (k == key) {
+                v = std::move(value);
+                return;
+            }
+        }
+        entries_.emplace_back(std::string(key), std::move(value));
+    }
+
+    [[nodiscard]] std::string text() const {
+        std::string out = "{ ";
+        for (std::size_t i = 0; i < entries_.size(); ++i) {
+            out +=
+                std::format("{}{}: {}", i == 0 ? "" : ", ", entries_[i].first, entries_[i].second);
+        }
+        return out + " }";
+    }
+
+private:
+    std::vector<std::pair<std::string, std::string>> entries_;
+};
+
+int number_of(std::string_view text) {
+    int n = 0;
+    const auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), n);
+    return ec == std::errc{} && end != text.data() ? n : -1;
+}
+
+// Where the bracket or brace opened at `open` closes, quotes and nesting minded; npos if never.
+std::size_t closing(std::string_view text, std::size_t open) {
+    int depth = 0;
+    char quote = 0;
+    for (auto i = open; i < text.size(); ++i) {
+        const char c = text[i];
+        if (quote != 0) {
+            quote = c == quote ? '\0' : quote;
+        } else if (c == '"' || c == '\'') {
+            quote = c;
+        } else if (c == '[' || c == '{') {
+            ++depth;
+        } else if ((c == ']' || c == '}') && --depth == 0) {
+            return i;
+        }
+    }
+    return std::string_view::npos;
+}
+
+// The list of flow maps under a top-level key, in either YAML form: a block (`  - { … }` per line,
+// a trailing comment kept) or inline on the key's line (`key: [{ … }, { … }]`). Only what was
+// changed is written back.
+class FlowList {
+public:
+    struct Item {
+        FlowMap map;
+        std::size_t line = 0; // block form
+        std::string prefix{}; // `  - `
+        std::string suffix{}; // `  # why`
+        bool changed = false;
+    };
+
+    static std::optional<FlowList> read(Doc& doc, std::string_view key) {
+        const auto at = doc.section(key);
+        if (!at) {
+            return std::nullopt;
+        }
+        FlowList list;
+        auto& lines = doc.lines();
+        list.end_ = at->second;
+        while (list.end_ > at->first + 1 && trim(lines[list.end_ - 1]).empty()) {
+            --list.end_;
+        }
+        const std::string_view head = lines[at->first];
+        const auto value = trim(head.substr(head.find(':') + 1));
+        if (value.starts_with('[')) {
+            list.read_inline(head, head.find('[', head.find(':')), at->first);
+            return list;
+        }
+        for (auto i = at->first + 1; i < at->second; ++i) {
+            const std::string_view line = lines[i];
+            const auto item = trim(line);
+            if (item != "-" && !item.starts_with("- ")) {
+                continue; // a comment, a blank line, or a value that goes on
+            }
+            const auto brace = line.find('{');
+            const auto close = brace == std::string_view::npos ? brace : closing(line, brace);
+            auto map = close == std::string_view::npos
+                           ? std::optional<FlowMap>{}
+                           : FlowMap::parse(line.substr(brace, close - brace + 1));
+            if (!map) {
+                ++list.unreadable_;
+                continue;
+            }
+            list.items_.push_back({.map = std::move(*map),
+                                   .line = i,
+                                   .prefix = std::string(line.substr(0, brace)),
+                                   .suffix = std::string(line.substr(close + 1))});
+        }
+        return list;
+    }
+
+    std::vector<Item>& items() { return items_; }
+
+    // Entries that are no one-line flow map (a block mapping): left as they are, and nothing may
+    // be concluded from the list as a whole.
+    [[nodiscard]] std::size_t unreadable() const { return unreadable_; }
+
+    void append(FlowMap map) { items_.push_back({.map = std::move(map), .changed = true}); }
+
+    void write(Doc& doc) {
+        auto& lines = doc.lines();
+        if (inline_line_) {
+            if (unreadable_ > 0 || std::ranges::none_of(items_, &Item::changed)) {
+                return;
+            }
+            std::string out;
+            for (const auto& item : items_) {
+                out += (out.empty() ? "" : ", ") + item.map.text();
+            }
+            lines[*inline_line_] = std::format("{}[{}]{}", inline_head_, out, inline_tail_);
+            return;
+        }
+        std::vector<std::string> added;
+        for (auto& item : items_) {
+            if (!item.changed) {
+                continue;
+            }
+            if (item.prefix.empty()) { // as the rows above it are indented: YAML needs the same
+                added.push_back(
+                    (items_.front().prefix.empty() ? std::string("  - ") : items_.front().prefix) +
+                    item.map.text());
+            } else {
+                lines[item.line] = item.prefix + item.map.text() + item.suffix;
+            }
+        }
+        lines.insert(lines.begin() + static_cast<std::ptrdiff_t>(end_), added.begin(), added.end());
+    }
+
+private:
+    void read_inline(std::string_view head, std::size_t open, std::size_t line) {
+        const auto close = closing(head, open);
+        inline_line_ = line;
+        if (close == std::string_view::npos) {
+            ++unreadable_;
+            return;
+        }
+        inline_head_ = std::string(head.substr(0, open));
+        inline_tail_ = std::string(head.substr(close + 1));
+        auto body = head.substr(open + 1, close - open - 1);
+        for (;;) {
+            const auto next = body.find_first_not_of(" \t\r,"); // `{ … }, ]` ends on separators
+            if (next == std::string_view::npos) {
+                break;
+            }
+            body = body.substr(next);
+            const auto end = body.starts_with('{') ? closing(body, 0) : std::string_view::npos;
+            auto map = end == std::string_view::npos ? std::optional<FlowMap>{}
+                                                     : FlowMap::parse(body.substr(0, end + 1));
+            if (!map) {
+                ++unreadable_;
+                return;
+            }
+            items_.push_back({.map = std::move(*map)});
+            body.remove_prefix(end + 1);
+        }
+    }
+
+    std::vector<Item> items_;
+    std::size_t unreadable_ = 0;
+    std::size_t end_ = 0; // block form: where appended items go
+    std::optional<std::size_t> inline_line_;
+    std::string inline_head_{};
+    std::string inline_tail_{};
+};
+
+// A slice is named by an item that holds its file name, or the name without `.md`.
+bool names(std::string_view text, std::string_view file) {
+    if (text.contains(file)) {
+        return true;
+    }
+    const auto stem = file.ends_with(".md") ? file.substr(0, file.size() - 3) : file;
+    return stem.size() >= 4 && text.contains(stem);
+}
+
+bool finished(std::string_view status) {
+    return status == "done" || status == "complete";
+}
+
+// Slice status and percent from the todo; the plan's percent and its start. True when every
+// slice is done and the list was read whole.
+bool update_slices(Doc& doc, const std::vector<tools::TodoItem>& todo) {
+    auto list = FlowList::read(doc, "slices");
+    if (!list) {
+        return false;
+    }
+    int sum = 0;
+    int count = 0;
+    bool started = false;
+    bool all_done = true;
+    for (auto& item : list->items()) {
+        const auto file = item.map.get("file");
+        if (!file) {
+            all_done = false;
+            continue;
+        }
+        std::size_t total = 0;
+        std::size_t done = 0;
+        bool working = false;
+        for (const auto& t : todo) {
+            if (!names(t.text, *file) || t.status == tools::TodoStatus::dropped) {
+                continue;
+            }
+            ++total;
+            done += t.status == tools::TodoStatus::done ? 1U : 0U;
+            working = working || t.status == tools::TodoStatus::in_progress;
+        }
+        auto status = item.map.get("status").value_or("not_started");
+        auto percent = number_of(item.map.get("percent").value_or("0"));
+        if (total > 0 && !finished(status) && (done > 0 || working)) {
+            status = done == total ? "done" : "in_progress";
+            percent = std::max(percent, static_cast<int>(done * 100 / total));
+            item.map.set("status", status);
+            item.map.set("percent", std::to_string(percent));
+            item.changed = true;
+        }
+        sum += std::max(percent, 0);
+        ++count;
+        started = started || status != "not_started";
+        all_done = all_done && finished(status);
+    }
+    list->write(doc);
+    if (count == 0) {
+        return false;
+    }
+    doc.set_scalar("percent", std::to_string(sum / count));
+    if (started && doc.scalar("status").value_or("not_started") == "not_started") {
+        doc.set_scalar("status", "in_progress");
+    }
+    return all_done && list->unreadable() == 0;
+}
+
+// The lines of a section's value: what `key: []` or `key:` holds, ready for appended items.
+void open_list(Doc& doc, std::string_view key, std::string_view before) {
+    auto at = doc.section(key);
+    auto& lines = doc.lines();
+    if (!at) {
+        const auto next = doc.section(before);
+        const auto where = next ? next->first : lines.size();
+        lines.insert(lines.begin() + static_cast<std::ptrdiff_t>(where), std::format("{}:", key));
+        return;
+    }
+    if (trim(lines[at->first].substr(key.size() + 1)) == "[]") {
+        lines[at->first] = std::format("{}:", key);
+    }
+}
+
+// `{ required: true, head: "", reviewers: [], findings: 0, open: 0 }` from the PR's newest
+// review; keys the plan added are kept.
+std::string review_map(std::string_view old, const agent::PrEntry& pr) {
+    auto map = FlowMap::parse(old.empty() ? "{}" : old).value_or(FlowMap{});
+    const auto& last = pr.reviews.back();
+    std::string reviewers;
+    for (const auto& r : pr.reviews) {
+        const auto& who = r.reviewer_model.empty() ? std::string("unknown") : r.reviewer_model;
+        if (!reviewers.contains(who)) {
+            reviewers += (reviewers.empty() ? "" : ", ") + yaml_quoted(who);
+        }
+    }
+    map.set("head", yaml_quoted(last.head_sha));
+    map.set("reviewers", "[" + reviewers + "]");
+    map.set("findings", std::to_string(last.findings));
+    map.set("open", std::to_string(last.open));
+    return map.text();
+}
+
+bool open_slot(const FlowMap& map) {
+    const auto number = map.get("number");
+    return !number || number == "null" || number == "~" || number->empty();
+}
+
+// One ledger PR into its entry: by `number:`; else the one planned entry (`number: null`) with
+// its base, when exactly one has it: with two, which worker's PR this is cannot be told, and a
+// new entry beats a wrong one. True when the plan's PRs landed: one merged at least, and none
+// open or planned; a PR closed unmerged beside a merged one was abandoned for it.
+bool update_prs(Doc& doc, const std::vector<agent::PrEntry>& prs) {
+    if (!prs.empty()) {
+        open_list(doc, "prs", "evidence");
+    }
+    auto list = FlowList::read(doc, "prs");
+    if (!list) {
+        return true; // a plan with no PRs of its own
+    }
+    auto& items = list->items();
+    std::unordered_map<int, std::size_t> by_number;
+    for (std::size_t i = 0; i < items.size(); ++i) {
+        if (const auto n = number_of(items[i].map.get("number").value_or("")); n > 0) {
+            by_number.emplace(n, i);
+        }
+    }
+    const auto planned = [&](const agent::PrEntry& pr) -> std::optional<std::size_t> {
+        std::optional<std::size_t> only;
+        for (std::size_t i = 0; i < items.size() && !pr.base.empty(); ++i) {
+            if (open_slot(items[i].map) && items[i].map.get("base") == pr.base) {
+                if (only) {
+                    return std::nullopt; // two candidates: no guess
+                }
+                only = i;
+            }
+        }
+        return only;
+    };
+    for (const auto& pr : prs) {
+        const auto found = by_number.find(pr.number);
+        auto index = found != by_number.end() ? std::optional{found->second} : planned(pr);
+        if (!index) {
+            list->append(FlowMap{});
+            index = items.size() - 1;
+        }
+        auto& item = items[*index];
+        by_number.emplace(pr.number, *index);
+        auto& map = item.map;
+        const auto before = map.text();
+        map.set("number", std::to_string(pr.number));
+        map.set("state", pr.state.empty() ? "open" : pr.state);
+        if (!pr.base.empty() && !map.get("base")) {
+            map.set("base", pr.base);
+        }
+        if (!pr.ci.empty()) { // `blocked: billing` is no plain scalar
+            map.set("ci", yaml_quoted(pr.ci));
+        }
+        if (!pr.head_sha.empty()) {
+            map.set("head", pr.head_sha.substr(0, 12));
+        }
+        if (!pr.merged_at.empty()) {
+            map.set("merged_at", yaml_quoted(pr.merged_at));
+        }
+        if (!pr.reviews.empty()) {
+            map.set("review", review_map(map.raw("review").value_or(""), pr));
+        }
+        item.changed = item.changed || map.text() != before;
+    }
+    list->write(doc);
+    const auto state_is = [](std::string_view want) {
+        return [want](const FlowList::Item& item) { return item.map.get("state") == want; };
+    };
+    const auto settled = [](const FlowList::Item& item) {
+        const auto state = item.map.get("state").value_or("");
+        return state == "merged" || state == "closed";
+    };
+    return list->unreadable() == 0 &&
+           (items.empty() || std::ranges::any_of(items, state_is("merged"))) &&
+           std::ranges::all_of(items, settled);
+}
+
+void update_evidence(Doc& doc, const std::vector<std::string>& evidence) {
+    if (evidence.empty()) {
+        return;
+    }
+    open_list(doc, "evidence", "works");
+    auto& lines = doc.lines();
+    const auto at = doc.section("evidence");
+    if (!at) { // open_list made it
+        return;
+    }
+    auto end = at->second; // after its last line, blank lines left out
+    while (end > at->first + 1 && trim(lines[end - 1]).empty()) {
+        --end;
+    }
+    std::vector<std::string> known;
+    for (auto i = at->first + 1; i < end; ++i) {
+        const auto item = trim(lines[i]);
+        if (item.starts_with("- ")) {
+            known.push_back(unquoted(item.substr(2)));
+        }
+    }
+    std::vector<std::string> added;
+    for (const auto& e : evidence) {
+        if (!std::ranges::contains(known, e)) {
+            known.push_back(e);
+            added.push_back("  - " + yaml_quoted(e));
+        }
+    }
+    lines.insert(lines.begin() + static_cast<std::ptrdiff_t>(end), added.begin(), added.end());
+}
+
+} // namespace
+
+std::string with_mechanics(std::string_view yml, const PlanStatusFacts& facts) {
+    Doc doc(yml);
+    const bool slices_done = update_slices(doc, facts.todo);
+    const bool prs_landed = update_prs(doc, facts.prs);
+    update_evidence(doc, facts.evidence);
+    // Complete only when every slice is done and every PR of the plan landed: a done slice
+    // whose PR is still open is work in flight.
+    const auto overall = doc.scalar("status").value_or("not_started");
+    if (slices_done && prs_landed && (overall == "not_started" || overall == "in_progress")) {
+        doc.set_scalar("status", "complete");
+    }
+    if (!facts.today.empty()) {
+        const auto before = doc.text();
+        // Only a change moves the date: a round that learned nothing writes nothing.
+        if (before != yml) {
+            doc.set_scalar("last_updated", facts.today);
+        }
+    }
+    return doc.text();
+}
+
+std::string_view without_env(std::string_view command) {
+    const auto word_end = [](std::string_view text) {
+        std::size_t i = 0;
+        char quote = 0;
+        for (; i < text.size(); ++i) {
+            const char c = text[i];
+            if (quote != 0) {
+                quote = c == quote ? '\0' : quote;
+            } else if (c == '\'' || c == '"') {
+                quote = c;
+            } else if (c == ' ' || c == '\t') {
+                break;
+            }
+        }
+        return i;
+    };
+    const auto assignment = [](std::string_view word) {
+        const auto eq = word.find('=');
+        if (eq == 0 || eq == std::string_view::npos) {
+            return false;
+        }
+        const auto name = word.substr(0, eq);
+        const bool lead = std::isalpha(static_cast<unsigned char>(name[0])) != 0 || name[0] == '_';
+        return lead && std::ranges::all_of(name, [](char c) {
+                   return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '_';
+               });
+    };
+    for (;;) {
+        command = trim(command);
+        const auto word = command.substr(0, word_end(command));
+        if (word.empty() || (!assignment(word) && word != "env")) {
+            return command;
+        }
+        command.remove_prefix(word.size());
+    }
+}
+
+std::vector<std::string> evidence_of(const std::vector<agent::ProofRecord>& proofs,
+                                     const config::Scrubber& scrubber) {
+    std::vector<std::string> out;
+    for (const auto& p : proofs) {
+        const auto& c = p.call;
+        if (c.tool != "bash" || c.exit_code != 0) { // a passing command is what proves work
+            continue;
+        }
+        out.push_back(scrubber.scrub(std::format("{} → exit 0", without_env(c.command))));
+    }
+    return out;
+}
+
+std::expected<bool, std::string>
+update_plan_status(const fs::path& path, const PlanStatusFacts& facts, tools::PathLocks* locks) {
+    const auto held = locks != nullptr ? locks->lock(path) : tools::PathLocks::Held{};
+    constexpr int kTries = 3;
+    for (int attempt = 0; attempt < kTries; ++attempt) {
+        const auto before = tools::stamp_of(path);
+        auto text = tools::read_file(path, kStatusMax);
+        if (!text) {
+            return std::unexpected(text.error());
+        }
+        const auto updated = with_mechanics(*text, facts);
+        if (updated == *text) {
+            return false;
+        }
+        // Another writer (a `sed -i` in bash) since the read: its change is read again, not lost.
+        if (tools::stamp_of(path) != before || !before) {
+            continue;
+        }
+        if (auto written = tools::write_atomic(path, updated); !written) {
+            return std::unexpected(written.error());
+        }
+        return true;
+    }
+    return std::unexpected(std::string("it kept changing while lol updated it; left as it is"));
+}
+
+} // namespace lol::app

@@ -247,6 +247,13 @@ TEST_CASE("env profile: each known variable becomes an env.<name> provider", "[c
     CHECK(anthropic[0].key == "$ANTHROPIC_API_KEY");
 }
 
+TEST_CASE("env profile: an auth token goes as Bearer, an API key as x-api-key", "[config][env]") {
+    CHECK_FALSE(lol::config::sends_bearer("$ANTHROPIC_API_KEY"));
+    CHECK_FALSE(lol::config::sends_bearer("$OPENROUTER_API_KEY"));
+    CHECK_FALSE(lol::config::sends_bearer("ANTHROPIC_AUTH_TOKEN")); // a literal key
+    CHECK(lol::config::sends_bearer("$ANTHROPIC_AUTH_TOKEN"));
+}
+
 TEST_CASE("env profile: a variable the config already uses adds no duplicate", "[config][env]") {
     FakeEnv env;
     env.set("OPENROUTER_API_KEY", "r").set("ZAI_API_KEY", "z");

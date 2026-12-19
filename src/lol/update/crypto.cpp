@@ -1,5 +1,7 @@
 #include "lol/update/crypto.hpp"
 
+#include "lol/net/digest.hpp"
+
 #include <openssl/evp.h>
 
 #include <array>
@@ -30,7 +32,7 @@ const unsigned char* bytes(std::string_view s) {
 std::expected<std::string, Error> sha256_hex(std::string_view data) {
     std::array<unsigned char, EVP_MAX_MD_SIZE> digest{};
     unsigned int size = 0;
-    if (EVP_Digest(data.data(), data.size(), digest.data(), &size, EVP_sha256(), nullptr) != 1) {
+    if (EVP_Digest(data.data(), data.size(), digest.data(), &size, net::sha256(), nullptr) != 1) {
         return std::unexpected(
             Error{.code = Code::io, .message = "SHA-256 failed (OpenSSL)", .fix = {}});
     }

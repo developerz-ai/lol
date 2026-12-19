@@ -7,7 +7,7 @@
 
 ## Stack
 
-lol is a coding agent CLI: one static C++23 binary, Linux first (`docs/decisions/005-linux-first.md`). GCC 14+ / Clang 19+ with libstdc++, CMake 3.28+ presets, Ninja, deps only from the vcpkg manifest (`vcpkg.json`, pinned baseline): Boost.Asio/Beast/JSON/URL/Process, OpenSSL, SQLiteCpp, CLI11, toml++, md4c, Catch2 v3; isocline as a vcpkg overlay port (`vcpkg-ports/isocline`). Module layout and the dependency rule: `docs/idea/12-architecture.md`. Exact types and signatures: `docs/idea/15-contracts.md`.
+lol is a coding agent CLI: one static C++23 binary, Linux first (`docs/decisions/005-linux-first.md`). GCC 14+ / Clang 19+ with libstdc++, CMake 3.28+ presets, Ninja, deps only from the vcpkg manifest (`vcpkg.json`, pinned baseline): Boost.Asio/Beast/JSON/URL/Process, OpenSSL, SQLiteCpp, toml++, md4c, Highway, Catch2 v3 (argv parsing is hand-written in `src/lol/cli.cpp`); isocline as a vcpkg overlay port (`vcpkg-ports/isocline`). Module layout and the dependency rule: `docs/idea/12-architecture.md`. Exact types and signatures: `docs/idea/15-contracts.md`.
 
 The gate is `bin/check`; CI runs exactly it, on GCC 14 and Clang 19. A change that does not pass it is not proven, whatever its description says.
 
@@ -17,6 +17,7 @@ The gate is `bin/check`; CI runs exactly it, on GCC 14 and Clang 19. A change th
 - Behaviour that differs from `docs/idea/` without the doc changed in the same PR. The doc wins.
 - A new command, flag or concept without a decision record in `docs/decisions/`. Five commands only (`/planx`, `/feature`, `/init`, `/resume`, `/model`).
 - Docs, README or prompts describing unbuilt behaviour as existing.
+- A breaking change to what the v1 promise covers (`docs/decisions/014-v1-stability.md`: flags and exit codes, `--json` events, config keys, `lol.db` upgrades, the `.claude/` paths lol reads) without a major version.
 
 **Yolo only (decision 002)**
 - Any permission system, approval prompt, allow/deny list, ask-user tool other than `ask` (decision 002), hook mechanism, settings UI, prompt-injection filter or "safe mode". The only brakes are the hygiene guards (`docs/idea/09-hygiene.md`) and the one stop: spending money.
@@ -39,7 +40,7 @@ The gate is `bin/check`; CI runs exactly it, on GCC 14 and Clang 19. A change th
 - `std::flat_map` (needs GCC 15): use `boost::container::flat_map`.
 
 **Layering**
-- A dependency against the rule `ui` → `agent` → `tools`/`provider` → `net`/`store`/`config`. Nothing below `agent` includes a `ui` header.
+- An include against the dependency rule in `docs/idea/12-architecture.md` § Modules (the one source; the scripts stage of `bin/check` enforces it). A change to the rule changes that doc in the same PR.
 - Logging to stdout/stderr from REPL code paths: it corrupts the status line. Logs go to `~/.lol/logs/` (`app/log.hpp`).
 - Writing a `.lol/` directory into a repo. Project state is `.claude/`, scratch is `tmp/lol/` (decision 004).
 - A dependency added outside `vcpkg.json`, or a FetchContent/CPM download.
@@ -60,7 +61,8 @@ The gate is `bin/check`; CI runs exactly it, on GCC 14 and Clang 19. A change th
 
 ## Gates that matter
 
-- `check` — the aggregate job in `.github/workflows/ci.yml` and the one entry in `pr.required_checks`. It is red when `bin/check` is red on either compiler. A docs-only change skips the build legs and `check` passes.
+- `check` — the aggregate job in `.github/workflows/ci.yml` and the one entry in `pr.required_checks`. It is red when any `bin/check (<leg>)` job or `revert-guard` is red. A docs-only change skips the build legs and `check` passes.
+- A fake green is a finding: a skipped or loosened gate, a disabled test, a budget raised to pass.
 - `bin/check` locally, exit 0. Its header lists the steps. Exit 75 means a precondition was missing (the environment, not the change); 79 is a scoped run (`bin/check <paths>`) that passed and leaves the rest to CI; any other non-zero is red.
 - `bin/check-public-tree`: a finding names the file and rule only; fix the file, never widen the allowlist to pass.
 - Sanitizer and `-Werror` builds are the proof for memory and UB claims; a PR that says "leak-free" without them is not proven.

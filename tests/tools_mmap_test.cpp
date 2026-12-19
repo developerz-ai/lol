@@ -1,0 +1,464 @@
+#include "lol/tools/builtin.hpp"
+#include "lol/tools/fs.hpp"
+#include "lol/tools/state.hpp"
+
+#include "support/tools_fakes.hpp"
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <boost/asio/bind_cancellation_slot.hpp>
+#include <boost/asio/cancellation_signal.hpp>
+#include <boost/asio/co_spawn.hpp>
+#include <boost/asio/post.hpp>
+#include <boost/asio/thread_pool.hpp>
+#include <boost/asio/use_future.hpp>
+#include <catch2/catch_test_macros.hpp>
+
+#include <array>
+#include <atomic>
+#include <format>
+#include <fstream>
+#include <future>
+#include <string>
+#include <thread>
+#include <vector>
+
+using namespace lol::tools;
+using lol::test::put;
+using lol::test::slurp;
+using lol::test::TempDir;
+using lol::test::ToolHarness;
+
+namespace {
+
+// A line of `width` bytes per number: "000042xxxx…\n".
+std::string numbered_lines(std::size_t from, std::size_t count, std::size_t width = 64) {
+    std::string out;
+    for (std::size_t i = from; i < from + count; ++i) {
+        auto line = std::format("{:06}", i);
+        line.resize(width - 1, 'x');
+        out += line + '\n';
+    }
+    return out;
+}
+
+// Peak RSS (VmHWM) and current RSS of this process, in KiB.
+std::size_t status_kib(std::string_view key) {
+    std::ifstream in("/proc/self/status");
+    for (std::string line; std::getline(in, line);) {
+        if (line.starts_with(key)) {
+            return std::stoul(line.substr(key.size() + 1));
+        }
+    }
+    return 0;
+}
+
+} // namespace
+
+TEST_CASE("mmap: a file truncated under the mapping is an error, never a crash", "[tools][mmap]") {
+    TempDir dir;
+    const auto p = put(dir, "big.txt", numbered_lines(0, 100'000)); // 6.4 MB
+    auto m = MappedFile::open(p);
+    REQUIRE(m);
+    REQUIRE(::truncate(p.c_str(), 0) == 0);
+    auto past = m->copy(5'000'000, 100);
+    REQUIRE_FALSE(past);
+    CHECK(past.error().find("shrank while it was read") != std::string::npos);
+    auto found = m->find("zzz", 0);
+    REQUIRE_FALSE(found);
+    auto index = line_index(*m);
+    REQUIRE_FALSE(index);
+}
+
+TEST_CASE("mmap: find crosses window boundaries and copy clamps at the end", "[tools][mmap]") {
+    TempDir dir;
+    std::string text(9UZ * 1024 * 1024, 'a');
+    const std::size_t across = 4UZ * 1024 * 1024 - 2; // straddles the first 4 MiB window
+    text.replace(across, 5, "NEEDL");
+    text.replace(text.size() - 5, 5, "NEEDL");
+    const auto p = put(dir, "a.txt", text);
+    auto m = MappedFile::open(p);
+    REQUIRE(m);
+    CHECK(m->size() == text.size());
+    auto first = m->find("NEEDL", 0);
+    REQUIRE(first);
+    CHECK(*first == across);
+    auto second = m->find("NEEDL", across + 1);
+    REQUIRE(second);
+    CHECK(*second == text.size() - 5);
+    auto none = m->find("NEEDL", text.size() - 4);
+    REQUIRE(none);
+    CHECK(*none == MappedFile::npos);
+    auto tail = m->copy(text.size() - 3, 100);
+    REQUIRE(tail);
+    CHECK(*tail == "EDL");
+}
+
+TEST_CASE("mmap: the line index counts lines, hashes like hash_bytes and is cached per stamp",
+          "[tools][mmap]") {
+    TempDir dir;
+    const auto text = numbered_lines(1, 5000) + "no newline at the end";
+    const auto p = put(dir, "a.txt", text);
+    auto m = MappedFile::open(p);
+    REQUIRE(m);
+    auto index = line_index(*m);
+    REQUIRE(index);
+    CHECK((*index)->lines == 5001);
+    CHECK((*index)->hash == hash_bytes(text));
+    REQUIRE((*index)->starts.size() == 5001 / LineIndex::kStride + 1);
+    CHECK((*index)->starts[1] == LineIndex::kStride * 64);
+    auto digest = digest_file(p);
+    REQUIRE(digest);
+    CHECK(digest->hash == hash_bytes(text));
+}
+
+TEST_CASE("write_spliced streams the old bytes from a file and from memory alike",
+          "[tools][mmap]") {
+    TempDir dir;
+    const auto p = put(dir, "a.txt", "0123456789");
+    const std::vector<Splice> splices{{.begin = 1, .end = 3, .with = "AB"},
+                                      {.begin = 5, .end = 5, .with = "++"},
+                                      {.begin = 9, .end = 10, .with = ""}};
+    {
+        auto m = MappedFile::open(p);
+        REQUIRE(m);
+        auto w = write_spliced(p, ByteSource{.fd = m->fd(), .size = m->size()}, splices);
+        REQUIRE(w);
+        CHECK(w->hash == hash_bytes("0AB34++5678"));
+        REQUIRE(w->stamp);
+    }
+    CHECK(slurp(dir, "a.txt") == "0AB34++5678");
+    auto w = write_spliced(p, ByteSource{.bytes = "xyz"}, {});
+    REQUIRE(w);
+    CHECK(slurp(dir, "a.txt") == "xyz");
+}
+
+TEST_CASE("FileBatch: all renamed in on commit; nothing changed and nothing left when it dies",
+          "[tools][mmap]") {
+    TempDir dir;
+    const auto a = put(dir, "a.txt", "A");
+    const auto b = put(dir, "sub/b.txt", "B");
+    {
+        FileBatch batch;
+        REQUIRE(batch.stage(a, ByteSource{.bytes = "A2"}, {}));
+        REQUIRE(batch.stage(b, ByteSource{.bytes = "B2"}, {}));
+        CHECK(slurp(dir, "a.txt") == "A"); // staged only
+    }
+    CHECK(slurp(dir, "a.txt") == "A");
+    CHECK(std::distance(std::filesystem::directory_iterator(dir.path()),
+                        std::filesystem::directory_iterator{}) == 2); // a.txt and sub/
+    FileBatch batch;
+    REQUIRE(batch.stage(a, ByteSource{.bytes = "A2"}, {}));
+    REQUIRE(batch.stage(b, ByteSource{.bytes = "B2"}, {}));
+    auto written = batch.commit();
+    REQUIRE(written);
+    CHECK(written->size() == 2);
+    CHECK(slurp(dir, "a.txt") == "A2");
+    CHECK(slurp(dir, "sub/b.txt") == "B2");
+    CHECK(std::distance(std::filesystem::directory_iterator(dir / "sub"),
+                        std::filesystem::directory_iterator{}) == 1);
+}
+
+TEST_CASE("FileBatch: a rename that fails puts back the files already replaced", "[tools][mmap]") {
+    TempDir dir;
+    const auto a = put(dir, "a.txt", "A");
+    const auto b = put(dir, "b.txt", "B");
+    FileBatch batch;
+    REQUIRE(batch.stage(a, ByteSource{.bytes = "A2"}, {}));
+    REQUIRE(batch.stage(b, ByteSource{.bytes = "B2"}, {}));
+    // b.txt becomes a directory after it was staged: its rename fails.
+    std::filesystem::remove(b);
+    std::filesystem::create_directories(b / "keep");
+    auto written = batch.commit();
+    REQUIRE_FALSE(written);
+    CHECK(written.error().find("no file of the batch was changed") != std::string::npos);
+    CHECK(slurp(dir, "a.txt") == "A");
+}
+
+TEST_CASE("read: a 200 MB file pages with peak RSS under 25 MiB plus a page",
+          "[tools][mmap][slow]") {
+    ToolHarness h;
+    const auto p = h.dir / "huge.log";
+    {
+        std::ofstream out(p, std::ios::binary);
+        for (std::size_t i = 0; i < 3'200'000; i += 10'000) {
+            out << numbered_lines(i, 10'000); // 64 B lines: 204.8 MB
+        }
+    }
+    REQUIRE(std::filesystem::file_size(p) == 204'800'000);
+    {
+        std::ofstream("/proc/self/clear_refs") << "5"; // VmHWM back to the current RSS
+    }
+    const auto before = status_kib("VmRSS:");
+    const auto r = h.call(read_tool(), {{"path", p.string()}, {"offset", 2'500'001}, {"limit", 3}});
+    const auto peak = status_kib("VmHWM:");
+    REQUIRE_FALSE(r.is_error);
+    CHECK(r.content.starts_with("2500001: 2500000xxx"));
+    CHECK(r.content.find("continue with offset=2500004") != std::string::npos);
+    const auto page_kib = static_cast<std::size_t>(::sysconf(_SC_PAGESIZE)) / 1024;
+    CHECK(peak - before < 25UZ * 1024 + page_kib);
+    // Paged again from the cached index: the last line, and the file counted whole.
+    const auto last = h.call(read_tool(), {{"path", p.string()}, {"offset", 3'200'000}});
+    CHECK(last.content == "3200000: 3199999" + std::string(63 - 7, 'x'));
+    const auto past = h.call(read_tool(), {{"path", p.string()}, {"offset", 3'200'001}});
+    CHECK(past.content == "(offset 3200001 is past the end: the file has 3200000 lines)");
+    CHECK(h.agent.files.seen(p));
+}
+
+TEST_CASE("mmap: line_of jumps to its checkpoint, right on and around the stride",
+          "[tools][mmap]") {
+    TempDir dir;
+    const auto p = put(dir, "a.txt", numbered_lines(1, 3000)); // 64-byte lines
+    auto m = MappedFile::open(p);
+    REQUIRE(m);
+    auto index = line_index(*m);
+    REQUIRE(index);
+    for (const std::uint64_t line : {1UZ, 2UZ, 1024UZ, 1025UZ, 1026UZ, 2049UZ, 3000UZ}) {
+        const auto start = (line - 1) * 64;
+        CHECK(line_of(*m, **index, start) == line);
+        CHECK(line_of(*m, **index, start + 63) == line); // its newline
+    }
+}
+
+TEST_CASE("mmap: the index cache, writer registry and fault guard under parallel agents",
+          "[tools][mmap][concurrency]") {
+    TempDir dir;
+    const auto text = numbered_lines(0, 40'000); // 2.5 MB, mapped
+    std::vector<std::filesystem::path> files;
+    for (int i = 0; i < 3; ++i) {
+        files.push_back(put(dir, std::format("f{}.txt", i), text));
+    }
+    const auto doomed = put(dir, "doomed.txt", text);
+    std::atomic<int> wrong{0};
+    {
+        std::vector<std::jthread> agents;
+        for (int t = 0; t < 6; ++t) {
+            agents.emplace_back([&, t] {
+                for (int round = 0; round < 20; ++round) {
+                    const auto& p = files[static_cast<std::size_t>((t + round) % 3)];
+                    auto m = MappedFile::open(p);
+                    if (!m) {
+                        ++wrong;
+                        continue;
+                    }
+                    auto index = line_index(*m);
+                    if (!index || (*index)->lines != 40'000 || (*index)->hash != hash_bytes(text)) {
+                        ++wrong;
+                    }
+                    if (auto st = stamp_of(p)) {
+                        note_writer(p, std::format("agent-{}", t), *st);
+                        (void)writer_of(p, *st);
+                    }
+                }
+            });
+        }
+        // One thread truncates a file others are scanning: each scan errors or succeeds, none dies.
+        agents.emplace_back([&] {
+            auto m = MappedFile::open(doomed);
+            if (::truncate(doomed.c_str(), 0) != 0) {
+                return;
+            }
+            if (m && line_index(*m)) {
+                ++wrong;
+            }
+        });
+    }
+    CHECK(wrong == 0);
+}
+
+TEST_CASE("read and edit paths run their disk work on a blocking pool and record on the caller",
+          "[tools][mmap][concurrency]") {
+    ToolHarness h;
+    boost::asio::thread_pool pool(3);
+    h.services.blocking = pool.get_executor();
+    const auto big = put(h.dir, "big.txt", numbered_lines(1, 40'000));
+    const auto r = h.call(read_tool(), {{"path", big.string()}, {"offset", 30'000}, {"limit", 2}});
+    REQUIRE_FALSE(r.is_error);
+    CHECK(r.content.starts_with("30000: 030000xxx"));
+    CHECK(h.agent.files.seen(big));
+    // 20 files: a multi-file edit holds two locks a file, and TSan tracks at most 64 held at once.
+    for (int i = 0; i < 20; ++i) {
+        put(h.dir, std::format("src/f{}.txt", i), "alpha beta\n");
+    }
+    boost::json::object args{
+        {"paths", "src/*.txt"},
+        {"edits", boost::json::array{boost::json::object{{"old", "alpha"}, {"new", "gamma"}}}}};
+    const auto e = h.call(edit_tool(), args);
+    REQUIRE_FALSE(e.is_error);
+    CHECK(e.content.starts_with("ok: 20 replacements in 20 files"));
+    CHECK(h.agent.files.seen(h.dir / "src/f7.txt"));
+    pool.join();
+}
+
+TEST_CASE("mmap: head_of keeps the first line ending when the head holds no newline",
+          "[tools][mmap]") {
+    TempDir dir;
+    const auto crlf = put(dir, "crlf.txt", std::string(100'000, 'a') + "\r\nb\r\n");
+    const auto lf = put(dir, "lf.txt", std::string(100'000, 'a') + "\nb\n");
+    const auto none = put(dir, "none.txt", std::string(100'000, 'a'));
+    auto m = MappedFile::open(crlf);
+    REQUIRE(m);
+    CHECK(head_of(*m, 1024) == std::string(1024, 'a') + "\r\n");
+    m = MappedFile::open(lf);
+    REQUIRE(m);
+    CHECK(head_of(*m, 1024) == std::string(1024, 'a') + "\n");
+    m = MappedFile::open(none);
+    REQUIRE(m);
+    CHECK(head_of(*m, 1024) == std::string(1024, 'a'));
+}
+
+TEST_CASE("edit and write wait for a path lock on the pool, never on the agent's strand",
+          "[tools][mmap][concurrency]") {
+    ToolHarness h;
+    boost::asio::thread_pool pool(2);
+    h.services.blocking = pool.get_executor();
+    const auto p = put(h.dir, "a.txt", "alpha\n");
+    REQUIRE_FALSE(h.call(read_tool(), {{"path", p.string()}}).is_error);
+    // A long codemod holds the file's lock on the pool, as replace mode does.
+    std::promise<void> release;
+    std::promise<void> holding;
+    boost::asio::post(pool, [&] {
+        const auto held = h.locks.lock(p);
+        holding.set_value();
+        release.get_future().wait();
+    });
+    holding.get_future().wait();
+    auto ctx = h.ctx();
+    // Named: the tool's coroutine keeps a reference to its arguments.
+    const boost::json::object args{
+        {"path", p.string()},
+        {"edits", boost::json::array{boost::json::object{{"old", "alpha"}, {"new", "beta"}}}}};
+    auto edit = boost::asio::co_spawn(h.io, edit_tool().run(args, ctx), boost::asio::use_future);
+    // While the edit waits for the lock, the io_context still runs the agent's other work.
+    bool other_ran = false;
+    boost::asio::post(h.io, [&] { other_ran = true; });
+    CHECK(lol::test::run_until(h.io, [&] { return other_ran; }));
+    CHECK(edit.wait_for(std::chrono::seconds(0)) != std::future_status::ready);
+    release.set_value();
+    CHECK(lol::test::run_until(
+        h.io, [&] { return edit.wait_for(std::chrono::seconds(0)) == std::future_status::ready; }));
+    const auto r = edit.get();
+    CHECK_FALSE(r.is_error);
+    CHECK(slurp(h.dir, "a.txt") == "beta\n");
+    CHECK(h.agent.files.check_fresh(p).has_value()); // recorded back on the caller's side
+    pool.join();
+}
+
+TEST_CASE("note_disk_changes scans on the pool and reports on the caller",
+          "[tools][state][concurrency]") {
+    ToolHarness h;
+    boost::asio::thread_pool pool(2);
+    const auto p = put(h.dir, "a.txt", "one\n");
+    h.agent.files.record(p, "one\n", FileOp::read);
+    put(h.dir, "a.txt", "two!\n");
+    lol::test::run(h.io, note_disk_changes(h.agent, pool.get_executor()));
+    const auto said = h.agent.reminders->drain();
+    REQUIRE(said.size() == 1);
+    CHECK(said[0].find("changed on disk since you read it") != std::string::npos);
+    pool.join();
+}
+
+TEST_CASE("a scan's findings about a path recorded again since its probe are dropped",
+          "[tools][state]") {
+    TempDir dir;
+    FileState files;
+    const auto p = put(dir, "a.txt", "one\n");
+    files.record(p, "one\n", FileOp::read);
+    const auto probes = files.probes();
+    put(dir, "a.txt", "two!\n");
+    const auto found = scan_disk(probes, std::stop_token{});
+    REQUIRE(found.size() == 1);
+    files.record(p, "two!\n", FileOp::write); // this agent wrote it meanwhile
+    CHECK(files.absorb(found).empty());
+}
+
+TEST_CASE("mmap: the cached line index is rebuilt after an in-place rewrite that keeps size and "
+          "mtime",
+          "[tools][mmap]") {
+    const TempDir dir;
+    const auto p = put(dir, "big.txt", numbered_lines(0, 40'000)); // mapped, indexed, cached
+    const std::array<timespec, 2> old{timespec{.tv_sec = 1'700'000'000, .tv_nsec = 0},
+                                      timespec{.tv_sec = 1'700'000'000, .tv_nsec = 0}};
+    REQUIRE(::utimensat(AT_FDCWD, p.c_str(), old.data(), 0) == 0);
+    const auto before = digest_file(p);
+    REQUIRE(before);
+    {
+        std::fstream f(p, std::ios::in | std::ios::out | std::ios::binary);
+        f.seekp(0);
+        f << "XXXXXX"; // same size, other bytes
+    }
+    REQUIRE(::utimensat(AT_FDCWD, p.c_str(), old.data(), 0) == 0);
+    const auto after = digest_file(p);
+    REQUIRE(after);
+    CHECK(after->hash != before->hash);
+}
+
+TEST_CASE("a write or edit cancelled while it waits for a path lock changes nothing",
+          "[tools][mmap][concurrency]") {
+    struct Call {
+        const char* name;
+        Tool tool;
+        boost::json::object args;
+    };
+
+    ToolHarness h;
+    const auto p = put(h.dir, "a.txt", "alpha\n");
+    const std::array<Call, 3> calls{
+        Call{.name = "write",
+             .tool = write_tool(),
+             .args = {{"path", p.string()}, {"content", "overwritten\n"}}},
+        Call{
+            .name = "edit",
+            .tool = edit_tool(),
+            .args = {{"path", p.string()},
+                     {"edits",
+                      boost::json::array{boost::json::object{{"old", "alpha"}, {"new", "beta"}}}}}},
+        Call{.name = "edit paths",
+             .tool = edit_tool(),
+             .args = {
+                 {"paths", "*.txt"},
+                 {"edits",
+                  boost::json::array{boost::json::object{{"old", "alpha"}, {"new", "beta"}}}}}}};
+    for (const auto& call : calls) {
+        INFO(call.name);
+        boost::asio::thread_pool pool(2);
+        h.services.blocking = pool.get_executor();
+        REQUIRE_FALSE(h.call(read_tool(), {{"path", p.string()}}).is_error);
+        std::promise<void> release;
+        std::promise<void> holding;
+        boost::asio::post(pool, [&] {
+            const auto held = h.locks.lock(p);
+            holding.set_value();
+            release.get_future().wait();
+        });
+        holding.get_future().wait();
+        auto ctx = h.ctx();
+        boost::asio::cancellation_signal esc;
+        auto run = boost::asio::co_spawn(
+            h.io,
+            call.tool.run(call.args, ctx),
+            boost::asio::bind_cancellation_slot(esc.slot(), boost::asio::use_future));
+        // Parked on the held lock (on a pool thread) before the Esc: deterministic.
+        REQUIRE(lol::test::run_until(h.io, [&] { return h.locks.waiting() == 1; }));
+        // The Esc, on the agent's thread as a real one comes; the lock frees in the same handler,
+        // before the cancelled coroutine runs again: the pool job must know already.
+        bool esc_sent = false;
+        boost::asio::post(h.io, [&] {
+            esc.emit(boost::asio::cancellation_type::terminal);
+            release.set_value();
+            esc_sent = true;
+        });
+        REQUIRE(lol::test::run_until(h.io, [&] {
+            return run.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+        }));
+        CHECK(esc_sent);
+        const auto r = run.get();
+        INFO(r.content);
+        CHECK(r.is_error);
+        CHECK(r.content.find("cancelled") != std::string::npos);
+        CHECK(slurp(h.dir, "a.txt") == "alpha\n");
+        pool.join();
+        h.services.blocking = {};
+    }
+}

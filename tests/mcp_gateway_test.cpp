@@ -95,6 +95,9 @@ TEST_CASE("mcp gateway: refusals say how to repair the call", "[tools][mcp][conc
     CHECK(has(r.content, "put the server in `server` and the tool in `tool`"));
     r = g.call("call", {{"server", "fake"}, {"tool", "nope"}});
     CHECK(r.content == "no tool `nope` on `fake`; `mcp {server: \"fake\"}` lists them");
+    r = g.call("call", {{"server", "fake"}, {"tool", "ecoh"}}); // a typo: the near name is offered
+    CHECK(r.content ==
+          "no tool `ecoh` on `fake`; did you mean `echo`; `mcp {server: \"fake\"}` lists them");
     r = g.call("call", {{"server", "jira"}, {"tool", "echo"}});
     CHECK(has(r.content, "no MCP server `jira`; servers: fake"));
     r = g.call("call", {{"server", "fake"}, {"tool", "echo"}, {"args", "text"}});

@@ -59,11 +59,25 @@ TEST_CASE("an unknown tool lists the available ones", "[tools][repair]") {
           "unknown tool launch_rocket; available: bash, read, edit, web_search, todo");
 }
 
-TEST_CASE("unrepairable args return the error with the schema", "[tools][repair]") {
+TEST_CASE("unrepairable args return the error with a corrected call", "[tools][repair]") {
     const auto r = registry();
     auto rep = repair(r, "read", json::parse(R"({"path": 12})"));
     REQUIRE_FALSE(rep);
-    CHECK(rep.error().starts_with("read: path must be string; schema: {"));
+    CHECK(rep.error() ==
+          R"(read: path must be string; you sent {"path":12}. Try: read {"path":"…"})");
+    // A long call is cut on a character boundary, never inside a UTF-8 sequence.
+    std::string accents;
+    for (int i = 0; i < 200; ++i) {
+        accents += "\u00e9"; // é: two bytes, so a 300-byte cut lands inside one
+    }
+    auto wide = repair(r, "read", json::object{{"path", 12}, {"note", accents}});
+    REQUIRE_FALSE(wide);
+    CHECK(wide.error().find("\xC3\xE2\x80\xA6") == std::string::npos);     // no lone lead byte
+    CHECK(wide.error().find("\xC3\xA9\xE2\x80\xA6") != std::string::npos); // whole é, then …
+    // A stray key whose value fits the missing field is offered as that field.
+    auto stray = repair(r, "read", json::parse(R"({"file": "a.cpp"})"));
+    REQUIRE_FALSE(stray);
+    CHECK(stray.error().ends_with(R"(Try: read {"path":"a.cpp"})"));
     CHECK_FALSE(repair(r, "read", json::parse(R"({})")));
     CHECK_FALSE(repair(r, "read", json::value("{not json")));
     CHECK_FALSE(repair(r, "read", json::parse("[1,2]")));
@@ -75,6 +89,44 @@ TEST_CASE("unrepairable args return the error with the schema", "[tools][repair]
     REQUIRE_FALSE(bad_enum);
     CHECK(bad_enum.error().find("items[0].status must be one of") != std::string::npos);
     CHECK_FALSE(repair(r, "web_search", json::parse(R"({"queries":[]})")));
+}
+
+TEST_CASE("a corrected call keeps the valid optional fields that were sent", "[tools][repair]") {
+    const auto r = registry();
+    // A typo beside a valid offset: the retry still reads from line 40, not from the top.
+    auto typo = repair(r, "read", json::parse(R"({"path":"a.cpp","offset":40,"typo":1})"));
+    REQUIRE_FALSE(typo);
+    CHECK(typo.error().ends_with(R"(Try: read {"path":"a.cpp","offset":40})"));
+    // An optional sent invalid is left out, never offered back.
+    auto bad = repair(r, "read", json::parse(R"({"path":12,"offset":"x"})"));
+    REQUIRE_FALSE(bad);
+    CHECK(bad.error().ends_with(R"(Try: read {"path":"…"})"));
+}
+
+TEST_CASE("a corrected call shows a huge value cut and leaves it out of the retry",
+          "[tools][repair]") {
+    const auto r = registry();
+    const std::string big(4UZ * 1024 * 1024, 'x');
+    auto rep = repair(r, "bash", json::object{{"command", big}, {"typo", 1}});
+    REQUIRE_FALSE(rep);
+    INFO(rep.error().substr(0, 600));
+    CHECK(rep.error().size() < 1024);
+    CHECK(rep.error().find(std::string(120, 'x') + "…") != std::string::npos);
+    // the suggestion is runnable: never the cut value, nor a placeholder in its place
+    CHECK(rep.error().ends_with(R"(Try: bash {}, with command as you sent it)"));
+}
+
+TEST_CASE("a corrected call names each big field to send again as it was", "[tools][repair]") {
+    const auto r = registry();
+    const std::string body(500, 'y');
+    auto rep =
+        repair(r,
+               "edit",
+               json::object{{"path", "a.cpp"},
+                            {"edits", json::array{json::object{{"old", body}, {"new", "z"}}}},
+                            {"typo", 1}});
+    REQUIRE_FALSE(rep);
+    CHECK(rep.error().ends_with(R"(Try: edit {"path":"a.cpp"}, with edits as you sent it)"));
 }
 
 TEST_CASE("tool names repair by alias, case and separators", "[tools][repair]") {

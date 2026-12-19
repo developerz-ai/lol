@@ -1,0 +1,1 @@
+move the inventory to sqlite (people already have inventory.json files), then add a `report` command listing items below a stock threshold (default 5), lowest first; one PR each, the second built on the first

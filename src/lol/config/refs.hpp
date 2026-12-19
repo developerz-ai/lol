@@ -34,7 +34,9 @@ struct Resolution {
 };
 
 // Resolves a model name the way 02 § Naming describes, in order:
-//   1. a full ref `<provider>/<id>` is exact (an unknown id on a known provider is an error);
+//   1. a full ref `<provider>/<id>` is exact (an unknown id on a known provider is an error), and
+//      so is `<profile>/<provider>/<id>` (`personal/zai/glm-5.1`, `default/mar/…`) when the first
+//      part names no provider;
 //   2. an exact id, then a path suffix (`kimi-k3` → `moonshotai/kimi-k3`);
 //   3. fuzzy: every word of the name is a token of the id (`glm 5.4` → `glm-5.4`, `opus` →
 //      `claude-opus-5-5`), then the name's letters and digits as a run of the id's (`opus5`).

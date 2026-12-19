@@ -21,8 +21,10 @@
 #include <charconv>
 #include <cstdlib>
 #include <format>
+#include <functional>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <system_error>
 #include <utility>
@@ -57,12 +59,58 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
         int failures = 0;
         Clock::time_point retry_at{};
         std::uint64_t gen = 0;
+        std::uint64_t entry = 0; // this entry's identity: a reload's replacement gets a new one
         std::vector<asio::steady_timer*> waiters; // calls waiting for this connect
         // Set when this entry replaced a running server: expires once that one has closed. The
         // dial waits for it, since both may need the same port or lock file.
         std::shared_ptr<asio::steady_timer> predecessor_closed;
         bool refreshing = false;
         bool refresh_pending = false;
+        int watchers = 0; // calls that will read this server's state once its dial ends
+    };
+
+    // A call that reads a server's state after its dial: while one does, the server coming up is
+    // that call's answer, not news. Released when the call has read it, or when it is cancelled.
+    class Watch {
+    public:
+        Watch(Impl& impl, Server& s) : impl_(&impl), name_(s.config.name), entry_(s.entry) {
+            ++s.watchers;
+        }
+
+        Watch(const Watch&) = delete;
+        Watch& operator=(const Watch&) = delete;
+
+        Watch(Watch&& o) noexcept
+            : impl_(std::exchange(o.impl_, nullptr)), name_(std::move(o.name_)), entry_(o.entry_) {}
+
+        Watch& operator=(Watch&&) = delete;
+
+        ~Watch() {
+            if (impl_ != nullptr) {
+                const std::scoped_lock lock(impl_->mu);
+                release_locked();
+            }
+        }
+
+        // The caller holds mu.
+        void release_locked() {
+            if (impl_ == nullptr) {
+                return;
+            }
+            // Only the entry this watch counted on: a reload's replacement under the same name
+            // keeps its own count, which a stale release must never touch.
+            if (const auto it = impl_->servers.find(name_); it != impl_->servers.end() &&
+                                                            it->second.entry == entry_ &&
+                                                            it->second.watchers > 0) {
+                --it->second.watchers;
+            }
+            impl_ = nullptr;
+        }
+
+    private:
+        Impl* impl_;
+        std::string name_;
+        std::uint64_t entry_;
     };
 
     Impl(const asio::any_io_executor& ex, ManagerOptions o, CatalogCache* c, web::Http* h)
@@ -99,10 +147,12 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
     // Clients no server entry holds any more (replaced, removed, a failed handshake), until they
     // have closed: shutdown waits for them and the destructor kills them.
     std::vector<Closing> retiring;
+    std::function<void(std::string)> on_up; // under mu; called without it
     bool reconciling = false;
     bool dirty = false;
     bool stopped = false;
     std::uint64_t next_gen = 0;
+    std::uint64_t next_entry = 0;
 
     // ---- connect -------------------------------------------------------------------------------
 
@@ -137,7 +187,7 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
             s.reason +=
                 std::format(" (gave up after {} tries; edit the config to retry)", s.failures);
         } else {
-            s.retry_at = Clock::now() + backoff(s);
+            s.retry_at = options.now() + backoff(s);
         }
     }
 
@@ -241,6 +291,8 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
         auto hs = co_await client->handshake(Clock::now() + self->options.connect_deadline);
         bool keep = false;
         Closing failed;
+        std::function<void(std::string)> tell;
+        std::string news;
         {
             const std::scoped_lock lock(self->mu);
             const auto it = self->servers.find(name);
@@ -258,6 +310,11 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
                     if (self->cache != nullptr) {
                         self->cache->put(s.hash, serialize_tools(s.tools));
                     }
+                    if (s.watchers == 0 && self->on_up) {
+                        tell = self->on_up;
+                        news = std::format("mcp server {} is up: its tools are callable via mcp",
+                                           s.id);
+                    }
                 } else {
                     auto& t = client->transport();
                     self->mark_down(s, t.alive() ? describe(hs.error()) : t.diagnostics());
@@ -270,6 +327,9 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
                     it->second.predecessor_closed = failed.closed; // a retry waits for it
                 }
             }
+        }
+        if (tell) {
+            tell(std::move(news));
         }
         if (!keep) {
             co_await close_old(self, std::move(failed));
@@ -429,6 +489,7 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
                         self->servers.erase(it);
                     }
                     Server s;
+                    s.entry = ++self->next_entry;
                     s.config = c;
                     s.fp = fp;
                     s.hash = config_hash(c);
@@ -527,7 +588,7 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
             return true;
         }
         const bool idle = s.state == State::idle;
-        const bool retry = s.state == State::down && Clock::now() >= s.retry_at;
+        const bool retry = s.state == State::down && options.now() >= s.retry_at;
         if (idle || retry || (s.state == State::ready && !s.client)) {
             begin_connect(s, pending); // one attempt, shared by every concurrent caller
             return true;
@@ -535,7 +596,7 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
         return false;
     }
 
-    static std::string state_of(const Server& s) {
+    std::string state_of(const Server& s) const {
         switch (s.state) {
         case State::ready:
             return "ready";
@@ -547,8 +608,9 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
             break;
         }
         auto out = "down: " + s.reason;
-        if (s.retry_at != Clock::time_point::max() && Clock::now() < s.retry_at) {
-            const auto left = duration_cast<milliseconds>(s.retry_at - Clock::now());
+        if (const auto now = options.now();
+            s.retry_at != Clock::time_point::max() && now < s.retry_at) {
+            const auto left = duration_cast<milliseconds>(s.retry_at - now);
             out += std::format("; next reconnect in {} ms", left.count());
         }
         return out;
@@ -557,6 +619,7 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
     static asio::awaitable<std::vector<Listed>> do_list(std::shared_ptr<Impl> self,
                                                         std::vector<std::string> ids) {
         std::vector<std::string> names;
+        std::vector<Watch> watches;
         Pending pending;
         {
             const std::scoped_lock lock(self->mu);
@@ -565,6 +628,7 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
                     continue;
                 }
                 names.push_back(name);
+                watches.emplace_back(*self, s);
                 if (!self->stopped) {
                     (void)self->want_connect(s, pending);
                 }
@@ -572,12 +636,15 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
         }
         self->spawn(pending);
         std::vector<Listed> out;
-        for (const auto& name : names) {
+        for (std::size_t i = 0; i < names.size(); ++i) {
+            const auto& name = names[i];
             co_await self->wait_connect(name);
             const std::scoped_lock lock(self->mu);
+            watches[i].release_locked();
             if (const auto it = self->servers.find(name); it != self->servers.end()) {
-                out.push_back(Listed{
-                    .id = it->second.id, .state = state_of(it->second), .tools = it->second.tools});
+                out.push_back(Listed{.id = it->second.id,
+                                     .state = self->state_of(it->second),
+                                     .tools = it->second.tools});
             }
         }
         std::ranges::sort(out, {}, &Listed::id);
@@ -587,11 +654,13 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
     static asio::awaitable<Found>
     do_find(std::shared_ptr<Impl> self, std::string id, std::string tool) {
         std::string name;
+        std::optional<Watch> watch;
         Pending pending;
         {
             const std::scoped_lock lock(self->mu);
             if (auto* s = self->by_id(id); s != nullptr) {
                 name = s->config.name;
+                watch.emplace(*self, *s);
                 if (!self->stopped) {
                     (void)self->want_connect(*s, pending);
                 }
@@ -600,14 +669,24 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
         self->spawn(pending);
         co_await self->wait_connect(name);
         const std::scoped_lock lock(self->mu);
+        if (watch) {
+            watch->release_locked();
+        }
         const auto it = self->servers.find(name);
         if (it == self->servers.end()) {
             co_return Found{.state = "no longer configured"};
         }
         const auto& tools = it->second.tools;
-        Found out{.state = state_of(it->second), .any_tools = !tools.empty()};
+        Found out{.state = self->state_of(it->second), .any_tools = !tools.empty()};
         if (const auto t = std::ranges::find(tools, tool, &ToolDef::name); t != tools.end()) {
             out.def = *t;
+        } else {
+            std::vector<std::string_view> names;
+            names.reserve(tools.size());
+            for (const auto& def : tools) {
+                names.emplace_back(def.name);
+            }
+            out.near = near_names(tool, names);
         }
         co_return out;
     }
@@ -619,6 +698,7 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
             json::object args,
             Tier tier) {
         std::string name;
+        std::optional<Watch> watch;
         Pending pending;
         bool wait = false;
         {
@@ -631,6 +711,7 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
                 co_return std::unexpected(std::format("mcp server {} is no longer configured", id));
             }
             name = s->config.name;
+            watch.emplace(*self, *s);
             wait = self->want_connect(*s, pending);
         }
         self->spawn(pending);
@@ -640,13 +721,14 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
         std::shared_ptr<Client> client;
         {
             const std::scoped_lock lock(self->mu);
+            watch->release_locked();
             const auto it = self->servers.find(name);
             if (it == self->servers.end()) {
                 co_return std::unexpected(std::format("mcp server {} is no longer configured", id));
             }
             if (it->second.state != State::ready || !it->second.client) {
                 co_return std::unexpected(
-                    std::format("mcp server {} is {}", id, state_of(it->second)));
+                    std::format("mcp server {} is {}", id, self->state_of(it->second)));
             }
             if (tier == Tier::read_only &&
                 std::ranges::none_of(it->second.tools, [&tool](const ToolDef& t) {
@@ -673,7 +755,7 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
                 s.state = State::down;
                 s.client.reset();
                 s.reason = "session expired; a new session opens on the next call";
-                s.retry_at = Clock::now();
+                s.retry_at = self->options.now();
             }
         } else if (!client->transport().alive()) {
             const std::scoped_lock lock(self->mu);
@@ -712,6 +794,11 @@ Manager::~Manager() {
     for (auto& c : clients) {
         c->transport().kill_now();
     }
+}
+
+void Manager::on_up(std::function<void(std::string reminder)> push) {
+    const std::scoped_lock lock(impl_->mu);
+    impl_->on_up = std::move(push);
 }
 
 void Manager::reconcile(std::vector<ServerConfig> servers) {

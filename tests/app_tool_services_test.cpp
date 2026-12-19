@@ -13,6 +13,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <string>
 #include <vector>
@@ -43,7 +44,7 @@ TEST_CASE("heavy queue: one command at a time per slot; Esc leaves the queue", "
         REQUIRE(db.has_value());
         return std::move(*db);
     };
-    HeavyQueue queue(open(), "/repo", 1);
+    HeavyQueue queue(open(), "/repo", 1, 1);
     auto ledger = open();
     boost::asio::io_context io;
     auto first = test::run(io, queue.acquire("a"));
@@ -67,6 +68,49 @@ TEST_CASE("heavy queue: one command at a time per slot; Esc leaves the queue", "
     first->reset();
     CHECK(store::heavy::holders(ledger).value().empty());
     CHECK(test::run(io, queue.acquire("c")).has_value());
+}
+
+TEST_CASE("heavy queue: a single test file waits in the small pool, never behind a gate", "[app]") {
+    const test::TempDir dir;
+    const auto open = [&] {
+        auto db = store::Db::open(dir.path() / "lol.db");
+        REQUIRE(db.has_value());
+        return std::move(*db);
+    };
+    HeavyQueue queue(open(), "/repo", 1, 1);
+    auto ledger = open();
+    boost::asio::io_context io;
+    auto gate = test::run(io, queue.acquire("bin/check"));
+    REQUIRE(gate.has_value());
+    // The heavy pool is full; the small one is not. Polled with a deadline: a small run that
+    // waited behind the gate would fail here, not hang the shard.
+    auto first_small = boost::asio::co_spawn(
+        io, queue.acquire_small("pytest tests/test_a.py"), boost::asio::use_future);
+    REQUIRE(test::run_until(io, [&] {
+        return first_small.wait_for(std::chrono::seconds{0}) == std::future_status::ready;
+    }));
+    auto one = first_small.get();
+    REQUIRE(one.has_value());
+    const auto in_pool = [&](std::string_view table, std::string_view pool) {
+        SQLite::Statement q(ledger.raw(),
+                            std::format("SELECT COUNT(*) FROM {} WHERE pool = ?", table));
+        q.bind(1, std::string{pool});
+        REQUIRE(q.executeStep());
+        return q.getColumn(0).getInt();
+    };
+    CHECK(in_pool("heavy_slots", store::heavy::kHeavyPool) == 1);
+    CHECK(in_pool("heavy_slots", store::heavy::kSmallPool) == 1);
+
+    // A second small one waits for the first, not for the gate.
+    auto two = boost::asio::co_spawn(
+        io, queue.acquire_small("pytest tests/test_b.py"), boost::asio::use_future);
+    REQUIRE(
+        test::run_until(io, [&] { return in_pool("heavy_queue", store::heavy::kSmallPool) == 1; }));
+    one->reset();
+    REQUIRE(test::run_until(
+        io, [&] { return two.wait_for(std::chrono::seconds{0}) == std::future_status::ready; }));
+    CHECK(two.get().has_value());
+    CHECK(in_pool("heavy_slots", store::heavy::kHeavyPool) == 1); // the gate held throughout
 }
 
 TEST_CASE("gate commands: the lines of the Commands block that say gate", "[app]") {

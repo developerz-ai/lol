@@ -3,6 +3,7 @@
 #include <boost/json/value.hpp>
 
 #include <cstddef>
+#include <cstdint>
 #include <expected>
 #include <string>
 #include <vector>
@@ -12,6 +13,7 @@ namespace lol::tools::forge {
 struct ThreadComment {
     std::string author;
     std::string body;
+    bool ours = false; // written by the gh login lol acts as
 };
 
 struct ReviewThread {
@@ -23,6 +25,8 @@ struct ReviewThread {
     std::string diff_hunk;
     std::vector<ThreadComment> comments;
     std::size_t comments_total = 0; // GitHub's count; more than `comments` when past the first 50
+    bool bot = false;               // opened by a bot (an AI reviewer), not a person
+    bool last_ours = false;         // the newest comment is ours: answered, nobody wrote after it
 };
 
 // What a reviewer wrote outside threads: the body of a review, or a comment on the PR.
@@ -31,6 +35,32 @@ struct Said {
     std::string what; // "review, CHANGES_REQUESTED, of 1a2b3c4" or "comment"
     std::string body;
 };
+
+// The PR's conversation (the comments under the PR, not in threads), read to its last page: they
+// have nothing to resolve, but a "please also change X" there is work, and the last word tells
+// whether it is answered.
+struct ConversationComment {
+    std::string author;
+    std::string body;
+    bool bot = false;
+    bool ours = false;
+};
+
+struct CommentPage {
+    std::vector<ConversationComment> comments;
+    bool has_next = false;
+    std::string end_cursor;
+};
+
+// One comments page of the GraphQL response (data.repository.pullRequest.comments), oldest first.
+// A missing list is an error: an unread page must never read as "nothing said".
+[[nodiscard]] std::expected<CommentPage, std::string>
+parse_comment_page(const boost::json::value& response);
+
+// The conversation section of pr threads: the count, who had the last word, and the comments since
+// our last one (all of them with `all`), each cut to kSaidMax unless `all`. Empty for none.
+[[nodiscard]] std::string
+render_conversation(const std::vector<ConversationComment>& comments, std::int64_t pr, bool all);
 
 struct ThreadPage {
     std::vector<ReviewThread> threads;
@@ -50,7 +80,21 @@ parse_thread_page(const boost::json::value& response);
 inline constexpr std::size_t kSaidMax = 4000;
 [[nodiscard]] std::string render_said(const std::vector<Said>& said, bool all);
 
-// The pr threads text for these threads (the hunk cut to its last 15 lines).
-[[nodiscard]] std::string render_threads(const std::vector<ReviewThread>& threads, bool all);
+// Which threads `pr threads` shows: unresolved ones (all: resolved too) under `path` (a file, or a
+// directory and everything below it; empty: every path), `limit` of them from `offset`.
+inline constexpr std::size_t kThreadPage = 50; // as many as one pr_write reply call answers
+
+struct ThreadView {
+    std::int64_t pr = 0; // named in the call that pages on
+    bool all = false;
+    std::string path;
+    std::size_t offset = 0;
+    std::size_t limit = kThreadPage;
+};
+
+// The pr threads text for these threads: a count, the next offset when more are left, a per-file
+// summary when they span files, then each thread (its hunk cut to the last 15 lines).
+[[nodiscard]] std::string render_threads(const std::vector<ReviewThread>& threads,
+                                         const ThreadView& view);
 
 } // namespace lol::tools::forge

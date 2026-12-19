@@ -30,7 +30,8 @@ docs/plans/<YYYY>/<MM>/<DD>/<1NN>-<slug>/     1NN: highest committed that day + 
 - **Decisions**: every open question decided with a one-line why (`overview.md` § Decisions). Only money, access or real taste goes to the user: one screen of up-front picks, defaults after 60 s ([10](10-ui.md) § Up-front picks).
 - Slice = exclusive file set = what one subagent owns in `/feature`. Two slices needing one file are one slice.
 - Reference, never paste code. Fragments, tables. No checkboxes in `.md`.
-- `status.yml`: `plan, title, status, owner, worked_by, percent, current_focus, slices[], evidence[], works[], tried_failed[], deviations[], next_step, last_updated`.
+- `status.yml`: `plan, title, status, owner, worked_by, percent, current_focus, slices[], prs[], evidence[], works[], tried_failed[], deviations[], next_step, last_updated`. `prs[]` is one line per PR (number, state, ci, head, merged_at, review; the plan adds slices, base, depends_on, gate, size, split).
+- lol keeps the mechanical fields true itself, on each PR event and judge round (`app/plan_status.cpp`): slice status and percent from the todo items that name the slice file, `percent`, `status`, `prs[]` from the run's PR ledger, `evidence[]` from the proof commands, `last_updated`. The model writes only the prose: `current_focus`, `works`, `tried_failed`, `deviations`, `next_step`, a PR's split rule.
 - Skip for a one-file fix: say so and do nothing.
 
 ## `/feature <goal>` — idea to merged, never stops early
@@ -121,7 +122,7 @@ For a bigger goal lol plans with the smartest model, codes with the cheapest one
 - **Spending above main** is bounded: $1.00 for the plan, $2.00 a run for plan, judge and escalations together. Planned: once the plan has landed, at most half of what the run is expected to cost, and a line that says that cost. `--max-cost` lowers them (a quarter of the cap for the plan, half for all of it) and counts everything. The limit is checked between replies, so one reply can pass it. A pick that does not fit gives way to the next cheaper one over its floor. One line says it up front: `planning with X (at most $1.00), coding with Y`.
 - **A pick that fails** (404, no tool calling, three malformed calls in a row) is out for the session, its role goes on with main, and one notice says so.
 - **A pick whose provider is down** (5xx, 429, no connection after the quick tries) is not waited for: main answers that call, and the pick is asked again on the next one. Main itself is waited for ([15 § 2](15-contracts.md)).
-- **Who did what**: each agent row shows its model; a run that used several ends with a line `models: claude-fable-5.2 $0.62 · glm-5.4 $0.41`; `/model` shows the staff.
+- **Who did what**: each agent row shows its model; a run that used several ends with a line `models: claude-fable-5.2 $0.62 · glm-5.4 $0.41`, plus `· N failover(s)` when a model stood in for another ([02](02-providers-and-profiles.md)); `/model` shows the staff after every pick: `staff: every role on X`, or `staff: main X · worker Y · judge Z` with only the roles that differ.
 - **Off**: "just opus". With "from now on" it is remembered until you pick a model with `/model`.
 - Order of precedence: your words, then `model:` in a command or role file, then auto staff. Never across profiles: a work `/model` never spends a personal account.
 
@@ -160,7 +161,7 @@ $ lol
                                   → this run: workers = kimi-k3; main stays, plan and judge = auto staff
 from now on just glm 5.4          → persisted: every role = glm-5.4, auto staff off
 ```
-The status line always shows the live staff (`opus + glm`), and each subagent row in the agent panel shows its model, so nothing is hidden.
+The status line always shows the live staff (`opus + glm`), `/model` prints it after every pick, and each subagent row in the agent panel shows its model, so nothing is hidden.
 
 ## Limits
-`/feature` merges only when the forge lets it (required checks, reviews). A protection refusal is a signal to fix (the failing check, the open thread), not to bypass; nothing waives it, and what lol cannot fix is reported as blocked. A review bot that does not come, or says that it will not review, stops nothing: lol reviews the diff itself with a fresh agent, merges, and says so in the report ([decision 007](../decisions/007-admin-merge-opt-in.md)).
+`/feature` merges when CI is green and every review thread and comment is answered and resolved; no review or approval is waited for. A red or pending check, an open thread or requested changes are a signal to fix, never to bypass. When only a rule no agent can meet still blocks (a required approval), lol merges with `--admin` if the user has admin permission on the repo, pinned to the head it checked, and the report names the rule; without that permission it reports blocked ([decision 007](../decisions/007-admin-merge-opt-in.md)).

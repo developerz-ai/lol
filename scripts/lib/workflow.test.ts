@@ -1,5 +1,5 @@
-import { expect, test } from 'bun:test';
-import { jobIds, parseLegs } from './workflow';
+import { describe, expect, test } from 'bun:test';
+import { jobIds, jobRuns, parseLegs } from './workflow';
 
 const yaml = `
 on: push
@@ -29,4 +29,24 @@ test('legs with their compiler, args and shard', () => {
 
 test('job ids', () => {
   expect(jobIds(yaml)).toEqual(['changes', 'build', 'check']);
+});
+
+describe('jobRuns', () => {
+  const wf = [
+    'jobs:',
+    '  a:',
+    '    steps:',
+    '      - run: bin/x 1',
+    '      - name: multi',
+    '        run: |',
+    '          echo no',
+    '  b:',
+    '    steps:',
+    '      - run: bin/y',
+  ].join('\n');
+  test("a job's one-line runs, not its neighbour's; none for a missing job", () => {
+    expect(jobRuns(wf, 'a')).toEqual(['bin/x 1']);
+    expect(jobRuns(wf, 'b')).toEqual(['bin/y']);
+    expect(jobRuns(wf, 'c')).toEqual([]);
+  });
 });

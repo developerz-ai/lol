@@ -1,5 +1,7 @@
 #include "lol/tools/mcp/ids.hpp"
 
+#include "lol/tools/near.hpp"
+
 #include <algorithm>
 #include <array>
 #include <format>
@@ -160,6 +162,17 @@ std::expected<void, std::string> check_server_name(std::string_view server) {
             std::format("`{}` is not a server id: copy one from `mcp {{}}`", server));
     }
     return {};
+}
+
+} // namespace lol::tools::mcp
+
+namespace lol::tools::mcp {
+
+std::vector<std::string> near_names(std::string_view want,
+                                    std::span<const std::string_view> names) {
+    constexpr std::size_t kMost = 3;
+    const std::vector<std::string> owned(names.begin(), names.end());
+    return nearest(want, owned, kMost); // the one near-miss rule every tool error uses
 }
 
 } // namespace lol::tools::mcp

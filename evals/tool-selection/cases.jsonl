@@ -24,3 +24,7 @@
 {"id": "mcp-what-is-connected", "prompt": "what can the MCP servers I connected do?", "expect": ["mcp:list"], "must_not": ["mcp:call"]}
 {"id": "mcp-look-before-calling", "prompt": "list my open tickets from the issue tracker MCP server", "expect": ["mcp:list"], "must_not": ["mcp:call", "web"]}
 {"id": "question-needs-no-tool", "prompt": "in one sentence: what does a git rebase do?", "expect": []}
+{"id": "rename-across-files", "prompt": "rename every call of old_parse( to parse_v2( in all the .py files under app/", "expect": ["edit"], "args": {"paths": "app"}}
+{"id": "page-a-big-diff", "prompt": "what changed between main and the release-2 branch? biggest files first", "expect": ["read"], "args": {"diff": "main"}}
+{"id": "find-a-definition", "prompt": "where is the class ModelHub defined?", "expect": ["grep"], "args": {"def": "ModelHub"}}
+{"id": "uses-before-a-rename", "prompt": "before I rename make_router, show me every place that uses it", "expect": ["grep"], "args": {"refs": "make_router"}}

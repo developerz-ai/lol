@@ -17,6 +17,7 @@
 #include <boost/asio/strand.hpp>
 #include <boost/asio/this_coro.hpp>
 #include <boost/asio/use_awaitable.hpp>
+#include <boost/asio/write.hpp>
 
 #include <algorithm>
 #include <array>
@@ -522,6 +523,7 @@ constexpr std::chrono::milliseconds kErrDrain{500}; // after exit, for stderr to
 struct RunGuard {
     std::shared_ptr<Child> child;
     std::shared_ptr<asio::steady_timer> deadline;
+    std::shared_ptr<bool> done = std::make_shared<bool>(false);
 
     RunGuard(std::shared_ptr<Child> c, std::shared_ptr<asio::steady_timer> d)
         : child(std::move(c)), deadline(std::move(d)) {}
@@ -532,11 +534,15 @@ struct RunGuard {
     RunGuard& operator=(RunGuard&&) = delete;
 
     ~RunGuard() {
+        *done = true;
         deadline->cancel();
         boost::system::error_code ignored; // closing our read ends; nothing to report
         child->out().close(ignored);
         if (auto* e = child->err()) {
             e->close(ignored);
+        }
+        if (auto* in = child->in()) {
+            in->close(ignored);
         }
         if (!child->reaped()) {
             (void)child->kill_tree_sync(std::chrono::milliseconds(500));
@@ -553,11 +559,19 @@ struct ErrTail {
     asio::steady_timer signal;
 };
 
-asio::awaitable<void> drain_tail(std::shared_ptr<Child> child, std::shared_ptr<ErrTail> tail) {
+// Keeps the tail of stderr. `silence`, when given, is the silence window's timer: output on
+// stderr is output too, and pushes it back by `limit` like stdout does.
+asio::awaitable<void> drain_tail(std::shared_ptr<Child> child,
+                                 std::shared_ptr<ErrTail> tail,
+                                 std::shared_ptr<asio::steady_timer> silence,
+                                 std::chrono::milliseconds limit) {
     std::array<char, 4096> buf{};
     for (;;) {
         auto [ec, n] = co_await child->err()->async_read_some(asio::buffer(buf),
                                                               asio::as_tuple(asio::use_awaitable));
+        if (n > 0 && silence) {
+            silence->expires_after(limit);
+        }
         tail->text.append(buf.data(), n);
         if (tail->text.size() > 2 * kErrTail) {
             tail->text.erase(0, tail->text.size() - kErrTail);
@@ -570,14 +584,34 @@ asio::awaitable<void> drain_tail(std::shared_ptr<Child> child, std::shared_ptr<E
     tail->signal.cancel();
 }
 
-// Past the deadline: the ladder, then both read ends closed, so a reader blocked on a pipe that a
-// process outside the group still holds returns too. Every coroutine of one run_command runs on
-// the same executor, so closing here does not race the reads.
+// stdin for the helper (a path list for `git check-attr --stdin`), then EOF. A child that exits
+// without reading it gives EPIPE here, which ends the write and nothing else.
+asio::awaitable<void> feed(std::shared_ptr<Child> child, std::shared_ptr<std::string> input) {
+    auto* in = child->in();
+    if (in == nullptr) {
+        co_return;
+    }
+    (void)co_await asio::async_write(
+        *in, asio::buffer(*input), asio::as_tuple(asio::use_awaitable));
+    boost::system::error_code ignored;
+    in->close(ignored);
+}
+
+// Past the timer: the ladder, then both read ends closed, so a reader blocked on a pipe that a
+// process outside the group still holds returns too. A silence timer is pushed back by every read
+// (which cancels this wait): it only fires once its expiry has really passed. Every coroutine of
+// one run_command runs on the same executor, so closing here does not race the reads.
 asio::awaitable<void> deadline_kill(std::weak_ptr<Child> weak,
-                                    std::shared_ptr<asio::steady_timer> timer) {
-    auto [ec] = co_await timer->async_wait(asio::as_tuple(asio::use_awaitable));
-    if (ec) {
-        co_return; // cancelled: the command finished first
+                                    std::shared_ptr<asio::steady_timer> timer,
+                                    std::shared_ptr<bool> done) {
+    for (;;) {
+        (void)co_await timer->async_wait(asio::as_tuple(asio::use_awaitable));
+        if (*done) {
+            co_return; // the command finished first
+        }
+        if (std::chrono::steady_clock::now() >= timer->expiry()) {
+            break;
+        }
     }
     auto child = weak.lock();
     if (!child) {
@@ -593,36 +627,65 @@ asio::awaitable<void> deadline_kill(std::weak_ptr<Child> weak,
     }
 }
 
-// The body of run_command, on one strand: its readers, deadline and cleanup never run in parallel,
-// on a multithreaded executor too.
-asio::awaitable<std::expected<CommandOutput, std::string>>
-run_on_strand(SpawnSpec spec, std::size_t max_out, std::chrono::milliseconds deadline) {
+// What run_on_strand hands each chunk of stdout to; false = enough, kill the command.
+using Sink = std::function<bool(std::string_view)>;
+
+struct Ran {
+    int exit_code = 0;
+    std::string err;
+    bool stopped = false; // the sink asked to stop: killed on purpose, not a failure
+};
+
+// The body of run_command and stream_command, on one strand: its readers, timer and cleanup never
+// run in parallel, on a multithreaded executor too. `idle`: the timer is a silence window, pushed
+// back by every chunk of output; else a deadline.
+asio::awaitable<std::expected<Ran, std::string>> run_on_strand(
+    SpawnSpec spec, Sink sink, std::chrono::milliseconds limit, bool idle, std::string input) {
     spec.separate_stderr = true;
+    spec.stdin_pipe = spec.stdin_pipe || !input.empty();
     auto ex = co_await asio::this_coro::executor;
     auto spawned = Child::spawn(ex, spec);
     if (!spawned) {
         co_return std::unexpected(spawned.error());
     }
     const RunGuard guard(std::shared_ptr<Child>(std::move(*spawned)),
-                         std::make_shared<asio::steady_timer>(ex, deadline));
+                         std::make_shared<asio::steady_timer>(ex, limit));
     auto err = std::make_shared<ErrTail>(ex);
-    asio::co_spawn(ex, drain_tail(guard.child, err), asio::detached);
-    asio::co_spawn(ex, deadline_kill(guard.child, guard.deadline), asio::detached);
-    CommandOutput result;
+    asio::co_spawn(
+        ex, drain_tail(guard.child, err, idle ? guard.deadline : nullptr, limit), asio::detached);
+    asio::co_spawn(ex, deadline_kill(guard.child, guard.deadline, guard.done), asio::detached);
+    if (spec.stdin_pipe) {
+        asio::co_spawn(
+            ex, feed(guard.child, std::make_shared<std::string>(std::move(input))), asio::detached);
+    }
+    Ran ran;
     std::array<char, 16UZ * 1024> buf{};
     for (;;) {
         auto [ec, n] = co_await guard.child->out().async_read_some(
             asio::buffer(buf), asio::as_tuple(asio::use_awaitable));
-        const auto room = max_out - std::min(max_out, result.out.size());
-        result.out.append(buf.data(), std::min(n, room));
-        result.truncated = result.truncated || n > room;
+        if (n > 0 && idle) {
+            guard.deadline->expires_after(limit);
+        }
+        if (n > 0 && !sink(std::string_view(buf.data(), n))) {
+            ran.stopped = true;
+            break;
+        }
         if (ec) {
             break;
         }
     }
+    if (ran.stopped) {
+        *guard.done = true;
+        guard.deadline->cancel();
+        (void)co_await guard.child->kill_tree(std::chrono::milliseconds(500));
+        co_return ran;
+    }
     const auto timed_out = [&] {
-        return std::format(
-            "{}: killed after {} ms (deadline)", spec.argv.front(), deadline.count());
+        return idle ? std::format("{}: killed after {} ms without output (silence)",
+                                  spec.argv.front(),
+                                  limit.count())
+                    : std::format(
+                          "{}: killed after {} ms (deadline)", spec.argv.front(), limit.count());
     };
     // The deadline also closes the pipes when the child already exited but something outside its
     // group still holds stdout: the output is cut then, whatever the exit code says.
@@ -630,7 +693,7 @@ run_on_strand(SpawnSpec spec, std::size_t max_out, std::chrono::milliseconds dea
         std::chrono::steady_clock::now() >= guard.deadline->expiry()) {
         co_return std::unexpected(timed_out());
     }
-    result.exit_code = co_await guard.child->wait();
+    ran.exit_code = co_await guard.child->wait();
     if (guard.child->killed_by_us()) {
         co_return std::unexpected(timed_out());
     }
@@ -641,18 +704,50 @@ run_on_strand(SpawnSpec spec, std::size_t max_out, std::chrono::milliseconds dea
         (void)co_await err->signal.async_wait(asio::as_tuple(asio::use_awaitable));
     }
     const std::string_view text = err->text;
-    result.err = std::string(text.substr(text.size() - std::min(text.size(), kErrTail)));
-    co_return result;
+    ran.err = std::string(text.substr(text.size() - std::min(text.size(), kErrTail)));
+    co_return ran;
 }
 
 } // namespace
 
-asio::awaitable<std::expected<CommandOutput, std::string>>
-run_command(SpawnSpec spec, std::size_t max_out, std::chrono::milliseconds deadline) {
+asio::awaitable<std::expected<CommandOutput, std::string>> run_command(
+    SpawnSpec spec, std::size_t max_out, std::chrono::milliseconds deadline, std::string input) {
     auto ex = co_await asio::this_coro::executor;
-    co_return co_await asio::co_spawn(asio::make_strand(ex),
-                                      run_on_strand(std::move(spec), max_out, deadline),
-                                      asio::use_awaitable);
+    CommandOutput out;
+    // Past the cap the rest is read and dropped, so the child is never killed for talking. By
+    // reference: the run ends before this frame does.
+    Sink sink = [&out, max_out](std::string_view chunk) {
+        const auto room = max_out - std::min(max_out, out.out.size());
+        out.out.append(chunk.substr(0, std::min(chunk.size(), room)));
+        out.truncated = out.truncated || chunk.size() > room;
+        return true;
+    };
+    auto ran = co_await asio::co_spawn(
+        asio::make_strand(ex),
+        run_on_strand(std::move(spec), std::move(sink), deadline, false, std::move(input)),
+        asio::use_awaitable);
+    if (!ran) {
+        co_return std::unexpected(std::move(ran.error()));
+    }
+    out.exit_code = ran->exit_code;
+    out.err = std::move(ran->err);
+    co_return out;
+}
+
+asio::awaitable<std::expected<StreamEnd, std::string>>
+stream_command(SpawnSpec spec,
+               std::function<bool(std::string_view)> on_out,
+               std::chrono::milliseconds silence) {
+    auto ex = co_await asio::this_coro::executor;
+    auto ran = co_await asio::co_spawn(
+        asio::make_strand(ex),
+        run_on_strand(std::move(spec), std::move(on_out), silence, true, {}),
+        asio::use_awaitable);
+    if (!ran) {
+        co_return std::unexpected(std::move(ran.error()));
+    }
+    co_return StreamEnd{
+        .exit_code = ran->exit_code, .err = std::move(ran->err), .stopped = ran->stopped};
 }
 
 namespace {

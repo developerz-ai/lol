@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 # Build debug (ccache, mold when installed) and run lol with any args: bin/dev -v
+#
+# Usage: bin/dev [lol args...]   (bin/dev -h is this help; bin/dev -- -h is lol's)
+# Exit codes: lol's · 75 a precondition is missing (cmake, ninja, vcpkg, a C++23 compiler)
 set -euo pipefail
+case ${1:-} in -h | --help) sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0 ;; esac
+[[ ${1:-} == -- ]] && shift
 cd "$(dirname "$0")/.."
 source bin/lib.sh
 

@@ -1,16 +1,38 @@
 #include "lol/app/startup.hpp"
+#include "lol/net/https_client.hpp"
+#include "lol/store/db.hpp"
+#include "lol/store/kv.hpp"
+#include "lol/store/maintenance.hpp"
+#include "lol/store/session_lock.hpp"
+#include "lol/store/sessions.hpp"
 
+#include "support/net_fakes.hpp"
+#include "support/process_state.hpp"
+#include "support/store_fakes.hpp"
+#include <sched.h>
 #include <sys/resource.h>
+#include <unistd.h>
 
+#include <SQLiteCpp/Database.h>
+#include <boost/asio/co_spawn.hpp>
+#include <boost/asio/executor_work_guard.hpp>
+#include <boost/asio/use_future.hpp>
 #include <catch2/catch_test_macros.hpp>
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <csignal>
+#include <filesystem>
+#include <format>
 #include <mutex>
+#include <optional>
+#include <string>
 #include <thread>
+#include <vector>
 
 using lol::app::BackgroundTasks;
+using namespace std::chrono_literals;
 
 TEST_CASE("app: a failing background task is reported once, with its name", "[app]") {
     std::mutex m;
@@ -68,11 +90,10 @@ TEST_CASE("app: join waits for a running task to finish, without asking it to st
 }
 
 TEST_CASE("app: harden_process ignores SIGPIPE and raises the fd limit", "[app]") {
-    struct sigaction before{};
-    rlimit limit_before{};
-    REQUIRE(::sigaction(SIGPIPE, nullptr, &before) == 0);
-    REQUIRE(::getrlimit(RLIMIT_NOFILE, &limit_before) == 0);
-
+    // Both are put back on every exit: a shard runs many cases in this process.
+    const lol::test::ScopedSignal sigpipe(SIGPIPE);
+    const lol::test::ScopedRlimit nofile(RLIMIT_NOFILE);
+    REQUIRE((sigpipe.ok() && nofile.ok()));
     lol::app::harden_process();
     struct sigaction current{};
     REQUIRE(::sigaction(SIGPIPE, nullptr, &current) == 0);
@@ -80,8 +101,280 @@ TEST_CASE("app: harden_process ignores SIGPIPE and raises the fd limit", "[app]"
     rlimit limit{};
     REQUIRE(::getrlimit(RLIMIT_NOFILE, &limit) == 0);
     CHECK(limit.rlim_cur == limit.rlim_max);
+}
 
-    // Leave the test process as it was.
-    ::sigaction(SIGPIPE, &before, nullptr);
-    ::setrlimit(RLIMIT_NOFILE, &limit_before);
+TEST_CASE("app: a periodic task runs again every period until join stops it",
+          "[app][concurrency]") {
+    std::atomic<int> rounds{0};
+    std::atomic<bool> other_done{false};
+    std::mutex m;
+    std::vector<std::string> reports;
+    BackgroundTasks tasks{[&](std::string_view name, std::string_view error) {
+        const std::scoped_lock lock(m);
+        reports.push_back(std::format("{}: {}", name, error));
+    }};
+    tasks.start_periodic("maintenance", 10ms, [&](const std::stop_token&) {
+        ++rounds;
+        return std::string{"disk full"};
+    });
+    tasks.start("catalog", [&](const std::stop_token&) {
+        std::this_thread::sleep_for(150ms);
+        other_done = true;
+        return std::string{};
+    });
+    const auto started = std::chrono::steady_clock::now();
+    while (rounds < 3 && std::chrono::steady_clock::now() - started < 5s) {
+        std::this_thread::yield();
+    }
+    tasks.join(); // waits for the catalog, stops the periodic one
+    CHECK(other_done);
+    CHECK(rounds >= 3);
+    CHECK(std::chrono::steady_clock::now() - started < 6s);
+    const std::scoped_lock lock(m);
+    REQUIRE_FALSE(reports.empty());
+    CHECK(reports.front() == "maintenance: disk full"); // each failing round says so
+}
+
+TEST_CASE("app: join stops a periodic task in its wait at once", "[app][concurrency]") {
+    BackgroundTasks tasks{[](std::string_view, std::string_view) {}};
+    std::atomic<int> rounds{0};
+    tasks.start_periodic("maintenance", std::chrono::hours{24}, [&](const std::stop_token&) {
+        ++rounds;
+        return std::string{};
+    });
+    while (rounds == 0) {
+        std::this_thread::sleep_for(1ms);
+    }
+    const auto started = std::chrono::steady_clock::now();
+    tasks.join();
+    CHECK(std::chrono::steady_clock::now() - started < 5s); // not the 24 h period
+    CHECK(rounds == 1);
+}
+
+TEST_CASE("app: run_at_low_priority lowers the thread, and only it", "[app]") {
+    int policy = -1;
+    int nice = 0;
+    std::jthread([&] {
+        CHECK(lol::app::run_at_low_priority());
+        policy = ::sched_getscheduler(0);
+        errno = 0;
+        nice = ::getpriority(PRIO_PROCESS, static_cast<id_t>(::gettid()));
+    }).join();
+    CHECK(policy == SCHED_BATCH);
+    CHECK(nice == lol::app::kLowestNice);
+    CHECK(::sched_getscheduler(0) == SCHED_OTHER); // the caller's own thread is untouched
+}
+
+TEST_CASE("app: maintenance runs at start and again 24 h later in the same process",
+          "[app][store][concurrency]") {
+    const lol::store::test::TempDir dir;
+    const auto paths = lol::store::test::paths_of(dir);
+    lol::store::test::FakeClock clock;
+    std::atomic<int> asked{0};
+    // Every look at the clock is a day later: each round wins the claim.
+    const lol::store::Now days = [&clock, &asked] {
+        ++asked;
+        return clock.at() + std::chrono::days{asked.load()};
+    };
+    std::mutex m;
+    std::vector<std::string> reports;
+    {
+        BackgroundTasks tasks{[&](std::string_view, std::string_view error) {
+            const std::scoped_lock lock(m);
+            reports.emplace_back(error);
+        }};
+        tasks.start_periodic("maintenance", 20ms, lol::app::maintenance_task(paths, days));
+        const auto give_up = std::chrono::steady_clock::now() + 10s;
+        auto db = lol::store::Db::open(paths.db()).value();
+        std::string first;
+        int moves = 0;
+        while (moves < 2 && std::chrono::steady_clock::now() < give_up) {
+            const auto stamp = lol::store::kv::get(db, "maintenance_at").value().value_or("");
+            if (!stamp.empty() && stamp != first) {
+                ++moves;
+                first = stamp;
+            }
+            std::this_thread::sleep_for(5ms);
+        }
+        CHECK(moves == 2);
+    }
+    const std::scoped_lock lock(m);
+    CHECK(reports.empty());
+}
+
+TEST_CASE("app: exit stops maintenance without waiting for its VACUUM, and gives the day back",
+          "[app][store][slow]") {
+    const lol::store::test::TempDir dir;
+    const auto paths = lol::store::test::paths_of(dir);
+    const auto free_share = [](lol::store::Db& db) {
+        const auto free = db.raw().execAndGet("PRAGMA freelist_count").getInt64();
+        return static_cast<double>(free) /
+               static_cast<double>(db.raw().execAndGet("PRAGMA page_count").getInt64());
+    };
+    {
+        // ~64 MiB kept and as much freed: a VACUUM that rewrites 64 MiB.
+        auto db = lol::store::Db::open(paths.db()).value();
+        REQUIRE(db.exec("CREATE TABLE kept (b BLOB); CREATE TABLE junk (b BLOB)"));
+        for (const auto* table : {"kept", "junk"}) {
+            REQUIRE(db.exec(std::format(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 16000)"
+                " INSERT INTO {} SELECT randomblob(4096) FROM n",
+                table)));
+        }
+        REQUIRE(db.exec("DROP TABLE junk"));
+        REQUIRE(db.exec("PRAGMA wal_checkpoint(TRUNCATE)"));
+        REQUIRE(free_share(db) > 0.25);
+    }
+    // The claim asks the clock first: from then on the round is under way.
+    std::atomic<bool> claimed{false};
+    const lol::store::Now now = [&claimed] {
+        claimed = true;
+        return std::chrono::system_clock::now();
+    };
+    std::chrono::steady_clock::duration took{};
+    {
+        BackgroundTasks tasks{[](std::string_view, std::string_view) {}};
+        tasks.start_periodic(
+            "maintenance", std::chrono::hours{24}, lol::app::maintenance_task(paths, now));
+        while (!claimed) {
+            std::this_thread::yield();
+        }
+        const auto started = std::chrono::steady_clock::now();
+        tasks.join();
+        took = std::chrono::steady_clock::now() - started;
+    }
+    auto db = lol::store::Db::open(paths.db()).value();
+    // Exit did not wait for the VACUUM: the free pages are still there. (The generous bound is
+    // for a shared box under sanitizers; the store test times the interrupt itself.)
+    CHECK(free_share(db) > 0.25);
+    CHECK(took < 2s);
+    CHECK(db.raw().execAndGet("PRAGMA integrity_check").getString() == "ok");
+    CHECK(db.raw().execAndGet("SELECT COUNT(*) FROM kept").getInt() == 16000);
+    // The day's run was cut short: the next start runs it, not the one 24 h from now.
+    lol::store::Maintenance next(db, paths, lol::store::system_now());
+    CHECK(next.claim().value());
+}
+
+namespace {
+
+// A test's io thread, stopped and joined on every way out (a failed REQUIRE included) before
+// anything declared ahead of it goes: declare the client first.
+struct IoThread {
+    boost::asio::io_context io;
+    boost::asio::executor_work_guard<boost::asio::io_context::executor_type> work{
+        boost::asio::make_work_guard(io)};
+    std::jthread runner{[this] { io.run(); }};
+
+    IoThread() = default;
+    IoThread(const IoThread&) = delete;
+    IoThread& operator=(const IoThread&) = delete;
+    IoThread(IoThread&&) = delete;
+    IoThread& operator=(IoThread&&) = delete;
+
+    // Lets the context run out of work, and waits for it: what is left on it shows as a hang.
+    void drain() {
+        work.reset();
+        runner.join();
+    }
+
+    ~IoThread() {
+        work.reset();
+        io.stop();
+        if (runner.joinable()) {
+            runner.join();
+        }
+    }
+};
+
+} // namespace
+
+TEST_CASE("app: a pre-warm pools a connection that the first request reuses",
+          "[app][net][concurrency]") {
+    const lol::test::net::FakeServer server([](const lol::test::net::Received&) {
+        return lol::test::net::Script{
+            lol::test::net::Send{lol::test::net::http_response(200, "ok", {})}};
+    });
+    lol::net::HttpsClient client; // outlives the io thread below
+    IoThread thread;
+    auto& io = thread.io;
+    {
+        const lol::app::Prewarm warm(client, io, server.url());
+        const auto give_up = std::chrono::steady_clock::now() + 5s;
+        while (!warm.ended() && std::chrono::steady_clock::now() < give_up) {
+            std::this_thread::sleep_for(1ms);
+        }
+        REQUIRE(warm.ended());
+        CHECK(warm.outcome().empty());
+    }
+    auto answer =
+        boost::asio::co_spawn(io, client.request({.url = server.url()}), boost::asio::use_future);
+    REQUIRE(answer.get().has_value());
+    CHECK(client.stats().connects == 1);
+    CHECK(client.stats().reused == 1);
+}
+
+TEST_CASE("app: ending the run cancels a pre-warm still in flight", "[app][net][concurrency]") {
+    lol::test::net::FakeResolver dns({{"slow.test", "127.0.0.1"}});
+    dns.hold("slow.test");
+    lol::net::ClientOptions options{.resolver = dns.resolver(), .connect_timeout = 30s};
+    lol::net::HttpsClient client(options);
+    IoThread thread;
+    auto& io = thread.io;
+    {
+        lol::app::Prewarm warm(client, io, "https://slow.test/");
+        dns.wait_for_calls("slow.test", 1); // in its lookup, which never answers
+        const auto started = std::chrono::steady_clock::now();
+        warm.cancel();
+        while (!warm.ended() && std::chrono::steady_clock::now() - started < 5s) {
+            std::this_thread::yield();
+        }
+        CHECK(std::chrono::steady_clock::now() - started < 1s); // not the 30 s connect timeout
+        CHECK(warm.ended()); // CHECK, not REQUIRE: a throw here would skip the join below
+        CHECK(warm.outcome().contains("cancelled"));
+    }
+    CHECK(client.stats().connects == 0);
+    // Nothing is left on the io_context: it runs out once the guard goes.
+    thread.drain();
+    // The analyzer loses the resolver std::function moved into the client and calls it leaked;
+    // LSan runs this test in the gate (detect_leaks=1) and finds nothing.
+} // NOLINT(clang-analyzer-cplusplus.NewDeleteLeaks)
+
+TEST_CASE("app: maintenance trashes a merged worktree unless a live session works in it",
+          "[app][store]") {
+    namespace fs = std::filesystem;
+    using lol::store::test::git;
+    const lol::store::test::TempDir dir;
+    const auto paths = lol::store::test::paths_of(dir);
+    const auto origin = dir.path() / "origin.git";
+    fs::create_directories(origin);
+    git(origin, {"init", "-q", "--bare", "-b", "main"});
+    const auto repo = lol::store::test::make_repo(dir.path() / "repo");
+    git(repo, {"remote", "add", "origin", origin.string()});
+    git(repo, {"push", "-q", "-u", "origin", "main"});
+    git(repo, {"remote", "set-head", "origin", "main"});
+    const auto tree = repo / ".claude" / "worktrees" / "done";
+    git(repo, {"worktree", "add", "-q", "-b", "done", tree.string()});
+    // Work of its own, merged and on the remote.
+    lol::store::test::write_file(tree / "feature.txt", "done\n");
+    git(tree, {"add", "feature.txt"});
+    git(tree, {"commit", "-q", "-m", "feature"});
+    git(repo, {"merge", "-q", "--ff-only", "done"});
+    git(repo, {"push", "-q", "origin", "main"});
+
+    auto db = lol::store::Db::open(paths.db()).value();
+    lol::store::test::FakeClock clock;
+    const auto id =
+        lol::store::sessions::create(
+            db, {.cwd = (tree / "src").string(), .repo_root = repo.string()}, clock.at())
+            .value()
+            .id;
+    const std::stop_source stop;
+    {
+        const auto window = lol::store::SessionLock::acquire(paths.locks(), id).value();
+        CHECK(lol::app::prune_merged_worktrees(db, paths, stop.get_token()).empty());
+        CHECK(fs::exists(tree));
+    }
+    CHECK(lol::app::prune_merged_worktrees(db, paths, stop.get_token()).empty());
+    CHECK_FALSE(fs::exists(tree));
+    CHECK(fs::exists(repo / ".claude" / "worktrees" / ".trash"));
 }

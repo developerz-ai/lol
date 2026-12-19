@@ -4,6 +4,9 @@ on:
   pull_request:
   push:
     branches: [main]
+  # Nightly: the whole gate with clang-tidy over every file (a push to main tidies only its merge).
+  schedule:
+    - cron: "17 3 * * *"
 
 concurrency:
   # A PR gets one group: a newer push cancels the superseded run.
@@ -51,11 +54,12 @@ jobs:
     strategy:
       fail-fast: false
       # One leg per line, each a flow map: bin/ci reads these lines to run a leg locally, exactly.
-      # The legs together run every stage of bin/check once per compiler; clang-tidy (split in four)
-      # and TSan run with Clang only, beside the compiler legs instead of inside them.
+      # The legs together run every stage of bin/check once; asan, the one stage whose verdict
+      # depends on the compiler, runs on both. clang-tidy (split in four) and TSan run with Clang
+      # only, beside the compiler legs instead of inside them.
       matrix:
         include:
-          - { name: gcc-14, cc: gcc-14, cxx: g++-14, args: "--skip tidy,tsan" }
+          - { name: gcc-14, cc: gcc-14, cxx: g++-14, args: "--only asan" }
           - { name: clang-19, cc: clang-19, cxx: clang++-19, args: "--skip tidy,tsan" }
           - { name: tsan, cc: clang-19, cxx: clang++-19, args: "--only tsan" }
           - { name: tidy-1, cc: clang-19, cxx: clang++-19, args: "--only tidy", shard: 1/4 }
@@ -66,6 +70,12 @@ jobs:
       CC: ${{ matrix.cc }}
       CXX: ${{ matrix.cxx }}
       LOL_TIDY_SHARD: ${{ matrix.shard || '1/1' }}
+      # A push to main compares with the tip before it (every commit it carries); with fetch-depth 2
+      # an older tip is not in the clone, and then everything is linted (scripts/lib/git.ts).
+      LOL_PUSH_BEFORE: ${{ github.event.before }}
+      # The asan stage runs lol_tests as 4 Catch2 shards (a runner's cores), not one ctest process
+      # per test case: scripts/lib/shards.ts. The rest (e2e, canaries) still goes through ctest.
+      LOL_TEST_SHARDS: 4
       # vcpkg's clone (bin/setup), its binary archives and ccache all live in their defaults under
       # ~/.cache; actions/cache paths may not contain "..", so nothing sits beside the workspace.
       CCACHE_MAXSIZE: 800M # one leg's sanitizer objects, with room to grow
@@ -87,11 +97,27 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: 1.4.5
+      # Only what the leg uses: each package is a download and an unpack on every run.
       - name: Install tools
+        env:
+          LEG: ${{ matrix.name }}
         run: |
+          llvm="clang-19 libclang-rt-19-dev clang-format-19 clang-tidy-19 llvm-19"
+          # bin/setup refuses (75) without clang-format-19 and clang-tidy-19, on every leg.
+          lint="clang-format-19 clang-tidy-19"
+          case "$LEG" in
+            gcc-14) extra="$lint" ;;
+            tidy-*) extra="clang-19 $lint" ;;
+            tsan) extra="clang-19 libclang-rt-19-dev llvm-19 $lint" ;;
+            *) extra="shellcheck $llvm" ;;
+          esac
           sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends ninja-build ccache mold shellcheck clang-19 libclang-rt-19-dev clang-format-19 clang-tidy-19 llvm-19
-          for tool in clang-format clang-tidy; do sudo ln -sf "/usr/bin/$tool-19" "/usr/local/bin/$tool"; done
+          # shellcheck disable=SC2086 # a word list
+          sudo apt-get install -y -qq --no-install-recommends ninja-build ccache mold $extra
+          # llvm-symbolizer too: without it sanitizer frames are <null> and no suppression matches.
+          for tool in clang-format clang-tidy llvm-symbolizer; do
+            if [[ -x /usr/bin/$tool-19 ]]; then sudo ln -sf "/usr/bin/$tool-19" "/usr/local/bin/$tool"; fi
+          done
           # TSan maps fixed shadow ranges; the runner's 32-bit mmap ASLR entropy breaks older runtimes.
           sudo sysctl -q vm.mmap_rnd_bits=28
       # vcpkg's x-gha binary cache provider was removed from vcpkg; the files provider plus
@@ -157,7 +183,7 @@ jobs:
             fi
             for log in tmp/lol/check/last/*tests.log; do
               [[ -f $log ]] || continue
-              echo "- $(basename "$log" .log | sed 's/^[0-9]*-//'): $(grep -oE '[0-9]+% tests passed.*' "$log" | tail -n 1)"
+              echo "- $(basename "$log" .log | sed 's/^[0-9]*-//'): $(grep -oE '[0-9]+% tests passed.*|shard-run: .*' "$log" | tail -n 1)"
             done
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Save vcpkg packages
@@ -183,6 +209,21 @@ jobs:
           path: ~/.cache/ccache
           key: ${{ env.CCACHE_KEY }}-${{ github.sha }}
 
+  # No private names, secrets or third-party source: on every PR, docs-only ones too, since prose
+  # is where a private name lands. The build legs run it as their first stage as well.
+  public-tree:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.5
+      - run: bin/check-public-tree
+        env:
+          PUBLIC_TREE_PRIVATE_WORDS: ${{ secrets.PUBLIC_TREE_PRIVATE_WORDS }}
+
   # A PR must not delete lines main added after it forked (a stale-base squash once reverted two
   # merged PRs). Docs too, so it runs whatever the path filter says. Full history for blame.
   revert-guard:
@@ -206,7 +247,7 @@ jobs:
   # and grades every job in `needs`: a skipped build passes only when detection said docs only.
   check:
     if: always()
-    needs: [changes, build, revert-guard]
+    needs: [changes, build, revert-guard, public-tree]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -215,10 +256,12 @@ jobs:
           BUILD: ${{ needs.build.result }}
           CODE: ${{ needs.changes.outputs.code }}
           GUARD: ${{ needs.revert-guard.result }}
+          TREE: ${{ needs.public-tree.result }}
         run: |
-          echo "changes=$CHANGES build=$BUILD code=$CODE revert-guard=$GUARD"
+          echo "changes=$CHANGES build=$BUILD code=$CODE revert-guard=$GUARD public-tree=$TREE"
           [[ $CHANGES == success ]] || exit 1
           [[ $GUARD == success || ($GUARD == skipped && $GITHUB_EVENT_NAME != pull_request) ]] || exit 1
+          [[ $TREE == success || ($TREE == skipped && $GITHUB_EVENT_NAME != pull_request) ]] || exit 1
           [[ $BUILD == success ]] && exit 0
           [[ $BUILD == skipped && $CODE == false ]] && exit 0
           exit 1

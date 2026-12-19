@@ -1,5 +1,7 @@
 #include "lol/tools/builtin.hpp"
+#include "lol/tools/heavy.hpp"
 #include "lol/tools/process.hpp"
+#include "lol/tools/services.hpp"
 #include "lol/tools/tasks.hpp"
 
 #include "support/tools_fakes.hpp"
@@ -12,7 +14,9 @@
 
 #include <charconv>
 #include <cstdint>
+#include <expected>
 #include <format>
+#include <memory>
 #include <string>
 #include <thread>
 #include <utility>
@@ -534,4 +538,107 @@ TEST_CASE("heavy classification", "[tools][bash]") {
     CHECK(is_heavy("heavy bin/check", gates));
     CHECK_FALSE(is_heavy("ls -la", gates));
     CHECK_FALSE(is_heavy("git status", {}));
+}
+
+TEST_CASE("heavy: words in arguments never make a command heavy", "[tools][bash]") {
+    for (const auto* light : {"grep -r test src",
+                              "rg -n 'build' .",
+                              "cat test/a.txt",
+                              "echo make check",
+                              "test -f build/x && echo yes",
+                              "git log --grep test",
+                              "find . -name '*test*'",
+                              "cmake -S . -B build",
+                              "cargo fmt",
+                              "npm install"}) {
+        INFO(light);
+        CHECK(weigh(light, {}) == Weight::light);
+    }
+}
+
+TEST_CASE("heavy: the program after launchers and read-only commands decides", "[tools][bash]") {
+    struct Row {
+        const char* command;
+        Weight want;
+    };
+
+    for (const auto& r : std::vector<Row>{
+             {.command = "make -j8", .want = Weight::heavy},
+             {.command = "cd build && ninja", .want = Weight::heavy},
+             {.command = "CI=1 timeout 10m pytest", .want = Weight::heavy},
+             {.command = "uv run pytest tests/test_api.py", .want = Weight::small},
+             {.command = "python -m pytest -k login", .want = Weight::small},
+             {.command = "pytest tests/a.py tests/b.py", .want = Weight::heavy},
+             {.command = "go test ./...", .want = Weight::heavy},
+             {.command = "go test ./pkg/auth -run TestLogin", .want = Weight::small},
+             {.command = "cargo test parser::tests::empty", .want = Weight::small},
+             {.command = "npx jest src/a.test.ts", .want = Weight::small},
+             {.command = "npm run typecheck", .want = Weight::heavy},
+             {.command = "bun run dev", .want = Weight::light},
+             {.command = "ctest --test-dir build -R walk", .want = Weight::small},
+             // whole suites: a directory, a preset or an exclusion selects no single test
+             {.command = "ctest --test-dir build", .want = Weight::heavy},
+             {.command = "ctest --preset debug", .want = Weight::heavy},
+             {.command = "ctest -E flaky", .want = Weight::heavy},
+             {.command = "ctest --test-dir build -j 8 -E flaky", .want = Weight::heavy},
+             {.command = "pytest -n 4 tests/test_api.py", .want = Weight::small},
+             {.command = "bin/test -R grep", .want = Weight::small},
+             {.command = "./scripts/build.sh", .want = Weight::heavy},
+             {.command = "cmake --build build", .want = Weight::heavy},
+             {.command = "ls && cargo build", .want = Weight::heavy},
+         }) {
+        INFO(r.command);
+        CHECK(weigh(r.command, {}) == r.want);
+    }
+}
+
+TEST_CASE("`grep -r test` runs at once, a single-file test takes the small pool", "[tools][bash]") {
+    // A gate that records which pool each call asked for and never blocks.
+    struct Recorder final : HeavyGate {
+        std::vector<std::string> asked;
+
+        boost::asio::awaitable<std::expected<std::unique_ptr<HeavyLease>, std::string>>
+        acquire(std::string) override {
+            asked.emplace_back("heavy");
+            co_return std::make_unique<HeavyLease>();
+        }
+
+        boost::asio::awaitable<std::expected<std::unique_ptr<HeavyLease>, std::string>>
+        acquire_small(std::string) override {
+            asked.emplace_back("small");
+            co_return std::make_unique<HeavyLease>();
+        }
+    } gate;
+
+    lol::test::ToolHarness h;
+    h.services.heavy = &gate;
+    CHECK_FALSE(h.call(bash_tool(), cmd("grep -r test . || true")).is_error);
+    CHECK(gate.asked.empty());
+    CHECK_FALSE(h.call(bash_tool(), cmd("true pytest; echo x > t.py; true")).is_error);
+    CHECK(gate.asked.empty());
+    (void)h.call(bash_tool(), cmd("pytest t.py >/dev/null 2>&1 || true"));
+    (void)h.call(bash_tool(), cmd("make -q nothing >/dev/null 2>&1 || true"));
+    CHECK(gate.asked == std::vector<std::string>{"small", "heavy"});
+}
+
+TEST_CASE("a staged diff over 8 MiB is scanned whole, not refused", "[tools][bash][slow]") {
+    lol::test::ToolHarness h;
+    const std::string id = "-c user.name=t -c user.email=t@example.com";
+    REQUIRE_FALSE(h.call(bash_tool(), cmd("git init -q")).is_error);
+    // 10 MiB of text, the key on its last line: the old 8 MiB cap refused before reading it
+    REQUIRE_FALSE(h.call(bash_tool(),
+                         cmd("for i in $(seq 1 200000); do "
+                             "echo \"line $i of filler text to make a large commit ok\"; done > "
+                             "big.txt && echo 'K=sk-or-v1-a83b5c71d9e24f6a8b0c2d4e6f80a1b3' >> "
+                             "big.txt && git add big.txt && test $(stat -c %s big.txt) -gt "
+                             "8388608"))
+                      .is_error);
+    const auto r = h.call(bash_tool(), cmd("git " + id + " commit -qm big"));
+    INFO(r.content.substr(0, 400));
+    CHECK(r.is_error);
+    CHECK(r.content.find("big.txt:200001") != std::string::npos);
+    CHECK(r.content.find("too large") == std::string::npos);
+    // the fix stages and commits
+    REQUIRE_FALSE(h.call(bash_tool(), cmd("sed -i '$d' big.txt && git add big.txt")).is_error);
+    CHECK_FALSE(h.call(bash_tool(), cmd("git " + id + " commit -qm big")).is_error);
 }

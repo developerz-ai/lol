@@ -1,5 +1,7 @@
 #include "lol/provider/endpoint.hpp"
 
+#include "lol/net/digest.hpp"
+
 #include <openssl/evp.h>
 
 #include <boost/asio/ip/address.hpp>
@@ -272,8 +274,8 @@ std::string endpoint_identity(std::string_view base_url) {
     if (!hashed.empty()) {
         std::array<unsigned char, EVP_MAX_MD_SIZE> digest{};
         unsigned size = 0;
-        if (EVP_Digest(hashed.data(), hashed.size(), digest.data(), &size, EVP_sha256(), nullptr) !=
-            1) {
+        if (EVP_Digest(
+                hashed.data(), hashed.size(), digest.data(), &size, net::sha256(), nullptr) != 1) {
             return out + "?#unhashable"; // never the raw query
         }
         constexpr std::size_t kKept = 8; // 64 bits: enough to tell one user's endpoints apart
@@ -392,8 +394,12 @@ std::expected<void, Error> check_endpoint(const Endpoint& endpoint) {
               .provider = endpoint.name});
 }
 
-std::vector<net::Header> auth_headers(Dialect dialect, std::string_view key) {
+std::vector<net::Header> auth_headers(Dialect dialect, std::string_view key, bool bearer) {
     if (dialect == Dialect::anthropic) {
+        if (bearer) {
+            return {{"authorization", "Bearer " + std::string{key}},
+                    {"anthropic-version", "2023-06-01"}};
+        }
         return {{"x-api-key", std::string{key}}, {"anthropic-version", "2023-06-01"}};
     }
     return {{"authorization", "Bearer " + std::string{key}}};

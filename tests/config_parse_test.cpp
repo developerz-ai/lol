@@ -11,6 +11,7 @@
 #include <fstream>
 #include <iterator>
 #include <string>
+#include <vector>
 
 using Catch::Matchers::ContainsSubstring;
 using Catch::Matchers::Equals;
@@ -178,6 +179,7 @@ TEST_CASE("config: save writes 0600 in a 0700 dir and round-trips", "[config]") 
         {.name = "personal.zai", .profile = "personal", .url = "https://api.z.ai/v4", .key = "$Z"},
     };
     config.search = lol::config::Search{.url = {}, .brave = "$BRAVE_KEY"};
+    config.fallbacks = {{.ref = "mar/claude-opus-5-5", .then = {"mar/claude-sonnet-5"}}};
     REQUIRE(lol::config::save(*path, config).has_value());
 
     struct stat file_stat{};
@@ -196,6 +198,7 @@ TEST_CASE("config: save writes 0600 in a 0700 dir and round-trips", "[config]") 
     CHECK(loaded->providers[1].profile == "personal");
     REQUIRE(loaded->search.has_value());
     CHECK(loaded->search.value_or(lol::config::Search{}).brave == "$BRAVE_KEY");
+    CHECK(loaded->fallbacks == config.fallbacks); // a rewrite by `lol init` keeps them
 
     // No temp file is left beside it.
     std::size_t entries = 0;
@@ -258,4 +261,45 @@ TEST_CASE("config: no HOME is an error with a fix", "[config]") {
     const auto path = lol::config::default_path(env.lookup());
     REQUIRE_FALSE(path.has_value());
     CHECK_FALSE(path.error().fix.empty());
+}
+
+TEST_CASE("config: a provider or profile named fallback from before the rules still loads",
+          "[config][failover]") {
+    const auto provider =
+        parse("[fallback]\nurl = \"https://x.example\"\nkey = \"$K\"\n", "config.toml");
+    REQUIRE(provider.has_value());
+    REQUIRE(provider->providers.size() == 1);
+    CHECK(provider->providers[0].name == "fallback");
+    CHECK(provider->fallbacks.empty());
+
+    const auto profile =
+        parse("[fallback.router]\nurl = \"https://x.example\"\nkey = \"$K\"\n", "config.toml");
+    REQUIRE(profile.has_value());
+    REQUIRE(profile->providers.size() == 1);
+    CHECK(profile->providers[0].profile == "fallback");
+    CHECK(profile->fallbacks.empty());
+}
+
+TEST_CASE("config: [fallback] takes full refs only, each with a list", "[config][failover]") {
+    CHECK_THAT(error_of("[fallback]\n\"glm 5.1\" = [\"or/z-ai/glm-5.1\"]\n"),
+               ContainsSubstring("config.toml:2:1: \"glm 5.1\" in [fallback] is not a full ref"));
+    CHECK_THAT(error_of("[fallback]\n\"zai/glm-5.1\" = \"or/z-ai/glm-5.1\"\n"),
+               ContainsSubstring("needs a list of refs"));
+    CHECK_THAT(error_of("[fallback]\n\"zai/glm-5.1\" = []\n"),
+               ContainsSubstring("needs a list of refs"));
+    CHECK_THAT(error_of("[fallback]\n\"zai/glm-5.1\" = [\"kimi\", 3]\n"),
+               ContainsSubstring("\"kimi\" in [fallback] is not a full ref"));
+
+    const auto parsed = parse("[zai]\nurl = \"https://api.z.ai/api/coding/paas/v4\"\nkey = \"$Z\"\n"
+                              "[fallback]\n"
+                              "\"zai/glm-5.1\" = [\"openrouter/z-ai/glm-5.1\", \"zai/glm-5\"]\n"
+                              "\"openrouter/a/b\" = [\"zai/c\"]\n",
+                              "config.toml");
+    REQUIRE(parsed.has_value());
+    REQUIRE(parsed->providers.size() == 1); // [fallback] is no provider
+    REQUIRE(parsed->fallbacks.size() == 2);
+    CHECK(parsed->fallbacks[0].ref == "zai/glm-5.1"); // file order
+    CHECK(parsed->fallbacks[0].then ==
+          std::vector<std::string>{"openrouter/z-ai/glm-5.1", "zai/glm-5"});
+    CHECK(parsed->fallbacks[1].ref == "openrouter/a/b");
 }

@@ -34,6 +34,32 @@ TEST_CASE("heavy: slots = max(1, min(cores / 4, (RAM_GB - 4) / 8))", "[store]") 
     CHECK(heavy::machine_slots() >= 1);
 }
 
+TEST_CASE("heavy: small slots = max(2, min(cores / 2, (RAM_GB - 4) / 2))", "[store]") {
+    CHECK(heavy::small_slots_for(0, 0) == 2);
+    CHECK(heavy::small_slots_for(8, 32 * kGiB) == 4);
+    CHECK(heavy::small_slots_for(16, 12 * kGiB) == 4);
+    CHECK(heavy::small_slots_for(32, 128 * kGiB) == 16);
+    CHECK(heavy::machine_small_slots() >= heavy::machine_slots());
+}
+
+TEST_CASE("heavy: the small pool never waits for a gate, nor a gate for it", "[store]") {
+    const TempDir dir;
+    const FakeClock clock;
+    auto db = Db::open(dir.path() / "lol.db").value();
+    auto gate = heavy::Ticket::enqueue(db, req("bin/check"), 1, clock.at()).value();
+    auto held = gate.try_take(clock.at()).value();
+    REQUIRE(held);
+    auto queued_gate = heavy::Ticket::enqueue(db, req("make"), 1, clock.at()).value();
+    auto small =
+        heavy::Request{.repo = "/r", .cmd = "pytest a.py", .pool = std::string(heavy::kSmallPool)};
+    auto test = heavy::Ticket::enqueue(db, small, 2, clock.at()).value();
+    CHECK(test.ahead().value() == 0); // the queued gate is in the other pool
+    auto ran = test.try_take(clock.at()).value();
+    CHECK(ran);
+    CHECK_FALSE(queued_gate.try_take(clock.at()).value()); // still one gate at a time
+    CHECK(heavy::holders(db).value().size() == 2);
+}
+
 TEST_CASE("heavy: a used ticket refuses a second take", "[store]") {
     const TempDir dir;
     const FakeClock clock;

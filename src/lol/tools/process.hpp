@@ -134,9 +134,27 @@ struct CommandOutput {
 };
 
 // Runs a short helper command lol itself needs (git diff, gh, rg, pdftotext) and collects its
-// output. The child is killed if this coroutine is cancelled or the deadline passes.
+// output. The child is killed if this coroutine is cancelled or the deadline passes. `input`, when
+// given, is written to its stdin, then closed.
 [[nodiscard]] boost::asio::awaitable<std::expected<CommandOutput, std::string>>
-run_command(SpawnSpec spec, std::size_t max_out, std::chrono::milliseconds deadline);
+run_command(SpawnSpec spec,
+            std::size_t max_out,
+            std::chrono::milliseconds deadline,
+            std::string input = {});
+
+struct StreamEnd {
+    int exit_code = 0;
+    std::string err{};    // stderr tail (≤ 8 KiB)
+    bool stopped = false; // on_out returned false: the command was killed on purpose
+};
+
+// A helper whose output is consumed as it comes and never held whole (rg, a large git diff):
+// on_out gets each chunk of stdout and returns false once it has enough, which kills the command.
+// No wall-clock limit: killed only after `silence` without new output (an error then).
+[[nodiscard]] boost::asio::awaitable<std::expected<StreamEnd, std::string>>
+stream_command(SpawnSpec spec,
+               std::function<bool(std::string_view)> on_out,
+               std::chrono::milliseconds silence);
 
 // Living (non-zombie) pids whose process group is pgid, from /proc: what a test or the reaper
 // checks for survivors.

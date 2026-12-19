@@ -10,7 +10,10 @@
 
 namespace lol::cli {
 
-struct Help {};
+// `lol -h`, or `lol <subcommand> -h`: `topic` names the subcommand, empty for the whole CLI.
+struct Help {
+    std::string topic;
+};
 
 struct Version {};
 
@@ -37,7 +40,7 @@ struct Run {
     // Caps for scripts that want them; off unless passed (docs/idea/03-agent-loop.md).
     std::optional<double> max_cost_usd;
     std::optional<std::int64_t> max_turns;
-    std::optional<std::int64_t> width; // concurrent subagents; unset = the default 6
+    std::optional<std::int64_t> width; // concurrent subagents; unset = set by the machine
     bool headless = false;
     bool json = false;
 };
@@ -50,6 +53,7 @@ struct ParseError {
 
 [[nodiscard]] std::expected<Command, ParseError> parse(std::span<const std::string_view> args);
 
-[[nodiscard]] std::string_view help_text();
+// The help for `topic` (a subcommand name), or for the whole CLI when it is empty or unknown.
+[[nodiscard]] std::string_view help_text(std::string_view topic = {});
 
 } // namespace lol::cli

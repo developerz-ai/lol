@@ -5,7 +5,7 @@ Most errors come with a `fix:` line. Try that first.
 ## Starting
 | lol says | Do this |
 |---|---|
-| `no provider configured` | `lol init`, or set a key in the environment ([Start](start.md#give-it-a-key)) |
+| `no provider configured` | the `fix:` line under it says both ways: `export OPENROUTER_API_KEY=…` (or another provider's key) in the shell, or `lol init` ([Start](start.md#give-it-a-key)) |
 | `no provider answered: … 401 the key was refused` | the key is wrong or expired: `lol init`, then `r <name>` |
 | `no provider answered: … Connection refused` | the URL is wrong, or the provider or your proxy is down |
 | `key $WORK_KEY is not set` | export the variable in the shell that starts lol |

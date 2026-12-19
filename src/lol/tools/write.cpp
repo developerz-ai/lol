@@ -9,6 +9,7 @@
 #include "lol/tools/fs.hpp"
 #include "lol/tools/services.hpp"
 #include "lol/tools/state.hpp"
+#include "lol/tools/workers.hpp"
 
 #include <format>
 #include <string>
@@ -18,14 +19,91 @@ namespace lol::tools {
 
 namespace {
 
+// How much of an existing file says its BOM, line endings and whether it carries read prefixes.
+constexpr std::size_t kConventionBytes = 64UZ * 1024;
+
+// What a write left, for the strand to record.
+struct WriteDone {
+    Written written;
+    std::size_t lines = 0;
+};
+
+// The write under the path's lock, judged on `seen` (the strand's snapshot): for the blocking
+// pool, it touches no AgentState.
+std::expected<WriteDone, std::string> write_locked(PathLocks& locks,
+                                                   const std::filesystem::path& path,
+                                                   const std::filesystem::path& parent,
+                                                   std::string content,
+                                                   const std::optional<FileState::Seen>& seen,
+                                                   const std::stop_token& stop) {
+    const auto guard = locks.lock(path);
+    // A call cancelled while it waited for the lock (Esc during a codemod) writes nothing.
+    if (stop.stop_requested()) {
+        return std::unexpected(std::format("cancelled; {} was not written", path.string()));
+    }
+    std::error_code ec;
+    const bool exists = std::filesystem::exists(path, ec);
+    std::string old;
+    if (exists) {
+        if (!std::filesystem::is_regular_file(path, ec)) {
+            return std::unexpected(
+                std::format("{} exists and is not a regular file", path.string()));
+        }
+        if (!seen) {
+            return std::unexpected(std::format("{} exists and you have not read it; read it first "
+                                               "(a blind write would discard its content), or use "
+                                               "edit",
+                                               path.string()));
+        }
+        auto now = digest_file(path);
+        if (!now) {
+            return std::unexpected(now.error());
+        }
+        if (auto current = fresh(path, *seen, now->hash); !current) {
+            return std::unexpected(current.error());
+        }
+        // Its conventions and its own read prefixes are judged on its head: a big file is never
+        // loaded for that.
+        auto file = MappedFile::open(path);
+        if (!file) {
+            return std::unexpected(file.error());
+        }
+        auto head = head_of(*file, kConventionBytes);
+        if (!head) {
+            return std::unexpected(head.error());
+        }
+        old = std::move(*head);
+    }
+    if (const auto line = edit::pasted_read_prefix(content);
+        line != 0 && edit::pasted_read_prefix(old) == 0) {
+        return std::unexpected(std::format(
+            "{}: lines from {} carry the read tool's `N: ` prefix; strip the line numbers",
+            path.string(),
+            line));
+    }
+    if (exists) {
+        const auto before = edit::conventions_of(old);
+        if (before.crlf && !content.contains('\r')) {
+            content = edit::with_endings(content, true);
+        }
+        if (before.bom && !content.starts_with("\xEF\xBB\xBF")) {
+            content.insert(0, "\xEF\xBB\xBF"); // the model never reproduces an invisible BOM
+        }
+    }
+    std::filesystem::create_directories(parent, ec);
+    if (ec) {
+        return std::unexpected(std::format("{}: {}", parent.string(), ec.message()));
+    }
+    auto written = write_spliced(path, ByteSource{.bytes = content}, {});
+    if (!written) {
+        return std::unexpected(written.error());
+    }
+    return WriteDone{.written = std::move(*written), .lines = edit::count_lines(content)};
+}
+
 boost::asio::awaitable<ToolResult> run_write(const Args& args, Ctx& ctx) {
     auto path = ctx.resolve(args.at("path").as_string());
     std::string content(args.at("content").as_string());
-    if (content.size() > kMaxEditableBytes) {
-        co_return fail(std::format("content is {} bytes; write refuses files over {} bytes",
-                                   content.size(),
-                                   kMaxEditableBytes));
-    }
     std::string note;
     if (auto r = guards::redirect_write(path, {.repo_root = ctx.repo_root, .cwd = ctx.cwd})) {
         note = std::format("\n{}", r->note);
@@ -54,55 +132,21 @@ boost::asio::awaitable<ToolResult> run_write(const Args& args, Ctx& ctx) {
             line));
     }
 
-    const auto guard = ctx.services.locks.lock(path);
-    std::error_code ec;
-    const bool exists = std::filesystem::exists(path, ec);
-    std::string old;
-    if (exists) {
-        if (!std::filesystem::is_regular_file(path, ec)) {
-            co_return fail(std::format("{} exists and is not a regular file", path.string()));
-        }
-        if (!ctx.agent.files.seen(path)) {
-            co_return fail(std::format("{} exists and you have not read it; read it first (a blind "
-                                       "write would discard its "
-                                       "content), or use edit",
-                                       path.string()));
-        }
-        if (auto fresh = ctx.agent.files.check_fresh(path); !fresh) {
-            co_return fail(fresh.error());
-        }
-        auto current = read_file(path, kMaxReadBytes);
-        if (!current) {
-            co_return fail(current.error());
-        }
-        old = std::move(*current);
+    // The locked part runs on the blocking pool: a path lock may be held there for minutes (a
+    // codemod), and the agent's strand must never wait on it.
+    auto work = [&locks = ctx.services.locks,
+                 path,
+                 parent = target->parent_path(),
+                 content = std::move(content),
+                 seen = ctx.agent.files.seen_as(path)](const std::stop_token& stop) mutable {
+        return write_locked(locks, path, parent, std::move(content), seen, stop);
+    };
+    auto done = co_await offload(ctx.services.blocking, std::move(work));
+    if (!done) {
+        co_return fail(done.error());
     }
-    if (const auto line = edit::pasted_read_prefix(content);
-        line != 0 && edit::pasted_read_prefix(old) == 0) {
-        co_return fail(std::format(
-            "{}: lines from {} carry the read tool's `N: ` prefix; strip the line numbers",
-            path.string(),
-            line));
-    }
-    if (exists) {
-        const edit::Normalized before(old);
-        if (before.conventions().crlf && !content.contains('\r')) {
-            content = edit::with_endings(content, true);
-        }
-        if (before.conventions().bom && !content.starts_with("\xEF\xBB\xBF")) {
-            content.insert(0, "\xEF\xBB\xBF"); // the model never reproduces an invisible BOM
-        }
-    }
-    std::filesystem::create_directories(target->parent_path(), ec);
-    if (ec) {
-        co_return fail(std::format("{}: {}", target->parent_path().string(), ec.message()));
-    }
-    if (auto w = write_atomic(path, content); !w) {
-        co_return fail(w.error());
-    }
-    ctx.agent.files.record(path, content, FileOp::write);
-    co_return ok(
-        std::format("wrote {} lines to {}{}", edit::count_lines(content), path.string(), note));
+    record_write(ctx.agent, path, done->written);
+    co_return ok(std::format("wrote {} lines to {}{}", done->lines, path.string(), note));
 }
 
 } // namespace

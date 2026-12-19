@@ -27,6 +27,9 @@ namespace lol::ui::show {
 // How long ago, for pickers: `just now` · `12 min ago` · `3 h ago` · `yesterday` · `5 days ago`.
 [[nodiscard]] std::string ago(std::chrono::seconds d);
 
+// A model ref for a glance: `opus` for `openrouter/anthropic/opus`, the part after the last `/`.
+[[nodiscard]] std::string_view model(std::string_view ref);
+
 // Wall-clock `hh:mm` of a system time, local zone.
 [[nodiscard]] std::string clock_hm(std::chrono::system_clock::time_point t);
 

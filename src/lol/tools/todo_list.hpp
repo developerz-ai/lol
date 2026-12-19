@@ -58,7 +58,8 @@ unknown_needs(const std::vector<TodoItem>& items);
 
 // The list as the model reads it, after every call and after a compaction, one line an item
 // and its text whole (the model sends it back as it reads it here): by PR when it has any
-// (`PR <title>: 1/2 done, needs <what>`), each item `[ ]` `[~]` `[x]` or `[-]`.
+// (`PR <title>: 1/2 done, needs <what>`), each item `[ ]` `[~]` `[x]` or `[-]`. A finished PR is
+// one line, `PR <title>: done (3 items)`.
 [[nodiscard]] std::string render_todo(const std::vector<TodoItem>& items);
 
 } // namespace lol::tools

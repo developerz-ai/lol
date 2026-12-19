@@ -3,6 +3,7 @@
 
 #include "lol/app/list_refresher.hpp"
 #include "lol/app/model_hub.hpp"
+#include "lol/app/models.hpp"
 #include "lol/app/observers.hpp"
 #include "lol/config/refs.hpp"
 #include "lol/provider/probe.hpp"
@@ -16,14 +17,18 @@
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/this_coro.hpp>
+#include <boost/asio/thread_pool.hpp>
 #include <boost/asio/use_awaitable.hpp>
+#include <boost/json/parse.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <deque>
 #include <format>
+#include <iterator>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -671,4 +676,344 @@ TEST_CASE("list refresher: stop() cancels a list that never comes, and nothing s
         refresher.want("openrouter", ask);
     }
     work.reset();
+}
+
+namespace {
+
+// 127.0.0.1:9 (discard) refuses every connection; everything else is the router above.
+class DeadThenRouter final : public provider::Transport {
+public:
+    OpenRouter& router;
+    std::size_t dead_calls = 0;
+
+    explicit DeadThenRouter(OpenRouter& r) : router(r) {}
+
+    boost::asio::awaitable<std::expected<net::Response, net::Error>>
+    request(net::Request request) override {
+        if (request.url.contains("127.0.0.1:9")) {
+            ++dead_calls;
+            co_return std::unexpected(net_error(net::Code::connect, "connection refused"));
+        }
+        co_return co_await router.request(std::move(request));
+    }
+
+    boost::asio::awaitable<std::expected<net::Response, net::Error>>
+    stream(net::Request request, std::function<bool(std::span<const char>)> on_chunk) override {
+        if (request.url.contains("127.0.0.1:9")) {
+            ++dead_calls;
+            co_return std::unexpected(net_error(net::Code::connect, "connection refused"));
+        }
+        co_return co_await router.stream(std::move(request), std::move(on_chunk));
+    }
+};
+
+constexpr std::string_view kDead = "http://127.0.0.1:9/v1";
+
+struct FailoverRig {
+    OpenRouter router;
+    DeadThenRouter net{router};
+    MemoryKv kv;
+    FakeClock clock;
+    provider::FuelGauge gauge;
+    provider::Catalog catalog{net, kv, clock};
+    Usage usage;
+    agent::test::RecordingObserver seen;
+    config::KeyResolver keys{
+        [](std::string_view) -> std::optional<std::string> { return {}; },
+        [](std::string_view) -> std::expected<std::string, config::Error> { return "k"; }};
+
+    app::ModelHub hub(std::vector<config::Fallback> fallbacks,
+                      std::string dead_profile = "",
+                      provider::RouterListener* listener = nullptr) {
+        const std::string dead_name = dead_profile.empty() ? "dead" : dead_profile + ".dead";
+        return app::ModelHub{
+            {config::Provider{.name = dead_name,
+                              .profile = std::move(dead_profile),
+                              .url = std::string{kDead},
+                              .key = "literal-key"},
+             config::Provider{
+                 .name = "openrouter", .profile = "", .url = std::string{kBase}, .key = "k2"}},
+            keys,
+            app::HubDeps{.transport = net,
+                         .cache = kv,
+                         .clock = clock,
+                         .gauge = gauge,
+                         .catalog = catalog,
+                         .listener = listener != nullptr ? listener : &usage,
+                         .observer = &seen,
+                         .fallbacks = std::move(fallbacks)}};
+    }
+
+    [[nodiscard]] std::vector<std::string> failovers() const {
+        std::vector<std::string> out;
+        std::ranges::copy_if(seen.notices, std::back_inserter(out), [](const std::string& n) {
+            return n.starts_with("▶ failover");
+        });
+        return out;
+    }
+};
+
+const std::vector<config::Fallback> kChain{
+    {.ref = "dead/z-ai/glm-5.3", .then = {"openrouter/z-ai/glm-5.3"}}};
+
+} // namespace
+
+TEST_CASE("failover: without a fallback a dead host ends the call", "[app][provider][failover]") {
+    FailoverRig r;
+    auto hub = r.hub({});
+    const auto reply = ask(hub, "dead/z-ai/glm-5.3");
+    REQUIRE_FALSE(reply.has_value());
+    CHECK(reply.error().kind == provider::ErrorKind::transport);
+    CHECK(r.failovers().empty());
+}
+
+TEST_CASE("failover: a host that never answered hands the call to the next ref, and says so",
+          "[app][provider][failover]") {
+    FailoverRig r;
+    auto hub = r.hub(kChain);
+    CHECK(hub.chain("dead/z-ai/glm-5.3") ==
+          std::vector<std::string>{"dead/z-ai/glm-5.3", "openrouter/z-ai/glm-5.3"});
+    const auto reply = ask(hub, "dead/z-ai/glm-5.3");
+    REQUIRE(reply.has_value());
+    CHECK(reply->provider == "openrouter");
+    CHECK(r.failovers() ==
+          std::vector<std::string>{"▶ failover: dead/z-ai/glm-5.3 → openrouter/z-ai/glm-5.3 "
+                                   "(connection refused)"});
+    REQUIRE(r.usage.records.size() == 1);
+    CHECK(r.usage.records[0].provider == "openrouter");
+    CHECK(r.usage.records[0].cost_usd.has_value()); // the fallback's own price
+
+    // Asked again on the next call: it may be back.
+    const auto dead_before = r.net.dead_calls;
+    REQUIRE(ask(hub, "dead/z-ai/glm-5.3").has_value());
+    CHECK(r.net.dead_calls > dead_before);
+}
+
+TEST_CASE("failover: a host that answered before is retried, then the router fails over",
+          "[app][provider][failover]") {
+    FailoverRig r;
+    // Probed on an earlier day: it spoke Chat then.
+    r.kv.put(provider::probe_cache_key("dead", kDead),
+             R"({"anthropic":false,"openai_chat":true,"openai_responses":false})");
+
+    struct Counting final : provider::RouterListener {
+        Usage& next;
+        int switches = 0;
+
+        explicit Counting(Usage& n) : next(n) {}
+
+        void on_usage(const provider::UsageRecord& record) override { next.on_usage(record); }
+
+        void on_park(provider::SystemTime /*until*/) override {}
+
+        void on_failover(const provider::Error& /*error*/,
+                         const provider::Target& /*next*/) override {
+            ++switches;
+        }
+    } counting{r.usage};
+
+    auto hub = r.hub(kChain, "", &counting);
+    const auto reply = ask(hub, "dead/z-ai/glm-5.3");
+    REQUIRE(reply.has_value());
+    CHECK(reply->provider == "openrouter");
+    CHECK(counting.switches == 1); // the ledger hears of it
+    // The quick tries first, as on any outage: 1 s, 2 s, 4 s, 8 s.
+    CHECK(r.clock.sleeps == std::vector<std::chrono::milliseconds>{std::chrono::seconds{1},
+                                                                   std::chrono::seconds{2},
+                                                                   std::chrono::seconds{4},
+                                                                   std::chrono::seconds{8}});
+    REQUIRE(r.failovers().size() == 1);
+    CHECK(r.failovers().front().starts_with(
+        "▶ failover: dead/z-ai/glm-5.3 → openrouter/z-ai/glm-5.3"));
+}
+
+TEST_CASE("failover: a fallback never crosses profiles, nor names an unknown provider",
+          "[app][provider][failover]") {
+    FailoverRig r;
+    auto hub =
+        r.hub({{.ref = "work.dead/z-ai/glm-5.3", .then = {"openrouter/z-ai/glm-5.3"}}}, "work");
+    CHECK(hub.chain("work.dead/z-ai/glm-5.3").size() == 1);
+    REQUIRE(r.seen.notices.size() == 1);
+    CHECK(r.seen.notices.front().contains("never crosses profiles"));
+
+    const auto unknown = hub.set_fallbacks("openrouter/z-ai/glm-5.3", {"nowhere/x"});
+    REQUIRE_FALSE(unknown.has_value());
+    CHECK(unknown.error().message.contains("nowhere/x"));
+    // Words replace a list; none clears it.
+    REQUIRE(hub.set_fallbacks("openrouter/z-ai/glm-5.3", {"openrouter/anthropic/claude-test"})
+                .has_value());
+    CHECK(hub.chain("openrouter/z-ai/glm-5.3").size() == 2);
+    REQUIRE(hub.set_fallbacks("openrouter/z-ai/glm-5.3", {}).has_value());
+    CHECK(hub.chain("openrouter/z-ai/glm-5.3").size() == 1);
+}
+
+TEST_CASE("failover: the words split into a model and the ones that stand in for it",
+          "[app][provider][failover]") {
+    CHECK(app::split_chain("opus") == std::vector<std::string_view>{"opus"});
+    CHECK(app::split_chain("glm 5.1 from z.ai") ==
+          std::vector<std::string_view>{"glm 5.1 from z.ai"});
+    CHECK(app::split_chain("glm 5.1, then openrouter/z-ai/glm-5.1 then kimi") ==
+          std::vector<std::string_view>{"glm 5.1", "openrouter/z-ai/glm-5.1", "kimi"});
+    CHECK(app::split_chain(" a ,  then  b ") == std::vector<std::string_view>{"a", "b"});
+    CHECK(app::split_chain("").empty());
+}
+
+TEST_CASE("reasoning: asked of a model that can reason, harder where judgment is the work",
+          "[app][provider][reasoning]") {
+    CHECK(app::effort_for("judge") == provider::Reasoning::high);
+    CHECK(app::effort_for("plan") == provider::Reasoning::high);
+    CHECK(app::effort_for("plan:docs/plans") == provider::Reasoning::high);
+    CHECK(app::effort_for("review:src/net") == provider::Reasoning::high);
+    CHECK(app::effort_for("main") == provider::Reasoning::medium);
+    CHECK(app::effort_for("worker:2") == provider::Reasoning::medium);
+    CHECK(app::effort_for("") == provider::Reasoning::medium);
+
+    Rig r;
+    auto hub = r.hub(false);
+    const auto sent_reasoning = [&](std::string model, std::string agent) {
+        provider::Request request;
+        request.model = std::move(model);
+        request.agent = std::move(agent);
+        RecordingSink sink;
+        REQUIRE(run(hub.stream(request, sink)).has_value());
+        const auto body = boost::json::parse(r.net.requests.back().body).as_object();
+        const auto* reasoning = body.if_contains("reasoning");
+        return reasoning != nullptr ? std::string{reasoning->at("effort").as_string()}
+                                    : std::string{};
+    };
+    // The list says glm-5.3 takes "reasoning"; claude-test says nothing of it.
+    CHECK(sent_reasoning("openrouter/z-ai/glm-5.3", "main") == "medium");
+    CHECK(sent_reasoning("openrouter/z-ai/glm-5.3", "judge") == "high");
+    CHECK(sent_reasoning("openrouter/z-ai/glm-5.3:free", "judge").empty());
+}
+
+TEST_CASE("failover: words set from one thread while agents read their chains on others",
+          "[app][provider][failover][concurrency]") {
+    FailoverRig r;
+    auto hub = r.hub(kChain);
+    constexpr int kRounds = 2000;
+    std::atomic<int> wrong{0}; // Catch2 assertions are for the test's own thread
+    std::thread writer([&] {
+        for (int i = 0; i < kRounds; ++i) {
+            const auto set =
+                i % 2 == 0 ? hub.set_fallbacks("dead/z-ai/glm-5.3", {})
+                           : hub.set_fallbacks("dead/z-ai/glm-5.3", {"openrouter/z-ai/glm-5.3"});
+            if (!set) {
+                ++wrong;
+            }
+        }
+    });
+    std::vector<std::thread> readers;
+    for (int t = 0; t < 3; ++t) {
+        readers.emplace_back([&] {
+            for (int i = 0; i < kRounds; ++i) {
+                const auto chain = hub.chain("dead/z-ai/glm-5.3");
+                // Whole or empty, never half a list.
+                if (chain.size() != 1 &&
+                    (chain.size() != 2 || chain[1] != "openrouter/z-ai/glm-5.3")) {
+                    ++wrong;
+                }
+            }
+        });
+    }
+    writer.join();
+    for (auto& reader : readers) {
+        reader.join();
+    }
+    CHECK(wrong == 0);
+}
+
+TEST_CASE("failover: under --max-cost a fallback without a price stands in for nothing",
+          "[app][provider][failover]") {
+    Rig r;
+    auto hub = r.hub(true);
+    REQUIRE(
+        hub.set_fallbacks("openrouter/z-ai/glm-5.3", {"openrouter/z-ai/glm-unlisted"}).has_value());
+    for (int i = 0; i < 5; ++i) { // the first try and its four quick retries
+        r.net.script.emplace_back(response(503, "busy"));
+    }
+    const auto reply = ask(hub, "openrouter/z-ai/glm-5.3");
+    REQUIRE_FALSE(reply.has_value());
+    CHECK(reply.error().status == 503);
+    for (const auto& sent : r.net.requests) {
+        CHECK_FALSE(sent.body.contains("glm-unlisted")); // the cap could not have counted it
+    }
+}
+
+TEST_CASE("failover: a then b, each asked for reasoning only if it can reason",
+          "[app][provider][failover][reasoning]") {
+    // glm-5.3's list entry takes "reasoning"; glm-5.3:free's does not. Both speak Chat.
+    const auto run_chain = [](std::string first, std::string then) {
+        Rig r;
+        auto hub = r.hub(false);
+        REQUIRE(hub.set_fallbacks(first, {then}).has_value());
+        for (int i = 0; i < 5; ++i) { // the first try and its four quick retries
+            r.net.script.emplace_back(response(503, "busy"));
+        }
+        provider::Request request;
+        request.model = first;
+        request.agent = "judge";
+        RecordingSink sink;
+        REQUIRE(run(hub.stream(request, sink)).has_value());
+        std::vector<bool> asked; // per streamed request, in order
+        for (const auto& sent : r.net.requests) {
+            if (sent.method != net::Method::post || sent.body.contains("\"max_tokens\":1,")) {
+                continue; // the probe's one-token request
+            }
+            const auto body = boost::json::parse(sent.body).as_object();
+            asked.push_back(body.contains("reasoning") || body.contains("thinking"));
+        }
+        return asked;
+    };
+    const auto glm_first = run_chain("openrouter/z-ai/glm-5.3", "openrouter/z-ai/glm-5.3:free");
+    REQUIRE(glm_first.size() == 6);
+    CHECK(glm_first.front());
+    CHECK_FALSE(glm_first.back()); // before: high reasoning sent to :free too
+
+    const auto claude_first = run_chain("openrouter/z-ai/glm-5.3:free", "openrouter/z-ai/glm-5.3");
+    REQUIRE(claude_first.size() == 6);
+    CHECK_FALSE(claude_first.front());
+    CHECK(claude_first.back()); // before: the fallback lost the reasoning it can do
+}
+
+TEST_CASE("failover: the words resolve to a chain that changes nothing until it is used",
+          "[app][provider][failover]") {
+    FailoverRig r;
+    auto hub = r.hub({});
+    const std::vector<config::Provider> providers{
+        {.name = "dead", .profile = "", .url = std::string{kDead}, .key = "literal-key"},
+        {.name = "openrouter", .profile = "", .url = std::string{kBase}, .key = "k2"}};
+    app::LiveScrubber scrubber;
+    boost::asio::io_context io;
+    boost::asio::thread_pool blocking{1};
+    app::Models models{app::ModelsDeps{.providers = providers,
+                                       .hub = hub,
+                                       .catalog = r.catalog,
+                                       .scrubber = scrubber,
+                                       .io = io,
+                                       .blocking = blocking,
+                                       .main_model = [] { return std::string{}; }}};
+    const app::ModelListing listing{
+        .providers = {{.name = "openrouter",
+                       .profile = "",
+                       .url = std::string{kBase},
+                       .models = {{.id = "z-ai/glm-5.3", .created = 0},
+                                  {.id = "anthropic/claude-test", .created = 0}}}},
+        .failed = {},
+        .without_list = {"dead"}};
+
+    const auto chain = models.match_chain("dead/z-ai/glm-5.3, then claude test", listing);
+    REQUIRE(chain.has_value());
+    CHECK(*chain ==
+          std::vector<std::string>{"dead/z-ai/glm-5.3", "openrouter/anthropic/claude-test"});
+    // Before: matching already set the fallbacks, even when the switch then failed.
+    CHECK(hub.chain("dead/z-ai/glm-5.3").size() == 1);
+    REQUIRE(models.use_chain(*chain).has_value());
+    CHECK(hub.chain("dead/z-ai/glm-5.3") == *chain);
+    // One name leaves the list as it is.
+    REQUIRE(models.use_chain(std::vector<std::string>{"dead/z-ai/glm-5.3"}).has_value());
+    CHECK(hub.chain("dead/z-ai/glm-5.3").size() == 2);
+
+    CHECK_FALSE(models.match_chain("nothing-like-it, then claude test", listing).has_value());
+    blocking.join();
 }

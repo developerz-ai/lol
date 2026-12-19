@@ -1,5 +1,6 @@
 #include "lol/app/guard.hpp"
 
+#include "support/process_state.hpp"
 #include <fcntl.h>
 #include <linux/filter.h>
 #include <linux/seccomp.h>
@@ -87,8 +88,10 @@ TEST_CASE("guard: closing it kills the groups still listed, not the unlisted one
 }
 
 TEST_CASE("guard: a kill -9 of its owner still kills the owner's groups", "[app][slow]") {
-    // Orphans come to this process, so the test can reap what the owner left.
-    REQUIRE(::prctl(PR_SET_CHILD_SUBREAPER, 1) == 0);
+    // Orphans come to this process, so the test can reap what the owner left. The flag goes back
+    // on every exit: a shard runs many cases in this process.
+    const lol::test::ScopedSubreaper subreaper;
+    REQUIRE(subreaper.ok());
     std::array<int, 2> fds{};
     REQUIRE(::pipe(fds.data()) == 0);
     const pid_t owner = ::fork();
@@ -121,12 +124,12 @@ TEST_CASE("guard: a kill -9 of its owner still kills the owner's groups", "[app]
         std::this_thread::sleep_for(20ms);
     }
     CHECK(::kill(-group, 0) == -1);
-    REQUIRE(::prctl(PR_SET_CHILD_SUBREAPER, 0) == 0);
 }
 
 TEST_CASE("guard: started with stdin, stdout and stderr closed it still kills its groups",
           "[app][slow]") {
-    REQUIRE(::prctl(PR_SET_CHILD_SUBREAPER, 1) == 0);
+    const lol::test::ScopedSubreaper subreaper;
+    REQUIRE(subreaper.ok());
     std::array<int, 2> fds{};
     REQUIRE(::pipe(fds.data()) == 0);
     const pid_t owner = ::fork();
@@ -171,7 +174,6 @@ TEST_CASE("guard: started with stdin, stdout and stderr closed it still kills it
     while (std::chrono::steady_clock::now() < end && ::waitpid(-1, nullptr, WNOHANG) >= 0) {
         std::this_thread::sleep_for(20ms);
     }
-    REQUIRE(::prctl(PR_SET_CHILD_SUBREAPER, 0) == 0);
 }
 
 TEST_CASE("guard: without close_range a second guard does not keep the first one waiting",

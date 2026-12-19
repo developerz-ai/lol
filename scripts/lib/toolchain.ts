@@ -93,3 +93,12 @@ export function needVcpkg(
   env['VCPKG_ROOT'] = root;
   return root;
 }
+
+/**
+ * Parallel test and tidy processes: the machine's cores, capped by LOL_JOBS (a shared box sets
+ * it). The presets keep 4 for a bare `ctest --preset`; the scripts pass this instead.
+ */
+export function jobs(env: Readonly<Record<string, string | undefined>>, cores: number): number {
+  const cap = Number(env['LOL_JOBS']);
+  return Number.isInteger(cap) && cap >= 1 ? Math.min(cap, cores) : cores;
+}

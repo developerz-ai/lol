@@ -8,12 +8,14 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 // The machine-wide heavy queue (contracts § 8, docs/idea/06-worktrees-and-queues.md): heavy
 // commands (gates, builds, full test runs) take one of a few slots in the heavy_slots ledger,
-// waiting FIFO in heavy_queue. A slot or a ticket is a row owned by an RAII object; a holder that
-// dies (kill -9) is swept by the next acquire because its pid is gone or reused.
+// waiting FIFO in heavy_queue; single-file tests do the same in a second, larger pool. A slot or a
+// ticket is a row owned by an RAII object; a holder that dies (kill -9) is swept by the next
+// acquire because its pid is gone or reused.
 namespace lol::store::heavy {
 
 // Slots = max(1, min(cores / 4, (RAM_GB - 4) / 8)): 8 GB per gate, 4 GB kept for the desktop.
@@ -22,9 +24,19 @@ namespace lol::store::heavy {
 // slots_for() of this machine.
 [[nodiscard]] int machine_slots();
 
+// The pool of light queued commands (a single test file, one filtered test): a few GB each, so
+// max(2, min(cores / 2, (RAM_GB - 4) / 2)).
+[[nodiscard]] int small_slots_for(unsigned cores, std::uint64_t ram_bytes);
+[[nodiscard]] int machine_small_slots();
+
+// Pools are counted apart: a small command never waits for a gate, nor a gate for it.
+inline constexpr std::string_view kHeavyPool = "heavy";
+inline constexpr std::string_view kSmallPool = "small";
+
 struct Request {
     std::string repo;
     std::string cmd;
+    std::string pool{kHeavyPool};
 };
 
 struct Holder {

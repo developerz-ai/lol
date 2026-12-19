@@ -485,6 +485,192 @@ std::expected<void, std::string> validate(const json::object& schema, const Args
     return check(json::value(args), schema, "");
 }
 
+namespace {
+
+// The JSON kind a schema type takes, for matching a stray value to a missing field.
+bool fits(const json::value& v, std::string_view type) {
+    return (type == "string" && v.is_string()) || (type == "integer" && v.is_int64()) ||
+           (type == "boolean" && v.is_bool()) || (type == "array" && v.is_array()) ||
+           (type == "object" && v.is_object());
+}
+
+json::value placeholder(const json::object& schema);
+
+// The smallest valid call: every required field, from what was sent when it fits (a stray key
+// whose value fits a missing field is taken as that field: `file` → `path`), else a placeholder;
+// then every optional field that was sent valid (the PR a merge names), so the retry still means
+// what the call meant.
+json::object example_of(const json::object& schema, const json::object& sent) {
+    json::object out;
+    const auto* props = schema.if_contains("properties");
+    const auto* req = schema.if_contains("required");
+    if (props == nullptr || !props->is_object() || req == nullptr || !req->is_array()) {
+        return out;
+    }
+    const auto& declared = props->get_object();
+    std::vector<std::string_view> strays;
+    for (const auto& [k, v] : sent) {
+        if (!declared.contains(k)) {
+            strays.push_back(k);
+        }
+    }
+    for (const auto& r : req->get_array()) {
+        if (!r.is_string() || !declared.contains(r.get_string())) {
+            continue;
+        }
+        const auto name = std::string_view(r.get_string());
+        const auto& field = declared.at(name);
+        const json::object empty;
+        const auto& sub = field.is_object() ? field.get_object() : empty;
+        const auto type = type_of(sub);
+        if (const auto* v = sent.if_contains(name); v != nullptr && fits(*v, type)) {
+            out[name] = type == "object" ? json::value(example_of(sub, v->get_object())) : *v;
+            continue;
+        }
+        const auto stray = std::ranges::find_if(
+            strays, [&](std::string_view k) { return fits(sent.at(k), type); });
+        if (stray != strays.end()) {
+            out[name] = sent.at(*stray);
+            strays.erase(stray);
+            continue;
+        }
+        out[name] = placeholder(sub);
+    }
+    for (const auto& [k, v] : sent) {
+        if (const auto* field = declared.if_contains(k);
+            field != nullptr && !out.contains(k) && check(v, *field, std::string(k))) {
+            out[k] = v;
+        }
+    }
+    return out;
+}
+
+constexpr std::size_t kShownString = 120;
+constexpr std::size_t kShownItems = 8;
+constexpr int kDeepest = 8;
+
+// What was sent, small enough to show: strings past kShownString bytes cut (on a character
+// boundary, then …), arrays past kShownItems items cut. Built without copying what is cut, so a
+// call with megabytes of content costs a preview, not a copy. For showing only: a cut value is
+// never offered back as an argument.
+json::value preview(const json::value& v, int depth = 0) {
+    if (v.is_string()) {
+        const std::string_view s = v.get_string();
+        return s.size() <= kShownString
+                   ? v
+                   : json::value(std::string(utf8_prefix(s, kShownString)) + "…");
+    }
+    if (depth >= kDeepest && (v.is_array() || v.is_object())) {
+        return "…";
+    }
+    if (v.is_array()) {
+        json::array out;
+        for (const auto& item : v.get_array()) {
+            if (out.size() == kShownItems) {
+                out.emplace_back("…");
+                break;
+            }
+            out.push_back(preview(item, depth + 1));
+        }
+        return out;
+    }
+    if (v.is_object()) {
+        json::object out;
+        for (const auto& [k, item] : v.get_object()) {
+            out[k] = preview(item, depth + 1);
+        }
+        return out;
+    }
+    return v;
+}
+
+// Would preview() cut it?
+bool cut(const json::value& v, int depth = 0) {
+    if (v.is_string()) {
+        return v.get_string().size() > kShownString;
+    }
+    if (v.is_array() || v.is_object()) {
+        if (depth >= kDeepest) {
+            return true;
+        }
+    }
+    if (v.is_array()) {
+        return v.get_array().size() > kShownItems ||
+               std::ranges::any_of(v.get_array(),
+                                   [depth](const json::value& i) { return cut(i, depth + 1); });
+    }
+    if (v.is_object()) {
+        return std::ranges::any_of(v.get_object(),
+                                   [depth](const auto& kv) { return cut(kv.value(), depth + 1); });
+    }
+    return false;
+}
+
+json::value placeholder(const json::object& schema) {
+    const auto type = type_of(schema);
+    if (type == "integer") {
+        return 1;
+    }
+    if (type == "boolean") {
+        return true;
+    }
+    if (type == "array") {
+        const auto* items = schema.if_contains("items");
+        return items != nullptr && items->is_object()
+                   ? json::array{placeholder(items->get_object())}
+                   : json::array{};
+    }
+    if (type == "object") {
+        return example_of(schema, {});
+    }
+    if (const auto* e = schema.if_contains("enum");
+        e != nullptr && e->is_array() && !e->get_array().empty()) {
+        return e->get_array().front();
+    }
+    return "…";
+}
+
+// "<tool>: <why>; you sent <args>. Try: <tool> <a valid call>": the fix, not the schema.
+std::string corrected(const Tool& t, std::string_view why, const json::value& sent) {
+    constexpr std::size_t kShownArgs = 300;
+    auto shown = json::serialize(preview(sent));
+    if (shown.size() > kShownArgs) {
+        shown = std::string(utf8_prefix(shown, kShownArgs)) + "…";
+    }
+    // The suggested call is runnable, so it never holds a value it could not show whole: a big
+    // field is left out of it and named, to be sent again as it was.
+    json::object small;
+    std::vector<std::string_view> as_sent;
+    const auto* props = t.schema.if_contains("properties");
+    if (sent.is_object()) {
+        for (const auto& [k, v] : sent.get_object()) {
+            if (!cut(v)) {
+                small[k] = v;
+            } else if (props != nullptr && props->is_object() && props->get_object().contains(k)) {
+                as_sent.push_back(k);
+            }
+        }
+    }
+    auto example = example_of(t.schema, small);
+    std::string rest;
+    for (const auto k : as_sent) {
+        example.erase(k);
+        rest += std::format("{}{}", rest.empty() ? "" : ", ", k);
+    }
+    if (!rest.empty()) {
+        rest = std::format(", with {} as you sent {}", rest, as_sent.size() == 1 ? "it" : "them");
+    }
+    return std::format("{}: {}; you sent {}. Try: {} {}{}",
+                       t.name,
+                       why,
+                       shown,
+                       t.name,
+                       json::serialize(example),
+                       rest);
+}
+
+} // namespace
+
 std::expected<Repaired, std::string>
 repair(const Registry& registry, std::string_view name, const json::value& raw_args) {
     auto tool = resolve_name(registry, name);
@@ -496,8 +682,7 @@ repair(const Registry& registry, std::string_view name, const json::value& raw_a
     if (v.is_string()) {
         auto parsed = parse_json(v.get_string());
         if (!parsed) {
-            return std::unexpected(std::format(
-                "{}: arguments are not JSON; schema: {}", t.name, json::serialize(t.schema)));
+            return std::unexpected(corrected(t, "the arguments are not JSON", json::object{}));
         }
         v = std::move(*parsed);
     }
@@ -505,8 +690,7 @@ repair(const Registry& registry, std::string_view name, const json::value& raw_a
         v = json::object{};
     }
     if (!v.is_object()) {
-        return std::unexpected(std::format(
-            "{}: arguments must be an object; schema: {}", t.name, json::serialize(t.schema)));
+        return std::unexpected(corrected(t, "the arguments must be an object", v));
     }
     auto& raw = v.get_object();
     // edit called in the single str_replace shape → edits:[{old,new,all}] (item aliases are
@@ -530,9 +714,8 @@ repair(const Registry& registry, std::string_view name, const json::value& raw_a
         }
     }
     auto args = coerce_object(std::move(raw), t.schema);
-    if (auto ok = validate(t.schema, args); !ok) {
-        return std::unexpected(
-            std::format("{}: {}; schema: {}", t.name, ok.error(), json::serialize(t.schema)));
+    if (auto valid = validate(t.schema, args); !valid) {
+        return std::unexpected(corrected(t, valid.error(), json::value(args)));
     }
     return Repaired{.tool = &t, .args = std::move(args)};
 }

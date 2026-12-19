@@ -1,6 +1,8 @@
 #pragma once
 
+#include <csignal>
 #include <string>
+#include <string_view>
 
 namespace lol::app {
 
@@ -11,6 +13,10 @@ enum class Exit : int {
     config = 2,  // config / provider / usage error
     budget = 3,  // --max-cost or --max-turns reached
 };
+
+// The status a shell gives a process that a closed pipe killed: what `lol models | head -1` exits
+// with once its reader is gone.
+inline constexpr int kClosedPipe = 128 + SIGPIPE;
 
 [[nodiscard]] constexpr int code(Exit e) noexcept {
     return static_cast<int>(e);
@@ -23,5 +29,10 @@ struct Error {
     std::string message;
     std::string fix;
 };
+
+// The fix under `no provider configured`: either way in one line, the environment's first.
+inline constexpr std::string_view kNoProviderFix =
+    "export OPENROUTER_API_KEY=… (or ANTHROPIC_API_KEY, OPENAI_API_KEY, ZAI_API_KEY), or run: lol "
+    "init";
 
 } // namespace lol::app

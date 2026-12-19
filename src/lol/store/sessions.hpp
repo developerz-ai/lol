@@ -6,6 +6,7 @@
 #include "lol/store/session_lock.hpp"
 #include "lol/store/usage.hpp"
 
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -19,6 +20,12 @@ namespace lol::store {
 // Retention (docs/idea/07-storage.md): the latest 4 top-level sessions per repo (per cwd outside a
 // repo). Subagent sessions hang off their parent and go with it.
 inline constexpr int kSessionsKept = 4;
+// An unfinished judged run is days of work a resume picks up: it is never pruned while it was
+// used in the last 14 days, and it does not count against the 4.
+inline constexpr std::chrono::days kUnfinishedKept{14};
+// What compactions rewrote away stays in messages_archive, up to this much JSON per session; the
+// oldest goes first.
+inline constexpr std::int64_t kArchiveBytes = std::int64_t{8} << 20U;
 
 // Defaults are spelled out so designated initializers may omit fields under GCC's
 // -Wmissing-field-initializers.
@@ -92,8 +99,9 @@ namespace lol::store::sessions {
 
 // Creates a session. A top-level one also enforces retention on its scope in the same
 // transaction: all but 4 used ones go, what is done before an unfinished run (their usage rolled up
-// into usage_daily first), and so does every other unused one. Used = it has a message or a run;
-// the new one is not, yet.
+// into usage_daily first), and so does every other unused one. An unfinished judged run used in the
+// last 14 days stays and is not one of the 4. Used = it has a message or a run; the new one is not,
+// yet.
 // With `locks_dir`, each candidate's SessionLock is taken before its delete and held until the
 // commit: a session open in another window is skipped, and a resume cannot take one between the
 // check and the delete. The new session's lock is taken before the commit too, or another lol could
@@ -116,6 +124,10 @@ latest(Db& db, std::string_view scope, int limit = kSessionsKept);
 // Every scope that has a top-level session: the repos lol has seen.
 [[nodiscard]] Result<std::vector<std::string>> scopes(Db& db);
 
+// The top-level sessions a lol holds open right now (SessionLock::held), oldest first: whose
+// spills, worktree and run are in use.
+[[nodiscard]] Result<std::vector<Session>> held(Db& db, const std::filesystem::path& locks_dir);
+
 // Every repo root a session was started in.
 [[nodiscard]] Result<std::vector<std::string>> repo_roots(Db& db);
 
@@ -130,9 +142,11 @@ latest(Db& db, std::string_view scope, int limit = kSessionsKept);
 set_model(Db& db, std::int64_t id, std::string_view model, std::string_view models_json);
 
 // Keeps `keep` used top-level sessions of a scope, the newest and then those with an unfinished run
-// first, and any one another window holds (claimed as in create()); returns every deleted id.
+// first, besides every unfinished judged run used since `now` - 14 days, and any one another window
+// holds (claimed as in create()); returns every deleted id.
 [[nodiscard]] Result<std::vector<std::int64_t>> prune(Db& db,
                                                       std::string_view scope,
+                                                      TimePoint now,
                                                       int keep = kSessionsKept,
                                                       const std::filesystem::path& locks_dir = {});
 
@@ -162,10 +176,17 @@ append(Db& db, std::int64_t session_id, const NewMessage& message, TimePoint now
                                   const Tokens& tokens,
                                   TimePoint now);
 
-// Deletes a session's messages (a compacted history replaces them, in the caller's Txn).
+// Deletes a session's messages (a compacted history replaces them, in the caller's Txn). The
+// complete ones move to messages_archive first. The tail the last compaction kept (found as the
+// end of the history the last clear archived) is not stored again, however many compactions keep
+// it; a message said twice at different points is archived twice. Past kArchiveBytes of JSON the
+// session's oldest go.
 [[nodiscard]] Result<void> clear(Db& db, std::int64_t session_id);
 
 // A session's messages in seq order, partial ones included (complete == false).
 [[nodiscard]] Result<std::vector<StoredMessage>> list(Db& db, std::int64_t session_id);
+
+// What compactions took out of a session's messages, oldest first (`seq` as it was then).
+[[nodiscard]] Result<std::vector<StoredMessage>> archived(Db& db, std::int64_t session_id);
 
 } // namespace lol::store::messages

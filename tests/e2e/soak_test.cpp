@@ -1,10 +1,13 @@
 // A run of days in minutes: the real binary, a clock that goes 2000 times faster, hundreds of
-// steps, dozens of compactions, outages, cut replies, a usage limit, and one kill -9 in the middle.
-// `bin/soak` runs the long version (LOL_SOAK_STEPS).
+// steps, dozens of compactions, subagents (task calls), ten PRs opened and merged, outages, cut
+// replies, a usage limit, and one kill -9 in the middle. `bin/soak` runs the long version
+// (LOL_SOAK_STEPS).
+#include "../support/sanitized.hpp" // shared with the unit tests
 #include "support/anthropic_sse.hpp"
 #include "support/fake_provider.hpp"
 #include "support/fixture_repo.hpp"
 #include "support/lol.hpp"
+#include "support/long_run.hpp"
 #include <unistd.h>
 
 #include <catch2/catch_test_macros.hpp>
@@ -21,8 +24,10 @@
 #include <fstream>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 using namespace lol::e2e;
@@ -32,10 +37,13 @@ namespace {
 
 constexpr auto kModel = "claude-soak-1";
 constexpr int kSpeed = 2000;
-constexpr int kWindow = 60'000; // tokens: compacts every few steps
+constexpr int kWindow = 50'000; // tokens: compacts every few steps
 constexpr std::string_view kGoal = "SOAK-GOAL: run every step once";
 constexpr std::string_view kDoneWhen = "every step is in log.txt";
 constexpr std::string_view kTodo = "TODO-ITEM that a summary forgets";
+constexpr std::string_view kHive = "SOAK-HIVE";
+constexpr std::string_view kSubagentMarker = "agent on a team run by a coordinator";
+constexpr int kPrs = 10;
 
 int steps_from_env() {
     const char* const set = std::getenv("LOL_SOAK_STEPS"); // NOLINT(concurrency-mt-unsafe)
@@ -62,12 +70,7 @@ int last_step(std::string_view body) {
 // A reply; one to the agent reports the request's size as its input, as a provider does, so
 // that lol sees the window fill and compacts.
 HttpResponse sse(const std::vector<Block>& blocks, std::size_t request_bytes = 0) {
-    auto body = anthropic_sse(blocks, kModel);
-    constexpr std::string_view kFixed = R"("input_tokens":120)";
-    if (const auto at = body.find(kFixed); request_bytes > 0 && at != std::string::npos) {
-        body.replace(at, kFixed.size(), std::format(R"("input_tokens":{})", request_bytes / 4));
-    }
-    return HttpResponse{.status = 200, .content_type = "text/event-stream", .body = body};
+    return sized_sse(blocks, kModel, request_bytes);
 }
 
 HttpResponse error(int status, std::string_view type, std::string_view message) {
@@ -101,11 +104,16 @@ public:
                              : R"({"verdict":"not_met","gaps":["goal lost"],"progress":true})"}});
         }
         if (q.body.contains("Summarise this session so an agent")) {
-            ++compactions_;
+            // A history past the compact model's input goes in parts, then one merge.
+            compactions_ += q.body.contains("This is part ") ? 0 : 1;
             return sse({Say{"## Goal\nsomething\n## Next step\ngo on"}}); // the worst of summaries
         }
         if (q.body.contains("Write a progress pulse")) {
             return sse({Say{"done some\nnow more\nnext the rest\nETA ~30 min (±5)"}});
+        }
+        if (q.body.contains(kSubagentMarker) && q.body.contains(kHive)) {
+            ++hive_;
+            return sse({Say{"Status: done\nLooked around: nothing to change."}});
         }
         const auto step = last_step(q.body) + 1;
         if (q.body.contains("Summary of the session so far") && step > 2 &&
@@ -127,12 +135,13 @@ public:
         int cuts = 0;
         int limits = 0;
         int forgotten = 0; // requests after a compaction without goal, done-when or todo list
+        int hive = 0;      // subagent requests
         bool judged_goal = false;
     };
 
     [[nodiscard]] Seen seen() const {
         const std::scoped_lock lock(mutex_);
-        return {compactions_, outages_, cuts_, limits_, forgotten_, judged_goal_};
+        return {compactions_, outages_, cuts_, limits_, forgotten_, hive_, judged_goal_};
     }
 
 private:
@@ -184,6 +193,23 @@ private:
             return {Call{
                 id, "bash", R"({"command":"git worktree add -q -b side .claude/worktrees/side"})"}};
         }
+        if (const auto pr = pr_at(step)) {
+            if (pr->second) {
+                return {Call{
+                    id, "pr_write", std::format(R"({{"action":"merge","pr":{}}})", pr->first)}};
+            }
+            return {Call{id,
+                         "pr_write",
+                         std::format(R"({{"action":"create","title":"soak {}","body":"Step {}."}})",
+                                     pr->first,
+                                     step)}};
+        }
+        if (step % 17 == 0) {
+            return {Call{
+                id,
+                "task",
+                std::format(R"({{"role":"worker","prompt":"{} {}: look around"}})", kHive, step)}};
+        }
         if (step % 23 == 0) {
             return {Call{id, "bash", R"({"command":"true","background":true})"}};
         }
@@ -202,9 +228,19 @@ private:
                                  (step * 10'000LL) + 2000)}};
     }
 
+    // The PR (1-based) step opens, or merges (second = true): ten PRs spread over the run.
+    [[nodiscard]] std::optional<std::pair<int, bool>> pr_at(int step) const {
+        const int every = std::max(6, steps_ / kPrs);
+        const int at = step - 4; // after the done-when, the todo and the worktree
+        if (at < 0 || at % every > 1 || at / every >= kPrs) {
+            return std::nullopt;
+        }
+        return std::pair{(at / every) + 1, at % every == 1};
+    }
+
 public:
-    [[nodiscard]] static bool logs(int step) {
-        return step > 3 && step % 23 != 0 && step % 11 != 0;
+    [[nodiscard]] bool logs(int step) const {
+        return step > 3 && step % 23 != 0 && step % 11 != 0 && step % 17 != 0 && !pr_at(step);
     }
 
     void lol_starts() {
@@ -223,6 +259,7 @@ private:
     int cuts_ = 0;
     int limits_ = 0;
     int forgotten_ = 0;
+    int hive_ = 0;
     bool judged_goal_ = false;
     std::chrono::system_clock::time_point lol_started_ = std::chrono::system_clock::now();
 };
@@ -273,19 +310,7 @@ std::size_t peak(const std::vector<Sample>& samples, std::size_t Sample::* what,
     return most;
 }
 
-constexpr bool sanitized() {
-#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
-    return true; // freed memory is kept back: its size says nothing
-#elif defined(__has_feature)
-#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
-    return true;
-#else
-    return false;
-#endif
-#else
-    return false;
-#endif
-}
+using lol::test::sanitized;
 
 } // namespace
 
@@ -301,8 +326,10 @@ TEST_CASE("e2e: a run of days survives outages, cuts, limits and a kill", "[e2e]
     (*provider)->forget_requests();
     auto repo = FixtureRepo::create("calc", {.with_origin = false});
     REQUIRE(repo.has_value());
+    REQUIRE(repo->git({"remote", "add", "origin", "https://github.com/acme/widget.git"}));
     LolWorld world{(*provider)->base_url()};
     world.set(std::format("LOL_TEST_CLOCK_SPEED={}", kSpeed));
+    const auto gh_log = with_fake_gh(world);
     const auto log = repo->root() / "log.txt";
     const auto db = world.home() / ".lol" / "lol.db";
 
@@ -343,7 +370,7 @@ TEST_CASE("e2e: a run of days survives outages, cuts, limits and a kill", "[e2e]
     }
     int again = 0; // steps that ran twice: the kill can catch one in flight, no more
     for (int step = 1; step <= steps; ++step) {
-        if (Days::logs(step)) {
+        if (days.logs(step)) {
             INFO("step " << step << ", killed at " << killed_at);
             CHECK(ran[step] >= 1);
             CHECK(ran[step] <= (step >= killed_at - 1 && step <= killed_at ? 2 : 1));
@@ -363,6 +390,18 @@ TEST_CASE("e2e: a run of days survives outages, cuts, limits and a kill", "[e2e]
     // The usage limit parked the run: not taken for an outage, nor retried at once.
     CHECK((first_out + lol->out()).contains(R"({"t":"park","until":)"));
     CHECK(std::filesystem::exists(repo->root() / ".claude" / "worktrees" / "side"));
+    CHECK(seen.hive >= steps / 17 - 2); // a task in flight at the kill runs again, or not
+    std::size_t created = 0;
+    std::size_t merged = 0;
+    {
+        std::ifstream in(gh_log);
+        for (std::string line; std::getline(in, line);) {
+            created += line.starts_with("pr create") ? 1U : 0U;
+            merged += line.starts_with("pr merge") ? 1U : 0U;
+        }
+    }
+    CHECK(created >= static_cast<std::size_t>(kPrs));
+    CHECK(merged >= static_cast<std::size_t>(kPrs));
 
     // The last fifth needs no more than the second one did.
     const auto done = steps - half;
@@ -377,10 +416,12 @@ TEST_CASE("e2e: a run of days survives outages, cuts, limits and a kill", "[e2e]
                                                ? std::filesystem::file_size(db.string() + "-wal")
                                                : 0)) /
         1024;
-    WARN(std::format("soak: {} steps, {} compactions, {} outages, {} cuts, {} limits; RSS {} → {} "
-                     "KiB, fds {} → {}, lol.db {} KiB",
+    WARN(std::format("soak: {} steps, {} compactions, {} subagent requests, {} PRs, {} outages, "
+                     "{} cuts, {} limits; RSS {} → {} KiB, fds {} → {}, lol.db {} KiB",
                      steps,
                      seen.compactions,
+                     seen.hive,
+                     merged,
                      seen.outages,
                      seen.cuts,
                      seen.limits,

@@ -29,6 +29,7 @@
 #include "lol/app/toolbox.hpp"
 #include "lol/app/unfinished.hpp"
 #include "lol/app/web_http.hpp"
+#include "lol/app/worktree.hpp"
 #include "lol/cli.hpp"
 #include "lol/config/config.hpp"
 #include "lol/config/keys.hpp"
@@ -57,6 +58,7 @@
 #include <boost/asio/thread_pool.hpp>
 #include <boost/asio/use_future.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <expected>
 #include <filesystem>
@@ -281,7 +283,7 @@ public:
     // --max-cost was reached, by any agent.
     [[nodiscard]] bool over_budget() const { return over_budget_; }
 
-    // Waits for the startup tasks (maintenance) before exit.
+    // Ends the background tasks: the daily maintenance stops at once, a VACUUM in flight too.
     void finish_background();
 
     // Of every command this session runs itself, the REPL's `!cmd` included.
@@ -338,6 +340,7 @@ private:
     // The ref a command file's `model:` names, else the main model and a notice.
     [[nodiscard]] std::string command_model(const std::string& named);
     void set_unfinished(std::optional<Unfinished> run);
+    void keep_plan_status();
     // unfinished() and the todo list as lol.db keeps them, keys scrubbed.
     [[nodiscard]] std::string work_json();
     // Stores work_json() with the session, and its status when given.
@@ -405,7 +408,13 @@ private:
     // Threads first in, last out of use: stopped in the destructor before members go.
     Io io_;
     boost::asio::executor_work_guard<boost::asio::io_context::executor_type> work_;
-    boost::asio::thread_pool blocking_{3}; // the processes of repo_probe_, side by side
+    // Disk, git, walks, index builds and scans (12-architecture): one thread a core, at least the
+    // three processes repo_probe_ runs side by side at start, at most 8.
+    boost::asio::thread_pool blocking_{std::clamp(std::thread::hardware_concurrency(), 3U, 8U)};
+    // status.yml writes, in order and off the agents' threads: a later state never loses to an
+    // earlier one.
+    boost::asio::strand<boost::asio::thread_pool::executor_type> plan_status_{
+        boost::asio::make_strand(blocking_)};
     std::vector<std::jthread> threads_;
 
     store::Paths paths_{};
@@ -437,6 +446,7 @@ private:
     std::unique_ptr<ListRefresher> refresher_; // set once, right after hub_
     std::string main_model_;
     std::unique_ptr<Models> models_;
+    std::optional<Prewarm> prewarm_; // after http_client_: its end cancels a warm in flight
     agent::Asker* asker_ = nullptr;
 
     std::unique_ptr<NetWebHttp> web_http_;
@@ -484,7 +494,7 @@ private:
         GateBefore value{}; // complete once `ready` holds its message
     };
 
-    [[nodiscard]] std::shared_ptr<PendingGate> look_at_gate(agent::Shell& shell);
+    [[nodiscard]] std::shared_ptr<PendingGate> look_at_gate(ProcessShell& shell);
 
     // The checkout as the run finds it (contracts § 4), into `run` and to the tools, and what the
     // judge's evidence counts from. Complete before the run changes anything; `run` is untouched
@@ -493,7 +503,7 @@ private:
     record_start(Unfinished& run, std::shared_ptr<PendingGate> gate, GateBefore& before);
 
     // A headless run gives up on a hung git soon; a person at the REPL can press Esc.
-    [[nodiscard]] agent::Shell& run_shell() {
+    [[nodiscard]] ProcessShell& run_shell() {
         return launch_.run.headless ? *probe_shell_ : *shell_;
     }
 
@@ -527,7 +537,9 @@ private:
                                                                 // agent may hold an earlier one
     std::unique_ptr<agent::Judge> judge_;
     agent::CommandLog commands_;
-    std::shared_ptr<agent::Hive> hive_; // set once, in open_agent
+    std::optional<tools::UniqueFd> worktree_hold_; // lol -w: its worktree, held live
+    std::unique_ptr<GitWorktrees> worktrees_; // null outside git; outlives hive_, which uses it
+    std::shared_ptr<agent::Hive> hive_;       // set once, in open_agent
     std::string system_;
     std::shared_ptr<agent::Mailbox> inbox_;
     // The conversation so far; each run builds a fresh Agent (its Goal and done_when are per

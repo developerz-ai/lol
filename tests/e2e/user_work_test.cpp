@@ -5,6 +5,8 @@
 #include "support/lol.hpp"
 #include "support/requests.hpp"
 #include "support/scripted_model.hpp"
+#include <fcntl.h>
+#include <unistd.h>
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
@@ -332,7 +334,12 @@ TEST_CASE("e2e: what a run committed before it stopped is its work, later commit
 TEST_CASE("e2e: what a run committed before lol was closed is its work, too", "[e2e]") {
     const Rig r = rig({{bash("add", "echo made > made.txt && git add made.txt")},
                        {bash("w", "git commit -qm made")},
-                       {bash("long", "touch started; sleep 60")},
+                       // Held on a fifo, not a sleep: whatever outlives the kill is let go at
+                       // once below, and the resumed run, which sends this step again, finds
+                       // `started` and returns at once instead of waiting out a timer.
+                       {bash("long",
+                             "[ -e started ] && exit 0; mkfifo held; touch started; "
+                             "read -r go < held")},
                        {report("Done.")}},
                       {ScriptedModel::met()});
     auto lol = r.world.start(r.repo.root(), {"-p", "make made.txt"}, /*pty=*/false);
@@ -343,6 +350,12 @@ TEST_CASE("e2e: what a run committed before lol was closed is its work, too", "[
     REQUIRE(r.text("started") != "<gone>");
     lol->signal(SIGTERM);
     REQUIRE(lol->wait(std::chrono::seconds{20}).has_value());
+    // A reader still blocked on the fifo is released; none left (lol killed its group) is ENXIO.
+    if (const int fd = ::open((r.repo.root() / "held").c_str(), O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+        fd >= 0) {
+        CHECK(::write(fd, "go\n", 3) == 3);
+        ::close(fd);
+    }
     const auto again = r.run({"-c", "-p", "go on"});
     INFO(show(again));
     CHECK(again.exit.code == 0);

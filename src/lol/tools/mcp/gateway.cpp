@@ -19,6 +19,7 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -154,25 +155,32 @@ std::string summary_of(const std::vector<Manager::Listed>& listed) {
     return out;
 }
 
-std::string not_found(std::string_view tool, std::string_view server) {
-    return std::format("no tool `{}` on `{}`; `mcp {{server: \"{}\"}}` lists them{}",
+std::string
+not_found(std::string_view tool, std::string_view server, std::span<const std::string> near) {
+    std::string guess;
+    for (const auto& n : near) {
+        guess += std::format("{}`{}`", guess.empty() ? "; did you mean " : " or ", n);
+    }
+    return std::format("no tool `{}` on `{}`{}; `mcp {{server: \"{}\"}}` lists them{}",
                        tool,
                        server,
+                       guess,
                        server,
                        split_hint(tool));
 }
 
 // Why `tool` is not on `server`: a lol tool or a placeholder has its own repair.
-std::string missing(std::string_view tool, std::string_view server) {
+std::string
+missing(std::string_view tool, std::string_view server, std::span<const std::string> near) {
     const auto name = check_tool_name(tool);
-    return name ? not_found(tool, server) : name.error();
+    return name ? not_found(tool, server, near) : name.error();
 }
 
 std::string
 not_served(const Manager::Found& found, std::string_view tool, std::string_view server) {
     return !found.any_tools && found.state != "ready"
                ? std::format("server `{}` is {}", server, found.state)
-               : missing(tool, server);
+               : missing(tool, server, found.near);
 }
 
 // What a kept result looks like, so the agent can pick a projection without reading it all.

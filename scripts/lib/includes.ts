@@ -26,7 +26,25 @@ export const isTooling = (path: string): boolean =>
   path.startsWith('scripts/') ||
   ['package.json', 'bun.lock', 'tsconfig.json', 'biome.json', 'bunfig.toml'].includes(path);
 
-const INCLUDE = /^[ \t]*#[ \t]*include[ \t]*"([^"]+)"/gm;
+/** One quoted `#include "…"` per match, its name in group 1: lol's own includes are quoted. */
+export const INCLUDE = /^[ \t]*#[ \t]*include[ \t]*"([^"]+)"/gm;
+
+/**
+ * The repo path a quoted include in `file` names: next to the file, then under src/, then under
+ * tests/ (the compiler's order for lol's headers), the first `known` one; undefined for a header
+ * no source provides (a generated one: lol/version.hpp, lol/embedded.hpp).
+ */
+export function resolveInclude(
+  file: string,
+  name: string,
+  known: (path: string) => boolean,
+): string | undefined {
+  return [
+    posix.join(posix.dirname(file), name),
+    posix.join('src', name),
+    posix.join('tests', name),
+  ].find(known);
+}
 
 /**
  * Every .cpp under src/, tests/ and bench/ that includes one of `targets`, directly or through other
@@ -43,13 +61,7 @@ export function includers(
   const usedBy = new Map<string, string[]>();
   for (const [file, text] of sources) {
     for (const match of text.matchAll(INCLUDE)) {
-      const name = match[1] ?? '';
-      const candidates = [
-        posix.join(posix.dirname(file), name),
-        posix.join('src', name),
-        posix.join('tests', name),
-      ];
-      const hit = candidates.find((c) => sources.has(c) || want.has(c));
+      const hit = resolveInclude(file, match[1] ?? '', (c) => sources.has(c) || want.has(c));
       if (hit === undefined) continue;
       usedBy.set(hit, [...(usedBy.get(hit) ?? []), file]);
     }

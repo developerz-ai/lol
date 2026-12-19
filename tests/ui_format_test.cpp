@@ -58,3 +58,11 @@ TEST_CASE("ui style: colour follows the TTY, NO_COLOR and TERM", "[ui]") {
     CHECK(Style{}.paint(Tone::bold, "x") == "x");
     CHECK(Style{.color = true}.paint(Tone::bold, "x") == "\x1b[1mx\x1b[22m");
 }
+
+TEST_CASE("ui format: a model ref shortens to its last part", "[ui]") {
+    CHECK(show::model("openrouter/anthropic/claude-opus-5") == "claude-opus-5");
+    CHECK(show::model("work/mar/glm-5.4") == "glm-5.4");
+    CHECK(show::model("glm") == "glm");
+    CHECK(show::model("").empty());
+    CHECK(show::model("trailing/").empty());
+}

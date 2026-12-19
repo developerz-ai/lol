@@ -41,14 +41,23 @@ private:
 // command still holds may outlive the gate.
 class HeavyQueue final : public tools::HeavyGate {
 public:
-    // `db`: a connection of its own. `slots`: how many heavy commands this machine runs at once.
-    HeavyQueue(store::Db db, std::string repo, int slots);
+    // `db`: a connection of its own. `slots`: how many heavy commands this machine runs at once;
+    // `small_slots`: how many single-file test runs, in a pool of their own.
+    HeavyQueue(store::Db db, std::string repo, int slots, int small_slots);
 
     [[nodiscard]] boost::asio::awaitable<
         std::expected<std::unique_ptr<tools::HeavyLease>, std::string>>
     acquire(std::string label) override;
+    [[nodiscard]] boost::asio::awaitable<
+        std::expected<std::unique_ptr<tools::HeavyLease>, std::string>>
+    acquire_small(std::string label) override;
 
 private:
+    // A place in `pool`'s FIFO, then a slot once fewer than `slots` of that pool run.
+    [[nodiscard]] boost::asio::awaitable<
+        std::expected<std::unique_ptr<tools::HeavyLease>, std::string>>
+    wait_in(std::string_view pool, int slots, std::string label);
+
     struct Ledger {
         explicit Ledger(store::Db d) : db(std::move(d)) {}
 
@@ -61,6 +70,7 @@ private:
     std::shared_ptr<Ledger> ledger_;
     std::string repo_;
     int slots_;
+    int small_slots_;
 };
 
 // The commands a CLAUDE.md `## Commands` block calls the gate (`bin/check   # THE gate`): heavy

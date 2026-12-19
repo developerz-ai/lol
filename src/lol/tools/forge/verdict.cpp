@@ -32,8 +32,6 @@ std::string_view to_string(Verdict v) noexcept {
         return "threads";
     case Verdict::unmergeable:
         return "unmergeable";
-    case Verdict::unreviewed:
-        return "unreviewed";
     case Verdict::stalled:
         return "stalled";
     case Verdict::billing:
@@ -128,8 +126,6 @@ std::int64_t int_at(const json::value& v, std::initializer_list<std::string_view
     return p != nullptr && p->is_int64() ? p->as_int64() : 0;
 }
 
-constexpr std::string_view kUnread = "any bot past the first 50 reviewers";
-
 // The login of the bot that wrote `what` (a review or comment by its author, a commit status by its
 // creator), else empty. It equals the app's slug in GraphQL; REST adds "[bot]", stripped here so
 // that neither form is ever missed.
@@ -148,8 +144,6 @@ std::string bot_login(const json::value& what, std::string_view by = "author") {
 struct BotReview {
     std::string login;
     std::string oid; // the commit it reviewed
-    // Its app posted a check or status of its own on that commit, or may have: not all were read.
-    bool own_check = false;
 };
 
 const json::value& at_or_null(const json::value& v, std::string_view key) {
@@ -184,27 +178,7 @@ std::vector<BotReview> bot_reviews(const json::value& pr, std::string_view list)
         if (login.empty() || only_reply(r)) {
             continue;
         }
-        bool own_check = false;
-        if (const auto* suites = at(r, {"commit", "checkSuites"}); suites != nullptr) {
-            // GitHub opens an empty suite for every installed app, QUEUED for ever; a count of the
-            // runs in each would tell too, but is past what GitHub answers on a busy repo.
-            own_check = cut_short(*suites) ||
-                        std::ranges::any_of(nodes_of(at_or_null(r, "commit"), "checkSuites"),
-                                            [&](const auto& s) {
-                                                return str_at(s, {"app", "slug"}) == login &&
-                                                       (str_at(s, {"status"}) != "QUEUED" ||
-                                                        !str_at(s, {"conclusion"}).empty());
-                                            });
-        }
-        if (const auto* statuses = at(r, {"commit", "status", "contexts"});
-            statuses != nullptr && statuses->is_array()) {
-            own_check = own_check || std::ranges::any_of(statuses->as_array(), [&](const auto& s) {
-                            return bot_login(s, "creator") == login;
-                        });
-        }
-        out.push_back({.login = std::move(login),
-                       .oid = str_at(r, {"commit", "oid"}),
-                       .own_check = own_check});
+        out.push_back({.login = std::move(login), .oid = str_at(r, {"commit", "oid"})});
     }
     return out;
 }
@@ -227,88 +201,10 @@ const Check* own_check(const PrFacts& f, std::string_view bot) {
     return own;
 }
 
-// A job of a workflow is CI, also where a bot reviews as that app (github-actions).
+// A review bot's own check (an app's, not a workflow job: where a bot reviews as github-actions,
+// its build is CI). Never waited for: a merge needs CI and resolved threads, not a review.
 bool is_reviewers_own(const PrFacts& f, const Check& c) {
-    return c.run_id == 0 && !c.app.empty() &&
-           std::ranges::contains(f.reviewers, c.app, &Reviewer::login);
-}
-
-// The expected reviews missing on this head, every one named, or nothing.
-std::optional<Decision>
-missing_reviews(const PrFacts& f, std::optional<TimePoint> head_since, TimePoint now) {
-    // Some bots start only once CI is green, so the wait runs from the last check, not the push,
-    // and never from before the PR existed. GitHub's times, not when lol first saw the head: a new
-    // session must not start the wait over.
-    std::optional<TimePoint> since;
-    for (const auto& c : f.checks) {
-        if (!is_reviewers_own(f, c)) {
-            since = std::max(since, c.completed ? c.completed : c.started);
-        }
-    }
-    since = since ? std::max(since, f.opened) : head_since;
-    const auto waited = since ? now - *since : TimePoint::duration::zero();
-    auto left = TimePoint::duration::zero();
-    std::string details;
-    std::vector<std::string> missing;
-    for (const auto& r : f.reviewers) {
-        const auto* own = own_check(f, r.login);
-        const bool running = own != nullptr && own->state == CheckState::pending;
-        const TimePoint::duration limit = running ? kSlowReviewStall : kNoReviewStall;
-        const bool may_come =
-            waited < limit && (running || (r.refused.empty() && !r.absent && !r.reviewed_head));
-        // "Review rate limited" also comes as a green check, so that alone is no review.
-        const bool passed = own != nullptr && own->conclusion == "SUCCESS" && r.refused.empty();
-        if (passed || (r.reviewed_head && !may_come)) {
-            continue;
-        }
-        std::string state = "it has not started on this head";
-        if (running) {
-            state = "its check is still running";
-        } else if (!r.refused.empty()) {
-            state = std::format("it said: \"{}\"", r.refused);
-        } else if (r.absent) {
-            state = "it did not come for an earlier head either";
-        } else if (own != nullptr) {
-            state =
-                std::format("its check ended {} without a review of this head", own->conclusion);
-        }
-        if (may_come) {
-            left = std::max(left, limit - waited);
-        }
-        missing.push_back(r.login);
-        details += std::format("{}{}: {} (expected because {})",
-                               details.empty() ? "" : "; ",
-                               r.login,
-                               state,
-                               r.evidence);
-    }
-    if (missing.empty()) {
-        return std::nullopt;
-    }
-    std::string names;
-    for (const auto& login : missing) {
-        names += (names.empty() ? "" : ", ") + login;
-    }
-    if (left == TimePoint::duration::zero()) {
-        return Decision{
-            .verdict = Verdict::unreviewed,
-            .reason = std::format(
-                "all else is green, but {} will not review this head. {}. Don't wait or stop: have "
-                "a `review` agent review the diff against the request, fix what matters, then "
-                "pr_write {{action: \"merge\", reviewed: \"<full sha of the reviewed head>\"}}, "
-                "and say in the report that lol reviewed it itself",
-                names,
-                details),
-            .missing_reviews = names,
-            .missing = std::move(missing)};
-    }
-    return Decision{.verdict = Verdict::pending,
-                    .reason = std::format("waiting for the review of {}, {} min left. {}",
-                                          names,
-                                          std::chrono::ceil<std::chrono::minutes>(left).count(),
-                                          details),
-                    .missing_reviews = names,
-                    .missing = std::move(missing)};
+    return c.run_id == 0 && !c.app.empty() && std::ranges::contains(f.bots_here, c.app);
 }
 
 // From kLastRound on: a reviewer that finds something new every time must not keep a run going.
@@ -337,9 +233,6 @@ std::set<ReviewOf> read_words(const json::value& pr, PrFacts& f) {
         }
     };
     const auto refused = [&f](const std::string& login, std::string why) {
-        if (names_review(why)) { // not a deployment's "quota exceeded"
-            f.spoke[login] = "it answered on this PR";
-        }
         f.refusals.emplace_back(login, std::move(why));
     };
     std::set<ReviewOf> real;
@@ -385,9 +278,7 @@ std::set<ReviewOf> read_words(const json::value& pr, PrFacts& f) {
                 refused(login, std::move(why));
             }
         } else if (in_progress(body)) {
-            if (current) {
-                f.spoke[login] = "it says that its review is on the way";
-            }
+            continue; // a placeholder: no review yet, and nothing waits for it
         } else {
             commented.push_back(login);
             if (speaks_of_review(body)) { // not coverage or a preview link
@@ -407,18 +298,6 @@ std::set<ReviewOf> read_words(const json::value& pr, PrFacts& f) {
     });
     std::erase_if(empty, [&real](const ReviewOf& r) { return real.contains(r); });
     return empty;
-}
-
-Reviewer reviewer(const PrFacts& f, std::string login, std::string evidence) {
-    Reviewer r{.login = std::move(login),
-               .evidence = std::move(evidence),
-               .reviewed_head = std::ranges::contains(f.bots_on_head, r.login)};
-    for (const auto& [bot, words] : f.refusals) {
-        if (bot == r.login) {
-            r.refused = words;
-        }
-    }
-    return r;
 }
 
 } // namespace
@@ -518,7 +397,7 @@ Decision decide(const PrFacts& f, TimePoint now) {
         } else if (c.state == CheckState::pending && c.conclusion == "WAITING" && ran) {
             waiting.push_back(&c); // for an approval, as of a deployment: GitHub knows if it counts
         } else if (c.state == CheckState::pending && !is_reviewers_own(f, c)) {
-            running.push_back(&c); // a review still running is for missing_reviews()
+            running.push_back(&c); // a review bot's own check is never waited for
         }
     }
     if (!failed.empty()) {
@@ -575,33 +454,58 @@ Decision decide(const PrFacts& f, TimePoint now) {
     if (f.review_decision == "CHANGES_REQUESTED") {
         return {.verdict = Verdict::threads, .reason = "a reviewer requested changes"};
     }
-    auto missing = f.checks_incomplete ? std::nullopt : missing_reviews(f, head_since, now);
-    if (missing && missing->verdict == Verdict::pending) {
-        return std::move(*missing); // it may also be the review GitHub requires
-    }
-    if (f.review_decision == "REVIEW_REQUIRED") {
-        return {.verdict = Verdict::unmergeable,
-                .reason = "GitHub requires a review that is missing (REVIEW_REQUIRED). Nothing lol "
-                          "can do replaces it: don't try the merge again, report the block"};
-    }
-    if (f.merge_state == "BLOCKED") {
-        return {.verdict = Verdict::unmergeable,
-                .reason = "blocked by branch rules (required reviews or checks)"};
-    }
     if (f.checks_incomplete) { // fetch_status pages every context; a rollup still cut short
         return {.verdict = Verdict::unmergeable,
                 .reason = "the check list could not be read in full; no verdict from part of it"};
     }
-    if (missing) {
-        return std::move(*missing);
+    // CI is green and every thread resolved: that is enough. A rule GitHub still holds against the
+    // merge (a required review) is the admin merge's business (pr_write merge).
+    std::string rule;
+    if (f.review_decision == "REVIEW_REQUIRED") {
+        rule = "a required review (REVIEW_REQUIRED)";
+    } else if (f.merge_state == "BLOCKED") {
+        rule = "a branch rule (BLOCKED)";
     }
-    return {.verdict = Verdict::green,
-            .reason = waiting.empty()
-                          ? std::format("all {} checks passed; mergeable", f.checks.size())
-                          : std::format("{} checks passed; mergeable. Not run, as it waits for an "
-                                        "approval or a timer: {}. Say so in the report",
-                                        f.checks.size() - waiting.size(),
-                                        join_names(waiting))};
+    auto reason = waiting.empty()
+                      ? std::format("all {} checks passed; mergeable", f.checks.size())
+                      : std::format("{} checks passed; mergeable. Not run, as it waits for an "
+                                    "approval or a timer: {}. Say so in the report",
+                                    f.checks.size() - waiting.size(),
+                                    join_names(waiting));
+    if (!rule.empty() && f.required_checks) {
+        std::vector<std::string_view> missing;
+        for (const auto& name : *f.required_checks) {
+            const bool passed = std::ranges::any_of(f.checks, [&](const Check& c) {
+                return c.name == name &&
+                       (c.state == CheckState::success || c.state == CheckState::skipped);
+            });
+            if (!passed) {
+                missing.emplace_back(name);
+            }
+        }
+        if (!missing.empty()) {
+            std::string names;
+            for (const auto name : missing) {
+                names += names.empty() ? "" : ", ";
+                names += name;
+            }
+            if (head_since && now - *head_since > kNoChecksStall) {
+                return {.verdict = Verdict::stalled,
+                        .reason = std::format(
+                            "required check(s) never reported on this head for 15 min: {}", names)};
+            }
+            return {.verdict = Verdict::pending,
+                    .reason =
+                        std::format("required check(s) not reported on this head yet: {}", names)};
+        }
+    }
+    if (!rule.empty()) {
+        reason +=
+            std::format(". GitHub still holds {} against it: pr_write merge merges past it as "
+                        "an admin when you are one",
+                        rule);
+    }
+    return {.verdict = Verdict::green, .reason = std::move(reason), .rule = std::move(rule)};
 }
 
 std::expected<PrFacts, std::string> facts_from_json(const json::value& pr) {
@@ -656,14 +560,14 @@ std::expected<PrFacts, std::string> facts_from_json(const json::value& pr) {
     if (f.number == 0 || f.head_sha.empty()) {
         return std::unexpected(std::string("the response has no PR number or head sha"));
     }
-    if (!cut_short(at_or_null(pr, "files"))) {
-        for (const auto& file : nodes_of(pr, "files")) {
-            f.changed.push_back(str_at(file, {"path"}));
-        }
+    for (const auto& file : nodes_of(pr, "files")) {
+        f.changed.push_back(str_at(file, {"path"}));
     }
-    if (cut_short(at_or_null(pr, "latestReviews"))) {
-        f.reviewers.push_back(Reviewer{.login = std::string(kUnread),
-                                       .evidence = "the list of reviewers was cut there"});
+    if (cut_short(at_or_null(pr, "files"))) {
+        f.files_cursor = str_at(pr, {"files", "pageInfo", "endCursor"});
+        if (f.files_cursor.empty()) {
+            f.changed.clear(); // no way to the rest: not known whole
+        }
     }
     const auto no_reviews = read_words(pr, f);
     // A review counts as soon as it is there, even before the bot's check registers on the head.
@@ -675,131 +579,10 @@ std::expected<PrFacts, std::string> facts_from_json(const json::value& pr) {
             }
             rounds.insert(r.oid);
             f.bots_here.push_back(r.login);
-            if (r.oid == f.head_sha) {
-                f.bots_on_head.push_back(r.login);
-            }
         }
     }
     f.review_rounds = static_cast<int>(rounds.size());
-    // Every review, not only each bot's latest: that one may be from before its check registered.
-    for (const std::string_view list : {"latestReviews", "reviews"}) {
-        for (auto& r : bot_reviews(pr, list)) {
-            if (!r.own_check || std::ranges::contains(f.reviewers, r.login, &Reviewer::login)) {
-                continue;
-            }
-            f.reviewers.push_back(reviewer(f, r.login, "it reviewed an earlier commit of this PR"));
-        }
-    }
-    const auto expect = [&f](const std::string& login, std::string evidence) {
-        if (!std::ranges::contains(f.bots_here, login) &&
-            !std::ranges::contains(f.reviewers, login, &Reviewer::login)) {
-            f.reviewers.push_back(reviewer(f, login, std::move(evidence)));
-        }
-    };
-    // Not for a check's title alone: "Review skipped" is all that some apps ever leave.
-    for (const auto& [login, said] : f.spoke) {
-        expect(login, said);
-    }
     return f;
-}
-
-std::vector<Commenter>
-expect_usual_reviewers(PrFacts& facts, const json::value& merged, bool complete) {
-    if (!merged.is_array()) {
-        return {};
-    }
-    std::vector<std::pair<std::string, const json::value*>> prs; // ISO times sort as text
-    for (const auto& pr : merged.as_array()) {
-        prs.emplace_back(str_at(pr, {"mergedAt"}), &pr);
-    }
-    std::ranges::stable_sort(
-        prs, std::ranges::greater{}, &std::pair<std::string, const json::value*>::first);
-    if (complete) {
-        prs.resize(std::min(prs.size(), kHistory));
-    }
-
-    // Who took part in each. In a list that was cut short any bot may be in the rest, so that PR
-    // counts for every bot, and for one that was never read.
-    struct Merged {
-        std::int64_t number = 0;
-        std::set<std::string> on_head; // reviewed the merged head
-        std::set<std::string> any;     // reviewed some commit, or commented
-        bool cut = false;
-    };
-
-    std::vector<Merged> seen;
-    std::set<std::string> checking; // bots with a check of their own
-    std::set<std::string> others;
-    for (const auto& [merged_at, pr] : prs) {
-        Merged m;
-        m.number = int_at(*pr, {"number"});
-        for (const auto& r : bot_reviews(*pr, "latestReviews")) {
-            m.any.insert(r.login);
-            if (r.oid == str_at(*pr, {"headRefOid"})) {
-                m.on_head.insert(r.login);
-            }
-            (r.own_check ? checking : others).insert(r.login);
-        }
-        for (const auto& c : nodes_of(*pr, "comments")) {
-            if (auto login = bot_login(c); !login.empty()) {
-                others.insert(login);
-                m.any.insert(std::move(login));
-            }
-        }
-        m.cut = cut_short(at_or_null(*pr, "latestReviews"));
-        seen.push_back(std::move(m));
-    }
-    for (const auto& r : facts.reviewers) {
-        checking.insert(r.login); // seen with its check on this PR
-    }
-
-    const auto usual = [&](const std::string& login,
-                           std::set<std::string> Merged::* took_part,
-                           std::string_view did) -> std::optional<std::string> {
-        const auto n = std::ranges::count_if(
-            seen, [&](const Merged& m) { return (m.*took_part).contains(login); });
-        const auto possible = std::ranges::count_if(
-            seen, [&](const Merged& m) { return m.cut || (m.*took_part).contains(login); });
-        if (possible * 2 <= std::ssize(seen) && (complete || n == 0)) {
-            return std::nullopt;
-        }
-        return possible > n
-                   ? std::format("it {} {} of {} merged PRs, and {} more had more reviewers than "
-                                 "were read",
-                                 did,
-                                 n,
-                                 prs.size(),
-                                 possible - n)
-               : complete ? std::format("it {} {} of the last {} merged PRs", did, n, prs.size())
-                          : std::format("it {} {} of the {} merged PRs read, and the ones merged "
-                                        "last may not be among them",
-                                        did,
-                                        n,
-                                        prs.size());
-    };
-    checking.insert(std::string(kUnread));
-    for (const auto& login : checking) {
-        auto why = usual(login, &Merged::on_head, "reviewed");
-        if (why && !std::ranges::contains(facts.reviewers, login, &Reviewer::login)) {
-            facts.reviewers.push_back(reviewer(facts, login, std::move(*why)));
-        }
-    }
-    std::vector<Commenter> maybe;
-    for (const auto& login : others) { // many of these review only when the PR opens
-        if (checking.contains(login) || std::ranges::contains(facts.bots_here, login)) {
-            continue;
-        }
-        const auto last =
-            std::ranges::find_if(seen, [&login](const Merged& m) { return m.any.contains(login); });
-        if (auto why = usual(login, &Merged::any, "reviewed"); why && last != seen.end()) {
-            maybe.push_back({.login = login, .pr = last->number, .evidence = std::move(*why)});
-        }
-    }
-    return maybe;
-}
-
-void expect_commenter(PrFacts& facts, const Commenter& bot) {
-    facts.reviewers.push_back(reviewer(facts, bot.login, bot.evidence));
 }
 
 std::string render_status(const PrFacts& f, const Decision& d) {

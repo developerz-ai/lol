@@ -39,13 +39,15 @@ A `/feature` run on a real repo goes from prompt to merged PR **without a single
 GUI, IDE plugin, cloud service, telemetry, plugin marketplace, a hooks system (pre/post-tool scripts), git hooks, per-tool permissions, prompt-injection filters, "plan mode" toggles, a settings UI. Extension = skills, repo commands, MCP. Quality = `bin/check` + CI.
 
 ## Limits
-`As of 2026-12-16`, v0.1. Linux only.
+`As of 2026-12-18`, v1.0.0 in progress. What v1 knowingly ships with: each item is a choice with its reason, or carries a number. Linux only (x86_64, aarch64; [decision 005](../decisions/005-linux-first.md)).
 
-Planned, not built:
-- Naming or removing merged worktrees ([07](07-storage.md)).
-- Failover to another provider, fuel pools and provider credit ([02](02-providers-and-profiles.md)).
-- `[search]` backends other than `url` and `brave` ([15 § 3a](15-contracts.md)).
-- MCP servers from other agents' configs ([08](08-prompts-and-skills.md)) and `/mcp add`.
+Not built, by choice for v1:
+- Fuel pools and provider credit ([02](02-providers-and-profiles.md)): failover covers a provider that is down; pooled accounts wait for a plan of their own.
+- `[search]` backends other than `url` and `brave` ([15 § 3a](15-contracts.md)): the others are written and tested, but no config key selects them yet.
+- MCP servers from other agents' configs ([08](08-prompts-and-skills.md)) and `/mcp add`: servers come from `.mcp.json`, `~/.lol/mcp.json` and Claude Code's config; `/mcp` lists them.
+- The M7 comparison with Claude Code, and the paid A/B runs of the reasoning default and the PR-program prompts: planned (plan 2026/12/18/101). The harness and its dry runs are built; the paid runs wait for the owner's budget.
+- The `v1.0.0` tag and its release: planned (plan 2026/12/18/101).
+- Reasoning is requested by default for models the catalog marks as able to reason (medium, high for judge, plan and review), before the A/B above has shown it costs at most 1.3×.
 
 Known gaps:
 - Auto staff ([04](04-commands.md)) is off unless `LOL_AUTO_STAFF=1`: in the one comparison so far it cost more and took longer than main alone.
@@ -54,6 +56,13 @@ Known gaps:
 - A provider that answers one certain request with a 5xx every time looks like one that is down, so the run waits; the line that says it waits names the status (on screen, on stderr, in the `wait` event).
 - A provider that is down makes a run wait without end, `lol -p` too (it says so on stderr and with a `wait` event in `--json`): wrap it in `timeout` when a script needs a bound. A provider that has not answered once in this process (a new run, no cached model list) is not waited for: after the quick tries the run ends with an error that names the host ([15 § 2](15-contracts.md)).
 - Out of credit (402) without a reset time ends the run; `lol -c` goes on after the top-up.
+- PR conversation comments (outside review threads) carry no resolved state on GitHub, so the merge gate cannot prove they were answered: `pr` lists them and the land skill answers them.
+- `pr_write reply` re-reads every thread for each batch of replies; past ~100 threads that is wasted reads (capped at 50 pages). Fetching only the named threads is not built.
+- Fallback models are looked up when the model is chosen, not when the router first needs them: an unreachable fallback's catalog probe can delay a run's first request, bounded by the probe timeout.
+- A child branch stacked on an earlier head of its parent is left as it is, not restacked, when the parent gains commits before it lands; nothing is lost, the child's PR shows the older base.
+- A primary skipped because an earlier turn found it out of quota shows no failover notice; the run goes on with the fallback.
+- Trashed worktrees are deleted only when a scan of every process, of any user, finds none holding them; a process whose `/proc` entries can't be read (another user's, gpg-agent, sshd, a browser sandbox) makes the scan inconclusive, so on a typical machine the trash is not emptied automatically. Nothing is lost. To reclaim the disk, look at each trashed worktree first: `git -C <it> status --ignored --untracked-files=all` lists the files git does not hold, and `git -C <it> log --oneline HEAD --not --branches --remotes` lists commits only that worktree's HEAD reaches (a detached HEAD's work); keep what you want (`git branch rescue-<name> <sha>`, copy the files) before you delete that worktree, never `.trash/` wholesale.
+- A plan's `status.yml` edited by a shell or an editor in the instant between lol's check and its rename loses that edit; lol's own tools lock it. Closing it needs an exchange-and-verify rename, more than a file each round rewrites is worth.
 - Once a reply was cut off, the shown cost stays blank for the run; `--max-cost` counts the most the cut reply can have cost. Six cuts in a row end the run.
 - `--json`: the `usage` events add up to less than the run cost ([15 § 6](15-contracts.md)).
 - `/clear` and `/resume` end the background commands and subagents of the session you leave.
@@ -67,4 +76,6 @@ Known gaps:
 - The report can miss or misname a check or a PR when a shell line hides it: `make test | tail`, `make test || true`, `gh pr merge` without a number, `NOTE="gh pr merge 7" true`. It can also miss a coverage floor the run lowered when you had already changed it without committing.
 - A loosely written `model:` in a `.claude/agents` file falls back to the default model.
 - The ETA is a rough estimate.
-- First token is over the 10 ms budget of [12](12-architecture.md): measured on v0.1.0 itself on a busy 8-core box (load 3 to 7), the median from launch to the first text event, against a local provider that answers at once and with model lists cached, was 36 to 81 ms with no programs on PATH and 71 to 106 ms with git.
+- First token (`first_token_ms`) is over the 10 ms budget of [12](12-architecture.md): 34.9 ms in `bench/baseline.json` (median, no program on PATH, a busy 8-core box). lol's own part is the process and its threads, opening `lol.db` and writing the session row (two fsyncs) and TLS, with no single large wait; the connection pre-warm hides TLS in the REPL.
+- Binary size: the budget is 17 MiB, graded on the static musl binary that ships (`ci/build-musl.sh` fails above it). It was 15 MiB until v1: the musl binary is 16.08 MiB (2026-12-18), the cost of failover, the symbol index, mmap paging, multi-file edit, worktree workers and forge paging. The glibc dev build is reported, not graded.
+- CI speed: a PR's long pole ≤ 7 min and main's verdict ≤ 10 min, warm: planned (plan 2026/12/18/101), measured over 10 runs after this plan merges.

@@ -1,16 +1,23 @@
 #include "lol/store/heavy.hpp"
+#include "lol/store/kv.hpp"
 #include "lol/store/maintenance.hpp"
 #include "lol/store/session_lock.hpp"
 #include "lol/store/sessions.hpp"
 
 #include "support/store_fakes.hpp"
+#include <sqlite3.h>
 #include <unistd.h>
 
 #include <SQLiteCpp/Database.h>
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <format>
+#include <stop_token>
+#include <string_view>
+#include <thread>
 
 using namespace lol::store;
 using lol::store::test::FakeClock;
@@ -241,4 +248,198 @@ TEST_CASE("maintenance: scratch never follows a tmp/ symlink out of the repo", "
 
     CHECK(f.maintenance.scratch().value() == "removed 0 scratch files");
     CHECK(fs::exists(outside / "lol" / "old.txt"));
+}
+
+TEST_CASE("maintenance: a spill a live session names outlives the 7-day sweep", "[store]") {
+    Fixture f;
+    const auto repo = make_repo(f.dir.path() / "repo");
+    const fs::path out = repo / "tmp" / "lol" / "out";
+    const auto live = f.session_in(repo);
+    const auto child =
+        sessions::create(f.db,
+                         {.parent_id = live, .cwd = repo.string(), .repo_root = repo.string()},
+                         f.clock.at())
+            .value()
+            .id;
+    const auto ended = f.session_in(repo);
+    const auto named = [&](const fs::path& p) {
+        return std::format(R"({{"role":"tool","content":"[saved to {}]"}})", p.string());
+    };
+    REQUIRE(messages::append(
+        f.db, live, {.role = "tool", .content_json = named(out / "main-1.txt")}, f.clock.at()));
+    REQUIRE(messages::append(
+        f.db, child, {.role = "tool", .content_json = named(out / "w-2.txt")}, f.clock.at()));
+    REQUIRE(messages::append(
+        f.db, ended, {.role = "tool", .content_json = named(out / "old-3.txt")}, f.clock.at()));
+    for (const auto* name : {"main-1.txt", "w-2.txt", "old-3.txt", "main-1.txt.bak"}) {
+        write_file(out / name, "x");
+        set_mtime(out / name, f.clock.at() - std::chrono::days(9));
+    }
+    const auto window = SessionLock::acquire(f.paths.locks(), live).value();
+
+    CHECK(f.maintenance.scratch().value() == "removed 2 scratch files");
+    CHECK(fs::exists(out / "main-1.txt"));
+    CHECK(fs::exists(out / "w-2.txt"));         // its subagent's
+    CHECK_FALSE(fs::exists(out / "old-3.txt")); // no lol holds that session
+    CHECK_FALSE(fs::exists(out / "main-1.txt.bak"));
+}
+
+TEST_CASE("maintenance: a checkout whose path has a space keeps its named spills", "[store]") {
+    Fixture f;
+    const auto repo = make_repo(f.dir.path() / "my repo");
+    const fs::path out = repo / "tmp" / "lol" / "out";
+    const auto live = f.session_in(repo);
+    REQUIRE(messages::append(
+        f.db,
+        live,
+        {.role = "tool",
+         .content_json = std::format(R"({{"role":"tool","content":"[saved to {}]"}})",
+                                     (out / "main-1.txt").string())},
+        f.clock.at()));
+    for (const auto* name : {"main-1.txt", "other.txt"}) {
+        write_file(out / name, "x");
+        set_mtime(out / name, f.clock.at() - std::chrono::days(9));
+    }
+    const auto window = SessionLock::acquire(f.paths.locks(), live).value();
+    CHECK(f.maintenance.scratch().value() == "removed 1 scratch files");
+    CHECK(fs::exists(out / "main-1.txt"));
+    CHECK_FALSE(fs::exists(out / "other.txt"));
+}
+
+TEST_CASE("maintenance: a stop as the VACUUM starts keeps it from running", "[store][slow]") {
+    Fixture f;
+    REQUIRE(f.db.exec("CREATE TABLE junk (b BLOB)"));
+    REQUIRE(
+        f.db.exec("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2000)"
+                  " INSERT INTO junk SELECT randomblob(4096) FROM n"));
+    REQUIRE(f.db.exec("DROP TABLE junk"));
+    std::stop_source stop;
+    sqlite3_trace_v2(
+        f.db.raw().getHandle(),
+        SQLITE_TRACE_STMT,
+        [](unsigned, void* context, void* statement, void*) -> int {
+            const char* sql = sqlite3_sql(static_cast<sqlite3_stmt*>(statement));
+            if (sql != nullptr && std::string_view{sql} == "VACUUM") {
+                static_cast<std::stop_source*>(context)->request_stop();
+            }
+            return 0;
+        },
+        &stop);
+    const auto report = f.maintenance.run(stop.get_token());
+    sqlite3_trace_v2(f.db.raw().getHandle(), 0, nullptr, nullptr);
+    REQUIRE_FALSE(report.empty());
+    const auto& last = report.back();
+    CHECK(last.job == "database");
+    const auto code = last.error.transform([](const Error& e) { return e.code; });
+    CHECK(code == std::optional{Code::interrupted});
+    CHECK(f.db.raw().execAndGet("PRAGMA freelist_count").getInt64() > 1000); // not vacuumed
+}
+
+TEST_CASE("maintenance: retention keeps an unfinished judged run of the last 14 days", "[store]") {
+    Fixture f;
+    const auto repo = make_repo(f.dir.path() / "repo");
+    const auto run = f.session_in(repo);
+    REQUIRE(sessions::set_run(f.db, run, R"({"run":{"goal":"g","judged":true}})"));
+    for (int i = 0; i < 5; ++i) {
+        f.clock.advance(std::chrono::seconds(1));
+        (void)f.session_in(repo);
+    }
+    REQUIRE(f.maintenance.sessions());
+    CHECK(sessions::get(f.db, run));
+    // Untouched for 15 days, it is one unfinished run among others again: four newer ones (that
+    // no judge holds) push it out.
+    f.clock.advance(std::chrono::days(15));
+    for (int i = 0; i < 4; ++i) {
+        f.clock.advance(std::chrono::seconds(1));
+        const auto newer = f.session_in(repo);
+        REQUIRE(sessions::set_run(f.db, newer, R"({"run":{"goal":"chat","judged":false}})"));
+    }
+    REQUIRE(f.maintenance.sessions());
+    CHECK(sessions::get(f.db, run).error().code == Code::not_found);
+}
+
+TEST_CASE("maintenance: unclaim gives back only the day's run this object won", "[store]") {
+    Fixture f;
+    CHECK_FALSE(f.maintenance.unclaim().value()); // nothing claimed
+    REQUIRE(f.maintenance.claim().value());
+    Maintenance other(f.db, f.paths, f.clock.now());
+    CHECK_FALSE(other.claim().value());
+    CHECK_FALSE(other.unclaim().value()); // it never won
+    CHECK(f.maintenance.unclaim().value());
+    CHECK(other.claim().value()); // the next start runs it
+    CHECK_FALSE(f.maintenance.unclaim().value());
+
+    // A stamp moved by another process since is left alone.
+    f.clock.advance(std::chrono::hours(25));
+    REQUIRE(f.maintenance.claim().value());
+    REQUIRE(kv::set(f.db, "maintenance_at", "123"));
+    CHECK_FALSE(f.maintenance.unclaim().value());
+    CHECK(kv::get(f.db, "maintenance_at").value() == "123");
+}
+
+TEST_CASE("maintenance: a stop before a job ends the run there", "[store]") {
+    Fixture f;
+    std::stop_source stop;
+    stop.request_stop();
+    CHECK(f.maintenance.run(stop.get_token()).empty());
+}
+
+TEST_CASE("maintenance: a stop interrupts a running VACUUM at once, and lol.db is whole",
+          "[store][slow]") {
+    Fixture f;
+    // ~48 MiB kept and as much freed: a VACUUM that rewrites 48 MiB takes far longer than the
+    // stop below waits.
+    REQUIRE(f.db.exec("CREATE TABLE kept (b BLOB); CREATE TABLE junk (b BLOB)"));
+    for (const auto* table : {"kept", "junk"}) {
+        REQUIRE(f.db.exec(std::format(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 12000)"
+            " INSERT INTO {} SELECT randomblob(4096) FROM n",
+            table)));
+    }
+    REQUIRE(f.db.exec("DROP TABLE junk"));
+
+    std::stop_source stop;
+    std::atomic<std::chrono::steady_clock::time_point::rep> asked{0};
+    std::jthread stopper;
+
+    // The trace hook sees the VACUUM start; a thread asks to stop 20 ms into it.
+    struct Hook {
+        std::stop_source* stop;
+        std::atomic<std::chrono::steady_clock::time_point::rep>* asked;
+        std::jthread* stopper;
+    } hook{&stop, &asked, &stopper};
+
+    sqlite3_trace_v2(
+        f.db.raw().getHandle(),
+        SQLITE_TRACE_STMT,
+        [](unsigned, void* context, void* statement, void*) -> int {
+            auto* h = static_cast<Hook*>(context);
+            const char* sql = sqlite3_sql(static_cast<sqlite3_stmt*>(statement));
+            if (sql != nullptr && std::string_view{sql} == "VACUUM" && !h->stopper->joinable()) {
+                *h->stopper = std::jthread([h] {
+                    std::this_thread::sleep_for(std::chrono::milliseconds{20});
+                    h->asked->store(std::chrono::steady_clock::now().time_since_epoch().count());
+                    h->stop->request_stop();
+                });
+            }
+            return 0;
+        },
+        &hook);
+    const auto report = f.maintenance.run(stop.get_token());
+    const auto returned = std::chrono::steady_clock::now();
+    stopper.join();
+    sqlite3_trace_v2(f.db.raw().getHandle(), 0, nullptr, nullptr);
+
+    REQUIRE(asked.load() != 0);
+    const auto took = returned - std::chrono::steady_clock::time_point{
+                                     std::chrono::steady_clock::duration{asked.load()}};
+    CHECK(took < std::chrono::seconds{1}); // generous: a shared box, sanitizers
+    REQUIRE_FALSE(report.empty());
+    const auto& last = report.back();
+    CHECK(last.job == "database");
+    const auto* error = last.error ? &*last.error : nullptr;
+    REQUIRE(error != nullptr);
+    CHECK(error->code == Code::interrupted);
+    CHECK(f.db.raw().execAndGet("PRAGMA integrity_check").getString() == "ok");
+    CHECK(f.db.raw().execAndGet("SELECT COUNT(*) FROM kept").getInt() == 12000);
 }

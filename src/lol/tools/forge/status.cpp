@@ -34,30 +34,16 @@ constexpr std::string_view kContextFields = R"(
       }
       ... on StatusContext { context state createdAt description creator { __typename login } })";
 
-// The latest review of each reviewer, with the apps that ran checks on the commit it reviewed
-// (every workflow run is a suite of its own, so a commit easily has dozens).
+// The latest review of each reviewer: which bots took part, and how many heads they reviewed.
 constexpr std::string_view kReviewsFragment = R"(
 fragment reviews on PullRequest {
-  latestReviews(first: 50) { pageInfo { hasNextPage } nodes { ...reviewed } }
+  latestReviews(first: 50) { nodes { ...reviewed } }
 }
 fragment reviewed on PullRequestReview {
   author { __typename login }
   comments(first: 1) { nodes { replyTo { id } } }
-  commit { oid status { contexts { creator { __typename login } } } checkSuites(first: 100) {
-    pageInfo { hasNextPage } nodes { app { slug } status conclusion }
-  } }
+  commit { oid }
 })";
-
-// The repo's recent merged PRs: which review bot usually takes part (verdict.hpp, Reviewer).
-// GitHub cannot order by merge time, but a merge is an update, so the pages go by last update until
-// no unseen PR can have merged later (recent_merged).
-constexpr std::string_view kRecentMerged =
-    "recent: pullRequests(states: MERGED, first: 10, after: $cursor, orderBy: {field: UPDATED_AT, "
-    "direction: DESC}) { pageInfo { hasNextPage endCursor } nodes { number mergedAt updatedAt "
-    "headRefOid comments(first: 30) { nodes { author { __typename login } } } ...reviews } }";
-
-// Past this many pages (a bulk edit touched every old PR) the history counts as incomplete.
-constexpr int kMaxRecentPages = 5;
 
 constexpr int kMaxContextPages = 20; // 2000 checks: past this a server is minting cursors forever
 
@@ -66,7 +52,7 @@ std::string status_fragment() {
 fragment pr on PullRequest {{
   number url state createdAt headRefOid baseRefName isMergeQueueEnabled mergeable mergeStateStatus reviewDecision isDraft ...reviews
   reviews(last: 50) {{ nodes {{ ...reviewed }} }}
-  files(first: 100) {{ pageInfo {{ hasNextPage }} nodes {{ path }} }}
+  files(first: 100) {{ pageInfo {{ hasNextPage endCursor }} nodes {{ path }} }}
   said: reviews(last: 50) {{ nodes {{
     author {{ __typename login }} viewerDidAuthor body commit {{ oid }}
     comments(first: 1) {{ nodes {{ replyTo {{ id }} }} }}
@@ -143,6 +129,55 @@ page_contexts(GhRunner& gh, PrFacts& facts, const std::filesystem::path& cwd) {
     co_return std::expected<void, std::string>{};
 }
 
+// GitHub lists at most 3000 files of a PR: 30 pages.
+constexpr int kMaxFilePages = 30;
+
+constexpr std::string_view kFilesQuery =
+    "query($owner: String!, $name: String!, $number: Int!, $cursor: String) { repository(owner: "
+    "$owner, name: $name) { pullRequest(number: $number) { files(first: 100, after: $cursor) { "
+    "pageInfo { hasNextPage endCursor } nodes { path } } } } }";
+
+// The changed files past the first 100, so a big PR's failures can still be told apart from the
+// change. A list that does not page to its end is left empty (not known whole): nothing is
+// excused then, and the status still has its verdict.
+asio::awaitable<void> page_files(GhRunner& gh, PrFacts& facts, const std::filesystem::path& cwd) {
+    std::set<std::string> cursors;
+    bool whole = false;
+    for (int page = 0; page < kMaxFilePages && cursors.insert(facts.files_cursor).second; ++page) {
+        std::vector<std::string> argv{"api",
+                                      "graphql",
+                                      "-F",
+                                      "owner={owner}",
+                                      "-F",
+                                      "name={repo}",
+                                      "-F",
+                                      std::format("number={}", facts.number),
+                                      "-f",
+                                      "cursor=" + facts.files_cursor,
+                                      "-f",
+                                      "query=" + std::string(kFilesQuery)};
+        auto v = co_await run_json(gh, std::move(argv), cwd);
+        const auto* files = v ? at(*v, {"data", "repository", "pullRequest", "files"}) : nullptr;
+        const auto* nodes = files != nullptr ? at(*files, {"nodes"}) : nullptr;
+        const auto* more = files != nullptr ? at(*files, {"pageInfo", "hasNextPage"}) : nullptr;
+        if (nodes == nullptr || !nodes->is_array() || more == nullptr || !more->is_bool()) {
+            break;
+        }
+        for (const auto& n : nodes->as_array()) {
+            facts.changed.push_back(str_at(n, {"path"}));
+        }
+        if (!more->as_bool()) {
+            whole = true;
+            break;
+        }
+        facts.files_cursor = str_at(*files, {"pageInfo", "endCursor"});
+    }
+    if (!whole) {
+        facts.changed.clear();
+    }
+    facts.files_cursor.clear();
+}
+
 // A partial answer (GraphQL errors beside data, or a list GitHub nulled) never becomes a verdict: a
 // missing thread list would read as "no open threads".
 std::expected<void, std::string> refuse_partial(const json::value& response) {
@@ -155,136 +190,50 @@ std::expected<void, std::string> refuse_partial(const json::value& response) {
     return {};
 }
 
-// True when the kHistory PRs merged last are surely among `prs` (by last update, newest first): an
-// unseen one was updated, so merged, no later than the last one here.
-bool holds_last_merged(const json::array& prs) {
-    std::vector<std::string> merged; // ISO times sort as text
-    merged.reserve(prs.size());
-    for (const auto& pr : prs) {
-        merged.push_back(str_at(pr, {"mergedAt"}));
+// Every check name `base` requires: its rulesets' required status checks and its classic branch
+// protection's. Read before a blocked green head is called green: a required check that never
+// registered is in neither the rollup nor GitHub's mergeability words.
+asio::awaitable<std::expected<std::vector<std::string>, std::string>>
+required_checks(GhRunner& gh, const std::string& base, const std::filesystem::path& cwd) {
+    std::vector<std::string> names;
+    std::vector<std::string> rules_args{
+        "api", std::format("repos/{{owner}}/{{repo}}/rules/branches/{}", url_segment(base))};
+    auto rules = co_await run_json(gh, std::move(rules_args), cwd);
+    if (!rules) {
+        co_return std::unexpected(std::format("rules of {}: {}", base, rules.error()));
     }
-    std::ranges::sort(merged, std::ranges::greater{});
-    return merged.size() >= kHistory && merged[kHistory - 1] >= str_at(prs.back(), {"updatedAt"});
-}
-
-// The merged PRs to judge the repo's review habits by.
-struct History {
-    json::value prs;
-    bool complete = false; // the kHistory PRs merged last are surely among them
-};
-
-// `first` is the page the status query read.
-asio::awaitable<std::expected<History, std::string>>
-recent_merged(GhRunner& gh, json::value first, const std::filesystem::path& cwd) {
-    json::array prs;
-    auto recent = std::move(first);
-    for (int page = 1;; ++page) {
-        const auto* nodes = at(recent, {"nodes"});
-        if (nodes == nullptr || !nodes->is_array()) {
-            co_return std::unexpected(std::string("the response has no list of merged PRs"));
-        }
-        prs.insert(prs.end(), nodes->as_array().begin(), nodes->as_array().end());
-        const auto* more = at(recent, {"pageInfo", "hasNextPage"});
-        const bool complete =
-            more == nullptr || !more->is_bool() || !more->as_bool() || holds_last_merged(prs);
-        if (complete || page == kMaxRecentPages) {
-            co_return History{.prs = std::move(prs), .complete = complete};
-        }
-        std::vector<std::string> argv{
-            "api",
-            "graphql",
-            "-F",
-            "owner={owner}",
-            "-F",
-            "name={repo}",
-            "-f",
-            "cursor=" + str_at(recent, {"pageInfo", "endCursor"}),
-            "-f",
-            std::format("query=query($owner: String!, $name: String!, $cursor: String) {{ "
-                        "repository(owner: $owner, name: $name) {{ {} }} }}{}",
-                        kRecentMerged,
-                        kReviewsFragment)};
-        auto v = co_await run_json(gh, std::move(argv), cwd);
-        if (!v) {
-            co_return std::unexpected(v.error());
-        }
-        if (auto whole = refuse_partial(*v); !whole) {
-            co_return std::unexpected(whole.error());
-        }
-        const auto* next = at(*v, {"data", "repository", "recent"});
-        recent = next != nullptr ? *next : json::value();
-    }
-}
-
-constexpr std::string_view kWordsQuery =
-    "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: "
-    "$name) { pullRequest(number: $number) { comments(first: 30) { nodes { author { __typename "
-    "login } body } } reviews(last: 30) { nodes { author { __typename login } body comments(first: "
-    "1) { nodes { replyTo { id } } } } } } } }";
-
-// Did `bot` review this PR? In a comment it must say so. A review has findings on lines, or more to
-// say than the line or nothing of a bot that only approves.
-bool did_review(const json::value& pr, std::string_view bot) {
-    constexpr std::size_t kMoreThanALine = 200;
-    const auto by_bot = [&](std::string_view list, auto&& counts) {
-        const auto* nodes = at(pr, {list, "nodes"});
-        return nodes != nullptr && nodes->is_array() &&
-               std::ranges::any_of(nodes->as_array(), [&](const auto& n) {
-                   return str_at(n, {"author", "login"}).starts_with(bot) &&
-                          counts(n, str_at(n, {"body"}));
-               });
-    };
-    return by_bot("comments",
-                  [](const auto&, const std::string& body) { return speaks_of_review(body); }) ||
-           by_bot("reviews", [](const auto& review, const std::string& body) {
-               const auto* on_lines = at(review, {"comments", "nodes"});
-               return speaks_of_review(body) || visible_text(body).size() > kMoreThanALine ||
-                      (on_lines != nullptr && on_lines->is_array() &&
-                       !on_lines->as_array().empty() &&
-                       str_at(on_lines->as_array().front(), {"replyTo", "id"}).empty());
-           });
-}
-
-// Of the bots without a check that usually come and have not yet, the ones that reviewed the last
-// PR they were on. One call per such PR, so nearly always none.
-asio::awaitable<std::expected<void, std::string>>
-expect_commenters(GhRunner& gh,
-                  PrFacts& facts,
-                  const std::vector<Commenter>& bots,
-                  const std::filesystem::path& cwd) {
-    std::map<std::int64_t, json::value> merged; // by number
-    for (const auto& bot : bots) {
-        // It spoke of a review here; a check's title alone ("Review skipped") is no such word.
-        if (facts.spoke.contains(bot.login)) {
-            expect_commenter(facts, bot);
-            continue;
-        }
-        if (!merged.contains(bot.pr)) {
-            std::vector<std::string> argv{"api",
-                                          "graphql",
-                                          "-F",
-                                          "owner={owner}",
-                                          "-F",
-                                          "name={repo}",
-                                          "-F",
-                                          std::format("number={}", bot.pr),
-                                          "-f",
-                                          "query=" + std::string(kWordsQuery)};
-            auto v = co_await run_json(gh, std::move(argv), cwd);
-            if (!v) {
-                co_return std::unexpected(v.error());
+    if (rules->is_array()) {
+        for (const auto& rule : rules->as_array()) {
+            const auto* list = at(rule, {"parameters", "required_status_checks"});
+            if (str_at(rule, {"type"}) != "required_status_checks" || list == nullptr ||
+                !list->is_array()) {
+                continue;
             }
-            if (auto whole = refuse_partial(*v); !whole) {
-                co_return std::unexpected(whole.error());
+            for (const auto& check : list->as_array()) {
+                if (auto name = str_at(check, {"context"}); !name.empty()) {
+                    names.push_back(std::move(name));
+                }
             }
-            const auto* node = at(*v, {"data", "repository", "pullRequest"});
-            merged.emplace(bot.pr, node != nullptr ? *node : json::value());
-        }
-        if (did_review(merged.at(bot.pr), bot.login)) {
-            expect_commenter(facts, bot);
         }
     }
-    co_return std::expected<void, std::string>{};
+    std::vector<std::string> branch_args{
+        "api", std::format("repos/{{owner}}/{{repo}}/branches/{}", url_segment(base))};
+    auto branch = co_await run_json(gh, std::move(branch_args), cwd);
+    if (!branch) {
+        co_return std::unexpected(std::format("protection of {}: {}", base, branch.error()));
+    }
+    if (const auto* contexts = at(*branch, {"protection", "required_status_checks", "contexts"});
+        contexts != nullptr && contexts->is_array()) {
+        for (const auto& c : contexts->as_array()) {
+            if (c.is_string() && !c.as_string().empty()) {
+                names.emplace_back(c.as_string().data(), c.as_string().size());
+            }
+        }
+    }
+    std::ranges::sort(names);
+    const auto dup = std::ranges::unique(names);
+    names.erase(dup.begin(), dup.end());
+    co_return names;
 }
 
 } // namespace
@@ -292,21 +241,18 @@ expect_commenters(GhRunner& gh,
 std::string status_query(bool by_branch) {
     if (by_branch) {
         return std::format(
-            "query($owner: String!, $name: String!, $branch: String!, $cursor: String) {{ "
+            "query($owner: String!, $name: String!, $branch: String!) {{ "
             "repository(owner: $owner, "
             "name: $name) {{ pullRequests(headRefName: $branch, first: 1, orderBy: {{field: "
-            "CREATED_AT, direction: DESC}}) {{ nodes {{ ...pr }} }} {} }} }}{}{}",
-            kRecentMerged,
+            "CREATED_AT, direction: DESC}}) {{ nodes {{ ...pr }} }} }} }}{}{}",
             kReviewsFragment,
             status_fragment());
     }
-    return std::format(
-        "query($owner: String!, $name: String!, $number: Int!, $cursor: String) {{ "
-        "repository(owner: "
-        "$owner, name: $name) {{ pullRequest(number: $number) {{ ...pr }} {} }} }}{}{}",
-        kRecentMerged,
-        kReviewsFragment,
-        status_fragment());
+    return std::format("query($owner: String!, $name: String!, $number: Int!) {{ "
+                       "repository(owner: "
+                       "$owner, name: $name) {{ pullRequest(number: $number) {{ ...pr }} }} }}{}{}",
+                       kReviewsFragment,
+                       status_fragment());
 }
 
 asio::awaitable<std::expected<Status, std::string>>
@@ -346,19 +292,12 @@ fetch_status(GhRunner& gh, std::optional<std::int64_t> pr, const std::filesystem
         co_return std::unexpected(facts.error());
     }
     facts->head_seen = gh.state().first_seen(facts->number, facts->head_sha);
-    if (const auto* first = at(*v, {"data", "repository", "recent"}); first != nullptr) {
-        const auto history = co_await recent_merged(gh, *first, cwd);
-        if (!history) {
-            co_return std::unexpected(history.error());
-        }
-        const auto commenters = expect_usual_reviewers(*facts, history->prs, history->complete);
-        if (auto read = co_await expect_commenters(gh, *facts, commenters, cwd); !read) {
-            co_return std::unexpected(read.error());
-        }
-    }
     // Over 100 checks: page the rest, so a long check list can still be judged green.
     if (auto paged = co_await page_contexts(gh, *facts, cwd); !paged) {
         co_return std::unexpected(paged.error());
+    }
+    if (!facts->files_cursor.empty()) {
+        co_await page_files(gh, *facts, cwd);
     }
     // Over 100 threads: the first page alone would undercount and could read as merge-ready.
     if (const auto* more = at(*node, {"reviewThreads", "pageInfo", "hasNextPage"});
@@ -370,17 +309,20 @@ fetch_status(GhRunner& gh, std::optional<std::int64_t> pr, const std::filesystem
         facts->unresolved_threads = unresolved_count(*threads);
     }
     Status s{.facts = std::move(*facts), .decision = {}};
-    for (auto& r : s.facts.reviewers) {
-        r.absent = gh.state().was_absent(s.facts.number, r.login);
-    }
     s.decision = decide(s.facts, gh.state().now());
-    for (const auto& r : s.facts.reviewers) {
-        if (r.reviewed_head) {
-            gh.state().note_absent(s.facts.number, r.login, false);
-        } else if (s.decision.verdict == Verdict::unreviewed && r.refused.empty() &&
-                   std::ranges::contains(s.decision.missing, r.login)) {
-            gh.state().note_absent(s.facts.number, r.login, true);
+    if (s.decision.verdict == Verdict::green && !s.decision.rule.empty()) {
+        // Green, yet GitHub blocks it: a required check that never registered must not be the
+        // rule an admin merge goes past. Unreadable requirements give no verdict.
+        auto required = co_await required_checks(gh, s.facts.base_ref, cwd);
+        if (!required) {
+            co_return std::unexpected(std::format(
+                "GitHub holds {} against a green head, and the required checks could not be "
+                "read ({}): no verdict without them",
+                s.decision.rule,
+                required.error()));
         }
+        s.facts.required_checks = std::move(*required);
+        s.decision = decide(s.facts, gh.state().now());
     }
     co_return s;
 }
@@ -457,7 +399,7 @@ settle_status(GhRunner& gh, const Status& s, const std::filesystem::path& cwd) {
         }
     }
     const auto verdict = s.decision.verdict;
-    if (verdict == Verdict::green || verdict == Verdict::unreviewed) {
+    if (verdict == Verdict::green) {
         for (const auto& jobs : flaky) {
             out.text += std::format("\nred first, then green on the same commit: {}. Say so in the "
                                     "report (flaky, or an outage)",
@@ -579,7 +521,24 @@ asio::awaitable<ToolResult> pr_status_action(const Args& args, Ctx& ctx) {
     if (!s) {
         co_return fail(s.error());
     }
-    co_return ok((co_await settle_status(*gh, *s, ctx.cwd)).text);
+    auto text = (co_await settle_status(*gh, *s, ctx.cwd)).text;
+    // A rule GitHub still holds on a green head: say now whether pr_write merge can pass it (the
+    // role is read once per session).
+    if (!s->decision.rule.empty()) {
+        if (auto repo = co_await repo_info(*gh, ctx.cwd); repo) {
+            text += repo->viewer_permission == "ADMIN"
+                        ? std::format("\nyou are ADMIN on {}: pr_write {{action: \"merge\"}} "
+                                      "merges past {}",
+                                      repo->name_with_owner,
+                                      s->decision.rule)
+                        : std::format("\nyou are {} on {}, not ADMIN: the merge will report "
+                                      "blocked: needs admin",
+                                      repo->viewer_permission.empty() ? "of unknown role"
+                                                                      : repo->viewer_permission,
+                                      repo->name_with_owner);
+        }
+    }
+    co_return ok(std::move(text));
 }
 
 } // namespace lol::tools::forge

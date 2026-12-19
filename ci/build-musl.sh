@@ -2,7 +2,8 @@
 # Builds the release binary: fully static (musl) inside Alpine, used by .github/workflows/release.yml.
 #   docker run --rm -v "$PWD:/src" -w /src -e LOL_VERSION=0.1.0 alpine:3.23 sh ci/build-musl.sh
 # Output: build/dist-linux/lol, stripped, `lol --version` checked. vcpkg (pinned to the
-# manifest's baseline) downloads and builds every dependency; set VCPKG_BINARY_SOURCES to cache.
+# manifest's baseline) downloads and builds every dependency; set VCPKG_BINARY_SOURCES to cache
+# them, and CCACHE_DIR to keep lol's own objects (cmake/speed.cmake uses ccache when found).
 set -eu
 : "${LOL_VERSION:?set LOL_VERSION to the release version, e.g. 0.1.0}"
 sh ci/check-version.sh "$LOL_VERSION" # before building for ten minutes
@@ -19,7 +20,8 @@ git -C "$VCPKG_ROOT" checkout -q "$baseline"
 "$VCPKG_ROOT/bootstrap-vcpkg.sh" -disableMetrics
 
 cmake --preset dist-linux -DVCPKG_OVERLAY_TRIPLETS="$PWD/ci/triplets" -DLOL_VERSION_STRING="$LOL_VERSION"
-cmake --build --preset dist-linux
+# lol only: the kernel bench in this preset is graded elsewhere (bench/run.sh, CI's kernel bench).
+cmake --build --preset dist-linux --target lol
 
 bin=build/dist-linux/lol
 file "$bin" | grep -Eq 'statically linked|static-pie linked' || {

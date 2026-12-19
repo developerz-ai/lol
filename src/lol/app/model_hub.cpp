@@ -1,6 +1,7 @@
 #include "lol/app/model_hub.hpp"
 
 #include "lol/app/log.hpp"
+#include "lol/config/env_profile.hpp"
 #include "lol/provider/endpoint.hpp"
 #include "lol/provider/probe.hpp"
 #include "lol/provider/quirks.hpp"
@@ -46,7 +47,25 @@ std::string why_down(const provider::Error& error) {
                                    : error.message;
 }
 
+// The routers_ key of a chain's members: "a/x|b/y".
+std::string router_key(std::span<const std::string> refs) {
+    std::string key;
+    for (const auto& ref : refs) {
+        key += (key.empty() ? "" : "|") + ref;
+    }
+    return key;
+}
+
 } // namespace
+
+std::string failover_line(const provider::Error& error, const provider::Target& next) {
+    return std::format("▶ failover: {}/{} → {}/{} ({})",
+                       error.provider,
+                       error.model,
+                       next.provider != nullptr ? next.provider->name() : std::string{},
+                       next.model,
+                       why_down(error));
+}
 
 std::optional<ModelRef> split_ref(std::string_view ref) {
     const auto slash = ref.find('/');
@@ -55,6 +74,34 @@ std::optional<ModelRef> split_ref(std::string_view ref) {
     }
     return ModelRef{.provider = std::string{ref.substr(0, slash)},
                     .model = std::string{ref.substr(slash + 1)}};
+}
+
+provider::Reasoning effort_for(std::string_view agent) {
+    const auto role = agent.substr(0, agent.find(':'));
+    return role == "judge" || role == "plan" || role == "review" ? provider::Reasoning::high
+                                                                 : provider::Reasoning::medium;
+}
+
+std::vector<std::string_view> split_chain(std::string_view text) {
+    std::vector<std::string_view> names;
+    const auto trimmed = [](std::string_view s) {
+        const auto first = s.find_first_not_of(" \t,");
+        if (first == std::string_view::npos) {
+            return std::string_view{};
+        }
+        return s.substr(first, s.find_last_not_of(" \t,") - first + 1);
+    };
+    constexpr std::string_view kThen = " then ";
+    while (true) {
+        const auto at = text.find(kThen);
+        if (const auto name = trimmed(text.substr(0, at)); !name.empty()) {
+            names.emplace_back(name);
+        }
+        if (at == std::string_view::npos) {
+            return names;
+        }
+        text.remove_prefix(at + kThen.size());
+    }
 }
 
 provider::Error unknown_provider(std::string_view name) {
@@ -72,7 +119,91 @@ ModelHub::ModelHub(std::vector<config::Provider> providers, config::KeyResolver&
     : providers_(std::move(providers))
     , keys_(keys)
     , deps_(std::move(deps))
-    , outages_(deps_.observer) {
+    , outages_(deps_.observer)
+    , relay_(deps_.listener, deps_.observer) {
+    for (auto& row : deps_.fallbacks) {
+        if (auto set = set_fallbacks(row.ref, std::move(row.then)); !set) {
+            log::warn("[fallback] {}: {}", row.ref, set.error().message);
+            if (deps_.observer != nullptr) {
+                deps_.observer->on_notice("[fallback] left out: " + set.error().message);
+            }
+        }
+    }
+    deps_.fallbacks.clear();
+}
+
+std::expected<void, provider::Error> ModelHub::set_fallbacks(std::string_view ref,
+                                                             std::vector<std::string> then) {
+    const auto profile_of = [&](std::string_view r) -> std::expected<std::string, provider::Error> {
+        const auto split = split_ref(r);
+        const auto* configured = split ? find(split->provider) : nullptr;
+        if (configured == nullptr) {
+            auto e = unknown_provider(split ? split->provider : r);
+            e.message = std::format("{} is no <provider>/<model> of a configured provider", r);
+            return std::unexpected(std::move(e));
+        }
+        return configured->profile;
+    };
+    auto profile = profile_of(ref);
+    if (!profile) {
+        return std::unexpected(std::move(profile.error()));
+    }
+    std::erase(then, ref);
+    for (const auto& other : then) {
+        auto theirs = profile_of(other);
+        if (!theirs) {
+            return std::unexpected(std::move(theirs.error()));
+        }
+        if (*theirs != *profile) {
+            return std::unexpected(provider::Error{
+                .kind = provider::ErrorKind::config,
+                .message = std::format("{} cannot stand in for {}: another profile, and failover "
+                                       "never crosses profiles",
+                                       other,
+                                       ref)});
+        }
+    }
+    const std::scoped_lock lock(mutex_);
+    if (then.empty()) {
+        if (const auto it = fallbacks_.find(ref); it != fallbacks_.end()) {
+            fallbacks_.erase(it);
+        }
+    } else {
+        fallbacks_.insert_or_assign(std::string{ref}, std::move(then));
+    }
+    return {};
+}
+
+std::vector<std::string> ModelHub::chain(std::string_view ref) const {
+    std::vector<std::string> out{std::string{ref}};
+    const std::scoped_lock lock(mutex_);
+    if (const auto it = fallbacks_.find(ref); it != fallbacks_.end()) {
+        out.insert(out.end(), it->second.begin(), it->second.end());
+    }
+    return out;
+}
+
+void ModelHub::Relay::on_usage(const provider::UsageRecord& record) {
+    if (next_ != nullptr) {
+        next_->on_usage(record);
+    }
+}
+
+void ModelHub::Relay::on_park(provider::SystemTime until) {
+    if (next_ != nullptr) {
+        next_->on_park(until);
+    }
+}
+
+void ModelHub::Relay::on_failover(const provider::Error& error, const provider::Target& next) {
+    if (next_ != nullptr) {
+        next_->on_failover(error, next);
+    }
+    const auto line = failover_line(error, next);
+    log::warn("{}: {}", line, provider::describe(error));
+    if (observer_ != nullptr) {
+        observer_->on_notice(line);
+    }
 }
 
 const config::Provider* ModelHub::find(std::string_view name) const {
@@ -117,6 +248,7 @@ ModelHub::endpoint(std::string_view provider_name, std::string_view model) {
                           .base_url = configured->url,
                           .key = std::move(key),
                           .dialect = provider::Dialect::openai_chat,
+                          .bearer = config::sends_bearer(configured->key),
                           .quirks = provider::quirks_for_host(provider::host_of(configured->url)),
                           .openrouter_routing = {}};
     auto caps = co_await provider::probe(deps_.transport, deps_.cache, ep);
@@ -158,40 +290,104 @@ ModelHub::refresh(std::string_view provider_name) {
     co_return co_await deps_.catalog.refresh(*ep);
 }
 
-boost::asio::awaitable<std::expected<provider::Router*, provider::Error>>
-ModelHub::router(const ModelRef& ref) {
-    const auto key = ref.str();
-    {
-        const std::scoped_lock lock(mutex_);
-        if (auto it = routers_.find(key); it != routers_.end()) {
-            co_return it->second.get();
-        }
-    }
-    auto ep = co_await endpoint(ref.provider, ref.model);
-    if (!ep) {
-        co_return std::unexpected(std::move(ep.error()));
-    }
-    const std::scoped_lock lock(mutex_);
-    if (auto it = routers_.find(key); it != routers_.end()) {
-        co_return it->second.get(); // another agent connected it meanwhile
-    }
-    const auto live_key = std::format("{}|{}", ep->name, provider::to_string(ep->dialect));
-    auto live = live_.find(live_key);
-    if (live == live_.end()) {
+provider::Provider* ModelHub::live(provider::Endpoint endpoint) {
+    const auto key = std::format("{}|{}", endpoint.name, provider::to_string(endpoint.dialect));
+    auto it = live_.find(key);
+    if (it == live_.end()) {
         auto made = std::make_unique<provider::Provider>(
-            std::move(*ep),
+            std::move(endpoint),
             provider::ProviderDeps{.transport = deps_.transport,
                                    .cache = &deps_.cache,
                                    .gauge = &deps_.gauge,
                                    .clock = &deps_.clock});
-        live = live_.emplace(live_key, std::move(made)).first;
+        it = live_.emplace(key, std::move(made)).first;
     }
-    auto made = provider::Router::create(
-        {provider::Target{.provider = live->second.get(), .model = ref.model}},
-        provider::RouterDeps{.clock = deps_.clock,
-                             .gauge = deps_.gauge,
-                             .catalog = &deps_.catalog,
-                             .listener = deps_.listener});
+    return it->second.get();
+}
+
+boost::asio::awaitable<std::expected<provider::Router*, provider::Error>>
+ModelHub::router(const ModelRef& ref,
+                 std::span<const std::string> names,
+                 std::vector<provider::Error>& skipped) {
+    {
+        const std::scoped_lock lock(mutex_);
+        if (auto it = routers_.find(router_key(names)); it != routers_.end()) {
+            co_return it->second.get(); // every member connected before: nothing to ask again
+        }
+    }
+
+    struct Member {
+        ModelRef ref;
+        provider::Endpoint endpoint;
+        bool reasons = false;
+    };
+
+    std::vector<Member> members;
+    std::optional<provider::Error> first_error;
+    for (const auto& name : names) {
+        const auto member = name == ref.str() ? std::optional{ref} : split_ref(name);
+        if (!member) {
+            continue; // set_fallbacks let only full refs in
+        }
+        if (name != ref.str() && deps_.priced_only) {
+            // The cap could not count its replies (the first ref was checked by the caller).
+            const auto info = deps_.catalog.find(member->provider, member->model);
+            if (!info || !info->pricing) {
+                log::warn("--max-cost: {} has no known price, so it stands in for nothing", name);
+                continue;
+            }
+        }
+        auto ep = co_await endpoint(member->provider, member->model);
+        if (!ep) {
+            // Never answered at all: the chain goes on without it for this call.
+            log::warn("{} left out of this call: {}", name, provider::describe(ep.error()));
+            if (members.empty()) {
+                auto told = ep.error();
+                told.provider = member->provider; // what the switch line names
+                told.model = member->model;
+                skipped.push_back(std::move(told));
+            }
+            if (!first_error) {
+                first_error = std::move(ep.error());
+            }
+            continue;
+        }
+        // Only what the list says can reason is asked to: a model nothing is known of may refuse
+        // the parameter with a 400, which no fallback cures. The list was read before (ask).
+        const auto info = deps_.catalog.find(member->provider, member->model);
+        members.push_back(Member{.ref = *member,
+                                 .endpoint = std::move(*ep),
+                                 .reasons = info && info->reasoning == true});
+    }
+    if (members.empty()) {
+        // Every member was left out: a --max-cost with no priced one, or none could be reached.
+        co_return std::unexpected(first_error.value_or(provider::Error{
+            .kind = provider::ErrorKind::config,
+            .message =
+                std::format("--max-cost: no model in {}'s chain has a known price", ref.str())}));
+    }
+    std::vector<std::string> live_names;
+    live_names.reserve(members.size());
+    for (const auto& member : members) {
+        live_names.push_back(member.ref.str());
+    }
+    const auto key = router_key(live_names);
+    const std::scoped_lock lock(mutex_);
+    if (auto it = routers_.find(key); it != routers_.end()) {
+        co_return it->second.get(); // made before, or by another agent meanwhile
+    }
+    std::vector<provider::Target> targets;
+    targets.reserve(members.size());
+    for (auto& member : members) {
+        targets.push_back(provider::Target{.provider = live(std::move(member.endpoint)),
+                                           .model = member.ref.model,
+                                           .reasons = member.reasons});
+    }
+    auto made = provider::Router::create(std::move(targets),
+                                         provider::RouterDeps{.clock = deps_.clock,
+                                                              .gauge = deps_.gauge,
+                                                              .catalog = &deps_.catalog,
+                                                              .listener = &relay_});
     if (!made) {
         co_return std::unexpected(std::move(made.error()));
     }
@@ -215,7 +411,8 @@ ModelHub::stream(const provider::Request& request, provider::EventSink& sink) {
     for (;;) {
         auto reply = co_await ask(*ref, request, sink);
         if (reply) {
-            outages_.answered(ref->provider);
+            // A fallback may have answered: the first ref's provider is not known to work then.
+            outages_.answered(reply->provider.empty() ? ref->provider : reply->provider);
             co_return reply;
         }
         auto& error = reply.error();
@@ -324,21 +521,57 @@ ModelHub::ask(const ModelRef& ref, const provider::Request& request, provider::E
                 .model = ref.model});
         }
     }
-    auto r = co_await router(ref);
+    // The fallbacks' prices too: the cost of a reply from one, and whether --max-cost may use it.
+    const auto names = chain(ref.str());
+    for (const auto& name : names) {
+        const auto other = split_ref(name);
+        if (!other || name == ref.str()) {
+            continue;
+        }
+        if (!deps_.priced_only) {
+            co_await list_once(*other);
+        } else if (const auto info = deps_.catalog.find(other->provider, other->model);
+                   !info || !info->pricing) {
+            (void)co_await models(other->provider); // a miss leaves it out of the chain
+        }
+    }
+    // What is sent: the request, with the reasoning its role asks for. The router passes it on
+    // only to a target that reasons (Target::reasons). Built for each send, so the router's
+    // by-value copy is the only one.
+    const auto sent = [&] {
+        provider::Request out = request;
+        if (kReasonByDefault && out.reasoning == provider::Reasoning::off) {
+            out.reasoning = effort_for(request.agent);
+        }
+        return out;
+    };
+    std::vector<provider::Error> skipped;
+    auto r = co_await router(ref, names, skipped);
     if (!r) {
         co_return std::unexpected(std::move(r.error()));
     }
-    const auto key = [&] {
+    if (!skipped.empty()) {
+        // The first ref could not even be reached: that is a switch the user should see too.
+        relay_.on_failover(skipped.front(), (*r)->targets().front());
+    }
+    const auto key_of = [&](const std::string& provider_name) {
         const std::scoped_lock lock(mutex_);
-        return resolved_keys_[ref.provider];
-    }();
-    auto reply = co_await (*r)->stream(request, sink);
-    if (!reply && reply.error().status == 401 && !reply.error().output_started &&
-        renew_key(ref.provider, key)) {
-        reply = co_await (*r)->stream(request, sink);
+        return resolved_keys_[provider_name];
+    };
+    // Who answered last: the first ref, or the fallback the router turned to.
+    const auto failed = [&](const provider::Error& error) {
+        return error.provider.empty() ? ref
+                                      : ModelRef{.provider = error.provider, .model = error.model};
+    };
+    auto reply = co_await (*r)->stream(sent(), sink);
+    if (!reply && reply.error().status == 401 && !reply.error().output_started) {
+        const auto who = failed(reply.error()).provider;
+        if (renew_key(who, key_of(who))) {
+            reply = co_await (*r)->stream(sent(), sink);
+        }
     }
     if (!reply) {
-        co_await learn(ref, reply.error());
+        co_await learn(failed(reply.error()), reply.error());
     }
     co_return reply;
 }

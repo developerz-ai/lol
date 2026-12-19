@@ -1,6 +1,7 @@
 // RegistryToolbox: per-agent tool state, the turn that the MCP loop guards key on, and which
 // tools may run beside each other.
 
+#include "lol/agent/ownership.hpp"
 #include "lol/agent/toolset.hpp"
 #include "lol/app/toolbox.hpp"
 #include "lol/tools/builtin.hpp"
@@ -13,8 +14,11 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 using namespace lol;
 namespace json = boost::json;
@@ -151,4 +155,101 @@ TEST_CASE("toolbox: a tool with nothing to work on is not offered, but still ans
     configured = true;
     CHECK(running.defs().size() == 1);
     CHECK(agent::ToolSet(box, {}).defs().size() == 2);
+}
+
+TEST_CASE("toolbox: a write by any name outside the agent's files is refused", "[app][owner]") {
+    test::ToolHarness h;
+    tools::Registry registry;
+    REQUIRE(tools::register_builtins(registry, {.forge = false, .tier = tools::Tier::main}));
+    tools::LocalExecutor executor{registry};
+    app::RegistryToolbox box{registry, executor, h.services, {{}, h.dir.path(), "s"}};
+    const auto root = std::filesystem::canonical(h.dir.path());
+    agent::Ownership ownership{root};
+    REQUIRE(ownership.claim("worker:src/own", {"src/own/**"}));
+    box.set_ownership(ownership);
+    std::filesystem::create_directories(root / "src/other");
+    std::filesystem::create_directories(root / "src/own");
+    {
+        std::ofstream(root / "src/other/a.txt") << "old\n";
+    }
+    const auto as = [&](std::string_view agent, std::string name, json::object args) {
+        provider::ToolCall call;
+        call.id = "c";
+        call.name = std::move(name);
+        call.args = std::move(args);
+        agent::CallContext ctx;
+        ctx.agent = agent;
+        ctx.cwd = root;
+        return test::run(h.io, box.call(call, ctx)).result;
+    };
+    const auto other = (root / "src/other/a.txt").string();
+    const std::vector<std::pair<std::string, json::object>> writes{
+        {"Edit", {{"file_path", other}, {"old_string", "old"}, {"new_string", "new"}}},
+        {"str_replace", {{"path", other}, {"old_str", "old"}, {"new_str", "new"}}},
+        {"edit", {{"file_path", other}, {"old", "old"}, {"new", "new"}}},
+        {"write_file", {{"path", other}, {"content", "new\n"}}},
+        {"write", {{"path", other}, {"content", "new\n"}}},
+    };
+    for (const auto& [name, args] : writes) {
+        INFO(name);
+        const auto r = as("worker:src/own", name, args);
+        CHECK(r.is_error);
+        CHECK(r.content.contains("src/other/a.txt is owned by main, report the collision instead"));
+    }
+    std::ifstream in(other);
+    std::string text;
+    std::getline(in, text);
+    CHECK(text == "old");
+    CHECK_FALSE(ownership.last_writer(other));
+
+    // Inside its own set it writes, and the audit can tell whose edit that was.
+    const auto own = (root / "src/own/b.txt").string();
+    const auto wrote = as("worker:src/own", "write_file", {{"path", own}, {"content", "x\n"}});
+    INFO(wrote.content);
+    CHECK_FALSE(wrote.is_error);
+    CHECK(ownership.last_writer(own) == "worker:src/own");
+    // Main may not write into a claim either.
+    CHECK(as("main", "write", {{"path", own}, {"content", "y\n"}}).is_error);
+}
+
+TEST_CASE("toolbox: an agent in a worktree sees the worktree as its project root", "[app][owner]") {
+    const std::filesystem::path repo = "/r/repo";
+    CHECK(app::project_root(repo, repo / ".claude/worktrees/auth") ==
+          repo / ".claude/worktrees/auth");
+    CHECK(app::project_root(repo, repo / ".claude/worktrees/auth/src/x") ==
+          repo / ".claude/worktrees/auth");
+    CHECK(app::project_root(repo, repo / "src") == repo);
+    CHECK(app::project_root(repo, repo / ".claude/worktrees") == repo);
+    CHECK(app::project_root(repo, repo / ".claude/worktrees/.trash/1-auth") == repo);
+    CHECK(app::project_root(repo, "/elsewhere") == repo);
+    CHECK(app::project_root({}, repo / ".claude/worktrees/auth").empty());
+}
+
+TEST_CASE("toolbox: a denied tool is denied by any spelling the repair accepts", "[app][owner]") {
+    test::ToolHarness h;
+    tools::Registry registry;
+    REQUIRE(tools::register_builtins(registry, {.forge = false, .tier = tools::Tier::main}));
+    tools::LocalExecutor executor{registry};
+    app::RegistryToolbox box{registry, executor, h.services, {{}, h.dir.path(), "s"}};
+    agent::ToolSet reader(box, {});
+    reader.deny({"write", "pr_write"});
+    reader.refuse("task", "only main spawns agents");
+    const auto as = [&](std::string name) {
+        provider::ToolCall call;
+        call.id = "c";
+        call.name = std::move(name);
+        call.args = {{"path", (h.dir.path() / "x.txt").string()}, {"content", "x\n"}};
+        agent::CallContext ctx;
+        ctx.agent = "explore:x";
+        ctx.cwd = h.dir.path();
+        return test::run(h.io, reader.call(call, ctx)).result;
+    };
+    for (const auto* name : {"Write", "WRITE", "PR_Write", "pr-write", "prWrite"}) {
+        INFO(name);
+        const auto r = as(name);
+        CHECK(r.is_error);
+        CHECK(r.content.contains("is not available to this agent"));
+    }
+    CHECK(as("Task").content == "only main spawns agents");
+    CHECK_FALSE(std::filesystem::exists(h.dir.path() / "x.txt"));
 }

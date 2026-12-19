@@ -189,3 +189,92 @@ TEST_CASE("hand-over: one line says how it went", "[app][plan]") {
     CHECK(r.told[0] == "the plan has landed: compacted 82k to 9k tokens before the build");
     CHECK(r.told[1].contains("could not compact"));
 }
+
+namespace {
+
+// A ledger entry as `pr` reports it; the rest of its fields unset.
+agent::PrEntry entry(int number, std::string state, std::string base = {}, std::string head = {}) {
+    agent::PrEntry e;
+    e.number = number;
+    e.state = std::move(state);
+    e.base = std::move(base);
+    e.head_sha = std::move(head);
+    return e;
+}
+
+std::optional<std::string> due_of(app::PlanHandover& handover) {
+    asio::io_context io;
+    auto answer = asio::co_spawn(io, handover.due(), asio::use_future);
+    io.run();
+    return answer.get();
+}
+
+} // namespace
+
+TEST_CASE("hand-over: at every merge of the run's PRs, each shrunk to its ledger line",
+          "[app][plan][handover]") {
+    Rig r;
+    agent::PrLedger ledger;
+    app::PlanHandover handover{r.facts,
+                               r.git,
+                               "/repo",
+                               [] { return std::string{"LIVE-WORK\n"}; },
+                               [&r](std::string line) { r.told.push_back(std::move(line)); },
+                               &ledger};
+    r.write(kPlan);
+    r.pr(12, false);
+    ledger.upsert(entry(12, "open"));
+    ledger.upsert(entry(20, "open", "main"));
+    CHECK_FALSE(due_of(handover));
+    r.pr(12, true);
+    ledger.upsert(entry(12, "merged"));
+    const auto plan = due_of(handover).value_or("");
+    CHECK(plan.contains("The plan has landed")); // the plan's own PR: the plan's hand-over
+    CHECK_FALSE(due_of(handover));               // and not a second time as a merge
+    r.write("src/a.cpp");                        // the build has begun
+    ledger.upsert(entry(20, "merged", {}, "abc1234"));
+    const auto brief = due_of(handover).value_or("");
+    CHECK(brief.starts_with("PR #20 merged"));
+    CHECK(brief.contains("- " + agent::ledger_line(ledger.find(20).value_or(agent::PrEntry{})) +
+                         "\n"));
+    CHECK(brief.contains("Read the plan again from the updated default branch"));
+    CHECK(brief.contains("docs/plans/2026/12/16/101-x/ is the memory of this run"));
+    CHECK(brief.contains("LIVE-WORK"));
+    CHECK_FALSE(due_of(handover)); // once per merge
+    handover.done(90'000, 12'000);
+    CHECK(r.told.back() == "PR #20 merged: compacted 90k to 12k tokens");
+    ledger.upsert(entry(21, "merged"));
+    ledger.upsert(entry(22, "merged"));
+    CHECK(due_of(handover).value_or("").starts_with("PR #21, #22 merged"));
+}
+
+TEST_CASE("hand-over: merges hand over without a plan too, and not without a ledger",
+          "[app][plan][handover]") {
+    Rig r;
+    agent::PrLedger ledger;
+    app::PlanHandover handover{
+        r.facts, r.git, "/repo", [] { return std::string{}; }, [](const std::string&) {}, &ledger};
+    CHECK_FALSE(due_of(handover)); // the first look: nothing merged yet
+    ledger.upsert(entry(5, "merged"));
+    const auto brief = due_of(handover).value_or("");
+    CHECK(brief.starts_with("PR #5 merged"));
+    CHECK_FALSE(brief.contains("Read the plan again"));
+    CHECK_FALSE(r.due()); // the Rig's own hand-over has no ledger
+}
+
+TEST_CASE("hand-over: a resumed run does not hand over again for PRs merged before it",
+          "[app][plan][handover]") {
+    Rig r;
+    agent::PrLedger ledger;
+    ledger.upsert(entry(12, "merged")); // restored with the run: handed over back then
+    ledger.upsert(entry(20, "merged"));
+    app::PlanHandover handover{
+        r.facts, r.git, "/repo", [] { return std::string{}; }, [](const std::string&) {}, &ledger};
+    CHECK_FALSE(due_of(handover));
+    CHECK_FALSE(due_of(handover));
+    ledger.upsert(entry(21, "merged"));
+    const auto brief = due_of(handover).value_or("");
+    CHECK(brief.starts_with("PR #21 merged"));
+    CHECK_FALSE(brief.contains("#12"));
+    CHECK_FALSE(brief.contains("#20"));
+}

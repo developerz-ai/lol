@@ -19,6 +19,7 @@
 #include <memory>
 #include <mutex>
 #include <set>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -36,6 +37,11 @@ struct ModelRef {
 
 [[nodiscard]] std::optional<ModelRef> split_ref(std::string_view ref);
 
+// "glm 5.1, then openrouter/z-ai/glm-5.1 then kimi" → the names in order (decision 016): the
+// first is the model, the rest stand in for it. Text without "then" is one name. Views into
+// `text`.
+[[nodiscard]] std::vector<std::string_view> split_chain(std::string_view text);
+
 struct HubDeps {
     provider::Transport& transport;
     provider::KvCache& cache;
@@ -50,6 +56,7 @@ struct HubDeps {
     std::function<void()> on_new_key{};  // the resolver holds a value the scrubber must learn
     // The list used for this provider is too old: the owner calls refresh() when it suits.
     std::function<void(const std::string& provider)> on_stale{};
+    std::vector<config::Fallback> fallbacks{}; // the config's [fallback] table
 };
 
 // Every configured provider, connected on first use: key resolved, dialect probed (cached in
@@ -96,6 +103,13 @@ public:
         resumed_providers_.clear();
     }
 
+    // `then` stands in for `ref`, in order, when its provider is down or refuses it; empty
+    // clears. Refused when a ref is no full ref of a configured provider, or crosses profiles.
+    [[nodiscard]] std::expected<void, provider::Error> set_fallbacks(std::string_view ref,
+                                                                     std::vector<std::string> then);
+    // `ref`, then its fallbacks.
+    [[nodiscard]] std::vector<std::string> chain(std::string_view ref) const;
+
     // From the catalog, which is read once per provider when it is not loaded yet, for at most a
     // few seconds: an endpoint that lists nothing must not hold a turn.
     boost::asio::awaitable<agent::ModelLimits> limits(std::string model) override;
@@ -118,22 +132,60 @@ private:
     // A context-overflow error states the real window: remembered for the model.
     boost::asio::awaitable<void> learn(const ModelRef& ref, const provider::Error& error);
     [[nodiscard]] const config::Provider* find(std::string_view name) const;
+    // The router of `ref`'s chain, over the members that could be connected now. `skipped` gets
+    // why each member before the first live one could not be.
+    // `names` is chain(ref.str()).
     boost::asio::awaitable<std::expected<provider::Router*, provider::Error>>
-    router(const ModelRef& ref);
+    router(const ModelRef& ref,
+           std::span<const std::string> names,
+           std::vector<provider::Error>& skipped);
+    // One provider::Provider per (provider, dialect), under mutex_.
+    provider::Provider* live(provider::Endpoint endpoint);
+
+    // Between the routers and HubDeps::listener: every switch is also told on the screen.
+    class Relay final : public provider::RouterListener {
+    public:
+        Relay(provider::RouterListener* next, agent::Observer* observer)
+            : next_(next), observer_(observer) {}
+
+        void on_usage(const provider::UsageRecord& record) override;
+        void on_park(provider::SystemTime until) override;
+        void on_failover(const provider::Error& error, const provider::Target& next) override;
+
+    private:
+        provider::RouterListener* next_;
+        agent::Observer* observer_;
+    };
 
     std::vector<config::Provider> providers_;
     config::KeyResolver& keys_;
     HubDeps deps_;
     mutable std::mutex mutex_;
-    std::map<std::string, std::string, std::less<>> resolved_keys_;                 // provider →
-    std::map<std::string, std::unique_ptr<provider::Provider>, std::less<>> live_;  // name|dialect
-    std::map<std::string, std::unique_ptr<provider::Router>, std::less<>> routers_; // ref →
+    std::map<std::string, std::string, std::less<>> resolved_keys_;                // provider →
+    std::map<std::string, std::unique_ptr<provider::Provider>, std::less<>> live_; // name|dialect
+    // "a/x|b/y" (the live members of a chain) →
+    std::map<std::string, std::unique_ptr<provider::Router>, std::less<>> routers_;
+    std::map<std::string, std::vector<std::string>, std::less<>> fallbacks_; // ref → then
     std::set<std::string, std::less<>> listed_; // providers asked once for their list
     std::map<std::string, std::shared_ptr<Done>, std::less<>> listing_; // closed when it is there
     std::map<std::string, std::int64_t, std::less<>> learned_; // ref → window, listed or not
     Outages outages_;
+    Relay relay_;
     std::set<std::string, std::less<>> resumed_providers_; // under mutex_
 };
+
+// Reasoning is asked of every model the catalog says can reason, each target of a chain decided
+// on its own (provider::Target::reasons) (plan 2026/12/18/101 § Decisions).
+// False turns it off everywhere: the one switch if the eval A/B says it does not pay.
+inline constexpr bool kReasonByDefault = true;
+
+// The effort an agent's role asks for: high where a judgment is the work (judge, plan, review),
+// medium for the rest (main, workers, explore, compaction). Agents are named by role: "plan",
+// "review:src/net", "worker:2".
+[[nodiscard]] provider::Reasoning effort_for(std::string_view agent);
+
+// "▶ failover: zai/glm-5.1 → openrouter/z-ai/glm-5.1 (503)": the line a switch shows.
+[[nodiscard]] std::string failover_line(const provider::Error& error, const provider::Target& next);
 
 // "anthropic/claude-x: …" style config error for a provider name that is not configured.
 [[nodiscard]] provider::Error unknown_provider(std::string_view name);

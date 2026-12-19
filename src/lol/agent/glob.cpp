@@ -1,6 +1,8 @@
 #include "lol/agent/glob.hpp"
 
+#include <bitset>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace lol::agent {
@@ -183,6 +185,211 @@ bool glob_match(std::string_view pattern, std::string_view path) {
     // literal `/` can never match a basename, so trying it is only wasted work, never wrong.
     auto slash = path.rfind('/');
     return slash != std::string_view::npos && match_from(pattern, path.substr(slash + 1), false);
+}
+
+namespace {
+
+// ---- overlap: two patterns' automata walked side by side ----------------------------------------
+
+using Bytes = std::bitset<256>;
+
+Bytes any_byte() {
+    return Bytes{}.set();
+}
+
+Bytes in_segment() {
+    auto b = any_byte();
+    b.reset(static_cast<unsigned char>('/'));
+    return b;
+}
+
+Bytes one(char c) {
+    Bytes b;
+    b.set(static_cast<unsigned char>(c));
+    return b;
+}
+
+// The bytes `[…]` at `p` takes, as class_match reads it; `p` ends past the `]`.
+Bytes class_bytes(std::string_view pattern, std::size_t& p) {
+    Bytes b;
+    for (int c = 0; c < 256; ++c) {
+        auto at = p;
+        if (c != '/' && class_match(pattern, at, static_cast<char>(c))) {
+            b.set(static_cast<std::size_t>(c));
+        }
+    }
+    auto end = p;
+    (void)class_match(pattern, end, 'a');
+    p = end;
+    return b;
+}
+
+// A brace-free pattern as an NFA, with the matcher's rules: `*` and `?` and classes stay in one
+// segment, `**` crosses them, `**/` is zero or more whole directories, and a pattern without a
+// wildcard also owns everything below the directory it names.
+class Nfa {
+public:
+    struct Edge {
+        Bytes on;
+        std::size_t to = 0;
+    };
+
+    struct State {
+        std::vector<Edge> edges;
+        std::vector<std::size_t> eps;
+        bool accept = false;
+    };
+
+    explicit Nfa(std::string_view pat) {
+        auto cur = add();
+        bool literal = true;
+        std::size_t p = 0;
+        while (p < pat.size()) {
+            if (pat.substr(p, 2) == "**") {
+                literal = false;
+                p += 2;
+                if (p < pat.size() && pat[p] == '/') {
+                    ++p;
+                    const auto after = add();
+                    const auto dirs = add();
+                    states_[cur].eps.push_back(after);
+                    states_[cur].eps.push_back(dirs);
+                    states_[dirs].edges.push_back({any_byte(), dirs});
+                    states_[dirs].edges.push_back({one('/'), after});
+                    cur = after;
+                } else {
+                    states_[cur].edges.push_back({any_byte(), cur});
+                }
+                continue;
+            }
+            if (pat[p] == '*') {
+                literal = false;
+                states_[cur].edges.push_back({in_segment(), cur});
+                ++p;
+                continue;
+            }
+            Bytes on;
+            if (pat[p] == '[') {
+                literal = false;
+                on = class_bytes(pat, p);
+            } else if (pat[p] == '?') {
+                literal = false;
+                on = in_segment();
+                ++p;
+            } else {
+                on = one(pat[p]);
+                ++p;
+            }
+            const auto next = add();
+            states_[cur].edges.push_back({on, next});
+            cur = next;
+        }
+        states_[cur].accept = true;
+        if (literal && !pat.empty()) {
+            const auto below = add();
+            states_[cur].edges.push_back({pat.ends_with('/') ? any_byte() : one('/'), below});
+            states_[below].edges.push_back({any_byte(), below});
+            states_[below].accept = true;
+        }
+    }
+
+    [[nodiscard]] const State& operator[](std::size_t i) const { return states_[i]; }
+
+    [[nodiscard]] std::size_t size() const { return states_.size(); }
+
+private:
+    std::size_t add() {
+        states_.emplace_back();
+        return states_.size() - 1;
+    }
+
+    std::vector<State> states_;
+};
+
+// Breadth over the product automaton: a flat visited bitmap, one bit per state pair.
+bool nfas_meet(const Nfa& a, const Nfa& b) {
+    std::vector<bool> seen(a.size() * b.size(), false);
+    std::vector<std::pair<std::size_t, std::size_t>> todo{{0, 0}};
+    seen[0] = true;
+    auto visit = [&](std::size_t x, std::size_t y) {
+        if (auto bit = seen[(x * b.size()) + y]; !bit) {
+            bit = true;
+            todo.emplace_back(x, y);
+        }
+    };
+    while (!todo.empty()) {
+        const auto [x, y] = todo.back();
+        todo.pop_back();
+        const auto& sa = a[x];
+        const auto& sb = b[y];
+        if (sa.accept && sb.accept) {
+            return true;
+        }
+        for (auto e : sa.eps) {
+            visit(e, y);
+        }
+        for (auto e : sb.eps) {
+            visit(x, e);
+        }
+        for (const auto& ea : sa.edges) {
+            for (const auto& eb : sb.edges) {
+                if ((ea.on & eb.on).any()) {
+                    visit(ea.to, eb.to);
+                }
+            }
+        }
+    }
+    return false;
+}
+
+// Every brace-free spelling of `pattern`, as the matcher tries them (an alternative joined to the
+// rest); false once there are more than `cap`.
+bool expand(std::string pattern, std::size_t cap, std::vector<std::string>& out) {
+    for (std::size_t open = pattern.find('{'); open != std::string::npos;
+         open = pattern.find('{', open + 1)) {
+        auto g = brace_group(pattern, open);
+        if (g.close == std::string_view::npos) {
+            continue; // unbalanced: a literal brace
+        }
+        const auto head = pattern.substr(0, open);
+        const auto rest = pattern.substr(g.close + 1);
+        auto begin = open + 1;
+        g.commas.push_back(g.close);
+        for (auto end : g.commas) {
+            if (!expand(head + pattern.substr(begin, end - begin) + rest, cap, out)) {
+                return false;
+            }
+            begin = end + 1;
+        }
+        return true;
+    }
+    out.push_back(std::move(pattern));
+    return out.size() <= cap;
+}
+
+} // namespace
+
+std::optional<bool> globs_overlap(std::string_view a, std::string_view b) {
+    std::vector<std::string> as;
+    std::vector<std::string> bs;
+    if (!expand(std::string(strip_dot_slash(a)), kOverlapAlternatives, as) ||
+        !expand(std::string(strip_dot_slash(b)), kOverlapAlternatives, bs)) {
+        return std::nullopt;
+    }
+    std::vector<Nfa> bn;
+    bn.reserve(bs.size());
+    for (const auto& p : bs) {
+        bn.emplace_back(p);
+    }
+    for (const auto& p : as) {
+        const Nfa an(p);
+        for (const auto& n : bn) {
+            if (nfas_meet(an, n)) {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 } // namespace lol::agent

@@ -30,7 +30,9 @@ That check runs without the key and shows none of the image's output; a refusal 
 the key taken out.
 The image is yours to name: any one with git, python3 and sqlite3 whose libc runs the binary
 (a static release build runs anywhere). Nothing starts once the cost so far plus one --try-cost
-passes --max-cost.
+passes --max-cost. --budget POOL takes --max-cost from the eval budget ledger
+(evals/results/budget.jsonl, evals/budget.py): what the pool has left, or --max-cost when lower;
+a spent pool refuses the run, and what the run spent is written back at its end.
 """
 
 from __future__ import annotations
@@ -308,11 +310,26 @@ def main() -> int:
     p.add_argument("--jobs", type=int, default=4)
     p.add_argument("--timeout", type=float, default=420)
     p.add_argument("--try-cost", type=float, default=0.10)
-    p.add_argument("--max-cost", type=float, required=True)
+    p.add_argument("--max-cost", type=float, help="required without --budget")
+    p.add_argument("--budget", metavar="POOL", help="cap from this pool of evals/results/budget.jsonl")
     p.add_argument("--out", type=Path, required=True)
     args = p.parse_args()
     if not os.environ.get("OPENROUTER_API_KEY"):
         sys.exit("early: OPENROUTER_API_KEY is not set")
+    if args.budget is None and args.max_cost is None:
+        sys.exit("early: --max-cost or --budget is required: a paid run is capped before it starts")
+    try:
+        with harness.budget.hold() if args.budget is not None else contextlib.nullcontext():
+            return budgeted(args)
+    except harness.budget.BudgetError as e:
+        sys.exit(f"early: {e}")
+
+
+def budgeted(args) -> int:
+    """main past its arguments, with the ledger held when the run spends from a pool."""
+    if args.budget is not None:
+        args.max_cost = harness.budget.check(args.budget, args.max_cost)
+        print(f"early: budget {args.budget}: this run may spend ${args.max_cost:.4f}", flush=True)
     args.lol = str(Path(args.lol).resolve())
     args.engine = shutil.which("docker") or shutil.which("podman")
     args.user = identity(args.engine) if args.engine else []
@@ -322,8 +339,24 @@ def main() -> int:
         print(f"early: refused: {redact(refused, os.environ['OPENROUTER_API_KEY'])}", file=sys.stderr)
         return 75
     task = harness.load_tasks(harness.TASKS_DIR, [args.task])[0]
-    spent, good, n, running = 0.0, 0, 0, {}
     run_id = uuid.uuid4().hex[:8]
+    tally = {"spent": 0.0}  # what the finished tries cost
+    with contextlib.ExitStack() as ledger:
+        if args.budget is not None:
+            def record(exc_type, exc, tb):
+                # A run that raised may have tries still spending: its cost is unknown, and the
+                # pool refuses runs until someone writes it in (never a guess that undercounts).
+                harness.budget.record(
+                    args.budget, None if exc_type else tally["spent"], args.out.name,
+                    note=f"early {args.task} {args.label}".strip()
+                    + (f"; stopped: {exc_type.__name__}, at least ${tally['spent']:.4f}" if exc_type else ""))
+                return False
+            ledger.push(record)
+        return run_tries(args, task, run_id, tally)
+
+
+def run_tries(args, task, run_id: str, tally: dict) -> int:
+    good, n, running = 0, 0, {}
     with (tempfile.TemporaryDirectory(prefix="lol-early-", ignore_cleanup_errors=True) as tmp,
           args.out.open("a") as out,
           concurrent.futures.ThreadPoolExecutor(args.jobs) as pool):
@@ -331,7 +364,7 @@ def main() -> int:
             # Every running try may still spend its whole cap.
             while (good + len(running) < args.tries and len(running) < args.jobs
                    and n < args.tries * 3
-                   and spent + (len(running) + 1) * args.try_cost <= args.max_cost):
+                   and tally["spent"] + (len(running) + 1) * args.try_cost <= args.max_cost):
                 n += 1
                 running[pool.submit(one_try, args, task, n, Path(tmp), run_id)] = n
             if not running:
@@ -340,12 +373,12 @@ def main() -> int:
             for f in ready:
                 del running[f]
                 row = f.result()
-                spent += row["cost_usd"]
+                tally["spent"] += row["cost_usd"]
                 good += not row["void"]
                 out.write(json.dumps(row, ensure_ascii=False) + "\n")
                 out.flush()
     print(f"{args.label} {args.task} {args.model}: {good}/{args.tries} tries, "
-          f"{n - good} void, ${spent:.3f}")
+          f"{n - good} void, ${tally['spent']:.3f}")
     return 0 if good == args.tries else 3
 
 

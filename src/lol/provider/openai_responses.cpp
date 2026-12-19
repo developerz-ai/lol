@@ -110,6 +110,7 @@ net::Request encode_openai_responses(const Endpoint& endpoint, const Request& re
     if (endpoint.quirks.prompt_cache_key && !request.cache_key.empty()) {
         body["prompt_cache_key"] = request.cache_key;
     }
+    detail::add_routing(body, endpoint);
     detail::add_data_policy(body, endpoint, request);
     return detail::json_post(api_url(endpoint.base_url, "/responses"),
                              body,

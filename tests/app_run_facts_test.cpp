@@ -53,3 +53,137 @@ TEST_CASE("run facts: one of several calls side by side is enough, until the nex
     facts.begin({});
     CHECK_FALSE(facts.work_begun());
 }
+
+namespace {
+
+provider::ToolCall with_args(std::string id, std::string name, boost::json::object args) {
+    provider::ToolCall c;
+    c.id = std::move(id);
+    c.name = std::move(name);
+    c.args = std::move(args);
+    return c;
+}
+
+void ran(RunFacts& facts,
+         std::string_view agent,
+         const provider::ToolCall& c,
+         std::string content,
+         bool error = false) {
+    facts.on_tool(agent, c);
+    facts.on_tool_result(agent,
+                         {.call_id = c.id, .content = std::move(content), .is_error = error});
+}
+
+} // namespace
+
+TEST_CASE("run facts: the run's PRs are in its ledger, with gate, head, merge and review",
+          "[app][ledger]") {
+    RunFacts facts{"/repo"};
+    facts.begin({});
+    std::vector<int> merged;
+    facts.ledger().set_on_merged([&](const agent::PrEntry& e) { merged.push_back(e.number); });
+    ran(facts, "main", with_args("1", "bash", {{"command", "bin/check"}}), "exit=0 (3 s)\nok");
+    ran(facts,
+        "main",
+        with_args("2", "pr_write", {{"action", "create"}, {"base", "main"}}),
+        "created PR #12 https://github.com/o/r/pull/12\nnext: pr {action: \"wait\"}");
+    ran(facts, "main", with_args("3", "pr_write", {{"action", "create"}}), "gh failed", true);
+    ran(facts,
+        "main",
+        with_args("4", "pr", {{"pr", 12}}),
+        "verdict: green — all passed\npr: #12 (OPEN) https://x/pull/12\nhead: "
+        "abcdef0123456789abcdef0123456789abcdef01\nchecks: none registered\n");
+    ran(facts,
+        "main",
+        with_args("5", "task", {{"role", "review"}, {"prompt", "Review PR #12 for bugs"}}),
+        "agent review:1 · 900 tok · 2m\nTwo nits.\nFindings: 2\nOpen: 0");
+    ran(facts,
+        "main",
+        with_args("6", "pr_write", {{"action", "merge"}, {"pr", 12}}),
+        "PR #12 merged: merge sha 999 (head abcdef0123456789abcdef0123456789abcdef01 via "
+        "squash); branch deleted\nhttps://x/pull/12");
+    ran(facts,
+        "main",
+        with_args("7", "bash", {{"command", "gh pr create --fill"}}),
+        "exit=0 (1 s)\nhttps://github.com/o/r/pull/13");
+    const auto prs = facts.ledger().entries();
+    REQUIRE(prs.size() == 2);
+    const auto& pr = prs[0];
+    CHECK(pr.number == 12);
+    CHECK(pr.base == "main");
+    CHECK(pr.state == "merged");
+    CHECK(pr.ci == "green");
+    CHECK(pr.gate_cmd == "bin/check");
+    CHECK(pr.gate_exit == 0);
+    CHECK(pr.head_sha == "abcdef0123456789abcdef0123456789abcdef01");
+    CHECK_FALSE(pr.merged_at.empty());
+    REQUIRE(pr.reviews.size() == 1);
+    CHECK(pr.reviews[0].head_sha == pr.head_sha); // the head it had when the review started
+    CHECK(pr.reviews[0].findings == 2);
+    CHECK(pr.reviews[0].open == 0);
+    CHECK(prs[1].number == 13);
+    CHECK(prs[1].state == "open");
+    CHECK(merged == std::vector<int>{12});
+}
+
+TEST_CASE("run facts: a background reviewer's mail is its review; a sha in the brief is its head",
+          "[app][ledger]") {
+    RunFacts facts{"/repo"};
+    facts.begin({}, {{.number = 7, .head_sha = "1111111aaaa", .state = "open"}});
+    facts.on_agent("review:2", "review", agent::AgentPhase::start, "z/glm", {});
+    ran(facts,
+        "main",
+        with_args("1",
+                  "task",
+                  {{"role", "review"},
+                   {"prompt", "Review PR 7 at 0aaaaaa (the old head)"},
+                   {"background", true}}),
+        "started agent review:2 in the background; its report arrives as mail.");
+    facts.on_mail("someone", "main", "Findings: 0");
+    CHECK(facts.ledger().entries()[0].reviews.empty());
+    facts.on_mail("review:2", "main", "All good. No findings.");
+    const auto pr = facts.ledger().entries()[0];
+    REQUIRE(pr.reviews.size() == 1);
+    CHECK(pr.reviews[0].head_sha == "0aaaaaa");
+    CHECK(pr.reviews[0].reviewer_model == "z/glm");
+    CHECK(pr.reviews[0].open == 0);
+}
+
+TEST_CASE("run facts: looking at another run's PR does not make it this run's", "[app][ledger]") {
+    RunFacts facts{"/repo"};
+    facts.begin({});
+    std::vector<int> merged;
+    facts.ledger().set_on_merged([&](const agent::PrEntry& e) { merged.push_back(e.number); });
+    ran(facts,
+        "main",
+        with_args("1", "pr", {{"pr", 40}}),
+        "verdict: merged — landed\npr: #40 (MERGED) https://x/pull/40\nhead: "
+        "abcdef0123456789abcdef0123456789abcdef01\n");
+    CHECK(facts.ledger().entries().empty());
+    CHECK(merged.empty());
+}
+
+TEST_CASE("run facts: a review is of the head it started on, not of a later push",
+          "[app][ledger]") {
+    RunFacts facts{"/repo"};
+    facts.begin({}, {{.number = 7, .head_sha = "1111111aaaa", .state = "open"}});
+    ran(facts,
+        "main",
+        with_args(
+            "1", "task", {{"role", "review"}, {"prompt", "Review PR 7"}, {"background", true}}),
+        "started agent review:3 in the background; its report arrives as mail.");
+    facts.ledger().upsert({.number = 7, .head_sha = "2222222bbbb"}); // pushed meanwhile
+    facts.on_mail("review:3", "main", "No findings.");
+    const auto pr = facts.ledger().entries()[0];
+    REQUIRE(pr.reviews.size() == 1);
+    CHECK(pr.reviews[0].head_sha == "1111111aaaa");
+}
+
+TEST_CASE("run facts: a review whose report says nothing countable is open", "[app][ledger]") {
+    CHECK(lol::app::review_count("Looks fine to me.").open == 1);
+    CHECK(lol::app::review_count("3 findings, open: 1").findings == 3);
+    CHECK(lol::app::review_count("3 findings, open: 1").open == 1);
+    CHECK(lol::app::review_count("Findings: none").open == 0);
+    CHECK(lol::app::pr_named("look at pull/42 please") == 42);
+    CHECK(lol::app::pr_named("no number") == 0);
+}

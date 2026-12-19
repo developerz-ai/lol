@@ -1,6 +1,7 @@
 #include "lol/agent/files.hpp"
 
 #include "support/agent_fakes.hpp"
+#include "support/process_state.hpp"
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -9,7 +10,9 @@
 #include <algorithm>
 #include <filesystem>
 #include <format>
+#include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -90,13 +93,14 @@ TEST_CASE("read_head: a missing file is an error; a big one is read only up to t
 TEST_CASE("write_text: a new file honours the umask; a replaced one keeps its mode",
           "[agent][files]") {
     TempDir d;
-    const auto old_mask = ::umask(077); // tests run one per process: nothing else races it
+    // Process state, put back on every exit: a shard runs many cases in this process.
+    std::optional<lol::test::ScopedUmask> mask(std::in_place, 077);
     auto fresh = write_text(d.path() / "tmp/lol/out/spill.txt", "private");
     auto kept = d.path() / "shared.txt";
     d.write("shared.txt", "v1");
     REQUIRE(::chmod(kept.c_str(), 0644) == 0);
     auto replaced = write_text(kept, "v2");
-    static_cast<void>(::umask(old_mask));
+    mask.reset();
     REQUIRE(fresh);
     REQUIRE(replaced);
     struct stat st{};
@@ -119,10 +123,10 @@ TEST_CASE("create_private_unique: a symlinked directory on the way is refused", 
 TEST_CASE("create_private_unique: 0600 under any umask, a fresh name every time",
           "[agent][files]") {
     TempDir root;
-    const auto old = ::umask(022);
+    std::optional<lol::test::ScopedUmask> mask(std::in_place, 022);
     auto a = create_private_unique(root.path(), "tmp/out", "main-c1", "one");
     auto b = create_private_unique(root.path(), "tmp/out", "main-c1", "two");
-    static_cast<void>(::umask(old));
+    mask.reset();
     REQUIRE(a);
     REQUIRE(b);
     CHECK(a.value_or(fs::path{}).filename() == "main-c1-1.txt");
@@ -165,9 +169,9 @@ TEST_CASE("write_text: a replaced private file stays private under a loose umask
     auto kept = d.path() / "secret.txt";
     d.write("secret.txt", "v1");
     REQUIRE(::chmod(kept.c_str(), 0600) == 0);
-    const auto old_mask = ::umask(022); // tests run one per process: nothing else races it
+    std::optional<lol::test::ScopedUmask> mask(std::in_place, 022);
     auto replaced = write_text(kept, "v2");
-    static_cast<void>(::umask(old_mask));
+    mask.reset();
     REQUIRE(replaced);
     struct stat st{};
     REQUIRE(::stat(kept.c_str(), &st) == 0);

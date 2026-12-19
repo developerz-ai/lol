@@ -1,10 +1,10 @@
-import { expect, test } from 'bun:test';
+import { describe, expect, test } from 'bun:test';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ScriptExit } from './exit';
 import { fakeRunner } from './fake-runner';
-import { ccFor, needCxx, needVcpkg, pickCxx } from './toolchain';
+import { ccFor, jobs, needCxx, needVcpkg, pickCxx } from './toolchain';
 
 test('a $CXX that cannot build the probe is refused with 75, not replaced', async () => {
   const fake = fakeRunner(() => ({ code: 1, stderr: 'fatal error: print: No such file' }));
@@ -54,4 +54,16 @@ test('needVcpkg refuses a missing vcpkg with 75, and exports VCPKG_ROOT when pre
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+describe('jobs', () => {
+  test('a bad LOL_JOBS never means zero jobs or more than the cores', () => {
+    expect(jobs({ LOL_JOBS: '0' }, 8)).toBe(8);
+    expect(jobs({ LOL_JOBS: 'x' }, 8)).toBe(8);
+    expect(jobs({ LOL_JOBS: '32' }, 8)).toBe(8);
+  });
+  test('the cores, capped by LOL_JOBS', () => {
+    expect(jobs({}, 8)).toBe(8);
+    expect(jobs({ LOL_JOBS: '3' }, 8)).toBe(3);
+  });
 });

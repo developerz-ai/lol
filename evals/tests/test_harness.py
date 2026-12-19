@@ -115,6 +115,9 @@ class TestHarness(unittest.TestCase):
     def tearDown(self):
         self.fx.close()
 
+    def home(self):
+        return harness.make_home(self.fx.tmp / "agent")
+
     # -- failure cases first --
 
     def test_empty_suite_is_never_green(self):
@@ -151,8 +154,10 @@ class TestHarness(unittest.TestCase):
         for cap in (float("nan"), float("inf"), 0.0, -1.0):
             with self.assertRaisesRegex(harness.EvalError, "positive"):
                 harness.Spend(cap)
-        self.assertEqual(harness.main(["run", "lol", "--max-cost", "nan",
-                                       "--tasks-dir", str(self.fx.tasks)]), 1)
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(harness.main(["run", "lol", "--max-cost", "nan",
+                                           "--tasks-dir", str(self.fx.tasks)]), 1)
+        self.assertIn("positive", err.getvalue())
 
     def test_lol_reporting_no_usage_under_a_cap_stops_before_the_next_attempt(self):
         calls = self.fx.tmp / "calls"
@@ -244,18 +249,26 @@ class TestHarness(unittest.TestCase):
                         "print(json.dumps({'type': 'result', 'session_id': 's', 'usage': {}}))\n")
         path.chmod(0o755)
         with self.assertRaisesRegex(harness.SpendCapError, "cannot be enforced"):
-            harness.run_task(self.ws, self.task, harness.ClaudeAgent(str(path), "m"), 1, 0,
+            harness.run_task(self.ws, self.task, harness.ClaudeAgent(str(path), "m", self.home()), 1, 0,
                              harness.Spend(5.0), 60, "t")
 
     def test_billing_is_refused_for_an_agent_it_does_not_bill(self):
         with contextlib.redirect_stderr(io.StringIO()) as err:
-            code = harness.main(["run", "claude", "--max-cost", "1", "--billing", "openrouter",
+            code = harness.main(["run", "claude", "--max-cost", "1", "--billing", "ledger",
                                  "--tasks-dir", str(self.fx.tasks)])
         self.assertEqual(code, 1)
-        self.assertIn("billed elsewhere", err.getvalue())
+        self.assertIn("lol's own ledger", err.getvalue())
+
+    def test_a_capped_claude_run_without_billing_is_refused(self):
+        # Claude Code prices a model it does not sell by guesswork: only the key's bill is a cap.
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            code = harness.main(["run", "claude", "--max-cost", "1",
+                                 "--tasks-dir", str(self.fx.tasks)])
+        self.assertEqual(code, 1)
+        self.assertIn("needs --billing openrouter", err.getvalue())
 
     def test_a_missing_agent_binary_is_that_tasks_failure(self):
-        agent = harness.LolAgent(str(self.fx.tmp / "no-such-lol"), "m")
+        agent = harness.LolAgent(str(self.fx.tmp / "no-such-lol"), "m", self.home())
         row = harness.run_task(self.ws, self.task, agent, 1, 0, harness.Spend(None), 60, "t")
         self.assertFalse(row["pass"])
         self.assertIn("cannot start", row["error"])
@@ -496,7 +509,7 @@ class TestHarness(unittest.TestCase):
         path = self.fx.tmp / "fake-lol"
         path.write_text(f"#!{sys.executable}\nimport sys, json, os\n{textwrap.dedent(body)}")
         path.chmod(0o755)
-        return harness.LolAgent(str(path), "cheap-model")
+        return harness.LolAgent(str(path), "cheap-model", self.home())
 
     def test_lol_agent_fixing_first_time_needs_no_messages(self):
         agent = self.fake_lol(

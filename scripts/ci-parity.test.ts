@@ -5,9 +5,9 @@ import { describe, expect, test } from 'bun:test';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { STAGES } from './check';
-import { CI_SCRIPT_JOBS, planFor, WORKFLOW } from './ci';
+import { CI_SCRIPT_JOBS, planFor, RELEASE_JOBS, WORKFLOW } from './ci';
 import { LLVM_MAJOR } from './lib/llvm';
-import { jobIds, parseLegs } from './lib/workflow';
+import { jobIds, jobRuns, parseLegs } from './lib/workflow';
 
 const root = join(import.meta.dir, '..');
 const workflow = readFileSync(join(root, WORKFLOW), 'utf8');
@@ -20,7 +20,10 @@ const NOT_LEGS: Record<string, string> = {
 };
 
 /** Jobs that grade by running one bin/ script, exactly as `bin/ci <job>` runs it locally. */
-export const SCRIPT_JOBS: Record<string, string> = { 'revert-guard': 'bin/revert-guard' };
+export const SCRIPT_JOBS: Record<string, string> = {
+  'revert-guard': 'bin/revert-guard',
+  'public-tree': 'bin/check-public-tree',
+};
 
 /** Pure, so the failing path is testable: the jobs that are neither a leg's job nor allowed. */
 export const unmappedJobs = (ids: readonly string[], legJob: string): string[] =>
@@ -33,16 +36,12 @@ describe('every CI job maps to bin/ci or is a named non-grading job', () => {
 
   test('a script job runs exactly its bin/ script, and bin/ci knows it', () => {
     for (const [job, script] of Object.entries(SCRIPT_JOBS)) {
-      const body =
-        workflow
-          .split(new RegExp(`^ {2}${job}:\\s*$`, 'm'))[1]
-          ?.split(/^ {2}[a-z0-9_-]+:\s*$/m)[0] ?? '';
-      const runs = [...body.matchAll(/^\s+- run: (.*)$/gm)].map((m) => m[1] ?? '');
+      const runs = jobRuns(workflow, job);
       expect(runs.length).toBe(1);
       expect(runs[0]?.split(' ')[0]).toBe(script);
       expect(CI_SCRIPT_JOBS[job]).toBe(script);
     }
-    expect(workflow).toMatch(/needs: \[changes, build, revert-guard\]/);
+    expect(workflow).toMatch(/needs: \[changes, build, revert-guard, public-tree\]/);
   });
 
   test('the workflow has no unmapped job', () => {
@@ -76,17 +75,21 @@ describe('the legs', () => {
     });
   });
 
-  test('together: every stage once per compiler leg, every tidy shard once', () => {
-    const compilerLegs = legs.filter((l) => l.args[0] === '--skip');
-    expect(compilerLegs.map((l) => l.cxx)).toEqual(['g++-14', 'clang++-19']);
-    for (const leg of compilerLegs) {
-      const skipped = (leg.args[1] ?? '').split(',');
-      const others = legs
-        .filter((l) => l.args[0] === '--only')
-        .flatMap((l) => (l.args[1] ?? '').split(','));
-      for (const stage of STAGES)
-        expect(skipped.includes(stage) ? others : [stage]).toContain(stage);
-    }
+  test('together: every stage, asan on both compilers, every tidy shard once', () => {
+    // The stages each leg runs, from its bin/check arguments.
+    const runs = (args: readonly string[]): string[] => {
+      const list = (args[1] ?? '').split(',');
+      if (args[0] === '--only') return list;
+      if (args[0] === '--skip') return STAGES.filter((s) => !list.includes(s));
+      return [...STAGES];
+    };
+    for (const stage of STAGES) expect(legs.some((l) => runs(l.args).includes(stage))).toBe(true);
+    // asan is the stage whose verdict depends on the compiler; the rest are the same code.
+    const asan = legs.filter((l) => runs(l.args).includes('asan')).map((l) => l.cxx);
+    expect(asan.sort()).toEqual(['clang++-19', 'g++-14']);
+    // Every other stage runs exactly once, except tidy, which runs once per shard.
+    for (const stage of STAGES.filter((s) => s !== 'asan' && s !== 'tidy'))
+      expect(legs.filter((l) => runs(l.args).includes(stage)).length).toBe(1);
     // k/n on every tidy leg, n = the number of tidy legs, each k once: no TU is left unlinted.
     const tidy = legs.filter((l) => l.args.join(' ') === '--only tidy');
     expect(tidy.length).toBeGreaterThan(0);
@@ -97,9 +100,21 @@ describe('the legs', () => {
   });
 });
 
+describe('release.yml jobs bin/ci reproduces', () => {
+  const release = readFileSync(join(root, '.github', 'workflows', 'release.yml'), 'utf8');
+  test('each runs exactly the command bin/ci runs, and signing waits for the bench', () => {
+    for (const [job, argv] of Object.entries(RELEASE_JOBS)) {
+      const runs = jobRuns(release, job.replace(/^release-/, ''));
+      expect(runs).toEqual([argv.join(' ')]);
+    }
+    expect(release).toMatch(/needs: \[build, bench\]/);
+  });
+});
+
 describe('tool versions', () => {
   test('CI installs the LLVM major the local gate pins, for every LLVM tool and Clang leg', () => {
-    const install = /apt-get install[^\n]*/.exec(workflow)?.[0] ?? '';
+    // The whole Install tools step: the packages are chosen per leg there.
+    const install = workflow.split('- name: Install tools')[1]?.split(/\n\s+- /)[0] ?? '';
     for (const tool of ['clang-format', 'clang-tidy', 'clang'])
       expect(install).toContain(`${tool}-${LLVM_MAJOR}`);
     const majors = [...install.matchAll(/clang(?:-format|-tidy|-rt)?-(\d+)/g)].map((m) =>

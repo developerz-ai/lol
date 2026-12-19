@@ -1,5 +1,7 @@
+#include "lol/tools/fs.hpp"
 #include "lol/tools/process.hpp"
 
+#include "support/process_state.hpp"
 #include "support/tools_fakes.hpp"
 #include <fcntl.h>
 #include <sys/wait.h>
@@ -337,11 +339,9 @@ TEST_CASE("an exec failure is reported with errno, and the child is reaped", "[t
     auto c = Child::spawn(io.get_executor(), SpawnSpec{.argv = {script.string()}, .cwd = "/"});
     REQUIRE_FALSE(c);
     CHECK(c.error().find("Permission denied") != std::string::npos);
-    // The failed child was reaped: this test process has no child left (ctest runs each test
-    // case in its own process).
-    errno = 0;
-    CHECK(::waitpid(-1, nullptr, WNOHANG) == -1);
-    CHECK(errno == ECHILD);
+    // The failed child was reaped: no child of this process is left a zombie. Not "no child at
+    // all": a shard runs many cases in this process, and an earlier one may own a live child.
+    CHECK(::waitpid(-1, nullptr, WNOHANG) <= 0);
 }
 
 TEST_CASE("a child starts with no signal blocked even when the spawning thread blocks one",
@@ -364,24 +364,22 @@ TEST_CASE("a child starts with no signal blocked even when the spawning thread b
 
 TEST_CASE("a child inherits no descriptor lol opened without CLOEXEC", "[tools][process]") {
     asio::io_context io;
-    const int leaked = ::open("/dev/null", O_RDONLY); // no O_CLOEXEC, as some libraries do
-    REQUIRE(leaked >= 0);
-    auto c = Child::spawn(io.get_executor(), sh(std::format("test -e /proc/self/fd/{}", leaked)));
+    // No O_CLOEXEC, as some libraries do; closed on every exit, a failed REQUIRE included.
+    const lol::tools::UniqueFd leaked(::open("/dev/null", O_RDONLY));
+    REQUIRE(leaked);
+    auto c =
+        Child::spawn(io.get_executor(), sh(std::format("test -e /proc/self/fd/{}", leaked.get())));
     REQUIRE(c);
     CHECK(lol::test::run(io, (*c)->wait()) == 1);
-    ::close(leaked);
 }
 
 TEST_CASE("a child starts with SIGPIPE at its default even when lol ignores it",
           "[tools][process]") {
     asio::io_context io;
-    struct sigaction old{};
-    struct sigaction ign{};
-    ign.sa_handler = SIG_IGN;
-    REQUIRE(::sigaction(SIGPIPE, &ign, &old) == 0);
+    const lol::test::ScopedSignal ignored(SIGPIPE, SIG_IGN); // back on every exit
+    REQUIRE(ignored.ok());
     auto c =
         Child::spawn(io.get_executor(), sh("grep -q '^SigIgn:[[:space:]]*0*$' /proc/self/status"));
     REQUIRE(c);
     CHECK(lol::test::run(io, (*c)->wait()) == 0);
-    REQUIRE(::sigaction(SIGPIPE, &old, nullptr) == 0);
 }

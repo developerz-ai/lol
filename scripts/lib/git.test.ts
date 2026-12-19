@@ -77,6 +77,20 @@ describe('Git on a throwaway repo', () => {
     expect(await git.changeBase({})).toBeUndefined();
   });
 
+  test('a push is compared with the tip before it, all its commits; none known: everything', async () => {
+    const first = (await git.out(['rev-parse', 'HEAD'])).trim();
+    await sh('commit', '-q', '--allow-empty', '-m', 'one');
+    await sh('commit', '-q', '--allow-empty', '-m', 'two');
+    const push = { GITHUB_EVENT_NAME: 'push' };
+    expect(await git.changeBase({ ...push, LOL_PUSH_BEFORE: first })).toBe(first);
+    expect(await git.changeBase(push)).toBeUndefined();
+    expect(await git.changeBase({ ...push, LOL_PUSH_BEFORE: '0'.repeat(40) })).toBeUndefined();
+    expect(await git.changeBase({ ...push, LOL_PUSH_BEFORE: 'f'.repeat(40) })).toBeUndefined();
+    expect(await git.changeBase({ ...push, LOL_PUSH_BEFORE: 'HEAD~2' })).toBeUndefined();
+    const parent = (await git.out(['rev-parse', 'HEAD^1'])).trim();
+    expect(await git.changeBase({ GITHUB_EVENT_NAME: 'pull_request' })).toBe(parent);
+  });
+
   test('changed files: modified, untracked; deletions apart', async () => {
     const base = (await git.out(['rev-parse', 'HEAD'])).trim();
     writeFileSync(join(dir, 'src/lol/a/a.cpp'), '// edit\n');

@@ -1,3 +1,4 @@
+#include "lol/app/error.hpp"
 #include "lol/app/run.hpp"
 #include "lol/app/startup.hpp"
 #include "lol/cli.hpp"
@@ -6,7 +7,6 @@
 #include <poll.h>
 #include <unistd.h>
 
-#include <csignal>
 #include <filesystem>
 #include <print>
 #include <string_view>
@@ -27,13 +27,10 @@ bool stdout_widowed() {
     return ::poll(&out, 1, 0) == 1 && (out.revents & POLLERR) != 0;
 }
 
-// The status a shell gives a process that a closed pipe killed.
-constexpr int kClosedPipe = 128 + SIGPIPE;
-
 int run(const lol::cli::Command& command, const std::filesystem::path& cwd) {
     return std::visit(Overloaded{
-                          [](const lol::cli::Help&) {
-                              std::print("{}", lol::cli::help_text());
+                          [](const lol::cli::Help& h) {
+                              std::print("{}", lol::cli::help_text(h.topic));
                               return 0;
                           },
                           [](const lol::cli::Version&) {
@@ -72,13 +69,14 @@ int main(int argc, char** argv) {
     }
     try {
         return run(*command, cwd);
-    } catch (const std::system_error&) {
+    } catch (const std::system_error& e) {
         // `lol models | head`: with SIGPIPE ignored, printing to the closed pipe throws (EPIPE, or
-        // EIO from an older libstdc++). An end the reader chose, so quiet, and no abort that leaves
-        // a core dump. A full disk is no such end.
+        // EIO from libstdc++). An end the reader chose, so quiet, and no abort that leaves a core
+        // dump. A full disk (`lol models > /dev/full`) is no such end: said, and exit 1.
         if (stdout_widowed()) {
-            return kClosedPipe;
+            return lol::app::kClosedPipe;
         }
-        throw;
+        std::println(stderr, "lol: {}", e.what());
+        return lol::app::code(lol::app::Exit::stopped);
     }
 }

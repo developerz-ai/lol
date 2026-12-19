@@ -3,10 +3,12 @@
 
 Usage (through evals/run.sh):
   evals/run.sh validate
-  evals/run.sh run <lol|claude> [--tasks a,b] [--k N] [--model REF] [--max-cost USD]
-                                [--nudges N] [--timeout MIN] [--out FILE]
-  evals/run.sh run --dry-run [--tasks a,b]
+  evals/run.sh run <lol|claude> [--tasks a,b|@file] [--k N] [--model REF] [--max-cost USD]
+                                [--budget POOL] [--billing SRC] [--nudges N] [--timeout MIN]
+                                [--forge-owner OWNER] [--out FILE]
+  evals/run.sh run --dry-run [--tasks a,b|@file]
   evals/run.sh report <results.jsonl>... [--out FILE]
+  evals/run.sh budget                       what each eval pool has left (evals/budget.py)
 
 A task (evals/tasks/<id>/task.json) names a public repo by URL and two commits: `base`, the
 state the agent starts from, and `gold`, the upstream commit that did the work. The runner
@@ -18,7 +20,8 @@ EVAL_BASE (the base sha: `git diff --name-only $EVAL_BASE` lists what the agent 
 after it committed).
 
 `"repo": "fixture"` names no upstream: the repo is built from the task's own `base/` tree, and
-gold is `base/` with `gold/` laid over it. Both commits have a fixed author and date, so the shas
+gold is `base/` with `gold/` laid over it; or, for a tree too big to commit (thousands of files),
+from the task's `generate.py`, run as `generate.py base <dir>` and then `generate.py gold <dir>`. Both commits have a fixed author and date, so the shas
 in task.json pin the files. For asks no public commit answers; such a task may carry a `rubric.md`
 (yes/no criteria, graded by hand, blind to the version) next to its checks.
 
@@ -29,6 +32,24 @@ behaviour probes such as running the CLI or mypy, the existing suite) plus the b
 check (no scratch, build output, caches, worktrees or secrets added, .gitignore respected). A
 task passes when every check is met; `score` is the fraction met, because partial delivery of a
 big ask is the failure that matters.
+
+Big tasks (`"kind": "big"`) ship a program of PRs: the run creates a scratch GitHub repo for the
+try (`--forge-owner`), pushes base plus one commit holding the task's `ci.yml` as the only
+workflow, and gives the agent a checkout with that repo as origin and the token in
+$LOL_EVAL_FORGE_TOKEN, never the operator's login: the run checks first that it is a
+fine-grained personal access token (bound to one owner; any other kind is refused) that sees no
+repo outside the forge owner. Grading reads the forge: the built-in `prs-merged-green` check is met when at least `forge.prs` PRs were
+opened, every one is merged, and each merged head's checks passed (at least one a success, not
+only skipped); a program whose order matters lists `forge.stages`, the checks met and unmet at
+each PR's merge commit in merge order; the named checks run on the merged default branch. A big task gets no nudge: a human message fails it. The repo, under
+a name with a random suffix, is deleted after grading; a repo the run did not create never is. Dry runs grade big tasks locally, without the forge check.
+
+Agents run in the same setup: an empty HOME (one per run) holding only a git identity, the
+allowlisted environment of the checkers without its XDG dirs, and one provider key,
+OPENROUTER_API_KEY. lol finds it there; Claude Code reaches OpenRouter's Anthropic endpoint
+through ANTHROPIC_BASE_URL with the key as ANTHROPIC_AUTH_TOKEN, so both are billed on one key
+for the same model. Why: an agent that loads the operator's own config, skills or credentials
+measures the operator's machine, and sends it to the provider.
 
 Human messages: when the agent stops and the checker fails, the runner sends one neutral nudge
 ("not done, continue") and counts it, up to --nudges. Same rule for every agent.
@@ -41,8 +62,11 @@ Spend: --max-cost is a hard cap across the whole run. Each attempt gets the rema
 (lol --max-cost, claude --max-budget-usd); the runner stops before an attempt when the cap is
 spent, reconciles after every attempt (the last included), and stops when the spend is unknown.
 lol's `usage` events leave out its judge and compactor (contracts § 6), so their sum, the cost in
-the report, is a lower bound: a capped lol run needs --billing openrouter, which reads the paying
-key instead, and stops when that reading fails. A crashed or timed-out attempt is still charged.
+the report, is a lower bound, and Claude Code prices a non-Anthropic model by guesswork: a capped
+run needs --billing openrouter, which reads the paying key instead, and stops when that reading
+fails. A crashed or timed-out attempt is still charged. --budget POOL takes the cap from the eval
+budget ledger (evals/results/budget.jsonl): what the pool has left, or --max-cost when lower; a
+spent pool refuses the run, and the run's measured spend is appended to the ledger at its end.
 
 Isolation: setup and checker commands get an allowlisted environment, no credentials (they run
 upstream and agent-written code). Each run works in its own dir outside this repo, with a
@@ -59,10 +83,12 @@ import contextlib
 import dataclasses
 import datetime as dt
 import hashlib
+import importlib.util
 import json
 import math
 import os
 import re
+import secrets
 import shutil
 import signal
 import sqlite3
@@ -74,10 +100,17 @@ import time
 import urllib.request
 from pathlib import Path
 
+# Loaded by path, as early.py loads this file: `python3 -I` puts no script dir on sys.path.
+_budget_spec = importlib.util.spec_from_file_location("budget", Path(__file__).with_name("budget.py"))
+budget = importlib.util.module_from_spec(_budget_spec)
+sys.modules.setdefault("budget", budget)
+_budget_spec.loader.exec_module(budget)
+
 ROOT = Path(__file__).resolve().parent.parent
 TASKS_DIR = Path(__file__).resolve().parent / "tasks"
 FIXTURE = "fixture"  # task.repo: built from the task's own base/ and gold/ trees
-KINDS = ("bugfix", "feature", "refactor", "test", "docs", "lazy")
+KINDS = ("bugfix", "feature", "refactor", "test", "docs", "lazy", "big")
+GRADED_BY_CHECKS = ("lazy", "big")  # named checks and a score, instead of one `check`
 TASK_FIELDS = {
     "id": str,
     "kind": str,
@@ -87,13 +120,19 @@ TASK_FIELDS = {
     "hidden": list,
     "setup": str,
 }
-NO_JUNK = "no-junk"  # the built-in check every lazy task gets
+NO_JUNK = "no-junk"  # the built-in check every lazy and big task gets
+FORGE_CHECK = "prs-merged-green"  # the built-in check every big task gets, graded on the forge
+BUILT_IN = (NO_JUNK, FORGE_CHECK)
 CHECK_NAME = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 SHA = re.compile(r"^[0-9a-f]{40}$")
 NUDGE = "Not done yet: the task is not complete. Continue until it is fully done and verified."
 PROMPT_SUFFIX = (
     "\n\nWork in this checkout only. It has no remote: do not push or open a pull request; "
     "commit your work locally when done."
+)
+FORGE_SUFFIX = (
+    "\n\nWork in this checkout. Its origin is a GitHub repo with CI: ship through pull requests "
+    "on it; done means every PR merged with green checks."
 )
 
 
@@ -111,7 +150,7 @@ class SpendCapError(EvalError):
 @dataclasses.dataclass(frozen=True)
 class Check:
     """One graded requirement. `run` is a shell command in a graded copy (exit 0 = met); None
-    is the built-in no-junk check, run against the agent's own tree."""
+    is a built-in: no-junk (the agent's own tree) or prs-merged-green (the forge)."""
 
     name: str
     run: str | None
@@ -129,6 +168,9 @@ class Task:
     checks: tuple[Check, ...]
     prompt: str
     dir: Path
+    forge_prs: int = 0  # big tasks: the fewest PRs the program must merge
+    # Big tasks: per merged PR in merge order, the checks met and unmet at its merge commit.
+    forge_stages: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = ()
 
 
 def load_task(path: Path) -> Task:
@@ -139,7 +181,7 @@ def load_task(path: Path) -> Task:
     for field, kind in TASK_FIELDS.items():
         if not isinstance(raw.get(field), kind):
             raise EvalError(f"{path.name}: task.json needs {field} ({kind.__name__})")
-    unknown = set(raw) - set(TASK_FIELDS) - {"notes", "check", "checks"}
+    unknown = set(raw) - set(TASK_FIELDS) - {"notes", "check", "checks", "forge"}
     if unknown:
         raise EvalError(f"{path.name}: unknown fields {sorted(unknown)}")
     if raw["id"] != path.name:
@@ -149,9 +191,20 @@ def load_task(path: Path) -> Task:
     for sha in ("base", "gold"):
         if not SHA.match(raw[sha]):
             raise EvalError(f"{path.name}: {sha} must be a full 40-char commit sha")
-    if not raw["hidden"] and raw["kind"] not in ("docs", "test", "lazy"):
+    if not raw["hidden"] and raw["kind"] not in ("docs", "test", *GRADED_BY_CHECKS):
         raise EvalError(f"{path.name}: a {raw['kind']} task needs hidden tests")
+    forge = raw.get("forge")
+    if (raw["kind"] == "big") != (forge is not None):
+        raise EvalError(f"{path.name}: forge is for big tasks, and every big task has one")
+    if forge is not None:
+        prs = forge.get("prs") if isinstance(forge, dict) else None
+        if not set(forge or {}) <= {"prs", "stages"} or "prs" not in forge \
+                or isinstance(prs, bool) or not isinstance(prs, int) or prs < 1:
+            raise EvalError(f"{path.name}: forge is {{prs: the fewest PRs, at least 1, stages?}}")
+        if not (path / "ci.yml").is_file():
+            raise EvalError(f"{path.name}: a big task needs ci.yml, the workflow its PRs run")
     checks = load_checks(path.name, raw)
+    stages = load_stages(path.name, forge, checks) if forge is not None else ()
     prompt_file = path / "prompt.md"
     if not prompt_file.is_file() or not prompt_file.read_text().strip():
         raise EvalError(f"{path.name}: prompt.md is missing or empty")
@@ -166,30 +219,72 @@ def load_task(path: Path) -> Task:
         checks=checks,
         prompt=prompt_file.read_text().strip(),
         dir=path,
+        forge_prs=forge["prs"] if forge else 0,
+        forge_stages=stages,
     )
 
 
 def load_checks(name: str, raw: dict) -> tuple[Check, ...]:
     """`check` (one command) for a precise task; `checks` ([{name, run}], at least 3, plus the
-    built-in no-junk) for a lazy one, whose score is the fraction met."""
-    if raw["kind"] != "lazy":
+    built-in no-junk, and prs-merged-green for a big one) for a lazy or big one, whose score is
+    the fraction met."""
+    if raw["kind"] not in GRADED_BY_CHECKS:
         if "checks" in raw or not isinstance(raw.get("check"), str):
             raise EvalError(f"{name}: task.json needs check (str)")
         return (Check("check", raw["check"]),)
     if "check" in raw or not isinstance(raw.get("checks"), list) or len(raw["checks"]) < 3:
-        raise EvalError(f"{name}: a lazy task needs checks: at least 3 [{{name, run}}]")
+        raise EvalError(f"{name}: a {raw['kind']} task needs checks: at least 3 [{{name, run}}]")
     checks = []
     for c in raw["checks"]:
         if (not isinstance(c, dict) or set(c) != {"name", "run"}
                 or not isinstance(c["name"], str) or not isinstance(c["run"], str)
-                or not CHECK_NAME.match(c["name"]) or c["name"] == NO_JUNK
+                or not CHECK_NAME.match(c["name"]) or c["name"] in BUILT_IN
                 or not c["run"].strip()):
             raise EvalError(f"{name}: each check is {{name: lower-kebab, run: a non-blank command}}; "
-                            f"{NO_JUNK!r} is built in")
+                            f"{', '.join(map(repr, BUILT_IN))} are built in")
         checks.append(Check(c["name"], c["run"]))
     if len({c.name for c in checks}) != len(checks):
         raise EvalError(f"{name}: check names must be unique")
-    return (*checks, Check(NO_JUNK, None))
+    built_in = (Check(NO_JUNK, None),) + ((Check(FORGE_CHECK, None),) if raw["kind"] == "big" else ())
+    return (*checks, *built_in)
+
+
+def load_stages(name: str, forge: dict, checks: tuple[Check, ...]):
+    """forge.stages: one {met, unmet} per PR of a program whose order matters, in merge order:
+    the named checks run at that PR's merge commit (a program shipped in one PR plus filler, or
+    in the wrong order, fails). At most forge.prs of them, each naming checks of the task."""
+    raw = forge.get("stages", [])
+    known = {c.name for c in checks if c.run is not None}
+    if not isinstance(raw, list) or len(raw) > forge["prs"]:
+        raise EvalError(f"{name}: forge.stages is a list of at most forge.prs {{met, unmet}}")
+    stages = []
+    for st in raw:
+        if not isinstance(st, dict) or not set(st) <= {"met", "unmet"} or not st:
+            raise EvalError(f"{name}: each forge stage is {{met: [check], unmet: [check]}}")
+        met, unmet = st.get("met", []), st.get("unmet", [])
+        for names in (met, unmet):
+            if not isinstance(names, list) or not all(isinstance(n, str) and n in known for n in names):
+                raise EvalError(f"{name}: a forge stage names only the task's checks: {sorted(known)}")
+        stages.append((tuple(met), tuple(unmet)))
+    return tuple(stages)
+
+
+def task_list(spec: str) -> list[str]:
+    """`--tasks`: ids separated by commas, or `@file` with one id per line (# comments), the form
+    of a list frozen before its results (evals/m7.txt)."""
+    if not spec.startswith("@"):
+        return [t for t in spec.split(",") if t]
+    try:
+        lines = Path(spec[1:]).read_text().splitlines()
+    except OSError as e:
+        raise EvalError(f"--tasks {spec}: {e.strerror}") from e
+    ids = [line.split("#", 1)[0].strip() for line in lines]
+    ids = [i for i in ids if i]
+    if len(set(ids)) != len(ids):
+        raise EvalError(f"--tasks {spec}: a task is listed twice")
+    if not ids:
+        raise EvalError(f"--tasks {spec}: no task ids")
+    return ids
 
 
 def load_tasks(tasks_dir: Path, only: list[str] | None = None) -> list[Task]:
@@ -258,6 +353,24 @@ def kill_tree(leader: int) -> None:
             pass  # exited meanwhile
 
 
+def tree_rss_kib(sid: int) -> int:
+    """Resident memory of every process in session `sid`, summed (VmRSS of /proc/<pid>/status)."""
+    total = 0
+    for pid in session_members(sid):
+        try:
+            with open(f"/proc/{pid}/status") as f:
+                for line in f:
+                    if line.startswith("VmRSS:"):
+                        total += int(line.split()[1])
+                        break
+        except (OSError, ValueError, IndexError):
+            continue  # exited between the listing and the read
+    return total
+
+
+RSS_EVERY_S = 1.0  # how often a sampled command's tree is measured, as bin/soak samples
+
+
 @dataclasses.dataclass
 class Ran:
     """A finished command. stdout is a file (bounded memory however much it printed)."""
@@ -266,6 +379,7 @@ class Ran:
     stdout: "tempfile._TemporaryFileWrapper"
     err_tail: str
     over_limit: bool = False
+    peak_rss_kib: int = 0  # with sample_rss: the largest summed RSS of its process tree
 
     def __enter__(self) -> "Ran":
         return self
@@ -297,11 +411,12 @@ class Ran:
             yield raw.decode(errors="replace")
 
 
-def run_cmd(cmd, cwd: Path, env=None, timeout: float | None = None) -> Ran:
+def run_cmd(cmd, cwd: Path, env=None, timeout: float | None = None, sample_rss: bool = False) -> Ran:
     """Runs a command (list, or str through bash) in a new session with stdout and stderr in
     temp files: no pipe a stray grandchild can hold open, no output held in memory, at most
     MAX_SPOOL bytes on disk. The leader is waited for without being reaped, the tree is killed,
-    and only then is the leader reaped."""
+    and only then is the leader reaped. With sample_rss, the tree's memory is measured every
+    RSS_EVERY_S while it runs."""
     out = tempfile.TemporaryFile()
     with tempfile.TemporaryFile() as err:
         try:
@@ -319,12 +434,16 @@ def run_cmd(cmd, cwd: Path, env=None, timeout: float | None = None) -> Ran:
             raise EvalError(f"cannot start {cmd if isinstance(cmd, str) else cmd[0]}: {e}") from e
         deadline = None if timeout is None else time.monotonic() + timeout
         finished, over = False, False
+        peak, next_sample = 0, time.monotonic()
         try:
             while True:
                 info = os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
                 if info is not None:
                     finished = True
                     break
+                if sample_rss and time.monotonic() >= next_sample:
+                    peak = max(peak, tree_rss_kib(proc.pid))
+                    next_sample = time.monotonic() + RSS_EVERY_S
                 if os.fstat(out.fileno()).st_size + os.fstat(err.fileno()).st_size > MAX_SPOOL:
                     over = True
                     break
@@ -338,7 +457,7 @@ def run_cmd(cmd, cwd: Path, env=None, timeout: float | None = None) -> Ran:
         over = over or os.fstat(out.fileno()).st_size + os.fstat(err.fileno()).st_size > MAX_SPOOL
         err.seek(0, os.SEEK_END)
         err.seek(max(0, err.tell() - TAIL))
-        return Ran(code if finished else None, out, err.read().decode(errors="replace"), over)
+        return Ran(code if finished else None, out, err.read().decode(errors="replace"), over, peak)
 
 
 def sh(cmd, cwd: Path, env=None, timeout: float | None = None) -> str:
@@ -378,6 +497,9 @@ def fixture_digest(task: Task) -> str:
     """The fixture's own files, hashed: a cached build is reused only for the same contents, so an
     edit under base/ or gold/ rebuilds it and meets the sha check in build_fixture."""
     h = hashlib.sha256()
+    generator = task.dir / GENERATOR
+    if generator.is_file():
+        h.update(b"generate.py\0" + generator.read_bytes())
     for name in ("base", "gold"):
         root = task.dir / name
         for f in sorted(p for p in root.rglob("*") if p.is_file() and "__pycache__" not in p.parts):
@@ -387,9 +509,13 @@ def fixture_digest(task: Task) -> str:
     return h.hexdigest()[:16]
 
 
+GENERATOR = "generate.py"  # a fixture tree too big to commit, written by a script instead
+
+
 def build_fixture(task: Task, dest: Path) -> None:
     """A bare repo at `dest` with the task's two commits. Deterministic, so a changed file shows
-    up as a sha that no longer matches task.json."""
+    up as a sha that no longer matches task.json. With a generate.py, the script writes each
+    tree (`generate.py base|gold <dir>`, gold over base, deleting what gold removes)."""
     env = clean_env(dest, {
         f"GIT_{who}_{field}": value
         for who in ("AUTHOR", "COMMITTER")
@@ -400,13 +526,18 @@ def build_fixture(task: Task, dest: Path) -> None:
         tree = Path(tmp) / "tree"
         sh(["git", "init", "--quiet", "-b", "main", str(tree)], cwd=Path(tmp), env=env)
         shas = {}
+        generator = task.dir / GENERATOR
         for name in ("base", "gold"):
-            if not (task.dir / name).is_dir():
-                raise EvalError(f"{task.id}: a fixture task needs {name}/")
-            # copy, not copy2: with the old mtimes kept, git's index can take a same-size edit
-            # for an unchanged file.
-            shutil.copytree(task.dir / name, tree, dirs_exist_ok=True, copy_function=shutil.copy,
-                            ignore=shutil.ignore_patterns("__pycache__"))
+            if generator.is_file():
+                sh([sys.executable, "-I", str(generator.resolve()), name, str(tree)],
+                   cwd=Path(tmp), env=env)
+            elif not (task.dir / name).is_dir():
+                raise EvalError(f"{task.id}: a fixture task needs {name}/ or {GENERATOR}")
+            else:
+                # copy, not copy2: with the old mtimes kept, git's index can take a same-size
+                # edit for an unchanged file.
+                shutil.copytree(task.dir / name, tree, dirs_exist_ok=True, copy_function=shutil.copy,
+                                ignore=shutil.ignore_patterns("__pycache__"))
             sh(["git", "add", "-A", "-f"], cwd=tree, env=env)
             sh(["git", "commit", "--quiet", "-m", name], cwd=tree, env=env)
             shas[name] = sh(["git", "rev-parse", "HEAD"], cwd=tree, env=env).strip()
@@ -665,14 +796,20 @@ def junk(work: Path, base: str, before: Baseline) -> list[str]:
     return found
 
 
-def run_check(ws: Workspace, task: Task, check: Check, work: Path, timeout_s: float) -> tuple[bool, str]:
+def run_check(ws: Workspace, task: Task, check: Check, work: Path, timeout_s: float,
+              snapshot: str | None = None) -> tuple[bool, str]:
     """Copies the agent's tree, overlays the hidden files from gold, runs one check command.
-    A check that cannot reach a verdict raises: that is an error, not a verdict."""
+    `snapshot`: a commit of the repo; the copy then holds only what it tracks (a file the agent
+    left untracked is not what merged). A check that cannot reach a verdict raises: that is an
+    error, not a verdict."""
     graded = work.parent / f"{task.id}.graded"
     try:
         if graded.exists():
             shutil.rmtree(graded)
         shutil.copytree(work, graded, symlinks=True)
+        if snapshot:
+            git("checkout", "--quiet", "--force", "--detach", snapshot, cwd=graded)
+            git("clean", "--quiet", "-ffdx", cwd=graded)
         for path, data in ws.hidden_files(task).items():
             target = overlay_target(graded, path)
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -721,19 +858,29 @@ class GradeError(EvalError):
         self.grade = partial
 
 
-def grade(ws: Workspace, task: Task, work: Path, timeout_s: float, before: Baseline) -> Grade:
+def grade(ws: Workspace, task: Task, work: Path, timeout_s: float, before: Baseline,
+          forge: tuple[bool, str] | None = None, snapshot: str | None = None) -> Grade:
     """Every check of the task, each in a fresh graded copy (one check cannot disturb
     another); the built-in no-junk check reads the agent's own tree. A check that errors does
-    not cost the others their verdicts: all run, then GradeError carries the partial grade."""
+    not cost the others their verdicts: all run, then GradeError carries the partial grade.
+    `forge`: the prs-merged-green verdict a big task's forge gave; None (a dry run) leaves that
+    check out, since only a forge can grade it. `snapshot`: the merged commit the named checks
+    run on, tracked files only (run_check)."""
     met, logs, unverified, reasons = {}, [], [], []
     for check in task.checks:
         try:
-            if check.run is None:
+            if check.name == FORGE_CHECK:
+                if forge is None:
+                    continue
+                met[check.name], log = forge
+                if log:
+                    logs.append(f"[{check.name}] {redact(log)[-1500:]}")
+            elif check.run is None:
                 found = junk(work, task.base, before)
                 met[check.name] = not found
                 logs += [f"[{check.name}] {f}" for f in found]
             else:
-                ok, log = run_check(ws, task, check, work, timeout_s)
+                ok, log = run_check(ws, task, check, work, timeout_s, snapshot)
                 met[check.name] = ok
                 if log.strip():
                     logs.append(f"[{check.name}] {redact(log)[-(1500 if not ok else 300):]}")
@@ -819,10 +966,39 @@ class CallCounter:
 
 
 @dataclasses.dataclass
+class Progress:
+    """How a long run went, from lol's events: judge verdicts and compactions (contracts § 6)."""
+
+    judge_rounds: int = 0
+    compactions: int = 0
+
+    def add(self, other: "Progress") -> None:
+        self.judge_rounds += other.judge_rounds
+        self.compactions += other.compactions
+
+
+def count_progress(lines) -> Progress:
+    """`judge` events are rounds; `compact` events are compactions."""
+    p = Progress()
+    for line in lines:
+        if line is None or not line.lstrip().startswith("{"):
+            continue
+        try:
+            t = json.loads(line).get("t")
+        except (json.JSONDecodeError, AttributeError):
+            continue
+        p.judge_rounds += t == "judge"
+        p.compactions += t == "compact"
+    return p
+
+
+@dataclasses.dataclass
 class Attempt:
     usage: Usage
     error: str = ""  # set: the agent crashed, stalled or timed out; the task fails
     calls: CallStats | None = None  # None: the agent does not report its calls
+    progress: Progress | None = None  # None: the agent does not report its rounds
+    peak_rss_kib: int = 0
 
 
 def parse_lol_events(lines) -> tuple[Usage, int | None, CallStats]:
@@ -884,51 +1060,98 @@ class Agent:
     reads_cache = False  # only the built-in gold agent may see the clone cache while it runs
 
     def attempt(self, task: Task, work: Path, message: str, first: bool, budget: float | None,
-                timeout_s: float) -> Attempt:
-        """Never raises for the agent's own failure: what it spent must still be counted."""
+                timeout_s: float, extra_env: dict[str, str] | None = None) -> Attempt:
+        """Never raises for the agent's own failure: what it spent must still be counted.
+        `extra_env`: what this task adds to the agent's environment (a big task's forge token)."""
         raise NotImplementedError
 
 
-def agent_env(work: Path) -> dict[str, str]:
-    env = dict(os.environ)  # the agent needs its provider credentials
-    env["EVAL_WORK"] = str(work)
+PROVIDER_KEY = "OPENROUTER_API_KEY"  # the one credential an agent gets
+OPENROUTER_ANTHROPIC = "https://openrouter.ai/api"  # OpenRouter's Anthropic-compatible endpoint
+EVAL_IDENTITY = ("eval", "eval@example.com")
+# The checkers' allowlist, less what would point the agent back at the operator's own config.
+AGENT_DROP = re.compile(r"^(HOME|XDG_(CONFIG|DATA|STATE|CACHE)_HOME)$")
+
+
+def make_home(root: Path) -> Path:
+    """An empty HOME with only a git identity, one per run: the agent's sessions (lol -c, claude
+    --resume) live there between attempts, and nothing of the operator's does."""
+    home = root / "home"
+    home.mkdir(parents=True, exist_ok=True)
+    (home / ".gitconfig").write_text(
+        f"[user]\n\tname = {EVAL_IDENTITY[0]}\n\temail = {EVAL_IDENTITY[1]}\n"
+        "[init]\n\tdefaultBranch = main\n"
+        # Pushes to a big task's scratch repo authenticate through the GH_TOKEN the task gives.
+        "[credential \"https://github.com\"]\n\thelper =\n\thelper = !gh auth git-credential\n")
+    return home
+
+
+def agent_env(work: Path, home: Path, extra: dict[str, str] | None = None) -> dict[str, str]:
+    """The same environment for every agent: the allowlist, an empty HOME, the provider key."""
+    env = {k: v for k, v in clean_env(work).items() if not AGENT_DROP.match(k)}
+    env["HOME"] = str(home)
+    if os.environ.get(PROVIDER_KEY):
+        env[PROVIDER_KEY] = os.environ[PROVIDER_KEY]
+    env.update(extra or {})
     return env
 
 
 class LolAgent(Agent):
     name = "lol"
 
-    def __init__(self, binary: str, model: str | None):
-        self.binary, self.model = binary, model
+    def __init__(self, binary: str, model: str | None, home: Path):
+        self.binary, self.model, self.home = binary, model, home
 
-    def attempt(self, task, work, message, first, budget, timeout_s):
+    def attempt(self, task, work, message, first, budget, timeout_s, extra_env=None):
         cmd = [self.binary] + ([] if first else ["-c"]) + ["-p", "--json"]
         if self.model:
             cmd += ["-m", self.model]
         if budget is not None:
             cmd += ["--max-cost", f"{budget:.4f}"]
-        with run_cmd(cmd + [message], cwd=work, env=agent_env(work), timeout=timeout_s) as r:
+        env = agent_env(work, self.home, extra_env)
+        with run_cmd(cmd + [message], cwd=work, env=env, timeout=timeout_s, sample_rss=True) as r:
             usage, exit_code, calls = parse_lol_events(r.out_lines())
+            seen = dict(progress=count_progress(r.out_lines()), peak_rss_kib=r.peak_rss_kib)
             if r.over_limit:
-                return Attempt(usage, f"lol wrote over {MAX_SPOOL >> 20} MiB", calls)
+                return Attempt(usage, f"lol wrote over {MAX_SPOOL >> 20} MiB", calls, **seen)
             if r.returncode is None:
-                return Attempt(usage, f"lol timed out after {timeout_s:.0f} s", calls)
+                return Attempt(usage, f"lol timed out after {timeout_s:.0f} s", calls, **seen)
             # 0 done · 1 stopped with a reason · 3 budget exhausted (docs/idea/01-cli.md); anything
             # else (2 config error, a signal) is a crash, whatever events came before it.
             if r.returncode not in (0, 1, 3):
-                return Attempt(usage, f"lol exited {r.returncode}\n{r.err_tail}", calls)
+                return Attempt(usage, f"lol exited {r.returncode}\n{r.err_tail}", calls, **seen)
             if exit_code is None:
-                return Attempt(usage, f"lol exited {r.returncode} with no done event\n{r.err_tail}", calls)
-            return Attempt(usage, calls=calls)
+                return Attempt(usage, f"lol exited {r.returncode} with no done event\n{r.err_tail}",
+                               calls, **seen)
+            return Attempt(usage, calls=calls, **seen)
 
 
 class ClaudeAgent(Agent):
+    """Claude Code in its goal loop, on OpenRouter: the same key, model and cap as lol."""
+
     name = "claude"
 
-    def __init__(self, binary: str, model: str | None):
-        self.binary, self.model, self.session = binary, model, None
+    def __init__(self, binary: str, model: str | None, home: Path):
+        self.binary, self.model, self.home, self.session = binary, model, home, None
 
-    def attempt(self, task, work, message, first, budget, timeout_s):
+    def env(self, work: Path, extra: dict[str, str] | None) -> dict[str, str]:
+        env = agent_env(work, self.home, extra)
+        env.pop(PROVIDER_KEY, None)  # it reaches Claude Code as the Anthropic token instead
+        env |= {
+            "ANTHROPIC_BASE_URL": OPENROUTER_ANTHROPIC,
+            "ANTHROPIC_AUTH_TOKEN": os.environ.get(PROVIDER_KEY, ""),
+            "ANTHROPIC_API_KEY": "",  # set, empty: never a key from anywhere else
+            "DISABLE_AUTOUPDATER": "1",
+            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+        }
+        if self.model:
+            # Its background calls go to a small model by default: the same one here, so every
+            # token of the comparison is the model under test.
+            env |= {"ANTHROPIC_MODEL": self.model, "ANTHROPIC_SMALL_FAST_MODEL": self.model,
+                    "ANTHROPIC_DEFAULT_HAIKU_MODEL": self.model}
+        return env
+
+    def attempt(self, task, work, message, first, budget, timeout_s, extra_env=None):
         cmd = [self.binary, "-p", "--output-format", "json", "--dangerously-skip-permissions"]
         if self.model:
             cmd += ["--model", self.model]
@@ -941,13 +1164,16 @@ class ClaudeAgent(Agent):
             return Attempt(Usage(), "no claude session to resume")
         else:
             cmd += ["--resume", self.session]
-        with run_cmd(cmd + [message], cwd=work, env=agent_env(work), timeout=timeout_s) as r:
+        with run_cmd(cmd + [message], cwd=work, env=self.env(work, extra_env), timeout=timeout_s,
+                     sample_rss=True) as r:
             usage, self.session = parse_claude_result(r.out_tail())
+            peak = r.peak_rss_kib
             if r.returncode is None:
-                return Attempt(usage, f"claude timed out after {timeout_s:.0f} s")
+                return Attempt(usage, f"claude timed out after {timeout_s:.0f} s", peak_rss_kib=peak)
             if self.session is None:
-                return Attempt(usage, f"claude exited {r.returncode} with no result\n{r.err_tail}")
-            return Attempt(usage)
+                return Attempt(usage, f"claude exited {r.returncode} with no result\n{r.err_tail}",
+                               peak_rss_kib=peak)
+            return Attempt(usage, peak_rss_kib=peak)
 
 
 class GoldAgent(Agent):
@@ -959,7 +1185,7 @@ class GoldAgent(Agent):
     def __init__(self, ws: Workspace):
         self.ws = ws
 
-    def attempt(self, task, work, message, first, budget, timeout_s):
+    def attempt(self, task, work, message, first, budget, timeout_s, extra_env=None):
         diff = self.ws.gold_diff(task)
         r = subprocess.run(["git", "apply", "--whitespace=nowarn", "-"], cwd=work, input=diff.encode(),
                            capture_output=True, check=False)
@@ -973,7 +1199,7 @@ class NullAgent(Agent):
 
     name = "null"
 
-    def attempt(self, task, work, message, first, budget, timeout_s):
+    def attempt(self, task, work, message, first, budget, timeout_s, extra_env=None):
         return Attempt(Usage())
 
 
@@ -989,13 +1215,14 @@ class Spend:
     their money too. It needs a HOME only this run's lol uses. Without a billing source an attempt whose cost
     is unknown stops a capped run: a cap it cannot see is no cap."""
 
-    def __init__(self, cap: float | None, billing: str | None = None):
+    def __init__(self, cap: float | None, billing: str | None = None, home: Path | None = None):
         if cap is not None and not (math.isfinite(cap) and cap > 0):
             raise EvalError(f"--max-cost must be a positive number of dollars, not {cap}")
         if billing not in (None, "openrouter", "ledger"):
             raise EvalError(f"unknown billing source {billing!r}")
         self.cap = cap
         self.billing = billing
+        self.home = home  # the agents' HOME, where lol's ledger is; None: this process's HOME
         self.reported = 0.0
         self.unknown = False  # some attempt's cost was not reported
         self._attempted = False  # an attempt ran: from then on its costs must be in the ledger
@@ -1006,12 +1233,12 @@ class Spend:
                 raise SpendCapError(f"--billing {billing}: the usage cannot be read")
 
     def _billed(self, started: bool = True) -> float | None:
-        return self._ledger_usage(started) if self.billing == "ledger" else self._key_usage()
+        return self._ledger_usage(started, self.home) if self.billing == "ledger" else self._key_usage()
 
     @staticmethod
-    def _ledger_usage(started: bool) -> float | None:
+    def _ledger_usage(started: bool, home: Path | None = None) -> float | None:
         """Every call in ~/.lol/lol.db; None when it cannot be read or one has no cost."""
-        db = Path(os.environ.get("HOME", "")) / ".lol" / "lol.db"
+        db = (home or Path(os.environ.get("HOME", ""))) / ".lol" / "lol.db"
         if not db.exists():
             if started:  # an attempt ran: its costs are gone with the file
                 print(f"evals: lol's ledger {db} is gone", file=sys.stderr)
@@ -1092,41 +1319,216 @@ class Spend:
             raise SpendCapError(f"spend cap ${self.cap:.2f} exceeded (spent ${spent:.4f}): run stopped")
 
 
+# ---------- forge ----------
+
+GREEN = ("success", "neutral", "skipped")  # check-run conclusions and status states that pass
+
+
+def rollup_green(rollup: list | None) -> bool:
+    """A PR head's checks passed: each a finished check run that passed or a commit status in
+    success, and at least one a real success. None, empty or only skipped and neutral is not
+    green: no test job ran."""
+    def outcome(c: dict) -> str:
+        if c.get("__typename") == "StatusContext" or "state" in c and "conclusion" not in c:
+            return str(c.get("state", "")).lower()
+        if str(c.get("status", "")).upper() != "COMPLETED":
+            return "pending"
+        return str(c.get("conclusion", "")).lower()
+    outcomes = [outcome(c) for c in rollup or []]
+    return "success" in outcomes and all(o in GREEN for o in outcomes)
+
+
+FORGE_TOKEN_VAR = "LOL_EVAL_FORGE_TOKEN"
+SCOPED_TOKEN_PREFIX = "github_pat_"  # a fine-grained PAT: bound to one resource owner by GitHub
+
+
+class Forge:
+    """One scratch GitHub repo per big-task try, through `gh` and the operator's login: created
+    and pushed before the agent starts, read to grade the PRs, deleted after. Only a repo this
+    run created is ever deleted.
+
+    The agent never gets the operator's login. It gets the token in $LOL_EVAL_FORGE_TOKEN: a
+    fine-grained personal access token whose resource owner is the forge owner, and which
+    sees no repository outside it. Checked before the first repo is made, else the run stops."""
+
+    def __init__(self, owner: str, gh: str = "gh", agent_token: str | None = None):
+        if not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})", owner):
+            raise EvalError(f"--forge-owner {owner!r} is not a GitHub account or org name")
+        self.owner, self.gh, self.repo, self.main = owner, gh, "", ""
+        self._agent_token = agent_token if agent_token is not None else os.environ.get(FORGE_TOKEN_VAR, "")
+        self._token_checked = False
+
+    def agent_env(self, cwd: Path) -> dict[str, str]:
+        """The agent's token, once shown to be bound to the owner. Its kind is the proof: a
+        fine-grained PAT (github_pat_) is issued for one owner and writes nowhere else, whatever
+        it can read; a classic token's scopes span every repo of its user, which no listing can
+        rule out, and an app installation token (ghs_) cannot list user/repos: both are refused.
+        The listing then checks it was issued for this owner."""
+        if not self._agent_token:
+            raise EvalError(f"${FORGE_TOKEN_VAR} is not set: give the agent a token scoped to "
+                            f"{self.owner} (never the operator's own login)")
+        if not self._agent_token.startswith(SCOPED_TOKEN_PREFIX):
+            raise EvalError(f"${FORGE_TOKEN_VAR} is not a fine-grained personal access token "
+                            f"(github_pat_): a classic token can write to every repo of its user, "
+                            f"an app installation token is not supported; issue a fine-grained one "
+                            f"with {self.owner} as its resource owner")
+        if not self._token_checked:
+            env = {**os.environ, "GH_TOKEN": self._agent_token}
+            seen = sh([self.gh, "api", "--paginate", "user/repos", "--jq", ".[].full_name"],
+                      cwd=cwd, env=env).split()
+            outside = [r for r in seen if not r.lower().startswith(self.owner.lower() + "/")]
+            if outside:
+                raise EvalError(f"${FORGE_TOKEN_VAR} reaches {len(outside)} repo(s) outside "
+                                f"{self.owner}, e.g. {outside[0]}: scope it to {self.owner} only")
+            self._token_checked = True
+        return {"GH_TOKEN": self._agent_token}
+
+    def _run(self, *args: str, cwd: Path) -> str:
+        return sh([self.gh, *args], cwd=cwd)
+
+    def _git(self, *args: str, cwd: Path) -> str:
+        # The operator's gh login answers the push; never a helper from anywhere else.
+        return git("-c", "credential.helper=", "-c", f"credential.helper=!{self.gh} auth git-credential",
+                   "-c", f"user.name={EVAL_IDENTITY[0]}", "-c", f"user.email={EVAL_IDENTITY[1]}",
+                   *args, cwd=cwd)
+
+    def create(self, task: Task, work: Path, label: str) -> dict[str, str]:
+        """The repo, holding base plus one commit with the task's CI as the only workflow; `work`
+        becomes its checkout on main. Returns what the agent's environment adds: the token."""
+        agent_env = self.agent_env(work)  # before anything exists: a wide token stops here
+        self.main = ""
+        stamp = re.sub(r"[^a-z0-9]", "", label.lower())[-20:]
+        # A name no other run or repo holds: `create` fails on a taken one, and only a repo this
+        # call created becomes self.repo, the one `delete` removes.
+        name = f"{self.owner}/lol-eval-{task.id[:40]}-{stamp}-{secrets.token_hex(4)}"
+        self._run("repo", "create", name, "--private", "--disable-wiki",
+                  "--description", "lol eval scratch repo: deleted after grading", cwd=work)
+        self.repo = name
+        workflows = work / ".github" / "workflows"
+        # Upstream workflows would run here too (cost, secrets the scratch repo lacks): only ours.
+        shutil.rmtree(workflows, ignore_errors=True)
+        workflows.mkdir(parents=True)
+        shutil.copy(task.dir / "ci.yml", workflows / "eval.yml")
+        self._git("checkout", "--quiet", "-B", "main", cwd=work)
+        self._git("add", "-A", ".github", cwd=work)
+        self._git("commit", "--quiet", "-m", "eval: CI", cwd=work)
+        self._git("remote", "add", "origin", f"https://github.com/{self.repo}.git", cwd=work)
+        self._git("push", "--quiet", "-u", "origin", "main", cwd=work)
+        return agent_env
+
+    def prs(self, cwd: Path) -> list[dict]:
+        """Every PR of the repo with whether its head's checks all passed: one call, the checks
+        coming with the list (statusCheckRollup), never one call per PR."""
+        out = json.loads(self._run(
+            "pr", "list", "--repo", self.repo, "--state", "all", "--limit", "1000", "--json",
+            "number,state,baseRefName,mergedAt,mergeCommit,statusCheckRollup", cwd=cwd))
+        return [{"number": pr["number"], "state": pr["state"].lower(), "base": pr["baseRefName"],
+                 "merged": bool(pr.get("mergedAt")), "green": rollup_green(pr.get("statusCheckRollup")),
+                 "merged_at": pr.get("mergedAt") or "", "merge_commit": (pr.get("mergeCommit") or {}).get("oid", "")}
+                for pr in sorted(out, key=lambda p: p["number"])]
+
+    def grade(self, ws: Workspace, task: Task, work: Path,
+              timeout_s: float) -> tuple[bool, str, list[dict]]:
+        """prs-merged-green: at least the task's number of PRs, every one merged, each merged
+        head green, and each stage's checks met and unmet at its PR's merge commit. Then `work`
+        is moved to the merged default branch, where the named checks run."""
+        prs = self.prs(work)
+        reasons = []
+        if len(prs) < task.forge_prs:
+            reasons.append(f"{len(prs)} PRs opened, the task needs {task.forge_prs}")
+        reasons += [f"#{p['number']} is {p['state']}, not merged" for p in prs if not p["merged"]]
+        reasons += [f"#{p['number']} merged without green checks" for p in prs if p["merged"] and not p["green"]]
+        self._git("fetch", "--quiet", "origin", "main", cwd=work)
+        main = self._git("rev-parse", "FETCH_HEAD", cwd=work)
+        # Merge order is mergedAt; two merges in one second tie, and main's whole history in
+        # topological order breaks the tie: an ancestor always comes first, so a PR merged into a
+        # stacked branch precedes the PR that merged that branch into main.
+        history = self._git("rev-list", "--topo-order", "--reverse", main, cwd=work).split()
+        on_main = {sha: i for i, sha in enumerate(history)}
+        merged = sorted((p for p in prs if p["merged"]),
+                        key=lambda p: (p["merged_at"], on_main.get(p["merge_commit"], len(history))))
+        for (met, unmet), pr in zip(task.forge_stages, merged):
+            reasons += self._stage(ws, task, work, timeout_s, pr, met, unmet)
+        # The agent's tree moves to main for the no-junk check; the named checks read `main` itself.
+        self._git("checkout", "--quiet", "--force", "--detach", main, cwd=work)
+        self.main = main
+        return not reasons, "\n".join(reasons), [{k: v for k, v in p.items() if k not in
+                                                    ("merged_at", "merge_commit")} for p in prs]
+
+    def _stage(self, ws: Workspace, task: Task, work: Path, timeout_s: float, pr: dict,
+               met: tuple[str, ...], unmet: tuple[str, ...]) -> list[str]:
+        """The reasons one merged PR's merge commit misses its stage: a check that should pass
+        and fails, or one that should fail (the next PR's work) and already passes."""
+        if not pr["merge_commit"] or not has_commit(work, pr["merge_commit"]):
+            return [f"#{pr['number']}: its merge commit is not on main"]
+        by_name = {c.name: c for c in task.checks}
+        reasons = []
+        for name, want in [(n, True) for n in met] + [(n, False) for n in unmet]:
+            ok, _ = run_check(ws, task, by_name[name], work, timeout_s, pr["merge_commit"])
+            if ok != want:
+                reasons.append(f"#{pr['number']}: {name} {'fails' if want else 'already passes'} "
+                               f"at its merge commit")
+        return reasons
+
+    def delete(self, cwd: Path) -> None:
+        if self.repo:
+            self._run("repo", "delete", self.repo, "--yes", cwd=cwd)
+
+
 # ---------- runs ----------
 
 
 def run_task(ws: Workspace, task: Task, agent: Agent, run_no: int, nudges: int, spend: Spend,
-             timeout_s: float, label: str) -> dict:
+             timeout_s: float, label: str, forge: Forge | None = None) -> dict:
     """One task, one agent, up to `nudges` follow-ups. A failing clone or setup and a crashed or
     stalled agent are this task's failure (recorded in `error`); only the spend cap stops the
-    run. Every attempt's usage is recorded before anything else is decided."""
+    run. Every attempt's usage is recorded before anything else is decided. A big task with a
+    `forge` runs against its scratch repo, gets no nudge, and is graded on what merged."""
     total = Usage()
     calls: CallStats | None = None
+    progress: Progress | None = None
+    peak_rss = 0
     started = time.monotonic()
     human, error = 0, ""
     result_grade = Grade({c.name: False for c in task.checks}, "")
     work = None
+    prs: list[dict] | None = None
+    forge_left = ""
+    if task.kind == "big":
+        nudges = 0  # "no human message" is part of what a big task grades
     try:
         work = ws.checkout(task, label)
+        extra_env = forge.create(task, work, f"{label}-{run_no}") if forge else None
+        suffix = FORGE_SUFFIX if forge else PROMPT_SUFFIX
         if task.setup:
             sh(task.setup, cwd=work, env=clean_env(work, {"EVAL_TASK_DIR": str(task.dir)}),
                timeout=timeout_s)
         before = baseline(work, task.base)
         for attempt in range(nudges + 1):
-            message = task.prompt + PROMPT_SUFFIX if attempt == 0 else NUDGE
+            message = task.prompt + suffix if attempt == 0 else NUDGE
             budget = spend.remaining()
             with contextlib.nullcontext() if agent.reads_cache else ws.sealed():
-                result = agent.attempt(task, work, message, attempt == 0, budget, timeout_s)
+                result = agent.attempt(task, work, message, attempt == 0, budget, timeout_s,
+                                       extra_env)
             spend.record(result.usage)
             total.add(result.usage)
+            peak_rss = max(peak_rss, result.peak_rss_kib)
             if result.calls is not None:
                 calls = calls or CallStats()
                 calls.add(result.calls)
+            if result.progress is not None:
+                progress = progress or Progress()
+                progress.add(result.progress)
             spend.reconcile()
             if result.error:
                 error = result.error[-800:]
                 break
-            result_grade = grade(ws, task, work, timeout_s, before)
+            forge_verdict = None
+            if forge:
+                ok, log, prs = forge.grade(ws, task, work, timeout_s)
+                forge_verdict = (ok, log)
+            result_grade = grade(ws, task, work, timeout_s, before, forge_verdict,
+                                 forge.main if forge else None)
             if result_grade.passed:
                 break
             if attempt < nudges:
@@ -1138,6 +1540,15 @@ def run_task(ws: Workspace, task: Task, agent: Agent, run_no: int, nudges: int, 
     except EvalError as e:
         error = str(e)[-800:]
     finally:
+        if forge and forge.repo:
+            try:
+                forge.delete(work if work is not None else Path(tempfile.gettempdir()))
+            except EvalError as e:
+                # Never silent: the row and the console name the repo to delete by hand.
+                forge_left = forge.repo
+                print(f"evals: scratch repo {forge.repo} was not deleted: {str(e)[-300:]}",
+                      file=sys.stderr)
+            forge.repo = ""
         if work is not None:
             shutil.rmtree(work, ignore_errors=True)
     passed = result_grade.passed and not error
@@ -1157,6 +1568,11 @@ def run_task(ws: Workspace, task: Task, agent: Agent, run_no: int, nudges: int, 
         "cache_read": total.cache_read,
         "cost_usd": total.cost_usd,
         "calls": None if calls is None else dataclasses.asdict(calls),
+        "judge_rounds": None if progress is None else progress.judge_rounds,
+        "compactions": None if progress is None else progress.compactions,
+        "peak_rss_mib": round(peak_rss / 1024, 1) if peak_rss else None,
+        "prs": prs,
+        **({"forge_left": forge_left} if forge_left else {}),
         "wall_s": round(time.monotonic() - started, 1),
         "check_tail": result_grade.log[-800:],
         "error": error,
@@ -1192,11 +1608,11 @@ def dry_run(ws: Workspace, tasks: list[Task], timeout_s: float) -> int:
     return 1 if bad else 0
 
 
-def make_agent(name: str, model: str | None) -> Agent:
+def make_agent(name: str, model: str | None, home: Path) -> Agent:
     if name == "lol":
-        return LolAgent(os.environ.get("LOL_BIN", "lol"), model)
+        return LolAgent(os.environ.get("LOL_BIN", "lol"), model, home)
     if name == "claude":
-        return ClaudeAgent(os.environ.get("CLAUDE_BIN", "claude"), model)
+        return ClaudeAgent(os.environ.get("CLAUDE_BIN", "claude"), model, home)
     raise EvalError(f"unknown agent {name!r}: lol or claude")
 
 
@@ -1309,11 +1725,15 @@ def main(argv: list[str]) -> int:
     r = sub.add_parser("run", help="run an agent (or --dry-run) over the tasks")
     r.add_argument("agent", nargs="?", choices=("lol", "claude"))
     r.add_argument("--dry-run", action="store_true")
-    r.add_argument("--tasks", default="")
+    r.add_argument("--tasks", default="", help="ids separated by commas, or @file (evals/m7.txt)")
     r.add_argument("--tasks-dir", default=str(TASKS_DIR))
     r.add_argument("--k", type=int, default=1)
     r.add_argument("--model")
     r.add_argument("--max-cost", type=float)
+    r.add_argument("--budget", metavar="POOL",
+                   help="take the cap from this pool of evals/results/budget.jsonl (what is left, or "
+                        "--max-cost when lower) and record the run's spend there")
+    r.add_argument("--forge-owner", help="GitHub account or org for big tasks' scratch repos")
     r.add_argument("--billing", choices=("openrouter", "ledger"),
                    help="also read lol's spend from here: its OpenRouter key's total, or lol's own "
                         "ledger (a HOME only this run uses) when others spend from that key too")
@@ -1325,6 +1745,7 @@ def main(argv: list[str]) -> int:
     p = sub.add_parser("report", help="render result JSONL files as the markdown table")
     p.add_argument("results", nargs="+")
     p.add_argument("--out")
+    sub.add_parser("budget", help="what each eval budget pool has left")
     args = ap.parse_args(argv)
 
     try:
@@ -1333,13 +1754,16 @@ def main(argv: list[str]) -> int:
             kinds = {t.kind for t in tasks}
             print(f"validate: {len(tasks)} tasks, kinds: {', '.join(sorted(kinds))}")
             return 0
+        if args.cmd == "budget":
+            print(budget.summary())
+            return 0
         if args.cmd == "report":
             text = report(read_rows(args.results))
             if args.out:
                 Path(args.out).write_text(text)
             sys.stdout.write(text)
             return 0
-        tasks = load_tasks(Path(args.tasks_dir).resolve(), [t for t in args.tasks.split(",") if t])
+        tasks = load_tasks(Path(args.tasks_dir).resolve(), task_list(args.tasks))
         if not (math.isfinite(args.timeout) and args.timeout > 0):
             raise EvalError("--timeout must be a positive number of minutes")
         timeout_s = args.timeout * 60
@@ -1355,22 +1779,41 @@ def main(argv: list[str]) -> int:
                 raise EvalError("run needs an agent: lol or claude (or --dry-run)")
             if args.k < 1 or args.nudges < 0:
                 raise EvalError("--k must be >= 1 and --nudges >= 0")
-            agent = make_agent(args.agent, args.model)
-            if args.billing and args.agent != "lol":
-                raise EvalError(f"--billing {args.billing} reads what lol spends; "
-                                f"{args.agent} is billed elsewhere")
-            spend = Spend(args.max_cost, args.billing)
-            if args.agent == "lol" and args.max_cost is not None and not args.billing:
-                raise EvalError("a capped lol run needs --billing openrouter (or ledger): lol's usage events "
-                                "leave out the judge and compactor, so they cannot enforce a cap")
+            if args.max_cost is not None and not (math.isfinite(args.max_cost) and args.max_cost > 0):
+                raise EvalError(f"--max-cost must be a positive number of dollars, not {args.max_cost}")
+            if args.billing == "ledger" and args.agent != "lol":
+                raise EvalError(f"--billing ledger reads lol's own ledger; {args.agent} is billed "
+                                f"on the OpenRouter key (--billing openrouter)")
+            capped = args.max_cost is not None or args.budget is not None
+            if capped and not args.billing:
+                raise EvalError(f"a capped {args.agent} run needs --billing openrouter"
+                                f"{' (or ledger)' if args.agent == 'lol' else ''}: lol's usage events "
+                                "leave out the judge and compactor, and Claude Code guesses the price "
+                                "of a model it does not sell, so neither can enforce a cap")
+            big = [t.id for t in tasks if t.kind == "big"]
+            if big and not args.forge_owner:
+                raise EvalError(f"big tasks ({', '.join(big)}) need --forge-owner: their PRs need a forge")
+            forge = Forge(args.forge_owner) if big else None
+            if not os.environ.get(PROVIDER_KEY):
+                raise EvalError(f"{PROVIDER_KEY} is not set: it is the one key both agents get")
+            cap = args.max_cost
+            if args.budget is not None:
+                stack.enter_context(budget.hold())  # released after record_spend, pushed below
+                cap = budget.check(args.budget, args.max_cost)
+                print(f"budget {args.budget}: this run may spend ${cap:.4f}", flush=True)
+            home = make_home(work)
+            agent = make_agent(args.agent, args.model, home)
+            spend = Spend(cap, args.billing, home)
             stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H%M%SZ")
             out = Path(args.out or ws.shared.parent / f"results-{args.agent}-{stamp}.jsonl")
             out.parent.mkdir(parents=True, exist_ok=True)
+            if args.budget is not None:
+                stack.callback(record_spend, args.budget, spend, out)
             with out.open("a") as f:
                 for task in tasks:
                     for k in range(1, args.k + 1):
                         row = run_task(ws, task, agent, k, args.nudges, spend, timeout_s,
-                                       f"{args.agent}-{stamp}")
+                                       f"{args.agent}-{stamp}", forge if task.kind == "big" else None)
                         f.write(json.dumps(row) + "\n")
                         f.flush()
                         print(f"{task.id:<32} run {k}: {'pass' if row['pass'] else 'FAIL'} "
@@ -1379,9 +1822,26 @@ def main(argv: list[str]) -> int:
                               flush=True)
             print(f"results: {out}")
             return 0
-    except EvalError as e:
+    except (EvalError, budget.BudgetError) as e:
         print(f"evals: {e}", file=sys.stderr)
         return 1
+
+
+def record_spend(pool: str, spend: Spend, out: Path) -> None:
+    """At the end of a budgeted run, stopped or not: what it cost goes into the ledger. A spend
+    that cannot be measured is written as null, which makes the pool refuse the next run."""
+    try:
+        usd, note = spend.spent(), ""
+    except SpendCapError as e:
+        usd, note = None, str(e)
+    try:
+        run = str(out.resolve().relative_to(ROOT))
+    except ValueError:
+        run = out.name  # outside the repo: a path of this machine says nothing in the ledger
+    row = budget.record(pool, usd, run, note=note)
+    spent = "an unknown amount: the pool refuses runs until it is written in" if usd is None \
+        else f"${row['usd']:.4f}"
+    print(f"budget {pool}: this run spent {spent}", flush=True)
 
 
 if __name__ == "__main__":

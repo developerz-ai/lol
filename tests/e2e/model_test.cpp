@@ -112,6 +112,8 @@ TEST_CASE("e2e: /model opens the picker, switches the session and becomes the de
     const bool switched = lol->wait_for_output("claude-e2e-two · saved as the default", 30s);
     INFO(lol->out());
     REQUIRE(switched);
+    // Who runs what from now on, said with the pick.
+    CHECK(lol->wait_for_output("staff: every role on claude-e2e-two", 10s));
 
     const auto before = (*provider)->requests().size();
     const bool second = enter(*lol, "AFTER-SWITCH go on", "second answer");
@@ -148,6 +150,7 @@ TEST_CASE("e2e: /model <name> takes a fuzzy or exact ref and refuses an unknown 
     CHECK_FALSE(lol->out().contains("saved as the default"));
 
     REQUIRE(enter(*lol, "/model e2e two", "e2e two → env.anthropic/claude-e2e-two · saved"));
+    CHECK(lol->wait_for_output("staff: every role on claude-e2e-two", 10s));
     REQUIRE(enter(*lol,
                   "/model env.anthropic/claude-e2e-one",
                   "model: env.anthropic/claude-e2e-one · saved"));

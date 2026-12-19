@@ -1,13 +1,27 @@
 #pragma once
 
+#include "lol/store/clock.hpp"
+#include "lol/store/paths.hpp"
+
+#include <boost/asio/io_context.hpp>
+
 #include <chrono>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <stop_token>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <vector>
+
+namespace lol::net {
+class HttpsClient;
+} // namespace lol::net
+
+namespace lol::store {
+class Db;
+} // namespace lol::store
 
 namespace lol::app {
 
@@ -37,13 +51,70 @@ public:
 
     void start(std::string name, Task task);
 
-    // Waits for every task to finish (headless runs that want maintenance done before exit).
+    // Runs `task` now and then every `every` while the process lives (the 24 h maintenance of a
+    // lol that runs for days); each failing round is reported. It has no end to wait for, so
+    // join() stops it: a round in flight sees its token and stops at once.
+    void start_periodic(std::string name, std::chrono::milliseconds every, Task task);
+
+    // Waits for every task started with start() to finish (headless runs that want them done
+    // before exit); stops the periodic ones first.
     void join();
 
 private:
+    struct Running {
+        std::jthread thread;
+        bool periodic = false;
+    };
+
     Report report_;
     std::mutex mutex_;
-    std::vector<std::jthread> threads_;
+    std::vector<Running> threads_;
+};
+
+// The daily maintenance as a task for start_periodic(): opens its own lol.db connection, lowers
+// its thread with run_at_low_priority(), and runs store::Maintenance when this process
+// wins the day's claim, then prune_merged_worktrees(). Its stop token ends it between jobs and
+// interrupts a VACUUM in flight (sqlite3_interrupt), so exit never waits for it (06 step 4).
+[[nodiscard]] BackgroundTasks::Task maintenance_task(store::Paths paths,
+                                                     store::Now now = store::system_now());
+
+// In every repo lol has sessions in, moves the worktrees under .claude/worktrees/ that are merged
+// and hold nothing of value to the trash, and empties what was trashed a week ago (prune_worktrees,
+// app/worktree.hpp). A worktree a live session works in stays. The stop token ends the git calls.
+// The errors, as maintenance_task reports them; "" = none.
+[[nodiscard]] std::string
+prune_merged_worktrees(store::Db& db, const store::Paths& paths, const std::stop_token& stop);
+
+// Lowers the calling thread to SCHED_BATCH at nice 19 and the lowest best-effort I/O level: what
+// else runs goes first, yet the thread is never starved. Best effort: false when the kernel
+// refused.
+bool run_at_low_priority();
+
+inline constexpr int kLowestNice = 19;
+
+// The pre-warm (16 § Startup): while the user types, resolve, connect and finish TLS to the
+// default provider's host on `io`, so the first request reuses that connection. Owned by the run:
+// the destructor cancels a warm still in flight. Failure is silent by design: the first request
+// connects as it would have, and says why if it cannot.
+class Prewarm {
+public:
+    Prewarm(net::HttpsClient& client, boost::asio::io_context& io, std::string url);
+    ~Prewarm();
+    Prewarm(const Prewarm&) = delete;
+    Prewarm& operator=(const Prewarm&) = delete;
+    Prewarm(Prewarm&&) = delete;
+    Prewarm& operator=(Prewarm&&) = delete;
+
+    // Cancels a warm still in flight (the run ended); the destructor does it too. Any thread.
+    void cancel();
+
+    // Whether the warm has ended, and how: "" = a connection is pooled, else why not. Any thread.
+    [[nodiscard]] bool ended() const;
+    [[nodiscard]] std::string outcome() const;
+
+private:
+    struct State;
+    std::shared_ptr<State> state_;
 };
 
 } // namespace lol::app

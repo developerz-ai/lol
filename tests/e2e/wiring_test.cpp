@@ -4,6 +4,7 @@
 #include "lol/store/heavy.hpp"
 
 #include "support/fake_provider.hpp"
+#include "support/fifo_gate.hpp"
 #include "support/fixture_repo.hpp"
 #include "support/lol.hpp"
 #include "support/requests.hpp"
@@ -214,8 +215,9 @@ TEST_CASE("e2e: cd in bash persists, and the file tools follow it", "[e2e]") {
     CHECK(std::filesystem::exists(r.repo.root() / "sub" / "here"));
 }
 
+// `make` is a build, whatever its arguments: heavy (tools/bash.cpp weigh).
 TEST_CASE("e2e: a heavy command goes through the box's own `heavy` when there is one", "[e2e]") {
-    auto r = rig({{Call{"h", "bash", R"({"command":"echo build"})"}}, {report("done")}});
+    auto r = rig({{Call{"h", "bash", R"({"command":"make -v"})"}}, {report("done")}});
     const auto bin = r.world.home() / "bin";
     std::filesystem::create_directories(bin);
     std::ofstream(bin / "heavy") << "#!/bin/sh\necho \"QUEUED-AS $2\"\nshift 2\nexec \"$@\"\n";
@@ -228,7 +230,7 @@ TEST_CASE("e2e: a heavy command goes through the box's own `heavy` when there is
 }
 
 TEST_CASE("e2e: without one, a heavy command waits for a slot of lol's own queue", "[e2e]") {
-    const auto r = rig({{Call{"h", "bash", R"({"command":"echo build"})"}}, {report("done")}});
+    const auto r = rig({{Call{"h", "bash", R"({"command":"make -v"})"}}, {report("done")}});
     REQUIRE(r.run({"-p", "warm up"}).exit.code == 0); // makes lol.db
 
     namespace heavy = lol::store::heavy;
@@ -369,12 +371,27 @@ TEST_CASE("e2e: a context overflow teaches the window, compacts and goes on", "[
 }
 
 TEST_CASE("e2e: lol -p waits for a background command whose result the goal needs", "[e2e]") {
+    // The command ends only once the judge has said to wait for it: a fixed sleep could end it
+    // inside the first turn under load, which costs a model turn the script does not have.
+    const TempDir gates{"gate"}; // outside the repo: no git status or evidence opens the fifo
+    const auto gate = gates.path() / "ci";
+    REQUIRE(::mkfifo(gate.c_str(), 0600) == 0);
+    const auto command = std::format(
+        R"({{"command":"cat {} > /dev/null; echo CI-IS-GREEN","background":true}})", gate.string());
     auto r = rig({
-        {Call{"b", "bash", R"({"command":"sleep 2; echo CI-IS-GREEN","background":true})"}},
+        {Call{"b", "bash", command}},
         {Say{"Waiting for CI."}},
         {report("CI passed")},
     });
     r.model.judge({ScriptedModel::wait("the result of CI"), ScriptedModel::met()});
+    const std::jthread releaser([&](const std::stop_token& over) {
+        while (r.model.judge_calls() < 1 && !over.stop_requested()) {
+            std::this_thread::sleep_for(10ms);
+        }
+        if (!over.stop_requested()) {
+            (void)lol::test::release_fifo(gate); // unreleased, the CI-IS-GREEN check below fails
+        }
+    });
     const auto result = r.run({"-p", "land it"});
     INFO(show(result));
     INFO(r.model.misses_text());
@@ -742,15 +759,41 @@ TEST_CASE("e2e: a skip moved to another test of the same file is reported", "[e2
     CHECK(result.out.contains("- mine.test.js:2 test skipped"));
 }
 
+TEST_CASE("e2e: a codemod that loosens many gates gets a report section of one screen", "[e2e]") {
+    const auto r = rig({
+        {Call{
+            "b",
+            "bash",
+            R"j({"command":"for i in $(seq 50); do echo \"x$i=1 # NOLINT\" >> calc.sh; done"})j"}},
+        {report("done")},
+    });
+    const auto result = r.run({"-p", "go"});
+    INFO(show(result));
+    const auto& out = result.out;
+    REQUIRE(out.contains("Gate loosened by this run:"));
+    const auto from = out.find("Gate loosened by this run:");
+    const auto to = out.find("- … and", from);
+    REQUIRE(to != std::string::npos);
+    const auto section = out.substr(from, to - from); // the first one, should it show twice
+    std::size_t lines = 0;
+    for (auto at = section.find("\n- calc.sh:"); at != std::string::npos;
+         at = section.find("\n- calc.sh:", at + 1)) {
+        ++lines;
+    }
+    CHECK(lines == 40);
+    CHECK(out.substr(to).starts_with("- … and 10 more: `git diff -U0 "));
+    CHECK(out.substr(to).contains("` and the untracked files show every one"));
+}
+
 TEST_CASE("e2e: a finished run is not done again when lol dies in its last git call", "[e2e]") {
     auto r = rig({{report("ALL-DONE")}, {report("hello to you")}});
     const auto bin = r.world.home() / "bin";
     std::filesystem::create_directories(bin);
     const char* path = std::getenv("PATH"); // NOLINT(concurrency-mt-unsafe): tests never setenv
     const std::string real = path ? path : "/usr/bin:/bin";
-    const auto asked = bin / "asked"; // the gate check's diff: first the baseline, then the last
+    const auto asked = bin / "asked"; // the gate scan's `git diff -U0`: the baseline, then the last
     std::ofstream(bin / "git") << std::format("#!/bin/sh\n"
-                                              "if [ \"$2\" = --no-color ]; then\n"
+                                              "if [ \"$1 $2\" = 'diff -U0' ]; then\n"
                                               "  [ -e '{0}' ] && touch '{0}.again' && sleep 20\n"
                                               "  touch '{0}'\n"
                                               "fi\n"
@@ -786,7 +829,7 @@ TEST_CASE("e2e: a gate loosened by the first edit is reported however slow git i
     std::filesystem::create_directories(bin);
     const char* path = std::getenv("PATH"); // NOLINT(concurrency-mt-unsafe): tests never setenv
     const std::string real = path ? path : "/usr/bin:/bin";
-    std::ofstream(bin / "git") << std::format("#!/bin/sh\n[ \"$2\" = --no-color ] && sleep 2\n"
+    std::ofstream(bin / "git") << std::format("#!/bin/sh\n[ \"$1 $2\" = 'diff -U0' ] && sleep 2\n"
                                               "PATH='{}' exec git \"$@\"\n",
                                               real);
     std::filesystem::permissions(bin / "git", std::filesystem::perms::owner_all);
@@ -841,13 +884,29 @@ TEST_CASE("e2e: an unfinished run goes on after a resume with its goal, list and
 
 TEST_CASE("e2e: the judge sees what was read, what was said before and how background work ended",
           "[e2e]") {
+    // The command ends once the judge has said to wait for it, never inside the first turn.
+    const TempDir gates{"gate"}; // outside the repo: no git status or evidence opens the fifo
+    const auto gate = gates.path() / "ready";
+    REQUIRE(::mkfifo(gate.c_str(), 0600) == 0);
+    const auto command = std::format(
+        R"({{"command":"cat {} > /dev/null; echo READY-77","background":true}})", gate.string());
     Rig r = rig({{Call{"read", "read", R"({"path":"calc.sh"})"}},
-                 {Call{"bg", "bash", R"({"command":"sleep 2; echo READY-77","background":true})"}},
+                 {Call{"bg", "bash", command}},
                  {Say{"Waiting for it."}},
                  {report("The codeword is PINEAPPLE-42.")},
                  {report("It was PINEAPPLE-42.")}});
     r.model.judge({ScriptedModel::wait("what the command prints"), ScriptedModel::met()});
-    REQUIRE(r.run({"-p", "look at calc.sh"}).exit.code == 0);
+    {
+        const std::jthread releaser([&](const std::stop_token& over) {
+            while (r.model.judge_calls() < 1 && !over.stop_requested()) {
+                std::this_thread::sleep_for(10ms);
+            }
+            if (!over.stop_requested()) {
+                (void)lol::test::release_fifo(gate); // unreleased, the READY-77 check fails
+            }
+        });
+        REQUIRE(r.run({"-p", "look at calc.sh"}).exit.code == 0);
+    }
     const auto again = r.run({"-c", "-p", "no tools: what was the codeword?"});
     INFO(show(again));
     REQUIRE(again.exit.code == 0);

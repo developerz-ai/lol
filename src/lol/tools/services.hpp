@@ -66,6 +66,8 @@ struct Services {
     // What was uncommitted when the current request started; bash refuses to lose it. Asked before
     // every command, from any agent's strand.
     std::function<std::shared_ptr<const guards::UserWork>()> user_work{};
+    boost::asio::any_io_executor blocking{}; // the blocking pool (12-architecture): walks, index
+                                             // builds, scans; empty = run inline on the caller
 };
 
 } // namespace lol::tools

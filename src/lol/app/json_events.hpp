@@ -94,6 +94,8 @@ public:
     void wait_over(std::string_view provider, bool answered);
     // The agent's reply is asked again: its text since its last other event is void.
     void restart(std::string_view agent);
+    // A compaction of `agent`'s context: its tokens before and after.
+    void compact(std::string_view agent, std::int64_t before, std::int64_t after);
     void notice(std::string_view text);
     void done(int exit, std::string_view report);
 

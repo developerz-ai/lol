@@ -15,7 +15,7 @@ constexpr std::array<std::string_view, 21> kAllowedPlaceholders{
     "agents",      "args",   "done_when", "elapsed", "environment",          "evidence",
     "files_owned", "goal",   "pace",      "page",    "project_instructions", "prs",
     "question",    "recent", "role",      "roster",  "scratch_dir",          "skills_index",
-    "task",        "todo",   "why"};
+    "todo",        "why",    "worktree"};
 
 } // namespace
 
@@ -93,7 +93,6 @@ TEST_CASE("embed: the prompts carry the big-vague-ask and ignore-hygiene rules",
     contains("prompts/subagent.md", "Status:     done | partial | blocked");
     contains("skills/hygiene/SKILL.md", "`git rev-parse --git-path info/exclude`");
     contains("prompts/compact.md", "`<redacted>`");
-    contains("skills/pr-land/SKILL.md", "Review it yourself: `task {role:\"review\"}`");
     // The owner's own words.
     contains("prompts/system.md",
              "You are lol, an ELITE autonomous proactive software engineer working for the user");
@@ -114,7 +113,54 @@ TEST_CASE("embed: the prompts carry the big-vague-ask and ignore-hygiene rules",
     contains("prompts/subagent.md", "stop and report the collision");
 }
 
+// A program of PRs, 100 lines to 100k (plan 2026/12/18/101 § 12): each rule is in the prompt
+// that is loaded when it applies, with its why, and the tool words it names exist.
+TEST_CASE("embed: the prompts carry the PR-program rules", "[embed]") {
+    const auto contains = [](std::string_view path, std::string_view needle) {
+        const auto text = lol::embedded::get(path);
+        INFO(path);
+        INFO(needle);
+        REQUIRE(text.has_value());
+        CHECK(text->find(needle) != std::string_view::npos);
+    };
+    // The old cap of two PRs in flight is gone: parallel PRs run in worktree workers, only then.
+    const auto system = lol::embedded::get("prompts/system.md").value_or("");
+    CHECK(system.find("At most two PRs in flight") == std::string_view::npos);
+    contains("prompts/system.md", "PR size follows the work, 100 lines to 100k");
+    contains("prompts/system.md", "green and revertible alone");
+    contains("prompts/system.md",
+             "`task {worktree:\"<branch>\"}` only when a second branch must be live at once");
+    contains("prompts/system.md", "sequential PRs never need a worktree");
+    contains("prompts/system.md", "stacks on its branch");
+    contains("prompts/system.md", "`edit {paths}`");
+    contains("prompts/system.md", "`read {diff}`");
+    contains("prompts/system.md", "`grep {def}`");
+    contains("prompts/system.md", "before reading files, since it lands on the line");
+    contains("prompts/system.md", "for a codemod");
+    // The owner's bar: act, the fewest steps, reuse, the repo's own gate as done.
+    contains("prompts/system.md", "Act, don't narrate");
+    contains("prompts/system.md", "The fewest steps that finish the job well");
+    contains("prompts/system.md", "two near-copies become one primitive");
+    contains("prompts/system.md", "it is the repo's definition of done");
+    contains("prompts/system.md", "measure before optimizing");
+    contains("prompts/plan.md", "`prs:` list");
+    contains("prompts/commands/planx.md", "   prs:");
+    contains("prompts/commands/planx.md", "depends_on:");
+    contains("prompts/commands/planx.md", "split:");
+    contains("skills/pr-land/SKILL.md", "is the stack ledger");
+    contains("skills/pr-land/SKILL.md", "Land bottom-up");
+    // Merge = green and every comment answered and resolved; no reviewer is ever a gate.
+    contains("skills/pr-land/SKILL.md", "never spawn reviewers as a gate");
+    contains("skills/pr-land/SKILL.md", "`fixed in <sha>: <what>` or `kept: <why>`");
+    contains("skills/pr-land/SKILL.md", "Only a thread whose last word is already yours");
+    contains("skills/pr-land/SKILL.md", "read every page before you count 0 unresolved");
+    contains("prompts/system.md", "answer every review comment in a line or two and resolve it");
+    contains("skills/hive/SKILL.md", "sequential ones stay in this checkout");
+}
+
 // Sent with every request of every run: a new rule replaces a weaker one, it is not added on top.
+// 16,000: the PR-program rules (100 lines to 100k, worktree workers, stacks) replaced
+// the two-in-flight cap; what they add past it is paid by cuts elsewhere where they could be made.
 TEST_CASE("embed: the system prompt stays within its size budget", "[embed]") {
-    CHECK(lol::embedded::get("prompts/system.md").value_or("").size() <= 15'600);
+    CHECK(lol::embedded::get("prompts/system.md").value_or("").size() <= 16'000);
 }

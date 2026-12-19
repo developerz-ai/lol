@@ -97,6 +97,7 @@ void Router::report_cut(const Target& target, const Error& error) const {
 
 boost::asio::awaitable<std::expected<Message, Error>> Router::stream(Request request,
                                                                      EventSink& sink) {
+    const auto wanted = request.reasoning;
     while (true) {
         std::optional<Error> last{};
         std::optional<Error> failed{}; // the last target that failed for a reason other than fuel
@@ -119,6 +120,7 @@ boost::asio::awaitable<std::expected<Message, Error>> Router::stream(Request req
                     deps_.listener->on_failover(*last, *target);
                 }
                 request.model = target->model;
+                request.reasoning = target->reasons ? wanted : Reasoning::off;
 
                 bool out_of_fuel = false;
                 for (std::size_t attempt = 0;; ++attempt) {
