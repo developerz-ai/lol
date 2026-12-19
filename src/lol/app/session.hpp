@@ -48,6 +48,7 @@
 #include "lol/tools/mcp/config.hpp"
 #include "lol/tools/mcp/manager.hpp"
 #include "lol/tools/tasks.hpp"
+#include "lol/tools/watch.hpp"
 #include "lol/tools/web/search.hpp"
 
 #include <boost/asio/co_spawn.hpp>
@@ -205,8 +206,8 @@ public:
         return main_tools_.toolbox->state("main").todo;
     }
 
-    // Repo commands and skills, for Tab.
-    [[nodiscard]] std::vector<std::string> command_names() const;
+    // Repo commands and skills, for Tab; a command file added or edited since shows. Any thread.
+    [[nodiscard]] std::vector<std::string> command_names();
     // The project has instruction files of its own.
     [[nodiscard]] bool has_instructions() const;
 
@@ -318,11 +319,15 @@ private:
     [[nodiscard]] std::expected<void, Error> open_net();
     [[nodiscard]] std::expected<void, Error> choose_models();
     [[nodiscard]] std::expected<void, Error> open_tools();
+    // The search backend config_ names.
+    [[nodiscard]] std::expected<std::unique_ptr<tools::web::SearchBackend>, std::string>
+    make_search();
     [[nodiscard]] std::expected<void, Error> open_agent(agent::Observer* ui);
 
     // What is built for one staff, and rebuilt when /model or set_models changes it.
     struct Crew {
         std::string system;
+        agent::Environment env; // what `system` was rendered with
         std::unique_ptr<agent::Judge> judge;
         std::unique_ptr<agent::Compactor> compactor;
     };
@@ -337,7 +342,9 @@ private:
     [[nodiscard]] Outcome run(Work work);
     // What every run checks before anything is prepared; an Outcome = do not start.
     [[nodiscard]] std::optional<Outcome> refuse_run();
-    [[nodiscard]] Outcome run_input(const std::string& line, const agent::Invocation& invocation);
+    [[nodiscard]] Outcome run_input(const std::string& line,
+                                    const agent::Invocation& invocation,
+                                    const agent::imports::CommandCatalog& commands);
     // The ref a command file's `model:` names, else the main model and a notice.
     [[nodiscard]] std::string command_model(const std::string& named);
     void set_unfinished(std::optional<Unfinished> run);
@@ -354,6 +361,27 @@ private:
     void listen_for_news();
 
     [[nodiscard]] std::expected<Crew, Error> crew_for(const agent::Staff& staff, std::string brief);
+    // The system prompt for `project` with the environment of the one in use, keys scrubbed.
+    [[nodiscard]] std::expected<std::string, Error> system_for(const agent::ProjectContext& project,
+                                                               const agent::Environment& env) const;
+
+    // Hot reload (docs/idea/08 § When a change takes effect).
+    // The project now: its commands read again when their files changed. Any thread.
+    [[nodiscard]] std::shared_ptr<const agent::ProjectContext> project();
+    // At a run's start: what changed on disk since the last one (instructions, skills, roles,
+    // commands; ~/.lol/config.toml) is read again, and the system prompt replaced only when its
+    // bytes differ. The run's instruction edits are watched from here.
+    void reload_at_run_start();
+    // `new_keys`: the config brought keys, so the system prompt is rendered again to mask them.
+    void reload_project(bool new_keys);
+    // True when a config was read and its keys are known to the scrubber now.
+    [[nodiscard]] bool reload_config();
+    // Gate commands, secret env names and search: what tools read on every call, so set only while
+    // no subagent works; else at a later run start.
+    void apply_tool_settings();
+    // Before each model request of main, off its strand: MCP config, and instruction files edited
+    // during the run as reminders.
+    void at_main_step();
     // Moves the session to `staff`: the next run and the agents it spawns use it. Background
     // agents already running finish on what they started with.
     void install(Crew crew, agent::Staff staff);
@@ -458,7 +486,7 @@ private:
     std::unique_ptr<tools::Services> tool_services_;
     std::unique_ptr<tools::mcp::Manager> mcp_;
     std::vector<std::string> warnings_;
-    std::unique_ptr<tools::mcp::ConfigWatch> mcp_watch_;
+    std::unique_ptr<tools::FileWatch> mcp_watch_; // under step_mutex_
 
     // One tier's tools (contracts § 3c): what its agents see, and what runs the calls.
     struct ToolTier {
@@ -524,8 +552,19 @@ private:
     RepoProbe repo_probe_;
 
     prompt::Library library_;
-    std::unique_ptr<agent::ProjectContext> project_;
-    std::unique_ptr<SkillIndex> skills_; // reads project_ and library_
+    agent::imports::Roots roots_;
+    // The project's snapshots: a reader keeps the one it took. reload() at run starts only, on
+    // the run's thread.
+    std::unique_ptr<agent::LiveProject> live_;
+    tools::FileWatch config_watch_; // ~/.lol/config.toml, the same
+    std::filesystem::path config_path_;
+    std::mutex roles_mutex_;         // a spawn on any agent's strand asks
+    tools::FileWatch roles_watch_;   // under roles_mutex_
+    bool tool_settings_due_ = false; // apply_tool_settings() still has to run
+    std::mutex step_mutex_;
+    agent::imports::InstructionEdits edits_; // under step_mutex_
+    agent::Environment env_;                 // what system_ was rendered with
+    std::unique_ptr<SkillIndex> skills_;     // reads library_
     Fanout fanout_;
     std::shared_ptr<RunFacts> facts_; // fanout_'s first sink; the board reads it, too
     std::unique_ptr<agent::StaffBoard> staff_board_;

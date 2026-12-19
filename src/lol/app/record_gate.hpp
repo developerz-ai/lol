@@ -7,8 +7,10 @@
 #include <boost/asio/experimental/concurrent_channel.hpp>
 
 #include <atomic>
+#include <filesystem>
 #include <functional>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 
@@ -40,6 +42,16 @@ public:
                                                     const agent::CallContext& ctx) override;
 
     void begin_turn(std::string_view agent) override { base_.begin_turn(agent); }
+
+    // What changed on disk reaches the model through the base's step, behind the gate as before.
+    boost::asio::awaitable<void> begin_step(std::string_view agent) override {
+        co_await base_.begin_step(agent);
+    }
+
+    void forget_reads(std::string_view agent,
+                      std::span<const std::filesystem::path> paths) override {
+        base_.forget_reads(agent, paths);
+    }
 
     [[nodiscard]] std::filesystem::path cwd(std::string_view agent,
                                             const std::filesystem::path& start) override {

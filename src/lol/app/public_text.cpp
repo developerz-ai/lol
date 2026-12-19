@@ -20,6 +20,7 @@ constexpr std::string_view kPrivate = "…";
 
 constexpr std::array kShapes{
     "[fallback] {}: {e}"sv,
+    "[search]: {e}"sv,
     "agents/mcp shutdown: {e}"sv,
     "asking again: {e}"sv,
     "auto staff: every role runs on main: {e}"sv,
@@ -31,6 +32,8 @@ constexpr std::array kShapes{
     "bell: {e}"sv,
     "compacting after the plan: {e}"sv,
     "compacting after a merge: {e}"sv,
+    "config read again: {n} providers"sv,
+    "config: {e}"sv,
     "exit: agents and mcp stopped after {n} ms"sv,
     "exit: done after {n} ms"sv,
     "exit: tasks stopped after {n} ms"sv,
@@ -59,6 +62,7 @@ constexpr std::array kShapes{
     "plan status {}: {e}"sv,
     "prices and limits of {}: {e}"sv,
     "process guard: {e}; a key command may outlive a Ctrl-C"sv,
+    "project files changed: the system prompt is built again"sv,
     "provider {}: {e}"sv,
     "pulse: {e}"sv,
     "reap: group {n} ({}) survived SIGKILL"sv,
@@ -97,6 +101,7 @@ constexpr std::array kShapes{
     "{} refused its key: going on with a new one from its command"sv,
     "{} stays open to other users: {e}"sv,
     "{n} log lines lost before the one above: {e}"sv,
+    "{e}: the system prompt in use stays"sv,
     "{w}: {e}"sv, // a background task; the last, as it takes any `a: b`
 };
 

@@ -29,6 +29,9 @@ public:
         // Whether a registered tool is offered to the model now; empty = every one. One that is not
         // still answers a call, saying why there is nothing to do with it.
         std::function<bool(std::string_view)> offered{};
+        // Before each model step of an agent, on the blocking pool: the session's look at what
+        // changed on disk (08 § When a change takes effect). Empty = none.
+        std::function<void(std::string_view agent)> at_step{};
     };
 
     RegistryToolbox(const tools::Registry& registry,

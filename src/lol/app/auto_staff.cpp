@@ -91,16 +91,16 @@ asio::awaitable<std::optional<provider::ScoreIndex>> AutoStaff::scores() {
 asio::awaitable<agent::StaffPicks> AutoStaff::pick(std::string main_ref) {
     const agent::StaffPicks nothing = agent::pick_staff(main_ref, {}, {});
     const auto ref = split_ref(main_ref);
-    const auto mine =
-        ref ? std::ranges::find(deps_.providers, ref->provider, &config::Provider::name)
-            : deps_.providers.end();
-    if (mine == deps_.providers.end()) {
+    const auto providers = deps_.hub.providers(); // kept: the config may be read again meanwhile
+    const auto mine = ref ? std::ranges::find(*providers, ref->provider, &config::Provider::name)
+                          : providers->end();
+    if (mine == providers->end()) {
         co_return nothing;
     }
     try {
         const auto here = co_await asio::this_coro::executor;
         std::vector<agent::ServedModel> served;
-        for (const auto& p : deps_.providers) {
+        for (const auto& p : *providers) {
             if (p.profile != mine->profile) { // a work model never spends a personal account
                 continue;
             }

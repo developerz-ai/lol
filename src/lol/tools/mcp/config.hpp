@@ -67,27 +67,4 @@ default_files(const std::filesystem::path& project_root, const std::filesystem::
 // Everything: a running server restarts only when this changes.
 [[nodiscard]] std::string fingerprint(const ServerConfig& c);
 
-// Detects edits by (mtime_ns, size, inode) at each changed() call — a turn boundary, no thread.
-class ConfigWatch {
-public:
-    explicit ConfigWatch(std::vector<std::filesystem::path> files);
-    // true when any file appeared, vanished or changed since the last call (the first call: true).
-    [[nodiscard]] bool changed();
-
-    [[nodiscard]] std::span<const std::filesystem::path> files() const { return files_; }
-
-private:
-    struct Stamp {
-        bool exists = false;
-        std::int64_t mtime_ns = 0;
-        std::uintmax_t size = 0;
-        std::uint64_t inode = 0;
-        friend bool operator==(const Stamp&, const Stamp&) = default;
-    };
-
-    std::vector<std::filesystem::path> files_;
-    std::vector<Stamp> stamps_;
-    bool first_ = true;
-};
-
 } // namespace lol::tools::mcp

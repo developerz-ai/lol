@@ -38,7 +38,7 @@ Stdin is input: `git diff | lol -p "review this"`. `lol -p` reads it to its end 
 
 Housekeeping, not features: `/exit` (also as the first prompt: `lol "/exit"` quits as the line editor does), `/clear`, `/compact` (now; refused once `--max-cost` is spent), `/autocompact [N% | auto | off]` (sets the threshold, persisted; `auto` = the default rule in [03](03-agent-loop.md)), `/usage`, `/status` (progress pulse now; with no run working, what lol knows, without a model call), `/mcp` (list servers + state), `/bug [what went wrong]` (§ Bug reports). Tab completes all of them, `/help` lists every command. lol answers these itself, also while a run works: none is ever sent to a model. `/clear`, `/resume`, `/compact`, `/autocompact` and `/model` need the session to themselves, so during a run they say so and change nothing. `/clear` starts a new session; the old one stays in `/resume`. Leaving a session (`/clear`, `/resume`, `/exit`) ends its background commands and subagents. A line still queued at `/exit` is stored with the session, and the model reads it when `lol -c` goes on; a queued command is named and dropped. `--max-cost` covers the whole lol, across both.
 
-**Planned, not built:** `/mcp add [--global] <name> <command…|url>` (today: edit `.mcp.json` or `~/.lol/mcp.json` and start lol again).
+**Planned, not built:** `/mcp add [--global] <name> <command…|url>` (today: edit `.mcp.json` or `~/.lol/mcp.json`; the next turn picks it up, [08](08-prompts-and-skills.md#when-a-change-takes-effect)).
 
 ## Keys
 | Key | Does |

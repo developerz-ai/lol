@@ -379,7 +379,7 @@ struct Hive::Member {
     std::shared_ptr<void> hold; // its worktree's live marker, for as long as the member exists
     bool read_only = false;
     bool plans = false;
-    const imports::RoleDef* role_def = nullptr;
+    std::shared_ptr<const imports::RoleDef> role_def; // null = a built-in role
     std::unique_ptr<ToolSet> tools;
     std::unique_ptr<Agent> agent; // null while evicted
     std::shared_ptr<Mailbox> inbox;
@@ -426,7 +426,8 @@ Hive::Hive(asio::any_io_executor executor, HiveDeps deps, HiveSetup setup)
     , deps_(std::move(deps))
     , setup_(by_machine(std::move(setup)))
     , gate_(executor, std::max<std::size_t>(1, setup_.width))
-    , done_(executor, 64) {
+    , done_(executor, 64)
+    , roles_(std::make_shared<const imports::RoleCatalog>(std::move(deps_.roles))) {
 }
 
 Hive::~Hive() {
@@ -457,6 +458,20 @@ void Hive::use(Compactor& compactor) {
 void Hive::use(CompactPolicy policy) {
     std::scoped_lock lock(mu_);
     setup_.compact = policy;
+}
+
+void Hive::use(imports::InstructionSet instructions) {
+    const std::scoped_lock lock(mu_);
+    setup_.instructions = std::move(instructions);
+}
+
+std::shared_ptr<const imports::RoleCatalog> Hive::roles() {
+    const std::scoped_lock lock(roles_mutex_);
+    auto fresh = setup_.fresh_roles ? setup_.fresh_roles() : std::nullopt;
+    if (fresh) {
+        roles_ = std::make_shared<const imports::RoleCatalog>(std::move(*fresh));
+    }
+    return roles_;
 }
 
 void Hive::cancel_all() {
@@ -937,10 +952,15 @@ Hive::spawn(const boost::json::object& args) {
     if (role.empty()) {
         role = "worker";
     }
-    const auto* role_def = deps_.roles.find(role);
+    const auto catalog = roles();
+    // Shares the catalog's life: a role file edited later changes no member spawned before.
+    const auto* found = catalog->find(role);
+    const auto role_def = found == nullptr
+                              ? std::shared_ptr<const imports::RoleDef>{}
+                              : std::shared_ptr<const imports::RoleDef>(catalog, found);
     if (role_def == nullptr && std::ranges::find(kBuiltinRoles, role) == kBuiltinRoles.end()) {
         std::string known = "worker, explore, review, plan";
-        for (const auto& r : deps_.roles.roles) {
+        for (const auto& r : catalog->roles) {
             known += ", " + r.name;
         }
         co_return std::unexpected(std::format("unknown role {}; roles: {}", role, known));
@@ -1103,7 +1123,11 @@ Hive::spawn(const boost::json::object& args) {
     auto where = worktree.empty()
                      ? std::string("none")
                      : std::format("{} (branch lol/{}), at {}", prefix, worktree, cwd.string());
-    auto instructions = setup_.instructions ? setup_.instructions->render() : std::string{};
+    std::string instructions;
+    {
+        const std::scoped_lock lock(mu_); // use() may change them meanwhile
+        instructions = setup_.instructions ? setup_.instructions->render() : std::string{};
+    }
     if (instructions.empty()) {
         instructions = "(none found)";
     }
@@ -1121,7 +1145,7 @@ Hive::spawn(const boost::json::object& args) {
         deps_.ownership.release(member->name);
         co_return std::unexpected("subagent prompt: " + rendered.error().message);
     }
-    member->system = std::move(*rendered);
+    member->system = setup_.scrub ? setup_.scrub(*rendered) : std::move(*rendered);
     member->inbox = deps_.post.join(member->name);
     {
         std::scoped_lock lock(mu_); // use() may change the compactor and policy meanwhile
@@ -1580,7 +1604,7 @@ asio::awaitable<CallOutcome> Hive::task(const provider::ToolCall& call, const Ca
         }
         member = *spawned;
         brief = prompt;
-        if (member->plans && deps_.roles.find("plan") == nullptr) {
+        if (member->plans) { // a repo's own `plan` role brings its own brief
             brief = setup_.plan_brief + "\n\n" + prompt;
         }
         if (member->role_def != nullptr && !member->role_def->body.empty()) {

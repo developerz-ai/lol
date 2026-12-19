@@ -38,8 +38,8 @@ struct ModelListing {
 // provider as typed, anything else (`glm 5.4`) matched against their catalogs (contracts § 5).
 class CatalogResolver final : public agent::ModelResolver {
 public:
-    explicit CatalogResolver(const std::vector<config::Provider>& providers)
-        : providers_(providers) {}
+    // `hub` names the configured providers; it outlives the resolver.
+    explicit CatalogResolver(const ModelHub& hub) : hub_(hub) {}
 
     // What names other than full refs are matched against; ties go to `profile`.
     void use(std::vector<config::CatalogProvider> catalog, std::string profile);
@@ -48,15 +48,14 @@ public:
     resolve(std::string_view ref) const override;
 
 private:
-    const std::vector<config::Provider>& providers_;
+    const ModelHub& hub_;
     mutable std::mutex mutex_; // agents resolve from their own strands
     std::vector<config::CatalogProvider> catalog_;
     std::string profile_;
 };
 
 struct ModelsDeps {
-    const std::vector<config::Provider>& providers;
-    ModelHub& hub;
+    ModelHub& hub; // its providers are the configured ones
     const provider::Catalog& catalog;
     const LiveScrubber& scrubber;            // the one in use: a renewed key is in it
     boost::asio::io_context& io;             // runs the requests
@@ -69,15 +68,14 @@ struct ModelsDeps {
 class Models {
 public:
     explicit Models(ModelsDeps deps)
-        : providers_(deps.providers)
-        , hub_(deps.hub)
+        : hub_(deps.hub)
         , catalog_(deps.catalog)
         , scrubber_(deps.scrubber)
         , io_(deps.io)
         , blocking_(deps.blocking)
         , main_model_(std::move(deps.main_model))
         , priced_only_(deps.priced_only)
-        , resolver_(providers_) {}
+        , resolver_(hub_) {}
 
     // `only`: that provider alone, so a slow one nobody named is not waited for. `wanted`: names
     // the caller will match; one the cached lists lack has the providers asked once more.
@@ -113,7 +111,6 @@ private:
     [[nodiscard]] std::vector<std::string> fuzzy_names(const boost::json::object& args) const;
     [[nodiscard]] std::string profile_in_use() const;
 
-    const std::vector<config::Provider>& providers_;
     ModelHub& hub_;
     const provider::Catalog& catalog_;
     const LiveScrubber& scrubber_;

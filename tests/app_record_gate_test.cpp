@@ -16,8 +16,11 @@
 #include <atomic>
 #include <chrono>
 #include <exception>
+#include <filesystem>
+#include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace asio = boost::asio;
@@ -44,6 +47,19 @@ public:
         ++calls;
         early += complete ? 0 : 1;
         co_return lol::agent::CallOutcome{};
+    }
+
+    std::vector<std::string> steps;
+    std::vector<std::filesystem::path> forgotten;
+
+    asio::awaitable<void> begin_step(std::string_view agent) override {
+        steps.emplace_back(agent);
+        co_return;
+    }
+
+    void forget_reads(std::string_view /*agent*/,
+                      std::span<const std::filesystem::path> paths) override {
+        forgotten.assign(paths.begin(), paths.end());
     }
 };
 
@@ -160,4 +176,18 @@ TEST_CASE("record gate: what only looks waits for nothing", "[app]") {
         INFO(name);
         CHECK_FALSE(lol::app::only_looks(name));
     }
+}
+
+TEST_CASE("record gate: each step and each spilled read reach the tools behind it", "[app]") {
+    // Before: the gate kept main's steps to itself, so main heard of no file changed on disk.
+    Tools tools;
+    asio::io_context io;
+    RecordGate gate(tools, io.get_executor(), [] { return pause(0ms); });
+    auto stepped = asio::co_spawn(io, gate.begin_step("main"), asio::use_future);
+    io.run();
+    stepped.get();
+    CHECK(tools.steps == std::vector<std::string>{"main"});
+    const std::vector<std::filesystem::path> spilled{"a.cpp"};
+    gate.forget_reads("main", spilled);
+    CHECK(tools.forgotten == spilled);
 }

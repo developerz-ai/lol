@@ -233,8 +233,8 @@ TEST_CASE("mcp manager: .mcp.json edits add, change and remove servers while con
     }
     lol::test::ToolHarness h;
     Manager m(h.io.get_executor(), fast_options(), nullptr, nullptr);
-    const auto file = put(h.dir, ".mcp.json", mcp_json(stdio_entry("one")));
-    ConfigWatch watch({file});
+    FileWatch watch({{.path = h.dir / ".mcp.json"}});
+    put(h.dir, ".mcp.json", mcp_json(stdio_entry("one")));
     const auto env = process_env();
 
     REQUIRE(m.reload_if_changed(watch, env));
@@ -243,7 +243,6 @@ TEST_CASE("mcp manager: .mcp.json edits add, change and remove servers while con
     CHECK(has_line(m.status(), "one: 8 tools"));
     CHECK_FALSE(m.reload_if_changed(watch, env)); // nothing changed: no work
 
-    std::this_thread::sleep_for(5ms);
     put(h.dir,
         ".mcp.json",
         mcp_json(stdio_entry("one") + "," + stdio_entry("two", R"({"FAKE_MCP_EXTRA": "1"})")));
@@ -253,7 +252,6 @@ TEST_CASE("mcp manager: .mcp.json edits add, change and remove servers while con
     CHECK(has_line(m.status(), "one: 8 tools"));
     CHECK(has_line(m.status(), "two: 9 tools"));
 
-    std::this_thread::sleep_for(5ms);
     put(h.dir, ".mcp.json", mcp_json(stdio_entry("two", R"({"FAKE_MCP_EXTRA": "2"})")));
     REQUIRE(m.reload_if_changed(watch, env));
     REQUIRE(lol::test::run_until(h.io, [&m] { return m.settled(); }));
@@ -275,11 +273,11 @@ TEST_CASE("mcp manager: a reload never makes a new server wait for old servers t
     auto o = fast_options();
     o.stdio = {.exit_wait = 1500ms, .kill_grace = 1500ms}; // each old server takes >= 1.5 s
     Manager m(h.io.get_executor(), o, nullptr, nullptr);
-    const auto file = put(h.dir,
-                          ".mcp.json",
-                          mcp_json(stdio_entry("a", R"({"FAKE_MCP_IGNORE_EOF": "1"})") + "," +
-                                   stdio_entry("b", R"({"FAKE_MCP_IGNORE_EOF": "1"})")));
-    ConfigWatch watch({file});
+    FileWatch watch({{.path = h.dir / ".mcp.json"}});
+    put(h.dir,
+        ".mcp.json",
+        mcp_json(stdio_entry("a", R"({"FAKE_MCP_IGNORE_EOF": "1"})") + "," +
+                 stdio_entry("b", R"({"FAKE_MCP_IGNORE_EOF": "1"})")));
     const auto env = process_env();
     REQUIRE(m.reload_if_changed(watch, env));
     REQUIRE(lol::test::run_until(h.io, [&m] { return m.settled(); }));
@@ -287,7 +285,6 @@ TEST_CASE("mcp manager: a reload never makes a new server wait for old servers t
         REQUIRE(l.state == "ready"); // running, so the reload has two slow servers to close
     }
 
-    std::this_thread::sleep_for(5ms);
     put(h.dir, ".mcp.json", mcp_json(stdio_entry("c")));
     const auto t0 = std::chrono::steady_clock::now();
     REQUIRE(m.reload_if_changed(watch, env));

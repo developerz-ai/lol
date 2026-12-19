@@ -239,8 +239,9 @@ private:
     std::optional<std::pair<std::string, std::chrono::steady_clock::time_point>> shell_command_;
     RunState state_ = RunState::idle;
     std::string state_reason_;
-    RunState rung_ = RunState::idle;  // the state the bell last rang for
-    std::vector<std::string> agents_; // as last given to Tab
+    RunState rung_ = RunState::idle;    // the state the bell last rang for
+    std::vector<std::string> agents_;   // as last given to Tab
+    std::vector<std::string> commands_; // the same
     bool completions_given_ = false;
     ui::PulseSchedule schedule_;
 

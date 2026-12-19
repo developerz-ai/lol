@@ -10,8 +10,12 @@
 #include <cstddef>
 #include <expected>
 #include <filesystem>
+#include <functional>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
+#include <vector>
 
 // System prompt assembly, cached prefix first (docs/idea/03 § Context assembly):
 // lol's prompt → environment → project instructions → skill index.
@@ -50,7 +54,8 @@ inline constexpr std::string_view kTreeMarker = "--- lol tree ---";
 [[nodiscard]] boost::asio::awaitable<Environment>
 probe_environment(Shell& shell, std::filesystem::path cwd, std::string model, std::string staff);
 
-// Everything discovered in the repo and the user's home, once per session.
+// Everything discovered in the repo and the user's home. Discovered again when what it read
+// changes: commands at the next line, the rest at the next run (08 § When a change takes effect).
 struct ProjectContext {
     imports::Roots roots;
     imports::InstructionSet instructions;
@@ -61,6 +66,40 @@ struct ProjectContext {
 
     [[nodiscard]] static ProjectContext discover(const imports::Roots& roots,
                                                  const prompt::Library& library);
+
+    // Every file and dir discover() reads, for a tools::FileWatch.
+    [[nodiscard]] std::vector<tools::Watched> watched() const;
+    // What discover() reads whatever it finds, to stamp before it reads (stamp, then read);
+    // watched() of what it found adds the rest.
+    [[nodiscard]] static std::vector<tools::Watched> watched_before(const imports::Roots& roots);
+};
+
+// The project as it is now, read again when what it read changes (08 § When a change takes
+// effect). Stamp, then read: every watch takes its stamps before discovery reads, so an edit made
+// during a read is seen at the next look. Commands are their own state: a rediscovery never puts
+// back a catalog older than the one now() refreshed.
+class LiveProject {
+public:
+    // `after_read`: called each time discovery has read, before it publishes (a test edits files
+    // there, as a user may during the read). `library` outlives the object.
+    LiveProject(imports::Roots roots,
+                const prompt::Library& library,
+                std::function<void()> after_read = {});
+
+    // The project now: its commands read again when their files changed. Any thread.
+    [[nodiscard]] std::shared_ptr<const ProjectContext> now();
+    // Discovered again when what it read changed since the last look; null = nothing did. One
+    // caller at a time (a run's start).
+    [[nodiscard]] std::shared_ptr<const ProjectContext> reload();
+
+private:
+    imports::Roots roots_;
+    const prompt::Library& library_;
+    std::function<void()> after_read_;
+    tools::FileWatch context_watch_; // reload()'s caller only
+    std::mutex mutex_;               // guards project_ and commands_watch_
+    std::shared_ptr<const ProjectContext> project_;
+    tools::FileWatch commands_watch_;
 };
 
 // `claude-opus-5-5` → `claude`, `z-ai/glm-5.4` → `glm`: picks `prompts/models/<family>.md`.

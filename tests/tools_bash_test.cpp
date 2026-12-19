@@ -4,7 +4,9 @@
 #include "lol/tools/services.hpp"
 #include "lol/tools/tasks.hpp"
 
+#include "e2e/support/fifo_gate.hpp"
 #include "support/tools_fakes.hpp"
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <boost/asio/bind_cancellation_slot.hpp>
@@ -13,8 +15,10 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <charconv>
+#include <chrono>
 #include <cstdint>
 #include <expected>
+#include <filesystem>
 #include <format>
 #include <memory>
 #include <string>
@@ -309,12 +313,25 @@ TEST_CASE("background tasks are listed in the order they were started", "[tools]
 TEST_CASE("a foreground command past the window moves to the background, not killed",
           "[tools][bash][concurrency]") {
     lol::test::ToolHarness h;
-    h.services.bash.foreground_window = milliseconds(200);
-    auto r = h.call(bash_tool(), cmd("echo started; sleep 0.6; echo late"));
+    // The window has to cover the shell starting and printing; the command then waits on a
+    // fifo the test releases once it is in the background. (200 ms and `sleep 0.6` missed
+    // "started" on a loaded CI runner.)
+    h.services.bash.foreground_window = milliseconds(3000);
+    const auto fifo = std::filesystem::temp_directory_path() /
+                      std::format("lol-bash-fg-{}-{}",
+                                  ::getpid(),
+                                  std::chrono::steady_clock::now().time_since_epoch().count());
+    std::filesystem::remove(fifo);
+    REQUIRE(::mkfifo(fifo.c_str(), 0600) == 0);
+    auto r =
+        h.call(bash_tool(),
+               cmd(std::format("echo started; cat '{}' >/dev/null; echo late", fifo.string())));
     CHECK(r.content.find("moved to the background as bg_1") != std::string::npos);
     CHECK(r.content.find("started") != std::string::npos);
     REQUIRE(h.tasks.running() == 1);
+    REQUIRE(lol::test::release_fifo(fifo));
     REQUIRE(lol::test::run_until(h.io, [&] { return h.tasks.running() == 0; }));
+    std::filesystem::remove(fifo);
     const auto notes = h.agent.reminders->drain();
     REQUIRE(notes.size() == 1);
     CHECK(notes[0].find("late") != std::string::npos);

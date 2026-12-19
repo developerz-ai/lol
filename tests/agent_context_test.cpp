@@ -6,8 +6,13 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <array>
+#include <filesystem>
 #include <format>
+#include <functional>
+#include <memory>
 #include <string>
+#include <string_view>
+#include <utility>
 
 namespace {
 
@@ -166,4 +171,103 @@ TEST_CASE("environment: the tree comes from git when the probe lists it", "[agen
     CHECK(env.git == "branch main, 0 changed, 1 untracked");
     REQUIRE(git.commands().size() == 1);
     CHECK(git.commands()[0].contains("--exclude-standard"));
+}
+
+namespace {
+
+// A checkout with its own home, and a LiveProject over it whose reads can be interrupted.
+struct LiveRig {
+    TempDir repo;
+    TempDir home;
+    lol::prompt::Library library = lol::prompt::Library::builtin();
+    std::function<void()> during_read; // runs once, while discovery has read and not published
+
+    LiveRig() { std::filesystem::create_directories(repo.path() / ".git"); }
+
+    [[nodiscard]] std::unique_ptr<LiveProject> open() {
+        return std::make_unique<LiveProject>(
+            imports::find_roots(repo.path(), home.path()), library, [this] {
+                if (auto edit = std::exchange(during_read, nullptr)) {
+                    edit();
+                }
+            });
+    }
+};
+
+bool says(const ProjectContext& project, std::string_view text) {
+    return project.instructions.render().contains(text);
+}
+
+} // namespace
+
+TEST_CASE("live project: an edit made while the first discovery reads is read at the next look",
+          "[agent]") {
+    LiveRig r;
+    r.repo.write("CLAUDE.md", "RULE-ONE");
+    r.during_read = [&] { r.repo.write("CLAUDE.md", "RULE-TWO, longer"); };
+    const auto live = r.open();
+    CHECK(says(*live->now(), "RULE-ONE")); // what it read, before the edit
+    const auto next = live->reload();
+    REQUIRE(next != nullptr); // before: the stamp was taken after the read, so this was null
+    CHECK(says(*next, "RULE-TWO, longer"));
+}
+
+TEST_CASE("live project: an edit made while a rediscovery reads is read at the next look",
+          "[agent]") {
+    LiveRig r;
+    r.repo.write("CLAUDE.md", "RULE-ONE");
+    const auto live = r.open();
+    r.repo.write("CLAUDE.md", "RULE-TWO, longer");
+    r.during_read = [&] { r.repo.write("CLAUDE.md", "RULE-THREE, longer still"); };
+    const auto second = live->reload();
+    REQUIRE(second != nullptr);
+    CHECK(says(*second, "RULE-TWO, longer"));
+    const auto third = live->reload();
+    REQUIRE(third != nullptr);
+    CHECK(says(*third, "RULE-THREE, longer still"));
+    CHECK(live->reload() == nullptr); // nothing since
+}
+
+TEST_CASE("live project: a rediscovery never puts back a command body older than now()'s",
+          "[agent]") {
+    LiveRig r;
+    r.repo.write("CLAUDE.md", "RULE-ONE");
+    r.repo.write(".claude/commands/ship.md", "OLD-BODY");
+    const auto live = r.open();
+    r.repo.write("CLAUDE.md", "RULE-TWO, longer"); // what makes the run start read again
+    // While it reads (the old body), the command is saved and the ticker's now() takes it.
+    r.during_read = [&] {
+        r.repo.write(".claude/commands/ship.md", "NEW-BODY, longer");
+        CHECK(live->now()->commands.find("ship")->body.contains("NEW-BODY"));
+    };
+    REQUIRE(live->reload() != nullptr);
+    const auto* ship = live->now()->commands.find("ship");
+    REQUIRE(ship != nullptr);
+    CHECK(ship->body.contains("NEW-BODY")); // before: OLD-BODY, with both watches caught up
+}
+
+TEST_CASE("live project: a glob that reads deeper is watched as deep", "[agent]") {
+    LiveRig r;
+    r.repo.write("opencode.json", R"({"instructions": ["guides/*.md"]})");
+    std::filesystem::create_directories(r.repo.path() / "guides/team");
+    const auto live = r.open();
+    r.repo.write("opencode.json", R"({"instructions": ["guides/*/*.md"]})");
+    REQUIRE(live->reload() != nullptr);
+    (void)live->reload(); // what that read named first has no baseline: read once more
+    r.repo.write("guides/team/rules.md", "TEAM-RULE"); // in a dir that was there: depth 2
+    const auto next = live->reload();
+    REQUIRE(next != nullptr); // before: `guides` kept depth 1, and the match was never seen
+    CHECK(says(*next, "TEAM-RULE"));
+}
+
+TEST_CASE("live project: a glob's old dir is watched no more", "[agent]") {
+    LiveRig r;
+    r.repo.write("opencode.json", R"({"instructions": ["old/*.md"]})");
+    r.repo.write("old/a.md", "OLD-RULE");
+    const auto live = r.open();
+    r.repo.write("opencode.json", R"({"instructions": ["new/*.md"]})");
+    REQUIRE(live->reload() != nullptr);
+    (void)live->reload();
+    r.repo.write("old/b.md", "nobody reads this");
+    CHECK(live->reload() == nullptr); // before: `old` stayed scanned, and read all again
 }

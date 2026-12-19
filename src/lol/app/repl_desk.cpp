@@ -929,7 +929,7 @@ void ReplDesk::bug(const std::string& text) {
 
 void ReplDesk::mcp(const std::string& args) {
     if (!args.empty()) {
-        say("/mcp only lists: add a server to .mcp.json or ~/.lol/mcp.json, then start lol again");
+        say("/mcp only lists: add a server to .mcp.json or ~/.lol/mcp.json; the next turn has it");
         return;
     }
     const auto servers = session_.mcp_status();
@@ -1205,6 +1205,7 @@ void ReplDesk::tick() {
         }
     }
     auto agents = session_.agents();
+    auto names = commands(); // a command file added since shows at the next Tab
     bool changed = false;
     {
         const std::scoped_lock lock(mutex_);
@@ -1225,12 +1226,14 @@ void ReplDesk::tick() {
         if (woken_) {
             wake_.notify_all();
         }
-        changed = !completions_given_ || agents != agents_;
+        changed = !completions_given_ || agents != agents_ || names != commands_;
         completions_given_ = true;
         agents_ = agents;
+        commands_ = names;
     }
     if (changed) {
-        completions_({.commands = commands(), .agents = std::move(agents), .root = attach_root()});
+        completions_(
+            {.commands = std::move(names), .agents = std::move(agents), .root = attach_root()});
     }
     say_checklist_news();
 }

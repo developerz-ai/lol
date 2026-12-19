@@ -3,10 +3,13 @@
 #include "lol/agent/files.hpp"
 #include "lol/tools/mcp/gateway.hpp"
 #include "lol/tools/services.hpp"
+#include "lol/tools/workers.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <stop_token>
+#include <string>
 #include <utility>
 
 namespace lol::app {
@@ -91,6 +94,13 @@ std::filesystem::path project_root(const std::filesystem::path& repo_root,
 }
 
 boost::asio::awaitable<void> RegistryToolbox::begin_step(std::string_view agent) {
+    if (where_.at_step) {
+        auto look = [hook = where_.at_step, name = std::string(agent)](const std::stop_token&) {
+            hook(name);
+            return true; // offload hands back a value
+        };
+        co_await tools::offload(services_.blocking, std::move(look));
+    }
     co_await tools::note_disk_changes(state(agent), services_.blocking);
 }
 

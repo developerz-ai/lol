@@ -37,6 +37,20 @@ TEST_CASE("skills: a file that went since the index was built is not found", "[a
     CHECK_FALSE(skills.find("ours"));
 }
 
+TEST_CASE("skills: a catalog read again is what the next lookup sees", "[app]") {
+    const test::TempDir dir;
+    const auto path = dir.path() / "SKILL.md";
+    std::ofstream(path) << "body";
+    const auto library = prompt::Library::builtin();
+    SkillIndex skills({}, library);
+    CHECK_FALSE(skills.find("ours")); // not in the index the session began with
+    agent::imports::SkillCatalog catalog;
+    catalog.skills = {{.name = "ours", .description = {}, .path = path.string(), .builtin = false}};
+    skills.use(std::move(catalog));
+    CHECK(skills.find("ours").value_or(tools::SkillBody{}).text == "body");
+    CHECK(skills.names() == std::vector<std::string>{"ours"});
+}
+
 TEST_CASE("heavy queue: one command at a time per slot; Esc leaves the queue", "[app]") {
     const test::TempDir dir;
     const auto open = [&] {
