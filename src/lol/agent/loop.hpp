@@ -57,6 +57,8 @@ struct AgentSpec {
     // The session's id: with the name, the prompt-cache key (`<session>:<name>`), so two sessions,
     // or two agents of one, never share a cache entry.
     std::string session{};
+    // What its spawner chose (`task {thinking}`); unset = the default by tier and role (02).
+    std::optional<provider::Reasoning> thinking{};
 };
 
 // What the agent borrows; the app (or a test) owns all of it and outlives the agent.
@@ -88,7 +90,8 @@ inline constexpr int kMalformedSwitch = 3;
 inline constexpr int kTruncatedRetries = 2; // "continue" asks after a reply cut at max_tokens
 
 struct TurnEnd {
-    enum class Status { end_turn, cancelled, failed };
+    // asked: a tool asked the user with nobody at the keyboard (CallOutcome::ends_run).
+    enum class Status { end_turn, cancelled, failed, asked };
 
     Status status = Status::end_turn;
     std::string text; // the final assistant text (end_turn) or the reason (failed)
@@ -165,6 +168,9 @@ public:
 
     // Goes on with other models, its context kept. Between runs only.
     void use_models(std::vector<std::string> models);
+
+    // Its reasoning from the next request on (a follow-up's `thinking`). Between runs only.
+    void use_thinking(std::optional<provider::Reasoning> thinking) { spec_.thinking = thinking; }
 
     void set_compact_policy(CompactPolicy policy) { spec_.compact = policy; }
 

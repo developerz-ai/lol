@@ -7,7 +7,7 @@ add discount codes to the checkout
 make the test suite run in under a minute
 move the API from Express to Fastify
 ```
-Where your line leaves something open, it picks a sensible default and lists it in the report under `Assumed:`. For a bigger goal, if something only you can settle would change the result (money, an account, a matter of taste), it asks once, before its first change:
+Where your line leaves something open, it picks a sensible default and lists it in the report under `Assumed:`. For a bigger goal, if something only you can settle would change the result (money, an account, a matter of taste), it asks before its first change:
 ```
  ? Before I start: 2 picks (defaults in 60 s)
  ▸ Pay for a coding plan to run workers on GLM?   ▸ no, use the router   yes
@@ -15,7 +15,7 @@ Where your line leaves something open, it picks a sensible default and lists it 
    why: workers cost a third
  ←/→ choose · ↑/↓ next pick · Enter accepts all · or type your own · Esc pauses
 ```
-The first option is the one it recommends. Arrows change a pick, a typed line is your own answer, Enter accepts. If you are gone, it takes what is shown after 60 seconds. The answers stand under `decided` in the report, and it never asks again in that run. `lol -p` and `--json` never ask. So write down only what it can't find out or guess:
+The first option is the one it recommends. Arrows change a pick, a typed line is your own answer, Enter accepts. If you are gone, it takes what is shown after 60 seconds. If an answer raises a new question, another screen follows, still before anything changes. The answers stand under `decided` in the report; once it has changed something it never asks again in that run, and decides instead. Its helpers never ask you: they tell lol, and lol asks. `lol -p` stops instead of asking ([Scripts](scripts.md#when-it-needs-you)). So write down only what it can't find out or guess:
 
 - **Limits:** "don't touch the database", "keep the public API".
 - **How far to go:** "no commit", "no PR", "draft PR", "just the plan". Without such words, lol normally takes the work to a merged pull request if the repo has a GitHub remote, else to a commit.

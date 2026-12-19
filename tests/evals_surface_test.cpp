@@ -2,7 +2,7 @@
 // the main agent really offers. That surface is built here from the production code, never typed
 // by hand, and in the order app::Session sends it: the registry (forge on), the MCP gateway as
 // with a server configured, then the agent-layer tools of a judged run (task, send, done_when,
-// set_models; not `ask`, which only the REPL has); the system prompt is rendered for a fixed
+// set_models, ask); the system prompt is rendered for a fixed
 // environment. The test compares the result with the committed evals/tool-selection/surface.json,
 // so a renamed tool, a reworded description or a changed schema fails here until the snapshot is
 // regenerated (and the eval re-run) in the same PR:
@@ -52,7 +52,7 @@ std::string build_surface() {
 
     json::array tools = registry.definitions();
     SurfaceRig rig;
-    for (auto& tool : agent_layer_tools(rig, io.get_executor(), /*with_ask=*/false)) {
+    for (auto& tool : agent_layer_tools(rig, io.get_executor())) {
         tools.push_back(std::move(tool));
     }
 

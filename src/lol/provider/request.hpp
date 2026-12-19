@@ -27,6 +27,9 @@ struct Request {
     std::vector<ToolDef> tools{};
     std::int64_t max_tokens = 16384;
     Reasoning reasoning = Reasoning::off;
+    // Whoever spawned the agent chose `reasoning` (`task {thinking}`), off included: no default
+    // by tier and role replaces it.
+    bool reasoning_chosen = false;
     // lol chose the model, the user did not name it: only hosts that do not keep what is sent.
     // OpenRouter can be asked for that; no other gateway lol knows can.
     bool deny_data_collection = false;

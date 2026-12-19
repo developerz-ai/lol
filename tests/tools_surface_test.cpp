@@ -174,7 +174,7 @@ TEST_CASE("tool_surface: the whole block, agent layer included, stays under its 
     Surface s(Tier::main);
     lol::agent::test::SurfaceRig rig;
     json::array block = s.registry.definitions();
-    for (auto& tool : lol::agent::test::agent_layer_tools(rig, s.io.get_executor(), true)) {
+    for (auto& tool : lol::agent::test::agent_layer_tools(rig, s.io.get_executor())) {
         block.push_back(std::move(tool));
     }
     std::set<std::string> names;

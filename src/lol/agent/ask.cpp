@@ -108,10 +108,27 @@ std::string told(const std::vector<Decision>& decisions) {
                            d.answer,
                            d.by_user ? "chosen by the user" : "default, no answer");
     }
-    return out + "Nothing more can be asked in this run: decide the rest yourself.";
+    return out;
 }
 
 } // namespace
+
+std::string questions_text(const std::vector<Question>& questions) {
+    std::string out;
+    for (std::size_t i = 0; i < questions.size(); ++i) {
+        const auto& q = questions[i];
+        out += std::format("{}. {}\n   options: ", i + 1, q.text);
+        for (std::size_t k = 0; k < q.options.size(); ++k) {
+            out += std::format(
+                "{}{}{}", k == 0 ? "" : " · ", q.options[k], k == 0 ? " (recommended)" : "");
+        }
+        out += '\n';
+        if (!q.why.empty()) {
+            out += std::format("   why: {}\n", q.why);
+        }
+    }
+    return out;
+}
 
 std::string decision_line(const Decision& decision) {
     return std::format("{}{} {}{}",
@@ -121,13 +138,13 @@ std::string decision_line(const Decision& decision) {
                        decision.by_user ? "" : " (default)");
 }
 
-Asking::Asking(Asker& asker,
-               bool may_ask,
+Asking::Asking(Asker* asker,
+               AskMode mode,
                std::vector<Decision> earlier,
                std::function<bool()> work_begun,
                std::function<std::string(std::string_view)> scrub)
     : asker_(asker)
-    , may_ask_(may_ask)
+    , mode_(mode)
     , work_begun_(std::move(work_begun))
     , scrub_(std::move(scrub))
     , decisions_(std::move(earlier)) {
@@ -138,47 +155,57 @@ std::vector<Decision> Asking::decisions() const {
     return decisions_;
 }
 
+std::vector<Question> Asking::pending() const {
+    const std::scoped_lock lock(mutex_);
+    return pending_;
+}
+
 boost::asio::awaitable<CallOutcome> Asking::answer(provider::ToolCall call) {
     auto questions = questions_of(call.args);
     if (!questions) {
         co_return reply(call, std::move(questions.error()), true, true);
     }
-    bool screen = false;
-    {
+    if (mode_ == AskMode::stop || asker_ == nullptr) {
+        // Nobody to answer: a guess would pass for a decision, so the run stops for the answers.
         const std::scoped_lock lock(mutex_);
-        // Answers from before a stop count as the run's one ask.
-        const bool used = asked_ || !decisions_.empty();
-        if (used || work_begun_()) {
-            // A compaction may have dropped the first answers: they come again.
-            co_return reply(call,
-                            std::format("not asked: {}. Decide it yourself and name the decision "
-                                        "in the report.{}",
-                                        used ? "a run asks once" : "the work has begun",
-                                        decisions_.empty()
-                                            ? std::string{}
-                                            : "\nAlready decided:\n" + told(decisions_)),
-                            true,
-                            false);
-        }
-        asked_ = true;
-        screen = may_ask_;
-    }
-    std::vector<Decision> decided;
-    if (screen) {
-        decided = co_await asker_.ask(std::move(*questions));
-    } else {
         for (auto& q : *questions) {
-            decided.push_back({.question = std::move(q.text), .answer = q.options.front()});
+            q.text = scrub_(q.text);
+            q.why = q.why.empty() ? q.why : scrub_(q.why);
+            for (auto& option : q.options) {
+                option = scrub_(option);
+            }
+            pending_.push_back(std::move(q));
         }
+        auto outcome = reply(call,
+                             "asked: nobody is at the keyboard, so the run stops after this step "
+                             "with these questions. The user's answers come as the next message.",
+                             false,
+                             false);
+        outcome.ends_run = true;
+        co_return outcome;
     }
+    if (work_begun_()) {
+        const std::scoped_lock lock(mutex_);
+        // A compaction may have dropped the earlier answers: they come again.
+        co_return reply(call,
+                        std::format("not asked: the work has begun, and questions come only before "
+                                    "the first change. Decide it yourself and say why in the "
+                                    "report.{}",
+                                    decisions_.empty() ? std::string{}
+                                                       : "\nAlready decided:\n" + told(decisions_)),
+                        true,
+                        false);
+    }
+    auto decided = co_await asker_->ask(std::move(*questions));
     for (auto& d : decided) {
         d.question = scrub_(d.question);
         d.answer = scrub_(d.answer);
     }
-    asker_.decided(decided);
-    auto text = told(decided);
+    asker_->decided(decided);
+    auto text = told(decided) + "Another round only if an answer raises a new question, before "
+                                "your first change; after it, decide yourself.";
     const std::scoped_lock lock(mutex_);
-    decisions_ = std::move(decided);
+    decisions_.insert(decisions_.end(), decided.begin(), decided.end());
     co_return reply(call, std::move(text), false, false);
 }
 
@@ -186,10 +213,9 @@ LocalTool Asking::tool() {
     LocalTool tool;
     tool.def.name = "ask";
     tool.def.description =
-        "Ask the user, once per run, before the first change and only for a bigger goal: what the "
-        "repo cannot answer and would change the result (money, an account or access it needs, a "
-        "real product or taste choice). Never approval, never what you can decide or look up. "
-        "After 60 s without an answer the first options are taken.";
+        "Ask the user, before your first change, what the repo cannot answer and would change the "
+        "result (money, access, a real taste choice); never approval. A screen takes the first "
+        "options after 60 s; with nobody there the run stops for the answers.";
     tool.def.schema = ask_schema();
     tool.run = [this](const provider::ToolCall& call, const CallContext& /*ctx*/) {
         return answer(call);

@@ -8,7 +8,9 @@
 #include <boost/asio/bind_cancellation_slot.hpp>
 #include <boost/asio/deferred.hpp>
 #include <boost/asio/experimental/parallel_group.hpp>
+#include <boost/asio/io_context.hpp>
 #include <boost/asio/steady_timer.hpp>
+#include <boost/json/parse.hpp>
 #include <catch2/catch_test_macros.hpp>
 
 namespace {
@@ -453,6 +455,93 @@ TEST_CASE("task: a follow-up keeps the agent's context; an unknown one is named"
     const auto first = h.provider.requests()[0].system; // a copy: requests() is a temporary
     CHECK(first.find("WHY=feeds the plan") != std::string::npos);
     CHECK(first.find("FILES=lib/**") != std::string::npos);
+}
+
+TEST_CASE("task: thinking goes to the worker's requests; unset leaves the default",
+          "[agent][subagents]") {
+    using lol::provider::Reasoning;
+    Hive_ h;
+    h.provider.known.reasons = true;
+    h.provider.respond([](const auto&) -> FakeProvider::Reply { return say("Status: done"); });
+    auto outs =
+        with_hive(h, [](std::shared_ptr<Hive> hive) -> asio::awaitable<std::vector<CallOutcome>> {
+            std::vector<CallOutcome> v;
+            v.push_back(co_await task(hive,
+                                      {{"prompt", "TASK=low"},
+                                       {"role", "explore"},
+                                       {"topic", "t1"},
+                                       {"thinking", "low"}}));
+            v.push_back(co_await task(
+                hive, {{"prompt", "TASK=plain"}, {"role", "explore"}, {"topic", "t2"}}));
+            v.push_back(co_await task(
+                hive, {{"prompt", "TASK=again"}, {"id", "explore:t1"}, {"thinking", "high"}}));
+            v.push_back(co_await task(hive, {{"prompt", "x"}, {"thinking", "max"}}));
+            v.push_back(co_await task(hive, {{"prompt", "x"}, {"thinking", 3}}));
+            co_return v;
+        });
+    REQUIRE(outs.size() == 5);
+    for (std::size_t i = 0; i < 3; ++i) {
+        CHECK_FALSE(outs[i].result.is_error);
+        CHECK_FALSE(outs[i].result.content.contains("thinking ignored"));
+    }
+    for (std::size_t i = 3; i < 5; ++i) {
+        CHECK(outs[i].result.is_error);
+        CHECK(outs[i].result.content == "thinking must be one of: off, low, medium, high");
+    }
+    const auto requests = h.provider.requests();
+    REQUIRE(requests.size() == 3);
+    CHECK(task_of(requests[0]) == "low");
+    CHECK(requests[0].reasoning == Reasoning::low);
+    CHECK(requests[0].reasoning_chosen);
+    CHECK(task_of(requests[1]) == "plain");
+    CHECK_FALSE(requests[1].reasoning_chosen);       // the tier and role default, decided later
+    CHECK(requests[2].reasoning == Reasoning::high); // the follow-up's own
+    CHECK(requests[2].reasoning_chosen);
+    // How main picks it (00 § Principles 1: value per dollar), in the tool it picks it with.
+    boost::asio::io_context io;
+    CHECK(h.make(io.get_executor())
+              ->task_tool()
+              .def.description.contains("thinking: low for mechanical work; raise it for hard "
+                                        "decisions; cheap models need one "
+                                        "level more."));
+}
+
+TEST_CASE("task: thinking on a model that does not reason is said once, in the result",
+          "[agent][subagents]") {
+    Hive_ h; // known.reasons unset: nothing says it reasons
+    h.provider.respond([](const auto&) -> FakeProvider::Reply { return say("Status: done"); });
+    auto outs =
+        with_hive(h, [](std::shared_ptr<Hive> hive) -> asio::awaitable<std::vector<CallOutcome>> {
+            std::vector<CallOutcome> v;
+            v.push_back(
+                co_await task(hive, {{"prompt", "a"}, {"role", "explore"}, {"thinking", "high"}}));
+            v.push_back(
+                co_await task(hive, {{"prompt", "b"}, {"role", "explore"}, {"thinking", "off"}}));
+            co_return v;
+        });
+    CHECK(outs[0].result.content.starts_with("thinking ignored: cheap does not reason\n"));
+    CHECK_FALSE(outs[1].result.content.contains("thinking ignored"));
+}
+
+TEST_CASE("task: a worker's ask is refused: it reports the gap to main", "[agent][subagents]") {
+    Hive_ h;
+    h.provider.respond([](const lol::provider::Request& req) -> FakeProvider::Reply {
+        if (req.messages.size() == 1) {
+            return calls(
+                {call("a1",
+                      "ask",
+                      boost::json::parse(R"({"questions":[{"q":"Key?","options":["x","y"]}]})")
+                          .as_object())});
+        }
+        return say("Status: blocked\nNot done: " + last_text(req.messages));
+    });
+    auto out = with_hive(h, [](std::shared_ptr<Hive> hive) -> asio::awaitable<CallOutcome> {
+        co_return co_await task(hive, {{"prompt", "x"}, {"role", "explore"}});
+    });
+    CHECK(out.result.content.contains("workers never ask the user: report the gap to main"));
+    for (const auto& r : h.provider.requests()) {
+        CHECK(std::ranges::find(r.tools, "ask") == r.tools.end());
+    }
 }
 
 namespace {

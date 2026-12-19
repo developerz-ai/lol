@@ -1,5 +1,6 @@
 #include "lol/agent/subagents.hpp"
 
+#include "lol/agent/ask.hpp"
 #include "lol/agent/files.hpp"
 #include "lol/agent/history.hpp"
 #include "lol/agent/judge.hpp"
@@ -21,9 +22,11 @@
 #include <format>
 #include <fstream>
 #include <iterator>
+#include <optional>
 #include <set>
 #include <thread>
 #include <type_traits>
+#include <utility>
 
 namespace lol::agent {
 
@@ -67,6 +70,8 @@ boost::json::object task_schema() {
                                   {"items", str},
                                   {"description", "globs only this agent may edit"}}},
              {"model", str},
+             {"thinking",
+              boost::json::object{{"enum", boost::json::array{"off", "low", "medium", "high"}}}},
              {"topic",
               boost::json::object{
                   {"type", "string"},
@@ -90,6 +95,26 @@ std::string arg_string(const boost::json::object& args, std::string_view key) {
         return std::string(v->get_string());
     }
     return {};
+}
+
+// `task {thinking}`: unset, or one of the four levels; anything else names them.
+std::expected<std::optional<provider::Reasoning>, std::string>
+thinking_of(const boost::json::object& args) {
+    const auto* v = args.if_contains("thinking");
+    if (v == nullptr) {
+        return std::nullopt;
+    }
+    using R = provider::Reasoning;
+    static constexpr std::array<std::pair<std::string_view, R>, 4> kLevels{
+        {{"off", R::off}, {"low", R::low}, {"medium", R::medium}, {"high", R::high}}};
+    if (v->is_string()) {
+        for (const auto& [name, level] : kLevels) {
+            if (v->get_string() == name) {
+                return level;
+            }
+        }
+    }
+    return std::unexpected(std::string{"thinking must be one of: off, low, medium, high"});
 }
 
 std::string join(const std::vector<std::string>& items, std::string_view sep) {
@@ -345,6 +370,7 @@ struct Hive::Member {
     std::string role;
     std::vector<std::string> files; // as claimed: under its worktree's directory there
     std::vector<std::string> models;
+    std::optional<provider::Reasoning> thinking; // `task {thinking}`; unset = tier and role
     std::string brief;  // what it works on now: its own compactions keep it word for word
     std::string system; // prompts/subagent.md, rendered at its spawn
     fs::path cwd;
@@ -505,7 +531,9 @@ LocalTool Hive::task_tool() {
     t.def.description =
         "Run a subagent with its own context and get its final report. Many calls in one step run "
         "in parallel. To reach an agent you already started, running or done, pass its id: without "
-        "one, a new agent starts. A worker with a worktree owns one PR there and lands it.";
+        "one, a new agent starts. A worker with a worktree owns one PR there and lands it. "
+        "thinking: low for mechanical work; raise it for hard decisions; cheap models need one "
+        "level more.";
     t.def.schema = task_schema();
     t.parallel_safe = true; // agents own disjoint files, so siblings may run side by side
     t.run = [weak = weak_from_this()](const provider::ToolCall& call, const CallContext& ctx) {
@@ -688,6 +716,7 @@ void Hive::build(const std::shared_ptr<Member>& member) {
                                                                        : deps_.tools;
     member->tools = std::make_unique<ToolSet>(base, std::move(local));
     member->tools->deny({"set_models", "done_when"});
+    member->tools->refuse("ask", std::string{kWorkerAsk}); // main talks to the user (017)
     // Only main spawns (decision 015): one place sees every agent, and the width holds.
     member->tools->refuse("task",
                           "only main spawns agents: ask main for one with send {\"to\": \"main\", "
@@ -716,6 +745,7 @@ void Hive::build(const std::shared_ptr<Member>& member) {
     spec.reported = [](std::string_view text) { return text.contains("Status:"); };
     spec.instructions = setup_.instructions;
     spec.session = setup_.session;
+    spec.thinking = member->thinking;
     Services services{deps_.model,
                       *member->tools,
                       deps_.observer,
@@ -916,6 +946,10 @@ Hive::spawn(const boost::json::object& args) {
         co_return std::unexpected(std::format("unknown role {}; roles: {}", role, known));
     }
     const bool plans = role == "plan" && role_def == nullptr;
+    auto thinking = thinking_of(args);
+    if (!thinking) {
+        co_return std::unexpected(std::move(thinking.error()));
+    }
     std::vector<std::string> files;
     if (const auto* f = args.if_contains("files_owned"); f != nullptr) {
         if (!f->is_array()) {
@@ -1003,6 +1037,7 @@ Hive::spawn(const boost::json::object& args) {
     member->read_only = read_only;
     member->plans = plans;
     member->role_def = role_def;
+    member->thinking = *thinking;
 
     // Models: an explicit `model`, then the role file's, then the staff's list for the role.
     member->models = deps_.staff.models_for(read_only || plans ? std::string_view(role) : "worker");
@@ -1465,6 +1500,10 @@ asio::awaitable<CallOutcome> Hive::task(const provider::ToolCall& call, const Ca
     if (const auto* b = call.args.if_contains("background"); b != nullptr && b->is_bool()) {
         background = b->get_bool();
     }
+    const auto thinking = thinking_of(call.args);
+    if (!thinking) {
+        co_return error(call, thinking.error());
+    }
 
     std::shared_ptr<Member> member;
     std::string brief;
@@ -1528,6 +1567,10 @@ asio::awaitable<CallOutcome> Hive::task(const provider::ToolCall& call, const Ca
                            : error(call, sent.error());
         }
         brief = prompt; // it keeps its context; the follow-up is just the next user turn
+        if (*thinking) {
+            member->thinking = *thinking;
+            member->agent->use_thinking(*thinking); // between its runs: it is not busy
+        }
         if (++member->sent_back == kFailedChecks && !member->read_only) {
             escalate(*member);
         }
@@ -1546,11 +1589,21 @@ asio::awaitable<CallOutcome> Hive::task(const provider::ToolCall& call, const Ca
         }
     }
 
+    // Asked for, but the model will not get it (the router sends reasoning only to one that
+    // reasons): said once, here.
+    std::string ignored;
+    if (thinking->value_or(provider::Reasoning::off) != provider::Reasoning::off) {
+        const auto& model = member->models.front();
+        if (const auto limits = co_await deps_.model.limits(model); limits.reasons != true) {
+            ignored = std::format("thinking ignored: {} does not reason\n", model);
+        }
+    }
     if (!background) {
         // Its own coroutine: an Esc reaches it, and it can still clean up after one.
         auto report = co_await asio::co_spawn(
             executor_, run_member(member, std::move(brief)), asio::use_awaitable);
-        co_return CallOutcome{provider::ToolResult{call.id, std::move(report.text), !report.ok}};
+        co_return CallOutcome{
+            provider::ToolResult{call.id, ignored + std::move(report.text), !report.ok}};
     }
     {
         std::scoped_lock lock(mu_);
@@ -1569,8 +1622,9 @@ asio::awaitable<CallOutcome> Hive::task(const provider::ToolCall& call, const Ca
         asio::detached);
     co_return CallOutcome{provider::ToolResult{
         call.id,
-        std::format("started agent {} in the background; its report arrives as mail. Write to "
+        std::format("{}started agent {} in the background; its report arrives as mail. Write to "
                     "it with task {{id: \"{}\", prompt}}.",
+                    ignored,
                     member->name,
                     member->name)}};
 }

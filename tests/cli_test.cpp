@@ -174,4 +174,5 @@ TEST_CASE("cli: help lists every flag the parser takes", "[cli]") {
         INFO(flag);
         CHECK(help.find(flag) != std::string_view::npos);
     }
+    CHECK(help.find("4 needs input") != std::string_view::npos); // decision 017
 }

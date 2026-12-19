@@ -28,9 +28,10 @@ namespace lol::agent {
 
 // What a model takes, as far as anyone knows: 0 or nullopt = unknown.
 struct ModelLimits {
-    std::int64_t window = 0;     // tokens, input and output together
-    std::int64_t max_output = 0; // tokens of one reply
-    std::optional<bool> images;  // accepts image input
+    std::int64_t window = 0;       // tokens, input and output together
+    std::int64_t max_output = 0;   // tokens of one reply
+    std::optional<bool> images;    // accepts image input
+    std::optional<bool> reasons{}; // takes a reasoning request (the catalog's `reasoning`)
 };
 
 // Why a run could not go on.
@@ -102,6 +103,8 @@ struct CallOutcome {
     // What the call recorded as read: shown to the model only when its output is. A result the
     // loop then spills un-reads them (Toolbox::forget_reads), so an edit asks for a read first.
     std::vector<std::filesystem::path> forget_paths{};
+    // The run stops after this step (`ask` with nobody at the keyboard): TurnEnd::Status::asked.
+    bool ends_run = false;
 };
 
 class Toolbox {

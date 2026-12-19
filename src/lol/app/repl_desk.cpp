@@ -549,6 +549,17 @@ void ReplDesk::say_end(const Job& job, const Outcome& outcome) {
                                                  : job.line);
         return;
     }
+    if (outcome.exit == Exit::input) {
+        // Asked on news with nobody at the screen (decision 017): the questions, whole.
+        std::vector<std::string> lines;
+        for (std::string_view rest = outcome.report; !rest.empty();) {
+            const auto end = std::min(rest.find('\n'), rest.size());
+            lines.emplace_back(rest.substr(0, end));
+            rest.remove_prefix(std::min(end + 1, rest.size()));
+        }
+        out_.say_all(lines);
+        return;
+    }
     const auto why = std::string{agent::first_line(outcome.report)};
     const auto report = board_.report({}, session_.ledger().totals());
     if (job.kind == Job::Kind::wake && report.tokens == 0) {

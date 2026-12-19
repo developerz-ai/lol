@@ -1,8 +1,8 @@
 <h1 align="center">lol</h1>
 
-<p align="center"><strong>The coding agent CLI built for elite devs: it gets things done, fast, lean and with full access.</strong><br>
+<p align="center"><strong>The coding agent CLI built for elite devs: it gets things done, fast, lean, good value per dollar, and with full access.</strong><br>
 One terse ask, then you walk away. It runs unattended from the ask to merged pull requests, and tells you what it did.<br>
-No permission prompts. If it must ask, it asks once, at the start, then never again.</p>
+No permission prompts. If it must ask, it asks at the start, before it changes anything, then never again. In a script it stops and says what it needs.</p>
 
 <p align="center">
 <a href="https://github.com/developerz-ai/lol/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/developerz-ai/lol/actions/workflows/ci.yml/badge.svg"></a>

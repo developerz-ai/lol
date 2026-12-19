@@ -196,6 +196,12 @@ std::string to_json(const WorkState& state) {
         if (!run->prs.empty()) { // a run without PRs reads as it always did
             o["run"].as_object()["prs"] = agent::to_json(run->prs);
         }
+        if (run->begun) { // so does one still in its start phase
+            o["run"].as_object()["begun"] = true;
+        }
+        if (run->asked) {
+            o["run"].as_object()["asked"] = true;
+        }
     }
     json::array todo;
     for (const auto& item : state.todo) {
@@ -243,6 +249,8 @@ WorkState work_state_from(std::string_view text) {
             if (const auto* prs = run.if_contains("prs"); prs != nullptr) {
                 state.run->prs = agent::pr_entries_from(*prs);
             }
+            state.run->begun = flag_at(run, "begun");
+            state.run->asked = flag_at(run, "asked");
             if (const auto* list = run.if_contains("decided");
                 list != nullptr && list->is_array()) {
                 for (const auto& entry : list->get_array()) {
@@ -271,6 +279,11 @@ WorkState work_state_from(std::string_view text) {
 }
 
 std::string after_stop(const Unfinished& run, std::string_view line) {
+    if (run.asked) {
+        return std::format("The user answers the questions you stopped to ask. The goal stands; "
+                           "continue:\n{}",
+                           line);
+    }
     return std::format("{} The goal stands; take this into account and continue:\n{}",
                        run.paused ? "Interrupted by the user."
                                   : "The run stopped before it was done.",
@@ -301,7 +314,10 @@ std::string after_resume(const Unfinished& run, std::string_view line) {
     std::ranges::transform(run.decided, std::back_inserter(decided), agent::decision_line);
     add("Decided at its start", decided);
     if (!line.empty()) {
-        out += std::format("The user adds:\n{}\n", line);
+        out += std::format("{}:\n{}\n",
+                           run.asked ? "The user answers the questions you stopped to ask"
+                                     : "The user adds",
+                           line);
     }
     return out;
 }

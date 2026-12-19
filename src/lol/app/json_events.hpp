@@ -66,6 +66,12 @@ public:
         int prs_open = 0;
     };
 
+    struct Question {
+        std::string q;
+        std::vector<std::string> options; // the recommended one first
+        std::string why{};
+    };
+
     JsonEvents(Write write, Scrub scrub);
 
     void session(std::string_view id, const Staff& staff);
@@ -97,6 +103,8 @@ public:
     // A compaction of `agent`'s context: its tokens before and after.
     void compact(std::string_view agent, std::int64_t before, std::int64_t after);
     void notice(std::string_view text);
+    // The run stopped to ask (exit 4): the questions, and the command that answers them.
+    void ask(const std::vector<Question>& questions, std::string_view continue_with);
     void done(int exit, std::string_view report);
 
     // Writes to a stdio stream, flushing per line.

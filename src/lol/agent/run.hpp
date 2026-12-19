@@ -49,6 +49,7 @@ struct RunResult {
         met,       // the judge said met
         deferred,  // the ladder ran out: report ends with `Deferred: …`
         cancelled, // Esc
+        asked,     // main asked with nobody at the keyboard: the run waits for the answers
         failed     // provider or judge error, with the reason in `report`
     };
 

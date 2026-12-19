@@ -309,6 +309,13 @@ int run_headless(const cli::Run& run, const std::filesystem::path& cwd) {
     (*session)->finish_background();
     bool delivered = true;
     if (run.json) {
+        if (!outcome.asked.empty()) {
+            std::vector<JsonEvents::Question> questions;
+            for (const auto& q : outcome.asked) {
+                questions.push_back({.q = q.text, .options = q.options, .why = q.why});
+            }
+            events.ask(questions, R"(lol -c -p "<answers>")");
+        }
         events.done(code(outcome.exit), outcome.report);
     } else {
         const auto report = (*session)->scrubber().scrub(outcome.report) + "\n";

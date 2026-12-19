@@ -1844,8 +1844,7 @@ Outcome Session::run_input(const std::string& line, const agent::Invocation& inv
                         // /planx ends with its plan, /feature is given one.
                         .plan = {.handed_over =
                                      invocation.name == "planx" || invocation.name == "feature"},
-                        .judged = prepared->judged},
-                .fresh = true});
+                        .judged = prepared->judged}});
 }
 
 Outcome Session::continue_run() {
@@ -1956,19 +1955,16 @@ Outcome Session::run(Work work) {
     const auto own_model = model == main_model_ ? std::string{} : model;
     // What is stored while it runs: a crash leaves it unfinished and not paused.
     bool at_work = false; // its record is complete, so what changes from here on is the run's
-    std::optional<agent::Asking> asking;
-    if (asker_ != nullptr) {
-        asking.emplace(
-            *asker_,
-            work.fresh,
-            work.run.decided,
-            [this] { return facts_->work_begun(); },
-            [this](std::string_view text) { return scrub_text(*scrubber_, text); });
-    }
-    // Without `ask` (-p, a woken run) the picks it was started with stay with it.
-    const auto decided = [&asking, &work] {
-        return asking ? asking->decisions() : work.run.decided;
-    };
+    // main's first change ends the start phase, also one made before the run last stopped.
+    const auto begun = [this, &work] { return work.run.begun || facts_->work_begun(); };
+    // On the screen while someone is at the keyboard; otherwise a question ends the run (017).
+    agent::Asking asking(asker_,
+                         asker_ != nullptr && !work.wake ? agent::AskMode::screen
+                                                         : agent::AskMode::stop,
+                         work.run.decided,
+                         begun,
+                         [this](std::string_view text) { return scrub_text(*scrubber_, text); });
+    const auto decided = [&asking] { return asking.decisions(); };
     // The user's picks are no pin: the summary must not be all that keeps them.
     PlanHandover hand_over(
         *facts_,
@@ -2004,7 +2000,8 @@ Outcome Session::run(Work work) {
                                   .start_commit = work.run.start_commit,
                                   .stop_commit = work.run.stop_commit,
                                   .decided = decided(),
-                                  .prs = facts_->ledger().entries()});
+                                  .prs = facts_->ledger().entries(),
+                                  .begun = begun()});
     };
     std::vector<agent::LocalTool> local{models_->with_catalog(hive_->task_tool()),
                                         hive_->send_tool("main")};
@@ -2012,9 +2009,7 @@ Outcome Session::run(Work work) {
         local.push_back(agent::done_when_tool(goal));
     }
     local.push_back(models_->with_catalog(staff_board_->tool()));
-    if (asking) {
-        local.push_back(asking->tool());
-    }
+    local.push_back(asking.tool()); // in every mode: the tool block stays byte-stable
     agent::ToolSet all_tools(*main_tools_.toolbox, std::move(local));
     GateBefore before;
     const auto gate =
@@ -2231,6 +2226,15 @@ Outcome Session::run(Work work) {
         out.blocked = agent::first_line(out.report);
     }
     out.paused = result.status == S::cancelled && !closing && !over_budget_;
+    const bool needs_input = result.status == S::asked && !over_budget_;
+    if (needs_input) {
+        out.exit = Exit::input;
+        out.asked = asking.pending();
+        out.report = std::format("Needs input: lol stopped to ask.\n{}{}",
+                                 agent::questions_text(out.asked),
+                                 asker_ == nullptr ? "Answer and go on: lol -c -p \"<answers>\""
+                                                   : "Your next line answers them and goes on.");
+    }
 
     std::string status = "done";
     if (finished || result.status == S::deferred) {
@@ -2242,6 +2246,7 @@ Outcome Session::run(Work work) {
         // prefixed again.
         const auto why = agent::first_line(out.report, 80);
         status = out.paused                     ? "paused"
+                 : needs_input                  ? "stopped: needs input"
                  : closing                      ? "stopped: lol was closed"
                  : over_budget_                 ? "stopped: --max-cost"
                  : why.starts_with("stopped: ") ? std::string{why}
@@ -2253,12 +2258,15 @@ Outcome Session::run(Work work) {
                         .model = own_model,
                         .plan = facts_->plan(),
                         .judged = judged,
-                        // A cap is the user's: a resume must not spend past it by itself.
-                        .paused = out.paused || out.exit == Exit::budget,
+                        // A cap is the user's: a resume must not spend past it by itself. Nor
+                        // must it go on without the answers it stopped for.
+                        .paused = out.paused || out.exit == Exit::budget || needs_input,
                         .user_work = work.run.user_work,
                         .start_commit = work.run.start_commit,
                         .decided = decided(),
-                        .prs = facts_->ledger().entries()};
+                        .prs = facts_->ledger().entries(),
+                        .begun = begun(),
+                        .asked = needs_input};
         if (!work.wake) {
             set_unfinished(std::move(left));
         } else if (auto open = unfinished(); open && out.paused) {

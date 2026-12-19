@@ -139,6 +139,8 @@ struct Recorded {
     std::string cache_key{};
     std::string agent{};
     std::int64_t max_tokens = 0;
+    provider::Reasoning reasoning = provider::Reasoning::off;
+    bool reasoning_chosen = false;
 };
 
 // The text the model was just told: the last message's text and tool results.
@@ -234,7 +236,9 @@ public:
                          .wait_out_outages = req.wait_out_outages,
                          .cache_key = req.cache_key,
                          .agent = req.agent,
-                         .max_tokens = req.max_tokens};
+                         .max_tokens = req.max_tokens,
+                         .reasoning = req.reasoning,
+                         .reasoning_chosen = req.reasoning_chosen};
             for (const auto& t : req.tools) {
                 rec.tools.push_back(t.name);
             }

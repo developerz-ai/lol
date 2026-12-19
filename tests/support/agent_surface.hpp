@@ -1,7 +1,7 @@
 #pragma once
 // The agent layer's tool definitions as app::Session adds them after the registry and the MCP
-// gateway: task, send, done_when, set_models and, in the REPL, ask. Built from the production
-// code, never typed by hand, for the tests that measure or snapshot the whole tool block
+// gateway: task, send, done_when, set_models and ask (in every mode: decision 017). Built from the
+// production code, never typed by hand, for the tests that measure or snapshot the whole tool block
 // (tools_surface_test, evals_surface_test). Only definitions are read: no agent ever runs.
 #include "lol/agent/ask.hpp"
 #include "lol/agent/run.hpp"
@@ -55,8 +55,11 @@ struct SurfaceRig {
                      [](const Staff&, bool) { return std::expected<void, std::string>{}; }};
     Goal goal{"surface"};
     SilentAsker asker;
-    Asking asking{
-        asker, true, {}, [] { return false; }, [](std::string_view t) { return std::string(t); }};
+    Asking asking{&asker,
+                  AskMode::screen,
+                  {},
+                  [] { return false; },
+                  [](std::string_view t) { return std::string(t); }};
 };
 
 // One tool as the registry hands it to a dialect: {name, description, input_schema}.
@@ -66,9 +69,9 @@ inline boost::json::object definition_of(const LocalTool& tool) {
                                {"input_schema", tool.def.schema}};
 }
 
-// The agent layer's definitions, in app::Session's order; `ask` only where the REPL offers it.
-inline boost::json::array
-agent_layer_tools(SurfaceRig& rig, const boost::asio::any_io_executor& ex, bool with_ask) {
+// The agent layer's definitions, in app::Session's order.
+inline boost::json::array agent_layer_tools(SurfaceRig& rig,
+                                            const boost::asio::any_io_executor& ex) {
     auto hive = Hive::create(ex,
                              HiveDeps{rig.provider,
                                       rig.tools,
@@ -89,9 +92,7 @@ agent_layer_tools(SurfaceRig& rig, const boost::asio::any_io_executor& ex, bool 
          {hive->task_tool(), hive->send_tool("main"), done_when_tool(rig.goal), rig.staff.tool()}) {
         out.emplace_back(definition_of(tool));
     }
-    if (with_ask) {
-        out.emplace_back(definition_of(rig.asking.tool()));
-    }
+    out.emplace_back(definition_of(rig.asking.tool()));
     return out;
 }
 

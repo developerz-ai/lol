@@ -858,22 +858,41 @@ TEST_CASE("failover: the words split into a model and the ones that stand in for
     CHECK(app::split_chain("").empty());
 }
 
-TEST_CASE("reasoning: asked of a model that can reason, harder where judgment is the work",
-          "[app][provider][reasoning]") {
-    CHECK(app::effort_for("judge") == provider::Reasoning::high);
-    CHECK(app::effort_for("plan") == provider::Reasoning::high);
-    CHECK(app::effort_for("plan:docs/plans") == provider::Reasoning::high);
-    CHECK(app::effort_for("review:src/net") == provider::Reasoning::high);
-    CHECK(app::effort_for("main") == provider::Reasoning::medium);
-    CHECK(app::effort_for("worker:2") == provider::Reasoning::medium);
-    CHECK(app::effort_for("") == provider::Reasoning::medium);
+TEST_CASE("reasoning: by the model's tier and the agent's role", "[app][provider][reasoning]") {
+    using app::Tier;
+    using R = provider::Reasoning;
+    // Smart: little thinking, more where a judgment is the work.
+    CHECK(app::effort_for("main", Tier::smart) == R::low);
+    CHECK(app::effort_for("worker:2", Tier::smart) == R::low);
+    CHECK(app::effort_for("", Tier::smart) == R::low);
+    CHECK(app::effort_for("judge", Tier::smart) == R::medium);
+    CHECK(app::effort_for("plan:docs/plans", Tier::smart) == R::medium);
+    CHECK(app::effort_for("review:src/net", Tier::smart) == R::medium);
+    // Cheap: one level more, it needs the thinking to be good.
+    CHECK(app::effort_for("main", Tier::cheap) == R::medium);
+    CHECK(app::effort_for("worker:2", Tier::cheap) == R::medium);
+    CHECK(app::effort_for("judge", Tier::cheap) == R::high);
+    CHECK(app::effort_for("plan", Tier::cheap) == R::high);
+    CHECK(app::effort_for("review:src/net", Tier::cheap) == R::high);
+    // The tier from the catalog's input price; an unknown one is smart.
+    CHECK(app::tier_of(std::nullopt) == Tier::smart);
+    CHECK(app::tier_of(provider::Pricing{.in = 0.07, .out = 1.4}) == Tier::cheap);
+    CHECK(app::tier_of(provider::Pricing{.in = app::kCheapInputUsdPerMtok, .out = 5}) ==
+          Tier::smart);
+    CHECK(app::tier_of(provider::Pricing{.in = 3, .out = 15}) == Tier::smart);
 
     Rig r;
     auto hub = r.hub(false);
-    const auto sent_reasoning = [&](std::string model, std::string agent) {
+    const auto sent_reasoning = [&](std::string model,
+                                    std::string agent,
+                                    std::optional<provider::Reasoning> chosen = std::nullopt) {
         provider::Request request;
         request.model = std::move(model);
         request.agent = std::move(agent);
+        if (chosen) {
+            request.reasoning = *chosen;
+            request.reasoning_chosen = true;
+        }
         RecordingSink sink;
         REQUIRE(run(hub.stream(request, sink)).has_value());
         const auto body = boost::json::parse(r.net.requests.back().body).as_object();
@@ -881,10 +900,13 @@ TEST_CASE("reasoning: asked of a model that can reason, harder where judgment is
         return reasoning != nullptr ? std::string{reasoning->at("effort").as_string()}
                                     : std::string{};
     };
-    // The list says glm-5.3 takes "reasoning"; claude-test says nothing of it.
+    // The list says glm-5.3 takes "reasoning" at $0.07 per million input tokens: cheap.
     CHECK(sent_reasoning("openrouter/z-ai/glm-5.3", "main") == "medium");
     CHECK(sent_reasoning("openrouter/z-ai/glm-5.3", "judge") == "high");
     CHECK(sent_reasoning("openrouter/z-ai/glm-5.3:free", "judge").empty());
+    // A spawner's choice always wins, off included.
+    CHECK(sent_reasoning("openrouter/z-ai/glm-5.3", "worker:1", provider::Reasoning::low) == "low");
+    CHECK(sent_reasoning("openrouter/z-ai/glm-5.3", "judge", provider::Reasoning::off).empty());
 }
 
 TEST_CASE("failover: words set from one thread while agents read their chains on others",

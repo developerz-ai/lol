@@ -20,3 +20,4 @@ One record per one-way door. Format: context · decision · consequences · date
 | [014](014-v1-stability.md) | What v1 promises: flags and exit codes, `--json` events, config keys, `lol.db` upgrades and the `.claude/` paths lol reads; prompts, tools and the screen stay free to change |
 | [015](015-worktree-workers.md) | Worktree workers, one PR each, spawned only by main: `task {worktree}`, a param, not a new tool or role |
 | [016](016-provider-failover-words.md) | Failover: a model ref takes fallbacks in words (`, then`) or a `[fallback]` config table; every switch is told |
+| [017](017-ask-at-the-start.md) | `ask` before main's first change, as many rounds as needed; with no user at the keyboard it ends the run with exit 4; workers never ask; `task {thinking}` |

@@ -232,6 +232,18 @@ void JsonEvents::notice(std::string_view text) {
     emit({{"t", "notice"}, {"text", clean(text)}});
 }
 
+void JsonEvents::ask(const std::vector<Question>& questions, std::string_view continue_with) {
+    json::array list;
+    for (const auto& q : questions) {
+        json::object entry{{"q", clean(q.q)}, {"options", strings(q.options)}};
+        if (!q.why.empty()) {
+            entry["why"] = clean(q.why);
+        }
+        list.emplace_back(std::move(entry));
+    }
+    emit({{"t", "ask"}, {"questions", std::move(list)}, {"continue", clean(continue_with)}});
+}
+
 void JsonEvents::done(int exit, std::string_view report) {
     emit({{"t", "done"}, {"exit", exit}, {"report", clean(report)}});
 }

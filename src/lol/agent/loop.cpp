@@ -859,6 +859,10 @@ asio::awaitable<TurnEnd> Agent::run_on_strand(std::string user_text) {
         req.tools = defs;
         req.max_tokens = reply_room(limits_, spec_.max_tokens);
         req.agent = spec_.name;
+        if (spec_.thinking) {
+            req.reasoning = *spec_.thinking;
+            req.reasoning_chosen = true;
+        }
         req.cache_key = spec_.session.empty() ? spec_.name : spec_.session + ":" + spec_.name;
         ForwardSink sink(services_.observer, spec_.name);
         std::optional<std::expected<provider::Message, provider::Error>> streamed;
@@ -974,6 +978,8 @@ asio::awaitable<TurnEnd> Agent::run_on_strand(std::string user_text) {
         }
         std::vector<Ran> ran;
         auto outcomes = co_await run_calls(ptrs, batch_of, ran);
+        // Asked with nobody to answer: the step's results go into the history, then the run stops.
+        const bool stops = std::ranges::any_of(outcomes, &CallOutcome::ends_run);
 
         std::vector<std::string> reminders;
         {
@@ -1062,6 +1068,9 @@ asio::awaitable<TurnEnd> Agent::run_on_strand(std::string user_text) {
         services_.observer.on_exchange(spec_.name, history_);
         if (cancelled_) {
             co_return TurnEnd{TurnEnd::Status::cancelled, {}};
+        }
+        if (stops) {
+            co_return TurnEnd{TurnEnd::Status::asked, {}};
         }
     }
 }

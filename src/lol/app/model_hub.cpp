@@ -76,10 +76,17 @@ std::optional<ModelRef> split_ref(std::string_view ref) {
                     .model = std::string{ref.substr(slash + 1)}};
 }
 
-provider::Reasoning effort_for(std::string_view agent) {
+Tier tier_of(const std::optional<provider::Pricing>& pricing) {
+    return pricing && pricing->in < kCheapInputUsdPerMtok ? Tier::cheap : Tier::smart;
+}
+
+provider::Reasoning effort_for(std::string_view agent, Tier tier) {
     const auto role = agent.substr(0, agent.find(':'));
-    return role == "judge" || role == "plan" || role == "review" ? provider::Reasoning::high
-                                                                 : provider::Reasoning::medium;
+    const bool judgment = role == "judge" || role == "plan" || role == "review";
+    if (tier == Tier::cheap) {
+        return judgment ? provider::Reasoning::high : provider::Reasoning::medium;
+    }
+    return judgment ? provider::Reasoning::medium : provider::Reasoning::low;
 }
 
 std::vector<std::string_view> split_chain(std::string_view text) {
@@ -535,13 +542,16 @@ ModelHub::ask(const ModelRef& ref, const provider::Request& request, provider::E
             (void)co_await models(other->provider); // a miss leaves it out of the chain
         }
     }
-    // What is sent: the request, with the reasoning its role asks for. The router passes it on
+    // What is sent: the request, with the reasoning its tier and role ask for, unless its agent
+    // was given one. The router passes it on
     // only to a target that reasons (Target::reasons). Built for each send, so the router's
     // by-value copy is the only one.
     const auto sent = [&] {
         provider::Request out = request;
-        if (kReasonByDefault && out.reasoning == provider::Reasoning::off) {
-            out.reasoning = effort_for(request.agent);
+        if (kReasonByDefault && !out.reasoning_chosen &&
+            out.reasoning == provider::Reasoning::off) {
+            const auto info = deps_.catalog.find(ref.provider, ref.model);
+            out.reasoning = effort_for(request.agent, tier_of(info ? info->pricing : std::nullopt));
         }
         return out;
     };
@@ -650,7 +660,10 @@ agent::ModelLimits ModelHub::known_limits(std::string_view model) const {
         return limits;
     }
     if (const auto info = deps_.catalog.find(ref->provider, ref->model)) {
-        limits = {.window = info->context, .max_output = info->max_output, .images = info->images};
+        limits = {.window = info->context,
+                  .max_output = info->max_output,
+                  .images = info->images,
+                  .reasons = info->reasoning};
     }
     const std::scoped_lock lock(mutex_);
     if (const auto it = learned_.find(model); it != learned_.end()) {
