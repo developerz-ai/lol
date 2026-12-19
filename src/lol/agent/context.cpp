@@ -13,6 +13,7 @@
 #include <ranges>
 #include <string_view>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 namespace lol::agent {
@@ -297,6 +298,53 @@ std::vector<tools::Watched> ProjectContext::watched() const {
         out.push_back({.path = source, .depth = 0});
     }
     return out;
+}
+
+std::vector<tools::Watched> ProjectContext::watched_before(const imports::Roots& roots) {
+    ProjectContext nothing_found;
+    nothing_found.roots = roots;
+    return nothing_found.watched();
+}
+
+LiveProject::LiveProject(imports::Roots roots,
+                         const prompt::Library& library,
+                         std::function<void()> after_read)
+    : roots_(std::move(roots))
+    , library_(library)
+    , after_read_(std::move(after_read))
+    , context_watch_(ProjectContext::watched_before(roots_))
+    , commands_watch_(imports::command_paths(roots_)) {
+    auto found = ProjectContext::discover(roots_, library_);
+    if (after_read_) {
+        after_read_();
+    }
+    context_watch_.extend(found.watched()); // found after the stamps: read again at the next look
+    project_ = std::make_shared<const ProjectContext>(std::move(found));
+}
+
+std::shared_ptr<const ProjectContext> LiveProject::now() {
+    const std::scoped_lock lock(mutex_);
+    if (!commands_watch_.changed().empty()) { // stamped, then read
+        auto next = std::make_shared<ProjectContext>(*project_);
+        next->commands = imports::discover_commands(roots_);
+        project_ = std::move(next);
+    }
+    return project_;
+}
+
+std::shared_ptr<const ProjectContext> LiveProject::reload() {
+    if (context_watch_.changed().empty()) { // the new stamps, taken before the read below
+        return nullptr;
+    }
+    auto found = ProjectContext::discover(roots_, library_);
+    if (after_read_) {
+        after_read_();
+    }
+    context_watch_.extend(found.watched());
+    const std::scoped_lock lock(mutex_);
+    found.commands = project_->commands; // the catalog now() keeps, never an older read
+    project_ = std::make_shared<const ProjectContext>(std::move(found));
+    return project_;
 }
 
 std::string model_family(std::string_view model_id) {

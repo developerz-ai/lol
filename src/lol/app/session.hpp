@@ -552,13 +552,10 @@ private:
 
     prompt::Library library_;
     agent::imports::Roots roots_;
-    // Replaced whole, never changed in place: a reader keeps the snapshot it took. Under
-    // project_mutex_, with commands_watch_.
-    std::shared_ptr<const agent::ProjectContext> project_;
-    mutable std::mutex project_mutex_;
-    tools::FileWatch commands_watch_;
-    tools::FileWatch context_watch_; // at run starts only, on the run's thread
-    tools::FileWatch config_watch_;  // ~/.lol/config.toml, the same
+    // The project's snapshots: a reader keeps the one it took. reload() at run starts only, on
+    // the run's thread.
+    std::unique_ptr<agent::LiveProject> live_;
+    tools::FileWatch config_watch_; // ~/.lol/config.toml, the same
     std::filesystem::path config_path_;
     std::mutex roles_mutex_;         // a spawn on any agent's strand asks
     tools::FileWatch roles_watch_;   // under roles_mutex_

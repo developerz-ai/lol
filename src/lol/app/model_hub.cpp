@@ -189,6 +189,11 @@ void ModelHub::reconfigure(std::vector<config::Provider> providers,
         fallbacks_.clear();
         providers_ = std::move(made);
         ++generation_;
+        // A route over untouched entries stays current; but its chain's fallbacks may change, and
+        // routes are found by their chain, so the new rows meet new routes.
+        for (auto& [key, route] : routers_) {
+            route->generation = generation_;
+        }
     }
     use_fallbacks(std::move(fallbacks));
 }
@@ -364,16 +369,18 @@ std::shared_ptr<provider::Provider> ModelHub::live(provider::Endpoint endpoint) 
 }
 
 boost::asio::awaitable<std::expected<std::shared_ptr<ModelHub::Route>, provider::Error>>
-ModelHub::router(const ModelRef& ref,
-                 std::span<const std::string> names,
-                 std::vector<provider::Error>& skipped) {
+ModelHub::router(const ModelRef& ref, std::vector<provider::Error>& skipped) {
     std::uint64_t generation = 0;
+    std::vector<std::string> names{ref.str()}; // the chain and its generation, read as one
     {
         const std::scoped_lock lock(mutex_);
+        if (const auto it = fallbacks_.find(ref.str()); it != fallbacks_.end()) {
+            names.insert(names.end(), it->second.begin(), it->second.end());
+        }
+        generation = generation_;
         if (auto it = routers_.find(router_key(names)); it != routers_.end()) {
             co_return it->second; // every member connected before: nothing to ask again
         }
-        generation = generation_;
     }
 
     struct Member {
@@ -434,15 +441,16 @@ ModelHub::router(const ModelRef& ref,
     const auto key = router_key(live_names);
     std::unique_lock lock(mutex_);
     if (generation != generation_) {
-        // The config changed while these endpoints were read: they may be of an old entry.
+        // The config changed while these endpoints were read: chain and endpoints both again.
         lock.unlock();
         skipped.clear();
-        co_return co_await router(ref, names, skipped);
+        co_return co_await router(ref, skipped);
     }
     if (auto it = routers_.find(key); it != routers_.end()) {
         co_return it->second; // made before, or by another agent meanwhile
     }
     auto route = std::make_shared<Route>();
+    route->generation = generation;
     std::vector<provider::Target> targets;
     targets.reserve(members.size());
     for (auto& member : members) {
@@ -524,7 +532,12 @@ ModelHub::stream(const provider::Request& request, provider::EventSink& sink) {
     }
 }
 
-bool ModelHub::renew_key(const std::string& provider_name, const std::string& refused) {
+bool ModelHub::renew_key(const std::string& provider_name,
+                         const std::string& refused,
+                         const Route& route) {
+    if (!current(route)) {
+        return false; // its entry is gone: renewing it would send to a retired endpoint
+    }
     const auto configured = find(provider_name);
     if (!configured) {
         return false;
@@ -543,13 +556,21 @@ bool ModelHub::renew_key(const std::string& provider_name, const std::string& re
     }
     log::info("{} refused its key: going on with a new one from its command", provider_name);
     const std::scoped_lock lock(mutex_);
-    for (const auto& [name, live] : live_) {
+    if (route.generation != generation_) {
+        return false; // reconfigured while the command ran: the new entry has its own key
+    }
+    for (const auto& live : route.providers) {
         if (live->name() == provider_name) {
             live->set_key(*fresh);
         }
     }
     resolved_keys_.insert_or_assign(provider_name, std::move(*fresh));
     return true;
+}
+
+bool ModelHub::current(const Route& route) const {
+    const std::scoped_lock lock(mutex_);
+    return route.generation == generation_;
 }
 
 bool ModelHub::known_to_work(const ModelRef& ref) const {
@@ -613,13 +634,14 @@ ModelHub::ask(const ModelRef& ref, const provider::Request& request, provider::E
         return out;
     };
     std::vector<provider::Error> skipped;
-    auto r = co_await router(ref, names, skipped);
+    auto r = co_await router(ref, skipped);
     if (!r) {
         co_return std::unexpected(std::move(r.error()));
     }
+    auto route = std::move(*r);
     if (!skipped.empty()) {
         // The first ref could not even be reached: that is a switch the user should see too.
-        relay_.on_failover(skipped.front(), (*r)->router->targets().front());
+        relay_.on_failover(skipped.front(), route->router->targets().front());
     }
     const auto key_of = [&](const std::string& provider_name) {
         const std::scoped_lock lock(mutex_);
@@ -630,11 +652,23 @@ ModelHub::ask(const ModelRef& ref, const provider::Request& request, provider::E
         return error.provider.empty() ? ref
                                       : ModelRef{.provider = error.provider, .model = error.model};
     };
-    auto reply = co_await (*r)->router->stream(sent(), sink);
+    auto reply = co_await route->router->stream(sent(), sink);
     if (!reply && reply.error().status == 401 && !reply.error().output_started) {
         const auto who = failed(reply.error()).provider;
-        if (renew_key(who, key_of(who))) {
-            reply = co_await (*r)->router->stream(sent(), sink);
+        // A reload since: the request takes its snapshot again, never a retired route. Else the
+        // key is renewed for this route alone.
+        const bool renewed = current(*route) && renew_key(who, key_of(who), *route);
+        const bool retired = !renewed && !current(*route); // before or during the renewal
+        if (retired) {
+            skipped.clear();
+            auto again = co_await router(ref, skipped);
+            if (!again) {
+                co_return std::unexpected(std::move(again.error()));
+            }
+            route = std::move(*again);
+        }
+        if (renewed || retired) {
+            reply = co_await route->router->stream(sent(), sink);
         }
     }
     if (!reply) {

@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <format>
 #include <system_error>
+#include <unordered_set>
 #include <utility>
 
 namespace lol::tools {
@@ -30,6 +31,7 @@ std::string file_stamp(const struct stat& st) {
 
 struct Walk {
     bool recursive = false;
+    bool (*skip)(std::string_view) = nullptr;
     std::size_t left = kWatchedEntries; // entries still counted
 };
 
@@ -73,12 +75,18 @@ std::string stamp_text(const fs::path& path, int depth, bool nested, Walk& walk)
     }
     std::ranges::sort(entries);
     for (const auto& entry : entries) {
+        const auto name = entry.filename().string();
+        if (walk.skip != nullptr && walk.skip(name)) {
+            std::error_code dir_ec;
+            if (fs::is_directory(entry, dir_ec)) {
+                continue; // never entered by the reader: it costs nothing of the bound
+            }
+        }
         if (walk.left == 0) {
             out += "\n+"; // the rest is not looked at
             break;
         }
         --walk.left;
-        const auto name = entry.filename().string();
         const auto inner = stamp_text(entry, depth - 1, true, walk);
         // Length-prefixed: a name or a nested stamp can hold any byte but NUL.
         out += std::format("\n{}:{}:{}:{}", name.size(), name, inner.size(), inner);
@@ -87,11 +95,14 @@ std::string stamp_text(const fs::path& path, int depth, bool nested, Walk& walk)
 }
 
 std::string stamp_of(const Watched& w) {
-    Walk walk{.recursive = w.recursive};
+    Walk walk{.recursive = w.recursive, .skip = w.skip};
     return stamp_text(w.path, w.depth, false, walk);
 }
 
 } // namespace
+
+// Equal to no stamp: a path added by extend() is a change at the next look.
+constexpr std::string_view kUnseen = "\x01unseen";
 
 FileWatch::FileWatch(std::vector<Watched> paths) : paths_(std::move(paths)) {
     stamps_.reserve(paths_.size());
@@ -110,6 +121,24 @@ std::vector<fs::path> FileWatch::changed() {
         }
     }
     return out;
+}
+
+const Watched* FileWatch::find(const fs::path& path) const {
+    const auto it = std::ranges::find(paths_, path, &Watched::path);
+    return it == paths_.end() ? nullptr : &*it;
+}
+
+void FileWatch::extend(std::span<const Watched> more) {
+    std::unordered_set<std::string> watched; // a set: thousands of paths cost no pairwise compare
+    for (const auto& w : paths_) {
+        watched.insert(w.path.string());
+    }
+    for (const auto& w : more) {
+        if (watched.insert(w.path.string()).second) {
+            paths_.push_back(w);
+            stamps_.emplace_back(kUnseen);
+        }
+    }
 }
 
 } // namespace lol::tools

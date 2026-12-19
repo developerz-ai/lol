@@ -32,7 +32,8 @@ inline constexpr std::size_t kMaxInlineFile = std::size_t{512} * 1024;
 struct Instruction {
     std::string path; // absolute; shown to the model so it can say which rule it followed
     std::string ecosystem;
-    std::string body; // after paragraph dedup
+    std::string body;             // after paragraph dedup
+    std::filesystem::path root{}; // the tree discovery accepted it under: the repo, or home
 };
 
 struct Listed {
@@ -128,6 +129,10 @@ public:
     // One reminder per path that changed since the last call: a file's new text (over the 32 KB
     // budget: its size, to read), or that it is gone.
     [[nodiscard]] std::vector<std::string> reminders();
+
+    // Stamp, then read: what a discovery after the stamps found is added, with no baseline, so it
+    // is reminded at the next look.
+    void extend(const InstructionSet& set) { watch_.extend(instruction_files(roots_, set)); }
 
 private:
     Roots roots_;

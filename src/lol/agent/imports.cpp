@@ -187,6 +187,11 @@ constexpr std::array kSkipDirs = {
 
 // ---- helpers ---------------------------------------------------------------------------------
 
+// A dir a glob's walk never enters.
+bool skipped_dir(std::string_view name) {
+    return std::ranges::find(kSkipDirs, name) != kSkipDirs.end();
+}
+
 bool is_file(const fs::path& p) {
     std::error_code ec;
     return fs::is_regular_file(p, ec);
@@ -281,8 +286,7 @@ std::vector<fs::path> expand_glob(const fs::path& base, std::string_view pattern
          !ec && it != fs::recursive_directory_iterator();
          it.increment(ec)) {
         std::error_code fec;
-        if (it->is_directory(fec) &&
-            std::ranges::find(kSkipDirs, it->path().filename().string()) != kSkipDirs.end()) {
+        if (it->is_directory(fec) && skipped_dir(it->path().filename().string())) {
             it.disable_recursion_pending();
             continue;
         }
@@ -305,7 +309,8 @@ tools::Watched glob_root(const fs::path& base, std::string_view pattern, std::si
     const auto levels = static_cast<int>(std::ranges::count(rest, '/')) + 1;
     return tools::Watched{.path = prefix.empty() ? base : base / prefix,
                           .depth = levels,
-                          .recursive = rest.contains("**")};
+                          .recursive = rest.contains("**"),
+                          .skip = &skipped_dir}; // what the glob's walk skips, the watch too
 }
 
 // Directories from `root` down to `leaf` inclusive; just `leaf` when it is not under `root`.
@@ -412,6 +417,7 @@ struct InstructionSet::Loaded {
     std::string body;
     fs::path dir;
     bool too_large = false;
+    fs::path root{}; // the tree it was accepted under
 };
 
 std::string InstructionSet::dedup_paragraphs(std::string_view body, std::set<std::uint64_t>& seen) {
@@ -453,12 +459,13 @@ void InstructionSet::load_file(const fs::path& file,
         return;
     }
     if (!text) {
-        out.push_back(Loaded{file.string(), std::string(ecosystem), {}, scope, true});
+        out.push_back(Loaded{file.string(), std::string(ecosystem), {}, scope, true, root});
         return;
     }
     // Identical copies (a home AGENTS.md mirrored in the repo) are all kept here: which one is
     // inlined is decided against the budget, and the paragraph dedup drops the later copies.
-    out.push_back(Loaded{file.string(), std::string(ecosystem), std::move(*text), scope});
+    out.push_back(
+        Loaded{file.string(), std::string(ecosystem), std::move(*text), scope, false, root});
 }
 
 void InstructionSet::load_dir(const fs::path& dir, std::vector<Loaded>& out) {
@@ -506,7 +513,8 @@ void InstructionSet::load_dir(const fs::path& dir, std::vector<Loaded>& out) {
                 if (src.rules == Rules::cursor_mdc) {
                     // alwaysApply → always; globs → lazy; description only (or nothing) → listed.
                     if (fm.get("alwaysApply") == "true") {
-                        out.push_back(Loaded{f.string(), "cursor", body, dir});
+                        out.push_back(
+                            Loaded{f.string(), "cursor", body, dir, false, roots_.git_root});
                     } else if (auto globs = fm.list("globs"); !globs.empty()) {
                         scoped_.push_back(ScopedRule{f.string(), "cursor", dir, globs, body});
                         scoped_shown_.push_back(false);
@@ -520,7 +528,8 @@ void InstructionSet::load_dir(const fs::path& dir, std::vector<Loaded>& out) {
                                             std::ranges::find(globs, "**") != globs.end() ||
                                             std::ranges::find(globs, "**/*") != globs.end();
                     if (everywhere) {
-                        out.push_back(Loaded{f.string(), "copilot", body, dir});
+                        out.push_back(
+                            Loaded{f.string(), "copilot", body, dir, false, roots_.git_root});
                     } else {
                         scoped_.push_back(ScopedRule{f.string(), "copilot", dir, globs, body});
                         scoped_shown_.push_back(false);
@@ -627,7 +636,7 @@ InstructionSet InstructionSet::discover(const Roots& roots) {
         }
         auto body = dedup_paragraphs(l.body, set.seen_paragraphs_);
         if (!body.empty()) { // empty: every paragraph already shown by an earlier file
-            set.always_.push_back(Instruction{l.path, l.ecosystem, std::move(body)});
+            set.always_.push_back(Instruction{l.path, l.ecosystem, std::move(body), l.root});
         }
     }
     return set;
@@ -809,8 +818,9 @@ namespace {
 // Paths in the order added, each once: a set, so 20,000 a config names cost no pairwise compare.
 class WatchList {
 public:
-    void add(fs::path path, int depth, bool recursive = false) {
-        add(tools::Watched{.path = std::move(path), .depth = depth, .recursive = recursive});
+    void add(fs::path path, int depth, const fs::path& root, bool recursive = false) {
+        add(tools::Watched{
+            .path = std::move(path), .depth = depth, .recursive = recursive, .root = root});
     }
 
     void add(tools::Watched w) {
@@ -829,7 +839,7 @@ private:
 void add_instruction_rows(WatchList& out, const Roots& roots) {
     if (!roots.home.empty()) {
         for (const auto& src : kUserInstructions) {
-            out.add(roots.home / src.path, 0);
+            out.add(roots.home / src.path, 0, roots.home);
         }
     }
     for (const auto& dir : chain(roots.git_root, roots.cwd)) {
@@ -838,22 +848,24 @@ void add_instruction_rows(WatchList& out, const Roots& roots) {
                 continue; // a config, not instructions: it may hold keys
             }
             const bool many = src.shape == Shape::dir_files || src.shape == Shape::file_or_dir;
-            out.add(dir / src.path, many ? 1 : 0);
+            out.add(dir / src.path, many ? 1 : 0, roots.git_root);
         }
     }
 }
 
 // What a config imports (aider's `read:`, opencode's `"instructions"`), there or not yet, and
-// what discovery loaded: instruction text, never the config itself.
-void add_imported(WatchList& out, const InstructionSet& set) {
+// what discovery loaded: instruction text, never the config itself. Each under the root
+// discovery read it under: a project config's import under the repo, whatever its path says.
+void add_imported(WatchList& out, const Roots& roots, const InstructionSet& set) {
     for (const auto& d : set.declared()) {
-        out.add(d, 0);
+        out.add(d, 0, roots.git_root);
     }
-    for (const auto& g : set.glob_roots()) {
-        out.add(g);
+    for (auto g : set.glob_roots()) {
+        g.root = roots.git_root;
+        out.add(std::move(g));
     }
     for (const auto& i : set.always()) {
-        out.add(i.path, 0);
+        out.add(i.path, 0, i.root);
     }
 }
 
@@ -862,7 +874,7 @@ void add_imported(WatchList& out, const InstructionSet& set) {
 std::vector<tools::Watched> instruction_files(const Roots& roots, const InstructionSet& set) {
     WatchList out;
     add_instruction_rows(out, roots);
-    add_imported(out, set);
+    add_imported(out, roots, set);
     return out.take();
 }
 
@@ -872,13 +884,13 @@ std::vector<tools::Watched> instruction_paths(const Roots& roots, const Instruct
     for (const auto& dir : chain(roots.git_root, roots.cwd)) {
         for (const auto& src : kInstructionSources) {
             if (src.shape == Shape::aider_conf || src.shape == Shape::opencode_json) {
-                out.add(dir / src.path, 0); // read again at the next run, never quoted
+                out.add(dir / src.path, 0, roots.git_root); // read again next run, never quoted
             }
         }
     }
-    add_imported(out, set);
+    add_imported(out, roots, set);
     for (const auto& l : set.listed()) {
-        out.add(l.path, 0);
+        out.add(l.path, 0, roots.git_root);
     }
     return out.take();
 }
@@ -887,12 +899,12 @@ std::vector<tools::Watched> command_paths(const Roots& roots) {
     WatchList out;
     for (const auto& dir : project_dirs(roots)) {
         for (const auto& src : kProjectCommands) {
-            out.add(dir / src.dir, 1, src.recursive); // as deep as discovery reads
+            out.add(dir / src.dir, 1, roots.git_root, src.recursive); // as deep as discovery reads
         }
     }
     if (!roots.home.empty()) {
         for (const auto& src : kUserCommands) {
-            out.add(roots.home / src.dir, 1, src.recursive);
+            out.add(roots.home / src.dir, 1, roots.home, src.recursive);
         }
     }
     return out.take();
@@ -902,12 +914,12 @@ std::vector<tools::Watched> role_paths(const Roots& roots) {
     WatchList out;
     for (const auto& dir : project_dirs(roots)) {
         for (const auto d : kRoleDirs) {
-            out.add(dir / d, 1);
+            out.add(dir / d, 1, roots.git_root);
         }
     }
     if (!roots.home.empty()) {
         for (const auto d : kUserRoleDirs) {
-            out.add(roots.home / d, 1);
+            out.add(roots.home / d, 1, roots.home);
         }
     }
     return out.take();
@@ -917,12 +929,12 @@ std::vector<tools::Watched> skill_paths(const Roots& roots) {
     WatchList out;
     for (const auto& dir : project_dirs(roots)) {
         for (const auto d : kSkillDirs) {
-            out.add(dir / d, 2); // each skill's dir, and its SKILL.md
+            out.add(dir / d, 2, roots.git_root); // each skill's dir, and its SKILL.md
         }
     }
     if (!roots.home.empty()) {
         for (const auto d : kUserSkillDirs) {
-            out.add(roots.home / d, 2);
+            out.add(roots.home / d, 2, roots.home);
         }
     }
     return out.take();
@@ -944,10 +956,14 @@ std::vector<std::string> InstructionEdits::reminders() {
                 "{} was removed since this run began: its rules no longer apply", shown));
             continue;
         }
-        // Read as discovery reads it: a link out of the tree it was found in is never followed.
-        const auto rel = path.lexically_relative(roots_.git_root);
-        const bool in_repo = !rel.empty() && *rel.begin() != "..";
-        auto text = load_inside(path, in_repo ? roots_.git_root : roots_.home, kInstructionBudget);
+        // Read as discovery read it: under the root it accepted the file under, never one its
+        // path suggests (a project config's import under the repo, a home file's under home).
+        const auto* entry = watch_.find(path);
+        if (entry == nullptr || entry->root.empty()) {
+            out.push_back(std::format("{} changed since this run began; read it", shown));
+            continue;
+        }
+        auto text = load_inside(path, entry->root, kInstructionBudget);
         if (!text && text.error().too_large) {
             out.push_back(
                 std::format("{} changed since this run began ({} KB): read it, its rules apply now",

@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace lol::tools {
@@ -15,11 +16,15 @@ namespace lol::tools {
 // One path a FileWatch looks at. `depth`: how many levels of a directory's entries its stamp
 // covers; 0 = the path alone (is it there, and a file's stamp). `recursive`: every level, as a
 // recursive walk reads it (std::filesystem::recursive_directory_iterator): a link to a directory
-// below the path is not entered, its target named instead.
+// below the path is not entered, its target named instead. `skip`: directories below the path
+// a reader never enters (a glob's walk skips `.git`), left out before they count. `root`: the
+// tree a reader of the file accepted it under; the watch does not use it, it carries it.
 struct Watched {
     std::filesystem::path path;
     int depth = 0;
     bool recursive = false;
+    bool (*skip)(std::string_view dir_name) = nullptr;
+    std::filesystem::path root{};
 
     friend bool operator==(const Watched&, const Watched&) = default;
 };
@@ -41,6 +46,14 @@ public:
     [[nodiscard]] std::vector<std::filesystem::path> changed();
 
     [[nodiscard]] std::span<const Watched> paths() const { return paths_; }
+
+    // The entry of a path changed() named; null when it is not watched.
+    [[nodiscard]] const Watched* find(const std::filesystem::path& path) const;
+
+    // Paths a read named after the stamps were taken (stamp, then read): each has no baseline, so
+    // the next changed() reports it once, and whoever reads reads it again. One already watched is
+    // left as it is.
+    void extend(std::span<const Watched> more);
 
 private:
     std::vector<Watched> paths_;

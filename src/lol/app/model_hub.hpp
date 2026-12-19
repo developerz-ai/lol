@@ -133,7 +133,6 @@ private:
     boost::asio::awaitable<std::expected<provider::Message, provider::Error>>
     ask(const ModelRef& ref, const provider::Request& request, provider::EventSink& sink);
     // True when the provider has another key now than `refused`, and a request may try again.
-    [[nodiscard]] bool renew_key(const std::string& provider_name, const std::string& refused);
     // Is an error of it an outage? A provider nothing is known of may as well be a wrong URL.
     [[nodiscard]] bool known_to_work(const ModelRef& ref) const;
     // Loads the list that has the model's price and limits. Once per provider, whatever the answer;
@@ -152,13 +151,18 @@ private:
     struct Route {
         std::vector<std::shared_ptr<provider::Provider>> providers; // declared first: outlive it
         std::unique_ptr<provider::Router> router;
+        std::uint64_t generation = 0; // of the config it was made from; under mutex_
     };
 
-    // `names` is chain(ref.str()).
+    // A request's snapshot, taken once: `ref`'s chain as of one config generation, and the route
+    // over it. A reconfigure meanwhile makes it take both again.
     boost::asio::awaitable<std::expected<std::shared_ptr<Route>, provider::Error>>
-    router(const ModelRef& ref,
-           std::span<const std::string> names,
-           std::vector<provider::Error>& skipped);
+    router(const ModelRef& ref, std::vector<provider::Error>& skipped);
+    // Still of the config in use: never retired by reconfigure().
+    [[nodiscard]] bool current(const Route& route) const;
+    // Only for `route`, the one that got the 401, and only while it is current.
+    [[nodiscard]] bool
+    renew_key(const std::string& provider_name, const std::string& refused, const Route& route);
     // One provider::Provider per (provider, dialect), under mutex_.
     std::shared_ptr<provider::Provider> live(provider::Endpoint endpoint);
 

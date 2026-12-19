@@ -1100,13 +1100,10 @@ std::expected<void, Error> Session::open_agent(agent::Observer* ui) {
         fanout_.add(*ui);
     }
     roots_ = agent::imports::find_roots(cwd_, home_dir());
-    // The watches first: an edit while discovery reads is seen at the next look.
-    commands_watch_ = tools::FileWatch(agent::imports::command_paths(roots_));
+    // Stamp, then read: an edit while discovery reads is seen at the next look.
     roles_watch_ = tools::FileWatch(agent::imports::role_paths(roots_));
-    auto project = std::make_shared<const agent::ProjectContext>(
-        agent::ProjectContext::discover(roots_, library_));
-    context_watch_ = tools::FileWatch(project->watched());
-    project_ = project;
+    live_ = std::make_unique<agent::LiveProject>(roots_, library_);
+    const auto project = live_->now();
     const auto reader_md = library_.get("prompts/web.md");
     if (!reader_md) {
         return std::unexpected(setup_error("prompts/web.md is not embedded"));
@@ -1279,16 +1276,17 @@ std::expected<std::string, Error> Session::system_for(const agent::ProjectContex
 }
 
 std::shared_ptr<const agent::ProjectContext> Session::project() {
-    const std::scoped_lock lock(project_mutex_);
-    if (!commands_watch_.changed().empty()) {
-        auto next = std::make_shared<agent::ProjectContext>(*project_);
-        next->commands = agent::imports::discover_commands(roots_);
-        project_ = std::move(next);
-    }
-    return project_;
+    return live_->now();
 }
 
 void Session::reload_at_run_start() {
+    // Stamp, then read: the instruction files are stamped before discovery may read them again,
+    // so an edit during that read is a reminder at main's first step.
+    {
+        const auto before = project();
+        const std::scoped_lock lock(step_mutex_);
+        edits_ = agent::imports::InstructionEdits(roots_, before->instructions);
+    }
     // The config first: a key it adds is masked in everything rendered from here on, the system
     // prompt and the instruction reminders too.
     const bool new_keys = reload_config();
@@ -1296,23 +1294,14 @@ void Session::reload_at_run_start() {
     if (tool_settings_due_ && hive_->running() == 0) {
         apply_tool_settings();
     }
-    // What this run's system prompt holds of the instruction files: an edit from here on is
-    // a reminder at main's next step.
     const auto now = project();
     const std::scoped_lock lock(step_mutex_);
-    edits_ = agent::imports::InstructionEdits(roots_, now->instructions);
+    edits_.extend(now->instructions); // a file the new discovery imports: no baseline, reminded
 }
 
 void Session::reload_project(bool new_keys) {
-    std::shared_ptr<const agent::ProjectContext> next;
-    if (!context_watch_.changed().empty()) {
-        next = std::make_shared<const agent::ProjectContext>(
-            agent::ProjectContext::discover(roots_, library_));
-        context_watch_ = tools::FileWatch(next->watched());
-        {
-            const std::scoped_lock lock(project_mutex_);
-            project_ = next;
-        }
+    auto next = live_->reload();
+    if (next) {
         skills_->use(next->skills);
         hive_->use(next->instructions); // the subagents spawned from here on
         tool_settings_due_ = true;      // the gate commands in them
@@ -1636,11 +1625,7 @@ std::vector<std::string> Session::command_names() {
 
 bool Session::has_instructions() const {
     const auto root = (repo_root_.empty() ? cwd_ : repo_root_).string() + "/";
-    std::shared_ptr<const agent::ProjectContext> now;
-    {
-        const std::scoped_lock lock(project_mutex_);
-        now = project_;
-    }
+    const auto now = live_->now();
     return std::ranges::any_of(now->instructions.always(),
                                [&](const auto& file) { return file.path.starts_with(root); });
 }

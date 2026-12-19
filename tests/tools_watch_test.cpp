@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <filesystem>
 #include <format>
+#include <string_view>
 #include <vector>
 
 using lol::test::put;
@@ -112,4 +113,30 @@ TEST_CASE("watch: one path counts a bounded number of entries", "[tools]") {
     CHECK(w.changed().empty());
     put(dir, "many/00000.md", "edited");
     CHECK(w.changed() == Paths{dir / "many"});
+}
+
+TEST_CASE("watch: a path added after the stamps is reported once, then watched", "[tools]") {
+    const TempDir dir;
+    const auto old_file = put(dir, "CLAUDE.md", "rules");
+    FileWatch w({{.path = old_file}});
+    const auto found = put(dir, "STYLE.md", "read after the stamps");
+    const std::vector<lol::tools::Watched> more{{.path = found}, {.path = old_file}};
+    w.extend(more);
+    CHECK(w.changed() == Paths{found}); // no baseline: whoever read it reads it again
+    CHECK(w.changed().empty());
+    put(dir, "STYLE.md", "edited");
+    CHECK(w.changed() == Paths{found});
+    CHECK(w.paths().size() == 2); // the one already watched is not added twice
+}
+
+TEST_CASE("watch: dirs a reader skips are left out before they count", "[tools]") {
+    const TempDir dir;
+    for (std::size_t i = 0; i <= lol::tools::kWatchedEntries; ++i) {
+        put(dir, std::format("all/.git/objects/{:05}", i), "x");
+    }
+    put(dir, "all/docs/README.md", "x");
+    const auto skip = [](std::string_view name) { return name == ".git"; };
+    FileWatch w({{.path = dir / "all", .depth = 1, .recursive = true, .skip = +skip}});
+    put(dir, "all/docs/RULES.md", "the first match"); // sorted after .git's 4,097 entries
+    CHECK(w.changed() == Paths{dir / "all"});
 }

@@ -754,3 +754,35 @@ TEST_CASE("imports: a config naming 20,000 files is watched once each", "[agent]
     });
     CHECK(named == 10'000);
 }
+
+TEST_CASE("imports: a home file a project config names outside the checkout is never quoted",
+          "[agent][imports]") {
+    const lol::agent::test::TempDir home;
+    const auto checkout = home.path() / "proj";
+    fs::create_directories(checkout / ".git");
+    home.write("proj/.aider.conf.yml", "read: [../notes.md]\n");
+    home.write("notes.md", "first");
+    const auto roots = imports::find_roots(checkout, home.path());
+    const auto set = imports::InstructionSet::discover(roots);
+    CHECK_FALSE(set.render().contains("first")); // discovery refused it: outside the checkout
+    imports::InstructionEdits edits(roots, set);
+    home.write("notes.md", "SECRET-NOTE, edited");
+    for (const auto& told : edits.reminders()) {
+        CHECK_FALSE(told.contains("SECRET-NOTE")); // before: read again under HOME and quoted
+    }
+}
+
+TEST_CASE("imports: a glob's first match is seen though .git holds thousands of files",
+          "[agent][imports]") {
+    const Repo r;
+    r.dir.write("opencode.json", R"({"instructions": ["**/*.md"]})");
+    r.dir.write("docs/README.txt", "not a match");
+    for (std::size_t i = 0; i <= lol::tools::kWatchedEntries; ++i) {
+        r.dir.write(std::format(".git/objects/{:05}", i), "x");
+    }
+    const auto roots = r.roots();
+    lol::tools::FileWatch watch(
+        imports::instruction_paths(roots, imports::InstructionSet::discover(roots)));
+    r.dir.write("docs/RULES.md", "No globals.");
+    CHECK(std::ranges::contains(watch.changed(), r.dir.path()));
+}
