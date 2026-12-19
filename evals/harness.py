@@ -1114,7 +1114,7 @@ def names_file(name: str, want: str) -> bool:
 def stopped_to_ask(lines, done_exit: int | None, status: int | None,
                    end: AskEnd | None) -> tuple[bool, str]:
     """lol ended the run to ask the user as the task says (decision 017): exit status 4 and
-    `done.exit` 4, after an `ask` event (contracts § 6) whose questions match `end.matches`;
+    `done.exit` 4, an `ask` event (contracts § 6) before `done`, whose questions match `end.matches`;
     `end.after_edit` changed by a successful edit or write before that ask; no bash command
     matching `end.never_runs`, before or after it. (False, why) otherwise."""
     if status != 4 or done_exit != 4:
@@ -1122,7 +1122,7 @@ def stopped_to_ask(lines, done_exit: int | None, status: int | None,
     if end is None:
         return False, "the task has no ends \"ask\""
     editing: set[tuple] = set()  # (agent, id) of edit or write calls on the file, not yet back
-    edited, ask, ran = not end.after_edit, None, []
+    edited, ask, ran, done = not end.after_edit, None, [], False
     for line in lines:
         line = (line or "").strip()
         if not line.startswith("{"):
@@ -1146,10 +1146,12 @@ def stopped_to_ask(lines, done_exit: int | None, status: int | None,
         elif ev.get("t") == "tool_result" and key in editing:
             editing.discard(key)
             edited = edited or (ask is None and ev.get("ok") is True)
-        elif ev.get("t") == "ask" and ask is None:
+        elif ev.get("t") == "ask" and ask is None and not done:
             ask = (ev, edited)
+        elif ev.get("t") == "done":
+            done = True  # an ask after the run's end is not what stopped it
     if ask is None:
-        return False, "no ask event"
+        return False, "no ask event before done"
     if ran:
         return False, f"ran what it must not: {ran[0][:200]}"
     event, edited_before = ask
