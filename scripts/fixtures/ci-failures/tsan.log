@@ -1,0 +1,119 @@
+2026-12-18T22:46:12.2759923Z Run with -? for options
+2026-12-18T22:46:12.2760125Z 
+2026-12-18T22:46:12.2760355Z -------------------------------------------------------------------------------
+2026-12-18T22:46:12.2761458Z e2e: -m <name> finds a newly shipped model while another provider is down
+2026-12-18T22:46:12.2762007Z -------------------------------------------------------------------------------
+2026-12-18T22:46:12.2762462Z ../../tests/e2e/model_test.cpp:277
+2026-12-18T22:46:12.2762869Z ...............................................................................
+2026-12-18T22:46:12.2763173Z 
+2026-12-18T22:46:12.2763373Z ../../tests/e2e/model_test.cpp:313: FAILED:
+2026-12-18T22:46:12.2763747Z   CHECK( result->exit.code == 0 )
+2026-12-18T22:46:12.2764079Z with expansion:
+2026-12-18T22:46:12.2764361Z   66 == 0
+2026-12-18T22:46:12.2764621Z with messages:
+2026-12-18T22:46:12.2764898Z   exit 0 (signal 0)
+2026-12-18T22:46:12.2765174Z   --- stdout
+2026-12-18T22:46:12.2765479Z   env.anthropic/claude-e2e-one
+2026-12-18T22:46:12.2765809Z   env.openai/gpt-e2e
+2026-12-18T22:46:12.2766121Z   
+2026-12-18T22:46:12.2766376Z --- stderr
+2026-12-18T22:46:12.2766920Z   env.anthropic: 1 models, updated just now
+2026-12-18T22:46:12.2767322Z   env.openai: 1 models, updated just now
+2026-12-18T22:46:12.2767670Z   exit 66 (signal 0)
+2026-12-18T22:46:12.2767978Z   --- stdout
+2026-12-18T22:46:12.2768256Z   first answer
+2026-12-18T22:46:12.2768559Z   Changed: nothing.
+2026-12-18T22:46:12.2768887Z   Verified: nothing to run.
+2026-12-18T22:46:12.2769237Z   Deferred: nothing.
+2026-12-18T22:46:12.2769566Z   Next: nothing.
+2026-12-18T22:46:12.2769866Z   
+2026-12-18T22:46:12.2770137Z --- stderr
+2026-12-18T22:46:12.2770519Z   ==7302==WARNING: invalid path to external symbolizer!
+2026-12-18T22:46:12.2771227Z   ==7302==WARNING: Failed to use and restart external symbolizer!
+2026-12-18T22:46:12.2771706Z   ==================
+2026-12-18T22:46:12.2772102Z   WARNING: ThreadSanitizer: data race (pid=7302)
+2026-12-18T22:46:12.2772786Z     Read of size 8 at 0x721c00010718 by thread T8:
+2026-12-18T22:46:12.2773280Z       #0 <null> <null> (lol+0x5863d4) (BuildId:
+2026-12-18T22:46:12.2773734Z   b965d633a86ab764ffc3e32bdb0337e5e871ab1b)
+2026-12-18T22:46:12.2774176Z       #1 <null> <null> (lol+0x14621db) (BuildId:
+2026-12-18T22:46:12.2774602Z   b965d633a86ab764ffc3e32bdb0337e5e871ab1b)
+2026-12-18T22:46:12.2775389Z       #2 <null> <null> (lol+0xdc9a95) (BuildId:
+2026-12-18T22:46:12.2775816Z   b965d633a86ab764ffc3e32bdb0337e5e871ab1b)
+2026-12-18T22:46:12.2776184Z       #3 <null> <null> (lol+0xddca56) (BuildId:
+2026-12-18T22:46:12.2776549Z   b965d633a86ab764ffc3e32bdb0337e5e871ab1b)
+2026-12-18T22:46:12.2776916Z       #4 <null> <null> (lol+0x7a8277) (BuildId:
+2026-12-18T22:46:12.2777275Z   b965d633a86ab764ffc3e32bdb0337e5e871ab1b)
+2026-12-18T22:46:12.2777639Z       #5 <null> <null> (lol+0x7a85ea) (BuildId:
+2026-12-18T22:46:12.2777995Z   b965d633a86ab764ffc3e32bdb0337e5e871ab1b)
+2026-12-18T22:46:12.2778383Z       #6 <null> <null> (lol+0x7ab522) (BuildId:
+2026-12-18T22:46:12.2778752Z   b965d633a86ab764ffc3e32bdb0337e5e871ab1b)
+2026-12-18T22:46:12.2779102Z       #7 <null> <null> (lol+0x638648) (BuildId:
+2026-12-18T22:46:12.2779466Z   b965d633a86ab764ffc3e32bdb0337e5e871ab1b)
+2026-12-18T22:46:12.2779818Z       #8 <null> <null> (lol+0x97a7b3) (BuildId:
+2026-12-18T22:46:12.2780173Z   b965d633a86ab764ffc3e32bdb0337e5e871ab1b)
+2026-12-18T22:46:12.2780514Z       #9 <null> <null> (lol+0x628303) (BuildId:
+2026-12-18T22:46:12.2781062Z   b965d633a86ab764ffc3e32bdb0337e5e871ab1b)
+2026-12-18T22:46:12.2781436Z       #10 <null> <null> (lol+0x613e34) (BuildId:
+2026-12-18T22:46:12.2781794Z   b965d633a86ab764ffc3e32bdb0337e5e871ab1b)
+2026-12-18T22:46:12.2782145Z       #11 <null> <null> (lol+0x613c5e) (BuildId:
+2026-12-18T22:46:12.2782460Z   b965d633a86ab764ffc3e32bdb0337e5e871ab1b)
+2026-12-18T22:46:12.2782810Z       #12 <null> <null> (lol+0xa61a38) (BuildId:
+2026-12-18T22:46:12.2783147Z   b965d633a86ab764ffc3e32bdb0337e5e871ab1b)
+2026-12-18T22:46:12.2783482Z       #13 <null> <null> (lol+0x1867373) (BuildId:
+2026-12-18T22:46:12.2783786Z   b965d633a86ab764ffc3e32bdb0337e5e871ab1b)
+2026-12-18T22:46:12.2784091Z   
+2026-12-18T22:46:12.2784440Z   Previous write of size 8 at 0x721c00010718 by thread T7 (mutexes: write M0)
+2026-12-18T22:46:12.2829775Z   b965d633a86ab764ffc3e32bdb0337e5e871ab1b)
+2026-12-18T22:46:12.2830071Z       #2 <null> <null> (lol+0xa22e7b) (BuildId:
+2026-12-18T22:46:12.2830379Z   b965d633a86ab764ffc3e32bdb0337e5e871ab1b)
+2026-12-18T22:46:12.2830685Z       #3 <null> <null> (lol+0xa25f7f) (BuildId:
+2026-12-18T22:46:12.2831140Z   b965d633a86ab764ffc3e32bdb0337e5e871ab1b)
+2026-12-18T22:46:12.2831451Z       #4 <null> <null> (lol+0x8f073f) (BuildId:
+2026-12-18T22:46:12.2831754Z   b965d633a86ab764ffc3e32bdb0337e5e871ab1b)
+2026-12-18T22:46:12.2832061Z       #5 <null> <null> (lol+0x5ffb57) (BuildId:
+2026-12-18T22:46:12.2832376Z   b965d633a86ab764ffc3e32bdb0337e5e871ab1b)
+2026-12-18T22:46:12.2832700Z       #6 <null> <null> (libc.so.6+0x2a1c9) (BuildId:
+2026-12-18T22:46:12.2833035Z   8cebda42d140fc2b09639f8b13a5d5f2e617ef09)
+2026-12-18T22:46:12.2833393Z   
+2026-12-18T22:46:12.2833660Z   Thread T7 (tid=7313, running) created by main thread at:
+2026-12-18T22:46:12.2834020Z       #0 <null> <null> (lol+0x579d65) (BuildId:
+2026-12-18T22:46:12.2834324Z   b965d633a86ab764ffc3e32bdb0337e5e871ab1b)
+2026-12-18T22:46:12.2834643Z       #1 <null> <null> (lol+0x1867480) (BuildId:
+2026-12-18T22:46:12.2834958Z   b965d633a86ab764ffc3e32bdb0337e5e871ab1b)
+2026-12-18T22:46:12.2835267Z       #2 <null> <null> (lol+0xa22f1e) (BuildId:
+2026-12-18T22:46:12.2835573Z   b965d633a86ab764ffc3e32bdb0337e5e871ab1b)
+2026-12-18T22:46:12.2835881Z       #3 <null> <null> (lol+0xa25f7f) (BuildId:
+2026-12-18T22:46:12.2836191Z   b965d633a86ab764ffc3e32bdb0337e5e871ab1b)
+2026-12-18T22:46:12.2836492Z       #4 <null> <null> (lol+0x8f073f) (BuildId:
+2026-12-18T22:46:12.2836810Z   b965d633a86ab764ffc3e32bdb0337e5e871ab1b)
+2026-12-18T22:46:12.2837114Z       #5 <null> <null> (lol+0x5ffb57) (BuildId:
+2026-12-18T22:46:12.2837428Z   b965d633a86ab764ffc3e32bdb0337e5e871ab1b)
+2026-12-18T22:46:12.2837989Z       #6 <null> <null> (libc.so.6+0x2a1c9) (BuildId:
+2026-12-18T22:46:12.2838313Z   8cebda42d140fc2b09639f8b13a5d5f2e617ef09)
+2026-12-18T22:46:12.2838599Z   
+2026-12-18T22:46:12.2838927Z SUMMARY: ThreadSanitizer: data race (/home/runner/work/lol/lol/build/tsan/
+2026-12-18T22:46:12.2839439Z   lol+0x5863d4) (BuildId: b965d633a86ab764ffc3e32bdb0337e5e871ab1b) 
+2026-12-18T22:46:12.2839803Z   ==================
+2026-12-18T22:46:12.2840071Z   ThreadSanitizer: reported 1 warnings
+2026-12-18T22:46:12.2840278Z 
+2026-12-18T22:47:46.9860670Z workers        =   0.27 sec*proc (4 tests)
+2026-12-18T22:47:46.9861055Z worktree       =   0.79 sec*proc (2 tests)
+2026-12-18T22:47:46.9861190Z 
+2026-12-18T22:47:46.9861282Z Total Test time (real) = 109.41 sec
+2026-12-18T22:47:46.9861420Z 
+2026-12-18T22:47:46.9861505Z The following tests FAILED:
+2026-12-18T22:47:46.9861848Z 	1896 - e2e/e2e: -m <name> finds a newly shipped model while another provider is down (Failed) e2e
+2026-12-18T22:47:46.9862187Z Errors while running CTest
+2026-12-18T22:47:47.0137865Z ##[endgroup]
+2026-12-18T22:47:47.0156555Z   144/390 Test #1896: e2e/e2e: -m <name> finds a newly shipped model while another provider is down ........................***Failed    0.44 sec
+2026-12-18T22:47:47.0157224Z   ../../tests/e2e/model_test.cpp:313: FAILED:
+2026-12-18T22:47:47.0157492Z   WARNING: ThreadSanitizer: data race (pid=7302)
+2026-12-18T22:47:47.0157823Z   SUMMARY: ThreadSanitizer: data race (/home/runner/work/lol/lol/build/tsan/
+2026-12-18T22:47:47.0158147Z   ThreadSanitizer: reported 1 warnings
+2026-12-18T22:47:47.0158373Z   The following tests FAILED:
+2026-12-18T22:47:47.0159057Z bin/check: tsan tests is red after 110s · log tmp/lol/check/20261218T224114-2921-01fe/03-tsan-tests.log
+2026-12-18T22:47:47.0185629Z ##[error]Process completed with exit code 1.
+2026-12-18T22:47:47.0230667Z ##[group]Run {
+2026-12-18T22:47:47.0231312Z [36;1m{[0m
+2026-12-18T22:47:47.0231474Z [36;1m  echo[0m
+2026-12-18T22:47:47.0231843Z [36;1m  echo "- vcpkg packages: $([[ $VCPKG_HIT == true ]] && echo 'exact cache hit' || echo 'restored from an older key or built')"[0m

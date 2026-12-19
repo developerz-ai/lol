@@ -1,0 +1,77 @@
+2026-12-18T21:17:13.7923903Z [349/399] Linking CXX executable lol_canary_overflow
+2026-12-18T21:17:13.7955373Z [350/399] Linking CXX executable lol_canary_leak
+2026-12-18T21:17:13.8025764Z [351/399] Linking CXX executable lol_canary_mismatch
+2026-12-18T21:17:13.8155881Z [352/399] Building CXX object CMakeFiles/lol_tests.dir/tests/update_semver_test.cpp.o
+2026-12-18T21:17:13.8160257Z [353/399] Linking CXX executable lol_canary_ub
+2026-12-18T21:17:26.5871441Z [354/399] Building CXX object CMakeFiles/lol_tests.dir/tests/store_sessions_test.cpp.o
+2026-12-18T21:17:26.5871991Z FAILED: [code=1] CMakeFiles/lol_tests.dir/tests/store_sessions_test.cpp.o 
+2026-12-18T21:17:26.5878189Z /usr/bin/ccache base_dir=/home/runner/work/lol/lol hash_dir=false /usr/bin/g++-14 -DBOOST_ASIO_NO_DEPRECATED -DBOOST_ASIO_SEPARATE_COMPILATION -DBOOST_BEAST_SEPARATE_COMPILATION -DBOOST_BEAST_USE_STD_STRING_VIEW -DBOOST_CONTAINER_NO_LIB -DBOOST_CONTAINER_STATIC_LINK -DBOOST_CONTEXT_EXPORT="" -DBOOST_CONTEXT_NO_LIB="" -DBOOST_CONTEXT_STATIC_LINK="" -DBOOST_DATE_TIME_NO_LIB -DBOOST_DATE_TIME_STATIC_LINK -DBOOST_JSON_NO_LIB=1 -DBOOST_JSON_STATIC_LINK=1 -DBOOST_URL_NO_LIB=1 -DBOOST_URL_STATIC_LINK=1 -DHWY_STATIC_DEFINE -DLOL_SOURCE_DIR=\"/home/runner/work/lol/lol\" -DSQLITE_ENABLE_COLUMN_METADATA -DTOOLCHAIN_MISS_ASM_HWCAP_H -I/home/runner/work/lol/lol/tests -I/home/runner/work/lol/lol/src -I/home/runner/work/lol/lol/build/asan/generated -isystem /home/runner/.cache/lol-vcpkg-installed/f1cf5ff3da20af4d/x64-linux/include -O2 -g1 -DNDEBUG -std=c++23 -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion -Wnon-virtual-dtor -Wold-style-cast -Wcast-align -Woverloaded-virtual -Wnull-dereference -Wdouble-promotion -Wimplicit-fallthrough -fno-omit-frame-pointer -Wduplicated-cond -Wlogical-op -Wuseless-cast -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Wno-mismatched-new-delete -DTOML_HEADER_ONLY=0 -MD -MT CMakeFiles/lol_tests.dir/tests/store_sessions_test.cpp.o -MF CMakeFiles/lol_tests.dir/tests/store_sessions_test.cpp.o.d -o CMakeFiles/lol_tests.dir/tests/store_sessions_test.cpp.o -c /home/runner/work/lol/lol/tests/store_sessions_test.cpp
+2026-12-18T21:17:26.5882724Z ../../tests/store_sessions_test.cpp: In function ‘void CATCH2_INTERNAL_TEST_48()’:
+2026-12-18T21:17:26.5883269Z ../../tests/store_sessions_test.cpp:614:61: error: possibly dangling reference to a temporary [-Werror=dangling-reference]
+2026-12-18T21:17:26.5886591Z   614 |     for (const auto& m : messages::archived(f.db, id).value()) {
+2026-12-18T21:17:26.5886947Z       |                                                             ^
+2026-12-18T21:17:26.5888309Z ../../tests/store_sessions_test.cpp:614:60: note: the temporary was destroyed at the end of the full expression ‘lol::store::messages::archived(lol::store::Db&, int64_t)(((long int)id)).std::expected<std::vector<lol::store::StoredMessage>, lol::store::Error>::value()’
+2026-12-18T21:17:26.5889159Z   614 |     for (const auto& m : messages::archived(f.db, id).value()) {
+2026-12-18T21:17:26.5889483Z       |                          ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^~
+2026-12-18T21:17:26.5889901Z ../../tests/store_sessions_test.cpp: In function ‘void CATCH2_INTERNAL_TEST_50()’:
+2026-12-18T21:17:26.5890439Z ../../tests/store_sessions_test.cpp:642:61: error: possibly dangling reference to a temporary [-Werror=dangling-reference]
+2026-12-18T21:17:26.5890923Z   642 |     for (const auto& m : messages::archived(f.db, id).value()) {
+2026-12-18T21:17:26.5891244Z       |                                                             ^
+2026-12-18T21:17:26.5892188Z ../../tests/store_sessions_test.cpp:642:60: note: the temporary was destroyed at the end of the full expression ‘lol::store::messages::archived(lol::store::Db&, int64_t)(((long int)id)).std::expected<std::vector<lol::store::StoredMessage>, lol::store::Error>::value()’
+2026-12-18T21:17:26.5892969Z   642 |     for (const auto& m : messages::archived(f.db, id).value()) {
+2026-12-18T21:17:26.5893277Z       |                          ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^~
+2026-12-18T21:17:26.5893775Z cc1plus: all warnings being treated as errors
+2026-12-18T21:17:34.5067276Z [355/399] Linking CXX static library liblol_core.a
+2026-12-18T21:17:34.8237417Z [356/399] Linking CXX executable lol_bench_kernels
+2026-12-18T21:17:36.0468137Z [357/399] Linking CXX executable lol
+2026-12-18T21:17:36.0581472Z [358/399] Building CXX object tests/e2e/CMakeFiles/lol_e2e_tests.dir/support/anthropic_sse.cpp.o
+2026-12-18T21:17:36.0610013Z [359/399] Building CXX object tests/e2e/CMakeFiles/lol_e2e_tests.dir/support/fake_provider.cpp.o
+2026-12-18T21:17:36.0689282Z [360/399] Building CXX object tests/e2e/CMakeFiles/lol_e2e_tests.dir/support/child.cpp.o
+2026-12-18T21:17:36.0693329Z [361/399] Building CXX object tests/e2e/CMakeFiles/lol_e2e_tests.dir/support/lol.cpp.o
+2026-12-18T21:17:36.0699002Z [362/399] Building CXX object tests/e2e/CMakeFiles/lol_e2e_tests.dir/support/long_run.cpp.o
+2026-12-18T21:17:36.0742377Z [363/399] Building CXX object tests/e2e/CMakeFiles/lol_e2e_tests.dir/support/fixture_repo.cpp.o
+2026-12-18T21:17:36.0768669Z [364/399] Building CXX object tests/e2e/CMakeFiles/lol_e2e_tests.dir/support/live_session.cpp.o
+2026-12-18T21:17:36.0800146Z [365/399] Building CXX object tests/e2e/CMakeFiles/lol_e2e_tests.dir/support/procs.cpp.o
+2026-12-18T21:17:36.0838832Z [366/399] Building CXX object tests/e2e/CMakeFiles/lol_e2e_tests.dir/support/repl.cpp.o
+2026-12-18T21:17:36.0879764Z [367/399] Building CXX object tests/e2e/CMakeFiles/lol_e2e_tests.dir/support/temp_dir.cpp.o
+2026-12-18T21:17:36.0898986Z [368/399] Building CXX object tests/e2e/CMakeFiles/lol_e2e_tests.dir/support/requests.cpp.o
+2026-12-18T21:17:36.0929309Z [369/399] Building CXX object tests/e2e/CMakeFiles/lol_e2e_tests.dir/ask_test.cpp.o
+2026-12-18T21:17:36.0953308Z [370/399] Building CXX object tests/e2e/CMakeFiles/lol_e2e_tests.dir/support/scripted_model.cpp.o
+2026-12-18T21:17:36.0965977Z [371/399] Building CXX object tests/e2e/CMakeFiles/lol_e2e_tests.dir/auto_staff_test.cpp.o
+2026-12-18T21:17:36.1009880Z [372/399] Building CXX object tests/e2e/CMakeFiles/lol_e2e_tests.dir/bug_test.cpp.o
+2026-12-18T21:17:36.1028710Z [373/399] Building CXX object tests/e2e/CMakeFiles/lol_e2e_tests.dir/batch_test.cpp.o
+2026-12-18T21:17:36.1032691Z [374/399] Building CXX object tests/e2e/CMakeFiles/lol_e2e_tests.dir/feature_test.cpp.o
+2026-12-18T21:17:36.1078631Z [375/399] Building CXX object tests/e2e/CMakeFiles/lol_e2e_tests.dir/fake_provider_test.cpp.o
+2026-12-18T21:17:36.1169657Z [376/399] Building CXX object tests/e2e/CMakeFiles/lol_e2e_tests.dir/commands_test.cpp.o
+2026-12-18T21:17:36.1189416Z [377/399] Building CXX object tests/e2e/CMakeFiles/lol_e2e_tests.dir/live_test.cpp.o
+2026-12-18T21:17:36.1227320Z [378/399] Building CXX object tests/e2e/CMakeFiles/lol_e2e_tests.dir/model_test.cpp.o
+2026-12-18T21:17:36.1235078Z [379/399] Building CXX object tests/e2e/CMakeFiles/lol_e2e_tests.dir/hive_test.cpp.o
+2026-12-18T21:17:36.1264787Z [380/399] Building CXX object tests/e2e/CMakeFiles/lol_e2e_tests.dir/leftovers_test.cpp.o
+2026-12-18T21:17:36.1288669Z [381/399] Building CXX object tests/e2e/CMakeFiles/lol_e2e_tests.dir/headless_test.cpp.o
+2026-12-18T21:17:36.1369062Z [382/399] Building CXX object tests/e2e/CMakeFiles/lol_e2e_tests.dir/paste_test.cpp.o
+2026-12-18T21:17:36.1394294Z [383/399] Building CXX object tests/e2e/CMakeFiles/lol_e2e_tests.dir/record_test.cpp.o
+2026-12-18T21:17:36.1396487Z [384/399] Building CXX object tests/e2e/CMakeFiles/lol_e2e_tests.dir/repl_test.cpp.o
+2026-12-18T21:17:36.1403486Z [385/399] Building CXX object tests/e2e/CMakeFiles/lol_e2e_tests.dir/private_home_test.cpp.o
+2026-12-18T21:17:36.1447613Z [386/399] Building CXX object tests/e2e/CMakeFiles/lol_e2e_tests.dir/resume_test.cpp.o
+2026-12-18T21:17:36.1485536Z [387/399] Building CXX object tests/e2e/CMakeFiles/lol_e2e_tests.dir/plan_test.cpp.o
+2026-12-18T21:17:36.1599279Z [388/399] Building CXX object tests/e2e/CMakeFiles/lol_e2e_tests.dir/scale_test.cpp.o
+2026-12-18T21:17:36.1659278Z [389/399] Building CXX object tests/e2e/CMakeFiles/lol_e2e_tests.dir/todo_test.cpp.o
+2026-12-18T21:17:36.1689082Z [390/399] Building CXX object tests/e2e/CMakeFiles/lol_e2e_tests.dir/surface_test.cpp.o
+2026-12-18T21:17:36.1718705Z [391/399] Building CXX object tests/e2e/CMakeFiles/lol_e2e_tests.dir/soak_test.cpp.o
+2026-12-18T21:17:36.1719781Z [392/399] Building CXX object tests/e2e/CMakeFiles/lol_e2e_tests.dir/stop_test.cpp.o
+2026-12-18T21:17:36.1847421Z [393/399] Building CXX object tests/e2e/CMakeFiles/lol_e2e_tests.dir/worktree_test.cpp.o
+2026-12-18T21:17:36.1860202Z [394/399] Building CXX object tests/e2e/CMakeFiles/lol_e2e_tests.dir/user_work_test.cpp.o
+2026-12-18T21:17:50.4583709Z [395/399] Building CXX object tests/e2e/CMakeFiles/lol_e2e_tests.dir/wiring_test.cpp.o
+2026-12-18T21:18:00.0026808Z [396/399] Building CXX object tests/e2e/CMakeFiles/lol_e2e_tests.dir/session_test.cpp.o
+2026-12-18T21:18:00.6365048Z [397/399] Linking CXX executable tests/e2e/lol_e2e_tests
+2026-12-18T21:18:00.6365689Z ninja: build stopped: cannot make progress due to previous errors.
+2026-12-18T21:18:00.6381471Z ##[endgroup]
+2026-12-18T21:18:00.6395581Z   failed to build (1):
+2026-12-18T21:18:00.6395986Z     [code=1] CMakeFiles/lol_tests.dir/tests/store_sessions_test.cpp.o
+2026-12-18T21:18:00.6396440Z   diagnostics:
+2026-12-18T21:18:00.6396978Z   ../../tests/store_sessions_test.cpp:614:61: error: possibly dangling reference to a temporary [-Werror=dangling-reference]
+2026-12-18T21:18:00.6397618Z   ../../tests/store_sessions_test.cpp:642:61: error: possibly dangling reference to a temporary [-Werror=dangling-reference]
+2026-12-18T21:18:00.6398866Z bin/check: asan build is red after 50s · log tmp/lol/check/20261218T211700-2792-7e50/02-asan-build.log
+2026-12-18T21:18:00.6438413Z ##[error]Process completed with exit code 1.
+2026-12-18T21:18:00.6493353Z ##[group]Run {
+2026-12-18T21:18:00.6493607Z [36;1m{[0m

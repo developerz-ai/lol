@@ -1,8 +1,11 @@
-import { expect, test } from 'bun:test';
+import { describe, expect, test } from 'bun:test';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import type { ScriptExit } from './lib/exit';
 import { fakeRunner, line } from './lib/fake-runner';
 import { Gh } from './lib/gh';
-import { parseReplies, replyPr } from './pr-reply';
+import { parseReplies, readExpected, readReplies, replyPr } from './pr-reply';
 
 test('the replies file is checked: an array of thread and non-empty body', () => {
   const bad = (text: string) => {
@@ -200,4 +203,100 @@ test('a reply already on the thread is not posted again; its thread is still res
   expect(g.state.replyRequests - before).toBe(1);
   expect([...g.resolved]).toEqual(['PRRT_0']);
   expect(g.out.join('')).toContain('bin/pr-reply: 2 of 2 replied, 1 of 1 resolved on #23\n');
+});
+
+describe('coverage: nothing is posted unless the replies answer exactly the expected threads', () => {
+  const reply = (thread: string) => ({ thread, body: `Fixed ${thread}.`, resolve: true });
+
+  test('an open thread without a reply is listed, and nothing is posted', async () => {
+    const g = github(3);
+    expect(await replyPr(g.gh, 23, [reply('PRRT_0'), reply('PRRT_2')], g.write)).toBe(1);
+    expect(g.out.join('')).toBe(
+      'error: PRRT_1 a:1: open, no reply\nbin/pr-reply: nothing posted: 1 problem(s); fix the replies\n',
+    );
+    expect(g.state.replyRequests).toBe(0);
+  });
+
+  test('a thread answered twice, and a reply to a resolved thread, are each listed', async () => {
+    const g = github(3);
+    g.resolved.add('PRRT_2');
+    const out = await replyPr(
+      g.gh,
+      23,
+      [reply('PRRT_0'), reply('PRRT_1'), { ...reply('1001'), body: 'again' }, reply('PRRT_2')],
+      g.write,
+    );
+    expect(out).toBe(1);
+    expect(g.out.join('')).toContain('error: 1001: thread PRRT_1 appears twice\n');
+    expect(g.out.join('')).toContain('error: PRRT_2: not an open thread of #23\n');
+    expect(g.state.replyRequests).toBe(0);
+  });
+
+  test('--expect: the planned set; a thread opened since is not required, one outside it refused', async () => {
+    const g = github(3);
+    // Planned PRRT_0 and PRRT_1; PRRT_2 came after the listing.
+    expect(
+      await replyPr(g.gh, 23, [reply('PRRT_0'), reply('PRRT_1')], g.write, {
+        expect: ['PRRT_0', '1001'],
+      }),
+    ).toBe(0);
+    expect(g.comments.get('PRRT_2')).toEqual(['the finding']);
+
+    const h = github(3);
+    expect(
+      await replyPr(h.gh, 23, [reply('PRRT_0'), reply('PRRT_2')], h.write, {
+        expect: ['PRRT_0', 'PRRT_of_pr_24'],
+      }),
+    ).toBe(1);
+    expect(h.out.join('')).toContain('error: expected PRRT_of_pr_24: not a review thread on #23\n');
+    expect(h.out.join('')).toContain('error: PRRT_2: not an expected thread of #23\n');
+    expect(h.state.replyRequests).toBe(0);
+  });
+});
+
+describe('files', () => {
+  const dir = () => mkdtempSync(join(tmpdir(), 'pr-reply-test-'));
+
+  test('a directory of replies is merged, its *.json only, in name order', () => {
+    const d = dir();
+    try {
+      writeFileSync(join(d, 'net.json'), '[{"thread":"T2","body":"b"}]');
+      writeFileSync(join(d, 'app.json'), '[{"thread":"T1","body":"a"}]');
+      writeFileSync(join(d, 'notes.txt'), 'not replies');
+      mkdirSync(join(d, 'sub'));
+      writeFileSync(join(d, 'sub', 'x.json'), '[{"thread":"T9","body":"x"}]');
+      const extra = join(d, 'sub', 'x.json');
+      expect(readReplies([d, extra], true).map((e) => e.thread)).toEqual(['T1', 'T2', 'T9']);
+    } finally {
+      rmSync(d, { recursive: true, force: true });
+    }
+  });
+
+  test('a bad file is named; an empty directory is an error', () => {
+    const d = dir();
+    try {
+      writeFileSync(join(d, 'bad.json'), '[{"thread":"T1"}]');
+      expect(() => readReplies([d], true)).toThrow(`${join(d, 'bad.json')}: bin/pr-reply: entry 0`);
+      rmSync(join(d, 'bad.json'));
+      expect(() => readReplies([d], true)).toThrow('no *.json in');
+    } finally {
+      rmSync(d, { recursive: true, force: true });
+    }
+  });
+
+  test('--expect reads bin/pr-threads output: threads only, from a file or its split dir', () => {
+    const d = dir();
+    try {
+      writeFileSync(join(d, 'net.json'), JSON.stringify([{ kind: 'thread', thread: 'PRRT_1' }]));
+      writeFileSync(
+        join(d, 'conversation.json'),
+        JSON.stringify([{ kind: 'comment', thread: 'IC_1' }]),
+      );
+      writeFileSync(join(d, 'old.json'), JSON.stringify([{ thread: 4925394469 }]));
+      expect(readExpected(d).sort()).toEqual(['4925394469', 'PRRT_1']);
+      expect(readExpected(join(d, 'net.json'))).toEqual(['PRRT_1']);
+    } finally {
+      rmSync(d, { recursive: true, force: true });
+    }
+  });
 });

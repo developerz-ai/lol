@@ -83,6 +83,73 @@ const BODIES_QUERY = `query($owner:String!,$name:String!,$pr:Int!,$endCursor:Str
     reviewThreads(first:100,after:$endCursor){pageInfo{hasNextPage endCursor}
       nodes{id comments(last:100){nodes{body}}}}}}}`;
 
+// For bin/pr-threads: a thread's finding is its first comment, its state the newest comment's
+// author; neither needs the comments paged (first:1 and last:1 are exact at any length).
+const ITEM_THREADS_QUERY = `query($owner:String!,$name:String!,$pr:Int!,$endCursor:String){
+  repository(owner:$owner,name:$name){pullRequest(number:$pr){
+    reviewThreads(first:100,after:$endCursor){pageInfo{hasNextPage endCursor}
+      nodes{id isResolved path line
+        opening:comments(first:1){nodes{body createdAt author{login __typename}}}
+        newest:comments(last:1){nodes{author{login}}}}}}}}`;
+
+const ITEM_COMMENTS_QUERY = `query($owner:String!,$name:String!,$pr:Int!,$endCursor:String){
+  repository(owner:$owner,name:$name){pullRequest(number:$pr){
+    comments(first:100,after:$endCursor){pageInfo{hasNextPage endCursor}
+      nodes{id body updatedAt author{login __typename}}}}}}`;
+
+const ITEM_REVIEWS_QUERY = `query($owner:String!,$name:String!,$pr:Int!,$endCursor:String){
+  repository(owner:$owner,name:$name){pullRequest(number:$pr){
+    reviews(first:100,after:$endCursor){pageInfo{hasNextPage endCursor}
+      nodes{id body submittedAt updatedAt author{login __typename}}}}}}`;
+
+/** A review thread, a conversation comment or a review, as GitHub holds it. */
+export interface RawItem {
+  readonly kind: 'thread' | 'comment' | 'review';
+  /** PRRT_… · IC_… · PRR_… */
+  readonly id: string;
+  readonly path: string;
+  readonly line: number | null;
+  readonly resolved: boolean;
+  /** The thread's first comment; the comment's or the review's body. */
+  readonly body: string;
+  readonly author: string;
+  readonly isBot: boolean;
+  /** Who wrote the newest comment of a thread; the author for a comment or a review. */
+  readonly lastAuthor: string;
+  /** ISO time: a thread's finding was written, a comment or review last edited. */
+  readonly at: string;
+}
+
+export interface RunInfo {
+  readonly id: string;
+  /** The workflow's name (ci, release, …). */
+  readonly workflow: string;
+  /** queued · in_progress · completed */
+  readonly status: string;
+  /** '' until it completes */
+  readonly conclusion: string;
+}
+
+const RUN_JQ =
+  '{id: (.id | tostring), workflow: .name, status, conclusion: (.conclusion // "")} | @json';
+
+export interface JobInfo {
+  readonly id: string;
+  readonly name: string;
+  readonly status: string;
+  /** failure · cancelled · timed_out · success · skipped · '' while it runs */
+  readonly conclusion: string;
+  readonly steps: number;
+  readonly failedSteps: number;
+}
+
+/** `--jq '… | @json'` output: one JSON value a line. */
+const jsonLines = <T>(out: string): T[] =>
+  out
+    .split('\n')
+    .filter((l) => l.trim() !== '')
+    .map((l) => JSON.parse(l) as T);
+
 /** A comment body as compared for "already posted": GitHub may store CRLF and trim the ends. */
 export const sameBody = (a: string, b: string): boolean =>
   a.replace(/\r\n/g, '\n').trim() === b.replace(/\r\n/g, '\n').trim();
@@ -297,7 +364,20 @@ export class Gh {
   }
 
   /** One paginated query over the PR's review threads: the `--jq` output, a JSON line each. */
-  private async threadPages(pr: number, query: string, jq: string): Promise<string> {
+  private threadPages(pr: number, query: string, jq: string): Promise<string> {
+    return this.prPages(pr, query, 'reviewThreads', jq);
+  }
+
+  /**
+   * One paginated query over a connection of the PR (reviewThreads, comments, reviews): gh pages
+   * it by $endCursor, 100 nodes a request; the `--jq` output, a JSON line per node.
+   */
+  private async prPages(
+    pr: number,
+    query: string,
+    connection: string,
+    jq: string,
+  ): Promise<string> {
     const repo = (
       await this.call(['repo', 'view', '--json', 'nameWithOwner', '-q', '.nameWithOwner'])
     ).trim();
@@ -315,7 +395,7 @@ export class Gh {
       '-f',
       `query=${query}`,
       '--jq',
-      `.data.repository.pullRequest.reviewThreads.nodes[] | ${jq} | @json`,
+      `.data.repository.pullRequest.${connection}.nodes[] | ${jq} | @json`,
     ]);
   }
 
@@ -364,6 +444,54 @@ export class Gh {
       if (!bodies.has(t.id)) bodies.set(t.id, t.bodies); // pages can repeat a thread
     }
     return bodies;
+  }
+
+  /**
+   * Everything a reviewer said on the PR, all pages: each review thread (its finding: the first
+   * comment, and who wrote the newest), each conversation comment and each review with a body.
+   * A page repeating a node is read once.
+   */
+  async reviewItems(pr: number): Promise<RawItem[]> {
+    const parse = async (
+      kind: RawItem['kind'],
+      query: string,
+      connection: string,
+      jq: string,
+    ): Promise<RawItem[]> => {
+      const out = await this.prPages(pr, query, connection, jq);
+      const seen = new Set<string>();
+      const items: RawItem[] = [];
+      for (const text of out.split('\n')) {
+        if (text.trim() === '') continue;
+        const r = JSON.parse(text) as Omit<RawItem, 'kind'>;
+        if (seen.has(r.id)) continue;
+        seen.add(r.id);
+        items.push({ ...r, kind });
+      }
+      return items;
+    };
+    const who = (node: string) =>
+      `author: (${node}.author.login // ""), isBot: (${node}.author.__typename == "Bot")`;
+    return [
+      ...(await parse(
+        'thread',
+        ITEM_THREADS_QUERY,
+        'reviewThreads',
+        `{id, path, line, resolved: .isResolved, body: (.opening.nodes[0].body // ""), ${who('.opening.nodes[0]')}, lastAuthor: (.newest.nodes[0].author.login // ""), at: (.opening.nodes[0].createdAt // "")}`,
+      )),
+      ...(await parse(
+        'comment',
+        ITEM_COMMENTS_QUERY,
+        'comments',
+        `{id, path: "", line: null, resolved: false, body, ${who('')}, lastAuthor: (.author.login // ""), at: .updatedAt}`,
+      )),
+      ...(await parse(
+        'review',
+        ITEM_REVIEWS_QUERY,
+        'reviews',
+        `{id, path: "", line: null, resolved: false, body, ${who('')}, lastAuthor: (.author.login // ""), at: (.updatedAt // .submittedAt // "")}`,
+      )),
+    ];
   }
 
   /** The login gh is authenticated as. */
@@ -514,6 +642,67 @@ export class Gh {
     });
   }
 
+  /** The number of the PR of the checked-out branch. */
+  async currentPr(): Promise<number> {
+    return (await this.json<{ number: number }>(['pr', 'view', '--json', 'number'])).number;
+  }
+
+  /** The newest Actions run of each workflow on a commit (a re-run keeps its run's id). */
+  async runsOf(head: string): Promise<RunInfo[]> {
+    const out = await this.call([
+      'api',
+      '--paginate',
+      `repos/{owner}/{repo}/actions/runs?head_sha=${head}&per_page=100`,
+      '--jq',
+      `.workflow_runs[] | ${RUN_JQ}`,
+    ]);
+    const newest = new Map<string, RunInfo>();
+    for (const r of jsonLines<RunInfo>(out)) {
+      const seen = newest.get(r.workflow);
+      if (seen === undefined || Number(r.id) > Number(seen.id)) newest.set(r.workflow, r);
+    }
+    return [...newest.values()];
+  }
+
+  async runInfo(run: string): Promise<RunInfo> {
+    const [info] = jsonLines<RunInfo>(
+      await this.call(['api', `repos/{owner}/{repo}/actions/runs/${run}`, '--jq', RUN_JQ]),
+    );
+    if (info === undefined) throw new ScriptExit(EXIT.red, `gh api: no run ${run}`);
+    return info;
+  }
+
+  /** Every job of a run's latest attempt, with its step counts. */
+  async jobsOf(run: string): Promise<JobInfo[]> {
+    return jsonLines<JobInfo>(
+      await this.call([
+        'api',
+        '--paginate',
+        `repos/{owner}/{repo}/actions/runs/${run}/jobs?per_page=100`,
+        '--jq',
+        '.jobs[] | {id: (.id | tostring), name, status, conclusion: (.conclusion // ""), steps: (.steps | length), failedSteps: ([.steps[] | select(.conclusion == "failure")] | length)} | @json',
+      ]),
+    );
+  }
+
+  /** A job's whole log, raw (colour codes kept: the reader strips them), written to `file`. */
+  async jobLog(job: string, file: string): Promise<void> {
+    await this.call(
+      ['api', '--allow-escape-sequences', `repos/{owner}/{repo}/actions/jobs/${job}/logs`],
+      { logFile: file },
+    );
+  }
+
+  /** Blocks until the run completes: gh's own wait, its progress written to `file`. */
+  async watchRun(run: string, file: string): Promise<void> {
+    await this.call(['run', 'watch', run, '--interval', '30'], { logFile: file });
+  }
+
+  /** Re-runs the failed (and cancelled) jobs of a completed run. */
+  async rerunFailed(run: string): Promise<void> {
+    await this.call(['run', 'rerun', run, '--failed']);
+  }
+
   /** The failed jobs of an Actions run, with how many steps each recorded. */
   async failedJobs(run: string): Promise<FailedJob[]> {
     const v = await this.json<{
@@ -522,10 +711,5 @@ export class Gh {
     return v.jobs
       .filter((j) => j.conclusion === 'failure')
       .map((j) => ({ run, job: String(j.databaseId), name: j.name, steps: j.steps.length }));
-  }
-
-  /** The failed steps' log of one job, written to `file`: a noisy job is never held in memory. */
-  async failedLog(run: string, job: string, file: string): Promise<void> {
-    await this.call(['run', 'view', run, '--job', job, '--log-failed'], { logFile: file });
   }
 }

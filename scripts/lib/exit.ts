@@ -1,13 +1,15 @@
 // Exit codes shared by every bin/ script, and the one place a script's process ends.
 //
-//   0 pass · 1 red · 2 timed out (pr-wait) · 64 bad usage · 75 refused: a precondition is
-//   missing, so nothing was graded · 79 the scoped gate passed and CI grades the rest
+//   0 pass · 1 red · 2 timed out (pr-wait) · 3 only infra failed, a re-run can pass (ci-failures)
+//   · 64 bad usage · 75 refused: a precondition is missing, so nothing was graded · 79 the scoped
+//   gate passed and CI grades the rest
 // 75 and 79 are not failures and never collapse into 1: an agent reads them to decide what next.
 
 export const EXIT = {
   ok: 0,
   red: 1,
   timeout: 2,
+  infra: 3,
   usage: 64,
   refused: 75,
   scoped: 79,

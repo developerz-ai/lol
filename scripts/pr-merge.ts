@@ -120,7 +120,6 @@ if (import.meta.main) {
     return mergePr(
       {
         gh: new Gh(run, root, left),
-        logs: new Gh(run, root, () => 60_000),
         listen: ghListen,
         now: () => Date.now(),
         sleep: (ms) => Bun.sleep(ms),

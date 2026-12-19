@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Answer review threads in batches from a JSON file (one GraphQL mutation per 10), then resolve them.
+# Answer review threads in batches from JSON files (one GraphQL mutation per 10), then resolve them.
 # The logic is scripts/pr-reply.ts; `bin/pr-reply -h` prints its usage and exit codes. A missing bun
 # exits 75 (refused: a precondition is missing).
 set -euo pipefail

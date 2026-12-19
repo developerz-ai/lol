@@ -1,0 +1,6 @@
+2026-12-18T21:25:44.0150238Z ##[group]Run bin/setup
+2026-12-18T21:25:44.0150495Z [36;1mbin/setup[0m
+2026-12-18T21:25:44.0189946Z shell: /usr/bin/bash -e {0}
+2026-12-18T21:25:44.0192405Z ##[endgroup]
+2026-12-18T21:25:47.7308736Z bin/setup: missing: clang-tidy-19 (sudo apt-get install -y clang-tidy-19)
+2026-12-18T21:25:47.7863334Z ##[error]Process completed with exit code 75.

@@ -5,15 +5,12 @@
 // It sleeps on GitHub's event stream (`gh event listen`: check suites, reviews, pushes, state)
 // and re-reads the PR after each event, so many waiting agents cost nothing between events.
 
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { flagString, onlyFlags, parseArgs, parseDuration } from './lib/args';
 import { isDzReview, parseDzReview } from './lib/dz';
 import { type Runner, run } from './lib/exec';
 import { EXIT, main, ScriptExit, shutdown, usage } from './lib/exit';
 import { actionsJob, type FailedJob, Gh } from './lib/gh';
-import { Digest, eachLine } from './lib/log';
 import { exitFor, type PrFacts, prStatus, type Status } from './lib/pr-status';
 
 export const HELP = `Usage: bin/pr-wait <pr> [--timeout <dur>]     dur: 90s, 30m, 1h or seconds (default 30m)
@@ -22,9 +19,10 @@ Waits for the PR's verdict, in the vocabulary of lol's pr_status tool:
   green        every check passed (the required ones registered on this head), developerz.ai
                reviewed this head with no critical or major finding, no unresolved thread
   pending      still running (exit 2 at the timeout: call it again)
-  failing      a check failed: the summary has each failed job's error lines
-  infra        every failed job never ran: re-run it, there is nothing to fix
-  threads      findings or unresolved review threads: fix, reply, bin/pr-resolve, push
+  failing      a check failed: bin/ci-failures <pr> (the line it prints) shows each job's cause
+  infra        every failed job never ran: bin/ci-failures <pr> --rerun-infra, nothing to fix
+  threads      findings or unresolved review threads: it prints the round's commands
+               (bin/pr-threads, bin/pr-reply); fix, reply, push
   unmergeable  conflicts, or the PR is closed
   stalled      no check registered for 15 minutes, or pending for 2 hours (a push restarts both)
 A failed check ends the wait at once: the fix is a push. That includes revert-guard (bin/revert-guard):
@@ -132,8 +130,6 @@ export const ghListen: Listen = (url, seconds) => {
 
 export interface Deps {
   readonly gh: Gh;
-  /** Reads the failed jobs' logs after the verdict: its own bound, not the wait's budget. */
-  readonly logs?: Gh;
   readonly listen: Listen;
   readonly now: () => number;
   readonly sleep: (ms: number) => Promise<void>;
@@ -188,7 +184,7 @@ async function facts(deps: Deps, pr: number, watched: Watched, tries = 3): Promi
   };
 }
 
-async function summary(deps: Deps, f: PrFacts, status: Status, note?: string): Promise<void> {
+function summary(deps: Deps, f: PrFacts, status: Status, note?: string): void {
   const w = deps.write;
   w(
     `bin/pr-wait: #${f.pr.number} ${f.pr.headRef} at ${f.pr.head.slice(0, 9)}: ${status.verdict}${note === undefined ? '' : ` (${note})`}\n`,
@@ -209,28 +205,18 @@ async function summary(deps: Deps, f: PrFacts, status: Status, note?: string): P
     );
   }
   w(
-    `  unresolved threads: ${f.unresolvedThreads}${f.unresolvedThreads > 0 ? ' (bin/pr-resolve --list)' : ''}\n`,
+    `  unresolved threads: ${f.unresolvedThreads}${f.unresolvedThreads > 0 ? ` (bin/pr-threads ${f.pr.number})` : ''}\n`,
   );
-  if (status.verdict === 'failing') {
-    for (const job of f.failedJobs.filter((j) => j.steps > 0)) {
-      const digest = new Digest();
-      const dir = mkdtempSync(join(tmpdir(), 'lol-pr-wait-'));
-      try {
-        const file = join(dir, 'job.log');
-        await (deps.logs ?? deps.gh).failedLog(job.run, job.job, file);
-        await eachLine(file, (l) =>
-          // gh prefixes "job<TAB>step<TAB>timestamp ": the message is what follows.
-          digest.push(l.replace(/^[^\t]*\t[^\t]*\t/, '').replace(/^\d{4}-[\d-]+T[\d:.]+Z ?/, '')),
-        );
-      } finally {
-        rmSync(dir, { recursive: true, force: true });
-      }
-      const lines = digest.lines().filter((l) => !l.includes('Process completed with exit code'));
-      if (lines.length === 0) continue;
-      w(`  failed: ${job.name} (gh run view ${job.run} --job ${job.job} --log-failed):\n`);
-      for (const l of lines) w(`    ${l}\n`);
-    }
+  if (status.verdict === 'threads') {
+    // The round in three commands: list and hand out, answer per owner, post all with coverage.
+    const dir = `tmp/lol/pr-threads/${f.pr.number}`;
+    w(
+      `  next: bin/pr-threads ${f.pr.number} --split <rules.json>, answer into ${dir}/replies/<owner>.json, bin/pr-reply ${f.pr.number} --file ${dir}/replies --expect ${dir}\n`,
+    );
   }
+  // Each failed job's cause, its class and its local repro: bin/ci-failures reads the logs.
+  if (status.verdict === 'failing') w(`  next: bin/ci-failures ${f.pr.number}\n`);
+  if (status.verdict === 'infra') w(`  next: bin/ci-failures ${f.pr.number} --rerun-infra\n`);
   if (status.verdict === 'green' && f.pr.state !== 'MERGED') {
     // Not a raw gh pr merge: green checks on a head the base moved past never ran on top of the
     // base's new commits. bin/pr-merge merges only a head that contains the base's tip.
@@ -258,13 +244,13 @@ export async function waitPr(
     let f = await facts(deps, pr, watched);
     let status = prStatus(f);
     if (status.verdict !== 'pending') {
-      await summary(deps, f, status);
+      summary(deps, f, status);
       verdict.head = f.pr.head;
       return exitFor(status.verdict);
     }
     const left = budgetMs - waited;
     if (left <= 0) {
-      await summary(deps, f, status, 'timed out, still pending');
+      summary(deps, f, status, 'timed out, still pending');
       return EXIT.timeout;
     }
     if (!eventsWork) {
@@ -326,7 +312,6 @@ if (import.meta.main) {
     return waitPr(
       {
         gh: new Gh(run, root, left),
-        logs: new Gh(run, root, () => 60_000),
         listen: ghListen,
         now: () => Date.now(),
         sleep: (ms) => Bun.sleep(ms),

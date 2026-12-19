@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# List what a review round has to answer (open threads, unanswered comments), or split it by owner.
+# The logic is scripts/pr-threads.ts; `bin/pr-threads -h` prints its usage and exit codes. A missing bun
+# exits 75 (refused: a precondition is missing).
+set -euo pipefail
+if ! command -v bun > /dev/null; then
+    echo 'bin/pr-threads: bun not found: curl -fsSL https://bun.sh/install | bash (or run bin/setup)' >&2
+    exit 75
+fi
+exec bun "$(dirname "$0")/../scripts/pr-threads.ts" "$@"
