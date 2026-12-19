@@ -163,6 +163,79 @@ TEST_CASE("embed: the prompts carry the PR-program rules", "[embed]") {
     contains("skills/hive/SKILL.md", "sequential ones stay in this checkout");
 }
 
+// Signal, not noise (thesis Principle 2): the dev reads for two seconds and tokens cost dollars, so
+// every prompt that writes text for a reader carries the same rules, and concise never means
+// incomplete.
+TEST_CASE("embed: the prompts carry the signal-not-noise response rules", "[embed]") {
+    const auto contains = [](std::string_view path, std::string_view needle) {
+        const auto text = lol::embedded::get(path);
+        INFO(path);
+        INFO(needle);
+        REQUIRE(text.has_value());
+        CHECK(text->find(needle) != std::string_view::npos);
+    };
+    contains("prompts/system.md", "The user reads for two seconds, and every token costs money");
+    contains("prompts/system.md", "Lead with the result or decision");
+    contains("prompts/system.md",
+             "Every line carries intent: what was done or decided and why, "
+             "what blocks, what's next.");
+    contains("prompts/system.md",
+             "No preamble, no restating the ask, no filler or hedging, no praise, no apology");
+    contains("prompts/system.md", "Say \"not verified\" for a claim no tool result");
+    contains("prompts/system.md", "Fragments and tables are fine");
+    contains("prompts/system.md", "Complete over short: never drop a required item");
+    contains("prompts/subagent.md", "Fields only, one line per item, no prose");
+    contains("prompts/subagent.md", "Never drop an item to be brief");
+    contains("prompts/judge.md", "Each gap: one instruction, with the exact path, command or PR");
+    contains("prompts/compact.md", "Fragments, one line per item, no narration");
+    contains("prompts/compact.md", "Never drop an item to be short");
+    contains("prompts/pulse.md", "results and blocks, not activity");
+    contains("prompts/plan.md", "Your report, one line per item, no prose");
+}
+
+// The owner's model for a hive: main is the general, workers are self-contained corps
+// (decision 015: only main spawns; decision 017: workers report gaps, main asks).
+TEST_CASE("embed: the prompts carry the general-and-corps hive rules", "[embed]") {
+    const auto contains = [](std::string_view path, std::string_view needle) {
+        const auto text = lol::embedded::get(path);
+        INFO(path);
+        INFO(needle);
+        REQUIRE(text.has_value());
+        CHECK(text->find(needle) != std::string_view::npos);
+    };
+    contains("prompts/system.md", "A hive runs like Napoleon's army");
+    contains("prompts/system.md", "Command, don't fight");
+    contains("prompts/system.md", "Why: your context stays on the whole battle.");
+    contains("prompts/system.md", "Orders state intent");
+    contains("prompts/system.md", "Concentrate on the decisive point");
+    contains("prompts/system.md", "never spread evenly. Why: value per dollar.");
+    contains("prompts/system.md", "March apart, fight together");
+    contains("prompts/system.md", "in reserve for the surprise");
+    // Dispatch and reserve agree: the top slices fill the free slots but one, the rest queue.
+    contains("prompts/system.md",
+             "dispatch the highest-priority ready slices in one response, "
+             "up to the free slots minus one kept in reserve");
+    contains("prompts/system.md", "queue the rest and dispatch them as slots free");
+    contains("prompts/system.md", "no named slice is left undispatched at the end");
+    contains("prompts/commands/feature.md", "up to the free slots minus one kept in reserve");
+    contains("skills/hive/SKILL.md", "up to the free slots minus one kept in reserve");
+    // PR workers follow the same dispatch rule, not "all in one response".
+    contains("skills/hive/SKILL.md", "dispatched by step 5's rule");
+    // A hive of one keeps no reserve, or no worker would ever start.
+    for (const auto* file :
+         {"prompts/system.md", "prompts/commands/feature.md", "skills/hive/SKILL.md"}) {
+        contains(file, "no reserve when the hive holds one");
+    }
+    // Proof is any tool result; a pass needs its exit 0.
+    contains("prompts/subagent.md", "Mark \"not verified\" what no tool result of this run backs");
+    contains("prompts/judge.md", "otherwise name the missing deliverable");
+    contains("prompts/system.md", "Reports up are short (Status, Changed, Ran, Not done)");
+    contains("prompts/subagent.md", "You are a corps: the brief is the intent");
+    contains("prompts/subagent.md", "Only main spawns agents");
+    contains("prompts/commands/feature.md", "most force on the critical path");
+    contains("prompts/commands/planx.md", "Mark the critical path");
+}
+
 // Sent with every request of every run: a new rule replaces a weaker one, it is not added on top.
 // 16,000: the PR-program rules (100 lines to 100k, worktree workers, stacks) replaced
 // the two-in-flight cap; what they add past it is paid by cuts elsewhere where they could be made.
