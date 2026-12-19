@@ -5,7 +5,7 @@ created_by: claude (opus 5.5; audit by 6 fable explore agents)
 worked_by: "claude (opus 5.5): a coordinator and 10 agents in one checkout, one PR"
 owner: developerz-ai
 percent: 95
-current_focus: "merged (#126, #128, #129, #130, #132) and released as v1.0.0; left: the paid M7 and A/B eval runs, which wait for the owner's budget"
+current_focus: "merged (#126, #128, #129, #130, #132) and released as v1.0.0; left: the paid M7 and A/B runs (owner's budget), the musl bench re-baseline, CI timing over 10 runs and the first scheduled improve run"
 slices:
   - { file: 01-spec.md, status: done, percent: 100 }
   - { file: 02-agent.md, status: done, percent: 95 } # paid A/B of the reasoning default deferred
@@ -24,6 +24,7 @@ slices:
   - { file: 15-evals-m7.md, status: in_progress, percent: 50 } # harness, tasks and dry runs built; paid runs deferred
   - { file: 17-release-v1.md, status: done, percent: 100 } # v1.0.0-rc.1, then v1.0.0
 evidence:
+  - "cli11 and boost-process dropped from vcpkg.json and CMakeLists.txt (#126, a5ee91e)"
   - "bin/soak --steps 2000 --preset release (2026-12-19): green, 395 compactions, 44 outages, 10 PRs; RSS 43,856 → 44,560 KiB, fds 26 → 27, lol.db 10,444 KiB"
   - "bun test scripts: 285 pass (devex); scripts gate: tsc, biome, shellcheck, actionlint, bin/check-public-tree, bun scripts/deps.ts all green"
   - "ctest per agent build: loop 148/148 (-L agent 341/341), judge 145/145, hive 123, provider 313 cases, search 270/270, files 275/275, store 119/119"
@@ -48,8 +49,5 @@ deferred:
   - "paid runs: 02 A/B $5, 12 A/B $5, M7 $20, big-task track $10 (commands in evals/run.sh)"
   - "bench re-baseline on the musl binary (docker build)"
   - "CI timing over 10 runs; the first scheduled improve run"
-  - "bin/soak --steps 2000 with the hive (LOL_SOAK_STEPS=2000)"
-  - "v1.0.0-rc.1, then v1.0.0 (17 steps 6-7)"
-  - "drop cli11 and boost-process from vcpkg.json and CMakeLists.txt: linked, never included"
-next_step: "the paid M7 and A/B eval runs (about $40), once the owner gives the budget; then the musl bench baseline from a docker build"
+next_step: "the paid M7 and A/B eval runs (about $40) once the owner gives the budget; the musl bench re-baseline from a docker build; read CI timing after 10 main runs and the first scheduled improve run"
 last_updated: 2026-12-19
