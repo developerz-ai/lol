@@ -219,6 +219,8 @@ TEST_CASE("embed: the prompts carry the general-and-corps hive rules", "[embed]"
     contains("prompts/system.md", "no named slice is left undispatched at the end");
     contains("prompts/commands/feature.md", "up to the free slots minus one kept in reserve");
     contains("skills/hive/SKILL.md", "up to the free slots minus one kept in reserve");
+    // PR workers follow the same dispatch rule, not "all in one response".
+    contains("skills/hive/SKILL.md", "dispatched by step 5's rule");
     // A hive of one keeps no reserve, or no worker would ever start.
     for (const auto* file :
          {"prompts/system.md", "prompts/commands/feature.md", "skills/hive/SKILL.md"}) {
