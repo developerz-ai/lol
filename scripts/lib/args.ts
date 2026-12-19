@@ -25,6 +25,10 @@ export function parseArgs(argv: readonly string[], booleans: readonly string[] =
     }
     const body = token.slice(2);
     const eq = body.indexOf('=');
+    // One value per flag: a second --file would silently replace the first.
+    const name = eq === -1 ? body : body.slice(0, eq);
+    if (flags.has(name) && name !== 'help')
+      throw usage(`--${name} given twice: give it once (bin/pr-reply takes more files after it)`);
     if (eq !== -1) {
       flags.set(body.slice(0, eq), body.slice(eq + 1));
       continue;

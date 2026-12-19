@@ -12,6 +12,7 @@ import { type Runner, run } from './lib/exec';
 import { EXIT, main, ScriptExit, shutdown, usage } from './lib/exit';
 import { actionsJob, type FailedJob, Gh, withRepo } from './lib/gh';
 import { exitFor, type PrFacts, prStatus, type Status } from './lib/pr-status';
+import { roundDir } from './lib/threads';
 
 export const HELP = `Usage: bin/pr-wait <pr> [--timeout <dur>] [--repo <owner/name>]
   dur: 90s, 30m, 1h or seconds (default 30m) · --repo: the PR's repo (default: lol's own; the
@@ -148,6 +149,8 @@ export interface Deps {
   readonly required: readonly string[];
   /** developerz.ai reviews this repo (its policy is on the base branch): green needs its review of the head. */
   readonly requireDz: boolean;
+  /** --repo: every command printed for a next step carries it. */
+  readonly repo?: string;
 }
 
 /** How long this wait has watched the given head: a push starts the count again. */
@@ -197,6 +200,8 @@ async function facts(deps: Deps, pr: number, watched: Watched, tries = 3): Promi
 
 function summary(deps: Deps, f: PrFacts, status: Status, note?: string): void {
   const w = deps.write;
+  // The PR every printed command names: with --repo, that repo's, never lol's own of that number.
+  const on = `${f.pr.number}${deps.repo === undefined ? '' : ` --repo ${deps.repo}`}`;
   w(
     `bin/pr-wait: #${f.pr.number} ${f.pr.headRef} at ${f.pr.head.slice(0, 9)}: ${status.verdict}${note === undefined ? '' : ` (${note})`}\n`,
   );
@@ -216,22 +221,25 @@ function summary(deps: Deps, f: PrFacts, status: Status, note?: string): void {
     );
   }
   w(
-    `  unresolved threads: ${f.unresolvedThreads}${f.unresolvedThreads > 0 ? ` (bin/pr-threads ${f.pr.number})` : ''}\n`,
+    `  unresolved threads: ${f.unresolvedThreads}${f.unresolvedThreads > 0 ? ` (bin/pr-threads ${on})` : ''}\n`,
   );
   if (status.verdict === 'threads') {
     // The round in three commands: list and hand out, answer per owner, post all with coverage.
-    const dir = `tmp/lol/pr-threads/${f.pr.number}`;
+    const dir = roundDir(
+      /github\.com\/([^/]+\/[^/]+)\/pull\//.exec(f.pr.url)?.[1] ?? '<owner>/<name>',
+      f.pr.number,
+    );
     w(
-      `  next: bin/pr-threads ${f.pr.number} --split <rules.json>, answer into ${dir}/replies/<owner>.json, bin/pr-reply ${f.pr.number} --file ${dir}/replies --expect ${dir}\n`,
+      `  next: bin/pr-threads ${on} --split <rules.json>, answer into ${dir}/replies/<owner>.json, bin/pr-reply ${on} --file ${dir}/replies --expect ${dir}\n`,
     );
   }
   // Each failed job's cause, its class and its local repro: bin/ci-failures reads the logs.
-  if (status.verdict === 'failing') w(`  next: bin/ci-failures ${f.pr.number}\n`);
-  if (status.verdict === 'infra') w(`  next: bin/ci-failures ${f.pr.number} --rerun-infra\n`);
+  if (status.verdict === 'failing') w(`  next: bin/ci-failures ${on}\n`);
+  if (status.verdict === 'infra') w(`  next: bin/ci-failures ${on} --rerun-infra\n`);
   if (status.verdict === 'green' && f.pr.state !== 'MERGED') {
     // Not a raw gh pr merge: green checks on a head the base moved past never ran on top of the
     // base's new commits. bin/pr-merge merges only a head that contains the base's tip.
-    w(`  merge: bin/pr-merge ${f.pr.number}\n`);
+    w(`  merge: bin/pr-merge ${on}\n`);
   }
 }
 
@@ -331,6 +339,7 @@ if (import.meta.main) {
         write: (t) => process.stdout.write(t),
         required,
         requireDz: policy !== undefined,
+        ...(repo === undefined ? {} : { repo }),
       },
       pr,
       budget,

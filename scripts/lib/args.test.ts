@@ -63,3 +63,18 @@ describe('flagRepo', () => {
     }
   });
 });
+
+test('a flag given twice is refused, never silently replaced', () => {
+  for (const argv of [
+    ['--file', 'a.json', '--file', 'b.json'],
+    ['--file=a.json', '--file', 'b.json'],
+    ['--json', '--json'],
+  ]) {
+    try {
+      parseArgs(argv, ['json']);
+      throw new Error(`accepted ${argv.join(' ')}`);
+    } catch (error) {
+      expect((error as ScriptExit).code).toBe(64);
+    }
+  }
+});

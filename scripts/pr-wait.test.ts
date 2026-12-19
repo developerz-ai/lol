@@ -130,7 +130,7 @@ describe('waitPr: failures first', () => {
     expect(d1.out.join('')).toContain(': threads');
     // The reviewer's counts on this head, the open threads and the exact next commands.
     expect(d1.out.join('')).toContain(
-      'developerz.ai: Commented. on this head; Critical 0 · Major 2 · Minor 0 · Nit 0\n  unresolved threads: 0\n  next: bin/pr-threads 7 --split <rules.json>, answer into tmp/lol/pr-threads/7/replies/<owner>.json, bin/pr-reply 7 --file tmp/lol/pr-threads/7/replies --expect tmp/lol/pr-threads/7\n',
+      'developerz.ai: Commented. on this head; Critical 0 · Major 2 · Minor 0 · Nit 0\n  unresolved threads: 0\n  next: bin/pr-threads 7 --split <rules.json>, answer into tmp/lol/pr-threads/o-r/7/replies/<owner>.json, bin/pr-reply 7 --file tmp/lol/pr-threads/o-r/7/replies --expect tmp/lol/pr-threads/o-r/7\n',
     );
     const d2 = deps(
       world({ threads: [{ id: 'T', isResolved: false, path: 'a', line: 1, comments: 1 }] }),
@@ -324,6 +324,38 @@ describe('waitPr: bounded and consistent', () => {
     expect(calls.some((c) => c.includes('repos/acme/app/pulls/7/reviews'))).toBe(true);
     expect(calls.some((c) => c.startsWith('gh repo view'))).toBe(false);
     expect(calls.some((c) => c.includes('owner=acme') && c.includes('name=app'))).toBe(true);
+  });
+
+  test('--repo: every command printed for a next step names that repo, whatever the verdict', async () => {
+    const fail = {
+      name: 'check',
+      bucket: 'fail',
+      link: 'https://github.com/o/r/actions/runs/5/job/6',
+    };
+    const verdicts: [string, Partial<World>][] = [
+      ['green', {}],
+      ['threads', { reviews: [{ user: { login: 'developerz-ai[bot]' }, body: review(head, 2) }] }],
+      [
+        'failing',
+        {
+          checks: [fail],
+          jobs: [{ databaseId: 6, name: 'x', conclusion: 'failure', steps: [{}] }],
+        },
+      ],
+      [
+        'infra',
+        { checks: [fail], jobs: [{ databaseId: 6, name: 'x', conclusion: 'failure', steps: [] }] },
+      ],
+    ];
+    for (const [verdict, over] of verdicts) {
+      const d = deps(world(over));
+      await waitPr({ ...d.deps, repo: 'acme/app' }, 7, 60_000);
+      const text = d.out.join('');
+      expect(text).toContain(`: ${verdict}\n`);
+      const commands = [...text.matchAll(/bin\/[a-z-]+ 7\b[^,\n]*/g)].map((m) => m[0]);
+      expect(commands.length).toBeGreaterThan(0);
+      for (const c of commands) expect(c).toContain('7 --repo acme/app');
+    }
   });
 
   test("a push between the reads never pairs one head with another head's review", async () => {

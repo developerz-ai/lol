@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from 'bun:test';
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fakeRunner, line } from './lib/fake-runner';
@@ -50,7 +50,7 @@ afterEach(() => {
 const options = (over: Partial<Options> = {}): Options => {
   const out = mkdtempSync(join(tmpdir(), 'pr-threads-test-'));
   dirs.push(out);
-  return { json: false, all: false, out, allowUnassigned: false, ...over };
+  return { json: false, all: false, out, root: out, allowUnassigned: false, ...over };
 };
 
 test('every page is read: 250 threads over three pages, a repeated node once', async () => {
@@ -150,9 +150,16 @@ test('--split: a file per owner, unassigned reported and red', async () => {
   const w = world([thread(1), thread(2)]);
   const o = options({ rules });
   expect(await listThreads(w.gh, 7, o, w.write)).toBe(1);
-  expect(readdirSync(o.out).sort()).toEqual(['conversation.json', 'net.json', 'unassigned.json']);
+  expect(readdirSync(o.out ?? '').sort()).toEqual([
+    '.pr-threads-round',
+    'conversation.json',
+    'net.json',
+    'unassigned.json',
+  ]);
   const read = (f: string) =>
-    (JSON.parse(readFileSync(join(o.out, f), 'utf8')) as { thread: string }[]).map((e) => e.thread);
+    (JSON.parse(readFileSync(join(o.out ?? '', f), 'utf8')) as { thread: string }[]).map(
+      (e) => e.thread,
+    );
   expect(read('net.json')).toEqual(['PRRT_2']);
   expect(read('unassigned.json')).toEqual(['PRRT_1']);
   expect(w.out.join('')).toContain(
@@ -184,4 +191,57 @@ test('--repo: every call reads that repo, never the checkout gh runs in', async 
   const graphql = calls.filter((c) => c.startsWith('gh api graphql'));
   expect(graphql).toHaveLength(3);
   expect(graphql.every((c) => c.includes('owner=acme') && c.includes('name=app'))).toBe(true);
+});
+
+test('the default round dir is per repo and PR, and each --split starts it afresh', async () => {
+  const w = world([thread(2)]);
+  const root = mkdtempSync(join(tmpdir(), 'pr-threads-root-'));
+  dirs.push(root);
+  const gh = new Gh(w.fake.run, '.', undefined, 'acme/app');
+  const o: Options = { json: false, all: false, root, rules, allowUnassigned: true };
+  expect(await listThreads(gh, 7, o, w.write)).toBe(0);
+  const dir = join(root, 'tmp/lol/pr-threads/acme-app/7');
+  // Last round's replies (an owner since renamed) must not reach this round's bin/pr-reply.
+  mkdirSync(join(dir, 'replies'));
+  writeFileSync(join(dir, 'replies', 'old-owner.json'), '[]');
+  writeFileSync(join(dir, 'old-owner.json'), '[]');
+  expect(await listThreads(gh, 7, o, w.write)).toBe(0);
+  expect(readdirSync(dir).sort()).toEqual([
+    '.pr-threads-round',
+    'conversation.json',
+    'net.json',
+    'unassigned.json',
+  ]);
+});
+
+test('--out: a non-empty directory pr-threads did not make is refused, never cleared', async () => {
+  const w = world([thread(2)]);
+  const o = options({ rules });
+  writeFileSync(join(o.out ?? '', 'mine.txt'), 'keep');
+  await expect(listThreads(w.gh, 7, o, w.write)).rejects.toThrow('is not a round directory');
+  expect(readFileSync(join(o.out ?? '', 'mine.txt'), 'utf8')).toBe('keep');
+});
+
+test('a resolved thread is filtered in the query: its body is never read', async () => {
+  const w = world([thread(1)]);
+  await listThreads(w.gh, 7, options(), w.write);
+  const jq = (all: boolean) =>
+    w.fake.calls
+      .filter((c) => c.some((a) => a.includes('reviewThreads(')))
+      .map((c) => c.at(-1) ?? '')
+      .find((q) => q.includes(`select(${all} or (.isResolved | not))`));
+  expect(jq(false)).toBeDefined();
+  const v = world([thread(1)]);
+  await listThreads(v.gh, 7, options({ all: true }), v.write);
+  expect(
+    v.fake.calls.some((c) => (c.at(-1) ?? '').includes('select(true or (.isResolved | not))')),
+  ).toBe(true);
+});
+
+test("a reviewer's escape sequences and control characters are never printed raw", async () => {
+  const w = world([thread(1, { body: 'evil \x1b]52;c;cHduZWQ=\x07title\x1b[2J\x08' })]);
+  await listThreads(w.gh, 7, options(), w.write);
+  const text = w.out.join('');
+  expect(text).toContain('PRRT_1 docs/idea/x.md:1 - evil title\\x08\n');
+  expect(text).not.toContain('\x1b');
 });

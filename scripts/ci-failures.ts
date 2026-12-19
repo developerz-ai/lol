@@ -2,7 +2,16 @@
 // lines from its log, whether a re-run can fix it, and the bin/ci leg that reproduces it locally.
 // --rerun-infra re-runs a run whose every failure is infra, once GitHub lets it (the run ended).
 
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+} from 'node:fs';
 import { join, relative } from 'node:path';
 import { CI_SCRIPT_JOBS, WORKFLOW } from './ci';
 import { flagBool, flagRepo, flagString, onlyFlags, parseArgs } from './lib/args';
@@ -11,6 +20,7 @@ import { run } from './lib/exec';
 import { EXIT, main, refuse, ScriptExit, usage } from './lib/exit';
 import { Gh, type JobInfo, type RunInfo } from './lib/gh';
 import { eachLine } from './lib/log';
+import { printable } from './lib/terminal';
 import { parseLegs } from './lib/workflow';
 
 export const HELP = `Usage: bin/ci-failures [<pr> | --run <id>] [--rerun-infra] [--json] [--repo <owner/name>]
@@ -22,14 +32,18 @@ the checked-out branch's PR), or of one run:
     the cause, deduped, at most 40 lines: compiler and clang-tidy errors (file:line: message),
     Catch2 FAILED blocks (assertion and expansion), ctest's failed list, sanitizer reports (the
     report line, three frames, SUMMARY), bin/setup missing: lines, the exit code
-    log: tmp/lol/ci-failures/<run>/<job>.log    (downloaded once; colour and timestamps stripped)
+    log: tmp/lol/ci-failures/<run>/<job>.log    (downloaded once; colour, controls and timestamps
+    stripped; the newest 20 runs are kept)
 Classes: code (the change) · setup (a tool missing on the runner, exit 75: a re-run will not fix
 it) · infra (never ran, cancelled without a failing step, the runner lost, a network or registry
-fetch failed while nothing compiled or tested red: a re-run can pass).
+fetch failed while nothing compiled or tested red: a re-run can pass). A job whose log cannot
+be read says "log unavailable" and is never re-run.
   --run <id>      one run instead of the PR's
-  --rerun-infra   when every failed job is infra: wait for the run to end (gh run watch), read
-                  its jobs again, then gh run rerun <id> --failed; refused when any is code or setup
-  --json          [{run, workflow, job, name, conclusion, class, why, stage, cause, repro, log}]
+  --rerun-infra   when every failed job is infra: wait for every run of the head to end (gh run
+                  watch), read all jobs again, then gh run rerun <id> --failed; refused when any
+                  job is code, setup or unreadable
+  --json          stdout is only [{run, workflow, job, name, conclusion, class, why, stage, cause,
+                  repro, log, readable, evidence}]; the summary and progress go to stderr
   --repo <o/n>    the repo (default: lol's own; the bin/ wrapper runs from lol's root); with it,
                   give <pr> or --run: the checked-out branch is lol's
 
@@ -37,8 +51,13 @@ Exit codes: 0 no failed job · 1 a code or setup failure (or a gh call failed) �
 --rerun-infra: the re-run started) · 64 bad usage · 75 gh or bun is missing`;
 
 const FAILED = new Set(['failure', 'cancelled', 'timed_out', 'startup_failure']);
-/** ci.yml's aggregate job: red whenever a job it needs is red, so it says nothing of its own. */
-const AGGREGATE = 'check';
+/**
+ * lol's ci.yml aggregate job: red whenever a job it needs is red. Left out only in lol's own
+ * workflow, beside another failed job, and when its log shows no failure of its own.
+ */
+const AGGREGATE = { workflow: '.github/workflows/ci.yml', job: 'check' };
+/** Run directories the log cache keeps: the newest by mtime, the ones read now always. */
+export const CACHE_RUNS = 20;
 
 export interface Failure {
   readonly run: string;
@@ -52,6 +71,10 @@ export interface Failure {
   readonly cause: readonly string[];
   readonly repro: string;
   readonly log: string;
+  /** false: the log could not be read, so nothing is known of the cause and no re-run is safe. */
+  readonly readable: boolean;
+  /** A compile, test or sanitizer failure is in the log. */
+  readonly evidence: boolean;
 }
 
 /** The local command that runs what a CI job runs, from bin/ci's legs; '' when there is none. */
@@ -69,26 +92,44 @@ export interface Deps {
   /** What paths are printed relative to. */
   readonly root: string;
   readonly legs: readonly string[];
+  /** The repo is another than lol (--repo): its jobs have no bin/ci leg and no lol aggregate. */
+  readonly otherRepo?: boolean;
+  /** stdout: the report (pure JSON with --json). */
   readonly write: (text: string) => void;
+  /** stderr: progress and refusals, so --json stays parseable. */
+  readonly note: (text: string) => void;
 }
 
-/** One job's log, downloaded once into <dir>/<run>/<job>.log, clean; its cause read on the way. */
+/**
+ * One job's log, downloaded once into <dir>/<run>/<job>.log, clean; its cause read on the way.
+ * Each invocation writes its own temporary files and publishes the log with one atomic rename, so
+ * two at once never read or remove each other's half.
+ */
 async function readJob(deps: Deps, r: RunInfo, j: JobInfo, pr?: number): Promise<Failure> {
   const runDir = join(deps.dir, r.id);
   const file = join(runDir, `${j.id}.log`);
   const causes = new Causes();
   if (!existsSync(file)) {
     mkdirSync(runDir, { recursive: true });
-    const raw = `${file}.raw`;
-    const part = `${file}.part`;
+    const own = `${file}.${process.pid}-${randomUUID()}`;
+    const raw = `${own}.raw`;
+    const part = `${own}.part`;
     try {
       try {
         await deps.gh.jobLog(j.id, raw);
       } catch (error) {
-        // An expired or missing log hides this job's cause, not the other jobs'.
+        // An expired or failed log read hides this job's cause, not the other jobs': it is
+        // reported as unreadable, never read as evidence of anything.
         if (!(error instanceof ScriptExit) || error.code !== EXIT.red) throw error;
-        causes.push(`##[error]log unavailable: ${error.message}`);
-        return failure(deps, r, j, causes, '', pr);
+        return failure(
+          deps,
+          r,
+          j,
+          new Causes(),
+          '',
+          pr,
+          `log unavailable: ${printable(error.message)}`,
+        );
       }
       const out = Bun.file(part).writer();
       await eachLine(raw, (line) => {
@@ -113,6 +154,7 @@ function failure(
   causes: Causes,
   log: string,
   pr: number | undefined,
+  unreadable?: string,
 ): Failure {
   const verdict = classify(j, causes);
   return {
@@ -122,25 +164,36 @@ function failure(
     name: j.name,
     conclusion: j.conclusion,
     class: verdict.class,
-    why: verdict.why,
+    why: unreadable ?? verdict.why,
     stage: causes.stage,
     cause: causes.lines(),
-    repro: reproFor(j.name, deps.legs, pr),
+    repro: deps.otherRepo === true ? '' : reproFor(j.name, deps.legs, pr),
     log,
+    readable: unreadable === undefined,
+    evidence: causes.evidence,
   };
 }
 
-/** The failed jobs of a run, the aggregate left out when another job explains it. */
+/** The failed jobs of a run; lol's aggregate left out when another job explains it. */
 async function failuresOf(deps: Deps, r: RunInfo, pr?: number): Promise<Failure[]> {
   const failed = (await deps.gh.jobsOf(r.id)).filter((j) => FAILED.has(j.conclusion));
-  const own = failed.filter((j) => !(j.name === AGGREGATE && failed.length > 1));
   const out: Failure[] = [];
-  for (const j of own) out.push(await readJob(deps, r, j, pr));
+  for (const j of failed) {
+    const f = await readJob(deps, r, j, pr);
+    const aggregate =
+      deps.otherRepo !== true &&
+      r.path === AGGREGATE.workflow &&
+      j.name === AGGREGATE.job &&
+      failed.length > 1 &&
+      f.readable &&
+      !f.evidence;
+    if (!aggregate) out.push(f);
+  }
   return out;
 }
 
 const show = (f: Failure): string => {
-  const head = `${f.name} (${f.workflow}) · ${f.class}${f.class === 'code' ? '' : ` (${f.why})`} · repro: ${f.repro || '-'}`;
+  const head = `${f.name} (${f.workflow}) · ${f.class}${f.class === 'code' && f.readable ? '' : ` (${f.why})`} · repro: ${f.repro || '-'}`;
   const stage = f.stage === '' ? [] : [f.stage];
   return `${[head, ...[...stage, ...f.cause].map((l) => `  ${l}`), `  log: ${f.log || '-'}`].join('\n')}\n`;
 };
@@ -149,6 +202,20 @@ const tally = (all: readonly Failure[]): string => {
   const n = (c: JobClass) => all.filter((f) => f.class === c).length;
   return `${all.length} failed job(s): ${n('code')} code, ${n('setup')} setup, ${n('infra')} infra`;
 };
+
+/** What stops an automatic re-run: a code or setup failure, or a log nobody could read. */
+const blocks = (f: Failure): boolean => f.class !== 'infra' || !f.readable;
+
+/** Keeps the newest CACHE_RUNS run directories (and every one in `used`); deletes the rest. */
+export function pruneCache(dir: string, used: ReadonlySet<string>, keep = CACHE_RUNS): void {
+  if (!existsSync(dir)) return;
+  const runs = readdirSync(dir, { withFileTypes: true })
+    .filter((e) => e.isDirectory() && /^\d+$/.test(e.name))
+    .map((e) => ({ name: e.name, at: statSync(join(dir, e.name)).mtimeMs }))
+    .sort((a, b) => b.at - a.at);
+  for (const old of runs.slice(keep))
+    if (!used.has(old.name)) rmSync(join(dir, old.name), { recursive: true, force: true });
+}
 
 export interface Target {
   readonly pr?: number;
@@ -160,6 +227,7 @@ export async function ciFailures(
   target: Target,
   options: { json: boolean; rerunInfra: boolean },
 ): Promise<number> {
+  const say = options.json ? deps.note : deps.write;
   let runs: RunInfo[];
   let where: string;
   let pr = target.pr;
@@ -172,43 +240,51 @@ export async function ciFailures(
     runs = await deps.gh.runsOf(view.head);
     where = `#${pr} at ${view.head.slice(0, 9)}`;
   }
-  const failures: Failure[] = [];
-  for (const r of runs) failures.push(...(await failuresOf(deps, r, pr)));
-  const blocking = failures.filter((f) => f.class !== 'infra');
-  const code = failures.length === 0 ? EXIT.ok : blocking.length > 0 ? EXIT.red : EXIT.infra;
+  const gather = async (): Promise<Failure[]> => {
+    const all: Failure[] = [];
+    for (const r of runs) all.push(...(await failuresOf(deps, r, pr)));
+    return all;
+  };
+  let failures = await gather();
+  pruneCache(deps.dir, new Set(runs.map((r) => r.id)));
+  const code = failures.length === 0 ? EXIT.ok : failures.some(blocks) ? EXIT.red : EXIT.infra;
   if (options.json) deps.write(`${JSON.stringify(failures, null, 2)}\n`);
   else for (const f of failures) deps.write(show(f));
-  const summary = `bin/ci-failures: ${where}: ${tally(failures)}`;
+  const summary = (): string => `bin/ci-failures: ${where}: ${tally(failures)}`;
   if (!options.rerunInfra || failures.length === 0) {
-    if (!options.json) deps.write(`${summary}\n`);
+    say(`${summary()}\n`);
     return code;
   }
-  if (blocking.length > 0) {
-    deps.write(
-      `${summary}; --rerun-infra refused: ${blocking.map((f) => `${f.name} is ${f.class}`).join(', ')}\n`,
-    );
+  const refuse = (why: string): number => {
+    say(`${summary()}; --rerun-infra refused: ${why}\n`);
     return EXIT.red;
-  }
-  // GitHub refuses a re-run while the run is going: wait for its end with gh's own watch, then
-  // read its jobs again (a job still running could have failed for real meanwhile).
-  for (const r of runs.filter((x) => failures.some((f) => f.run === x.id))) {
-    if (r.status !== 'completed') {
-      deps.write(`bin/ci-failures: waiting for run ${r.id} (${r.workflow}) to end\n`);
-      await deps.gh.watchRun(r.id, join(deps.dir, r.id, 'watch.log'));
-      const after = await failuresOf(deps, r, pr);
-      const now = after.filter((f) => f.class !== 'infra');
-      if (now.length > 0) {
-        for (const f of now) deps.write(show(f));
-        deps.write(
-          `bin/ci-failures: run ${r.id} ended with ${now.map((f) => `${f.name} ${f.class}`).join(', ')}: no re-run\n`,
-        );
-        return EXIT.red;
-      }
+  };
+  const blocking = (all: readonly Failure[]): string =>
+    all
+      .filter(blocks)
+      .map((f) => `${f.name} is ${f.readable ? f.class : 'unreadable'}`)
+      .join(', ');
+  if (failures.some(blocks)) return refuse(blocking(failures));
+  // GitHub refuses a re-run while its run is going, and a run still going can fail for real: wait
+  // for every run of the head to end (gh's own watch), then read every job again.
+  const going = runs.filter((r) => r.status !== 'completed');
+  if (going.length > 0) {
+    for (const r of going) {
+      say(`bin/ci-failures: waiting for run ${r.id} (${r.workflow}) to end\n`);
+      mkdirSync(join(deps.dir, r.id), { recursive: true });
+      await deps.gh.watchRun(r.id, join(deps.dir, r.id, `watch.${process.pid}.log`));
     }
-    await deps.gh.rerunFailed(r.id);
-    deps.write(`bin/ci-failures: re-running the failed jobs of run ${r.id} (${r.workflow})\n`);
+    failures = await gather();
+    if (failures.some(blocks)) {
+      if (!options.json) for (const f of failures.filter(blocks)) deps.write(show(f));
+      return refuse(`after the runs ended: ${blocking(failures)}`);
+    }
   }
-  deps.write(`${summary}; re-run started\n`);
+  for (const r of runs.filter((x) => failures.some((f) => f.run === x.id))) {
+    await deps.gh.rerunFailed(r.id);
+    say(`bin/ci-failures: re-running the failed jobs of run ${r.id} (${r.workflow})\n`);
+  }
+  say(`${summary()}; re-run started\n`);
   return EXIT.infra;
 }
 
@@ -242,6 +318,8 @@ if (import.meta.main) {
         root,
         legs,
         write: (t) => process.stdout.write(t),
+        note: (t) => process.stderr.write(t),
+        otherRepo: repo !== undefined,
       },
       {
         ...(pr === undefined ? {} : { pr }),

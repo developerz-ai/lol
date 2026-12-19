@@ -2,6 +2,7 @@
 // review threads, and the conversation comments and review summaries we have not answered yet.
 // Pure: bin/pr-threads reads GitHub and writes the files, this decides.
 
+import { join } from 'node:path';
 import { usage } from './exit';
 import type { RawItem } from './gh';
 
@@ -159,3 +160,13 @@ export function splitEntries(
   }
   return out;
 }
+
+/**
+ * A round's directory under the repo root, one per repo and PR: tmp/lol/pr-threads/<owner>-<name>/<pr>.
+ * bin/pr-threads --split writes it, bin/pr-wait prints it.
+ */
+export const roundDir = (repo: string, pr: number): string =>
+  join('tmp/lol/pr-threads', repo.replace('/', '-'), String(pr));
+
+/** The file that marks a directory as a round bin/pr-threads made, so it may clear it. */
+export const ROUND_MARK = '.pr-threads-round';

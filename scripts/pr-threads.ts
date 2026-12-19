@@ -2,18 +2,21 @@
 // owner into one file per agent. The read side of the round bin/pr-reply posts. A bootstrap helper
 // until lol's own forge tools (pr_threads, pr_reply) replace it.
 
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { flagBool, flagRepo, flagString, onlyFlags, parseArgs } from './lib/args';
 import { run } from './lib/exec';
 import { EXIT, main, red, refuse, usage } from './lib/exit';
 import { Gh } from './lib/gh';
+import { printable } from './lib/terminal';
 import {
   CONVERSATION,
   type Entry,
   openEntries,
   parseRules,
+  ROUND_MARK,
   type Rule,
+  roundDir,
   splitEntries,
   UNASSIGNED,
 } from './lib/threads';
@@ -28,14 +31,16 @@ that we have not written after (a comment of ours after a comment; any comment, 
 reply of ours after a review). A thread whose newest comment is ours ends in "(answered)".
 Severity is a finding's bold header ("**critical · bug**", "**major · …**", minor, nit); a 🚫
 without one is critical; else "-". Every page of threads, comments and reviews is read (100 a
-GraphQL request).
+GraphQL request); a resolved thread's body is not, unless --all.
   --json               print [{kind, thread, path, line, severity, title, body, author, is_bot,
                        last_is_ours}] instead (body: the first comment, <!-- --> stripped)
   --split <rules.json> [{"owner": "net", "paths": ["src/lol/net/**", "tests/net_*"]}, ...]:
                        each thread goes to the first rule with a matching glob; writes
                        <out>/<owner>.json for every owner (an empty [] too), <out>/unassigned.json
                        and <out>/conversation.json (the comments and reviews), same shape as --json
-  --out <dir>          default tmp/lol/pr-threads/<pr>/ (answers go beside, in <out>/replies/)
+  --out <dir>          default tmp/lol/pr-threads/<owner>-<name>/<pr>/ (answers go in
+                       <out>/replies/). Each --split starts the round afresh: it clears a dir it
+                       made before (plans and replies), and refuses another non-empty one
   --all                resolved threads and answered comments and reviews too
   --allow-unassigned   a thread no rule matches is not an error
   --repo <owner/name>  the PR's repo (default: lol's own; the bin/ wrapper runs from lol's root)
@@ -49,10 +54,28 @@ failed · 64 bad usage · 75 gh or bun is missing`;
 const where = (e: Entry): string =>
   e.kind === 'thread' ? `${e.path}:${e.line ?? '?'}` : `[${e.kind}] @${e.author}`;
 
+/** One line: what a reviewer wrote never reaches the terminal raw (printable() drops controls). */
 const lineOf = (e: Entry): string => {
   const text = e.title.length > 140 ? `${e.title.slice(0, 139)}…` : e.title;
-  return `${e.thread} ${where(e)} ${e.severity} ${text}${e.kind === 'thread' && e.last_is_ours ? ' (answered)' : ''}\n`;
+  return `${printable(`${e.thread} ${where(e)} ${e.severity} ${text}`)}${e.kind === 'thread' && e.last_is_ours ? ' (answered)' : ''}\n`;
 };
+
+/**
+ * Makes `dir` this round's, empty: a directory bin/pr-threads made before (it holds ROUND_MARK)
+ * is cleared, plans and replies of the last round with it; any other non-empty one is refused.
+ */
+export function claimRound(dir: string): void {
+  if (existsSync(dir)) {
+    const entries = readdirSync(dir);
+    if (entries.length > 0 && !entries.includes(ROUND_MARK))
+      throw usage(
+        `bin/pr-threads: ${dir} is not a round directory (no ${ROUND_MARK}): pick another --out`,
+      );
+    rmSync(dir, { recursive: true, force: true });
+  }
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, ROUND_MARK), '');
+}
 
 /** "3 critical, 5 major, 2 -": the severities present, worst first. */
 export function severityCounts(entries: readonly Entry[]): string {
@@ -68,7 +91,9 @@ export interface Options {
   readonly json: boolean;
   readonly all: boolean;
   readonly rules?: readonly Rule[];
-  readonly out: string;
+  /** --out; default <root>/tmp/lol/pr-threads/<owner>-<name>/<pr>. */
+  readonly out?: string;
+  readonly root: string;
   readonly allowUnassigned: boolean;
 }
 
@@ -79,7 +104,7 @@ export async function listThreads(
   write: (text: string) => void,
 ): Promise<number> {
   const me = await gh.viewer();
-  const entries = openEntries(await gh.reviewItems(pr), me, o.all);
+  const entries = openEntries(await gh.reviewItems(pr, o.all), me, o.all);
   const threads = entries.filter((e) => e.kind === 'thread');
   const others = entries.length - threads.length;
   const counts = severityCounts(threads);
@@ -92,10 +117,11 @@ export async function listThreads(
     }
     return EXIT.ok;
   }
-  mkdirSync(o.out, { recursive: true });
+  const out = o.out ?? join(o.root, roundDir(await gh.repoName(), pr));
+  claimRound(out);
   const split = splitEntries(entries, o.rules);
   for (const [owner, list] of split) {
-    writeFileSync(join(o.out, `${owner}.json`), `${JSON.stringify(list, null, 2)}\n`);
+    writeFileSync(join(out, `${owner}.json`), `${JSON.stringify(list, null, 2)}\n`);
     if (owner !== UNASSIGNED && owner !== CONVERSATION && list.length > 0)
       write(`${owner}: ${list.length} (${severityCounts(list)})\n`);
   }
@@ -104,7 +130,7 @@ export async function listThreads(
   const unassigned = split.get(UNASSIGNED) ?? [];
   for (const e of unassigned)
     write(`${o.allowUnassigned ? '' : 'error: '}unassigned: ${lineOf(e)}`);
-  write(`bin/pr-threads: ${tally}; ${unassigned.length} unassigned; files in ${o.out}\n`);
+  write(`bin/pr-threads: ${tally}; ${unassigned.length} unassigned; files in ${out}\n`);
   return unassigned.length > 0 && !o.allowUnassigned ? EXIT.red : EXIT.ok;
 }
 
@@ -125,6 +151,7 @@ if (import.meta.main) {
     if (Bun.which('gh') === null)
       throw refuse('bin/pr-threads: gh not found: install the GitHub CLI');
     const root = join(import.meta.dir, '..');
+    const out = flagString(args, 'out');
     let rules: Rule[] | undefined;
     if (rulesFile !== undefined) {
       const text = await Bun.file(rulesFile)
@@ -141,7 +168,8 @@ if (import.meta.main) {
         json: flagBool(args, 'json'),
         all: flagBool(args, 'all'),
         ...(rules === undefined ? {} : { rules }),
-        out: flagString(args, 'out') ?? join(root, 'tmp/lol/pr-threads', String(pr)),
+        ...(out === undefined ? {} : { out }),
+        root,
         allowUnassigned: flagBool(args, 'allow-unassigned'),
       },
       (t) => process.stdout.write(t),

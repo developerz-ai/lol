@@ -122,8 +122,12 @@ export interface RawItem {
 
 export interface RunInfo {
   readonly id: string;
-  /** The workflow's name (ci, release, …). */
+  /** The workflow's id: two workflow files may share a display name. */
+  readonly workflowId: string;
+  /** The workflow's name (ci, release, …), for display. */
   readonly workflow: string;
+  /** Its file, .github/workflows/ci.yml. */
+  readonly path: string;
   /** queued · in_progress · completed */
   readonly status: string;
   /** '' until it completes */
@@ -131,7 +135,7 @@ export interface RunInfo {
 }
 
 const RUN_JQ =
-  '{id: (.id | tostring), workflow: .name, status, conclusion: (.conclusion // "")} | @json';
+  '{id: (.id | tostring), workflowId: (.workflow_id | tostring), workflow: .name, path: (.path // ""), status, conclusion: (.conclusion // "")} | @json';
 
 export interface JobInfo {
   readonly id: string;
@@ -385,16 +389,23 @@ export class Gh {
    * One paginated query over a connection of the PR (reviewThreads, comments, reviews): gh pages
    * it by $endCursor, 100 nodes a request; the `--jq` output, a JSON line per node.
    */
+  /** owner/name of the repo every call goes to: --repo's, else the one gh finds from cwd. */
+  async repoName(): Promise<string> {
+    this.named ??=
+      this.repo ??
+      (await this.call(['repo', 'view', '--json', 'nameWithOwner', '-q', '.nameWithOwner'])).trim();
+    return this.named;
+  }
+
+  private named: string | undefined;
+
   private async prPages(
     pr: number,
     query: string,
     connection: string,
     jq: string,
   ): Promise<string> {
-    const repo =
-      this.repo ??
-      (await this.call(['repo', 'view', '--json', 'nameWithOwner', '-q', '.nameWithOwner'])).trim();
-    const [owner, name] = repo.split('/');
+    const [owner, name] = (await this.repoName()).split('/');
     return this.call([
       'api',
       'graphql',
@@ -462,9 +473,10 @@ export class Gh {
   /**
    * Everything a reviewer said on the PR, all pages: each review thread (its finding: the first
    * comment, and who wrote the newest), each conversation comment and each review with a body.
-   * A page repeating a node is read once.
+   * A page repeating a node is read once. Without `all`, a resolved thread is dropped by gh's jq
+   * on each page: its body is never read into memory.
    */
-  async reviewItems(pr: number): Promise<RawItem[]> {
+  async reviewItems(pr: number, all = true): Promise<RawItem[]> {
     const parse = async (
       kind: RawItem['kind'],
       query: string,
@@ -490,7 +502,7 @@ export class Gh {
         'thread',
         ITEM_THREADS_QUERY,
         'reviewThreads',
-        `{id, path, line, resolved: .isResolved, body: (.opening.nodes[0].body // ""), ${who('.opening.nodes[0]')}, lastAuthor: (.newest.nodes[0].author.login // ""), at: (.opening.nodes[0].createdAt // "")}`,
+        `select(${all} or (.isResolved | not)) | {id, path, line, resolved: .isResolved, body: (.opening.nodes[0].body // ""), ${who('.opening.nodes[0]')}, lastAuthor: (.newest.nodes[0].author.login // ""), at: (.opening.nodes[0].createdAt // "")}`,
       )),
       ...(await parse(
         'comment',
@@ -671,8 +683,8 @@ export class Gh {
     ]);
     const newest = new Map<string, RunInfo>();
     for (const r of jsonLines<RunInfo>(out)) {
-      const seen = newest.get(r.workflow);
-      if (seen === undefined || Number(r.id) > Number(seen.id)) newest.set(r.workflow, r);
+      const seen = newest.get(r.workflowId);
+      if (seen === undefined || Number(r.id) > Number(seen.id)) newest.set(r.workflowId, r);
     }
     return [...newest.values()];
   }

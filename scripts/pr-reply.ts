@@ -107,11 +107,13 @@ export async function replyPr(
     else expected.add(thread);
   }
   for (const item of items) {
-    // A thread resolved with this very reply on it is a re-run's, already done.
-    if (!expected.has(item.thread) && !(!open.has(item.thread) && onThread(before, item)))
-      problems.push(
-        `${item.thread}: not ${options.expect === undefined ? 'an open thread' : 'an expected thread'} of #${pr}`,
-      );
+    // A thread no longer open takes no new reply, planned or not; one resolved with this very
+    // reply on it is a re-run's, already done.
+    if (!open.has(item.thread)) {
+      if (!onThread(before, item))
+        problems.push(`${item.thread}: not an open thread of #${pr} (resolved since)`);
+    } else if (!expected.has(item.thread))
+      problems.push(`${item.thread}: not an expected thread of #${pr}`);
   }
   for (const t of threads) {
     if (expected.has(t.id) && open.has(t.id) && !seen.has(t.id))

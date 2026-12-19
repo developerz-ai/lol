@@ -33,18 +33,25 @@ describe('extractors', () => {
     expect(classify(failed, c).class).toBe('code');
   });
 
-  test('Catch2: the FAILED line, its assertion and the expansion', () => {
+  test('Catch2: the FAILED line, its assertion and the whole expansion, both operands', () => {
     const c = fixture('catch2.log');
-    expect(c.lines().slice(0, 9)).toEqual([
+    expect(c.lines()).toEqual([
       'tests/tools_mmap_test.cpp:428: FAILED:',
       '  CHECK( r.is_error )',
       '  false',
       'tests/tools_mmap_test.cpp:429: FAILED:',
       '  CHECK( r.content.find("cancelled") != std::string::npos )',
       '  18446744073709551615 (0xffffffffffffffff)',
+      '  !=',
+      '  18446744073709551615 (0xffffffffffffffff)',
       'tests/tools_mmap_test.cpp:430: FAILED:',
       '  CHECK( slurp(h.dir, "a.txt") == "alpha\\n" )',
       '  "overwritten',
+      '  "',
+      '  ==',
+      '  "alpha',
+      '  "',
+      'Process completed with exit code 1.',
     ]);
     expect(c.stage).toContain('bin/check: asan unit tests is red after 67s');
     expect(classify(failed, c).class).toBe('code');
@@ -87,7 +94,38 @@ describe('extractors', () => {
     for (let i = 0; i < 60; i += 1) c.push(`src/a.cpp:${i}:1: error: boom ${i}`);
     const lines = c.lines();
     expect(lines).toHaveLength(CAUSE_CAP);
-    expect(lines.at(-1)).toBe('… 21 more line(s) in the log');
+    expect(lines.at(-1)).toBe('… 21 more cause line(s) in the log');
+  });
+
+  test('memory stays bounded past the cap, and a failure past it still counts as code', () => {
+    const c = new Causes();
+    for (let i = 0; i < 50_000; i += 1) c.push(`##[error]annotation ${i}`);
+    expect(c.evidence).toBe(false);
+    c.push('tests/x_test.cpp:9: FAILED:');
+    expect(c.lines()).toHaveLength(CAUSE_CAP);
+    expect(c.evidence).toBe(true);
+    expect(classify({ conclusion: 'cancelled', steps: 20, failedSteps: 0 }, c).class).toBe('code');
+  });
+
+  test('a UBSan report without SUMMARY ends at the stage line, which is still read', () => {
+    const c = new Causes();
+    c.push('src/lol/net/sse.cpp:41:12: runtime error: signed integer overflow');
+    c.push('    #0 0x5 in lol::sse::parse src/lol/net/sse.cpp:41');
+    c.push('bin/check: asan unit tests is red after 9s · log tmp/x.log');
+    c.push('##[error]Process completed with exit code 1.');
+    expect(c.stage).toBe('bin/check: asan unit tests is red after 9s · log tmp/x.log');
+    expect(c.lines()).toEqual([
+      'src/lol/net/sse.cpp:41:12: runtime error: signed integer overflow',
+      '  #0 0x5 in lol::sse::parse src/lol/net/sse.cpp:41',
+      'Process completed with exit code 1.',
+    ]);
+  });
+
+  test('escape sequences (OSC too) and control characters never reach the terminal', () => {
+    const osc =
+      '\x1b]52;c;cHduZWQ=\x07\x1b]8;;https://example.invalid\x1b\\src/a.cpp:1:1: error: x\x1b[2K\x07\x9b2J';
+    expect(cleanLine(osc)).toBe('src/a.cpp:1:1: error: x\\x07');
+    expect(cleanLine('a\x00b\x7fc\x85d\te')).toBe('a\\x00b\\x7fc\\x85d\te');
   });
 });
 
@@ -127,6 +165,31 @@ describe('classify', () => {
     expect(classify({ conclusion: 'failure', steps: 0, failedSteps: 0 }, new Causes()).class).toBe(
       'infra',
     );
+  });
+
+  test('a 404 on a mistyped dependency is code; a transport error is infra', () => {
+    const c = new Causes();
+    c.push(
+      "fatal: unable to access 'https://github.com/acme/nope.git/': The requested URL returned error: 404",
+    );
+    c.push('##[error]Process completed with exit code 128.');
+    expect(classify(failed, c).class).toBe('code');
+    const t = new Causes();
+    t.push(
+      "fatal: unable to access 'https://github.com/acme/dep.git/': Failed to connect to github.com port 443",
+    );
+    expect(classify(failed, t).class).toBe('infra');
+  });
+
+  test('cancelled after a compile error or a failed assertion is code', () => {
+    for (const line of ['src/a.cpp:3:4: error: boom', 'tests/a_test.cpp:9: FAILED:']) {
+      const c = new Causes();
+      c.push(line);
+      c.push('##[error]The operation was canceled.');
+      expect(classify({ conclusion: 'cancelled', steps: 20, failedSteps: 0 }, c).class).toBe(
+        'code',
+      );
+    }
   });
 
   test('a network error inside a failing test is still code', () => {
