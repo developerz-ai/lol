@@ -7,6 +7,7 @@ import { flagBool, flagRepo, onlyFlags, parseArgs } from './lib/args';
 import { run } from './lib/exec';
 import { EXIT, main, usage } from './lib/exit';
 import { Gh } from './lib/gh';
+import { printable } from './lib/terminal';
 
 export const HELP = `Usage: bin/pr-resolve <pr> [--list] [--repo <owner/name>]
 
@@ -27,7 +28,8 @@ export async function resolvePr(
   write: (text: string) => void,
 ): Promise<number> {
   const open = (await gh.threads(pr)).filter((t) => !t.resolved);
-  const where = (t: { path: string; line: number | null }): string => `${t.path}:${t.line ?? '?'}`;
+  const where = (t: { path: string; line: number | null }): string =>
+    printable(`${t.path}:${t.line ?? '?'}`);
   if (list) {
     for (const t of open) write(`${t.id} ${where(t)} replies=${t.comments - 1}\n`);
     write(`bin/pr-resolve: ${open.length} unresolved thread(s) on #${pr}\n`);

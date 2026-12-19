@@ -162,11 +162,18 @@ export function splitEntries(
 }
 
 /**
- * A round's directory under the repo root, one per repo and PR: tmp/lol/pr-threads/<owner>-<name>/<pr>.
- * bin/pr-threads --split writes it, bin/pr-wait prints it.
+ * Where the rounds of one PR go: tmp/lol/pr-threads/<owner>/<name>/<pr>, owner and name as their
+ * own path parts (a joined name could be two repos'). Each --split makes a fresh <UTC stamp>/
+ * inside it, and nothing there is ever deleted by a script.
  */
-export const roundDir = (repo: string, pr: number): string =>
-  join('tmp/lol/pr-threads', repo.replace('/', '-'), String(pr));
+export const roundsDir = (repo: string, pr: number): string => {
+  const [owner = '', name = ''] = repo.split('/');
+  return join('tmp/lol/pr-threads', owner, name, String(pr));
+};
 
-/** The file that marks a directory as a round bin/pr-threads made, so it may clear it. */
-export const ROUND_MARK = '.pr-threads-round';
+/** 20261219T083106Z: a round's directory name, sortable, from the UTC time. */
+export const stamp = (at: Date): string =>
+  at
+    .toISOString()
+    .replace(/[-:]/g, '')
+    .replace(/\.\d+Z$/, 'Z');

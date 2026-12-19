@@ -1,8 +1,8 @@
 import { afterEach, expect, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { ciFailures, type Deps, pruneCache, reproFor } from './ci-failures';
+import { ciFailures, type Deps, reproFor } from './ci-failures';
 import { fakeRunner, line } from './lib/fake-runner';
 import { Gh } from './lib/gh';
 
@@ -15,6 +15,8 @@ interface Job {
   conclusion: string;
   steps?: number;
   failedSteps?: number;
+  /** The failed step's name: default "Run bin/check" for a failure, none otherwise. */
+  failedStep?: string;
   /** undefined: GitHub fails the log read (HTTP 502). */
   log?: string | undefined;
 }
@@ -39,6 +41,7 @@ const world = (jobs: Job[], status = 'completed', after?: Job[], repo?: string, 
           conclusion: j.conclusion,
           steps: j.steps ?? 20,
           failedSteps: j.failedSteps ?? (j.conclusion === 'failure' ? 1 : 0),
+          failedStep: j.failedStep ?? (j.conclusion === 'failure' ? `Run bin/check` : ''),
         }),
       )
       .join('\n');
@@ -60,15 +63,23 @@ const world = (jobs: Job[], status = 'completed', after?: Job[], repo?: string, 
     if (cmd.includes('actions/runs?head_sha='))
       return {
         stdout: [
-          { id: '40', workflowId: '1', workflow: 'ci', path: ci, status: 'completed' },
-          { id: '41', workflowId: '1', workflow: 'ci', path: ci, status: state.status },
-          { id: '39', workflowId: '3', workflow: 'pages', path: 'p.yml', status: 'completed' },
+          { id: '40', workflowId: '1', workflow: 'ci', path: ci, attempt: 1, status: 'completed' },
+          { id: '41', workflowId: '1', workflow: 'ci', path: ci, attempt: 1, status: state.status },
+          {
+            id: '39',
+            workflowId: '3',
+            workflow: 'pages',
+            path: 'p.yml',
+            attempt: 1,
+            status: 'completed',
+          },
           ...(state.other === undefined
             ? []
             : [
                 {
                   id: '42',
                   workflowId: '2',
+                  attempt: 1,
                   workflow: 'ci',
                   path: 'x.yml',
                   status: state.other.status,
@@ -83,9 +94,22 @@ const world = (jobs: Job[], status = 'completed', after?: Job[], repo?: string, 
         stdout: JSON.stringify({
           id: '41',
           workflowId: '1',
+          attempt: 1,
           workflow: 'ci',
           path: ci,
           status: state.status,
+          conclusion: '',
+        }),
+      };
+    if (cmd.startsWith('gh api repos/{owner}/{repo}/actions/runs/42 ') && state.other !== undefined)
+      return {
+        stdout: JSON.stringify({
+          id: '42',
+          workflowId: '2',
+          workflow: 'ci',
+          path: 'x.yml',
+          attempt: 1,
+          status: state.other.status,
           conclusion: '',
         }),
       };
@@ -163,6 +187,7 @@ const network: Job = {
   id: '102',
   name: 'bin/check (tidy-3)',
   conclusion: 'failure',
+  failedStep: 'Run bin/setup',
   log: fixture('setup-network.log'),
 };
 const cancelled: Job = {
@@ -189,9 +214,9 @@ test("a code failure: the newest run's jobs, stage, cause, class and repro; exit
   expect(text).toContain('bin/check (tsan) (ci) · code · repro: bin/ci tsan\n');
   expect(text).toContain('  bin/check: tsan tests is red after 110s');
   expect(text).toContain('  WARNING: ThreadSanitizer: data race (pid=7302)\n');
-  expect(text).toContain('  log: 41/101.log\n');
+  expect(text).toContain('  log: 41-1/101.log\n');
   expect(text).toContain(
-    "bin/check (tidy-3) (ci) · infra (fatal: unable to access 'https://github.com/microsoft/vcpkg/': SSL connection timeout) · repro: bin/ci tidy-3\n",
+    'bin/check (tidy-3) (ci) · infra (the setup step "Run bin/setup" failed) · repro: bin/ci tidy-3\n',
   );
   // The aggregate check only repeats the legs' verdict.
   expect(text).not.toContain('check (ci) ·');
@@ -199,7 +224,7 @@ test("a code failure: the newest run's jobs, stage, cause, class and repro; exit
     'bin/ci-failures: #7 at aaaaaaaaa: 2 failed job(s): 1 code, 0 setup, 1 infra\n',
   );
   // The log is clean on disk and downloaded once: a second look reads the file.
-  const saved = readFileSync(join(w.deps.dir, '41', '101.log'), 'utf8');
+  const saved = readFileSync(join(w.deps.dir, '41-1', '101.log'), 'utf8');
   expect(saved).not.toContain(String.fromCharCode(27));
   expect(saved).not.toMatch(/^\d{4}-\d\d-\d\dT/m);
   expect(await ciFailures(w.deps, { pr: 7 }, plain)).toBe(1);
@@ -223,7 +248,7 @@ test('--json: one object per failed job', async () => {
     name: 'bin/check (tidy-3)',
     class: 'infra',
     repro: 'bin/ci tidy-3',
-    log: '41/102.log',
+    log: '41-1/102.log',
   });
 });
 
@@ -266,7 +291,7 @@ test('--repo: the PR, the runs, the logs, the watch and the re-run are all that 
 test('a log GitHub fails to serve is "log unavailable": never evidence, never re-run', async () => {
   const w = world([{ ...network, log: undefined }]);
   expect(await ciFailures(w.deps, { pr: 7 }, { json: false, rerunInfra: true })).toBe(1);
-  expect(w.text()).toContain('bin/check (tidy-3) (ci) · code (log unavailable: gh api');
+  expect(w.text()).toContain('bin/check (tidy-3) (ci) · infra (log unavailable: gh api');
   expect(w.notes.join('') + w.text()).toContain(
     '--rerun-infra refused: bin/check (tidy-3) is unreadable',
   );
@@ -305,22 +330,6 @@ test('workflows are told apart by id, and a re-run waits for every run of the he
   expect(w.out.at(-1)).toContain('after the runs ended: bin/check (tsan) is code');
 });
 
-test('the log cache keeps the newest runs and the ones in use', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'ci-failures-cache-'));
-  dirs.push(dir);
-  for (let i = 0; i < 25; i += 1) {
-    mkdirSync(join(dir, String(100 + i)));
-    const t = new Date(Date.UTC(2026, 0, 1, 0, i));
-    utimesSync(join(dir, String(100 + i)), t, t);
-  }
-  pruneCache(dir, new Set(['100']), 20);
-  const left = readdirSync(dir).sort();
-  expect(left).toHaveLength(21);
-  expect(left).toContain('100');
-  expect(left).not.toContain('101');
-  expect(left).toContain('124');
-});
-
 test('two invocations reading the same job at once each publish a whole log, nothing left over', async () => {
   const w = world([tsan]);
   const [a, b] = await Promise.all([
@@ -328,8 +337,48 @@ test('two invocations reading the same job at once each publish a whole log, not
     ciFailures(w.deps, { pr: 7 }, plain),
   ]);
   expect([a, b]).toEqual([1, 1]);
-  expect(readdirSync(join(w.deps.dir, '41'))).toEqual(['101.log']);
-  expect(readFileSync(join(w.deps.dir, '41', '101.log'), 'utf8')).toContain(
+  expect(readdirSync(join(w.deps.dir, '41-1'))).toEqual(['101.log']);
+  expect(readFileSync(join(w.deps.dir, '41-1', '101.log'), 'utf8')).toContain(
     'bin/check: tsan tests is red after 110s',
   );
+});
+
+test('--json --rerun-infra: infra only, then a code failure ends the watch: the final JSON has it', async () => {
+  const w = world([cancelled], 'in_progress', [cancelled, tsan]);
+  expect(await ciFailures(w.deps, { pr: 7 }, { json: true, rerunInfra: true })).toBe(1);
+  const jobs = JSON.parse(w.text()) as { name: string; class: string }[];
+  expect(jobs.map((j) => [j.name, j.class])).toEqual([
+    ['bin/check (tidy-1)', 'infra'],
+    ['bin/check (tsan)', 'code'],
+  ]);
+  expect(w.notes.join('')).toContain('--rerun-infra refused: after the runs ended');
+  expect(w.state.reruns).toEqual([]);
+});
+
+test('two invocations on different runs at once each publish their own logs', async () => {
+  const w = world([tsan], 'completed', undefined, undefined, {
+    status: 'completed',
+    jobs: [{ ...network, id: '202' }],
+  });
+  const [a, b] = await Promise.all([
+    ciFailures(w.deps, { run: '41' }, plain),
+    ciFailures(w.deps, { run: '42' }, plain),
+  ]);
+  expect([a, b]).toEqual([1, 3]);
+  expect(readdirSync(join(w.deps.dir, '41-1'))).toEqual(['101.log']);
+  expect(readdirSync(join(w.deps.dir, '42-1'))).toEqual(['202.log']);
+});
+
+test('names from GitHub never reach the terminal with their control characters', async () => {
+  const w = world([{ ...tsan, name: 'bin/check (x\x1b]0;owned\x07\x1b[2J)' }]);
+  await ciFailures(w.deps, { pr: 7 }, plain);
+  expect(w.text()).toContain('bin/check (x) (ci) · code');
+  expect(w.text()).not.toContain('\x1b');
+});
+
+test("lol's aggregate stays when it is setup (exit 75): no re-run beside an infra leg", async () => {
+  const w = world([network, { ...aggregate, log: fixture('setup-missing.log') }]);
+  expect(await ciFailures(w.deps, { pr: 7 }, { json: false, rerunInfra: true })).toBe(1);
+  expect(w.text()).toContain('check (ci) · setup');
+  expect(w.state.reruns).toEqual([]);
 });

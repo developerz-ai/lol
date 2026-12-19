@@ -13,7 +13,14 @@ const fixture = (name: string): Causes => {
   return c;
 };
 
-const failed: JobFacts = { conclusion: 'failure', steps: 20, failedSteps: 1 };
+const failed: JobFacts = {
+  conclusion: 'failure',
+  steps: 20,
+  failedSteps: 1,
+  failedStep: 'Run bin/check --only asan',
+};
+const cancelled: JobFacts = { conclusion: 'cancelled', steps: 20, failedSteps: 0, failedStep: '' };
+const setupStep = (name: string): JobFacts => ({ ...failed, failedStep: name });
 
 test('a raw line loses its BOM, timestamp and colour', () => {
   expect(cleanLine('\uFEFF2026-12-18T22:40:17.6405521Z \x1b[36;1mbin/setup\x1b[0m\r')).toBe(
@@ -104,7 +111,7 @@ describe('extractors', () => {
     c.push('tests/x_test.cpp:9: FAILED:');
     expect(c.lines()).toHaveLength(CAUSE_CAP);
     expect(c.evidence).toBe(true);
-    expect(classify({ conclusion: 'cancelled', steps: 20, failedSteps: 0 }, c).class).toBe('code');
+    expect(classify(cancelled, c).class).toBe('code');
   });
 
   test('a UBSan report without SUMMARY ends at the stage line, which is still read', () => {
@@ -130,55 +137,57 @@ describe('extractors', () => {
 });
 
 describe('classify', () => {
-  test('bin/setup missing a tool, exit 75: setup', () => {
+  test('bin/setup missing a tool, exit 75: setup, with its evidence lines', () => {
     const c = fixture('setup-missing.log');
     expect(c.lines()).toEqual([
       'bin/setup: missing: clang-tidy-19 (sudo apt-get install -y clang-tidy-19)',
       'Process completed with exit code 75.',
     ]);
-    expect(classify(failed, c).class).toBe('setup');
+    expect(classify(setupStep('Run bin/setup'), c).class).toBe('setup');
   });
 
-  test('a clone of vcpkg timing out: infra', () => {
+  test('a setup step failing (bin/setup cloning vcpkg times out): infra, from the step name', () => {
     const c = fixture('setup-network.log');
-    expect(classify(failed, c)).toEqual({
+    expect(classify(setupStep('Run bin/setup'), c)).toEqual({
       class: 'infra',
-      why: "fatal: unable to access 'https://github.com/microsoft/vcpkg/': SSL connection timeout",
+      why: 'the setup step "Run bin/setup" failed',
     });
+    for (const name of ['Restore vcpkg packages', 'Run actions/checkout@3d3c42e5', 'Install tools'])
+      expect(classify(setupStep(name), new Causes()).class).toBe('infra');
   });
 
-  test('vcpkg failing to read its baseline: infra', () => {
-    const c = new Causes();
-    c.push('error: failed to git show versions/baseline.json in the vcpkg repository');
-    c.push('##[error]Process completed with exit code 1.');
-    expect(classify(failed, c).class).toBe('infra');
+  test('the same network error in a build or test step is code', () => {
+    const c = fixture('setup-network.log');
+    expect(classify(failed, c).class).toBe('code');
   });
 
-  test('cancelled without a failing step: infra; the runner lost: infra', () => {
-    expect(
-      classify({ conclusion: 'cancelled', steps: 20, failedSteps: 0 }, fixture('cancelled.log')),
-    ).toEqual({ class: 'infra', why: 'cancelled without a failing step' });
-    expect(
-      classify({ conclusion: 'cancelled', steps: 20, failedSteps: 0 }, fixture('runner-lost.log'))
-        .why,
-    ).toContain('runner has received a shutdown signal');
-    expect(classify({ conclusion: 'failure', steps: 0, failedSteps: 0 }, new Causes()).class).toBe(
-      'infra',
-    );
-  });
-
-  test('a 404 on a mistyped dependency is code; a transport error is infra', () => {
+  test('a mistyped host in a build step is code', () => {
     const c = new Causes();
     c.push(
-      "fatal: unable to access 'https://github.com/acme/nope.git/': The requested URL returned error: 404",
+      "fatal: unable to access 'https://githb.com/acme/dep.git/': Could not resolve host: githb.com",
     );
-    c.push('##[error]Process completed with exit code 128.');
+    c.push('bin/check: asan configure is red after 3s · log tmp/x.log');
+    c.push('##[error]Process completed with exit code 1.');
     expect(classify(failed, c).class).toBe('code');
-    const t = new Causes();
-    t.push(
-      "fatal: unable to access 'https://github.com/acme/dep.git/': Failed to connect to github.com port 443",
-    );
-    expect(classify(failed, t).class).toBe('infra');
+  });
+
+  test('a recovered 503 in a passing step, then a build failure: code', () => {
+    const c = new Causes();
+    c.push('npm WARN retry: HTTP 503 Service Unavailable, retrying');
+    c.push('added 120 packages in 9s');
+    c.push('npm ERR! Missing script: "build"');
+    c.push('##[error]Process completed with exit code 1.');
+    expect(classify({ ...failed, failedStep: 'Run npm run build' }, c).class).toBe('code');
+  });
+
+  test('no failed step and no failure in the log (cancelled, the runner lost): infra', () => {
+    expect(classify(cancelled, fixture('cancelled.log')).class).toBe('infra');
+    expect(
+      classify({ ...cancelled, conclusion: 'failure' }, fixture('runner-lost.log')).class,
+    ).toBe('infra');
+    expect(
+      classify({ ...failed, steps: 0, failedSteps: 0, failedStep: '' }, new Causes()).class,
+    ).toBe('infra');
   });
 
   test('cancelled after a compile error or a failed assertion is code', () => {
@@ -186,19 +195,23 @@ describe('classify', () => {
       const c = new Causes();
       c.push(line);
       c.push('##[error]The operation was canceled.');
-      expect(classify({ conclusion: 'cancelled', steps: 20, failedSteps: 0 }, c).class).toBe(
-        'code',
-      );
+      expect(classify(cancelled, c).class).toBe('code');
     }
   });
 
-  test('a network error inside a failing test is still code', () => {
+  test('a failed setup step with a failure in the log is code', () => {
     const c = new Causes();
-    c.push('tests/net_test.cpp:10: FAILED:');
-    c.push('  CHECK( r.has_value() )');
-    c.push('with expansion:');
-    c.push('  false');
-    c.push('Could not resolve host: example.invalid');
-    expect(classify(failed, c).class).toBe('code');
+    c.push('src/a.cpp:3:4: error: boom');
+    expect(classify(setupStep('Save ccache'), c).class).toBe('code');
   });
+});
+
+test('a long diagnostic is read, keyed and shown by its start only', () => {
+  const c = new Causes();
+  const long = `src/a.cpp:1:1: error: ${'x'.repeat(1 << 20)}`;
+  c.push(long);
+  c.push(`${long}y`);
+  const lines = c.lines();
+  expect(lines).toHaveLength(1);
+  expect(lines[0]?.length).toBeLessThanOrEqual(240);
 });

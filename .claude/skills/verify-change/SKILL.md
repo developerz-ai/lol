@@ -43,7 +43,7 @@ Never write `until gh pr checks …; sleep` loops: dozens of agents doing it bur
 | pending | 2 | still running at the timeout: call it again |
 
 ## A review round: `bin/pr-threads`, `bin/pr-reply`
-One round of findings, however many threads, in four commands (`<out>` = `tmp/lol/pr-threads/<pr>`):
+One round of findings, however many threads, in four commands (`<out>` = the fresh `tmp/lol/pr-threads/<owner>/<name>/<pr>/<UTC stamp>/` the split prints, with the exact `bin/pr-reply` line; nothing there is deleted automatically):
 
 ```bash
 bin/pr-threads <pr> --split owners.json   # <out>/<owner>.json per agent, unassigned.json, conversation.json; red on an unassigned thread

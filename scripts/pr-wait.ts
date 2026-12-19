@@ -12,7 +12,6 @@ import { type Runner, run } from './lib/exec';
 import { EXIT, main, ScriptExit, shutdown, usage } from './lib/exit';
 import { actionsJob, type FailedJob, Gh, withRepo } from './lib/gh';
 import { exitFor, type PrFacts, prStatus, type Status } from './lib/pr-status';
-import { roundDir } from './lib/threads';
 
 export const HELP = `Usage: bin/pr-wait <pr> [--timeout <dur>] [--repo <owner/name>]
   dur: 90s, 30m, 1h or seconds (default 30m) · --repo: the PR's repo (default: lol's own; the
@@ -224,13 +223,9 @@ function summary(deps: Deps, f: PrFacts, status: Status, note?: string): void {
     `  unresolved threads: ${f.unresolvedThreads}${f.unresolvedThreads > 0 ? ` (bin/pr-threads ${on})` : ''}\n`,
   );
   if (status.verdict === 'threads') {
-    // The round in three commands: list and hand out, answer per owner, post all with coverage.
-    const dir = roundDir(
-      /github\.com\/([^/]+\/[^/]+)\/pull\//.exec(f.pr.url)?.[1] ?? '<owner>/<name>',
-      f.pr.number,
-    );
+    // The round starts with the split: it makes the round's directory and prints the rest.
     w(
-      `  next: bin/pr-threads ${on} --split <rules.json>, answer into ${dir}/replies/<owner>.json, bin/pr-reply ${on} --file ${dir}/replies --expect ${dir}\n`,
+      `  next: bin/pr-threads ${on} --split <rules.json> (it prints the round directory and the bin/pr-reply line that posts the answers)\n`,
     );
   }
   // Each failed job's cause, its class and its local repro: bin/ci-failures reads the logs.

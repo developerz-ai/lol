@@ -9,6 +9,7 @@ import { flagBool, flagRepo, flagString, onlyFlags, parseArgs } from './lib/args
 import { run } from './lib/exec';
 import { EXIT, main, red, ScriptExit, usage } from './lib/exit';
 import { Gh, type ReplyItem, sameBody } from './lib/gh';
+import { printable } from './lib/terminal';
 
 export const HELP = `Usage: bin/pr-reply <pr> --file <replies.json|dir> [<file|dir> ...] [--expect <threads.json|dir>]
                      [--no-resolve] [--repo <owner/name>]
@@ -120,7 +121,8 @@ export async function replyPr(
       problems.push(`${t.id} ${t.path}:${t.line ?? '?'}: open, no reply`);
   }
   if (problems.length > 0) {
-    for (const p of problems) write(`error: ${p}\n`);
+    // Ids, paths and GitHub's errors are others' text: never printed with their controls.
+    for (const p of problems) write(`error: ${printable(p)}\n`);
     write(`bin/pr-reply: nothing posted: ${problems.length} problem(s); fix the replies\n`);
     return EXIT.red;
   }
@@ -159,7 +161,7 @@ export async function replyPr(
         state = `${lead}, resolved`;
       } else state = `${lead}, not resolved: ${why}`;
     } else state = `error: not on the thread: ${r?.error ?? 'no result'}; a re-run posts it`;
-    write(`${item.thread}: ${state}\n`);
+    write(`${printable(`${item.thread}: ${state}`)}\n`);
   }
   const wanted = items.filter((item) => item.resolve).length;
   write(

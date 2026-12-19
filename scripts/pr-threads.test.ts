@@ -151,7 +151,6 @@ test('--split: a file per owner, unassigned reported and red', async () => {
   const o = options({ rules });
   expect(await listThreads(w.gh, 7, o, w.write)).toBe(1);
   expect(readdirSync(o.out ?? '').sort()).toEqual([
-    '.pr-threads-round',
     'conversation.json',
     'net.json',
     'unassigned.json',
@@ -165,7 +164,7 @@ test('--split: a file per owner, unassigned reported and red', async () => {
   expect(w.out.join('')).toContain(
     'error: unassigned: PRRT_1 docs/idea/x.md:1 major bug: finding 1',
   );
-  expect(w.out.at(-1)).toContain('1 unassigned; files in');
+  expect(w.out.at(-1)).toContain('1 unassigned; round in');
 });
 
 test('--allow-unassigned: the same files, exit 0', async () => {
@@ -193,33 +192,49 @@ test('--repo: every call reads that repo, never the checkout gh runs in', async 
   expect(graphql.every((c) => c.includes('owner=acme') && c.includes('name=app'))).toBe(true);
 });
 
-test('the default round dir is per repo and PR, and each --split starts it afresh', async () => {
+test('each --split makes a fresh round dir per owner, name and PR; earlier rounds stay', async () => {
   const w = world([thread(2)]);
   const root = mkdtempSync(join(tmpdir(), 'pr-threads-root-'));
   dirs.push(root);
-  const gh = new Gh(w.fake.run, '.', undefined, 'acme/app');
-  const o: Options = { json: false, all: false, root, rules, allowUnassigned: true };
-  expect(await listThreads(gh, 7, o, w.write)).toBe(0);
-  const dir = join(root, 'tmp/lol/pr-threads/acme-app/7');
-  // Last round's replies (an owner since renamed) must not reach this round's bin/pr-reply.
-  mkdirSync(join(dir, 'replies'));
-  writeFileSync(join(dir, 'replies', 'old-owner.json'), '[]');
-  writeFileSync(join(dir, 'old-owner.json'), '[]');
-  expect(await listThreads(gh, 7, o, w.write)).toBe(0);
-  expect(readdirSync(dir).sort()).toEqual([
-    '.pr-threads-round',
-    'conversation.json',
-    'net.json',
-    'unassigned.json',
+  const at = new Date(Date.UTC(2026, 11, 19, 8, 31, 6));
+  const o = (repo: string): Options => ({
+    json: false,
+    all: false,
+    root,
+    rules,
+    repo,
+    allowUnassigned: true,
+    now: () => at,
+  });
+  const gh = (repo: string) => new Gh(w.fake.run, '.', undefined, repo);
+  expect(await listThreads(gh('acme/app'), 7, o('acme/app'), w.write)).toBe(0);
+  const first = join(root, 'tmp/lol/pr-threads/acme/app/7/20261219T083106Z');
+  expect(w.out.join('')).toContain(
+    `next: answer into ${first}/replies/<owner>.json, then bin/pr-reply 7 --repo acme/app --file ${first}/replies --expect ${first}\n`,
+  );
+  // A draft answer of the first round survives the second split, made in the same second.
+  mkdirSync(join(first, 'replies'));
+  writeFileSync(join(first, 'replies', 'net.json'), '[]');
+  expect(await listThreads(gh('acme/app'), 7, o('acme/app'), w.write)).toBe(0);
+  expect(readdirSync(join(root, 'tmp/lol/pr-threads/acme/app/7')).sort()).toEqual([
+    '20261219T083106Z',
+    '20261219T083106Z-2',
   ]);
+  expect(readFileSync(join(first, 'replies', 'net.json'), 'utf8')).toBe('[]');
+  // Two repos whose joined names would collide keep apart.
+  await listThreads(gh('acme-tools/app'), 7, o('acme-tools/app'), w.write);
+  await listThreads(gh('acme/tools-app'), 7, o('acme/tools-app'), w.write);
+  expect(readdirSync(join(root, 'tmp/lol/pr-threads')).sort()).toEqual(['acme', 'acme-tools']);
+  expect(readdirSync(join(root, 'tmp/lol/pr-threads/acme')).sort()).toEqual(['app', 'tools-app']);
 });
 
-test('--out: a non-empty directory pr-threads did not make is refused, never cleared', async () => {
+test('--out: a non-empty directory is refused and left as it was', async () => {
   const w = world([thread(2)]);
   const o = options({ rules });
   writeFileSync(join(o.out ?? '', 'mine.txt'), 'keep');
-  await expect(listThreads(w.gh, 7, o, w.write)).rejects.toThrow('is not a round directory');
-  expect(readFileSync(join(o.out ?? '', 'mine.txt'), 'utf8')).toBe('keep');
+  writeFileSync(join(o.out ?? '', '.pr-threads-round'), '');
+  await expect(listThreads(w.gh, 7, o, w.write)).rejects.toThrow('is not empty');
+  expect(readdirSync(o.out ?? '').sort()).toEqual(['.pr-threads-round', 'mine.txt']);
 });
 
 test('a resolved thread is filtered in the query: its body is never read', async () => {

@@ -128,6 +128,8 @@ export interface RunInfo {
   readonly workflow: string;
   /** Its file, .github/workflows/ci.yml. */
   readonly path: string;
+  /** The run's attempt: a re-run keeps the id and counts up. */
+  readonly attempt: number;
   /** queued · in_progress · completed */
   readonly status: string;
   /** '' until it completes */
@@ -135,7 +137,7 @@ export interface RunInfo {
 }
 
 const RUN_JQ =
-  '{id: (.id | tostring), workflowId: (.workflow_id | tostring), workflow: .name, path: (.path // ""), status, conclusion: (.conclusion // "")} | @json';
+  '{id: (.id | tostring), workflowId: (.workflow_id | tostring), workflow: .name, path: (.path // ""), attempt: (.run_attempt // 1), status, conclusion: (.conclusion // "")} | @json';
 
 export interface JobInfo {
   readonly id: string;
@@ -145,6 +147,8 @@ export interface JobInfo {
   readonly conclusion: string;
   readonly steps: number;
   readonly failedSteps: number;
+  /** The first step that failed, by name ('' when none did). */
+  readonly failedStep: string;
 }
 
 /** `--jq '… | @json'` output: one JSON value a line. */
@@ -705,7 +709,7 @@ export class Gh {
         '--paginate',
         `repos/{owner}/{repo}/actions/runs/${run}/jobs?per_page=100`,
         '--jq',
-        '.jobs[] | {id: (.id | tostring), name, status, conclusion: (.conclusion // ""), steps: (.steps | length), failedSteps: ([.steps[] | select(.conclusion == "failure")] | length)} | @json',
+        '.jobs[] | {id: (.id | tostring), name, status, conclusion: (.conclusion // ""), steps: (.steps | length), failedSteps: ([.steps[] | select(.conclusion == "failure")] | length), failedStep: ([.steps[] | select(.conclusion == "failure") | .name][0] // "")} | @json',
       ]),
     );
   }

@@ -1,6 +1,7 @@
 // What broke in one CI job, from its log: the bin/check stage that went red, and the cause, deduped
 // and capped. Then whether a re-run can fix it (infra), a runner lacked a tool (setup), or the
-// change is wrong (code). Pure and line by line: bin/ci-failures streams the log through it.
+// change is wrong (code): decided from the job's step metadata, never from a log line that only
+// looks like a network error. Pure and line by line: bin/ci-failures streams the log through it.
 
 import { printable } from './terminal';
 
@@ -39,23 +40,11 @@ const EXIT_CODE = /Process completed with exit code (\d+)/;
 export type JobClass = 'code' | 'infra' | 'setup';
 
 /**
- * Lines that say the runner, the network or a package registry failed, not the change: a
- * transport error or a retryable status, never a bare URL (a 404 on a mistyped dependency is the
- * change's).
+ * A step that prepares the job rather than build or test the change: its failure is the runner's,
+ * the network's or a registry's (bin/setup's own exit 75 aside, which is setup).
  */
-export const INFRA = [
-  /failed to git show versions\/baseline\.json/i,
-  /unable to access '[^']*': (?:SSL|TLS|Could not resolve|Failed to connect|Connection|Operation timed out|.*\b(?:timed? ?out|reset)\b|The requested URL returned error: 5\d\d)/i,
-  /Could not resolve host/i,
-  /\b(?:SSL|TLS) (?:connection|handshake) time(?:d )?out/i,
-  /\bConnection (?:timed out|reset by peer)\b/i,
-  /\bETIMEDOUT\b|\bECONNRESET\b|\bEAI_AGAIN\b/,
-  /\bHTTP\/?\S* (?:502|503|504)\b|\b50[234] (?:Bad Gateway|Service Unavailable|Gateway Time-?out)\b/i,
-  /The runner has received a shutdown signal/i,
-  /lost communication with the server/i,
-  /The hosted runner .* lost/i,
-  /No space left on device/i,
-];
+export const SETUP_STEP =
+  /^(?:Set up job|Set up |Run actions\/(?:checkout|cache|setup-[\w-]+)@|Run oven-sh\/setup-bun@|Restore |Save |Cache |Install |Checkout|Run bin\/setup$)/i;
 
 /** Heads that prove the change failed: a compile, a test or a sanitizer. */
 const EVIDENCE = (head: string): boolean =>
@@ -63,6 +52,10 @@ const EVIDENCE = (head: string): boolean =>
 
 /** Heads remembered for dedupe once the cause is full: enough for the digest's repeats. */
 const SEEN_CAP = 1000;
+/** A diagnostic is told apart by its first characters: a key never holds a whole long line. */
+const KEY_CHARS = 300;
+/** A raw line is read up to this long: a megabyte-long line costs no more than this. */
+const LINE_CHARS = 4096;
 /** Lines one report keeps: a Catch2 expansion, a ctest list. */
 const GROUP_CAP = 12;
 
@@ -87,13 +80,12 @@ export class Causes {
   stage = '';
   exitCode: number | undefined;
   missing = false;
-  infra = '';
   /** A compile, test or sanitizer failure was seen, shown or not. */
   evidence = false;
 
   /** A new cause: undefined when it repeats one, or when the cause is full (then counted). */
   private open(head: string): Group | undefined {
-    const key = head.trim();
+    const key = head.trim().slice(0, KEY_CHARS);
     if (EVIDENCE(key)) this.evidence = true;
     if (this.seen.has(key)) return undefined;
     if (this.stored >= CAUSE_CAP) {
@@ -115,9 +107,8 @@ export class Causes {
   }
 
   push(raw: string): void {
-    const text = cleanLine(raw).replace(CHECKOUT, '').trim();
+    const text = cleanLine(raw.slice(0, LINE_CHARS)).replace(CHECKOUT, '').trim();
     if (this.followCatch(text) || this.followSanitizer(text) || this.followCtest(text)) return;
-    if (this.infra === '' && INFRA.some((re) => re.test(text))) this.infra = clip(text);
     if (STAGE.test(text)) this.stage = text;
     if (GH_ERROR.test(text)) {
       const message = text.replace(GH_ERROR, '');
@@ -228,20 +219,30 @@ export interface JobFacts {
   /** Steps the job recorded, and how many of them failed. */
   readonly steps: number;
   readonly failedSteps: number;
+  /** The first failed step's name ('' when none failed). */
+  readonly failedStep: string;
 }
 
 /**
- * code: the change is wrong · setup: a tool is missing on the runner (exit 75), a re-run will not
- * install it · infra: a re-run can pass: the job never ran, the runner was lost, a network or
- * registry fetch failed, or it was cancelled without a failing step; each only while no compile,
- * test or sanitizer failure is in the log.
+ * From the job's steps, then its log. setup: bin/setup or bin/check refused (exit 75), a re-run
+ * will not install the tool. infra, only while the log shows no compile, test or sanitizer
+ * failure: the job never ran, no step failed (cancelled, or the runner was lost), or the failed
+ * step prepares the job (checkout, cache, install, bin/setup). code: anything else, a build or
+ * test step's failure whatever its log says about the network.
  */
 export function classify(job: JobFacts, c: Causes): { class: JobClass; why: string } {
   if (job.steps === 0) return { class: 'infra', why: 'never ran (no step recorded)' };
   if (c.missing || c.exitCode === 75 || /refused to grade/.test(c.stage))
     return { class: 'setup', why: 'a tool or precondition is missing (exit 75)' };
-  if (!c.evidence && c.infra !== '') return { class: 'infra', why: c.infra };
-  if (!c.evidence && job.conclusion === 'cancelled' && job.failedSteps === 0)
-    return { class: 'infra', why: 'cancelled without a failing step' };
-  return { class: 'code', why: c.stage === '' ? 'a step failed' : c.stage };
+  if (!c.evidence && job.failedSteps === 0)
+    return {
+      class: 'infra',
+      why: `${job.conclusion} with no failed step (cancelled, or the runner was lost)`,
+    };
+  if (!c.evidence && SETUP_STEP.test(job.failedStep))
+    return { class: 'infra', why: `the setup step "${printable(job.failedStep)}" failed` };
+  return {
+    class: 'code',
+    why: c.stage === '' ? `the step "${printable(job.failedStep)}" failed` : c.stage,
+  };
 }

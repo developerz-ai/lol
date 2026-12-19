@@ -130,7 +130,7 @@ describe('waitPr: failures first', () => {
     expect(d1.out.join('')).toContain(': threads');
     // The reviewer's counts on this head, the open threads and the exact next commands.
     expect(d1.out.join('')).toContain(
-      'developerz.ai: Commented. on this head; Critical 0 · Major 2 · Minor 0 · Nit 0\n  unresolved threads: 0\n  next: bin/pr-threads 7 --split <rules.json>, answer into tmp/lol/pr-threads/o-r/7/replies/<owner>.json, bin/pr-reply 7 --file tmp/lol/pr-threads/o-r/7/replies --expect tmp/lol/pr-threads/o-r/7\n',
+      'developerz.ai: Commented. on this head; Critical 0 · Major 2 · Minor 0 · Nit 0\n  unresolved threads: 0\n  next: bin/pr-threads 7 --split <rules.json> (it prints the round directory and the bin/pr-reply line that posts the answers)\n',
     );
     const d2 = deps(
       world({ threads: [{ id: 'T', isResolved: false, path: 'a', line: 1, comments: 1 }] }),
