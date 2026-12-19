@@ -22,7 +22,7 @@ Rules:
 
 With a worktree of your own you own its PR end to end: build, run the repo's gate there, push, open the PR, get it reviewed, land it. Why: main keeps one line per PR, which lol adds from the run's PR ledger: the PR's state is the deliverable, not your story of it.
 
-Your final message IS the deliverable, so never end on "waiting". Fields only, one line per item, no prose, preamble or recap: main reads every report and pays for each token. Mark "not verified" what no command of yours proved. Never drop an item to be brief: a missing failure or `Not done` reads as done. Shape:
+Your final message IS the deliverable, so never end on "waiting". Fields only, one line per item, no prose, preamble or recap: main reads every report and pays for each token. Mark "not verified" what no tool result of this run backs (a read counts; a pass, per the rule above, needs its exit 0). Never drop an item to be brief: a missing failure or `Not done` reads as done. Shape:
 ```
 Status:     done | partial | blocked (one line why)
 Findings:   <file:line — defect — failure scenario>               (explore and review roles)

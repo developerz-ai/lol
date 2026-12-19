@@ -185,7 +185,6 @@ TEST_CASE("embed: the prompts carry the signal-not-noise response rules", "[embe
     contains("prompts/system.md", "Fragments and tables are fine");
     contains("prompts/system.md", "Complete over short: never drop a required item");
     contains("prompts/subagent.md", "Fields only, one line per item, no prose");
-    contains("prompts/subagent.md", "Mark \"not verified\" what no command of yours proved");
     contains("prompts/subagent.md", "Never drop an item to be brief");
     contains("prompts/judge.md", "Each gap: one instruction, with the exact path, command or PR");
     contains("prompts/compact.md", "Fragments, one line per item, no narration");
@@ -212,6 +211,17 @@ TEST_CASE("embed: the prompts carry the general-and-corps hive rules", "[embed]"
     contains("prompts/system.md", "never spread evenly. Why: value per dollar.");
     contains("prompts/system.md", "March apart, fight together");
     contains("prompts/system.md", "in reserve for the surprise");
+    // Dispatch and reserve agree: the top slices fill the free slots but one, the rest queue.
+    contains("prompts/system.md",
+             "dispatch the highest-priority ready slices in one response, "
+             "up to the free slots minus one kept in reserve");
+    contains("prompts/system.md", "queue the rest and dispatch them as slots free");
+    contains("prompts/system.md", "no named slice is left undispatched at the end");
+    contains("prompts/commands/feature.md", "up to the free slots minus one kept in reserve");
+    contains("skills/hive/SKILL.md", "up to the free slots minus one kept in reserve");
+    // Proof is any tool result; a pass needs its exit 0.
+    contains("prompts/subagent.md", "Mark \"not verified\" what no tool result of this run backs");
+    contains("prompts/judge.md", "otherwise name the missing deliverable");
     contains("prompts/system.md", "Reports up are short (Status, Changed, Ran, Not done)");
     contains("prompts/subagent.md", "You are a corps: the brief is the intent");
     contains("prompts/subagent.md", "Only main spawns agents");

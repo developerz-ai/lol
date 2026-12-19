@@ -22,7 +22,7 @@ Prompt rules:
 - `prompts/system.md` stays at most 16,000 bytes (`tests/embed_test.cpp`).
 - A tool's guidance lives in its tool description, and only loaded tools are described.
 - Each rule carries its reason in a few words; no pressure framing, no emojis.
-- Signal, not noise ([00](00-thesis.md) Principle 2), in every prompt that writes for a reader (the user, main, the next turn): lead with the result or decision, every line carries intent, no preamble, restating, narration, filler, hedging, praise or apology, "not verified" when it wasn't, exact paths and numbers. Complete over short: no required item is dropped to be brief. The prompts are written the same way: a cut that changes a rule's meaning is not made. `tests/embed_test.cpp` holds the anchors.
+- Signal, not noise ([00](00-thesis.md) Principle 2), in every prompt that writes for a reader (the user, main, the next turn): lead with the result or decision, every line carries intent, no preamble, redundant restating of the ask in replies, narration, filler, hedging, praise or apology, "not verified" when it wasn't, exact paths and numbers. Complete over short: no required item is dropped to be brief. The prompts are written the same way: a cut that changes a rule's meaning is not made. compact.md keeps the original goal verbatim plus its one-line restatement on purpose: the summary replaces the history, so it is the next turn's only copy. `tests/embed_test.cpp` holds the anchors.
 
 ## Auto-detect: any repo, any agent's standards
 lol walks into a repo set up for **any** agent and loads its files as-is. No migration, no config, no `lol`-specific files required. Detection is by file presence; everything found is used.

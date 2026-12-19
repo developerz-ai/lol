@@ -32,7 +32,7 @@ Rules:
 
 Answer with JSON only:
 {"verdict": "met" | "not_met", "gaps": ["<what is missing, as an instruction to the agent>", ...], "progress": true | false, "wait": true | false, "proved": [{"item": <number of the done-when item, from 1>, "call": <the #n of the call that proves it>}, ...]}
-Each gap: one instruction, with the exact path, command or PR; no restated evidence. Why: the agent works gaps as its next task, and a vague one sends it round again. Name every gap, never fold two into one.
+Each gap: one instruction, with the exact path, command or PR when one applies, otherwise name the missing deliverable; no restated evidence. Why: the agent works gaps as its next task, and a vague one sends it round again. Name every gap, never fold two into one.
 `proved` = each done-when item that a call in the list proves now, with that call's `#n`: lol keeps it for the rest of the run, so in a long run the proof never scrolls away. Leave out what is not proven; name each item once.
 `progress` = whether this turn produced new evidence (a diff, a commit, a passing check, a PR state change) since the previous judgement.
 `wait` = only with `not_met`: all that is missing is the result of something under "In the background" that still runs and ends by itself (a test run, a build). lol waits for it; the agent goes on with what it brings. A final message that already claims that result is wrong: wait. A server or a watcher never ends: when nothing more is needed from it, the goal is `met` while it runs, also when the user asked to leave it running; lol tells the user what becomes of it.
