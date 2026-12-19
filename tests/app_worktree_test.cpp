@@ -2,12 +2,17 @@
 
 #include "support/app_fakes.hpp"
 #include "support/tools_fakes.hpp"
+#include <signal.h>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/thread_pool.hpp>
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <format>
 #include <fstream>
@@ -600,9 +605,11 @@ TEST_CASE("app: ignored files no build is known to make are copied out before th
     const auto r = p.prune();
     INFO(p.kept_why(r, wt));
     REQUIRE(listed(r, wt));
-    const auto saved = p.root / "tmp/lol/kept/pruned/notes";
     REQUIRE(r.backed_up.size() == 1);
-    CHECK(same(r.backed_up.front().second, saved));
+    const auto saved = r.backed_up.front().second;
+    CHECK(same(saved.parent_path(), p.root / "tmp/lol/kept/pruned"));
+    CHECK(saved.filename().string().starts_with("notes-"));
+    CHECK(fs::status(saved).permissions() == fs::perms::owner_all);
     CHECK(slurp(saved / "build/debug/Testing/notes.txt") == "testing notes\n");
     CHECK(slurp(saved / "build/debug/CMakeFiles/notes.txt") == "cmake notes\n");
     CHECK(slurp(saved / "tmp/plan.md") == "a plan\n");
@@ -623,16 +630,131 @@ TEST_CASE("app: a worktree whose backup is too big or fails stays where it is", 
     const auto blocked = p.worktree("blocked");
     p.land(blocked);
     write_file(blocked / "build/notes.txt", "the only copy\n");
-    write_file(p.root / "tmp/lol/kept/pruned/blocked", "a file where the backup dir would go");
+    write_file(p.root / "tmp/lol/kept/pruned", "a file where the backups would go");
 
     const auto r = p.prune();
     CHECK(r.quarantined.empty());
     CHECK(r.backed_up.empty());
     CHECK(p.kept_why(r, huge).contains("exceed the 64 MiB a prune backs up"));
-    CHECK(p.kept_why(r, blocked).starts_with("backing up ignored build/notes.txt: "));
+    CHECK(p.kept_why(r, blocked).starts_with("backing up into "));
     CHECK(fs::file_size(huge / "out/data.bin") == lol::app::kBackupCap + 1);
     CHECK(slurp(blocked / "build/notes.txt") == "the only copy\n");
-    CHECK_FALSE(fs::exists(p.root / "tmp/lol/kept/pruned/huge"));
+}
+
+TEST_CASE("app: each backup is a fresh snapshot that follows no link and spares the last",
+          "[app][worktree]") {
+    namespace fs = std::filesystem;
+    Pruning p;
+    const auto elsewhere = p.dir.path() / "elsewhere";
+    fs::create_directories(elsewhere);
+    const auto wt = p.worktree("notes");
+    p.land(wt);
+    write_file(wt / "build/notes.txt", "one\n");
+    fs::create_directory_symlink(elsewhere, wt / "build/cache");
+
+    const auto first = p.prune();
+    REQUIRE(first.quarantined.size() == 1);
+    REQUIRE(first.backed_up.size() == 1);
+    const auto trashed = first.quarantined.front();
+    const auto one = first.backed_up.front().second;
+    CHECK(slurp(one / "build/notes.txt") == "one\n");
+    // The link is written down, never made again.
+    CHECK(slurp(one / "SYMLINKS") == std::format("build/cache\t{}\n", elsewhere.string()));
+    CHECK_FALSE(fs::exists(fs::symlink_status(one / "build/cache")));
+
+    // In the trash, the same names change: the notes, and the link becomes a real directory.
+    write_file(trashed / "build/notes.txt", "two\n");
+    fs::remove(trashed / "build/cache");
+    write_file(trashed / "build/cache/notes.txt", "real\n");
+    PruneOptions later;
+    later.now = std::chrono::system_clock::now() + std::chrono::hours{24 * 8};
+    const auto second = p.prune(later);
+    INFO(p.kept_why(second, trashed));
+    REQUIRE(second.removed.size() == 1);
+    REQUIRE(second.backed_up.size() == 1);
+    const auto two = second.backed_up.front().second;
+    CHECK_FALSE(same(one, two));
+    CHECK(slurp(one / "build/notes.txt") == "one\n"); // the earlier snapshot is untouched
+    CHECK(slurp(two / "build/notes.txt") == "two\n");
+    CHECK(slurp(two / "build/cache/notes.txt") == "real\n");
+    CHECK(fs::is_empty(elsewhere)); // nothing went through the old link
+}
+
+namespace {
+
+// A child that holds `file` open on fd 3 until it is killed, as an editor holds what it saves.
+struct Holder {
+    pid_t pid = -1;
+
+    explicit Holder(const std::filesystem::path& file) {
+        std::string sh = "sh";
+        std::string c = "-c";
+        std::string script = "exec 3< \"$0\"; exec sleep 60";
+        std::string path = file.string();
+        std::array<char*, 5> argv{sh.data(), c.data(), script.data(), path.data(), nullptr};
+        if (::posix_spawnp(&pid, "sh", nullptr, nullptr, argv.data(), environ) != 0) {
+            pid = -1;
+        }
+    }
+
+    Holder(const Holder&) = delete;
+    Holder& operator=(const Holder&) = delete;
+    Holder(Holder&&) = delete;
+    Holder& operator=(Holder&&) = delete;
+
+    // Whether fd 3 is open in it yet: waited for, up to 10 s.
+    [[nodiscard]] bool holding() const {
+        const auto fd = std::filesystem::path{std::format("/proc/{}/fd/3", pid)};
+        const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+        std::error_code ec;
+        while (std::chrono::steady_clock::now() < give_up) {
+            if (std::filesystem::read_symlink(fd, ec).string().contains("notes.txt")) {
+                return true;
+            }
+            std::this_thread::yield();
+        }
+        return false;
+    }
+
+    void end() {
+        if (pid > 0) {
+            ::kill(pid, SIGKILL);
+            int status = 0;
+            ::waitpid(pid, &status, 0);
+            pid = -1;
+        }
+    }
+
+    ~Holder() { end(); }
+};
+
+} // namespace
+
+TEST_CASE("app: a worktree something holds open is not deleted from the trash",
+          "[app][worktree][concurrency]") {
+    namespace fs = std::filesystem;
+    Pruning p;
+    const auto wt = p.worktree("held");
+    p.land(wt);
+    write_file(wt / "build/notes.txt", "being edited\n");
+    const auto first = p.prune();
+    REQUIRE(first.quarantined.size() == 1);
+    const auto trashed = first.quarantined.front();
+
+    Holder editor(trashed / "build/notes.txt");
+    REQUIRE(editor.holding());
+    PruneOptions later;
+    later.now = std::chrono::system_clock::now() + std::chrono::hours{24 * 8};
+    const auto held = p.prune(later);
+    CHECK(held.removed.empty());
+    CHECK(p.kept_why(held, trashed).contains("/build/notes.txt open"));
+    CHECK(slurp(trashed / "build/notes.txt") == "being edited\n"); // back where it was
+    CHECK_FALSE(fs::exists(trashed.parent_path() / ("deleting-" + trashed.filename().string())));
+
+    editor.end();
+    const auto freed = p.prune(later);
+    CHECK(freed.removed.size() == 1);
+    CHECK_FALSE(fs::exists(trashed));
 }
 
 TEST_CASE("app: an .env a build tree's .ninja_log names is still never let go", "[app][worktree]") {

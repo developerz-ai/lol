@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/steady_timer.hpp>
@@ -17,6 +18,7 @@
 #include <array>
 #include <cctype>
 #include <cerrno>
+#include <chrono>
 #include <cstdlib>
 #include <format>
 #include <fstream>
@@ -939,9 +941,70 @@ struct PruneScope {
     const RunCommand& run;
 };
 
-// Copies each of the worktree's `files` to `<main checkout>/tmp/lol/kept/pruned/<name>/<rel>`
-// (files 0600, dirs 0700, links copied as links): where they went, or why the worktree stays. Over
-// kBackupCap, or on any failed copy, nothing may go.
+// One file's bytes from `from` (opened without following a link) into a new `name` in `dir`.
+std::error_code copy_into(const fs::path& from, int dir, const std::string& name) {
+    const tools::UniqueFd in(::open(from.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
+    if (in.get() < 0) {
+        return {errno, std::generic_category()};
+    }
+    // O_EXCL | O_NOFOLLOW: never into something already there, a link least of all.
+    const tools::UniqueFd out(
+        ::openat(dir, name.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600));
+    if (out.get() < 0) {
+        return {errno, std::generic_category()};
+    }
+    std::array<char, std::size_t{64} * 1024> buf{};
+    while (true) {
+        const auto got = ::read(in.get(), buf.data(), buf.size());
+        if (got < 0 && errno == EINTR) {
+            continue;
+        }
+        if (got < 0) {
+            return {errno, std::generic_category()};
+        }
+        if (got == 0) {
+            return {};
+        }
+        for (std::size_t done = 0; done < static_cast<std::size_t>(got);) {
+            const auto put =
+                ::write(out.get(), buf.data() + done, static_cast<std::size_t>(got) - done);
+            if (put < 0 && errno == EINTR) {
+                continue;
+            }
+            if (put < 0) {
+                return {errno, std::generic_category()};
+            }
+            done += static_cast<std::size_t>(put);
+        }
+    }
+}
+
+// The directory `rel` inside the snapshot open as `root`, made (0700) as needed: each step opened
+// with O_NOFOLLOW from the one before, so no link anywhere can lead it out.
+std::expected<tools::UniqueFd, std::error_code> open_dirs(int root, const fs::path& rel) {
+    tools::UniqueFd at(::fcntl(root, F_DUPFD_CLOEXEC, 0));
+    for (const auto& part : rel) {
+        if (at.get() < 0) {
+            break;
+        }
+        const auto name = part.string();
+        if (::mkdirat(at.get(), name.c_str(), 0700) != 0 && errno != EEXIST) {
+            return std::unexpected(std::error_code{errno, std::generic_category()});
+        }
+        at = tools::UniqueFd(
+            ::openat(at.get(), name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+    }
+    if (at.get() < 0) {
+        return std::unexpected(std::error_code{errno, std::generic_category()});
+    }
+    return at;
+}
+
+// Copies each of the worktree's `files` into a fresh snapshot,
+// `<main checkout>/tmp/lol/kept/pruned/<name>-<UTC stamp>-<random>/` (made 0700 by mkdtemp: never
+// one that was there before), files 0600 and dirs 0700 made inside it without following any link.
+// A link is not copied: `SYMLINKS` in the snapshot lists each one as `<rel>\t<target>`. Its path,
+// or why the worktree stays: over kBackupCap, or on any failed copy, nothing may go.
 std::expected<fs::path, std::string> back_up(const PruneScope& at,
                                              const fs::path& tree,
                                              std::string_view name,
@@ -965,45 +1028,39 @@ std::expected<fs::path, std::string> back_up(const PruneScope& at,
                                            files.front().generic_string(),
                                            kBackupCap >> 20U));
     }
-    auto dest = at.root / "tmp/lol/kept/pruned" / std::string{name}; // returned: moved
+    const auto parent = at.root / "tmp/lol/kept/pruned";
+    std::error_code made;
+    fs::create_directories(parent, made);
+    auto pattern = (parent / std::format("{}-{:%Y%m%dT%H%M%SZ}-XXXXXX",
+                                         name,
+                                         std::chrono::floor<std::chrono::seconds>(at.options.now)))
+                       .string();
+    if (made || ::mkdtemp(pattern.data()) == nullptr) {
+        const std::error_code ec = made ? made : std::error_code{errno, std::generic_category()};
+        return std::unexpected(
+            std::format("backing up into {}: {}", parent.string(), ec.message()));
+    }
+    fs::path dest{pattern};
+    const tools::UniqueFd snapshot(
+        ::open(dest.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
     const auto failed = [](const fs::path& f, const std::error_code& ec) {
         return std::unexpected(
             std::format("backing up ignored {}: {}", f.generic_string(), ec.message()));
     };
+    std::string links;
     for (const auto& f : files) {
+        if (snapshot.get() < 0) {
+            return failed(f, {errno, std::generic_category()});
+        }
         std::error_code ec;
-        // Each directory on the way private: a backup may hold what an `.env` would.
-        auto dir = at.root / "tmp/lol/kept/pruned";
-        fs::create_directories(dir, ec);
-        for (const auto& part : fs::path{name} / f.parent_path()) {
-            if (ec) {
-                break;
-            }
-            dir /= part;
-            fs::create_directory(dir, ec);
-            if (!ec) {
-                fs::permissions(dir, fs::perms::owner_all, fs::perm_options::replace, ec);
-            }
-        }
-        if (ec) {
-            return failed(f, ec);
-        }
         const auto from = tree / f;
-        const auto to = dest / f;
         const auto st = fs::symlink_status(from, ec);
         if (!ec && fs::is_symlink(st)) {
-            fs::remove(to, ec);
-            if (!ec) {
-                fs::copy_symlink(from, to, ec);
-            }
+            const auto target = fs::read_symlink(from, ec);
+            links += std::format("{}\t{}\n", f.generic_string(), target.string());
         } else if (!ec && fs::is_regular_file(st)) {
-            fs::copy_file(from, to, fs::copy_options::overwrite_existing, ec);
-            if (!ec) {
-                fs::permissions(to,
-                                fs::perms::owner_read | fs::perms::owner_write,
-                                fs::perm_options::replace,
-                                ec);
-            }
+            auto dir = open_dirs(snapshot.get(), f.parent_path());
+            ec = dir ? copy_into(from, dir->get(), f.filename().string()) : dir.error();
         } else if (!ec) {
             ec = std::make_error_code(std::errc::not_supported); // a fifo, a socket: not copied
         }
@@ -1011,7 +1068,49 @@ std::expected<fs::path, std::string> back_up(const PruneScope& at,
             return failed(f, ec);
         }
     }
+    if (!links.empty()) {
+        const tools::UniqueFd list(::openat(snapshot.get(),
+                                            "SYMLINKS",
+                                            O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+                                            0600));
+        if (list.get() < 0 ||
+            ::write(list.get(), links.data(), links.size()) != static_cast<ssize_t>(links.size())) {
+            return failed("SYMLINKS", {errno, std::generic_category()});
+        }
+    }
     return dest;
+}
+
+// What any process this user may see holds under `dir`, as an open fd or its working directory,
+// but `skip` (this process's own lock on it): the first such path, or nullopt.
+std::optional<std::string> open_inside(const fs::path& dir, int skip) {
+    const auto inside = [&dir](const fs::path& p) {
+        const auto rel = p.lexically_relative(dir);
+        return !rel.empty() && *rel.begin() != "..";
+    };
+    const auto self = std::to_string(::getpid());
+    std::error_code ec;
+    for (const auto& proc : fs::directory_iterator("/proc", ec)) {
+        const auto pid = proc.path().filename().string();
+        if (pid.empty() || !std::ranges::all_of(pid, [](char c) { return c >= '0' && c <= '9'; })) {
+            continue;
+        }
+        std::error_code link_ec;
+        if (auto cwd = fs::read_symlink(proc.path() / "cwd", link_ec); !link_ec && inside(cwd)) {
+            return std::format("process {} works in {}", pid, cwd.string());
+        }
+        std::error_code fd_ec;
+        for (const auto& fd : fs::directory_iterator(proc.path() / "fd", fd_ec)) {
+            if (pid == self && fd.path().filename() == std::to_string(skip)) {
+                continue;
+            }
+            std::error_code one_ec;
+            if (auto open = fs::read_symlink(fd.path(), one_ec); !one_ec && inside(open)) {
+                return std::format("process {} has {} open", pid, open.string());
+            }
+        }
+    }
+    return std::nullopt;
 }
 
 // Moves a worktree that is safe to lose into the trash: its new path, or why it stays. Its
@@ -1098,27 +1197,50 @@ remove_trashed(const PruneScope& at, const Listed& wt, std::optional<fs::path>& 
     if (how == "forge") {
         again.merged_heads.emplace(head);
     }
+    // Out of reach first: renamed in one step (git keeps its record), the old path no longer
+    // opens anything. What can still write there holds an fd or works inside it: looked for, and
+    // with none, nothing changes it after the check and the backup below.
+    const auto trashed = wt.path.filename().string();
+    Listed gone = wt;
+    gone.path = at.trash / std::format("deleting-{}", trashed);
+    if (auto moved =
+            git_ok(at.run, at.root, {"worktree", "move", wt.path.string(), gone.path.string()});
+        !moved) {
+        return std::unexpected(moved.error().message);
+    }
+    const auto put_back = [&](std::string why) -> std::expected<void, std::string> {
+        if (auto back =
+                git_ok(at.run, at.root, {"worktree", "move", gone.path.string(), wt.path.string()});
+            !back) {
+            why += std::format("; and it could not be moved back from {}: {}",
+                               gone.path.string(),
+                               back.error().message);
+        }
+        return std::unexpected(std::move(why));
+    };
+    if (auto busy = open_inside(gone.path, held->get())) {
+        return put_back(std::move(*busy));
+    }
     std::vector<fs::path> unproven;
-    auto why = keep_reason(at.root, wt, at.base, again, at.cwds, at.run, nullptr, unproven);
+    auto why = keep_reason(at.root, gone, at.base, again, at.cwds, at.run, nullptr, unproven);
     if (!why) {
-        return std::unexpected(why.error().message);
+        return put_back(why.error().message);
     }
     if (auto reason = std::move(*why)) {
-        return std::unexpected(std::move(*reason));
+        return put_back(std::move(*reason));
     }
     if (!unproven.empty()) { // backed up when it went to the trash; again, as it is now
-        const auto name = wt.path.filename().string();
-        auto saved =
-            back_up(at, wt.path, std::string_view{name}.substr(name.find('-') + 1), unproven);
+        auto saved = back_up(
+            at, gone.path, std::string_view{trashed}.substr(trashed.find('-') + 1), unproven);
         if (!saved) {
-            return std::unexpected(std::move(saved.error()));
+            return put_back(std::move(saved.error()));
         }
         backup = std::move(*saved);
     }
     // No --force: should anything have appeared since the check, git refuses and it stays.
-    if (auto removed = git_ok(at.run, at.root, {"worktree", "remove", wt.path.string()});
+    if (auto removed = git_ok(at.run, at.root, {"worktree", "remove", gone.path.string()});
         !removed) {
-        return std::unexpected(removed.error().message);
+        return put_back(removed.error().message);
     }
     // Its content is on the remote (merged): the branch would only resurrect it for a new
     // worktree of the same name.
