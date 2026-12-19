@@ -242,7 +242,7 @@ std::string_view help_text(std::string_view topic) {
   lol <subcommand> -h     help for init, models, update or bug
 
 Exit codes of -p: 0 done · 1 stopped · 2 config or provider · 3 budget ·
-  4 needs input: it stopped to ask; answer with lol -c -p "<answers>"
+  4 needs input: it stopped to ask; answer with lol -c -p '<answers>'
 
 In the REPL: /planx  /feature  /init  /resume  /model
 )";

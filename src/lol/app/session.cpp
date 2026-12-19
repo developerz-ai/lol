@@ -2232,7 +2232,7 @@ Outcome Session::run(Work work) {
         out.asked = asking.pending();
         out.report = std::format("Needs input: lol stopped to ask.\n{}{}",
                                  agent::questions_text(out.asked),
-                                 asker_ == nullptr ? "Answer and go on: lol -c -p \"<answers>\""
+                                 asker_ == nullptr ? "Answer and go on: lol -c -p '<answers>'"
                                                    : "Your next line answers them and goes on.");
     }
 
@@ -2267,13 +2267,30 @@ Outcome Session::run(Work work) {
                         .prs = facts_->ledger().entries(),
                         .begun = begun(),
                         .asked = needs_input};
-        auto open = work.wake ? unfinished() : std::nullopt;
-        if (!work.wake || (needs_input && !open)) {
-            // A woken run that stopped to ask waits for its answers like any other (017).
+        if (work.wake && needs_input) {
+            // A woken run that stopped to ask is what the next line answers (017). An older run
+            // it woke beside goes on inside it: its goal, items and record stand.
+            if (auto older = unfinished()) {
+                left.goal +=
+                    std::format("\nIt woke beside an unfinished run, whose goal still stands:\n{}",
+                                older->goal);
+                left.done_when.insert(
+                    left.done_when.end(), older->done_when.begin(), older->done_when.end());
+                left.gaps.insert(left.gaps.end(), older->gaps.begin(), older->gaps.end());
+                left.model = left.model.empty() ? older->model : left.model;
+                left.plan = older->plan;
+                left.judged = left.judged || older->judged;
+                left.user_work = older->user_work;
+                left.start_commit = older->start_commit;
+                left.begun = left.begun || older->begun;
+                left.decided.insert(
+                    left.decided.begin(), older->decided.begin(), older->decided.end());
+            }
             set_unfinished(std::move(left));
-        } else if (open && (out.paused || needs_input)) {
-            open->paused = true; // the Esc, or the questions, hold for the run that waits, too
-            open->asked = open->asked || needs_input; // the next line is their answers
+        } else if (!work.wake) {
+            set_unfinished(std::move(left));
+        } else if (auto open = unfinished(); open && out.paused) {
+            open->paused = true; // the Esc holds for the run that waits, too
             set_unfinished(std::move(open));
         }
     }

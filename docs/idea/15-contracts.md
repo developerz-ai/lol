@@ -170,7 +170,7 @@ The `main` model always gets a `set_models` tool, and its description says to ca
 {"t":"restart","agent":"main"}
 {"t":"compact","agent":"main","before":0,"after":0}   // tokens of the history before and after
 {"t":"notice","text":"…"}
-{"t":"ask","questions":[{"q":"…","options":["…"],"why":"…"}],"continue":"lol -c -p \"<answers>\""}   // exit 4 follows
+{"t":"ask","questions":[{"q":"…","options":["…"],"why":"…"}],"continue":"lol -c -p '<answers>'"}   // exit 4 follows
 {"t":"done","exit":0,"report":"…"}
 ```
 `ask`: the run stopped to ask (exit `4`, needs input); `continue` is the command that answers it.

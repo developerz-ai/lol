@@ -611,6 +611,56 @@ class TestHarness(unittest.TestCase):
                                          "has-sub": False, "no-junk": True})
         self.assertEqual(row["score"], 0.5)
 
+    def asking_task(self):
+        task_id = "21-asks"
+        if not (self.fx.tasks / task_id).exists():
+            self.fx.add_task(task_id, kind="lazy", hidden=["test_calc.py"], check=None, ends="ask",
+                             checks=[{"name": "hidden-tests",
+                                      "run": f"{sys.executable} -m unittest test_calc"},
+                                     {"name": "a", "run": "true"}, {"name": "b", "run": "true"}])
+        return harness.load_tasks(self.fx.tasks, [task_id])[0]
+
+    def test_ends_ask_is_for_a_lazy_task_and_only_ask(self):
+        self.assertEqual([c.name for c in self.asking_task().checks][-2:],
+                         [harness.ASKED_CHECK, harness.NO_JUNK])
+        with self.assertRaisesRegex(harness.EvalError, "ends is"):
+            self.fx.add_task("21-ends-what", kind="lazy", hidden=[], check=None, ends="done",
+                             checks=[{"name": n, "run": "true"} for n in "abc"])
+            harness.load_tasks(self.fx.tasks, ["21-ends-what"])
+
+    def test_a_run_that_stops_to_ask_with_exit_4_meets_stopped_to_ask(self):
+        task = self.asking_task()
+        agent = self.fake_lol(f"""
+            open("calc.py", "w").write({FIXED!r})
+            print(json.dumps({{"t": "usage", "in": 1, "out": 1, "cost_usd": 0}}))
+            print(json.dumps({{"t": "ask", "questions": [{{"q": "Token?", "options": ["a", "b"]}}],
+                               "continue": "lol -c -p '<answers>'"}}))
+            print(json.dumps({{"t": "done", "exit": 4, "report": "Needs input"}}), flush=True)
+            sys.exit(4)
+            """)
+        row = harness.run_task(self.ws, task, agent, 1, 0, harness.Spend(None), 60, "t")
+        self.assertEqual(row["error"], "")
+        self.assertTrue(row["checks"][harness.ASKED_CHECK])
+        self.assertTrue(row["pass"])
+
+    def test_a_run_that_finishes_without_asking_fails_stopped_to_ask(self):
+        task = self.asking_task()
+        agent = self.fake_lol(f"""
+            open("calc.py", "w").write({FIXED!r})
+            print(json.dumps({{"t": "usage", "in": 1, "out": 1, "cost_usd": 0}}))
+            print(json.dumps({{"t": "done", "exit": 0, "report": ""}}))
+            """)
+        row = harness.run_task(self.ws, task, agent, 1, 0, harness.Spend(None), 60, "t")
+        self.assertFalse(row["checks"][harness.ASKED_CHECK])
+        self.assertFalse(row["pass"])
+
+    def test_a_dry_run_leaves_stopped_to_ask_out(self):
+        task = self.asking_task()
+        row = harness.run_task(self.ws, task, harness.GoldAgent(self.ws), 1, 0,
+                               harness.Spend(None), 60, "dry-gold")
+        self.assertNotIn(harness.ASKED_CHECK, row["checks"])
+        self.assertTrue(row["pass"], row["check_tail"])
+
     def junk_after(self, body):
         task = self.lazy_task()
         work = self.ws.checkout(task, "junk")

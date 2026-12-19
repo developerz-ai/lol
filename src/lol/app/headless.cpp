@@ -314,7 +314,7 @@ int run_headless(const cli::Run& run, const std::filesystem::path& cwd) {
             for (const auto& q : outcome.asked) {
                 questions.push_back({.q = q.text, .options = q.options, .why = q.why});
             }
-            events.ask(questions, R"(lol -c -p "<answers>")");
+            events.ask(questions, "lol -c -p '<answers>'");
         }
         events.done(code(outcome.exit), outcome.report);
     } else {

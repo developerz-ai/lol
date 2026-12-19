@@ -163,7 +163,8 @@ TEST_CASE("unfinished run: its stored form comes back; broken text is an empty s
               .contains("The user answers the questions you stopped to ask:\npages"));
     CHECK(back.run.transform([](const auto& run) { return after_stop(run, "pages"); })
               .value_or("")
-              .starts_with("The user answers the questions you stopped to ask."));
+              .starts_with("The user answers the questions you stopped to ask. The goal "
+                           "stands:\ng \"q\"\nTheir answers:\npages"));
     // A record from before decision 017 is still in its start phase.
     const auto old = work_state_from(R"({"run":{"goal":"g"}})");
     CHECK_FALSE(old.run.transform([](const auto& run) { return run.begun; }).value_or(true));

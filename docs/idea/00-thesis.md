@@ -51,7 +51,7 @@ Not built, by choice for v1:
 
 Known gaps:
 - Auto staff ([04](04-commands.md)) is off unless `LOL_AUTO_STAFF=1`: in the one comparison so far it cost more and took longer than main alone.
-- A headless run that stops to ask (exit `4`) waits for `lol -c -p "<answers>"`: nothing notifies anyone, so a script has to act on the exit code ([10](10-ui.md) § Up-front picks).
+- A headless run that stops to ask (exit `4`) waits for `lol -c -p '<answers>'`: nothing notifies anyone, so a script has to act on the exit code ([10](10-ui.md) § Up-front picks).
 - `--max-cost` can't count a reply that comes without token usage or one that you stop with Esc, and refuses to run on a model without a price. A provider that starts publishing prices is noticed when its cached model list is refreshed: lists are asked again once they are 6 h old, in the background. If the cost of any reply is unknown, the total stays blank.
 - A provider that answers one certain request with a 5xx every time looks like one that is down, so the run waits; the line that says it waits names the status (on screen, on stderr, in the `wait` event).
 - A provider that is down makes a run wait without end, `lol -p` too (it says so on stderr and with a `wait` event in `--json`): wrap it in `timeout` when a script needs a bound. A provider that has not answered once in this process (a new run, no cached model list) is not waited for: after the quick tries the run ends with an error that names the host ([15 § 2](15-contracts.md)).

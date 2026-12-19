@@ -253,7 +253,7 @@ TEST_CASE("e2e: lol -p stops to ask with exit 4, and -c -p goes on with the answ
                             "   options: no, use the router (recommended) · yes\n"
                             "   why: workers cost a third\n"
                             "2. Page style?\n"));
-    CHECK(ran->out.contains(R"(Answer and go on: lol -c -p "<answers>")"));
+    CHECK(ran->out.contains("Answer and go on: lol -c -p '<answers>'"));
     CHECK(model.judge_calls() == 0); // never judged: the answers come first
     CHECK(world.asked_with("Pay for a plan?: no, use the router") == 0); // nothing was guessed
 
@@ -278,21 +278,39 @@ TEST_CASE("e2e: lol -p stops to ask with exit 4, and -c -p goes on with the answ
     }
 }
 
-TEST_CASE("e2e: a run woken by background news stops to ask; the next line answers it", "[e2e]") {
+namespace {
+
+// A typed run starts a background agent and ends (`open`: cut by a provider error, so it stays
+// unfinished; else met); the agent's news wakes main, which asks with nobody at the screen. The
+// next line typed at the REPL answers that woken run: the request it sends holds its questions,
+// its goal and, with an older run open, that run's goal too (decision 017).
+void woken_run_asks(bool open) {
     ScriptedModel model{kModel};
-    model.main({{Call{"t0",
-                      "task",
-                      R"({"role":"worker","prompt":"AGENT-A","why":"test","background":true})"}},
-                {Call{"t1", "ask", kTwo}}, // on A's news, with nobody at the screen
-                {Say{report("BUILT")}}});
-    model.refuses_once(1, "no such thing"); // the typed run ends; its agent works on
-    const Gate gate{"", "agent"};
-    model.agent("AGENT-A", {{Call{"a0", "bash", gate.bash()}}, {Say{"A-REPORT"}}});
+    const Gate gate{"", "news"};
+    if (open) {
+        // A background agent holds its run; a cut request ends that run unfinished instead.
+        model.main(
+            {{Call{"t0",
+                   "task",
+                   R"({"role":"worker","prompt":"AGENT-A","why":"test","background":true})"}},
+             {Call{"t1", "ask", kTwo}}, // on A's news, with nobody at the screen
+             {Say{report("BUILT")}}});
+        model.refuses_once(1, "no such thing");
+        model.agent("AGENT-A", {{Call{"a0", "bash", gate.bash()}}, {Say{"A-REPORT"}}});
+    } else {
+        // A background command does not hold a judged run: it is met and over, the command not.
+        auto in_background = gate.bash();
+        in_background.insert(in_background.size() - 1, R"(,"background":true)");
+        model.main({{Call{"t0", "bash", in_background}},
+                    {Say{report("STARTED")}},
+                    {Call{"t2", "ask", kTwo}}, // on the command's end
+                    {Say{report("BUILT")}}});
+    }
     model.judge({ScriptedModel::met()});
     Repl repl{model};
-    const Gate here{repl.root(), "agent"};
+    const Gate here{repl.root(), "news"};
     repl.start({"a bigger goal"});
-    REQUIRE(repl.shows("no such thing"));
+    REQUIRE(repl.shows(open ? "no such thing" : "STARTED"));
     REQUIRE(repl.reaches(here));
     here.open();
     REQUIRE(repl.shows("Needs input: lol stopped to ask."));
@@ -304,14 +322,30 @@ TEST_CASE("e2e: a run woken by background news stops to ask; the next line answe
     const auto resumed = std::ranges::find_if(
         bodies, [](const std::string& body) { return body.contains("yes, and bold"); });
     REQUIRE(resumed != bodies.end());
-    for (const std::string_view held : {R"("q":"Pay for a plan?")",
-                                        R"("options":["no, use the router","yes"])",
-                                        R"("q":"Page style?")",
-                                        "The user answers the questions you stopped to ask"}) {
-        INFO(held);
-        CHECK(resumed->contains(held));
+    std::vector<std::string_view> held{R"("q":"Pay for a plan?")",
+                                       R"("options":["no, use the router","yes"])",
+                                       R"("q":"Page style?")",
+                                       "The user answers the questions you stopped to ask",
+                                       "Act on what arrived from the background work"};
+    if (open) {
+        held.emplace_back("whose goal still stands:\\na bigger goal");
+    }
+    for (const auto text : held) {
+        INFO(text);
+        CHECK(resumed->contains(text));
     }
     CHECK(repl.quit());
+}
+
+} // namespace
+
+TEST_CASE("e2e: a woken run stops to ask; the next line answers it, no other run open", "[e2e]") {
+    woken_run_asks(false);
+}
+
+TEST_CASE("e2e: a woken run stops to ask beside an unfinished run; the next line answers it",
+          "[e2e]") {
+    woken_run_asks(true);
 }
 
 TEST_CASE("e2e: lol -p --json sends the questions as an ask event before done", "[e2e]") {
@@ -329,7 +363,7 @@ TEST_CASE("e2e: lol -p --json sends the questions as an ask event before done", 
     REQUIRE(events.size() >= 2);
     const auto& ask = events[events.size() - 2];
     CHECK(ask.at("t").as_string() == "ask");
-    CHECK(ask.at("continue").as_string() == R"(lol -c -p "<answers>")");
+    CHECK(ask.at("continue").as_string() == "lol -c -p '<answers>'");
     REQUIRE(ask.at("questions").as_array().size() == 2);
     CHECK(ask.at("questions").as_array()[0].at("q").as_string() == "Pay for a plan?");
     CHECK(ask.at("questions").as_array()[0].at("why").as_string() == "workers cost a third");

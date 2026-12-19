@@ -280,8 +280,9 @@ WorkState work_state_from(std::string_view text) {
 
 std::string after_stop(const Unfinished& run, std::string_view line) {
     if (run.asked) {
-        return std::format("The user answers the questions you stopped to ask. The goal stands; "
-                           "continue:\n{}",
+        return std::format("The user answers the questions you stopped to ask. The goal stands:\n"
+                           "{}\nTheir answers:\n{}",
+                           run.goal,
                            line);
     }
     return std::format("{} The goal stands; take this into account and continue:\n{}",

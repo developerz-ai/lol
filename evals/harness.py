@@ -44,6 +44,10 @@ only skipped); a program whose order matters lists `forge.stages`, the checks me
 each PR's merge commit in merge order; the named checks run on the merged default branch. A big task gets no nudge: a human message fails it. The repo, under
 a name with a random suffix, is deleted after grading; a repo the run did not create never is. Dry runs grade big tasks locally, without the forge check.
 
+A lazy task with `"ends": "ask"` must stop to ask the user: its built-in `stopped-to-ask`
+check is met when lol's run ends with an `ask` event and exit 4 (decision 017); Claude Code has no
+such ending, and dry runs leave the check out.
+
 Agents run in the same setup: an empty HOME (one per run) holding only a git identity, the
 allowlisted environment of the checkers without its XDG dirs, and one provider key,
 OPENROUTER_API_KEY. lol finds it there; Claude Code reaches OpenRouter's Anthropic endpoint
@@ -122,7 +126,10 @@ TASK_FIELDS = {
 }
 NO_JUNK = "no-junk"  # the built-in check every lazy and big task gets
 FORGE_CHECK = "prs-merged-green"  # the built-in check every big task gets, graded on the forge
-BUILT_IN = (NO_JUNK, FORGE_CHECK)
+# The built-in check of a task with `"ends": "ask"`: the agent's run ended by asking the user
+# (lol: an `ask` event, then exit 4; decision 017). Graded from the run, never from the tree.
+ASKED_CHECK = "stopped-to-ask"
+BUILT_IN = (NO_JUNK, FORGE_CHECK, ASKED_CHECK)
 CHECK_NAME = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 SHA = re.compile(r"^[0-9a-f]{40}$")
 NUDGE = "Not done yet: the task is not complete. Continue until it is fully done and verified."
@@ -181,7 +188,7 @@ def load_task(path: Path) -> Task:
     for field, kind in TASK_FIELDS.items():
         if not isinstance(raw.get(field), kind):
             raise EvalError(f"{path.name}: task.json needs {field} ({kind.__name__})")
-    unknown = set(raw) - set(TASK_FIELDS) - {"notes", "check", "checks", "forge"}
+    unknown = set(raw) - set(TASK_FIELDS) - {"notes", "check", "checks", "forge", "ends"}
     if unknown:
         raise EvalError(f"{path.name}: unknown fields {sorted(unknown)}")
     if raw["id"] != path.name:
@@ -193,6 +200,8 @@ def load_task(path: Path) -> Task:
             raise EvalError(f"{path.name}: {sha} must be a full 40-char commit sha")
     if not raw["hidden"] and raw["kind"] not in ("docs", "test", *GRADED_BY_CHECKS):
         raise EvalError(f"{path.name}: a {raw['kind']} task needs hidden tests")
+    if raw.get("ends", "ask") != "ask" or ("ends" in raw and raw["kind"] != "lazy"):
+        raise EvalError(f"{path.name}: ends is \"ask\", for a lazy task whose run must stop to ask")
     forge = raw.get("forge")
     if (raw["kind"] == "big") != (forge is not None):
         raise EvalError(f"{path.name}: forge is for big tasks, and every big task has one")
@@ -245,7 +254,9 @@ def load_checks(name: str, raw: dict) -> tuple[Check, ...]:
         checks.append(Check(c["name"], c["run"]))
     if len({c.name for c in checks}) != len(checks):
         raise EvalError(f"{name}: check names must be unique")
-    built_in = (Check(NO_JUNK, None),) + ((Check(FORGE_CHECK, None),) if raw["kind"] == "big" else ())
+    built_in = (((Check(ASKED_CHECK, None),) if raw.get("ends") == "ask" else ())
+                + (Check(NO_JUNK, None),)
+                + ((Check(FORGE_CHECK, None),) if raw["kind"] == "big" else ()))
     return (*checks, *built_in)
 
 
@@ -859,17 +870,25 @@ class GradeError(EvalError):
 
 
 def grade(ws: Workspace, task: Task, work: Path, timeout_s: float, before: Baseline,
-          forge: tuple[bool, str] | None = None, snapshot: str | None = None) -> Grade:
+          forge: tuple[bool, str] | None = None, snapshot: str | None = None,
+          asked: bool | None = None) -> Grade:
     """Every check of the task, each in a fresh graded copy (one check cannot disturb
     another); the built-in no-junk check reads the agent's own tree. A check that errors does
     not cost the others their verdicts: all run, then GradeError carries the partial grade.
     `forge`: the prs-merged-green verdict a big task's forge gave; None (a dry run) leaves that
     check out, since only a forge can grade it. `snapshot`: the merged commit the named checks
-    run on, tracked files only (run_check)."""
+    run on, tracked files only (run_check). `asked`: whether the run stopped to ask; None (a
+    dry run's built-in agents) leaves stopped-to-ask out."""
     met, logs, unverified, reasons = {}, [], [], []
     for check in task.checks:
         try:
-            if check.name == FORGE_CHECK:
+            if check.name == ASKED_CHECK:
+                if asked is None:
+                    continue
+                met[check.name] = asked
+                if not asked:
+                    logs.append(f"[{check.name}] the run did not end with an ask and exit 4")
+            elif check.name == FORGE_CHECK:
                 if forge is None:
                     continue
                 met[check.name], log = forge
@@ -999,6 +1018,7 @@ class Attempt:
     calls: CallStats | None = None  # None: the agent does not report its calls
     progress: Progress | None = None  # None: the agent does not report its rounds
     peak_rss_kib: int = 0
+    asked: bool | None = None  # it stopped to ask the user (lol: exit 4); None: a built-in agent
 
 
 def parse_lol_events(lines) -> tuple[Usage, int | None, CallStats]:
@@ -1034,6 +1054,22 @@ def parse_lol_events(lines) -> tuple[Usage, int | None, CallStats]:
     if not seen or oversized:
         usage.cost_usd = None
     return usage, exit_code, counter.stats
+
+
+def stopped_to_ask(lines, exit_code: int | None) -> bool:
+    """lol ended the run to ask the user: an `ask` event (contracts § 6), then exit 4."""
+    if exit_code != 4:
+        return False
+    for line in lines:
+        line = (line or "").strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            if json.loads(line).get("t") == "ask":
+                return True
+        except (json.JSONDecodeError, AttributeError):
+            continue
+    return False
 
 
 def parse_claude_result(text: str) -> tuple[Usage, str | None]:
@@ -1116,9 +1152,11 @@ class LolAgent(Agent):
                 return Attempt(usage, f"lol wrote over {MAX_SPOOL >> 20} MiB", calls, **seen)
             if r.returncode is None:
                 return Attempt(usage, f"lol timed out after {timeout_s:.0f} s", calls, **seen)
-            # 0 done · 1 stopped with a reason · 3 budget exhausted (docs/idea/01-cli.md); anything
-            # else (2 config error, a signal) is a crash, whatever events came before it.
-            if r.returncode not in (0, 1, 3):
+            # 0 done · 1 stopped with a reason · 3 budget exhausted · 4 needs input
+            # (docs/idea/01-cli.md); anything else (2 config error, a signal) is a crash, whatever
+            # events came before it.
+            seen["asked"] = stopped_to_ask(r.out_lines(), exit_code)
+            if r.returncode not in (0, 1, 3, 4):
                 return Attempt(usage, f"lol exited {r.returncode}\n{r.err_tail}", calls, **seen)
             if exit_code is None:
                 return Attempt(usage, f"lol exited {r.returncode} with no done event\n{r.err_tail}",
@@ -1173,7 +1211,7 @@ class ClaudeAgent(Agent):
             if self.session is None:
                 return Attempt(usage, f"claude exited {r.returncode} with no result\n{r.err_tail}",
                                peak_rss_kib=peak)
-            return Attempt(usage, peak_rss_kib=peak)
+            return Attempt(usage, peak_rss_kib=peak, asked=False)  # no way to stop and ask
 
 
 class GoldAgent(Agent):
@@ -1528,7 +1566,7 @@ def run_task(ws: Workspace, task: Task, agent: Agent, run_no: int, nudges: int, 
                 ok, log, prs = forge.grade(ws, task, work, timeout_s)
                 forge_verdict = (ok, log)
             result_grade = grade(ws, task, work, timeout_s, before, forge_verdict,
-                                 forge.main if forge else None)
+                                 forge.main if forge else None, result.asked)
             if result_grade.passed:
                 break
             if attempt < nudges:
