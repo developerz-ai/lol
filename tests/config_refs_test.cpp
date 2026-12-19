@@ -223,6 +223,20 @@ TEST_CASE("refs: a provider's bare name reaches its key from the env", "[config]
     const auto router = resolve("openai/gpt-6", env_only, "");
     REQUIRE(router.has_value());
     CHECK(router->ref() == "mar/openai/gpt-6");
+    // "from" words that rule the env provider out leave the fuzzy levels to answer.
+    const std::vector<CatalogProvider> with_router{
+        {.name = "env.openai",
+         .profile = "env",
+         .url = "https://api.openai.com/v1",
+         .models = {{.id = "gpt-6", .created = 0}}},
+        {.name = "router",
+         .profile = "",
+         .url = "https://gateway.example.com",
+         .models = {{.id = "openai/gpt-6-preview", .created = 0}}},
+    };
+    const auto from_router = resolve("openai/gpt-6 from router", with_router, "");
+    REQUIRE(from_router.has_value());
+    CHECK(from_router->ref() == "router/openai/gpt-6-preview");
     // A loose name still reaches the router's model by the fuzzy levels.
     const auto loose = resolve("openai/gpt", env_only, "");
     REQUIRE(loose.has_value());
