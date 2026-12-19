@@ -141,7 +141,9 @@ TEST_CASE("cd persists across calls", "[tools][bash]") {
 TEST_CASE("silence kills the command and its grandchildren", "[tools][bash]") {
     lol::test::ToolHarness h;
     auto args = cmd("sleep 30 & echo pid=$!; sh -c 'echo pid=$$; sleep 30'");
-    args["silence_ms"] = 300;
+    // Silence counts from the start: the window must cover the shells starting and printing
+    // their pids (300 ms killed them first on a loaded CI runner, leaving no pid to check).
+    args["silence_ms"] = 2000;
     const auto start = std::chrono::steady_clock::now();
     auto r = h.call(bash_tool(), args);
     CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds(10));
