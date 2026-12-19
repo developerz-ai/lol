@@ -459,8 +459,14 @@ struct Pruning {
         return h.substr(0, h.size() - 1);
     }
 
-    PruneReport prune(PruneOptions options = {}) {
+    // Processes are looked into before a removal: in a fake, empty /proc unless `real_proc`, so
+    // that a process of this user the test cannot see into (an agent, a browser) changes nothing.
+    PruneReport prune(PruneOptions options = {}, bool real_proc = false) {
         options.base = "origin/main";
+        if (!real_proc) {
+            options.proc = dir.path() / "proc";
+            std::filesystem::create_directories(options.proc);
+        }
         auto r = prune_worktrees(root, options, git.runner());
         INFO((r ? std::string{} : r.error().message));
         REQUIRE(r.has_value());
@@ -522,7 +528,7 @@ TEST_CASE("app: a merged worktree with something of its own is kept", "[app][wor
 
     const auto r = p.prune();
     CHECK(r.quarantined.empty());
-    CHECK(p.kept_why(r, buildenv) == "ignored build/ would be lost");
+    CHECK(p.kept_why(r, buildenv) == "ignored build/.env would be lost");
     CHECK(p.kept_why(r, kept).contains("tmp/"));
     CHECK(std::filesystem::exists(buildenv / "build/.env"));
     CHECK(std::filesystem::exists(kept / "tmp/lol/kept/calc.py"));
@@ -530,7 +536,7 @@ TEST_CASE("app: a merged worktree with something of its own is kept", "[app][wor
     CHECK(std::filesystem::exists(guarded / "tmp/lol/kept/x"));
     CHECK(p.kept_why(r, scratchenv).contains("tmp/"));
     CHECK(std::filesystem::exists(scratchenv / "tmp/lol/.env"));
-    CHECK(p.kept_why(r, testenv) == "ignored build/ would be lost");
+    CHECK(p.kept_why(r, testenv) == "ignored build/debug/Testing/.env would be lost");
     CHECK(std::filesystem::exists(testenv / "build/debug/Testing/.env"));
     CHECK(p.kept_why(r, notes) == "untracked NOTES would be lost");
     CHECK(p.kept_why(r, secret) == "ignored .env would be lost");
@@ -563,7 +569,6 @@ TEST_CASE("app: a merged worktree holding only build output goes to the trash, t
     CHECK(listed(first, built));
     CHECK(listed(first, squashed));
     CHECK_FALSE(std::filesystem::exists(built));
-    CHECK(first.backed_up.empty()); // every ignored file had its proof: nothing to copy
     for (const auto& moved : first.quarantined) {
         CHECK(same(moved.parent_path(), p.root / ".claude/worktrees/.trash"));
         const auto name = moved.filename().string();
@@ -589,112 +594,76 @@ TEST_CASE("app: a merged worktree holding only build output goes to the trash, t
     CHECK(std::filesystem::exists(first.quarantined.front() / "LATE"));
 }
 
-TEST_CASE("app: ignored files no build is known to make are copied out before the trash",
-          "[app][worktree]") {
-    namespace fs = std::filesystem;
-    Pruning p;
-    const auto wt = p.worktree("notes");
-    p.land(wt);
-    // Failure first: a directory's name proves nothing; these would go with the worktree.
-    cmake_tree(wt / "build/debug", {"lol"});
-    write_file(wt / "build/debug/Testing/notes.txt", "testing notes\n");
-    write_file(wt / "build/debug/CMakeFiles/notes.txt", "cmake notes\n");
-    write_file(wt / "tmp/plan.md", "a plan\n");
-    write_file(wt / "node_modules/x/index.js", "dep");
-
-    const auto r = p.prune();
-    INFO(p.kept_why(r, wt));
-    REQUIRE(listed(r, wt));
-    REQUIRE(r.backed_up.size() == 1);
-    const auto saved = r.backed_up.front().second;
-    CHECK(same(saved.parent_path(), p.root / "tmp/lol/kept/pruned"));
-    CHECK(saved.filename().string().starts_with("notes-"));
-    CHECK(fs::status(saved).permissions() == fs::perms::owner_all);
-    CHECK(slurp(saved / "build/debug/Testing/notes.txt") == "testing notes\n");
-    CHECK(slurp(saved / "build/debug/CMakeFiles/notes.txt") == "cmake notes\n");
-    CHECK(slurp(saved / "tmp/plan.md") == "a plan\n");
-    CHECK(slurp(saved / "node_modules/x/index.js") == "dep");
-    CHECK_FALSE(fs::exists(saved / "build/debug/lol")); // its build makes it again
-    CHECK(fs::status(saved / "tmp/plan.md").permissions() ==
-          (fs::perms::owner_read | fs::perms::owner_write));
-    CHECK(fs::status(saved / "build/debug/Testing").permissions() == fs::perms::owner_all);
-}
-
-TEST_CASE("app: a worktree whose backup is too big or fails stays where it is", "[app][worktree]") {
-    namespace fs = std::filesystem;
-    Pruning p;
-    const auto huge = p.worktree("huge");
-    p.land(huge);
-    write_file(huge / "out/data.bin", "");
-    fs::resize_file(huge / "out/data.bin", lol::app::kBackupCap + 1); // sparse: no disk spent
-    const auto blocked = p.worktree("blocked");
-    p.land(blocked);
-    write_file(blocked / "build/notes.txt", "the only copy\n");
-    write_file(p.root / "tmp/lol/kept/pruned", "a file where the backups would go");
-
-    const auto r = p.prune();
-    CHECK(r.quarantined.empty());
-    CHECK(r.backed_up.empty());
-    CHECK(p.kept_why(r, huge).contains("exceed the 64 MiB a prune backs up"));
-    CHECK(p.kept_why(r, blocked).starts_with("backing up into "));
-    CHECK(fs::file_size(huge / "out/data.bin") == lol::app::kBackupCap + 1);
-    CHECK(slurp(blocked / "build/notes.txt") == "the only copy\n");
-}
-
-TEST_CASE("app: each backup is a fresh snapshot that follows no link and spares the last",
+TEST_CASE("app: an ignored file nothing proves made again keeps the worktree where it is",
           "[app][worktree]") {
     namespace fs = std::filesystem;
     Pruning p;
     const auto elsewhere = p.dir.path() / "elsewhere";
     fs::create_directories(elsewhere);
-    const auto wt = p.worktree("notes");
-    p.land(wt);
-    write_file(wt / "build/notes.txt", "one\n");
-    fs::create_directory_symlink(elsewhere, wt / "build/cache");
+    // Failure first: a directory's name proves nothing, nor does a build tree around it.
+    const auto testing = p.worktree("testing");
+    p.land(testing);
+    cmake_tree(testing / "build/debug", {"lol"});
+    write_file(testing / "build/debug/Testing/notes.txt", "testing notes\n");
+    const auto cmake = p.worktree("cmake");
+    p.land(cmake);
+    cmake_tree(cmake / "build/debug", {"lol"});
+    write_file(cmake / "build/debug/CMakeFiles/notes.txt", "cmake notes\n");
+    const auto linked = p.worktree("linked"); // a link no build made, to what is not ours
+    p.land(linked);
+    fs::create_directories(linked / "build");
+    fs::create_directory_symlink(elsewhere, linked / "build/cache");
+    const auto deps = p.worktree("deps");
+    p.land(deps);
+    write_file(deps / "node_modules/x/index.js", "dep");
 
-    const auto first = p.prune();
-    REQUIRE(first.quarantined.size() == 1);
-    REQUIRE(first.backed_up.size() == 1);
-    const auto trashed = first.quarantined.front();
-    const auto one = first.backed_up.front().second;
-    CHECK(slurp(one / "build/notes.txt") == "one\n");
-    // The link is written down, never made again.
-    CHECK(slurp(one / "SYMLINKS") == std::format("build/cache\t{}\n", elsewhere.string()));
-    CHECK_FALSE(fs::exists(fs::symlink_status(one / "build/cache")));
-
-    // In the trash, the same names change: the notes, and the link becomes a real directory.
-    write_file(trashed / "build/notes.txt", "two\n");
-    fs::remove(trashed / "build/cache");
-    write_file(trashed / "build/cache/notes.txt", "real\n");
-    PruneOptions later;
-    later.now = std::chrono::system_clock::now() + std::chrono::hours{24 * 8};
-    const auto second = p.prune(later);
-    INFO(p.kept_why(second, trashed));
-    REQUIRE(second.removed.size() == 1);
-    REQUIRE(second.backed_up.size() == 1);
-    const auto two = second.backed_up.front().second;
-    CHECK_FALSE(same(one, two));
-    CHECK(slurp(one / "build/notes.txt") == "one\n"); // the earlier snapshot is untouched
-    CHECK(slurp(two / "build/notes.txt") == "two\n");
-    CHECK(slurp(two / "build/cache/notes.txt") == "real\n");
-    CHECK(fs::is_empty(elsewhere)); // nothing went through the old link
+    const auto r = p.prune();
+    CHECK(r.quarantined.empty());
+    CHECK(p.kept_why(r, testing) == "ignored build/debug/Testing/notes.txt would be lost");
+    CHECK(p.kept_why(r, cmake) == "ignored build/debug/CMakeFiles/notes.txt would be lost");
+    CHECK(p.kept_why(r, linked) == "ignored build/cache would be lost");
+    CHECK(p.kept_why(r, deps) == "ignored node_modules/x/index.js would be lost");
+    CHECK(slurp(testing / "build/debug/Testing/notes.txt") == "testing notes\n");
+    CHECK(slurp(cmake / "build/debug/CMakeFiles/notes.txt") == "cmake notes\n");
+    CHECK(fs::is_symlink(linked / "build/cache"));
+    CHECK_FALSE(fs::exists(p.root / "tmp/lol/kept")); // nothing copied anywhere
 }
 
 namespace {
 
-// A child that holds `file` open on fd 3 until it is killed, as an editor holds what it saves.
+// A child that keeps a hold on `file` until it is killed, as an editor does on what it saves: an
+// fd (`sh`, fd 3), or a shared writable mapping whose fd it closed (`python3`).
 struct Holder {
     pid_t pid = -1;
+    std::string file;
 
-    explicit Holder(const std::filesystem::path& file) {
-        std::string sh = "sh";
+    Holder(std::string program, std::string script, const std::filesystem::path& held)
+        : file(held.string()) {
         std::string c = "-c";
-        std::string script = "exec 3< \"$0\"; exec sleep 60";
-        std::string path = file.string();
-        std::array<char*, 5> argv{sh.data(), c.data(), script.data(), path.data(), nullptr};
-        if (::posix_spawnp(&pid, "sh", nullptr, nullptr, argv.data(), environ) != 0) {
+        std::array<char*, 5> argv{program.data(), c.data(), script.data(), file.data(), nullptr};
+        if (::posix_spawnp(&pid, program.c_str(), nullptr, nullptr, argv.data(), environ) != 0) {
             pid = -1;
         }
+    }
+
+    static Holder fd(const std::filesystem::path& held) {
+        return {"sh", "exec 3< \"$0\"; exec sleep 60", held};
+    }
+
+    static Holder mapping(const std::filesystem::path& held) {
+        return {
+            "python3",
+            // libc's mmap, not Python's: that one keeps a dup of the fd.
+            "import ctypes, os, sys, time\n"
+            "libc = ctypes.CDLL(None)\n"
+            "libc.mmap.restype = ctypes.c_void_p\n"
+            "libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int,\n"
+            "                      ctypes.c_int, ctypes.c_int, ctypes.c_long]\n"
+            "fd = os.open(sys.argv[1], os.O_RDWR)\n"
+            "assert libc.mmap(None, os.fstat(fd).st_size, 3, 1, fd, 0) not in (None, 2**64 - 1)\n"
+            "os.close(fd)  # PROT_READ|PROT_WRITE, MAP_SHARED: still writes the file\n"
+            "time.sleep(60)\n",
+            held};
     }
 
     Holder(const Holder&) = delete;
@@ -702,13 +671,13 @@ struct Holder {
     Holder(Holder&&) = delete;
     Holder& operator=(Holder&&) = delete;
 
-    // Whether fd 3 is open in it yet: waited for, up to 10 s.
+    // Whether it holds the file yet, by fd 3 or a mapping: waited for, up to 10 s.
     [[nodiscard]] bool holding() const {
-        const auto fd = std::filesystem::path{std::format("/proc/{}/fd/3", pid)};
         const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds{10};
-        std::error_code ec;
-        while (std::chrono::steady_clock::now() < give_up) {
-            if (std::filesystem::read_symlink(fd, ec).string().contains("notes.txt")) {
+        while (pid > 0 && std::chrono::steady_clock::now() < give_up) {
+            std::error_code ec;
+            const auto fd = std::filesystem::read_symlink(std::format("/proc/{}/fd/3", pid), ec);
+            if (fd == file || slurp(std::format("/proc/{}/maps", pid)).contains(file)) {
                 return true;
             }
             std::this_thread::yield();
@@ -730,31 +699,89 @@ struct Holder {
 
 } // namespace
 
+namespace {
+
+// A worktree that went to the trash holding only build output: `build/debug/lol` its build made.
+std::filesystem::path trashed_build(Pruning& p, const std::string& name) {
+    const auto wt = p.worktree(name);
+    p.land(wt);
+    cmake_tree(wt / "build/debug", {"lol"});
+    const auto first = p.prune();
+    REQUIRE(first.quarantined.size() == 1);
+    return first.quarantined.front();
+}
+
+PruneOptions eight_days_on() {
+    PruneOptions later;
+    later.now = std::chrono::system_clock::now() + std::chrono::hours{24 * 8};
+    return later;
+}
+
+} // namespace
+
 TEST_CASE("app: a worktree something holds open is not deleted from the trash",
           "[app][worktree][concurrency]") {
     namespace fs = std::filesystem;
     Pruning p;
-    const auto wt = p.worktree("held");
-    p.land(wt);
-    write_file(wt / "build/notes.txt", "being edited\n");
-    const auto first = p.prune();
-    REQUIRE(first.quarantined.size() == 1);
-    const auto trashed = first.quarantined.front();
-
-    Holder editor(trashed / "build/notes.txt");
+    const auto trashed = trashed_build(p, "held");
+    auto editor = Holder::fd(trashed / "build/debug/lol");
     REQUIRE(editor.holding());
-    PruneOptions later;
-    later.now = std::chrono::system_clock::now() + std::chrono::hours{24 * 8};
-    const auto held = p.prune(later);
+
+    const auto held = p.prune(eight_days_on(), true);
     CHECK(held.removed.empty());
-    CHECK(p.kept_why(held, trashed).contains("/build/notes.txt open"));
-    CHECK(slurp(trashed / "build/notes.txt") == "being edited\n"); // back where it was
+    CHECK(p.kept_why(held, trashed).contains("/build/debug/lol open"));
+    CHECK(slurp(trashed / "build/debug/lol") == "built"); // back where it was
     CHECK_FALSE(fs::exists(trashed.parent_path() / ("deleting-" + trashed.filename().string())));
 
     editor.end();
-    const auto freed = p.prune(later);
+    const auto freed = p.prune(eight_days_on()); // nothing else in the way
     CHECK(freed.removed.size() == 1);
     CHECK_FALSE(fs::exists(trashed));
+}
+
+TEST_CASE("app: a worktree something maps is not deleted from the trash, its fd closed or not",
+          "[app][worktree][concurrency]") {
+    Pruning p;
+    const auto trashed = trashed_build(p, "mapped");
+    auto writer = Holder::mapping(trashed / "build/debug/lol");
+    REQUIRE(writer.holding());
+
+    const auto held = p.prune(eight_days_on(), true);
+    CHECK(held.removed.empty());
+    INFO(p.kept_why(held, trashed));
+    CHECK(p.kept_why(held, trashed).contains("maps "));
+    CHECK(slurp(trashed / "build/debug/lol") == "built");
+}
+
+TEST_CASE("app: a process of this user that cannot be looked into keeps the trash as it is",
+          "[app][worktree]") {
+    namespace fs = std::filesystem;
+    if (::geteuid() == 0) {
+        SKIP("root reads every /proc entry: no denial to fake");
+    }
+    Pruning p;
+    const auto trashed = trashed_build(p, "unknown");
+    // A non-dumpable process: its fds are there, but not to be read.
+    const auto proc = p.dir.path() / "fakeproc";
+    fs::create_directories(proc / "4242/fd");
+    fs::permissions(proc / "4242/fd", fs::perms::none);
+
+    struct Restore {
+        fs::path dir;
+
+        ~Restore() {
+            std::error_code ec;
+            fs::permissions(dir, fs::perms::owner_all, ec);
+        }
+    } restore{proc / "4242/fd"};
+
+    auto later = eight_days_on();
+    later.proc = proc;
+
+    const auto r = p.prune(later, true);
+    CHECK(r.removed.empty());
+    CHECK(p.kept_why(r, trashed).contains("process 4242 cannot be looked into"));
+    CHECK(fs::exists(trashed / "build/debug/lol"));
 }
 
 TEST_CASE("app: an .env a build tree's .ninja_log names is still never let go", "[app][worktree]") {
@@ -926,9 +953,7 @@ public:
 TEST_CASE("app: a live agent's worktree is never pruned; its setup waits for a heavy slot",
           "[app][worktree][concurrency]") {
     Pruning p;
-    write_file(p.root / "setup.sh",
-               "#!/bin/sh\nmkdir -p build/CMakeFiles && touch build/CMakeCache.txt && echo ran >> "
-               "build/CMakeFiles/ran\n");
+    write_file(p.root / "setup.sh", "#!/bin/sh\nmkdir -p tmp/lol && echo ran >> tmp/lol/ran\n");
     std::filesystem::permissions(p.root / "setup.sh",
                                  std::filesystem::perms::owner_exec,
                                  std::filesystem::perm_options::add);
@@ -947,7 +972,7 @@ TEST_CASE("app: a live agent's worktree is never pruned; its setup waits for a h
     const auto busy = lease->path;
     CHECK(same(busy, p.root / ".claude/worktrees/busy"));
     CHECK(gate.labels == std::vector<std::string>{"worktree setup busy"});
-    CHECK(slurp(busy / "build/CMakeFiles/ran") == "ran\n");
+    CHECK(slurp(busy / "tmp/lol/ran") == "ran\n");
     // Set up once: opened again, it neither waits nor runs it.
     {
         auto again = lol::test::run(io, trees.open("busy"));

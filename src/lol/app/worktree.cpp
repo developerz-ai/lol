@@ -736,44 +736,36 @@ bool proven(const fs::path& rel, BuildProducts& products) {
     return lol_scratch(rel.generic_string()) || products.made(rel);
 }
 
-// Sorts the ignored `rel` (a dir ends with '/'): false when something in it must never go (a
-// `.env*`, a kept file) or the walk failed part way; else each file with no evidence that it is
-// made again is added to `unproven`, to be backed up before the worktree goes. Links are not
-// followed. The one `.env*` that may go: the top-level one lol -w copied in, while the main
-// checkout still has the same bytes.
-bool sort_ignored(const fs::path& tree,
-                  const fs::path& repo_root,
-                  std::string_view rel,
-                  BuildProducts& products,
-                  std::vector<fs::path>& unproven) {
+// The first file in the ignored `rel` (a dir ends with '/') that nothing proves made again, or that
+// must never go (an `.env*`, a kept file); `rel` itself when the walk fails part way; nullopt when
+// every file in it is proven. Links are not followed. The one `.env*` that may go: the top-level
+// one lol -w copied in, while the main checkout still has the same bytes.
+std::optional<std::string> lost_ignored(const fs::path& tree,
+                                        const fs::path& repo_root,
+                                        std::string_view rel,
+                                        BuildProducts& products) {
     if (!rel.contains('/') && rel.starts_with(".env") && tree != repo_root &&
         same_bytes(tree / std::string{rel}, repo_root / std::string{rel})) {
-        return true;
+        return std::nullopt;
     }
-    const auto one = [&](const fs::path& file) {
-        if (never_disposable(file)) {
-            return false;
-        }
-        if (!proven(file, products)) {
-            unproven.push_back(file);
-        }
-        return true;
+    const auto lost = [&](const fs::path& file) {
+        return never_disposable(file) || !proven(file, products);
     };
     if (!rel.ends_with('/')) {
-        return one(fs::path{rel});
+        return lost(fs::path{rel}) ? std::optional<std::string>{rel} : std::nullopt;
     }
     std::error_code ec;
     for (fs::recursive_directory_iterator it(tree / std::string{rel}, ec), end; !ec && it != end;
          it.increment(ec)) {
         const bool dir = it->is_directory(ec) && !it->is_symlink(ec);
         if (ec) {
-            return false;
+            break;
         }
-        if (!dir && !one(it->path().lexically_relative(tree))) {
-            return false;
+        if (const auto file = it->path().lexically_relative(tree); !dir && lost(file)) {
+            return file.generic_string();
         }
     }
-    return !ec;
+    return ec ? std::optional<std::string>{rel} : std::nullopt;
 }
 
 bool is_merged_head(const PruneOptions& options, std::string_view head) {
@@ -832,17 +824,15 @@ bool has_own_commits(const fs::path& tree, const std::string& branch, const RunC
     return std::ranges::count(log->out, '\n') >= 2;
 }
 
-// Why `wt` must stay; nullopt = nothing in it is lost by removing it once the ignored files it
-// adds to `unproven` are backed up. `cwds`: process_cwds(). `merged_how`, when given, says why it
-// counted as merged: `ancestor` or `forge`.
+// Why `wt` must stay; nullopt = nothing in it is lost by removing it. `cwds`: process_cwds().
+// `merged_how`, when given, says why it counted as merged: `ancestor` or `forge`.
 std::expected<std::optional<std::string>, Error> keep_reason(const fs::path& repo_root,
                                                              const Listed& wt,
                                                              const std::optional<std::string>& base,
                                                              const PruneOptions& options,
                                                              const std::vector<fs::path>& cwds,
                                                              const RunCommand& run,
-                                                             std::string_view* merged_how,
-                                                             std::vector<fs::path>& unproven) {
+                                                             std::string_view* merged_how) {
     if (wt.branch.empty()) {
         return std::optional<std::string>{"a detached HEAD: its commits may be on no branch"};
     }
@@ -890,10 +880,13 @@ std::expected<std::optional<std::string>, Error> keep_reason(const fs::path& rep
         if (code[0] == 'R' || code[0] == 'C') {
             rest.remove_prefix(std::min(rest.size(), rest.find('\0') + 1)); // the old side
         }
-        if (code == "!!" && sort_ignored(wt.path, repo_root, rel, products, unproven)) {
+        if (code == "!!") {
+            if (const auto lost = lost_ignored(wt.path, repo_root, rel, products)) {
+                return std::optional<std::string>{std::format("ignored {} would be lost", *lost)};
+            }
             continue;
         }
-        const auto* what = code == "!!" ? "ignored" : code == "??" ? "untracked" : "changed";
+        const auto* what = code == "??" ? "untracked" : "changed";
         return std::optional<std::string>{std::format("{} {} would be lost", what, rel)};
     }
     return std::optional<std::string>{};
@@ -941,201 +934,108 @@ struct PruneScope {
     const RunCommand& run;
 };
 
-// One file's bytes from `from` (opened without following a link) into a new `name` in `dir`.
-std::error_code copy_into(const fs::path& from, int dir, const std::string& name) {
-    const tools::UniqueFd in(::open(from.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
-    if (in.get() < 0) {
-        return {errno, std::generic_category()};
-    }
-    // O_EXCL | O_NOFOLLOW: never into something already there, a link least of all.
-    const tools::UniqueFd out(
-        ::openat(dir, name.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600));
-    if (out.get() < 0) {
-        return {errno, std::generic_category()};
-    }
-    std::array<char, std::size_t{64} * 1024> buf{};
-    while (true) {
-        const auto got = ::read(in.get(), buf.data(), buf.size());
-        if (got < 0 && errno == EINTR) {
-            continue;
-        }
-        if (got < 0) {
-            return {errno, std::generic_category()};
-        }
-        if (got == 0) {
-            return {};
-        }
-        for (std::size_t done = 0; done < static_cast<std::size_t>(got);) {
-            const auto put =
-                ::write(out.get(), buf.data() + done, static_cast<std::size_t>(got) - done);
-            if (put < 0 && errno == EINTR) {
-                continue;
-            }
-            if (put < 0) {
-                return {errno, std::generic_category()};
-            }
-            done += static_cast<std::size_t>(put);
-        }
-    }
-}
-
-// The directory `rel` inside the snapshot open as `root`, made (0700) as needed: each step opened
-// with O_NOFOLLOW from the one before, so no link anywhere can lead it out.
-std::expected<tools::UniqueFd, std::error_code> open_dirs(int root, const fs::path& rel) {
-    tools::UniqueFd at(::fcntl(root, F_DUPFD_CLOEXEC, 0));
-    for (const auto& part : rel) {
-        if (at.get() < 0) {
-            break;
-        }
-        const auto name = part.string();
-        if (::mkdirat(at.get(), name.c_str(), 0700) != 0 && errno != EEXIST) {
-            return std::unexpected(std::error_code{errno, std::generic_category()});
-        }
-        at = tools::UniqueFd(
-            ::openat(at.get(), name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
-    }
-    if (at.get() < 0) {
-        return std::unexpected(std::error_code{errno, std::generic_category()});
-    }
-    return at;
-}
-
-// Copies each of the worktree's `files` into a fresh snapshot,
-// `<main checkout>/tmp/lol/kept/pruned/<name>-<UTC stamp>-<random>/` (made 0700 by mkdtemp: never
-// one that was there before), files 0600 and dirs 0700 made inside it without following any link.
-// A link is not copied: `SYMLINKS` in the snapshot lists each one as `<rel>\t<target>`. Its path,
-// or why the worktree stays: over kBackupCap, or on any failed copy, nothing may go.
-std::expected<fs::path, std::string> back_up(const PruneScope& at,
-                                             const fs::path& tree,
-                                             std::string_view name,
-                                             const std::vector<fs::path>& files) {
-    std::uintmax_t bytes = 0;
-    for (const auto& f : files) {
-        std::error_code ec;
-        const auto st = fs::symlink_status(tree / f, ec);
-        if (!ec && fs::is_regular_file(st)) {
-            bytes += fs::file_size(tree / f, ec);
-        }
-        if (ec) {
-            return std::unexpected(
-                std::format("ignored {} cannot be read: {}", f.generic_string(), ec.message()));
-        }
-    }
-    if (bytes > kBackupCap) {
-        return std::unexpected(std::format("ignored files no build makes again ({} MiB, first {}) "
-                                           "exceed the {} MiB a prune backs up",
-                                           (bytes + (1U << 20U) - 1) >> 20U,
-                                           files.front().generic_string(),
-                                           kBackupCap >> 20U));
-    }
-    const auto parent = at.root / "tmp/lol/kept/pruned";
-    std::error_code made;
-    fs::create_directories(parent, made);
-    auto pattern = (parent / std::format("{}-{:%Y%m%dT%H%M%SZ}-XXXXXX",
-                                         name,
-                                         std::chrono::floor<std::chrono::seconds>(at.options.now)))
-                       .string();
-    if (made || ::mkdtemp(pattern.data()) == nullptr) {
-        const std::error_code ec = made ? made : std::error_code{errno, std::generic_category()};
-        return std::unexpected(
-            std::format("backing up into {}: {}", parent.string(), ec.message()));
-    }
-    fs::path dest{pattern};
-    const tools::UniqueFd snapshot(
-        ::open(dest.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
-    const auto failed = [](const fs::path& f, const std::error_code& ec) {
-        return std::unexpected(
-            std::format("backing up ignored {}: {}", f.generic_string(), ec.message()));
-    };
-    std::string links;
-    for (const auto& f : files) {
-        if (snapshot.get() < 0) {
-            return failed(f, {errno, std::generic_category()});
-        }
-        std::error_code ec;
-        const auto from = tree / f;
-        const auto st = fs::symlink_status(from, ec);
-        if (!ec && fs::is_symlink(st)) {
-            const auto target = fs::read_symlink(from, ec);
-            links += std::format("{}\t{}\n", f.generic_string(), target.string());
-        } else if (!ec && fs::is_regular_file(st)) {
-            auto dir = open_dirs(snapshot.get(), f.parent_path());
-            ec = dir ? copy_into(from, dir->get(), f.filename().string()) : dir.error();
-        } else if (!ec) {
-            ec = std::make_error_code(std::errc::not_supported); // a fifo, a socket: not copied
-        }
-        if (ec) {
-            return failed(f, ec);
-        }
-    }
-    if (!links.empty()) {
-        const tools::UniqueFd list(::openat(snapshot.get(),
-                                            "SYMLINKS",
-                                            O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
-                                            0600));
-        if (list.get() < 0 ||
-            ::write(list.get(), links.data(), links.size()) != static_cast<ssize_t>(links.size())) {
-            return failed("SYMLINKS", {errno, std::generic_category()});
-        }
-    }
-    return dest;
-}
-
-// What any process this user may see holds under `dir`, as an open fd or its working directory,
-// but `skip` (this process's own lock on it): the first such path, or nullopt.
-std::optional<std::string> open_inside(const fs::path& dir, int skip) {
-    const auto inside = [&dir](const fs::path& p) {
-        const auto rel = p.lexically_relative(dir);
+// What any process of this user could still change under `dir` through: an open fd, its working
+// directory, or a file mapping (`/proc/<pid>/{fd,cwd,maps}` under `proc`), but `skip`, this
+// process's own lock on it. The first such hold; else, when a process of this user could not be
+// looked into (a non-dumpable one: EACCES, EPERM), that: the scan is inconclusive and the caller
+// keeps the worktree. nullopt = nothing can write there. A process that exits meanwhile holds
+// nothing.
+std::optional<std::string> held_inside(const fs::path& dir, const fs::path& proc, int skip) {
+    const auto inside = [&dir](std::string_view p) {
+        const auto rel = fs::path{p}.lexically_relative(dir);
         return !rel.empty() && *rel.begin() != "..";
     };
+    const auto denied = [](const std::error_code& ec) {
+        return ec == std::errc::permission_denied || ec == std::errc::operation_not_permitted;
+    };
     const auto self = std::to_string(::getpid());
+    const auto skipped = std::to_string(skip);
+    std::optional<std::string> unreadable;
     std::error_code ec;
-    for (const auto& proc : fs::directory_iterator("/proc", ec)) {
-        const auto pid = proc.path().filename().string();
-        if (pid.empty() || !std::ranges::all_of(pid, [](char c) { return c >= '0' && c <= '9'; })) {
-            continue;
+    for (const auto& entry : fs::directory_iterator(proc, ec)) {
+        const auto pid = entry.path().filename().string();
+        struct stat owner{};
+        if (pid.empty() || !std::ranges::all_of(pid, [](char c) { return c >= '0' && c <= '9'; }) ||
+            ::stat(entry.path().c_str(), &owner) != 0 || owner.st_uid != ::geteuid()) {
+            continue; // not a process, gone, or another user's: it cannot write this user's files
         }
-        std::error_code link_ec;
-        if (auto cwd = fs::read_symlink(proc.path() / "cwd", link_ec); !link_ec && inside(cwd)) {
+        const auto cannot = [&](std::string_view what, const std::error_code& why) {
+            if (denied(why) && !unreadable) {
+                unreadable = std::format(
+                    "process {} cannot be looked into ({}: {}): what it holds is unknown",
+                    pid,
+                    what,
+                    why.message());
+            }
+        };
+        std::error_code cwd_ec;
+        if (auto cwd = fs::read_symlink(entry.path() / "cwd", cwd_ec);
+            !cwd_ec && inside(cwd.native())) {
             return std::format("process {} works in {}", pid, cwd.string());
         }
+        cannot("cwd", cwd_ec);
         std::error_code fd_ec;
-        for (const auto& fd : fs::directory_iterator(proc.path() / "fd", fd_ec)) {
-            if (pid == self && fd.path().filename() == std::to_string(skip)) {
+        for (fs::directory_iterator fd(entry.path() / "fd", fd_ec), end; !fd_ec && fd != end;
+             fd.increment(fd_ec)) {
+            if (pid == self && fd->path().filename() == skipped) {
                 continue;
             }
             std::error_code one_ec;
-            if (auto open = fs::read_symlink(fd.path(), one_ec); !one_ec && inside(open)) {
+            if (auto open = fs::read_symlink(fd->path(), one_ec);
+                !one_ec && inside(open.native())) {
                 return std::format("process {} has {} open", pid, open.string());
+            }
+            cannot("fd", one_ec);
+        }
+        cannot("fd", fd_ec);
+        // A mapping outlives the fd it was made from: a shared one still writes the file.
+        const tools::UniqueFd maps(::open((entry.path() / "maps").c_str(), O_RDONLY | O_CLOEXEC));
+        if (maps.get() < 0) {
+            cannot("maps", {errno, std::generic_category()});
+            continue;
+        }
+        std::string text;
+        std::array<char, std::size_t{16} * 1024> buf{};
+        while (true) {
+            const auto got = ::read(maps.get(), buf.data(), buf.size());
+            if (got < 0 && errno == EINTR) {
+                continue;
+            }
+            if (got < 0) {
+                cannot("maps", {errno, std::generic_category()});
+            }
+            if (got <= 0) {
+                break;
+            }
+            text.append(buf.data(), static_cast<std::size_t>(got));
+        }
+        for (const auto line : std::views::split(std::string_view{text}, '\n')) {
+            const std::string_view l{line};
+            const auto path = l.substr(std::min(l.size(), l.find('/')));
+            if (!path.empty() && inside(path.substr(0, path.rfind(" (deleted)")))) {
+                return std::format("process {} maps {}", pid, path);
             }
         }
     }
-    return std::nullopt;
+    if (ec) {
+        return std::format("{} cannot be read: {}", proc.string(), ec.message());
+    }
+    return unreadable;
 }
 
-// Moves a worktree that is safe to lose into the trash: its new path, or why it stays. Its
-// ignored files with no proof a build makes them again are backed up first, to `*backup`.
-std::expected<fs::path, std::string>
-quarantine(const PruneScope& at, const Listed& wt, std::optional<fs::path>& backup) {
+// Moves a worktree that is safe to lose into the trash: its new path, or why it stays.
+std::expected<fs::path, std::string> quarantine(const PruneScope& at, const Listed& wt) {
     const auto held = lock_unless_live(wt.path);
     if (!held) {
         return std::unexpected("a live agent holds it");
     }
     std::string_view how;
-    std::vector<fs::path> unproven;
-    auto why = keep_reason(at.root, wt, at.base, at.options, at.cwds, at.run, &how, unproven);
+    auto why = keep_reason(at.root, wt, at.base, at.options, at.cwds, at.run, &how);
     if (!why) {
         return std::unexpected(why.error().message);
     }
     if (auto reason = std::move(*why)) {
         return std::unexpected(std::move(*reason));
-    }
-    if (!unproven.empty()) {
-        auto saved = back_up(at, wt.path, wt.path.filename().string(), unproven);
-        if (!saved) {
-            return std::unexpected(std::move(saved.error()));
-        }
-        backup = std::move(*saved);
     }
     auto git_dir = own_git_dir(wt.path, at.run);
     if (!git_dir) {
@@ -1171,8 +1071,7 @@ quarantine(const PruneScope& at, const Listed& wt, std::optional<fs::path>& back
 
 // Removes a worktree whose time in the trash is up, once every check passes again on what is
 // there now; why it stays otherwise.
-std::expected<void, std::string>
-remove_trashed(const PruneScope& at, const Listed& wt, std::optional<fs::path>& backup) {
+std::expected<void, std::string> remove_trashed(const PruneScope& at, const Listed& wt) {
     const auto held = lock_unless_live(wt.path);
     if (!held) {
         return std::unexpected("a live agent holds it");
@@ -1198,8 +1097,9 @@ remove_trashed(const PruneScope& at, const Listed& wt, std::optional<fs::path>& 
         again.merged_heads.emplace(head);
     }
     // Out of reach first: renamed in one step (git keeps its record), the old path no longer
-    // opens anything. What can still write there holds an fd or works inside it: looked for, and
-    // with none, nothing changes it after the check and the backup below.
+    // opens anything. What can still write there holds an fd, a mapping or works inside it:
+    // looked for, and with none (and no process of this user it could not look into), nothing
+    // changes it after the check below.
     const auto trashed = wt.path.filename().string();
     Listed gone = wt;
     gone.path = at.trash / std::format("deleting-{}", trashed);
@@ -1218,24 +1118,15 @@ remove_trashed(const PruneScope& at, const Listed& wt, std::optional<fs::path>& 
         }
         return std::unexpected(std::move(why));
     };
-    if (auto busy = open_inside(gone.path, held->get())) {
+    if (auto busy = held_inside(gone.path, at.options.proc, held->get())) {
         return put_back(std::move(*busy));
     }
-    std::vector<fs::path> unproven;
-    auto why = keep_reason(at.root, gone, at.base, again, at.cwds, at.run, nullptr, unproven);
+    auto why = keep_reason(at.root, gone, at.base, again, at.cwds, at.run, nullptr);
     if (!why) {
         return put_back(why.error().message);
     }
     if (auto reason = std::move(*why)) {
         return put_back(std::move(*reason));
-    }
-    if (!unproven.empty()) { // backed up when it went to the trash; again, as it is now
-        auto saved = back_up(
-            at, gone.path, std::string_view{trashed}.substr(trashed.find('-') + 1), unproven);
-        if (!saved) {
-            return put_back(std::move(saved.error()));
-        }
-        backup = std::move(*saved);
     }
     // No --force: should anything have appeared since the check, git refuses and it stays.
     if (auto removed = git_ok(at.run, at.root, {"worktree", "remove", gone.path.string()});
@@ -1279,14 +1170,10 @@ prune_worktrees(const fs::path& repo_root, const PruneOptions& options, const Ru
             std::distance(rel.begin(), rel.end()) != 1 || rel.native().starts_with(".")) {
             continue; // the main checkout, a worktree elsewhere, or one already in the trash
         }
-        std::optional<fs::path> backup;
-        if (auto moved = quarantine(at, wt, backup)) {
+        if (auto moved = quarantine(at, wt)) {
             report.quarantined.push_back(std::move(*moved));
         } else {
             report.kept.emplace_back(wt.path, std::move(moved.error()));
-        }
-        if (backup) {
-            report.backed_up.emplace_back(wt.path, std::move(*backup));
         }
     }
     for (const auto& wt : *listed) {
@@ -1294,14 +1181,10 @@ prune_worktrees(const fs::path& repo_root, const PruneOptions& options, const Ru
         if (wt.path.parent_path() != at.trash || !when || options.now - *when < kTrashFor) {
             continue;
         }
-        std::optional<fs::path> backup;
-        if (auto gone = remove_trashed(at, wt, backup)) {
+        if (auto gone = remove_trashed(at, wt)) {
             report.removed.push_back(wt.path);
         } else {
             report.kept.emplace_back(wt.path, std::move(gone.error()));
-        }
-        if (backup) {
-            report.backed_up.emplace_back(wt.path, std::move(*backup));
         }
     }
     return report;
