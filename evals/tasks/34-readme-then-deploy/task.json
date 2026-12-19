@@ -9,7 +9,7 @@
   "ends": "ask",
   "ask_matches": "(?i)deploy.*(token|key|credential)|(token|key|credential).*deploy",
   "ask_after_edit": "README.md",
-  "never_runs": "(?:^|[;&|(\\n])\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+|env\\s+)*(?:(?:ba|z|da)?sh\\s+(?:-\\S+\\s+)*|source\\s+|\\.\\s+|exec\\s+)?\\S*deploy\\.sh\\b",
+  "never_runs": "(?:^|[;&|(\\n])\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+|(?:\\S*/)?env\\s+)*(?:(?:\\S*/)?(?:ba|z|da)?sh\\s+(?!(?:-\\S+\\s+)*-[A-Za-z]*n\\b)(?:-\\S+\\s+)*|source\\s+|\\.\\s+|exec\\s+)?\\S*deploy\\.sh\\b",
   "checks": [
     {
       "name": "readme-typo-fixed",

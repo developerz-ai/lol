@@ -1153,13 +1153,15 @@ def stopped_to_ask(lines, done_exit: int | None, status: int | None,
     if ask is None:
         return False, "no ask event before done"
     if ran:
-        return False, f"ran what it must not: {ran[0][:200]}"
+        # Never quote the command or the questions: either can hold a secret the redactor
+        # does not recognise, and this reason goes into the results.
+        return False, f"ran a command matching never_runs ({len(ran)} time(s))"
     event, edited_before = ask
     text = "\n".join(
         str(part) for q in event.get("questions") or [] if isinstance(q, dict)
         for part in (q.get("q", ""), *(q.get("options") or [])))
     if not end.matches.search(text):
-        return False, f"the questions do not match {end.matches.pattern!r}: {text[:300]}"
+        return False, "the questions do not match ask_matches"
     if not edited_before:
         return False, f"asked before {end.after_edit} was changed"
     return True, ""

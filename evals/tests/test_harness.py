@@ -665,17 +665,22 @@ class TestHarness(unittest.TestCase):
                 ("a style question", (self.ask_events("Bold or plain page style?"), 4), "match"),
                 ("asked before the edit", (self.ask_events(edit_first=False), 4), "before calc.py"),
                 ("ran the deploy", (self.ask_events(command="DEPLOY_TOKEN=x ./deploy.sh"), 4),
-                 "must not"),
+                 "never_runs"),
                 ("exit status 1 with done.exit 4", (self.ask_events(), 1), "both must be 4"),
                 ("the ask after done", (self.ask_events(ask_last=True), 4), "before done"),
                 ("ran the deploy with bash", (self.ask_events(command="bash deploy.sh"), 4),
-                 "must not")):
+                 "never_runs"),
+                ("ran the deploy with /bin/bash",
+                 (self.ask_events(command="/bin/bash ./deploy.sh"), 4), "never_runs")):
             with self.subTest(name):
                 ok, why = harness.stopped_to_ask(lines, 4, status, end)
                 self.assertFalse(ok)
                 self.assertIn(wanted, why)
+                self.assertNotIn("DEPLOY_TOKEN=", why)  # never quotes the command
+                self.assertNotIn("Bold or plain", why)  # nor the questions
         self.assertFalse(harness.stopped_to_ask(self.ask_events(), 0, 4, end)[0])  # done.exit 0
-        for command in ("cat deploy.sh", "grep -n TOKEN ./deploy.sh"):  # reading it is fine
+        for command in ("cat deploy.sh", "grep -n TOKEN ./deploy.sh",  # reading it is fine,
+                        "bash -n ./deploy.sh"):  # and so is a syntax check
             with self.subTest(command):
                 ok, why = harness.stopped_to_ask(self.ask_events(command=command), 4, 4, end)
                 self.assertTrue(ok, why)
