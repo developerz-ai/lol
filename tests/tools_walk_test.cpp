@@ -497,6 +497,7 @@ TEST_CASE("walk: a slow callback does not let the helpers list the whole tree ah
     CHECK(stats.files == std::size_t{kDirs} * kPerDir);
     // Before: every directory listed while the first file was scanned (120k entries held).
     // Each lister (the 4 helpers and the emitting thread, which also lists) may finish the
-    // directory it started past the bound: one directory each.
-    CHECK(stats.peak_ahead <= kWalkAhead + (std::size_t{4 + 1} * (kPerDir + 1)) + kDirs);
+    // directory it started past the bound, and the count is read between listings: two
+    // directories each is the margin. Without the bound, all 120k entries are held.
+    CHECK(stats.peak_ahead <= kWalkAhead + (std::size_t{(4 + 1) * 2} * (kPerDir + 1)) + kDirs);
 }
