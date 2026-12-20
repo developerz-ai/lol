@@ -17,7 +17,7 @@ $ARGUMENTS
 ## Steps
 
 1. Restate the goal in one line and write the **done-when** list (each item a command, test or URL).
-2. **Distrust the paperwork.** A plan/status.yml path → check it against `src/`, `docs/` and `git log` first; say which claims were false; resume from `next_step`.
+2. **Distrust the paperwork.** A plan/status.yml path → check it against `src/`, `docs/` and `git log` first; say which claims were false; resume from `next_step`. A plan dir holds the strategy (`<NN>-*.md`, one per PR) and the problems (`findings/`): start every PR whose `depends_on` in `status.yml` is merged (two ready at once: the second in its own worktree), dispatch its seats at once (brief = its seat row + its findings file + who holds what), land it, start what it unblocked, until the plan is done. A finding's hint is not an order: the seat reads the code, and strikes a wrong row with the reason.
 3. Explore read-only in parallel → ranked worklist. Bugs: reproduce and name the root cause before editing.
 4. Build primitive-first, failing test first (Catch2, `tests/<module>_test.cpp`, fakes from `tests/support/`).
 5. **Prove it**: inner loop `bin/test -L <module>` (or `bin/test --changed`), then `bin/check <paths>` (79 = pass). The full gate, `heavy bin/check`, once at the end; its stages (`bin/check -h`): public-tree, format, scripts, asan, tidy, tsan, bench. Red → fix the cause; never loosen a warning, a tidy check or a test.

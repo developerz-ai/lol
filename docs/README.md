@@ -14,5 +14,6 @@
 |---|---|
 | [2026/12/14/101-lol-v1-end-to-end](plans/2026/12/14/101-lol-v1-end-to-end/overview.md) | shipped as v0.1.x; M7 moved to the 2026/12/18 plan |
 | [2026/12/18/101-v1-production-ready](plans/2026/12/18/101-v1-production-ready/overview.md) | in progress: waves A–C + 16 + 17 prep landed in one PR; M7 and the tag remain |
+| [2026/12/20/101-v1-1-rock-solid](plans/2026/12/20/101-v1-1-rock-solid/overview.md) | not started: v1.0.1 hotfix, then v1.1 from a deep dive of v1.0.0 |
 
 Add a line when you add one.
