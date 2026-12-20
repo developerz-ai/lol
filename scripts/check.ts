@@ -6,6 +6,7 @@ import { availableParallelism } from 'node:os';
 import { join, relative, resolve } from 'node:path';
 import { flagString, onlyFlags, parseArgs } from './lib/args';
 import { build, compiledFiles, configure, testPresetEnv } from './lib/cmake';
+import { ctestArgs, ctestStep, e2eSelection, needTestedLabels } from './lib/ctest';
 import { type Runner, run } from './lib/exec';
 import { EXIT, main, red, refuse, usage } from './lib/exit';
 import { Git } from './lib/git';
@@ -13,6 +14,8 @@ import { includers, isTooling, moduleOf } from './lib/includes';
 import { LLVM_MAJOR, llvmTool } from './lib/llvm';
 import { Steps } from './lib/log';
 import {
+  e2eScope,
+  FAST,
   parseShard,
   shardOf,
   targetsFor,
@@ -62,14 +65,16 @@ side by side, the rest (e2e, canaries) through ctest; unset, every case is its o
 The scoped gate, for the files you touched: the public-tree scan, clang-format on those files, the
 scripts stage when bin/ or scripts/ changed, and for C++: the debug build, clang-tidy on the touched
 .cpp files and those including a touched header, and the tests of every module those files belong to
-(ctest label <module> = the Catch2 tag); a prompts/ or skills/ change builds and runs every fast
-test (they are compiled in). Passing exits 79.
+(ctest label <module> = the Catch2 tag; a module with no tagged test is red); a prompts/ or
+skills/ change builds and runs every fast test (they are compiled in); a tests/e2e/*_test.cpp
+builds lol_e2e_tests and runs that file's cases. A path neither in the tree nor deleted in git is
+bad usage (64). Passing exits 79.
 
 Output: one summary line with each step's time; on failure the error lines and the log path.
 Full logs in tmp/lol/check/last/ (one dir per run; LOL_VERBOSE=1 streams them; CI always does).
 
 Exit codes: 0 the full gate (or the stages selected) passes · 79 the scoped gate passed, CI
-grades the rest · 75 a precondition is missing (a tool, vcpkg, a compiler): refused to grade ·
+grades the rest · 64 bad usage (an unknown stage, a path that does not exist) · 75 a precondition is missing (a tool, vcpkg, a compiler): refused to grade ·
 any other: red`;
 
 const SCRIPT = 'bin/check';
@@ -126,6 +131,17 @@ async function depsStep(c: Ctx): Promise<void> {
   await c.steps.step('dependency rule', ['bun', 'scripts/deps.ts'], { cwd: c.root });
 }
 
+/**
+ * Clang passes what only GCC flags (-Wshadow on locals, -Wdangling-reference,
+ * -Wmaybe-uninitialized: three red CI runs a Clang box called green): the summary says so.
+ */
+export function clangNote(c: Ctx, cxx: string): void {
+  if (/clang/.test(cxx))
+    c.steps.note(
+      `built with ${cxx}: GCC-only warnings are graded by CI's gcc-14 leg (bin/ci gcc-14)`,
+    );
+}
+
 const ctestJobs = (c: Ctx): string[] => ['-j', String(jobs(c.env, availableParallelism()))];
 
 /** The asan tests: one ctest entry per case, or with LOL_TEST_SHARDS=<n> the unit cases as n
@@ -133,10 +149,18 @@ const ctestJobs = (c: Ctx): string[] => ['-j', String(jobs(c.env, availableParal
 async function asanTests(c: Ctx): Promise<void> {
   const n = shardCount(c.env['LOL_TEST_SHARDS']);
   if (n === undefined) {
-    await c.steps.step('asan tests', ['ctest', '--preset', 'asan', ...ctestJobs(c)], {
-      cwd: c.root,
-      heavy: true,
-    });
+    await ctestStep(
+      c.steps,
+      c.run,
+      c.root,
+      'asan',
+      'asan tests',
+      ['ctest', '--preset', 'asan', ...ctestJobs(c)],
+      {
+        cwd: c.root,
+        heavy: true,
+      },
+    );
     return;
   }
   if (Number.isNaN(n))
@@ -149,12 +173,22 @@ async function asanTests(c: Ctx): Promise<void> {
   const shards = Math.min(n, split.unitCases);
   await c.steps.step(
     'asan unit tests',
-    ['bun', join(c.root, 'scripts/shard-run.ts'), String(shards), split.binary],
+    [
+      'bun',
+      join(c.root, 'scripts/shard-run.ts'),
+      String(shards),
+      split.binary,
+      String(split.unitCases),
+    ],
     // No per-case ctest timeout here: a hung case ends the step instead.
     { cwd: join(c.root, 'build', 'asan'), env, heavy: true, timeoutMs: 30 * 60_000 },
   );
   if (split.others.length > 0)
-    await c.steps.step(
+    await ctestStep(
+      c.steps,
+      c.run,
+      c.root,
+      'asan',
       'asan other tests',
       ['ctest', '--preset', 'asan', ...ctestJobs(c), '-I', `0,0,0,${split.others.join(',')}`],
       { cwd: c.root, heavy: true },
@@ -196,6 +230,7 @@ export async function full(c: Ctx, stages: readonly Stage[]): Promise<number> {
     needTools(SCRIPT, ['cmake', 'ninja']);
     needVcpkg(SCRIPT);
     cxx = await needCxx(c.run, SCRIPT, c.env);
+    clangNote(c, cxx.cxx);
     await c.steps.markCcache();
   }
   if (has('public-tree')) {
@@ -237,7 +272,11 @@ export async function full(c: Ctx, stages: readonly Stage[]): Promise<number> {
     await configure(c.steps, c.root, 'tsan', cxx, true);
     // Only what these labels run: the unit tests, the real binary end to end, the race canary.
     await build(c.steps, c.root, 'tsan', ['lol_tests', 'lol_e2e_tests', 'lol_canary_race']);
-    await c.steps.step(
+    await ctestStep(
+      c.steps,
+      c.run,
+      c.root,
+      'tsan',
       'tsan tests',
       ['ctest', '--preset', 'tsan', ...ctestJobs(c), '-L', TSAN_LABELS, '--no-tests=error'],
       {
@@ -260,8 +299,28 @@ export async function full(c: Ctx, stages: readonly Stage[]): Promise<number> {
   return EXIT.ok;
 }
 
+/**
+ * Exit 64 for a path that is not in the tree and was not deleted against the base (or HEAD when
+ * there is none): a typo, or a path relative to another directory, would otherwise grade nothing
+ * and pass.
+ */
+async function needPaths(c: Ctx, rel: readonly string[]): Promise<void> {
+  const missing = rel.filter((p) => p.startsWith('..') || !existsSync(join(c.root, p)));
+  if (missing.length === 0) return;
+  const base = await c.git.changeBase(c.env);
+  const deleted = new Set(base === undefined ? [] : await c.git.deletedFiles(base));
+  for (const p of missing) {
+    if (deleted.has(p)) continue;
+    if (!p.startsWith('..') && (await c.git.ok(['cat-file', '-e', `HEAD:${p}`]))) continue;
+    throw usage(
+      `${SCRIPT}: no such file ${p} (not in the tree, not deleted in git): paths are relative to the current directory`,
+    );
+  }
+}
+
 export async function scoped(c: Ctx, paths: readonly string[]): Promise<number> {
   const rel = paths.map((p) => relative(c.root, resolve(p)));
+  await needPaths(c, rel);
   const cpp = rel.filter((p) => /\.[ch]pp$/.test(p) && existsSync(join(c.root, p)));
   const modules = [...new Set(rel.flatMap((p) => moduleOf(p) ?? []))].sort();
   await c.steps.step('public tree', ['bin/check-public-tree'], { cwd: c.root });
@@ -276,19 +335,26 @@ export async function scoped(c: Ctx, paths: readonly string[]): Promise<number> 
   let linted = 0;
   // Prompts and skills are compiled in (generated/lol/embedded.hpp): any test may read them.
   const embedded = rel.some((p) => /^(prompts|skills)\//.test(p));
-  if (cpp.length > 0 || modules.length > 0 || embedded) {
+  const e2e = e2eScope(rel.filter((p) => existsSync(join(c.root, p))));
+  if (cpp.length > 0 || modules.length > 0 || embedded || e2e.length > 0) {
     needTools(SCRIPT, ['cmake', 'ninja']);
     needVcpkg(SCRIPT);
     const cxx = await needCxx(c.run, SCRIPT, c.env);
+    clangNote(c, cxx.cxx);
     await c.steps.markCcache();
     await configure(c.steps, c.root, 'debug', cxx);
     const reached = includers(cpp, await c.git.sources()).filter(
       (f) => f !== 'src/boost_impl.cpp' && f.endsWith('.cpp'),
     );
     // Only what is graded: the module tests live in lol_tests; prompts/skills run every fast test;
-    // an entry point the change reaches (src/main.cpp) links its executable.
-    const targets = targetsFor(embedded ? ['-LE', 'slow|e2e'] : ['-L'], false) ?? [];
-    await build(c.steps, c.root, 'debug', withEntryPoints(targets, reached));
+    // an e2e test file builds the e2e binary; an entry point the change reaches (src/main.cpp)
+    // links its executable.
+    const fastTargets = targetsFor(embedded ? FAST : ['-L'], false) ?? [];
+    const targets = withEntryPoints(
+      e2e.length > 0 ? [...fastTargets, 'lol_e2e_tests'] : fastTargets,
+      reached,
+    );
+    await build(c.steps, c.root, 'debug', targets);
     const built = compiledFiles(c.root, 'debug');
     if (built.size === 0)
       throw refuse(
@@ -308,21 +374,28 @@ export async function scoped(c: Ctx, paths: readonly string[]): Promise<number> 
     for (const m of lint.flatMap((f) => moduleOf(f) ?? []))
       if (!modules.includes(m)) modules.push(m);
     modules.sort();
-    if (modules.length > 0 || embedded) {
-      const select = embedded ? ['-LE', 'slow|e2e'] : ['-L', `^(${modules.join('|')})$`];
-      await c.steps.step(
-        'tests',
-        ['ctest', '--preset', 'debug', ...ctestJobs(c), ...select, '--no-tests=ignore'],
-        {
-          cwd: c.root,
-          heavy: true,
-        },
-      );
+    const ctest = (select: readonly string[]): string[] => [
+      'ctest',
+      '--preset',
+      'debug',
+      ...ctestJobs(c),
+      ...ctestArgs(select, targets),
+    ];
+    const heavyHere = { cwd: c.root, heavy: true };
+    if (embedded) {
+      await ctestStep(c.steps, c.run, c.root, 'debug', 'tests', ctest(FAST), heavyHere);
+    } else if (modules.length > 0) {
+      await needTestedLabels(c.run, c.root, 'debug', modules, SCRIPT);
+      const select = ['-L', `^(${modules.join('|')})$`];
+      await ctestStep(c.steps, c.run, c.root, 'debug', 'tests', ctest(select), heavyHere);
     }
+    const e2eSelect = await e2eSelection(c.run, c.root, 'debug', e2e, SCRIPT);
+    if (e2eSelect !== undefined)
+      await ctestStep(c.steps, c.run, c.root, 'debug', 'e2e tests', ctest(e2eSelect), heavyHere);
   }
   await c.steps.summary(
     'scoped gate passed',
-    `${cpp.length} C++ file(s), ${linted} linted, modules: ${embedded ? 'all (prompts/skills changed)' : modules.join('|') || 'none'}; CI grades the rest`,
+    `${cpp.length} C++ file(s), ${linted} linted, modules: ${embedded ? 'all (prompts/skills changed)' : modules.join('|') || 'none'}${e2e === 'all' ? ', every e2e case' : e2e.length > 0 ? `, e2e: ${e2e.join(' ')}` : ''}; CI grades the rest`,
   );
   return EXIT.scoped;
 }

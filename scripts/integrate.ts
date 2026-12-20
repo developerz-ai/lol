@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { onlyFlags, parseArgs } from './lib/args';
 import { type Runner, run } from './lib/exec';
 import { EXIT, main, red, shutdown } from './lib/exit';
+import { needGh } from './lib/gh';
 import { Git } from './lib/git';
 import { heavyWrap } from './lib/heavy';
 import { ctestResult, digestFile, pruneRuns } from './lib/log';
@@ -244,6 +245,9 @@ if (import.meta.main) {
       process.stdout.write(`${HELP}\n`);
       return EXIT.ok;
     }
+    // PR numbers (or none given: every open PR) are read through gh; branch names are not.
+    if (args.positional.length === 0 || args.positional.some((t) => /^#?\d+$/.test(t)))
+      needGh('bin/integrate');
     const root = join(import.meta.dir, '..');
     const targets = args.positional.length > 0 ? args.positional : await openPrs(run, root);
     if (targets.length === 0) {

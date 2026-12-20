@@ -1,0 +1,455 @@
+// The workflows' own logic, against fakes: ci/*.sh with fake `gh`, `sudo`, `apt-get` and `sleep`
+// on PATH, the cache-prune jq filter over a fixture list, and the shape of ci.yml and release.yml
+// where a wrong line would let a run pass without grading (ci-parity.test.ts holds the legs).
+
+import { afterAll, describe, expect, test } from 'bun:test';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { run } from './lib/exec';
+import { jobBody, jobIds } from './lib/workflow';
+
+const root = join(import.meta.dir, '..');
+const read = (path: string): string => readFileSync(join(root, path), 'utf8');
+const ci = read('.github/workflows/ci.yml');
+const release = read('.github/workflows/release.yml');
+const prune = read('.github/workflows/cache-prune.yml');
+const scratch = mkdtempSync(join(tmpdir(), 'lol-workflows-'));
+afterAll(() => rmSync(scratch, { recursive: true, force: true }));
+
+/** GitHub expressions, built so this file holds no literal one. */
+const expr = (inner: string): string => ['${{ ', inner, ' }}'].join('');
+
+/** A directory of fake programs that log their argv to `calls`, one line each. */
+function fakes(programs: Readonly<Record<string, string>>): { dir: string; calls: () => string[] } {
+  const dir = mkdtempSync(join(scratch, 'fakes-'));
+  const log = join(dir, 'calls');
+  writeFileSync(log, '');
+  for (const [name, body] of Object.entries(programs)) {
+    writeFileSync(join(dir, name), `#!/bin/sh\necho "${name} $*" >> '${log}'\n${body}\n`);
+    chmodSync(join(dir, name), 0o755);
+  }
+  const calls = (): string[] => readFileSync(log, 'utf8').trim().split('\n').filter(Boolean);
+  return { dir, calls };
+}
+
+/** The `- name: <name>` step of a job, up to the next step. */
+const step = (body: string, name: string): string =>
+  body.split(`- name: ${name}\n`)[1]?.split(/\n\s+- (?:name|uses|run|if|id):/)[0] ?? '';
+
+describe('ci/apt-tools.sh (CI11)', () => {
+  const script = join(root, 'ci', 'apt-tools.sh');
+
+  async function apt(updateFailures: number) {
+    const sources = mkdtempSync(join(scratch, 'sources-'));
+    writeFileSync(join(sources, 'microsoft-prod.list'), 'deb https://packages.microsoft.com/x y\n');
+    writeFileSync(join(sources, 'azure.sources'), 'URIs: https://packages.microsoft.com/repos\n');
+    writeFileSync(join(sources, 'ubuntu.sources'), 'URIs: http://archive.ubuntu.com/ubuntu\n');
+    const count = join(sources, 'count');
+    writeFileSync(count, '');
+    const f = fakes({
+      sudo: 'exec "$@"',
+      'apt-get': `case "$1" in update) echo x >> '${count}'; [ "$(wc -l < '${count}')" -gt ${updateFailures} ] ;; esac`,
+      sleep: '',
+    });
+    const r = await run(['bash', script, 'ninja-build', 'clang-19'], {
+      env: { PATH: `${f.dir}:${process.env['PATH']}`, APT_SOURCES_DIR: sources },
+    });
+    const left = (await run(['ls', sources])).stdout.trim().split('\n');
+    return { ...r, calls: f.calls().filter((c) => !c.startsWith('sudo ')), left };
+  }
+
+  test('a Microsoft source lol does not use is removed before the first update', async () => {
+    const r = await apt(0);
+    expect(r.code).toBe(0);
+    expect(r.left).toEqual(['count', 'ubuntu.sources']);
+    expect(r.calls).toEqual([
+      'apt-get update -qq',
+      'apt-get install -y -qq --no-install-recommends ninja-build clang-19',
+    ]);
+  });
+
+  test('a failed update is retried twice, then the step fails', async () => {
+    const twice = await apt(2);
+    expect(twice.code).toBe(0);
+    expect(twice.calls.filter((c) => c.startsWith('apt-get update')).length).toBe(3);
+    const never = await apt(9);
+    expect(never.code).not.toBe(0);
+    expect(never.calls.filter((c) => c.startsWith('apt-get update')).length).toBe(3);
+    expect(never.calls.some((c) => c.startsWith('apt-get install'))).toBe(false);
+    expect(never.stderr).toContain('apt-tools: apt-get update failed 3 times');
+  });
+
+  test('the build legs install through it', () => {
+    expect(step(jobBody(ci, 'build'), 'Install tools')).toContain('ci/apt-tools.sh');
+    expect(ci).not.toMatch(/apt-get (update|install)/);
+  });
+});
+
+describe('the nightly reaches someone (CI7)', () => {
+  const script = join(root, 'ci', 'nightly-watch.sh');
+  const TITLE = 'CI: the nightly full gate is red or missing';
+  const now = Date.parse('2026-12-21T12:00:00Z') / 1000;
+
+  /** `lastNightly`: gh run list's answer; `openIssue`: the number of an open nightly issue. */
+  async function watch(event: string, result: string, lastNightly: string, openIssue = '') {
+    const f = fakes({
+      gh: `case "$1 $2" in
+  "run list") printf '%s\\n' '${lastNightly}' ;;
+  "issue list") printf '%s\\n' '${openIssue}' ;;
+esac`,
+    });
+    const r = await run(['bash', script], {
+      env: {
+        PATH: `${f.dir}:${process.env['PATH']}`,
+        EVENT: event,
+        RESULT: result,
+        GITHUB_REPOSITORY: 'o/r',
+        RUN_URL: 'https://example.com/run/1',
+        NOW: String(now),
+      },
+    });
+    return { ...r, calls: f.calls() };
+  }
+
+  const writes = (calls: readonly string[]): string[] =>
+    calls.filter((c) => /^gh issue (create|comment)/.test(c));
+
+  test('a red nightly opens the issue, or comments on the open one', async () => {
+    const red = await watch('schedule', 'failure', '');
+    expect(red.code).toBe(0);
+    expect(writes(red.calls)).toHaveLength(1);
+    expect(writes(red.calls)[0]).toContain(`gh issue create -R o/r --title ${TITLE}`);
+    expect(writes(red.calls)[0]).toContain('https://example.com/run/1');
+    const again = await watch('workflow_dispatch', 'cancelled', '', '42');
+    expect(writes(again.calls)[0]).toStartWith('gh issue comment 42 -R o/r --body');
+  });
+
+  test('a green nightly files nothing', async () => {
+    expect(writes((await watch('schedule', 'success', '')).calls)).toEqual([]);
+  });
+
+  test('a push notices a nightly that has not run for 36 h, or never ran', async () => {
+    const fresh = await watch('push', 'success', '2026-12-21T03:17:00Z success https://x/9');
+    expect(writes(fresh.calls)).toEqual([]);
+    const stale = await watch('push', 'success', '2026-12-19T03:17:00Z success https://x/8');
+    expect(writes(stale.calls)[0]).toContain('last ran 2026-12-19T03:17:00Z');
+    const never = await watch('push', 'success', '');
+    expect(writes(never.calls)[0]).toContain('no nightly run');
+    // A red one already filed its own issue when it ended.
+    const red = await watch('push', 'success', '2026-12-21T03:17:00Z failure https://x/9');
+    expect(writes(red.calls)).toEqual([]);
+  });
+
+  test('an unknown event is a usage error', async () => {
+    expect((await watch('pull_request', 'success', '')).code).toBe(64);
+  });
+
+  test('ci.yml: dispatchable by hand, and the watch job runs on main only, with issue rights', () => {
+    expect(ci).toMatch(/^ {2}workflow_dispatch:/m);
+    const nightly = jobBody(ci, 'nightly');
+    expect(nightly).toContain("github.ref == 'refs/heads/main'");
+    expect(nightly).toContain('issues: write');
+    expect(nightly).toContain('run: ci/nightly-watch.sh');
+    expect(nightly).toContain("needs.fuzz.result == 'success' || needs.fuzz.result == 'skipped'");
+  });
+});
+
+describe('ci.yml: the legs come from the scope (CI5, CI24-CI27)', () => {
+  test('the build matrix is what changes chose; no legs is a skip, a dead changes job is red', () => {
+    const build = jobBody(ci, 'build');
+    expect(build).toContain(`include: ${expr('fromJSON(needs.changes.outputs.legs)')}`);
+    expect(build).toContain("needs.changes.outputs.legs != '[]'");
+    expect(jobBody(ci, 'changes')).toContain('bun scripts/ci-scope.ts');
+    const check = jobBody(ci, 'check');
+    expect(check).toContain(`[[ $BUILD == skipped && $LEGS == '[]' ]] && exit 0`);
+    expect(check).toContain('[[ $CHANGES == success ]] ||');
+  });
+
+  test('the lint leg grades prose and scripts on every change, without vcpkg (CI5)', () => {
+    expect(ci).toMatch(/- \{ name: lint, .*args: "--only public-tree,scripts" \}/);
+    expect(jobIds(ci)).not.toContain('public-tree');
+    const build = jobBody(ci, 'build');
+    expect(build).toContain(`VCPKG_LEG: ${expr("matrix.name != 'lint'")}`);
+  });
+});
+
+describe('the vcpkg clone is cached by baseline (CI10, issue #127)', () => {
+  const build = jobBody(ci, 'build');
+  const paths = (name: string): string =>
+    step(build, name).split('path: |')[1]?.split('key:')[0] ?? '';
+
+  test('restored and saved under the same paths and key, never with build trees', () => {
+    const restore = paths('Restore vcpkg clone');
+    expect(restore).toContain('~/.cache/lol-vcpkg');
+    for (const dir of ['buildtrees', 'packages', 'downloads'])
+      expect(restore).toContain(`!~/.cache/lol-vcpkg/${dir}`);
+    expect(paths('Save vcpkg clone')).toBe(restore);
+    const key = `key: vcpkg-clone-${expr('steps.keys.outputs.baseline')}`;
+    expect(step(build, 'Restore vcpkg clone')).toContain(key);
+    expect(step(build, 'Save vcpkg clone')).toContain(key);
+  });
+
+  test('the release build clones vcpkg whole, with retries, into a cached root', () => {
+    const musl = read('ci/build-musl.sh');
+    expect(musl).not.toMatch(/git clone [^\n]*--filter/);
+    expect(musl).toContain('retry git clone --quiet https://github.com/microsoft/vcpkg');
+    expect(musl).toContain('timeout 300 "$@"');
+    expect(step(jobBody(release, 'build'), 'Restore vcpkg clone')).toContain('.vcpkg-root');
+  });
+});
+
+describe('ci/release-preflight.sh grades the tag before anything is built (CI15)', () => {
+  const script = join(root, 'ci', 'release-preflight.sh');
+  const repo = join(scratch, 'preflight');
+  const env = {
+    ...Object.fromEntries(
+      Object.keys(process.env)
+        .filter((name) => name.startsWith('GIT_'))
+        .map((name) => [name, undefined]),
+    ),
+    GIT_CONFIG_GLOBAL: '/dev/null',
+    GIT_AUTHOR_NAME: 't',
+    GIT_AUTHOR_EMAIL: 't@example.com',
+    GIT_COMMITTER_NAME: 't',
+    GIT_COMMITTER_EMAIL: 't@example.com',
+  };
+  const git = async (...args: string[]): Promise<void> => {
+    const r = await run(['git', ...args], { cwd: repo, env });
+    if (r.code !== 0) throw new Error(`git ${args.join(' ')}: ${r.stderr}`);
+  };
+
+  /** ci: the conclusion gh reports for the commit's push run; published: gh api's answer. */
+  async function preflight(tag: string, ci: string, published: 'no' | 'yes' | 'error') {
+    const api = { no: 'echo "HTTP 404: Not Found" >&2; exit 1', yes: 'echo "{}"', error: 'exit 1' };
+    const f = fakes({
+      gh: `case "$1 $2" in
+  "run list") echo '${ci}' ;;
+  api*) ${api[published]} ;;
+esac`,
+    });
+    const r = await run(['sh', script, tag], {
+      cwd: repo,
+      env: { ...env, PATH: `${f.dir}:${process.env['PATH']}`, GITHUB_REPOSITORY: 'o/r' },
+    });
+    return { ...r, calls: f.calls() };
+  }
+
+  test('setup', async () => {
+    mkdirSync(repo);
+    await git('init', '-q', '-b', 'main');
+    await git('commit', '-q', '--allow-empty', '-m', 'one');
+    await git('tag', '-a', 'v1.2.0', '-m', 'v1.2.0');
+    await git('tag', 'v1.2.1'); // lightweight
+    await git('tag', '-a', 'v1.2', '-m', 'bad version');
+    await git('checkout', '-q', '-b', 'side');
+    await git('commit', '-q', '--allow-empty', '-m', 'side');
+    await git('tag', '-a', 'v1.3.0', '-m', 'v1.3.0');
+    await git('checkout', '-q', 'main');
+    await git('update-ref', 'refs/remotes/origin/main', 'main');
+  });
+
+  test('a green, annotated, unpublished tag on main passes', async () => {
+    const r = await preflight('v1.2.0', 'success', 'no');
+    expect(r.stderr).toBe('');
+    expect(r.code).toBe(0);
+    expect(r.stdout).toContain('release-preflight: v1.2.0 ok');
+  });
+
+  test('each precondition stops the run with its reason', async () => {
+    const cases: [string, string, 'no' | 'yes' | 'error', string][] = [
+      ['v1.2', 'success', 'no', 'not a version'],
+      ['v1.2.1', 'success', 'no', 'not an annotated tag'],
+      ['v1.3.0', 'success', 'no', 'is not on main'],
+      ['v1.2.0', 'failure', 'no', 'ci.yml on'],
+      ['v1.2.0', '', 'no', 'ci.yml on'],
+      ['v1.2.0', 'success', 'yes', 'already published'],
+      ['v1.2.0', 'success', 'error', 'cannot tell whether'],
+    ];
+    for (const [tag, conclusion, published, reason] of cases) {
+      const r = await preflight(tag, conclusion, published);
+      expect({ tag, conclusion, published, code: r.code }).toEqual({
+        tag,
+        conclusion,
+        published,
+        code: 1,
+      });
+      expect(r.stderr).toContain(reason);
+    }
+  });
+
+  test('release.yml: preflight is the first job of a tag; everything else waits on it', () => {
+    const pre = jobBody(release, 'preflight');
+    expect(pre).toContain("if: startsWith(github.ref, 'refs/tags/v')");
+    expect(pre).toContain('run: sh ci/release-preflight.sh');
+    expect(jobIds(release)[0]).toBe('preflight');
+    const build = jobBody(release, 'build');
+    expect(build).toContain('needs: preflight');
+    expect(build).toContain("needs.preflight.result == 'success'");
+    for (const job of jobIds(release).filter((j) => j !== 'preflight'))
+      expect({ job, needs: /^ {4}needs: /m.test(jobBody(release, job)) }).toEqual({
+        job,
+        needs: true,
+      });
+  });
+});
+
+describe('memory budgets on a PR (CI14)', () => {
+  test('release.yml grades the musl binary of a PR and of main, memory only', () => {
+    const budgets = jobBody(release, 'budgets');
+    expect(budgets).toContain(`if: ${expr("!startsWith(github.ref, 'refs/tags/')")}`);
+    expect(budgets).toContain(
+      '- run: bench/run.sh --budgets-only --memory --lol build/dist-linux/lol',
+    );
+    expect(budgets).toContain('needs: build');
+  });
+});
+
+describe('caches (CI16)', () => {
+  const filter = prune.split('jq -r --argjson open "$open" \'')[1]?.split("' <<<")[0] ?? '';
+
+  async function pruned(caches: readonly object[], open: readonly number[]): Promise<number[]> {
+    const file = join(scratch, `caches-${caches.length}.json`);
+    writeFileSync(file, JSON.stringify(caches));
+    const r = await run([
+      'jq',
+      '-r',
+      '--argjson',
+      'open',
+      JSON.stringify(open.map((number) => ({ number }))),
+      filter,
+      file,
+    ]);
+    if (r.code !== 0) throw new Error(r.stderr);
+    return r.stdout
+      .trim()
+      .split('\n')
+      .filter(Boolean)
+      .map(Number)
+      .sort((a, b) => a - b);
+  }
+
+  const sha = (c: string): string => c.repeat(40);
+  const hash = (c: string): string => c.repeat(64);
+  const at = (day: number): string => `2026-12-${String(day).padStart(2, '0')}T00:00:00Z`;
+  const main = 'refs/heads/main';
+
+  test('tags, closed PRs, and every lineage but its newest entry are pruned', async () => {
+    const caches = [
+      {
+        id: 1,
+        key: `ccache-musl-linux-x86_64-${sha('a')}`,
+        ref: 'refs/tags/v1.0.0',
+        createdAt: at(1),
+      },
+      { id: 2, key: `bun-${hash('b')}`, ref: 'refs/tags/v1.0.0', createdAt: at(1) },
+      { id: 3, key: `vcpkg-clang-19-${hash('c')}`, ref: main, createdAt: at(1) },
+      { id: 4, key: `vcpkg-clang-19-${hash('d')}`, ref: main, createdAt: at(2) },
+      { id: 5, key: `vcpkg-gcc-14-${hash('c')}`, ref: main, createdAt: at(1) },
+      { id: 6, key: `vcpkg-musl-linux-x86_64-${hash('e')}`, ref: main, createdAt: at(1) },
+      {
+        id: 7,
+        key: `vcpkg-musl-linux-x86_64-${hash('e')}-partial-9-1`,
+        ref: main,
+        createdAt: at(3),
+      },
+      { id: 8, key: `vcpkg-clone-${sha('1')}`, ref: main, createdAt: at(1) },
+      { id: 9, key: `vcpkg-clone-${sha('2')}`, ref: main, createdAt: at(4) },
+      { id: 10, key: `ccache-gcc-14-${hash('c')}-main-${sha('3')}`, ref: main, createdAt: at(1) },
+      { id: 11, key: `ccache-gcc-14-${hash('c')}-main-${sha('4')}`, ref: main, createdAt: at(2) },
+      { id: 12, key: `vcpkg-clang-19-${hash('c')}`, ref: 'refs/pull/5/merge', createdAt: at(1) },
+      { id: 13, key: `vcpkg-clang-19-${hash('c')}`, ref: 'refs/pull/6/merge', createdAt: at(1) },
+    ];
+    expect(await pruned(caches, [6])).toEqual([1, 2, 3, 6, 8, 10, 12]);
+  });
+
+  test('a tag run saves no cache nothing else can restore', () => {
+    const notOnTag = "!startsWith(github.ref, 'refs/tags/')";
+    for (const name of ['Save vcpkg packages', 'Save ccache', 'Save vcpkg clone'])
+      expect({ name, step: step(jobBody(release, 'build'), name).includes(notOnTag) }).toEqual({
+        name,
+        step: true,
+      });
+    expect(jobBody(release, 'old-update')).toContain('no-cache: true');
+  });
+});
+
+describe('ci/fuzz.sh: the nightly fuzzes every target (QA9)', () => {
+  const script = join(root, 'ci', 'fuzz.sh');
+
+  /** A tree with fuzz targets `names`; the fake libFuzzer binary crashes for `crashes`. */
+  async function fuzz(names: readonly string[], crashes: readonly string[]) {
+    const tree = mkdtempSync(join(scratch, 'fuzz-tree-'));
+    mkdirSync(join(tree, 'ci'));
+    writeFileSync(join(tree, 'ci', 'fuzz.sh'), readFileSync(script));
+    mkdirSync(join(tree, 'tests', 'fuzz', 'corpus'), { recursive: true });
+    writeFileSync(join(tree, 'tests', 'fuzz', 'replay_main.cpp'), '');
+    for (const n of names) {
+      writeFileSync(join(tree, 'tests', 'fuzz', `${n}.cpp`), '');
+      mkdirSync(join(tree, 'tests', 'fuzz', 'corpus', n));
+    }
+    const vcpkg = mkdtempSync(join(scratch, 'vcpkg-'));
+    writeFileSync(join(vcpkg, 'vcpkg'), '');
+    chmodSync(join(vcpkg, 'vcpkg'), 0o755);
+    // The fake libFuzzer binary: logs its argv, and for a crashing target writes the input where
+    // -artifact_prefix says and exits like libFuzzer on a crash.
+    const target = join(tree, 'fake-target');
+    writeFileSync(
+      target,
+      [
+        '#!/bin/sh',
+        'name=$(basename "$0" | sed "s/^lol_fuzz_//")',
+        'echo "$name $*" >> "$CALLS"',
+        `case " ${crashes.join(' ')} " in *" $name "*)`,
+        '  for a in "$@"; do case $a in -artifact_prefix=*) p=$(echo "$a" | sed "s/^-artifact_prefix=//") ;; esac; done',
+        '  echo boom > "$p"crash-1; exit 77 ;;',
+        'esac',
+        '',
+      ].join('\n'),
+    );
+    chmodSync(target, 0o755);
+    // cmake --build copies it to each lol_fuzz_<name> its --target list names.
+    const f = fakes({
+      cmake: `[ "$1" = --build ] || { mkdir -p build/fuzz; exit 0; } # configure makes the dir
+dir=$2; shift 2
+while [ $# -gt 0 ]; do [ "$1" = --target ] && { shift; for t in "$@"; do cp '${target}' "$dir/$t"; done; break; }; shift; done`,
+    });
+    const calls = join(f.dir, 'target-calls');
+    writeFileSync(calls, '');
+    const r = await run(['bash', join(tree, 'ci', 'fuzz.sh'), '--seconds', '7'], {
+      cwd: tree,
+      env: { PATH: `${f.dir}:${process.env['PATH']}`, VCPKG_ROOT: vcpkg, CALLS: calls },
+    });
+    const ran = readFileSync(calls, 'utf8').trim().split('\n').filter(Boolean).sort();
+    return { ...r, ran, tree, cmake: f.calls() };
+  }
+
+  test('every target fuzzes its own corpus copy for the time asked; green when none crashed', async () => {
+    const r = await fuzz(['sse', 'toml'], []);
+    expect({ code: r.code, stderr: r.stderr }).toEqual({ code: 0, stderr: '' });
+    expect(r.cmake[0]).toContain('-DLOL_FUZZ=ON');
+    expect(r.cmake[1]).toBe('cmake --build build/fuzz --target lol_fuzz_sse lol_fuzz_toml');
+    expect(r.ran).toEqual([
+      'sse -max_total_time=7 -artifact_prefix=build/fuzz/crashes/sse- build/fuzz/corpus/sse tests/fuzz/corpus/sse',
+      'toml -max_total_time=7 -artifact_prefix=build/fuzz/crashes/toml- build/fuzz/corpus/toml tests/fuzz/corpus/toml',
+    ]);
+  });
+
+  test('a crash is red, names the target and keeps its input; the others still run', async () => {
+    const r = await fuzz(['sse', 'toml', 'html'], ['toml']);
+    expect(r.code).toBe(1);
+    expect(r.ran).toHaveLength(3);
+    expect(r.stderr).toContain('fuzz: toml crashed: build/fuzz/crashes/toml-crash-1');
+    expect(readFileSync(join(r.tree, 'build/fuzz/crashes/toml-crash-1'), 'utf8')).toBe('boom\n');
+  });
+
+  test('ci.yml: on the nightly only, its crashes kept, and its verdict reaches the watch', () => {
+    const job = jobBody(ci, 'fuzz');
+    expect(job).toContain(
+      "github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'",
+    );
+    expect(job).toContain('- run: ci/fuzz.sh --seconds 300');
+    expect(job).toContain('path: build/fuzz/crashes');
+    expect(jobBody(ci, 'nightly')).toContain('needs: [check, fuzz]');
+  });
+});

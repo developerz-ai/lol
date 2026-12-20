@@ -31,3 +31,14 @@ is_static() {
   info=$(file -L "$1") || return 1
   [[ $info == *"statically linked"* || $info == *"static-pie linked"* ]]
 }
+
+# The --ungraded value for `lol-bench compare` that leaves only the memory budgets graded
+# (binary_mb, idle_rss_mb, stream_rss_mb): every other budget in $1 is a timing, reported only.
+memory_ungraded() {
+  python3 - "$1" <<'PY'
+import json, sys
+memory = {"binary_mb", "idle_rss_mb", "stream_rss_mb"}
+names = sorted(set(json.load(open(sys.argv[1]))) - memory)
+print(",".join(f"{n}:timing on a shared runner" for n in names))
+PY
+}

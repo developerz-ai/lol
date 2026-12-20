@@ -12,7 +12,7 @@ import { join } from 'node:path';
 import { flagRepo, flagString, onlyFlags, parseArgs, parseDuration } from './lib/args';
 import { run } from './lib/exec';
 import { EXIT, main, ScriptExit, usage } from './lib/exit';
-import { Gh } from './lib/gh';
+import { Gh, needGh } from './lib/gh';
 import { basePolicy, type Deps, ghListen, remaining, requiredChecks, waitPr } from './pr-wait';
 
 export const HELP = `Usage: bin/pr-merge <pr> [--timeout <dur>] [--repo <owner/name>]
@@ -104,6 +104,7 @@ if (import.meta.main) {
     }
     const pr = Number((args.positional[0] ?? '').replace(/^#/, ''));
     if (args.positional.length !== 1 || !Number.isInteger(pr) || pr <= 0) throw usage(HELP);
+    needGh(SCRIPT);
     const timeout = flagString(args, 'timeout') ?? '2h';
     const budget = parseDuration(timeout);
     if (budget === undefined)

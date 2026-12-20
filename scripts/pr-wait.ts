@@ -10,7 +10,7 @@ import { flagRepo, flagString, onlyFlags, parseArgs, parseDuration } from './lib
 import { isDzReview, parseDzReview } from './lib/dz';
 import { type Runner, run } from './lib/exec';
 import { EXIT, main, ScriptExit, shutdown, usage } from './lib/exit';
-import { actionsJob, type FailedJob, Gh, withRepo } from './lib/gh';
+import { actionsJob, type FailedJob, Gh, needGh, withRepo } from './lib/gh';
 import { exitFor, type PrFacts, prStatus, type Status } from './lib/pr-status';
 
 export const HELP = `Usage: bin/pr-wait <pr> [--timeout <dur>] [--repo <owner/name>]
@@ -66,8 +66,8 @@ export function requiredChecks(yaml: string): string[] {
 }
 
 /**
- * .dz/maintainer/maintainer.yml on the repo's default branch, read from GitHub: undefined when the
- * branch has none (404). Never from the checkout under review, and a failed read is an error,
+ * .dz/maintainer/maintainer.yml on the repo's default branch, read from GitHub: undefined when
+ * another repo's branch has none (404). Never from the checkout under review, and a failed read is an error,
  * never "no policy".
  */
 export async function basePolicy(
@@ -93,7 +93,9 @@ export async function basePolicy(
   if (r.code === 0) return r.stdout;
   if (r.timedOut)
     throw new ScriptExit(EXIT.timeout, 'bin/pr-wait: timed out reading the review policy');
-  if (/HTTP 404/.test(r.stderr)) return undefined;
+  // Another repo (--repo) may have no policy; lol's own always has one, so there a 404 is a
+  // broken read (a moved file, a wrong remote), never "no policy".
+  if (repo !== undefined && /HTTP 404/.test(r.stderr)) return undefined;
   throw new ScriptExit(EXIT.red, `bin/pr-wait: cannot read the review policy: ${r.stderr.trim()}`);
 }
 
@@ -309,6 +311,7 @@ if (import.meta.main) {
     }
     const pr = Number((args.positional[0] ?? '').replace(/^#/, ''));
     if (args.positional.length !== 1 || !Number.isInteger(pr) || pr <= 0) throw usage(HELP);
+    needGh('bin/pr-wait');
     const timeout = flagString(args, 'timeout') ?? '30m';
     const budget = parseDuration(timeout);
     if (budget === undefined)

@@ -1,0 +1,162 @@
+// What ctest is asked to run, so a selection can never be green without testing: bin/test and the
+// scoped bin/check build only what they grade, and select by module label.
+
+import { appendFileSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import type { Runner } from './exec';
+import { EXIT, red, ScriptExit } from './exit';
+import { ctestResult, type StepOptions, type Steps } from './log';
+
+/**
+ * The ctest arguments for `select`: a target the run did not build (`built` lists what it did;
+ * undefined = everything) registers a `<target>_NOT_BUILT` placeholder that fails, so it is
+ * excluded; a selection that matches nothing is red, never "passed".
+ */
+export function ctestArgs(
+  select: readonly string[],
+  built: readonly string[] | undefined,
+): string[] {
+  return [...select, ...(built === undefined ? [] : ['-E', '_NOT_BUILT$']), '--no-tests=error'];
+}
+
+interface ShownTest {
+  readonly name?: string;
+  readonly properties?: readonly { readonly name: string; readonly value: unknown }[];
+}
+
+/** The labels of `wanted` that no test in `ctest --show-only=json-v1` carries. */
+export function untestedLabels(json: string, wanted: readonly string[]): string[] {
+  const tests = (JSON.parse(json) as { tests?: ShownTest[] }).tests ?? [];
+  const seen = new Set<string>();
+  for (const t of tests)
+    for (const p of t.properties ?? [])
+      if (p.name === 'LABELS' && Array.isArray(p.value))
+        for (const label of p.value) seen.add(String(label));
+  return wanted.filter((l) => !seen.has(l));
+}
+
+/**
+ * Red unless every module label in `labels` selects at least one test: `--no-tests=error` alone
+ * passes `-L ^(net|proc)$` while proc has none.
+ */
+export async function needTestedLabels(
+  run: Runner,
+  root: string,
+  preset: string,
+  labels: readonly string[],
+  script: string,
+): Promise<void> {
+  if (labels.length === 0) return;
+  const shown = await run(['ctest', '--preset', preset, '--show-only=json-v1'], { cwd: root });
+  if (shown.code !== 0) throw red(`${script}: ctest --show-only failed: ${shown.stderr.trim()}`);
+  const missing = untestedLabels(shown.stdout, labels);
+  if (missing.length > 0)
+    throw red(
+      `${script}: no test is tagged ${missing.map((m) => `[${m}]`).join(' ')}, so the change is untested: tag the module's TEST_CASEs in tests/<module>_test.cpp`,
+    );
+}
+
+/** The names of the TEST_CASEs in a Catch2 source: adjacent string literals joined. */
+export function caseNames(source: string): string[] {
+  const names: string[] = [];
+  const code = source.replace(/^[ \t]*\/\/.*$/gm, ''); // a commented-out case is no case
+  for (const m of code.matchAll(/TEST_CASE\(\s*((?:"(?:[^"\\]|\\.)*"\s*)+),/g)) {
+    const literals = [...(m[1] ?? '').matchAll(/"((?:[^"\\]|\\.)*)"/g)];
+    names.push(literals.map((l) => (l[1] ?? '').replace(/\\(.)/g, '$1')).join(''));
+  }
+  return names;
+}
+
+/**
+ * The 1-based ctest numbers (for `-I 0,0,0,<n>,…`) of the cases named `names` under `prefix`
+ * (catch_discover_tests' TEST_PREFIX), and the names ctest does not list.
+ */
+export function casesIn(
+  json: string,
+  prefix: string,
+  names: readonly string[],
+): { numbers: number[]; missing: string[] } {
+  const tests = (JSON.parse(json) as { tests?: ShownTest[] }).tests ?? [];
+  const index = new Map(tests.map((t, i) => [t.name ?? '', i + 1]));
+  const numbers: number[] = [];
+  const missing: string[] = [];
+  for (const name of names) {
+    const n = index.get(prefix + name);
+    if (n === undefined) missing.push(name);
+    else numbers.push(n);
+  }
+  return { numbers: numbers.sort((a, b) => a - b), missing };
+}
+
+/** catch_discover_tests' TEST_PREFIX for lol_e2e_tests (tests/e2e/CMakeLists.txt). */
+const E2E_PREFIX = 'e2e/';
+
+/**
+ * The ctest selection for e2eScope's answer: every e2e case but the slow ones for 'all'; else the
+ * cases of the changed files by number. A case of those files that ctest does not list is red: the
+ * change would otherwise go ungraded. undefined when there is nothing to run.
+ */
+export async function e2eSelection(
+  run: Runner,
+  root: string,
+  preset: string,
+  scope: readonly string[] | 'all',
+  script: string,
+): Promise<string[] | undefined> {
+  if (scope === 'all') return ['-L', 'e2e', '-LE', 'slow'];
+  const names = scope.flatMap((f) => caseNames(readFileSync(join(root, f), 'utf8')));
+  if (names.length === 0) return undefined;
+  const shown = await run(['ctest', '--preset', preset, '--show-only=json-v1'], { cwd: root });
+  if (shown.code !== 0) throw red(`${script}: ctest --show-only failed: ${shown.stderr.trim()}`);
+  const { numbers, missing } = casesIn(shown.stdout, E2E_PREFIX, names);
+  if (missing.length > 0)
+    throw red(
+      `${script}: ctest lists no e2e case named ${missing.map((m) => `"${m}"`).join(', ')}: rebuild lol_e2e_tests, or rename the case to plain text`,
+    );
+  return ['-I', `0,0,0,${numbers.join(',')}`];
+}
+
+/** A whole ctest run past this is stuck: each case has its own timeout (120 s, e2e 300 s). */
+export const TESTS_LIMIT_MS = 60 * 60_000;
+
+/** The file in a run's log dir that lists each rerun's verdict, one line per case. */
+export const RERUNS = 'reruns.txt';
+
+/** Reruns of red cases a step may make: a broken build fails hundreds, and that is not flakiness. */
+const MAX_RERUNS = 5;
+
+/**
+ * A ctest step; when it is red, each failed case (up to MAX_RERUNS) runs once more alone and the
+ * output (and RERUNS in the log dir) says "<case>: passes alone: flaky" or "<case>: fails alone
+ * too". The step stays red
+ * either way: a flaky test is a bug to fix, never a silent retry.
+ */
+export async function ctestStep(
+  steps: Steps,
+  run: Runner,
+  root: string,
+  preset: string,
+  name: string,
+  argv: readonly string[],
+  options: StepOptions = {},
+): Promise<void> {
+  try {
+    await steps.step(name, argv, { limitMs: TESTS_LIMIT_MS, ...options });
+  } catch (error) {
+    if (!(error instanceof ScriptExit) || error.code !== EXIT.red) throw error;
+    const { failed } = await ctestResult(steps.logFor(name) ?? '');
+    for (const entry of failed.slice(0, MAX_RERUNS)) {
+      const m = /^(\d+) - (.*) \([^)]*\)$/.exec(entry);
+      if (m === null) continue;
+      const again = await run(
+        ['ctest', '--preset', preset, '--output-on-failure', '-I', `0,0,0,${m[1]}`],
+        { cwd: root, ...(options.env === undefined ? {} : { env: options.env }) },
+      );
+      const verdict = `${m[2]}: ${again.code === 0 ? 'passes alone: flaky' : 'fails alone too'}`;
+      steps.say(verdict);
+      // The run's log dir (tmp/lol/check/last/): CI's job summary lists the file.
+      appendFileSync(join(steps.logs, RERUNS), `${verdict}\n`);
+    }
+    throw error;
+  }
+}

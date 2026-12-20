@@ -3,7 +3,7 @@
 // "nothing there".
 
 import type { Runner, RunOptions, RunResult } from './exec';
-import { EXIT, ScriptExit } from './exit';
+import { EXIT, refuse, ScriptExit } from './exit';
 
 export interface PrView {
   readonly number: number;
@@ -217,6 +217,14 @@ const SECONDARY_LIMIT = /secondary rate limit|abuse|HTTP 403|was submitted too q
  * `{owner}/{repo}` of an api path filled in, `--repo` added to pr and run commands. Unchanged
  * when repo is undefined.
  */
+/** Refuse (75) without the gh CLI: every GitHub read and write of the scripts goes through it. */
+export function needGh(script: string, which: (name: string) => string | null = Bun.which): void {
+  if (which('gh') === null)
+    throw refuse(
+      `${script}: gh not found: install the GitHub CLI (https://cli.github.com), then gh auth login`,
+    );
+}
+
 export function withRepo(args: readonly string[], repo: string | undefined): string[] {
   if (repo === undefined) return [...args];
   const out = args.map((a) => a.replaceAll('{owner}/{repo}', repo));

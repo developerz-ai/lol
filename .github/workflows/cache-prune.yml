@@ -1,8 +1,11 @@
 name: cache-prune
 
 # GitHub keeps 10 GB of caches and evicts the least recently used: main's, when PRs fill it up.
-# After each CI run this deletes what can never be restored again: every cache of a closed PR, and
-# every ccache entry but the newest of its lineage (leg, deps, PR or branch) on its ref.
+# After each CI run this deletes what can never be restored again: every cache of a closed PR,
+# every cache saved under a tag (no other run can restore it), and every ccache and vcpkg entry but
+# the newest of its lineage on its ref. A lineage is the key without its trailing hash or commit
+# (and a red build's -partial-<run>-<attempt>): ccache-<leg>-<deps>-<owner>, vcpkg-<cc>,
+# vcpkg-musl-<target>, vcpkg-clone, ... Restore keys pick the newest entry of a lineage anyway.
 # On workflow_run: GitHub runs it from the default branch's definition, so a PR cannot change what
 # runs with the cache-write token. It never checks out or runs any code. Not on pull_request_target
 # (closed): GitHub blocks that event on public repositories, and a run can save after the close.
@@ -37,7 +40,9 @@ jobs:
           ids=$(jq -r --argjson open "$open" '
             ($open | map("refs/pull/\(.number)/merge")) as $live
             | (map(select(.ref | startswith("refs/pull/") and (IN($live[]) | not))) +
-               (map(select(.key | startswith("ccache-")) | . + {lineage: (.key | sub("-[0-9a-f]{40}$"; ""))})
+               map(select(.ref | startswith("refs/tags/"))) +
+               (map(select(.key | test("^(ccache|vcpkg)-"))
+                    | . + {lineage: (.key | sub("-[0-9a-f]{40,}(-partial-[0-9]+-[0-9]+)?$"; ""))})
                 | group_by([.ref, .lineage]) | map(sort_by(.createdAt) | .[:-1][])))
             | map(.id) | unique[]' <<< "$caches")
           for id in $ids; do

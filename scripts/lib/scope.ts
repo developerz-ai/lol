@@ -80,11 +80,34 @@ export function testScope(
 ): TestScope {
   // A deleted file still names its module (its tests must still pass); it includes nothing.
   const touched = [...changed, ...deleted];
-  const unowned = touched.find((f) => moduleOf(f) === undefined && !INERT.test(f) && !isTooling(f));
+  const unowned = touched.find(
+    (f) => moduleOf(f) === undefined && !INERT.test(f) && !isTooling(f) && !f.startsWith(E2E),
+  );
   if (unowned !== undefined) return { kind: 'all', because: `${unowned} belongs to no module` };
   const reached = [...touched, ...includers(changed, sources)];
   const labels = [...new Set(reached.flatMap((f) => moduleOf(f) ?? []))].sort();
   return labels.length === 0 ? { kind: 'none' } : { kind: 'labels', labels };
+}
+
+/**
+ * The fast tests (bin/test's default, a prompts/ change's scoped gate): every test but the slow,
+ * the end-to-end and the fuzz-corpus ones (their binaries are not built for it; the full gate's
+ * asan stage runs them all).
+ */
+export const FAST = ['-LE', 'slow|e2e|fuzz'] as const;
+
+/** The end-to-end suite: its own binary (lol_e2e_tests), graded by e2eScope, not by a label. */
+const E2E = 'tests/e2e/';
+
+/**
+ * The end-to-end cases a change needs: each changed tests/e2e/*_test.cpp file's own cases; every
+ * case when the harness, fixtures, fake server or CMake of the suite changed ('all'). A deleted
+ * test file has no case left to run.
+ */
+export function e2eScope(changed: readonly string[]): readonly string[] | 'all' {
+  const mine = changed.filter((f) => f.startsWith(E2E));
+  const files = mine.filter((f) => /^tests\/e2e\/[^/]+_test\.cpp$/.test(f));
+  return files.length < mine.length ? 'all' : files;
 }
 
 /**

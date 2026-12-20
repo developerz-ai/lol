@@ -1,0 +1,130 @@
+import { describe, expect, test } from 'bun:test';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { ciScope, gateFiles, matrixJson, TIDY_FILES_PER_LEG, tidyLegs } from './ci-scope';
+import { parseLegs } from './workflow';
+
+const root = join(import.meta.dir, '..', '..');
+const read = (p: string): string | undefined => {
+  try {
+    return readFileSync(join(root, p), 'utf8');
+  } catch {
+    return undefined;
+  }
+};
+const legs = parseLegs(read('.github/workflows/ci.yml') ?? '');
+const gate = gateFiles(read);
+const sources = new Map([
+  ['src/lol/net/a.hpp', '#pragma once\n'],
+  ['src/lol/net/a.cpp', '#include "lol/net/a.hpp"\n'],
+  ['tests/net_test.cpp', '#include "lol/net/a.hpp"\n'],
+]);
+const scope = (changed: readonly string[] | undefined, event = 'pull_request', deleted = []) =>
+  ciScope(legs, { event, changed, deleted, sources, gate });
+const running = (changed: readonly string[] | undefined, event?: string): string[] =>
+  scope(changed, event)
+    .legs.filter((c) => c.runs)
+    .map((c) => (c.leg.name.startsWith('tidy') ? `${c.leg.name}@${c.leg.shard}` : c.leg.name));
+
+const every = ['lint', 'gcc-14', 'clang-19', 'bench', 'tsan'];
+const tidy4 = ['tidy-1@1/4', 'tidy-2@2/4', 'tidy-3@3/4', 'tidy-4@4/4'];
+
+describe('path → legs', () => {
+  test('the workflow has the legs this table assumes', () => {
+    expect(legs.map((l) => l.name)).toEqual([...every, 'tidy-1', 'tidy-2', 'tidy-3', 'tidy-4']);
+  });
+
+  test('a Markdown-only change builds nothing: lint alone', () => {
+    for (const f of [
+      'README.md',
+      'CLAUDE.md',
+      'SECURITY.md',
+      'docs/idea/12-architecture.md',
+      '.claude/agents/x.md',
+      '.dz/maintainer/reviewer.md',
+    ])
+      expect(running([f])).toEqual(['lint']);
+  });
+
+  test('prompts and skills are compiled in: they stay code', () => {
+    expect(running(['prompts/system.md'])).toEqual(every);
+    expect(running(['skills/x/SKILL.md'])).toEqual(every);
+  });
+
+  test("scripts outside the gate are the lint leg's; the gate's own scripts run every leg", () => {
+    expect(running(['scripts/pr-wait.ts', 'bin/pr-wait', 'package.json'])).toEqual(['lint']);
+    expect(running(['scripts/check.ts'])).toEqual([...every, ...tidy4]);
+    expect(running(['scripts/lib/cmake.ts'])).toEqual([...every, ...tidy4]); // imported by check.ts
+    expect(running(['bin/tidy'])).toEqual([...every, ...tidy4]);
+    expect(running(['scripts/ci-scope.ts'])).toEqual([...every, ...tidy4]);
+  });
+
+  test('ci.yml runs every build leg; another workflow, ci/ and site/ only lint', () => {
+    expect(running(['.github/workflows/ci.yml'])).toEqual(every);
+    expect(running(['.github/workflows/release.yml', 'ci/build-musl.sh', 'site/build.ts'])).toEqual(
+      ['lint'],
+    );
+  });
+
+  test('C++ tests only: no bench; their files are linted', () => {
+    expect(running(['tests/net_test.cpp'])).toEqual([
+      'lint',
+      'gcc-14',
+      'clang-19',
+      'tsan',
+      'tidy-1@1/1',
+    ]);
+  });
+
+  test('a header: every build leg, tidy over its includers in one leg', () => {
+    expect(running(['src/lol/net/a.hpp'])).toEqual([...every, 'tidy-1@1/1']);
+  });
+
+  test('CMake reaches every translation unit: every tidy leg it needs', () => {
+    expect(running(['CMakeLists.txt'])).toEqual([...every, 'tidy-1@1/1']); // 2 .cpp in this tree
+  });
+
+  test('a path nobody listed: every build leg (fails closed)', () => {
+    expect(running(['some/new/thing.xyz'])).toEqual(every);
+  });
+
+  test('no base, the nightly, a run by hand: every leg, tidy in four', () => {
+    expect(running(undefined)).toEqual([...every, ...tidy4]);
+    expect(running(['README.md'], 'schedule')).toEqual([...every, ...tidy4]);
+    expect(running(['README.md'], 'workflow_dispatch')).toEqual([...every, ...tidy4]);
+  });
+
+  test('a skipped leg says why', () => {
+    const bench = scope(['tests/net_test.cpp']).legs.find((c) => c.leg.name === 'bench');
+    expect(bench?.why).toContain('only tests changed');
+    expect(scope(['README.md']).why).toContain('lint only');
+  });
+});
+
+test('tidy legs grow with the files to lint: 0, 5, 200', () => {
+  expect(tidyLegs(0, 4)).toBe(0);
+  expect(tidyLegs(5, 4)).toBe(1);
+  expect(tidyLegs(TIDY_FILES_PER_LEG + 1, 4)).toBe(2);
+  expect(tidyLegs(200, 4)).toBe(4);
+});
+
+test("the matrix JSON is CI's include list: args one string, shard always set", () => {
+  const json = JSON.parse(matrixJson(scope(['tests/net_test.cpp']))) as Record<string, string>[];
+  expect(json.map((l) => l['name'])).toEqual(['lint', 'gcc-14', 'clang-19', 'tsan', 'tidy-1']);
+  expect(json[0]).toEqual({
+    name: 'lint',
+    cc: 'clang-19',
+    cxx: 'clang++-19',
+    args: '--only public-tree,scripts',
+    shard: '1/1',
+  });
+  expect(json.at(-1)?.['shard']).toBe('1/1');
+  expect(matrixJson(scope(['README.md']))).not.toContain('gcc-14');
+});
+
+test('the gate closure follows imports from the entry points', () => {
+  expect(gate.has('scripts/check.ts')).toBe(true);
+  expect(gate.has('scripts/lib/cmake.ts')).toBe(true);
+  expect(gate.has('scripts/lib/exit.ts')).toBe(true);
+  expect(gate.has('scripts/pr-wait.ts')).toBe(false);
+});

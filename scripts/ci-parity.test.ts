@@ -17,12 +17,13 @@ const legs = parseLegs(workflow);
 const NOT_LEGS: Record<string, string> = {
   changes: 'path filter: decides whether the legs run',
   check: 'the one required check: aggregates the legs',
+  nightly: 'files an issue when the nightly is red or missing: grades nothing',
 };
 
 /** Jobs that grade by running one bin/ script, exactly as `bin/ci <job>` runs it locally. */
 export const SCRIPT_JOBS: Record<string, string> = {
   'revert-guard': 'bin/revert-guard',
-  'public-tree': 'bin/check-public-tree',
+  fuzz: 'ci/fuzz.sh',
 };
 
 /** Pure, so the failing path is testable: the jobs that are neither a leg's job nor allowed. */
@@ -41,7 +42,7 @@ describe('every CI job maps to bin/ci or is a named non-grading job', () => {
       expect(runs[0]?.split(' ')[0]).toBe(script);
       expect(CI_SCRIPT_JOBS[job]).toBe(script);
     }
-    expect(workflow).toMatch(/needs: \[changes, build, revert-guard, public-tree\]/);
+    expect(workflow).toMatch(/needs: \[changes, build, revert-guard\]/);
   });
 
   test('the workflow has no unmapped job', () => {

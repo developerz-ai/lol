@@ -3,19 +3,25 @@
 
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { scopeHere } from './ci-scope';
 import { flagBool, onlyFlags, parseArgs } from './lib/args';
+import type { CiScope } from './lib/ci-scope';
 import { run } from './lib/exec';
 import { EXIT, main, refuse, usage } from './lib/exit';
 import { needCxx } from './lib/toolchain';
 import { type Leg, parseLegs } from './lib/workflow';
 
 export const HELP = `Usage: bin/ci <leg> [--any-compiler] | bin/ci --list
-  --list           the legs, one per line
+  --list           every leg and job, one per line: whether CI runs it for this change (against
+                   origin/main, committed or not) and why (scripts/lib/ci-scope.ts, the module CI's
+                   changes job asks); then the script and release jobs
   <leg>            e.g. gcc-14, clang-19, tidy-1, or a script job: revert-guard [<pr>], or
                    release-bench (release.yml's bench job, on ci/build-musl.sh's binary)
   --any-compiler   grade with the C++23 compiler bin/setup picks when the leg's is not installed
                    (it says so: the result is then not the leg's)
 
+A tidy leg runs its shard of the scope as CI would for this change: tidy-k is shard k/n, n the
+tidy legs this change needs (one per 40 files, at most 4).
 The tidy scope follows CI's rule: everything on main, the change against origin/main on a branch.
 One thing can still differ: CI checks the PR merged into the current main, so a file main added
 since your merge base that includes a header you changed is linted there and not here (rebase onto
@@ -30,7 +36,7 @@ export const WORKFLOW = '.github/workflows/ci.yml';
 /** CI jobs that are one bin/ script rather than a bin/check leg (ci-parity.test.ts holds them). */
 export const CI_SCRIPT_JOBS: Readonly<Record<string, string>> = {
   'revert-guard': 'bin/revert-guard',
-  'public-tree': 'bin/check-public-tree',
+  fuzz: 'ci/fuzz.sh',
 };
 
 /** The shipped binary release.yml's bench job grades (ci/build-musl.sh writes it). */
@@ -39,6 +45,7 @@ export const MUSL_BINARY = 'build/dist-linux/lol';
 /** release.yml jobs bin/ci runs locally, exactly (ci-parity.test.ts compares the workflow). */
 export const RELEASE_JOBS: Readonly<Record<string, readonly string[]>> = {
   'release-bench': ['bench/run.sh', '--budgets-only', '--lol', MUSL_BINARY],
+  'release-budgets': ['bench/run.sh', '--budgets-only', '--memory', '--lol', MUSL_BINARY],
 };
 
 /** Runs what a job runs, attached to this terminal, and exits with its code; says what it runs. */
@@ -68,6 +75,28 @@ export const planFor = (leg: Leg, cxx = leg.cxx, cc = leg.cc): Plan => ({
   env: { CC: cc, CXX: cxx, LOL_TIDY_SHARD: leg.shard },
 });
 
+/** Stages that build no C++: a leg of only these (lint) needs no compiler of its own. */
+const NO_CXX = new Set(['public-tree', 'scripts']);
+
+/** Whether a leg compiles: anything but `--only` with stages that build nothing. */
+export const needsCompiler = (leg: Leg): boolean =>
+  !(leg.args[0] === '--only' && (leg.args[1] ?? '').split(',').every((s) => NO_CXX.has(s)));
+
+/** bin/ci --list: each leg with CI's choice for this change and why, then the other jobs. */
+export function listLines(scope: CiScope): string[] {
+  const width = Math.max(...scope.legs.map((c) => c.leg.name.length), 'release-budgets'.length);
+  const pad = (name: string): string => name.padEnd(width);
+  return [
+    ...scope.legs.map(
+      (c) =>
+        `${pad(c.leg.name)}  ${c.runs ? 'runs ' : 'skips'}  ${c.leg.name.startsWith('tidy-') && c.runs ? `shard ${c.leg.shard}: ` : ''}${c.why}`,
+    ),
+    ...Object.keys(CI_SCRIPT_JOBS).map((j) => `${pad(j)}  job    a CI job of its own`),
+    ...Object.keys(RELEASE_JOBS).map((j) => `${pad(j)}  job    release.yml`),
+    `scope: ${scope.why}`,
+  ];
+}
+
 if (import.meta.main) {
   await main(async () => {
     const args = parseArgs(process.argv.slice(2), ['list', 'any-compiler']);
@@ -78,10 +107,11 @@ if (import.meta.main) {
     }
     const root = join(import.meta.dir, '..');
     const legs = parseLegs(readFileSync(join(root, WORKFLOW), 'utf8'));
+    // CI's scope for this change: which legs run, and each tidy leg's shard of it.
+    const env = { ...process.env, GITHUB_EVENT_NAME: process.env['GITHUB_EVENT_NAME'] ?? 'local' };
+    const scope = await scopeHere(run, root, legs, env);
     if (flagBool(args, 'list')) {
-      process.stdout.write(
-        `${[...legs.map((l) => l.name), ...Object.keys(CI_SCRIPT_JOBS), ...Object.keys(RELEASE_JOBS)].join('\n')}\n`,
-      );
+      process.stdout.write(`${listLines(scope).join('\n')}\n`);
       return EXIT.ok;
     }
     const name = args.positional[0] ?? '';
@@ -101,7 +131,14 @@ if (import.meta.main) {
         `bin/ci: no leg ${name || '(none given)'} in ${WORKFLOW}; legs: ${legs.map((l) => l.name).join(' ')}`,
       );
     }
-    let plan = planFor(leg);
+    const choice = scope.legs.find((c) => c.leg.name === leg.name);
+    if (choice !== undefined && !choice.runs)
+      process.stderr.write(
+        `bin/ci: CI skips ${leg.name} for this change (${choice.why}); running it as ci.yml lists it\n`,
+      );
+    const exact = choice?.runs === true ? choice.leg : leg;
+    let plan = planFor(exact);
+    if (!needsCompiler(leg)) return passThrough(leg.name, plan.argv, root, plan.env);
     const probe = await needCxx(run, 'bin/ci', { CXX: leg.cxx }).catch(() => undefined);
     if (probe === undefined) {
       if (!flagBool(args, 'any-compiler')) {
@@ -113,7 +150,7 @@ if (import.meta.main) {
       process.stderr.write(
         `bin/ci: ${leg.cxx} is not installed; grading ${leg.name} with ${local.cxx} instead: not the leg's result\n`,
       );
-      plan = planFor(leg, local.cxx, local.cc);
+      plan = planFor(exact, local.cxx, local.cc);
     }
     return passThrough(leg.name, plan.argv, root, plan.env);
   });

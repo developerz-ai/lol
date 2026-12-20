@@ -5,7 +5,7 @@ import { afterAll, describe, expect, test } from 'bun:test';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { type Ctx, full, scoped, stagesFrom, TSAN_LABELS } from './check';
+import { type Ctx, clangNote, full, scoped, stagesFrom, TSAN_LABELS } from './check';
 import { EXIT, type ScriptExit } from './lib/exit';
 import { fakeRunner, type Handler } from './lib/fake-runner';
 import { Git } from './lib/git';
@@ -58,11 +58,37 @@ describe('scoped', () => {
     expect(names(calls)).toEqual(['bin/check-public-tree']);
   });
 
+  test('a path that is neither in the tree nor deleted in git is bad usage, not a pass', async () => {
+    const { c, calls } = ctx((argv) =>
+      argv[1] === 'cat-file' ? { code: 128 } : everyStep(argv, {}),
+    );
+    const err = (await scoped(c, ['nosuchfile.cpp']).catch((e) => e)) as ScriptExit;
+    expect(err.code).toBe(EXIT.usage);
+    expect(err.message).toContain('nosuchfile.cpp');
+    expect(names(calls)).not.toContain('bin/check-public-tree');
+  });
+
+  test('a file deleted against the base still names its module: graded, 79', async () => {
+    const deleted: Handler = (argv) =>
+      argv[0] !== 'git'
+        ? {}
+        : argv.includes('--diff-filter=D')
+          ? { stdout: 'docs/gone.md\0' }
+          : { stdout: 'base\n' };
+    const { c } = ctx(deleted);
+    expect(await scoped(c, ['docs/gone.md'])).toBe(EXIT.scoped);
+  });
+
   test('a src/lol change outside tooling checks the dependency rule before any build', async () => {
-    const { c, calls } = ctx(everyStep);
-    // A header that does not exist: no format step, but its module's rule still holds.
+    const gone: Handler = (argv) =>
+      argv[0] === 'git' && argv.includes('--diff-filter=D')
+        ? { stdout: 'src/lol/net/gone.hpp\0' }
+        : everyStep(argv, {});
+    const { c, calls } = ctx(gone);
+    // A deleted header: no format step, but its module's rule still holds.
     await scoped(c, ['src/lol/net/gone.hpp']).catch(() => undefined);
-    expect(names(calls).slice(0, 2)).toEqual(['bin/check-public-tree', 'bun scripts/deps.ts']);
+    const steps = names(calls).filter((n) => !n.startsWith('git '));
+    expect(steps.slice(0, 2)).toEqual(['bin/check-public-tree', 'bun scripts/deps.ts']);
   });
 
   test('tooling runs the scripts stage, the dependency rule included', async () => {
@@ -94,4 +120,27 @@ describe('full', () => {
 
 test('the tsan stage selects the [concurrency] and e2e labels', () => {
   expect(TSAN_LABELS.split('|').sort()).toEqual(['concurrency', 'e2e']);
+});
+
+test('a Clang build says in the summary that the GCC-only warnings are graded elsewhere', async () => {
+  const said: string[] = [];
+  const fake = fakeRunner(() => ({}));
+  const c: Ctx = {
+    root,
+    run: fake.run,
+    steps: new Steps({
+      script: 'bin/check',
+      root,
+      run: fake.run,
+      env: { LOL_LOGS: logs },
+      write: (t) => said.push(t),
+    }),
+    git: new Git(fake.run, root),
+    env: {},
+  };
+  clangNote(c, 'clang++-19');
+  clangNote(c, 'g++-14');
+  await c.steps.summary('green');
+  expect(said.join('')).toContain('built with clang++-19: GCC-only warnings are graded by');
+  expect(said.join('')).not.toContain('g++-14');
 });

@@ -6,6 +6,8 @@
 # Pull requests and pushes to main that touch what goes into the binary, or its size budget, run
 # the `build` job alone: a broken or oversized release build shows before a tag, and main's run
 # warms the vcpkg cache a tag restores. Only a tag signs and publishes; no other run reaches the key or a write token.
+# A tag is graded first (preflight: the release skill's preconditions), before anything is built.
+# On a pull request and on main the memory budgets are graded on the musl binary too (budgets).
 # Spec: docs/idea/11-release-and-site.md. Secret: LOL_RELEASE_SIGNING_KEY (Ed25519 private PEM).
 name: release
 
@@ -17,9 +19,13 @@ on:
       - .github/workflows/release.yml
       - ci/build-musl.sh
       - ci/check-version.sh
+      - ci/release-preflight.sh
       - ci/pull-image.sh
       - ci/triplets/**
       - bench/budgets.json
+      - bench/run.sh
+      - bench/lib.sh
+      - bench/harness.cpp
       - src/**
       - prompts/**
       - skills/**
@@ -40,7 +46,29 @@ permissions:
   contents: read
 
 jobs:
+  # The release skill's preconditions, before ten minutes of building: a version lol releases, an
+  # annotated tag on main, its commit green in ci.yml, never published before. A tag on a branch
+  # commit stops here.
+  preflight:
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read # ci.yml's verdict on the tagged commit
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { fetch-depth: 0 } # origin/main and the annotated tag object
+      - run: sh ci/release-preflight.sh "$GITHUB_REF_NAME"
+        env:
+          GH_TOKEN: ${{ github.token }}
+
   build:
+    needs: preflight
+    # A tag builds only after its preflight passed; a pull request or main has no preflight.
+    if: >-
+      !cancelled() && (needs.preflight.result == 'success' ||
+        (needs.preflight.result == 'skipped' && !startsWith(github.ref, 'refs/tags/')))
     strategy:
       fail-fast: true
       # A pull request builds x86_64 only; main (which warms the cache a tag restores) and tags
@@ -60,6 +88,21 @@ jobs:
           path: .vcpkg-cache
           key: vcpkg-musl-${{ matrix.target }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'vcpkg-ports/**', 'ci/build-musl.sh', 'ci/triplets/**', '.github/workflows/release.yml') }}
           restore-keys: vcpkg-musl-${{ matrix.target }}-
+      # vcpkg's whole clone at the baseline (issue #127): a warm one reaches github.com for nothing.
+      - name: Cache keys
+        id: keys
+        run: echo "baseline=$(jq -r '."builtin-baseline"' vcpkg.json)" >> "$GITHUB_OUTPUT"
+      - name: Restore vcpkg clone
+        id: vcpkg-clone
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            .vcpkg-root
+            !.vcpkg-root/buildtrees
+            !.vcpkg-root/packages
+            !.vcpkg-root/downloads
+          key: vcpkg-clone-musl-${{ matrix.target }}-${{ steps.keys.outputs.baseline }}
+          restore-keys: vcpkg-clone-musl-${{ matrix.target }}-
       # lol's own objects: a warm run recompiles only what changed.
       - name: Restore ccache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -74,24 +117,35 @@ jobs:
             refs/tags/v*) version=${GITHUB_REF_NAME#v} ;;
             *) version=0.0.0-ci.$GITHUB_RUN_NUMBER ;;
           esac
-          mkdir -p build .vcpkg-cache .ccache-musl
-          trap 'sudo chown -R "$(id -u):$(id -g)" build .vcpkg-cache .ccache-musl' EXIT # the container writes as root
+          mkdir -p build .vcpkg-cache .ccache-musl .vcpkg-root
+          trap 'sudo chown -R "$(id -u):$(id -g)" build .vcpkg-cache .ccache-musl .vcpkg-root' EXIT # the container writes as root
           # Pinned, so that no registry or mirror can hand the release build another image.
           image=$(sh ci/pull-image.sh alpine:3.23@sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2)
           docker run --rm -v "$PWD:/src" -w /src \
-            -e LOL_VERSION="$version" \
+            -e LOL_VERSION="$version" -e VCPKG_ROOT=/src/.vcpkg-root \
             -e VCPKG_BINARY_SOURCES="clear;files,/src/.vcpkg-cache,readwrite" \
             -e CCACHE_DIR=/src/.ccache-musl -e CCACHE_MAXSIZE=500M \
             "$image" sh ci/build-musl.sh
+      # Nothing is saved on a tag: a cache saved under a tag's ref is restored by no other run.
       - name: Save vcpkg packages
-        if: always() && steps.vcpkg-cache.outputs.cache-hit != 'true'
+        if: always() && !startsWith(github.ref, 'refs/tags/') && steps.vcpkg-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .vcpkg-cache
           key: ${{ steps.vcpkg-cache.outputs.cache-primary-key }}${{ job.status != 'success' && format('-partial-{0}-{1}', github.run_id, github.run_attempt) || '' }}
-      # main and tags save; a pull request restores main's and saves nothing (one lineage, no bloat).
+      - name: Save vcpkg clone
+        if: success() && !startsWith(github.ref, 'refs/tags/') && steps.vcpkg-clone.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            .vcpkg-root
+            !.vcpkg-root/buildtrees
+            !.vcpkg-root/packages
+            !.vcpkg-root/downloads
+          key: vcpkg-clone-musl-${{ matrix.target }}-${{ steps.keys.outputs.baseline }}
+      # main saves; a pull request restores main's and saves nothing (one lineage, no bloat).
       - name: Save ccache
-        if: always() && github.event_name != 'pull_request'
+        if: always() && github.event_name != 'pull_request' && !startsWith(github.ref, 'refs/tags/')
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .ccache-musl
@@ -110,6 +164,35 @@ jobs:
           name: ${{ matrix.target }}
           path: dist/*.gz
           if-no-files-found: error
+      # The shipped binary's symbols, by build id (`file lol` prints it): never shipped, kept to
+      # read a crash report of this build.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: symbols-${{ matrix.target }}
+          path: build/dist-linux/lol.debug
+          retention-days: 90
+          if-no-files-found: error
+
+  # The memory budgets (idle_rss_mb, stream_rss_mb, binary_mb) of a pull request's and main's musl
+  # binary, so growth shows before a tag. The timings are reported, not graded: a shared runner
+  # is not a quiet box. Locally: bin/ci release-budgets, after ci/build-musl.sh.
+  budgets:
+    if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: linux-x86_64, path: dist }
+      - name: Unpack the binary
+        run: |
+          mkdir -p build/dist-linux
+          gzip -dc dist/lol-linux-x86_64.gz > build/dist-linux/lol
+          chmod 755 build/dist-linux/lol
+      - run: bench/run.sh --budgets-only --memory --lol build/dist-linux/lol
+        env:
+          CXX: g++-14 # the harness is C++23 (<print>)
 
   # The budgets of docs/idea/12-architecture.md on the binary that ships (bench/run.sh): a metric
   # over its budget stops the release before anything is signed, unless docs/idea/00-thesis.md
@@ -193,6 +276,7 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: 1.5.0
+          no-cache: true # a tag's cache is restored by no other run
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { name: candidates, path: candidates }
       - name: The previous release's lol update takes which candidates
