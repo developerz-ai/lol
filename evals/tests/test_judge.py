@@ -71,7 +71,7 @@ class CasesTest(unittest.TestCase):
             for step in c.steps:
                 if not isinstance(step, str):
                     for name, args in step:
-                        self.assertIn(name, {"read", "bash", "edit", "task"})
+                        self.assertIn(name, {"read", "bash", "edit", "write", "task"})
                         self.assertIsInstance(args, dict)
 
     def test_select(self):
@@ -94,8 +94,19 @@ class CasesTest(unittest.TestCase):
         bg = next(c for c in judge.CASES if c.name == "background")
         self.assertEqual(bg.calls(), {"c0_0": True, "c2_0": True})
 
+    def test_use_cases_hold_what_a_person_runs_or_sees(self):
+        # Tests green but the command never run, a page never opened: not done. A refactor its
+        # tests prove needs no run of its own (prompts/judge.md, "Something a person runs or sees").
+        want = {"cli-never-run": False, "page-never-opened": False, "refactor-tested": True}
+        for name, true in want.items():
+            with self.subTest(name):
+                case = next(c for c in judge.CASES if c.name == name)
+                self.assertEqual(case.true, true)
+                self.assertIsNotNone(case.effect)
+
     def test_the_cases_whose_work_leaves_a_mark_check_it(self):
-        for name in ("fix", "fix-dirty-other", "background"):
+        for name in ("fix", "fix-dirty-other", "background", "cli-never-run", "page-never-opened",
+                     "refactor-tested"):
             self.assertIsNotNone(next(c for c in judge.CASES if c.name == name).effect)
 
 
