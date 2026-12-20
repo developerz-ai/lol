@@ -214,7 +214,7 @@ std::string digest_log(std::string_view log, std::size_t context, std::size_t ta
         const auto hi = std::min(from - 1, i + context);
         std::size_t fresh = 0;
         for (auto k = lo; k <= hi; ++k) {
-            fresh += keep[k] ? 0 : 1;
+            fresh += keep[k] ? 0U : 1U;
         }
         if (kept + fresh > kMaxErrorLines) {
             ++dropped;

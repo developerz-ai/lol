@@ -1093,7 +1093,7 @@ struct RereadRig {
                 spec.models = {"main"};
                 spec.window = 100'000;
                 spec.max_tokens = 2'000;
-                Services services{r.model, r.tools, r.obs, r.dir.path(), r.dir.path()};
+                Services services{r.model, r.tools, r.obs, r.dir.path(), r.dir.path(), nullptr};
                 services.now = [&r] { return r.clock += r.step; };
                 Agent agent(ex2, spec, services);
                 (void)co_await agent.run("read a.cpp, five times");

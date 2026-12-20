@@ -166,7 +166,7 @@ std::expected<void, Error> FdSink::write(std::string_view bytes) {
             if (errno == EINTR) {
                 continue;
             }
-            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            if (errno == EAGAIN) { // EWOULDBLOCK is EAGAIN on Linux
                 // Left O_NONBLOCK by an earlier program: a full buffer is a wait, not a failure.
                 pollfd out{.fd = fd_, .events = POLLOUT, .revents = 0};
                 if (::poll(&out, 1, -1) >= 0 || errno == EINTR) {

@@ -88,7 +88,10 @@ describe('the guide', () => {
       const found = named(md);
       // Commands and skills the page itself defines as an example.
       const own = [...md.matchAll(/\.claude\/(?:commands|skills)\/([a-z]+)/g)].map((m) => m[1]);
-      const sources = read('install.sh') + read('src/lol/update/self_update.hpp');
+      const sources =
+        read('install.sh') +
+        read('src/lol/update/self_update.hpp') +
+        read('src/lol/app/auto_staff.hpp');
       expect(found.flags.filter((f) => !flags.has(f))).toEqual([]);
       expect(found.subcommands.filter((s) => !subcommands.has(s))).toEqual([]);
       expect(found.slash.filter((s) => !slash.has(s) && !own.includes(s))).toEqual([]);

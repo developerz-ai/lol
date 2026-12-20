@@ -166,8 +166,8 @@ public:
             if (attempt == 2) {
                 co_return std::unexpected(std::string(
                     "duckduckgo rate-limited this box; try again later, or set a backend in "
-                    "~/.lol/config.toml [search] (searxng = \"https://your-searxng/\", or "
-                    "brave/tavily/exa/jina with a key)"));
+                    "~/.lol/config.toml [search]: url = \"https://your-searxng/\", or "
+                    "brave = \"$BRAVE_KEY\""));
             }
             asio::steady_timer t(co_await asio::this_coro::executor, wait);
             co_await t.async_wait(asio::use_awaitable);

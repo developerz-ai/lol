@@ -103,12 +103,12 @@ struct KeyDefault {
 
     [[nodiscard]] std::string prompt() const {
         if (!keep.empty()) {
-            return "key [keep current] > ";
+            return "  key [keep current] > ";
         }
         if (!hint.empty()) {
-            return std::format("key [${}] > ", hint);
+            return std::format("  key [${}] > ", hint);
         }
-        return "key ['-' none] > ";
+        return "  key ['-' none] > ";
     }
 
     // What Enter stands for.

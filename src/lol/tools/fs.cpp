@@ -307,7 +307,9 @@ struct Staged {
 // them, or an attribute lol may not set, leaves the new file as created.
 void keep_owner_and_xattrs(const std::filesystem::path& old, const struct stat& st, int fd) {
     if (st.st_uid != ::geteuid() || st.st_gid != ::getegid()) {
-        static_cast<void>(::fchown(fd, st.st_uid, st.st_gid));
+        if (::fchown(fd, st.st_uid, st.st_gid) != 0) {
+            // Best effort: a file lol may not hand over stays the caller's.
+        }
     }
     std::array<char, 4096> names{};
     const auto listed = ::llistxattr(old.c_str(), names.data(), names.size());

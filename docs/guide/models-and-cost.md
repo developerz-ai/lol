@@ -19,7 +19,7 @@ The model you pick runs the main agent, always: it talks to you, decides and han
 | judge, review | a strong one of another family than the one that did the work |
 | advisor | the planner's model; called rarely, for a hard question or a second opinion: it gets a brief and gives advice, with no tools |
 
-Small tasks stay on your model. With one model in the profile, or a list without prices, every role runs on yours, and `/model` says so (`staff: every role on glm-5.4`, above). When it has picked, the status shows it as `staff: plan … · worker … · explore … · judge …`, each agent row names its model, and a run that used several ends with a `models:` line and what each cost. How it picks, and what it never picks: [auto staff](../idea/04-commands.md#auto-staff-a-smart-plan-cheap-code-a-strong-check).
+Small tasks stay on your model. With one model in the profile, or a list without prices, every role runs on yours, and `/model` says so (`staff: every role on glm-5.4`, above). To keep every role on your model for good, start lol with `LOL_AUTO_STAFF=0`. When it has picked, the status shows it as `staff: plan … · worker … · explore … · judge …`, each agent row names its model, and a run that used several ends with a `models:` line and what each cost. How it picks, and what it never picks: [auto staff](../idea/04-commands.md#auto-staff-a-smart-plan-cheap-code-a-strong-check).
 
 ## Say it in the task
 | You write | Effect |

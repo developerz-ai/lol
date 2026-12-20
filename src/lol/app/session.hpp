@@ -631,7 +631,7 @@ private:
     bool resumed_ = false;         // unfinished_ came from lol.db: its run starts with a re-check
     bool cancelled_early_ = false; // cancel() came while the next run was still being prepared
     bool closing_ = false;         // stop_all() ran: no run starts any more
-    bool auto_staff_on_ = false;   // LOL_AUTO_STAFF=1
+    bool auto_staff_on_ = false;   // on unless LOL_AUTO_STAFF=0
 
     std::unique_ptr<BackgroundTasks> background_;
     std::atomic<bool> over_budget_{false};

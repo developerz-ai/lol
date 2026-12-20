@@ -469,7 +469,7 @@ TEST_CASE("maintenance: VACUUM waits for a lol.db over 64 MiB and no other live 
     const lol::store::test::Child window([&] {
         auto lock = SessionLock::acquire(f.paths.locks(), id);
         const char byte = lock ? 'y' : 'n';
-        (void)::write(ready[1], &byte, 1);
+        [[maybe_unused]] const auto sent = ::write(ready[1], &byte, 1);
         for (;;) {
             ::pause();
         }

@@ -450,25 +450,6 @@ std::string collapse(std::string_view s) {
     return out;
 }
 
-std::vector<std::string_view> tokens(std::string_view s) {
-    std::vector<std::string_view> out;
-    std::size_t i = 0;
-    while (i < s.size()) {
-        while (i < s.size() && std::isalnum(static_cast<unsigned char>(s[i])) == 0) {
-            ++i;
-        }
-        auto j = i;
-        while (j < s.size() && std::isalnum(static_cast<unsigned char>(s[j])) != 0) {
-            ++j;
-        }
-        if (j > i) {
-            out.push_back(s.substr(i, j - i));
-        }
-        i = j;
-    }
-    return out;
-}
-
 // The longest run of backticks in s: a code delimiter must be longer.
 std::size_t backtick_run(std::string_view s) {
     std::size_t best = 0;
@@ -518,7 +499,7 @@ bool boilerplate_word(std::string_view name) {
 }
 
 bool boilerplate_name(const Node& n) {
-    for (auto c = std::string_view(n.attr("class")); !c.empty();) {
+    for (auto c = n.attr("class"); !c.empty();) {
         const auto sp = c.find_first_of(" \t\n\r\f");
         if (boilerplate_word(c.substr(0, sp))) {
             return true;
