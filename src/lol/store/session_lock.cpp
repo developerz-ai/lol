@@ -9,10 +9,12 @@
 #include <unistd.h>
 
 #include <cerrno>
+#include <chrono>
 #include <cstring>
 #include <format>
 #include <fstream>
 #include <string>
+#include <thread>
 #include <utility>
 
 namespace lol::store {
@@ -44,6 +46,23 @@ public:
 private:
     int fd_;
 };
+
+// LOCK_EX on `fd` now, or within 50 ms: another lol's held() probe takes the lock shared for a
+// moment, and must not make a free session look live. A real holder keeps it longer. errno is the
+// last try's.
+bool lock_soon(int fd) {
+    constexpr auto kPatience = std::chrono::milliseconds{50};
+    const auto until = std::chrono::steady_clock::now() + kPatience;
+    for (;;) {
+        if (::flock(fd, LOCK_EX | LOCK_NB) == 0) {
+            return true;
+        }
+        if (errno != EWOULDBLOCK || std::chrono::steady_clock::now() >= until) {
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds{2});
+    }
+}
 
 std::string holder_of(const fs::path& path) {
     std::ifstream in(path);
@@ -88,7 +107,7 @@ Result<SessionLock> SessionLock::acquire(const fs::path& locks_dir, std::int64_t
         if (fd.get() < 0) {
             return fail(Code::io, std::format("cannot open {}: {}", path.string(), errno_text()));
         }
-        if (::flock(fd.get(), LOCK_EX | LOCK_NB) != 0) {
+        if (!lock_soon(fd.get())) {
             if (errno != EWOULDBLOCK) {
                 return fail(Code::io,
                             std::format("cannot lock {}: {}", path.string(), errno_text()));
@@ -115,6 +134,13 @@ Result<SessionLock> SessionLock::acquire(const fs::path& locks_dir, std::int64_t
         }
         return SessionLock(path, fd.release());
     }
+}
+
+bool SessionLock::held_by_me(const fs::path& locks_dir, std::int64_t session_id) {
+    const fs::path path = locks_dir / std::format("{}.lock", session_id);
+    std::ifstream in(path);
+    pid_t pid = 0;
+    return static_cast<bool>(in >> pid) && pid == ::getpid();
 }
 
 bool SessionLock::held(const fs::path& locks_dir, std::int64_t session_id) {

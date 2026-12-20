@@ -83,7 +83,13 @@ Result<int> sweep_old(const fs::path& root,
     }
     std::vector<fs::path> files;
     std::vector<fs::path> dirs;
-    for (fs::recursive_directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
+    // An unreadable directory below (EACCES) is skipped: one of them must not stop the cleaning of
+    // everything else for good.
+    for (fs::recursive_directory_iterator
+             it(root, fs::directory_options::skip_permission_denied, ec),
+         end;
+         !ec && it != end;
+         it.increment(ec)) {
         if (stop.stop_requested()) {
             return fail(Code::interrupted, std::format("stopped walking {}", root.string()));
         }
@@ -122,6 +128,24 @@ Result<int> sweep_old(const fs::path& root,
     return removed;
 }
 
+// SQLite's temporary storage on disk while it lives, back in RAM after (a VACUUM that is
+// interrupted included).
+class TempOnDisk {
+public:
+    explicit TempOnDisk(SQLite::Database& db) : db_(&db) { db_->exec("PRAGMA temp_store = FILE"); }
+
+    TempOnDisk(const TempOnDisk&) = delete;
+    TempOnDisk& operator=(const TempOnDisk&) = delete;
+    TempOnDisk(TempOnDisk&&) = delete;
+    TempOnDisk& operator=(TempOnDisk&&) = delete;
+
+    // tryExec: a destructor reports nothing, and a connection that cannot set it is closing.
+    ~TempOnDisk() { static_cast<void>(db_->tryExec("PRAGMA temp_store = MEMORY")); }
+
+private:
+    SQLite::Database* db_;
+};
+
 // While it lives, the SQL on `db` stops with SQLITE_INTERRUPT within kSteps VM instructions of a
 // stop request.
 class Interruptible {
@@ -150,8 +174,8 @@ private:
 
 } // namespace
 
-Maintenance::Maintenance(Db& db, Paths paths, Now now)
-    : db_(&db), paths_(std::move(paths)), now_(std::move(now)) {
+Maintenance::Maintenance(Db& db, Paths paths, Now now, std::int64_t vacuum_from)
+    : db_(&db), paths_(std::move(paths)), now_(std::move(now)), vacuum_from_(vacuum_from) {
 }
 
 Result<bool> Maintenance::claim() {
@@ -165,7 +189,8 @@ Result<bool> Maintenance::claim() {
         std::int64_t at = 0;
         const std::string& text = *previous;
         const auto [ptr, ec] = std::from_chars(text.data(), text.data() + text.size(), at);
-        if (ec == std::errc{} && now - from_ms(at) < kEvery) {
+        const auto since = now - from_ms(at);
+        if (ec == std::errc{} && since >= decltype(since)::zero() && since < kEvery) {
             return false;
         }
     }
@@ -206,12 +231,36 @@ std::vector<JobResult> Maintenance::run(const std::stop_token& stop) {
         if (stop.stop_requested()) {
             break;
         }
+        // A job done in the last 24 h is not run again: lols that only run `lol -p` exit before
+        // the day's run ends, and each one gets further than the last.
+        const auto key = std::format("{}.{}", kStampKey, name);
+        if (done_since(key, now_() - kEvery)) {
+            continue;
+        }
         auto done = (this->*job)();
+        if (done) {
+            // Not stamped: the job runs again next time, and the report says why.
+            if (auto stamped = kv::set(*db_, key, std::to_string(to_ms(now_()))); !stamped) {
+                done = std::unexpected(stamped.error());
+            }
+        }
         report.push_back(JobResult{.job = std::string(name),
                                    .summary = done ? *done : std::string(),
                                    .error = done ? std::nullopt : std::optional(done.error())});
     }
     return report;
+}
+
+bool Maintenance::done_since(const std::string& key, TimePoint since) {
+    const auto stamp = kv::get(*db_, key);
+    const std::string text = stamp ? stamp->value_or(std::string{}) : std::string{};
+    if (text.empty()) {
+        return false;
+    }
+    std::int64_t at = 0;
+    const auto [ptr, ec] = std::from_chars(text.data(), text.data() + text.size(), at);
+    // A stamp from the future (a clock that was once ahead) counts as never.
+    return ec == std::errc{} && from_ms(at) >= since && from_ms(at) <= now_();
 }
 
 Result<std::vector<fs::path>> Maintenance::repos() {
@@ -242,15 +291,20 @@ Result<std::string> Maintenance::sessions() {
             return std::unexpected(dropped.error());
         }
         pruned += dropped->size();
-        if (!known_absent(scope)) {
+        // The repo (or the cwd outside a repo) no longer exists: nothing can resume there. Unless
+        // its parent is gone too (a disk not mounted, a moved home), or it may come back (moved,
+        // restored): its sessions go once none was used for 7 days.
+        if (!known_absent(scope) || !exists(fs::path{scope}.parent_path().string())) {
             continue;
         }
-        // The repo (or the cwd outside a repo) no longer exists: nothing can resume there.
         auto left = sessions::latest(*db_, scope);
         if (!left) {
             return std::unexpected(left.error());
         }
         for (const Session& s : *left) {
+            if (now_() - s.updated_at < kGoneKept) {
+                continue;
+            }
             const auto claim = SessionLock::acquire(paths_.locks(), s.id);
             if (!claim) {
                 continue; // open in a window (or a doubt): the work in it goes on
@@ -322,6 +376,15 @@ Maintenance::referenced(const std::vector<fs::path>& dirs) {
     });
 }
 
+bool Maintenance::another_lol_live() {
+    auto live = sessions::held(*db_, paths_.locks());
+    if (!live) {
+        return true; // a doubt never takes the write lock for long
+    }
+    return std::ranges::any_of(
+        *live, [&](const Session& s) { return !SessionLock::held_by_me(paths_.locks(), s.id); });
+}
+
 Result<std::string> Maintenance::heavy() {
     auto swept = heavy::sweep(*db_);
     if (!swept) {
@@ -343,14 +406,26 @@ Result<std::string> Maintenance::database() {
         db.exec("PRAGMA optimize");
         const auto free_pages = db.execAndGet("PRAGMA freelist_count").getInt64();
         const auto pages = db.execAndGet("PRAGMA page_count").getInt64();
-        const bool vacuum = pages > 0 && free_pages * 4 > pages;
-        if (vacuum) {
-            if (stop_.stop_requested()) {
-                return stopped();
-            }
+        const auto page_size = db.execAndGet("PRAGMA page_size").getInt64();
+        if (pages == 0 || free_pages * 4 <= pages || pages * page_size < vacuum_from_) {
+            return std::string{"checkpointed, optimized"};
+        }
+        // A VACUUM holds the write lock for as long as it rewrites (seconds at 1 GB): another lol
+        // would wait on every save. Tomorrow's run tries again.
+        if (another_lol_live()) {
+            return std::string{"checkpointed, optimized (no VACUUM: another lol is live)"};
+        }
+        if (stop_.stop_requested()) {
+            return stopped();
+        }
+        // Its temporary copy on disk, not in RAM (a 1 GB lol.db took 900 MB of it), and the WAL
+        // it wrote truncated after.
+        {
+            const TempOnDisk on_disk(db);
             db.exec("VACUUM");
         }
-        return std::format("checkpointed, optimized{}", vacuum ? ", vacuumed" : "");
+        db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+        return std::string{"checkpointed, optimized, vacuumed"};
     });
     return stats;
 }

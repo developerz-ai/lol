@@ -17,9 +17,13 @@
 
 namespace lol::store {
 
-// Retention (docs/idea/07-storage.md): the latest 4 top-level sessions per repo (per cwd outside a
-// repo). Subagent sessions hang off their parent and go with it.
+// Retention (docs/idea/07-storage.md, decision 020): every top-level session used in the last 7
+// days, then the latest 4 per repo (per cwd outside a repo). Subagent sessions hang off their
+// parent and go with it.
 inline constexpr int kSessionsKept = 4;
+inline constexpr std::chrono::days kRecentKept{7};
+// latest()'s limit: every session retention keeps.
+inline constexpr int kAllKept = -1;
 // An unfinished judged run is days of work a resume picks up: it is never pruned while it was
 // used in the last 14 days, and it does not count against the 4.
 inline constexpr std::chrono::days kUnfinishedKept{14};
@@ -88,6 +92,9 @@ struct StoredMessage {
     Tokens tokens;
     bool complete = true;
     TimePoint created_at;
+    // list() found bytes that are not UTF-8 (a row of a lol before v1.1), replaced them with
+    // U+FFFD and rewrote the row: the caller says so once.
+    bool repaired = false;
 };
 
 // The retention key: repo root when in a repo, else the cwd.
@@ -98,8 +105,9 @@ struct StoredMessage {
 namespace lol::store::sessions {
 
 // Creates a session. A top-level one also enforces retention on its scope in the same
-// transaction: all but 4 used ones go, what is done before an unfinished run (their usage rolled up
-// into usage_daily first), and so does every other unused one. An unfinished judged run used in the
+// transaction: of the used ones not used in the last 7 days, all but the latest 4 go, what is done
+// before an unfinished run (their usage rolled up into usage_daily first), and so does every other
+// unused one. An unfinished judged run used in the
 // last 14 days stays and is not one of the 4. Used = it has a message or a run; the new one is not,
 // yet.
 // With `locks_dir`, each candidate's SessionLock is taken before its delete and held until the
@@ -113,10 +121,12 @@ namespace lol::store::sessions {
 
 [[nodiscard]] Result<Session> get(Db& db, std::int64_t id);
 
-// The used top-level sessions of a scope that retention would keep, most recently used first:
-// /resume, lol -r N, lol -c.
+// The used top-level sessions of a scope, most recently used first, at most `limit` (kAllKept: all
+// of them): /resume, lol -r N, lol -c. Retention runs at every new session and daily, so what is
+// left is what it keeps: the week's, then the latest 4. The first `limit` are those retention
+// would keep longest.
 [[nodiscard]] Result<std::vector<Session>>
-latest(Db& db, std::string_view scope, int limit = kSessionsKept);
+latest(Db& db, std::string_view scope, int limit = kAllKept);
 
 // A session's direct subagents, oldest first (status line: per-subagent counters).
 [[nodiscard]] Result<std::vector<Session>> children(Db& db, std::int64_t id);
@@ -131,6 +141,16 @@ latest(Db& db, std::string_view scope, int limit = kSessionsKept);
 // Every repo root a session was started in.
 [[nodiscard]] Result<std::vector<std::string>> repo_roots(Db& db);
 
+// The session's 128-bit random secret as 32 hex chars, made and stored on the first ask, the same
+// on every later one and after a resume: the key its provider session id is hashed with (RT1).
+// Two processes asking at once get the same one.
+[[nodiscard]] Result<std::string> secret(Db& db, std::int64_t id);
+
+// Where the session runs now: a resume from another directory of the repo, or on another branch,
+// writes it, so the next resume and /resume's list say where it was (GX5, GX6). The scope stays.
+[[nodiscard]] Result<void>
+set_place(Db& db, std::int64_t id, std::string_view cwd, std::string_view branch);
+
 [[nodiscard]] Result<void> set_title(Db& db, std::int64_t id, std::string_view title);
 
 [[nodiscard]] Result<void> set_status(Db& db, std::int64_t id, std::string_view status);
@@ -141,9 +161,10 @@ latest(Db& db, std::string_view scope, int limit = kSessionsKept);
 [[nodiscard]] Result<void>
 set_model(Db& db, std::int64_t id, std::string_view model, std::string_view models_json);
 
-// Keeps `keep` used top-level sessions of a scope, the newest and then those with an unfinished run
-// first, besides every unfinished judged run used since `now` - 14 days, and any one another window
-// holds (claimed as in create()); returns every deleted id.
+// Keeps every used top-level session of a scope used since `now` - 7 days, and `keep` in all, the
+// newest and then those with an unfinished run first, besides every unfinished judged run used
+// since `now` - 14 days, and any one another window holds (claimed as in create()); returns every
+// deleted id.
 [[nodiscard]] Result<std::vector<std::int64_t>> prune(Db& db,
                                                       std::string_view scope,
                                                       TimePoint now,

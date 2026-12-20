@@ -1,13 +1,17 @@
 #include "lol/cli.hpp"
 
+#include "lol/simd/utf8.hpp"
+
 #include <algorithm>
 #include <array>
 #include <charconv>
 #include <cmath>
 #include <format>
 #include <memory>
+#include <optional>
 #include <system_error>
 #include <type_traits>
+#include <utility>
 
 namespace lol::cli {
 
@@ -41,6 +45,44 @@ std::expected<T, ParseError> positive(std::string_view flag, std::string_view te
 
 bool is_help(std::string_view arg) {
     return arg == "-h" || arg == "--help";
+}
+
+// The flags that take a value, long form first: `--model=x` is `--model x`.
+constexpr std::array<std::pair<std::string_view, std::string_view>, 6> kValueFlags{{
+    {"--model", "-m"},
+    {"--worktree", "-w"},
+    {"--resume", "-r"},
+    {"--max-cost", ""},
+    {"--max-turns", ""},
+    {"--width", ""},
+}};
+
+// `--flag=value` → {"--flag", "value"}; anything else → {arg, nullopt}.
+std::pair<std::string_view, std::optional<std::string_view>> split_value(std::string_view arg) {
+    const auto eq = arg.find('=');
+    if (!arg.starts_with("--") || eq == std::string_view::npos) {
+        return {arg, std::nullopt};
+    }
+    return {arg.substr(0, eq), arg.substr(eq + 1)};
+}
+
+bool takes_value(std::string_view flag) {
+    return std::ranges::any_of(
+        kValueFlags, [flag](const auto& f) { return f.first == flag || f.second == flag; });
+}
+
+bool all_digits(std::string_view word) {
+    return !word.empty() && std::ranges::all_of(word, [](char c) { return c >= '0' && c <= '9'; });
+}
+
+// Text from argv is the user's: bytes that are not UTF-8 (a Latin-1 terminal) become U+FFFD here,
+// so no request and no stored message ever carries them; `notice` says so once.
+std::string valid_text(std::string_view text, std::string& notice) {
+    auto valid = lol::simd::valid_utf8(std::string{text});
+    if (valid.size() != text.size()) {
+        notice = "the prompt held bytes that are not UTF-8: each is now U+FFFD (\uFFFD)";
+    }
+    return valid;
 }
 
 // The subcommands: their name, the arguments they take, and what `lol <name> -h` prints.
@@ -105,6 +147,8 @@ std::expected<Command, ParseError> parse_subcommand(const Subcommand& sub,
         for (const auto word : rest) { // `lol bug -p hangs`: flags are words here
             append_word(bug.text, word);
         }
+        std::string ignored; // the report shows the text as it is kept
+        bug.text = valid_text(bug.text, ignored);
         return bug;
     }
     if (std::ranges::any_of(rest, is_help)) {
@@ -145,12 +189,28 @@ std::expected<Command, ParseError> parse(std::span<const std::string_view> args)
 
     Run run;
     for (std::size_t i = 0; i < args.size(); ++i) {
-        const auto arg = args[i];
+        // Not a structured binding: the lambda below captures both.
+        const auto split = split_value(args[i]);
+        const std::string_view arg = split.first;
+        const std::optional<std::string_view> attached = split.second;
+        if (attached && !takes_value(arg)) {
+            return std::unexpected(ParseError{std::format("{} takes no value (lol -h)", arg)});
+        }
+        // A value that is empty or another flag is a mistake, never the value: `lol -m $EMPTY
+        // -p fix` would open the REPL on model "-p".
         const auto value = [&]() -> std::expected<std::string, ParseError> {
-            if (i + 1 >= args.size()) {
-                return std::unexpected(ParseError{std::format("{} needs a value", arg)});
+            std::string_view v;
+            if (attached) {
+                v = *attached;
+            } else if (i + 1 < args.size()) {
+                v = args[++i];
             }
-            return std::string{args[++i]};
+            if (v.empty() || v.starts_with('-')) {
+                return std::unexpected(ParseError{
+                    v.empty() ? std::format("{} needs a value", arg)
+                              : std::format("{} needs a value, got the flag {}", arg, v)});
+            }
+            return std::string{v};
         };
 
         if (is_help(arg)) {
@@ -172,10 +232,26 @@ std::expected<Command, ParseError> parse(std::span<const std::string_view> args)
             }
             run.model = std::move(*v);
         } else if (arg == "-r" || arg == "--resume") {
-            // Optional index: only 1-4 counts as one, so `lol -r fix the bug` stays a prompt.
-            const bool has_index = i + 1 < args.size() && args[i + 1].size() == 1 &&
-                                   args[i + 1][0] >= '1' && args[i + 1][0] <= '4';
-            run.resume = has_index ? std::string{args[++i]} : std::string{"pick"};
+            // Optional index: a number is always one (`lol -r 5` never becomes a paid prompt "5");
+            // whether that session exists is the session's to say. A word stays the prompt.
+            std::string_view index;
+            if (attached) {
+                index = *attached;
+            } else if (i + 1 < args.size() && all_digits(args[i + 1])) {
+                index = args[++i];
+            }
+            if (index.empty()) {
+                if (attached) {
+                    return std::unexpected(ParseError{"--resume= needs a session number"});
+                }
+                run.resume = "pick";
+            } else {
+                auto n = positive<int>(arg, index);
+                if (!n) {
+                    return std::unexpected(n.error());
+                }
+                run.resume = std::to_string(*n);
+            }
         } else if (arg == "-w" || arg == "--worktree") {
             auto v = value();
             if (!v) {
@@ -215,6 +291,7 @@ std::expected<Command, ParseError> parse(std::span<const std::string_view> args)
     if (run.json && !run.headless) {
         return std::unexpected(ParseError{"--json needs -p"});
     }
+    run.prompt = valid_text(run.prompt, run.notice);
     return run;
 }
 
@@ -227,7 +304,7 @@ std::string_view help_text(std::string_view topic) {
   lol [prompt]            REPL in this dir (prompt sent first if given)
   lol -p "…"              headless: run to done, print the report, exit
   lol -c                  continue the last session here
-  lol -r [1-4]            resume one of the latest 4 sessions here
+  lol -r [n]              resume a session kept here (the week's, then the latest 4)
   lol -m <ref>            model: alias | profile/provider/model
   lol -w <name>           run in worktree .claude/worktrees/<name>
   lol --json              with -p: JSON event stream

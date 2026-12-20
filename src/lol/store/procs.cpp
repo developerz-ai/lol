@@ -4,6 +4,7 @@
 
 #include <cerrno>
 #include <csignal>
+#include <cstdint>
 
 namespace lol::store::procs {
 
@@ -11,10 +12,29 @@ using detail::guard;
 
 namespace {
 
-// A process group with any member left. The kernel never hands out a pid still in use as a
-// pgid, so a live group is the recorded one even after its leader exited.
-bool group_alive(pid_t pgid) {
-    return pgid > 1 && (::kill(-pgid, 0) == 0 || errno == EPERM);
+enum class Group : std::uint8_t {
+    gone,  // nothing of it runs: the row is settled
+    ours,  // the recorded group still runs: reap it
+    other, // the number now names someone else's group: settle the row, never signal it
+};
+
+// What the recorded group is now. The kernel never hands out a pid still in use as a pgid, so
+// within one boot a live group whose leader is gone or still the recorded one is the recorded
+// group. A leader with another start time is a new process that took the number after the group
+// ended; EPERM is another user's group, which no lol of ours started.
+Group group_of(const Proc& p, TimePoint booted) {
+    if (p.pgid <= 1 || p.child.start == 0 || p.started_at < booted) {
+        return Group::other;
+    }
+    if (const auto leader = start_time(p.pgid);
+        leader && *leader != p.child.start && p.child.pid == p.pgid) {
+        return Group::other;
+    }
+    const bool signalled = ::kill(-p.pgid, 0) == 0;
+    if (!signalled && errno == EPERM) {
+        return Group::other;
+    }
+    return signalled || alive(p.child) ? Group::ours : Group::gone;
 }
 
 } // namespace
@@ -49,7 +69,7 @@ Result<void> forget(Db& db, std::int64_t id) {
     });
 }
 
-Result<std::vector<Proc>> orphans(Db& db) {
+Result<std::vector<Proc>> orphans(Db& db, TimePoint booted) {
     auto txn = Txn::begin(db);
     if (!txn) {
         return std::unexpected(txn.error());
@@ -72,10 +92,11 @@ Result<std::vector<Proc>> orphans(Db& db) {
                     .cmd = q->getColumn(6).getString(),
                     .started_at = from_ms(q->getColumn(7).getInt64()),
                 };
-                if (alive(p.owner)) {
+                // An owner that runs, in this boot, still owns its group.
+                if (p.started_at >= booted && alive(p.owner)) {
                     continue;
                 }
-                if (alive(p.child) || group_alive(p.pgid)) {
+                if (group_of(p, booted) == Group::ours) {
                     live.push_back(std::move(p));
                 } else {
                     settled.push_back(p.id);

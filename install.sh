@@ -13,8 +13,14 @@
 #                     arrived intact, not who made it. Ignored where OpenSSL 3 is installed.
 set -eu
 
+# Everything runs from main, called on the last line: `curl | sh` cut mid-way runs nothing.
+main() {
 releases=${LOL_RELEASES_URL:-https://github.com/developerz-ai/lol/releases}
 version=${LOL_VERSION:-latest}
+case $version in
+latest | v*) ;;
+*) version="v$version" ;; # 0.2.0 is the tag v0.2.0
+esac
 install_dir=${LOL_INSTALL_DIR:-${HOME:?HOME is not set}/.local/bin}
 
 # The release signing key (src/lol/update/pubkey.hpp holds the same key, raw).
@@ -110,14 +116,26 @@ else
     say "WARNING: the release signature was NOT verified (LOL_SKIP_SIGNATURE=1): checking SHA-256 only"
 fi
 
-want=$(awk -v name="$asset" '$2 == name || $2 == "*" name { print $1; exit }' "$tmp/SHA256SUMS")
+# Plain sh, no awk: "<sha256>  <name>" or "<sha256> *<name>" (binary mode).
+want=
+while read -r sum name; do
+    if [ "$name" = "$asset" ] || [ "$name" = "*$asset" ]; then
+        want=$sum
+        break
+    fi
+done <"$tmp/SHA256SUMS"
 [ -n "$want" ] || die "SHA256SUMS does not list $asset"
 [ "$(sha256 "$tmp/$asset")" = "$want" ] || die "$asset checksum mismatch; nothing was installed"
 
-gzip -dc "$tmp/$asset" >"$tmp/lol" || die "$asset does not decompress"
-chmod 0755 "$tmp/lol"
+mkdir -p "$install_dir"
+# Decompressed and run beside the target, never in TMPDIR: many machines mount /tmp noexec. The
+# trap removes it on every way out until it is renamed into place.
+staged="$install_dir/.lol.install.$$"
+trap 'rm -rf "$tmp"; rm -f "$staged"' EXIT
+gzip -dc "$tmp/$asset" >"$staged" || die "$asset does not decompress"
+chmod 0755 "$staged"
 # A binary that hangs must not hang the installer: TERM after 10 s, KILL 2 s later.
-installed=$(timeout -k 2 10 "$tmp/lol" --version) || die "the downloaded binary does not run on this machine"
+installed=$(timeout -k 2 10 "$staged" --version) || die "the downloaded binary does not run on this machine"
 # A pinned tag must get exactly that version, not an older signed release replayed in its place.
 case $version in
 latest) want_version="lol *" ;;
@@ -129,13 +147,8 @@ $want_version) ;;
 *) die "the downloaded binary printed '$installed', want '$want_version'; nothing was installed" ;;
 esac
 
-mkdir -p "$install_dir"
-# Copy next to the target, then rename: atomic, and a running lol keeps its old inode.
-cp "$tmp/lol" "$install_dir/.lol.install.$$"
-mv -f "$install_dir/.lol.install.$$" "$install_dir/lol" || {
-    rm -f "$install_dir/.lol.install.$$"
-    die "cannot write $install_dir/lol"
-}
+# Renamed over the target: atomic, and a running lol keeps its old inode.
+mv -f "$staged" "$install_dir/lol" || die "cannot write $install_dir/lol"
 say "installed $installed to $install_dir/lol"
 
 case ":$PATH:" in
@@ -148,9 +161,12 @@ case ":$PATH:" in
     *) rc="$HOME/.profile" line="export PATH=\"$install_dir:\$PATH\"" ;;
     esac
     if ! grep -qsF "$line" "$rc"; then
-        mkdir -p "$(dirname "$rc")"
-        printf '\n%s\n' "$line" >>"$rc"
-        say "added $install_dir to PATH in $rc (open a new shell, or: $line)"
+        # A read-only rc file (managed by a dotfiles tool) costs a hint, not the rest.
+        if mkdir -p "$(dirname "$rc")" 2>/dev/null && { printf '\n%s\n' "$line" >>"$rc"; } 2>/dev/null; then
+            say "added $install_dir to PATH in $rc (open a new shell, or: $line)"
+        else
+            say "cannot write $rc: add this line to your shell's startup file yourself: $line"
+        fi
     fi
     ;;
 esac
@@ -159,3 +175,6 @@ esac
 if [ -t 1 ] && (: </dev/tty) 2>/dev/null; then
     "$install_dir/lol" init </dev/tty || say "lol init did not finish; run it any time: lol init"
 fi
+}
+
+main "$@"

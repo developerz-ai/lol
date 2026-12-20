@@ -21,14 +21,48 @@ namespace lol::store {
 
 namespace fs = std::filesystem;
 
+namespace {
+
+// Moves the database with its -wal and -shm aside (the database alone, moved, would meet its old
+// WAL again) into `aside`, a name the glob does not match; lol starts a fresh one. Both are shell
+// words.
+std::string broken_fix(std::string_view db, std::string_view aside) {
+    return std::format("mkdir -p {1} && mv {0}* {1}/ (lol starts a fresh one)", db, aside);
+}
+
+// The path as one shell word.
+std::string quoted(const fs::path& path) {
+    std::string out = "'";
+    for (const char c : path.string()) {
+        out += c == '\'' ? std::string{"'\\''"} : std::string(1, c);
+    }
+    return out + "'";
+}
+
+// An error of opening `path`: the message names the file, the fix is for that file.
+Error about(const fs::path& path, Error error) {
+    if (!error.message.contains(path.string())) {
+        error.message = std::format("{}: {}", path.string(), error.message);
+    }
+    if (error.code == Code::corrupt) {
+        // Quoted, then the glob outside the quotes: the file and its -wal, -shm.
+        error.fix = broken_fix(quoted(path),
+                               quoted(path.parent_path() / ("broken-" + path.filename().string())));
+    }
+    return error;
+}
+
+} // namespace
+
 namespace detail {
 
 Error from_sqlite(const SQLite::Exception& e) {
     switch (e.getErrorCode()) {
     case SQLITE_BUSY:
     case SQLITE_LOCKED:
-        return Error{
-            .code = Code::busy, .message = std::format("lol.db is busy: {}", e.what()), .fix = {}};
+        return Error{.code = Code::busy,
+                     .message = std::format("lol.db is busy: {}", e.what()),
+                     .fix = "another lol is writing to it: run this again in a moment"};
     case SQLITE_INTERRUPT:
         return Error{.code = Code::interrupted,
                      .message = std::format("lol.db work stopped: {}", e.what()),
@@ -37,7 +71,7 @@ Error from_sqlite(const SQLite::Exception& e) {
     case SQLITE_NOTADB:
         return Error{.code = Code::corrupt,
                      .message = std::format("lol.db is damaged: {}", e.what()),
-                     .fix = "mv ~/.lol/lol.db ~/.lol/lol.db.broken (lol starts a fresh one)"};
+                     .fix = broken_fix("~/.lol/lol.db", "~/.lol/broken-lol.db")};
     default:
         return Error{.code = Code::sqlite, .message = e.what(), .fix = {}};
     }
@@ -60,6 +94,9 @@ constexpr std::string_view kPragmas = "PRAGMA journal_mode = WAL;"
                                       "PRAGMA synchronous = NORMAL;"
                                       "PRAGMA foreign_keys = ON;"
                                       "PRAGMA temp_store = MEMORY;"
+                                      // A checkpoint truncates the WAL back to this, so a
+                                      // big write (a VACUUM) never leaves a database-sized one.
+                                      "PRAGMA journal_size_limit = 67108864;"
                                       "PRAGMA mmap_size = 67108864;"
                                       "PRAGMA cache_size = -8000;"
                                       // PRAGMA optimize (every close) samples 400 rows a
@@ -72,6 +109,11 @@ constexpr int kBusyTimeoutMs = 5000;
 Result<void> migrate(SQLite::Database& db, const fs::path& path) {
     const auto steps = detail::migrations();
     const auto latest = static_cast<int>(steps.size());
+    // The common case, read without the write lock: another lol's long write (a VACUUM, a big
+    // save) must not keep this one from starting.
+    if (db.execAndGet("PRAGMA user_version").getInt() == latest) {
+        return {};
+    }
     for (;;) {
         // BEGIN IMMEDIATE before reading the version: two processes opening a fresh DB at once
         // serialise here, and the second sees the first one's work.
@@ -151,7 +193,11 @@ Result<Db> Db::open(const fs::path& path) {
     auto pause = std::chrono::milliseconds(1);
     for (;;) {
         auto db = attempt();
-        if (db || db.error().code != Code::busy || std::chrono::steady_clock::now() >= deadline) {
+        if (!db &&
+            (db.error().code != Code::busy || std::chrono::steady_clock::now() >= deadline)) {
+            return std::unexpected(about(path, std::move(db.error())));
+        }
+        if (db) {
             return db;
         }
         std::this_thread::sleep_for(pause);

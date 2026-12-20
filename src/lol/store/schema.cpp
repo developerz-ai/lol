@@ -169,7 +169,14 @@ void v4(SQLite::Database& db) {
             "ALTER TABLE heavy_queue ADD COLUMN pool TEXT NOT NULL DEFAULT 'heavy';");
 }
 
-constexpr std::array<Migration, 4> kMigrations{&v1, &v2, &v3, &v4};
+// v5: a 128-bit random secret per session, hex, made on first ask (sessions::secret): the key the
+// provider's session id is hashed with, so the id says nothing about the user, path or row id
+// (RT1). '' = not made yet: older rows get one when they are resumed.
+void v5(SQLite::Database& db) {
+    db.exec("ALTER TABLE sessions ADD COLUMN secret TEXT NOT NULL DEFAULT ''");
+}
+
+constexpr std::array<Migration, 5> kMigrations{&v1, &v2, &v3, &v4, &v5};
 
 } // namespace
 

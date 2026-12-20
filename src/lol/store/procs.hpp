@@ -34,8 +34,11 @@ struct Proc {
 [[nodiscard]] Result<void> forget(Db& db, std::int64_t id);
 
 // Records of this host whose owner is dead while the leader or any member of its group lives.
-// Rows with nothing left running are deleted on the way: nothing is left to reap. The caller kills
-// each returned group, then forget()s it.
-[[nodiscard]] Result<std::vector<Proc>> orphans(Db& db);
+// Rows with nothing left running are deleted on the way: nothing is left to reap. So is every row
+// whose group may be someone else's (after a reboot or a pid wrap): it is settled, never killed,
+// when the row is older than `booted` (boot_time()), its recorded start is unknown (0), the pgid's
+// leader runs with another start time, or kill() answers EPERM (another user's group). The caller
+// kills each returned group, then forget()s it.
+[[nodiscard]] Result<std::vector<Proc>> orphans(Db& db, TimePoint booted);
 
 } // namespace lol::store::procs

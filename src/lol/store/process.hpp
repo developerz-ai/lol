@@ -1,5 +1,7 @@
 #pragma once
 
+#include "lol/store/clock.hpp"
+
 #include <sys/types.h>
 
 #include <cstdint>
@@ -24,6 +26,11 @@ struct ProcessId {
 [[nodiscard]] std::optional<std::uint64_t> start_time(pid_t pid);
 
 [[nodiscard]] bool alive(const ProcessId& id);
+
+// When this machine booted (/proc/stat btime). A row written before it names a process of an
+// earlier boot: its pid and start time say nothing about the processes running now. The epoch when
+// /proc cannot tell, so every row counts as this boot's.
+[[nodiscard]] TimePoint boot_time();
 
 // This machine's hostname: ledger rows from another host (a shared home) are never swept.
 [[nodiscard]] std::string hostname();

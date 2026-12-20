@@ -7,6 +7,7 @@
 #include <charconv>
 #include <string>
 #include <string_view>
+#include <system_error>
 
 namespace lol::store {
 
@@ -87,6 +88,34 @@ std::optional<std::uint64_t> start_time(pid_t pid) {
 bool alive(const ProcessId& id) {
     const auto start = start_time(id.pid);
     return start && (id.start == 0 || *start == id.start);
+}
+
+TimePoint boot_time() {
+    const int fd = ::open("/proc/stat", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return {};
+    }
+    // btime sits after the per-CPU lines: a few KiB in on a big machine.
+    std::string text(std::size_t{64} << 10U, '\0');
+    std::size_t got = 0;
+    for (ssize_t n = 0;
+         got < text.size() && (n = ::read(fd, text.data() + got, text.size() - got)) > 0;) {
+        got += static_cast<std::size_t>(n);
+    }
+    ::close(fd);
+    const std::string_view stat{text.data(), got};
+    constexpr std::string_view kKey = "\nbtime ";
+    const auto at = stat.find(kKey);
+    if (at == std::string_view::npos) {
+        return {};
+    }
+    const auto digits = stat.substr(at + kKey.size());
+    std::int64_t seconds = 0;
+    const auto [ptr, ec] = std::from_chars(digits.data(), digits.data() + digits.size(), seconds);
+    if (ec != std::errc{}) {
+        return {};
+    }
+    return TimePoint{std::chrono::seconds{seconds}};
 }
 
 std::string hostname() {

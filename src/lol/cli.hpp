@@ -43,6 +43,9 @@ struct Run {
     std::optional<std::int64_t> width; // concurrent subagents; unset = set by the machine
     bool headless = false;
     bool json = false;
+    // One line for stderr when parse() changed the prompt (bytes that are not UTF-8 replaced with
+    // U+FFFD); empty otherwise. main prints it before the run.
+    std::string notice;
 };
 
 using Command = std::variant<Help, Version, Update, Init, Models, Bug, Run>;
