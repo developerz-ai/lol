@@ -1,0 +1,24 @@
+plan: 101-v1-1-rock-solid
+title: "lol v1.1: rock solid, and great at shipping products"
+status: not_started
+created_by: "claude (opus 5.5), with fable and opus hunters"
+worked_by: ""
+owner: developerz-ai
+percent: 0
+current_focus: ""
+slices:
+  - { file: 01-hotfix.md, status: not_started, percent: 0 }
+  - { file: 02-core.md, status: not_started, percent: 0 }
+  - { file: 03-devex-ci.md, status: not_started, percent: 0 }
+  - { file: 04-prompts-docs-release.md, status: not_started, percent: 0 }
+prs:
+  - { id: hotfix, slices: [01-hotfix.md], base: main, depends_on: [], gate: "heavy bin/check", number: null, state: planned }
+  - { id: core, slices: [02-core.md], base: main, depends_on: [hotfix], gate: "heavy bin/check", number: null, state: planned }
+  - { id: devex, slices: [03-devex-ci.md], base: main, depends_on: [hotfix], gate: "heavy bin/check", number: null, state: planned }
+  - { id: release, slices: [04-prompts-docs-release.md], base: main, depends_on: [core, devex], gate: "heavy bin/check", number: null, state: planned }
+evidence: []
+works: []
+tried_failed: []
+deviations: []
+next_step: "01-hotfix.md: all four seats at once; first rows PR2 (seat tools) and NP1 with NP2 (seat provider), each from a failing test"
+last_updated: 2026-12-20
