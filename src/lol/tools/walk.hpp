@@ -166,6 +166,22 @@ WalkStats walk(const WalkOptions& options, const std::function<bool(const WalkEn
 // it in brackets.
 [[nodiscard]] std::string pruned_note(const std::vector<std::string>& pruned);
 
+// lol's own state dir (~/.lol: provider keys, sessions, logs) as $HOME spells it and with links
+// resolved; empty without HOME. A dotfiles repo at $HOME holds it: every walk skips it, and read,
+// glob and grep refuse a path inside it, so its keys never reach a model.
+[[nodiscard]] std::vector<std::filesystem::path> lol_state_dirs();
+// Whether `path` (absolute) is that dir or inside it, in any spelling.
+[[nodiscard]] bool in_lol_state(const std::filesystem::path& path);
+// The refusal a tool gives for such a path (`shown` as the call named it).
+[[nodiscard]] std::string lol_state_refused(std::string_view shown);
+
+// A listed name as one line of valid UTF-8: as is when it is printable text, else in double
+// quotes with C escapes (`"new\nline.txt"`, `"bad\xff.txt"`), as `git status` shows such names. A
+// quoted name always starts with '"'; one line of tools output stays one path.
+[[nodiscard]] std::string quoted_name(std::string_view name);
+// The note a listing adds once when it quoted a name (`example` is the first one quoted).
+[[nodiscard]] std::string quoted_note(std::string_view example);
+
 // Display form of a result path: relative to the session cwd when inside it, else absolute.
 [[nodiscard]] std::string display_path(const std::filesystem::path& abs,
                                        const std::filesystem::path& cwd);

@@ -1,5 +1,6 @@
 #include "lol/tools/process.hpp"
 
+#include "lol/proc/spawn.hpp"
 #include "lol/tools/fs.hpp"
 
 #include <fcntl.h>
@@ -78,8 +79,10 @@ struct ChildPlan {
         (void)!::write(report, &e, sizeof e);
         ::_exit(127);
     };
-    // Own process group: a tree kill is kill(-pgid). Also leaves the parent's job control.
-    if (::setpgid(0, 0) != 0) {
+    // Own session, so its own process group (a tree kill is kill(-pgid)) and no controlling
+    // terminal: a prompt on /dev/tty (sudo, ssh-keygen, pinentry) fails at once instead of painting
+    // over lol's screen and taking the line the user types next.
+    if (::setsid() < 0) {
         fail();
     }
     // lol dying (even kill -9) takes the child with it. Re-check the parent after prctl: it may
@@ -167,13 +170,18 @@ std::expected<Pipe, std::string> make_pipe() {
 }
 
 // A live (non-zombie) member: a zombie is dead, and in a container whose PID 1 never reaps
-// orphans it stays forever, so it must not read as a survivor.
-bool group_alive(pid_t pgid) noexcept {
+// orphans it stays forever, so it must not read as a survivor. kill(0) answers for nothing left
+// at once; the /proc scan (about 20 ms on a busy box) only when `scan` and something answered.
+bool group_alive(pid_t pgid, bool scan = true) noexcept {
     if (::kill(-pgid, 0) != 0 && errno != EPERM) {
         return false;
     }
-    return !group_members(pgid).empty();
+    return !scan || !group_members(pgid).empty();
 }
+
+// The kill ladders poll every kPoll / 5; a /proc scan every kScanEvery polls is enough to tell a
+// group of zombies from a live one.
+constexpr int kScanEvery = 10;
 
 void signal_group(pid_t pid, int sig) noexcept {
     (void)::kill(-pid, sig); // ESRCH: already gone, which is the goal
@@ -275,13 +283,22 @@ Child::spawn(const asio::any_io_executor& executor, const SpawnSpec& spec) {
         .cwd_fd = cwd ? cwd->write.get() : -1,
         .report_fd = report->write.get(),
     };
-    const pid_t pid = ::fork();
-    if (pid < 0) {
-        return std::unexpected(
-            std::format("{}: fork: {}", spec.argv.front(), std::generic_category().message(errno)));
+    // Every signal blocked across fork: until the child resets its handlers, one of lol's (asio's
+    // signal pipe, shared with the child) must not run in it and answer for lol. The child clears
+    // the mask before exec.
+    pid_t pid = -1;
+    int fork_errno = 0;
+    {
+        const proc::SignalsBlocked blocked;
+        pid = ::fork();
+        if (pid == 0) {
+            run_child(plan);
+        }
+        fork_errno = errno;
     }
-    if (pid == 0) {
-        run_child(plan);
+    if (pid < 0) {
+        return std::unexpected(std::format(
+            "{}: fork: {}", spec.argv.front(), std::generic_category().message(fork_errno)));
     }
     // The report pipe closes on exec (CLOEXEC); an errno arrives only when the child failed first.
     report->write = UniqueFd();
@@ -355,11 +372,11 @@ bool Child::try_reap() noexcept {
     return false;
 }
 
-bool Child::group_gone() noexcept {
+bool Child::group_gone(bool scan) noexcept {
     if (group_done_) {
         return true;
     }
-    if (group_alive(pid_)) {
+    if (group_alive(pid_, scan)) {
         return false;
     }
     // No live member left: the leader is a zombie (or already reaped), so reaping it is immediate.
@@ -453,9 +470,9 @@ asio::awaitable<KillOutcome> Child::kill_tree(std::chrono::milliseconds grace) {
     }
     signal_group(pid_, SIGKILL);
     const auto hard = std::chrono::steady_clock::now() + kAfterKill;
-    while (std::chrono::steady_clock::now() < hard) {
+    for (int n = 0; std::chrono::steady_clock::now() < hard; ++n) {
         try_reap();
-        if (group_gone()) {
+        if (group_gone(n % kScanEvery == 0)) {
             co_return KillOutcome::killed;
         }
         t.expires_after(kPoll / 5);
@@ -472,18 +489,18 @@ KillOutcome Child::kill_tree_sync(std::chrono::milliseconds grace) noexcept {
     killed_by_us_ = true;
     signal_group(pid_, SIGTERM);
     const auto deadline = std::chrono::steady_clock::now() + grace;
-    while (std::chrono::steady_clock::now() < deadline) {
+    for (int n = 1; std::chrono::steady_clock::now() < deadline; ++n) {
         std::this_thread::sleep_for(kPoll / 5);
         try_reap();
-        if (group_gone()) {
+        if (group_gone(n % kScanEvery == 0)) {
             return KillOutcome::killed;
         }
     }
     signal_group(pid_, SIGKILL);
     const auto hard = std::chrono::steady_clock::now() + kAfterKill;
-    while (std::chrono::steady_clock::now() < hard) {
+    for (int n = 0; std::chrono::steady_clock::now() < hard; ++n) {
         try_reap();
-        if (group_gone()) {
+        if (group_gone(n % kScanEvery == 0)) {
             return KillOutcome::killed;
         }
         std::this_thread::sleep_for(kPoll / 5);
@@ -497,16 +514,16 @@ KillOutcome Child::signal_tree_sync(std::chrono::milliseconds grace) const noexc
     }
     signal_group(pid_, SIGTERM);
     const auto deadline = std::chrono::steady_clock::now() + grace;
-    while (std::chrono::steady_clock::now() < deadline) {
+    for (int n = 1; std::chrono::steady_clock::now() < deadline; ++n) {
         std::this_thread::sleep_for(kPoll / 5);
-        if (!group_alive(pid_)) {
+        if (!group_alive(pid_, n % kScanEvery == 0)) {
             return KillOutcome::killed;
         }
     }
     signal_group(pid_, SIGKILL);
     const auto hard = std::chrono::steady_clock::now() + kAfterKill;
-    while (std::chrono::steady_clock::now() < hard) {
-        if (!group_alive(pid_)) {
+    for (int n = 0; std::chrono::steady_clock::now() < hard; ++n) {
+        if (!group_alive(pid_, n % kScanEvery == 0)) {
             return KillOutcome::killed;
         }
         std::this_thread::sleep_for(kPoll / 5);
@@ -819,7 +836,7 @@ std::vector<pid_t> zombie_children() {
 
 namespace {
 
-constexpr std::array<std::string_view, 9> kAlwaysStripped{
+constexpr std::array<std::string_view, 10> kAlwaysStripped{
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",
     "OPENAI_API_KEY",
@@ -829,10 +846,11 @@ constexpr std::array<std::string_view, 9> kAlwaysStripped{
     "DBUS_SESSION_BUS_ADDRESS",
     "SSH_ASKPASS",
     "GIT_ASKPASS",
+    "GPG_TTY", // pinentry opens it even when the command has no terminal
 };
 
 // Applied last, so neither the user's env nor lol's turns prompts, pagers or colour back on.
-constexpr std::array<std::string_view, 22> kForced{
+constexpr std::array<std::string_view, 19> kForced{
     "CI=1",
     "GIT_TERMINAL_PROMPT=0",
     "GIT_PAGER=cat",
@@ -851,25 +869,40 @@ constexpr std::array<std::string_view, 22> kForced{
     "PIP_NO_INPUT=1",
     "npm_config_yes=true",
     "HOMEBREW_NO_AUTO_UPDATE=1",
-    "GIT_CONFIG_COUNT=2",
-    "GIT_CONFIG_KEY_0=core.pager",
-    "GIT_CONFIG_VALUE_0=cat",
     "LOL_AGENT=1",
 };
+
+// Added after the user's own GIT_CONFIG_* entries (git reads them in order: lol's win).
+constexpr std::array<std::pair<std::string_view, std::string_view>, 2> kGitConfig{{
+    {"core.pager", "cat"},
+    {"core.editor", "true"},
+}};
 
 std::string_view key_of(std::string_view kv) {
     return kv.substr(0, kv.find('='));
 }
 
+// The user's GIT_CONFIG_COUNT when it is a number, else 0: its entries are then ignored by git
+// too, and lol's take their place.
+std::size_t user_git_config_count() {
+    const char* v = std::getenv("GIT_CONFIG_COUNT"); // NOLINT(concurrency-mt-unsafe): read-only
+    std::size_t n = 0;
+    if (v == nullptr) {
+        return 0;
+    }
+    const std::string_view text(v);
+    const auto r = std::from_chars(text.data(), text.data() + text.size(), n);
+    return r.ec == std::errc{} && r.ptr == text.data() + text.size() ? n : 0;
+}
+
 } // namespace
 
 std::vector<std::string> child_environment(const ChildEnv& spec) {
-    std::vector<std::string> extra_forced{"GIT_CONFIG_KEY_1=core.editor",
-                                          "GIT_CONFIG_VALUE_1=true"};
+    const auto user_count = user_git_config_count();
     auto stripped = [&](std::string_view key) {
         return std::ranges::find(kAlwaysStripped, key) != kAlwaysStripped.end() ||
                std::ranges::find(spec.strip, key) != spec.strip.end() || key.starts_with("LOL_") ||
-               key.starts_with("GIT_CONFIG_");
+               key == "GIT_CONFIG_COUNT" || (user_count == 0 && key.starts_with("GIT_CONFIG_"));
     };
     std::vector<std::string> env;
     for (char** e = environ; e != nullptr && *e != nullptr; ++e) {
@@ -886,9 +919,11 @@ std::vector<std::string> child_environment(const ChildEnv& spec) {
     for (const auto kv : kForced) {
         set(kv);
     }
-    for (const auto& kv : extra_forced) {
-        set(kv);
+    for (std::size_t i = 0; i < kGitConfig.size(); ++i) {
+        set(std::format("GIT_CONFIG_KEY_{}={}", user_count + i, kGitConfig[i].first));
+        set(std::format("GIT_CONFIG_VALUE_{}={}", user_count + i, kGitConfig[i].second));
     }
+    set(std::format("GIT_CONFIG_COUNT={}", user_count + kGitConfig.size()));
     for (const auto& kv : spec.set) {
         set(kv);
     }

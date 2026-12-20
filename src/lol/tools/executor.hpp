@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <expected>
 #include <filesystem>
+#include <functional>
 #include <string>
 #include <string_view>
 
@@ -61,6 +62,17 @@ private:
 // pointer).
 [[nodiscard]] std::expected<std::filesystem::path, std::string>
 spill_text(const std::filesystem::path& dir, std::string_view id, std::string_view text);
+
+// A result past `limit`: its first lines (up to kKeepHead) and last ones (up to kKeepTail), with
+// note(first left-out line, bytes left out) between them, the whole at most `limit` bytes and cut
+// between characters. A command's exit line and a test run's verdict both stay in sight; whoever
+// shrinks a result (this executor, the loop's step budget) shrinks it this way.
+inline constexpr std::size_t kKeepHead = 2UZ * 1024;
+inline constexpr std::size_t kKeepTail = 8UZ * 1024;
+[[nodiscard]] std::string
+keep_ends(std::string_view text,
+          std::size_t limit,
+          const std::function<std::string(std::size_t, std::size_t)>& note);
 
 // The exact call that pages `file` from `from_line` on (1-based): every note that cuts output names
 // it, so the model's next step is one copy away.

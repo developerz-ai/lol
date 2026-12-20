@@ -279,6 +279,8 @@ public:
 
     void use_protocol(std::string version) override { protocol_ = std::move(version); }
 
+    [[nodiscard]] bool speaks_first_protocol() const override { return false; }
+
 private:
     // Diagnostics never carry a response body; text that may (an underlying HTTP error, a
     // server's error message) has every configured credential replaced.

@@ -1,5 +1,7 @@
 #include "lol/tools/tasks.hpp"
 
+#include <signal.h>
+
 #include <boost/asio/as_tuple.hpp>
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/detached.hpp>
@@ -12,6 +14,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <csignal>
 #include <format>
 #include <future>
@@ -32,6 +35,26 @@ constexpr std::size_t kReminderLines = 20;
 constexpr std::size_t kReminderBytes = 3000;
 constexpr milliseconds kClaimWait{100}; // kill_sync: for the strand to pick the ladder up
 
+// A timer in a waiter list for as long as it lives, however the frame that owns it ends.
+class Registered {
+public:
+    Registered(std::vector<asio::steady_timer*>& list, asio::steady_timer* timer)
+        : list_(list), timer_(timer) {
+        list_.push_back(timer_);
+    }
+
+    ~Registered() { std::erase(list_, timer_); }
+
+    Registered(const Registered&) = delete;
+    Registered& operator=(const Registered&) = delete;
+    Registered(Registered&&) = delete;
+    Registered& operator=(Registered&&) = delete;
+
+private:
+    std::vector<asio::steady_timer*>& list_;
+    asio::steady_timer* timer_;
+};
+
 milliseconds watch_period(milliseconds silence) {
     return std::clamp(silence / 4, milliseconds(10), milliseconds(1000));
 }
@@ -48,12 +71,29 @@ Job::Job(Strand strand, std::unique_ptr<Child> child, JobSpec spec)
                                     .tail_bytes = 50UZ * 1024,
                                     .tail_lines = 2000,
                                     .novelty_window = 256,
-                                    .always_spill = spec_.log_always})
+                                    .always_spill = spec_.log_always,
+                                    .fresh_log = true})
     , started_(steady_clock::now())
     , last_output_(started_)
     , drain_signal_(strand_)
     , watch_timer_(strand_) {
     child_->set_grace(spec_.grace);
+    if (spec_.until) {
+        // on the strand: the capture is fed by read_loop
+        output_.on_line([this](std::string_view line) {
+            if (matched_ || !spec_.until(line)) {
+                return;
+            }
+            matched_ = std::string(line);
+            spec_.silence = milliseconds(0); // ready: a quiet server from here on is fine
+            for (auto* w : waiters_) {
+                w->cancel();
+            }
+            for (auto& fn : std::exchange(on_matched_, {})) {
+                fn(*matched_);
+            }
+        });
+    }
 }
 
 Job::~Job() = default; // child_'s destructor runs the ladder if the job never settled
@@ -94,12 +134,18 @@ asio::awaitable<void> Job::read_loop() {
 
 asio::awaitable<void> Job::watch_silence() {
     auto self = shared_from_this();
+    if (spec_.silence.count() <= 0) {
+        co_return;
+    }
     const auto period = watch_period(spec_.silence);
     while (!settled_ && !killing_) {
         watch_timer_.expires_after(period);
         co_await watch_timer_.async_wait(asio::as_tuple(asio::use_awaitable));
         if (settled_ || killing_) {
             break;
+        }
+        if (spec_.silence.count() <= 0) {
+            break; // `until` matched: no silence kill from here on
         }
         if (steady_clock::now() - last_output_ >= spec_.silence) {
             co_await do_kill(std::format("silence {} s without new output",
@@ -115,7 +161,8 @@ asio::awaitable<void> Job::supervise() {
     (void)co_await child_->wait();
     // The leader is gone; anything still in its group is a leftover (`cmd &`). It dies with it:
     // a run leaves nothing behind. Servers belong in background:true.
-    if (!group_members(pgid_).empty()) {
+    // kill(0) first: a command that left nothing (the common case) costs no /proc scan
+    if ((::kill(-pgid_, 0) == 0 || errno == EPERM) && !group_members(pgid_).empty()) {
         const auto outcome = co_await child_->kill_tree(spec_.grace);
         if (outcome == KillOutcome::survived) {
             result_.output_note = "[processes of this command's group survived SIGKILL]";
@@ -216,6 +263,7 @@ void Job::settle() {
     for (auto* w : waiters_) {
         w->cancel();
     }
+    on_matched_.clear(); // settled without a match: never called
     for (auto& fn : std::exchange(on_settled_, {})) {
         fn(*this);
     }
@@ -231,26 +279,37 @@ void Job::on_settled(std::function<void(const Job&)> fn) {
     });
 }
 
-asio::awaitable<bool> Job::wait_for(milliseconds limit) {
+void Job::on_matched(std::function<void(std::string_view)> fn) {
+    asio::dispatch(strand_, [self = shared_from_this(), fn = std::move(fn)]() mutable {
+        if (self->matched_) {
+            fn(*self->matched_);
+        } else if (!self->settled_) {
+            self->on_matched_.push_back(std::move(fn));
+        }
+    });
+}
+
+asio::awaitable<Job::Waited> Job::wait_for(milliseconds limit) {
     co_return co_await asio::co_spawn(
         strand_,
-        [](std::shared_ptr<Job> self, milliseconds window) -> asio::awaitable<bool> {
+        [](std::shared_ptr<Job> self, milliseconds window) -> asio::awaitable<Waited> {
             const auto deadline = steady_clock::now() + window;
-            while (!self->settled_) {
+            while (!self->settled_ && !self->matched_) {
                 const auto now = steady_clock::now();
                 if (now >= deadline) {
-                    co_return false;
+                    break;
                 }
                 asio::steady_timer t(self->strand_, deadline - now);
-                self->waiters_.push_back(&t); // settle() cancels it
+                // settle() and a match cancel it; registered only while it lives, however this
+                // frame ends (a destroyed frame never resumes past the wait)
+                const Registered registered(self->waiters_, &t);
                 (void)co_await t.async_wait(asio::as_tuple(asio::use_awaitable));
-                std::erase(self->waiters_, &t);
                 const auto cs = co_await asio::this_coro::cancellation_state;
                 if (cs.cancelled() != asio::cancellation_type::none) {
                     throw boost::system::system_error(asio::error::operation_aborted);
                 }
             }
-            co_return true;
+            co_return Waited{.settled = self->settled_, .matched = self->matched_};
         }(shared_from_this(), limit),
         asio::use_awaitable);
 }
@@ -293,7 +352,8 @@ void Job::keep_log() {
 std::expected<void, std::string> TaskTable::adopt(std::string id,
                                                   std::shared_ptr<Job> job,
                                                   std::string description,
-                                                  std::shared_ptr<Reminders> notify) {
+                                                  std::shared_ptr<Reminders> notify,
+                                                  Origin origin) {
     {
         const std::scoped_lock lock(mutex_);
         std::size_t live = 0;
@@ -302,7 +362,7 @@ std::expected<void, std::string> TaskTable::adopt(std::string id,
                 ++live;
             }
         }
-        if (live >= max_running_) {
+        if (live >= max_running_ && origin == Origin::started) {
             return std::unexpected(std::format(
                 "{} background tasks are running (the cap); stop one first (kill -TERM -<pgid>)",
                 live));

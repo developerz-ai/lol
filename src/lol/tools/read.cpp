@@ -11,6 +11,7 @@
 #include "lol/tools/process.hpp"
 #include "lol/tools/services.hpp"
 #include "lol/tools/state.hpp"
+#include "lol/tools/walk.hpp"
 #include "lol/tools/workers.hpp"
 
 #include <fcntl.h>
@@ -21,8 +22,10 @@
 #include <cctype>
 #include <cerrno>
 #include <charconv>
+#include <cstdint>
 #include <cstdlib>
 #include <format>
+#include <optional>
 #include <stop_token>
 #include <string>
 #include <system_error>
@@ -76,6 +79,34 @@ std::string base64(std::string_view in) {
     return out;
 }
 
+// A picture the model cannot take as is, and the command that turns it into a PNG it can.
+std::optional<std::string_view> unsent_picture(std::string_view bytes) {
+    if (bytes.starts_with("BM") && bytes.size() >= 26) {
+        return "a BMP";
+    }
+    if (bytes.starts_with("II*\0") || bytes.starts_with("MM\0*")) {
+        return "a TIFF";
+    }
+    if (bytes.size() >= 12 && bytes.substr(4, 8) == "ftypheic") {
+        return "a HEIC";
+    }
+    return std::nullopt;
+}
+
+// Why a binary file is not shown, with the way to see it when there is one.
+std::string not_text(const std::filesystem::path& path, std::string_view head, std::uint64_t size) {
+    if (const auto kind = unsent_picture(head)) {
+        return std::format("{} is {} picture ({} bytes), a format models do not take; convert it, "
+                           "then read the PNG: `magick {} {}.png`",
+                           path.string(),
+                           *kind,
+                           size,
+                           path.string(),
+                           (path.parent_path() / path.stem()).string());
+    }
+    return std::format("{} is a binary file ({} bytes); not shown", path.string(), size);
+}
+
 std::string_view image_type(std::string_view bytes) {
     if (bytes.starts_with("\x89PNG\r\n\x1a\n")) {
         return "image/png";
@@ -90,6 +121,109 @@ std::string_view image_type(std::string_view bytes) {
         return "image/webp";
     }
     return {};
+}
+
+struct Pixels {
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+};
+
+std::uint32_t big_endian(std::string_view b, std::size_t at, std::size_t n) {
+    std::uint32_t v = 0;
+    for (std::size_t i = 0; i < n; ++i) {
+        v = (v << 8U) | static_cast<unsigned char>(b[at + i]);
+    }
+    return v;
+}
+
+std::uint32_t little_endian(std::string_view b, std::size_t at, std::size_t n) {
+    std::uint32_t v = 0;
+    for (std::size_t i = n; i > 0; --i) {
+        v = (v << 8U) | static_cast<unsigned char>(b[at + i - 1]);
+    }
+    return v;
+}
+
+// Width and height from the header of an image_type() file; nullopt when the header is cut or
+// unknown (the picture then goes out as before: only a measured size is refused).
+std::optional<Pixels> pixels_of(std::string_view type, std::string_view b) {
+    if (type == "image/png" && b.size() >= 24) {
+        return Pixels{.width = big_endian(b, 16, 4), .height = big_endian(b, 20, 4)};
+    }
+    if (type == "image/gif" && b.size() >= 10) {
+        return Pixels{.width = little_endian(b, 6, 2), .height = little_endian(b, 8, 2)};
+    }
+    if (type == "image/webp" && b.size() >= 30) {
+        const auto chunk = b.substr(12, 4);
+        if (chunk == "VP8 ") {
+            return Pixels{.width = little_endian(b, 26, 2) & 0x3FFFU,
+                          .height = little_endian(b, 28, 2) & 0x3FFFU};
+        }
+        if (chunk == "VP8L") {
+            const auto bits = little_endian(b, 21, 4);
+            return Pixels{.width = (bits & 0x3FFFU) + 1, .height = ((bits >> 14U) & 0x3FFFU) + 1};
+        }
+        if (chunk == "VP8X") {
+            return Pixels{.width = little_endian(b, 24, 3) + 1,
+                          .height = little_endian(b, 27, 3) + 1};
+        }
+        return std::nullopt;
+    }
+    if (type == "image/jpeg") {
+        // Segments from after SOI to the first frame header (SOFn, not DHT/JPG/DAC).
+        std::size_t at = 2;
+        while (at + 9 <= b.size() && static_cast<unsigned char>(b[at]) == 0xFFU) {
+            const auto marker = static_cast<unsigned char>(b[at + 1]);
+            if (marker == 0xFFU) {
+                ++at; // fill byte
+                continue;
+            }
+            if (marker >= 0xC0U && marker <= 0xCFU && marker != 0xC4U && marker != 0xC8U &&
+                marker != 0xCCU) {
+                return Pixels{.width = big_endian(b, at + 7, 2),
+                              .height = big_endian(b, at + 5, 2)};
+            }
+            at += 2 + big_endian(b, at + 2, 2);
+        }
+    }
+    return std::nullopt;
+}
+
+// The largest side a provider takes (Anthropic refuses the whole request past it).
+constexpr std::uint32_t kMaxImageSide = 8000;
+
+// An image as the model gets it: its size in the text, refused with the fix when a side is too
+// long to be accepted.
+ToolResult
+image_result(const std::filesystem::path& path, std::string_view type, std::string_view bytes) {
+    const auto px = pixels_of(type, bytes);
+    if (px && std::max(px->width, px->height) > kMaxImageSide) {
+        return fail(std::format(
+            "{}: {} of {}×{} px; a model takes at most {} px a side, so it was not sent. Cut it "
+            "into pieces and read those: `magick {} -crop {}x{} +repage {}-%d.png` (or shrink it: "
+            "`-resize {}x{}`)",
+            path.string(),
+            type,
+            px->width,
+            px->height,
+            kMaxImageSide,
+            path.string(),
+            std::min(px->width, kMaxImageSide),
+            std::min(px->height, kMaxImageSide / 2),
+            path.stem().string(),
+            kMaxImageSide,
+            kMaxImageSide));
+    }
+    ToolResult r =
+        ok(px ? std::format("image {} ({}, {}×{} px, {} bytes)",
+                            path.string(),
+                            type,
+                            px->width,
+                            px->height,
+                            bytes.size())
+              : std::format("image {} ({}, {} bytes)", path.string(), type, bytes.size()));
+    r.image = Image{.media_type = std::string(type), .base64 = base64(bytes)};
+    return r;
 }
 
 // "did you mean" for a path that does not exist: the nearest existing path (near.hpp).
@@ -116,17 +250,23 @@ ToolResult listing(const std::filesystem::path& dir) {
     }
     std::ranges::sort(names);
     std::string out = std::format("{}/ ({} entries)", dir.string(), names.size());
+    std::string first_quoted;
     for (std::size_t i = 0; i < std::min(names.size(), kMaxListing); ++i) {
-        out += "\n" + names[i];
+        auto shown = search::quoted_name(names[i]);
+        if (first_quoted.empty() && shown.starts_with('"')) {
+            first_quoted = shown;
+        }
+        out += "\n" + shown;
     }
     if (names.size() > kMaxListing) {
         out += std::format("\n… {} more; use glob to narrow", names.size() - kMaxListing);
     }
+    if (!first_quoted.empty()) {
+        out += "\n" + search::quoted_note(first_quoted);
+    }
     return ok(std::move(out));
 }
 
-// One `N: text` line; `head` is the start of a line of `full` bytes (CR already dropped), cut at
-// kMaxLineChars on a character boundary.
 // One `N: text` line, appended to `out` only when the page has room for it (or it is the first):
 // measured with formatted_size, then formatted in place, so a line costs no temporary string.
 // `head` is the start of a line of `full` bytes (CR already dropped), cut at kMaxLineChars on a
@@ -428,10 +568,7 @@ MappedPage page_mapped(const std::filesystem::path& path,
             if (!bytes) {
                 return {.result = fail(bytes.error())};
             }
-            ToolResult r =
-                ok(std::format("image {} ({}, {} bytes)", path.string(), type, bytes->size()));
-            r.image = Image{.media_type = std::string(type), .base64 = base64(*bytes)};
-            return {.result = std::move(r)};
+            return {.result = image_result(path, type, *bytes)};
         }
     }
     if (stop.stop_requested()) {
@@ -634,6 +771,16 @@ boost::asio::awaitable<ToolResult> read_pdf(Ctx& ctx,
         co_return fail(std::format(
             "pdftotext {} failed (exit {}): {}", path.string(), text->exit_code, text->err));
     }
+    if (std::ranges::all_of(
+            text->out, [](char c) { return std::isspace(static_cast<unsigned char>(c)) != 0; })) {
+        // A scan: pictures of pages, no text layer.
+        co_return fail(std::format(
+            "{} is a PDF ({} bytes) with no text layer (a scan); to see a page, render it and "
+            "read the picture: `pdftoppm -png -r 100 -f 1 -l 1 {} page` makes page-1.png",
+            path.string(),
+            size,
+            path.string()));
+    }
     auto shown_text =
         std::format("PDF {} as text:\n{}", path.string(), numbered(text->out, offset, limit, page));
     if (text->truncated) {
@@ -660,6 +807,9 @@ boost::asio::awaitable<ToolResult> run_read(const Args& args, Ctx& ctx) {
         co_return fail("read needs path (a file or directory), or diff (a range like main..HEAD)");
     }
     const auto path = ctx.resolve(args.at("path").as_string());
+    if (search::in_lol_state(path)) {
+        co_return fail(search::lol_state_refused(args.at("path").as_string()));
+    }
     std::error_code ec;
     const auto status = std::filesystem::status(path, ec);
     if (!std::filesystem::exists(status)) {
@@ -699,24 +849,19 @@ boost::asio::awaitable<ToolResult> run_read(const Args& args, Ctx& ctx) {
             co_return co_await read_pdf(ctx, path, sniff->size(), offset, limit, page);
         }
         if (image_type(*head).empty() && looks_binary(*head)) {
-            co_return fail(std::format(
-                "{} is a binary file ({} bytes); not shown", path.string(), sniff->size()));
+            co_return fail(not_text(path, *head, sniff->size()));
         }
         co_return co_await read_mapped(ctx, path, offset, limit, page);
     }
     const std::string_view bytes = *loaded_small;
     if (const auto type = image_type(bytes); !type.empty()) {
-        ToolResult r =
-            ok(std::format("image {} ({}, {} bytes)", path.string(), type, bytes.size()));
-        r.image = Image{.media_type = std::string(type), .base64 = base64(bytes)};
-        co_return r;
+        co_return image_result(path, type, bytes);
     }
     if (bytes.starts_with("%PDF-")) {
         co_return co_await read_pdf(ctx, path, bytes.size(), offset, limit, page);
     }
     if (looks_binary(bytes)) {
-        co_return fail(
-            std::format("{} is a binary file ({} bytes); not shown", path.string(), bytes.size()));
+        co_return fail(not_text(path, bytes, bytes.size()));
     }
     co_return shown(
         ctx, path, hash_bytes(bytes), stamp_of(path), numbered(bytes, offset, limit, page));

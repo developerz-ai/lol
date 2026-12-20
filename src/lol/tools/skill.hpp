@@ -5,6 +5,7 @@
 
 #include <filesystem>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -15,6 +16,16 @@ struct SkillBody {
     std::string text;          // SKILL.md as written, placeholders unfilled
     std::filesystem::path dir; // the skill's dir: relative paths inside resolve against it
 };
+
+// The built-in commands the skill tool loads by name when no skill has it (`skill {name:
+// "planx ship the v2 api"}`): their prompt with `{{args}}` filled by the rest of the name. The
+// skills index lists them beside the skills, each with its one line.
+struct CommandSkill {
+    std::string_view name;
+    std::string_view line;
+};
+
+[[nodiscard]] std::span<const CommandSkill> command_skills() noexcept;
 
 class SkillSource {
 public:

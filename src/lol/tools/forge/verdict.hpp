@@ -30,6 +30,7 @@ enum class Verdict : std::uint8_t {
     unmergeable, // conflicts, behind, blocked by rules, draft
     stalled,     // no checks for 15 min, or pending for more than 2 h
     billing,     // a check annotation names a billing/account lock: a money stop
+    no_ci,       // no check on the head, and the repository has no CI to give one: never green
 };
 
 [[nodiscard]] std::string_view to_string(Verdict v) noexcept;
@@ -48,7 +49,13 @@ struct Check {
     std::int64_t job_id = 0; // check run databaseId = Actions job id (for its log)
     std::string app;         // slug of the GitHub App that posted it, also of a status context
     std::string title;       // its own summary line ("Review rate limited")
+    std::string workflow;    // the workflow of its run, when Actions ran it
+    std::string event;       // what started that run: push, pull_request, …
 };
+
+// A check run again (a re-run, the same workflow on a newer push of the same head) replaces the
+// earlier one: only the newest per name, workflow, event and app stays. The rollup can hold both.
+void drop_superseded(std::vector<Check>& checks);
 
 struct PrFacts {
     std::int64_t number = 0;
@@ -56,6 +63,8 @@ struct PrFacts {
     std::string state; // OPEN, MERGED, CLOSED
     std::string head_sha;
     std::string base_ref;     // the branch it merges into
+    std::string head_ref;     // the branch it merges from
+    bool cross_repo = false;  // the head branch lives in another repository (a fork)
     bool merge_queue = false; // the base has a merge queue: it builds on the base's tip itself
     std::string mergeable;    // MERGEABLE, CONFLICTING, UNKNOWN
     std::string merge_state;  // mergeStateStatus: CLEAN, BEHIND, BLOCKED, DIRTY, DRAFT, …
@@ -80,6 +89,9 @@ struct PrFacts {
     // the rest is green and GitHub still blocks the merge: a required check that never registered
     // on this head is absent from `checks`, and must not read as passed. nullopt: not read.
     std::optional<std::vector<std::string>> required_checks;
+    // Read only for a head with no check at all: the repository has no workflow, no check app
+    // reported a suite on the head, the PR adds no workflow and the base requires no check.
+    bool no_ci = false;
 };
 
 struct Decision {

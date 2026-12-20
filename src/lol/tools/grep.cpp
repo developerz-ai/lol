@@ -22,9 +22,11 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <expected>
 #include <format>
 #include <limits>
+#include <optional>
 #include <ranges>
 #include <set>
 #include <span>
@@ -41,6 +43,36 @@ namespace {
 
 constexpr std::size_t kMaxFileBytes = 5UZ * 1024 * 1024;
 constexpr std::size_t kMaxLineChars = 500;
+
+// The files a search skipped for size: how many, the first few by name (in walk order).
+struct BigFiles {
+    static constexpr std::size_t kNamed = 5;
+    std::size_t count = 0;
+    std::vector<std::string> named;
+
+    void add(std::string path) {
+        if (named.size() < kNamed) {
+            named.push_back(std::move(path));
+        }
+        ++count;
+    }
+
+    [[nodiscard]] std::string note() const {
+        std::string names;
+        for (const auto& n : named) {
+            names += names.empty() ? "" : ", ";
+            names += n;
+        }
+        return std::format(
+            "{} files over {} MiB not searched: {}{} (search one with bash: `grep -n "
+            "<pattern> <file>`)",
+            count,
+            kMaxFileBytes >> 20U,
+            names,
+            count > named.size() ? ", …" : "");
+    }
+};
+
 // A single rg JSON line past this is not held: the rest of the search is cut with a note.
 constexpr std::size_t kMaxJsonLine = 32UZ * 1024 * 1024;
 
@@ -51,7 +83,8 @@ std::string clip(std::string_view line) {
     if (line.size() <= kMaxLineChars) {
         return std::string(line);
     }
-    return std::string(line.substr(0, kMaxLineChars)) + " …[line cut]";
+    // On a character boundary: half a UTF-8 sequence would make the result invalid text.
+    return std::string(utf8_prefix(line, kMaxLineChars)) + " …[line cut]";
 }
 
 std::string base64_decode(std::string_view in) {
@@ -133,7 +166,10 @@ void search_text(std::string_view text,
     const auto lines = split_lines(text);
     std::vector<std::size_t> hits;
     for (std::size_t i = 0; i < lines.size(); ++i) {
-        if (boost::regex_search(lines[i].begin(), lines[i].end(), re)) {
+        // A CRLF line ends before its CR: `foo;$` matches it, as rg --crlf does.
+        const auto line =
+            lines[i].ends_with('\r') ? lines[i].substr(0, lines[i].size() - 1) : lines[i];
+        if (boost::regex_search(line.begin(), line.end(), re)) {
             hits.push_back(i);
             if (hits.size() > budget) {
                 more = true;
@@ -161,6 +197,34 @@ bool mapped_lacks(const std::filesystem::path& abs, std::string_view literal) {
     }
     const auto at = mapped->find(literal, 0);
     return at && *at == MappedFile::npos;
+}
+
+// A pattern neither engine takes, said with the engine's reason and the next move.
+std::string bad_regex(std::string_view pattern, std::string_view reason) {
+    std::string_view hint;
+    if (pattern.find("(?=") != std::string_view::npos ||
+        pattern.find("(?!") != std::string_view::npos ||
+        pattern.find("(?<=") != std::string_view::npos ||
+        pattern.find("(?<!") != std::string_view::npos) {
+        hint = "; look-around needs PCRE2: run `rg -P` through bash, or match without it";
+    } else if (reason.find("group") != std::string_view::npos ||
+               reason.find("parenthesis") != std::string_view::npos) {
+        hint = "; to match a literal parenthesis, escape it: `\\(`, `\\)`";
+    }
+    return std::format("invalid regex `{}`: {}{}", pattern, reason, hint);
+}
+
+// rg's reason for a pattern it refused (its `error:` line), or nullopt for any other failure.
+std::optional<std::string> rg_regex_error(std::string_view err) {
+    if (err.find("regex parse error") == std::string_view::npos) {
+        return std::nullopt;
+    }
+    const auto at = err.find("\nerror: ");
+    if (at == std::string_view::npos) {
+        return std::string("rg could not parse it");
+    }
+    const auto line = err.substr(at + 8);
+    return std::string(line.substr(0, line.find('\n')));
 }
 
 std::string first_line(std::string text) {
@@ -354,18 +418,21 @@ std::expected<GrepFindings, std::string> grep_fallback(const GrepQuery& q) {
     if (auto globs = expand_braces(q.glob); !globs) {
         return std::unexpected(globs.error());
     }
-    const auto flags =
-        static_cast<boost::regex::flag_type>(boost::regex::perl | boost::regex::no_except |
-                                             (q.case_insensitive ? boost::regex::icase : 0));
-    const boost::regex re(q.pattern, flags);
-    if (re.status() != 0) {
-        return std::unexpected(std::format("invalid regex `{}`", q.pattern));
+    const auto flags = static_cast<boost::regex::flag_type>(
+        boost::regex::perl | (q.case_insensitive ? boost::regex::icase : 0));
+    boost::regex re;
+    try {
+        re.assign(q.pattern, flags);
+    } catch (const boost::regex_error& err) { // once per call, before any file is read
+        const std::string_view what = err.what();
+        const auto reason = what.substr(0, what.find(".  ")); // without the echoed pattern
+        return std::unexpected(bad_regex(q.pattern, reason));
     }
     GrepFindings out;
     out.context = q.context > 0;
     out.context_lines = q.context;
     std::size_t unreadable = 0;
-    std::size_t skipped_big = 0;
+    BigFiles big;
     bool too_complex = false;
     const GlobFilter filter(q.glob);
     const bool literal = !q.case_insensitive && is_literal(q.pattern);
@@ -374,7 +441,7 @@ std::expected<GrepFindings, std::string> grep_fallback(const GrepQuery& q) {
         std::error_code size_ec;
         const auto size = std::filesystem::file_size(abs, size_ec);
         if (!size_ec && size > kMaxFileBytes) {
-            ++skipped_big;
+            big.add(display_path(abs, q.cwd));
             return true;
         }
         if (literal && !size_ec && size > kMapAboveBytes && mapped_lacks(abs, q.pattern)) {
@@ -388,7 +455,7 @@ std::expected<GrepFindings, std::string> grep_fallback(const GrepQuery& q) {
             return true;
         }
         if (!*read) {
-            ++skipped_big; // grew past the cap after the stat: the read stopped there
+            big.add(display_path(abs, q.cwd)); // grew past the cap after the stat
             return true;
         }
         const auto& content = *read;
@@ -441,8 +508,8 @@ std::expected<GrepFindings, std::string> grep_fallback(const GrepQuery& q) {
     if (unreadable > 0) {
         out.notes.push_back(std::format("{} paths could not be read", unreadable));
     }
-    if (skipped_big > 0) {
-        out.notes.push_back(std::format("{} files over 5 MiB skipped", skipped_big));
+    if (big.count > 0) {
+        out.notes.push_back(big.note());
     }
     return out;
 }
@@ -492,9 +559,14 @@ std::string render_grep(GrepFindings findings, std::size_t max, std::string_view
     }
     std::string out;
     std::size_t shown = 0;
+    std::string first_quoted;
     for (const auto& f : findings.files) {
         if (shown >= max) {
             break;
+        }
+        const auto path = quoted_name(f.path);
+        if (first_quoted.empty() && path.starts_with('"')) {
+            first_quoted = path;
         }
         std::uint64_t prev = 0;
         std::uint64_t last_kept = 0;
@@ -511,7 +583,7 @@ std::string render_grep(GrepFindings findings, std::size_t max, std::string_view
                 out += "--\n";
             }
             out += std::format("{}{}{}{}{}\n",
-                               f.path,
+                               path,
                                as_match ? ':' : '-',
                                line.number,
                                as_match ? ':' : '-',
@@ -531,6 +603,9 @@ std::string render_grep(GrepFindings findings, std::size_t max, std::string_view
                            shown,
                            next_call.empty() ? "" : ": ",
                            next_call);
+    }
+    if (!first_quoted.empty() && total > 0) {
+        out += quoted_note(first_quoted) + "\n";
     }
     for (const auto& n : findings.notes) {
         out += std::format("[{}]\n", n);
@@ -558,22 +633,42 @@ bool tracks_dir_named(const search::Tracked* tracked, std::string_view name) {
            });
 }
 
-// The prunable directories right under the root that a walk leaves out: what rg's name exclusions
-// hid, said in the note the walk gives. One level only (top directories are listed, no file read).
-std::vector<std::string> pruned_at_top(const search::GrepQuery& q) {
-    return search::walk(search::WalkOptions{.root = q.root,
-                                            .skip = {q.scratch},
-                                            .gitignore = true,
-                                            .tracked = q.tracked,
-                                            .enter =
-                                                [](std::string_view rel) {
-                                                    return rel.find('/') == std::string_view::npos
-                                                               ? search::Enter::yes
-                                                               : search::Enter::no;
-                                                },
-                                            .keep = [](std::string_view) { return false; }},
-                        [](const search::WalkEntry&) { return true; })
-        .pruned;
+// What rg leaves out without a word, found by the walk the fallback runs (its rules, so both
+// engines say the same): the prunable directories it never enters and the files over its size cap.
+// Lists the directories and stats each kept file on the helpers; reads no file.
+struct LeftOut {
+    std::vector<std::string> pruned;
+    search::BigFiles big;
+};
+
+LeftOut left_out_by_rg(const search::GrepQuery& q,
+                       const boost::asio::any_io_executor& pool,
+                       const std::stop_token& stop) {
+    const search::GlobFilter filter(q.glob);
+    search::WalkOptions options{.root = q.root,
+                                .skip = {q.scratch},
+                                .gitignore = true,
+                                .tracked = q.tracked,
+                                .keep =
+                                    [&filter, &q](std::string_view rel) {
+                                        if (!filter.keep(rel)) {
+                                            return false;
+                                        }
+                                        std::error_code ec;
+                                        const auto size =
+                                            std::filesystem::file_size(q.root / rel, ec);
+                                        return !ec && size > search::kMaxFileBytes;
+                                    },
+                                .pool = pool,
+                                .stop = stop};
+    options.enter = search::PrefixGate(filter.narrowing().prefixes);
+    LeftOut out;
+    auto stats = search::walk(options, [&out, &q](const search::WalkEntry& e) {
+        out.big.add(search::display_path(e.path, q.cwd));
+        return true;
+    });
+    out.pruned = std::move(stats.pruned);
+    return out;
 }
 
 // Whether `root` (a glob's literal prefix) is one a walk from the search root would enter: false
@@ -598,6 +693,7 @@ grep_rg(const search::GrepQuery& q, const std::filesystem::path& rg, const Ctx& 
                                   "--no-config",
                                   "--hidden",
                                   "--no-require-git",
+                                  "--crlf",
                                   "--max-filesize",
                                   "5M"};
     std::vector<std::string_view> excluded; // directory names rg never enters below a root
@@ -619,9 +715,14 @@ grep_rg(const search::GrepQuery& q, const std::filesystem::path& rg, const Ctx& 
         argv.emplace_back("--glob");
         argv.emplace_back("!*.min.js");
     }
-    if (!q.scratch.empty()) {
-        const auto rel = q.scratch.lexically_relative(q.root).generic_string();
-        if (!rel.empty() && !rel.starts_with("..")) {
+    // lol's scratch and its state dir (a dotfiles repo at $HOME holds ~/.lol), as walk() skips
+    // them.
+    auto skipped = search::lol_state_dirs();
+    skipped.push_back(q.scratch);
+    for (const auto& dir : skipped) {
+        const auto rel =
+            dir.empty() ? std::string() : dir.lexically_relative(q.root).generic_string();
+        if (!rel.empty() && rel != "." && !rel.starts_with("..")) {
             argv.emplace_back("--glob");
             argv.push_back(std::format("!/{}/", rel));
         }
@@ -741,18 +842,27 @@ grep_rg(const search::GrepQuery& q, const std::filesystem::path& rg, const Ctx& 
             search::kMaxJsonLine / (1024UZ * 1024)));
     }
     if (!run->stopped && run->exit_code >= 2) {
+        if (auto reason = search::rg_regex_error(run->err)) {
+            co_return std::unexpected(search::bad_regex(q.pattern, *reason));
+        }
         if (findings.files.empty()) {
             co_return std::unexpected(std::format("rg failed: {}", search::first_line(run->err)));
         }
         findings.notes.push_back(
             std::format("rg reported errors: {}", search::first_line(run->err)));
     }
+    LeftOut left; // a file named outright is searched whatever its size
     if (!one_file) {
-        const auto top = co_await offload(ctx.services.blocking,
-                                          [&q](std::stop_token) { return pruned_at_top(q); });
-        if (const auto note = search::pruned_note(top); !note.empty()) {
-            findings.notes.push_back(note);
-        }
+        const auto& pool = ctx.services.blocking;
+        left = co_await offload(pool, [&q, &pool](const std::stop_token& stop) {
+            return left_out_by_rg(q, pool, stop);
+        });
+    }
+    if (const auto note = search::pruned_note(left.pruned); !note.empty()) {
+        findings.notes.push_back(note);
+    }
+    if (left.big.count > 0) {
+        findings.notes.push_back(left.big.note());
     }
     co_return findings;
 }
@@ -859,20 +969,27 @@ std::vector<search::Site> definition_sites(const symbols::Index& index,
     return sites;
 }
 
-// `\bname\b` for the last component of a symbol (`Foo::bar` → bar), its regex syntax escaped.
+// The last component of a symbol (`Foo::bar` → bar) as a whole word, its regex syntax escaped.
+// `\b` stands only beside a word character: `empty?`, `save!` and `$x` end or start on a
+// character `\b` cannot sit next to.
 std::string word_pattern(std::string_view name) {
     const auto at = name.find_last_of(":.");
     if (at != std::string_view::npos) {
         name.remove_prefix(at + 1);
     }
-    std::string out = "\\b";
+    const auto word = [](char c) {
+        return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '_';
+    };
+    std::string out = !name.empty() && word(name.front()) ? "\\b" : "";
     for (const char c : name) {
         if (std::string_view("\\^$.|?*+()[]{}").find(c) != std::string_view::npos) {
             out += '\\';
         }
         out += c;
     }
-    out += "\\b";
+    if (!name.empty() && word(name.back())) {
+        out += "\\b";
+    }
     return out;
 }
 
@@ -965,6 +1082,9 @@ asio::awaitable<ToolResult> run_grep(const Args& args, Ctx& ctx) {
         co_return fail("give one of pattern, def or refs, not several");
     }
     q.root = args.contains("path") ? ctx.resolve(args.at("path").as_string()) : ctx.cwd;
+    if (search::in_lol_state(q.root)) {
+        co_return fail(search::lol_state_refused(search::display_path(q.root, ctx.cwd)));
+    }
     q.cwd = ctx.cwd;
     q.scratch = ctx.scratch_dir;
     if (args.contains("glob")) {

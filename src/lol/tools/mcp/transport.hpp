@@ -52,6 +52,10 @@ public:
 
     // The protocol version initialize negotiated; HTTP sends it on every later request.
     virtual void use_protocol(std::string /*version*/) {}
+
+    // Whether a server on the first protocol version (kFirstProtocol) can be spoken to: over stdio
+    // its tools calls are the same; over HTTP it meant the older HTTP+SSE transport.
+    [[nodiscard]] virtual bool speaks_first_protocol() const { return true; }
 };
 
 } // namespace lol::tools::mcp

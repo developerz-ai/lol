@@ -1,5 +1,6 @@
 #pragma once
 
+#include <signal.h>
 #include <sys/types.h>
 
 #include <expected>
@@ -9,6 +10,29 @@
 
 // A leaf, like simd: any module may start a program with it, it uses none.
 namespace lol::proc {
+
+// Blocks every signal in this thread for a scope: a forked child must not run lol's handlers,
+// which would answer for lol (asio's write to a pipe the two share).
+class SignalsBlocked {
+public:
+    SignalsBlocked() noexcept {
+        sigset_t all;
+        ::sigfillset(&all);
+        (void)::pthread_sigmask(SIG_SETMASK, &all, &before_);
+    }
+
+    ~SignalsBlocked() { (void)::pthread_sigmask(SIG_SETMASK, &before_, nullptr); }
+
+    SignalsBlocked(const SignalsBlocked&) = delete;
+    SignalsBlocked& operator=(const SignalsBlocked&) = delete;
+    SignalsBlocked(SignalsBlocked&&) = delete;
+    SignalsBlocked& operator=(SignalsBlocked&&) = delete;
+
+    [[nodiscard]] const sigset_t& before() const noexcept { return before_; }
+
+private:
+    sigset_t before_{};
+};
 
 // Who is told of a program's process group, so that it ends with lol. `started` is called before
 // the program runs, `ended` before its leader is reaped: after that the id may be another group's.

@@ -1,11 +1,13 @@
-// bash (contracts § 3): no wall-clock kill. A command dies only after silence_ms without new
-// output; a foreground command still running at the window moves to the background; background
-// commands are checked for an instant failure, then report back through a reminder.
+// bash (contracts § 3): no wall-clock kill. A foreground command dies only after silence_ms without
+// new output and moves to the background when still running at the window; background commands
+// (no silence kill unless asked) are checked for an instant failure, then report back through a
+// reminder. `until` (decision 019) returns, or wakes the agent, at the first line that matches.
 
 #include "lol/guards/guards.hpp"
 #include "lol/tools/builtin.hpp"
 #include "lol/tools/heavy.hpp"
 #include "lol/tools/process.hpp"
+#include "lol/tools/regex_guard.hpp"
 #include "lol/tools/services.hpp"
 #include "lol/tools/state.hpp"
 #include "lol/tools/tasks.hpp"
@@ -15,10 +17,14 @@
 #include <boost/regex.hpp>
 
 #include <algorithm>
+#include <expected>
 #include <format>
+#include <functional>
 #include <initializer_list>
 #include <memory>
 #include <span>
+#include <string>
+#include <string_view>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -29,6 +35,9 @@ namespace asio = boost::asio;
 using std::chrono::milliseconds;
 
 namespace {
+
+// A shorter silence window kills a command before its shell has started.
+constexpr std::int64_t kMinSilenceMs = 100;
 
 using Words = std::vector<std::string>;
 
@@ -325,7 +334,7 @@ scan_diff_of(std::vector<std::string> argv,
         .env = std::move(env),
         .hooks = {.on_spawn = ctx.services.on_spawn, .on_exit = ctx.services.on_exit},
     };
-    guards::SecretScanner scanner;
+    guards::SecretScanner scanner(ctx.services.scrubber ? ctx.services.scrubber() : nullptr);
     auto diff = co_await stream_command(
         std::move(spec),
         [&scanner](std::string_view chunk) { // the stream ends before this frame does
@@ -425,6 +434,26 @@ asio::awaitable<std::string> tail_of(const std::shared_ptr<Job>& job) {
         asio::use_awaitable);
 }
 
+// `until` as a line matcher, or why the pattern cannot be one (a broken or runaway regex).
+std::expected<std::function<bool(std::string_view)>, std::string>
+until_matcher(std::string_view pattern) {
+    if (pattern.empty()) {
+        return std::unexpected(std::string("until is empty: give a regex for the ready line, as "
+                                           "until: \"Listening on\""));
+    }
+    if (auto safe = search::check_regex(pattern); !safe) {
+        return std::unexpected(std::format("until: {}", safe.error()));
+    }
+    try {
+        auto re = std::make_shared<const boost::regex>(pattern.begin(), pattern.end());
+        return [re](std::string_view line) {
+            return boost::regex_search(line.begin(), line.end(), *re);
+        };
+    } catch (const boost::regex_error& e) {
+        return std::unexpected(std::format("until is not a valid regex: {}", e.what()));
+    }
+}
+
 ToolResult finished(const Job& job, Ctx& ctx) {
     const auto& r = job.result();
     if (r.cwd && std::filesystem::is_directory(*r.cwd)) {
@@ -439,15 +468,36 @@ asio::awaitable<ToolResult> run_bash(const Args& args, Ctx& ctx) {
     if (command.find_first_not_of(" \t\n") == std::string::npos) {
         co_return fail("command is empty");
     }
+    std::function<bool(std::string_view)> until;
+    if (args.contains("until")) {
+        auto matcher = until_matcher(args.at("until").as_string());
+        if (!matcher) {
+            co_return fail(std::move(matcher.error()));
+        }
+        until = std::move(*matcher);
+    }
     auto& svc = ctx.services;
     const auto user_work = svc.user_work ? svc.user_work() : nullptr;
-    const auto verdict = guards::inspect_command(command,
-                                                 {.repo_root = ctx.repo_root,
-                                                  .cwd = ctx.cwd,
-                                                  .scratch = ctx.scratch_dir,
-                                                  .user_work = user_work.get()});
+    const bool background = args.contains("background") && args.at("background").as_bool();
+    // A readiness loop is allowed where it cannot block the agent: in the background, or behind
+    // `until`.
+    const guards::Where where{.repo_root = ctx.repo_root,
+                              .cwd = ctx.cwd,
+                              .scratch = ctx.scratch_dir,
+                              .user_work = user_work.get(),
+                              .background = background || static_cast<bool>(until)};
+    const auto verdict = guards::inspect_command(command, where);
     if (const auto* r = std::get_if<guards::Redirect>(&verdict)) {
         co_return fail(r->message);
+    }
+    // A loss of the user's files their own words asked for: a copy first, named in the result.
+    std::string kept;
+    if (const auto* a = std::get_if<guards::Allow>(&verdict); a != nullptr && !a->keep.empty()) {
+        auto copied = guards::keep_copies(*a, where);
+        if (!copied) {
+            co_return fail(std::move(copied.error()));
+        }
+        kept = std::move(*copied);
     }
     auto env = child_environment({.strip = svc.secret_env,
                                   .set = {std::format("LOL_SESSION_ID={}", ctx.session_id),
@@ -472,11 +522,11 @@ asio::awaitable<ToolResult> run_bash(const Args& args, Ctx& ctx) {
         lease = std::move(*got);
     }
 
-    const bool background = args.contains("background") && args.at("background").as_bool();
+    // A background command is a server or a watcher: quiet is fine unless the call says otherwise.
     const auto silence =
         args.contains("silence_ms")
-            ? milliseconds(std::max<std::int64_t>(args.at("silence_ms").as_int64(), 1))
-            : svc.bash.default_silence;
+            ? milliseconds(std::max<std::int64_t>(args.at("silence_ms").as_int64(), kMinSilenceMs))
+            : (background ? milliseconds(0) : svc.bash.default_silence);
     const auto id = background ? svc.tasks.next_id()
                                : (ctx.call_id.empty() ? svc.tasks.next_id() : ctx.call_id);
     JobSpec spec{
@@ -486,9 +536,12 @@ asio::awaitable<ToolResult> run_bash(const Args& args, Ctx& ctx) {
                            .nice = heavy ? 10 : 5,
                            .report_cwd = true,
                            .hooks = {.on_spawn = svc.on_spawn, .on_exit = svc.on_exit}},
-        .log = ctx.scratch_dir / "bash" / std::format("{}.log", safe_stem(id)),
+        .log = ctx.scratch_dir / "bash" /
+               safe_stem(ctx.session_id.empty() ? "run" : ctx.session_id) /
+               std::format("{}.log", safe_stem(id)),
         .log_always = background,
         .silence = silence,
+        .until = std::move(until),
         .grace = svc.bash.kill_grace,
         .pipe_drain = svc.bash.pipe_drain,
         .heavy = std::move(lease),
@@ -504,38 +557,72 @@ asio::awaitable<ToolResult> run_bash(const Args& args, Ctx& ctx) {
         description = name_of(command);
     }
 
+    const bool waits_for_line = args.contains("until");
+    const auto with_kept = [&kept](ToolResult r) {
+        if (!kept.empty()) {
+            r.content = kept + "\n" + r.content;
+        }
+        return r;
+    };
     ForegroundLease owner(*job);
     if (background) {
-        if (co_await (*job)->wait_for(svc.bash.fast_fail_window)) {
-            co_return finished(**job, ctx); // died at once: bad flag, port in use
+        // The fast-fail window only: a match in it is reported by the reminder below.
+        const auto start = co_await (*job)->wait_for(svc.bash.fast_fail_window);
+        if (start.settled) {
+            co_return with_kept(finished(**job, ctx)); // died at once: bad flag, port in use
         }
         if (auto adopted = svc.tasks.adopt(id, *job, description, ctx.agent.reminders); !adopted) {
             co_return fail(adopted.error());
         }
         owner.release();
+        if (waits_for_line) {
+            (*job)->on_matched([id, notify = ctx.agent.reminders](std::string_view line) {
+                notify->push(std::format("task {} matched: {}", id, line));
+            });
+        }
         const auto log = co_await log_note_of(*job);
-        co_return ok(std::format("task {} started (pgid {}); a reminder arrives when it exits\n"
-                                 "{}\nstop it: kill -TERM -{}",
-                                 id,
-                                 (*job)->pgid(),
-                                 log,
-                                 (*job)->pgid()));
+        co_return with_kept(
+            ok(std::format("task {} started (pgid {}); a reminder arrives {}when it exits\n"
+                           "{}\nstop it: kill -TERM -{}",
+                           id,
+                           (*job)->pgid(),
+                           waits_for_line ? "when a line matches `until`, and " : "",
+                           log,
+                           (*job)->pgid())));
     }
-    if (co_await (*job)->wait_for(svc.bash.foreground_window)) {
-        co_return finished(**job, ctx);
+    const auto waited = co_await (*job)->wait_for(svc.bash.foreground_window);
+    if (waited.settled) {
+        auto r = finished(**job, ctx);
+        if (waits_for_line && !waited.matched) {
+            r.content += "\n[until never matched]";
+        }
+        co_return with_kept(std::move(r));
     }
     const auto bg = svc.tasks.next_id();
-    if (auto adopted = svc.tasks.adopt(bg, *job, description, ctx.agent.reminders); !adopted) {
+    if (auto adopted =
+            svc.tasks.adopt(bg, *job, description, ctx.agent.reminders, TaskTable::Origin::moved);
+        !adopted) {
         co_return fail(adopted.error()); // the lease kills it: nothing runs unowned
     }
     owner.release();
     const auto tail = co_await tail_of(*job);
-    co_return ok(std::format("still running after {} s; moved to the background as {} (pgid {}), "
-                             "not killed. A reminder arrives when it exits.\noutput so far:\n{}",
-                             svc.bash.foreground_window.count() / 1000,
-                             bg,
-                             (*job)->pgid(),
-                             tail));
+    if (waited.matched) {
+        co_return with_kept(
+            ok(std::format("matched: {}\nstill running as {} (pgid {}); a reminder arrives "
+                           "when it exits. stop it: kill -TERM -{}\noutput so far:\n{}",
+                           *waited.matched,
+                           bg,
+                           (*job)->pgid(),
+                           (*job)->pgid(),
+                           tail)));
+    }
+    co_return with_kept(
+        ok(std::format("still running after {} s; moved to the background as {} (pgid {}), "
+                       "not killed. A reminder arrives when it exits.\noutput so far:\n{}",
+                       svc.bash.foreground_window.count() / 1000,
+                       bg,
+                       (*job)->pgid(),
+                       tail)));
 }
 
 } // namespace
@@ -549,13 +636,16 @@ Tool bash_tool() {
             "persists; stdin is /dev/null. No time limit: killed only after silence_ms without "
             "output, moved to the background after 10 min. background: for servers and "
             "watchers; returns a task id, and a reminder arrives when it ends, so never poll "
-            "with sleep. Long output keeps its tail and the path of the full log.",
+            "with sleep. until: a regex; the call returns at the first output line that "
+            "matches and the command keeps running (a server's ready line). Long output keeps "
+            "its tail and the path of the full log.",
         .schema = schema(R"json({
             "type": "object",
             "properties": {
                 "command": {"type": "string"},
-                "silence_ms": {"type": "integer", "description": "default 120000"},
+                "silence_ms": {"type": "integer", "description": "default 120000; background: none"},
                 "background": {"type": "boolean"},
+                "until": {"type": "string"},
                 "description": {"type": "string", "description": "a few words: what it does"}
             },
             "required": ["command"]

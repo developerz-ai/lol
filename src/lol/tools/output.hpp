@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <deque>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -26,6 +27,7 @@ public:
         std::size_t tail_lines = 2000;
         std::size_t novelty_window = 256; // a line is "new" if its hash is not among the last N
         bool always_spill = false;        // log from the first byte (background tasks)
+        bool fresh_log = false; // never append to a log that exists: take `<stem>.<n>.log` instead
     };
 
     explicit OutputCapture(std::filesystem::path spill_path);
@@ -36,11 +38,16 @@ public:
     OutputCapture& operator=(OutputCapture&&) noexcept;
     ~OutputCapture();
 
-    // Feeds raw bytes; true when at least one completed line was new (the silence detector's
-    // signal: a loop printing the same line forever is silence).
+    // Feeds raw bytes; true when at least one completed line was new, or the unfinished line grew
+    // (the silence detector's signal: a loop printing the same line forever, or a spinner, is
+    // silence; progress dots are not).
     bool feed(std::string_view raw);
     // Flushes the partial last line (call once the child's output ended).
     void finish();
+
+    // Called with each completed line as the model would see it (cleaned, before any cut).
+    void on_line(std::function<void(std::string_view)> fn) { on_line_ = std::move(fn); }
+
     // Opens the log now and writes every line held so far: a job moved to the background
     // announces its log path, which must then exist and hold the whole output.
     void start_spill();
@@ -88,6 +95,7 @@ private:
     std::vector<std::string> head_;
     std::deque<std::string> tail_;
     std::deque<std::uint64_t> recent_; // hashes of recent lines (novelty)
+    std::function<void(std::string_view)> on_line_;
     UniqueFd spill_;
     std::string spill_buf_; // written out by flush_spill() at the end of feed() and finish()
     std::string spill_error_;
@@ -97,9 +105,13 @@ private:
     std::uint64_t first_elided_line_ = 0; // 1-based line number where the gap starts
     std::uint64_t raw_bytes_ = 0;
     std::uint64_t line_count_ = 0;
+    // The unfinished line's longest length at the end of a feed: growing past it is progress
+    // (test dots), an overwrite that does not reach past it is not (a spinner).
+    std::size_t reach_ = 0;
+    std::size_t back_to_ = std::string::npos; // a backspace moved the cursor here; npos: at end
 
     // sanitizer state, carried across chunks
-    enum class Esc : std::uint8_t { none, esc, csi, osc, osc_esc };
+    enum class Esc : std::uint8_t { none, esc, csi, osc, osc_esc, charset };
     Esc esc_ = Esc::none;
     bool pending_cr_ = false;
     bool head_full_ = false;

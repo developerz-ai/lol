@@ -1,5 +1,6 @@
 #include "lol/tools/mcp/gateway.hpp"
 
+#include "lol/tools/fs.hpp"
 #include "lol/tools/mcp/client.hpp"
 #include "lol/tools/mcp/ids.hpp"
 #include "lol/tools/mcp/manager.hpp"
@@ -13,7 +14,9 @@
 #include <charconv>
 #include <cstdint>
 #include <expected>
+#include <filesystem>
 #include <format>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -44,6 +47,113 @@ constexpr int kCallWarn = 3;    // the same call a 3rd time in one turn: a warni
 constexpr int kCallRefuse = 5;  // a 5th: refused
 constexpr int kPageWarn = 20;   // pages of one handle in one turn past this: a warning
 constexpr int kPageRefuse = 40; // past this: refused
+
+// Picture types every vision model takes, and the file extension each is saved under.
+constexpr std::array<std::pair<std::string_view, std::string_view>, 4> kPictureTypes{{
+    {"image/png", ".png"},
+    {"image/jpeg", ".jpg"},
+    {"image/gif", ".gif"},
+    {"image/webp", ".webp"},
+}};
+
+// Strict base64 (RFC 4648, padded): the bytes, or nullopt for anything else.
+std::optional<std::string> decode_base64(std::string_view in) {
+    if (in.empty() || in.size() % 4 != 0) {
+        return std::nullopt;
+    }
+    const auto value = [](char c) -> int {
+        if (c >= 'A' && c <= 'Z') {
+            return c - 'A';
+        }
+        if (c >= 'a' && c <= 'z') {
+            return c - 'a' + 26;
+        }
+        if (c >= '0' && c <= '9') {
+            return c - '0' + 52;
+        }
+        return c == '+' ? 62 : (c == '/' ? 63 : -1);
+    };
+    const auto pad = in.ends_with("==") ? 2UZ : (in.ends_with('=') ? 1UZ : 0UZ);
+    std::string out;
+    out.reserve(in.size() / 4 * 3);
+    for (std::size_t i = 0; i < in.size(); i += 4) {
+        std::uint32_t bits = 0;
+        for (std::size_t k = 0; k < 4; ++k) {
+            const bool padding = i + 4 == in.size() && k >= 4 - pad;
+            const int v = padding ? (in[i + k] == '=' ? 0 : -1) : value(in[i + k]);
+            if (v < 0) {
+                return std::nullopt;
+            }
+            bits = (bits << 6U) | static_cast<std::uint32_t>(v);
+        }
+        out.push_back(static_cast<char>((bits >> 16U) & 0xFFU));
+        out.push_back(static_cast<char>((bits >> 8U) & 0xFFU));
+        out.push_back(static_cast<char>(bits & 0xFFU));
+    }
+    out.resize(out.size() - pad);
+    return out;
+}
+
+// Decides where each picture of a result goes: the first that is a known type, valid and within
+// `cap` is shown to the model; every other valid one is saved under the scratch dir and named, so
+// `read` can show it. Returns the notes for the result text.
+std::string place_pictures(ToolResult& r, std::vector<Image> more, std::size_t cap, Ctx& ctx) {
+    std::vector<Image> all;
+    if (r.image) {
+        all.push_back(std::move(*r.image));
+        r.image.reset();
+    }
+    std::ranges::move(more, std::back_inserter(all));
+    std::string notes;
+    std::size_t number = 0;
+    for (auto& image : all) {
+        ++number;
+        const auto type = std::string_view(image.media_type).substr(0, 64);
+        const auto known = std::ranges::find(
+            kPictureTypes, type, &std::pair<std::string_view, std::string_view>::first);
+        if (known == kPictureTypes.end()) {
+            notes += std::format("\n[image omitted: {} is not a type models take (png, jpeg, gif, "
+                                 "webp)]",
+                                 type);
+            continue;
+        }
+        auto bytes = decode_base64(image.base64);
+        if (!bytes) {
+            notes += std::format("\n[image omitted: {} data is not valid base64]", type);
+            continue;
+        }
+        const bool fits = bytes->size() <= cap;
+        if (!r.image && fits) {
+            r.image = std::move(image);
+            continue;
+        }
+        const auto why = fits ? std::format("is picture {} of this result", number)
+                              : std::format("over the {}-byte picture cap", cap);
+        const auto path = ctx.scratch_dir / "mcp" / "images" /
+                          std::format("{}-{}{}",
+                                      safe_stem(ctx.call_id.empty() ? "call" : ctx.call_id),
+                                      number,
+                                      known->second);
+        std::error_code ec;
+        std::filesystem::create_directories(path.parent_path(), ec);
+        if (auto w = ec ? std::expected<void, std::string>(std::unexpected(ec.message()))
+                        : write_private(path, *bytes);
+            !w) {
+            notes += std::format("\n[image {} ({} bytes) {}, and saving it failed: {}]",
+                                 type,
+                                 bytes->size(),
+                                 why,
+                                 w.error());
+            continue;
+        }
+        notes += std::format("\n[image {} ({} bytes) {}, saved to {}; read it to see it]",
+                             type,
+                             bytes->size(),
+                             why,
+                             path.string());
+    }
+    return notes;
+}
 
 // `call` runs what the server's tool does: only tools marked readOnlyHint in the read-only tier.
 constexpr std::array kActions{
@@ -357,31 +467,17 @@ asio::awaitable<ToolResult> run_call(std::shared_ptr<Gateway> g, Args args, Ctx&
     if (!raw) {
         co_return fail(std::format("{} {}", label, raw.error()));
     }
-    auto r = convert_result(*raw);
+    std::vector<Image> more;
+    auto r = convert_result(*raw, &more);
     const auto cap = g->manager.result_cap();
-    std::string notes;
+    std::string notes = place_pictures(r, std::move(more), g->manager.image_cap(), ctx);
     if (seen >= kCallWarn) {
         notes += std::format("\nnote: this exact call ran {} times this turn; the {}th is refused",
                              seen,
                              kCallRefuse);
     }
-    // One cap for the whole result: an image that does not fit beside the text is dropped, since it
-    // cannot be cut or paged, and the result says so.
+    // The text has its own cap; a picture has its own (place_pictures).
     const auto size_now = [&] { return label.size() + 1 + r.content.size() + notes.size(); };
-    const auto omit_image = [&] {
-        if (r.image && size_now() + r.image->base64.size() > cap) {
-            notes += std::format("\n[image omitted: {} ({} bytes base64): text and image together "
-                                 "are over the {}-byte cap]",
-                                 std::string_view(r.image->media_type).substr(0, 64),
-                                 r.image->base64.size(),
-                                 cap);
-            r.image.reset();
-        }
-    };
-    // A text too long by itself is kept under a handle below, and an image may fit its preview.
-    if (size_now() <= cap) {
-        omit_image();
-    }
     if (size_now() > cap) {
         const auto size = r.content.size();
         const auto full = outline(r.content);
@@ -410,7 +506,6 @@ asio::awaitable<ToolResult> run_call(std::shared_ptr<Gateway> g, Args args, Ctx&
                                           : "; this already ran: do not call it again to "
                                             "see the rest");
     }
-    omit_image();
     r.content = std::format("{}\n{}{}", label, r.content, notes);
     co_return r;
 }

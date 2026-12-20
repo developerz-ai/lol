@@ -1,6 +1,7 @@
 #include "lol/tools/output.hpp"
 
 #include "lol/simd/simd.hpp"
+#include "lol/simd/utf8.hpp"
 #include "lol/tools/state.hpp"
 
 #include <fcntl.h>
@@ -22,10 +23,11 @@ constexpr std::size_t kSniffBytes = 8UZ * 1024;      // git's buffer_is_binary w
 constexpr std::size_t kMaxLineInRam = 4UZ * 1024;    // longer lines are cut in RAM, whole on disk
 constexpr std::size_t kMaxPartialLine = 64UZ * 1024; // a newline-free stream is broken here
 constexpr std::size_t kSpillBuffer = 64UZ * 1024;    // pending log bytes before a write(2)
+constexpr int kMaxLogSuffix = 1000;                  // fresh_log: `<stem>.2.log` … then an error
 
 std::string cut_line(std::string line) {
     if (line.size() > kMaxLineInRam) {
-        line.resize(kMaxLineInRam);
+        line.resize(simd::utf8_floor(line, kMaxLineInRam)); // never half a character
         line += " …[line cut]";
     }
     return line;
@@ -68,6 +70,10 @@ bool OutputCapture::feed(std::string_view raw) {
     raw_bytes_ += raw.size();
     sanitize(raw);
     flush_spill(); // the log is read live (`read` on a running task), not only after finish()
+    if (!pending_cr_ && line_.size() > reach_) {
+        reach_ = line_.size();
+        saw_novel_ = true;
+    }
     return saw_novel_;
 }
 
@@ -95,7 +101,7 @@ void OutputCapture::start_spill() {
 void OutputCapture::sanitize(std::string_view raw) {
     std::size_t i = 0;
     while (i < raw.size()) {
-        if (esc_ == Esc::none && !pending_cr_) {
+        if (esc_ == Esc::none && !pending_cr_ && back_to_ == std::string::npos) {
             // Printable ASCII up to the next control, escape or non-ASCII byte: appended in bulk
             // (16 § SIMD), still broken at kMaxPartialLine.
             const auto stop = simd::find_non_text(raw.substr(i));
@@ -117,7 +123,19 @@ void OutputCapture::sanitize(std::string_view raw) {
         const auto c = static_cast<unsigned char>(ch);
         switch (esc_) {
         case Esc::esc:
-            esc_ = c == '[' ? Esc::csi : (c == ']' ? Esc::osc : Esc::none);
+            // `ESC ( B` and its kin pick a character set: the byte after them is not text
+            if (c == '[') {
+                esc_ = Esc::csi;
+            } else if (c == ']') {
+                esc_ = Esc::osc;
+            } else if (c == '(' || c == ')' || c == '*' || c == '+') {
+                esc_ = Esc::charset;
+            } else {
+                esc_ = Esc::none;
+            }
+            continue;
+        case Esc::charset:
+            esc_ = Esc::none;
             continue;
         case Esc::csi:
             if (c >= 0x40 && c <= 0x7e) {
@@ -155,12 +173,29 @@ void OutputCapture::sanitize(std::string_view raw) {
             pending_cr_ = true;
             continue;
         }
+        if (c == '\b') {
+            // The cursor steps back one character; what is written next replaces the rest.
+            auto at = std::min(back_to_, line_.size());
+            if (at > 0) {
+                --at;
+                while (at > 0 && (static_cast<unsigned char>(line_[at]) & 0xC0U) == 0x80U) {
+                    --at; // a continuation byte: the character starts before it
+                }
+            }
+            back_to_ = at;
+            continue;
+        }
         if (c < 0x20 && c != '\t') {
             continue;
         }
         if (pending_cr_) {
             line_.clear(); // a redraw: only the final segment of the line survives
             pending_cr_ = false;
+            back_to_ = std::string::npos;
+        }
+        if (back_to_ != std::string::npos) {
+            line_.resize(back_to_);
+            back_to_ = std::string::npos;
         }
         line_.push_back(ch);
         if (line_.size() >= kMaxPartialLine) {
@@ -193,21 +228,31 @@ void OutputCapture::spill_partial() {
         partial_ = true;
     }
     line_.clear();
+    reach_ = 0;
+    back_to_ = std::string::npos;
 }
 
 void OutputCapture::end_line() {
     ++line_count_;
+    reach_ = 0;
+    back_to_ = std::string::npos;
     if (partial_) {
         write_spill(line_);
         write_spill("\n");
         line_.clear();
         partial_ = false;
         auto head = std::exchange(partial_head_, {});
+        if (on_line_) {
+            on_line_(head);
+        }
         if (novel(head)) {
             saw_novel_ = true;
         }
         push_line(std::move(head), false);
         return;
+    }
+    if (on_line_) {
+        on_line_(line_);
     }
     if (novel(line_)) {
         saw_novel_ = true;
@@ -262,9 +307,22 @@ void OutputCapture::overflow_to_disk() {
     }
     // O_CLOEXEC: children never inherit the log fd. O_NOFOLLOW | O_NONBLOCK and a regular-file
     // check: a symlink or a FIFO planted at the path is reported, never followed or waited on.
-    spill_ = UniqueFd(::open(spill_path_.c_str(),
-                             O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK,
-                             0600));
+    constexpr int kFlags = O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;
+    if (limits_.fresh_log) {
+        // Two runs never share a log: an id used again (a resumed session) gets the next number.
+        const auto first = spill_path_;
+        for (int n = 2; n <= kMaxLogSuffix; ++n) {
+            spill_ = UniqueFd(::open(spill_path_.c_str(), kFlags | O_EXCL, 0600));
+            if (spill_ || errno != EEXIST) {
+                break;
+            }
+            spill_path_ =
+                first.parent_path() /
+                std::format("{}.{}{}", first.stem().string(), n, first.extension().string());
+        }
+    } else {
+        spill_ = UniqueFd(::open(spill_path_.c_str(), kFlags, 0600));
+    }
     if (!spill_) {
         spill_error_ =
             std::format("{}: {}", spill_path_.string(), std::generic_category().message(errno));

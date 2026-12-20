@@ -68,6 +68,32 @@ bool interesting(std::string_view line) {
                                [&l](std::string_view w) { return l.find(w) != std::string::npos; });
 }
 
+// Names a place in a file: `src/a.cpp:12`, `(tests/b.py:40)`.
+bool names_place(std::string_view line) {
+    for (auto c = line.find(':'); c != std::string_view::npos; c = line.find(':', c + 1)) {
+        if (c + 1 == line.size() || std::isdigit(static_cast<unsigned char>(line[c + 1])) == 0) {
+            continue;
+        }
+        const auto start = line.find_last_of(" \t(\"'", c);
+        const auto path = line.substr(start == std::string_view::npos ? 0 : start + 1,
+                                      c - (start == std::string_view::npos ? 0 : start + 1));
+        const auto dot = path.rfind('.');
+        if (dot != std::string_view::npos && dot > 0 && dot + 1 < path.size()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// How surely an error line is the error: GitHub's annotation, then a compiler's or test
+// runner's file:line, then any line with an error word.
+int rank(std::string_view line) {
+    if (line.contains("##[error]")) {
+        return 2;
+    }
+    return names_place(line) ? 1 : 0;
+}
+
 std::string safe_name(std::string_view s) {
     std::string out;
     for (const char c : s) {
@@ -163,28 +189,47 @@ std::string digest_log(std::string_view log, std::size_t context, std::size_t ta
     }
     // Windows that reach into the tail are printed there, once, not twice.
     const auto from = lines.size() > tail ? lines.size() - tail : 0;
-    std::vector<bool> keep(lines.size(), false);
     bool matched = false;
+    std::vector<std::size_t> hits; // error lines above the tail
     for (std::size_t i = 0; i < lines.size(); ++i) {
         if (interesting(lines[i])) {
             matched = true;
-            const auto lo = i > context ? i - context : 0;
-            const auto hi = std::min(lines.size() - 1, i + context);
-            for (auto k = lo; k <= hi; ++k) {
-                keep[k] = true;
+            if (i < from) {
+                hits.push_back(i);
             }
         }
     }
+    // More than fit: GitHub's ##[error] lines first, then lines that name a file:line, then the
+    // rest; within each, the last first (a build ends on its real error, noise comes before).
+    std::ranges::stable_sort(hits, [&lines](std::size_t a, std::size_t b) {
+        const auto ra = rank(lines[a]);
+        const auto rb = rank(lines[b]);
+        return ra != rb ? ra > rb : a > b;
+    });
+    std::vector<bool> keep(from, false);
+    std::size_t kept = 0;
+    std::size_t dropped = 0;
+    for (const auto i : hits) {
+        const auto lo = i > context ? i - context : 0;
+        const auto hi = std::min(from - 1, i + context);
+        std::size_t fresh = 0;
+        for (auto k = lo; k <= hi; ++k) {
+            fresh += keep[k] ? 0 : 1;
+        }
+        if (kept + fresh > kMaxErrorLines) {
+            ++dropped;
+            continue;
+        }
+        for (auto k = lo; k <= hi; ++k) {
+            keep[k] = true;
+        }
+        kept += fresh;
+    }
     std::string out = "error lines:\n";
-    std::size_t shown = 0;
     bool any = false;
     for (std::size_t i = 0; i < from; ++i) {
         if (!keep[i]) {
             continue;
-        }
-        if (shown == kMaxErrorLines) {
-            out += "… more error lines in the full log\n";
-            break;
         }
         if (any && !keep[i - 1]) {
             out += "…\n";
@@ -192,7 +237,9 @@ std::string digest_log(std::string_view log, std::size_t context, std::size_t ta
         out += lines[i];
         out += '\n';
         any = true;
-        ++shown;
+    }
+    if (dropped > 0) {
+        out += std::format("… {} more error lines not shown: the full log has them\n", dropped);
     }
     if (!matched) {
         out += "(none matched error|failed|panic|assert|✗)\n";

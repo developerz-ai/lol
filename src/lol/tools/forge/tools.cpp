@@ -199,8 +199,8 @@ Tool pr_write_tool() {
     return Tool{
         .name = "pr_write",
         .description =
-            "Change a GitHub PR, instead of gh in bash (bash refuses gh writes): create it, "
-            "reply to and resolve review threads, or merge it once its fresh status is green.",
+            "Change a GitHub PR, instead of gh in bash: create it, reply to and resolve review "
+            "threads, or merge it once its fresh status is green.",
         .schema = schema(kPrWriteSchema),
         .run = run_pr_write,
     };

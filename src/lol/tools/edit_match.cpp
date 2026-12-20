@@ -5,8 +5,10 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <charconv>
 #include <format>
 #include <map>
+#include <system_error>
 #include <unordered_map>
 #include <utility>
 
@@ -323,6 +325,95 @@ std::optional<std::string> xml_unescape(std::string_view s) {
     return out;
 }
 
+std::string
+keep_typography(std::string_view matched, std::string_view old, std::string_view replacement) {
+    const auto fm = fold(matched);
+    const auto fo = fold(old);
+    const auto fn = fold(replacement);
+    if (fm.text != fo.text) {
+        return std::string(replacement); // not a typographic match: nothing to keep
+    }
+    const std::string_view o = fo.text;
+    const std::string_view n = fn.text;
+    std::size_t p = 0;
+    while (p < o.size() && p < n.size() && o[p] == n[p]) {
+        ++p;
+    }
+    std::size_t s = 0;
+    while (s < o.size() - p && s < n.size() - p && o[o.size() - 1 - s] == n[n.size() - 1 - s]) {
+        ++s;
+    }
+    std::string out(matched.substr(0, fm.origin[p]));
+    out += replacement.substr(fn.origin[p], fn.origin[n.size() - s] - fn.origin[p]);
+    out += matched.substr(fm.origin[o.size() - s]);
+    return out;
+}
+
+std::optional<Reindented>
+reindent(std::string_view matched, std::string_view old, std::string_view replacement) {
+    const auto lead = [](std::string_view line) {
+        return line.substr(0, line.find_first_not_of(" \t"));
+    };
+    const auto blank = [](std::string_view line) { return trim(line).empty(); };
+    const auto file_lines = split_lines(matched);
+    const auto old_lines = split_lines(old);
+    // The one run every non-blank line differs by: added (the file = run + old) or removed.
+    std::optional<std::string_view> added;
+    std::optional<std::string_view> removed;
+    bool first = true;
+    for (std::size_t i = 0; i < file_lines.size() && i < old_lines.size(); ++i) {
+        const auto f = matched.substr(file_lines[i].begin, file_lines[i].end - file_lines[i].begin);
+        const auto o = old.substr(old_lines[i].begin, old_lines[i].end - old_lines[i].begin);
+        if (blank(f) || blank(o)) {
+            continue;
+        }
+        const auto lf = lead(f);
+        const auto lo = lead(o);
+        const auto add =
+            lf.ends_with(lo) ? std::optional(lf.substr(0, lf.size() - lo.size())) : std::nullopt;
+        const auto remove =
+            lo.ends_with(lf) ? std::optional(lo.substr(0, lo.size() - lf.size())) : std::nullopt;
+        if (first) {
+            added = add;
+            removed = remove;
+            first = false;
+        } else {
+            if (added != add) {
+                added.reset();
+            }
+            if (removed != remove) {
+                removed.reset();
+            }
+        }
+        if (!added && !removed) {
+            return std::nullopt;
+        }
+    }
+    Reindented out;
+    if (added && !added->empty()) {
+        out.shift = std::string(*added);
+    } else if (removed && !removed->empty()) {
+        out.unshift = std::string(*removed);
+    } else {
+        out.text = std::string(replacement);
+        return out;
+    }
+    for (const auto& l : split_lines(replacement)) {
+        auto line = replacement.substr(l.begin, l.next - l.begin);
+        if (!blank(replacement.substr(l.begin, l.end - l.begin))) {
+            if (!out.shift.empty()) {
+                out.text += out.shift;
+            } else if (line.starts_with(out.unshift)) {
+                line.remove_prefix(out.unshift.size());
+            } else {
+                return std::nullopt; // a line of `new` less indented than the run to remove
+            }
+        }
+        out.text += line;
+    }
+    return out;
+}
+
 std::size_t line_of(std::string_view text, std::size_t offset) {
     offset = std::min(offset, text.size());
     return static_cast<std::size_t>(
@@ -338,8 +429,10 @@ std::size_t count_lines(std::string_view s) noexcept {
 }
 
 std::string miss_hint(std::string_view text, std::string_view old, std::string_view new_text) {
-    if (!new_text.empty()) {
-        if (const auto hit = find(text, new_text)) {
+    // `new` in the file proves the edit landed only when it is no part of `old` (a deletion's
+    // `new` is in the file whether or not it was applied) and it is there once.
+    if (!new_text.empty() && old.find(new_text) == std::string_view::npos) {
+        if (const auto hit = find(text, new_text); hit && hit->spans.size() == 1) {
             return std::format("already applied: `new` is in the file at line {} and `old` is "
                                "not; nothing to do",
                                line_of(text, hit->spans.front().begin));
@@ -572,7 +665,12 @@ std::size_t omission_placeholder(std::string_view content) {
             }
         }
         const auto body = lower(trim(line));
-        const bool ellipsis = body.contains("...") || body.contains("\xE2\x80\xA6");
+        // A placeholder opens or closes on its ellipsis (`// ... rest of code`); prose with one in
+        // the middle (a JSDoc "the rest of the options... are kept") is a real comment.
+        const auto dots = [&](std::string_view e) {
+            return body.starts_with(e) || body.ends_with(e);
+        };
+        const bool ellipsis = dots("...") || dots("\xE2\x80\xA6");
         const bool phrase =
             std::ranges::any_of(kPhrases, [&](std::string_view p) { return body.contains(p); });
         const bool bare = body == "unchanged" || body == "(unchanged)" || body == "omitted";
@@ -584,29 +682,38 @@ std::size_t omission_placeholder(std::string_view content) {
 }
 
 std::size_t pasted_read_prefix(std::string_view content) {
-    auto numbered = [](std::string_view line) {
+    // The `N: ` number of a line, or nullopt.
+    auto number = [](std::string_view line) -> std::optional<std::uint64_t> {
         while (!line.empty() && is_space(line.front())) {
             line.remove_prefix(1);
         }
-        std::size_t digits = 0;
-        while (digits < line.size() &&
-               std::isdigit(static_cast<unsigned char>(line[digits])) != 0) {
-            ++digits;
+        std::uint64_t v = 0;
+        const auto [end, ec] = std::from_chars(line.data(), line.data() + line.size(), v);
+        if (ec != std::errc() ||
+            !std::string_view(end, line.data() + line.size()).starts_with(": ")) {
+            return std::nullopt;
         }
-        return digits > 0 && line.substr(digits).starts_with(": ");
+        return v;
     };
+    // Read output counts up by one; a YAML map of status codes (`200: OK`, `404: …`) does not.
     std::size_t n = 0;
     std::size_t run = 0;
     std::size_t start = 0;
+    std::uint64_t last = 0;
     for (const auto& l : split_lines(content)) {
         ++n;
-        if (numbered(content.substr(l.begin, l.end - l.begin))) {
-            start = run == 0 ? n : start;
-            if (++run >= 3) {
-                return start;
-            }
+        const auto v = number(content.substr(l.begin, l.end - l.begin));
+        if (v && run > 0 && *v == last + 1) {
+            ++run;
+        } else if (v) {
+            run = 1;
+            start = n;
         } else {
             run = 0;
+        }
+        last = v.value_or(0);
+        if (run >= 3) {
+            return start;
         }
     }
     return 0;

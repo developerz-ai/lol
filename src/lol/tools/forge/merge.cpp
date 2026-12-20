@@ -2,7 +2,10 @@
 // that green head (--match-head-commit), so neither a push nor a regressed check or thread between
 // the check and the merge can land. Green is CI green and every thread resolved: no review is
 // waited for (decision 007). When GitHub still refuses for a branch rule that is no check and no
-// thread (a required review nobody can give), the merge is retried as an admin, and only by one.
+// thread (a required review nobody can give), the merge is retried as an admin, and only by one;
+// never on a base with a merge queue, which it would jump. What GitHub says after a failed call
+// decides: merged at the green head is merged. The head branch is deleted on GitHub in a call of
+// its own, so the user's checkout never moves.
 // A head the base branch has moved past is updated, not merged: its checks never ran on top of
 // the new commits.
 
@@ -14,6 +17,7 @@
 #include <expected>
 #include <filesystem>
 #include <format>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -23,6 +27,7 @@
 namespace lol::tools::forge {
 
 namespace asio = boost::asio;
+namespace json = boost::json;
 
 namespace {
 
@@ -82,6 +87,38 @@ asio::awaitable<std::expected<void, std::string>> is_admin(GhRunner& gh,
     co_return std::expected<void, std::string>{};
 }
 
+// The PR as GitHub has it now: state, head, merge commit, url.
+asio::awaitable<std::expected<json::value, std::string>>
+read_back(GhRunner& gh, std::int64_t pr, const std::filesystem::path& cwd) {
+    // Named argv: GCC 14 ICEs on a braced list with temporaries inside co_await.
+    std::vector<std::string> argv{
+        "pr", "view", std::to_string(pr), "--json", "state,headRefOid,mergeCommit,url"};
+    co_return co_await run_json(gh, std::move(argv), cwd);
+}
+
+// The merged PR's head branch, deleted on GitHub alone: the user's checkout and local branches
+// are not touched. Says what became of it.
+asio::awaitable<std::string>
+delete_head(GhRunner& gh, const PrFacts& f, const std::filesystem::path& cwd) {
+    if (f.head_ref.empty() || f.head_ref == f.base_ref) {
+        co_return "branch kept: GitHub named no head branch to delete";
+    }
+    if (f.cross_repo) {
+        co_return std::format("branch kept: {} lives in a fork", f.head_ref);
+    }
+    std::vector<std::string> argv{
+        "api",
+        "-X",
+        "DELETE",
+        std::format("repos/{{owner}}/{{repo}}/git/refs/heads/{}", url_segment(f.head_ref))};
+    auto gone = co_await run_text(gh, std::move(argv), cwd);
+    // GitHub's own auto-delete may have been first.
+    if (gone || gone.error().contains("Reference does not exist")) {
+        co_return "branch deleted";
+    }
+    co_return std::format("branch kept: {}", first_line(gone.error()));
+}
+
 } // namespace
 
 asio::awaitable<ToolResult> pr_merge_action(const Args& args, Ctx& ctx) {
@@ -127,20 +164,35 @@ asio::awaitable<ToolResult> pr_merge_action(const Args& args, Ctx& ctx) {
                                        why));
         }
     }
+    // A merge queue picks the method and builds on the tip itself: gh refuses a method there, and
+    // an admin merge would jump the queue.
+    const bool queue = s->facts.merge_queue;
     std::string method = opt_str(args, "method");
     if (method.empty()) {
         method = "squash";
     }
-    std::vector<std::string> argv{"pr",
-                                  "merge",
-                                  std::to_string(*pr),
-                                  "--" + method,
-                                  "--delete-branch",
-                                  "--match-head-commit",
-                                  sha};
+    const auto via = queue ? std::string("the merge queue") : method;
+    // Never --delete-branch: gh would then also delete the local branch and switch the user's
+    // checkout; the remote branch goes in a call of its own once GitHub says merged.
+    std::vector<std::string> argv{"pr", "merge", std::to_string(*pr)};
+    if (!queue) {
+        argv.push_back("--" + method);
+    }
+    argv.insert(argv.end(), {"--match-head-commit", sha});
     auto merged = co_await run_text(*gh, argv, ctx.cwd);
     std::string admin; // the rule merged past, when it took an admin
+    std::optional<json::value> view;
+    std::string after; // what gh said about a merge GitHub did make
     if (!merged) {
+        // Ask what is true now: a merge that went through, then failed a step of gh's own, is a
+        // merge.
+        if (auto now = co_await read_back(*gh, *pr, ctx.cwd);
+            now && str_at(*now, {"state"}) == "MERGED" && str_at(*now, {"headRefOid"}) == sha) {
+            view = std::move(*now);
+            after = first_line(merged.error());
+        }
+    }
+    if (!merged && !view) {
         // Read fresh: only a head still green (every check passed, nothing pending, no open thread,
         // no change requested) and still the same may go past a rule, never anything else.
         auto now_status = co_await fetch_status(*gh, *pr, ctx.cwd);
@@ -150,7 +202,7 @@ asio::awaitable<ToolResult> pr_merge_action(const Args& args, Ctx& ctx) {
         }
         const auto now = (co_await settle_status(*gh, *now_status, ctx.cwd)).text;
         const auto& d = now_status->decision;
-        if (d.verdict != Verdict::green || now_status->facts.head_sha != sha ||
+        if (queue || d.verdict != Verdict::green || now_status->facts.head_sha != sha ||
             now_status->facts.state != "OPEN") {
             co_return fail(std::format("not merged: {}\n{}", merged.error(), now));
         }
@@ -173,19 +225,20 @@ asio::awaitable<ToolResult> pr_merge_action(const Args& args, Ctx& ctx) {
         admin = rule;
     }
     const auto waived = admin.empty() ? std::string() : std::format(" (admin: {})", admin);
-    // Named argv: GCC 14 ICEs on a braced list with temporaries inside co_await.
-    std::vector<std::string> view_argv{
-        "pr", "view", std::to_string(*pr), "--json", "state,mergeCommit,url"};
-    auto view = co_await run_json(*gh, std::move(view_argv), ctx.cwd);
     if (!view) {
-        co_return ok(std::format("gh accepted the merge{} of PR #{} at head {} via {}, but its "
-                                 "state could not be read back ({}): check with pr {{pr: {}}}",
-                                 waived,
-                                 *pr,
-                                 sha,
-                                 method,
-                                 view.error(),
-                                 *pr));
+        auto read = co_await read_back(*gh, *pr, ctx.cwd);
+        if (!read) {
+            co_return ok(std::format("gh accepted the merge{} of PR #{} at head {} via {}, but "
+                                     "its state could not be read back ({}): check with pr {{pr: "
+                                     "{}}}",
+                                     waived,
+                                     *pr,
+                                     sha,
+                                     via,
+                                     read.error(),
+                                     *pr));
+        }
+        view = std::move(*read);
     }
     const auto merge_sha = str_at(*view, {"mergeCommit", "oid"});
     const auto state = str_at(*view, {"state"});
@@ -197,16 +250,20 @@ asio::awaitable<ToolResult> pr_merge_action(const Args& args, Ctx& ctx) {
                                  waived,
                                  state.empty() ? "unknown" : state,
                                  sha,
-                                 method,
+                                 via,
                                  str_at(*view, {"url"})));
     }
-    co_return ok(std::format("PR #{} merged{}: merge sha {} (head {} via {}); branch deleted\n{}",
-                             *pr,
-                             waived,
-                             merge_sha.empty() ? "pending" : merge_sha,
-                             sha,
-                             method,
-                             str_at(*view, {"url"})));
+    const auto branch = co_await delete_head(*gh, s->facts, ctx.cwd);
+    co_return ok(std::format(
+        "PR #{} merged{}: merge sha {} (head {} via {}); {}\n{}{}",
+        *pr,
+        waived,
+        merge_sha.empty() ? "pending" : merge_sha,
+        sha,
+        via,
+        branch,
+        str_at(*view, {"url"}),
+        after.empty() ? std::string() : std::format("\ngh failed after the merge: {}", after)));
 }
 
 } // namespace lol::tools::forge

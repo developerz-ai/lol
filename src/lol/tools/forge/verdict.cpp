@@ -9,7 +9,9 @@
 #include <charconv>
 #include <format>
 #include <iterator>
+#include <map>
 #include <set>
+#include <tuple>
 #include <utility>
 
 namespace lol::tools::forge {
@@ -36,6 +38,8 @@ std::string_view to_string(Verdict v) noexcept {
         return "stalled";
     case Verdict::billing:
         return "blocked: billing";
+    case Verdict::no_ci:
+        return "no_ci";
     }
     return "pending";
 }
@@ -338,7 +342,45 @@ Check check_from_json(const json::value& node) {
     }
     c.job_id = int_at(node, {"databaseId"});
     c.run_id = int_at(node, {"checkSuite", "workflowRun", "databaseId"});
+    c.workflow = str_at(node, {"checkSuite", "workflowRun", "workflow", "name"});
+    c.event = str_at(node, {"checkSuite", "workflowRun", "event"});
     return c;
+}
+
+void drop_superseded(std::vector<Check>& checks) {
+    // Newer: started later, else the higher id (GitHub's ids only grow).
+    const auto newer = [](const Check& a, const Check& b) {
+        if (a.started && b.started && *a.started != *b.started) {
+            return *a.started > *b.started;
+        }
+        return a.job_id > b.job_id;
+    };
+    using Key = std::tuple<std::string_view, std::string_view, std::string_view, std::string_view>;
+    std::map<Key, std::size_t> newest;
+    for (std::size_t i = 0; i < checks.size(); ++i) {
+        const auto& c = checks[i];
+        const auto [it, fresh] = newest.try_emplace(Key{c.name, c.workflow, c.event, c.app}, i);
+        if (!fresh && newer(c, checks[it->second])) {
+            it->second = i;
+        }
+    }
+    if (newest.size() == checks.size()) {
+        return;
+    }
+    std::vector<bool> keep(checks.size(), false);
+    for (const auto& [key, i] : newest) {
+        keep[i] = true;
+    }
+    std::size_t out = 0;
+    for (std::size_t i = 0; i < checks.size(); ++i) {
+        if (keep[i]) {
+            if (out != i) {
+                checks[out] = std::move(checks[i]);
+            }
+            ++out;
+        }
+    }
+    checks.resize(out);
 }
 
 std::optional<TimePoint> parse_time(std::string_view iso) {
@@ -384,7 +426,8 @@ Decision decide(const PrFacts& f, TimePoint now) {
     }
     if (f.mergeable == "CONFLICTING" || f.merge_state == "DIRTY") {
         return {.verdict = Verdict::unmergeable,
-                .reason = "merge conflicts with the base branch: rebase and resolve"};
+                .reason = "merge conflicts with the base branch: merge the base branch in and "
+                          "resolve them"};
     }
     std::vector<const Check*> failed;
     std::vector<const Check*> running;
@@ -410,7 +453,9 @@ Decision decide(const PrFacts& f, TimePoint now) {
                                           join_names(failed))};
         }
         return {.verdict = Verdict::failing,
-                .reason = std::format("{} failed: {}", failed.size(), join_names(failed))};
+                .reason = std::format("{} failed: {}. Why: pr {{action: \"logs\"}}",
+                                      failed.size(),
+                                      join_names(failed))};
     }
     // The stall clocks start when lol first saw this head, not when it was committed: an old
     // commit pushed (or a PR opened on it) just now has had no time to register checks.
@@ -431,6 +476,11 @@ Decision decide(const PrFacts& f, TimePoint now) {
                 .reason = std::format("{} running: {}", running.size(), join_names(running))};
     }
     if (f.checks.empty()) {
+        if (f.no_ci) {
+            return {.verdict = Verdict::no_ci,
+                    .reason = "no CI here, so no verdict: the PR stays open; add a workflow and "
+                              "wait for green on its head"};
+        }
         if (head_since && now - *head_since > kNoChecksStall) {
             return {.verdict = Verdict::stalled, .reason = "no checks registered for 15 min"};
         }
@@ -444,7 +494,8 @@ Decision decide(const PrFacts& f, TimePoint now) {
     }
     if (f.merge_state == "BEHIND") {
         return {.verdict = Verdict::unmergeable,
-                .reason = "behind the base branch: gh pr update-branch, or rebase"};
+                .reason = "behind the base branch: merge the base branch in (gh pr "
+                          "update-branch)"};
     }
     if (f.unresolved_threads > 0) {
         return {.verdict = Verdict::threads,
@@ -520,6 +571,10 @@ std::expected<PrFacts, std::string> facts_from_json(const json::value& pr) {
     f.state = str_at(pr, {"state"});
     f.head_sha = str_at(pr, {"headRefOid"});
     f.base_ref = str_at(pr, {"baseRefName"});
+    f.head_ref = str_at(pr, {"headRefName"});
+    if (const auto* x = at(pr, {"isCrossRepository"}); x != nullptr && x->is_bool()) {
+        f.cross_repo = x->as_bool();
+    }
     if (const auto* q = at(pr, {"isMergeQueueEnabled"}); q != nullptr && q->is_bool()) {
         f.merge_queue = q->as_bool();
     }

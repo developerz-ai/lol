@@ -39,6 +39,26 @@ struct Match {
 // (a loose comparison must never land on a region the model never saw whole).
 [[nodiscard]] std::optional<Match> find(std::string_view text, std::string_view old);
 
+// After a whitespace-rung match of `old` on `matched` (the file's lines, line for line): `new`
+// with the indentation shifted as the file's differs from `old`'s, when that difference is one
+// leading run for every non-blank line (`old` written dedented, or indented one level too deep).
+// nullopt when it is not uniform (tabs against spaces, lines shifted by different amounts): the
+// caller refuses rather than guess.
+struct Reindented {
+    std::string text;
+    std::string shift;   // the leading run added ("" when none was)
+    std::string unshift; // the leading run removed
+};
+
+[[nodiscard]] std::optional<Reindented>
+reindent(std::string_view matched, std::string_view old, std::string_view replacement);
+
+// After a typographic-rung match of `old` on `matched`: `new` with the file's own bytes kept
+// where `old` and `new` agree (its curly quotes, dashes and NBSPs before and after the change), so
+// only what the model changed is written in its spelling.
+[[nodiscard]] std::string
+keep_typography(std::string_view matched, std::string_view old, std::string_view replacement);
+
 // The model sent XML-escaped text (&lt; &gt; &amp; &quot; &apos; &#39; &#10;); nullopt when
 // there is nothing to unescape.
 [[nodiscard]] std::optional<std::string> xml_unescape(std::string_view s);

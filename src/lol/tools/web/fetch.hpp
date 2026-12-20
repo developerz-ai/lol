@@ -1,22 +1,27 @@
 #pragma once
 
 // fetch's engine (contracts § 3a): redirects followed here so the cookie jar applies at every hop,
-// one <meta refresh> followed, a 15-minute response cache with singleflight, and the parallelism
-// limits (8 in flight, 2 per host). One FetchState per session, owned by the fetch tool.
+// one <meta refresh> followed, a 15-minute response cache with singleflight (never for loopback or
+// private hosts: what is served there is being worked on), and the parallelism limits (8 in
+// flight, 2 per host). One FetchState per session, owned by the fetch tool.
 
 #include "lol/tools/tool.hpp"
 #include "lol/tools/web/cookies.hpp"
 #include "lol/tools/web/http.hpp"
 #include "lol/tools/web/limiter.hpp"
+#include "lol/tools/web/look.hpp"
 
 #include <boost/asio/awaitable.hpp>
 
 #include <chrono>
 #include <cstddef>
 #include <expected>
+#include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -29,7 +34,16 @@ struct Fetched {
     std::string content_type{};
     std::string body{};
     int hops = 0;
+    std::optional<std::chrono::steady_clock::duration> age{}; // served from the cache: its age
 };
+
+// Loopback, private and link-local addresses, `localhost` and names no public DNS serves (one
+// label, .local, .internal, .lan, .home.arpa): a dev server, never cached.
+[[nodiscard]] bool private_host(std::string_view host);
+
+// A URL as a request line takes it: non-ASCII bytes, spaces and the characters RFC 3986 never
+// allows are percent-encoded; '%' and everything else stay.
+[[nodiscard]] std::string encode_url(std::string_view url);
 
 struct FetchLimits {
     std::chrono::milliseconds ttl{15 * 60 * 1000};
@@ -38,6 +52,8 @@ struct FetchLimits {
     std::size_t in_flight = 8;
     std::size_t per_host = 2;
     int max_redirects = 10;
+    // Where the machine's Chrome is: the fallback for a blocked or script-built page (018).
+    std::function<std::filesystem::path()> browser = find_browser;
 };
 
 // 403/429/503 with a challenge page, or a tiny HTML page that only says to enable JavaScript (a
@@ -55,10 +71,13 @@ public:
 
     [[nodiscard]] std::size_t cached() const;
 
+    [[nodiscard]] const FetchLimits& limits() const noexcept { return limits_; }
+
 private:
     struct Flight {
         Semaphore gate{0}; // released once when done; each waiter passes it on
         bool done = false;
+        bool abandoned = false; // its leader was cancelled: a waiter fetches again
         std::expected<Fetched, std::string> result = std::unexpected(std::string("not fetched"));
         std::chrono::steady_clock::time_point at;
     };
@@ -68,6 +87,7 @@ private:
     void finish(const std::string& url,
                 const std::shared_ptr<Flight>& flight,
                 std::expected<Fetched, std::string> result);
+    void abandon(const std::string& url, const std::shared_ptr<Flight>& flight);
 
     FetchLimits limits_;
     CookieJar jar_;
@@ -77,7 +97,12 @@ private:
     std::map<std::string, std::shared_ptr<Semaphore>> hosts_;
 };
 
-// web with `urls`: every `urls` entry in parallel through `state` (args already validated).
+// The web tool on `state` (web_tool() makes its own): tests pass one with a fake browser.
+[[nodiscard]] Tool web_tool_on(std::shared_ptr<FetchState> state);
+
+// web with `urls`: every `urls` entry in parallel through `state` (args already validated). A page
+// that is blocked, or builds itself with JavaScript, is loaded in the machine's Chrome: one browser
+// for the call, launched by the first page that needs it, its tabs side by side.
 [[nodiscard]] boost::asio::awaitable<ToolResult>
 run_fetch(std::shared_ptr<FetchState> state, const Args& args, Ctx& ctx);
 

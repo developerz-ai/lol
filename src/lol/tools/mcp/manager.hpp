@@ -62,6 +62,7 @@ struct ManagerOptions {
     // Called under the manager's lock: it must not call back into the manager.
     std::function<Clock::time_point()> now = [] { return Clock::now(); };
     std::size_t result_cap = 50UZ * 1024;
+    std::size_t image_cap = 5UZ * 1024 * 1024; // decoded bytes of one picture; apart from the text
     StdioOptions stdio;
 };
 
@@ -135,6 +136,7 @@ public:
     read_kept(std::string_view handle, std::size_t offset, std::size_t length) const;
     [[nodiscard]] std::vector<std::string> handles() const;
     [[nodiscard]] std::size_t result_cap() const;
+    [[nodiscard]] std::size_t image_cap() const;
     // No connect, refresh or reconcile in flight (tests and shutdown).
     [[nodiscard]] bool settled() const;
 

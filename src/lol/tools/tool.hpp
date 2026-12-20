@@ -107,6 +107,12 @@ private:
 struct Repaired {
     const Tool* tool = nullptr;
     Args args{};
+    std::string note{}; // arguments dropped on purpose (`timeout`), said in the result
+};
+
+struct RepairedArgs {
+    Args args{};
+    std::string note{};
 };
 
 // Parses a JSON Schema literal written in a tool's source; a typo is a programming error caught by
@@ -115,6 +121,11 @@ struct Repaired {
 
 [[nodiscard]] std::expected<Repaired, std::string>
 repair(const Registry& registry, std::string_view name, const boost::json::value& raw_args);
+// The arguments half of repair(), for a tool outside the registry (the agent's own `task`).
+[[nodiscard]] std::expected<RepairedArgs, std::string>
+repair_args(const Tool& tool, const boost::json::value& raw_args);
+// The tool a called name means (alias, case, separators), or null when none or several.
+[[nodiscard]] const Tool* resolve_tool(const Registry& registry, std::string_view name);
 
 // Validates already-repaired args against a schema; the error names the field and the schema.
 [[nodiscard]] std::expected<void, std::string> validate(const boost::json::object& schema,

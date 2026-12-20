@@ -7,7 +7,9 @@
 #include <array>
 #include <cctype>
 #include <charconv>
+#include <cstdint>
 #include <format>
+#include <functional>
 #include <unordered_map>
 #include <utility>
 
@@ -506,58 +508,132 @@ bool unseen(const Node& n) {
                             n.attr("aria-hidden") == "true" || not_rendered(n));
 }
 
-bool boilerplate(const Node& n) {
-    if (unseen(n)) {
+// A class name or id that is a boilerplate word, whole or as its first part: `sidebar`,
+// `share-buttons`, `cookie_banner`; never a later part (`has-sidebar`, a layout class on the page
+// around the content, or `no-ads`).
+bool boilerplate_word(std::string_view name) {
+    const auto low = lower(name);
+    const auto first = std::string_view(low).substr(0, low.find_first_of("-_"));
+    return in(first, kBoilerplate);
+}
+
+bool boilerplate_name(const Node& n) {
+    for (auto c = std::string_view(n.attr("class")); !c.empty();) {
+        const auto sp = c.find_first_of(" \t\n\r\f");
+        if (boilerplate_word(c.substr(0, sp))) {
+            return true;
+        }
+        if (sp == std::string_view::npos) {
+            break;
+        }
+        c.remove_prefix(sp + 1);
+    }
+    return boilerplate_word(n.attr("id"));
+}
+
+// Page chrome by its markup. What holds the page's main content (a page inside one <form>, a body
+// with a `sidebar` class) is never chrome by its tag or name, only when it is not shown at all.
+bool chrome_by_markup(const Node& n) {
+    if (n.attr("aria-hidden") == "true" || not_rendered(n)) {
+        return true;
+    }
+    if (n.facts.holds_main || n.tag == "body" || n.tag == "html") {
+        return false;
+    }
+    if (in(n.tag, kDrop) && !content_header(n)) {
         return true;
     }
     const auto role = n.attr("role");
-    if (role == "navigation" || role == "banner" || role == "contentinfo" ||
-        role == "complementary") {
-        return true;
-    }
-    for (const auto attr : {n.attr("class"), n.attr("id")}) {
-        const auto low = lower(attr);
-        for (const auto t : tokens(low)) {
-            if (in(t, kBoilerplate)) {
-                return true;
-            }
-        }
-    }
-    return false;
+    return role == "navigation" || role == "banner" || role == "contentinfo" ||
+           role == "complementary" || boilerplate_name(n);
 }
 
-// n or any ancestor is hidden or boilerplate: a candidate inside it is never the page's content.
+// After measure(): chrome by markup.
+bool boilerplate(const Node& n) {
+    return n.facts.chrome;
+}
+
+// After measure(): n or any ancestor is chrome, so a candidate inside it is never the content.
 bool pruned(const Node& n) {
-    for (const Node* at = &n; at != nullptr; at = at->parent) {
-        if (!at->is_text() && boilerplate(*at)) {
-            return true;
-        }
-    }
-    return false;
+    return n.facts.pruned;
 }
 
 std::size_t content_length(const Node& n) {
-    if (n.is_text()) {
-        return collapse(n.text).size();
-    }
-    if (boilerplate(n)) {
-        return 0;
-    }
-    std::size_t total = 0;
-    for (const auto& c : n.children) {
-        total += content_length(*c);
-    }
-    return total;
+    return n.facts.text;
 }
 
 std::size_t link_length(const Node& n) {
-    std::size_t total = 0;
-    for (const auto* a : find_all(n, "a")) {
-        if (!pruned(*a)) { // content_length leaves the same parts out
-            total += content_length(*a);
+    return n.facts.links;
+}
+
+std::size_t collapsed_size(std::string_view s) {
+    std::size_t n = 0;
+    bool space = false;
+    for (const char c : s) {
+        if (is_space(c)) {
+            space = true;
+            continue;
+        }
+        n += space && n > 0 ? 2 : 1;
+        space = false;
+    }
+    return n;
+}
+
+bool content_root(const Node& n) {
+    return n.tag == "main" || n.attr("role") == "main";
+}
+
+void each_element(Node& n, const std::function<void(Node&)>& f) {
+    for (auto& c : n.children) {
+        if (!c->is_text()) {
+            f(*c);
+            each_element(*c, f);
         }
     }
-    return total;
+}
+
+// Marks the ancestors of the page's main content: of <main> (or role=main) when there is one, else
+// of every <article>.
+void mark_content(Node& root) {
+    std::vector<Node*> mains;
+    std::vector<Node*> articles;
+    each_element(root, [&](Node& n) {
+        if (content_root(n)) {
+            mains.push_back(&n);
+        } else if (n.tag == "article") {
+            articles.push_back(&n);
+        }
+    });
+    for (Node* n : mains.empty() ? articles : mains) {
+        for (Node* p = n->parent; p != nullptr && !p->facts.holds_main; p = p->parent) {
+            p->facts.holds_main = true;
+        }
+    }
+}
+
+// One pass over the tree: chrome, pruned, text and link lengths for every node. Every later
+// question (densest, largest, the 30 % rule) reads these instead of walking a subtree again.
+void measure(Node& n, bool inside_chrome) {
+    if (n.is_text()) {
+        n.facts.pruned = inside_chrome;
+        n.facts.text = collapsed_size(n.text);
+        return;
+    }
+    n.facts.chrome = n.parent != nullptr && chrome_by_markup(n);
+    n.facts.pruned = inside_chrome || n.facts.chrome;
+    std::size_t text = 0;
+    std::size_t links = 0;
+    for (auto& c : n.children) {
+        measure(*c, n.facts.pruned);
+        if (c->facts.chrome) {
+            continue;
+        }
+        text += c->facts.text;
+        links += c->tag == "a" ? c->facts.text : c->facts.links;
+    }
+    n.facts.text = n.facts.chrome ? 0 : text;
+    n.facts.links = n.facts.chrome ? 0 : links;
 }
 
 // The text of n without the parts `dropped` names.
@@ -1108,6 +1184,27 @@ std::string decode_entities(std::string_view text) {
     return out;
 }
 
+std::string windows1252_to_utf8(std::string_view text) {
+    // 0x80–0x9F; the five holes keep their C1 code point, as browsers do.
+    static constexpr std::array<std::uint16_t, 32> kHigh{
+        0x20AC, 0x0081, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160,
+        0x2039, 0x0152, 0x008D, 0x017D, 0x008F, 0x0090, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022,
+        0x2013, 0x2014, 0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x009D, 0x017E, 0x0178};
+    std::string out;
+    out.reserve(text.size() + text.size() / 8);
+    for (const char ch : text) {
+        const auto c = static_cast<unsigned char>(ch);
+        if (c < 0x80) {
+            out.push_back(ch);
+        } else if (c < 0xA0) {
+            append_utf8(out, kHigh.at(c - 0x80U));
+        } else {
+            append_utf8(out, c);
+        }
+    }
+    return out;
+}
+
 std::optional<std::string> resolve_url(std::string_view base, std::string_view ref) {
     auto b = boost::urls::parse_uri(base);
     std::string trimmed(ref);
@@ -1134,9 +1231,17 @@ std::optional<std::string> resolve_url(std::string_view base, std::string_view r
     return std::string(dest.buffer());
 }
 
-Page extract(std::string_view html, std::string_view base_url, bool main_only) {
+Page extract(std::string_view html,
+             std::string_view base_url,
+             bool main_only,
+             std::stop_token stop) {
     const auto doc = parse_html(html);
     Page page;
+    if (stop.stop_requested()) {
+        return page;
+    }
+    mark_content(*doc);
+    measure(*doc, false);
     std::string base(base_url);
     for (const auto* b : find_all(*doc, "base")) {
         if (const auto h = b->attr("href"); !h.empty()) {
@@ -1180,9 +1285,16 @@ Page extract(std::string_view html, std::string_view base_url, bool main_only) {
             root = densest(*doc);
         }
     }
-    if (root == nullptr) {
-        const auto bodies = find_all(*doc, "body");
-        root = bodies.empty() ? doc.get() : bodies.front();
+    const auto bodies = find_all(*doc, "body");
+    const Node* body = bodies.empty() ? doc.get() : bodies.front();
+    // A pick that holds under 30 % of the page's visible text missed the page (rows of divs, a
+    // layout the votes do not see): the whole body, chrome still dropped, says more.
+    constexpr std::size_t kShareOfTen = 3;
+    if (root == nullptr || content_length(*root) * 10 < content_length(*body) * kShareOfTen) {
+        root = body;
+    }
+    if (stop.stop_requested()) {
+        return page;
     }
     Markdown md(base);
     page.markdown = squeeze_blank_lines(md.blocks(*root));
@@ -1204,7 +1316,14 @@ std::optional<std::string> meta_refresh(std::string_view html) {
                                  rest.front() == '.')) {
             rest.remove_prefix(1);
         }
-        if (rest.empty() || (rest.front() != ';' && rest.front() != ',')) {
+        auto number = std::string_view(content);
+        while (!number.empty() && is_space(number.front())) {
+            number.remove_prefix(1);
+        }
+        double delay = 0;
+        (void)std::from_chars(number.data(), number.data() + number.size(), delay);
+        constexpr double kSoon = 5; // seconds: later is a page that reloads itself, not a redirect
+        if (rest.empty() || (rest.front() != ';' && rest.front() != ',') || delay > kSoon) {
             continue; // a bare delay reloads the same page
         }
         rest.remove_prefix(1);

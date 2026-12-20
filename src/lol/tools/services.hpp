@@ -18,6 +18,10 @@
 #include <string_view>
 #include <vector>
 
+namespace lol::config {
+class Scrubber;
+} // namespace lol::config
+
 namespace lol::tools {
 
 class TaskTable;
@@ -66,6 +70,8 @@ struct Services {
     // What was uncommitted when the current request started; bash refuses to lose it. Asked before
     // every command, from any agent's strand.
     std::function<std::shared_ptr<const guards::UserWork>()> user_work{};
+    // The live one: configured keys are secrets in a commit or PR too. Empty = none configured.
+    std::function<const config::Scrubber*()> scrubber{};
     boost::asio::any_io_executor blocking{}; // the blocking pool (12-architecture): walks, index
                                              // builds, scans; empty = run inline on the caller
 };

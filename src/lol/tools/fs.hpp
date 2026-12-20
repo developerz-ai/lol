@@ -263,10 +263,14 @@ public:
     FileBatch& operator=(FileBatch&&) = delete;
     ~FileBatch();
 
+    // `before`: the stamp of `p` taken before its content was read (nullopt: a new file). A
+    // codemod over thousands of files stages for seconds; whoever saves one meanwhile keeps it.
     [[nodiscard]] std::expected<void, std::string> stage(const std::filesystem::path& p,
                                                          const ByteSource& source,
-                                                         std::span<const Splice> splices);
-    // The written files in the order they were staged.
+                                                         std::span<const Splice> splices,
+                                                         const std::optional<FileStamp>& before);
+    // The written files in the order they were staged. A file whose stamp moved since stage()
+    // (checked right before it is replaced) undoes the batch, and the error names it.
     [[nodiscard]] std::expected<std::vector<Written>, std::string> commit();
 
 private:
@@ -274,6 +278,7 @@ private:
         std::filesystem::path target;
         std::filesystem::path tmp;
         std::uint64_t hash = 0;
+        std::optional<FileStamp> before;
     };
 
     std::vector<Staged> staged_;

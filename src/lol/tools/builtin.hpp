@@ -41,8 +41,10 @@ namespace forge {
 // the cap from 7,500: on glm-5.1 it raised calls per round trip from 2.3 to 3.3 (decision 009).
 // Measured 2026-12-18: 7,948 bytes for 13 tools. grep {def, refs}, read {diff} and
 // edit {paths, dry_run, regex} took 428 of them, each replacing several calls (decisions 009, 013).
+// 2026-12-20, v1.1: 8,000 → 8,300 for bash {until} (decision 019), web {look} (018) and read's
+// offset note: each replaces a poll loop or a second call.
 // Raise these only in a reviewed diff that says what the bytes buy.
-inline constexpr std::size_t kToolBlockBudgetBytes = 8'000;
+inline constexpr std::size_t kToolBlockBudgetBytes = 8'300;
 inline constexpr std::size_t kToolCountBudget = 13;
 
 struct BuiltinOptions {
