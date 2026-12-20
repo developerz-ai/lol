@@ -3,7 +3,7 @@
 Method: the debug build of `a29bb59`, run as a user would with `lol -p` against a scripted fake Anthropic provider, in a scratch HOME. "repro" = seen on that binary. The sweep was cut short: read § Not covered before relying on it.
 
 ## Text that is not UTF-8 (same root as FT1/PR1, other doors)
-FT1 ([urgent.md](urgent.md)) is fixed at the request encoder and at the store write. These rows are the other doors to those two boundaries, so test the boundaries:
+The planned fix for FT1 ([urgent.md](urgent.md), PR 1, not built yet) sits at the request encoder and at the store write. These rows are the other doors to those two boundaries, so test the boundaries:
 
 | ID | Where | Problem → hint | Test |
 |---|---|---|---|
