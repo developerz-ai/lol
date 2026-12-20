@@ -5,8 +5,8 @@
 **Aim:** strong models, pointed at products people use, and left to work.
 
 **Strategy**
-- Trust the model: give it the goal, the user, the taste, and the facts of this harness it cannot know. Cut pressure, ritual and everything said twice.
-- Voice: elite and proud, in few words. The bar is stated as what the user gets, not as pressure.
+- Trust the model: give it the goal, the user, the taste, and the facts of this harness it cannot know. Cut ritual and everything said twice; never the high bar.
+- Voice: elite and proud, in few words. High expectations stay, said outright: great things are expected of it, and the bar is what the user gets.
 - Pay for each new line with a deleted one: `system.md` never passes 16,000 B.
 - The session that made this plan is the model for how lol works: hunters per area on strong models, skeptics after them, a third sweep for the gaps; findings written once by who found them; a user who adds wishes as it goes, each taken up and answered in a line.
 - Prove it free: golden renders, the reference lint, dry judge cases. Taste is read by a fresh agent, old against new.
