@@ -1,5 +1,6 @@
 #include "lol/provider/probe.hpp"
 
+#include "lol/provider/dialect_util.hpp"
 #include "lol/provider/json_util.hpp"
 
 #include <boost/json/parse.hpp>
@@ -14,10 +15,6 @@ namespace lol::provider {
 
 namespace {
 
-bool is_claude(std::string_view model) {
-    return model.find("claude") != std::string_view::npos;
-}
-
 std::string first_claude_id(std::string_view body) {
     boost::system::error_code ec{};
     const auto v = boost::json::parse(body, ec);
@@ -28,7 +25,7 @@ std::string first_claude_id(std::string_view body) {
     }
     for (const auto& entry : *data) {
         if (const auto* m = entry.if_object()) {
-            if (const auto id = json::string_at(*m, "id"); is_claude(id)) {
+            if (const auto id = json::string_at(*m, "id"); detail::is_claude(id)) {
                 return std::string{id};
             }
         }
@@ -76,7 +73,8 @@ ListShape model_list_shape(std::string_view body) {
 }
 
 Dialect pick_dialect(const Capabilities& caps, std::string_view model) {
-    if (caps.anthropic && (is_claude(model) || (!caps.openai_chat && !caps.openai_responses))) {
+    if (caps.anthropic &&
+        (detail::is_claude(model) || (!caps.openai_chat && !caps.openai_responses))) {
         return Dialect::anthropic;
     }
     if (caps.openai_responses) {

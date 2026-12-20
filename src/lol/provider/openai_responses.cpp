@@ -82,8 +82,8 @@ net::Request encode_openai_responses(const Endpoint& endpoint, const Request& re
                              {"stream", true},
                              {"store", false},
                              {"max_output_tokens", request.max_tokens}};
-    if (!request.system.empty()) {
-        body["instructions"] = request.system;
+    if (!request.system.empty() || !request.system_tail.empty()) {
+        body["instructions"] = detail::whole_system(request);
     }
     boost::json::array input{};
     for (const auto& m : request.messages) {
@@ -107,14 +107,16 @@ net::Request encode_openai_responses(const Endpoint& endpoint, const Request& re
         !level.empty() && endpoint.quirks.thinking != ThinkingFormat::none) {
         body["reasoning"] = {{"effort", level}, {"summary", "auto"}};
     }
-    if (endpoint.quirks.prompt_cache_key && !request.cache_key.empty()) {
-        body["prompt_cache_key"] = request.cache_key;
+    const auto session = detail::session_of(endpoint, request);
+    if (endpoint.quirks.prompt_cache_key && !session.empty()) {
+        body["prompt_cache_key"] = session;
     }
     detail::add_routing(body, endpoint);
     detail::add_data_policy(body, endpoint, request);
     return detail::json_post(api_url(endpoint.base_url, "/responses"),
                              body,
-                             auth_headers(Dialect::openai_responses, endpoint.key));
+                             auth_headers(Dialect::openai_responses, endpoint.key),
+                             session);
 }
 
 namespace {
@@ -185,6 +187,7 @@ public:
             }
         } else if (type == "response.completed" || type == "response.incomplete") {
             complete(*o, type == "response.incomplete", out);
+            done_ = true;
         } else if (type == "response.failed") {
             const auto* response = json::object_at(*o, "response");
             const auto* error = response != nullptr ? json::object_at(*response, "error") : nullptr;
@@ -196,6 +199,8 @@ public:
                 ProviderError{detail::status_for_error_type(json::string_at(*o, "code")), data});
         }
     }
+
+    [[nodiscard]] bool done() const override { return done_; }
 
     void finish(EventSink& out) override {
         for (auto& call : calls_) {
@@ -331,6 +336,7 @@ private:
     std::vector<Call> calls_{}; // in order, for finish()
     std::unordered_map<std::string, std::size_t, IdHash, std::equal_to<>> by_item_{};
     bool refused_ = false;
+    bool done_ = false;
 };
 
 } // namespace

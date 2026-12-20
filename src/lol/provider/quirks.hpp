@@ -2,7 +2,8 @@
 
 // OpenAI-compat endpoint quirks (docs/idea/15-contracts.md § 2; flag list after pi, research
 // coding-agents.md § 4). Defaults come from the base URL host; a 400 that names a parameter
-// flips the matching flag, and the learned set is cached per host. No config.
+// lol sent flips the matching flag, and the learned set is cached per host and model for a week.
+// No config.
 
 #include <boost/json/value.hpp>
 
@@ -34,12 +35,31 @@ struct Quirks {
     bool assistant_after_tool_result = false; // a bridge assistant turn before a user turn
     bool mid_convo_system = true;             // else system turns in history become user turns
     bool replay_reasoning = false;            // reasoning_content on assistant turns
-    bool prompt_cache_key = false;            // prompt_cache_key = Request::cache_key
+    bool prompt_cache_key = false;            // prompt_cache_key = the session key
     bool claude_cache_control = false;        // cache_control blocks for Claude models
     bool require_parameters = false;          // OpenRouter provider.require_parameters
+    bool cache_ttl = true;                    // Anthropic format: `ttl: "1h"` on cache marks
 
     bool operator==(const Quirks&) const = default;
 };
+
+// How an Anthropic-format request asks for thinking. One host serves both kinds, so the form is
+// chosen per model, never per host: the model list's `capabilities.thinking.types.adaptive`, else
+// a 400 that named the other form, else the model's name.
+enum class ThinkingForm : std::uint8_t {
+    budget,   // thinking {type: enabled, budget_tokens}: Claude 4.5 and older, any other model
+    adaptive, // thinking {type: adaptive} + output_config.effort: Claude 4.6 and later
+};
+
+// By name: adaptive for a Claude model of version 4.6 or later or of no version ("claude-mythos-
+// preview"); budget for older Claude and for every other model (z.ai's GLM documents only that).
+[[nodiscard]] ThinkingForm thinking_form_for(std::string_view model);
+
+// The form a 400 asks for instead of the one sent ("\"thinking.type.enabled\" is not supported
+// … use \"thinking.type.adaptive\"", "adaptive thinking is not supported on this model"), or
+// nullopt when the 400 is about something else.
+[[nodiscard]] std::optional<ThinkingForm> thinking_form_from_400(std::string_view body,
+                                                                 ThinkingForm sent);
 
 // Defaults for a base URL's host (openrouter.ai, api.z.ai, api.deepseek.com, api.moonshot.ai,
 // dashscope, api.openai.com, localhost → vLLM/Ollama); anything else gets the generic set.
@@ -47,9 +67,10 @@ struct Quirks {
 
 // Flips the flag a 400 body names as unsupported, or turns on what the body asks for:
 // reasoning_content back, tools beside a tool history, a name on tool results, an assistant turn
-// after tool results. Returns true when something changed, so the caller may retry once
-// with the new set.
-[[nodiscard]] bool learn_from_400(std::string_view body, Quirks& quirks);
+// after tool results. A refusal counts only for a parameter `sent` (the request body that got the
+// 400) holds: a 400 that merely mentions one lol did not send teaches nothing. Returns true when
+// something changed, so the caller may retry once with the new set.
+[[nodiscard]] bool learn_from_400(std::string_view body, std::string_view sent, Quirks& quirks);
 
 [[nodiscard]] boost::json::value to_json(const Quirks& quirks);
 

@@ -46,14 +46,32 @@ struct Error {
 [[nodiscard]] ErrorKind kind_of(net::Code code);
 
 // Waiting can cure it: 408, 429, every 5xx but 501 and 505, connect-level failures and a stream
-// cut before any output. Not a quota that is used up: only the user can fill that.
+// cut before any output. Not a quota that is used up: only the user can fill that. Not what a
+// gateway says no wait cures (GatewayVerdict::retryable false: an account needs a login).
 [[nodiscard]] bool is_retryable(const Error& error);
 
 // The same, after output had started: the reply is lost, and asking again can bring it whole.
 [[nodiscard]] bool is_cut_off(const Error& error);
 
-// The same call can work elsewhere: auth, payment, not-found, plus everything retryable.
+// The same call can work elsewhere: auth, payment, not-found, plus everything retryable; never
+// what a gateway marked not retryable (the call ends at once with its sentence).
 [[nodiscard]] bool can_fail_over(const Error& error);
+
+// What a gateway that serves many accounts (multi-ai-router) says of its own refusal, in the
+// body's `error.router`: whether the same request can succeed later, and when to ask.
+struct GatewayVerdict {
+    bool retryable = true;
+    std::optional<std::chrono::seconds> retry_after{};
+};
+
+// The verdict of an http or stream error whose body carries `error.router`; nullopt otherwise.
+[[nodiscard]] std::optional<GatewayVerdict> gateway_verdict(const Error& error);
+
+// A 400 refusing the thinking blocks sent back: their signature is "bound to a different
+// conversation" (lol rewrote what came before them) or invalid (signed by another upstream behind
+// one gateway). The caller drops every Thinking part, in its stored history too, and sends once
+// more; nothing else about the request was wrong.
+[[nodiscard]] bool refuses_thinking(const Error& error);
 
 // "mar/glm-5.4: 402 http — out of credits (credits_exhausted)": one line for the user, with the
 // provider's own message and code taken out of its JSON body, control characters removed, cut to

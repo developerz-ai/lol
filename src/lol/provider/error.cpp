@@ -46,6 +46,11 @@ bool out_of_credit(const Error& error) {
     return error.status == 402 || error.body.contains("insufficient_quota");
 }
 
+bool gateway_refuses(const Error& error) {
+    const auto verdict = gateway_verdict(error);
+    return verdict && !verdict->retryable;
+}
+
 bool passes_by_itself(const Error& error) {
     switch (error.kind) {
     case ErrorKind::transport:
@@ -53,7 +58,8 @@ bool passes_by_itself(const Error& error) {
         return true;
     case ErrorKind::http:
     case ErrorKind::stream:
-        if (out_of_credit(error) || error.status == 501 || error.status == 505) {
+        if (out_of_credit(error) || error.status == 501 || error.status == 505 ||
+            gateway_refuses(error)) {
             return false;
         }
         return error.status == 408 || error.status == 429 ||
@@ -84,11 +90,48 @@ bool can_fail_over(const Error& error) {
     if (is_retryable(error)) {
         return true;
     }
-    if (error.kind != ErrorKind::http && error.kind != ErrorKind::stream) {
+    if ((error.kind != ErrorKind::http && error.kind != ErrorKind::stream) ||
+        gateway_refuses(error)) {
         return false;
     }
     return error.status == 401 || error.status == 403 || error.status == 404 ||
            out_of_credit(error);
+}
+
+std::optional<GatewayVerdict> gateway_verdict(const Error& error) {
+    if ((error.kind != ErrorKind::http && error.kind != ErrorKind::stream) ||
+        !error.body.contains("\"router\"")) {
+        return std::nullopt;
+    }
+    boost::system::error_code ec{};
+    const auto body = boost::json::parse(error.body, ec);
+    const auto* o = ec ? nullptr : body.if_object();
+    const auto* inner = o != nullptr ? json::object_at(*o, "error") : nullptr;
+    const auto* router = inner != nullptr ? json::object_at(*inner, "router") : nullptr;
+    if (router == nullptr) {
+        return std::nullopt;
+    }
+    GatewayVerdict verdict{};
+    if (const auto* retryable = router->if_contains("retryable");
+        retryable != nullptr && retryable->is_bool()) {
+        verdict.retryable = retryable->get_bool();
+    }
+    if (const auto after = json::int_at(*router, "retry_after_s"); after && *after >= 0) {
+        verdict.retry_after = std::chrono::seconds{*after};
+    }
+    return verdict;
+}
+
+bool refuses_thinking(const Error& error) {
+    if (error.status != 400 || (error.kind != ErrorKind::http && error.kind != ErrorKind::stream)) {
+        return false;
+    }
+    const auto said = [&](std::string_view words) {
+        return error.body.contains(words) || error.message.contains(words);
+    };
+    return said("bound to a different conversation") ||
+           (said("signature") && (said("invalid") || said("Invalid"))) ||
+           (said("thinking") && said("cannot be modified"));
 }
 
 std::string redact(std::string text, std::string_view secret) {

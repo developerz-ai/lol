@@ -1,6 +1,5 @@
 #include "lol/provider/fuel.hpp"
 
-#include "lol/net/sse.hpp"
 #include "lol/provider/json_util.hpp"
 
 #include <boost/json/parse.hpp>
@@ -21,6 +20,9 @@ using std::chrono::milliseconds;
 using std::chrono::seconds;
 
 constexpr auto kLongWait = std::chrono::minutes{1};
+// The longest park a reset can ask for: a week's quota, and a day to spare. Past it the number is
+// wrong (a stray date, a far year), and the call fails as an error the user sees.
+constexpr auto kLongestPark = std::chrono::hours{24 * 8};
 
 // Reads exactly `width` digits at `pos`.
 std::optional<int> digits(std::string_view s, std::size_t pos, std::size_t width) {
@@ -183,10 +185,6 @@ Error http_error(net::Response& r, const Endpoint& endpoint) {
                  .body = redact(std::move(r.body), endpoint),
                  .headers = decision_headers(std::move(r.headers), endpoint),
                  .provider = endpoint.name};
-}
-
-std::string pool_url(const Endpoint& endpoint, std::string_view pool, std::string_view leaf) {
-    return api_url(endpoint.base_url, std::format("/pools/{}/{}", pool, leaf));
 }
 
 } // namespace
@@ -422,32 +420,50 @@ std::optional<FuelReading> reading_from_openrouter_key(std::string_view body, Sy
         .exhausted = *remaining <= 0};
 }
 
-std::optional<FuelReading> reading_from_pool_status(std::string_view body) {
+std::optional<FuelReading> reading_from_router_providers(std::string_view body) {
     boost::system::error_code ec{};
     const auto v = boost::json::parse(body, ec);
     const auto* root = ec ? nullptr : v.if_object();
-    const auto* accounts = root != nullptr ? json::array_at(*root, "accounts") : nullptr;
-    if (accounts == nullptr || accounts->empty()) {
+    const auto* data = root != nullptr ? json::array_at(*root, "data") : nullptr;
+    if (data == nullptr) {
         return std::nullopt;
     }
-    std::size_t ready = 0;
+    std::int64_t accounts = 0;
+    std::int64_t available = 0;
+    std::int64_t login = 0;
     std::optional<SystemTime> earliest{};
-    for (const auto& a : *accounts) {
-        const auto* account = a.if_object();
-        if (account == nullptr) {
+    for (const auto& p : *data) {
+        const auto* provider = p.if_object();
+        if (provider == nullptr) {
             continue;
         }
-        if (json::string_at(*account, "state") == "ready") {
-            ++ready;
-        } else if (const auto at = parse_rfc3339(json::string_at(*account, "resetAt"))) {
-            earliest = earliest ? std::min(*earliest, *at) : *at;
+        accounts += json::int_at(*provider, "accounts").value_or(0);
+        available += json::int_at(*provider, "available").value_or(0);
+        login += json::int_at(*provider, "needs_reauth").value_or(0);
+        if (const auto* cooling = json::array_at(*provider, "cooling")) {
+            for (const auto& c : *cooling) {
+                const auto* entry = c.if_object();
+                const auto until = entry != nullptr
+                                       ? parse_rfc3339(json::string_at(*entry, "cooldown_until"))
+                                       : std::nullopt;
+                if (until) {
+                    earliest = earliest ? std::min(*earliest, *until) : *until;
+                }
+            }
         }
     }
-    const auto total = accounts->size();
-    return FuelReading{.label = std::format("pool {}/{} ready", ready, total),
-                       .left_fraction = static_cast<double>(ready) / static_cast<double>(total),
+    if (accounts <= 0) {
+        return std::nullopt;
+    }
+    auto label = std::format("pool {}/{} ready", available, accounts);
+    if (login > 0) {
+        label += std::format(", {} needs login", login);
+    }
+    return FuelReading{.label = std::move(label),
+                       .left_fraction =
+                           static_cast<double>(available) / static_cast<double>(accounts),
                        .reset_at = earliest,
-                       .exhausted = ready == 0};
+                       .exhausted = available == 0};
 }
 
 std::optional<SystemTime> usage_limit_reset(const Error& error, SystemTime now) {
@@ -457,7 +473,17 @@ std::optional<SystemTime> usage_limit_reset(const Error& error, SystemTime now) 
     // Every source is checked: a short Retry-After (retry in 5 s) can sit next to a body that
     // says the account's quota resets in an hour, and the quota is what decides.
     const auto long_enough = [&](std::optional<SystemTime> t) {
-        return t && *t - now >= kLongWait ? t : std::nullopt;
+        return t && *t - now >= kLongWait && *t - now <= kLongestPark ? t : std::nullopt;
+    };
+    // An absolute reset is the server's clock: read against its own Date, so a skewed local
+    // clock parks for as long as the server meant.
+    const auto skew = [&] {
+        const auto date = net::find_header(error.headers, "date");
+        const auto told = date ? parse_http_date(*date) : std::nullopt;
+        return told ? now - *told : SystemTime::duration{0};
+    }();
+    const auto server_time = [&](std::optional<SystemTime> t) {
+        return t ? std::optional{*t + skew} : std::nullopt;
     };
     if (const auto wait = retry_after(error.headers, now)) {
         if (auto t = long_enough(now + *wait)) {
@@ -467,12 +493,12 @@ std::optional<SystemTime> usage_limit_reset(const Error& error, SystemTime now) 
     boost::system::error_code ec{};
     const auto v = boost::json::parse(error.body, ec);
     if (!ec) {
-        if (auto t = long_enough(reset_in_json(v))) {
+        if (auto t = long_enough(server_time(reset_in_json(v)))) {
             return t;
         }
     }
     // Plain text, or a JSON message string: "usage limit reached, resets at …".
-    if (auto t = long_enough(reset_in_text(error.body))) {
+    if (auto t = long_enough(server_time(reset_in_text(error.body)))) {
         return t;
     }
     return long_enough(latest_exhausted_reset(error.headers, now));
@@ -530,12 +556,12 @@ read_openrouter_key(Transport& transport, const Endpoint& endpoint, SystemTime n
 }
 
 boost::asio::awaitable<std::expected<std::optional<FuelReading>, Error>>
-read_pool_status(Transport& transport, const Endpoint& endpoint, std::string_view pool) {
+read_router_providers(Transport& transport, const Endpoint& endpoint) {
     if (auto safe = check_endpoint(endpoint); !safe) {
         co_return std::unexpected(std::move(safe.error()));
     }
     auto r = co_await transport.request(
-        http_get(pool_url(endpoint, pool, "status"),
+        http_get(api_url(endpoint.base_url, "/providers"),
                  auth_headers(endpoint.dialect, endpoint.key, endpoint.bearer)));
     if (!r) {
         co_return std::unexpected(fetch_error(r.error(), endpoint));
@@ -543,58 +569,7 @@ read_pool_status(Transport& transport, const Endpoint& endpoint, std::string_vie
     if (r->status != 200) {
         co_return std::unexpected(http_error(*r, endpoint));
     }
-    co_return reading_from_pool_status(r->body);
-}
-
-boost::asio::awaitable<std::expected<void, Error>> watch_pool_events(Transport& transport,
-                                                                     const Endpoint& endpoint,
-                                                                     std::string_view pool,
-                                                                     FuelGauge& gauge) {
-    if (auto safe = check_endpoint(endpoint); !safe) {
-        co_return std::unexpected(std::move(safe.error()));
-    }
-    net::SseParser parser{};
-    std::optional<Error> broken{};
-    const auto apply = [&](const net::SseEvent& event) {
-        if (auto reading = reading_from_pool_status(event.data)) {
-            gauge.update(endpoint.name, std::move(*reading));
-        }
-    };
-    auto headers = auth_headers(endpoint.dialect, endpoint.key, endpoint.bearer);
-    headers.push_back({"accept", "text/event-stream"});
-    auto request = http_get(pool_url(endpoint, pool, "events"), std::move(headers));
-    request.idle_timeout = std::chrono::hours{24}; // events are rare; the stream is meant to idle
-    auto r = co_await transport.stream(std::move(request), [&](std::span<const char> chunk) {
-        parser.feed(std::string_view{chunk.data(), chunk.size()});
-        while (true) {
-            auto next = parser.next();
-            if (!next) {
-                broken = Error{.kind = ErrorKind::stream,
-                               .message = next.error().message,
-                               .provider = endpoint.name};
-                return false;
-            }
-            if (!*next) {
-                return true;
-            }
-            apply(**next);
-        }
-    });
-    if (!r) {
-        co_return std::unexpected(fetch_error(r.error(), endpoint));
-    }
-    if (r->status != 200) {
-        co_return std::unexpected(http_error(*r, endpoint));
-    }
-    if (broken) {
-        co_return std::unexpected(std::move(*broken));
-    }
-    if (auto last = parser.finish(); last) {
-        if (const auto& event = *last) {
-            apply(*event);
-        }
-    }
-    co_return std::expected<void, Error>{};
+    co_return reading_from_router_providers(r->body);
 }
 
 } // namespace lol::provider

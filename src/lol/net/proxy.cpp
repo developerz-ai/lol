@@ -56,6 +56,52 @@ bool same_address(std::string_view entry, std::string_view host) {
     return !ec && a == b;
 }
 
+// "10.0.0.0/8", "fd00::/8": `host`, an IP literal, lies in that network.
+bool in_network(std::string_view entry, std::string_view host) {
+    const auto slash = entry.find('/');
+    if (slash == std::string_view::npos) {
+        return false;
+    }
+    auto net_text = entry.substr(0, slash);
+    if (net_text.starts_with('[') && net_text.ends_with(']')) {
+        net_text = net_text.substr(1, net_text.size() - 2);
+    }
+    const auto bits_text = entry.substr(slash + 1);
+    unsigned bits = 0;
+    const auto [ptr, ec] =
+        std::from_chars(bits_text.data(), bits_text.data() + bits_text.size(), bits);
+    if (ec != std::errc{} || ptr != bits_text.data() + bits_text.size()) {
+        return false;
+    }
+    boost::system::error_code error;
+    auto network = boost::asio::ip::make_address(net_text, error);
+    if (error) {
+        return false;
+    }
+    auto address = boost::asio::ip::make_address(host, error);
+    if (error) {
+        return false;
+    }
+    if (network.is_v4() != address.is_v4()) {
+        return false;
+    }
+    // The first `bits` bits agree, compared byte by byte (4 or 16 bytes).
+    const auto same_prefix = [bits](const auto& a, const auto& b) {
+        if (bits > a.size() * 8) {
+            return false;
+        }
+        for (unsigned i = 0; i < bits; ++i) {
+            const unsigned mask = 0x80U >> (i % 8);
+            if ((a.at(i / 8) & mask) != (b.at(i / 8) & mask)) {
+                return false;
+            }
+        }
+        return true;
+    };
+    return network.is_v4() ? same_prefix(network.to_v4().to_bytes(), address.to_v4().to_bytes())
+                           : same_prefix(network.to_v6().to_bytes(), address.to_v6().to_bytes());
+}
+
 // "host", "host:port", "v6", "[v6]" or "[v6]:port" → host and port (0 = any).
 // nullopt when the port is not a number.
 std::optional<std::pair<std::string_view, std::uint16_t>> split_port(std::string_view entry) {
@@ -84,9 +130,12 @@ std::optional<std::pair<std::string_view, std::uint16_t>> split_port(std::string
 } // namespace
 
 ProxyConfig ProxyConfig::from_env(const EnvLookup& env) {
+    // ALL_PROXY stands in for a scheme's own variable when that one is unset (curl's order).
+    const auto all = first_set(env, "ALL_PROXY", "all_proxy");
+    const auto or_all = [&all](std::string own) { return own.empty() ? all : own; };
     return {
-        .https = first_set(env, "HTTPS_PROXY", "https_proxy"),
-        .http = first_set(env, "HTTP_PROXY", "http_proxy"),
+        .https = or_all(first_set(env, "HTTPS_PROXY", "https_proxy")),
+        .http = or_all(first_set(env, "HTTP_PROXY", "http_proxy")),
         .no_proxy = first_set(env, "NO_PROXY", "no_proxy"),
     };
 }
@@ -102,6 +151,12 @@ bool no_proxy_matches(std::string_view no_proxy, std::string_view host, std::uin
         }
         if (entry == "*") {
             return true;
+        }
+        if (entry.find('/') != std::string_view::npos) {
+            if (is_ip_literal(host) && in_network(entry, host)) {
+                return true;
+            }
+            continue;
         }
         const auto split = split_port(entry);
         if (!split || (split->second != 0 && split->second != port)) {
@@ -129,11 +184,13 @@ std::expected<std::optional<Url>, Error> proxy_for(const ProxyConfig& config, co
     // curl accepts "host:port" without a scheme; so do we.
     auto proxy = parse_url(raw.find("://") == std::string::npos ? "http://" + raw : raw);
     if (!proxy) {
-        return std::unexpected(make_error(
-            Code::proxy,
-            "bad proxy URL in " + std::string(target.tls ? "HTTPS_PROXY" : "HTTP_PROXY") + ": " +
-                proxy.error().message,
-            "unset it or set it to http://host:port"));
+        return std::unexpected(
+            make_error(Code::proxy,
+                       "bad proxy URL in " +
+                           std::string(target.tls ? "HTTPS_PROXY (or ALL_PROXY)"
+                                                  : "HTTP_PROXY (or ALL_PROXY)") +
+                           ": " + proxy.error().message,
+                       "unset it or set it to http://host:port"));
     }
     if (proxy->tls) {
         return std::unexpected(

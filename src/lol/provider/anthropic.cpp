@@ -1,6 +1,8 @@
 // Anthropic Messages: POST {base}/v1/messages, x-api-key + anthropic-version: 2023-06-01.
 // Prompt caching: cache_control {type: ephemeral} on the system block, the last tool definition
-// and the last user turn (3 of the 4 allowed breakpoints).
+// and the last user turn (3 of the 4 allowed breakpoints), unless Request::cache is off; an hour
+// long when Request::cache_hour says so (Claude models only).
+// Thinking: a budget or adaptive + effort, per model (thinking_form).
 
 #include "lol/provider/dialect.hpp"
 #include "lol/provider/dialect_util.hpp"
@@ -16,9 +18,10 @@ namespace lol::provider {
 
 namespace {
 
-const boost::json::object& ephemeral() {
+const boost::json::object& ephemeral(bool hour) {
     static const boost::json::object kEphemeral{{"type", "ephemeral"}};
-    return kEphemeral;
+    static const boost::json::object kHour{{"type", "ephemeral"}, {"ttl", "1h"}};
+    return hour ? kHour : kEphemeral;
 }
 
 boost::json::object image_block(const Image& image) {
@@ -113,12 +116,34 @@ std::int64_t thinking_budget(Reasoning reasoning, std::int64_t max_tokens) {
 
 } // namespace
 
+ThinkingForm thinking_form(const Endpoint& endpoint, const Request& request) {
+    if (endpoint.thinking) {
+        return *endpoint.thinking;
+    }
+    return request.thinking_form.value_or(thinking_form_for(request.model));
+}
+
 net::Request encode_anthropic(const Endpoint& endpoint, const Request& request) {
+    // An agent that waits longer than five minutes between calls (for subagents, CI, the user)
+    // would write its whole context again after each wait: a Claude model's marks then last an
+    // hour, unless the host refused the ttl.
+    const bool hour =
+        request.cache_hour && endpoint.quirks.cache_ttl && detail::is_claude(request.model);
     boost::json::object body{
         {"model", request.model}, {"max_tokens", request.max_tokens}, {"stream", true}};
+    boost::json::array system{};
     if (!request.system.empty()) {
-        body["system"] = boost::json::array{
-            {{"type", "text"}, {"text", request.system}, {"cache_control", ephemeral()}}};
+        boost::json::object stable{{"type", "text"}, {"text", request.system}};
+        if (request.cache) {
+            stable["cache_control"] = ephemeral(hour);
+        }
+        system.push_back(std::move(stable));
+    }
+    if (!request.system_tail.empty()) {
+        system.push_back({{"type", "text"}, {"text", request.system_tail}});
+    }
+    if (!system.empty()) {
+        body["system"] = std::move(system);
     }
 
     std::vector<WireTurn> turns{};
@@ -126,8 +151,8 @@ net::Request encode_anthropic(const Endpoint& endpoint, const Request& request) 
         append_message(turns, m, endpoint);
     }
     const auto last_user = std::ranges::find(turns | std::views::reverse, "user", &WireTurn::role);
-    if (last_user != turns.rend() && !last_user->content.empty()) {
-        last_user->content.back().as_object()["cache_control"] = ephemeral();
+    if (request.cache && last_user != turns.rend() && !last_user->content.empty()) {
+        last_user->content.back().as_object()["cache_control"] = ephemeral(hour);
     }
     boost::json::array messages{};
     messages.reserve(turns.size());
@@ -142,10 +167,19 @@ net::Request encode_anthropic(const Endpoint& endpoint, const Request& request) 
             tools.push_back(
                 {{"name", t.name}, {"description", t.description}, {"input_schema", t.schema}});
         }
-        tools.back().as_object()["cache_control"] = ephemeral();
+        if (request.cache) {
+            tools.back().as_object()["cache_control"] = ephemeral(hour);
+        }
         body["tools"] = std::move(tools);
     }
-    if (const auto budget = thinking_budget(request.reasoning, request.max_tokens); budget > 0) {
+    // Off sends nothing: "disabled" is refused by the models that always think.
+    if (thinking_form(endpoint, request) == ThinkingForm::adaptive) {
+        if (const auto level = detail::effort(request.reasoning); !level.empty()) {
+            body["thinking"] = {{"type", "adaptive"}};
+            body["output_config"] = {{"effort", level}};
+        }
+    } else if (const auto budget = thinking_budget(request.reasoning, request.max_tokens);
+               budget > 0) {
         body["thinking"] = {{"type", "enabled"}, {"budget_tokens", budget}};
     }
 
@@ -153,7 +187,8 @@ net::Request encode_anthropic(const Endpoint& endpoint, const Request& request) 
     detail::add_data_policy(body, endpoint, request);
     return detail::json_post(api_url(endpoint.base_url, "/messages"),
                              body,
-                             auth_headers(Dialect::anthropic, endpoint.key, endpoint.bearer));
+                             auth_headers(Dialect::anthropic, endpoint.key, endpoint.bearer),
+                             detail::session_of(endpoint, request));
 }
 
 namespace {
@@ -172,10 +207,15 @@ StopReason map_stop(std::string_view reason) {
 }
 
 Usage usage_of(const boost::json::object& u) {
+    const auto* creation = json::object_at(u, "cache_creation");
     return Usage{.in = json::int_at(u, "input_tokens").value_or(0),
                  .out = json::int_at(u, "output_tokens").value_or(0),
                  .cache_read = json::int_at(u, "cache_read_input_tokens").value_or(0),
-                 .cache_write = json::int_at(u, "cache_creation_input_tokens").value_or(0)};
+                 .cache_write = json::int_at(u, "cache_creation_input_tokens").value_or(0),
+                 .cache_write_hour =
+                     creation != nullptr
+                         ? json::int_at(*creation, "ephemeral_1h_input_tokens").value_or(0)
+                         : 0};
 }
 
 class AnthropicDecoder final : public Decoder {
@@ -213,6 +253,7 @@ public:
                 }
             }
         } else if (type == "message_stop") {
+            done_ = true;
             if (stop_) {
                 out.on_event(Stop{*stop_});
             }
@@ -225,6 +266,8 @@ public:
     }
 
     void finish(EventSink& /*out*/) override {}
+
+    [[nodiscard]] bool done() const override { return done_; }
 
 private:
     void start_block(const boost::json::object& o, EventSink& out) {
@@ -281,6 +324,7 @@ private:
 
     std::vector<OpenTool> tools_{};
     std::optional<StopReason> stop_{};
+    bool done_ = false;
 };
 
 } // namespace

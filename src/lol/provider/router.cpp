@@ -14,6 +14,7 @@ Error cancelled() {
 
 constexpr double kPerMillion = 1'000'000.0;
 constexpr double kCacheWriteMarkup = 1.25;
+constexpr double kHourWriteMarkup = 2.0;
 
 void keep_earliest(std::optional<SystemTime>& earliest, SystemTime t) {
     earliest = earliest ? std::min(*earliest, t) : t;
@@ -22,11 +23,14 @@ void keep_earliest(std::optional<SystemTime>& earliest, SystemTime t) {
 } // namespace
 
 double cost_ceiling(const Usage& usage, const Pricing& pricing) {
+    // An hour-long write costs twice the input price, whatever the five-minute price is.
+    const auto hour = std::clamp(usage.cache_write_hour, std::int64_t{0}, usage.cache_write);
     return (static_cast<double>(usage.in) * pricing.in +
             static_cast<double>(usage.out) * pricing.out +
             static_cast<double>(usage.cache_read) * pricing.cache_read.value_or(pricing.in) +
-            static_cast<double>(usage.cache_write) *
-                pricing.cache_write.value_or(pricing.in * kCacheWriteMarkup)) /
+            static_cast<double>(usage.cache_write - hour) *
+                pricing.cache_write.value_or(pricing.in * kCacheWriteMarkup) +
+            static_cast<double>(hour) * pricing.in * kHourWriteMarkup) /
            kPerMillion;
 }
 
@@ -59,11 +63,24 @@ std::expected<Router, Error> Router::create(std::vector<Target> targets, RouterD
     return Router(std::move(targets), deps);
 }
 
-void Router::report_usage(const Target& target, const Usage& usage) const {
+std::chrono::milliseconds Router::backoff(std::chrono::milliseconds step,
+                                          std::optional<std::chrono::milliseconds> told) const {
+    // Retry-After: 0 is no reason to drop the ladder; a longer one is the server's to set.
+    auto delay = std::max(step, told.value_or(std::chrono::milliseconds{0}));
+    if (deps_.roll) {
+        constexpr double kSpread = 0.2;
+        delay += std::chrono::milliseconds{
+            static_cast<std::int64_t>(static_cast<double>(delay.count()) * kSpread * deps_.roll())};
+    }
+    return delay;
+}
+
+void Router::report_usage(const Target& target, std::string_view agent, const Usage& usage) const {
     if (deps_.listener == nullptr) {
         return;
     }
-    UsageRecord record{.profile = target.provider->profile(),
+    UsageRecord record{.agent = std::string{agent},
+                       .profile = target.provider->profile(),
                        .provider = target.provider->name(),
                        .model = target.model,
                        .usage = usage};
@@ -79,11 +96,12 @@ void Router::report_usage(const Target& target, const Usage& usage) const {
 }
 
 // Its cost is unknown; what it can be at most still counts for --max-cost.
-void Router::report_cut(const Target& target, const Error& error) const {
+void Router::report_cut(const Target& target, std::string_view agent, const Error& error) const {
     if (deps_.listener == nullptr) {
         return;
     }
-    UsageRecord record{.profile = target.provider->profile(),
+    UsageRecord record{.agent = std::string{agent},
+                       .profile = target.provider->profile(),
                        .provider = target.provider->name(),
                        .model = target.model,
                        .usage = error.usage};
@@ -95,8 +113,42 @@ void Router::report_cut(const Target& target, const Error& error) const {
     deps_.listener->on_usage(record);
 }
 
+bool Router::waits_long(std::string_view agent) {
+    const std::scoped_lock lock(gaps_->mutex);
+    const auto it = gaps_->by_agent.find(agent);
+    if (it == gaps_->by_agent.end()) {
+        return false;
+    }
+    auto& [ended, long_waits] = it->second;
+    long_waits = long_waits || deps_.clock.now() - ended > kLongGap;
+    return long_waits;
+}
+
+void Router::call_ended(std::string_view agent) {
+    const std::scoped_lock lock(gaps_->mutex);
+    const auto it = gaps_->by_agent.find(agent);
+    if (it != gaps_->by_agent.end()) {
+        it->second.first = deps_.clock.now();
+    } else {
+        gaps_->by_agent.emplace(std::string{agent}, std::pair{deps_.clock.now(), false});
+    }
+}
+
 boost::asio::awaitable<std::expected<Message, Error>> Router::stream(Request request,
                                                                      EventSink& sink) {
+    // One-shot requests (cache off) have no next call to keep a cache for.
+    const auto agent =
+        request.cache ? request.session_secret + '\n' + request.agent : std::string{};
+    request.cache_hour = request.cache_hour || (!agent.empty() && waits_long(agent));
+    auto result = co_await stream_targets(std::move(request), sink);
+    if (!agent.empty()) {
+        call_ended(agent);
+    }
+    co_return result;
+}
+
+boost::asio::awaitable<std::expected<Message, Error>> Router::stream_targets(Request request,
+                                                                             EventSink& sink) {
     const auto wanted = request.reasoning;
     while (true) {
         std::optional<Error> last{};
@@ -121,17 +173,18 @@ boost::asio::awaitable<std::expected<Message, Error>> Router::stream(Request req
                 }
                 request.model = target->model;
                 request.reasoning = target->reasons ? wanted : Reasoning::off;
+                request.thinking_form = target->thinking_form;
 
                 bool out_of_fuel = false;
                 for (std::size_t attempt = 0;; ++attempt) {
                     auto result = co_await target->provider->stream(request, sink);
                     if (result) {
-                        report_usage(*target, result->usage);
+                        report_usage(*target, request.agent, result->usage);
                         co_return std::move(*result);
                     }
                     Error error = std::move(result.error());
                     if (error.output_started && error.kind != ErrorKind::cancelled) {
-                        report_cut(*target, error);
+                        report_cut(*target, request.agent, error);
                     }
                     const auto now = deps_.clock.now();
                     const auto reset = error.kind == ErrorKind::cancelled
@@ -151,12 +204,13 @@ boost::asio::awaitable<std::expected<Message, Error>> Router::stream(Request req
                         last = std::move(error);
                         break;
                     }
-                    if (!is_retryable(error) || attempt == kBackoff.size()) {
+                    if (!is_retryable(error) || attempt == kBackoff.size() ||
+                        gateway_verdict(error)) {
                         last = std::move(error);
                         break;
                     }
                     const auto delay =
-                        retry_after(error.headers, now).value_or(kBackoff.at(attempt));
+                        backoff(kBackoff.at(attempt), retry_after(error.headers, now));
                     if (!co_await deps_.clock.sleep_for(delay)) {
                         co_return std::unexpected(cancelled());
                     }

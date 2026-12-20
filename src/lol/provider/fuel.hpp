@@ -1,7 +1,7 @@
 #pragma once
 
 // Fuel: how much a provider has left (docs/idea/02-providers-and-profiles.md § Fuel).
-// Readings come from a router pool's status (and its /events stream), OpenRouter's key endpoint,
+// Readings come from a gateway's provider listing, OpenRouter's key endpoint,
 // and any response's rate-limit headers. A usage-limit notice (a 429 whose reset is far away, or
 // a body saying the account limit is hit) is an account condition: the provider is exhausted until
 // the stated reset, and the router parks instead of burning retries.
@@ -54,10 +54,10 @@ reading_from_rate_limit_headers(std::span<const net::Header> headers, SystemTime
 [[nodiscard]] std::optional<FuelReading> reading_from_openrouter_key(std::string_view body,
                                                                      SystemTime now);
 
-// Router pool status (`GET /v1/pools/<pool>/status`, and each `/events` payload):
-// {"pool": "...", "accounts": [{"id": "...", "state": "ready|cooling_down|exhausted",
-//   "resetAt": "<RFC 3339>"}]}.
-[[nodiscard]] std::optional<FuelReading> reading_from_pool_status(std::string_view body);
+// A gateway's own pool (multi-ai-router `GET /v1/providers`): {"data": [{"id", "accounts",
+// "available", "needs_reauth", "cooling": [{"cooldown_until": "<RFC 3339>" | null}]}]} →
+// "pool 4/5 ready, 1 needs login", the earliest cooldown as the reset. nullopt: no accounts.
+[[nodiscard]] std::optional<FuelReading> reading_from_router_providers(std::string_view body);
 
 // Usage limits that are waits, not failures: a 429/402/529 whose reset (retry-after, a
 // `resetAt`/`reset_at`/"resets at" in the body, or the exhausted rate-limit window) is at least
@@ -87,12 +87,8 @@ private:
 [[nodiscard]] boost::asio::awaitable<std::expected<std::optional<FuelReading>, Error>>
 read_openrouter_key(Transport& transport, const Endpoint& endpoint, SystemTime now);
 
+// GET {base}/v1/providers of a gateway: what its accounts can serve now, for this key's scope.
 [[nodiscard]] boost::asio::awaitable<std::expected<std::optional<FuelReading>, Error>>
-read_pool_status(Transport& transport, const Endpoint& endpoint, std::string_view pool);
-
-// Follows `GET /v1/pools/<pool>/events` (SSE) and updates the gauge on every payload until the
-// stream ends or the caller cancels. Returns the reason the stream ended.
-[[nodiscard]] boost::asio::awaitable<std::expected<void, Error>> watch_pool_events(
-    Transport& transport, const Endpoint& endpoint, std::string_view pool, FuelGauge& gauge);
+read_router_providers(Transport& transport, const Endpoint& endpoint);
 
 } // namespace lol::provider
