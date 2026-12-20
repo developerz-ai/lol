@@ -3,6 +3,7 @@
 #include "lol/agent/files.hpp"
 #include "lol/agent/frontmatter.hpp"
 #include "lol/agent/glob.hpp"
+#include "lol/tools/skill.hpp"
 
 #include <boost/json.hpp>
 #include <toml++/toml.hpp>
@@ -154,9 +155,16 @@ enum class McpFormat {
     gemini_settings // `.gemini/settings.json` `mcpServers` (httpUrl for http)
 };
 
+// A config file (aider, opencode, MCP) is a few KB; anything this big is not one.
+constexpr std::size_t kMaxConfigFile = std::size_t{1024} * 1024;
+// ~/.claude.json is Claude Code's state too (every project's history): megabytes, its
+// `mcpServers` among them.
+constexpr std::size_t kMaxClaudeState = std::size_t{64} * 1024 * 1024;
+
 struct McpSource {
     std::string_view path;
     McpFormat format;
+    std::size_t limit = kMaxConfigFile;
 };
 
 constexpr std::array kProjectMcp = {
@@ -169,7 +177,7 @@ constexpr std::array kProjectMcp = {
 
 constexpr std::array kGlobalMcp = {
     McpSource{".lol/mcp.json", McpFormat::mcp_servers},
-    McpSource{".claude.json", McpFormat::mcp_servers},
+    McpSource{".claude.json", McpFormat::mcp_servers, kMaxClaudeState},
     McpSource{".codex/config.toml", McpFormat::codex_toml},
     McpSource{".cursor/mcp.json", McpFormat::mcp_servers},
     McpSource{".gemini/settings.json", McpFormat::gemini_settings},
@@ -213,9 +221,6 @@ fs::path canonical_or_self(const fs::path& p) {
     auto c = fs::canonical(p, ec);
     return ec ? p.lexically_normal() : c;
 }
-
-// A config file (aider, opencode, MCP) is a few KB; anything this big is not one.
-constexpr std::size_t kMaxConfigFile = std::size_t{1024} * 1024;
 
 // Why a file was not loaded: it resolves (through a symlink or `..`) outside `root`, the tree it
 // was found for; it is over the limit; or the OS failed. `too_large` lets a caller list a big
@@ -286,7 +291,10 @@ std::vector<fs::path> expand_glob(const fs::path& base, std::string_view pattern
          !ec && it != fs::recursive_directory_iterator();
          it.increment(ec)) {
         std::error_code fec;
-        if (it->is_directory(fec) && skipped_dir(it->path().filename().string())) {
+        // Another branch's checkout (lol -w, a worktree worker): its files are not this one's.
+        if (it->is_directory(fec) && (skipped_dir(it->path().filename().string()) ||
+                                      (it->path().filename() == "worktrees" &&
+                                       it->path().parent_path().filename() == ".claude"))) {
             it.disable_recursion_pending();
             continue;
         }
@@ -510,12 +518,29 @@ void InstructionSet::load_dir(const fs::path& dir, std::vector<Loaded>& out) {
                 }
                 auto fm = parse_frontmatter(*text);
                 auto body = std::string(trim(fm.body));
+                // A glob past the brace alternatives that are expanded would make every file
+                // lookup exponential: dropped, and said.
+                const auto matchable = [&](std::vector<std::string> globs) {
+                    std::erase_if(globs, [&](const std::string& g) {
+                        if (glob_expands(g)) {
+                            return false;
+                        }
+                        listed_.push_back(Listed{
+                            f.string(),
+                            std::format("glob {} has more than {} {{a,b}} alternatives: split it; "
+                                        "ignored",
+                                        g.substr(0, 80),
+                                        kOverlapAlternatives)});
+                        return true;
+                    });
+                    return globs;
+                };
                 if (src.rules == Rules::cursor_mdc) {
                     // alwaysApply → always; globs → lazy; description only (or nothing) → listed.
                     if (fm.get("alwaysApply") == "true") {
                         out.push_back(
                             Loaded{f.string(), "cursor", body, dir, false, roots_.git_root});
-                    } else if (auto globs = fm.list("globs"); !globs.empty()) {
+                    } else if (auto globs = matchable(fm.list("globs")); !globs.empty()) {
                         scoped_.push_back(ScopedRule{f.string(), "cursor", dir, globs, body});
                         scoped_shown_.push_back(false);
                     } else {
@@ -523,7 +548,11 @@ void InstructionSet::load_dir(const fs::path& dir, std::vector<Loaded>& out) {
                             Listed{f.string(), fm.get("description").value_or("cursor rule")});
                     }
                 } else {
-                    auto globs = fm.list("applyTo");
+                    const auto asked = fm.list("applyTo");
+                    auto globs = matchable(asked);
+                    if (globs.empty() && !asked.empty()) {
+                        continue; // every glob of it refused: it applies nowhere
+                    }
                     const bool everywhere = globs.empty() ||
                                             std::ranges::find(globs, "**") != globs.end() ||
                                             std::ranges::find(globs, "**/*") != globs.end();
@@ -1102,6 +1131,13 @@ std::string render_skill_index(std::span<const SkillDef> skills) {
     for (const auto& s : skills) {
         out += std::format("- {}: {}\n", s.name, s.description);
     }
+    // The built-in commands load by name too (`skill {name: "planx"}`); a skill of that name
+    // wins, as the tool tries skills first.
+    for (const auto& c : tools::command_skills()) {
+        if (std::ranges::none_of(skills, [&](const SkillDef& s) { return s.name == c.name; })) {
+            out += std::format("- {}: {}\n", c.name, c.line);
+        }
+    }
     return out;
 }
 
@@ -1258,7 +1294,7 @@ void collect_mcp(const fs::path& root,
             continue;
         }
         // A config linked in from outside its root is not this project's (or user's) config.
-        auto text = load_inside(p, root, kMaxConfigFile);
+        auto text = load_inside(p, root, src.limit);
         if (!text) {
             cfg.problems.push_back(Listed{p.string(), std::move(text.error().why)});
             continue;

@@ -111,4 +111,15 @@ system_prompt(const prompt::Library& library,
               const ProjectContext& project,
               std::string_view scratch_dir);
 
+// The system prompt in two blocks: what stays the same across a resume or a staff change, cached
+// on its own, and the environment (date, staff, git, tree) after it.
+struct SystemPrompt {
+    std::string stable;
+    std::string tail; // from `# Environment` on; empty = none
+};
+
+// Splits a rendered system prompt at its last `# Environment` heading (prompts/system.md ends
+// with that section).
+[[nodiscard]] SystemPrompt split_volatile(std::string full);
+
 } // namespace lol::agent

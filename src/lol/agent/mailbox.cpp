@@ -158,16 +158,6 @@ PostOffice::send(std::string_view from, std::string_view to, std::string_view te
     return std::format("delivered at {}'s next tool boundary", to);
 }
 
-std::expected<std::string, std::string> PostOffice::route_user(std::string_view line) {
-    if (line.starts_with('@')) {
-        auto space = line.find(' ');
-        if (space != std::string_view::npos && space > 1) {
-            return send("you", line.substr(1, space - 1), line.substr(space + 1));
-        }
-    }
-    return send("you", "main", line);
-}
-
 std::string render_mail(const Mail& mail) {
     return std::format("<lol-reminder>✉ from {}: {}</lol-reminder>", mail.from, mail.text);
 }

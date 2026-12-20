@@ -24,6 +24,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace lol::agent {
@@ -42,6 +43,9 @@ struct AgentSpec {
     std::string role = "main";
     std::vector<std::string> models; // the role's list; three malformed calls in a row → next
     std::string system;
+    // The volatile end of the system prompt (split_volatile: date, staff, git, tree): sent after
+    // the cached block, so a resume or a staff change keeps the long stable part warm.
+    std::string system_tail{};
     int max_tokens = 32000;
     std::int64_t window = 128'000; // for a model whose real one nobody knows
     CompactPolicy compact;
@@ -74,6 +78,7 @@ struct Services {
     std::function<Pins()> pins{};      // goal + gaps, re-injected after a compaction
     HandOver* hand_over = nullptr;     // null = this agent's work has one phase
     Progress* progress = nullptr; // plan, work done and PRs pinned at a compaction; null = none
+    std::function<std::chrono::steady_clock::time_point()> now{}; // unset = steady_clock (tests)
 };
 
 // From here (in % of the compaction threshold; of the window when off) the agent is told, once
@@ -87,6 +92,13 @@ inline constexpr std::size_t kReminderReserve = 8192; // reminders and mail show
 inline constexpr int kLoopNote = 3;                   // the 3rd identical call gets a reminder
 inline constexpr int kLoopRefuse = 8;                 // the 8th is refused
 inline constexpr int kMalformedSwitch = 3;
+// Calls in a row whose results were all seen before since the last change: one reminder.
+inline constexpr int kSameResultsNote = 6;
+inline constexpr std::size_t kSeenResultsKept = 4096; // past it, nothing more is remembered
+// How long a provider keeps a prompt cache warm: a gap past it makes the prefix cold anyway.
+inline constexpr std::chrono::minutes kCacheTtl{5};
+inline constexpr int kRefusedSteps = 8; // steps in a row of only refused calls end the turn
+inline constexpr std::size_t kUserLinesKept = 32;
 inline constexpr int kTruncatedRetries = 2; // "continue" asks after a reply cut at max_tokens
 
 struct TurnEnd {
@@ -136,6 +148,10 @@ public:
     void clear_cancel();
 
     [[nodiscard]] bool cancelled() const { return cancelled_; }
+
+    // Lines the user typed while this agent ran (at most kUserLinesKept, newest last): part of
+    // the goal, pinned and shown to the judge.
+    [[nodiscard]] const std::vector<std::string>& user_lines() const { return user_lines_; }
 
     // The signal Esc fires for the current turn: bind work done on this agent's behalf outside
     // run() (evidence, the judge) to it. Shared with the handler cancel() posts, which may run
@@ -191,6 +207,14 @@ private:
     [[nodiscard]] std::int64_t window() const;
     // Where it compacts, for the model the next request goes to; nullopt = /autocompact off.
     [[nodiscard]] std::optional<std::int64_t> threshold() const;
+    // The system prompt or the tools changed since the last request: no thinking is replayed.
+    void drop_thinking_on_new_prefix(const provider::Request& req);
+    // Everything of this agent's next request but its messages: model, system, tools, thinking,
+    // session. A summary on the same model sends the same, so it reads the cached prefix.
+    [[nodiscard]] provider::Request request_shape() const;
+    // Nothing cached would survive anyway: no request yet, a gap past kCacheTtl, another model.
+    [[nodiscard]] bool cache_cold() const;
+    [[nodiscard]] std::chrono::steady_clock::time_point now() const;
     // Compacts where Services::hand_over says the next phase begins. Never ends the turn.
     boost::asio::awaitable<void> hand_over();
     boost::asio::awaitable<void> hand_over_bound();
@@ -211,14 +235,22 @@ private:
     // For the judge: every call that ran is a fact, whatever the tool.
     void
     record_call(const provider::ToolCall& call, const CallOutcome& outcome, std::uint64_t started);
-    boost::asio::awaitable<CallOutcome> run_one(const provider::ToolCall& call);
+    // `same_tool`: calls of this tool in the reply (CallContext::same_tool).
+    boost::asio::awaitable<CallOutcome> run_one(const provider::ToolCall& call,
+                                                std::size_t same_tool);
     std::optional<provider::ToolResult> guard(const provider::ToolCall& call);
     // Forgets the counts of repeated calls once someone edited a file or HEAD moved.
     void notice_changes();
     void after_call(const provider::ToolCall& call,
                     const CallOutcome& outcome,
                     std::vector<std::string>& reminders);
-    void apply_output_budget(std::vector<CallOutcome>& outcomes, std::size_t reserved);
+    // `calls` = the step's calls, in the order of `outcomes`.
+    // Remembers what the call brought; the kSameResultsNote-th call in a row that brought
+    // nothing new gets a reminder (never a refusal: it may be waiting on purpose).
+    void note_seen(const provider::ToolCall& call, CallOutcome& outcome);
+    void apply_output_budget(std::span<const provider::ToolCall> calls,
+                             std::vector<CallOutcome>& outcomes,
+                             std::size_t reserved);
     // What one step shows of tool output: tools::step_cap_bytes of the window.
     [[nodiscard]] std::size_t step_budget() const;
     std::expected<std::filesystem::path, std::string> spill(std::string_view stem,
@@ -242,17 +274,30 @@ private:
     bool switch_model_ = false;            // the streak crossed kMalformedSwitch in this reply
     bool opens_batches_ = false;           // this step's agent has the batch tool
     std::map<std::uint64_t, int> repeats_; // canonical call fingerprint → count
-    std::uint64_t counted_at_epoch_ = 0;   // the edits and the HEAD repeats_ counts from
+    std::unordered_set<std::uint64_t> seen_results_; // tool + result since the last change
+    int same_results_ = 0;                           // calls in a row whose result was already seen
+    std::uint64_t counted_at_epoch_ = 0;             // the edits and the HEAD repeats_ counts from
     std::string counted_at_head_;
     mutable std::mutex cancel_mu_;
     std::shared_ptr<boost::asio::cancellation_signal> cancel_signal_ =
         std::make_shared<boost::asio::cancellation_signal>();
     int turns_ = 0;               // model requests over the agent's life: --max-turns spans a drive
     bool overflow_tried_ = false; // compacted once for a request the window refused
-    bool elide_hard_ = false;     // the last compaction left it above kAfterCompactPercent
-    bool context_noted_ = false;  // told of kContextNotePercent since the context last fell below
-    int truncated_streak_ = 0;    // text replies cut at max_tokens in a row
-    std::vector<Mail> unsent_;    // the user's lines taken since the last request, on the strand
+    bool thinking_retried_ = false; // sent once more without the thinking a 400 refused
+    std::uint64_t prefix_ = 0;      // fnv1a of the system prompt and tools last sent
+    // The last request, for whether its cache is still warm; unset = none sent yet.
+    std::optional<std::chrono::steady_clock::time_point> sent_at_{};
+    std::string sent_model_{};
+    bool elide_hard_ = false;    // the last compaction left it above kAfterCompactPercent
+    bool context_noted_ = false; // told of kContextNotePercent since the context last fell below
+    int truncated_streak_ = 0;   // text replies cut at max_tokens in a row
+    bool asked_empty_ = false;   // an empty final reply was asked again once
+    std::string cut_text_;       // their text, for the reply that continues them
+    std::size_t refused_in_step_ = 0; // calls guard() refused in this step
+    int refused_steps_ = 0;           // steps in a row whose every call was refused
+    std::int64_t cut_at_ = 0;         // the last reply was cut at this output limit; 0 = it was not
+    std::vector<std::string> user_lines_; // what the user typed while it ran, newest last
+    std::vector<Mail> unsent_; // the user's lines taken since the last request, on the strand
     std::atomic<bool> cancelled_{false};
     std::vector<std::function<void()>> cancel_listeners_;
     // Long-lived per-agent pool; each model turn bump-allocates from a monotonic arena over it.

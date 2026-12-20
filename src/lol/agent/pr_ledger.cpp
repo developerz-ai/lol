@@ -140,6 +140,9 @@ void PrLedger::upsert(const PrEntry& entry) {
         if (!was_merged) { // merged is final: a status read before the merge says nothing new
             take(e.state, entry.state);
         }
+        if (!e.head_sha.empty() && !entry.head_sha.empty() && entry.head_sha != e.head_sha) {
+            e.ci.clear(); // the verdict was of the old head; the new one has none until read
+        }
         take(e.ci, entry.ci);
         take(e.merged_at, entry.merged_at);
         if (!entry.gate_cmd.empty()) {

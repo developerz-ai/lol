@@ -1,6 +1,7 @@
 #include "lol/agent/frontmatter.hpp"
 
 #include <algorithm>
+#include <optional>
 
 namespace lol::agent {
 
@@ -122,6 +123,51 @@ std::string_view take_line(std::string_view text, std::size_t& pos) {
     return line;
 }
 
+std::size_t indent_of(std::string_view line) {
+    const auto first = line.find_first_not_of(' ');
+    return first == std::string_view::npos ? line.size() : first;
+}
+
+// `>`, `|`, with a chomping or indentation indicator (`>-`, `|2+`): a block scalar's header.
+bool block_header(std::string_view raw) {
+    return !raw.empty() && (raw.front() == '>' || raw.front() == '|') &&
+           std::ranges::all_of(raw.substr(1), [](char c) {
+               return c == '-' || c == '+' || (c >= '1' && c <= '9');
+           });
+}
+
+// A block scalar's lines (indented, blank ones empty) as its value: `|` keeps the line breaks,
+// `>` folds lines into one, a blank line making a break. The final line break is dropped: these
+// values are names, descriptions and globs.
+std::string block_value(char style, const std::vector<std::string_view>& lines) {
+    std::size_t cut = std::string_view::npos;
+    for (const auto line : lines) {
+        if (!trim(line).empty()) {
+            cut = std::min(cut, indent_of(line));
+        }
+    }
+    std::string out;
+    bool fresh = true; // at the start of a folded paragraph
+    for (const auto raw : lines) {
+        const auto line = trim(raw).empty() ? std::string_view{} : raw.substr(cut);
+        if (style == '|') {
+            out += line;
+            out += '\n';
+        } else if (line.empty()) {
+            out += '\n';
+            fresh = true;
+        } else {
+            out += fresh ? "" : " ";
+            out += trim(line);
+            fresh = false;
+        }
+    }
+    while (!out.empty() && (out.back() == '\n' || out.back() == ' ')) {
+        out.pop_back();
+    }
+    return out;
+}
+
 } // namespace
 
 std::optional<std::string> Frontmatter::get(std::string_view key) const {
@@ -163,15 +209,48 @@ Frontmatter parse_frontmatter(std::string_view text) {
         return fm;
     }
     decltype(fm.fields) fields;
+
+    // A block scalar being read (`description: >`): its lines are indented past its key's.
+    struct Block {
+        char style = '>';
+        std::size_t indent = 0;
+        std::vector<std::string_view> lines;
+    };
+
+    std::optional<Block> block;
+    std::size_t key_indent = 0; // of the last field's line
+    const auto finish = [&] {
+        if (block) {
+            if (auto value = block_value(block->style, block->lines); !value.empty()) {
+                fields.back().values = {std::move(value)};
+            }
+            block.reset();
+        }
+    };
     while (pos < text.size()) {
         auto line = take_line(text, pos);
         if (trim(line) == "---") {
+            finish();
             fm.fields = std::move(fields);
             fm.body = text.substr(pos);
             return fm;
         }
         auto t = trim(line);
+        if (block) {
+            if (t.empty() || indent_of(line) > block->indent) {
+                block->lines.push_back(line);
+                continue;
+            }
+            finish();
+        }
         if (t.empty() || t.front() == '#') {
+            continue;
+        }
+        // A plain scalar carried on to a more indented line: one value, never a new field.
+        if (!t.starts_with("- ") && !fields.empty() && indent_of(line) > key_indent &&
+            !fields.back().listed && fields.back().values.size() == 1) {
+            fields.back().values.front() += " ";
+            fields.back().values.front() += strip_comment(t);
             continue;
         }
         if (t.starts_with("- ") && !fields.empty()) {
@@ -183,7 +262,14 @@ Frontmatter parse_frontmatter(std::string_view text) {
         if (colon == std::string_view::npos) {
             continue;
         }
-        fields.push_back(field_of(std::string(trim(t.substr(0, colon))), t.substr(colon + 1)));
+        key_indent = indent_of(line);
+        auto key = std::string(trim(t.substr(0, colon)));
+        if (const auto raw = strip_comment(t.substr(colon + 1)); block_header(raw)) {
+            fields.push_back({std::move(key), {}, false});
+            block = Block{.style = raw.front(), .indent = key_indent, .lines = {}};
+            continue;
+        }
+        fields.push_back(field_of(std::move(key), t.substr(colon + 1)));
     }
     return fm; // no closing fence: not frontmatter, the whole text is body
 }

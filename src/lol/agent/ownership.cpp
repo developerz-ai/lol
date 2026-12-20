@@ -49,6 +49,10 @@ std::string normalize_claim(std::string_view glob) {
     while (out.size() > 1 && out.back() == '/') {
         out.pop_back();
     }
+    // `.` (and `./`, `/`): the whole tree, as a glob.
+    if (out.empty() || out == "." || out == "/") {
+        return "**";
+    }
     return out;
 }
 
@@ -103,6 +107,10 @@ std::expected<void, std::string> Ownership::claim(std::string agent,
                                                   std::vector<std::string> globs) {
     // One spelling per set: `./src/`, `src/` and `src` are compared and stored as `src`.
     for (auto& g : globs) {
+        if (g.find_first_not_of(" \t") == std::string::npos) {
+            return std::unexpected(std::string(
+                "files_owned has an empty entry: name a path or a glob, `.` for the whole tree"));
+        }
         g = resolve_claim(normalize_claim(g));
         // Decided by the glob alone, never by a walk of the tree under the lock.
         if (!globs_overlap(g, g)) {

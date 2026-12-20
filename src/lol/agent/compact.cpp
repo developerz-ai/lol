@@ -37,6 +37,36 @@ bool tail_boundary(const provider::Message& m) {
            (m.role == provider::Role::user && !is_tool_result_turn(m));
 }
 
+// Index of the newest assistant message with a usage reading; messages.size() = none.
+std::size_t last_reading(std::span<const provider::Message> messages) {
+    for (std::size_t i = messages.size(); i-- > 0;) {
+        const auto& u = messages[i].usage;
+        if (messages[i].role == provider::Role::assistant &&
+            u.in + u.cache_read + u.cache_write + u.out > 0) {
+            return i;
+        }
+    }
+    return messages.size();
+}
+
+// After a rewrite that took `saved` bytes out of the messages before `reading` (last_reading of
+// the history before it): the provider's count stays the base, the bytes are only the delta.
+// Every older reading is dropped; the last one keeps its output and counts the rest as `in`.
+void discount_usage(std::span<provider::Message> messages, std::size_t reading, std::size_t saved) {
+    for (std::size_t i = 0; i < messages.size() && i < reading; ++i) {
+        messages[i].usage = {};
+    }
+    if (reading >= messages.size()) {
+        return;
+    }
+    auto& u = messages[reading].usage;
+    const auto input = u.in + u.cache_read + u.cache_write;
+    u = provider::Usage{.in = std::max<std::int64_t>(input - bytes_to_tokens(saved), 0),
+                        .out = u.out,
+                        .cache_read = 0,
+                        .cache_write = 0};
+}
+
 std::int64_t bytes_tokens(std::span<const provider::Message> messages) {
     std::size_t bytes = 0;
     for (const auto& m : messages) {
@@ -211,6 +241,7 @@ void rebuild(std::vector<provider::Message>& history, std::string head, std::siz
         next.push_back(std::move(history[i]));
     }
     forget_usage(std::span(next).subspan(kept));
+    strip_thinking_from(next, 0); // signed behind the history the summary replaced
     if (next.back().role == provider::Role::assistant) {
         next.push_back(user_message("Continue from the summary."));
     }
@@ -276,14 +307,10 @@ compact_threshold(const CompactPolicy& policy, std::int64_t window, std::int64_t
 std::int64_t estimate_tokens(std::span<const provider::Message> history) {
     std::int64_t base = 0;
     std::size_t from = 0;
-    for (std::size_t i = history.size(); i-- > 0;) {
-        const auto& u = history[i].usage;
-        auto reported = u.in + u.cache_read + u.cache_write + u.out;
-        if (history[i].role == provider::Role::assistant && reported > 0) {
-            base = reported;
-            from = i + 1;
-            break;
-        }
+    if (const auto at = last_reading(history); at < history.size()) {
+        const auto& u = history[at].usage;
+        base = u.in + u.cache_read + u.cache_write + u.out;
+        from = at + 1;
     }
     std::size_t bytes = 0;
     for (auto i = from; i < history.size(); ++i) {
@@ -291,6 +318,19 @@ std::int64_t estimate_tokens(std::span<const provider::Message> history) {
     }
     return base + bytes_to_tokens(bytes);
 }
+
+namespace {
+
+// A stub for an elided result, with the user's lines it carried: they are part of the goal.
+std::string with_user_lines(std::string stub, std::string_view was) {
+    if (auto said = user_lines_in(was); !said.empty()) {
+        stub += '\n';
+        stub += said;
+    }
+    return stub;
+}
+
+} // namespace
 
 std::size_t elide_old_tool_output(std::vector<provider::Message>& history, std::size_t keep_turns) {
     // Find the index where the last `keep_turns` assistant turns begin.
@@ -307,6 +347,9 @@ std::size_t elide_old_tool_output(std::vector<provider::Message>& history, std::
     }
     std::map<std::string, std::string, std::less<>> names; // call id → tool name
     std::size_t elided = 0;
+    auto first = history.size(); // the first message rewritten
+    const auto reading = last_reading(history);
+    std::size_t saved = 0; // bytes taken out before the reading
     for (std::size_t i = 0; i < cutoff; ++i) {
         for (auto& part : history[i].parts) {
             if (const auto* c = std::get_if<provider::ToolCall>(&part)) {
@@ -317,13 +360,20 @@ std::size_t elide_old_tool_output(std::vector<provider::Message>& history, std::
                 }
                 auto it = names.find(r->call_id);
                 auto tool = it == names.end() ? std::string("tool") : it->second;
-                r->content = std::format("[elided: {} {}]", tool, first_line(r->content));
+                auto stub = with_user_lines(
+                    std::format("[elided: {} {}]", tool, first_line(r->content)), r->content);
+                if (i < reading && stub.size() < r->content.size()) {
+                    saved += r->content.size() - stub.size();
+                }
+                r->content = std::move(stub);
                 ++elided;
+                first = std::min(first, i);
             }
         }
     }
     if (elided > 0) {
-        forget_usage(history);
+        strip_thinking_from(history, first);
+        discount_usage(history, reading, saved);
     }
     return elided;
 }
@@ -335,6 +385,8 @@ bool same_word(std::string_view a, std::string_view b) {
         a, b, [](unsigned char x, unsigned char y) { return std::tolower(x) == std::tolower(y); });
 }
 
+// A summary request that carries the agent's tools (for the cached prefix) still wants text.
+constexpr std::string_view kNoTools = "\n\nAnswer with the summary as text; do not call a tool.";
 constexpr std::string_view kSupersededHead = "[superseded: a later read of ";
 constexpr std::string_view kSupersededTail = " shows it]";
 constexpr std::string_view kDroppedHead = "[dropped: ";
@@ -428,13 +480,24 @@ std::int64_t elide_superseded_reads(std::vector<provider::Message>& history,
     if (changes.empty() || tokens < min_tokens) {
         return 0;
     }
+    auto first = history.size();
+    const auto reading = last_reading(history);
+    std::size_t counted = 0; // of `saved`, what the reading counted
     for (const auto& [k, dropped] : changes) {
+        first = std::min(first, reads[k].at);
         const auto& path = reads[k].call->path;
-        reads[k].result->content =
-            dropped ? std::format("{}{}{}", kDroppedHead, path, kDroppedTail)
-                    : std::format("{}{}{}", kSupersededHead, path, kSupersededTail);
+        auto& content = reads[k].result->content;
+        auto stub =
+            with_user_lines(dropped ? std::format("{}{}{}", kDroppedHead, path, kDroppedTail)
+                                    : std::format("{}{}{}", kSupersededHead, path, kSupersededTail),
+                            content);
+        if (reads[k].at < reading && stub.size() < content.size()) {
+            counted += content.size() - stub.size();
+        }
+        content = std::move(stub);
     }
-    forget_usage(history);
+    strip_thinking_from(history, first);
+    discount_usage(history, reading, counted);
     return tokens;
 }
 
@@ -454,10 +517,56 @@ void pin_without_summary(std::vector<provider::Message>& history,
     rebuild(history, std::move(head), tail);
 }
 
+namespace {
+
+constexpr std::string_view kUserLinesHead =
+    "The user added while it ran; these win over the goal where they differ:\n";
+
+std::string user_lines_block(const std::vector<std::string>& lines) {
+    if (lines.empty()) {
+        return {};
+    }
+    std::string out(kUserLinesHead);
+    for (const auto& line : lines) {
+        out += std::format("- {}\n", line);
+    }
+    return out;
+}
+
+} // namespace
+
+std::string Pins::goal_with_user_lines() const {
+    if (user_lines.empty()) {
+        return goal;
+    }
+    return std::format("{}\n{}", user_lines_block(user_lines), goal);
+}
+
+std::string user_lines_in(std::string_view text) {
+    constexpr std::string_view kOpen = "<lol-reminder>\u2709 from user: ";
+    constexpr std::string_view kClose = "</lol-reminder>";
+    std::string out;
+    for (auto at = text.find(kOpen); at != std::string_view::npos; at = text.find(kOpen, at)) {
+        const auto end = text.find(kClose, at);
+        const auto stop = end == std::string_view::npos ? text.size() : end + kClose.size();
+        out += (out.empty() ? "" : "\n");
+        out += text.substr(at, stop - at);
+        at = stop;
+    }
+    return out;
+}
+
 std::string Pins::render() const {
     std::string out;
+    out += user_lines_block(user_lines);
     if (!goal.empty()) {
         out += std::format("Goal (still in force after compaction):\n{}\n", goal);
+    }
+    if (!decisions.empty()) {
+        out += "Decisions the user gave (their answers to `ask`; they hold):\n";
+        for (const auto& d : decisions) {
+            out += std::format("- {}\n", d);
+        }
     }
     if (!done_when.empty()) {
         out += "Done-when:\n";
@@ -562,14 +671,35 @@ Compactor::summarise(std::vector<provider::Message>& history,
                      std::string_view system,
                      const Pins& pins,
                      std::int64_t keep) {
+    provider::Request like;
+    like.system = std::string(system);
+    co_return co_await summarise(history, like, pins, keep);
+}
+
+boost::asio::awaitable<std::expected<void, Failure>>
+Compactor::summarise(std::vector<provider::Message>& history,
+                     const provider::Request& like,
+                     const Pins& pins,
+                     std::int64_t keep) {
     const auto tail = verbatim_tail_start(history, keep);
     // The summary request: the history (the cached prefix), then the compact prompt last. Past the
     // compact model's input, one request per part that fits, then one that merges their summaries.
-    const auto reserved = bytes_to_tokens(prompt_.size() + system.size()) + 16;
-    provider::Request req;
+    provider::Request req = like;
+    req.messages.clear();
     req.model = model_();
-    req.system = std::string(system);
-    req.agent = "compact";
+    req.max_tokens = provider::Request{}.max_tokens;
+    if (req.model != like.model) {
+        // Another model reads nothing cached: its tools and thinking would only cost.
+        req.tools.clear();
+        req.reasoning = provider::Reasoning::off;
+        req.reasoning_chosen = false;
+        req.cache = false;
+    }
+    auto fixed = prompt_.size() + kNoTools.size() + req.system.size() + req.system_tail.size();
+    for (const auto& t : req.tools) {
+        fixed += t.name.size() + t.description.size() + boost::json::serialize(t.schema).size();
+    }
+    const auto reserved = bytes_to_tokens(fixed) + 16;
     auto budget = input_budget_;
     bool sees = false; // pictures go only to a model known to take them: a refusal ends the run
     if (budget == 0) {
@@ -592,10 +722,13 @@ Compactor::summarise(std::vector<provider::Message>& history,
                 (void)drop_images(m, "[image left out of what is summarised]");
             }
         }
+        // The agent's tools ride along for the cache: the answer is text all the same.
+        const auto asked =
+            req.tools.empty() ? std::string(prompt) : std::format("{}{}", prompt, kNoTools);
         if (!msgs.empty() && msgs.back().role == provider::Role::user) {
-            msgs.back().parts.emplace_back(provider::Text{std::format("\n\n{}", prompt)});
+            msgs.back().parts.emplace_back(provider::Text{std::format("\n\n{}", asked)});
         } else {
-            msgs.push_back(user_message(std::string(prompt)));
+            msgs.push_back(user_message(asked));
         }
         auto r = req;
         r.messages = std::move(msgs);

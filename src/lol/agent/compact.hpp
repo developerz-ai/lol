@@ -3,6 +3,7 @@
 #include "lol/agent/ports.hpp"
 #include "lol/agent/pr_ledger.hpp"
 #include "lol/provider/message.hpp"
+#include "lol/provider/request.hpp"
 #include "lol/tools/state.hpp"
 
 #include <boost/asio/awaitable.hpp>
@@ -58,8 +59,9 @@ compact_threshold(const CompactPolicy& policy, std::int64_t window, std::int64_t
 [[nodiscard]] std::int64_t estimate_tokens(std::span<const provider::Message> history);
 
 // Step 1, no model call: tool results older than the last `keep_turns` assistant turns become
-// `[elided: <tool> <first line>]`. Returns how many were elided. When any were, every usage
-// reading is dropped: those counted the old text, so estimate_tokens falls back to bytes.
+// `[elided: <tool> <first line>]`. Returns how many were elided. When any were, the last usage
+// reading is kept less the bytes taken out (the provider's count stays the base: call arguments
+// and text are in it, not in the bytes), and every older one is dropped.
 std::size_t elide_old_tool_output(std::vector<provider::Message>& history,
                                   std::size_t keep_turns = kElideAfterTurns);
 
@@ -67,7 +69,7 @@ std::size_t elide_old_tool_output(std::vector<provider::Message>& history,
 // later read of the same path and range supersedes becomes a stub, and one an edit or write of
 // its path made stale later is dropped. Applied only when it saves at least `min_tokens`, so the
 // cached prefix changes in rare batches, never a little every step. Returns the tokens saved
-// (0 = nothing changed); when any were, every usage reading is dropped.
+// (0 = nothing changed); when any were, usage readings change as for elide_old_tool_output.
 // Scratch comes from `arena` (the turn's): it runs before each request past 50 %.
 std::int64_t elide_superseded_reads(std::vector<provider::Message>& history,
                                     std::int64_t min_tokens,
@@ -88,14 +90,24 @@ struct Pins {
     std::string plan_status{};         // its status.yml, read again at this compaction
     std::string done{};                // per-directory diffstat since the run started
     std::vector<std::string> ledger{}; // ledger_line() of each of the run's PRs
+    // What the user typed while the run went on: part of the goal, and where they differ, it wins.
+    std::vector<std::string> user_lines{};
+    // The user's answers to `ask` (`Q: … A: …`), from the run's start on.
+    std::vector<std::string> decisions{};
 
     [[nodiscard]] bool empty() const {
-        return goal.empty() && todo.empty() && brief.empty() && plan_dir.empty() && done.empty() &&
-               ledger.empty();
+        return goal.empty() && user_lines.empty() && decisions.empty() && todo.empty() &&
+               brief.empty() && plan_dir.empty() && done.empty() && ledger.empty();
     }
 
     [[nodiscard]] std::string render() const;
+    // The goal as the judge reads it: the user's lines first, saying that they win.
+    [[nodiscard]] std::string goal_with_user_lines() const;
 };
+
+// Each line the user typed in `text`, as render_mail wrote it onto a tool result, joined by
+// newlines; empty when there is none. Elision keeps them: they are part of the goal.
+[[nodiscard]] std::string user_lines_in(std::string_view text);
 
 // What a compaction pins beyond the goal, asked again at every one: a long run's plan, the work
 // done and its PRs change between compactions, and a stale pin misleads more than none.
@@ -168,6 +180,16 @@ public:
     // past the compact model's input budget, one call per part that fits and then one that merges
     // their summaries; then history = summary + pins + the last `keep` tokens verbatim, with their
     // stale usage readings dropped. A summary cut at the output limit is asked again once, shorter.
+    // `like` = the agent's own request without its messages (Agent::request_shape): on the same
+    // model the summary sends the same system, tools and thinking, so the history before it is a
+    // cache read; on another model nothing of it is cached, so no cache mark is sent.
+    [[nodiscard]] boost::asio::awaitable<std::expected<void, Failure>>
+    summarise(std::vector<provider::Message>& history,
+              const provider::Request& like,
+              const Pins& pins,
+              std::int64_t keep = kKeepVerbatimTokens);
+
+    // Between runs, with no agent: only the system prompt is known.
     [[nodiscard]] boost::asio::awaitable<std::expected<void, Failure>>
     summarise(std::vector<provider::Message>& history,
               std::string_view system,

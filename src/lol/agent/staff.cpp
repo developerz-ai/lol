@@ -380,15 +380,28 @@ std::expected<std::string, std::string> StaffBoard::apply(const boost::json::obj
     if (names.size() > 1 && role != "worker") {
         return std::unexpected("only the worker role takes several models");
     }
+    // Workers named in plain words ("deepseek, hy4, gpt"): a word the catalog does not hold is
+    // said once, and its seats go to main, so the rest of the request still runs as asked.
     std::vector<std::string> refs;
     std::string resolved;
+    std::string unmatched;
     for (const auto& name : names) {
         auto id = resolver_.resolve(name);
-        if (!id) {
+        if (!id && role != "worker") {
             return std::unexpected(std::move(id.error()));
+        }
+        if (!id) {
+            unmatched += std::format("{}{}", unmatched.empty() ? "" : "; ", id.error());
+            refs.emplace_back(); // main's, filled below
+            continue;
         }
         resolved += std::format("{}{} → {}", resolved.empty() ? "" : "; ", name, *id);
         refs.push_back(std::move(*id));
+    }
+    if (!unmatched.empty()) {
+        const auto main = base().main;
+        std::ranges::replace(refs, std::string{}, main);
+        unmatched = std::format(". Not found, so main ({}) takes their seats: {}", main, unmatched);
     }
 
     // A change for this command edits what is in force now; a longer one edits the base, so a
@@ -440,7 +453,7 @@ std::expected<std::string, std::string> StaffBoard::apply(const boost::json::obj
     }
     return std::format(
         "staff (until {}): main {}, worker {}, explore {}, judge {}, compact {}, plan {}. "
-        "Resolved: {}{}",
+        "Resolved: {}{}{}",
         until == "command" ? "this command ends"
         : until == "exit"  ? "exit"
                            : "changed",
@@ -450,7 +463,8 @@ std::expected<std::string, std::string> StaffBoard::apply(const boost::json::obj
         now.judge,
         now.compact,
         now.plan,
-        resolved,
+        resolved.empty() ? "none" : resolved,
+        unmatched,
         later);
 }
 
@@ -459,10 +473,10 @@ LocalTool StaffBoard::tool() {
     t.def.name = "set_models";
     // Without "first" a model starts on the work and the choice comes too late, or never.
     t.def.description =
-        "Change which model does a role. When the user's message names a model or provider for the "
-        "work, call this first, "
-        "before reading or running anything; never otherwise. \"using X\", \"X codes\": worker; "
-        "\"just X\": all; \"X plans\": plan; \"X judges\": judge; \"X orchestrates\": main.";
+        "Change which model does a role. Call it first when the user's message names a model or "
+        "provider for the work, never otherwise. \"using X\": worker; \"just X\": all; \"X "
+        "plans\": plan; \"X judges\": judge; \"X orchestrates\": main. The user's words as "
+        "written; tell the user what was not found.";
     t.def.schema = set_models_schema();
     t.run = [this](const provider::ToolCall& call, const CallContext& /*ctx*/) {
         auto r = apply(call.args);

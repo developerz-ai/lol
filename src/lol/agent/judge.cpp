@@ -344,10 +344,12 @@ bool is_verdict_object(const boost::json::value& v) {
 std::expected<Verdict, std::string> parse_verdict(std::string_view text) {
     // Prose around the JSON may hold braces of its own. A `{` or `[` that starts one complete JSON
     // value is consumed as a unit (an object nested in an object or array is never a verdict);
-    // one that does not is prose. The first top-level verdict object wins.
+    // one that does not is prose. The last top-level verdict object wins (a draft comes first);
+    // `met` beside a `not_met` is `not_met`: one doubt is enough.
     std::optional<boost::json::value> found;
+    bool doubted = false;
     bool any_json = false;
-    for (auto open = text.find_first_of("{["); open != std::string_view::npos && !found;) {
+    for (auto open = text.find_first_of("{["); open != std::string_view::npos;) {
         boost::json::stream_parser p;
         boost::system::error_code ec;
         const auto used = p.write_some(text.data() + open, text.size() - open, ec);
@@ -358,7 +360,11 @@ std::expected<Verdict, std::string> parse_verdict(std::string_view text) {
         auto value = p.release();
         any_json = any_json || value.is_object();
         if (is_verdict_object(value)) {
-            found = std::move(value);
+            const bool met = value.get_object().at("verdict").get_string() == "met";
+            if (!met || !doubted) {
+                doubted = doubted || !met;
+                found = std::move(value);
+            }
         }
         open = text.find_first_of("{[", open + used);
     }
@@ -388,8 +394,8 @@ std::expected<Verdict, std::string> parse_verdict(std::string_view text) {
     // Missing `progress` leaves the decision to the evidence fingerprint alone. Waiting has no such
     // check: there only what was said counts.
     const auto* progress = obj.if_contains("progress");
-    v.progress =
-        progress != nullptr && progress->is_bool() ? progress->get_bool() : !v.wait.value_or(false);
+    v.progress_said = progress != nullptr && progress->is_bool();
+    v.progress = v.progress_said ? progress->get_bool() : !v.wait.value_or(false);
     if (const auto* proved = obj.if_contains("proved"); proved != nullptr && proved->is_array()) {
         for (const auto& p : proved->get_array()) {
             const auto* o = p.if_object();
@@ -554,24 +560,14 @@ std::optional<int> bash_exit_code(std::string_view result) {
 // ---- evidence --------------------------------------------------------------------------------
 
 std::string Evidence::render() const {
-    // The agent's own words, quoted line by line: a heading or a ledger-like row in them can
-    // never pass for one of the sections below.
-    std::string out = "Final message (quoted; claims in it are not evidence):\n";
-    if (final_text.empty()) {
-        out += "> (empty)";
-    }
-    for (std::string_view rest = final_text; !rest.empty();) {
-        auto line = rest.substr(0, rest.find('\n'));
-        rest.remove_prefix(std::min(rest.size(), line.size() + 1));
-        out += "> ";
-        out += line;
-        out += rest.empty() ? "" : "\n";
-    }
+    // What a later round repeats comes first and what it changes last (the final message), so two
+    // rounds share a cached prefix.
+    std::string out;
     if (!conversation.empty()) {
-        out += "\n\nSaid before this request (quoted, the newest last; context, not the goal):\n" +
-               conversation;
+        out += "Said before this request (quoted, the newest last; context, not the goal):\n" +
+               conversation + "\n\n";
     }
-    out += std::format("\n\nCommands run this session, and every other tool call (at most {}; "
+    out += std::format("Commands run this session, and every other tool call (at most {}; "
                        "their output below them, whole unless a line says it was cut):\n",
                        kEvidenceCommands);
     if (commands.empty()) {
@@ -676,6 +672,19 @@ std::string Evidence::render() const {
         for (const auto& row : rows | std::views::reverse) {
             out += row;
         }
+    }
+    // The agent's own words, quoted line by line: a heading or a ledger-like row in them can
+    // never pass for one of the sections above.
+    out += "\nFinal message (quoted; claims in it are not evidence):\n";
+    if (final_text.empty()) {
+        out += "> (empty)";
+    }
+    for (std::string_view rest = final_text; !rest.empty();) {
+        auto line = rest.substr(0, rest.find('\n'));
+        rest.remove_prefix(std::min(rest.size(), line.size() + 1));
+        out += "> ";
+        out += line;
+        out += rest.empty() ? "" : "\n";
     }
     return out;
 }
@@ -1288,6 +1297,8 @@ boost::asio::awaitable<std::expected<Verdict, Failure>> Judge::judge(
     provider::Request req;
     req.model = model_();
     req.agent = "judge"; // its effort and its identity to the staff
+    req.session_secret = session_;
+    req.cache = false; // one message, asked once: a cache written for it is never read
     req.messages = messages;
     // A reasoning model thinks in them first; never more than the model gives or its window
     // leaves, as for the compactor.

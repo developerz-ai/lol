@@ -21,11 +21,11 @@ namespace {
 
 // Appended to a repo's own `feature`/`planx`/`init`: the doctrine a repo file cannot drop.
 constexpr std::string_view kFooter =
-    "\n\n---\nlol: never ask the user a question; decide, record the decision and why, continue. "
-    "End with the final report in the shape from the system prompt.";
+    "\n\n---\nlol: questions go through `ask`, before your first change; after it, decide, say "
+    "why in the report, continue. End with the final report in the shape from the system prompt.";
 constexpr std::string_view kJudgedFooter =
-    "\nCall done_when first with the checkable done-when list: the judge holds you to it after "
-    "every turn.";
+    "\nRecord the done-when list with `done_when` once you have looked at the repo, before the "
+    "first change: the judge holds you to it after every turn.";
 
 std::string_view trim(std::string_view s) {
     auto b = s.find_first_not_of(" \t\r\n");
@@ -180,6 +180,10 @@ Invocation parse_input(std::string_view line,
     auto args =
         space == std::string_view::npos ? std::string{} : std::string(trim(line.substr(space)));
     using K = Invocation::Kind;
+    if (name.find_first_of("/.") != std::string::npos) {
+        // `/src/main.cpp crashes`: a path, and no command name holds a slash or a dot.
+        return Invocation{K::goal, {}, std::string(line)};
+    }
     if (name == "goal") {
         return Invocation{K::goal, name, args};
     }

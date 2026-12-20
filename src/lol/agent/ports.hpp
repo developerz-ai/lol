@@ -90,6 +90,9 @@ struct CallContext {
     std::filesystem::path cwd;
     std::int64_t window =
         0; // the calling model's window in tokens, 0 = unknown: caps scale with it
+    // Calls of this same tool in the reply this call came in (1 = alone): `task` sends two or
+    // more to the background, so main stays reachable and each report wakes it as it lands.
+    std::size_t same_tool = 1;
 };
 
 struct CallOutcome {

@@ -111,6 +111,8 @@ struct Judging {
 };
 
 inline constexpr int kJudgeTries = 5;
+// Rounds in a row on the same gaps after which the ladder climbs, whatever the judge says.
+inline constexpr int kSameGapsClimb = 2;
 
 // Drives an agent to a verdict: end_turn → evidence → judge → gaps (+ ladder rung) as the next
 // user turn, until met, the ladder is exhausted, Esc, or a hard error. Without `judging` it is

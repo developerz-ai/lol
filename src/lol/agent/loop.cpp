@@ -27,6 +27,7 @@
 #include <format>
 #include <limits>
 #include <numeric>
+#include <ranges>
 
 namespace lol::agent {
 
@@ -116,15 +117,22 @@ std::string describe(const std::exception_ptr& ep) {
     }
 }
 
+// The last whole lines of `text` that fit in `max` bytes; empty when not even one does.
+std::string_view line_tail(std::string_view text, std::size_t max) {
+    if (text.size() <= max) {
+        return text;
+    }
+    auto from = text.find('\n', text.size() - max);
+    return from == std::string_view::npos ? std::string_view{} : text.substr(from + 1);
+}
+
 std::size_t line_count(std::string_view text) {
     return static_cast<std::size_t>(std::ranges::count(text, '\n')) + (text.empty() ? 0 : 1);
 }
 
-// The request did not fit the model's window, and the provider said how big that is.
+// The request did not fit the model's window, whether or not the provider said how big it is.
 bool overflowed(const provider::Error& error) {
-    return (error.status == 400 || error.status == 413) &&
-           (provider::context_limit_from_error(error.body) ||
-            provider::context_limit_from_error(error.message));
+    return provider::is_context_overflow(error);
 }
 
 // How providers answer a picture sent to a model that takes none. A 404 is also a model that is
@@ -139,6 +147,31 @@ bool may_refuse_images(const provider::Error& error) {
         return names(error.body) || names(error.message);
     }
     return error.status == 400 || error.status == 415 || error.status == 422;
+}
+
+// The provider refused a picture itself (too big, a bad format), not pictures as such: it names
+// one. 400/413/422 whose words say image.
+bool names_an_image(const provider::Error& error) {
+    if (error.status != 400 && error.status != 413 && error.status != 422) {
+        return false;
+    }
+    const auto names = [](std::string_view text) {
+        return text.contains("image") || text.contains("Image");
+    };
+    return names(error.body) || names(error.message);
+}
+
+// The pictures of the newest message that has any become a note with the provider's words.
+bool drop_newest_images(std::vector<provider::Message>& history, const provider::Error& error) {
+    for (auto& m : history | std::views::reverse) {
+        if (drop_images(m,
+                        std::format("[image left out: the provider refused it ({}). Make it "
+                                    "smaller (crop, scale) and read it again.]",
+                                    provider::describe(error)))) {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool drop_all_images(std::vector<provider::Message>& history, std::string_view note) {
@@ -187,6 +220,8 @@ std::uint64_t call_fingerprint(const provider::ToolCall& call, std::pmr::memory_
     text += call.name;
     text += '\x1f';
     canonical(boost::json::value(call.args), text, arena);
+    text += '\x1f';
+    text += call.raw_args; // unparsed arguments: two different broken calls are two calls
     return fnv1a(text);
 }
 
@@ -291,7 +326,12 @@ std::vector<std::string> Agent::collect_mail(std::vector<std::string>* from_user
         (from_user != nullptr && mail.from == "user" ? *from_user : out)
             .push_back(render_mail(mail));
         if (mail.from == "user") {
+            if (user_lines_.size() == kUserLinesKept) {
+                user_lines_.erase(user_lines_.begin());
+            }
+            user_lines_.push_back(mail.text);
             repeats_.clear(); // they may have asked for just that
+            seen_results_.clear();
             unsent_.push_back(std::move(mail));
         }
     }
@@ -339,6 +379,49 @@ std::int64_t Agent::window() const {
     return limits_.window > 0 ? limits_.window : spec_.window;
 }
 
+std::chrono::steady_clock::time_point Agent::now() const {
+    return services_.now ? services_.now() : std::chrono::steady_clock::now();
+}
+
+bool Agent::cache_cold() const {
+    return !sent_at_ || now() - *sent_at_ > kCacheTtl || sent_model_ != model();
+}
+
+provider::Request Agent::request_shape() const {
+    provider::Request req;
+    req.model = std::string(model());
+    req.system = spec_.system;
+    req.system_tail = spec_.system_tail;
+    req.tools = services_.tools.defs();
+    req.max_tokens = reply_room(limits_, spec_.max_tokens);
+    req.agent = spec_.name;
+    if (spec_.thinking) {
+        req.reasoning = *spec_.thinking;
+        req.reasoning_chosen = true;
+    }
+    req.session_secret = spec_.session;
+    return req;
+}
+
+void Agent::drop_thinking_on_new_prefix(const provider::Request& req) {
+    std::string text = req.system;
+    text += '\x1f';
+    text += req.system_tail;
+    for (const auto& d : req.tools) {
+        text += '\x1f';
+        text += d.name;
+        text += '\x1f';
+        text += d.description;
+        text += '\x1f';
+        text += boost::json::serialize(d.schema);
+    }
+    const auto prefix = fnv1a(text);
+    if (std::exchange(prefix_, prefix) != prefix) {
+        // Signed thinking holds only behind the system prompt and tools it was made after.
+        (void)strip_thinking_from(history_, 0);
+    }
+}
+
 std::optional<std::int64_t> Agent::threshold() const {
     return compact_threshold(spec_.compact, window(), reply_room(limits_, spec_.max_tokens));
 }
@@ -349,6 +432,7 @@ std::size_t Agent::step_budget() const {
 
 asio::awaitable<Pins> Agent::gather_pins() {
     auto pins = services_.pins ? services_.pins() : Pins{};
+    pins.user_lines = user_lines_;
     if (services_.progress != nullptr) {
         co_await services_.progress->fill(pins);
     }
@@ -362,9 +446,11 @@ asio::awaitable<std::expected<void, Failure>> Agent::maybe_compact(Why why) {
     const auto threshold = this->threshold();
     // Relative to where it compacts (the window itself when that is off).
     const auto point = threshold.value_or(window);
-    if (why == Why::due && before * 100 >= point * kEarlyElidePercent) {
-        // Early and in batches (a twentieth of the window at least): the cached prefix changes
-        // rarely, and the threshold comes later or never.
+    if (why == Why::due && before * 100 >= point * kEarlyElidePercent &&
+        (cache_cold() || (threshold && before >= *threshold))) {
+        // Early and in batches (a twentieth of the window at least), and only when the cached
+        // prefix is cold anyway or a compaction is due: a rewrite of a warm prefix costs more
+        // than the tokens it saves for a long time.
         std::pmr::monotonic_buffer_resource arena(&pool_);
         if (elide_superseded_reads(history_, std::max<std::int64_t>(window / 20, 1), arena) > 0) {
             before = estimate_tokens(history_);
@@ -383,8 +469,12 @@ asio::awaitable<std::expected<void, Failure>> Agent::maybe_compact(Why why) {
     if (why != Why::due || (threshold && after >= *threshold)) {
         if (services_.compactor != nullptr) {
             const auto pins = co_await gather_pins();
-            const auto keep = verbatim_budget(window);
-            auto done = co_await services_.compactor->summarise(history_, spec_.system, pins, keep);
+            // What no request has carried to the model yet stays whole (up to a quarter of the
+            // window): the summary is written by a model that has not seen it either.
+            const auto keep = std::max(verbatim_budget(window),
+                                       std::min(last_exchange_tokens(history_), window / 4));
+            auto done =
+                co_await services_.compactor->summarise(history_, request_shape(), pins, keep);
             if (!done) {
                 if (why == Why::user || cancelled_) {
                     co_return std::unexpected(std::move(done.error()));
@@ -407,6 +497,7 @@ asio::awaitable<std::expected<void, Failure>> Agent::maybe_compact(Why why) {
         }
     }
     repeats_.clear(); // what those calls said may be gone from the history: asking again is no loop
+    seen_results_.clear();
     services_.observer.on_compact(spec_.name, before, after);
     co_return std::expected<void, Failure>{};
 }
@@ -486,7 +577,7 @@ asio::awaitable<void> Agent::hand_over() {
     pins.brief = *brief;
     // Changes the history only once the whole summary is there.
     auto done = co_await services_.compactor->summarise(
-        history_, spec_.system, pins, last_exchange_tokens(history_));
+        history_, request_shape(), pins, last_exchange_tokens(history_));
     const auto after = estimate_tokens(history_);
     if (done) {
         services_.observer.on_compact(spec_.name, before, after);
@@ -511,6 +602,7 @@ void Agent::notice_changes() {
     auto head = guards::head_stamp(services_.tools.cwd(spec_.name, services_.cwd));
     if (epoch != counted_at_epoch_ || head != counted_at_head_) {
         repeats_.clear();
+        seen_results_.clear();
         counted_at_epoch_ = epoch;
         counted_at_head_ = std::move(head);
     }
@@ -562,11 +654,20 @@ void Agent::record_call(const provider::ToolCall& call,
         .result = fnv1a(text.substr(timed))});
 }
 
-asio::awaitable<CallOutcome> Agent::run_one(const provider::ToolCall& call) {
+asio::awaitable<CallOutcome> Agent::run_one(const provider::ToolCall& call, std::size_t same_tool) {
     services_.observer.on_tool(spec_.name, call);
     CallOutcome outcome;
-    if (auto refused = guard(call)) {
+    if (cut_at_ > 0 && !call.raw_args.empty()) {
+        // Not the model's mistake: the output limit ended its arguments. No repair, no count.
+        outcome.result = error_result(
+            call.id,
+            std::format("your reply was cut at the output limit ({} tokens) inside this call: "
+                        "nothing ran. Send it again in smaller pieces (write part of the file, "
+                        "then add the rest with edits).",
+                        cut_at_));
+    } else if (auto refused = guard(call)) {
         outcome.result = std::move(*refused);
+        ++refused_in_step_;
     } else if (opens_batches_ && is_batch(call.name)) { // every batch that opens was: not this
         outcome.result =
             error_result(call.id, open_batch(call).error_or("batch: it opened and still ran"));
@@ -575,8 +676,11 @@ asio::awaitable<CallOutcome> Agent::run_one(const provider::ToolCall& call) {
         // The tree a command checks is the one it started on: an edit landing while it runs
         // (another agent's) makes its result stale, not current.
         const auto started_epoch = services_.commands != nullptr ? services_.commands->epoch() : 0;
-        outcome = co_await services_.tools.call(
-            call, CallContext{.agent = spec_.name, .cwd = services_.cwd, .window = window()});
+        outcome = co_await services_.tools.call(call,
+                                                CallContext{.agent = spec_.name,
+                                                            .cwd = services_.cwd,
+                                                            .window = window(),
+                                                            .same_tool = same_tool});
         outcome.result.call_id = call.id;
         if (services_.commands != nullptr) {
             record_call(call, outcome, started_epoch);
@@ -585,9 +689,16 @@ asio::awaitable<CallOutcome> Agent::run_one(const provider::ToolCall& call) {
         // test runs after it, even later in the same reply, are not a loop.
         // Only a file change counts as one: a serial `bash true` changes nothing it can prove.
         if (!outcome.result.is_error && is_edit_tool(ran_as(call, outcome))) {
+            // The tree changed now, not when the reply's calls are done: a test later in this
+            // reply checks the edited tree and is current.
+            if (services_.commands != nullptr) {
+                services_.commands->note_change();
+                counted_at_epoch_ = services_.commands->epoch(); // this edit's count stays
+            }
             std::pmr::monotonic_buffer_resource arena(&pool_);
             const auto fp = call_fingerprint(call, arena);
             std::erase_if(repeats_, [fp](const auto& kv) { return kv.first != fp; });
+            seen_results_.clear();
         }
     }
     services_.observer.on_tool_result(spec_.name, outcome.result);
@@ -618,6 +729,10 @@ Agent::run_calls(const std::vector<const provider::ToolCall*>& calls,
             return cancelled_result(c);
         }
         return CallOutcome{error_result(c.id, "tool failed inside lol: " + describe(error)), false};
+    };
+    auto same_tool = [&](std::size_t k) {
+        return static_cast<std::size_t>(std::ranges::count_if(
+            calls, [&](const provider::ToolCall* c) { return c->name == calls[k]->name; }));
     };
     const auto sig = signal();
     std::size_t i = 0;
@@ -653,7 +768,7 @@ Agent::run_calls(const std::vector<const provider::ToolCall*>& calls,
             try {
                 outcomes[i] = co_await asio::co_spawn(
                     strand_,
-                    run_one(*calls[i]),
+                    run_one(*calls[i], same_tool(i)),
                     asio::bind_cancellation_slot(sig->slot(), asio::use_awaitable));
             } catch (const std::exception& e) {
                 outcomes[i] = aborted_result(*calls[i], e);
@@ -664,11 +779,13 @@ Agent::run_calls(const std::vector<const provider::ToolCall*>& calls,
                 failed.emplace(batch_of[i], number_in_batch(i));
             }
         } else {
-            using Op = decltype(asio::co_spawn(strand_, run_one(*calls[i]), asio::deferred));
+            using Op =
+                decltype(asio::co_spawn(strand_, run_one(*calls[i], same_tool(i)), asio::deferred));
             std::vector<Op> ops;
             ops.reserve(j - i);
             for (auto k = i; k < j; ++k) {
-                ops.push_back(asio::co_spawn(strand_, run_one(*calls[k]), asio::deferred));
+                ops.push_back(
+                    asio::co_spawn(strand_, run_one(*calls[k], same_tool(k)), asio::deferred));
             }
             auto group =
                 co_await asio::experimental::make_parallel_group(std::move(ops))
@@ -686,14 +803,31 @@ Agent::run_calls(const std::vector<const provider::ToolCall*>& calls,
     co_return outcomes;
 }
 
+void Agent::note_seen(const provider::ToolCall& call, CallOutcome& outcome) {
+    // `exit=0 (12 ms)`: the same result took another time.
+    const std::string_view text = outcome.result.content;
+    const bool bash = ran_as(call, outcome) == "bash";
+    const auto body = bash ? text.substr(std::min(text.size(), text.find('\n'))) : text;
+    std::string key(ran_as(call, outcome));
+    key += '\x1f';
+    key += body;
+    if (seen_results_.size() >= kSeenResultsKept || seen_results_.insert(fnv1a(key)).second) {
+        same_results_ = 0; // new, or past what is remembered: nothing to say
+        return;
+    }
+    // Polling with a moving argument, or reads in rotation: each call new, nothing it says new.
+    if (++same_results_ == kSameResultsNote) {
+        outcome.result.content += std::format(
+            "\n<lol-reminder>the last {} calls brought nothing new: each result was already "
+            "seen since the last change. Stop polling or rereading; change approach, or wait on "
+            "what you need (`bash` with `until`).</lol-reminder>",
+            kSameResultsNote);
+    }
+}
+
 void Agent::after_call(const provider::ToolCall& call,
                        const CallOutcome& outcome,
                        std::vector<std::string>& reminders) {
-    if (is_edit_tool(ran_as(call, outcome)) && !outcome.result.is_error &&
-        services_.commands != nullptr) {
-        services_.commands->note_change();               // earlier test runs checked an older tree
-        counted_at_epoch_ = services_.commands->epoch(); // run_one kept the count of this edit
-    }
     if (spec_.instructions) {
         auto path = string_arg(call, "path");
         if (!path.empty()) {
@@ -716,7 +850,9 @@ std::expected<std::filesystem::path, std::string> Agent::spill(std::string_view 
     return create_private_unique(services_.scratch_dir, "out", stem, text);
 }
 
-void Agent::apply_output_budget(std::vector<CallOutcome>& outcomes, std::size_t reserved) {
+void Agent::apply_output_budget(std::span<const provider::ToolCall> calls,
+                                std::vector<CallOutcome>& outcomes,
+                                std::size_t reserved) {
     // Everything the model sees inline counts: notices, and the `reserved` bytes of reminders
     // and mail that follow. Each result not shown whole keeps room for its notice.
     const auto budget = step_budget();
@@ -754,16 +890,24 @@ void Agent::apply_output_budget(std::vector<CallOutcome>& outcomes, std::size_t 
             const auto room = cap - std::min(cap, shown + later);
             const auto head_len =
                 std::min(kSpillPreview, room > kSpillNoticeMax ? room - kSpillNoticeMax : 0);
-            const auto head = utf8_prefix(r.content, head_len);
+            // A command's verdict is in its last lines: it keeps head and tail. A read keeps its
+            // head, and the next page goes on from there.
+            const bool bash = ran_as(calls[i], outcomes[i]) == "bash";
+            const auto head = utf8_prefix(r.content, bash ? head_len / 2 : head_len);
+            const auto tail = bash ? line_tail(std::string_view(r.content).substr(head.size()),
+                                               head_len - head.size())
+                                   : std::string_view{};
             // The next page starts at the line the head breaks off in: nothing is skipped.
             const auto next = static_cast<std::size_t>(std::ranges::count(head, '\n')) + 1;
-            r.content = std::format("{}{}[… output saved: {} ({} lines, {} bytes). Next: {}]",
+            r.content = std::format("{}{}[… output saved: {} ({} lines, {} bytes). Next: {}]{}{}",
                                     head,
                                     head.empty() ? "" : "\n",
                                     saved->string(),
                                     line_count(r.content),
                                     r.content.size(),
-                                    tools::page_call(*saved, next));
+                                    tools::page_call(*saved, next),
+                                    tail.empty() ? "" : "\n",
+                                    tail);
         } else {
             r.content = std::format(
                 "output dropped: this step passed its {} KB output budget and saving it failed "
@@ -823,6 +967,7 @@ asio::awaitable<TurnEnd> Agent::run_on_strand(std::string user_text) {
     if (!user_text.empty()) {
         services_.tools.begin_turn(spec_.name);
         truncated_streak_ = 0; // a new request gets its own retries
+        cut_text_.clear();     // and a report of its own
         // After an Esc mid-stream the last message is the unanswered user turn: extend it.
         if (!history_.empty() && history_.back().role == provider::Role::user) {
             history_.back().parts.emplace_back(provider::Text{"\n\n" + user_text});
@@ -856,20 +1001,12 @@ asio::awaitable<TurnEnd> Agent::run_on_strand(std::string user_text) {
             (void)drop_all_images(history_, kNoImages); // taken in by a model that could see them
         }
 
-        const auto defs = services_.tools.defs();
-        provider::Request req;
-        req.model = std::string(model());
+        auto req = request_shape();
+        drop_thinking_on_new_prefix(req);
+        sent_at_ = now();
+        sent_model_ = req.model;
         const auto acting = services_.model.acting(req.model, spec_.name);
-        req.system = spec_.system;
         req.messages = history_;
-        req.tools = defs;
-        req.max_tokens = reply_room(limits_, spec_.max_tokens);
-        req.agent = spec_.name;
-        if (spec_.thinking) {
-            req.reasoning = *spec_.thinking;
-            req.reasoning_chosen = true;
-        }
-        req.cache_key = spec_.session.empty() ? spec_.name : spec_.session + ":" + spec_.name;
         ForwardSink sink(services_.observer, spec_.name);
         std::optional<std::expected<provider::Message, provider::Error>> streamed;
         std::string internal_error;
@@ -895,8 +1032,13 @@ asio::awaitable<TurnEnd> Agent::run_on_strand(std::string user_text) {
         if (!reply) {
             // Neither is the end of the run the first time; asking again is not another turn.
             const bool overflow = overflowed(reply.error()); // the pictures are not to blame
-            const bool again = !overflow && may_refuse_images(reply.error()) &&
-                               limits_.images != true && drop_all_images(history_, kNoImages);
+            // A picture the provider named is the one at fault: only the newest go. A refusal
+            // that names none, from a model not known to see, is pictures as such.
+            const bool again =
+                !overflow &&
+                ((names_an_image(reply.error()) && drop_newest_images(history_, reply.error())) ||
+                 (may_refuse_images(reply.error()) && limits_.images != true &&
+                  drop_all_images(history_, kNoImages)));
             if (overflow && spec_.compact.mode == CompactPolicy::Mode::off) {
                 // The user turned compaction off: say what to do, not what the provider said.
                 co_return TurnEnd{TurnEnd::Status::failed, std::string(kContextFull)};
@@ -909,6 +1051,13 @@ asio::awaitable<TurnEnd> Agent::run_on_strand(std::string user_text) {
                 --turns_;
                 continue;
             }
+            // Signed thinking replayed behind bytes lol rewrote: without it the request is
+            // whole, once. Nothing left to strip means the refusal was about something else.
+            if (provider::refuses_thinking(reply.error()) &&
+                !std::exchange(thinking_retried_, true) && strip_thinking_from(history_, 0) > 0) {
+                --turns_;
+                continue;
+            }
             if (again) {
                 --turns_;
                 continue;
@@ -917,6 +1066,7 @@ asio::awaitable<TurnEnd> Agent::run_on_strand(std::string user_text) {
             co_return TurnEnd{TurnEnd::Status::failed, std::move(why.message), why.cause};
         }
         overflow_tried_ = false;
+        thinking_retried_ = false;
         if (reply->stop == provider::StopReason::error) {
             // A failed reply is neither history nor work: its calls are never dispatched.
             auto said = provider::text_of(*reply);
@@ -938,6 +1088,7 @@ asio::awaitable<TurnEnd> Agent::run_on_strand(std::string user_text) {
         services_.observer.on_usage(spec_.name, acting, reply->usage);
         history_.push_back(std::move(*reply));
 
+        cut_at_ = history_.back().stop == provider::StopReason::max_tokens ? req.max_tokens : 0;
         std::vector<provider::ToolCall> calls;
         for (const auto* c : tool_calls_of(history_.back())) {
             calls.push_back(*c);
@@ -951,18 +1102,34 @@ asio::awaitable<TurnEnd> Agent::run_on_strand(std::string user_text) {
                                               spec_.max_tokens,
                                               kTruncatedRetries + 1)};
             }
+            cut_text_ += provider::text_of(history_.back()); // the report's first part
             history_.push_back(user_message(
                 "Your reply was cut off at the output limit. Continue exactly where it stopped; "
                 "if it was long, be more concise."));
             continue;
         }
         truncated_streak_ = 0;
+        // The parts of a reply continued after cuts, joined: the report starts in the first.
+        const auto continued = std::exchange(cut_text_, {});
         if (calls.empty()) {
-            const auto said = provider::text_of(history_.back());
+            const auto said = continued + provider::text_of(history_.back());
             const auto hold = spec_.reported(said)       ? Hold::agents
                               : spec_.waits_for_commands ? Hold::all
                                                          : Hold::what_ends;
             auto mail = co_await wait_for_news(hold, Since::run);
+            if (mail.empty() && !cancelled_ && said.empty()) {
+                // Nothing said is no report: once more, then the provider is to blame.
+                if (!std::exchange(asked_empty_, true)) {
+                    history_.push_back(user_message(
+                        "Your reply was empty. Answer the request, or say what stops you."));
+                    continue;
+                }
+                asked_empty_ = false;
+                co_return TurnEnd{TurnEnd::Status::failed,
+                                  "the model answered with an empty reply twice",
+                                  Failure::Cause::provider};
+            }
+            asked_empty_ = false;
             if (mail.empty()) {
                 co_return cancelled_ ? TurnEnd{TurnEnd::Status::cancelled, {}}
                                      : TurnEnd{TurnEnd::Status::end_turn, said};
@@ -983,7 +1150,9 @@ asio::awaitable<TurnEnd> Agent::run_on_strand(std::string user_text) {
             ptrs.push_back(&c);
         }
         std::vector<Ran> ran;
+        refused_in_step_ = 0;
         auto outcomes = co_await run_calls(ptrs, batch_of, ran);
+        refused_steps_ = refused_in_step_ == flat.size() ? refused_steps_ + 1 : 0;
         // Asked with nobody to answer: the step's results go into the history, then the run stops.
         const bool stops = std::ranges::any_of(outcomes, &CallOutcome::ends_run);
 
@@ -1002,6 +1171,7 @@ asio::awaitable<TurnEnd> Agent::run_on_strand(std::string user_text) {
                         "anywhere, change approach</lol-reminder>",
                         count);
                 }
+                note_seen(flat[i], outcomes[i]);
                 after_call(flat[i], outcomes[i], reminders);
             }
         }
@@ -1033,7 +1203,7 @@ asio::awaitable<TurnEnd> Agent::run_on_strand(std::string user_text) {
                                          joined.size(),
                                          saved.error());
         }
-        apply_output_budget(outcomes, joined.size() + labels);
+        apply_output_budget(flat, outcomes, joined.size() + labels);
 
         for (auto& o : outcomes) {
             if (o.image && limits_.images == false) {
@@ -1077,6 +1247,15 @@ asio::awaitable<TurnEnd> Agent::run_on_strand(std::string user_text) {
         }
         if (stops) {
             co_return TurnEnd{TurnEnd::Status::asked, {}};
+        }
+        if (refused_steps_ >= kRefusedSteps) {
+            // It asks for what was refused, again and again: the turn ends here, and the judge's
+            // ladder (a new approach, then the strongest model) takes over.
+            refused_steps_ = 0;
+            co_return TurnEnd{TurnEnd::Status::end_turn,
+                              std::format("stopped: every call was refused as a repeat {} steps "
+                                          "in a row",
+                                          kRefusedSteps)};
         }
     }
 }

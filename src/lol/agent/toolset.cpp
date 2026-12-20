@@ -1,5 +1,7 @@
 #include "lol/agent/toolset.hpp"
 
+#include "lol/tools/tool.hpp"
+
 #include <algorithm>
 #include <cctype>
 #include <format>
@@ -108,7 +110,25 @@ boost::asio::awaitable<CallOutcome> ToolSet::call(const provider::ToolCall& call
             true};
     }
     if (const auto* t = local(call.name); t != nullptr) {
-        co_return co_await t->run(call, ctx);
+        // The same repair as every registry tool: aliases (`subagent_type` → `role`), coercion,
+        // validation with a `Try:` that teaches the fix.
+        const tools::Tool shape{
+            .name = t->def.name, .description = {}, .schema = t->def.schema, .run = {}};
+        const auto raw = call.raw_args.empty() ? boost::json::value(call.args)
+                                               : boost::json::value(call.raw_args);
+        auto repaired = tools::repair_args(shape, raw);
+        if (!repaired) {
+            co_return CallOutcome{provider::ToolResult{call.id, std::move(repaired.error()), true},
+                                  true};
+        }
+        auto fixed = call;
+        fixed.args = std::move(repaired->args);
+        fixed.raw_args.clear();
+        auto outcome = co_await t->run(fixed, ctx);
+        if (!repaired->note.empty()) {
+            outcome.result.content += "\n" + repaired->note;
+        }
+        co_return outcome;
     }
     co_return co_await base_.call(call, ctx);
 }

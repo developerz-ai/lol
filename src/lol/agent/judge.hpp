@@ -28,6 +28,7 @@ struct Verdict {
     bool met = false;
     std::vector<std::string> gaps;
     bool progress = false;
+    bool progress_said = false; // the judge wrote `progress`; else `progress` is a default
     // Not met, and the goal needs the result of something that still runs; unset: the judge did not
     // say.
     std::optional<bool> wait{};
@@ -283,11 +284,15 @@ public:
     [[nodiscard]] boost::asio::awaitable<std::expected<Verdict, Failure>> judge(
         std::string_view goal, const std::vector<std::string>& done_when, const Evidence& evidence);
 
+    // The session's secret (Sessions::secret): the judge's requests carry it as agent `judge`.
+    void set_session(std::string secret) { session_ = std::move(secret); }
+
 private:
     Model& provider_;
     std::function<std::string()> model_;
     std::string prompt_;
     Redact redact_;
+    std::string session_;
 };
 
 // `Not done yet. Gaps:\n- …\nContinue.` (contracts § 4)
