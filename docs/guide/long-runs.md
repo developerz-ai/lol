@@ -20,7 +20,12 @@ where it was. Esc ends the wait like any other.
 
 lol waits only for a provider that has worked: one that answered in this lol, or the provider of
 an unfinished run you resumed (not a model you switch to with `-m`). A new run against a provider that never answered fails after the quick tries, with the
-host in the error, so a typo in a URL doesn't look like an outage.
+host in the error, so a typo in a URL doesn't look like an outage. A 429 is the exception: the
+host answered, so it is waited out (free tiers send it all the time).
+
+Behind a router, lol shows the router's pool in the status line (`pool 4/5 ready, 1 needs login`),
+and a refusal the router marks as final (every account needs a login) ends the run at once with
+the router's own message: no wait can cure it ([Providers](providers.md#a-router-in-front-of-many-accounts-multi-ai-router)).
 
 What waiting can't cure ends the run with the reason: a refused key, a bad request, an unknown
 model, and no credit (402) unless the provider says when it comes back. Top up, then `lol -c`.
@@ -48,9 +53,9 @@ key, the run ends with the 401 (the command's error is in the log).
 - Waits follow the real clock: a wait the machine slept through is over when it wakes.
 - A killed or rebooted lol leaves its run in `lol.db`. `lol -c` (or `/resume`) goes on from the
   last complete step.
-- lol keeps 4 sessions per repo: the newest, then unfinished runs, then finished ones. So a run
-  left open by a crash outlives any number of finished sessions; it goes only once the newest
-  session and 3 newer unfinished runs are kept.
+- lol keeps every session used in the last 7 days, then the latest 4 per repo (the newest, then
+  unfinished runs, then finished ones). A run the judge has not yet found done, left open by a
+  crash, stays 14 days on top of those, so `lol -c` finds it after a long weekend.
 
 ## Long histories
 Compaction runs as often as the window needs. The goal, the done-when list, the judge's last

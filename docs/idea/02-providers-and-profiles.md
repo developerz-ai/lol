@@ -34,7 +34,7 @@ Optional, only if wanted: `[search] url = "…"` (a SearXNG) or `[search] brave 
 | Context size, max output, pricing, tool support, reasoning | 1) the provider's own model list (`context_length`, `max_completion_tokens`, OpenRouter `pricing`, `supported_parameters`); 2) else the public [models.dev](https://models.dev) catalog, matched by model id, refreshed every 6 h too; a model still without a price has both asked again, at most hourly: the list only if its provider prices models or models.dev does not know the provider, answered or not; models.dev until it answers; 3) else learned: a context-overflow error records the real limit for that model. Unknown cost → blank, never `$0` |
 | Reasoning | asked of every model the catalog says can reason, by the tier of the model asked for and the agent's role. A model is **cheap** when the catalog prices its input under `kCheapInputUsdPerMtok` (1.00 USD per million tokens, `Pricing::in`), else **smart**, an unknown price included. Smart: low, medium for `judge`, `plan` and `review`; cheap: medium, high for those three (a cheap model needs the thinking to be good; value per dollar, [00](00-thesis.md) § Principles 1). Main may set it per subagent with `task {thinking}`, which always wins ([05](05-subagents.md)). The plan's eval A/B (deferred, paid) decides whether it stays on. A thinking part replays only to the provider that wrote it |
 | Default model | your last `/model` pick, in `lol.db`; first run → the provider's strongest coding model (by family + recency, informed by models.dev metadata) |
-| Subagent models | main, unless your words name one; with `LOL_AUTO_STAFF=1`, auto staff from the same profile: capability from Epoch's open index, price from the lists ([04](04-commands.md) § Auto staff) |
+| Subagent models | auto staff from the same profile, unless your words name one (`LOL_AUTO_STAFF=0`: main): capability from Epoch's open index, price from the lists ([04](04-commands.md) § Auto staff) |
 | Capability | the Epoch Capabilities Index (Epoch AI, CC BY 4.0), fetched without a key and only when auto staff needs it, every 6 h; a model it does not name exactly has no score. If it goes away or changes its format, every role runs on main and the log says so ([decision 012](../decisions/012-auto-staff-on-an-open-index.md)) |
 
 ### Fresh without waiting
@@ -61,7 +61,7 @@ Any mix, in words ([04](04-commands.md) § Dynamic): "using glm 5.4 from z.ai" s
 - Planned: the same model on another provider without the user naming it, then the role's auto pick. Never across profiles: a work key never spends a personal account; a fallback in another profile is refused when it is set.
 
 ## Fuel: how much is left
-lol reads what each source exposes, no config. Built: the rate-limit headers; the two fetches have a parser and no caller yet:
+lol reads what each source exposes, no config. Built: the rate-limit headers and a gateway's pool (`GET /v1/providers`, after its model list and when a call waits); OpenRouter's credit has a parser and no caller yet:
 | Source | Reading | Shown as |
 |---|---|---|
 | a gateway's pool (`GET /v1/providers`, after its model list and when a call parks) | accounts `available`, `needs_reauth`, `cooling[].cooldown_until` | `pool 4/5 ready, 1 needs login` |
@@ -71,7 +71,7 @@ lol reads what each source exposes, no config. Built: the rate-limit headers; th
 - **Out of fuel is a pause, not a failure**: every account in the pool exhausted (or the credit limit hit) → the run parks with `⏸ resumes 14:05` (on stderr in `-p`, a `park` event in `--json`), sleeps until the earliest reset (one timer, no polling) and continues by itself. A ref with fallbacks switches to them first ([§ Mixing](#mixing-providers-in-one-run)); planned: the router's `/events` stream.
 - **A `!command` key that ran out** is fetched again: on a 401 lol runs the command once more and goes on with what it prints, when that is another key.
 - **A provider that is down is a pause too**: `⏸ waiting for openrouter since 14:05` (on stderr in `-p`, a `wait` event in `--json`), and the run goes on by itself when it answers. Rules: [15 § 2](15-contracts.md).
-- Subscription pools are the sweet spot: 40 lols on one pool of subs cost a flat fee; the router rotates accounts, lol shows tokens (`2.4M tok · sub ≈ $9 API`) and the pool's state.
+- Subscription pools are the sweet spot: 40 lols on one pool of subs cost a flat fee; the router rotates accounts, lol shows tokens and the pool's state (planned: `sub ≈ $9 API`, what the same tokens would cost metered).
 
 ## Wire layer
 - One streaming client, three formats, one internal message model ([15 § 1–2](15-contracts.md)).

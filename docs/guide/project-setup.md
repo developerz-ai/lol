@@ -26,7 +26,7 @@ Check the prices in $ARGUMENTS.
 ```
 Then type `/prices data/2026.csv`. Tab completes the name. Commands written for opencode, Gemini CLI, Cursor and Codex work as well.
 
-A file named `feature.md`, `planx.md` or `init.md` replaces lol's own command of that name.
+A file named `feature.md`, `planx.md` or `init.md` replaces lol's own command of that name, and with it every later improvement of lol's: to give lol your repo's gate, write the command into `CLAUDE.md` instead.
 
 ## Skills and agents
 A **skill** is a longer procedure that the model loads when it fits: `.claude/skills/release/SKILL.md`. Its description says when to use it. You can also start it by name: `/release`.

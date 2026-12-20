@@ -25,20 +25,20 @@ lol: no provider configured
 fix: export OPENROUTER_API_KEY=… (or ANTHROPIC_API_KEY, OPENAI_API_KEY, ZAI_API_KEY), or run: lol init
 ```
 
-For any other provider, run `lol init`. Any URL that speaks the OpenAI or the Anthropic API works, a local one too:
+For any other provider, run `lol init`. Any URL that speaks the OpenAI or the Anthropic API works, a router or a local one too ([recipes](providers.md)):
 ```
 $ lol init
   provider  1 openrouter 2 z.ai 3 anthropic 4 openai 5 deepseek 6 ollama (local) 7 other (any URL)
   > 7
   name      > work
-  url       > http://127.0.0.1:18080
-  key       >
-  ✓ work: 3 models (claude-opus-5-5, claude-haiku-4-5, glm-5.4)
-  add another provider? [y/N] >
-  default model [claude-opus-5-5] >
+  url       > http://127.0.0.1:18093
+key ['-' none] > 
+  ✓ work: 2 models (glm-5.4, deepseek-v4)
+  add another provider? [y/N] > n
+  default model [glm-5.4] > 
   ✓ saved /home/me/.lol/config.toml (0600) — run `lol` in any repo
 ```
-The key is not shown while you type. Leave it empty for a server that needs none, a local one or a free gateway: lol then sends no key at all. Instead of the key itself you can enter `$MY_KEY` (an environment variable) or `!pass show my-key` (a command that prints it). Run `lol init` again to add, replace or delete a provider.
+The key is not shown while you type. Enter takes what the brackets show: for a preset its usual variable (`key [$DEEPSEEK_API_KEY] >`), for a provider you replace the key it has (`key [keep current] >`), else none. `-` means no key, for a server that needs none, a local one or a free gateway: lol then sends no key at all. Instead of the key itself you can enter `$MY_KEY` (an environment variable) or `!pass show my-key` (a command that prints it). Run `lol init` again to add, replace or delete a provider; the file it replaces stays as `config.toml.bak`.
 
 `lol init -h` says what it does; every subcommand (`init`, `models`, `update`, `bug`) has its own `-h`.
 

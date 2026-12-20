@@ -39,22 +39,32 @@ A `/feature` run on a real repo goes from prompt to merged PR **without a single
 GUI, IDE plugin, cloud service, telemetry, plugin marketplace, a hooks system (pre/post-tool scripts), git hooks, per-tool permissions, prompt-injection filters, "plan mode" toggles, a settings UI. Extension = skills, repo commands, MCP. Quality = `bin/check` + CI.
 
 ## Limits
-`As of 2026-12-19`, v1.0.0 released. What v1 knowingly ships with: each item is a choice with its reason, or carries a number. Linux only (x86_64, aarch64; [decision 005](../decisions/005-linux-first.md)).
+`As of 2026-12-20`, v1.1 (plan [2026/12/20/101](../plans/2026/12/20/101-v1-1-rock-solid/overview.md)) on top of v1.0.0. What lol knowingly ships with: each item is a choice with its reason, or carries a number. Linux only (x86_64, aarch64; [decision 005](../decisions/005-linux-first.md)).
 
-Not built, by choice for v1:
-- Fuel pools and provider credit ([02](02-providers-and-profiles.md)): failover covers a provider that is down; pooled accounts wait for a plan of their own.
-- `[search]` backends other than `url` and `brave` ([15 § 3a](15-contracts.md)): the others are written and tested, but no config key selects them yet.
+Not built, by choice:
+- Account pools in lol: the router has them. lol reads a router's pool (`GET /v1/providers`: `pool 4/5 ready, 1 needs login`) and every provider's rate-limit headers; OpenRouter's credit (`GET /api/v1/key`) has a parser and no caller ([02](02-providers-and-profiles.md) § Fuel).
+- `[search]` backends other than `url` and `brave` ([15 § 3a](15-contracts.md)): the others are written and tested, but no config key selects them. Without `[search]`, a DuckDuckGo that rate-limits the machine ends the search with an error: no other backend is tried.
 - MCP servers from other agents' configs ([08](08-prompts-and-skills.md)) and `/mcp add`: servers come from `.mcp.json`, `~/.lol/mcp.json` and Claude Code's config; `/mcp` lists them.
-- The M7 comparison with Claude Code, and the paid A/B runs of the reasoning default and the PR-program prompts: not run. The harness, tasks and dry runs are built (plan 2026/12/18/101); the owner skipped the paid runs for v1.0.0, so lol is not yet measured against Claude Code on real models.
+- The M7 comparison with Claude Code, and the paid A/B runs of the reasoning default, the PR-program prompts and auto staff: not run. The harness, tasks and dry runs are built (plan 2026/12/18/101); the owner skipped the paid runs for v1.0.0 and v1.1, so lol is not yet measured against Claude Code on real models.
 - Reasoning is requested by default for models the catalog marks as able to reason, by the model's tier ([02](02-providers-and-profiles.md) § Reasoning: a smart model low, medium for judge, plan and review; a cheap one a level more), before the A/B above has shown it costs at most 1.3×.
+- Auto staff is on by default ([04](04-commands.md) § Auto staff; `LOL_AUTO_STAFF=0` turns it off), the owner's call: in the one comparison so far it cost more and took longer than main alone, and the A/B that would settle it is owed.
+- The `web` fetch speaks OpenSSL's TLS over HTTP/1.1 only (no h2), not a browser's handshake: a site that checks the ClientHello can still block it. The answer is the headless Chrome fallback, which needs Chrome or Chromium on the machine; lol bundles none ([decision 018](../decisions/018-look-on-web.md)).
 
 Known gaps:
-- Auto staff ([04](04-commands.md)) is off unless `LOL_AUTO_STAFF=1`: in the one comparison so far it cost more and took longer than main alone.
 - A headless run that stops to ask (exit `4`) waits for `lol -c -p '<answers>'`: nothing notifies anyone, so a script has to act on the exit code ([10](10-ui.md) § Up-front picks).
 - `--max-cost` can't count a reply that comes without token usage or one that you stop with Esc, and refuses to run on a model without a price. A provider that starts publishing prices is noticed when its cached model list is refreshed: lists are asked again once they are 6 h old, in the background. If the cost of any reply is unknown, the total stays blank.
-- A provider that answers one certain request with a 5xx every time looks like one that is down, so the run waits; the line that says it waits names the status (on screen, on stderr, in the `wait` event).
+- A provider that answers one certain request with a 5xx every time looks like one that is down, so the run waits; the line that says it waits names the status (on screen, on stderr, in the `wait` event). A router that says the request cannot succeed (`error.router.retryable: false`) ends the run at once with its message.
 - A provider that is down makes a run wait without end, `lol -p` too (it says so on stderr and with a `wait` event in `--json`): wrap it in `timeout` when a script needs a bound. A provider that has not answered once in this process (a new run, no cached model list) is not waited for, unless it answered 429: after the quick tries the run ends with an error that names the host ([15 § 2](15-contracts.md)).
 - Out of credit (402) without a reset time ends the run; `lol -c` goes on after the top-up.
+- Behind one router serving many vendors, the API format follows the model's name (Anthropic for Claude models, OpenAI Chat for the rest) and the quirks follow the host, not the account that serves the model: a non-Claude model on an Anthropic-format account gets no cache marks, a GPT model on a Codex subscription loses its sealed reasoning each step, and a z.ai or DeepSeek model gets no reasoning replay (findings RT9).
+- Model lists are fetched without compression (NP18).
+- While a reply streams, up to four copies of the agent's history are held in memory, so RSS grows with history × agents (QA6).
+- A model with a small window (32k) and a large prompt can fail again right after its first compaction (AL8).
+- The watchdog of a run's done-when items counts time spent waiting (on CI, a review, a heavy slot) as time spent working (AL9).
+- The same unchanged `read` is sent again in full each time it is asked (DZ4).
+- One protected file (a lockfile) among the files of an `edit {paths}` glob refuses the whole codemod (FT15).
+- A kill -9 during a multi-file `edit` or `write` can leave hidden temp files beside the files it was writing (FT17).
+- MCP servers close one after the other, not all at once, when lol exits or reloads (PR11; its `list_changed` half is built).
 - PR conversation comments (outside review threads) carry no resolved state on GitHub, so the merge gate cannot prove they were answered: `pr` lists them and the land skill answers them.
 - `pr_write reply` re-reads every thread for each batch of replies; past ~100 threads that is wasted reads (capped at 50 pages). Fetching only the named threads is not built.
 - Fallback models are looked up when the model is chosen, not when the router first needs them: an unreachable fallback's catalog probe can delay a run's first request, bounded by the probe timeout.
@@ -69,13 +79,16 @@ Known gaps:
 - A lol that is killed in the instant after one of its tools starts a command can leave running what that command had put in the background by then.
 - Signed URLs in tool output and logs are not recognised as secrets.
 - Auto staff ([04](04-commands.md)) judges by one general score, not a coding score, and only OpenRouter can be asked to keep requests from hosts that store them. Its spending limits are checked between replies, so one reply can pass them.
-- The first use of a provider loads its model list, up to 5 s, and the first run with auto staff the scores, up to 5 s more; a git that hangs can hold the REPL's start for 10 s.
+- The first use of a provider loads its model list, up to 5 s, and the first run that needs auto staff's scores waits up to 5 s more; a git that hangs can hold the REPL's start for 10 s.
 - Tool output reaches the model's provider as it is: a command that prints a key shows it to that provider ([02](02-providers-and-profiles.md)).
 - `lol -w <name>` names the branch after `<name>`: a key in the name is published when the branch is pushed.
 - Keys typed before the prompt appears can be lost. When git is slow to answer as a run starts, Esc takes effect only once it has. A line typed just before an Esc can reach the model twice.
+- After Tab's completion menu closes, the rule and the status line can stay blank until the next line; narrowing the terminal leaves stale rules in the scrollback (UI3's menu rows, UI7). Code blocks are drawn in one colour: no syntax highlighting, no red and green in diffs (CO6a).
 - The report can miss or misname a check or a PR when a shell line hides it: `make test | tail`, `make test || true`, `gh pr merge` without a number, `NOTE="gh pr merge 7" true`. It can also miss a coverage floor the run lowered when you had already changed it without committing.
 - A loosely written `model:` in a `.claude/agents` file falls back to the default model.
 - The ETA is a rough estimate.
+- The judge's dry suite has no cases yet for lines the user typed mid-run (pinned and shown to the judge since v1.1): that rule is tested in the loop, not graded on the judge prompt.
+- The fuzz targets (`tests/fuzz/`, libFuzzer) fuzz only in the nightly CI run (`ci/fuzz.sh`, 5 min each) and were not fuzzed locally before v1.1 shipped; every other build only replays their seed corpus (ctest label `fuzz`).
 - First token (`first_token_ms`) is over the 10 ms budget of [12](12-architecture.md): 31.9 ms in `bench/baseline.json` (median, the v1.0.0 musl binary, no program on PATH, 2026-12-19). lol's own part is the process and its threads, opening `lol.db` and writing the session row (two fsyncs) and TLS, with no single large wait; the connection pre-warm hides TLS in the REPL.
-- Binary size: the budget is 17 MiB, graded on the static musl binary that ships (`ci/build-musl.sh` fails above it). It was 15 MiB until v1: the musl binary is 16.08 MiB (2026-12-18), the cost of failover, the symbol index, mmap paging, multi-file edit, worktree workers and forge paging. The glibc dev build is reported, not graded.
-- CI speed, over the last 10 green runs (2026-12-19): main's verdict is met warm (6.5–7.6 min against ≤ 10; cold-cache runs take 13–35 min), a PR's long pole is not: median 7.7 min against ≤ 7.
+- Binary size: the budget is 17 MiB, graded on the static musl binary that ships (`ci/build-musl.sh` fails above it). It was 15 MiB until v1: the v1.0.0 musl binary is 16.28 MiB (`bench/baseline.json`, 2026-12-19), the cost of failover, the symbol index, mmap paging, multi-file edit, worktree workers and forge paging. The glibc dev build is reported, not graded.
+- CI speed, over the last 10 green runs (2026-12-19): main's verdict is met warm (6.5–7.6 min against ≤ 10; cold-cache runs take 13–35 min), a PR's long pole is not: median 7.7 min against ≤ 7. Not measured again after v1.1's CI changes.

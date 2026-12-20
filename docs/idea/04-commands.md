@@ -147,7 +147,7 @@ The orchestrator is the one model you chose with `/model`; a plain "using X" nev
 
 Model choices in plain words apply to **that command only**, unless the words say "from now on" / "always" (then the main model persists like `/model`; the other roles last until lol exits). lol resolves names against the catalog of the profile in use ([15 § 5](15-contracts.md) `set_models`).
 
-Worked example (one router, several upstreams behind it, `LOL_AUTO_STAFF=1`):
+Worked example (one router, several upstreams behind it, auto staff on, the default):
 ```
 $ lol
 /model glm 5.4                    → work/mar/glm-5.4 (persisted); the other roles: auto staff from mar's catalog

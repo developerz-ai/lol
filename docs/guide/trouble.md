@@ -16,7 +16,7 @@ Most errors come with a `fix:` line. Try that first.
 | `the REPL needs a terminal` | use `lol -p "…"` in scripts |
 
 ## During a run
-**The provider goes down.** lol tries again for about 15 seconds. Then, for a provider that has answered before, the run waits: `⏸ waiting for work since 14:05`, asking again every few minutes, and goes on by itself when the provider is back, also overnight. Esc ends the wait. A provider that never answered in this lol ends the run after the quick tries, so a wrong URL doesn't hang it. Nothing that was finished is lost; `lol -c` goes on with a stopped run. More in [Runs that last for days](long-runs.md).
+**The provider goes down.** lol tries again for about 15 seconds. Then, for a provider that has answered before, the run waits: `⏸ waiting for work since 14:05`, asking again every few minutes, and goes on by itself when the provider is back, also overnight. Esc ends the wait. A provider that never answered in this lol ends the run after the quick tries, so a wrong URL doesn't hang it; a 429 is waited out even then. A router that says no wait can help (its accounts need a login) ends the run at once with its own message: do what it says. Nothing that was finished is lost; `lol -c` goes on with a stopped run. More in [Runs that last for days](long-runs.md).
 
 **It goes in the wrong direction.** Press Esc and write what is wrong. The run goes on from there.
 

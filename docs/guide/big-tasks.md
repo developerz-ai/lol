@@ -36,8 +36,11 @@ To choose yourself:
 
 - `/planx <goal>` stops after the plan, so you can read it.
 - `/feature <goal>` builds without a separate plan. Give it a plan's directory to build that plan: `/feature docs/plans/2026/12/17/101-discount-codes/`.
+- Or say it anywhere in your line: "use planx to …", "like /feature", "plan it first".
 
-Independent parts run at the same time, each by its own agent on its own files, as many at once as the machine can take, from 6 to 32 (`lol --width 3` sets your own cap).
+The main agent is the boss: it talks to you, decides and hands out the work. Independent parts go to workers in the background, 4 at a time by default, each on its own files; work that fits one agent gets none. A plan goes to the strongest model of your profile, the workers to a cheaper one ([who runs on what](models-and-cost.md#who-runs-on-what)). Say "with 8 agents" for more; the machine sets the most it can take, from 6 to 32, and `lol --width 3` sets your own cap.
+
+What it builds, its prompt tells it to use: run the program, call the API, and open a page it made in your Chrome or Chromium, headless, as a desktop and as a phone, to read its outline and console errors and see a screenshot. Without such a browser it says so, with the line that installs one.
 
 ## While it works
 ```
@@ -52,7 +55,7 @@ You can leave it alone. If you want to step in:
 
 | Do this | To |
 |---|---|
-| type a line, Enter | add to the task. The agent reads it after its current step |
+| type a line, Enter | add to the task. The agent reads it after its current step and answers in a line; your line counts as part of the goal, also for the judge, and wins where it differs: "no PR, just commit" |
 | `↑` on an empty prompt | take that line back, if it has not been read yet |
 | Esc | pause. Your next line goes on with the same task: "return None instead of 0" |
 | `@worker:tax.py <text>` | tell one agent something. Tab completes the name |
