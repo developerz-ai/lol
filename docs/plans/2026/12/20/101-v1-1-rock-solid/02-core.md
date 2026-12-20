@@ -16,7 +16,7 @@
 ## Seats
 | Seat | Owns | Findings | Strategy |
 |---|---|---|---|
-| **tests** | `tests/support/**`, `tests/e2e/support/**`, `tests/e2e/{replay,wiring,fake_provider,soak}_test.cpp`, `tests/e2e/fixtures/**`, `tests/fuzz/**` | [tests](findings/tests.md), CI1 and CI12-13 of [devex-ci](findings/devex-ci.md) | A fake must refuse what the vendor refuses. Then replays: each bug here becomes a file, with a ceiling on bytes sent. Then fuzzing |
+| **tests** | `tests/support/**`, `tests/e2e/support/**`, `tests/e2e/{replay,wiring,fake_provider,soak}_test.cpp`, `tests/e2e/fixtures/**`, `tests/fuzz/**` | [tests](findings/tests.md), the test half of CI1 (the `[proc]` tags) and CI12-13 of [devex-ci](findings/devex-ci.md) | A fake must refuse what the vendor refuses. Then replays: each bug here becomes a file, with a ceiling on bytes sent. Then fuzzing |
 | **loop** | `src/lol/agent/{loop,run,judge,compact,context,history,commands,user_work,pr_ledger,batch,ask,files,ports,toolset}.*`, `tests/agent_*` (not hive's), `tests/e2e/{feature,ask,batch}_test.cpp` | [agent-loop](findings/agent-loop.md) | Three ideas carry most rows: the user's words are part of the goal · the provider's count is the truth, bytes are the delta · progress is what changed, not what the judge says. Strongest model |
 | **provider** | `src/lol/net/**`, `src/lol/provider/**`, `src/lol/app/{model_hub,models,staffed_model,auto_staff}.*`, their tests | [provider-net](findings/provider-net.md), [router](findings/router.md) | Say what the server said, never guess an outage. The router path first: a stable session id per agent and a byte-stable prefix are the cheapest money lol can save |
 | **hive** | `src/lol/agent/{subagents,ownership,mailbox,frontmatter,glob,imports,staff,staffing}.*`, `src/lol/app/{worktree,plan_status,plan_handover}.*`, their tests, `tests/e2e/{hive,worktree}_test.cpp` | [hive](findings/hive.md) | Main is never blocked by a worker: background by default, reports one by one. Every claim, slot and mailbox gets an owner object, so Esc anywhere leaves nothing |
@@ -28,6 +28,8 @@
 | **ui** | `src/main.cpp`, `src/lol/app/{session,repl*,headless,observers,screen_observer,json_events,shell,title,input,pulser,unfinished,run_board}.*`, `src/lol/ui/**`, `vcpkg-ports/isocline/**`, their tests | [session-ui](findings/session-ui.md) | Work per token constant, whatever is open. Every row on screen is known to `Screen`. Every way out (signal, closed pipe, crash) ends clean. Then colour |
 
 [gaps](findings/gaps.md) crosses areas: the coordinator hands each row to the seat that owns the file.
+
+**Split with 03:** everything under `scripts/` is 03's (CI1's `--no-tests=error`, the script that captures a replay). 02 tags the tests and reads replays by hand-made JSON. Whichever PR lands second runs both halves together and is the one that gates them.
 
 ## Rules for the hive
 - The brief is: the seat's row above + its findings file + who holds what. Seats read the code before trusting a row; a wrong row is struck out in the findings file with the reason.

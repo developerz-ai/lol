@@ -6,7 +6,7 @@ Fix what a deep dive of v1.0.0 found, in every area, and make lol work like a go
 ## How to read it
 - **[findings/](findings/) = the problems:** one row each: where, what breaks, a hint, the test that bites. Written by the agent that found them.
 - **01-04 = the strategy:** one file = one big PR = one hive, its seats ready to dispatch.
-- **`/feature docs/plans/2026/12/20/101-v1-1-rock-solid/` = the execution**, in a new session that knows only these files: it takes the first file not done in `status.yml`, dispatches the seats, lands the PR, goes on to the next.
+- **`/feature docs/plans/2026/12/20/101-v1-1-rock-solid/` = the execution**, in a new session that knows only these files: it starts every PR whose `depends_on` in `status.yml` is merged, dispatches the seats, lands it, starts what that unblocked.
 
 ## Scope
 - **In:** the findings. **Out:** macOS, paid eval runs, account pools in lol (the router has them), permissions, new commands or flags.

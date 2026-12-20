@@ -13,9 +13,9 @@
 |---|---|---|---|
 | provider | `src/lol/provider/**`, `src/lol/agent/{compact,loop}.*`, `src/lol/app/model_hub.*`, `src/lol/store/{schema,sessions}.*`, their tests | NP1, NP2, RT1 (the session header), RT2, RT3, GX1 | strongest: subtle, and every Claude user hits it |
 | web | `src/lol/app/web_http.*`, `src/lol/tools/web/{chrome,search}.*`, their tests | FT2, FT11 | any |
-| tools | `src/lol/tools/{process,executor,output,tasks,edit}.*`, `src/lol/app/{session,json_events,input}.*`, `src/lol/cli.*`, their tests | PR2 (P0, first), FT1, FT3, PR3, GX2 | strong |
+| tools | `src/lol/tools/{process,executor,output,tasks,edit}.*`, `src/lol/app/{session,json_events,input}.*`, `src/lol/cli.*`, their tests | PR2 (P0, first), FT1, FT3, PR3, GX2, RT1's session half | strong |
 | start | `src/lol/store/procs.*`, `src/lol/app/{reaper,init}.*`, `scripts/**`, `bin/{setup,doctor}`, their tests | SC1, SC2, CO4, CO5 | any |
 
-**Order:** all four at once. Coordinator: `docs/idea/15-contracts.md` § 2 and § 3a first, then the gate, PR, tag.
+**Order:** all four at once. RT1 is shared: `provider` adds `Request::session_key` and the stored id first and mails `tools`, which sets it per agent in `session.cpp`. Coordinator: `docs/idea/15-contracts.md` § 2 and § 3a first, then the gate, PR, tag.
 **Gate:** `heavy bin/check`.
 **Done when:** each row's test is on main and was seen red · `lol -p hello` exits 0 against a server with Anthropic's documented rules, and once by hand with a real key · a fresh clone goes green with `bin/setup && bin/test` · `v1.0.1` is published and `lol update` reaches it.

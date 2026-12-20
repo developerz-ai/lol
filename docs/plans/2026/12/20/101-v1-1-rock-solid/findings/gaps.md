@@ -3,19 +3,19 @@
 Method: the debug build of `a29bb59`, run as a user would with `lol -p` against a scripted fake Anthropic provider, in a scratch HOME. "repro" = seen on that binary. The sweep was cut short: read § Not covered before relying on it.
 
 ## Text that is not UTF-8 (same root as FT1/PR1, other doors)
-FT1's fix in `LocalExecutor::dispatch` covers tool output only. These reach the request body without passing a tool:
+FT1 ([urgent.md](urgent.md)) is fixed at the request encoder and at the store write. These rows are the other doors to those two boundaries, so test the boundaries:
 
 | ID | Where | Problem → hint | Test |
 |---|---|---|---|
-| GX1 P1 repro | `dialect_util.hpp:88` (the encoder), `agent/context.cpp` (instructions, skills index, `git: branch` line) | One Latin-1 byte in `CLAUDE.md`, in a skill's `description:`, or in the branch name puts invalid UTF-8 in the system prompt: every request is refused (`400 … not valid JSON`), exit 2; lol cannot run in that repo at all → make text valid once where the request is encoded (replace bad bytes with U+FFFD), for system and messages alike; keep FT1's fix for what is stored | e2e: a repo whose `CLAUDE.md` holds `caf\xe9` answers `hi`; the same for a skill description and a branch name |
+| GX1 P1 repro | `dialect_util.hpp:88` (the encoder), `agent/context.cpp` (instructions, skills index, `git: branch` line) | One Latin-1 byte in `CLAUDE.md`, in a skill's `description:`, or in the branch name puts invalid UTF-8 in the system prompt: every request is refused (`400 … not valid JSON`), exit 2; lol cannot run in that repo at all → make text valid once where the request is encoded (replace bad bytes with U+FFFD), for system and messages alike: the same fix as FT1 | e2e: a repo whose `CLAUDE.md` holds `caf\xe9` answers `hi`; the same for a skill description and a branch name |
 | GX2 P1 repro | `app/input.cpp:80` (stdin), `cli.cpp` (argv), `session.cpp:1023` | `printf 'caf\xe9' \| lol -p x`, or a Latin-1 argv prompt: exit 2, and the session row is saved with the bad bytes, so `lol -c` then fails with `session 1 message 1: syntax error` until a new session hides it → validate the prompt at the boundary (replace, and say so on stderr); resume repairs a row it cannot parse instead of refusing | piped Latin-1: exit 0; `-c` afterwards: exit 0 |
-| GX3 P2 repro | `tools/glob.cpp` | `glob *` in a directory holding a file named `bad\xff\xfe.txt`: the same refused request (covered once FT1 lands in `dispatch`; listed so the test names glob) | glob over a non-UTF-8 name: the next request is valid JSON |
+| GX3 P2 repro | `tools/glob.cpp` | `glob *` in a directory holding a file named `bad\xff\xfe.txt`: the same refused request (covered by FT1's encoder and store fix; listed so the test names glob) | glob over a non-UTF-8 name: the next request is valid JSON |
 | GX4 P3 repro | `tools/glob.cpp` | A file name with a newline prints as two paths (`new` / `line.txt`) → escape control bytes in listed paths (`new\nline.txt`), as `git status` does | one path per line for such a name |
 
 ## Resume and where it runs
 | ID | Where | Problem → hint | Test |
 |---|---|---|---|
-| GX5 P2 repro | `session.cpp:352` (`cwd_(launch_.cwd)`), `store/sessions.cpp:232` | `lol -c` takes the newest session of the repo and runs it in the caller's directory, not the session's: started in `sub/deep`, continued from the root, the history's `b.txt` is now "does not exist"; the row keeps the old `cwd` → when the stored cwd still exists inside the same repo, run there; else one reminder "the working directory was X, now Y" | start in a subdir, `-c` from the root: `pwd` is the subdir, or the reminder is in the request |
+| GX5 P2 repro | `session.cpp:352` (`cwd_(launch_.cwd)`), `store/sessions.cpp:232` | `lol -c` takes the newest session of the repo and runs it in the caller's directory, not the session's: started in `sub/deep`, continued from the root, the history's `b.txt` is now "does not exist"; the row keeps the old `cwd` → when the stored cwd still exists inside the same repo, run there; else one reminder "the working directory was X, now Y" | start in a subdir, `-c` from the root: `pwd` is the subdir and a relative `read` works; the subdir removed: the reminder is in the request |
 | GX6 P3 repro | `store/sessions.cpp:242` | `sessions.branch` is empty for every session (on `main`, in `lol -w x` too) → fill it, or drop the column; `/resume` could show it | row of a session on `main` says `main` |
 | GX7 P3 repro | `store/sessions.cpp:30` | `sessions.tokens_subs` stays 0 after a run with two workers, while the `status` event says `tokens_subs: 1000`: a resumed session shows less than was spent → add the workers' usage to the row when they report | row equals the last `status` event |
 
