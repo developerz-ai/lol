@@ -26,15 +26,21 @@ std::string_view trim(std::string_view s) {
     return s.substr(b, s.find_last_not_of(" \t\r") - b + 1);
 }
 
+// A YAML scalar's value: a double-quoted one's escapes read (`\"`, `\\`, `\n`, `\t`), a
+// single-quoted one's `''`.
 std::string unquoted(std::string_view v) {
     v = trim(v);
     if (v.size() >= 2 && (v.front() == '"' || v.front() == '\'') && v.back() == v.front()) {
         std::string out;
         for (std::size_t i = 1; i + 1 < v.size(); ++i) {
             if (v[i] == '\\' && v.front() == '"' && i + 2 < v.size()) {
-                ++i;
+                const char e = v[++i];
+                out += e == 'n' ? '\n' : e == 't' ? '\t' : e;
+            } else if (v[i] == '\'' && v.front() == '\'' && i + 2 < v.size() && v[i + 1] == '\'') {
+                out += v[++i];
+            } else {
+                out += v[i];
             }
-            out += v[i];
         }
         return out;
     }
@@ -570,11 +576,62 @@ bool update_prs(Doc& doc, const std::vector<agent::PrEntry>& prs) {
            std::ranges::all_of(items, settled);
 }
 
+// An evidence line as it is compared: on one line, as yaml_quoted writes it, so a proof that
+// spans lines is the same proof the next round.
+std::string one_line(std::string_view text) {
+    std::string out(trim(text));
+    std::ranges::replace_if(out, [](char c) { return c == '\n' || c == '\r' || c == '\t'; }, ' ');
+    return out;
+}
+
+// `key: ["a", b]` on one line → a block list under `key:`, so items can be appended.
+void block_form(Doc& doc, std::string_view key) {
+    const auto at = doc.section(key);
+    if (!at) {
+        return;
+    }
+    auto& lines = doc.lines();
+    const std::string head = lines[at->first];
+    const auto open = head.find('[', head.find(':'));
+    if (open == std::string::npos || !trim(head.substr(head.find(':') + 1)).starts_with('[')) {
+        return;
+    }
+    const auto close = closing(head, open);
+    if (close == std::string_view::npos) {
+        return; // not one line: left as written
+    }
+    std::vector<std::string> items;
+    const std::string_view body = std::string_view{head}.substr(open + 1, close - open - 1);
+    char quote = 0;
+    std::size_t from = 0;
+    for (std::size_t i = 0; i <= body.size(); ++i) {
+        const char c = i < body.size() ? body[i] : ',';
+        if (quote != 0) {
+            if (c == '\\' && quote == '"') {
+                ++i; // an escaped character, never the closing quote
+            } else if (c == quote) {
+                quote = 0;
+            }
+        } else if (c == '"' || c == '\'') {
+            quote = c;
+        } else if (c == ',') {
+            if (const auto item = trim(body.substr(from, i - from)); !item.empty()) {
+                items.push_back("  - " + yaml_quoted(unquoted(item)));
+            }
+            from = i + 1;
+        }
+    }
+    lines[at->first] = std::format("{}:{}", key, head.substr(close + 1));
+    lines.insert(
+        lines.begin() + static_cast<std::ptrdiff_t>(at->first + 1), items.begin(), items.end());
+}
+
 void update_evidence(Doc& doc, const std::vector<std::string>& evidence) {
     if (evidence.empty()) {
         return;
     }
     open_list(doc, "evidence", "works");
+    block_form(doc, "evidence");
     auto& lines = doc.lines();
     const auto at = doc.section("evidence");
     if (!at) { // open_list made it
@@ -588,14 +645,14 @@ void update_evidence(Doc& doc, const std::vector<std::string>& evidence) {
     for (auto i = at->first + 1; i < end; ++i) {
         const auto item = trim(lines[i]);
         if (item.starts_with("- ")) {
-            known.push_back(unquoted(item.substr(2)));
+            known.push_back(one_line(unquoted(item.substr(2))));
         }
     }
     std::vector<std::string> added;
     for (const auto& e : evidence) {
-        if (!std::ranges::contains(known, e)) {
-            known.push_back(e);
-            added.push_back("  - " + yaml_quoted(e));
+        if (auto line = one_line(e); !std::ranges::contains(known, line)) {
+            added.push_back("  - " + yaml_quoted(line));
+            known.push_back(std::move(line));
         }
     }
     lines.insert(lines.begin() + static_cast<std::ptrdiff_t>(end), added.begin(), added.end());

@@ -69,7 +69,8 @@ std::string row_line(const AgentRow& row,
                            : "   " + s.paint(Tone::dim, text::fit(short_model(row), model_w));
     const std::size_t model_room = model_w == 0 ? 0 : 3 + model_w;
     const std::size_t fixed = 3 + name_w + model_room + 3 + text::width(right);
-    std::string line = " " + glyph(row.state, s) + " " + text::fit(one_line(row.name), name_w);
+    std::string line =
+        " " + glyph(row.state, s) + " " + s.agent(row.name, text::fit(one_line(row.name), name_w));
     if (fixed + kActionMin <= width) {
         const auto action = text::fit(one_line(row.action), std::min(width - fixed, kActionMax));
         line += model;
@@ -88,7 +89,7 @@ std::string row_line(const AgentRow& row,
         return line + model;
     }
     line = " " + glyph(row.state, s) + " " +
-           text::truncate(one_line(row.name), width > 3 ? width - 3 : 0);
+           s.agent(row.name, text::truncate(one_line(row.name), width > 3 ? width - 3 : 0));
     return text::width(line) > width ? text::truncate(text::strip_ansi(line), width) : line;
 }
 
@@ -274,18 +275,21 @@ queued_rows(std::span<const std::string> queued, std::size_t width, const Style&
 }
 
 std::string tool_line(const ToolLine& tool, std::size_t width, const Style& style) {
+    const auto who = text::sanitize(tool.agent);
     auto plain = text::sanitize(tool.name);
     if (!tool.summary.empty()) {
         plain += " " + text::sanitize(tool.summary);
     }
     std::ranges::replace(plain, '\n', ' ');
-    const auto room = width > 4 ? width - 4 : 0;
+    const auto who_w = who.empty() ? 0 : text::width(who) + 1;
+    const auto room = width > 4 + who_w ? width - 4 - who_w : 0;
     const auto note = tool.note.empty() ? std::string{} : " " + text::sanitize(tool.note);
     const auto note_w = text::width(note);
     const auto body = note_w < room ? text::truncate(plain, room - note_w) + note
                                     : text::truncate(plain + note, room);
     const auto mark = tool.ok ? style.paint(Tone::green, "✓") : style.paint(Tone::red, "✗");
-    return "  " + mark + " " + (tool.ok ? style.paint(Tone::dim, body) : body);
+    const auto by = who.empty() ? std::string{} : style.agent(tool.agent, who) + " ";
+    return "  " + mark + " " + by + (tool.ok ? style.paint(Tone::dim, body) : body);
 }
 
 std::vector<std::string>

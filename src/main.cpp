@@ -1,13 +1,14 @@
 #include "lol/app/error.hpp"
+#include "lol/app/observers.hpp"
 #include "lol/app/run.hpp"
 #include "lol/app/startup.hpp"
 #include "lol/cli.hpp"
 #include "lol/version.hpp"
 
-#include <poll.h>
-#include <unistd.h>
-
+#include <cstdio>
+#include <exception>
 #include <filesystem>
+#include <format>
 #include <print>
 #include <string_view>
 #include <system_error>
@@ -20,12 +21,6 @@ template <class... Ts>
 struct Overloaded : Ts... {
     using Ts::operator()...;
 };
-
-// stdout is a pipe nobody reads any more.
-bool stdout_widowed() {
-    pollfd out{.fd = STDOUT_FILENO, .events = 0, .revents = 0};
-    return ::poll(&out, 1, 0) == 1 && (out.revents & POLLERR) != 0;
-}
 
 int run(const lol::cli::Command& command, const std::filesystem::path& cwd) {
     return std::visit(Overloaded{
@@ -67,16 +62,35 @@ int main(int argc, char** argv) {
         std::println(stderr, "lol: cannot read the working directory: {}", ec.message());
         return 2;
     }
+    const auto stopped = lol::app::code(lol::app::Exit::stopped);
+    if (const auto* r = std::get_if<lol::cli::Run>(&*command); r != nullptr && !r->notice.empty()) {
+        lol::app::tell_stderr(std::format("lol: {}\n", r->notice));
+    }
     try {
-        return run(*command, cwd);
+        const int status = run(*command, cwd);
+        // What is still buffered for stdout (`lol --version > /dev/full`) fails only here.
+        if (std::fflush(stdout) != 0) {
+            if (lol::app::stdout_widowed()) {
+                return lol::app::kClosedPipe;
+            }
+            lol::app::tell_stderr("lol: stdout could not be written\n");
+            return status == 0 ? stopped : status;
+        }
+        return status;
     } catch (const std::system_error& e) {
         // `lol models | head`: with SIGPIPE ignored, printing to the closed pipe throws (EPIPE, or
         // EIO from libstdc++). An end the reader chose, so quiet, and no abort that leaves a core
         // dump. A full disk (`lol models > /dev/full`) is no such end: said, and exit 1.
-        if (stdout_widowed()) {
+        if (lol::app::stdout_widowed()) {
             return lol::app::kClosedPipe;
         }
         std::println(stderr, "lol: {}", e.what());
-        return lol::app::code(lol::app::Exit::stopped);
+        return stopped;
+    } catch (const std::exception& e) {
+        // A bug: said with the way to report it, never an abort that leaves a core dump.
+        lol::app::tell_stderr(std::format(
+            "lol: internal error: {}\nfix: lol bug writes a report to attach to an issue\n",
+            e.what()));
+        return stopped;
     }
 }

@@ -102,6 +102,13 @@ constexpr std::array kShapes{
     "{} stays open to other users: {e}"sv,
     "{n} log lines lost before the one above: {e}"sv,
     "{e}: the system prompt in use stays"sv,
+    "auto staff: model scores cannot be read, so prices stand for strength: {e}"sv,
+    "auto staff: no model scores, so prices stand for strength: {e}"sv,
+    "session place: {e}"sv,
+    "sessions held: {e}"sv,
+    "signal {n}: stopping the run"sv,
+    "worktree {}: {e}"sv,
+    "{}: no pool status: {e}"sv,
     "{w}: {e}"sv, // a background task; the last, as it takes any `a: b`
 };
 

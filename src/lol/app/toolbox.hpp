@@ -41,6 +41,8 @@ public:
 
     [[nodiscard]] std::vector<provider::ToolDef> defs() const override;
     [[nodiscard]] bool parallel_safe(const provider::ToolCall& call) const override;
+    // web, pr and mcp wait on the network, not on the blocking pool: the per-core cap skips them.
+    [[nodiscard]] bool own_bound(const provider::ToolCall& call) const override;
     boost::asio::awaitable<agent::CallOutcome> call(const provider::ToolCall& call,
                                                     const agent::CallContext& ctx) override;
 

@@ -1,5 +1,8 @@
 #include "lol/ui/style.hpp"
 
+#include <array>
+#include <cstdint>
+
 namespace lol::ui {
 
 std::string_view Style::on(Tone tone) const noexcept {
@@ -23,6 +26,8 @@ std::string_view Style::on(Tone tone) const noexcept {
         return "\x1b[32m";
     case Tone::yellow:
         return "\x1b[33m";
+    case Tone::blue:
+        return "\x1b[34m";
     case Tone::magenta:
         return "\x1b[35m";
     case Tone::cyan:
@@ -48,6 +53,7 @@ std::string_view Style::off(Tone tone) const noexcept {
     case Tone::red:
     case Tone::green:
     case Tone::yellow:
+    case Tone::blue:
     case Tone::magenta:
     case Tone::cyan:
         return "\x1b[39m";
@@ -67,6 +73,21 @@ std::string Style::paint(Tone tone, std::string_view text) const {
     out += text;
     out += stop;
     return out;
+}
+
+std::string Style::agent(std::string_view name, std::string_view shown) const {
+    // Red says "failed"; the rest tell agents apart. FNV-1a: the same name, the same colour, in
+    // every run and on every machine.
+    static constexpr std::array kTones{
+        Tone::green, Tone::yellow, Tone::blue, Tone::magenta, Tone::cyan};
+    if (name == "main") {
+        return std::string{shown};
+    }
+    std::uint32_t hash = 2166136261U;
+    for (const char c : name) {
+        hash = (hash ^ static_cast<unsigned char>(c)) * 16777619U;
+    }
+    return paint(kTones.at(hash % kTones.size()), shown);
 }
 
 bool color_enabled(bool is_tty, const char* no_color, const char* term) noexcept {

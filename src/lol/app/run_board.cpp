@@ -208,10 +208,14 @@ ui::RunView RunBoard::view(const Ledger::Totals& spent, std::optional<std::int64
     const auto [done, total] = progress_locked();
     v.done = done;
     v.total = total;
-    if (run_.eta) {
-        const auto [said, eta] = *run_.eta;
-        const auto gone = std::chrono::duration_cast<std::chrono::seconds>(clock_() - said);
-        v.eta = std::max(eta - gone, std::chrono::seconds{60});
+    // A pulse's estimate counts down; once it ran out, the pace of the items says more, or
+    // nothing does (`?`), never a stale `~1m`.
+    const auto left = run_.eta.transform([this](const auto& said_eta) {
+        const auto [said, eta] = said_eta;
+        return eta - std::chrono::duration_cast<std::chrono::seconds>(clock_() - said);
+    });
+    if (left && *left > std::chrono::seconds{0}) {
+        v.eta = std::max(*left, std::chrono::seconds{60});
     } else if (total > done) {
         v.eta = run_.pace.eta(total - done);
     }

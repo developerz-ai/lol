@@ -296,7 +296,7 @@ std::string after_resume(const Unfinished& run, std::string_view line) {
         "lol was closed before this run was done. The workspace may have moved since: check it "
         "(git status, the PR, status.yml) before you act, then continue until the goal is met. "
         "Its background commands and subagents ended with it; their files, branches and "
-        "worktrees are still there (`git worktree list`, `pr list`). Start again what is still "
+        "worktrees are still there (`git worktree list`, `gh pr list`). Start again what is still "
         "needed.\n"
         "Goal:\n{}\n",
         run.goal);

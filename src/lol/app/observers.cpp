@@ -6,6 +6,9 @@
 #include "lol/ui/format.hpp"
 #include "lol/ui/text.hpp"
 
+#include <poll.h>
+#include <unistd.h>
+
 #include <boost/json/value.hpp>
 
 #include <algorithm>
@@ -363,6 +366,15 @@ void tell_stderr(std::string_view text) noexcept {
     }
 }
 
+bool stdout_widowed() noexcept {
+    pollfd out{.fd = STDOUT_FILENO, .events = 0, .revents = 0};
+    return ::poll(&out, 1, 0) == 1 && (out.revents & POLLERR) != 0;
+}
+
+std::string for_fd(int fd, std::string_view text) {
+    return ::isatty(fd) != 0 ? ui::text::sanitize(text) : std::string{text};
+}
+
 void StderrObserver::on_park(std::chrono::system_clock::time_point until) {
     const auto at = std::chrono::system_clock::to_time_t(until);
     std::tm local{};
@@ -380,7 +392,7 @@ void StderrObserver::on_wait(std::string_view provider,
     tell_stderr(std::format("lol: ⏸ waiting for {} since {} ({}); goes on by itself\n",
                             provider,
                             ui::show::clock_hm(since),
-                            why));
+                            for_fd(STDERR_FILENO, why)));
 }
 
 void StderrObserver::on_wait_over(std::string_view provider, bool answered) {
@@ -390,7 +402,7 @@ void StderrObserver::on_wait_over(std::string_view provider, bool answered) {
 }
 
 void StderrObserver::on_notice(std::string_view text) {
-    tell_stderr(std::format("lol: {}\n", text));
+    tell_stderr(std::format("lol: {}\n", for_fd(STDERR_FILENO, text)));
 }
 
 void JsonObserver::status(const JsonEvents::Status& status) {

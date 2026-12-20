@@ -16,6 +16,7 @@ enum class Tone : std::uint8_t {
     red,
     green,
     yellow,
+    blue,
     magenta,
     cyan,
 };
@@ -25,6 +26,13 @@ struct Style {
     bool color = false;
 
     [[nodiscard]] std::string paint(Tone tone, std::string_view text) const;
+
+    // An agent's name in its own colour, the same in every run and on every line that names it
+    // (10-ui.md): one of the plain colours but red, picked by the name. `main` stays plain.
+    [[nodiscard]] std::string agent(std::string_view name) const { return agent(name, name); }
+
+    // `shown` (the name cut or padded to a column) in the colour of `name`.
+    [[nodiscard]] std::string agent(std::string_view name, std::string_view shown) const;
 
     // The SGR that turns `tone` on / off; empty when colour is off.
     [[nodiscard]] std::string_view on(Tone tone) const noexcept;

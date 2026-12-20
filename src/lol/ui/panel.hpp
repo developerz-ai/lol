@@ -73,6 +73,7 @@ struct ToolLine {
     std::string summary{}; // `src/x.cpp`, `make test`, `#12 merged`: cut when the row is short
     std::string note{};    // `+12 −3`, `(exit 2)`: how it went, kept whole
     std::string output{};  // full output, shown only expanded (Ctrl-O)
+    std::string agent{};   // whose call, in its colour before the name; empty = main's
 };
 
 // NOLINTEND(readability-redundant-member-init)

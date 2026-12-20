@@ -1,9 +1,12 @@
 #include "lol/app/web_http.hpp"
 
+#include "lol/tools/web/decode.hpp"
+
 #include <algorithm>
 #include <cctype>
 #include <format>
 #include <string>
+#include <string_view>
 
 namespace lol::app {
 
@@ -14,6 +17,13 @@ std::string describe(const net::Error& error) {
         return error.message;
     }
     return std::format("{} ({})", error.message, error.fix);
+}
+
+bool iequals(std::string_view a, std::string_view b) {
+    return std::ranges::equal(a, b, [](char x, char y) {
+        return std::tolower(static_cast<unsigned char>(x)) ==
+               std::tolower(static_cast<unsigned char>(y));
+    });
 }
 
 } // namespace
@@ -54,13 +64,13 @@ NetWebHttp::request(tools::web::HttpRequest request) {
                      .headers = {},
                      .body = std::move(request.body),
                      .idle_timeout = request.idle_timeout,
-                     .follow_redirects = true};
+                     .follow_redirects = request.follow_redirects};
     out.headers.reserve(request.headers.size());
     for (auto& [name, value] : request.headers) {
         out.headers.push_back(net::Header{.name = std::move(name), .value = std::move(value)});
     }
-    // open() + read(): the caller's max_body bounds what is transferred and buffered, not only
-    // what is returned (the client's own cap is far larger).
+    // open() + read(): the caller's max_body bounds what is transferred and buffered, decoded or
+    // not, not only what is returned (the client's own cap is far larger).
     auto stream = co_await client_.open(std::move(out));
     if (!stream) {
         co_return std::unexpected(describe(stream.error()));
@@ -72,9 +82,18 @@ NetWebHttp::request(tools::web::HttpRequest request) {
     }
     tools::web::HttpResponse in{
         .status = static_cast<int>(stream->status()), .headers = {}, .body = {}};
-    if (length) {
+    in.headers.reserve(stream->headers().size());
+    for (const auto& h : stream->headers()) {
+        in.headers.emplace_back(h.name, h.value);
+    }
+    const auto coding = tools::web::coding_of(in.header("content-encoding"));
+    if (!coding) {
+        co_return std::unexpected(coding.error());
+    }
+    if (*coding == tools::web::Coding::identity && length) {
         in.body.reserve(static_cast<std::size_t>(*length));
     }
+    tools::web::BodyDecoder decoder(*coding);
     for (;;) {
         auto chunk = co_await stream->read();
         if (!chunk) {
@@ -83,14 +102,18 @@ NetWebHttp::request(tools::web::HttpRequest request) {
         if (chunk->empty()) {
             break;
         }
-        if (chunk->size() > request.max_body - in.body.size()) {
-            co_return std::unexpected(too_large);
+        if (auto r = decoder.write({chunk->data(), chunk->size()}, in.body, request.max_body); !r) {
+            co_return std::unexpected(r.error());
         }
-        in.body.append(chunk->data(), chunk->size());
     }
-    in.headers.reserve(stream->headers().size());
-    for (const auto& h : stream->headers()) {
-        in.headers.emplace_back(h.name, h.value);
+    if (auto r = decoder.finish(in.body, request.max_body); !r) {
+        co_return std::unexpected(r.error());
+    }
+    if (*coding != tools::web::Coding::identity) {
+        // The body is decoded: its encoding and wire length no longer describe it.
+        std::erase_if(in.headers, [](const auto& h) {
+            return iequals(h.first, "content-encoding") || iequals(h.first, "content-length");
+        });
     }
     co_return in;
 }

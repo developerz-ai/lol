@@ -78,6 +78,9 @@ public:
 
     // True once per SIGWINCH since the last call.
     [[nodiscard]] static bool take_resize() noexcept;
+    // The window title lol pushed (`ESC[22;2t`) is on the terminal's stack, or was popped again: a
+    // fatal signal pops it, or the tab keeps lol's last title.
+    static void title_pushed(bool pushed) noexcept;
 
 private:
     TerminalGuard() noexcept = default;

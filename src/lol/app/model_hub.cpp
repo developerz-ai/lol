@@ -382,7 +382,23 @@ ModelHub::listing(std::string_view provider_name) {
     if (listed && listed->stale && deps_.on_stale) {
         deps_.on_stale(std::string{provider_name});
     }
+    if (listed && std::ranges::any_of(listed->models, [](const provider::ModelInfo& m) {
+            return !m.billing.empty();
+        })) {
+        co_await read_pool(*ep); // a gateway: how many of its accounts are ready
+    }
     co_return listed;
+}
+
+boost::asio::awaitable<void> ModelHub::read_pool(const provider::Endpoint& endpoint) {
+    auto reading = co_await provider::read_router_providers(deps_.transport, endpoint);
+    if (!reading) {
+        log::warn("{}: no pool status: {}", endpoint.name, provider::describe(reading.error()));
+        co_return;
+    }
+    if (auto& got = *reading; got.has_value()) {
+        deps_.gauge.update(endpoint.name, std::move(got).value());
+    }
 }
 
 boost::asio::awaitable<std::expected<std::vector<provider::ModelInfo>, provider::Error>>
@@ -424,6 +440,7 @@ ModelHub::router(const ModelRef& ref, std::vector<provider::Error>& skipped) {
         ModelRef ref;
         provider::Endpoint endpoint;
         bool reasons = false;
+        std::optional<provider::ThinkingForm> thinking_form{};
     };
 
     // Each pass reads one snapshot: the chain, the entries and their generation. A reconfigure
@@ -485,7 +502,8 @@ ModelHub::router(const ModelRef& ref, std::vector<provider::Error>& skipped) {
             const auto info = deps_.catalog.find(member->provider, member->model);
             members.push_back(Member{.ref = *member,
                                      .endpoint = std::move(*ep),
-                                     .reasons = info && info->reasoning == true});
+                                     .reasons = info && info->reasoning == true,
+                                     .thinking_form = info ? info->thinking_form : std::nullopt});
         }
         std::vector<std::string> live_names;
         live_names.reserve(members.size());
@@ -519,13 +537,16 @@ ModelHub::router(const ModelRef& ref, std::vector<provider::Error>& skipped) {
             route->providers.push_back(live(std::move(member.endpoint)));
             targets.push_back(provider::Target{.provider = route->providers.back().get(),
                                                .model = member.ref.model,
-                                               .reasons = member.reasons});
+                                               .reasons = member.reasons,
+                                               .thinking_form = member.thinking_form});
         }
-        auto made = provider::Router::create(std::move(targets),
-                                             provider::RouterDeps{.clock = deps_.clock,
-                                                                  .gauge = deps_.gauge,
-                                                                  .catalog = &deps_.catalog,
-                                                                  .listener = &relay_});
+        auto made =
+            provider::Router::create(std::move(targets),
+                                     provider::RouterDeps{.clock = deps_.clock,
+                                                          .gauge = deps_.gauge,
+                                                          .catalog = &deps_.catalog,
+                                                          .listener = &relay_,
+                                                          .roll = deps_.roll ? deps_.roll : roll});
         if (!made) {
             co_return std::unexpected(std::move(made.error()));
         }
@@ -582,9 +603,19 @@ ModelHub::stream(const provider::Request& request, provider::EventSink& sink) {
             if (!waiting || waiting->over()) {
                 waiting.reset();
                 log::warn("waiting for {}: {}", ref->provider, provider::describe(error));
+                if (provider::gateway_verdict(error)) {
+                    if (auto ep = co_await endpoint(ref->provider, ref->model)) {
+                        co_await read_pool(*ep); // the wait line can say how the pool stands
+                    }
+                }
                 waiting.emplace(outages_, ref->provider, deps_.clock.now(), why_down(error));
             }
-            gap = outage_gap(tries++, roll());
+            gap = outage_gap(tries++, deps_.roll ? deps_.roll() : roll());
+            // A gateway that walked all its accounts says when one is free again.
+            if (const auto verdict = provider::gateway_verdict(error);
+                verdict && verdict->retry_after) {
+                gap = std::max<std::chrono::milliseconds>(gap, *verdict->retry_after);
+            }
         } else {
             co_return reply;
         }

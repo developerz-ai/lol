@@ -134,6 +134,7 @@ private:
     [[nodiscard]] std::vector<std::string> input_rows(std::string_view input) const;
     [[nodiscard]] std::vector<std::string> live_rows(const Fit& fit) const;
     [[nodiscard]] std::vector<std::string> shown_frame(const Fit& fit) const;
+    [[nodiscard]] std::vector<std::string> shown_preview(const Fit& fit) const;
     [[nodiscard]] std::string fit_row(std::string_view row) const;
 
     enum class Cursor : std::uint8_t {
@@ -159,6 +160,7 @@ private:
     std::size_t drawn_height_ = 0;
     std::size_t drawn_block_top_ = 0; // offset of the prompt block inside the live area
     std::vector<std::string> drawn_frame_;
+    std::vector<std::string> drawn_preview_;
 
     // What the live area should show.
     std::vector<std::string> preview_;

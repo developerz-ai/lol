@@ -13,6 +13,16 @@ namespace lol::app {
 // prompt in a <stdin> block, so the model can tell the ask from the material.
 [[nodiscard]] std::string with_stdin(std::string_view prompt, std::string_view piped);
 
+// Text from outside (stdin, argv) made UTF-8 at the boundary: each byte that starts no character
+// becomes U+FFFD. A Latin-1 byte would make every request invalid JSON, and the stored message
+// unreadable by `lol -c`. `replaced`: one did, which the caller says on stderr.
+struct Utf8Text {
+    std::string text;
+    bool replaced = false;
+};
+
+[[nodiscard]] Utf8Text as_utf8(std::string text);
+
 // How long a run waits for stdin before it says so: a CI job that leaves stdin open looks hung.
 inline constexpr std::chrono::seconds kStdinPatience{3};
 

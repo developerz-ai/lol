@@ -29,10 +29,12 @@ namespace {
 
 constexpr std::chrono::milliseconds kBusyTick{100}; // 10 Hz while something moves
 constexpr std::chrono::milliseconds kIdleTick{500}; // a resize still shows at once enough
-constexpr std::size_t kDetailLines = 40;            // of one output in the scrollback
-constexpr std::size_t kNoteCap = 16UZ * 1024;       // of a `!cmd`'s output in the context
-constexpr std::chrono::hours kShellTimeout{24};     // Esc ends it; this only bounds a forgotten one
-constexpr std::chrono::seconds kShellGrace{2};      // for a stopped `!cmd` to end by itself
+// Command names are a dozen directory stats: looked at this often, not at every tick.
+constexpr std::chrono::seconds kNamesEvery{3};
+constexpr std::size_t kDetailLines = 40;        // of one output in the scrollback
+constexpr std::size_t kNoteCap = 16UZ * 1024;   // of a `!cmd`'s output in the context
+constexpr std::chrono::hours kShellTimeout{24}; // Esc ends it; this only bounds a forgotten one
+constexpr std::chrono::seconds kShellGrace{2};  // for a stopped `!cmd` to end by itself
 
 std::string typed_text(const ui::Input& input) {
     using K = ui::Input::Kind;
@@ -98,6 +100,7 @@ ReplDesk::ReplDesk(Deps deps)
     , schedule_(pulse_interval())
     , pulser_(session_.io().get_executor(),
               session_.model_calls(),
+              session_.session_secret(),
               [this](auto written) { pulse_written(std::move(written)); })
     , worker_([this](const std::stop_token& stop) { work(stop); }) {
     if (const auto unfinished = session_.unfinished(); unfinished && unfinished->paused) {
@@ -1044,7 +1047,7 @@ void ReplDesk::run_shell(const std::stop_token& stop, const std::string& command
         how = ran->stopped      ? "stopped: Esc"
               : ran->exit == -1 ? "killed by a signal"
                                 : std::format("exit {}", ran->exit);
-        line.output = clean(ran->out + ran->err);
+        line.output = clean(ui::text::overprinted(ran->out + ran->err));
     }
     const auto took = std::chrono::duration_cast<std::chrono::seconds>(
         std::chrono::steady_clock::now() - started);
@@ -1205,7 +1208,13 @@ void ReplDesk::tick() {
         }
     }
     auto agents = session_.agents();
-    auto names = commands(); // a command file added since shows at the next Tab
+    // A command file added since shows at the next Tab after the next look.
+    const auto now = std::chrono::steady_clock::now();
+    const bool look = !completions_given_ || now - names_looked_ >= kNamesEvery;
+    auto names = look ? commands() : std::vector<std::string>{};
+    if (look) {
+        names_looked_ = now;
+    }
     bool changed = false;
     {
         const std::scoped_lock lock(mutex_);
@@ -1226,10 +1235,14 @@ void ReplDesk::tick() {
         if (woken_) {
             wake_.notify_all();
         }
-        changed = !completions_given_ || agents != agents_ || names != commands_;
+        changed = !completions_given_ || agents != agents_ || (look && names != commands_);
         completions_given_ = true;
         agents_ = agents;
-        commands_ = names;
+        if (look) {
+            commands_ = names;
+        } else if (changed) {
+            names = commands_; // only new agents to tell Tab of
+        }
     }
     if (changed) {
         completions_(

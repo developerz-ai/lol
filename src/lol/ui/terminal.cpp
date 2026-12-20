@@ -35,6 +35,7 @@ constexpr std::array kFatalSignals{
 struct RestoreState {
     std::atomic<bool> owned{false};
     std::atomic<bool> armed{false};
+    std::atomic<bool> title_pushed{false};
     int fd = -1;
     termios saved{};
     std::array<struct sigaction, kFatalSignals.size()> previous{};
@@ -87,11 +88,17 @@ void restore_terminal(bool cut_off) noexcept {
     // On a line of its own, with the rows that were below it gone: the shell goes on there.
     static constexpr std::string_view kCutOff = "\x1b[?2026l\x1b[?2004l\x1b[0m\r\n\x1b[J\x1b[?25h";
     const auto reset = cut_off ? kCutOff : kReset;
+    // The title from before lol, which Screen pushed: else the tab keeps lol's last one.
+    static constexpr std::string_view kPopTitle = "\x1b]2;\x07\x1b[23;2t";
+    const bool pop = g_restore.title_pushed.exchange(false);
     const int flags = ::fcntl(g_restore.fd, F_GETFL);
     if (flags < 0) {
         return;
     }
     if (::fcntl(g_restore.fd, F_SETFL, flags | O_NONBLOCK) == 0) {
+        if (pop) {
+            write_soon(g_restore.fd, kPopTitle);
+        }
         write_soon(g_restore.fd, reset);
         ::fcntl(g_restore.fd, F_SETFL, flags);
     }
@@ -158,6 +165,13 @@ std::expected<void, Error> FdSink::write(std::string_view bytes) {
         if (n < 0) {
             if (errno == EINTR) {
                 continue;
+            }
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                // Left O_NONBLOCK by an earlier program: a full buffer is a wait, not a failure.
+                pollfd out{.fd = fd_, .events = POLLOUT, .revents = 0};
+                if (::poll(&out, 1, -1) >= 0 || errno == EINTR) {
+                    continue;
+                }
             }
             return std::unexpected(io_error("terminal write failed"));
         }
@@ -286,6 +300,10 @@ TerminalGuard::~TerminalGuard() {
 
 bool TerminalGuard::take_resize() noexcept {
     return g_resized.exchange(false);
+}
+
+void TerminalGuard::title_pushed(bool pushed) noexcept {
+    g_restore.title_pushed.store(pushed);
 }
 
 namespace {

@@ -1,6 +1,8 @@
 #include "lol/app/worktree.hpp"
 
 #include "lol/app/log.hpp"
+#include "lol/config/config.hpp"
+#include "lol/config/env.hpp"
 #include "lol/tools/fs.hpp"
 
 #include <fcntl.h>
@@ -201,20 +203,39 @@ std::expected<bool, Error> exclude_lol_state(const fs::path& root, const RunComm
         return std::unexpected(text.error());
     }
     const std::string existing = std::move(*text);
-    std::vector<std::string_view> missing;
-    for (const std::string_view entry : kLolState) {
+    // Does a line of the exclude file already hide the dir `entry` (`a/`, or `/a`, or `a`)?
+    const auto covered = [&existing](std::string_view entry) {
         const auto bare = entry.substr(0, entry.size() - 1); // without the trailing slash
-        bool covered = false;
         std::istringstream lines(existing);
         for (std::string line; std::getline(lines, line);) {
             auto t = trim(line);
             if (t.starts_with('/')) {
                 t.remove_prefix(1);
             }
-            covered = covered || t == entry || t == bare;
+            if (t == entry || t == bare) {
+                return true;
+            }
         }
-        if (!covered) {
+        return false;
+    };
+    std::vector<std::string_view> missing;
+    for (const std::string_view entry : kLolState) {
+        if (!covered(entry)) {
             missing.push_back(entry);
+        }
+    }
+    // lol's own state dir, when the repo holds it ($HOME as a dotfiles repo): its db, locks and
+    // logs must never be staged.
+    std::string state_line;
+    if (auto home = config::lol_home(config::process_env()); home) {
+        const auto rel =
+            home->lexically_normal().lexically_relative(root.lexically_normal()).generic_string();
+        if (!rel.empty() && rel != "." && !rel.starts_with("..")) {
+            state_line = rel.ends_with('/') ? rel : rel + "/";
+            if (!covered(state_line)) {
+                state_line.insert(0, "/");
+                missing.push_back(state_line);
+            }
         }
     }
     if (missing.empty()) {
@@ -329,8 +350,11 @@ bool is_setup_line(std::string_view command, std::string_view comment) {
             return true;
         }
     }
-    const auto note = lower(comment);
-    return note.contains("setup") || note.contains("bootstrap") || note.contains("install deps");
+    // The comment says so when it begins with it (`# install deps`, `# setup: toolchain`); a
+    // word further in (`# wipes the db; run setup first`) is no claim about this line.
+    const auto note = lower(trim(comment));
+    return std::ranges::any_of(std::array<std::string_view, 3>{"setup", "install", "bootstrap"},
+                               [&](std::string_view word) { return note.starts_with(word); });
 }
 
 } // namespace
@@ -456,24 +480,54 @@ check_reusable(const fs::path& repo_root, const Worktree& wt, const RunCommand& 
 
 namespace {
 
+// The main checkout of the repo `dir` is in: from inside a linked worktree (`lol -w a`, then a
+// worker's own), the one whose `.git` is the common dir, so worktrees never nest. `dir` itself
+// when git cannot say, or the repo has no such checkout (bare, or GIT_DIR elsewhere).
+fs::path main_checkout(const fs::path& dir, const RunCommand& run) {
+    auto common = rev_parse_path(run, dir, "--git-common-dir");
+    if (common && *common && (*common)->filename() == ".git") {
+        return (*common)->parent_path();
+    }
+    return dir;
+}
+
+// Is `branch` merged work: commits of its own, all on the remote's base? Joining it would bring a
+// landed PR back to life; it goes, and the name starts fresh. Defined with the pruning below.
+bool merged_branch(const fs::path& root, const std::string& branch, const RunCommand& run);
+
 // A worktree that exists, before its setup: the setup the project asks for, while it has not
 // succeeded once (its marker is in the worktree's git dir).
 struct Prepared {
     Worktree wt;
     fs::path marker;
     std::optional<SetupCommand> setup;
+    bool submodules = false; // .gitmodules, and not set up yet: checked out before the setup
 };
 
+// `git worktree add` leaves a submodule's directory empty: reads, greps and builds there would
+// miss its code with no hint. Checked out like a clone would be, in the setup's time budget.
+std::array<std::string, 7> submodule_argv(const fs::path& tree) {
+    return {"git", "-C", tree.string(), "submodule", "update", "--init", "--recursive"};
+}
+
+std::string submodules_failed(std::string_view why) {
+    return std::format("its submodules could not be checked out ({}): their directories are empty "
+                       "there; run `git submodule update --init --recursive` in it",
+                       why);
+}
+
 std::expected<Prepared, Error>
-prepare_worktree(const fs::path& repo_root, std::string_view name, const RunCommand& run) {
+prepare_worktree(const fs::path& start, std::string_view name, const RunCommand& run) {
     if (auto ok = check_worktree_name(name); !ok) {
         return std::unexpected(ok.error());
     }
+    const auto repo_root = main_checkout(start, run);
     Worktree wt{.path = repo_root / ".claude" / "worktrees" / std::string{name},
                 .branch = std::format("lol/{}", name),
                 .created = false,
                 .copied_env = {},
-                .setup = std::nullopt};
+                .setup = std::nullopt,
+                .note = {}};
     if (auto ok = exclude_lol_state(repo_root, run); !ok) {
         return std::unexpected(ok.error());
     }
@@ -492,10 +546,20 @@ prepare_worktree(const fs::path& repo_root, std::string_view name, const RunComm
             return std::unexpected(ok.error());
         }
     } else {
+        // A worktree removed by hand leaves git's record, which holds its branch: dropped first.
+        if (auto pruned = git_ok(run, repo_root, {"worktree", "prune"}); !pruned) {
+            return std::unexpected(pruned.error());
+        }
         auto branch =
             git(run, repo_root, {"rev-parse", "--verify", "--quiet", "refs/heads/" + wt.branch});
         if (!branch) {
             return std::unexpected(branch.error());
+        }
+        if (branch->exit == 0 && merged_branch(repo_root, wt.branch, run)) {
+            if (auto dropped = git_ok(run, repo_root, {"branch", "-D", wt.branch}); !dropped) {
+                return std::unexpected(dropped.error());
+            }
+            branch->exit = 1; // made again from HEAD below
         }
         const auto path = wt.path.string();
         auto added =
@@ -526,9 +590,16 @@ prepare_worktree(const fs::path& repo_root, std::string_view name, const RunComm
                   .message = std::format("cannot find the git dir of {}", wt.path.string()),
                   .fix = {}});
     }
-    Prepared out{.wt = std::move(wt), .marker = *git_dir / kSetupDone, .setup = std::nullopt};
+    Prepared out{.wt = std::move(wt),
+                 .marker = *git_dir / kSetupDone,
+                 .setup = std::nullopt,
+                 .submodules = false};
+    if (fs::exists(out.marker)) {
+        return out;
+    }
+    out.submodules = fs::exists(out.wt.path / ".gitmodules");
     const auto claude_md = out.wt.path / "CLAUDE.md";
-    if (fs::exists(out.marker) || !fs::exists(claude_md)) {
+    if (!fs::exists(claude_md)) {
         return out;
     }
     auto text = read_file(claude_md);
@@ -552,11 +623,21 @@ Error setup_failed(const fs::path& tree, const SetupCommand& setup, std::string_
 
 } // namespace
 
-std::expected<Worktree, Error>
-ensure_worktree(const fs::path& repo_root, std::string_view name, const RunCommand& run) {
+std::expected<Worktree, Error> ensure_worktree(const fs::path& repo_root,
+                                               std::string_view name,
+                                               const RunCommand& run,
+                                               const RunCommand& setup_run) {
     auto prepared = prepare_worktree(repo_root, name, run);
     if (!prepared) {
         return std::unexpected(std::move(prepared.error()));
+    }
+    if (prepared->submodules) {
+        auto r = setup_run(submodule_argv(prepared->wt.path), prepared->wt.path);
+        if (!r || r->exit != 0) {
+            prepared->wt.note = submodules_failed(
+                r ? std::string{trim(tail(r->err.empty() ? r->out : r->err, 300))} : r.error());
+            log::warn("worktree {}: {}", prepared->wt.path.string(), prepared->wt.note);
+        }
     }
     const auto& wanted = prepared->setup;
     if (!wanted) {
@@ -569,7 +650,7 @@ ensure_worktree(const fs::path& repo_root, std::string_view name, const RunComma
         return std::move(prepared->wt);
     }
     const std::array<std::string, 3> argv{setup.shell, "-c", setup.line};
-    auto r = run(argv, prepared->wt.path);
+    auto r = setup_run(argv, prepared->wt.path);
     if (!r || r->exit != 0) {
         return std::unexpected(setup_failed(
             prepared->wt.path,
@@ -827,6 +908,49 @@ bool has_own_commits(const fs::path& tree, const std::string& branch, const RunC
     return std::ranges::count(log->out, '\n') >= 2;
 }
 
+bool merged_branch(const fs::path& root, const std::string& branch, const RunCommand& run) {
+    const auto base = base_ref(root, PruneOptions{}, run);
+    if (!base) {
+        return false; // nothing to tell merged by: joined, as before
+    }
+    auto r = git(run, root, {"merge-base", "--is-ancestor", "refs/heads/" + branch, *base});
+    return r && r->exit == 0 && has_own_commits(root, branch, run);
+}
+
+// What removing the worktree at `tree` would lose: the first changed, untracked or ignored path
+// nothing proves made again; nullopt = nothing.
+std::expected<std::optional<std::string>, Error>
+lost_with(const fs::path& repo_root, const fs::path& tree, const RunCommand& run) {
+    // -z: raw paths; --ignored: what git ignores is listed too, each ignored dir once.
+    auto status = git_ok(run, tree, {"status", "--porcelain", "-z", "--ignored"});
+    if (!status) {
+        return std::unexpected(status.error());
+    }
+    BuildProducts products{tree};
+    std::string_view rest = *status;
+    while (!rest.empty()) {
+        const auto record = rest.substr(0, rest.find('\0'));
+        rest.remove_prefix(std::min(rest.size(), record.size() + 1));
+        if (record.size() < 4) {
+            continue;
+        }
+        const auto code = record.substr(0, 2);
+        const auto rel = record.substr(3);
+        if (code[0] == 'R' || code[0] == 'C') {
+            rest.remove_prefix(std::min(rest.size(), rest.find('\0') + 1)); // the old side
+        }
+        if (code == "!!") {
+            if (const auto lost = lost_ignored(tree, repo_root, rel, products)) {
+                return std::optional<std::string>{std::format("ignored {} would be lost", *lost)};
+            }
+            continue;
+        }
+        const auto* what = code == "??" ? "untracked" : "changed";
+        return std::optional<std::string>{std::format("{} {} would be lost", what, rel)};
+    }
+    return std::optional<std::string>{};
+}
+
 // Why `wt` must stay; nullopt = nothing in it is lost by removing it. `cwds`: process_cwds().
 // `merged_how`, when given, says why it counted as merged: `ancestor` or `forge`.
 std::expected<std::optional<std::string>, Error> keep_reason(const fs::path& repo_root,
@@ -865,34 +989,7 @@ std::expected<std::optional<std::string>, Error> keep_reason(const fs::path& rep
     if (merged_how != nullptr) {
         *merged_how = ancestor ? "ancestor" : "forge";
     }
-    // -z: raw paths; --ignored: what git ignores is listed too, each ignored dir once.
-    auto status = git_ok(run, wt.path, {"status", "--porcelain", "-z", "--ignored"});
-    if (!status) {
-        return std::unexpected(status.error());
-    }
-    BuildProducts products{wt.path};
-    std::string_view rest = *status;
-    while (!rest.empty()) {
-        const auto record = rest.substr(0, rest.find('\0'));
-        rest.remove_prefix(std::min(rest.size(), record.size() + 1));
-        if (record.size() < 4) {
-            continue;
-        }
-        const auto code = record.substr(0, 2);
-        const auto rel = record.substr(3);
-        if (code[0] == 'R' || code[0] == 'C') {
-            rest.remove_prefix(std::min(rest.size(), rest.find('\0') + 1)); // the old side
-        }
-        if (code == "!!") {
-            if (const auto lost = lost_ignored(wt.path, repo_root, rel, products)) {
-                return std::optional<std::string>{std::format("ignored {} would be lost", *lost)};
-            }
-            continue;
-        }
-        const auto* what = code == "??" ? "untracked" : "changed";
-        return std::optional<std::string>{std::format("{} {} would be lost", what, rel)};
-    }
-    return std::optional<std::string>{};
+    return lost_with(repo_root, wt.path, run);
 }
 
 // The git dir of a worktree (.git/worktrees/<id>), where its trash record lives.
@@ -1069,6 +1166,17 @@ std::expected<fs::path, std::string> quarantine(const PruneScope& at, const List
                                            to.string(),
                                            (*git_dir / kTrashed).string()));
     }
+    // Its name is free again: a new `lol -w <name>` starts a fresh lol/<name>, while the trashed
+    // one keeps its work, and its reflog, on lol/trash/<secs>-<name>.
+    if (const auto name = wt.path.filename().string(); wt.branch == "lol/" + name) {
+        if (auto renamed =
+                git_ok(at.run,
+                       at.root,
+                       {"branch", "-m", wt.branch, std::format("lol/trash/{}-{}", secs, name)});
+            !renamed) {
+            log::warn("worktrees: {}", renamed.error().message);
+        }
+    }
     return to;
 }
 
@@ -1137,9 +1245,11 @@ std::expected<void, std::string> remove_trashed(const PruneScope& at, const List
         return put_back(removed.error().message);
     }
     // Its content is on the remote (merged): the branch would only resurrect it for a new
-    // worktree of the same name.
-    if (auto dropped = git_ok(at.run, at.root, {"branch", "-D", wt.branch}); !dropped) {
-        log::warn("worktrees: {}", dropped.error().message);
+    // worktree of the same name. Only lol's own: a branch the user switched it to stays.
+    if (wt.branch.starts_with("lol/")) {
+        if (auto dropped = git_ok(at.run, at.root, {"branch", "-D", wt.branch}); !dropped) {
+            log::warn("worktrees: {}", dropped.error().message);
+        }
     }
     return {};
 }
@@ -1149,7 +1259,7 @@ std::expected<void, std::string> remove_trashed(const PruneScope& at, const List
 std::expected<PruneReport, Error>
 prune_worktrees(const fs::path& repo_root, const PruneOptions& options, const RunCommand& run) {
     std::error_code ec;
-    auto root = fs::weakly_canonical(repo_root, ec);
+    auto root = fs::weakly_canonical(main_checkout(repo_root, run), ec);
     if (ec) {
         root = repo_root;
     }
@@ -1191,6 +1301,44 @@ prune_worktrees(const fs::path& repo_root, const PruneOptions& options, const Ru
         }
     }
     return report;
+}
+
+std::expected<void, std::string> discard_unused(const fs::path& tree, const RunCommand& run) {
+    const auto held = lock_unless_live(tree);
+    if (!held) {
+        return std::unexpected("a live agent holds it");
+    }
+    const auto root = main_checkout(tree, run);
+    auto branch = git_ok(run, tree, {"branch", "--show-current"});
+    if (!branch) {
+        return std::unexpected(branch.error().message);
+    }
+    const std::string name{trim(*branch)};
+    if (name != "lol/" + tree.filename().string()) {
+        return std::unexpected(std::format("it is on {}, not lol's own branch",
+                                           name.empty() ? std::string{"a detached HEAD"} : name));
+    }
+    if (has_own_commits(tree, name, run)) {
+        return std::unexpected(std::format("{} has commits of its own", name));
+    }
+    if (any_inside(process_cwds(), tree)) {
+        return std::unexpected("a process is running inside it");
+    }
+    auto lost = lost_with(root, tree, run);
+    if (!lost) {
+        return std::unexpected(lost.error().message);
+    }
+    if (*lost) {
+        return std::unexpected(std::move(**lost));
+    }
+    // No --force: should anything have appeared since the check, git refuses and it stays.
+    if (auto removed = git_ok(run, root, {"worktree", "remove", tree.string()}); !removed) {
+        return std::unexpected(removed.error().message);
+    }
+    if (auto dropped = git_ok(run, root, {"branch", "-D", name}); !dropped) {
+        return std::unexpected(dropped.error().message);
+    }
+    return {};
 }
 
 // ---- stacked branches --------------------------------------------------------------------------
@@ -1392,6 +1540,20 @@ GitWorktrees::open(std::string name) {
         co_return std::unexpected(std::move(opened.error()));
     }
     auto& p = opened->prepared;
+    std::string note;
+    if (p.submodules) {
+        tools::SpawnSpec spec;
+        const auto argv = submodule_argv(p.wt.path);
+        spec.argv.assign(argv.begin(), argv.end());
+        spec.cwd = p.wt.path;
+        spec.env = tools::child_environment(env_);
+        spec.separate_stderr = true;
+        auto r = co_await tools::run_command(std::move(spec), kSetupOutput, kSetupTimeout);
+        if (!r || r->exit_code != 0) {
+            note = submodules_failed(
+                r ? std::string{trim(tail(r->err.empty() ? r->out : r->err, 300))} : r.error());
+        }
+    }
     if (p.setup) {
         const SetupCommand setup = *p.setup;
         // The project's setup (an install, a build) is heavy work: it waits for a heavy slot like
@@ -1432,8 +1594,13 @@ GitWorktrees::open(std::string name) {
             }
         }
     }
-    co_return agent::Worktrees::Lease{.path = std::move(p.wt.path),
-                                      .hold = std::move(opened->live)};
+    co_return agent::Worktrees::Lease{
+        .path = std::move(p.wt.path), .hold = std::move(opened->live), .note = std::move(note)};
+}
+
+boost::asio::awaitable<std::expected<void, std::string>> GitWorktrees::discard(fs::path tree) {
+    co_return co_await on_pool(
+        blocking_, [t = std::move(tree), run = run_] { return discard_unused(t, run); });
 }
 
 boost::asio::awaitable<std::expected<std::string, std::string>>

@@ -1,5 +1,7 @@
 #include "lol/app/input.hpp"
 
+#include "lol/simd/utf8.hpp"
+
 #include <fcntl.h>
 #include <poll.h>
 #include <unistd.h>
@@ -22,6 +24,14 @@ std::string with_stdin(std::string_view prompt, std::string_view piped) {
         return std::format("<stdin>\n{}{}</stdin>", piped, nl);
     }
     return std::format("{}\n\n<stdin>\n{}{}</stdin>", prompt, piped, nl);
+}
+
+Utf8Text as_utf8(std::string text) {
+    const auto before = text.size();
+    auto valid = simd::valid_utf8(std::move(text));
+    // Each replaced byte grows by two (U+FFFD is three), so a changed text is a longer one.
+    const bool replaced = valid.size() != before;
+    return {.text = std::move(valid), .replaced = replaced};
 }
 
 namespace {

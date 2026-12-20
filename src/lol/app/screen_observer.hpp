@@ -20,7 +20,7 @@ namespace lol::app {
 class ScreenObserver final : public agent::Observer {
 public:
     ScreenObserver(ui::Screen& screen, ui::Style style, std::size_t width)
-        : screen_(screen), style_(style), width_(width), markdown_(width, style) {}
+        : screen_(screen), style_(style), markdown_(width, style) {}
 
     void on_text(std::string_view agent, std::string_view delta) override;
     void on_tool(std::string_view agent, const provider::ToolCall& call) override;
@@ -60,7 +60,6 @@ private:
     std::mutex mutex_;
     ui::Screen& screen_;
     ui::Style style_;
-    std::size_t width_;
     ui::MarkdownStream markdown_;
     std::map<std::pair<std::string, std::string>, provider::ToolCall> calls_; // by agent and id
 };

@@ -3,10 +3,12 @@
 #include "lol/proc/spawn.hpp"
 
 #include <sys/types.h>
+#include <termios.h>
 
 #include <chrono>
 #include <expected>
 #include <mutex>
+#include <optional>
 #include <string>
 
 namespace lol::app {
@@ -16,11 +18,16 @@ namespace lol::app {
 // (`watch`) and every group that is gone (`unwatch`). When the pipe closes — lol exited, or was
 // killed with SIGKILL — the guard sends SIGTERM to each group still listed, SIGKILL after
 // `grace`, and exits. PDEATHSIG only reaches direct children; a group reaches what bash put in
-// the background too. Destroying the guard closes the pipe and reaps it.
+// the background too. Destroying the guard closes the pipe and reaps it. Signals do not end it
+// (`pkill lol` reaches it too), only the EOF. When lol started on a terminal, the guard puts the
+// terminal's settings back at the EOF: a kill -9 leaves no terminal without echo.
 class ProcessGuard {
 public:
+    // `terminal`: fd 0's settings before any raw mode, put back at the EOF; nullopt: fd 0's as
+    // they are now, when it is a terminal.
     [[nodiscard]] static std::expected<ProcessGuard, std::string>
-    start(std::chrono::milliseconds grace = std::chrono::seconds{1});
+    start(std::chrono::milliseconds grace = std::chrono::seconds{1},
+          std::optional<termios> terminal = std::nullopt);
 
     ProcessGuard(ProcessGuard&& other) noexcept;
     ProcessGuard& operator=(ProcessGuard&&) = delete;

@@ -32,6 +32,8 @@ constexpr long kUp = IC_KEY_UP;
 constexpr long kDown = IC_KEY_UP + 1; // in the order of isocline's tty.h
 constexpr long kLeft = IC_KEY_UP + 2;
 constexpr long kRight = IC_KEY_UP + 3;
+constexpr long kCtrlL = 12;
+constexpr long kF1 = IC_KEY_UP + 11; // isocline's tty.h: KEY_F1 = KEY_VIRT + 11
 
 std::string_view trim_left(std::string_view s) noexcept {
     const auto b = s.find_first_not_of(" \t");
@@ -366,6 +368,15 @@ Repl::on_key(long key, std::string_view input, std::chrono::steady_clock::time_p
         return KeyAction::handled;
     case kCtrlS:
         handler_.key(ReplKey::pulse);
+        return KeyAction::handled;
+    case kF1:
+        return KeyAction::handled; // the editor's help scrolls in rows the screen does not know
+    case kCtrlL:
+        // Not the editor's clear: it wipes the live area. The screen lays out what it shows again.
+        if (auto r = screen_.resize(screen_.size()); !r) {
+            const std::scoped_lock lock{mutex_};
+            screen_error_ = std::move(r.error());
+        }
         return KeyAction::handled;
     default:
         return KeyAction::pass;

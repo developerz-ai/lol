@@ -51,6 +51,8 @@
 #include "lol/tools/watch.hpp"
 #include "lol/tools/web/search.hpp"
 
+#include <termios.h>
+
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/executor_work_guard.hpp>
 #include <boost/asio/experimental/concurrent_channel.hpp>
@@ -91,6 +93,9 @@ struct Launch {
     std::filesystem::path cwd;
     PickSession pick; // empty without a terminal: a bare `-r` then lists the choices
     std::optional<std::int64_t> resume_id{}; // exactly this session (/resume), whatever `run` says
+    // The terminal's mode before lol changed it (the REPL): the process guard puts it back after a
+    // kill -9. nullopt: the guard reads fd 0 itself.
+    std::optional<termios> terminal{};
 };
 
 // The outcome of one judged or plain run, mapped to lol's exit codes (contracts § 13).
@@ -235,6 +240,9 @@ public:
     [[nodiscard]] agent::Staff staff_now() const { return staff_board_->current(); }
 
     [[nodiscard]] std::int64_t id() const { return session_id_; }
+
+    // The secret this session's model calls are keyed with (RT1); empty before open_agent().
+    [[nodiscard]] const std::string& session_secret() const { return session_secret_; }
 
     // The main model's ref. Any thread.
     [[nodiscard]] std::string model() const;
@@ -394,6 +402,15 @@ private:
     [[nodiscard]] std::expected<void, Error> open_record();
     // The session `-c` / `-r` names here.
     [[nodiscard]] std::expected<store::Session, Error> choose_resumed();
+    // `lol -c` from elsewhere in the repo goes on in the directory the session ran in, where its
+    // history's relative paths point; when that is gone, main is told the directory changed.
+    void follow_session_cwd(const store::Session& row);
+    // A resumed session's model that its provider lists no more: a request would only be a 404.
+    [[nodiscard]] bool listed_no_more(const std::string& model);
+    // The newest of `recent` that no other lol holds open; the newest when all are.
+    [[nodiscard]] std::size_t first_not_held(std::span<const store::Session> recent);
+    // The checked-out branch; empty outside a repo or detached.
+    [[nodiscard]] std::string current_branch();
     // A resumed session goes on with its own model, unless -m names one.
     [[nodiscard]] std::expected<void, Error> resume_model(const std::string& model);
     static boost::asio::awaitable<std::expected<void, std::string>>
@@ -422,6 +439,10 @@ private:
         void drop_pending() { shutdown(); }
     };
 
+    // lol.db is one thread at a time; usage arrives from io threads. Declared before everything
+    // that locks it (spawned_, db_, the tools, the MCP servers), so it is destroyed after them: a
+    // late on_exit never locks a dead mutex.
+    std::mutex db_mutex_;
     std::map<std::uint64_t, pid_t> spawned_; // guarded by db_mutex_
 
     Launch launch_;
@@ -451,6 +472,11 @@ private:
     std::optional<store::SessionLock> lock_;
     std::int64_t saved_last_id_ = 0; // saved_last_'s row
     std::int64_t session_id_ = 0;
+    // The session's stored secret: every model call's session key is hashed from it and the
+    // provider's host (RT1), so the row id, a path or a name never leaves the machine.
+    std::string session_secret_;
+    bool resumed_model_gone_ = false; // the resumed session's model is listed no more
+    std::string cwd_moved_;           // the reminder follow_session_cwd() leaves main; empty = none
     std::size_t saved_messages_ = 0;
     provider::Message saved_last_{}; // the last of them, as it was then
     std::string cut_off_;            // names the run stopped_unexpectedly() tells of; empty = none
@@ -606,7 +632,6 @@ private:
     bool cancelled_early_ = false; // cancel() came while the next run was still being prepared
     bool closing_ = false;         // stop_all() ran: no run starts any more
     bool auto_staff_on_ = false;   // LOL_AUTO_STAFF=1
-    std::mutex db_mutex_;          // lol.db is one thread at a time; usage arrives from io threads
 
     std::unique_ptr<BackgroundTasks> background_;
     std::atomic<bool> over_budget_{false};

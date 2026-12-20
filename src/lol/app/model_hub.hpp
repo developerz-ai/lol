@@ -59,6 +59,9 @@ struct HubDeps {
     // The list used for this provider is too old: the owner calls refresh() when it suits.
     std::function<void(const std::string& provider)> on_stale{};
     std::vector<config::Fallback> fallbacks{}; // the config's [fallback] table
+    // Uniform in [0, 1): spreads the retry waits of a hive that failed together. Empty: a fresh
+    // random number each time; tests pass a constant.
+    std::function<double()> roll{};
 };
 
 // Every configured provider, connected on first use: key resolved, dialect probed (cached in
@@ -138,6 +141,8 @@ private:
     // Loads the list that has the model's price and limits. Once per provider, whatever the answer;
     // who asks while it loads waits for it too.
     boost::asio::awaitable<void> list_once(const ModelRef& ref);
+    // A gateway's GET /v1/providers into the fuel gauge; a failure is logged, never fatal.
+    boost::asio::awaitable<void> read_pool(const provider::Endpoint& endpoint);
     // A context-overflow error states the real window: remembered for the model.
     boost::asio::awaitable<void> learn(const ModelRef& ref, const provider::Error& error);
 

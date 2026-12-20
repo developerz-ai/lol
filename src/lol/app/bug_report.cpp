@@ -428,7 +428,9 @@ Stored read_db(const BugInput& input, const Setup& setup, const store::Paths& pa
     const auto dialect = [&](std::string_view ref) { return dialect_of(*db, setup, ref); };
     const auto repo = config::repo_root(input.cwd);
     const auto scope = store::scope_of(input.cwd.string(), repo ? repo->string() : "");
-    const auto recent = store::sessions::latest(*db, scope);
+    // The newest and the open runs rank first (store's retention order), so the first 4 hold all a
+    // report names: no need to read the whole week.
+    const auto recent = store::sessions::latest(*db, scope, store::kSessionsKept);
     if (!recent) {
         return {.state = db_problem(recent.error()),
                 .models = model_list(input, nullptr, dialect),

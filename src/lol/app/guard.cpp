@@ -6,6 +6,7 @@
 #include <sys/resource.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
+#include <termios.h>
 #include <unistd.h>
 
 #include <array>
@@ -38,16 +39,37 @@ void close_from(int first) {
     }
 }
 
-[[noreturn]] void guard_main(int in, std::chrono::milliseconds::rep grace_ms) {
+// The terminal the guard puts back as it was (fd 4), when lol had one.
+constexpr int kTty = 4;
+
+[[noreturn]] void guard_main(int in,
+                             std::chrono::milliseconds::rep grace_ms,
+                             const termios* terminal,
+                             const sigset_t& mask) {
     // Own group: a Ctrl-C at the terminal reaches lol, not the guard.
     (void)::setpgid(0, 0);
-    for (const int sig : {SIGINT, SIGHUP, SIGQUIT, SIGTSTP, SIGPIPE, SIGTTIN, SIGTTOU}) {
+    // Its only end is the pipe's EOF: `pkill lol` or a TERM to the group must not take it first,
+    // or a tool's process outlives lol.
+    for (const int sig : {SIGINT,
+                          SIGHUP,
+                          SIGQUIT,
+                          SIGTSTP,
+                          SIGPIPE,
+                          SIGTTIN,
+                          SIGTTOU,
+                          SIGTERM,
+                          SIGUSR1,
+                          SIGUSR2,
+                          SIGALRM}) {
         (void)::signal(sig, SIG_IGN);
     }
-    // The pipe goes to fd 3 before anything else is opened (start() keeps it above 2).
+    (void)::pthread_sigmask(SIG_SETMASK, &mask, nullptr); // what came meanwhile is ignored now
+    // The pipe goes to fd 3 before anything else is opened (start() keeps it above 2), the
+    // terminal to fd 4.
     if (in != 3) {
         (void)::dup2(in, 3);
     }
+    const bool tty = terminal != nullptr && ::dup2(0, kTty) == kTty;
     // Nothing of lol's stays open here (a pty or pipe held by the guard would delay EOF).
     const int null = ::open("/dev/null", O_RDWR);
     if (null >= 0) {
@@ -57,8 +79,11 @@ void close_from(int first) {
     }
     // The raw syscall, like tools/process.cpp: a kernel before 5.9 has none, and another guard's
     // pipe left open here would keep that guard from ever seeing EOF.
-    if (::syscall(SYS_close_range, 4U, ~0U, 0U) != 0) {
-        close_from(4);
+    if (::syscall(SYS_close_range, 5U, ~0U, 0U) != 0) {
+        close_from(5);
+    }
+    if (!tty) {
+        (void)::close(kTty);
     }
 
     std::array<pid_t, kMaxGroups> groups{};
@@ -99,6 +124,10 @@ void close_from(int first) {
             len = 0;
         }
     }
+    // A kill -9 leaves the terminal as lol's line editor set it: no echo, raw keys.
+    if (tty) {
+        (void)::tcsetattr(kTty, TCSANOW, terminal);
+    }
     for (std::size_t k = 0; k < count; ++k) {
         (void)::kill(-groups[k], SIGTERM);
     }
@@ -124,7 +153,8 @@ std::string errno_text(std::string_view what) {
 
 } // namespace
 
-std::expected<ProcessGuard, std::string> ProcessGuard::start(std::chrono::milliseconds grace) {
+std::expected<ProcessGuard, std::string> ProcessGuard::start(std::chrono::milliseconds grace,
+                                                             std::optional<termios> terminal) {
     std::array<int, 2> raw{};
     if (::pipe2(raw.data(), O_CLOEXEC) != 0) {
         return std::unexpected(errno_text("guard pipe"));
@@ -148,16 +178,29 @@ std::expected<ProcessGuard, std::string> ProcessGuard::start(std::chrono::millis
         errno = dup_errno;
         return std::unexpected(errno_text("guard pipe"));
     }
+    // The terminal as it was before any line editor: what a kill -9 must leave behind.
+    if (!terminal && ::isatty(0) == 1) {
+        terminal.emplace();
+        if (::tcgetattr(0, &*terminal) != 0) {
+            terminal.reset();
+        }
+    }
+    // Signals wait until the child ignores them: a TERM right at the start must not end it.
+    sigset_t all{};
+    sigset_t was{};
+    ::sigfillset(&all);
+    ::pthread_sigmask(SIG_BLOCK, &all, &was);
     const pid_t pid = ::fork();
+    if (pid == 0) {
+        ::close(fds[1]);
+        guard_main(fds[0], grace.count(), terminal ? &*terminal : nullptr, was);
+    }
+    ::pthread_sigmask(SIG_SETMASK, &was, nullptr);
     if (pid < 0) {
         const auto err = errno_text("guard fork");
         ::close(fds[0]);
         ::close(fds[1]);
         return std::unexpected(err);
-    }
-    if (pid == 0) {
-        ::close(fds[1]);
-        guard_main(fds[0], grace.count());
     }
     ::close(fds[0]);
     return ProcessGuard(pid, fds[1]);

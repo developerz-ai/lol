@@ -38,6 +38,7 @@
 #include <boost/asio/experimental/awaitable_operators.hpp>
 #include <boost/asio/post.hpp>
 #include <boost/asio/steady_timer.hpp>
+#include <boost/asio/use_future.hpp>
 #include <boost/json/parse.hpp>
 #include <boost/json/serialize.hpp>
 
@@ -121,9 +122,24 @@ void sweep_stale_locks(const fs::path& dir) {
     }
 }
 
-// One git or gh call the start waits for. A slower one costs the first request its answer, not the
-// start: the model is told that git did not answer, or has no pr tools.
-constexpr auto kProbeLimit = std::chrono::seconds{10};
+// The answers to `ask` as a compaction pins them: they hold at every one, not only at a hand-over.
+std::vector<std::string> decision_lines(const std::vector<agent::Decision>& decided) {
+    std::vector<std::string> lines;
+    lines.reserve(decided.size());
+    for (const auto& d : decided) {
+        lines.push_back(agent::decision_line(d));
+    }
+    return lines;
+}
+
+// Usage a worker made counts in the session's tokens_subs; main's, and its judge's and pulse's,
+// are the session's own.
+bool made_by_worker(std::string_view agent) {
+    return !agent.empty() && agent != "main" && agent != "judge" && agent != "pulse";
+}
+
+// One git or gh call the start waits for (probe_limit()). A slower one costs the first request its
+// answer, not the start: the model is told that git did not answer, or has no pr tools.
 
 // The forge tools (pr, pr_write) need a GitHub remote and a logged-in gh. Blocks: for the pool.
 asio::awaitable<bool> forge_available(fs::path repo_root, CommandOwner owner) {
@@ -131,13 +147,25 @@ asio::awaitable<bool> forge_available(fs::path repo_root, CommandOwner owner) {
         co_return false;
     }
     const std::vector<std::string> remote{"git", "remote", "get-url", "origin"};
-    const auto url = run_command(remote, repo_root, kProbeLimit, owner);
+    const auto url = run_command(remote, repo_root, probe_limit(), owner);
     if (!url || url->exit != 0 || !url->out.contains("github.com")) {
-        co_return false;
+        // An Enterprise host, an ssh alias, a remote not named origin: gh resolves the host and
+        // the remote itself, and an answer proves it is logged in. Only here, and only with a
+        // remote at all: a plain github.com repo and a local one never wait on the network.
+        const std::vector<std::string> remotes{"git", "remote"};
+        if (const auto any = run_command(remotes, repo_root, probe_limit(), owner);
+            !any || any->exit != 0 || any->out.empty()) {
+            co_return false;
+        }
+        const std::vector<std::string> view{
+            "gh", "repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"};
+        const auto named = run_command(view, repo_root, probe_limit(), owner);
+        co_return named && named->exit == 0 &&
+            named->out.find_first_not_of(" \t\r\n") != std::string::npos;
     }
     // Not `gh auth status`: it asks GitHub, and the first request would wait for that.
     const std::vector<std::string> gh_auth{"gh", "auth", "token", "--hostname", "github.com"};
-    const auto authed = run_command(gh_auth, repo_root, kProbeLimit, owner);
+    const auto authed = run_command(gh_auth, repo_root, probe_limit(), owner);
     if (!authed || authed->exit != 0) {
         log::warn("forge tools off: gh auth token: {}", authed ? authed->err : authed.error());
         co_return false;
@@ -353,7 +381,7 @@ Session::Session(Launch launch)
     , work_(asio::make_work_guard(io_))
     , library_(prompt::Library::builtin()) {
     // Before any thread exists: the guard is a fork.
-    if (auto guard = ProcessGuard::start(); guard) {
+    if (auto guard = ProcessGuard::start(std::chrono::seconds{1}, launch_.terminal); guard) {
         guard_.emplace(std::move(*guard));
     } else {
         guard_error_ = guard.error();
@@ -527,10 +555,17 @@ std::expected<void, Error> Session::open_config() {
     }
     keys_ = std::make_unique<config::KeyResolver>(
         env, config::shell_runner(guard_watch(guard_ ? &*guard_ : nullptr)));
-    // Every key up front, so the scrubber knows them all before a byte reaches a log.
+    // Every key up front, so the scrubber knows them all before a byte reaches a log. Side by side
+    // on the pool: three `!command` keys of a second each cost a second, not three.
+    std::vector<std::future<std::expected<std::string, config::Error>>> resolving;
+    resolving.reserve(providers_.size());
     for (const auto& p : providers_) {
-        if (auto key = keys_->resolve(p.key); !key) {
-            log::warn("provider {}: {}", p.name, key.error().message);
+        resolving.push_back(
+            asio::post(blocking_, asio::use_future([this, &p] { return keys_->resolve(p.key); })));
+    }
+    for (std::size_t i = 0; i < resolving.size(); ++i) {
+        if (auto key = resolving[i].get(); !key) {
+            log::warn("provider {}: {}", providers_[i].name, key.error().message);
         }
     }
     if (config_.search && config_.search->url.empty() && !config_.search->brave.empty()) {
@@ -564,7 +599,7 @@ std::expected<void, Error> Session::open_config() {
     if (auto root = config::repo_root(cwd_); root) {
         repo_root_ = *root;
         // First use in a repo: lol's scratch and worktrees stay invisible to git (09-hygiene).
-        if (auto hidden = exclude_lol_state(repo_root_, within(kProbeLimit)); !hidden) {
+        if (auto hidden = exclude_lol_state(repo_root_, within(probe_limit())); !hidden) {
             log::warn("info/exclude: {}", hidden.error().message);
         }
     }
@@ -572,13 +607,35 @@ std::expected<void, Error> Session::open_config() {
         if (repo_root_.empty()) {
             return std::unexpected(setup_error("-w needs a git repository", "cd into the repo"));
         }
+        // The project's setup line is a build: it gets the setup's time and waits for a heavy
+        // slot like any other, taken only when a setup runs.
+        const RunCommand setup =
+            [this, inner = within(kSetupTimeout)](
+                std::span<const std::string> argv,
+                const fs::path& dir) -> std::expected<CommandResult, std::string> {
+            auto db = store::Db::open(paths_.db());
+            if (!db) {
+                return std::unexpected(db.error().message);
+            }
+            HeavyQueue queue(std::move(*db),
+                             repo_root_.string(),
+                             store::heavy::machine_slots(),
+                             store::heavy::machine_small_slots());
+            const auto slot =
+                block_on(queue.acquire(std::format("worktree setup {}", launch_.run.worktree)));
+            if (!slot) {
+                return std::unexpected(slot.error());
+            }
+            return inner(argv, dir);
+        };
         // Held for the session: a maintenance prune in another lol never moves it while it
         // works here. A prune that moved it before the hold took makes it be made again.
-        auto wt = ensure_worktree(repo_root_, launch_.run.worktree, within(kCommandTimeout));
+        auto wt = ensure_worktree(repo_root_, launch_.run.worktree, within(kCommandTimeout), setup);
         for (int again = 0; wt && !worktree_hold_ && again < 2; ++again) {
             worktree_hold_ = hold_live(wt->path);
             if (!worktree_hold_) {
-                wt = ensure_worktree(repo_root_, launch_.run.worktree, within(kCommandTimeout));
+                wt = ensure_worktree(
+                    repo_root_, launch_.run.worktree, within(kCommandTimeout), setup);
             }
         }
         if (!wt) {
@@ -611,7 +668,7 @@ CommandOwner Session::command_owner() {
 void Session::probe_repo() {
     const auto owner = command_owner();
     shell_ = std::make_unique<ProcessShell>(blocking_.get_executor(), kCommandTimeout, owner);
-    probe_shell_ = std::make_unique<ProcessShell>(blocking_.get_executor(), kProbeLimit, owner);
+    probe_shell_ = std::make_unique<ProcessShell>(blocking_.get_executor(), probe_limit(), owner);
     repo_probe_.environment = start(agent::probe_environment(*probe_shell_, cwd_, {}, {}));
     repo_probe_.forge = asio::co_spawn(
         blocking_.get_executor(), forge_available(repo_root_, owner), asio::use_future);
@@ -649,7 +706,8 @@ std::expected<void, Error> Session::open_net() {
                                                            .provider = r.provider,
                                                            .model = r.model,
                                                            .tokens = tokens_of(r.usage),
-                                                           .cost_usd = r.cost_usd},
+                                                           .cost_usd = r.cost_usd,
+                                                           .subagent = made_by_worker(r.agent)},
                                            std::chrono::system_clock::now());
             if (!ok) {
                 log::warn("usage record: {}", ok.error().message);
@@ -705,8 +763,16 @@ std::expected<void, Error> Session::choose_models() {
             return std::unexpected(std::move(chosen.error()));
         }
         session_id_ = chosen->id;
+        follow_session_cwd(*chosen);
         if (wanted.empty() && !models_->provider_of(chosen->model).empty()) {
-            wanted = chosen->model;
+            if (listed_no_more(chosen->model)) {
+                resumed_model_gone_ = true;
+                warnings_.push_back(std::format(
+                    "{} is no longer listed by its provider: going on with the default model",
+                    chosen->model));
+            } else {
+                wanted = chosen->model;
+            }
         }
     }
     if (wanted.empty()) {
@@ -819,6 +885,8 @@ std::expected<void, Error> Session::open_tools() {
         .on_spawn = [this](pid_t pgid, std::string_view cmd) { return on_spawn(pgid, cmd); },
         .on_exit = [this](std::uint64_t token) { on_exit(token); },
         .user_work = [this] { return user_work(); },
+        // The keys known now (a renewed one replaces it; the old ones are kept alive).
+        .scrubber = [this]() -> const config::Scrubber* { return scrubber_.operator->(); },
         .blocking = blocking_.get_executor()});
 
     const bool forge = repo_probe_.forge.get();
@@ -931,8 +999,15 @@ std::expected<store::Session, Error> Session::choose_resumed() {
                 setup_error(std::format("{} sessions here:{}", recent.size(), listing),
                             "pick one: lol -r <n>"));
         }
-    } else if (launch_.run.resume != "last") {
-        index = static_cast<std::size_t>(std::stoi(launch_.run.resume)) - 1;
+    } else if (launch_.run.resume == "last") {
+        // Not one another window works in: `lol -c` there takes the next newest.
+        index = first_not_held(recent);
+    } else {
+        const auto& n = launch_.run.resume;
+        std::size_t wanted = 0;
+        const auto [end, ec] = std::from_chars(n.data(), n.data() + n.size(), wanted);
+        index = ec == std::errc{} && end == n.data() + n.size() && wanted > 0 ? wanted - 1
+                                                                              : recent.size();
     }
     if (index >= recent.size()) {
         return std::unexpected(
@@ -942,8 +1017,72 @@ std::expected<store::Session, Error> Session::choose_resumed() {
     return std::move(recent[index]);
 }
 
+std::string Session::current_branch() {
+    if (repo_root_.empty()) {
+        return {};
+    }
+    const std::vector<std::string> argv{"git", "branch", "--show-current"};
+    const auto ran = run_command(argv, cwd_, probe_limit(), command_owner());
+    if (!ran || ran->exit != 0) {
+        return {};
+    }
+    auto name = ran->out;
+    while (!name.empty() && (name.back() == '\n' || name.back() == '\r')) {
+        name.pop_back();
+    }
+    return name; // empty when detached
+}
+
+std::size_t Session::first_not_held(std::span<const store::Session> recent) {
+    const std::scoped_lock lock(db_mutex_);
+    const auto held = store::sessions::held(*db_, paths_.locks());
+    if (!held) {
+        log::warn("sessions held: {}", held.error().message);
+        return 0;
+    }
+    const auto it = std::ranges::find_if(recent, [&](const store::Session& s) {
+        return std::ranges::none_of(*held, [&](const store::Session& h) { return h.id == s.id; });
+    });
+    return it == recent.end() ? 0 : static_cast<std::size_t>(it - recent.begin());
+}
+
+bool Session::listed_no_more(const std::string& model) {
+    const auto ref = split_ref(model);
+    if (!ref) {
+        return false;
+    }
+    // A provider without a list, or one that did not answer, says nothing against it.
+    const auto listing = models_->list(ref->provider);
+    const auto it =
+        std::ranges::find(listing.providers, ref->provider, &config::CatalogProvider::name);
+    return it != listing.providers.end() && !it->models.empty() &&
+           std::ranges::none_of(it->models,
+                                [&](const config::CatalogModel& m) { return m.id == ref->model; });
+}
+
+void Session::follow_session_cwd(const store::Session& row) {
+    const fs::path was{row.cwd};
+    if (row.cwd.empty() || was == cwd_) {
+        return;
+    }
+    std::error_code ec;
+    const auto rel = was.lexically_relative(repo_root_);
+    const bool in_repo = !repo_root_.empty() && !rel.empty() && *rel.begin() != "..";
+    if (in_repo && fs::is_directory(was, ec)) {
+        cwd_ = was;
+        // The first probe looked at the caller's directory: the tree and counts are of this one.
+        repo_probe_.environment = start(agent::probe_environment(*probe_shell_, cwd_, {}, {}));
+        return;
+    }
+    cwd_moved_ = std::format("The working directory was {}, and is {} now: a relative path in the "
+                             "conversation above was relative to the old one.",
+                             was.string(),
+                             cwd_.string());
+}
+
 std::expected<void, Error> Session::open_record() {
     const bool resuming = this->resuming();
+    const auto branch = current_branch(); // before the lock: a git call
     const std::scoped_lock lock(db_mutex_);
     const auto locks_dir = paths_.locks();
     const auto look_back = [&](const store::Session& before) {
@@ -962,7 +1101,7 @@ std::expected<void, Error> Session::open_record() {
                                                store::NewSession{.parent_id = std::nullopt,
                                                                  .cwd = cwd_.string(),
                                                                  .repo_root = repo_root_.string(),
-                                                                 .branch = {},
+                                                                 .branch = branch,
                                                                  .title = {},
                                                                  .model = main_model_,
                                                                  .models_json = "[]"},
@@ -993,6 +1132,13 @@ std::expected<void, Error> Session::open_record() {
         lock_.reset();
         return std::unexpected(setup_error(still.error().message, "start one: lol"));
     }
+    // Where it runs now (follow_session_cwd), so that the row tells the truth.
+    if (still->cwd != cwd_.string() || still->branch != branch) {
+        if (auto placed = store::sessions::set_place(*db_, session_id_, cwd_.string(), branch);
+            !placed) {
+            log::warn("session place: {}", placed.error().message);
+        }
+    }
     titled_ = !still->title.empty();
     boost::system::error_code no_picks; // "[]": a session that never picked
     if (const auto picks = boost::json::parse(still->models_json, no_picks); !no_picks) {
@@ -1013,6 +1159,16 @@ std::expected<void, Error> Session::open_record() {
     auto stored = store::messages::list(*db_, session_id_);
     if (!stored) {
         return std::unexpected(setup_error(stored.error().message, stored.error().fix));
+    }
+    // The store made every row that was not UTF-8 (written by an older lol) valid again.
+    if (const auto repaired = std::ranges::count_if(
+            *stored, [](const store::StoredMessage& m) { return m.repaired; });
+        repaired > 0) {
+        warnings_.push_back(std::format("session {}: {} stored message{} not valid UTF-8; "
+                                        "repaired (each bad byte is now U+FFFD)",
+                                        session_id_,
+                                        repaired,
+                                        repaired == 1 ? " was" : "s were"));
     }
     std::vector<provider::Message> resumed;
     for (const auto& m : *stored) {
@@ -1038,8 +1194,8 @@ std::expected<void, Error> Session::open_record() {
 }
 
 std::expected<void, Error> Session::resume_model(const std::string& model) {
-    // Else its provider left the config: the default goes on.
-    if (!models_->provider_of(model).empty()) {
+    // Else its provider left the config, or lists it no more: the default goes on.
+    if (!models_->provider_of(model).empty() && !resumed_model_gone_) {
         main_model_ = model;
     }
     return models_->check_price(main_model_);
@@ -1118,6 +1274,17 @@ std::expected<void, Error> Session::open_agent(agent::Observer* ui) {
         std::ranges::move(gate_commands(file.body),
                           std::back_inserter(tool_services_->bash.gate_commands));
     }
+    {
+        const std::scoped_lock lock(db_mutex_);
+        auto secret = store::sessions::secret(*db_, session_id_);
+        if (!secret) {
+            return std::unexpected(setup_error(secret.error().message, secret.error().fix));
+        }
+        session_secret_ = std::move(*secret);
+    }
+    if (!cwd_moved_.empty()) {
+        main_tools_.toolbox->reminders("main")->push(scrubber_->scrub(cwd_moved_));
+    }
     for (auto* tier : {&main_tools_, &read_only_tools_}) {
         tier->toolbox->set_session(std::to_string(session_id_));
         if (const auto unmet = tools::unmet_needs(tier->registry, *tool_services_);
@@ -1172,6 +1339,10 @@ std::expected<void, Error> Session::open_agent(agent::Observer* ui) {
     if (!plan_md) {
         return std::unexpected(setup_error("prompts/plan.md is not embedded"));
     }
+    const auto advisor_md = library_.get("prompts/advisor.md");
+    if (!advisor_md) {
+        return std::unexpected(setup_error("prompts/advisor.md is not embedded"));
+    }
     hive_ = agent::Hive::create(
         io_.get_executor(),
         agent::HiveDeps{.model = *staffed_,
@@ -1196,11 +1367,14 @@ std::expected<void, Error> Session::open_agent(agent::Observer* ui) {
                                        : agent::kDefaultWidth,
             .brief_template = std::string{*subagent_md},
             .plan_brief = std::string{*plan_md},
+            .advisor_brief = std::string{*advisor_md},
             .max_tokens = 32000,
             .window = 128'000,
             .compact = autocompact_,
             .instructions = project->instructions,
-            .session = std::to_string(session_id_),
+            .session = session_secret_,
+            .id = std::to_string(session_id_),
+            .skills = project->skills.skills,
             // A role file changed since the last spawn: the next one reads it.
             .fresh_roles = [this]() -> std::optional<agent::imports::RoleCatalog> {
                 const std::scoped_lock lock(roles_mutex_);
@@ -1253,6 +1427,7 @@ std::expected<Session::Crew, Error> Session::crew_for(const agent::Staff& staff,
         [this] { return staff_board_->judge_now(); },
         std::move(*judge_md),
         [this](std::string_view text) { return scrubber_->scrub(text); });
+    judge->set_session(session_secret_); // its calls go out as `judge` of this session (RT1)
     auto compactor = std::make_unique<agent::Compactor>(
         *staffed_, [this] { return staff_board_->compact_now(); }, std::move(*compact_md));
     return Crew{.system = std::move(*system),
@@ -1306,7 +1481,8 @@ void Session::reload_project(bool new_keys) {
     if (next) {
         skills_->use(next->skills);
         hive_->use(next->instructions); // the subagents spawned from here on
-        tool_settings_due_ = true;      // the gate commands in them
+        hive_->use(next->skills.skills);
+        tool_settings_due_ = true; // the gate commands in them
     } else if (new_keys) {
         next = project(); // the same files, a key in them now known
     } else {
@@ -1805,6 +1981,7 @@ agent::Pins Session::pins_between_runs() {
         pins.goal = std::move(open->goal);
         pins.done_when = std::move(open->done_when);
         pins.gaps = std::move(open->gaps);
+        pins.decisions = decision_lines(open->decided);
     }
     pins.todo = todo();
     return pins;
@@ -1886,7 +2063,7 @@ void Session::share_user_work(guards::UserWork work) {
 
 std::shared_ptr<const guards::UserWork> Session::user_work() const {
     const std::scoped_lock lock(agent_mutex_);
-    return asked_to_remove_.any() ? nullptr : user_work_;
+    return asked_to_remove_.applied_to(user_work_);
 }
 
 namespace {
@@ -2243,8 +2420,12 @@ Outcome Session::run(Work work) {
                                  .ledger = &facts_->ledger()});
     agent::AgentSpec spec;
     spec.models = {model};
-    spec.session = std::to_string(session_id_); // the cache key: `<session>:<agent>`
-    spec.system = system_;
+    spec.session = session_secret_; // the session key's secret (RT1)
+    // The stable part is cached on its own; the environment (date, git, staff) follows it, so a
+    // resume or a staff change keeps the long prefix warm.
+    auto system = agent::split_volatile(system_);
+    spec.system = std::move(system.stable);
+    spec.system_tail = std::move(system.tail);
     spec.instructions = project()->instructions;
     spec.compact = autocompact_;
     spec.waits_for_commands = !judged;
@@ -2261,9 +2442,10 @@ Outcome Session::run(Work work) {
                                        .commands = &commands_,
                                        .compactor = compactors_.back().get(),
                                        .pins =
-                                           [this, &goal] {
+                                           [this, &goal, &decided] {
                                                auto pins = goal.pins();
                                                pins.todo = todo();
+                                               pins.decisions = decision_lines(decided());
                                                return pins;
                                            },
                                        .hand_over = &hand_over,

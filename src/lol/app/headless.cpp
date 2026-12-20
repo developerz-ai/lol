@@ -17,15 +17,23 @@
 
 #include <unistd.h>
 
+#include <boost/asio/post.hpp>
+#include <boost/asio/signal_set.hpp>
+
 #include <algorithm>
+#include <atomic>
 #include <condition_variable>
+#include <csignal>
 #include <cstdio>
 #include <format>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <thread>
 
 namespace lol::app {
+
+namespace asio = boost::asio;
 
 namespace {
 
@@ -45,6 +53,10 @@ bool resumes_itself(const Outcome& outcome,
            !over_budget && left.has_value() && !left->paused;
 }
 
+bool is_blank(std::string_view text) {
+    return text.find_first_not_of(" \t\r\n") == std::string_view::npos;
+}
+
 void print_error(const Error& e) {
     tell_stderr(std::format("lol: {}\n", e.message));
     if (!e.fix.empty()) {
@@ -55,6 +67,9 @@ void print_error(const Error& e) {
 // A run whose --json stream lost an event did not deliver its result: never exit 0 then.
 int finish(const JsonEvents& events, const cli::Run& run, Exit exit) {
     if (run.json && events.failed()) {
+        if (stdout_widowed()) {
+            return kClosedPipe;
+        }
         tell_stderr("lol: --json: an event could not be written to stdout\n");
         return exit == Exit::done ? code(Exit::stopped) : code(exit);
     }
@@ -105,6 +120,7 @@ public:
         , watched_(::isatty(STDERR_FILENO) != 0)
         , pulser_(session.io().get_executor(),
                   session.model_calls(),
+                  session.session_secret(),
                   [this](auto written) { pulse_written(written); })
         , ticker_([this](const std::stop_token& stop) { work(stop); }) {}
 
@@ -124,10 +140,11 @@ private:
         std::condition_variable_any wait;
         std::unique_lock lock(mutex);
         auto schedule = ui::PulseSchedule{pulse_interval()};
+        const int status_every = status_interval_s(); // seconds
         for (int tick = 1; !wait.wait_for(
                  lock, stop, std::chrono::seconds{1}, [&] { return stop.stop_requested(); });
              ++tick) {
-            if (tick % kStatusEvery == 0) {
+            if (tick % status_every == 0) {
                 status();
             }
             const auto state = board_.pulse_state();
@@ -194,8 +211,6 @@ private:
         tell_stderr(text);
     }
 
-    static constexpr int kStatusEvery = 30; // seconds
-
     Session& session_;
     RunBoard& board_;
     JsonObserver* json_;
@@ -204,13 +219,67 @@ private:
     std::jthread ticker_; // last: stops before the rest goes
 };
 
+// SIGTERM, SIGINT or SIGHUP (`timeout`, a Ctrl-C, a closed ssh) ends a run like Esc: the report or
+// the `done` event is still written, the run is paused for `lol -c`, exit 1. A second one ends lol
+// at once. The set is shared with its handler, which may still run on an io thread at the end.
+class Stopper {
+public:
+    explicit Stopper(Session& session)
+        : signals_(std::make_shared<asio::signal_set>(session.io(), SIGINT, SIGTERM, SIGHUP)) {
+        listen(signals_, session, false);
+    }
+
+    Stopper(const Stopper&) = delete;
+    Stopper& operator=(const Stopper&) = delete;
+    Stopper(Stopper&&) = delete;
+    Stopper& operator=(Stopper&&) = delete;
+
+    ~Stopper() {
+        boost::system::error_code ignored; // nothing to undo when it fails: lol is ending
+        signals_->cancel(ignored);
+    }
+
+private:
+    static void
+    listen(const std::shared_ptr<asio::signal_set>& signals, Session& session, bool heard) {
+        signals->async_wait(
+            [signals, &session, heard](const boost::system::error_code& ec, int sig) {
+                if (ec) {
+                    return; // cancelled: the run is over
+                }
+                if (heard) {
+                    boost::system::error_code ignored;
+                    signals->clear(ignored); // the default action again
+                    ::raise(sig);
+                    return;
+                }
+                log::info("signal {}: stopping the run", sig);
+                session.cancel();
+                listen(signals, session, true);
+            });
+    }
+
+    std::shared_ptr<asio::signal_set> signals_;
+};
+
 } // namespace
 
 int run_headless(const cli::Run& run, const std::filesystem::path& cwd) {
     // The scrubber exists only once the session has resolved the keys; until then nothing
     // secret can reach an event. Asked each time: a key renewed mid-run replaces it.
     Session* session_ptr = nullptr;
-    JsonEvents events(JsonEvents::to(stdout), [&session_ptr](std::string_view s) {
+    // `--json | head -1`: once nobody reads the stream, the run has no one to work for.
+    // Posted, never called here: an event can be told under a lock that cancel() takes.
+    std::atomic<bool> widowed = false;
+    const auto write_event =
+        [&session_ptr, &widowed, write = JsonEvents::to(stdout)](std::string_view line) {
+            const bool written = write(line);
+            if (!written && session_ptr != nullptr && stdout_widowed() && !widowed.exchange(true)) {
+                asio::post(session_ptr->io(), [session = session_ptr] { session->cancel(); });
+            }
+            return written;
+        };
+    JsonEvents events(write_event, [&session_ptr](std::string_view s) {
         return session_ptr == nullptr ? std::string{s} : session_ptr->scrubber().scrub(s);
     });
     // A setup failure ends a --json stream with its `done` event, like any other end.
@@ -222,7 +291,7 @@ int run_headless(const cli::Run& run, const std::filesystem::path& cwd) {
         return finish(events, run, e.exit);
     };
 
-    std::string prompt = run.prompt;
+    std::string prompt = run.prompt; // UTF-8 already: cli::parse made it so, and said it
     if (::isatty(STDIN_FILENO) == 0) {
         auto piped = read_piped_stdin(kMaxStdin, [] {
             tell_stderr("lol: waiting for stdin to close (its text is part of the prompt); "
@@ -231,7 +300,17 @@ int run_headless(const cli::Run& run, const std::filesystem::path& cwd) {
         if (!piped) {
             return setup_failed({.exit = Exit::config, .message = piped.error(), .fix = {}});
         }
-        prompt = with_stdin(prompt, *piped);
+        auto stdin_text = as_utf8(std::move(*piped));
+        if (stdin_text.replaced) {
+            tell_stderr("lol: stdin is not UTF-8; each byte that is no character became U+FFFD\n");
+        }
+        prompt = with_stdin(prompt, stdin_text.text);
+    }
+    // `-c` with nothing to add goes on with the open run; a new one needs an ask.
+    if (run.resume.empty() && is_blank(prompt)) {
+        return setup_failed({.exit = Exit::config,
+                             .message = "the prompt is empty",
+                             .fix = "lol -p '<what to do>', or pipe the text in: cat x | lol -p"});
     }
     JsonObserver json(events,
                       [&session_ptr](std::string_view model_ref,
@@ -281,6 +360,7 @@ int run_headless(const cli::Run& run, const std::filesystem::path& cwd) {
                 (*session)->ledger().totals());
     Outcome outcome;
     {
+        const Stopper stopper(**session);
         Beacon beacon(**session, board, run.json ? &json : nullptr); // gone before the session
         outcome = (*session)->run_line(prompt);
         for (int again = 1;
@@ -317,8 +397,13 @@ int run_headless(const cli::Run& run, const std::filesystem::path& cwd) {
             events.ask(questions, "lol -c -p '<answers>'");
         }
         events.done(code(outcome.exit), outcome.report);
+    } else if (outcome.exit == Exit::config) {
+        // The provider's error, not a report: stdout stays for what the run delivers.
+        tell_stderr(std::format(
+            "lol: {}\n", for_fd(STDERR_FILENO, (*session)->scrubber().scrub(outcome.report))));
     } else {
-        const auto report = (*session)->scrubber().scrub(outcome.report) + "\n";
+        const auto report =
+            for_fd(STDOUT_FILENO, (*session)->scrubber().scrub(outcome.report)) + "\n";
         // Flushed here: a full disk shows only at the write, and must not exit 0.
         delivered = std::fwrite(report.data(), 1, report.size(), stdout) == report.size();
         delivered = std::fflush(stdout) == 0 && delivered;
@@ -330,6 +415,9 @@ int run_headless(const cli::Run& run, const std::filesystem::path& cwd) {
     session->reset();
     log::close();
     if (!delivered) {
+        if (stdout_widowed()) {
+            return kClosedPipe;
+        }
         tell_stderr("lol: the report could not be written to stdout\n");
         return outcome.exit == Exit::done ? code(Exit::stopped) : code(outcome.exit);
     }
