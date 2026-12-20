@@ -7,6 +7,7 @@
 #include "lol/guards/user_work.hpp"
 
 #include <cstdint>
+#include <expected>
 #include <filesystem>
 #include <memory>
 #include <optional>
@@ -15,9 +16,17 @@
 #include <variant>
 #include <vector>
 
+namespace lol::config {
+class Scrubber;
+} // namespace lol::config
+
 namespace lol::guards {
 
-struct Allow {};
+struct Allow {
+    // Files of the user's that the command loses, as the user's own words asked: the bash tool
+    // copies them to <scratch>/kept/ (keep_copies) before it runs. Relative to UserWork::root.
+    std::vector<std::string> keep{};
+};
 
 struct Redirect {
     std::string message{}; // what was refused and the exact right move
@@ -34,6 +43,7 @@ struct Where {
     std::filesystem::path cwd{};
     std::filesystem::path scratch{};     // tmp/lol, wherever it is
     const UserWork* user_work = nullptr; // null: nobody recorded it, so nothing is refused for it
+    bool background = false;             // the command runs as a background task
 };
 
 // Where a refused command is told to move what must not be lost: the weekly sweep of the scratch
@@ -43,6 +53,11 @@ inline constexpr std::string_view kKeptDir = "kept";
 // bash, before it runs: worktree placement, git stash, force-push to the default branch, poll
 // loops (`while …; do sleep N; done`, `watch`), and what would lose the user's uncommitted work.
 [[nodiscard]] Verdict inspect_command(std::string_view command, const Where& where);
+
+// Copies Allow::keep into <scratch>/kept/ (a name already there gets a `.1`, `.2` … suffix), so a
+// loss the user asked for can still be undone by hand. The line to tell the model, or why not.
+[[nodiscard]] std::expected<std::string, std::string> keep_copies(const Allow& allow,
+                                                                  const Where& where);
 
 // The words of each simple command in `command`, from its command word on (keywords, env
 // assignments and the time/sudo/exec/command/nohup/env wrappers skipped), quotes removed;
@@ -75,9 +90,11 @@ struct SecretHit {
     std::string kind{};     // "OpenAI-style key", "PEM private key", ".env file", …
 };
 
-// Secret shapes in the added lines of a unified diff, plus added `.env` files. Never includes the
-// matched value itself (it would leak into the transcript).
-[[nodiscard]] std::vector<SecretHit> scan_diff(std::string_view unified_diff);
+// Secret shapes (config::kKeyShapes, PEM private keys with a body) in the added lines of a unified
+// diff, a configured key of `known`'s anywhere in them, plus newly added `.env` files. Never
+// includes the matched value itself (it would leak into the transcript).
+[[nodiscard]] std::vector<SecretHit> scan_diff(std::string_view unified_diff,
+                                               const config::Scrubber* known = nullptr);
 
 // scan_diff over a diff that arrives in pieces (a `git diff` read as it streams): it holds one line
 // at a time (at most kMaxLine bytes) and the hits, never the diff, so a commit of any size is
@@ -85,7 +102,7 @@ struct SecretHit {
 // never a silent pass.
 class SecretScanner {
 public:
-    SecretScanner();
+    explicit SecretScanner(const config::Scrubber* known = nullptr);
     SecretScanner(const SecretScanner&) = delete;
     SecretScanner& operator=(const SecretScanner&) = delete;
     SecretScanner(SecretScanner&&) = delete;
@@ -110,9 +127,11 @@ private:
 [[nodiscard]] Verdict check_commit_diff(std::string_view unified_diff);
 
 // Text about to leave the machine (a PR body, a thread reply, a commit message): a secret shape,
-// a home directory (/home/<user>/, /Users/<user>/) or an agent scratch path refuses it, naming the
-// line and what was found (never a secret's value). Public repos keep what they get forever.
-[[nodiscard]] std::optional<std::string> scan_public_text(std::string_view text);
+// a configured key of `known`'s, a home directory (/home/<user>/, /Users/<user>/; not a URL's
+// route) or an agent scratch path refuses it, naming the line and what was found (never a secret's
+// value). Public repos keep what they get forever.
+[[nodiscard]] std::optional<std::string> scan_public_text(std::string_view text,
+                                                          const config::Scrubber* known = nullptr);
 
 // write: a scratch-looking file at the repo root goes to tmp/lol/ instead.
 struct WriteRedirect {

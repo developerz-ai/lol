@@ -1,5 +1,6 @@
 #include "lol/guards/guards.hpp"
 
+#include "lol/config/scrub.hpp"
 #include "lol/tools/fs.hpp"
 #include "lol/tools/walk.hpp"
 
@@ -14,7 +15,9 @@
 #include <format>
 #include <fstream>
 #include <functional>
+#include <initializer_list>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <memory>
 #include <ranges>
@@ -110,17 +113,30 @@ bool expansion_at(std::string_view text, std::size_t i) {
            std::isalpha(static_cast<unsigned char>(next)) != 0;
 }
 
+// A redirection of a simple command: `2>&1`, `>/dev/null`, `&>log`, `< in`, `<<EOF`, `<<<word`.
+// Operators, never words: `git commit -m x 2>&1` is a commit and nothing else.
+struct Redir {
+    int fd = -1;        // the number before the operator; -1: its default, -2: `&>` (out and err)
+    std::string op;     // > >> >| >& < <> <& << <<- <<<
+    std::string target; // the word after it (a here-document's delimiter)
+    bool expands = false;
+    std::string body{};   // a here-document's lines, its delimiter line included
+    bool literal = false; // a here-document with a quoted delimiter
+};
+
 struct Parsed {
     std::vector<Words> commands;
     std::vector<std::vector<bool>>
-        expands;                  // per word: the shell expands something in (or after) it
+        expands; // per word: the shell expands something in (or after) it
+    std::vector<std::vector<Redir>> redirects; // per command
+    std::vector<bool> pipes_on;   // per command: its output goes into the next one (`|`, `|&`)
     std::string heredocs;         // every here-document body, one after the other
     bool heredoc_expands = false; // one of them has an expansion and a bare delimiter
 };
 
 // Splits a command line into simple commands (at ; & | && || newlines, $( ) and backticks), each
-// a list of words with quotes removed. Here-document bodies are data, never commands. Not a shell
-// parser: enough to see what a command runs.
+// a list of words with quotes removed and its redirections apart. Here-document bodies are data,
+// never commands. Not a shell parser: enough to see what a command runs, and where it writes.
 Parsed parse_commands(std::string_view text) {
     Parsed out;
     Words words;
@@ -128,18 +144,33 @@ Parsed parse_commands(std::string_view text) {
     bool in_word = false;
     std::vector<bool> flags; // one per word
     bool expanding = false;  // the current word
+    bool quoted = false;     // the current word has a quote or a backslash: never a fd number
+    std::vector<Redir> redirs;
+    std::optional<Redir> to; // an operator waiting for its word
     auto end_word = [&] {
-        if (in_word) {
+        if (!in_word) {
+            return;
+        }
+        if (to) {
+            to->target = std::exchange(word, {});
+            to->expands = std::exchange(expanding, false);
+            redirs.push_back(std::move(*to));
+            to.reset();
+        } else {
             words.push_back(std::exchange(word, {}));
             flags.push_back(std::exchange(expanding, false));
-            in_word = false;
         }
+        in_word = false;
+        quoted = false;
     };
-    auto end_command = [&] {
+    auto end_command = [&](bool pipe) {
         end_word();
-        if (!words.empty()) {
+        to.reset(); // `echo >;`: no word, no redirection
+        if (!words.empty() || !redirs.empty()) {
             out.commands.push_back(std::exchange(words, {}));
             out.expands.push_back(std::exchange(flags, {}));
+            out.redirects.push_back(std::exchange(redirs, {}));
+            out.pipes_on.push_back(pipe);
         }
     };
     // A bare `$(…)` ends the command here: its output lands in the word before it.
@@ -148,12 +179,32 @@ Parsed parse_commands(std::string_view text) {
         if (!flags.empty()) {
             flags.back() = true;
         }
-        end_command();
+        end_command(false);
+    };
+    // An operator at text[i]: the word before it is its fd when it is a bare number (`2>`).
+    auto redirect = [&](std::string op, std::size_t& i) {
+        int fd = -1;
+        if (in_word && !quoted && !expanding && !word.empty() && word.size() < 4 &&
+            std::ranges::all_of(word, [](char c) { return c >= '0' && c <= '9'; })) {
+            fd = std::stoi(word);
+            word.clear();
+            in_word = false;
+        }
+        end_word();
+        i += op.size() - 1;
+        to = Redir{.fd = op.starts_with('&') ? -2 : fd, .op = std::move(op), .target = {}};
     };
     char quote = 0;
     std::vector<Heredoc> pending; // opened on this line, their bodies start after the newline
     for (std::size_t i = 0; i < text.size(); ++i) {
         const char c = text[i];
+        const auto at = [&](std::string_view s) { return text.substr(i, s.size()) == s; };
+        // The two-character operator at text[i], else the one-character one.
+        const auto longest = [&](std::initializer_list<std::string_view> two,
+                                 std::string_view one) {
+            const auto* hit = std::ranges::find_if(two, at);
+            return std::string(hit == two.end() ? one : *hit);
+        };
         if (quote == '\'') {
             if (c == '\'') {
                 quote = 0;
@@ -178,6 +229,7 @@ Parsed parse_commands(std::string_view text) {
         case '"':
             quote = c;
             in_word = true;
+            quoted = true;
             break;
         case '\\':
             if (i + 1 < text.size()) {
@@ -185,6 +237,7 @@ Parsed parse_commands(std::string_view text) {
                 if (next != '\n') {
                     word.push_back(next);
                     in_word = true;
+                    quoted = true;
                 }
             }
             break;
@@ -203,43 +256,82 @@ Parsed parse_commands(std::string_view text) {
             }
             break;
         case '<':
-            if (text.substr(i, 3) == "<<<") {
-                end_word(); // a here-string: one operator, its word is data on this line
-                i += 2;
+            if (at("<(")) {
+                ++i; // a process substitution: a command of its own
+                splice();
+            } else if (at("<<<")) {
+                redirect("<<<", i); // a here-string: its word is data on this line
             } else if (auto h = heredoc_at(text, i)) {
                 end_word();
+                redirs.push_back(Redir{.fd = -1,
+                                       .op = h->strip_tabs ? "<<-" : "<<",
+                                       .target = h->delimiter,
+                                       .expands = false,
+                                       .body = {},
+                                       .literal = h->literal});
                 pending.push_back(std::move(*h));
             } else {
-                word.push_back(c);
-                in_word = true;
+                redirect(longest({"<&", "<>"}, "<"), i);
             }
             break;
-        case '\n':
-            end_command();
+        case '>':
+            if (at(">(")) {
+                ++i;
+                splice();
+            } else {
+                redirect(longest({">>", ">|", ">&"}, ">"), i);
+            }
+            break;
+        case '\n': {
+            end_command(false);
             for (const auto& h : pending) {
                 const auto from = i + 1;
                 i = skip_heredoc_body(text, from, h) - 1;
                 const auto body = text.substr(std::min(from, text.size()), i + 1 - from);
                 out.heredocs += body;
-                for (std::size_t k = 0; !h.literal && k < body.size(); ++k) {
-                    if (body[k] == '\\') {
-                        ++k;
-                    } else if (expansion_at(body, k)) {
+                // The first here-document of that delimiter still without a body is this one.
+                for (auto& r : out.redirects | std::views::join) {
+                    if ((r.op == "<<" || r.op == "<<-") && r.body.empty() &&
+                        r.target == h.delimiter) {
+                        r.body = std::string(body);
+                        break;
+                    }
+                }
+                for (std::size_t b = 0; !h.literal && b < body.size(); ++b) {
+                    if (body[b] == '\\') {
+                        ++b;
+                    } else if (expansion_at(body, b)) {
                         out.heredoc_expands = true;
                     }
                 }
             }
             pending.clear();
             break;
+        }
         case '`':
             splice();
             break;
-        case ';':
         case '&':
+            if (at("&>>") || at("&>")) {
+                redirect(at("&>>") ? "&>>" : "&>", i);
+            } else {
+                i += at("&&") ? 1UZ : 0UZ;
+                end_command(false);
+            }
+            break;
         case '|':
+            if (at("||")) {
+                ++i;
+                end_command(false);
+            } else {
+                i += at("|&") ? 1UZ : 0UZ;
+                end_command(true);
+            }
+            break;
+        case ';':
         case '(':
         case ')':
-            end_command();
+            end_command(false);
             break;
         default:
             word.push_back(c);
@@ -247,7 +339,7 @@ Parsed parse_commands(std::string_view text) {
             break;
         }
     }
-    end_command();
+    end_command(false);
     return out;
 }
 
@@ -396,7 +488,9 @@ std::optional<Redirect> check_worktree(const GitCall& g, const Where& where) {
 }
 
 std::optional<Redirect> check_stash(const GitCall& g) {
-    if (g.sub != "stash") {
+    // Reading the stack takes nothing from it.
+    if (g.sub != "stash" ||
+        (!g.args.empty() && (g.args.front() == "list" || g.args.front() == "show"))) {
         return std::nullopt;
     }
     return Redirect{
@@ -450,10 +544,23 @@ bool default_branch(std::string_view b) {
     return b == "main" || b == "master";
 }
 
+// The checkout `dir` is in: the nearest directory up from it that holds `.git`.
+std::filesystem::path checkout_of(std::filesystem::path dir) {
+    std::error_code ec;
+    while (!dir.empty() && !std::filesystem::exists(dir / ".git", ec)) {
+        if (!dir.has_relative_path()) {
+            return {};
+        }
+        dir = dir.parent_path();
+    }
+    return dir;
+}
+
 std::optional<Redirect> check_push(const GitCall& g, const Where& where) {
     if (g.sub != "push") {
         return std::nullopt;
     }
+    bool deleting = false; // -d, --delete: every ref named goes
     bool force_flag = false;
     bool every_branch = false; // --all, --branches, --mirror: local main is pushed too
     bool mirror = false;
@@ -466,6 +573,8 @@ std::optional<Redirect> check_push(const GitCall& g, const Where& where) {
                     a == "--exec") &&
                    i + 1 < g.args.size()) {
             ++i;
+        } else if (a == "--delete" || a == "-d") {
+            deleting = true;
         } else if (a == "--all" || a == "--branches" || a == "--mirror") {
             every_branch = true;
             mirror = mirror || a == "--mirror";
@@ -483,7 +592,9 @@ std::optional<Redirect> check_push(const GitCall& g, const Where& where) {
             positional.push_back(a);
         }
     }
-    const auto current = read_head_branch(where.repo_root);
+    // HEAD of the checkout the command runs in: a worktree's branch is not the main checkout's.
+    const auto here = checkout_of(g.dir);
+    const auto current = read_head_branch(here.empty() ? where.repo_root : here);
     auto target_of = [&current](std::string_view spec) {
         const auto colon = spec.find(':');
         std::string_view t = colon == std::string_view::npos ? spec : spec.substr(colon + 1);
@@ -492,6 +603,15 @@ std::optional<Redirect> check_push(const GitCall& g, const Where& where) {
         }
         return t == "HEAD" ? current : std::string(t);
     };
+    for (std::size_t i = 1; i < positional.size(); ++i) {
+        const std::string_view spec = positional[i];
+        if ((deleting || spec.starts_with(':')) && default_branch(target_of(spec))) {
+            return Redirect{std::format(
+                "refused: this push deletes {} on the remote, the shared default branch. Delete "
+                "a feature branch by name; the default branch stays.",
+                target_of(spec))};
+        }
+    }
     std::vector<std::string> forced_targets;
     if (mirror || (force_flag && every_branch)) {
         // --mirror force-updates and deletes remote refs by design, -f or not; --all/--branches
@@ -524,13 +644,22 @@ std::optional<Redirect> check_push(const GitCall& g, const Where& where) {
     return std::nullopt;
 }
 
-std::optional<Redirect> check_poll(const std::vector<Words>& commands) {
+// A poll loop in the foreground: `while …; do sleep N; done`, `watch`. In the background it waits
+// for nobody, and a `for` over a list given in full ends by itself.
+std::optional<Redirect> check_poll(const Parsed& parsed, bool background) {
     static constexpr std::string_view kAdvice =
-        "refused: a poll loop burns turns and tokens. Run the long command with background:true; "
-        "lol wakes you with a reminder when it exits (no sleep loops, no watch).";
-    // One entry per open loop: did a sleep run inside it (or as its condition)?
-    std::vector<bool> loops;
-    for (const auto& w : commands) {
+        "refused: a poll loop burns turns and tokens. Run the command you wait for with "
+        "until:\"<regex>\" (the call returns at the first line that matches; the command keeps "
+        "running), or with background:true (lol wakes you when it exits). A readiness check "
+        "retries by itself: `curl --retry 30 --retry-connrefused <url>`. A `for` over a list "
+        "written out (`for i in 1 2 3`) may sleep.";
+    if (background) {
+        return std::nullopt;
+    }
+    enum class Loop : std::uint8_t { quiet, sleeps, bounded };
+    std::vector<Loop> loops; // one per open loop
+    for (std::size_t at = 0; at < parsed.commands.size(); ++at) {
+        const auto& w = parsed.commands[at];
         const auto i = command_index(w);
         if (i < w.size() && basename(w[i]) == "watch") {
             return Redirect{std::string(kAdvice)};
@@ -541,13 +670,24 @@ std::optional<Redirect> check_poll(const std::vector<Words>& commands) {
             continue;
         }
         const auto& word = w[i];
-        if (word == "while" || word == "until" || word == "for") {
+        if (word == "for") {
+            // `for x in a b c`: no word after `in` comes from a command (`$(seq …)`, `$n`).
+            const auto in = std::ranges::find(w, "in");
+            const auto from = static_cast<std::size_t>(in - w.begin()) + 1;
+            const bool listed =
+                in != w.end() && from < w.size() &&
+                std::ranges::none_of(std::views::iota(from - 1, w.size()), [&](std::size_t k) {
+                    return parsed.expands[at][k] || w[k].find_first_of("$`") != std::string::npos;
+                });
+            loops.push_back(listed ? Loop::bounded : Loop::quiet);
+        } else if (word == "while" || word == "until") {
             // `while sleep 5; do …`: the condition itself is the sleep
-            loops.push_back(word != "for" && i + 1 < w.size() && basename(w[i + 1]) == "sleep");
-        } else if (!loops.empty() && basename(word) == "sleep") {
-            loops.back() = true;
+            loops.push_back(i + 1 < w.size() && basename(w[i + 1]) == "sleep" ? Loop::sleeps
+                                                                              : Loop::quiet);
+        } else if (!loops.empty() && basename(word) == "sleep" && loops.back() == Loop::quiet) {
+            loops.back() = Loop::sleeps;
         } else if (!loops.empty() && word == "done") {
-            if (loops.back()) {
+            if (loops.back() == Loop::sleeps) {
                 return Redirect{std::string(kAdvice)};
             }
             loops.pop_back();
@@ -556,10 +696,77 @@ std::optional<Redirect> check_poll(const std::vector<Words>& commands) {
     return std::nullopt;
 }
 
+// `gh pr create` runs when nothing in it is shell-expanded: a literal title, the body from a file
+// lol reads and checks first (or --fill: the commits, checked when they were made). Where the pr
+// tools are off (an Enterprise host, a remote not named origin), this is the way to open a PR.
+std::optional<Redirect>
+pr_create(const Parsed& parsed, std::size_t at, const Where& where, bool text_expands) {
+    static constexpr std::string_view kHow =
+        "Use pr_write {action: \"create\", title, body}, or where the pr tools are off: write the "
+        "body with the write tool (under tmp/lol/), then `gh pr create --title '<literal>' "
+        "--body-file <that file>`";
+    const auto& w = parsed.commands[at];
+    std::optional<std::string> body_file;
+    bool fill = false;
+    bool inline_body = false;
+    std::string title;
+    for (std::size_t k = command_index(w) + 3; k < w.size(); ++k) {
+        const std::string_view a = w[k];
+        const auto value = [&](std::string_view flag) -> std::optional<std::string> {
+            if (a == flag && k + 1 < w.size()) {
+                return w[++k];
+            }
+            if (a.starts_with(std::string(flag) + "=")) {
+                return std::string(a.substr(flag.size() + 1));
+            }
+            if (flag.size() == 2 && a.starts_with(flag) && a.size() > 2) {
+                return std::string(a.substr(2));
+            }
+            return std::nullopt;
+        };
+        if (auto f = value("--body-file")) {
+            body_file = f;
+        } else if (auto f2 = value("-F")) {
+            body_file = f2;
+        } else if (auto t = value("--title")) {
+            title = *t;
+        } else if (auto t2 = value("-t")) {
+            title = *t2;
+        } else if (value("--body") || value("-b")) {
+            inline_body = true;
+        } else if (a.starts_with("--fill")) {
+            fill = true;
+        }
+    }
+    if (text_expands || inline_body || (!body_file && !fill) || body_file == "-") {
+        return Redirect{std::format(
+            "not run: `gh pr create` with inline or shell-expanded text puts what the shell makes "
+            "of it into a public PR. {}.",
+            kHow)};
+    }
+    std::string text = title + "\n";
+    if (body_file) {
+        const std::filesystem::path p(*body_file);
+        auto read = tools::read_file(p.is_absolute() ? p : where.cwd / p);
+        if (!read) {
+            return Redirect{std::format("not run: the PR body is public text and lol could not "
+                                        "read {} to check it: {}. {}.",
+                                        *body_file,
+                                        read.error(),
+                                        kHow)};
+        }
+        text += *read;
+    }
+    if (auto bad = scan_public_text(text)) {
+        return Redirect{std::format("not run: the PR text is public; {}", *bad)};
+    }
+    return std::nullopt;
+}
+
 // GitHub text written through a shell: `gh pr create --body "…$(…)…"` expands substitutions and
 // variables inside double quotes, so command output (local paths, env values) lands in a public
 // PR. pr_write takes the text as a tool argument, which no shell ever sees, and scans it first.
-std::optional<Redirect> check_gh(const Parsed& parsed, std::size_t at) {
+std::optional<Redirect> check_gh(const Parsed& parsed, std::size_t at, const Where& where) {
     const auto& w = parsed.commands[at];
     const auto& expands = parsed.expands[at];
     const auto i = command_index(w);
@@ -589,12 +796,6 @@ std::optional<Redirect> check_gh(const Parsed& parsed, std::size_t at) {
         }
         return false;
     }();
-    if (noun == "pr" && verb == "create") {
-        return Redirect{std::string(
-            "not run: `gh pr create` puts shell-expanded text into a public PR. Use pr_write "
-            "{action: \"create\", title, body}: the text is a tool argument no shell touches, "
-            "and lol checks it for secrets and local paths before posting.")};
-    }
     const bool inline_body = has("--body") || has("-b");
     // `-` is a file only as a here-document the shell leaves alone: any other standard input
     // (`<<<`, `<`, a pipe) is text lol never sees.
@@ -604,6 +805,12 @@ std::optional<Redirect> check_gh(const Parsed& parsed, std::size_t at) {
     const bool from_file = (has("--body-file") || has("-F")) &&
                            (!from_stdin || (!parsed.heredocs.empty() && !parsed.heredoc_expands));
     const bool unseen_body = from_stdin && !from_file;
+    if (noun == "pr" && verb == "create") {
+        if (auto refused = pr_create(parsed, at, where, text_expands)) {
+            return refused;
+        }
+        return std::nullopt;
+    }
     // Labels, reviewers, a literal title: no tool does these, and no output can leak through them.
     if ((noun == "pr" || noun == "issue") && verb == "edit" &&
         (inline_body || text_expands || unseen_body)) {
@@ -619,7 +826,7 @@ std::optional<Redirect> check_gh(const Parsed& parsed, std::size_t at) {
         return Redirect{std::format(
             "not run: `gh pr {}` puts shell-expanded text into a public PR. Answer review threads "
             "with pr_write {{action: \"reply\", replies: [{{thread_id, body}}]}}: no shell touches "
-            "the text, and lol checks it before posting. For text outside a thread, write it with "
+            "the text, and lol checks it before posting. Where the pr tools are off, write it with "
             "the write tool (under tmp/lol/) and pass `--body-file <that file>`.",
             verb)};
     }
@@ -687,6 +894,15 @@ public:
                     });
                 if (auto refused = one(command, name, w, args, spliced)) {
                     return refused;
+                }
+                // `git show HEAD:x > x` puts back what was committed: a revert by another name.
+                // Any other `>` writes the file as the run means to, like the write tool.
+                const auto g = git_call(w, dir_);
+                if (g && (g->sub == "show" || g->sub == "cat-file")) {
+                    if (auto refused =
+                            written_over(command, "git " + g->sub + " >", parsed.redirects[at])) {
+                        return refused;
+                    }
                 }
             }
         }
@@ -782,9 +998,6 @@ private:
         if (g->sub == "rm" && !has(g->args, "--cached") && !flag(g->args, 'n', "--dry-run")) {
             return paths(*g, what, operands(g->args));
         }
-        if (g->sub == "show" || g->sub == "cat-file") {
-            return written_over(*g);
-        }
         return std::nullopt;
     }
 
@@ -871,8 +1084,11 @@ private:
     Found target(std::string_view what,
                  const std::filesystem::path& path,
                  Glob glob,
-                 bool untracked_only = false) {
-        if (const auto kept = where_.scratch / kKeptDir; !where_.scratch.empty()) {
+                 bool untracked_only = false,
+                 bool spares_kept = false) {
+        // git restore, checkout and rm touch no untracked file, and a clean without -x no ignored
+        // one: kept/ is both (tmp/lol is in .git/info/exclude).
+        if (const auto kept = where_.scratch / kKeptDir; !where_.scratch.empty() && !spares_kept) {
             // What was moved there is the user's, also in a tree that was clean.
             const UserWork moved{
                 .root = std::filesystem::weakly_canonical(where_.scratch, ignored_),
@@ -888,7 +1104,7 @@ private:
         if (!work_.incomplete.empty() && lols_own(dir_ / path)) {
             return std::nullopt;
         }
-        return refuse(what, lost_with(work_, dir_, path, glob, untracked_only));
+        return refuse(what, lost_with(work_, dir_, path, glob, untracked_only, most()));
     }
 
     // Scratch and worktrees hold what agents made, not what the user had lying there.
@@ -915,7 +1131,7 @@ private:
             if (spec.starts_with(':') || spec.find_first_of("$`") != std::string::npos) {
                 return unseen(what);
             }
-            return target(what, spec, Glob::pathspec);
+            return target(what, spec, Glob::pathspec, false, true);
         });
         dir_ = dir;
         return refused;
@@ -926,7 +1142,8 @@ private:
         if (other_checkout(g)) {
             return std::nullopt;
         }
-        return refuse(what, lost_with(work_, work_.root, {}, Glob::pathspec, untracked_only));
+        return refuse(what,
+                      lost_with(work_, work_.root, {}, Glob::pathspec, untracked_only, most()));
     }
 
     [[nodiscard]] bool other_checkout(const GitCall& g) const {
@@ -991,26 +1208,22 @@ private:
             if (other_checkout(g)) {
                 continue;
             }
-            if (auto refused = target("git clean", path, Glob::pathspec, true)) {
+            if (auto refused = target("git clean", path, Glob::pathspec, true, !ignored)) {
                 return refused;
             }
         }
         return std::nullopt;
     }
 
-    // `git show HEAD:x > x`
-    Found written_over(const GitCall& g) {
-        for (std::size_t k = 0; k < g.args.size(); ++k) {
-            const auto at = g.args[k].rfind('>');
-            if (at == std::string::npos || (at > 0 && g.args[k][at - 1] == '>')) {
-                continue; // `>>` adds
+    // A redirection that truncates its file.
+    Found written_over(std::string_view command,
+                       std::string_view what,
+                       const std::vector<Redir>& redirects) {
+        for (const auto& r : redirects) {
+            if ((r.op != ">" && r.op != ">|" && r.op != "&>") || r.target.empty()) {
+                continue; // `>>` adds, `>&2` is a descriptor
             }
-            const auto rest = g.args[k].substr(at + 1);
-            const auto to = rest.empty() && k + 1 < g.args.size() ? g.args[k + 1] : rest;
-            if (to.empty() || to.starts_with('&')) {
-                continue;
-            }
-            if (auto refused = target("git " + g.sub + " >", to, Glob::shell)) {
+            if (auto refused = shell_target(command, what, r.target)) {
                 return refused;
             }
         }
@@ -1070,7 +1283,8 @@ private:
                     return std::ranges::all_of(
                         names, [&file](const std::string& n) { return named_by(file, n); });
                 });
-            if (auto refused = refuse("find", lost_with(found, dir_, start, Glob::shell))) {
+            if (auto refused =
+                    refuse("find", lost_with(found, dir_, start, Glob::shell, false, most()))) {
                 return refused;
             }
         }
@@ -1107,10 +1321,21 @@ private:
 
     // ---- answers ----
 
-    Found unseen(std::string_view what) const {
-        const auto mine = lost_with(work_, work_.root, {}, Glob::pathspec);
+    // Losses the user's words allow are listed whole, to be copied; else three name the refusal.
+    [[nodiscard]] std::size_t most() const {
+        return work_.asked.empty() ? 3 : std::numeric_limits<std::size_t>::max();
+    }
+
+    Found unseen(std::string_view what) {
+        const auto mine = lost_with(work_, work_.root, {}, Glob::pathspec, false, most());
         if (mine.empty()) {
             return std::nullopt; // nothing of the user's to lose
+        }
+        if (work_.asked_all) {
+            if (work_.incomplete.empty()) {
+                keep_.insert(keep_.end(), mine.begin(), mine.end());
+            }
+            return std::nullopt; // all of it, as asked: a copy of each is kept first
         }
         return Redirect{std::format(
             "refused: lol cannot see which files this {} would hit, and {} held the user's "
@@ -1120,9 +1345,28 @@ private:
             mine.front())};
     }
 
-    Found refuse(std::string_view what, const std::vector<std::string>& files) const {
+    // The user's words let it go when they ask for all of it, or name each file.
+    [[nodiscard]] bool asked_for(const std::vector<std::string>& files) const {
+        return work_.asked_all || std::ranges::all_of(files, [this](const std::string& file) {
+                   return std::ranges::any_of(work_.asked, [&file](const std::string& words) {
+                       return names(words, file);
+                   });
+               });
+    }
+
+    Found refuse(std::string_view what, std::vector<std::string> files) {
         if (files.empty()) {
             return std::nullopt;
+        }
+        if (!work_.incomplete.empty() && work_.asked_all) {
+            return std::nullopt; // as asked, though no list says what there is to copy
+        }
+        if (work_.incomplete.empty() && !work_.asked.empty() && asked_for(files)) {
+            keep_.insert(keep_.end(), files.begin(), files.end());
+            return std::nullopt; // as asked: a copy of each is kept first
+        }
+        if (files.size() > 3) {
+            files.resize(3);
         }
         const auto keep = shell_word((where_.scratch / kKeptDir).string());
         if (!work_.incomplete.empty()) {
@@ -1144,9 +1388,14 @@ private:
             moved += " " + shell_word(near.empty() || *near.begin() == ".." ? path.string()
                                                                             : near.string());
         }
+        const auto asked = work_.asked.empty()
+                               ? std::string()
+                               : std::string(" The user's words ask for a removal, but name "
+                                             "neither these files nor their uncommitted changes "
+                                             "as a whole.");
         return Redirect{std::format(
             "refused: {} would lose the user's uncommitted work, there since before this request: "
-            "{}. It is not this run's to undo, whatever a check or a gap says: leave it, and say "
+            "{}.{} It is not this run's to undo, whatever a check or a gap says: leave it, and say "
             "so in the report. To remove what this run made, name those files. Only when the "
             "user's own words ask for this, move it out of the way first, in a call of its own, "
             "and say "
@@ -1154,23 +1403,40 @@ private:
             "mkdir -p {} && mv -n{} {}/",
             what,
             named,
+            asked,
             keep,
             moved,
             keep)};
     }
 
+public:
+    [[nodiscard]] std::vector<std::string> kept() && {
+        std::ranges::sort(keep_);
+        const auto [first, last] = std::ranges::unique(keep_);
+        keep_.erase(first, last);
+        return std::move(keep_);
+    }
+
+private:
     const Where& where_;
     const UserWork& work_;
     std::filesystem::path dir_;
     std::error_code ignored_;
+    std::vector<std::string> keep_; // losses as asked: copied to kept/ before the command runs
 };
 
-Verdict inspect_one(std::string_view command, const Where& where, int depth) {
+Verdict inspect_one(std::string_view command, const Where& start, int depth) {
     const auto parsed = parse_commands(command);
     const auto& commands = parsed.commands;
+    auto where = start; // its cwd follows `cd <literal dir>`
     for (std::size_t at = 0; at < commands.size(); ++at) {
         const auto& w = commands[at];
         const auto i = command_index(w);
+        if (literal_cd(w)) {
+            const std::filesystem::path to(w[1]);
+            where.cwd = (to.is_absolute() ? to : where.cwd / to).lexically_normal();
+            continue;
+        }
         if (depth < 3 && i + 2 < w.size()) {
             const auto shell = basename(w[i]);
             if ((shell == "bash" || shell == "sh" || shell == "zsh") && w[i + 1] == "-c") {
@@ -1179,7 +1445,7 @@ Verdict inspect_one(std::string_view command, const Where& where, int depth) {
                 }
             }
         }
-        if (auto r = check_gh(parsed, at)) {
+        if (auto r = check_gh(parsed, at, where)) {
             return *r;
         }
         const auto g = git_call(w, where.cwd);
@@ -1192,7 +1458,7 @@ Verdict inspect_one(std::string_view command, const Where& where, int depth) {
             }
         }
     }
-    if (auto r = check_poll(commands)) {
+    if (auto r = check_poll(parsed, start.background)) {
         return *r;
     }
     return Allow{};
@@ -1209,6 +1475,7 @@ struct DiffLine {
 struct FileHeader {
     std::string path;
     bool deleted = false;
+    bool added = false; // new in this diff, not a change of a file git already has
 };
 
 // A path as git prints it in a diff header: plain, or C-quoted when it holds a byte outside
@@ -1333,6 +1600,8 @@ public:
             }
         } else if (line.starts_with("deleted file mode")) {
             file_.deleted = true;
+        } else if (line.starts_with("new file mode") || line == "--- /dev/null") {
+            file_.added = true;
         } else if (line.starts_with("@@ -")) {
             const auto space = line.find(' ', 4);
             const auto plus = line.find(" +", 3);
@@ -1385,55 +1654,12 @@ void walk_diff(std::string_view diff, OnLine on_line, OnFile on_file) {
     reader.finish();
 }
 
-struct Shape {
-    std::string_view kind;
-    boost::regex re;
-    bool needs_mixed_body; // a random-looking body: letters and digits
-    std::size_t prefix_len;
-};
-
-const std::vector<Shape>& shapes() {
-    static const std::vector<Shape> table = [] {
-        std::vector<Shape> s;
-        s.push_back(Shape{.kind = "Anthropic API key",
-                          .re = boost::regex(R"(\bsk-ant-[A-Za-z0-9_\-]{20,})"),
-                          .needs_mixed_body = true,
-                          .prefix_len = 7});
-        s.push_back(Shape{.kind = "OpenRouter API key",
-                          .re = boost::regex(R"(\bsk-or-(?:v1-)?[A-Za-z0-9_\-]{20,})"),
-                          .needs_mixed_body = true,
-                          .prefix_len = 6});
-        s.push_back(Shape{.kind = "OpenAI-style API key",
-                          .re = boost::regex(R"(\bsk-(?!ant-|or-)(?:proj-)?[A-Za-z0-9_\-]{20,})"),
-                          .needs_mixed_body = true,
-                          .prefix_len = 3});
-        s.push_back(Shape{.kind = "live API key",
-                          .re = boost::regex(R"(\bmar_live_[A-Za-z0-9]{16,})"),
-                          .needs_mixed_body = true,
-                          .prefix_len = 9});
-        s.push_back(Shape{.kind = "GitHub token",
-                          .re = boost::regex(R"(\bgh[pousr]_[A-Za-z0-9]{36,})"),
-                          .needs_mixed_body = true,
-                          .prefix_len = 4});
-        s.push_back(Shape{.kind = "GitHub token",
-                          .re = boost::regex(R"(\bgithub_pat_[A-Za-z0-9_]{22,})"),
-                          .needs_mixed_body = true,
-                          .prefix_len = 11});
-        s.push_back(Shape{.kind = "AWS access key id",
-                          .re = boost::regex(R"(\bAKIA[0-9A-Z]{16}\b)"),
-                          .needs_mixed_body = true,
-                          .prefix_len = 4});
-        s.push_back(Shape{.kind = "Slack token",
-                          .re = boost::regex(R"(\bxox[baprs]-[A-Za-z0-9\-]{10,})"),
-                          .needs_mixed_body = true,
-                          .prefix_len = 5});
-        s.push_back(Shape{.kind = "PEM private key",
-                          .re = boost::regex(R"(-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----)"),
-                          .needs_mixed_body = false,
-                          .prefix_len = 0});
-        return s;
-    }();
-    return table;
+std::size_t distinct_bytes(std::string_view body) {
+    std::bitset<256> seen;
+    for (const char c : body) {
+        seen.set(static_cast<unsigned char>(c));
+    }
+    return seen.count();
 }
 
 bool random_looking(std::string_view body) {
@@ -1441,17 +1667,68 @@ bool random_looking(std::string_view body) {
         body, [](char c) { return std::isdigit(static_cast<unsigned char>(c)) != 0; });
     const bool alpha = std::ranges::any_of(
         body, [](char c) { return std::isalpha(static_cast<unsigned char>(c)) != 0; });
-    const auto distinct = [&] {
-        std::bitset<256> seen;
-        std::size_t n = 0;
-        for (const char c : body) {
-            const auto i = static_cast<unsigned char>(c);
-            n += seen.test(i) ? 0UZ : 1UZ;
-            seen.set(i);
+    return digit && alpha && distinct_bytes(body) >= 8;
+}
+
+bool word_char(char c) {
+    return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '_';
+}
+
+// The kind of the first key of config::kKeyShapes in `text`. A documented example (AWS's
+// `…EXAMPLE` key) and a placeholder (`sk-xxxx…`) are no key.
+std::optional<std::string_view> key_shape_in(std::string_view text) {
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        if (i > 0 && word_char(text[i - 1])) {
+            continue; // a shape starts a word: "task-…" holds "sk-"
         }
-        return n;
-    }();
-    return digit && alpha && distinct >= 8;
+        const config::KeyShape* shape = nullptr;
+        for (const auto& s : config::kKeyShapes) {
+            if (text.substr(i).starts_with(s.prefix) &&
+                (shape == nullptr || s.prefix.size() > shape->prefix.size())) {
+                shape = &s;
+            }
+        }
+        if (shape == nullptr) {
+            continue;
+        }
+        auto end = i + shape->prefix.size();
+        while (end < text.size() && (word_char(text[end]) || text[end] == '-')) {
+            ++end;
+        }
+        const auto tail = text.substr(i + shape->prefix.size(), end - i - shape->prefix.size());
+        if (tail.size() >= shape->min_tail &&
+            (shape->mixed ? random_looking(tail) : distinct_bytes(tail) >= 8) &&
+            !tail.contains("EXAMPLE")) {
+            return shape->kind;
+        }
+    }
+    return std::nullopt;
+}
+
+constexpr std::string_view kPemKind = "PEM private key";
+
+// Where a PEM private key header ends in `text`, npos when there is none.
+std::size_t pem_header_end(std::string_view text) {
+    static const boost::regex header(R"(-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----)");
+    boost::cmatch m;
+    if (!boost::regex_search(text.data(), text.data() + text.size(), m, header)) {
+        return std::string_view::npos;
+    }
+    return static_cast<std::size_t>(m[0].second - text.data());
+}
+
+// A PEM body: a run of 40 base64 characters. A header alone (a parser's constant, a doc) is no
+// key.
+bool pem_body(std::string_view text) {
+    std::size_t run = 0;
+    for (const char c : text) {
+        run =
+            std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '+' || c == '/' ? run + 1 : 0;
+        if (run >= 40) {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool env_file(std::string_view path) {
@@ -1463,7 +1740,8 @@ bool env_file(std::string_view path) {
         return false;
     }
     const auto suffix = name.substr(5);
-    return suffix != "example" && suffix != "sample" && suffix != "template" && suffix != "dist";
+    return suffix != "example" && suffix != "sample" && suffix != "template" && suffix != "dist" &&
+           suffix != "test";
 }
 
 bool glob_match(std::string_view pattern, std::string_view name) {
@@ -1552,10 +1830,62 @@ Verdict inspect_command(std::string_view command, const Where& where) {
     if (auto v = inspect_one(command, where, 0); !allowed(v) || where.user_work == nullptr) {
         return v;
     }
-    if (auto refused = Keeper(where, *where.user_work).check(command, where.cwd, 0)) {
+    Keeper keeper(where, *where.user_work);
+    if (auto refused = keeper.check(command, where.cwd, 0)) {
         return *refused;
     }
-    return Allow{};
+    return Allow{.keep = std::move(keeper).kept()};
+}
+
+std::expected<std::string, std::string> keep_copies(const Allow& allow, const Where& where) {
+    if (allow.keep.empty() || where.user_work == nullptr) {
+        return std::string();
+    }
+    if (where.scratch.empty()) {
+        return std::unexpected(std::string(
+            "not run: the user's files this command loses must be copied to the scratch dir "
+            "first, and there is none here. Move them out of the way by name instead."));
+    }
+    namespace fs = std::filesystem;
+    const auto kept = where.scratch / kKeptDir;
+    std::string copied;
+    for (const auto& file : allow.keep) {
+        const auto from = where.user_work->root / fs::path(file).relative_path();
+        std::error_code ec;
+        if (fs::symlink_status(from, ec).type() == fs::file_type::not_found) {
+            continue; // gone already: nothing to keep
+        }
+        auto to = (kept / fs::path(file).relative_path()).lexically_normal();
+        if (to.filename().empty()) {
+            to = to.parent_path(); // `data/`, a directory of the user's
+        }
+        // An earlier copy stays: the newer one takes the first free `.N`.
+        const auto base = to;
+        for (int n = 1; fs::symlink_status(to, ec).type() != fs::file_type::not_found; ++n) {
+            to = base;
+            to += std::format(".{}", n);
+        }
+        fs::create_directories(to.parent_path(), ec);
+        if (!ec) {
+            fs::copy(from, to, fs::copy_options::recursive | fs::copy_options::copy_symlinks, ec);
+        }
+        if (ec) {
+            return std::unexpected(std::format(
+                "not run: the user's {} could not be copied to {} first ({}). Move it out of the "
+                "way by name instead.",
+                file,
+                kept.string(),
+                ec.message()));
+        }
+        copied += (copied.empty() ? "" : ", ") + file;
+    }
+    if (copied.empty()) {
+        return std::string();
+    }
+    return std::format("kept a copy of the user's {} in {}/ first, as their words asked for this "
+                       "loss; say so in the report",
+                       copied,
+                       kept.string());
 }
 
 namespace {
@@ -1615,16 +1945,46 @@ CommitScope scope_of(const GitCall& g) {
     return scope;
 }
 
-std::string shell_line(const std::vector<Words>& commands) {
-    std::string out;
-    for (const auto& w : commands) {
-        out += out.empty() ? "" : " && ";
-        std::string line;
-        for (const auto& word : w) {
-            line += line.empty() ? "" : " ";
-            line += shell_word(word);
+// A word the shell expands, given back so it still does: in double quotes.
+std::string expanding_word(std::string_view w) {
+    std::string out = "\"";
+    for (const char c : w) {
+        if (c == '"' || c == '\\' || c == '`') {
+            out += '\\';
         }
-        out += line;
+        out += c;
+    }
+    return out + "\"";
+}
+
+// Command `k` of `parsed` as one line of shell: its words, then its redirections.
+std::string shell_line(const Parsed& parsed, std::size_t k) {
+    std::string line;
+    const auto& w = parsed.commands[k];
+    for (std::size_t i = 0; i < w.size(); ++i) {
+        line += line.empty() ? "" : " ";
+        line += parsed.expands[k][i] ? expanding_word(w[i]) : shell_word(w[i]);
+    }
+    for (const auto& r : parsed.redirects[k]) {
+        line += line.empty() ? "" : " ";
+        line += r.fd >= 0 ? std::to_string(r.fd) : std::string();
+        line += r.op;
+        if (r.op == "<<" || r.op == "<<-") {
+            line += (r.literal ? "'" + r.target + "'" : r.target) + "\n" + r.body;
+        } else if (r.op == ">&" || r.op == "<&") {
+            line += r.target; // a descriptor: `2>&1`
+        } else {
+            line += r.expands ? expanding_word(r.target) : shell_word(r.target);
+        }
+    }
+    return line;
+}
+
+std::string shell_line(const Parsed& parsed, std::span<const std::size_t> ks) {
+    std::string out;
+    for (const auto k : ks) {
+        out += out.empty() ? "" : " && ";
+        out += shell_line(parsed, k);
     }
     return out;
 }
@@ -1653,6 +2013,25 @@ bool hides_commit(const Words& w, int depth) {
             joined += w[k];
         }
         return contains_commit(joined, depth + 1);
+    }
+    // Programs that run the words they are given; `grep git commit` only reads them.
+    static constexpr std::array<std::string_view, 15> kRunners{"xargs",
+                                                               "find",
+                                                               "nice",
+                                                               "ionice",
+                                                               "timeout",
+                                                               "stdbuf",
+                                                               "setsid",
+                                                               "flock",
+                                                               "parallel",
+                                                               "chronic",
+                                                               "unbuffer",
+                                                               "strace",
+                                                               "doas",
+                                                               "chroot",
+                                                               "watch"};
+    if (std::ranges::find(kRunners, cmd) == kRunners.end()) {
+        return false;
     }
     for (auto k = i + 1; k < w.size(); ++k) {
         if (basename(w[k]) == "git" &&
@@ -1684,8 +2063,11 @@ bool literal_cd(const Words& w) {
            d.find_first_of("$*?[`") == std::string_view::npos;
 }
 
-// Loops, conditionals, pipes, subshells and redirections make a re-quoted split unreliable.
-bool plain_sequence(std::string_view command, const std::vector<Words>& commands) {
+// Loops, conditionals, pipes and subshells make a re-quoted split unreliable; redirections are
+// given back as they were.
+bool plain_sequence(std::string_view command,
+                    const Parsed& parsed,
+                    std::span<const std::size_t> steps) {
     static constexpr std::array<std::string_view, 16> kKeywords{"for",
                                                                 "while",
                                                                 "until",
@@ -1702,11 +2084,13 @@ bool plain_sequence(std::string_view command, const std::vector<Words>& commands
                                                                 "}",
                                                                 "select",
                                                                 "function"};
-    if (command.find_first_of("|`(<>") != std::string_view::npos) {
+    if (command.find_first_of("`(") != std::string_view::npos) {
         return false;
     }
-    return std::ranges::none_of(commands, [](const Words& w) {
-        return !w.empty() && std::ranges::find(kKeywords, w[0]) != kKeywords.end();
+    return std::ranges::none_of(steps, [&parsed](std::size_t k) {
+        const auto& w = parsed.commands[k];
+        return parsed.pipes_on[k] || (k > 0 && parsed.pipes_on[k - 1]) ||
+               (!w.empty() && std::ranges::find(kKeywords, w[0]) != kKeywords.end());
     });
 }
 
@@ -1843,20 +2227,31 @@ CommitPlan commit_plan(std::string_view command, const std::filesystem::path& cw
     }
     const auto at = commits.front();
     const auto& commit = commands[at];
-    // Allowed beside it: `cd <literal dir>` before it. Everything else goes to its own call.
+    // Its own pipeline (`git commit … | tail`): what pipes into or out of it is no step of its
+    // own, and is dropped: lol caps a long output anyway.
+    auto first = at;
+    while (first > 0 && parsed.pipes_on[first - 1]) {
+        --first;
+    }
+    auto last = at;
+    while (last + 1 < commands.size() && parsed.pipes_on[last]) {
+        ++last;
+    }
+    // Allowed beside it: `cd <literal dir>` before it, and nothing else.
     auto dir = cwd;
-    std::vector<Words> before;
-    std::vector<Words> after;
+    std::vector<std::size_t> before;
+    std::vector<std::size_t> after;
     for (std::size_t k = 0; k < commands.size(); ++k) {
-        if (k == at) {
-            continue;
+        if (k < first) {
+            before.push_back(k);
+        } else if (k > last) {
+            after.push_back(k);
         }
-        if (k < at && literal_cd(commands[k]) && before.empty()) {
-            const std::filesystem::path d(commands[k][1]);
-            dir = (d.is_absolute() ? d : dir / d).lexically_normal();
-            continue;
-        }
-        (k < at ? before : after).push_back(commands[k]);
+    }
+    if (before.size() == 1 && after.empty() && literal_cd(commands[before.front()])) {
+        const std::filesystem::path d(commands[before.front()][1]);
+        dir = (d.is_absolute() ? d : dir / d).lexically_normal();
+        before.clear();
     }
     const auto i = command_index(commit);
     const bool redirected = std::ranges::any_of(commit.begin(),
@@ -1908,43 +2303,58 @@ CommitPlan commit_plan(std::string_view command, const std::filesystem::path& cw
         plan.refusal = std::format("not run: the commit message is public text; {}", *bad);
         return plan;
     }
-    if (before.empty() && after.empty()) {
+    const bool piped = first != at || last != at;
+    if (before.empty() && after.empty() && !piped) {
         return plan;
     }
-    const auto commit_line = shell_line({commit});
-    if (!plain_sequence(command, commands)) {
+    const auto commit_line = shell_line(parsed, at);
+    const auto no_pipe =
+        piped ? std::string_view(" Without the pipe: lol caps a long output.") : std::string_view();
+    std::vector<std::size_t> steps = before;
+    steps.insert(steps.end(), after.begin(), after.end());
+    if (steps.empty()) {
+        plan.refusal = std::format("{}{} Run this:\n  {}", kWhy, no_pipe, commit_line);
+        return plan;
+    }
+    if (!plain_sequence(command, parsed, steps)) {
         plan.refusal = std::format(
-            "{} Run the other commands in separate bash calls (the cwd carries over between "
+            "{}{} Run the other commands in separate bash calls (the cwd carries over between "
             "calls), and this alone:\n  {}",
             kWhy,
+            no_pipe,
             commit_line);
         return plan;
     }
-    std::string steps;
+    std::string list;
     int n = 0;
-    auto step = [&](const std::string& line) { steps += std::format("\n  {}. {}", ++n, line); };
+    auto step = [&](const std::string& line) { list += std::format("\n  {}. {}", ++n, line); };
     if (!before.empty()) {
-        step(shell_line(before));
+        step(shell_line(parsed, before));
     }
     step(commit_line);
     if (!after.empty()) {
-        step(shell_line(after));
+        step(shell_line(parsed, after));
     }
-    plan.refusal = std::format(
-        "{} Run these as separate bash calls, in order (the cwd carries over):{}", kWhy, steps);
+    plan.refusal = std::format("{}{} Run these as separate bash calls, in order (the cwd carries "
+                               "over):{}",
+                               kWhy,
+                               no_pipe,
+                               list);
     return plan;
 }
 
 // The secret checks of one diff, fed a line at a time: the hits found so far, no diff text kept.
 class SecretScanner::Impl {
 public:
-    Impl()
+    explicit Impl(const config::Scrubber* known)
         : reader_([this](const DiffLine& added) { on_line(added); },
                   [this](const FileHeader& f) {
-                      if (!f.deleted && env_file(f.path)) {
+                      // A .env git already has is judged by what is added to it, like any file.
+                      if (!f.deleted && f.added && env_file(f.path)) {
                           add(f.path, 0, ".env file");
                       }
-                  }) {}
+                  })
+        , known_(known) {}
 
     void line(std::string_view l) { reader_.line(l); }
 
@@ -1983,17 +2393,22 @@ private:
         if (added.kind != '+') {
             return;
         }
-        for (const auto& s : shapes()) {
-            boost::cmatch m;
-            const char* begin = added.text.data();
-            const char* end = begin + added.text.size();
-            while (boost::regex_search(begin, end, m, s.re)) {
-                const std::string_view match(m[0].first, static_cast<std::size_t>(m[0].length()));
-                if (!s.needs_mixed_body || random_looking(match.substr(s.prefix_len))) {
-                    add(added.file, added.line, s.kind);
-                    break;
-                }
-                begin = m[0].second;
+        // A PEM header on the line before: a key when this line is its body.
+        if (pem_ && pem_->first == added.file && pem_body(added.text)) {
+            add(added.file, pem_->second, kPemKind);
+        }
+        pem_.reset();
+        if (const auto kind = key_shape_in(added.text)) {
+            add(added.file, added.line, *kind);
+        }
+        if (known_ != nullptr && known_->holds_literal(added.text)) {
+            add(added.file, added.line, "configured API key");
+        }
+        if (const auto end = pem_header_end(added.text); end != std::string_view::npos) {
+            if (pem_body(added.text.substr(end))) {
+                add(added.file, added.line, kPemKind); // "…-----\nMIIE…" in one string
+            } else {
+                pem_.emplace(std::string(added.file), added.line);
             }
         }
     }
@@ -2002,9 +2417,11 @@ private:
     using OnFile = std::function<void(const FileHeader&)>;
     DiffReader<OnLine, OnFile> reader_;
     std::vector<SecretHit> hits_;
+    const config::Scrubber* known_;
+    std::optional<std::pair<std::string, std::uint64_t>> pem_; // file, line of a bare header
 };
 
-SecretScanner::SecretScanner() : impl_(std::make_unique<Impl>()) {
+SecretScanner::SecretScanner(const config::Scrubber* known) : impl_(std::make_unique<Impl>(known)) {
 }
 
 SecretScanner::~SecretScanner() = default;
@@ -2053,8 +2470,8 @@ std::vector<SecretHit> SecretScanner::finish() && {
     return impl_->finish();
 }
 
-std::vector<SecretHit> scan_diff(std::string_view unified_diff) {
-    SecretScanner scanner;
+std::vector<SecretHit> scan_diff(std::string_view unified_diff, const config::Scrubber* known) {
+    SecretScanner scanner(known);
     scanner.feed(unified_diff);
     return std::move(scanner).finish();
 }
@@ -2077,34 +2494,64 @@ Verdict check_commit_diff(std::string_view unified_diff) {
     return secrets_verdict(scan_diff(unified_diff));
 }
 
-std::optional<std::string> scan_public_text(std::string_view text) {
+namespace {
+
+// `/home/<name>` with nothing under it: a home of this machine's, or a web route (a feed or a
+// settings page under `/home` or `/Users`) that only starts like one.
+bool local_home(std::string_view name) {
+    const auto user = [](const char* var) {
+        const char* v = std::getenv(var); // NOLINT(concurrency-mt-unsafe): never set after start
+        return v == nullptr ? std::string_view() : std::string_view(v);
+    };
+    std::error_code ec;
+    return name == user("USER") || name == basename(user("HOME")) ||
+           std::filesystem::is_directory(std::filesystem::path("/home") / name, ec) ||
+           std::filesystem::is_directory(std::filesystem::path("/Users") / name, ec);
+}
+
+} // namespace
+
+std::optional<std::string> scan_public_text(std::string_view text, const config::Scrubber* known) {
     // A home dir with a real user name; CI and doc placeholders (/home/runner, /home/user) pass.
-    static const boost::regex home_re(R"((?:^|[^A-Za-z0-9_.-])/(?:home|Users)/([A-Za-z0-9_.-]+))");
+    static const boost::regex home_re(
+        R"((?:^|[^A-Za-z0-9_.-])(/(?:home|Users)/([A-Za-z0-9_.-]+)))");
     static const boost::regex scratch_re(R"(/tmp/claude-[0-9]+/)");
     static constexpr std::array<std::string_view, 5> kPlaceholder{
         "runner", "user", "app", "you", "me"};
+    const auto secret = [](std::size_t n, std::string_view kind) {
+        return std::format(
+            "refused: line {} holds a secret ({}); remove it and send again", n, kind);
+    };
     std::size_t n = 0;
+    std::size_t pem_line = 0; // a bare PEM header there: a key when this line is its body
     for (const auto line : std::views::split(text, '\n')) {
         ++n;
         const std::string_view l(line.begin(), line.end());
+        if (pem_line != 0 && pem_body(l)) {
+            return secret(pem_line, kPemKind);
+        }
+        pem_line = 0;
+        if (const auto kind = key_shape_in(l)) {
+            return secret(n, *kind);
+        }
+        if (known != nullptr && known->holds_literal(l)) {
+            return secret(n, "configured API key");
+        }
+        if (const auto end = pem_header_end(l); end != std::string_view::npos) {
+            if (pem_body(l.substr(end))) {
+                return secret(n, kPemKind);
+            }
+            pem_line = n;
+        }
         const char* b = l.data();
         const char* e = b + l.size();
-        for (const auto& sh : shapes()) {
-            boost::cmatch m;
-            for (const char* from = b; boost::regex_search(from, e, m, sh.re); from = m[0].second) {
-                const std::string_view match(m[0].first, static_cast<std::size_t>(m[0].length()));
-                if (!sh.needs_mixed_body || random_looking(match.substr(sh.prefix_len))) {
-                    return std::format("refused: line {} holds a secret ({}); remove it and send "
-                                       "again",
-                                       n,
-                                       sh.kind);
-                }
-            }
-        }
         boost::cmatch m;
         for (const char* from = b; boost::regex_search(from, e, m, home_re); from = m[0].second) {
-            if (std::ranges::find(kPlaceholder, std::string_view(m[1].first, m[1].second)) ==
-                kPlaceholder.end()) {
+            const std::string_view name(m[2].first, m[2].second);
+            const bool deeper = m[0].second + 1 < e && *m[0].second == '/' &&
+                                std::isspace(static_cast<unsigned char>(m[0].second[1])) == 0;
+            if (std::ranges::find(kPlaceholder, name) == kPlaceholder.end() &&
+                (deeper || local_home(name))) {
                 return std::format("refused: line {} names a local home directory. Use a "
                                    "repo-relative path, or drop the local output, and send again",
                                    n);
@@ -2137,6 +2584,19 @@ std::optional<WriteRedirect> redirect_write(const std::filesystem::path& target,
     const auto name = t.filename().string();
     if (std::ranges::none_of(kScratch, [&](std::string_view p) { return glob_match(p, name); })) {
         return std::nullopt;
+    }
+    // `debug.go` beside `main.go`: a source file of a project that keeps its code at the root.
+    static constexpr std::array<std::string_view, 24> kSource{
+        ".go",  ".py", ".rs",    ".c",   ".cc",  ".cpp",  ".h",   ".hpp",
+        ".js",  ".ts", ".tsx",   ".jsx", ".rb",  ".java", ".kt",  ".swift",
+        ".php", ".cs", ".scala", ".ex",  ".exs", ".lua",  ".zig", ".sh"};
+    const auto ext = t.extension().string();
+    if (std::ranges::find(kSource, ext) != kSource.end()) {
+        for (const auto& entry : std::filesystem::directory_iterator(where.repo_root, ec)) {
+            if (entry.path().extension() == ext && entry.is_regular_file(ec)) {
+                return std::nullopt;
+            }
+        }
     }
     auto to = where.repo_root / "tmp" / "lol" / name;
     return WriteRedirect{

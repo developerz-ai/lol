@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <memory>
 #include <span>
 #include <system_error>
 #include <utility>
@@ -14,8 +15,6 @@ namespace lol::guards {
 namespace fs = std::filesystem;
 
 namespace {
-
-constexpr std::size_t kNamed = 3;
 
 bool has_glob(std::string_view text) {
     return text.find_first_of("*?[") != std::string_view::npos;
@@ -175,9 +174,9 @@ bool holds(std::string_view part, std::span<const std::string_view> words, bool 
     });
 }
 
-} // namespace
-
-bool asks_to_remove(std::string_view words) {
+// Calls `asked(part)` for each part of `words` that asks for a removal, until it returns true.
+template <class Asked>
+bool removal_parts(std::string_view words, Asked asked) {
     static constexpr std::array<std::string_view, 37> kStems{
         "delet",   "remov",   "rm",      "clean",      "clear", "reset",   "revert", "restor",
         "discard", "undo",    "wipe",    "drop",       "purge", "erase",   "trash",  "prune",
@@ -236,25 +235,112 @@ bool asks_to_remove(std::string_view words) {
         if (holds(part, kAsking, true)) {
             continue;
         }
-        for (const auto stem : kStems) {
+        const bool asks = std::ranges::any_of(kStems, [part](std::string_view stem) {
             for (auto at = part.find(stem); at != part.npos; at = part.find(stem, at + 1)) {
                 if (a_word_at(part, at, stem) && !holds(words_before(part, at), kNot, false)) {
                     return true;
                 }
             }
+            return false;
+        });
+        if (asks && asked(part)) {
+            return true;
         }
     }
     return false;
 }
 
+// A path or file name in the text: `calc.py`, `src/`, `out/old`.
+bool names_a_path(std::string_view part) {
+    for (std::size_t at = part.find_first_of("./"); at != part.npos;
+         at = part.find_first_of("./", at + 1)) {
+        const bool before = at > 0 && std::isalnum(static_cast<unsigned char>(part[at - 1])) != 0;
+        const bool after =
+            at + 1 < part.size() && std::isalnum(static_cast<unsigned char>(part[at + 1])) != 0;
+        if (before && (after || part[at] == '/')) {
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace
+
+bool asks_to_remove(std::string_view words) {
+    return removal_parts(words, [](std::string_view) { return true; });
+}
+
+bool asks_to_remove_all(std::string_view words) {
+    // What names the uncommitted work, or the tree it is in, as a whole.
+    static constexpr std::array<std::string_view, 20> kWhole{
+        "changes",    "uncommitted", "working tree",  "work tree",  "worktree",
+        "the tree",   "repo",        "repository",    "checkout",   "everything",
+        "all files",  "edits",       "modifications", "untracked",  "start over",
+        "änderungen", "alles",       "cambios",       "local work", "my work"};
+    return removal_parts(words, [](std::string_view part) {
+        // "Throw away my changes to calc.py" names what goes: calc.py, not the tree.
+        return holds(part, kWhole, false) && !names_a_path(part);
+    });
+}
+
+bool names(std::string_view words, std::string_view file) {
+    if (file.ends_with('/')) {
+        file.remove_suffix(1);
+    }
+    const auto text = lower(words);
+    const auto wanted = lower(file);
+    const auto at_word = [&text](std::string_view name) {
+        // A short bare name ("a", "src") is a word of any sentence: only a name with a dot or a
+        // slash, or of four letters or more, is taken as named.
+        if (name.size() < 4 && !name.contains('.')) {
+            return false;
+        }
+        for (auto at = text.find(name); at != text.npos; at = text.find(name, at + 1)) {
+            const auto end = at + name.size();
+            const bool open =
+                at == 0 || !(std::isalnum(static_cast<unsigned char>(text[at - 1])) != 0 ||
+                             std::string_view("_.-").contains(text[at - 1]));
+            const bool closed =
+                end == text.size() || !(std::isalnum(static_cast<unsigned char>(text[end])) != 0 ||
+                                        text[end] == '_' || text[end] == '-');
+            if (open && closed) {
+                return true;
+            }
+        }
+        return false;
+    };
+    if (at_word(wanted)) {
+        return true;
+    }
+    // Its name, or a directory it is in.
+    for (std::string_view rest = wanted; !rest.empty();) {
+        const auto slash = rest.find('/');
+        if (at_word(rest.substr(0, slash))) {
+            return true;
+        }
+        rest = slash == std::string_view::npos ? std::string_view() : rest.substr(slash + 1);
+    }
+    return false;
+}
+
+RemovalAsked::Asked RemovalAsked::read(std::string_view words) {
+    if (!asks_to_remove(words)) {
+        return {};
+    }
+    // Kept for the names in it, copied into every bash call's view: a pasted log of megabytes is
+    // cut. A name past the cut is not seen, and its file is refused, never lost.
+    constexpr std::size_t kKept = std::size_t{16} * 1024;
+    return Asked{.words = std::string(words.substr(0, kKept)), .all = asks_to_remove_all(words)};
+}
+
 void RemovalAsked::begin(std::string_view goal, std::size_t unread) {
-    goal_ = asks_to_remove(goal);
-    const auto read = lines_.size() - std::min(lines_.size(), unread);
-    lines_.erase(lines_.begin(), lines_.begin() + static_cast<std::ptrdiff_t>(read));
+    goal_ = read(goal);
+    const auto done = lines_.size() - std::min(lines_.size(), unread);
+    lines_.erase(lines_.begin(), lines_.begin() + static_cast<std::ptrdiff_t>(done));
 }
 
 void RemovalAsked::typed(std::string_view line) {
-    lines_.push_back(asks_to_remove(line));
+    lines_.push_back(read(line));
 }
 
 void RemovalAsked::recalled() {
@@ -264,7 +350,25 @@ void RemovalAsked::recalled() {
 }
 
 bool RemovalAsked::any() const {
-    return goal_ || std::ranges::find(lines_, true) != lines_.end();
+    return !goal_.words.empty() ||
+           std::ranges::any_of(lines_, [](const Asked& a) { return !a.words.empty(); });
+}
+
+std::shared_ptr<const UserWork>
+RemovalAsked::applied_to(std::shared_ptr<const UserWork> work) const {
+    if (work == nullptr || !any()) {
+        return work;
+    }
+    auto waived = std::make_shared<UserWork>(*work);
+    const auto add = [&waived](const Asked& a) {
+        if (!a.words.empty()) {
+            waived->asked.push_back(a.words);
+            waived->asked_all = waived->asked_all || a.all;
+        }
+    };
+    add(goal_);
+    std::ranges::for_each(lines_, add);
+    return waived;
 }
 
 const UserFile* UserWork::find(std::string_view path) const {
@@ -288,7 +392,8 @@ std::vector<std::string> lost_with(const UserWork& work,
                                    const fs::path& dir,
                                    const fs::path& word,
                                    Glob glob,
-                                   bool untracked_only) {
+                                   bool untracked_only,
+                                   std::size_t most) {
     std::vector<std::string> out;
     const int flags = glob == Glob::shell ? FNM_PATHNAME | FNM_PERIOD : 0;
     // A name may hold a glob's characters and be meant as it is.
@@ -306,7 +411,7 @@ std::vector<std::string> lost_with(const UserWork& work,
             if ((file.untracked || !untracked_only) && matches(target, path, flags) &&
                 is_there(path) && !std::ranges::contains(out, file.path)) {
                 out.push_back(file.path);
-                if (out.size() == kNamed) {
+                if (out.size() == most) {
                     return out;
                 }
             }

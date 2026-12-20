@@ -2,6 +2,7 @@
 
 #include "lol/simd/simd.hpp"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -17,9 +18,43 @@ inline constexpr std::string_view kRedacted = "«redacted»";
 // and a short value ("x", a placeholder) would redact every occurrence of it in all output.
 inline constexpr std::size_t kMinSecretLength = 8;
 
+// A key shape: a prefix that starts a word, then at least `min_tail` of [A-Za-z0-9_-]. The one
+// table of them: the scrubber redacts each, and the guards refuse each in a commit or PR text.
+struct KeyShape {
+    std::string_view kind;   // what a refusal names: "Stripe secret key"
+    std::string_view prefix; // where a longer prefix also matches, the longer names the kind
+    std::size_t min_tail;
+    bool mixed; // random keys of this kind always mix digits and letters
+};
+
+inline constexpr std::array kKeyShapes{
+    // The digit+letter rule spares prose like "sk-learn-is-a-python-library-name".
+    KeyShape{.kind = "Anthropic API key", .prefix = "sk-ant-", .min_tail = 20, .mixed = true},
+    KeyShape{.kind = "OpenRouter API key", .prefix = "sk-or-", .min_tail = 20, .mixed = true},
+    KeyShape{.kind = "OpenAI-style API key", .prefix = "sk-", .min_tail = 16, .mixed = true},
+    KeyShape{.kind = "live API key", .prefix = "mar_live_", .min_tail = 8, .mixed = true},
+    // GitHub: personal, OAuth, user, server, refresh tokens are 36 random alphanumerics.
+    KeyShape{.kind = "GitHub token", .prefix = "ghp_", .min_tail = 36, .mixed = false},
+    KeyShape{.kind = "GitHub token", .prefix = "gho_", .min_tail = 36, .mixed = false},
+    KeyShape{.kind = "GitHub token", .prefix = "ghu_", .min_tail = 36, .mixed = false},
+    KeyShape{.kind = "GitHub token", .prefix = "ghs_", .min_tail = 36, .mixed = false},
+    KeyShape{.kind = "GitHub token", .prefix = "ghr_", .min_tail = 36, .mixed = false},
+    KeyShape{.kind = "GitHub token", .prefix = "github_pat_", .min_tail = 22, .mixed = false},
+    KeyShape{.kind = "GitLab token", .prefix = "glpat-", .min_tail = 20, .mixed = false},
+    KeyShape{.kind = "npm token", .prefix = "npm_", .min_tail = 36, .mixed = true},
+    KeyShape{.kind = "Stripe secret key", .prefix = "sk_live_", .min_tail = 24, .mixed = true},
+    KeyShape{.kind = "Stripe secret key", .prefix = "rk_live_", .min_tail = 24, .mixed = true},
+    KeyShape{.kind = "Google API key", .prefix = "AIza", .min_tail = 35, .mixed = true},
+    KeyShape{.kind = "AWS access key id", .prefix = "AKIA", .min_tail = 16, .mixed = true},
+    KeyShape{.kind = "Slack token", .prefix = "xoxb-", .min_tail = 10, .mixed = true},
+    KeyShape{.kind = "Slack token", .prefix = "xoxa-", .min_tail = 10, .mixed = true},
+    KeyShape{.kind = "Slack token", .prefix = "xoxp-", .min_tail = 10, .mixed = true},
+    KeyShape{.kind = "Slack token", .prefix = "xoxr-", .min_tail = 10, .mixed = true},
+    KeyShape{.kind = "Slack token", .prefix = "xoxs-", .min_tail = 10, .mixed = true},
+};
+
 // Replaces secrets with «redacted»: every configured key value of kMinSecretLength or more
-// (exact, anywhere) and common key shapes (`sk-…`, `sk-ant-…`, `mar_live_…`,
-// `ghp_…`/`gho_…`/`ghu_…`/`ghs_…`/`ghr_…`, `github_pat_…`, PEM private key blocks). One
+// (exact, anywhere), the key shapes of kKeyShapes and PEM private key blocks. One
 // Aho–Corasick pass over the text for all of them: O(text) whatever the number of keys (16 § Key
 // scrubber). Logs, lol.db writes, display and
 // `--json` all pass through it. Immutable after construction, so one instance is shared by threads.
@@ -51,6 +86,9 @@ public:
     // The length of the longest suffix of `text` that a configured literal starts with: bytes a
     // stream must not emit before dropping what follows unseen.
     [[nodiscard]] std::size_t literal_prefix(std::string_view text) const;
+
+    // Does `text` hold a configured key value, whole? (A shape is no configured key.)
+    [[nodiscard]] bool holds_literal(std::string_view text) const;
 
     // Bytes a stream must hold back so a literal or a shape prefix split across chunks is caught.
     [[nodiscard]] std::size_t longest_pattern() const { return longest_; }

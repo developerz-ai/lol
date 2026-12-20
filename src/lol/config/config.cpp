@@ -489,20 +489,8 @@ std::string serialize(const Config& config) {
     return out;
 }
 
-} // namespace
-
-std::expected<Config, Error> parse(std::string_view text, std::string_view source) {
-    // toml++ reports errors by exception; config parsing is a startup boundary, so the exception is
-    // caught right here and never crosses into lol.
-    try {
-        const toml::table root = toml::parse(text, source);
-        return parse_root(source, root);
-    } catch (const toml::parse_error& err) {
-        return std::unexpected(invalid(source, err.source(), err.description()));
-    }
-}
-
-std::expected<Config, Error> load(const fs::path& file) {
+// The bytes of a config file, at most kMaxConfigBytes.
+std::expected<std::string, Error> load_text(const fs::path& file) {
     const auto cannot_read = [&](std::string why) {
         return std::unexpected(
             Error{.code = Code::io,
@@ -511,9 +499,6 @@ std::expected<Config, Error> load(const fs::path& file) {
     };
     std::error_code ec;
     const auto status = fs::status(file, ec);
-    if (status.type() == fs::file_type::not_found) {
-        return Config{}; // no file at all is a valid setup
-    }
     if (ec) {
         return cannot_read(ec.message());
     }
@@ -542,15 +527,53 @@ std::expected<Config, Error> load(const fs::path& file) {
         }
         text.append(buffer.data(), static_cast<std::size_t>(n));
     }
-    return parse(text, file.string());
+    return text;
+}
+
+} // namespace
+
+std::expected<Config, Error> parse(std::string_view text, std::string_view source) {
+    // toml++ reports errors by exception; config parsing is a startup boundary, so the exception is
+    // caught right here and never crosses into lol.
+    try {
+        const toml::table root = toml::parse(text, source);
+        return parse_root(source, root);
+    } catch (const toml::parse_error& err) {
+        return std::unexpected(invalid(source, err.source(), err.description()));
+    }
+}
+
+std::expected<Config, Error> load(const fs::path& file) {
+    std::error_code ec;
+    if (fs::status(file, ec).type() == fs::file_type::not_found) {
+        return Config{}; // no file at all is a valid setup
+    }
+    auto text = load_text(file);
+    if (!text) {
+        return std::unexpected(std::move(text.error()));
+    }
+    return parse(*text, file.string());
 }
 
 std::expected<void, Error> save(const fs::path& file, const Config& config) {
-    const auto dir = file.has_parent_path() ? file.parent_path() : fs::path{"."};
-    if (const auto ec = create_private_dir(dir)) {
+    // A config.toml that links into a dotfiles repo stays a link: the file it names is written.
+    std::error_code ec; // a missing file is no link: written as is
+    fs::path target = file;
+    if (fs::is_symlink(file, ec)) {
+        target = fs::weakly_canonical(file, ec);
+        if (ec) {
+            return std::unexpected(
+                Error{.code = Code::io,
+                      .message =
+                          std::format("cannot follow the link {}: {}", file.string(), ec.message()),
+                      .fix = {}});
+        }
+    }
+    const auto dir = target.has_parent_path() ? target.parent_path() : fs::path{"."};
+    if (const auto made = create_private_dir(dir)) {
         return std::unexpected(
             Error{.code = Code::io,
-                  .message = std::format("cannot create {}: {}", dir.string(), ec.message()),
+                  .message = std::format("cannot create {}: {}", dir.string(), made.message()),
                   .fix = {}});
     }
     // What is written must load back as exactly this config (a provider named like a profile, or
@@ -562,7 +585,7 @@ std::expected<void, Error> save(const fs::path& file, const Config& config) {
                                                 "which load refuses",
                                      .fix = {}});
     }
-    auto reloaded = parse(text, file.string());
+    auto reloaded = parse(text, target.string());
     if (!reloaded) {
         return std::unexpected(Error{
             .code = Code::invalid, .message = "not saved: " + reloaded.error().message, .fix = {}});
@@ -581,7 +604,25 @@ std::expected<void, Error> save(const fs::path& file, const Config& config) {
     if (auto written = temp->write_all(text); !written) {
         return written;
     }
-    return temp->commit(file);
+    // The file is rewritten from what lol read: comments and layout go. The old one stays beside
+    // it as <name>.bak (0600: it may hold a key) until the next save.
+    if (fs::is_regular_file(target, ec)) {
+        auto backup = TempFile::create(dir);
+        if (!backup) {
+            return std::unexpected(std::move(backup.error()));
+        }
+        auto old = load_text(target);
+        if (!old) {
+            return std::unexpected(std::move(old.error()));
+        }
+        if (auto copied = backup->write_all(*old); !copied) {
+            return copied;
+        }
+        if (auto kept = backup->commit(fs::path{target.string() + ".bak"}); !kept) {
+            return kept;
+        }
+    }
+    return temp->commit(target);
 }
 
 std::expected<fs::path, Error> lol_home(const EnvLookup& env) {
