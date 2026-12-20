@@ -4,22 +4,22 @@ status: in_progress
 created_by: "claude (opus 5.5), with fable and opus hunters"
 worked_by: "claude (opus 5.5), coordinator + 12 seats"
 owner: developerz-ai
-percent: 0
+percent: 90
 current_focus: "one PR for the whole plan (owner, 2026-12-20): 01+02+03 seats in parallel, then 04"
 slices:
-  - { file: 01-hotfix.md, status: not_started, percent: 0 }
-  - { file: 02-core.md, status: not_started, percent: 0 }
-  - { file: 03-devex-ci.md, status: not_started, percent: 0 }
-  - { file: 04-prompts-docs-release.md, status: not_started, percent: 0 }
+  - { file: 01-hotfix.md, status: in_review, percent: 95 }
+  - { file: 02-core.md, status: in_review, percent: 95 }
+  - { file: 03-devex-ci.md, status: in_review, percent: 95 }
+  - { file: 04-prompts-docs-release.md, status: in_review, percent: 95 }
 prs:
-  - { id: hotfix, slices: [01-hotfix.md], base: main, depends_on: [], gate: "heavy bin/check", number: null, state: planned }
-  - { id: core, slices: [02-core.md], base: main, depends_on: [hotfix], gate: "heavy bin/check", number: null, state: planned }
-  - { id: devex, slices: [03-devex-ci.md], base: main, depends_on: [hotfix], gate: "heavy bin/check", number: null, state: planned }
-  - { id: release, slices: [04-prompts-docs-release.md], base: main, depends_on: [core, devex], gate: "heavy bin/check", number: null, state: planned }
-evidence: []
+  - { id: all, slices: [01-hotfix.md, 02-core.md, 03-devex-ci.md, 04-prompts-docs-release.md], base: main, depends_on: [], gate: "heavy bin/check", number: 140, state: open }
+evidence:
+  - "bin/test: 2198 unit; ctest -L e2e|slow|fuzz: 351; all green (2026-12-21)"
+  - "bin/ci clang-19 (format + ASan/UBSan/LSan, every test): green"
+  - "11 replays and the long e2e red on v1.0.0, green on the branch"
 works: []
 tried_failed: []
 deviations:
   - "one PR for the whole plan instead of four (owner, 2026-12-20: \"do 1 big pr\"): 01 rows folded into the 02 seat owning their files, 03 seats beside them, 04 prompts and skills started early; v1.0.1 is not cut separately, v1.1.0 carries the hotfix"
-next_step: "01-hotfix.md: all four seats at once; first rows PR2 (seat tools) and NP1 with NP2 (seat provider), each from a failing test"
-last_updated: 2026-12-20
+next_step: "PR #140 to green and merged (bin/pr-wait 140, bin/pr-merge 140), then the release skill: v1.1.0"
+last_updated: 2026-12-21
