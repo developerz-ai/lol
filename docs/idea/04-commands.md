@@ -1,6 +1,6 @@
 # 04 — The five commands
 
-Prompts live in `prompts/commands/*.md`, embedded in the binary. A repo's own `.claude/commands/planx.md` or `feature.md` **wins** over the built-in (it carries that repo's real commands); lol appends its doctrine footer either way.
+Prompts live in `prompts/commands/*.md`, embedded in the binary. A repo's own `.claude/commands/planx.md` or `feature.md` **wins** over the built-in (it carries that repo's real commands); lol appends its doctrine footer either way. `/init` no longer writes them, because a repo copy shadows every later improvement of the built-in: the repo's gate goes in `CLAUDE.md`.
 
 ## A plain goal: no command needed
 Type the goal, no slash. lol sizes it and runs the whole thing in one go:
@@ -66,7 +66,6 @@ docs/idea/README.md  index
 docs/idea/NN-*.md    thesis, users+flows, architecture, data model, surfaces, risks, roadmap, inspirations…
 docs/decisions/      one record per one-way door (stack, naming, licence)
 docs/plans/          empty, .gitkeep
-.claude/commands/planx.md, feature.md   adapted to this repo's real gate
 .gitignore .editorconfig LICENSE(MIT unless told)   tmp/ ignored
 ```
 Then `git init`, first commit. (`gh repo create --private` only when the idea or the user asks for a repo.)
@@ -75,7 +74,6 @@ Then `git init`, first commit. (`gh repo create --private` only when the idea or
 Claude Code's `/init`, done properly: read the tree, build files, CI config, test layout, recent `git log`; then write or **update** (never clobber):
 - `CLAUDE.md`: stack + versions, exact commands (setup/dev/test/lint/gate), layout map, conventions observed in code, preventive rules (bugs an agent would write without the rule), status. Under ~200 lines; index, don't inline.
 - `AGENTS.md` symlink if absent.
-- `.claude/commands/planx.md`, `feature.md` with the repo's real gate command.
 - `docs/idea/` only when the repo has no design docs and the code shows a non-obvious design worth recording.
 - `tmp/` in `.gitignore`.
 Existing `.claude/` content is kept; lol merges, and reports what it added or changed.
@@ -97,12 +95,12 @@ Pick by number (`/resume 1`, `lol -r 1`), arrows + Enter, or `lol -c` for the ne
 ## `/model [ref]` — pick once, every role follows
 `/model` opens a fuzzy picker: profile → provider → model (or type a name: `/model opus`, `/model glm 5.4`). The choice is the persistent default (`lol.db`; `config.toml` holds only providers), and it applies between turns: `/model` while a run works says so and changes nothing.
 
-**`main` is what you picked, always.** The other roles run on it too, unless your words name a model for one. With `LOL_AUTO_STAFF=1` lol picks them from the same profile, by capability and price (auto staff, below); one model in the profile, no list, or no scores → every role runs on main.
+**`main` is what you picked, always.** The other roles run on it too, unless your words name a model for one. By default lol picks them from the same profile, by capability and price (auto staff, below): main is the boss, the plan role gets the strongest model, workers a cheap capable one; one model in the profile, no list, or no scores → every role runs on main.
 
 ### Auto staff: a smart plan, cheap code, a strong check
 For a bigger goal lol plans with the smartest model, codes with the cheapest one that is good enough, and has the work checked by a strong model of another family. Small tasks stay on main: no planner, no staff.
 
-**Off by default.** `LOL_AUTO_STAFF=1` turns it on. It goes on by default only when measured runs show it beats main alone. The one comparison so far (one task, 2026-12): auto staff passed it at $1.75 in 30 min; Claude Fable alone at $1.02 in 3 min; GLM alone at $0.76 in 16 min. Off, every role runs on main unless your words name a model (below), and nothing here applies.
+**On by default** (owner, 2026-12-20: "main = boss, plan = smart guys, feature = workers"); `LOL_AUTO_STAFF=0` keeps every role on main. Without Epoch's index, prices stand for strength. The one measured comparison so far (one task, 2026-12): auto staff passed it at $1.75 in 30 min; Claude Fable alone at $1.02 in 3 min; GLM alone at $0.76 in 16 min: the default is the owner's call, the A/B is still owed (§ Limits).
 
 **Capability** is the [Epoch Capabilities Index](https://epoch.ai/benchmarks) (Epoch AI, CC BY 4.0; [decision 012](../decisions/012-auto-staff-on-an-open-index.md)). It says how capable a model is in general, not how well it codes. Two models are equal when each score lies inside the other's interval. "Top" is the best score in the index.
 **Price** is $ per million tokens at the mix lol's runs have: 94 % cached reads, 4 % input, 2 % output, so a cheap input price with a dear cache does not look cheap. An unknown cache price counts as the input price.

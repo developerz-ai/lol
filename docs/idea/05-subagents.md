@@ -11,7 +11,7 @@
 - Main orchestrates: it is the one agent that talks to the user, and delegates only when it pays ([00](00-thesis.md) § Principles 1). A worker never asks the user (its `ask` is refused): it reports the gap to main (`Status: blocked`, the question under `Not done`), and main asks, stops or decides ([decision 017](../decisions/017-ask-at-the-start.md)).
 - `thinking: off | low | medium | high` sets the worker's reasoning for this spawn or follow-up: low for mechanical work (renames, moving code, running gates), raised for hard decisions (design, a hard bug, review); a cheap model needs one level more. Unset: the tier and role default ([02](02-providers-and-profiles.md) § Reasoning). A model that cannot reason ignores it, and the result says so once.
 - Returns only its final message. That message **is** the deliverable: file:line findings, what it changed, what it ran, what it couldn't do.
-- `background: true` → returns an id; the coordinator is woken when it finishes. Many in parallel.
+- `background: true` → returns an id; the coordinator is woken when it finishes. Many in parallel. **Several tasks in one reply go to the background by default**: main must stay reachable for the user and for each report as it lands; reports arrive one by one, not when the last one ends. Re-aim a running worker by mail (`task {id}`) rather than a second one.
 - `files_owned` is enforced: a write outside the set fails with "<path> is owned by <agent>, report the collision instead: send {…}", checked where the bytes land, whatever name the tool was called by. Overlap between claims is decided glob against glob, in memory; a glob of more than 256 `{a,b}` alternatives is refused (split it). The one hard guard inside a hive.
 - Re-task a live agent with a follow-up (`task {id, prompt}`) instead of spawning a second one on the same paths; it keeps its context.
 
@@ -19,6 +19,7 @@
 No fixed team. The coordinator spawns what the task needs, when it needs it: zero agents for a one-file fix, three explorers then four workers for a sweep, one reviewer at the end. Each agent is named by role + what it holds (`explore:auth` from `topic`, else from the prompt; `worker:src/net`; `review`), shown in the agent panel with its model and tokens, and gone when its report is in. Width sized to the machine (cores, heavy slots; § Width); `--width N` caps it.
 
 ## Mailbox: messages between agents (and you)
+A member leaves the post office when its agent stops: mail sent later is refused; mail it never read is appended to its report.
 Every participant (you, main, each subagent) has a mailbox. One tool: `send {to: "main" | "<agent name>" | "all", text}`. Main's `task {id, prompt}` to an agent that still runs is delivered the same way instead of being refused.
 - Delivery at the receiver's **next tool boundary**, as a reminder on its next tool result ([15 § 3](15-contracts.md) reminders channel): never interrupts a running command, never rewrites history, keeps the prompt cache.
 - Typical traffic: a worker tells `main` "need `src/api/types.hpp` changed: add field X" (a collision, main reassigns); main tells `all` "contract changed: `Foo::bar` now returns `expected`"; an explorer pings a worker "the bug is in `retry.cpp:88`, not where the brief says".
@@ -27,7 +28,7 @@ Every participant (you, main, each subagent) has a mailbox. One tool: `send {to:
 - Every message is in the session log and shown as one line (`✉ worker:src/net → main: need types.hpp change`).
 
 ## Roles → models
-Every role runs on main, or with `LOL_AUTO_STAFF=1` on the model lol picks for it ([04](04-commands.md) § Auto staff); your words change it per command ("using glm 5.4"). Tools per role: `explore` read-only, `plan` read-only but for `docs/plans/**`, `worker` edit tools, `judge`/`review` read-only, on another model family than the one that did the work when one is served.
+Every role runs on the model lol picks for it ([04](04-commands.md) § Auto staff; `LOL_AUTO_STAFF=0`: on main); your words change it per command ("using glm 5.4"). Tools per role: `explore` read-only (it may own one report file), `plan` read-only but for `docs/plans/**`, `worker` edit tools only inside `files_owned` or its worktree (none: read-only), `advisor` no tools and no repo context (main's brief in, advice out, on the planner's model; rare: a hard question or a second opinion; a follow-up continues it, a new one starts clean), `judge`/`review` read-only, on another model family than the one that did the work when one is served.
 
 **`plan`** is for a bigger goal: the smartest model reads the repo and writes the plan, with slices a weaker model can carry out (exact files, steps, checks, traps). It is a subagent, not a switch of main's model: main keeps its prompt cache and its context stays free of the exploring, and it gets the plan as files plus a short report. Several models named for workers ("using kimi and glm") → round-robin across parallel workers.
 

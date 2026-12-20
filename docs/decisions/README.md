@@ -21,3 +21,6 @@ One record per one-way door. Format: context · decision · consequences · date
 | [015](015-worktree-workers.md) | Worktree workers, one PR each, spawned only by main: `task {worktree}`, a param, not a new tool or role |
 | [016](016-provider-failover-words.md) | Failover: a model ref takes fallbacks in words (`, then`) or a `[fallback]` config table; every switch is told |
 | [017](017-ask-at-the-start.md) | `ask` before main's first change, as many rounds as needed; with no user at the keyboard it ends the run with exit 4; workers never ask; `task {thinking}` |
+| [018](018-look-on-web.md) | `look` is a param of `web`, with the machine's browser: the outline first, then the picture |
+| [019](019-until-on-bash.md) | `until` on `bash`: a command that says it is ready wakes the agent |
+| [020](020-session-retention.md) | Sessions kept: every one used in the last 7 days, then the latest 4 per repo |

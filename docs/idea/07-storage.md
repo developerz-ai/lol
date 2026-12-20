@@ -20,7 +20,8 @@ lol never creates `.lol/` inside a repo. It reads `.opencode/`, `.codex/`, `.cur
 ## `lol.db` schema (sketch)
 ```sql
 sessions   (id, parent_id, cwd, repo_root, branch, scope, title, models_json, model, created_at, updated_at, status, run_json,
-            message_count, tokens_in, tokens_out, tokens_cached, tokens_subs, cost_usd)   -- counter caches
+            message_count, tokens_in, tokens_out, tokens_cached, tokens_subs, cost_usd,   -- counter caches
+            secret)   -- 128 random bits, the key of the session id sent to providers (15 § 2)
 messages   (id, session_id, seq, role, content_json, model, tokens_in, tokens_out, tokens_cached,
             complete, created_at)
 messages_archive(id, session_id, seq, role, content_json, model, tokens_in, tokens_out, tokens_cached,
@@ -36,23 +37,24 @@ procs      (id, owner_pid, owner_start, host, pgid, pid, pid_start, cmd, started
 `scope` is the retention key (repo root, else cwd). `cost_usd` is NULL while no price is known (shown blank, never `$0`); on a session it includes its subagents, and `tokens_subs` is their tokens.
 - `run_json` = the unfinished run (goal, done-when, gaps, its command's model, how far its plan got, paused or not, what was uncommitted before it) and the todo list ([04](04-commands.md) § `/resume`).
 - Messages are saved after every completed tool exchange and at the end of every run, so a crash loses the step in flight and nothing before it. `lol -c` resumes from the DB. Planned, not built: storing a reply while it streams (`complete` = 0 until it ends).
+- Text is stored as valid UTF-8 (bad bytes → U+FFFD); a row that does not parse is repaired on resume and said, never a refusal of the whole session. `-c` runs in the session's stored cwd when it still exists inside the same repo; else one reminder names the old and the new directory.
 - Large tool outputs are stored truncated (head + tail + path to the full log in `tmp/lol/`). The DB stays small.
-- Migrations: `PRAGMA user_version`, forward-only, run on open; a database from a newer lol is refused with a pointer to `lol update`. `tests/store_upgrade_test.cpp` opens databases written by v0.1.0 and v0.1.3 with every build ([decision 014](../decisions/014-v1-stability.md)). One that would rewrite a table does not belong there: the user is waiting (so `messages.snapshot_tree` stays, unused). The `catalog` table is unused too: the model lists are in `kv`.
+- Migrations: `PRAGMA user_version`, forward-only, run on open; a database from a newer lol is refused with a pointer to `lol update`. `tests/store_upgrade_test.cpp` opens databases written by v0.1.0, v0.1.3 and v1.0.0 with every build ([decision 014](../decisions/014-v1-stability.md)). Migrations only add (a table, or a column with a default), so an older lol still running beside a newer one keeps working. One that would rewrite a table does not belong there: the user is waiting (so `messages.snapshot_tree` stays, unused). The `catalog` table is unused too: the model lists are in `kv`.
 
 ## One process per session
-Resuming takes a lock: an `flock` on `~/.lol/locks/<session>.lock`, the file holding pid + process start time for the message. Two `lol -r 1` on one session → the second says `session 1 is live in pid 4821 (window: …)` and opens nothing. The kernel drops the lock when its holder dies, so a `kill -9` never leaves a stale lock and PID reuse cannot fake a live one (an `O_EXCL` file would need a racy stale-takeover).
+Resuming takes a lock: an `flock` on `~/.lol/locks/<session>.lock`, the file holding pid + process start time for the message. Two `lol -r 1` on one session → the second says `session 1 is live in pid 4821 (window: …)` and opens nothing. The kernel drops the lock when its holder dies, so a `kill -9` never leaves a stale lock and PID reuse cannot fake a live one (an `O_EXCL` file would need a racy stale-takeover). Taking the lock waits up to 50 ms, so another lol's probe never makes a free session look live.
 
-## Retention: latest 4
-- **Sessions: the latest 4 per repo** (per cwd outside a repo). When a lol starts a new session, the rest goes with its messages. Kept: the newest session, whatever it is, then the newest unfinished runs, then the newest finished ones. **An unfinished judged run used in the last 14 days is never pruned** and does not count against the 4: it is days of work a resume picks up. Past 14 days unused, it is one of the 4 like any other. `/resume` and `lol -r` show those 4; `lol -c` takes the newest.
+## Retention: a week, then the latest 4
+- **Sessions: every one used in the last 7 days, then the latest 4 per repo** (per cwd outside a repo; [decision 020](../decisions/020-session-retention.md)): a busy day must not push out yesterday's work. When a lol starts a new session, what is older than a week and past the 4 goes with its messages. Kept: the newest session, whatever it is, then the newest unfinished runs, then the newest finished ones. **An unfinished judged run used in the last 14 days is never pruned** and does not count against the 4: it is days of work a resume picks up. Past 14 days unused, it is one of the 4 like any other. `/resume` and `lol -r` show every session retention keeps, newest first (the picker scrolls); `lol -c` takes the newest one no other window holds.
 - **Only a session that was used counts**: one with a message or with a run. A lol that was opened and closed without one deletes its session as it exits; after a kill, the next new session in that repo does, unless a running lol holds its lock. So opening lol never costs a conversation.
 - `usage` rows are rolled up into `usage_daily(day, profile, provider, model, tokens…, cost)` before a session is deleted, so `/usage` totals survive pruning.
 
 ## Auto maintenance (no command, no config)
-Runs once a day: on the first lol start after the `kv.maintenance_at` stamp is > 24 h old, then every 24 h while the process lives, on a thread of its own at `SCHED_BATCH`, nice 19 and the lowest I/O priority; never delays the prompt.
+Runs once a day: on the first lol start after the `kv.maintenance_at` stamp is > 24 h old, then every 24 h while the process lives, on a thread of its own at `SCHED_BATCH`, nice 19 and the lowest I/O priority; never delays the prompt. Each job stamps `kv.maintenance_at.<job>`: a run cut short (a quick `lol -p`) goes on next time with the jobs not done in 24 h. A stamp in the future counts as stale; an unreadable directory in scratch is skipped.
 | Job | Does |
 |---|---|
-| sessions | enforce the latest-4 rule across every repo seen; drop sessions whose repo dir no longer exists |
-| db | `PRAGMA wal_checkpoint(TRUNCATE)`, `PRAGMA optimize`; `VACUUM` when free pages > 25 % |
+| sessions | enforce the week-then-latest-4 rule across every repo seen; drop sessions unused for 7 days whose repo dir no longer exists while its parent does (a missing mount keeps them) |
+| db | `PRAGMA wal_checkpoint(TRUNCATE)`, `PRAGMA optimize`; `VACUUM` when free pages > 25 % of a lol.db over 64 MiB and no other lol holds a session, its temp on disk, a checkpoint after; `journal_size_limit` 64 MiB |
 | logs | no job: the logger itself keeps five files of 5 MB (`lol.log`, `lol.1.log` … `lol.4.log`) in `~/.lol/logs/`, and nothing else there is ever touched |
 | scratch | delete files in each known `tmp/lol/` and the cache dir older than 7 days (clones, full tool logs); never anything outside `tmp/lol/`, nor a `kept/` directory in it: files of yours, moved there instead of deleted ([09](09-hygiene.md)) |
 | worktrees | prune with a quarantine: a worktree under `.claude/worktrees/` whose branch is merged (or whose PR the forge says merged), with no live session lock, no process inside and every ignored file proven regenerable ([06](06-worktrees-and-queues.md) § Worktrees: a `.ninja_log` entry, a CMake/Ninja file at a build tree's root, lol's scratch `tmp/lol/` outside `kept/`, the main checkout's own `.env` copy) moves to `.claude/worktrees/.trash/`, and is removed with its branch after 7 days: renamed out of reach first, kept when any process of this user holds an fd, a mapping or its working dir under it, or cannot be looked into; then checked again. Nothing is copied. A dirty, unmerged or unpushed one, or one holding any ignored file without that evidence (the report names it), is reported and left |

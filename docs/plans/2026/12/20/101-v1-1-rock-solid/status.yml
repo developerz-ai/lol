@@ -1,11 +1,11 @@
 plan: 101-v1-1-rock-solid
 title: "lol v1.1: rock solid, and great at shipping products"
-status: not_started
+status: in_progress
 created_by: "claude (opus 5.5), with fable and opus hunters"
-worked_by: ""
+worked_by: "claude (opus 5.5), coordinator + 12 seats"
 owner: developerz-ai
 percent: 0
-current_focus: ""
+current_focus: "one PR for the whole plan (owner, 2026-12-20): 01+02+03 seats in parallel, then 04"
 slices:
   - { file: 01-hotfix.md, status: not_started, percent: 0 }
   - { file: 02-core.md, status: not_started, percent: 0 }
@@ -19,6 +19,7 @@ prs:
 evidence: []
 works: []
 tried_failed: []
-deviations: []
+deviations:
+  - "one PR for the whole plan instead of four (owner, 2026-12-20: \"do 1 big pr\"): 01 rows folded into the 02 seat owning their files, 03 seats beside them, 04 prompts and skills started early; v1.0.1 is not cut separately, v1.1.0 carries the hotfix"
 next_step: "01-hotfix.md: all four seats at once; first rows PR2 (seat tools) and NP1 with NP2 (seat provider), each from a failing test"
 last_updated: 2026-12-20

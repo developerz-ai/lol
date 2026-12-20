@@ -8,6 +8,7 @@
 | [`prompts/commands/planx.md`](../../prompts/commands/planx.md) | `/planx`: plan dir + status.yml with its `prs:` (one line per PR: slices, base, depends_on, gate, size, split) |
 | [`prompts/commands/init.md`](../../prompts/commands/init.md) | `/init`: new project vs existing project |
 | [`prompts/subagent.md`](../../prompts/subagent.md) | every subagent's system prompt, rendered with its own facts and model at its spawn; the task text is its first message |
+| [`prompts/advisor.md`](../../prompts/advisor.md) | the `advisor` role: no tools, text in, text out; rare hard questions and second opinions, often 2–3 model families on one brief |
 | [`prompts/plan.md`](../../prompts/plan.md) | in front of a planner's task (the `plan` role): the plan a weaker model codes from |
 | [`prompts/judge.md`](../../prompts/judge.md) | the "is it done" check after each turn in `/feature` / `-p` |
 | [`prompts/compact.md`](../../prompts/compact.md) | compaction summary (status.yml fields + inferred scope, assumptions, slice status) |
@@ -19,7 +20,7 @@ Where it comes from: the owner's doctrine (75 rules mined from ~9k real prompts,
 Prompt rules:
 - Provider-neutral: never "you are <vendor model>". The model id goes in the Environment block (some models reason less when they don't know what they are).
 - Per-model add-ons, small: `prompts/models/<family>.md` appended when the family needs it (e.g. apply_patch for GPT-family, tool-call discipline for weaker open models). Strong models get less prompt, not more. None ships yet: no family has needed one.
-- `prompts/system.md` stays at most 16,000 bytes (`tests/embed_test.cpp`).
+- `prompts/system.md` stays at most 16,000 bytes (`tests/embed_test.cpp`). It ends with `# Environment`, the volatile part (date, scratch dir, git counts, staff), which lol sends as a second system block after the cache mark on the stable one.
 - A tool's guidance lives in its tool description, and only loaded tools are described.
 - Each rule carries its reason in a few words; no pressure framing, no emojis.
 - Signal, not noise ([00](00-thesis.md) Principle 2), in every prompt that writes for a reader (the user, main, the next turn): lead with the result or decision, every line carries intent, no preamble, redundant restating of the ask in replies, narration, filler, hedging, praise or apology, "not verified" when it wasn't, exact paths and numbers. Complete over short: no required item is dropped to be brief. The prompts are written the same way: a cut that changes a rule's meaning is not made. compact.md keeps the original goal verbatim plus its one-line restatement on purpose: the summary replaces the history, so it is the next turn's only copy. `tests/embed_test.cpp` holds the anchors.
@@ -96,18 +97,19 @@ Everything that configures *behaviour* rather than *knowledge*: permissions and 
 ## Built-in skills (`skills/`, embedded)
 | Skill | Trigger |
 |---|---|
-| [root-cause](../../skills/root-cause/SKILL.md) | any bug, failing run, flaky test |
-| [verify](../../skills/verify/SKILL.md) | before any "done" |
+| [root-cause](../../skills/root-cause/SKILL.md) | a failure whose cause the first read does not show, one that came back, a flaky test |
+| [verify](../../skills/verify/SKILL.md) | "verify", "prove it"; before done on a change that crosses modules or that a person runs |
 | [pr-land](../../skills/pr-land/SKILL.md) | merge it, red CI, review threads (short replies, batched resolve), the stack ledger landed bottom-up, every PR of a big task |
-| [deep-dive](../../skills/deep-dive/SKILL.md) | bug sweep, audit |
-| [hive](../../skills/hive/SKILL.md) | a big or vague ask, "use up to N subagents", path-separable work |
-| [hygiene](../../skills/hygiene/SKILL.md) | clean up; end of every run |
+| [deep-dive](../../skills/deep-dive/SKILL.md) | bug sweep, audit: hunt, disprove, gaps; one findings file per hunter |
+| [hive](../../skills/hive/SKILL.md) | work of hours that splits into path-disjoint parts, a plan dir to execute, "use up to N subagents" |
+| [hygiene](../../skills/hygiene/SKILL.md) | clean up; leftover worktrees, branches, processes |
 | [status-report](../../skills/status-report/SKILL.md) | "how many PRs left", "all done?" |
 | [ops-safe](../../skills/ops-safe/SKILL.md) | migrations, backfills, prod data, infra |
 | [distill](../../skills/distill/SKILL.md) | research prior art, "steal ideas", new-project setup |
 | [review](../../skills/review/SKILL.md) | review a diff/PR |
+| [look](../../skills/look/SKILL.md) | after building a page, screen or CLI output a person will see; "make it nice" |
 
-A repo skill with the same name overrides the built-in.
+A repo skill with the same name overrides the built-in. The skills index also lists the built-in commands (`planx`, `feature`, `init`) no skill shadows, so `skill planx` loads that workflow; subagent briefs carry the same index.
 
 ## Limits
 Frontmatter fields beyond `name`, `description`, `argument-hint`, `model`, `tools`, `globs`, `alwaysApply`, `applyTo` are ignored. `allowed-tools` is ignored (yolo: every tool is allowed). New ecosystems are one row in `src/lol/agent/imports` (a table, not code paths) plus a fixture test. A running lol reads its environment once: a provider from env vars (`ANTHROPIC_API_KEY`, …) or a `$VAR` key changes only with a new lol. An edit that keeps a file's size, inode and mtime and lands in the same clock tick as the last look is missed until the next edit (ctime catches every other rewrite).

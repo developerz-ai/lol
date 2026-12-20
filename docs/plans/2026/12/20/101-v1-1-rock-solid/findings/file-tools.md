@@ -23,4 +23,4 @@
 | TS13 P2 | `read.cpp` | A negative offset silently reads page 1 → count from the end (+71 B of schema) | `offset: -20` |
 | TS1b P0 | `read.cpp` | A picture over 8,000 px a side goes out and is refused → read width and height from the header; say how to cut it; fill `Image` for seat loop | 1280×9000 PNG |
 | TS12 P2 | `read.cpp` | Scanned PDF, BMP, notebook: empty or raw → the next command to run; a notebook as its cells | each |
-| FT30-33 P3 | `walk.cpp:491,1018`, `glob.cpp`, `read.cpp` | BOM in `.gitignore`; the user's global ignore; `info/exclude` in linked worktrees; symlinked `CLAUDE.md` unseen by `glob`; a line cut at 2,000 without saying so | one each |
+| FT30-33 P3 | `walk.cpp:491,1018`, `glob.cpp`, `read.cpp` | BOM in `.gitignore`; the user's global ignore; `info/exclude` in linked worktrees; symlinked `CLAUDE.md` unseen by `glob`; ~~a line cut at 2,000 without saying so~~ struck: `read` already says `… [line cut at N of M chars]` (read.cpp `append_line`) | one each |
