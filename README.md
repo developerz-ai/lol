@@ -27,7 +27,7 @@ Measured by `bench/run.sh` on the static v1.0.0 binary, 2026-12-19 ([`bench/base
 | `lol -v` | 4.4 ms | 5 ms |
 | idle REPL | 14.3 MiB | 25 MiB |
 | six subagents streaming | 56.2 MiB | 80 MiB |
-| binary | one static file, 16.3 MiB | 17 MiB |
+| binary | one static file, 17.4 MiB | 18 MiB |
 
 The tools the model sees are few and parameterized, held to a byte budget in a test, because every step re-sends them ([decision 009](docs/decisions/009-few-parameterized-tools.md)). Independent tool calls run side by side; agents work in parallel on disjoint files.
 

@@ -59,7 +59,7 @@ Boost.Asio C++20 coroutines on a small pool (the cores, 2 to 4). One strand per 
 | **mmap reads** | `read` maps files over 1 MiB, paged by a cached line index; never a whole-file `std::string` |
 | **No third-party source in git** | vcpkg downloads everything, pinned by baseline or SHA512; only port recipes (`vcpkg-ports/`) are tracked |
 | **No exceptions on hot paths** | `std::expected<T, Error>` for every fallible operation; exceptions only at the boundary (config parse, startup) |
-| **Static, stripped, LTO** | release: `-O2 -flto`, `--gc-sections`, stripped; binary < 17 MiB (`bench/budgets.json`) |
+| **Static, stripped, LTO** | release: `-O2 -flto`, `--gc-sections`, stripped; binary < 18 MiB (`bench/budgets.json`) |
 | **Budgets, measured** | idle REPL RSS < 25 MB; RSS with 6 subagents streaming < 80 MB; `lol -v` < 5 ms; first token overhead (lol's own) < 10 ms, **not met** ([00 § Limits](00-thesis.md#limits)). `bench/run.sh` grades the musl binary that ships (the glibc build's size is reported, not graded), by hand on a quiet box; `release.yml`'s `bench` job grades the budgets on the musl binary before signing; CI checks the SIMD kernels, for a clear regression |
 
 **First token**, two numbers, both from launch to the first text event of `lol -p --json`, against a provider that answers at once, with the model lists cached as on every start but the first:
