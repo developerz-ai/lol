@@ -124,6 +124,95 @@ TEST_CASE("toolbox: every reading tool runs in parallel, every acting one alone"
     CHECK_FALSE(app::only_reads(call));
 }
 
+TEST_CASE("toolbox: a read-only command without redirects runs beside other reads", "[app]") {
+    // two `git status` one after the other, each a model step's wait: they only look
+    const auto bash = [](std::string_view command) {
+        provider::ToolCall call;
+        call.name = "bash";
+        call.args = {{"command", command}};
+        return app::only_reads(call);
+    };
+    for (const auto* reads : {"git status",
+                              "git status --short",
+                              "git log --oneline -5",
+                              "git diff HEAD~1 -- src",
+                              "git show HEAD:README.md",
+                              "ls -la src",
+                              "pwd",
+                              "wc -l src/main.cpp",
+                              "rg -n foo src",
+                              "cat README.md"}) {
+        INFO(reads);
+        CHECK(bash(reads));
+    }
+    for (const auto* acts : {"git status > out.txt",
+                             "git commit -m x",
+                             "git log; rm -rf x",
+                             "cd src && ls",
+                             "cat a | sh",
+                             "ls $(rm x)",
+                             "git diff --output=x",
+                             "find . -delete",
+                             "git branch -D main",
+                             "git stash",
+                             "rg --pre sh x",
+                             "ls\nrm x",
+                             "sed -i s/a/b/ f",
+                             "git status &",
+                             "echo `rm x`",
+                             ""}) {
+        INFO(acts);
+        CHECK_FALSE(bash(acts));
+    }
+}
+
+TEST_CASE("toolbox: a call by another spelling is the tool it names, for parallel runs and "
+          "the model switch",
+          "[app]") {
+    // A failing `Read` is a read that failed, not a malformed call: three in a row switch nothing
+    test::ToolHarness h;
+    tools::Registry registry;
+    REQUIRE(registry.add(tools::read_tool()));
+    tools::LocalExecutor executor{registry};
+    app::RegistryToolbox box{registry, executor, h.services, {{}, h.dir.path(), "s"}};
+    provider::ToolCall call;
+    call.id = "c";
+    call.name = "Read";
+    call.args = {{"path", (h.dir.path() / "missing.txt").string()}};
+    CHECK(box.parallel_safe(call));
+    agent::CallContext ctx;
+    ctx.agent = "main";
+    ctx.cwd = h.cwd;
+    for (int i = 0; i < 3; ++i) {
+        const auto out = test::run(h.io, box.call(call, ctx));
+        CHECK(out.result.is_error);
+        CHECK_FALSE(out.malformed);
+    }
+    call.name = "launch_rocket"; // still malformed: no tool by that name
+    CHECK(test::run(h.io, box.call(call, ctx)).malformed);
+}
+
+TEST_CASE("toolbox: network reads are bounded by the network, not by the cores", "[app]") {
+    // nine `web` calls of one reply go out together; reads of the disk keep the per-core cap
+    test::ToolHarness h;
+    tools::Registry registry;
+    REQUIRE(tools::register_builtins(registry, {.forge = true, .tier = tools::Tier::main}));
+    tools::LocalExecutor executor{registry};
+    app::RegistryToolbox box{registry, executor, h.services, {{}, h.dir.path(), "s"}};
+    const auto bound = [&box](std::string name) {
+        provider::ToolCall call;
+        call.name = std::move(name);
+        return box.own_bound(call);
+    };
+    CHECK(bound("web"));
+    CHECK(bound("WebFetch"));
+    CHECK(bound("pr"));
+    CHECK(bound("mcp"));
+    CHECK_FALSE(bound("read"));
+    CHECK_FALSE(bound("grep"));
+    CHECK_FALSE(bound("bash"));
+}
+
 TEST_CASE("toolbox: a tool with nothing to work on is not offered, but still answers", "[app]") {
     test::ToolHarness h;
     tools::mcp::Manager none{h.io.get_executor(), {}, nullptr, nullptr};

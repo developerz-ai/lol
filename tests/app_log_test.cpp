@@ -369,3 +369,45 @@ TEST_CASE("log: lines of many threads stay whole across a rotation", "[app][conc
         return line.contains(" info thread ") && line.ends_with(" end");
     }));
 }
+
+TEST_CASE("log: lines before open() are kept, scrubbed, and written first", "[app]") {
+    const lol::test::TempDir dir;
+    const Closer closer;
+    applog::warn("reap: group 42 survived SIGKILL, key early-secret");
+    applog::info("second early line");
+    REQUIRE(applog::open(dir / "logs", Scrubber{std::vector<std::string>{"early-secret"}}));
+    applog::info("after open");
+    const auto lines = lines_of(dir / "logs" / "lol.log");
+    REQUIRE(lines.size() == 3);
+    CHECK(lines[0].ends_with("warn reap: group 42 survived SIGKILL, key «redacted»"));
+    CHECK(lines[1].ends_with("info second early line"));
+    CHECK(lines[2].ends_with("info after open"));
+}
+
+TEST_CASE("log: before open() only the last 64 lines are kept, and the cut is said", "[app]") {
+    const lol::test::TempDir dir;
+    const Closer closer;
+    for (int i = 0; i < 70; ++i) {
+        applog::info("early {}", i);
+    }
+    REQUIRE(applog::open(dir / "logs", no_secrets()));
+    const auto lines = lines_of(dir / "logs" / "lol.log");
+    REQUIRE(lines.size() == 65);
+    CHECK(lines[0].ends_with("warn 6 earlier lines dropped before the log opened"));
+    CHECK(lines[1].ends_with("info early 6"));
+    CHECK(lines[64].ends_with("info early 69"));
+}
+
+TEST_CASE("log: lines held before an open that never comes are never written", "[app]") {
+    const lol::test::TempDir dir;
+    {
+        const Closer closer;
+        applog::warn("setup failed before the log");
+    }
+    REQUIRE(applog::open(dir / "logs", no_secrets()));
+    const Closer closer;
+    applog::info("next session");
+    const auto lines = lines_of(dir / "logs" / "lol.log");
+    REQUIRE(lines.size() == 1);
+    CHECK(lines[0].ends_with("info next session"));
+}

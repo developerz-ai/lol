@@ -54,7 +54,8 @@ TEST_CASE("responses encoder golden request", "[provider][responses]") {
             .name = "read", .description = "Read a file", .schema = {{"type", "object"}}}},
         .max_tokens = 4000,
         .reasoning = Reasoning::medium,
-        .cache_key = "session-1"};
+        .agent = "main",
+        .session_secret = "s3cret"};
     const auto r = encode_openai_responses(openai_endpoint(), req);
     CHECK(r.url == "https://api.openai.com/v1/responses");
     CHECK(lol::net::find_header(r.headers, "authorization") == "Bearer test-key");
@@ -72,7 +73,7 @@ TEST_CASE("responses encoder golden request", "[provider][responses]") {
       "tools": [{"type": "function", "name": "read", "description": "Read a file",
                  "parameters": {"type": "object"}, "strict": false}],
       "reasoning": {"effort": "medium", "summary": "auto"},
-      "prompt_cache_key": "session-1"
+      "prompt_cache_key": "5d87f453769cd530caf0f856cae3c5ce:main"
     })");
     const auto body = boost::json::parse(r.body);
     INFO(boost::json::serialize(body));

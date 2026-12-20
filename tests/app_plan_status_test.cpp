@@ -231,3 +231,24 @@ TEST_CASE("plan status: block PR rows, deeper indentation, `}, ]` and closed PRs
                          done)
               .contains("status: complete"));
 }
+
+TEST_CASE("plan status: a proof is written once, whatever its lines, escapes or list form",
+          "[app][plan_status]") {
+    // Failure first: a multi-line proof was appended again every round.
+    PlanStatusFacts facts{.evidence = {"make test\n  && make lint → exit 0"}};
+    const auto once = with_mechanics("evidence: []\nworks: []\n", facts);
+    CHECK(once == "evidence:\n  - \"make test   && make lint → exit 0\"\nworks: []\n");
+    CHECK(with_mechanics(once, facts) == once);
+
+    // Escapes in what is there are read: the same proof is not added again.
+    facts.evidence = {"grep \"x\" a\\b → exit 0"};
+    const std::string escaped = "evidence:\n  - \"grep \\\"x\\\" a\\\\b → exit 0\"\n";
+    CHECK(with_mechanics(escaped, facts) == escaped);
+
+    // An inline list becomes a block list the new proof can join: valid YAML, nothing lost.
+    facts.evidence = {"b → exit 0", "a → exit 0"};
+    CHECK(with_mechanics("evidence: [\"a → exit 0\", 'it''s → exit 0']  # proofs\nworks: []\n",
+                         facts) ==
+          "evidence:  # proofs\n  - \"a → exit 0\"\n  - \"it's → exit 0\"\n  - \"b → exit 0\"\n"
+          "works: []\n");
+}

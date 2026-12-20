@@ -72,8 +72,10 @@ struct Rig {
     std::expected<provider::Message, provider::Error> ask(std::string ref, std::string agent) {
         provider::Request r;
         r.model = std::move(ref);
-        // As the loop sends it: the cache key is per session, the agent says who asks.
-        r.cache_key = "session-7:" + agent;
+        r.messages = {provider::Message{.role = provider::Role::user,
+                                        .parts = {provider::Text{"hi"}}}}; // a vendor wants one
+        // As the loop sends it: the secret is per session, the agent says who asks.
+        r.session_secret = "session-7";
         r.agent = std::move(agent);
         provider::NullSink sink;
         return run_co(

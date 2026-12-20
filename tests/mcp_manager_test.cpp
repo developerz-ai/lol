@@ -20,6 +20,7 @@
 #include <sstream>
 #include <thread>
 #include <utility>
+#include <vector>
 
 using namespace lol::tools;
 using namespace lol::tools::mcp;
@@ -284,13 +285,24 @@ TEST_CASE("mcp manager: a reload never makes a new server wait for old servers t
     for (const auto& l : lol::test::run(h.io, m.list({}))) {
         REQUIRE(l.state == "ready"); // running, so the reload has two slow servers to close
     }
+    std::vector<pid_t> old;
+    for (const auto* id : {"a", "b"}) {
+        std::istringstream ids(text_of(lol::test::run(h.io, m.call(id, "whoami", {}))));
+        pid_t pid = 0;
+        ids >> pid;
+        REQUIRE(pid > 0);
+        old.push_back(pid);
+    }
 
     put(h.dir, ".mcp.json", mcp_json(stdio_entry("c")));
-    const auto t0 = std::chrono::steady_clock::now();
     REQUIRE(m.reload_if_changed(watch, env));
-    // c dials on its first use, which must not queue behind a's and b's exit windows (3 s+).
+    // c dials on its first use, which must not queue behind a's and b's exit windows (1.5 s
+    // each, they ignore EOF): by order, not a stopwatch, c answers while both still run.
     CHECK(lol::test::run(h.io, m.call("c", "echo", json::object{{"text", "hi"}})));
-    CHECK(std::chrono::steady_clock::now() - t0 < 1400ms);
+    for (const auto pid : old) {
+        INFO(pid);
+        CHECK_FALSE(lol::tools::group_members(pid).empty());
+    }
     lol::test::run(h.io, m.shutdown());
 }
 
@@ -520,7 +532,7 @@ TEST_CASE("mcp manager: a read-only call is not sent once the tool loses its rea
     lol::test::run(h.io, m.shutdown());
 }
 
-TEST_CASE("mcp manager: a dead server reconnects lazily on the next call",
+TEST_CASE("mcp manager: a server that died while idle is dialled again by the next call",
           "[tools][mcp][concurrency]") {
     if (lol::test::python3().empty()) {
         SKIP("python3 not installed");
@@ -534,13 +546,14 @@ TEST_CASE("mcp manager: a dead server reconnects lazily on the next call",
     ids >> pid;
     REQUIRE(pid > 0);
     ::kill(pid, SIGKILL);
-
-    // The call that finds it dead reports it (never retried), the server goes down...
-    CHECK_FALSE(lol::test::run(h.io, m.call("fake", "echo", {})));
-    CHECK(has_line(m.status(), "fake: down"));
-    // ...and after the backoff the next call reconnects and works.
-    std::this_thread::sleep_for(100ms);
-    CHECK(lol::test::run(h.io, m.call("fake", "echo", json::object{{"text", "again"}})));
+    // It died while idle (the reader sees its end): nothing of the next call was sent yet, so the
+    // call dials a new server and goes through, instead of failing once.
+    (void)lol::test::run_until(h.io, [] { return false; }, 300ms);
+    std::istringstream again(text_of(lol::test::run(h.io, m.call("fake", "whoami", {}))));
+    pid_t second = 0;
+    again >> second;
+    CHECK(second > 0);
+    CHECK(second != pid);
     CHECK(has_line(m.status(), "fake: 8 tools"));
     lol::test::run(h.io, m.shutdown());
 }

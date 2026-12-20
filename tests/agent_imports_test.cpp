@@ -182,6 +182,50 @@ TEST_CASE("imports: aider CONVENTIONS.md and read: files", "[agent][imports]") {
     CHECK(sources(set, r.dir.path()) == std::vector<std::string>{"CONVENTIONS.md", "STYLE.md"});
 }
 
+TEST_CASE("imports: a ~/.claude.json of megabytes still gives its MCP servers",
+          "[agent][imports]") {
+    Repo r;
+    // Claude Code keeps every project's history in it: past 1 MiB is common.
+    std::string history(std::size_t{3} * 1024 * 1024, 'x');
+    r.home.write(".claude.json",
+                 R"({"projects": {"/p": {"notes": ")" + history +
+                     R"("}}, "mcpServers": {"mem": {"command": "mem"}}})");
+    r.home.write(".cursor/mcp.json",
+                 R"({"mcpServers": {"big": {"command": ")" + history + R"("}}})");
+    const auto cfg = imports::discover_mcp(r.roots());
+    // Failure first: over 1 MiB it was "too large", and its servers were gone.
+    CHECK(std::ranges::find(cfg.servers, "mem", &imports::McpServer::name) != cfg.servers.end());
+    // Any other config that size is still no config, and says so with its name.
+    REQUIRE(cfg.problems.size() == 1);
+    CHECK(cfg.problems[0].path.ends_with(".cursor/mcp.json"));
+    CHECK(cfg.problems[0].why.starts_with("too large: "));
+}
+
+TEST_CASE("imports: a glob of instruction files never reaches into another worktree",
+          "[agent][imports]") {
+    Repo r;
+    r.dir.write("opencode.json", R"({"instructions": ["**/STYLE.md"]})");
+    r.dir.write("docs/STYLE.md", "Ours.");
+    // Failure first: lol -w's checkout of another branch had its STYLE.md loaded too.
+    r.dir.write(".claude/worktrees/other/docs/STYLE.md", "Another branch's.");
+    const auto set = imports::InstructionSet::discover(r.roots());
+    CHECK(set.render().find("Ours.") != std::string::npos);
+    CHECK(set.render().find("Another branch's.") == std::string::npos);
+}
+
+TEST_CASE("imports: the skills index names the built-in commands a skill does not shadow",
+          "[agent][imports]") {
+    // Failure first: `skill {name: "planx"}` loads, but no index said so.
+    const auto empty = imports::render_skill_index({});
+    CHECK(empty.contains("- planx: "));
+    CHECK(empty.contains("- feature: "));
+    const std::vector<imports::SkillDef> own{
+        {.name = "planx", .description = "our own planx", .path = "x", .builtin = false}};
+    const auto shadowed = imports::render_skill_index(own);
+    CHECK(shadowed.starts_with("- planx: our own planx\n"));
+    CHECK(shadowed.find("- planx: ", 1) == std::string::npos);
+}
+
 TEST_CASE("imports: cursor rules, always / globs / description", "[agent][imports]") {
     Repo r;
     r.dir.write(".cursorrules", "legacy");
@@ -202,6 +246,29 @@ TEST_CASE("imports: cursor rules, always / globs / description", "[agent][import
     REQUIRE(hit.size() == 1);
     CHECK(hit[0].find("TS rule.") != std::string::npos);
     CHECK(set.on_touch(r.dir.path() / "src/other.ts").empty()); // once per session
+}
+
+TEST_CASE("imports: a rule glob past 256 brace alternatives is dropped and said, never matched",
+          "[agent][imports]") {
+    Repo r;
+    std::string groups;
+    for (int i = 0; i < 40; ++i) {
+        groups += "{a,b}";
+    }
+    // Failure first: each touched file tried 2^40 spellings.
+    r.dir.write(".cursor/rules/x.mdc", "---\nglobs: " + groups + ", src/**/*.go\n---\nGo rule.");
+    r.dir.write(".github/instructions/y.instructions.md",
+                "---\napplyTo: \"" + groups + "\"\n---\nNowhere.");
+    auto set = imports::InstructionSet::discover(r.roots());
+    REQUIRE(set.scoped().size() == 1);
+    CHECK(listed(set, "x.mdc"));
+    CHECK(listed(set, "y.instructions.md"));
+    CHECK(set.render().find("more than 256 {a,b} alternatives") != std::string::npos);
+    CHECK(set.on_touch(r.dir.path() / "src/a/b.cpp").empty());
+    const auto hit = set.on_touch(r.dir.path() / "src/main.go");
+    REQUIRE(hit.size() == 1);
+    CHECK(hit[0].find("Go rule.") != std::string::npos);
+    CHECK(set.render().find("Nowhere.") == std::string::npos);
 }
 
 TEST_CASE("imports: copilot instructions and applyTo", "[agent][imports]") {

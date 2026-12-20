@@ -1,0 +1,43 @@
+{
+  "why": "GX3: glob over a file named bad\\xff\\xfe.txt sent the raw name; the next request was refused",
+  "ask": "list the files",
+  "main": [
+    [
+      {
+        "call": "bash",
+        "id": "t1",
+        "input": {
+          "command": "touch \"$(printf 'bad\\377\\376.txt')\""
+        }
+      }
+    ],
+    [
+      {
+        "call": "glob",
+        "id": "t2",
+        "input": {
+          "pattern": "*"
+        }
+      }
+    ],
+    [
+      {
+        "say": "Changed: nothing.\nVerified: read the output.\nDeferred: nothing.\nNext: nothing."
+      }
+    ]
+  ],
+  "expect": {
+    "exit": 0,
+    "calls": {
+      "t1": {
+        "ok": true
+      },
+      "t2": {
+        "ok": true,
+        "contains": "calc.sh"
+      }
+    },
+    "bytes_sent": 92820
+  },
+  "fixture": "calc"
+}

@@ -6,6 +6,8 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <format>
+
 using namespace lol::update;
 using test::FakeHttp;
 using test::FakeRelease;
@@ -251,4 +253,18 @@ TEST_CASE("update --pre considers pre-releases", "[update]") {
     REQUIRE(r.has_value());
     CHECK(std::get<Updated>(*r).to == "0.2.0-rc.1");
     CHECK(test::read_file(f.exe) == rc.binary);
+}
+
+TEST_CASE("update is not blocked by a stage file that carries its own pid", "[update]") {
+    Fixture f;
+    const auto release = newer();
+    release.publish(f.http, f.signer);
+    // An earlier lol with this pid (a container, where lol is often the same low pid) was killed
+    // mid-update: the name is ours now, and nobody else can be writing it.
+    test::write_file(f.dir / std::format(".lol.update.{}", ::getpid()), "junk", 0600);
+    const auto r = self_update(f.options(), f.http);
+    INFO((r ? std::string{} : r.error().message));
+    REQUIRE(r.has_value());
+    CHECK(test::read_file(f.exe) == release.binary);
+    CHECK(test::listing(f.dir) == std::vector<std::string>{"lol"});
 }

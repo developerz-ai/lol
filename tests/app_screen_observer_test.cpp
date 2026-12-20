@@ -5,6 +5,8 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
+#include <chrono>
+#include <format>
 #include <string>
 #include <string_view>
 
@@ -84,4 +86,37 @@ TEST_CASE("app screen: a long deletion wraps before it is cut", "[app]") {
     s.ends("main");
     CHECK(s.shows("last"));
     CHECK(s.shows("…"));
+}
+
+TEST_CASE("app screen: a 300 KB open code block streams in linear time, its tail in preview",
+          "[app]") {
+    Scrollback s;
+    std::string block = "```cpp\n";
+    for (int i = 0; block.size() < 300'000; ++i) {
+        block += std::format("int line_{} = {};\n", i, i);
+    }
+    block += "int LAST_LINE = 0;";
+    const auto t0 = std::chrono::steady_clock::now();
+    for (std::size_t at = 0; at < block.size(); at += 24) {
+        s.out.on_text("main", std::string_view{block}.substr(at, 24));
+    }
+    // Each delta used to hand the whole open block to the preview: about a minute at -O2.
+    CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds{10});
+    REQUIRE(s.screen.paint_now());
+    CHECK(std::ranges::any_of(s.sink.vt().screen(),
+                              [](const auto& row) { return row.contains("LAST_LINE"); }));
+}
+
+TEST_CASE("app screen: replies wrap at the width the window has now", "[app]") {
+    Scrollback s;
+    REQUIRE(s.screen.resize({.rows = 24, .cols = 30}));
+    std::string paragraph;
+    for (int i = 0; i < 12; ++i) {
+        paragraph += std::format("w{:05} ", i); // 7 columns: a cut at 30 falls inside a word
+    }
+    s.out.on_text("main", paragraph + "\n\n");
+    s.out.end_run();
+    for (int i = 0; i < 12; ++i) {
+        CHECK(s.shows(std::format("w{:05}", i))); // wrapped between words, none cut
+    }
 }

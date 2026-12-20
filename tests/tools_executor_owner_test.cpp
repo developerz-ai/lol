@@ -103,7 +103,12 @@ TEST_CASE("executor: one result's cap follows the window", "[tools][executor]") 
     LocalExecutor exec(r);
     auto small = h.ctx();
     const auto cut = lol::test::run(h.io, exec.call("big", json::object{}, small)).content;
-    CHECK(cut.starts_with("[left out: 1 lines, saved to "));
+    // A head and a tail stay in sight; the middle is saved and named.
+    CHECK(cut.starts_with("xxxx"));
+    CHECK(cut.ends_with("xxxx"));
+    CHECK(cut.contains("[left out: "));
+    CHECK(cut.contains(" from line 1 of 1; saved to "));
+    CHECK(cut.size() < 11UZ * 1024);
     // The note names the exact next call: the model copies it, nothing to work out.
     CHECK(cut.contains("; next: read {\"path\": \""));
     CHECK(cut.contains("\", \"offset\": 1}, or grep {\"pattern\": \"…\", \"path\": \""));

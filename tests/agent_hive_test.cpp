@@ -19,6 +19,7 @@
 #include <fstream>
 #include <future>
 #include <map>
+#include <set>
 #include <stdexcept>
 #include <thread>
 
@@ -30,7 +31,7 @@ using namespace std::chrono_literals;
 
 constexpr std::string_view kSystem =
     "ROLE={{role}} WHY={{why}}\nFILES={{files_owned}}\nROSTER={{roster}}\nWT={{worktree}}\n"
-    "ENV={{environment}}\nPROJECT={{project_instructions}}";
+    "ENV={{environment}}\nPROJECT={{project_instructions}}\nSKILLS={{skills_index}}";
 
 class Resolver final : public ModelResolver {
 public:
@@ -53,7 +54,23 @@ public:
         opened.push_back(name);
         auto path = root_ / ".claude/worktrees" / name;
         fs::create_directories(path);
-        co_return Lease{.path = path, .hold = std::make_shared<std::string>(name)};
+        auto hold = std::make_shared<std::string>(name);
+        holds[name] = hold;
+        co_return Lease{.path = path, .hold = std::move(hold), .note = note};
+    }
+
+    // Gone unless it holds work (`keep`), or its hold is still taken.
+    asio::awaitable<std::expected<void, std::string>> discard(fs::path tree) override {
+        std::scoped_lock lock(mu_);
+        const auto name = tree.filename().string();
+        if (!holds[name].expired()) {
+            co_return std::unexpected("a live agent holds it");
+        }
+        if (keep.contains(name)) {
+            co_return std::unexpected("it has commits of its own");
+        }
+        discarded.push_back(name);
+        co_return std::expected<void, std::string>{};
     }
 
     asio::awaitable<std::expected<std::string, std::string>>
@@ -82,6 +99,10 @@ public:
     std::mutex mu_;
     std::vector<std::string> opened;
     std::vector<std::string> restacked;
+    std::vector<std::string> discarded;
+    std::set<std::string> keep;
+    std::map<std::string, std::weak_ptr<void>> holds;
+    std::string note; // what each open says (submodules left empty)
     std::chrono::milliseconds open_delay{0};
     bool restack_throws = false;
     std::shared_ptr<std::promise<void>> restack_gate;
@@ -95,9 +116,11 @@ private:
 class TreeShell final : public Shell {
 public:
     std::map<fs::path, std::string> heads;
+    std::atomic<int> asked{0};
 
     asio::awaitable<std::expected<ShellResult, std::string>> run(std::string command,
                                                                  fs::path cwd) override {
+        ++asked;
         if (command.starts_with("git rev-parse --show-toplevel")) {
             co_return ShellResult{0, cwd.string() + "\n"};
         }
@@ -131,6 +154,8 @@ struct Rig {
     std::size_t width = 4;
     std::size_t max_worktrees = 4;
     std::string session;
+    std::string id;
+    std::vector<imports::SkillDef> skills;
     asio::any_io_executor blocking{}; // none: spills and reloads run inline
     std::atomic<int> arrived{0};      // members in `hold`
     std::atomic<bool> release{false}; // lets every `hold` go
@@ -177,8 +202,11 @@ struct Rig {
         setup.width = width;
         setup.max_worktrees = max_worktrees;
         setup.session = session;
+        setup.id = id;
+        setup.skills = skills;
         setup.brief_template = std::string(kSystem);
         setup.plan_brief = "PLAN WELL";
+        setup.advisor_brief = "ADVISE: ideas, a recommendation, trade-offs";
         return Hive::create(ex,
                             HiveDeps{.model = provider,
                                      .tools = tools,
@@ -485,9 +513,10 @@ TEST_CASE("hive: a change in another agent's claim is theirs only when their edi
         2);
     INFO(out);
     CHECK(rig.ownership.last_writer(rig.dir.path() / "lib/a.cpp") == "worker:lib");
-    // Its command did lib/b.cpp: reported as its own.
+    // Its command did lib/b.cpp: reported as its own, and said whose set it is in.
     CHECK(out.contains("files changed outside worker:src's set while it ran, not by another "
-                       "agent's edit: lib/b.cpp, lib/c.cpp, out/f00.txt"));
+                       "agent's edit: lib/b.cpp (in worker:lib's set), lib/c.cpp (in worker:lib's "
+                       "set), out/f00.txt"));
     CHECK_FALSE(out.contains("lib/a.cpp")); // worker:lib's edit, as it left it: left out
     CHECK(out.contains(" and 12 more"));    // 32 paths: 20 named
 }
@@ -543,6 +572,76 @@ TEST_CASE("hive: a claimed pass with no run of its own behind it is not accepted
     CHECK_FALSE(out.contains("`ctest -R net`"));
     CHECK_FALSE(out.contains("`make -C net`"));
     CHECK_FALSE(out.contains("`make lint`"));
+}
+
+TEST_CASE("hive: a worktree its worker left unused goes at the end of the run; one with work stays",
+          "[agent][hive]") {
+    Rig rig;
+    rig.worktrees.keep.insert("worked");
+    rig.worktrees.note = "its submodules could not be checked out (offline)";
+    rig.provider.respond([](const auto&) { return FakeProvider::Reply(say("Status: done")); });
+    const auto out = with_hive(rig, [](std::shared_ptr<Hive> hive) -> asio::awaitable<std::string> {
+        auto first = co_await task(hive, {{"prompt", "x"}, {"worktree", "idle"}});
+        (void)co_await task(hive, {{"prompt", "y"}, {"worktree", "worked"}}, "t2");
+        co_return first.result.content;
+    });
+    CHECK(rig.worktrees.discarded == std::vector<std::string>{"idle"});
+    CHECK(out.contains("lol: worktree idle: its submodules could not be checked out (offline)"));
+}
+
+TEST_CASE("hive: an advisor gets main's brief and nothing else: no tools, no repo, a follow-up "
+          "keeps its context",
+          "[agent][hive]") {
+    Rig rig;
+    rig.skills = {imports::SkillDef{
+        .name = "verify", .description = "prove a change", .path = {}, .builtin = true}};
+    rig.provider.respond([](const auto& req) {
+        return FakeProvider::Reply(say(std::format("idea {}", req.messages.size())));
+    });
+    const auto out = with_hive(rig, [](std::shared_ptr<Hive> hive) -> asio::awaitable<std::string> {
+        auto first = co_await task(hive,
+                                   {{"role", "advisor"},
+                                    {"topic", "queue"},
+                                    {"prompt", "lock-free queue or a mutex? 2 M ops/s"}});
+        auto again = co_await task(
+            hive, {{"id", "advisor:queue"}, {"prompt", "and if the producers are 64?"}}, "t2");
+        co_return first.result.content + "\n--\n" + again.result.content;
+    });
+    INFO(out);
+    const auto reqs = rig.provider.requests();
+    REQUIRE(reqs.size() == 2);
+    for (const auto& r : reqs) {
+        CHECK(r.tools.empty()); // failure first: it had every read tool and `send`
+        CHECK(r.system == "ADVISE: ideas, a recommendation, trade-offs");
+        CHECK(r.model == "main-m"); // the planner's model
+    }
+    CHECK(first_text(reqs[0]) == "lock-free queue or a mutex? 2 M ops/s");
+    // The follow-up is the next turn of the same conversation.
+    REQUIRE(reqs[1].messages.size() == 3);
+    CHECK(first_text(reqs[1]) == "lock-free queue or a mutex? 2 M ops/s");
+    CHECK(out.contains("idea 1"));
+    CHECK(out.contains("idea 3"));
+    // It can touch nothing, so nothing is audited: git was never asked.
+    CHECK(rig.shell.asked == 0);
+}
+
+TEST_CASE("hive: a member's brief lists the skills it can load, as main's does", "[agent][hive]") {
+    Rig rig;
+    rig.skills = {imports::SkillDef{
+        .name = "verify", .description = "prove a change", .path = {}, .builtin = true}};
+    rig.provider.respond([](const auto&) { return FakeProvider::Reply(say("Status: done")); });
+    (void)with_hive(rig, [](std::shared_ptr<Hive> hive) -> asio::awaitable<int> {
+        (void)co_await task(hive, {{"prompt", "fix it"}, {"files_owned", {"a/**"}}});
+        hive->use(std::vector<imports::SkillDef>{});
+        (void)co_await task(hive, {{"prompt", "fix more"}, {"files_owned", {"b/**"}}});
+        co_return 0;
+    });
+    const auto reqs = rig.provider.requests();
+    REQUIRE(reqs.size() == 2);
+    CHECK(reqs[0].system.contains("SKILLS=- verify: prove a change"));
+    // A reload that dropped it: the next spawn's index has the built-in commands only.
+    CHECK_FALSE(reqs[1].system.contains("verify"));
+    CHECK(reqs[1].system.contains("- planx: "));
 }
 
 TEST_CASE("hive: read-only agents are named by their topic; a planner never opens a PR",
@@ -614,7 +713,9 @@ TEST_CASE("hive: RSS stays flat over 200 finished members; an evicted one comes 
         std::size_t after_warmup = 0;
         std::size_t after_all = 0;
         std::size_t resident = 0;
+        std::size_t known = 0;
         std::string follow_up;
+        std::string forgotten;
     };
 
     const auto out = run_async([&](auto ex) {
@@ -648,15 +749,28 @@ TEST_CASE("hive: RSS stays flat over 200 finished members; an evicted one comes 
             }
             o.after_all = rss_bytes();
             o.resident = hive->resident();
+            o.known = hive->known();
             // Named first: GCC 14 cannot type a braced argument inside a parenthesised co_await.
-            const boost::json::object again{{"id", "explore:t3"}, {"prompt", "and again"}};
+            const boost::json::object again{{"id", "explore:t150"}, {"prompt", "and again"}};
             auto reply = co_await task(hive, again, "f");
             o.follow_up = std::move(reply.result.content);
+            const boost::json::object old{{"id", "explore:t3"}, {"prompt", "and again"}};
+            o.forgotten = (co_await task(hive, old, "g")).result.content;
             co_await hive->shutdown();
             co_return o;
         }(ex, rig, model, quiet);
     });
     CHECK(out.resident == kWarmMembers);
+    // Failure first: all 200 were kept by name, each with its saved history.
+    CHECK(out.known == kIdleMembers + kWarmMembers);
+    CHECK(out.forgotten.starts_with("no agent explore:t3; known: "));
+    std::size_t spilled = 0;
+    for (const auto& e : fs::recursive_directory_iterator(rig.dir.path() / "tmp/lol/agents")) {
+        if (e.is_regular_file()) {
+            ++spilled;
+        }
+    }
+    CHECK(spilled <= kIdleMembers);
     INFO("RSS after 20: " << out.after_warmup << ", after 200: " << out.after_all);
     // Kept in memory, 180 more 64 KiB histories would be > 11 MiB. (A sanitizer's quarantine
     // holds freed memory on purpose: there only the resident count proves it.)
@@ -665,8 +779,9 @@ TEST_CASE("hive: RSS stays flat over 200 finished members; an evicted one comes 
     }
     // Its history came back from disk: the brief, its 64 KiB answer, and the follow-up.
     CHECK(out.follow_up.ends_with("back with 3 messages"));
-    // Its saved history went with the reload.
-    for (const auto& e : fs::directory_iterator(rig.dir.path() / "tmp/lol/agents")) {
+    // Its saved history went with the reload; a forgotten one's with it.
+    for (const auto& e : fs::recursive_directory_iterator(rig.dir.path() / "tmp/lol/agents")) {
+        CHECK_FALSE(e.path().filename().string().starts_with("explore_t150-"));
         CHECK_FALSE(e.path().filename().string().starts_with("explore_t3-"));
     }
 }
@@ -1034,11 +1149,13 @@ asio::awaitable<std::vector<fs::perms>> spill_modes(std::shared_ptr<Hive> hive, 
 TEST_CASE("hive: an evicted member's history is saved private to its owner, per session",
           "[agent][hive]") {
     Rig rig;
-    rig.session = "s-1";
+    rig.id = "s-1";
+    rig.session = "secret-key-material"; // hashed into cache keys: never a path
     rig.provider.respond([](const auto&) { return FakeProvider::Reply(say("Status: done")); });
     const auto dir = rig.dir.path() / "tmp/lol/agents/s-1";
     const auto modes = with_hive(
         rig, [dir](std::shared_ptr<Hive> hive) { return spill_modes(std::move(hive), dir); });
+    CHECK_FALSE(fs::exists(rig.dir.path() / "tmp/lol/agents/secret-key-material"));
     REQUIRE(modes.size() >= 2); // the directory, then at least one spill
     CHECK(modes.front() == fs::perms::owner_all);
     for (std::size_t i = 1; i < modes.size(); ++i) {

@@ -1,11 +1,14 @@
 // When a run turns from its plan to the build: from the tools' results and git alone.
 #include "lol/app/plan_handover.hpp"
 
+#include "support/app_fakes.hpp"
+
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/use_future.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <array>
 #include <format>
 #include <optional>
 #include <string>
@@ -277,4 +280,55 @@ TEST_CASE("hand-over: a resumed run does not hand over again for PRs merged befo
     CHECK(brief.starts_with("PR #21 merged"));
     CHECK_FALSE(brief.contains("#12"));
     CHECK_FALSE(brief.contains("#20"));
+}
+
+namespace {
+
+// The hand-over's git question, asked of a real repo through sh.
+class RealShell final : public agent::Shell {
+public:
+    asio::awaitable<std::expected<agent::ShellResult, std::string>>
+    run(std::string command, std::filesystem::path cwd) override {
+        const std::array<std::string, 3> argv{"sh", "-c", command};
+        auto r = app::run_command(argv, cwd);
+        if (!r) {
+            co_return std::unexpected(r.error());
+        }
+        co_return agent::ShellResult{.exit_code = r->exit, .output = r->out};
+    }
+};
+
+} // namespace
+
+TEST_CASE("hand-over: the plan counts as pushed on the branch's own remote, not the first listed",
+          "[app][plan]") {
+    app::test::TempDir dir;
+    app::test::GitRunner git{dir.path()};
+    const auto root = app::test::make_repo(git, dir.path(), true); // main tracks origin
+    app::test::write_file(root / kPlan, "# plan\n");
+    git.git(root, {"add", "-A"});
+    git.git(root, {"commit", "-q", "-m", "plan"});
+    git.git(root, {"push", "-q", "origin", "main"});
+    // Failure first: a fork that sorts before origin was taken for the remote, unfetched.
+    git.git(dir.path(), {"init", "-q", "--bare", (dir.path() / "aaa.git").string()});
+    git.git(root, {"remote", "add", "aaa", (dir.path() / "aaa.git").string()});
+
+    RealShell sh;
+    app::RunFacts facts{root.string()};
+    app::PlanHandover plan{facts, sh, root, [] { return std::string{}; }, [](std::string) {}};
+    int calls = 0;
+    const auto tool = [&](std::string_view name, boost::json::object args, std::string result) {
+        provider::ToolCall call;
+        call.id = std::to_string(++calls);
+        call.name = std::string{name};
+        call.args = std::move(args);
+        facts.on_tool("main", call);
+        facts.on_tool_result("main", {call.id, std::move(result), false});
+    };
+    tool("write", {{"path", kPlan}}, std::string{"wrote 1 lines to "} + kPlan);
+    tool("bash", {{"command", "git push"}}, "exit=0 (3 ms)");
+    asio::io_context io;
+    auto answer = asio::co_spawn(io, plan.due(), asio::use_future);
+    io.run();
+    CHECK(answer.get().has_value());
 }

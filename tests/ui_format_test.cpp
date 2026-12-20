@@ -3,6 +3,9 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <set>
+#include <string>
+
 using namespace lol::ui;
 using namespace std::chrono_literals;
 
@@ -57,6 +60,23 @@ TEST_CASE("ui style: colour follows the TTY, NO_COLOR and TERM", "[ui]") {
     CHECK(color_enabled(true, nullptr, nullptr));
     CHECK(Style{}.paint(Tone::bold, "x") == "x");
     CHECK(Style{.color = true}.paint(Tone::bold, "x") == "\x1b[1mx\x1b[22m");
+}
+
+TEST_CASE("ui style: each agent keeps one colour, main none, NO_COLOR none", "[ui]") {
+    const Style color{.color = true};
+    CHECK(color.agent("main") == "main");
+    CHECK(Style{}.agent("worker:api") == "worker:api");
+    CHECK(color.agent("worker:api") == color.agent("worker:api"));
+    CHECK(color.agent("worker:api").starts_with("\x1b[3"));
+    CHECK_FALSE(color.agent("worker:api").starts_with("\x1b[31m")); // red is for failures
+    // Pinned, so a run tomorrow paints it the same: FNV-1a of the name.
+    CHECK(color.agent("worker:api") == Style{.color = true}.agent("worker:api"));
+    std::set<std::string> seen;
+    for (const auto* name :
+         {"worker:a", "worker:b", "worker:c", "explore:1", "explore:2", "plan"}) {
+        seen.insert(color.agent(name).substr(0, 5));
+    }
+    CHECK(seen.size() > 2); // names spread over the colours
 }
 
 TEST_CASE("ui format: a model ref shortens to its last part", "[ui]") {

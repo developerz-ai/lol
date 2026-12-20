@@ -220,3 +220,14 @@ TEST_CASE("ledger: agents on several threads write and read it at once",
         CHECK(e.reviews.size() == kThreads);
     }
 }
+
+TEST_CASE("ledger: a CI verdict is of the head it was read on; a new head has none yet",
+          "[agent][ledger]") {
+    PrLedger ledger;
+    ledger.upsert(PrEntry{.number = 7, .head_sha = "aaa1111", .ci = "green"});
+    ledger.upsert(PrEntry{.number = 7, .head_sha = "bbb2222"}); // a push after the green run
+    CHECK(ledger.entries().front().ci.empty());
+    ledger.upsert(PrEntry{.number = 7, .head_sha = "bbb2222", .ci = "pending"});
+    ledger.upsert(PrEntry{.number = 7, .state = "open"}); // no head said: the verdict stays
+    CHECK(ledger.entries().front().ci == "pending");
+}

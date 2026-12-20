@@ -309,3 +309,31 @@ TEST_CASE("config: [fallback] takes full refs only, each with a list", "[config]
           std::vector<std::string>{"openrouter/z-ai/glm-5.1", "zai/glm-5"});
     CHECK(parsed->fallbacks[1].ref == "openrouter/a/b");
 }
+
+TEST_CASE("config: save writes through a symlink and keeps the old file as .bak", "[config]") {
+    namespace fs = std::filesystem;
+    const lol::test::TempDir home;
+    // A dotfiles repo: ~/.lol/config.toml links to the tracked file.
+    const auto real = home.path() / "dotfiles" / "lol.toml";
+    fs::create_directories(real.parent_path());
+    const std::string existing = "# my comment\n[mar]\nurl = \"https://m.example.com\"\n";
+    std::ofstream{real} << existing;
+    const auto link = home.path() / ".lol" / "config.toml";
+    fs::create_directories(link.parent_path());
+    fs::create_symlink(real, link);
+
+    Config config;
+    config.providers = {{.name = "b", .profile = "", .url = "https://b.example.com", .key = "$B"}};
+    REQUIRE(lol::config::save(link, config).has_value());
+    CHECK(fs::is_symlink(link)); // still the link
+    CHECK(lol::config::load(real).value().providers == config.providers);
+    const auto bak = real.parent_path() / "lol.toml.bak";
+    REQUIRE(fs::exists(bak));
+    std::string kept(fs::file_size(bak), '\0');
+    std::ifstream{bak, std::ios::binary}.read(kept.data(),
+                                              static_cast<std::streamsize>(kept.size()));
+    CHECK(kept == existing);
+    struct stat st{};
+    REQUIRE(::stat(bak.c_str(), &st) == 0);
+    CHECK((st.st_mode & 0777) == 0600); // a key may be in it
+}

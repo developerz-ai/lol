@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <expected>
+#include <filesystem>
 #include <string>
 #include <string_view>
 
@@ -441,33 +442,108 @@ TEST_CASE("mcp manager: a reconfigured server is dialled at its new address; aft
     CHECK(http.requests.size() == sent);
 }
 
-TEST_CASE("mcp manager: an image over the result cap is omitted and said so", "[tools][mcp]") {
-    lol::test::ToolHarness h;
+namespace {
+
+// One call of `shot` on a fake HTTP server answering `content`, with the caps given.
+lol::tools::ToolResult shot_with(lol::test::ToolHarness& h,
+                                 json::array content,
+                                 std::size_t result_cap,
+                                 std::size_t image_cap) {
     FakeHttp http;
     http.replies.push_back(FakeHttp::json_result(init_result()));
     http.replies.push_back(FakeHttp::status(202));
     http.replies.push_back(FakeHttp::json_result(tools_page("shot")));
-    const std::string big(4096, 'A');
-    http.replies.push_back(FakeHttp::json_result(json::object{
-        {"content",
-         json::array{json::object{{"type", "text"}, {"text", "a picture"}},
-                     json::object{{"type", "image"}, {"data", big}, {"mimeType", "image/png"}}}}}));
+    http.replies.push_back(FakeHttp::json_result(json::object{{"content", std::move(content)}}));
     ManagerOptions o;
     o.connect_deadline = std::chrono::seconds(5);
     o.call_timeout = std::chrono::seconds(5);
-    o.result_cap = 1024;
+    o.result_cap = result_cap;
+    o.image_cap = image_cap;
     Manager m(h.io.get_executor(), o, nullptr, &http);
     m.start({http_config()});
     REQUIRE(lol::test::run_until(h.io, [&m] { return m.settled(); }));
-    const auto r = h.call(gateway_tool(m, lol::tools::Tier::main),
-                          calling({{"server", "remote"}, {"tool", "shot"}}));
-    CHECK_FALSE(r.image);
-    CHECK(r.content.find("a picture") != std::string::npos);
-    CHECK(r.content.find("[image omitted: image/png (4096 bytes base64)") != std::string::npos);
+    auto r = h.call(gateway_tool(m, lol::tools::Tier::main),
+                    calling({{"server", "remote"}, {"tool", "shot"}}));
     lol::test::run(h.io, m.shutdown());
+    return r;
 }
 
-TEST_CASE("mcp call: text, image and notices share one result budget", "[tools][mcp]") {
+json::object picture(std::string data, std::string_view mime = "image/png") {
+    return json::object{{"type", "image"}, {"data", std::move(data)}, {"mimeType", mime}};
+}
+
+// The saved file a "[image … saved to <path>; …]" note names.
+std::filesystem::path saved_picture(std::string_view content) {
+    const auto at = content.find("saved to ");
+    if (at == std::string_view::npos) {
+        return {};
+    }
+    const auto from = at + 9;
+    return std::string(content.substr(from, content.find(';', from) - from));
+}
+
+} // namespace
+
+TEST_CASE("mcp call: a screenshot has its own cap, apart from the text's", "[tools][mcp]") {
+    // A 213 KB screenshot under the default 50 KB text cap: the model sees it.
+    lol::test::ToolHarness h;
+    const auto r = shot_with(h,
+                             json::array{json::object{{"type", "text"}, {"text", "a picture"}},
+                                         picture(std::string(213UZ * 1024, 'A'))},
+                             50UZ * 1024,
+                             5UZ * 1024 * 1024);
+    CHECK(lol::test::must(r.image).base64.size() == 213UZ * 1024);
+    CHECK(r.content.find("a picture") != std::string::npos);
+}
+
+TEST_CASE("mcp call: a picture over its cap is saved and named, never lost", "[tools][mcp]") {
+    lol::test::ToolHarness h;
+    const auto r = shot_with(h, json::array{picture(std::string(4096, 'A'))}, 1024, 1000);
+    CHECK_FALSE(r.image);
+    INFO(r.content);
+    CHECK(
+        r.content.find("[image image/png (3072 bytes) over the 1000-byte picture cap, saved to ") !=
+        std::string::npos);
+    const auto file = saved_picture(r.content);
+    REQUIRE(std::filesystem::exists(file));
+    CHECK(std::filesystem::file_size(file) == 3072);
+    CHECK(file.extension() == ".png");
+}
+
+TEST_CASE("mcp call: every picture of a result reaches the model or a named file", "[tools][mcp]") {
+    lol::test::ToolHarness h;
+    const auto r = shot_with(
+        h,
+        json::array{picture(std::string(400, 'A')), picture(std::string(800, 'B'), "image/jpeg")},
+        1024,
+        5UZ * 1024 * 1024);
+    CHECK(lol::test::must(r.image).base64.size() == 400);
+    INFO(r.content);
+    CHECK(r.content.find("[image image/jpeg (600 bytes) is picture 2 of this result, saved to ") !=
+          std::string::npos);
+    const auto file = saved_picture(r.content);
+    REQUIRE(std::filesystem::exists(file));
+    CHECK(file.extension() == ".jpg");
+}
+
+TEST_CASE("mcp call: only picture types a model takes, with valid base64, go on", "[tools][mcp]") {
+    lol::test::ToolHarness h;
+    SECTION("svg") {
+        const auto r = shot_with(
+            h, json::array{picture("PHN2Zz48L3N2Zz4=", "image/svg+xml")}, 1024, 1024UZ * 1024);
+        CHECK_FALSE(r.image);
+        CHECK(r.content.find("[image omitted: image/svg+xml is not a type models take (png, jpeg, "
+                             "gif, webp)]") != std::string::npos);
+    }
+    SECTION("broken base64") {
+        const auto r = shot_with(h, json::array{picture("not base64!")}, 1024, 1024UZ * 1024);
+        CHECK_FALSE(r.image);
+        CHECK(r.content.find("[image omitted: image/png data is not valid base64]") !=
+              std::string::npos);
+    }
+}
+
+TEST_CASE("mcp call: text and notices share one result budget", "[tools][mcp]") {
     const auto run_with = [](json::array content) {
         lol::test::ToolHarness h;
         FakeHttp http;
@@ -488,30 +564,20 @@ TEST_CASE("mcp call: text, image and notices share one result budget", "[tools][
         lol::test::run(h.io, m.shutdown());
         return r;
     };
-    SECTION("700 bytes of text and 800 of image do not both fit") {
+    SECTION("700 bytes of text and 800 of image: the picture has its own cap") {
         const auto r = run_with(json::array{
             json::object{{"type", "text"}, {"text", std::string(700, 't')}},
             json::object{
                 {"type", "image"}, {"data", std::string(800, 'A')}, {"mimeType", "image/png"}}});
-        CHECK_FALSE(r.image);
-        CHECK(r.content.find("[image omitted: image/png (800 bytes base64)") != std::string::npos);
+        CHECK(r.image);
         CHECK(r.content.size() <= 1024);
     }
-    SECTION("text and image that fill the cap exactly leave no room for the label") {
+    SECTION("text over the cap goes under a handle, the picture still goes on") {
         const auto r = run_with(json::array{
-            json::object{{"type", "text"}, {"text", std::string(624, 't')}},
+            json::object{{"type", "text"}, {"text", std::string(1100, 't')}},
             json::object{
                 {"type", "image"}, {"data", std::string(400, 'A')}, {"mimeType", "image/png"}}});
-        CHECK_FALSE(r.image);
-        CHECK(r.content.size() <= 1024);
-    }
-    SECTION("text that fits, but not with the notice of a dropped image") {
-        const auto r = run_with(json::array{
-            json::object{{"type", "text"}, {"text", std::string(980, 't')}},
-            json::object{
-                {"type", "image"}, {"data", std::string(400, 'A')}, {"mimeType", "image/png"}}});
-        CHECK_FALSE(r.image);
-        CHECK(r.content.find("[image omitted: image/png") != std::string::npos);
+        CHECK(r.image);
         CHECK(r.content.find("result kept as r1") != std::string::npos); // all of it, by handle
         CHECK(r.content.size() <= 1024);
     }

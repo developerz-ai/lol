@@ -1,0 +1,31 @@
+{
+  "why": "GF4: git commit -m x 2>&1 was refused, and the advice was git commit -m 'fix: x' '2>'",
+  "ask": "commit an empty marker",
+  "main": [
+    [
+      {
+        "call": "bash",
+        "id": "t1",
+        "input": {
+          "command": "git commit -q --allow-empty -m 'chore: marker' 2>&1"
+        }
+      }
+    ],
+    [
+      {
+        "say": "Changed: nothing.\nVerified: read the output.\nDeferred: nothing.\nNext: nothing."
+      }
+    ]
+  ],
+  "expect": {
+    "exit": 0,
+    "calls": {
+      "t1": {
+        "ok": true,
+        "contains": "exit=0"
+      }
+    },
+    "bytes_sent": 64005
+  },
+  "fixture": "calc"
+}

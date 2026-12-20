@@ -4,11 +4,13 @@
 
 #include "lol/agent/judge.hpp"
 #include "lol/agent/ports.hpp"
+#include "lol/provider/dialect.hpp"
 #include "lol/provider/error.hpp"
 #include "lol/provider/events.hpp"
 #include "lol/provider/request.hpp"
 #include "lol/tools/state.hpp"
 
+#include "support/strict_wire.hpp"
 #include "support/temp_dir.hpp"
 #include <sys/wait.h>
 
@@ -66,9 +68,9 @@ inline Message say(std::string text) {
 // For a strict fake judge: does the evidence's command ledger (not the final message, which may
 // claim anything) hold exactly this entry, e.g. "[main] sh test.sh → exit 0"?
 inline bool ledger_has(std::string_view prompt, std::string_view entry) {
-    constexpr std::string_view kHead = "\nCommands run this session";
-    // The quoted report comes before the ledger and its lines start with "> ", so the first
-    // line-start "Diff vs" ends the real ledger; status.yml and the rest come after it.
+    constexpr std::string_view kHead = "Commands run this session";
+    // The quoted report's lines start with "> ", so the first line-start "Diff vs" ends the real
+    // ledger; status.yml, the rest and the report come after it.
     const auto end = prompt.find("\nDiff vs");
     if (end == std::string_view::npos) {
         return false;
@@ -136,7 +138,8 @@ struct Recorded {
     std::vector<Message> messages;
     std::vector<std::string> tools;
     bool wait_out_outages = true;
-    std::string cache_key{};
+    std::string session_secret{};
+    bool cache = true;
     std::string agent{};
     std::int64_t max_tokens = 0;
     provider::Reasoning reasoning = provider::Reasoning::off;
@@ -184,8 +187,19 @@ inline std::string all_text(std::span<const Message> messages) {
     return out;
 }
 
+// The refusal a strict vendor gives this request, encoded as Anthropic's wire sends it (the
+// strictest of the three dialects; tests/support/strict_wire.hpp). Thinking of an unnamed
+// provider is replayed, as a test's assistant messages name none.
+inline std::optional<::lol::test::strict::Refusal> strict_refusal(const provider::Request& req) {
+    const provider::Endpoint endpoint{
+        .name = "", .base_url = "http://127.0.0.1", .dialect = provider::Dialect::anthropic};
+    return ::lol::test::strict::check(::lol::test::strict::Wire::anthropic,
+                                      provider::encode_anthropic(endpoint, req).body);
+}
+
 // Answers each request from a responder (chosen by request content) or the next queued step.
-// A step may hang until cancelled, to test Esc.
+// A step may hang until cancelled, to test Esc. Strict: a request the vendor would refuse gets
+// its 400 (strict_refusal) and leaves the queue as it was.
 class FakeProvider final : public Model {
 public:
     using Reply = std::expected<Message, provider::Error>;
@@ -234,7 +248,8 @@ public:
                          .messages = {req.messages.begin(), req.messages.end()},
                          .tools = {},
                          .wait_out_outages = req.wait_out_outages,
-                         .cache_key = req.cache_key,
+                         .session_secret = req.session_secret,
+                         .cache = req.cache,
                          .agent = req.agent,
                          .max_tokens = req.max_tokens,
                          .reasoning = req.reasoning,
@@ -243,7 +258,9 @@ public:
                 rec.tools.push_back(t.name);
             }
             requests_.push_back(std::move(rec));
-            if (!queue_.empty()) {
+            if (auto refusal = strict_refusal(req)) {
+                step.reply = std::unexpected(fake_error(refusal->status, std::move(refusal->body)));
+            } else if (!queue_.empty()) {
                 step = std::move(queue_.front());
                 queue_.pop_front();
             } else if (responder_) {

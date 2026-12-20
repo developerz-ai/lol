@@ -1,0 +1,21 @@
+{
+  "why": "GX1: one Latin-1 byte in CLAUDE.md put invalid UTF-8 in every system prompt; lol could not run in that repo",
+  "files": {
+    "CLAUDE.md": {
+      "latin1": "# calc\nKeep the café style.\n"
+    }
+  },
+  "ask": "say hello",
+  "main": [
+    [
+      {
+        "say": "Hello."
+      }
+    ]
+  ],
+  "expect": {
+    "exit": 0,
+    "bytes_sent": 35471
+  },
+  "fixture": "calc"
+}

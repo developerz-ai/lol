@@ -1,11 +1,17 @@
 #include "lol/app/web_http.hpp"
+#include "lol/tools/web/chrome.hpp"
+#include "lol/tools/web/fetch.hpp"
 
+#include "support/compress.hpp"
 #include "support/net_fakes.hpp"
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <chrono>
 #include <string>
+#include <string_view>
+#include <vector>
 
 using lol::app::NetWebHttp;
 using lol::net::HttpsClient;
@@ -86,4 +92,167 @@ TEST_CASE("app: web http refuses a method net does not speak", "[app]") {
     auto res = run(ioc, http.request({.method = "TRACE", .url = "http://127.0.0.1:1/"}));
     REQUIRE_FALSE(res.has_value());
     CHECK(res.error() == "unsupported HTTP method TRACE");
+}
+
+namespace {
+
+std::string page(std::size_t n) {
+    std::string out = "<html><title>T</title><body>";
+    while (out.size() < n) {
+        out += "<p>the quick brown fox jumps over the lazy dog</p>";
+    }
+    return out + "</body></html>";
+}
+
+// A chunked response with `body` cut into `piece`-byte chunks, each its own write.
+Script encoded(std::string_view body, std::string_view encoding, std::size_t piece) {
+    Script script{Send{std::format("HTTP/1.1 200 X\r\nContent-Type: text/html\r\nContent-Encoding: "
+                                   "{}\r\nTransfer-Encoding: chunked\r\n\r\n",
+                                   encoding)}};
+    for (std::size_t at = 0; at < body.size(); at += piece) {
+        script.emplace_back(Send{chunk(body.substr(at, piece))});
+    }
+    script.emplace_back(Send{chunk({})});
+    return script;
+}
+
+lol::tools::web::HttpRequest get(const FakeServer& server, std::size_t max_body = 1UZ << 20U) {
+    return {.method = "GET",
+            .url = server.url(),
+            .headers = lol::tools::web::chrome_headers(),
+            .body = {},
+            .idle_timeout = 10s,
+            .max_body = max_body};
+}
+
+} // namespace
+
+TEST_CASE("web http: a gzip body is decoded when the server answers our Accept-Encoding",
+          "[app][web]") {
+    const auto html = page(20'000);
+    const FakeServer server([&html](const Received& r) {
+        const auto accept = r.header("Accept-Encoding").value_or("");
+        if (accept.find("gzip") == std::string::npos) {
+            return Script{Send{http_response(406, "ask for gzip")}};
+        }
+        return encoded(lol::test::gzip(html), "gzip", 7);
+    });
+    boost::asio::io_context ioc;
+    HttpsClient client;
+    NetWebHttp http(client);
+    auto res = run(ioc, http.request(get(server)));
+    REQUIRE(res.has_value());
+    CHECK(res->status == 200);
+    CHECK(res->body == html);
+    CHECK(res->header("content-encoding").empty()); // the body is no longer encoded
+}
+
+TEST_CASE("web http: deflate is decoded, zlib-wrapped or raw", "[app][web]") {
+    const auto html = page(5'000);
+    const bool wrapped = GENERATE(true, false);
+    const FakeServer server([&](const Received&) {
+        return encoded(
+            wrapped ? lol::test::zlib_wrap(html) : lol::test::deflate_raw(html), "deflate", 1000);
+    });
+    boost::asio::io_context ioc;
+    HttpsClient client;
+    NetWebHttp http(client);
+    auto res = run(ioc, http.request(get(server)));
+    REQUIRE(res.has_value());
+    CHECK(res->body == html);
+}
+
+TEST_CASE("web http: a decoded body past max_body is refused while it inflates", "[app][web]") {
+    const std::string bomb(4UZ << 20U, 'a'); // 4 MB of one byte: a few KB on the wire
+    const auto gz = lol::test::gzip(bomb);
+    REQUIRE(gz.size() < 64UZ * 1024);
+    const FakeServer server([&gz](const Received&) { return encoded(gz, "gzip", 4096); });
+    boost::asio::io_context ioc;
+    HttpsClient client;
+    NetWebHttp http(client);
+    auto res = run(ioc, http.request(get(server, 64UZ * 1024)));
+    REQUIRE_FALSE(res.has_value());
+    CHECK(res.error() == "response body over 65536 bytes");
+}
+
+TEST_CASE("web http: an encoding lol did not ask for is an error that names it", "[app][web]") {
+    const FakeServer server([](const Received&) { return encoded("\x0b\x02\x80", "br", 64); });
+    boost::asio::io_context ioc;
+    HttpsClient client;
+    NetWebHttp http(client);
+    auto res = run(ioc, http.request(get(server)));
+    REQUIRE_FALSE(res.has_value());
+    CHECK(res.error() == "unsupported Content-Encoding \"br\" (lol decodes gzip and deflate)");
+}
+
+TEST_CASE("web http: a gzip body cut short is an error, not half a page", "[app][web]") {
+    const auto gz = lol::test::gzip(page(20'000));
+    const FakeServer server(
+        [&gz](const Received&) { return encoded(gz.substr(0, gz.size() / 2), "gzip", 512); });
+    boost::asio::io_context ioc;
+    HttpsClient client;
+    NetWebHttp http(client);
+    auto res = run(ioc, http.request(get(server)));
+    REQUIRE_FALSE(res.has_value());
+    CHECK(res.error() == "gzip body cut short");
+}
+
+TEST_CASE("web http: fetch keeps a cookie set on a 302 and lands on the final URL", "[app][web]") {
+    std::string origin;
+    const FakeServer server([&origin](const Received& r) {
+        if (r.target == "/start") {
+            return Script{Send{http_response(
+                302,
+                "",
+                std::format("Location: {}/landed\r\nSet-Cookie: s=k1; Path=/\r\n", origin))}};
+        }
+        if (r.header("Cookie").value_or("") != "s=k1") {
+            return Script{Send{http_response(403, "no cookie")}};
+        }
+        return Script{
+            Send{http_response(200, "<html><p>in</p></html>", "Content-Type: text/html\r\n")}};
+    });
+    origin = server.url("");
+    boost::asio::io_context ioc;
+    HttpsClient client;
+    NetWebHttp http(client);
+    lol::tools::web::FetchState state;
+    auto res = run(ioc, state.get(http, origin + "/start"));
+    REQUIRE(res.has_value());
+    CHECK(res->status == 200);
+    CHECK(res->final_url == origin + "/landed");
+    CHECK(res->hops == 1);
+    CHECK(res->body == "<html><p>in</p></html>");
+}
+
+TEST_CASE("web http: a page request arrives as desktop Chrome sends it, nothing of lol in it",
+          "[app][web]") {
+    const FakeServer server([](const Received&) { return Script{Send{http_response(200, "ok")}}; });
+    boost::asio::io_context ioc;
+    HttpsClient client;
+    NetWebHttp http(client);
+    REQUIRE(run(ioc, http.request(get(server))).has_value());
+    const auto got = server.requests();
+    REQUIRE(got.size() == 1);
+    std::vector<std::string> names;
+    for (const auto& [name, value] : got.front().headers) {
+        names.push_back(name);
+        CHECK(value.find("lol") == std::string::npos);
+    }
+    // Chrome's HTTP/1.1 navigation: Host, Connection, then its own order.
+    CHECK(names == std::vector<std::string>{"Host",
+                                            "Connection",
+                                            "sec-ch-ua",
+                                            "sec-ch-ua-mobile",
+                                            "sec-ch-ua-platform",
+                                            "Upgrade-Insecure-Requests",
+                                            "User-Agent",
+                                            "Accept",
+                                            "Sec-Fetch-Site",
+                                            "Sec-Fetch-Mode",
+                                            "Sec-Fetch-User",
+                                            "Sec-Fetch-Dest",
+                                            "Accept-Encoding",
+                                            "Accept-Language"});
+    CHECK(got.front().header("Connection") == "keep-alive");
 }

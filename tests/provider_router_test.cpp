@@ -472,3 +472,121 @@ TEST_CASE("router: reasoning goes only to a target that reasons, decided per tar
     CHECK(effort(0));
     CHECK_FALSE(effort(5));
 }
+
+TEST_CASE("router: a gateway's refusal no wait cures ends the call at once with its sentence",
+          "[provider][router]") {
+    for (const auto* fixture :
+         {"router/503-no-healthy-human.http", "router/502-upstream-auth.http"}) {
+        INFO(fixture);
+        World w;
+        w.transport.push_fixture(fixture);
+        w.transport.push_fixture("openrouter/text.sse");
+        auto router = w.router({{&w.first, "glm-a"}, {&w.second, "glm-b"}});
+        RecordingSink sink;
+        const auto r = run(router.stream(hello(), sink));
+        REQUIRE_FALSE(r.has_value());
+        CHECK(w.transport.requests.size() == 1);
+        CHECK(w.clock.sleeps.empty());
+        CHECK(w.listener.failovers.empty());
+        CHECK_FALSE(is_retryable(r.error()));
+        CHECK(describe(r.error()).contains("https://router.example.test/accounts"));
+    }
+}
+
+TEST_CASE("router: a gateway that may recover is tried once, its wait left to the caller",
+          "[provider][router]") {
+    World w;
+    w.transport.push_fixture("router/503-no-healthy-capacity.http");
+    auto router = w.router({{&w.first, "glm-a"}});
+    RecordingSink sink;
+    const auto r = run(router.stream(hello(), sink));
+    REQUIRE_FALSE(r.has_value());
+    CHECK(w.transport.requests.size() == 1); // each try walks every account behind it
+    CHECK(w.clock.sleeps.empty());
+    CHECK(is_retryable(r.error()));
+    const auto verdict = gateway_verdict(r.error());
+    REQUIRE(verdict);
+    CHECK(verdict->retryable);
+    CHECK(verdict->retry_after == seconds{42});
+    CHECK_FALSE(gateway_verdict(Error{.kind = ErrorKind::http, .status = 503, .body = "busy"}));
+}
+
+TEST_CASE("router: retry-after 0 keeps the ladder, and the spread differs by roll",
+          "[provider][router]") {
+    const auto sleeps = [](std::function<double()> roll) {
+        World w;
+        for (int i = 0; i < 5; ++i) {
+            w.transport.push(response(429, "slow", {{"retry-after", "0"}}));
+        }
+        auto made = Router::create({{&w.first, "glm"}},
+                                   {.clock = w.clock, .gauge = w.gauge, .roll = std::move(roll)});
+        REQUIRE(made.has_value());
+        RecordingSink sink;
+        REQUIRE_FALSE(run(made->stream(hello(), sink)).has_value());
+        return w.clock.sleeps;
+    };
+    CHECK(sleeps({}) == std::vector<milliseconds>{seconds{1}, seconds{2}, seconds{4}, seconds{8}});
+    const auto a = sleeps([] { return 0.25; });
+    const auto b = sleeps([] { return 0.75; });
+    CHECK(a == std::vector<milliseconds>{
+                   milliseconds{1050}, milliseconds{2100}, milliseconds{4200}, milliseconds{8400}});
+    CHECK(a != b);
+    for (std::size_t i = 0; i < b.size(); ++i) {
+        CHECK(b[i] >= Router::kBackoff.at(i));
+    }
+}
+
+TEST_CASE("router: an agent that waited past five minutes gets hour-long cache marks",
+          "[provider][router]") {
+    World w;
+    Provider claude{Endpoint{.name = "anthropic",
+                             .base_url = "https://api.anthropic.com",
+                             .key = "k",
+                             .dialect = Dialect::anthropic},
+                    {.transport = w.transport}};
+    for (int i = 0; i < 4; ++i) {
+        w.transport.push_fixture("anthropic/text.sse");
+    }
+    auto router = w.router({{&claude, "claude-opus-5-5"}});
+    auto request = hello();
+    request.system = "You are lol.";
+    request.session_secret = "s";
+    request.agent = "main";
+    RecordingSink sink;
+    REQUIRE(run(router.stream(request, sink)).has_value());
+    w.clock.advance(std::chrono::minutes{3});
+    REQUIRE(run(router.stream(request, sink)).has_value());
+    w.clock.advance(std::chrono::minutes{6});
+    REQUIRE(run(router.stream(request, sink)).has_value());
+    w.clock.advance(std::chrono::seconds{10});
+    REQUIRE(run(router.stream(request, sink)).has_value()); // once long, it stays long
+    const auto has_ttl = [&](std::size_t i) {
+        return w.transport.requests.at(i).body.contains(R"("ttl":"1h")");
+    };
+    CHECK_FALSE(has_ttl(0));
+    CHECK_FALSE(has_ttl(1));
+    CHECK(has_ttl(2));
+    CHECK(has_ttl(3));
+}
+
+TEST_CASE("router: an hour-long cache write costs twice the input price", "[provider][router]") {
+    const Pricing price{.in = 5, .out = 25, .cache_read = 0.5, .cache_write = 6.25};
+    const Usage five{.in = 0, .out = 0, .cache_write = 1'000'000};
+    const Usage hour{.in = 0, .out = 0, .cache_write = 1'000'000, .cache_write_hour = 1'000'000};
+    CHECK_THAT(*cost_of(five, price), Catch::Matchers::WithinAbs(6.25, 1e-9));
+    CHECK_THAT(*cost_of(hour, price), Catch::Matchers::WithinAbs(10.0, 1e-9));
+    CHECK_THAT(cost_ceiling(hour, Pricing{.in = 5, .out = 25}),
+               Catch::Matchers::WithinAbs(10.0, 1e-9));
+}
+
+TEST_CASE("router: a usage record names the agent that asked", "[provider][router]") {
+    World w;
+    w.transport.push_fixture("zai/text.sse");
+    auto router = w.router({{&w.first, "glm"}});
+    auto request = hello();
+    request.agent = "worker:src/net";
+    RecordingSink sink;
+    REQUIRE(run(router.stream(request, sink)).has_value());
+    REQUIRE(w.listener.usage.size() == 1);
+    CHECK(w.listener.usage[0].agent == "worker:src/net");
+}

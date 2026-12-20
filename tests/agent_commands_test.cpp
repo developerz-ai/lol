@@ -169,8 +169,11 @@ TEST_CASE("prepare: a repo feature.md overrides the built-in and gets the footer
     auto f = prep(parse_input("/feature add retries", cat), cat, sh, d.path());
     REQUIRE(f);
     CHECK(f->prompt.starts_with(
-        "Repo feature: add retries. Gate: bun run verify.\n\n---\nlol: never ask"));
-    CHECK(f->prompt.find("Call done_when first") != std::string::npos);
+        "Repo feature: add retries. Gate: bun run verify.\n\n---\nlol: questions go through "
+        "`ask`, before your first change"));
+    // Recorded after a look at the repo, not before it: a list made blind is a wrong list.
+    CHECK(f->prompt.find("once you have looked at the repo, before the first change") !=
+          std::string::npos);
     CHECK(f->model == "opus");
     CHECK(f->judged);
 }
@@ -353,4 +356,14 @@ TEST_CASE("expand: an @ref to a file an earlier span creates is included", "[age
     auto out = expand(
         md("r", "!`printf 'ok' > report.txt` See @report.txt and @absent.txt"), "", sh, d.path());
     CHECK(out == " See <file path=\"report.txt\">\nok\n</file> and @absent.txt");
+}
+
+TEST_CASE("parse: a goal that starts with a path is a goal, not an unknown command",
+          "[agent][commands]") {
+    imports::CommandCatalog cat;
+    const auto inv = parse_input("/home/me/app/src/main.cpp crashes on start; fix it", cat);
+    CHECK(inv.kind == Invocation::Kind::goal);
+    CHECK(inv.args == "/home/me/app/src/main.cpp crashes on start; fix it");
+    CHECK(parse_input("/main.cpp crashes", cat).kind == Invocation::Kind::goal);
+    CHECK(parse_input("/nosuch thing", cat).kind == Invocation::Kind::unknown);
 }

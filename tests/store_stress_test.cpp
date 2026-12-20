@@ -1,0 +1,171 @@
+// Many lols on one lol.db, killed with -9 at random (docs/idea/07-storage.md: SQLite stays). Every
+// message a writer saw committed must be there afterwards, in order, and the file must be whole.
+#include "lol/store/db.hpp"
+#include "lol/store/sessions.hpp"
+
+#include "support/store_fakes.hpp"
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <SQLiteCpp/Database.h>
+#include <catch2/catch_test_macros.hpp>
+
+#include <array>
+#include <cerrno>
+#include <cstdint>
+#include <format>
+#include <map>
+#include <memory>
+#include <random>
+#include <vector>
+
+using namespace lol::store;
+using lol::store::test::Child;
+using lol::store::test::TempDir;
+
+namespace {
+
+// What a writer reports after each commit: its session and the seq it got.
+struct Saved {
+    std::int64_t session = 0;
+    std::int64_t seq = 0;
+};
+
+// One lol: a session of its own, then messages as fast as SQLite takes them. A commit is reported
+// on the pipe only after it returned, so a report is a promise the row is on disk.
+class Writer {
+public:
+    Writer(const std::filesystem::path& db_path, int index) : fds_(make_pipe()) {
+        child_ = std::make_unique<Child>([&db_path, index, out = fds_[1], in = fds_[0]] {
+            ::close(in);
+            auto db = Db::open(db_path);
+            if (!db) {
+                return 2;
+            }
+            const auto made = sessions::create(
+                *db,
+                {.cwd = std::format("/w/{}", index), .repo_root = std::format("/w/{}", index)},
+                std::chrono::system_clock::now());
+            if (!made) {
+                return 3;
+            }
+            for (std::int64_t i = 0;; ++i) {
+                auto id = messages::append(
+                    *db,
+                    made->id,
+                    {.role = "user", .content_json = std::format(R"({{"i":{}}})", i)},
+                    std::chrono::system_clock::now());
+                if (!id) {
+                    continue; // busy past the timeout: try again, nothing was promised
+                }
+                const auto rows = messages::list(*db, made->id);
+                const Saved saved{.session = made->id,
+                                  .seq = rows ? static_cast<std::int64_t>(rows->size()) : 0};
+                if (::write(out, &saved, sizeof saved) != sizeof saved) {
+                    return 4;
+                }
+            }
+            return 0;
+        });
+        ::close(fds_[1]);
+    }
+
+    Writer(const Writer&) = delete;
+    Writer& operator=(const Writer&) = delete;
+    Writer(Writer&&) = delete;
+    Writer& operator=(Writer&&) = delete;
+
+    ~Writer() {
+        child_.reset();
+        ::close(fds_[0]);
+    }
+
+    // Blocks for the next report; false once the writer is dead and its pipe drained.
+    bool next(Saved& saved) const {
+        for (;;) {
+            const auto n = ::read(fds_[0], &saved, sizeof saved);
+            if (n == static_cast<ssize_t>(sizeof saved)) {
+                return true;
+            }
+            if (n < 0 && errno == EINTR) {
+                continue;
+            }
+            return false;
+        }
+    }
+
+    [[nodiscard]] pid_t pid() const { return child_->pid(); }
+
+private:
+    static std::array<int, 2> make_pipe() {
+        std::array<int, 2> fds{};
+        REQUIRE(::pipe(fds.data()) == 0);
+        return fds;
+    }
+
+    std::array<int, 2> fds_;
+    std::unique_ptr<Child> child_;
+};
+
+} // namespace
+
+TEST_CASE("stress: 10 writers on one lol.db, 40 killed with -9: nothing reported is lost",
+          "[store][slow][concurrency]") {
+    const TempDir dir;
+    const auto path = dir.path() / "lol.db";
+    REQUIRE(Db::open(path));
+
+    constexpr int kWriters = 10;
+    constexpr int kKills = 40;
+    std::mt19937 rng{20261220};
+    std::map<std::int64_t, std::int64_t> promised; // session → highest seq reported
+    const auto note = [&promised](const Saved& s) {
+        auto& top = promised[s.session];
+        CHECK(s.seq > top); // a writer's own messages only grow
+        top = std::max(top, s.seq);
+    };
+
+    std::vector<std::unique_ptr<Writer>> writers;
+    for (int i = 0; i < kWriters; ++i) {
+        writers.push_back(std::make_unique<Writer>(path, i));
+    }
+    for (int kill = 0; kill < kKills; ++kill) {
+        auto& victim = writers[std::uniform_int_distribution<std::size_t>{0, kWriters - 1}(rng)];
+        // Let it commit a few, then kill it wherever it is: mid-statement, mid-commit, mid-report.
+        const int before = std::uniform_int_distribution<int>{1, 25}(rng);
+        Saved saved;
+        for (int n = 0; n < before && victim->next(saved); ++n) {
+            note(saved);
+        }
+        ::kill(victim->pid(), SIGKILL);
+        while (victim->next(saved)) { // what it reported before it died
+            note(saved);
+        }
+        victim = std::make_unique<Writer>(path, kWriters + kill);
+    }
+    for (auto& w : writers) {
+        ::kill(w->pid(), SIGKILL);
+        Saved saved;
+        while (w->next(saved)) {
+            note(saved);
+        }
+    }
+    writers.clear();
+
+    auto db = Db::open(path).value();
+    CHECK(db.raw().execAndGet("PRAGMA integrity_check").getString() == "ok");
+    SQLite::Statement dangling(db.raw(), "PRAGMA foreign_key_check");
+    CHECK_FALSE(dangling.executeStep());
+    REQUIRE(promised.size() >= kWriters);
+    for (const auto& [session, seq] : promised) {
+        INFO("session " << session);
+        const auto rows = messages::list(db, session).value();
+        REQUIRE(static_cast<std::int64_t>(rows.size()) >= seq);
+        for (std::size_t i = 0; i < rows.size(); ++i) {
+            CHECK(rows[i].seq == static_cast<std::int64_t>(i) + 1);
+            CHECK(rows[i].content_json == std::format(R"({{"i":{}}})", i));
+        }
+        CHECK(sessions::get(db, session).value().message_count ==
+              static_cast<std::int64_t>(rows.size()));
+    }
+}

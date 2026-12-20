@@ -78,7 +78,7 @@ struct Rig {
     std::vector<Served> served{
         {"glm-e2e", 1}, {"claude-e2e", 4}, {"muse-e2e", 0.1}, {"gpt-e2e", 2}};
     std::string gone; // a model that answers 404
-    bool on = true;   // LOL_AUTO_STAFF=1: auto staff is off by default
+    bool on = true;   // false: LOL_AUTO_STAFF=0, every role on main
     std::unique_ptr<FakeProvider> provider;
     std::unique_ptr<FixtureRepo> repo;
     std::unique_ptr<LolWorld> world;
@@ -105,8 +105,8 @@ struct Rig {
         REQUIRE(made.has_value());
         repo = std::make_unique<FixtureRepo>(std::move(*made));
         world = std::make_unique<LolWorld>(provider->base_url());
-        if (on) {
-            world->set("LOL_AUTO_STAFF=1");
+        if (!on) {
+            world->set("LOL_AUTO_STAFF=0");
         }
         scores("Display name,eci,eci_ci_low,eci_ci_high\nGLM E2E,157,155,159\n"
                "Claude E2E,172,169,175\nMuse E2E,160,158,162\nGPT E2E,167,164,170\n");
@@ -178,7 +178,7 @@ TEST_CASE("e2e: auto staff plans high, codes cheap, judges elsewhere, and a resu
     CHECK(rig.asked("MORE-CODE", from) == Models{"muse-e2e"});
 }
 
-TEST_CASE("e2e: auto staff is off by default: every role runs on main", "[e2e][staff]") {
+TEST_CASE("e2e: LOL_AUTO_STAFF=0 keeps every role on main", "[e2e][staff]") {
     Rig rig;
     rig.on = false;
     rig.start();

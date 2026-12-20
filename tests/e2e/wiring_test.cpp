@@ -532,8 +532,12 @@ TEST_CASE("e2e: a run parked on a rate limit says until when", "[e2e]") {
         if (q.method != "POST") {
             return std::nullopt;
         }
-        return error_of(
-            429, "rate_limit_error", "session limit reached, resets at 2099-01-01T00:00:00Z");
+        // An hour ahead: a reset past 8 days is no reset, only an outage (NP12).
+        const auto reset = std::chrono::floor<std::chrono::seconds>(
+            std::chrono::system_clock::now() + std::chrono::hours{1});
+        return error_of(429,
+                        "rate_limit_error",
+                        std::format("session limit reached, resets at {:%FT%TZ}", reset));
     });
     auto lol = r.world.start(r.repo.root(), {"-p", "--json", "go"}, /*pty=*/false);
     REQUIRE(lol.has_value());
@@ -573,7 +577,10 @@ TEST_CASE("e2e: a model nobody described that refuses a picture goes on without 
     INFO(show(result));
     CHECK(result.exit.code == 0);
     CHECK(r.requests_with(R"("media_type":"image/png")") == 1); // tried once
-    CHECK(r.requests_with("image left out: this model cannot see images") >= 1);
+    // The provider's own words, not a guess that the model is blind (TS1): it may refuse only
+    // this picture.
+    CHECK(r.requests_with("image left out: the provider refused it (") >= 1);
+    CHECK(r.requests_with("image input is not supported") >= 1); // in the stub
 }
 
 TEST_CASE("e2e: a context overflow does not cost the pictures in the history", "[e2e]") {
@@ -665,19 +672,22 @@ TEST_CASE("e2e: a provider error in the middle of a run exits 2", "[e2e]") {
     const auto result = r.run({"-p", "go"});
     INFO(show(result));
     CHECK(result.exit.code == 2);
-    CHECK(result.out.contains("key revoked"));
+    // The error goes to stderr; stdout is the report, and there is none (GX11).
+    CHECK(result.err.contains("key revoked"));
+    CHECK_FALSE(result.out.contains("key revoked"));
 }
 
 TEST_CASE("e2e: a provider that fails in the middle of a run is waited for, and no tool runs twice",
           "[e2e][slow]") {
     const auto failures = std::make_shared<std::atomic<int>>(0);
-    const auto r = rig(
-        {{Call{"t", "bash", R"({"command":"echo ran >> runs.txt"})"}}, {report("done")}},
-        [=](const HttpRequest& q) -> std::optional<HttpResponse> {
-            return q.method == "POST" && assistant_turns(q.body) == 1 && failures->fetch_add(1) < 5
-                       ? std::optional{error_of(503, "api_error", "busy")}
-                       : std::nullopt;
-        });
+    auto r = rig({{Call{"t", "bash", R"({"command":"echo ran >> runs.txt"})"}}, {report("done")}},
+                 [=](const HttpRequest& q) -> std::optional<HttpResponse> {
+                     return q.method == "POST" && assistant_turns(q.body) == 1 &&
+                                    failures->fetch_add(1) < 5
+                                ? std::optional{error_of(503, "api_error", "busy")}
+                                : std::nullopt;
+                 });
+    r.world.set("LOL_TEST_CLOCK_SPEED=20"); // the backoff between the five tries, not its length
     auto lol = r.world.start(r.repo.root(), {"-p", "--json", "go"}, /*pty=*/false);
     REQUIRE(lol.has_value());
     const bool waited =
@@ -793,8 +803,12 @@ TEST_CASE("e2e: a finished run is not done again when lol dies in its last git c
     const std::string real = path ? path : "/usr/bin:/bin";
     const auto asked = bin / "asked"; // the gate scan's `git diff -U0`: the baseline, then the last
     std::ofstream(bin / "git") << std::format("#!/bin/sh\n"
-                                              "if [ \"$1 $2\" = 'diff -U0' ]; then\n"
-                                              "  [ -e '{0}' ] && touch '{0}.again' && sleep 20\n"
+                                              "if [ \"$1 $2\" = 'diff -U0' ] && "
+                                              "[ ! -e '{0}.off' ]; then\n"
+                                              // Renamed into place: whoever sees the file can
+                                              // read the whole pid, which the sleep keeps.
+                                              "  [ -e '{0}' ] && echo $$ > '{0}.pid' && "
+                                              "mv '{0}.pid' '{0}.again' && exec sleep 600\n"
                                               "  touch '{0}'\n"
                                               "fi\n"
                                               "PATH='{1}' exec git \"$@\"\n",
@@ -811,7 +825,14 @@ TEST_CASE("e2e: a finished run is not done again when lol dies in its last git c
     }
     REQUIRE(std::filesystem::exists(asked.string() + ".again"));
     lol->signal(SIGKILL);
+    // The git lol died in outlives it, as a real one can; it holds lol's output open, so it goes
+    // too (QA8: no 20 s sleep to wait out).
+    pid_t hung = 0;
+    std::ifstream(asked.string() + ".again") >> hung;
+    REQUIRE(hung > 0);
+    ::kill(hung, SIGKILL);
     REQUIRE(lol->wait(10s).has_value());
+    std::ofstream(asked.string() + ".off") << "the next git answers at once\n";
     std::filesystem::remove(asked);
     std::filesystem::remove(asked.string() + ".again");
     const auto again = r.run({"-c", "-p", "hello"});

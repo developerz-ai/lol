@@ -24,7 +24,7 @@ struct Rig {
     agent::test::FakeProvider model;
     std::promise<std::expected<Pulser::Written, std::string>> written;
     std::atomic<int> calls{0};
-    Pulser pulser{io.get_executor(), model, [this](auto w) {
+    Pulser pulser{io.get_executor(), model, "s3cr3t", [this](auto w) {
                       ++calls;
                       written.set_value(std::move(w));
                   }};
@@ -90,4 +90,17 @@ TEST_CASE("app pulser: the pulse is written from the state, its ETA within the p
     REQUIRE(w);
     CHECK(w->pulse.eta == 20min);
     CHECK(w->state.goal == "GOAL-TEXT");
+}
+
+TEST_CASE("app pulser: the pulse is a one-shot call under the session's key, agent pulse",
+          "[app]") {
+    Rig r;
+    r.model.push(says("done a\nnow b\nnext c\nETA ~10 min (±2)"));
+    REQUIRE(r.pulser.start("p/m", {}, std::nullopt));
+    REQUIRE(r.result().has_value());
+    const auto sent = r.model.requests();
+    REQUIRE(sent.size() == 1);
+    CHECK(sent[0].agent == "pulse");
+    CHECK(sent[0].session_secret == "s3cr3t");
+    CHECK_FALSE(sent[0].cache); // nothing reads a cache written for one pulse
 }

@@ -15,6 +15,7 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <future>
 #include <string>
 #include <vector>
 
@@ -82,6 +83,30 @@ TEST_CASE("heavy queue: one command at a time per slot; Esc leaves the queue", "
     first->reset();
     CHECK(store::heavy::holders(ledger).value().empty());
     CHECK(test::run(io, queue.acquire("c")).has_value());
+}
+
+TEST_CASE("heavy queue: another lol holding lol.db's write lock is a wait, not a failure",
+          "[app][slow]") {
+    const test::TempDir dir;
+    const auto open = [&] {
+        auto db = store::Db::open(dir.path() / "lol.db");
+        REQUIRE(db.has_value());
+        return std::move(*db);
+    };
+    HeavyQueue queue(open(), "/repo", 1, 1);
+    auto other = open();
+    other.raw().exec("BEGIN IMMEDIATE"); // past the 5 s busy timeout
+    boost::asio::io_context io;
+    auto waiting = boost::asio::co_spawn(io, queue.acquire("build"), boost::asio::use_future);
+    (void)test::run_until(io, [] { return false; }, std::chrono::milliseconds{6000});
+    REQUIRE(waiting.wait_for(std::chrono::seconds{0}) == std::future_status::timeout);
+    other.raw().exec("COMMIT");
+    REQUIRE(test::run_until(
+        io,
+        [&] { return waiting.wait_for(std::chrono::seconds{0}) == std::future_status::ready; },
+        std::chrono::seconds{30}));
+    auto lease = waiting.get();
+    CHECK(lease.has_value());
 }
 
 TEST_CASE("heavy queue: a single test file waits in the small pool, never behind a gate", "[app]") {

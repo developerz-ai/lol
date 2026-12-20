@@ -12,7 +12,9 @@
 #include <boost/asio/steady_timer.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <fstream>
+#include <mutex>
 #include <tuple>
 
 namespace {
@@ -213,7 +215,7 @@ TEST_CASE("loop: a message queued while a tool runs arrives on that tool's resul
     PostOffice post(rig.observer);
     auto inbox = post.join("main");
     rig.tools.add("bash", [&](const auto& c, const auto&) {
-        auto sent = post.route_user("also add a test");
+        auto sent = post.send("you", "main", "also add a test");
         CHECK(sent);
         return ok(c, "exit=0 (5 ms)\nbuilt");
     });
@@ -612,7 +614,7 @@ TEST_CASE("loop: a repaired edit that worked is a new situation for the repeat c
     CHECK(rig.commands.epoch() == 1);
 }
 
-TEST_CASE("loop: the cache key is the session and the agent, and the request names the agent",
+TEST_CASE("loop: every request carries the session secret and names the agent",
           "[agent][loop][cache_key]") {
     Rig rig;
     rig.provider.push(say("ok"));
@@ -620,7 +622,7 @@ TEST_CASE("loop: the cache key is the session and the agent, and the request nam
     run_async([&](auto ex) {
         return [](auto ex2, Rig& r) -> asio::awaitable<void> {
             auto spec = r.spec("worker:src/net");
-            spec.session = "42";
+            spec.session = "5ec2e7";
             Agent agent(ex2, spec, r.services());
             (void)co_await agent.run("go");
             Agent bare(ex2, r.spec(), r.services()); // no session known: the name alone
@@ -629,9 +631,10 @@ TEST_CASE("loop: the cache key is the session and the agent, and the request nam
     });
     const auto reqs = rig.provider.requests();
     REQUIRE(reqs.size() == 2);
-    CHECK(reqs[0].cache_key == "42:worker:src/net");
+    CHECK(reqs[0].session_secret == "5ec2e7"); // the provider hashes it with its host
     CHECK(reqs[0].agent == "worker:src/net");
-    CHECK(reqs[1].cache_key == "main");
+    CHECK(reqs[0].cache);
+    CHECK(reqs[1].session_secret.empty());
     CHECK(reqs[1].agent == "main");
 }
 
@@ -803,7 +806,7 @@ TEST_CASE("loop: a text reply cut at max_tokens is never a finished turn", "[age
         }(ex, rig);
     });
     CHECK(first.status == TurnEnd::Status::end_turn);
-    CHECK(first.text == "the whole answer");
+    CHECK(first.text == "half an ansthe whole answer"); // the parts joined: the report is whole
     auto reqs = rig.provider.requests();
     REQUIRE(reqs.size() >= 2);
     CHECK(last_text(reqs[1]).starts_with("Your reply was cut off at the output limit"));
@@ -923,13 +926,12 @@ TEST_CASE("mailbox: unknown recipients, all, @routing", "[agent][mailbox]") {
           "delivered to 2 agents at their next tool boundary");
     CHECK(main_box->empty());
     CHECK(a->drain().size() == 1);
-    CHECK(post.route_user("@worker:b use the pool") ==
+    CHECK(post.send("you", "worker:b", "use the pool") ==
           "delivered at worker:b's next tool boundary");
     auto got = b->drain();
     REQUIRE(got.size() == 2);
     CHECK(got[1].from == "you");
     CHECK(got[1].text == "use the pool");
-    CHECK(post.route_user("@ not a name") == "delivered at main's next tool boundary");
     CHECK(render_mail(got[1]) == "<lol-reminder>✉ from you: use the pool</lol-reminder>");
 }
 
@@ -1206,7 +1208,7 @@ TEST_CASE("loop: a new request gets its own max_tokens retries", "[agent][loop]"
     });
     CHECK(first.status == TurnEnd::Status::failed);
     CHECK(second.status == TurnEnd::Status::end_turn);
-    CHECK(second.text == "the whole answer");
+    CHECK(second.text == "half an ansthe whole answer"); // its own cut part only, joined
 }
 
 TEST_CASE("loop: an edit landing while a command runs makes its result stale", "[agent][loop]") {
@@ -1581,4 +1583,407 @@ TEST_CASE("loop: a line that comes after the last reply stays unread for the nex
         }(ex, rig, inbox);
     });
     CHECK(inbox->count("user") == 1);
+}
+
+namespace {
+
+Message thinking_say(std::string text) {
+    auto m = say(std::move(text));
+    m.parts.insert(m.parts.begin(), lol::provider::Thinking{"hmm", "sig"});
+    return m;
+}
+
+bool any_thinking(std::span<const Message> h) {
+    return std::ranges::any_of(h, [](const Message& m) {
+        return std::ranges::any_of(m.parts, [](const auto& p) {
+            return std::holds_alternative<lol::provider::Thinking>(p);
+        });
+    });
+}
+
+} // namespace
+
+TEST_CASE("loop: a 400 refusing replayed thinking strips it all and sends once more",
+          "[agent][loop]") {
+    Rig rig;
+    rig.provider.push(thinking_say("first"));
+    rig.provider.push(FakeProvider::Reply(std::unexpected(fake_error(
+        400, R"({"error":{"message":"thinking block is bound to a different conversation"}})"))));
+    rig.provider.push(say("second"));
+    std::vector<Message> kept;
+    auto end = run_async([&](auto ex) {
+        return [](auto ex2, Rig& r, std::vector<Message>& out) -> asio::awaitable<TurnEnd> {
+            Agent agent(ex2, r.spec(), r.services());
+            (void)co_await agent.run("one");
+            auto e = co_await agent.run("two");
+            out = agent.history();
+            co_return e;
+        }(ex, rig, kept);
+    });
+    CHECK(end.status == TurnEnd::Status::end_turn);
+    CHECK(end.text == "second");
+    const auto reqs = rig.provider.requests();
+    REQUIRE(reqs.size() == 3);
+    CHECK(any_thinking(reqs[1].messages));
+    CHECK_FALSE(any_thinking(reqs[2].messages));
+    CHECK_FALSE(any_thinking(kept)); // the stored history too
+}
+
+TEST_CASE("loop: a second thinking refusal in a row ends the run", "[agent][loop]") {
+    Rig rig;
+    const auto refusal = [] {
+        return FakeProvider::Reply(
+            std::unexpected(fake_error(400, "messages.1.content.0: Invalid `signature`")));
+    };
+    rig.provider.push(thinking_say("first"));
+    rig.provider.push(refusal());
+    rig.provider.push(refusal());
+    auto end = run_async([&](auto ex) {
+        return [](auto ex2, Rig& r) -> asio::awaitable<TurnEnd> {
+            Agent agent(ex2, r.spec(), r.services());
+            (void)co_await agent.run("one");
+            co_return co_await agent.run("two");
+        }(ex, rig);
+    });
+    CHECK(end.status == TurnEnd::Status::failed);
+    CHECK(rig.provider.requests().size() == 3); // nothing left to strip: never a third try
+}
+
+TEST_CASE("loop: tools that changed between requests drop every signed thinking block",
+          "[agent][loop]") {
+    Rig rig;
+    rig.provider.push(thinking_say("first"));
+    rig.provider.push(thinking_say("second"));
+    rig.provider.push(say("third"));
+    run_async([&](auto ex) {
+        return [](auto ex2, Rig& r) -> asio::awaitable<void> {
+            Agent agent(ex2, r.spec(), r.services());
+            (void)co_await agent.run("one");
+            (void)co_await agent.run("two"); // same tools: the block is replayed
+            r.tools.add("mcp_new", [](const auto& c, const auto&) { return ok(c, "x"); });
+            (void)co_await agent.run("three");
+        }(ex, rig);
+    });
+    const auto reqs = rig.provider.requests();
+    REQUIRE(reqs.size() == 3);
+    CHECK(any_thinking(reqs[1].messages));
+    CHECK_FALSE(any_thinking(reqs[2].messages));
+}
+
+TEST_CASE("loop: a call knows how many calls of its tool came in the same reply", "[agent][loop]") {
+    Rig rig;
+    std::vector<std::pair<std::string, std::size_t>> seen;
+    std::mutex mu;
+    for (const auto* name : {"task", "bash"}) {
+        rig.tools.add(
+            name,
+            [&](const lol::provider::ToolCall& c, const CallContext& ctx) {
+                const std::scoped_lock lock(mu);
+                seen.emplace_back(c.name, ctx.same_tool);
+                return ok(c, "done");
+            },
+            true);
+    }
+    rig.provider.push(calls({call("t1", "task", {{"prompt", "a"}}),
+                             call("t2", "task", {{"prompt", "b"}}),
+                             call("b1", "bash", {{"command", "ls"}})}));
+    rig.provider.push(say("ok"));
+    run_async([&](auto ex) {
+        return [](auto ex2, Rig& r) -> asio::awaitable<void> {
+            Agent agent(ex2, r.spec(), r.services());
+            (void)co_await agent.run("go");
+        }(ex, rig);
+    });
+    std::ranges::sort(seen);
+    REQUIRE(seen.size() == 3);
+    CHECK(seen[0] == std::pair<std::string, std::size_t>{"bash", 1});
+    CHECK(seen[1] == std::pair<std::string, std::size_t>{"task", 2});
+    CHECK(seen[2] == std::pair<std::string, std::size_t>{"task", 2});
+}
+
+TEST_CASE("loop: a test run in the same reply as the edit it checks is current, not stale",
+          "[agent][loop]") {
+    Rig rig;
+    rig.tools.add("edit", [](const auto& c, const auto&) { return ok(c, "ok: 1 edits"); });
+    rig.tools.add("bash", [](const auto& c, const auto&) { return ok(c, "exit=0 (1 ms)\npass"); });
+    for (int i = 0; i < 9; ++i) { // the same edit and test, again and again
+        rig.provider.push(calls({call(std::format("e{}", i), "edit", {{"path", "a.cpp"}}),
+                                 call(std::format("b{}", i), "bash", {{"command", "make test"}})}));
+    }
+    rig.provider.push(say("done"));
+    std::vector<Message> history;
+    run_async([&](auto ex) {
+        return [](auto ex2, Rig& r, std::vector<Message>& h) -> asio::awaitable<TurnEnd> {
+            Agent agent(ex2, r.spec(), r.services());
+            auto e = co_await agent.run("fix a.cpp");
+            h = agent.history();
+            co_return e;
+        }(ex, rig, history);
+    });
+    const auto first = rig.commands.last(100);
+    REQUIRE(first.size() >= 2);
+    CHECK(first[1].command == "make test");
+    CHECK(first[1].epoch == 1); // started after the edit before it landed: it checks that tree
+    // An edit repeated 8 times with nothing else changing it is still refused.
+    const auto eighth = results_of(history[2 * 7 + 2]);
+    REQUIRE_FALSE(eighth.empty());
+    CHECK(eighth[0]->is_error);
+    CHECK(eighth[0]->content.starts_with("refused: this exact"));
+}
+
+TEST_CASE("toolset: a local tool's args are repaired like every tool's: `subagent_type` is `role`",
+          "[agent][loop]") {
+    FakeTools base;
+    LocalTool task;
+    task.def.name = "task";
+    task.def.schema = json::parse(R"({"type":"object","properties":{
+        "role":{"type":"string"},"prompt":{"type":"string"},"background":{"type":"boolean"}},
+        "required":["prompt"]})")
+                          .as_object();
+    std::string role_seen;
+    task.run = [&role_seen](const lol::provider::ToolCall& c,
+                            const CallContext&) -> asio::awaitable<CallOutcome> {
+        role_seen = string_arg(c, "role");
+        co_return CallOutcome{ok(c, "started")};
+    };
+    ToolSet set(base, {task});
+    auto out = run_co(
+        [](ToolSet& s) -> asio::awaitable<std::vector<CallOutcome>> {
+            std::vector<CallOutcome> v;
+            v.push_back(co_await s.call(
+                call("1", "task", {{"subagent_type", "explore"}, {"prompt", "look"}}),
+                CallContext{"main", {}}));
+            v.push_back(
+                co_await s.call(call("2", "task", {{"role", "explore"}}), CallContext{"main", {}}));
+            co_return v;
+        },
+        set);
+    CHECK(role_seen == "explore");
+    CHECK_FALSE(out[0].result.is_error);
+    CHECK(out[1].result.is_error); // no prompt: refused with what to send, never run
+    CHECK(out[1].malformed);
+    CHECK(out[1].result.content.contains("prompt"));
+}
+
+TEST_CASE("loop: a call cut at max_tokens is told so, never counted as malformed",
+          "[agent][loop]") {
+    Rig rig;
+    int writes = 0;
+    rig.tools.add("write", [&](const auto& c, const auto&) {
+        ++writes;
+        return ok(c, "written");
+    });
+    for (int i = 0; i < 3; ++i) {
+        auto cut = calls({});
+        lol::provider::ToolCall c;
+        c.id = std::format("w{}", i);
+        c.name = "write";
+        c.raw_args = R"({"path":"big.cpp","content":"int main() {\n  return)";
+        cut.parts.emplace_back(std::move(c));
+        cut.stop = lol::provider::StopReason::max_tokens;
+        rig.provider.push(std::move(cut));
+    }
+    rig.provider.push(say("done"));
+    std::vector<Message> history;
+    run_async([&](auto ex) {
+        return [](auto ex2, Rig& r, std::vector<Message>& h) -> asio::awaitable<TurnEnd> {
+            Agent agent(ex2, r.spec(), r.services());
+            auto e = co_await agent.run("write big.cpp");
+            h = agent.history();
+            co_return e;
+        }(ex, rig, history);
+    });
+    CHECK(writes == 0);
+    const auto reqs = rig.provider.requests();
+    REQUIRE(reqs.size() == 4);
+    for (const auto& r : reqs) {
+        CHECK(r.model == "model-a"); // three cut calls are no malformed streak
+    }
+    const auto told = results_of(history[2]);
+    REQUIRE(told.size() == 1);
+    CHECK(told[0]->content.starts_with("your reply was cut at the output limit"));
+    CHECK(told[0]->content.contains("nothing ran"));
+    CHECK_FALSE(told[0]->content.contains("not JSON"));
+}
+
+TEST_CASE("loop: a spilled bash result keeps its head and its tail, where the verdict is",
+          "[agent][loop]") {
+    Rig rig;
+    std::string log = "exit=1 (9 ms)\n";
+    for (int i = 0; log.size() < std::size_t{100} * 1024; ++i) {
+        log += std::format("test {} passed\n", i);
+    }
+    log += "FAILED: test_parser (1 of 4000)";
+    rig.tools.add("bash", [&](const auto& c, const auto&) { return ok(c, log); });
+    rig.provider.push(calls({call("b1", "bash", {{"command", "make test"}})}));
+    rig.provider.push(say("ok"));
+    std::vector<Message> history;
+    run_async([&](auto ex) {
+        return [](auto ex2, Rig& r, std::vector<Message>& h) -> asio::awaitable<TurnEnd> {
+            Agent agent(ex2, r.spec(), r.services());
+            auto e = co_await agent.run("test");
+            h = agent.history();
+            co_return e;
+        }(ex, rig, history);
+    });
+    auto res = results_of(history[2]);
+    REQUIRE(res.size() == 1);
+    CHECK(res[0]->content.starts_with("exit=1 (9 ms)\ntest 0 passed"));
+    CHECK(res[0]->content.ends_with("FAILED: test_parser (1 of 4000)"));
+    CHECK(res[0]->content.contains("output saved: "));
+    CHECK(res[0]->content.size() < 4096);
+}
+
+TEST_CASE("loop: eight refused steps in a row end the turn, for the ladder to take over",
+          "[agent][loop]") {
+    Rig rig;
+    rig.tools.add("read", [](const auto& c, const auto&) { return ok(c, "1: same"); }, true);
+    rig.provider.respond([](const auto&) { // a model that never stops asking for the same thing
+        return FakeProvider::Reply(calls({call("r", "read", {{"path", "a.cpp"}})}));
+    });
+    auto end = run_async([&](auto ex) {
+        return [](auto ex2, Rig& r) -> asio::awaitable<TurnEnd> {
+            Agent agent(ex2, r.spec(), r.services());
+            co_return co_await agent.run("read a.cpp");
+        }(ex, rig);
+    });
+    CHECK(end.status == TurnEnd::Status::end_turn);
+    CHECK(end.text.contains("refused"));
+    CHECK(rig.provider.requests().size() <= 16);
+}
+
+TEST_CASE("loop: calls whose arguments did not parse differ by what was sent", "[agent][loop]") {
+    lol::provider::ToolCall a;
+    a.name = "write";
+    a.raw_args = R"({"path":"a.cpp","content":"one)";
+    auto b = a;
+    b.raw_args = R"({"path":"b.cpp","content":"two)";
+    auto& arena = *std::pmr::get_default_resource();
+    CHECK(call_fingerprint(a, arena) != call_fingerprint(b, arena));
+    CHECK(call_fingerprint(a, arena) == call_fingerprint(a, arena));
+}
+
+TEST_CASE("loop: a 400 naming a picture drops the newest pictures only, in the provider's words",
+          "[agent][loop]") {
+    Rig rig;
+    rig.provider.known.images = true; // a model known to see: the picture itself was refused
+    const auto shot = [](std::string id, std::string data) {
+        Message m;
+        m.role = lol::provider::Role::tool;
+        m.parts.emplace_back(lol::provider::ToolResult{std::move(id), "read shot.png"});
+        m.parts.emplace_back(
+            lol::provider::Image{.media_type = "image/png", .base64 = std::move(data)});
+        return m;
+    };
+    std::vector<Message> seed{user_message("look"),
+                              calls({call("r1", "read", {{"path", "old.png"}})}),
+                              shot("r1", "T0xE"),
+                              say("seen"),
+                              user_message("and this one"),
+                              calls({call("r2", "read", {{"path", "full-page.png"}})}),
+                              shot("r2", "TkVX"),
+                              say("seen too")};
+    rig.provider.push(FakeProvider::Reply(std::unexpected(fake_error(
+        400,
+        R"({"error":{"message":"messages.6.content.1.image: image dimensions exceed max allowed size: 8000 pixels"}})"))));
+    rig.provider.push(say("compared"));
+    auto end = run_async([&](auto ex) {
+        return [](auto ex2, Rig& r, std::vector<Message> h) -> asio::awaitable<TurnEnd> {
+            Agent agent(ex2, r.spec(), r.services());
+            REQUIRE(agent.restore(std::move(h)));
+            co_return co_await agent.run("compare them");
+        }(ex, rig, seed);
+    });
+    CHECK(end.status == TurnEnd::Status::end_turn);
+    const auto reqs = rig.provider.requests();
+    REQUIRE(reqs.size() == 2);
+    const auto images = [](const Message& m) {
+        return std::ranges::count_if(
+            m.parts, [](const auto& p) { return std::holds_alternative<lol::provider::Image>(p); });
+    };
+    CHECK(images(reqs[1].messages[2]) == 1); // the older picture stays
+    CHECK(images(reqs[1].messages[6]) == 0);
+    const auto said = all_text(std::span(reqs[1].messages).subspan(6, 1));
+    CHECK(said.contains("8000 pixels"));
+    CHECK_FALSE(said.contains("cannot see images"));
+}
+
+TEST_CASE("loop: a report continued after a cut is the whole report, first line included",
+          "[agent][loop]") {
+    Rig rig;
+    auto cut = say("Fixed the parser.\nChanged: a.cpp\n");
+    cut.stop = lol::provider::StopReason::max_tokens;
+    rig.provider.push(std::move(cut));
+    rig.provider.push(say("Verified: make test → 0\nNext: nothing"));
+    auto end = run_async([&](auto ex) {
+        return [](auto ex2, Rig& r) -> asio::awaitable<TurnEnd> {
+            Agent agent(ex2, r.spec(), r.services());
+            co_return co_await agent.run("fix it");
+        }(ex, rig);
+    });
+    CHECK(end.text == "Fixed the parser.\nChanged: a.cpp\nVerified: make test → 0\nNext: nothing");
+}
+
+TEST_CASE("loop: an empty final reply is asked again once, then is a provider failure",
+          "[agent][loop]") {
+    Rig rig;
+    rig.provider.push(say(""));
+    rig.provider.push(say("done"));
+    auto once = run_async([&](auto ex) {
+        return [](auto ex2, Rig& r) -> asio::awaitable<TurnEnd> {
+            Agent agent(ex2, r.spec(), r.services());
+            co_return co_await agent.run("go");
+        }(ex, rig);
+    });
+    CHECK(once.status == TurnEnd::Status::end_turn);
+    CHECK(once.text == "done");
+
+    Rig mute;
+    mute.provider.push(say(""));
+    mute.provider.push(say(""));
+    auto twice = run_async([&](auto ex) {
+        return [](auto ex2, Rig& r) -> asio::awaitable<TurnEnd> {
+            Agent agent(ex2, r.spec(), r.services());
+            co_return co_await agent.run("go");
+        }(ex, mute);
+    });
+    CHECK(twice.status == TurnEnd::Status::failed);
+    CHECK(twice.cause == Failure::Cause::provider);
+    CHECK(twice.text.contains("empty"));
+}
+
+TEST_CASE("loop: reads in rotation that bring nothing new get one reminder, never a refusal",
+          "[agent][loop]") {
+    Rig rig;
+    rig.tools.add(
+        "read",
+        [](const lol::provider::ToolCall& c, const auto&) {
+            return ok(c, "1: " + string_arg(c, "path")); // each file always says the same
+        },
+        true);
+    int round = 0;
+    for (int i = 0; i < 4; ++i) {
+        for (const auto* path : {"a.cpp", "b.cpp", "c.cpp"}) {
+            rig.provider.push(calls(
+                {call(std::format("r{}", round++), "read", {{"path", path}, {"offset", i}})}));
+        }
+    }
+    rig.provider.push(say("done"));
+    std::vector<Message> history;
+    run_async([&](auto ex) {
+        return [](auto ex2, Rig& r, std::vector<Message>& h) -> asio::awaitable<TurnEnd> {
+            Agent agent(ex2, r.spec(), r.services());
+            auto e = co_await agent.run("look around");
+            h = agent.history();
+            co_return e;
+        }(ex, rig, history);
+    });
+    int reminded = 0;
+    for (const auto& m : history) {
+        for (const auto* r : results_of(m)) {
+            CHECK_FALSE(r->is_error);
+            reminded += r->content.contains("brought nothing new") ? 1 : 0;
+        }
+    }
+    CHECK(reminded == 1);
 }

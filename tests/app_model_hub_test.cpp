@@ -169,7 +169,8 @@ struct Rig {
                          .listener = &usage,
                          .priced_only = priced_only,
                          .observer = &seen,
-                         .on_new_key = [this] { ++renewed; }}};
+                         .on_new_key = [this] { ++renewed; },
+                         .roll = [] { return 0.0; }}};
     }
 };
 
@@ -761,7 +762,8 @@ struct FailoverRig {
                          .catalog = catalog,
                          .listener = listener != nullptr ? listener : &usage,
                          .observer = &seen,
-                         .fallbacks = std::move(fallbacks)}};
+                         .fallbacks = std::move(fallbacks),
+                         .roll = [] { return 0.0; }}};
     }
 
     [[nodiscard]] std::vector<std::string> failovers() const {

@@ -141,16 +141,16 @@ TEST_CASE("FileBatch: all renamed in on commit; nothing changed and nothing left
     const auto b = put(dir, "sub/b.txt", "B");
     {
         FileBatch batch;
-        REQUIRE(batch.stage(a, ByteSource{.bytes = "A2"}, {}));
-        REQUIRE(batch.stage(b, ByteSource{.bytes = "B2"}, {}));
+        REQUIRE(batch.stage(a, ByteSource{.bytes = "A2"}, {}, stamp_of(a)));
+        REQUIRE(batch.stage(b, ByteSource{.bytes = "B2"}, {}, stamp_of(b)));
         CHECK(slurp(dir, "a.txt") == "A"); // staged only
     }
     CHECK(slurp(dir, "a.txt") == "A");
     CHECK(std::distance(std::filesystem::directory_iterator(dir.path()),
                         std::filesystem::directory_iterator{}) == 2); // a.txt and sub/
     FileBatch batch;
-    REQUIRE(batch.stage(a, ByteSource{.bytes = "A2"}, {}));
-    REQUIRE(batch.stage(b, ByteSource{.bytes = "B2"}, {}));
+    REQUIRE(batch.stage(a, ByteSource{.bytes = "A2"}, {}, stamp_of(a)));
+    REQUIRE(batch.stage(b, ByteSource{.bytes = "B2"}, {}, stamp_of(b)));
     auto written = batch.commit();
     REQUIRE(written);
     CHECK(written->size() == 2);
@@ -165,8 +165,8 @@ TEST_CASE("FileBatch: a rename that fails puts back the files already replaced",
     const auto a = put(dir, "a.txt", "A");
     const auto b = put(dir, "b.txt", "B");
     FileBatch batch;
-    REQUIRE(batch.stage(a, ByteSource{.bytes = "A2"}, {}));
-    REQUIRE(batch.stage(b, ByteSource{.bytes = "B2"}, {}));
+    REQUIRE(batch.stage(a, ByteSource{.bytes = "A2"}, {}, stamp_of(a)));
+    REQUIRE(batch.stage(b, ByteSource{.bytes = "B2"}, {}, stamp_of(b)));
     // b.txt becomes a directory after it was staged: its rename fails.
     std::filesystem::remove(b);
     std::filesystem::create_directories(b / "keep");
@@ -174,6 +174,28 @@ TEST_CASE("FileBatch: a rename that fails puts back the files already replaced",
     REQUIRE_FALSE(written);
     CHECK(written.error().find("no file of the batch was changed") != std::string::npos);
     CHECK(slurp(dir, "a.txt") == "A");
+}
+
+TEST_CASE("FileBatch: a file saved while the batch was staged is kept, the batch undone",
+          "[tools][mmap]") {
+    // FT4: a codemod staged for seconds, then renamed over what the user saved meanwhile.
+    TempDir dir;
+    const auto a = put(dir, "a.txt", "A");
+    const auto b = put(dir, "b.txt", "B");
+    {
+        FileBatch batch;
+        REQUIRE(batch.stage(a, ByteSource{.bytes = "A2"}, {}, stamp_of(a)));
+        REQUIRE(batch.stage(b, ByteSource{.bytes = "B2"}, {}, stamp_of(b)));
+        put(dir, "b.txt", "the user's B"); // same inode, new bytes
+        auto written = batch.commit();
+        REQUIRE_FALSE(written);
+        CHECK(written.error().find(b.string() + " changed on disk") != std::string::npos);
+        CHECK(written.error().find("no file of the batch was changed") != std::string::npos);
+    }
+    CHECK(slurp(dir, "a.txt") == "A");
+    CHECK(slurp(dir, "b.txt") == "the user's B");
+    CHECK(std::distance(std::filesystem::directory_iterator(dir.path()),
+                        std::filesystem::directory_iterator{}) == 2); // no temp file left
 }
 
 TEST_CASE("read: a 200 MB file pages with peak RSS under 25 MiB plus a page",

@@ -1,5 +1,6 @@
 // The picking rules on real model lists of 2026-12-16 (tests/fixtures/staff/README.md).
 
+#include "lol/agent/staff.hpp"
 #include "lol/agent/staffing.hpp"
 
 #include "support/provider_fakes.hpp"
@@ -71,11 +72,50 @@ TEST_CASE("auto staff: without facts about main everything stays on main", "[age
         CHECK(judge(picks, {std::string{main}}) == "main's");
     };
     check_all_main("local/llama", {});
-    check_all_main("openrouter/minimax/minimax-m4", openrouter()); // served, not in the index
     // Ids only, and prices under names lol does not read.
     check_all_main("requesty/glm-5.4", served("requesty", "https://router.requesty.ai/v1"));
-    const auto nothing = ScoreIndex{};
-    CHECK_FALSE(pick_staff("openrouter/z-ai/glm-5.4", openrouter(), nothing).any());
+    // A profile with main alone.
+    const auto all = openrouter();
+    const auto alone = std::ranges::find(all, "openrouter/z-ai/glm-5.4", &ServedModel::ref);
+    REQUIRE(alone != all.end());
+    check_all_main("openrouter/z-ai/glm-5.4", {*alone});
+}
+
+namespace {
+
+ServedModel priced(std::string ref, double in, double out) {
+    return {.ref = ref,
+            .info = {.id = ref.substr(ref.find('/') + 1),
+                     .context = 200'000,
+                     .pricing = Pricing{.in = in, .out = out},
+                     .tools = true}};
+}
+
+} // namespace
+
+TEST_CASE("auto staff: without a score, the dearest model plans and a cheap capable one works",
+          "[agent][staff]") {
+    // Failure first: no index entry for main meant everything on main, a plan on a mid model.
+    const std::vector<ServedModel> profile{priced("p/mid-coder", 2, 8),
+                                           priced("p/frontier", 15, 75),
+                                           priced("p/cheap-coder", 0.3, 1.2),
+                                           priced("p/tiny", 0.05, 0.1)};
+    auto small = profile;
+    small[3].info.context = 32'000; // under the floor: never a worker
+    const auto picks = pick_staff("p/mid-coder", small, ScoreIndex{});
+    REQUIRE(picks.main.has_value());
+    CHECK(picks.plan == "p/frontier");
+    CHECK(picks.worker == "p/cheap-coder");
+    CHECK(picks.explore == "p/cheap-coder");
+    CHECK(picks.compact == "p/mid-coder");
+    CHECK(judge(picks, {"p/cheap-coder"}) == "p/mid-coder");
+    CHECK(picks.any());
+    // Main the dearest and nothing in the cheap tier: everything stays on main.
+    const std::vector<ServedModel> dear{priced("p/frontier", 15, 75), priced("p/mid", 2, 8)};
+    const auto top = pick_staff("p/frontier", dear, ScoreIndex{});
+    CHECK(top.plan == "p/frontier");
+    CHECK(top.worker == "p/frontier");
+    CHECK_FALSE(top.any());
 }
 
 TEST_CASE("auto staff: a meh main on OpenRouter plans high, codes cheap, checks elsewhere",
@@ -131,8 +171,16 @@ TEST_CASE("auto staff: every pick is fit, scored, over its floor and within main
             CHECK((ref == m.ref || unfit_reason(info(ref)).empty()));
         }
         if (picks.worker != m.ref) {
-            CHECK(must(index().find(info(picks.worker).id)).value >= index().top() - kWorkerFloor);
             CHECK(price_at_mix(must(info(picks.worker).pricing)) <= must(picks.main).price);
+        }
+        if (!index().find(m.info.id)) {
+            // Priced, not scored: the plan costs more than main, if it is not main.
+            CHECK((picks.plan == m.ref ||
+                   price_at_mix(must(info(picks.plan).pricing)) > must(picks.main).price));
+            continue;
+        }
+        if (picks.worker != m.ref) {
+            CHECK(must(index().find(info(picks.worker).id)).value >= index().top() - kWorkerFloor);
         }
         CHECK(must(index().find(info(picks.plan).id)).value >= must(picks.main).score.value);
         CHECK(picks.choices.size() <= kMaxChoices);
@@ -167,4 +215,12 @@ TEST_CASE("auto staff: a dear cache makes a cheap input price dear", "[agent][st
     CHECK(price_at_mix({.in = 1, .out = 1, .cache_read = 0.1}) <
           price_at_mix({.in = 0.5, .out = 1, .cache_read = 0.5}));
     CHECK(price_at_mix({.in = 1, .out = 1}) == price_at_mix({.in = 1, .out = 1, .cache_read = 1}));
+}
+
+TEST_CASE("auto staff: the brief orders a review only where a slice is risky", "[agent][staff]") {
+    // Failure first: "after a slice" put a review after every one, doubling each slice's cost.
+    const auto brief = staff_brief(Staff::all("m"), StaffPicks{}, false);
+    CHECK_FALSE(brief.contains("After a slice"));
+    CHECK(brief.contains("A risky slice (a contract, concurrency, security, data) can get a "
+                         "`task {role: \"review\"}`"));
 }

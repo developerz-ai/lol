@@ -1,0 +1,18 @@
+{
+  "why": "NP1: Claude 4.7 and later refuse thinking {type: enabled}; a default run on an Anthropic key exited 2",
+  "model": "claude-opus-4-7",
+  "ask": "say hello",
+  "main": [
+    [
+      {
+        "say": "Hello."
+      }
+    ]
+  ],
+  "expect": {
+    "exit": 0,
+    "bytes_sent": 35697
+  },
+  "fixture": "calc",
+  "reasons": true
+}

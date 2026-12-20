@@ -334,3 +334,98 @@ TEST_CASE("read: a file is read to its end, not to the size stat reports", "[too
     CHECK_FALSE(r.is_error);
     CHECK(has(r.content, "1: Name:"));
 }
+
+TEST_CASE("read: lol's own state dir is refused, with what to do instead", "[tools][read]") {
+    // GX10: `read .lol/config.toml` in a dotfiles repo sent lol's provider keys to the model.
+    ToolHarness h;
+    const lol::test::ScopedEnv home({{"HOME", h.dir.path().c_str()}});
+    const auto key = lol::test::put(h.dir, ".lol/config.toml", "key = \"sk-test\"\n");
+    auto r = read(h, ".lol/config.toml");
+    CHECK(r.is_error);
+    CHECK_FALSE(has(r.content, "sk-test"));
+    CHECK(has(r.content, "lol's own state"));
+    CHECK(has(r.content, "lol init"));
+    r = read(h, ".lol/../.lol/./config.toml"); // any spelling of the path
+    CHECK(r.is_error);
+    CHECK_FALSE(has(r.content, "sk-test"));
+    r = read(h, ".lol");
+    CHECK(r.is_error);
+    // A symlink into it is the same file.
+    std::filesystem::create_symlink(key, h.dir / "cfg");
+    r = read(h, "cfg");
+    CHECK(r.is_error);
+    CHECK_FALSE(has(r.content, "sk-test"));
+}
+
+namespace {
+
+std::string be(std::uint32_t v, int bytes) {
+    std::string out;
+    for (int i = bytes - 1; i >= 0; --i) {
+        out += static_cast<char>((v >> (8U * static_cast<unsigned>(i))) & 0xFFU);
+    }
+    return out;
+}
+
+std::string png_of(std::uint32_t w, std::uint32_t h) {
+    return std::string("\x89PNG\r\n\x1a\n", 8) + std::string("\0\0\0\rIHDR", 8) + be(w, 4) +
+           be(h, 4) + std::string("\x08\x02\0\0\0", 5);
+}
+
+// SOI, an APP0 segment, then a baseline SOF0 frame header.
+std::string jpeg_of(std::uint32_t w, std::uint32_t h) {
+    return std::string("\xFF\xD8\xFF\xE0", 4) + be(16, 2) +
+           std::string("JFIF\0\1\1\0\0\1\0\1\0\0", 14) + std::string("\xFF\xC0", 2) + be(17, 2) +
+           "\x08" + be(h, 2) + be(w, 2) + "\x03";
+}
+
+} // namespace
+
+TEST_CASE("read: a picture over 8000 px a side is refused with how to cut it", "[tools][read]") {
+    // TS1b: a full-page screenshot went out and the provider refused the whole request.
+    ToolHarness h;
+    put(h.dir, "tall.png", png_of(1280, 9000));
+    auto r = read(h, "tall.png");
+    CHECK(r.is_error);
+    CHECK_FALSE(r.image.has_value());
+    CHECK(has(r.content, "1280×9000"));
+    CHECK(has(r.content, "8000"));
+    CHECK(has(r.content, "-crop"));
+    put(h.dir, "wide.jpg", jpeg_of(8001, 100));
+    r = read(h, "wide.jpg");
+    CHECK(r.is_error);
+    CHECK(has(r.content, "8001×100"));
+    put(h.dir, "ok.png", png_of(1280, 900));
+    r = read(h, "ok.png");
+    REQUIRE_FALSE(r.is_error);
+    CHECK(r.image.has_value());
+    CHECK(has(r.content, "1280×900"));
+    put(h.dir, "ok.jpg", jpeg_of(640, 480));
+    r = read(h, "ok.jpg");
+    REQUIRE_FALSE(r.is_error);
+    CHECK(has(r.content, "640×480"));
+}
+
+TEST_CASE("read: a scanned PDF and a BMP say how to see them", "[tools][read]") {
+    // TS12: a scan read as empty text; a BMP as "a binary file", with no way forward.
+    ToolHarness h;
+    put(h.dir,
+        "pic.bmp",
+        std::string("BM\x36\0\0\0\0\0\0\0\x36\0\0\0\x28\0\0\0\1\0\0\0\1\0\0\0", 26));
+    auto r = read(h, "pic.bmp");
+    CHECK(r.is_error);
+    CHECK(has(r.content, "a BMP picture"));
+    CHECK(has(r.content, "magick"));
+    if (lol::tools::find_program("pdftotext").empty()) {
+        SKIP("pdftotext is not installed");
+    }
+    put(h.dir,
+        "scan.pdf",
+        "%PDF-1.1\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]"
+        "/Count 1>>endobj\n3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 100 100]>>endobj\n"
+        "trailer<</Root 1 0 R>>\n%%EOF\n");
+    r = read(h, "scan.pdf");
+    CHECK(r.is_error);
+    CHECK(has(r.content, "no text layer"));
+    CHECK(has(r.content, "pdftoppm"));
+}

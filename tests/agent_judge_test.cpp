@@ -1489,3 +1489,133 @@ TEST_CASE("fingerprint: a failed hash-object batch is split alone, the others ar
     // Every batch once, then one command per path of the failed batch alone.
     CHECK(runs == batches.size() + batches[0].paths.size());
 }
+
+TEST_CASE("judge: a one-shot request asks for no cache and carries the session as `judge`",
+          "[agent][judge]") {
+    FakeProvider model;
+    model.push(say(verdict_json(true)));
+    auto verdict = run_async([&](auto) {
+        return [](FakeProvider& m) -> asio::awaitable<std::expected<Verdict, Failure>> {
+            Judge judge(m, "judge-model", std::string(kJudgePrompt));
+            judge.set_session("5ec2e7");
+            co_return co_await judge.judge("goal", {}, Evidence{});
+        }(model);
+    });
+    REQUIRE(verdict);
+    const auto reqs = model.requests();
+    REQUIRE(reqs.size() == 1);
+    CHECK_FALSE(reqs[0].cache);
+    CHECK(reqs[0].agent == "judge");
+    CHECK(reqs[0].session_secret == "5ec2e7");
+}
+
+TEST_CASE("run: a line the user typed mid-run reaches the judge, above the goal",
+          "[agent][judge]") {
+    Rig rig;
+    const auto inbox = std::make_shared<Mailbox>();
+    rig.tools.add("note", [&](const auto& c, const auto&) {
+        inbox->post(Mail{.from = "user", .text = "no PR, just commit"});
+        return ok(c, "noted");
+    });
+    rig.model.push(calls({call("n1", "note", {})}));
+    rig.model.push(say(std::string(kReport)));
+    rig.judge_model.push(say(verdict_json(true)));
+    const auto result = run_async([&](auto ex) {
+        return [](auto ex2, Rig& r, std::shared_ptr<Mailbox> box) -> asio::awaitable<RunResult> {
+            AgentSpec spec;
+            spec.models = {"main-model"};
+            spec.waits_for_commands = false;
+            auto services = r.services();
+            services.inbox = std::move(box);
+            Agent agent(ex2, spec, services);
+            Judge judge(r.judge_model, "judge-model", std::string(kJudgePrompt));
+            EvidenceCollector ev(r.shell, r.dir.path(), "abc123");
+            Judging judging{judge, ev, r.commands};
+            judging.judge_backoff = std::chrono::milliseconds{1};
+            co_return co_await drive(agent, r.goal, "make the tests pass", &judging, r.observer);
+        }(ex, rig, inbox);
+    });
+    CHECK(result.status == RunResult::Status::met);
+    REQUIRE(rig.judge_model.requests().size() == 1);
+    const auto asked = last_text(rig.judge_model.requests()[0]);
+    const auto goal_at = asked.find("GOAL=");
+    const auto line_at = asked.find("no PR, just commit");
+    REQUIRE(line_at != std::string::npos);
+    CHECK(line_at < asked.find("ITEMS=")); // in the goal block, not lost in the evidence
+    CHECK(asked.substr(goal_at, line_at - goal_at).contains("win over the goal"));
+}
+
+TEST_CASE("verdict: the last verdict object wins; met beside not_met is not_met",
+          "[agent][judge]") {
+    auto drafted = parse_verdict(
+        "Draft: {\"verdict\": \"met\"}\nOn second look:\n{\"verdict\": \"not_met\", \"gaps\": "
+        "[\"no test ran\"]}");
+    REQUIRE(drafted);
+    CHECK_FALSE(drafted->met);
+    CHECK(drafted->gaps == std::vector<std::string>{"no test ran"});
+    // A doubt anywhere stands: not_met beside a later met is not_met.
+    auto doubted = parse_verdict("{\"verdict\": \"not_met\", \"gaps\": [\"x\"]}\nNow it "
+                                 "ran:\n{\"verdict\": \"met\"}");
+    REQUIRE(doubted);
+    CHECK_FALSE(doubted->met);
+    CHECK(doubted->gaps == std::vector<std::string>{"x"});
+    auto revised = parse_verdict("{\"verdict\": \"not_met\", \"gaps\": [\"a\"]}\n"
+                                 "{\"verdict\": \"not_met\", \"gaps\": [\"b\"]}");
+    REQUIRE(revised);
+    CHECK(revised->gaps == std::vector<std::string>{"b"});
+}
+
+TEST_CASE("run: a judge that never says `progress` cannot keep a flailing run going",
+          "[agent][judge][e2e]") {
+    for (const bool says_true : {false, true}) {
+        INFO("judge says progress: " << says_true);
+        Rig rig;
+        rig.judge_model.respond([says_true](const auto&) {
+            return FakeProvider::Reply(
+                say(says_true ? R"({"verdict":"not_met","gaps":["bug remains"],"progress":true})"
+                              : R"({"verdict":"not_met","gaps":["bug remains"]})"));
+        });
+        for (int i = 0; i < 12; ++i) { // each round edits something new: a new fact each time
+            rig.model.push(calls({call(std::format("b{}", i),
+                                       "bash",
+                                       {{"command", std::format("echo idea {} > f{}", i, i)}})}));
+            rig.model.push(say(std::format(
+                "Tried idea {}.\nChanged: f{}\nVerified: none\nDeferred: none\nNext: retry",
+                i,
+                i)));
+        }
+        auto result = drive_with_judge(rig, "fix the bug");
+        CHECK(result.status == RunResult::Status::deferred);
+        CHECK(rig.judge_model.requests().size() <= 8);
+    }
+}
+
+TEST_CASE("evidence: what changes each round comes last, so two rounds share a prefix",
+          "[agent][judge]") {
+    Evidence a;
+    a.commands = {CommandRecord{.agent = "main", .command = "make test", .exit_code = 1}};
+    a.diff_stat = "a.cpp | 2 +-";
+    a.pr_states = "(none)";
+    a.final_text = "Tried one thing.";
+    auto b = a;
+    b.final_text = "Tried another.";
+    const auto ra = a.render();
+    const auto rb = b.render();
+    const auto differs = static_cast<std::size_t>(std::ranges::mismatch(ra, rb).in1 - ra.begin());
+    CHECK(differs > ra.find("Diff vs the run's start commit"));
+    CHECK(differs > ra.find("make test"));
+    CHECK(ra.ends_with("> Tried one thing."));
+}
+
+TEST_CASE("run: a judge refused for payment or a key is asked once, not five times",
+          "[agent][judge]") {
+    Rig rig;
+    rig.model.push(say(std::string(kReport)));
+    rig.judge_model.respond([](const auto&) {
+        return FakeProvider::Reply(std::unexpected(fake_error(402, "out of credits")));
+    });
+    const auto result = drive_with_judge(rig, "goal");
+    CHECK(result.status == RunResult::Status::deferred);
+    CHECK(rig.judge_model.requests().size() == 1);
+    CHECK(result.report.contains("402"));
+}

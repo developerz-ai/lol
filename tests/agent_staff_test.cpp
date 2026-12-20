@@ -39,7 +39,7 @@ struct Board {
 TEST_CASE("staff: unknown refs, roles and durations are errors, nothing changes",
           "[agent][staff]") {
     Board b;
-    auto bad_ref = b.board.apply({{"role", "worker"}, {"model", "nope 1"}});
+    auto bad_ref = b.board.apply({{"role", "plan"}, {"model", "nope 1"}});
     REQUIRE_FALSE(bad_ref);
     CHECK(bad_ref.error() == "no model matches \"nope 1\"");
     CHECK_FALSE(b.board.apply({{"role", "pilot"}, {"model", "glm"}}));
@@ -317,4 +317,30 @@ TEST_CASE("auto staff: the brief names who does what, a short list and its sourc
     REQUIRE(a.board.apply({{"role", "all"}, {"model", "glm"}, {"until", "exit"}}));
     CHECK(a.board.brief() == "glm");
     CHECK(a.board.summary().empty());
+}
+
+TEST_CASE(
+    "staff: workers named in plain words; one the catalog lacks is said, main takes its seats",
+    "[agent][staff]") {
+    Board b;
+    // Failure first: one unknown word refused the whole request, and no worker moved.
+    const auto r = b.board.apply({{"role", "worker"}, {"model", "deepseek, nope hy4, gpt"}});
+    REQUIRE(r);
+    CHECK(r->contains("Resolved: deepseek → z-ai/deepseek; gpt → z-ai/gpt. Not found, so main "
+                      "(opus) takes their seats: no model matches \"nope hy4\""));
+    CHECK(b.board.current().worker ==
+          std::vector<std::string>{"z-ai/deepseek", "opus", "z-ai/gpt"});
+    // Eight seats, round-robin over the three.
+    std::vector<std::string> seats;
+    for (int i = 0; i < 8; ++i) {
+        seats.push_back(b.board.models_for("worker").front());
+    }
+    CHECK(seats == std::vector<std::string>{"z-ai/deepseek",
+                                            "opus",
+                                            "z-ai/gpt",
+                                            "z-ai/deepseek",
+                                            "opus",
+                                            "z-ai/gpt",
+                                            "z-ai/deepseek",
+                                            "opus"});
 }

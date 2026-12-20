@@ -17,6 +17,7 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <iterator>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -376,8 +377,33 @@ TEST_CASE("e2e: what the user asks to be deleted or reset is, at once", "[e2e]")
     CHECK(ran.exit.code == 0);
     CHECK(r.text("notes.txt") == "<gone>");
     CHECK(r.text("calc.sh") != kMine);
-    CHECK(r.result_of("a").starts_with("exit=0"));
-    CHECK(r.result_of("b").starts_with("exit=0"));
+    // What the user's words let go is copied to the scratch dir's kept/ first (GF8).
+    CHECK(r.result_of("a").contains("exit=0"));
+    CHECK(r.result_of("a").contains("kept a copy of the user's notes.txt"));
+    CHECK(r.result_of("b").contains("exit=0"));
+    // The note says where: the scratch dir, wherever config puts it.
+    const auto note = r.result_of("a");
+    const auto in = note.find(" in ", note.find("kept a copy"));
+    const auto end = note.find("/ first", in);
+    REQUIRE(end != std::string::npos);
+    const std::filesystem::path kept = note.substr(in + 4, end - in - 4);
+    CHECK(kept.filename() == "kept");
+    std::ifstream copy(kept / "notes.txt");
+    CHECK(std::string(std::istreambuf_iterator<char>(copy), {}) == kMine);
+}
+
+TEST_CASE("e2e: a removal word in passing loses nothing of the user's", "[e2e]") {
+    // GF8, seen: "Write clean code" switched the protection off for the whole run, and this
+    // command then destroyed the user's uncommitted work.
+    const Rig r = rig({{bash("a", "git checkout -- . && git clean -fd")}, {report("Tidied.")}},
+                      {ScriptedModel::met()});
+    r.put("calc.sh", kMine);
+    r.put("notes.txt", kMine);
+    const auto ran = r.run({"-p", "Write clean code"});
+    INFO(show(ran));
+    CHECK(r.text("calc.sh") == kMine);
+    CHECK(r.text("notes.txt") == kMine);
+    CHECK(r.result_of("a").starts_with("refused: "));
 }
 
 TEST_CASE("e2e: what a `!` command prints is not the user asking for a removal", "[e2e]") {

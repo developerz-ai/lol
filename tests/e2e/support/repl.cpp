@@ -82,6 +82,12 @@ Repl::Repl(const ScriptedModel& model)
     , world_(provider_->base_url()) {
 }
 
+Repl::Repl(Responder responder)
+    : provider_(need(FakeProvider::start(std::move(responder))))
+    , repo_(need(FixtureRepo::create("calc", {.with_origin = false})))
+    , world_(provider_->base_url()) {
+}
+
 void Repl::start(std::vector<std::string> args, std::string_view typed_ahead) {
     launch(std::move(args), typed_ahead);
     REQUIRE(child_->wait_for_output("❯", 60s, 2)); // the editor's own prompt: it owns the tty now

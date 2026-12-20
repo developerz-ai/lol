@@ -8,6 +8,7 @@
 
 #include <chrono>
 #include <filesystem>
+#include <format>
 #include <string>
 
 using namespace lol::store;
@@ -165,4 +166,49 @@ TEST_CASE("the dir lol.db creates is owner-only: transcripts are private", "[sto
     REQUIRE(Db::open(home / "lol.db"));
     namespace fs = std::filesystem;
     CHECK(fs::status(home).permissions() == fs::perms::owner_all);
+}
+
+TEST_CASE("a damaged lol.db is named, and the fix moves its WAL with it", "[store]") {
+    const TempDir dir;
+    const auto path = dir.path() / "lol.db";
+    lol::store::test::write_file(path, std::string(4096, 'x'));
+    lol::store::test::write_file(dir.path() / "lol.db-wal", "");
+    auto db = Db::open(path);
+    REQUIRE_FALSE(db);
+    CHECK(db.error().code == Code::corrupt);
+    CHECK(db.error().message.contains(path.string()));
+    // All three files go: the database alone, moved, would meet its old WAL again.
+    CHECK(db.error().fix.contains(std::format("'{}'*", path.string())));
+    CHECK(db.error().fix.contains("broken"));
+}
+
+TEST_CASE("a lol.db that stays busy is named, and says to wait", "[store][concurrency][slow]") {
+    const TempDir dir;
+    const auto path = dir.path() / "lol.db";
+    REQUIRE(Db::open(path));
+    // Another process holds an exclusive lock past busy_timeout: even reading the version waits.
+    SQLite::Database holder(path.string(), SQLite::OPEN_READWRITE);
+    holder.exec("PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE");
+    holder.exec("CREATE TABLE hold (x)"); // takes the lock now
+    auto db = Db::open(path);
+    REQUIRE_FALSE(db);
+    CHECK(db.error().code == Code::busy);
+    CHECK(db.error().message.contains(path.string()));
+    CHECK_FALSE(db.error().fix.empty());
+}
+
+TEST_CASE("a second lol opens lol.db while another holds the write lock", "[store][concurrency]") {
+    const TempDir dir;
+    const auto path = dir.path() / "lol.db";
+    REQUIRE(Db::open(path));
+    // A long write (a VACUUM of a big lol.db takes seconds): readers go on, a migration would wait.
+    SQLite::Database writer(path.string(), SQLite::OPEN_READWRITE);
+    writer.exec("BEGIN IMMEDIATE");
+    writer.exec("INSERT INTO kv (key, value) VALUES ('w', 'x')");
+    const auto started = std::chrono::steady_clock::now();
+    auto db = Db::open(path);
+    REQUIRE(db.has_value());
+    CHECK(std::chrono::steady_clock::now() - started < std::chrono::seconds(2));
+    CHECK(db->user_version().value() == schema_version());
+    writer.exec("ROLLBACK");
 }

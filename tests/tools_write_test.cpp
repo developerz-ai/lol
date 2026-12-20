@@ -2,11 +2,13 @@
 
 #include "support/tools_fakes.hpp"
 #include <sys/stat.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 
 #include <boost/json.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <array>
 #include <expected>
 #include <filesystem>
 #include <string>
@@ -197,4 +199,35 @@ TEST_CASE("write: no temp files left behind", "[tools][write]") {
     for (const auto& e : std::filesystem::directory_iterator(h.dir.path())) {
         CHECK_FALSE(e.path().filename().string().starts_with(".a.txt.lol-"));
     }
+}
+
+TEST_CASE("write: a directory that cannot be listed still takes the file, as a success",
+          "[tools][write]") {
+    // FT18: the directory fsync failed (mode 0300: no read), so a write that landed was an error.
+    if (::geteuid() == 0) {
+        SKIP("root reads every directory");
+    }
+    ToolHarness h;
+    std::filesystem::create_directories(h.dir / "drop");
+    REQUIRE(::chmod((h.dir / "drop").c_str(), 0300) == 0);
+    const auto r = write(h, "drop/new.txt", "a\n");
+    REQUIRE(::chmod((h.dir / "drop").c_str(), 0700) == 0);
+    CHECK_FALSE(r.is_error);
+    CHECK(slurp(h.dir, "drop/new.txt") == "a\n");
+}
+
+TEST_CASE("write: the old file's extended attributes are kept", "[tools][write]") {
+    // FT27: owner, ACL and xattrs were lost on every rewrite (a new inode is renamed in).
+    ToolHarness h;
+    const auto p = put(h.dir, "a.txt", "a\n");
+    constexpr std::string_view kValue = "kept";
+    if (::setxattr(p.c_str(), "user.lol_test", kValue.data(), kValue.size(), 0) != 0) {
+        SKIP("this file system takes no user xattrs");
+    }
+    read_it(h, "a.txt");
+    REQUIRE_FALSE(write(h, "a.txt", "b\n").is_error);
+    std::array<char, 16> got{};
+    const auto n = ::getxattr(p.c_str(), "user.lol_test", got.data(), got.size());
+    REQUIRE(n == static_cast<ssize_t>(kValue.size()));
+    CHECK(std::string_view(got.data(), kValue.size()) == kValue);
 }

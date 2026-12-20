@@ -1,3 +1,4 @@
+#include "lol/simd/utf8.hpp"
 #include "lol/tools/builtin.hpp"
 #include "lol/tools/process.hpp"
 #include "lol/tools/regex_guard.hpp"
@@ -514,4 +515,127 @@ TEST_CASE("grep {refs}: a qualified name keeps every name match and says they ar
     CHECK(r.content.find("use.cpp:2:") != std::string::npos); // Alias::bar: the same function
     CHECK(r.content.find("use.cpp:3:") != std::string::npos);
     CHECK(r.content.find("candidate, not a resolved use") != std::string::npos);
+}
+
+TEST_CASE("grep: lol's own state dir is never searched, by either engine", "[tools][grep]") {
+    // GX10: `grep sk-` in a dotfiles repo at $HOME handed lol's provider keys to the provider.
+    ToolHarness h;
+    const lol::test::ScopedEnv home({{"HOME", h.dir.path().c_str()}});
+    (void)put(h.dir, ".lol/config.toml", "key = \"sk-test\"\n");
+    (void)put(h.dir, ".profile", "export K=sk-mine\n");
+    with_each_engine([&](bool with_rg) {
+        const auto r = h.call(grep_tool(), {{"pattern", "sk-"}});
+        INFO(with_rg << ": " << r.content);
+        CHECK(r.content == ".profile:1:export K=sk-mine");
+    });
+}
+
+TEST_CASE("grep: a path that is not text is shown quoted, by either engine", "[tools][grep]") {
+    // GX4: a name with a newline split one match line in two.
+    ToolHarness h;
+    (void)put(h.dir, "new\nline.txt", "needle\n");
+    with_each_engine([&](bool with_rg) {
+        const auto r = h.call(grep_tool(), {{"pattern", "needle"}});
+        INFO(with_rg << ": " << r.content);
+        CHECK(r.content == "\"new\\nline.txt\":1:needle\n"
+                           "[a quoted name holds bytes that are not text, written as C escapes: "
+                           "bash reads it as $'new\\nline.txt']");
+    });
+}
+
+TEST_CASE("grep: a checkout git refuses as another user's is searched, and said", "[tools][grep]") {
+    // FT8: "dubious ownership" (a mounted checkout in a container) failed grep.
+    ToolHarness h;
+    REQUIRE_FALSE(h.call(bash_tool(), {{"command", "git init -q"}}).is_error);
+    (void)put(h.dir, ".gitignore", "gen/\n");
+    (void)put(h.dir, "gen/x.txt", "needle\n");
+    (void)put(h.dir, "src/y.txt", "needle\n");
+    with_each_engine([&](bool with_rg) {
+        const lol::test::ScopedEnv other({{"GIT_TEST_ASSUME_DIFFERENT_OWNER", "1"}});
+        const auto r = h.call(grep_tool(), {{"pattern", "needle"}});
+        INFO(with_rg << ": " << r.content);
+        CHECK(r.content == "src/y.txt:1:needle");
+        const auto said = h.agent.reminders->drain();
+        REQUIRE_FALSE(said.empty());
+        CHECK(said.front().find("safe.directory") != std::string::npos);
+    });
+}
+
+TEST_CASE("grep: files over 5 MiB are named as not searched, by either engine", "[tools][grep]") {
+    // FT9: with rg, a 6 MB file was skipped without a word.
+    ToolHarness h;
+    (void)put(h.dir, "big.log", std::string(6UZ * 1024 * 1024, 'a') + "\nneedle\n");
+    (void)put(h.dir, "src/y.txt", "needle\n");
+    with_each_engine([&](bool with_rg) {
+        const auto r = h.call(grep_tool(), {{"pattern", "needle"}});
+        INFO(with_rg << ": " << r.content);
+        CHECK(r.content == "src/y.txt:1:needle\n"
+                           "[1 files over 5 MiB not searched: big.log (search one with bash: "
+                           "`grep -n <pattern> <file>`)]");
+    });
+}
+
+TEST_CASE("grep: a bad regex says why and what to do, by either engine", "[tools][grep]") {
+    // FT10: rg's reason was lost ("rg failed: regex parse error:"); the fallback gave none.
+    ToolHarness h;
+    (void)put(h.dir, "a.txt", "foo(x)\n");
+    with_each_engine([&](bool with_rg) {
+        const auto r = h.call(grep_tool(), {{"pattern", "foo("}});
+        INFO(with_rg << ": " << r.content);
+        CHECK(r.is_error);
+        CHECK(r.content.starts_with("invalid regex `foo(`: "));
+        CHECK(r.content.find("escape it") != std::string::npos);
+    });
+    if (find_program("rg").empty()) {
+        return;
+    }
+    const auto r = h.call(grep_tool(), {{"pattern", "(?<=foo)\\("}});
+    CHECK(r.is_error);
+    CHECK(r.content.find("look-around, including look-ahead and look-behind, is not supported") !=
+          std::string::npos);
+    CHECK(r.content.find("rg -P") != std::string::npos);
+}
+
+TEST_CASE("grep {refs}: names that end or start on punctuation, by either engine",
+          "[tools][grep]") {
+    // FT19: `\bempty?\b` never matched `empty?`; `\b$x\b` never matched `$x`.
+    ToolHarness h;
+    (void)put(h.dir, "a.rb", "items.empty?\nnot_empty?\nrecord.save!\n");
+    (void)put(h.dir, "b.php", "$x = 1;\n$xy = 2;\n");
+    with_each_engine([&](bool with_rg) {
+        auto r = h.call(grep_tool(), {{"refs", "empty?"}});
+        INFO(with_rg << ": " << r.content);
+        CHECK(r.content == "a.rb:1:items.empty?");
+        r = h.call(grep_tool(), {{"refs", "save!"}});
+        CHECK(r.content == "a.rb:3:record.save!");
+        r = h.call(grep_tool(), {{"refs", "$x"}});
+        CHECK(r.content == "b.php:1:$x = 1;");
+    });
+}
+
+TEST_CASE("grep: `$` matches at the end of a CRLF line, by either engine", "[tools][grep]") {
+    // FT25: `foo;$` missed every line of a CRLF file.
+    ToolHarness h;
+    (void)put(h.dir, "a.c", "foo;\r\nbar;\r\n");
+    with_each_engine([&](bool with_rg) {
+        const auto r = h.call(grep_tool(), {{"pattern", "foo;$"}});
+        INFO(with_rg << ": " << r.content);
+        CHECK(r.content == "a.c:1:foo;");
+    });
+}
+
+TEST_CASE("grep: a long line is cut on a character boundary, by either engine", "[tools][grep]") {
+    // FT1's door in grep: the cut at 500 bytes split `é`, and the result was not UTF-8.
+    ToolHarness h;
+    std::string line(499, 'a');
+    for (int i = 0; i < 10; ++i) {
+        line += "\xC3\xA9";
+    }
+    (void)put(h.dir, "a.txt", line + " needle\n");
+    with_each_engine([&](bool with_rg) {
+        const auto r = h.call(grep_tool(), {{"pattern", "needle"}});
+        INFO(with_rg);
+        CHECK(r.content.find("[line cut]") != std::string::npos);
+        CHECK(lol::simd::valid_utf8(r.content) == r.content);
+    });
 }

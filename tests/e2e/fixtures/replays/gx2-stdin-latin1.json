@@ -1,0 +1,22 @@
+{
+  "why": "GX2: printf 'caf\\xe9' | lol -p x exited 2 and saved the bad bytes in the session row",
+  "args": [
+    "-p",
+    "what does stdin say?"
+  ],
+  "stdin": {
+    "latin1": "café\n"
+  },
+  "main": [
+    [
+      {
+        "say": "It says café."
+      }
+    ]
+  ],
+  "expect": {
+    "exit": 0,
+    "bytes_sent": 35642
+  },
+  "fixture": "calc"
+}

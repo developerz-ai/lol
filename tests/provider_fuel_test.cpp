@@ -140,23 +140,51 @@ TEST_CASE("OpenRouter key readings", "[provider][fuel]") {
     CHECK(must(weekly).reset_at == at("2026-12-21T00:00:00Z"));
 }
 
-TEST_CASE("router pool status", "[provider][fuel]") {
-    CHECK_FALSE(reading_from_pool_status("{}").has_value());
-    CHECK_FALSE(reading_from_pool_status(R"({"accounts":[]})").has_value());
-    const auto r = reading_from_pool_status(R"({"pool":"main","accounts":[
-        {"id":"a","state":"ready"},{"id":"b","state":"ready"},{"id":"c","state":"ready"},
-        {"id":"d","state":"ready"},
-        {"id":"e","state":"cooling_down","resetAt":"2026-12-14T14:05:00Z"}]})");
+TEST_CASE("a gateway's providers: accounts ready, logins needed, the earliest cooldown",
+          "[provider][fuel]") {
+    CHECK_FALSE(reading_from_router_providers("{}").has_value());
+    CHECK_FALSE(reading_from_router_providers(R"({"object":"list","data":[]})").has_value());
+    // multi-ai-router's GET /v1/providers (routes/v1/catalog.ts renderProviders).
+    const auto r = reading_from_router_providers(R"({"object":"list","data":[
+      {"id":"claude","accounts":3,"available":2,"active":2,"disabled":0,"cooling_down":0,
+       "exhausted":0,"needs_reauth":1,"cooling":[]},
+      {"id":"codex","accounts":2,"available":1,"active":1,"disabled":0,"cooling_down":1,
+       "exhausted":0,"needs_reauth":0,
+       "cooling":[{"cooldown_until":"2026-12-14T14:05:00.000Z","reason":"cooling-down",
+                   "window":null,"reset_source":null},
+                  {"cooldown_until":null,"reason":"cooling-down","window":null,
+                   "reset_source":null}]}]})");
     REQUIRE(r.has_value());
-    CHECK(must(r).label == "pool 4/5 ready");
+    CHECK(must(r).label == "pool 3/5 ready, 1 needs login");
     CHECK(must(r).reset_at == at("2026-12-14T14:05:00Z"));
     CHECK_FALSE(must(r).exhausted);
 
-    const auto empty = reading_from_pool_status(R"({"accounts":[
-        {"state":"exhausted","resetAt":"2026-12-14T16:00:00Z"},
-        {"state":"cooling_down","resetAt":"2026-12-14T14:05:00Z"}]})");
+    const auto empty = reading_from_router_providers(R"({"data":[
+      {"id":"claude","accounts":2,"available":0,"needs_reauth":0,
+       "cooling":[{"cooldown_until":"2026-12-14T16:00:00Z"},
+                  {"cooldown_until":"2026-12-14T14:05:00Z"}]}]})");
     CHECK(must(empty).exhausted);
+    CHECK(must(empty).label == "pool 0/2 ready");
     CHECK(must(empty).reset_at == at("2026-12-14T14:05:00Z"));
+}
+
+TEST_CASE("usage limits: a reset past eight days is no reset", "[provider][fuel]") {
+    const auto now = at("2026-12-14T12:00:00Z");
+    CHECK_FALSE(
+        usage_limit_reset(Error{.status = 429, .headers = {{"retry-after", "100000000"}}}, now));
+    CHECK_FALSE(usage_limit_reset(
+        Error{.status = 429, .body = R"({"resetAt":"2027-06-01T00:00:00Z"})"}, now));
+    CHECK(usage_limit_reset(Error{.status = 429, .headers = {{"retry-after", "604800"}}}, now) ==
+          at("2026-12-21T12:00:00Z"));
+}
+
+TEST_CASE("usage limits: an absolute reset is read against the server's Date", "[provider][fuel]") {
+    // The server's clock is ten minutes behind ours: its 13:00 is our 13:10.
+    const auto now = at("2026-12-14T12:00:00Z");
+    CHECK(usage_limit_reset(Error{.status = 429,
+                                  .body = R"({"resetAt":"2026-12-14T13:00:00Z"})",
+                                  .headers = {{"date", "Mon, 14 Dec 2026 11:50:00 GMT"}}},
+                            now) == at("2026-12-14T13:10:00Z"));
 }
 
 TEST_CASE("usage limits: only far resets are waits", "[provider][fuel]") {
@@ -265,31 +293,11 @@ TEST_CASE("fuel fetches", "[provider][fuel]") {
     CHECK(must(*key).label == "OR $5 left");
     CHECK(t.requests.back().url == "https://openrouter.ai/api/v1/key");
 
-    t.push(response(200, R"({"accounts":[{"state":"ready"}]})"));
-    const auto pool = run(read_pool_status(t, router, "main"));
+    t.push(response(200, R"({"data":[{"id":"claude","accounts":1,"available":1}]})"));
+    const auto pool = run(read_router_providers(t, router));
     REQUIRE(pool.has_value());
     CHECK(must(*pool).label == "pool 1/1 ready");
-    CHECK(t.requests.back().url == "https://router.example.test/v1/pools/main/status");
-}
-
-TEST_CASE("pool events update the gauge as they arrive", "[provider][fuel]") {
-    FakeTransport t;
-    FuelGauge gauge;
-    const Endpoint router{.name = "mar", .base_url = "https://router.example.test", .key = "k"};
-
-    t.push(net_error(lol::net::Code::connect, "down"));
-    CHECK_FALSE(run(watch_pool_events(t, router, "main", gauge)).has_value());
-
-    t.push(response(
-        200,
-        "event: pool\ndata: "
-        "{\"accounts\":[{\"state\":\"cooling_down\",\"resetAt\":\"2026-12-14T14:05:00Z\"}]}\n\n"
-        ": heartbeat\n\n"
-        "event: pool\ndata: {\"accounts\":[{\"state\":\"ready\"},{\"state\":\"ready\"}]}"));
-    REQUIRE(run(watch_pool_events(t, router, "main", gauge)).has_value());
-    CHECK(must(gauge.reading("mar")).label ==
-          "pool 2/2 ready"); // the unterminated last event counts too
-    CHECK(t.requests.back().url == "https://router.example.test/v1/pools/main/events");
+    CHECK(t.requests.back().url == "https://router.example.test/v1/providers");
 }
 
 TEST_CASE("fuel gauge is safe to share across threads", "[provider][fuel][concurrency]") {

@@ -3,6 +3,7 @@
 
 #include "support/process_state.hpp"
 #include "support/tools_fakes.hpp"
+#include "ui_pty.hpp"
 #include <fcntl.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -93,6 +94,36 @@ TEST_CASE("child runs in its own process group with stdin /dev/null", "[tools][p
     CHECK(child.reaped());
 }
 
+TEST_CASE("a command cannot reach lol's terminal: a tty prompt fails at once, nothing painted",
+          "[tools][process]") {
+    // lol on a real terminal (the pty), a command that prompts on /dev/tty as sudo, ssh-keygen and
+    // pinentry do. Sharing lol's session, the prompt painted over the screen and the line the user
+    // typed next went to the command (or it stopped on SIGTTIN and hung): a command has no tty.
+    lol::ui::test::PtyChild lol_on_tty(24, 80, [] {
+        asio::io_context io;
+        const auto start = std::chrono::steady_clock::now();
+        auto r = lol::test::run(
+            io,
+            run_command(sh("echo PAINTED-PROMPT >/dev/tty; read x </dev/tty; echo rc=$?"),
+                        1024,
+                        milliseconds(5000)));
+        const auto took = std::chrono::steady_clock::now() - start;
+        if (!r || r->out.find("rc=0") != std::string::npos || took >= milliseconds(1000)) {
+            return 1;
+        }
+        std::printf("ASKED\n"); // NOLINT(cppcoreguidelines-pro-type-vararg): the pty's reader
+        (void)std::fflush(stdout);
+        std::string line(64, '\0');
+        const auto n = ::read(STDIN_FILENO, line.data(), line.size()); // lol still has the line
+        return n > 0 && line.starts_with("next line") ? 0 : 2;
+    });
+    REQUIRE(lol_on_tty.ok());
+    REQUIRE(lol_on_tty.wait_for("ASKED", std::chrono::seconds{10}));
+    lol_on_tty.type("next line\n");
+    CHECK(lol_on_tty.wait_exit() == 0);
+    CHECK(lol_on_tty.output().find("PAINTED-PROMPT") == std::string::npos);
+}
+
 TEST_CASE("exit status and signal deaths map to shell codes", "[tools][process]") {
     asio::io_context io;
     auto a = Child::spawn(io.get_executor(), sh("exit 7"));
@@ -125,6 +156,37 @@ TEST_CASE("the environment is non-interactive and free of provider keys", "[tool
     CHECK(has("NO_COLOR=1"));
     CHECK(has("LOL_AGENT=1"));
     CHECK(has("LOL_TOOL_CALL_ID=c1"));
+}
+
+TEST_CASE("the user's git config from the environment is kept, lol's added after it",
+          "[tools][process]") {
+    const lol::test::ScopedEnv vars{{"GIT_CONFIG_COUNT", "1"},
+                                    {"GIT_CONFIG_KEY_0", "safe.directory"},
+                                    {"GIT_CONFIG_VALUE_0", "*"}};
+    const auto env = child_environment({});
+    auto has = [&](std::string_view kv) { return std::ranges::find(env, kv) != env.end(); };
+    CHECK(has("GIT_CONFIG_COUNT=3"));
+    CHECK(has("GIT_CONFIG_KEY_0=safe.directory"));
+    CHECK(has("GIT_CONFIG_VALUE_0=*"));
+    CHECK(has("GIT_CONFIG_KEY_1=core.pager"));
+    CHECK(has("GIT_CONFIG_VALUE_1=cat"));
+    CHECK(has("GIT_CONFIG_KEY_2=core.editor"));
+    CHECK(has("GIT_CONFIG_VALUE_2=true"));
+}
+
+TEST_CASE("a broken GIT_CONFIG_COUNT in the environment is replaced by lol's own",
+          "[tools][process]") {
+    const lol::test::ScopedEnv vars{{"GIT_CONFIG_COUNT", "many"}};
+    const auto env = child_environment({});
+    CHECK(std::ranges::find(env, std::string("GIT_CONFIG_COUNT=2")) != env.end());
+}
+
+TEST_CASE("the environment points gpg at no terminal", "[tools][process]") {
+    // pinentry opens $GPG_TTY even when the command has no controlling terminal
+    const lol::test::ScopedEnv vars{{"GPG_TTY", "/dev/pts/0"}};
+    const auto env = child_environment({});
+    CHECK(
+        std::ranges::none_of(env, [](const std::string& e) { return e.starts_with("GPG_TTY="); }));
 }
 
 TEST_CASE("kill_tree takes down grandchildren and leaves no zombie", "[tools][process]") {

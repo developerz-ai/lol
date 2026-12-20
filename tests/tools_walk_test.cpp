@@ -175,6 +175,14 @@ TEST_CASE("IgnoreRules: git's matching table", "[tools][walk]") {
     }
 }
 
+TEST_CASE("IgnoreRules: a BOM at the start of the file is no part of the first rule",
+          "[tools][walk]") {
+    // FT30: `\xEF\xBB\xBFbuild/` matched nothing, so build/ was searched.
+    const auto rules = IgnoreRules::parse("\xEF\xBB\xBF"
+                                          "build/\n");
+    CHECK(rules.match("build", true) == std::optional<bool>(true));
+}
+
 TEST_CASE("walk never enters .git, pruned dirs, ignored dirs or symlinks", "[tools][walk]") {
     const TempDir t;
     (void)put(t, ".git/config", "x");

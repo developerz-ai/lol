@@ -337,3 +337,14 @@ TEST_CASE("app board: an item's need inside its own PR shows on the item", "[app
     CHECK(groups[1].waits == std::vector<std::string>{"db"});
     CHECK(groups[1].items[0].waits.empty()); // said once, on the PR's line
 }
+
+TEST_CASE("app board: a pulse ETA that ran out gives way to the pace, else to ?", "[app]") {
+    Rig r;
+    r.board.begin("g", "", {});
+    r.board.set_eta(5min);
+    r.todo(R"([{"text":"a","status":"in_progress"},{"text":"b","status":"pending"}])");
+    r.now += 10min;                                  // past it, and no pulse since
+    CHECK_FALSE(r.board.view({}, std::nullopt).eta); // no pace yet: `?`, not `~1m`
+    r.todo(R"([{"text":"a","status":"done"},{"text":"b","status":"in_progress"}])");
+    CHECK(r.board.view({}, std::nullopt).eta == 10min); // one item took 10 min: one is left
+}

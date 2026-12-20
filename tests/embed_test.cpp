@@ -105,7 +105,7 @@ TEST_CASE("embed: the prompts carry the big-vague-ask and ignore-hygiene rules",
     contains("prompts/system.md", "`ask` what only the user can settle");
     contains("prompts/commands/planx.md", "another round if an answer raises a new question");
     contains("prompts/commands/feature.md", "another round if an answer raises a new question");
-    contains("prompts/system.md", "In the REPL `ask` comes only before your first change");
+    contains("prompts/system.md", "after your first change, decide and record why");
     contains("prompts/system.md", "never ask for a secret's value");
     // Measured (evals/results/2026-12-17-early-readiness.md): with this proof, in an arm that also
     // carried a second item, a cheap model named the missing key before its first edit in 8 of
@@ -177,9 +177,6 @@ TEST_CASE("embed: the prompts carry the signal-not-noise response rules", "[embe
     contains("prompts/system.md", "The user reads for two seconds, and every token costs money");
     contains("prompts/system.md", "Lead with the result or decision");
     contains("prompts/system.md",
-             "Every line carries intent: what was done or decided and why, "
-             "what blocks, what's next.");
-    contains("prompts/system.md",
              "No preamble, no restating the ask, no filler or hedging, no praise, no apology");
     contains("prompts/system.md", "Say \"not verified\" for a claim no tool result");
     contains("prompts/system.md", "Fragments and tables are fine");
@@ -193,9 +190,9 @@ TEST_CASE("embed: the prompts carry the signal-not-noise response rules", "[embe
     contains("prompts/plan.md", "Your report, one line per item, no prose");
 }
 
-// The owner's model for a hive: main is the general, workers are self-contained corps
+// The owner's model for a hive: main is the boss, workers own self-contained slices
 // (decision 015: only main spawns; decision 017: workers report gaps, main asks).
-TEST_CASE("embed: the prompts carry the general-and-corps hive rules", "[embed]") {
+TEST_CASE("embed: the prompts carry the boss-and-workers hive rules", "[embed]") {
     const auto contains = [](std::string_view path, std::string_view needle) {
         const auto text = lol::embedded::get(path);
         INFO(path);
@@ -203,11 +200,41 @@ TEST_CASE("embed: the prompts carry the general-and-corps hive rules", "[embed]"
         REQUIRE(text.has_value());
         CHECK(text->find(needle) != std::string_view::npos);
     };
-    contains("prompts/system.md", "A hive runs like Napoleon's army");
+    // The owner's framing (2026-12-20): main = boss, plan = smart guys, build = workers; lol staffs
+    // each role (agent/staffing.cpp), so the words name the role, not a model.
+    contains("prompts/system.md",
+             "You are the hive's boss: you talk to the user, decide and dispatch.");
+    contains("prompts/system.md", "The smart guys plan (`task {role:\"plan\"}`");
+    contains("prompts/commands/planx.md", "Steps 6–8 are the smart guys' work");
+    // The owner: advisors are rare, for a question main cannot settle; ideas back, never work.
+    contains("prompts/system.md", "a big call to the strongest model of 2-3 families in one reply");
+    contains("prompts/system.md", "Rarely, most runs never");
+    contains("prompts/system.md", "or a second opinion on your call and its why");
+    contains("prompts/advisor.md", "Nothing outside it exists for you");
+    contains("prompts/advisor.md", "What would change your answer");
+    // The owner's default width (2026-12-20): 4 workers on disjoint file sets, none for work that
+    // fits one context; the commands point at this one home instead of restating it.
+    contains("prompts/system.md", "Default: 4 workers in parallel, each on its own file set");
+    contains("prompts/system.md", "none when the work fits one context");
+    // The user's own words pick the workflow and the width: a leading `/planx` is the command, a
+    // workflow named in words is loaded with `skill` (it falls back to prompts/commands/).
+    contains("prompts/system.md", "The user's words choose it, wherever they stand");
+    contains("prompts/system.md", "→ `skill <name>` loads that workflow");
+    contains("prompts/system.md", "\"with 4 agents\" → that hive width");
+    contains("prompts/system.md", "\"fully\" → all of it, merged, no short path");
+    contains("prompts/system.md", "lol's names are no syntax to learn");
+    contains("prompts/commands/feature.md", "at the hive's default width (§ Subagents");
+    contains("prompts/commands/planx.md", "Finders at the hive's default width (§ Subagents");
+    contains("prompts/system.md", "while they run, write nothing they hold");
+    contains("prompts/system.md", "evidence before your diagnosis (marked unverified)");
+    contains("prompts/system.md", "New work in a held area goes to its worker by `send`");
     contains("prompts/system.md", "Command, don't fight");
-    contains("prompts/system.md", "Why: your context stays on the whole battle.");
+    contains("prompts/system.md", "Why: your context stays on the whole run.");
     contains("prompts/system.md", "Orders state intent");
     contains("prompts/system.md", "Concentrate on the decisive point");
+    // Moved here from `task`'s description, which had to fit the tool block's budget.
+    contains("prompts/system.md", "low `thinking` for mechanical work");
+    contains("prompts/system.md", "Its worker owns that PR end to end");
     contains("prompts/system.md", "never spread evenly. Why: value per dollar.");
     contains("prompts/system.md", "March apart, fight together");
     contains("prompts/system.md", "in reserve for the surprise");
@@ -217,23 +244,99 @@ TEST_CASE("embed: the prompts carry the general-and-corps hive rules", "[embed]"
              "up to the free slots minus one kept in reserve");
     contains("prompts/system.md", "queue the rest and dispatch them as slots free");
     contains("prompts/system.md", "no named slice is left undispatched at the end");
-    contains("prompts/commands/feature.md", "up to the free slots minus one kept in reserve");
     contains("skills/hive/SKILL.md", "up to the free slots minus one kept in reserve");
     // PR workers follow the same dispatch rule, not "all in one response".
     contains("skills/hive/SKILL.md", "dispatched by step 5's rule");
     // A hive of one keeps no reserve, or no worker would ever start.
-    for (const auto* file :
-         {"prompts/system.md", "prompts/commands/feature.md", "skills/hive/SKILL.md"}) {
+    for (const auto* file : {"prompts/system.md", "skills/hive/SKILL.md"}) {
         contains(file, "no reserve when the hive holds one");
     }
     // Proof is any tool result; a pass needs its exit 0.
     contains("prompts/subagent.md", "Mark \"not verified\" what no tool result of this run backs");
     contains("prompts/judge.md", "otherwise name the missing deliverable");
-    contains("prompts/system.md", "Reports up are short (Status, Changed, Ran, Not done)");
-    contains("prompts/subagent.md", "You are a corps: the brief is the intent");
+    contains("prompts/system.md", "Read reports together");
+    contains("prompts/subagent.md", "You are a worker: the brief is the intent");
     contains("prompts/subagent.md", "Only main spawns agents");
-    contains("prompts/commands/feature.md", "most force on the critical path");
+    // One home per rule: /feature points at the hive section and skill instead of repeating it.
+    contains("prompts/commands/feature.md", "its seat tables are the briefs");
+    contains("skills/hive/SKILL.md", "Every seat runs `background: true`");
+    contains("skills/hive/SKILL.md", "never a second worker on its files");
+    contains("skills/hive/SKILL.md", "the user gets one line back saying which");
+    contains("skills/hive/SKILL.md", "objective, why, done-when, file set");
     contains("prompts/commands/planx.md", "Mark the critical path");
+}
+
+// Strong models aimed at products people use (plan 2026/12/20/101, 04): the opening keeps the
+// owner's high bar and points it at the people who meet the result; the judge holds what a person
+// runs or sees to one call that used it, and the user's lines typed mid-run to the goal.
+TEST_CASE("embed: the prompts aim the work at the people who use it", "[embed]") {
+    const auto contains = [](std::string_view path, std::string_view needle) {
+        const auto text = lol::embedded::get(path);
+        INFO(path);
+        INFO(needle);
+        REQUIRE(text.has_value());
+        CHECK(text->find(needle) != std::string_view::npos);
+    };
+    contains("prompts/system.md",
+             "Their expectations are high: they expect great things from you.");
+    contains("prompts/system.md", "judge it as they will meet it, not as the diff reads");
+    // The owner (2026-12-20): lol is about solving root problems, said once, up front.
+    contains("prompts/system.md", "a fix that only hides the error is not done");
+    contains("prompts/system.md",
+             "symptom → mechanism → cause before you fix, and name it in the report");
+    contains("prompts/system.md", "# What you ship is used");
+    contains("prompts/system.md", "Name who uses it and what for before you build");
+    contains("prompts/system.md", "Why: tests prove the code; use proves the product.");
+    contains("prompts/system.md", "The paths nobody demos end in a clear state or message");
+    contains("prompts/system.md", "Depth follows the ask");
+    contains("prompts/system.md", "A line the user types mid-run is part of the goal");
+    contains("prompts/system.md", "`bash {until:");
+    contains("prompts/system.md", "A page: `web {look}`, \"desktop\" and \"phone\".");
+    contains("prompts/system.md", "Try it:");
+    contains("prompts/judge.md", "The user added while it ran");
+    contains("prompts/judge.md", "a cancelled one is no gap");
+    contains("prompts/judge.md", "Something a person runs or sees");
+    contains("prompts/judge.md", "a refactor, docs or a library function needs none");
+    contains("prompts/subagent.md", "{{skills_index}}");
+    contains("prompts/subagent.md", "A review loads `skill review` first");
+    contains("prompts/subagent.md", "(`skill pr-land`)");
+    contains("prompts/commands/init.md", "**A walking skeleton**");
+    contains("prompts/commands/init.md", "No `.claude/commands/planx.md` or `feature.md`");
+    contains("prompts/commands/planx.md", "each writing its own `findings/<area>.md`");
+    contains("prompts/commands/planx.md", "one `<NN>-<pr>.md` per PR, few and big");
+    contains("skills/deep-dive/SKILL.md", "**Hunt**");
+    contains("skills/deep-dive/SKILL.md", "**Disprove**");
+    contains("skills/deep-dive/SKILL.md", "**Gaps**");
+    contains("skills/deep-dive/SKILL.md", "written once, by the agent that found it");
+    contains("skills/look/SKILL.md", "empty (first run, no data), long");
+}
+
+// The provider caches a prompt's prefix: what changes between requests of one session (the date,
+// git state, staff; a spawn's role and files) goes last, so a resume or a staff change keeps the
+// long stable part warm. lol splits main's prompt at the last "\n# Environment\n" (RT13).
+TEST_CASE("embed: the volatile parts of a system prompt come last", "[embed]") {
+    const auto system = lol::embedded::get("prompts/system.md").value_or("");
+    const auto env = system.rfind("\n# Environment\n");
+    REQUIRE(env != std::string_view::npos);
+    CHECK(system.substr(env) == "\n# Environment\n{{environment}}\n");
+    CHECK(system.find("{{project_instructions}}") < env);
+    CHECK(system.find("{{skills_index}}") < env);
+
+    const auto brief = lol::embedded::get("prompts/subagent.md").value_or("");
+    const auto first_per_spawn = std::min({brief.find("{{role}}"),
+                                           brief.find("{{why}}"),
+                                           brief.find("{{files_owned}}"),
+                                           brief.find("{{roster}}"),
+                                           brief.find("{{worktree}}")});
+    REQUIRE(first_per_spawn != std::string_view::npos);
+    for (const auto* shared : {"Rules:",
+                               "Status:     done",
+                               "{{skills_index}}",
+                               "{{project_instructions}}",
+                               "{{environment}}"}) {
+        INFO(shared);
+        CHECK(brief.find(shared) < first_per_spawn);
+    }
 }
 
 // Sent with every request of every run: a new rule replaces a weaker one, it is not added on top.

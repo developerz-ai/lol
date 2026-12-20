@@ -1,0 +1,4 @@
+HTTP/1.1 502 Bad Gateway
+content-type: application/json
+
+{"error":{"message":"upstream rejected the account's credentials: sign in again at https://router.example.test/accounts","type":"server_error","param":null,"code":"upstream_auth_failed","router":{"wall":"human","scope":"account","retryable":false,"reset_at":null,"reset_source":null,"retry_after_s":null,"accounts":[],"pools":["default"],"signal":null,"attempts":1,"request_id":"req_fixture","reconnect":[]}}}

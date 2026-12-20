@@ -392,3 +392,51 @@ TEST_CASE("e2e: the empty sessions of an earlier lol neither resume nor count", 
     CHECK(rows(repl.world()) == before);
     check_continues_old_goal(repl);
 }
+
+TEST_CASE("e2e: lol -c on a model its provider lists no more goes on with the default, said once",
+          "[e2e]") {
+    auto model = two_turns();
+    model.also_lists("claude-e2e-old");
+    const auto removed = std::make_shared<std::atomic<bool>>(false);
+    auto provider =
+        FakeProvider::start([answer = model.responder(), removed](const HttpRequest& request) {
+            auto response = answer(request);
+            if (request.method == "GET" && *removed) {
+                for (auto at = response.body.find("claude-e2e-old"); at != std::string::npos;
+                     at = response.body.find("claude-e2e-old")) {
+                    response.body.replace(
+                        at, std::string_view{"claude-e2e-old"}.size(), "claude-e2e-new");
+                }
+            }
+            return response;
+        });
+    REQUIRE(provider.has_value());
+    auto repo = FixtureRepo::create("calc", {.with_origin = false});
+    REQUIRE(repo.has_value());
+    const LolWorld world{(*provider)->base_url()};
+    const auto first =
+        world.run(repo->root(), {"-m", "env.anthropic/claude-e2e-old", "-p", "say hello"});
+    REQUIRE(first.has_value());
+    INFO(show(*first));
+    REQUIRE(first->exit.code == 0);
+
+    *removed = true;
+    {
+        // The model lists are cached for hours: as when it was retired days ago, none is left.
+        auto db = lol::store::Db::open(world.home() / ".lol" / "lol.db");
+        REQUIRE(db.has_value());
+        SQLite::Statement forget(db->raw(),
+                                 "DELETE FROM kv WHERE key LIKE 'catalog:%' OR key LIKE "
+                                 "'enriched:%' OR key LIKE 'relisted:%'");
+        (void)forget.exec();
+    }
+    const auto resumed = world.run(repo->root(), {"-c", "-p", "go on"});
+    REQUIRE(resumed.has_value());
+    INFO(show(*resumed));
+    CHECK(resumed->exit.code == 0);
+    CHECK(resumed->err.contains("claude-e2e-old is no longer listed"));
+    CHECK(resumed->out.contains("answer after resume"));
+    const auto requests = (*provider)->requests();
+    REQUIRE_FALSE(requests.empty());
+    CHECK_FALSE(requests.back().body.contains("claude-e2e-old"));
+}

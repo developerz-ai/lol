@@ -32,9 +32,10 @@ namespace {
 
 // The whole block the main agent of a REPL run sends: the registry with forge on, the MCP gateway,
 // task, send, done_when, set_models and ask. Measured 2026-12-18: 11,257 bytes (~2,815 tokens)
-// over 18 tools, the registry's 7,948 of them. Raise these only in a reviewed diff that says what
-// the bytes buy.
-constexpr std::size_t kWholeBlockBudgetBytes = 11'400;
+// over 18 tools, the registry's 7,948 of them. v1.1: +250 for bash until, web look; the agent
+// layer must trim its growth back (re-sent every step, so each byte is paid per request). Raise
+// these only in a reviewed diff that says what the bytes buy.
+constexpr std::size_t kWholeBlockBudgetBytes = 12'000;
 constexpr std::size_t kWholeBlockCountBudget = 18;
 
 // Each tool's effect: all-read or all-write (a tool never mixes them). The exception is mcp: its
@@ -190,6 +191,44 @@ TEST_CASE("tool_surface: the whole block, agent layer included, stays under its 
                               << block.size() << " tools");
     CHECK(bytes <= kWholeBlockBudgetBytes);
     CHECK(block.size() <= kWholeBlockCountBudget);
+}
+
+TEST_CASE("tool_surface: every property of every tool says its type", "[tools][surface]") {
+    // A property with no type (task's `thinking` had an enum only) leaves the model to guess,
+    // and some providers refuse the schema.
+    Surface s(Tier::main);
+    lol::agent::test::SurfaceRig rig;
+    json::array block = s.registry.definitions();
+    for (auto& tool : lol::agent::test::agent_layer_tools(rig, s.io.get_executor())) {
+        block.push_back(std::move(tool));
+    }
+    std::vector<std::string> untyped;
+    const auto walk =
+        [&untyped](const auto& self, const json::object& schema, const std::string& where) -> void {
+        if (const auto* props = schema.if_contains("properties"); props != nullptr) {
+            for (const auto& [k, sub] : props->as_object()) {
+                const auto at = std::format("{}.{}", where, std::string_view(k));
+                if (!sub.is_object() || !sub.as_object().contains("type")) {
+                    untyped.push_back(at);
+                } else {
+                    self(self, sub.as_object(), at);
+                }
+            }
+        }
+        if (const auto* items = schema.if_contains("items");
+            items != nullptr && items->is_object()) {
+            if (!items->as_object().contains("type")) {
+                untyped.push_back(where + "[]");
+            }
+            self(self, items->as_object(), where + "[]");
+        }
+    };
+    for (const auto& d : block) {
+        const auto& def = d.as_object();
+        walk(walk, def.at("input_schema").as_object(), std::string(def.at("name").as_string()));
+    }
+    INFO(join(untyped));
+    CHECK(untyped.empty());
 }
 
 TEST_CASE("tool_surface: the tool block stays under its byte and count budgets",

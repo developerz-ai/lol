@@ -12,10 +12,11 @@ constexpr std::string_view kSubagentMarker = "agent on a team run by a coordinat
 constexpr std::string_view kCompactMarker = "Summarise this session so an agent";
 constexpr std::string_view kPulseMarker = "Write a progress pulse";
 
-HttpResponse sse(const std::vector<Block>& blocks, std::string_view model) {
+HttpResponse
+sse(const std::vector<Block>& blocks, std::string_view model, std::string_view request_body = {}) {
     return HttpResponse{.status = 200,
                         .content_type = "text/event-stream",
-                        .body = anthropic_sse(blocks, model),
+                        .body = anthropic_sse(blocks, model, request_body),
                         .event_gap = std::chrono::milliseconds{2}};
 }
 
@@ -86,6 +87,24 @@ ScriptedModel& ScriptedModel::priced(double usd_per_million) {
     return *this;
 }
 
+ScriptedModel& ScriptedModel::context(std::int64_t tokens) {
+    const std::scoped_lock lock(state_->mutex);
+    state_->context = tokens;
+    return *this;
+}
+
+ScriptedModel& ScriptedModel::reasons() {
+    const std::scoped_lock lock(state_->mutex);
+    state_->reasons = true;
+    return *this;
+}
+
+ScriptedModel& ScriptedModel::counts_input() {
+    const std::scoped_lock lock(state_->mutex);
+    state_->counts_input = true;
+    return *this;
+}
+
 ScriptedModel& ScriptedModel::cached(int tokens) {
     const std::scoped_lock lock(state_->mutex);
     state_->cached_tokens = tokens;
@@ -108,6 +127,12 @@ ScriptedModel& ScriptedModel::compact_gap(std::chrono::milliseconds gap) {
 Responder ScriptedModel::responder() const {
     return [state = state_](const HttpRequest& request) {
         auto reply = answer(*state, request);
+        constexpr std::string_view kFixed = R"("input_tokens":120,)";
+        if (const auto at = reply.body.find(kFixed);
+            state->counts_input && at != std::string::npos) {
+            reply.body.replace(
+                at, kFixed.size(), std::format(R"("input_tokens":{},)", request.body.size() / 4));
+        }
         constexpr std::string_view kUsage = R"("usage":{"input_tokens")";
         if (const auto at = reply.body.find(kUsage);
             state->cached_tokens > 0 && at != std::string::npos) {
@@ -154,10 +179,11 @@ HttpResponse ScriptedModel::answer(State& state, const HttpRequest& request) {
     const std::scoped_lock lock(state.mutex);
     const std::string_view body = request.body;
     if (request.method == "GET" && request.target.contains("/models")) {
-        return HttpResponse{.status = 200,
-                            .content_type = "application/json",
-                            .body = models_json(state.listed, state.usd_per_million),
-                            .event_gap = {}};
+        return HttpResponse{
+            .status = 200,
+            .content_type = "application/json",
+            .body = models_json(state.listed, state.usd_per_million, state.context, state.reasons),
+            .event_gap = {}};
     }
     if (request.method != "POST" || !request.target.contains("/messages")) {
         return miss(state.misses, std::format("unscripted {} {}", request.method, request.target));
@@ -189,7 +215,7 @@ HttpResponse ScriptedModel::answer(State& state, const HttpRequest& request) {
                 return miss(state.misses,
                             std::format("agent {} turn {} unscripted", agent.marker, turn));
             }
-            return sse(agent.turns[turn], state.model_id);
+            return sse(agent.turns[turn], state.model_id, body);
         }
         return miss(state.misses, "subagent with no scripted marker");
     }
@@ -208,7 +234,7 @@ HttpResponse ScriptedModel::answer(State& state, const HttpRequest& request) {
         return miss(state.misses,
                     std::format("main turn {} unscripted; request ends: {}", turn, tail));
     }
-    return sse(state.main[turn], state.model_id);
+    return sse(state.main[turn], state.model_id, body);
 }
 
 } // namespace lol::e2e

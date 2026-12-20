@@ -73,6 +73,23 @@ TEST_CASE("mcp stdio: a missing command fails to start with the reason",
     CHECK(t.error().find("not found") != std::string::npos);
 }
 
+TEST_CASE("mcp stdio: a server on protocol 2024-11-05 is spoken to", "[tools][mcp]") {
+    // Most published stdio servers still answer the first protocol version; over stdio the tools
+    // calls are the same.
+    if (lol::test::python3().empty()) {
+        SKIP("python3 not installed");
+    }
+    boost::asio::io_context io;
+    auto s = start(io, fake_stdio("fake", {{"FAKE_MCP_PROTOCOL", "2024-11-05"}}));
+    const auto hs = run(io, s.client->handshake(Clock::now() + 10s));
+    REQUIRE(hs);
+    CHECK(hs->protocol == "2024-11-05");
+    const auto echo =
+        run(io, s.client->call("echo", json::object{{"text", "hi"}}, Clock::now() + 10s));
+    REQUIRE(echo);
+    CHECK(text_of(*echo) == R"({"text": "hi"})");
+}
+
 TEST_CASE("mcp stdio: a pagination cycle is refused", "[tools][mcp][concurrency]") {
     if (lol::test::python3().empty()) {
         SKIP("python3 not installed");
@@ -267,11 +284,10 @@ TEST_CASE("mcp stdio: after close a new request fails at once, not at its deadli
     REQUIRE(run(io, s.client->handshake(Clock::now() + 10s)));
     run(io, s.transport->close());
     CHECK_FALSE(s.transport->alive());
-    const auto t0 = Clock::now();
-    const auto r = run(io, s.transport->request("tools/list", nullptr, Clock::now() + 10s));
+    // A deadline no test waits out: the answer comes from the closed state, not the clock.
+    const auto r = run(io, s.transport->request("tools/list", nullptr, Clock::now() + 600s));
     REQUIRE_FALSE(r);
     CHECK(r.error().kind == RpcError::Kind::transport);
-    CHECK(Clock::now() - t0 < 1s);
 }
 
 TEST_CASE("mcp stdio: a configured credential printed on stderr is redacted in diagnostics",

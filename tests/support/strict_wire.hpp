@@ -1,0 +1,702 @@
+#pragma once
+
+// The strict checker every fake provider runs a model call through (findings QA10): a body the
+// vendor refuses gets the vendor's own 400, so a green test means a real provider takes it too.
+// It judges the bytes on the wire, after lol's encoder, in the three dialects:
+//
+// | Rule                    | Anthropic Messages                 | OpenAI Chat / Responses       |
+// |-------------------------|------------------------------------|-------------------------------|
+// | valid UTF-8, valid JSON | 400                                | 400                           |
+// | thinking form per model | `enabled` on Claude ≥ 4.7, Fable,  | –                             |
+// |                         | Mythos; `adaptive` on Claude ≤ 4.5;|                               |
+// |                         | `disabled` on always-on models;    |                               |
+// |                         | budget_tokens < 1024 or ≥ max_tok. |                               |
+// | thinking bound to its   | a block signed by a strict fake    | –                             |
+// | prefix                  | must follow the same system, tools |                               |
+// |                         | and messages it was produced after |                               |
+// |                         | (models with preserved thinking);  |                               |
+// |                         | the latest turn's text unchanged   |                               |
+// | every call answered     | tool_use ↔ tool_result next turn   | tool_calls ↔ tool messages;   |
+// |                         |                                    | function_call ↔ _output       |
+// | roles                   | user/assistant; no prefill on      | system/developer/user/        |
+// |                         | Claude ≥ 4.6                       | assistant/tool                |
+// | empty text              | text blocks non-empty, non-blank;  | an assistant message says     |
+// |                         | content non-empty                  | something or calls            |
+// | ≤ 4 cache marks         | `cache_control` anywhere           | the same (OpenRouter passes   |
+// |                         |                                    | it to Anthropic)              |
+//
+// The messages are the vendors' documented ones (platform.claude.com/docs/en/api/errors and
+// thinking-troubleshooting; OpenAI's as its API returns them). The UTF-8 one is the documented
+// rule, never seen live (findings/gaps.md § Not covered), so only its status and type are pinned.
+//
+// Signatures: a strict fake signs a thinking block it hands out with sign_thinking() — the hash
+// of everything before the block, and of its text. A signature in any other form (a recorded
+// fixture's) is not checked against a prefix; it was never produced here.
+
+#include <boost/json.hpp>
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <format>
+#include <optional>
+#include <set>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace lol::test::strict {
+
+enum class Wire : std::uint8_t { anthropic, openai_chat, openai_responses };
+
+struct Refusal {
+    int status = 400;
+    std::string body; // the vendor's error JSON
+};
+
+namespace detail {
+
+// Offset of the first byte that is not well-formed UTF-8 (RFC 3629: no overlongs, no
+// surrogates, ≤ U+10FFFF), or npos.
+inline std::size_t bad_utf8_at(std::string_view s) {
+    std::size_t i = 0;
+    const auto at = [&](std::size_t k) { return static_cast<unsigned char>(s[k]); };
+    const auto cont = [&](std::size_t k) { return k < s.size() && (at(k) & 0xC0U) == 0x80U; };
+    while (i < s.size()) {
+        const unsigned c = at(i);
+        if (c < 0x80U) {
+            ++i;
+            continue;
+        }
+        std::size_t len = 0;
+        bool ok = false;
+        if (c >= 0xC2U && c <= 0xDFU) {
+            len = 2;
+            ok = cont(i + 1);
+        } else if (c >= 0xE0U && c <= 0xEFU) {
+            len = 3;
+            ok = cont(i + 1) && cont(i + 2) && !(c == 0xE0U && at(i + 1) < 0xA0U) &&
+                 !(c == 0xEDU && at(i + 1) >= 0xA0U);
+        } else if (c >= 0xF0U && c <= 0xF4U) {
+            len = 4;
+            ok = cont(i + 1) && cont(i + 2) && cont(i + 3) && !(c == 0xF0U && at(i + 1) < 0x90U) &&
+                 !(c == 0xF4U && at(i + 1) >= 0x90U);
+        }
+        if (!ok) {
+            return i;
+        }
+        i += len;
+    }
+    return std::string_view::npos;
+}
+
+inline std::string anthropic_error(std::string_view message) {
+    return boost::json::serialize(
+        boost::json::object{{"type", "error"},
+                            {"error", {{"type", "invalid_request_error"}, {"message", message}}},
+                            {"request_id", "req_strict_fake"}});
+}
+
+inline std::string openai_error(std::string_view message, std::string_view param) {
+    boost::json::object error{{"message", message}, {"type", "invalid_request_error"}};
+    error["param"] = param.empty() ? boost::json::value(nullptr) : boost::json::value(param);
+    error["code"] = nullptr;
+    return boost::json::serialize(boost::json::object{{"error", std::move(error)}});
+}
+
+inline Refusal refuse(Wire wire, std::string_view message, std::string_view param = {}) {
+    return Refusal{.status = 400,
+                   .body = wire == Wire::anthropic ? anthropic_error(message)
+                                                   : openai_error(message, param)};
+}
+
+inline std::string_view str(const boost::json::value* v) {
+    return v != nullptr && v->is_string() ? std::string_view{v->get_string()} : std::string_view{};
+}
+
+inline std::string_view str(const boost::json::object& o, std::string_view key) {
+    return str(o.if_contains(key));
+}
+
+// FNV-1a 64: stable across processes and builds, unlike std::hash.
+inline std::uint64_t fnv(std::string_view s, std::uint64_t h = 0xcbf29ce484222325ULL) {
+    for (const char c : s) {
+        h ^= static_cast<unsigned char>(c);
+        h *= 0x100000001b3ULL;
+    }
+    return h;
+}
+
+// What the prefix check compares: keys sorted (the server reads values, not key order), cache
+// marks dropped (they move between requests and never count); a bare string is the same as
+// one text block (as_blocks).
+inline boost::json::value canonical(const boost::json::value& v) {
+    if (v.is_object()) {
+        std::vector<std::string_view> keys;
+        for (const auto& [k, x] : v.get_object()) {
+            if (k != "cache_control") {
+                keys.push_back(k);
+            }
+        }
+        std::ranges::sort(keys);
+        boost::json::object out;
+        for (const auto k : keys) {
+            out[k] = canonical(v.get_object().at(k));
+        }
+        return out;
+    }
+    if (v.is_array()) {
+        boost::json::array out;
+        for (const auto& x : v.get_array()) {
+            out.push_back(canonical(x));
+        }
+        return out;
+    }
+    return v;
+}
+
+inline boost::json::value as_blocks(const boost::json::value* v) {
+    if (v == nullptr) {
+        return boost::json::array{};
+    }
+    if (v->is_string()) {
+        return boost::json::array{{{"type", "text"}, {"text", v->get_string()}}};
+    }
+    return canonical(*v);
+}
+
+// The prefix of block `block` of message `message`: system, tools, the messages before it and
+// the blocks before it in its own message.
+inline std::uint64_t
+prefix_hash(const boost::json::object& body, std::size_t message, std::size_t block) {
+    boost::json::object prefix{{"system", as_blocks(body.if_contains("system"))},
+                               {"tools", as_blocks(body.if_contains("tools"))}};
+    boost::json::array messages;
+    const auto* all = body.if_contains("messages");
+    if (all != nullptr && all->is_array()) {
+        for (std::size_t i = 0; i < message && i < all->get_array().size(); ++i) {
+            const auto& m = all->get_array()[i];
+            if (!m.is_object()) {
+                continue;
+            }
+            messages.push_back({{"role", str(m.get_object(), "role")},
+                                {"content", as_blocks(m.get_object().if_contains("content"))}});
+        }
+        if (message < all->get_array().size() && all->get_array()[message].is_object()) {
+            const auto content =
+                as_blocks(all->get_array()[message].get_object().if_contains("content"));
+            boost::json::array before;
+            for (std::size_t j = 0; j < block && j < content.get_array().size(); ++j) {
+                before.push_back(content.get_array()[j]);
+            }
+            messages.push_back({{"role", "assistant"}, {"content", std::move(before)}});
+        }
+    }
+    prefix["messages"] = std::move(messages);
+    return fnv(boost::json::serialize(prefix));
+}
+
+constexpr std::string_view kSigned = "strict:";
+
+// "claude-opus-4-7", "claude-sonnet-4-5-20250929", "anthropic/claude-opus-4.7",
+// "claude-3-7-sonnet-latest" → family and version; nullopt for a model that is not Claude.
+struct Claude {
+    std::string family; // opus, sonnet, haiku, fable, mythos
+    int major = 0;
+    int minor = 0;
+
+    [[nodiscard]] bool at_least(int ma, int mi) const {
+        return major > ma || (major == ma && minor >= mi);
+    }
+};
+
+inline std::optional<Claude> claude(std::string_view model) {
+    const auto at = model.find("claude-");
+    if (at == std::string_view::npos) {
+        return std::nullopt;
+    }
+    Claude c;
+    std::vector<int> numbers;
+    auto rest = model.substr(at + 7);
+    while (!rest.empty()) {
+        const auto cut = rest.find_first_of("-.");
+        const auto part = rest.substr(0, cut);
+        rest = cut == std::string_view::npos ? std::string_view{} : rest.substr(cut + 1);
+        if (!part.empty() && part.size() <= 2 &&
+            part.find_first_not_of("0123456789") == std::string_view::npos) {
+            numbers.push_back(std::stoi(std::string{part}));
+        } else if (!part.empty() && part.find_first_of("0123456789") == std::string_view::npos &&
+                   c.family.empty()) {
+            c.family = part;
+        }
+        if (numbers.size() == 2) {
+            break;
+        }
+    }
+    if (numbers.empty()) {
+        return std::nullopt;
+    }
+    c.major = numbers[0];
+    c.minor = numbers.size() > 1 ? numbers[1] : 0;
+    if (c.family == "fable" || c.family == "mythos") { // first released at 5: the 5.x line
+        c.major = std::max(c.major, 5);
+    }
+    return c;
+}
+
+// Models whose thinking blocks carry a prefix binding (preserved thinking).
+inline bool preserves_thinking(const Claude& c) {
+    return c.family == "fable" || c.family == "mythos" || c.at_least(5, 5);
+}
+
+// Models where thinking is always on: `disabled` is refused.
+inline bool always_thinks(const Claude& c) {
+    return c.family == "fable" || c.family == "mythos" ||
+           ((c.family == "opus" || c.family == "sonnet") && c.at_least(5, 5));
+}
+
+inline std::optional<Refusal> check_thinking_form(const boost::json::object& body) {
+    const auto* thinking = body.if_contains("thinking");
+    const auto model = claude(str(body, "model"));
+    if (thinking == nullptr || !thinking->is_object() || !model) {
+        return std::nullopt;
+    }
+    const auto type = str(thinking->get_object(), "type");
+    const auto& c = *model;
+    if (type == "enabled") {
+        if (c.at_least(4, 7) || c.family == "fable" || c.family == "mythos") {
+            return refuse(Wire::anthropic,
+                          R"("thinking.type.enabled" is not supported for this model. Use )"
+                          R"("thinking.type.adaptive" and "output_config.effort" to control )"
+                          R"(thinking behavior.)");
+        }
+        const auto* budget = thinking->get_object().if_contains("budget_tokens");
+        const auto* max = body.if_contains("max_tokens");
+        if (budget == nullptr || !budget->is_int64() || budget->get_int64() < 1024) {
+            return refuse(Wire::anthropic,
+                          "thinking.enabled.budget_tokens: Input should be greater than or equal "
+                          "to 1024");
+        }
+        if (max != nullptr && max->is_int64() && max->get_int64() <= budget->get_int64()) {
+            return refuse(Wire::anthropic,
+                          "`max_tokens` must be greater than `thinking.budget_tokens`. Please "
+                          "consult our documentation at https://docs.claude.com/en/docs/"
+                          "build-with-claude/extended-thinking#max-tokens-and-context-window-size");
+        }
+    } else if (type == "adaptive") {
+        if (!c.at_least(4, 6)) {
+            return refuse(Wire::anthropic, "adaptive thinking is not supported on this model");
+        }
+    } else if (type == "disabled") {
+        if (always_thinks(c)) {
+            return refuse(Wire::anthropic,
+                          R"("thinking.type.disabled" is not supported for this model. Use )"
+                          R"("thinking.type.adaptive" and to minimize thinking, set )"
+                          R"("output_config.effort" to "low".)");
+        }
+    } else {
+        return refuse(Wire::anthropic,
+                      std::format(R"("thinking.type.{}" is not supported for this model.)", type));
+    }
+    return std::nullopt;
+}
+
+inline std::optional<Refusal> check_anthropic(const boost::json::object& body) {
+    if (auto refusal = check_thinking_form(body)) {
+        return refusal;
+    }
+    const auto* system = body.if_contains("system");
+    if (system != nullptr && system->is_array()) {
+        for (const auto& b : system->get_array()) {
+            if (b.is_object() && str(b.get_object(), "text").empty()) {
+                return refuse(Wire::anthropic, "system: text content blocks must be non-empty");
+            }
+        }
+    }
+    const auto* all = body.if_contains("messages");
+    if (all == nullptr || !all->is_array()) {
+        return refuse(Wire::anthropic, "messages: Field required");
+    }
+    const auto& messages = all->get_array();
+    if (messages.empty()) {
+        return refuse(Wire::anthropic, "messages: at least one message is required");
+    }
+    const auto model = claude(str(body, "model"));
+    std::vector<std::string> open_calls; // tool_use ids of the previous assistant turn
+    std::size_t open_turn = 0;
+    std::size_t last_assistant = messages.size();
+    for (std::size_t i = 0; i < messages.size(); ++i) {
+        if (messages[i].is_object() && str(messages[i].get_object(), "role") == "assistant") {
+            last_assistant = i;
+        }
+    }
+    for (std::size_t i = 0; i < messages.size(); ++i) {
+        if (!messages[i].is_object()) {
+            return refuse(Wire::anthropic,
+                          std::format("messages.{}: Input should be an object", i));
+        }
+        const auto& m = messages[i].get_object();
+        const auto role = str(m, "role");
+        if (role != "user" && role != "assistant") {
+            return refuse(
+                Wire::anthropic,
+                std::format(R"(messages.{}.role: Input should be 'user' or 'assistant')", i));
+        }
+        const auto content = as_blocks(m.if_contains("content"));
+        if (content.get_array().empty()) {
+            return refuse(Wire::anthropic,
+                          std::format("messages.{}: all messages must have non-empty content "
+                                      "except for the optional final assistant message",
+                                      i));
+        }
+        std::vector<std::string> calls;
+        std::set<std::string, std::less<>> results;
+        for (std::size_t j = 0; j < content.get_array().size(); ++j) {
+            const auto& b = content.get_array()[j];
+            if (!b.is_object()) {
+                continue;
+            }
+            const auto& block = b.get_object();
+            const auto type = str(block, "type");
+            if (type == "text") {
+                const auto text = str(block, "text");
+                if (text.empty()) {
+                    return refuse(Wire::anthropic,
+                                  "messages: text content blocks must be non-empty");
+                }
+                if (text.find_first_not_of(" \t\r\n") == std::string_view::npos) {
+                    return refuse(Wire::anthropic,
+                                  "messages: text content blocks must contain non-whitespace text");
+                }
+            } else if (type == "tool_use") {
+                if (role != "assistant") {
+                    return refuse(Wire::anthropic,
+                                  std::format("messages.{}.content.{}: tool_use blocks may only "
+                                              "appear in assistant messages",
+                                              i,
+                                              j));
+                }
+                calls.emplace_back(str(block, "id"));
+            } else if (type == "tool_result") {
+                const auto id = str(block, "tool_use_id");
+                if (std::ranges::find(open_calls, id) == open_calls.end()) {
+                    return refuse(
+                        Wire::anthropic,
+                        std::format("messages.{}.content.{}: unexpected `tool_use_id` found in "
+                                    "`tool_result` blocks: {}. Each `tool_result` block must have "
+                                    "a corresponding `tool_use` block in the previous message.",
+                                    i,
+                                    j,
+                                    id));
+                }
+                results.emplace(id);
+            } else if (type == "thinking" && role == "assistant") {
+                const auto sig = str(block, "signature");
+                if (sig.empty()) {
+                    return refuse(Wire::anthropic,
+                                  std::format("messages.{}.content.{}: Invalid `signature` in "
+                                              "`thinking` block",
+                                              i,
+                                              j));
+                }
+                if (!sig.starts_with(kSigned) || !model) {
+                    continue; // not produced by a strict fake: nothing to bind it to
+                }
+                const auto want_prefix = std::format("{:016x}", prefix_hash(body, i, j));
+                const auto want_text = std::format("{:016x}", fnv(str(block, "thinking")));
+                const auto got = sig.substr(kSigned.size());
+                if (i == last_assistant && !got.ends_with(want_text)) {
+                    return refuse(Wire::anthropic,
+                                  std::format("messages.{}.content.{}: `thinking` or "
+                                              "`redacted_thinking` blocks in the latest assistant "
+                                              "message cannot be modified. These blocks must "
+                                              "remain as they were in the original response.",
+                                              i,
+                                              j));
+                }
+                if (preserves_thinking(*model) && !got.starts_with(want_prefix)) {
+                    return refuse(
+                        Wire::anthropic,
+                        std::format("messages.{}.content.{}: Invalid `signature` in `thinking` "
+                                    "block. The block is bound to a different conversation. Remove "
+                                    "the block, or set "
+                                    "`thinking.block_binding.prefix_mismatch_behavior` to "
+                                    "\"drop_block\". That setting requires the "
+                                    "`thinking-binding-controls-2026-08-01` value in the "
+                                    "`anthropic-beta` header.",
+                                    i,
+                                    j));
+                }
+            }
+        }
+        if (!open_calls.empty()) {
+            std::string missing;
+            for (const auto& id : open_calls) {
+                if (!results.contains(id)) {
+                    missing += (missing.empty() ? "" : ", ") + id;
+                }
+            }
+            if (!missing.empty()) {
+                return refuse(
+                    Wire::anthropic,
+                    std::format("messages.{}: `tool_use` ids were found without `tool_result` "
+                                "blocks immediately after: {}. Each `tool_use` block must have a "
+                                "corresponding `tool_result` block in the next message.",
+                                open_turn,
+                                missing));
+            }
+        }
+        open_calls = std::move(calls);
+        open_turn = i;
+    }
+    if (!open_calls.empty() || str(messages.back().get_object(), "role") == "assistant") {
+        if (!open_calls.empty()) {
+            return refuse(
+                Wire::anthropic,
+                std::format("messages.{}: `tool_use` ids were found without `tool_result` blocks "
+                            "immediately after: {}. Each `tool_use` block must have a "
+                            "corresponding `tool_result` block in the next message.",
+                            open_turn,
+                            open_calls.front()));
+        }
+        if (model && model->at_least(4, 6)) {
+            return refuse(Wire::anthropic,
+                          "This model does not support assistant message prefill. The "
+                          "conversation must end with a user message.");
+        }
+    }
+    return std::nullopt;
+}
+
+inline std::optional<Refusal> check_openai_chat(const boost::json::object& body) {
+    const auto* all = body.if_contains("messages");
+    if (all == nullptr || !all->is_array() || all->get_array().empty()) {
+        return refuse(Wire::openai_chat,
+                      "Invalid 'messages': empty array. Expected an array with minimum length 1, "
+                      "but got an empty array instead.",
+                      "messages");
+    }
+    const auto& messages = all->get_array();
+    std::vector<std::string> open_calls;
+    for (std::size_t i = 0; i < messages.size(); ++i) {
+        const auto param = std::format("messages.[{}]", i);
+        if (!messages[i].is_object()) {
+            return refuse(
+                Wire::openai_chat, "Invalid type for 'messages': expected an object.", param);
+        }
+        const auto& m = messages[i].get_object();
+        const auto role = str(m, "role");
+        if (role == "tool") {
+            const auto id = str(m, "tool_call_id");
+            const auto it = std::ranges::find(open_calls, id);
+            if (it == open_calls.end()) {
+                return refuse(Wire::openai_chat,
+                              "Invalid parameter: messages with role 'tool' must be a response to "
+                              "a preceeding message with 'tool_calls'.",
+                              param + ".role");
+            }
+            open_calls.erase(it);
+            continue;
+        }
+        if (!open_calls.empty()) {
+            std::string missing;
+            for (const auto& id : open_calls) {
+                missing += (missing.empty() ? "" : ", ") + id;
+            }
+            return refuse(Wire::openai_chat,
+                          std::format("An assistant message with 'tool_calls' must be followed by "
+                                      "tool messages responding to each 'tool_call_id'. The "
+                                      "following tool_call_ids did not have response messages: {}",
+                                      missing),
+                          "messages");
+        }
+        if (role != "system" && role != "developer" && role != "user" && role != "assistant") {
+            return refuse(Wire::openai_chat,
+                          std::format("Invalid value: '{}'. Supported values are: 'system', "
+                                      "'assistant', 'user', 'function', 'tool', and 'developer'.",
+                                      role),
+                          param + ".role");
+        }
+        const auto* content = m.if_contains("content");
+        const auto* calls = m.if_contains("tool_calls");
+        const bool has_calls = calls != nullptr && calls->is_array() && !calls->get_array().empty();
+        if (role == "assistant" && !has_calls &&
+            (content == nullptr || content->is_null() ||
+             (content->is_string() && content->get_string().empty()))) {
+            return refuse(Wire::openai_chat,
+                          "Invalid value for 'content': expected a string, got null.",
+                          param + ".content");
+        }
+        if (role != "assistant" && (content == nullptr || content->is_null())) {
+            return refuse(Wire::openai_chat,
+                          "Invalid value for 'content': expected a string, got null.",
+                          param + ".content");
+        }
+        if (has_calls) {
+            for (const auto& c : calls->get_array()) {
+                if (c.is_object()) {
+                    open_calls.emplace_back(str(c.get_object(), "id"));
+                }
+            }
+        }
+    }
+    if (!open_calls.empty()) {
+        return refuse(Wire::openai_chat,
+                      std::format("An assistant message with 'tool_calls' must be followed by "
+                                  "tool messages responding to each 'tool_call_id'. The following "
+                                  "tool_call_ids did not have response messages: {}",
+                                  open_calls.front()),
+                      "messages");
+    }
+    return std::nullopt;
+}
+
+inline std::optional<Refusal> check_openai_responses(const boost::json::object& body) {
+    const auto* all = body.if_contains("input");
+    if (all == nullptr || !all->is_array()) {
+        return std::nullopt; // a bare string input has nothing to pair
+    }
+    std::vector<std::string> calls;
+    std::set<std::string, std::less<>> outputs;
+    for (std::size_t i = 0; i < all->get_array().size(); ++i) {
+        const auto& v = all->get_array()[i];
+        if (!v.is_object()) {
+            continue;
+        }
+        const auto& item = v.get_object();
+        const auto type = str(item, "type");
+        if (type == "function_call") {
+            calls.emplace_back(str(item, "call_id"));
+        } else if (type == "function_call_output") {
+            const auto id = str(item, "call_id");
+            if (std::ranges::find(calls, id) == calls.end()) {
+                return refuse(Wire::openai_responses,
+                              std::format("No tool call found for function call output with "
+                                          "call_id {}.",
+                                          id),
+                              "input");
+            }
+            outputs.emplace(id);
+        } else if (type.empty() || type == "message") {
+            const auto role = str(item, "role");
+            if (role != "system" && role != "developer" && role != "user" && role != "assistant") {
+                return refuse(Wire::openai_responses,
+                              std::format("Invalid value: '{}'. Supported values are: "
+                                          "'assistant', 'system', 'developer', and 'user'.",
+                                          role),
+                              std::format("input[{}].role", i));
+            }
+        }
+    }
+    for (const auto& id : calls) {
+        if (!outputs.contains(id)) {
+            return refuse(Wire::openai_responses,
+                          std::format("No tool output found for function call {}.", id),
+                          "input");
+        }
+    }
+    return std::nullopt;
+}
+
+inline std::size_t cache_marks(const boost::json::value& v) {
+    std::size_t n = 0;
+    if (v.is_object()) {
+        for (const auto& [k, x] : v.get_object()) {
+            n += k == "cache_control" ? 1 : cache_marks(x);
+        }
+    } else if (v.is_array()) {
+        for (const auto& x : v.get_array()) {
+            n += cache_marks(x);
+        }
+    }
+    return n;
+}
+
+} // namespace detail
+
+// The vendor's refusal of this request body, or nullopt when the vendor takes it.
+[[nodiscard]] inline std::optional<Refusal> check(Wire wire, std::string_view body) {
+    if (const auto bad = detail::bad_utf8_at(body); bad != std::string_view::npos) {
+        return wire == Wire::anthropic
+                   ? detail::refuse(wire,
+                                    std::format("The request body is not valid JSON: invalid "
+                                                "UTF-8 at byte {}",
+                                                bad))
+                   : detail::refuse(wire,
+                                    "We could not parse the JSON body of your request. (HINT: "
+                                    "This likely means you aren't using your HTTP library "
+                                    "correctly. The OpenAI API expects a JSON payload, but what "
+                                    "was sent was not valid JSON.)");
+    }
+    boost::system::error_code ec;
+    const auto parsed = boost::json::parse(body, ec);
+    if (ec || !parsed.is_object()) {
+        return detail::refuse(wire,
+                              wire == Wire::anthropic
+                                  ? "The request body is not valid JSON: " + ec.message()
+                                  : std::string{"We could not parse the JSON body of your "
+                                                "request."});
+    }
+    const auto& object = parsed.get_object();
+    if (const auto marks = detail::cache_marks(parsed); marks > 4) {
+        return detail::refuse(
+            wire,
+            std::format("A maximum of 4 blocks with cache_control may be provided. Found {}.",
+                        marks));
+    }
+    switch (wire) {
+    case Wire::anthropic:
+        return detail::check_anthropic(object);
+    case Wire::openai_chat:
+        return detail::check_openai_chat(object);
+    case Wire::openai_responses:
+        return detail::check_openai_responses(object);
+    }
+    return std::nullopt;
+}
+
+// The dialect a model call's URL speaks; nullopt for anything else (GET /models, a key check).
+[[nodiscard]] inline std::optional<Wire> wire_of(std::string_view method, std::string_view target) {
+    if (method != "POST") {
+        return std::nullopt;
+    }
+    target = target.substr(0, target.find('?'));
+    if (target.ends_with("/messages")) {
+        return Wire::anthropic;
+    }
+    if (target.ends_with("/chat/completions")) {
+        return Wire::openai_chat;
+    }
+    if (target.ends_with("/responses")) {
+        return Wire::openai_responses;
+    }
+    return std::nullopt;
+}
+
+// The signature a strict fake gives a thinking block of the assistant turn it writes in answer
+// to `request_body` (Anthropic): `before` holds the blocks the turn has ahead of it, as the
+// next request will carry them back; `text` is its thinking. check() takes it back only behind
+// the same system, tools, messages and blocks, and with the same text.
+[[nodiscard]] inline std::string sign_thinking(std::string_view request_body,
+                                               const boost::json::array& before,
+                                               std::string_view text) {
+    boost::system::error_code ec;
+    auto parsed = boost::json::parse(request_body, ec);
+    if (ec || !parsed.is_object()) {
+        return "strict:unsigned"; // a body the checker refused: nothing to bind to
+    }
+    auto& body = parsed.get_object();
+    auto& messages = body["messages"];
+    if (!messages.is_array()) {
+        messages = boost::json::array{};
+    }
+    // The new turn sits after every message sent, as the next request will hold it.
+    messages.get_array().push_back({{"role", "assistant"}, {"content", before}});
+    const auto at = messages.get_array().size() - 1;
+    return std::format("{}{:016x}{:016x}",
+                       detail::kSigned,
+                       detail::prefix_hash(body, at, before.size()),
+                       detail::fnv(text));
+}
+
+} // namespace lol::test::strict

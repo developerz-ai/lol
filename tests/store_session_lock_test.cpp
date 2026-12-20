@@ -108,3 +108,27 @@ TEST_CASE("session lock: a file that cannot be opened counts as held", "[store]"
     std::filesystem::permissions(
         path, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write);
 }
+
+TEST_CASE("session lock: another lol's probe never makes a free session look live",
+          "[store][concurrency]") {
+    const TempDir dir;
+    const auto locks = dir.path() / "locks";
+    { // the file exists, as after any earlier window
+        auto made = SessionLock::acquire(locks, 1);
+        REQUIRE(made);
+    }
+    std::ofstream(locks / "1.lock") << "0 0\n";
+    // Another lol probes the session without a pause (retention, /resume's list).
+    const Child prober([&] {
+        for (;;) {
+            (void)SessionLock::held(locks, 1);
+        }
+        return 0;
+    });
+    for (int i = 0; i < 300; ++i) {
+        auto taken = SessionLock::acquire(locks, 1);
+        INFO(i << ": " << (taken ? std::string{} : taken.error().message));
+        REQUIRE(taken);
+        std::ofstream(locks / "1.lock") << "0 0\n"; // its release unlinked it
+    }
+}

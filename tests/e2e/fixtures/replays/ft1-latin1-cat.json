@@ -1,0 +1,36 @@
+{
+  "why": "FT1: a Latin-1 byte in a tool result went raw into the request; the API refused it, exit 2",
+  "files": {
+    "latin.txt": {
+      "latin1": "café au lait\n"
+    }
+  },
+  "ask": "show latin.txt",
+  "main": [
+    [
+      {
+        "call": "bash",
+        "id": "t1",
+        "input": {
+          "command": "cat latin.txt"
+        }
+      }
+    ],
+    [
+      {
+        "say": "Changed: nothing.\nVerified: read the output.\nDeferred: nothing.\nNext: nothing."
+      }
+    ]
+  ],
+  "expect": {
+    "exit": 0,
+    "calls": {
+      "t1": {
+        "ok": true,
+        "contains": "caf"
+      }
+    },
+    "bytes_sent": 63965
+  },
+  "fixture": "calc"
+}

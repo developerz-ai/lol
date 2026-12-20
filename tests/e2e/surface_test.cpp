@@ -161,13 +161,14 @@ TEST_CASE("e2e: --width 1 runs one subagent at a time; the default runs them sid
     }
 }
 
-TEST_CASE("e2e: lol -p on a terminal prints the status line on stderr every 30 s", "[e2e][slow]") {
+TEST_CASE("e2e: lol -p on a terminal prints the status line on stderr every 30 s", "[e2e]") {
     ScriptedModel model{kModel};
     const Gate gate{"", "step"};
     model.main({{Call{"t0", "bash", gate.bash()}}, {Say{report("REPORT-TEXT")}}});
     model.judge({ScriptedModel::met()});
     Repl world{model};
     const Gate here{world.root(), "step"};
+    world.world().set("LOL_TEST_STATUS_S=2"); // 30 s in use
     const auto started = std::chrono::steady_clock::now();
     auto lol = world.world().start(world.root(), {"-p", "STATUS-GOAL go"}, /*pty=*/true);
     REQUIRE(lol.has_value());
@@ -176,7 +177,7 @@ TEST_CASE("e2e: lol -p on a terminal prints the status line on stderr every 30 s
     const auto first_at = std::chrono::steady_clock::now() - started;
     INFO(lol->out());
     CHECK(shown);
-    CHECK(first_at >= 29s); // not before its 30 s
+    CHECK(first_at >= 2s); // not before its time
     CHECK(lol->out().contains("STATUS-GOAL"));
     CHECK(lol->out().contains(" tok"));
     here.open();

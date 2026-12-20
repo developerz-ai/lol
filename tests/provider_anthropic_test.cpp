@@ -91,7 +91,8 @@ TEST_CASE("anthropic encoder golden request", "[provider][anthropic]") {
         {"name": "read", "description": "Read a file", "input_schema": {"type": "object"}},
         {"name": "bash", "description": "Run", "input_schema": {"type": "object"},
          "cache_control": {"type": "ephemeral"}}],
-      "thinking": {"type": "enabled", "budget_tokens": 24576}
+      "thinking": {"type": "adaptive"},
+      "output_config": {"effort": "high"}
     })");
     const auto body = body_of(r);
     INFO(boost::json::serialize(body));
@@ -124,9 +125,10 @@ TEST_CASE("anthropic encoder: redacted thinking replays as redacted_thinking",
     CHECK(content[0] == boost::json::parse(R"({"type":"redacted_thinking","data":"blob"})"));
 }
 
-TEST_CASE("anthropic encoder: small max_tokens or reasoning off sends no thinking",
+TEST_CASE("anthropic encoder: small max_tokens or reasoning off sends no thinking budget",
           "[provider][anthropic]") {
     auto req = conversation();
+    req.model = "claude-sonnet-4-5"; // a budget model (provider_thinking_test.cpp: the forms)
     req.max_tokens = 1500;
     CHECK_FALSE(
         body_of(encode_anthropic(anthropic_endpoint(), req)).as_object().contains("thinking"));

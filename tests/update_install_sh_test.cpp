@@ -7,6 +7,7 @@
 #include <openssl/pem.h>
 #include <spawn.h>
 #include <sys/wait.h>
+#include <unistd.h>
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
@@ -366,4 +367,66 @@ TEST_CASE("install.sh ships the same release key as the binary", "[update]") {
     REQUIRE(EVP_PKEY_get_raw_public_key(key.get(), raw.data(), &len) == 1);
     CHECK(len == 32);
     CHECK(raw == kReleasePublicKey);
+}
+
+TEST_CASE("install.sh checks the binary where it installs it, so a noexec /tmp works",
+          "[update][slow]") {
+    if (!have("curl") || !have("openssl")) {
+        SKIP("needs curl and openssl");
+    }
+    const Fixture f;
+    // The binary says where it ran from: not TMPDIR (noexec on many hardened machines).
+    const auto where = f.tmp.path() / "ran-from";
+    f.publish(std::format("#!/bin/sh\ndirname \"$0\" > '{}'\necho 'lol 0.2.0'\n", where.string()));
+    REQUIRE(f.run() == 0);
+    INFO(f.output());
+    CHECK(test::read_file(where) == f.bin.string() + "\n");
+    CHECK(test::listing(f.bin) == std::vector<std::string>{"lol"});
+}
+
+TEST_CASE("install.sh leaves no partial file when the binary does not run", "[update][slow]") {
+    if (!have("curl") || !have("openssl")) {
+        SKIP("needs curl and openssl");
+    }
+    const Fixture f;
+    f.publish("#!/bin/sh\nexit 3\n");
+    CHECK(f.run() == 1);
+    CHECK(f.output().contains("does not run on this machine"));
+    CHECK((!std::filesystem::exists(f.bin) || test::listing(f.bin).empty()));
+}
+
+TEST_CASE("install.sh takes a version without its v", "[update][slow]") {
+    if (!have("curl") || !have("openssl")) {
+        SKIP("needs curl and openssl");
+    }
+    const Fixture f;
+    REQUIRE(f.run("/usr/bin:/bin", {"LOL_VERSION=0.2.0"}) == 0);
+    CHECK(test::read_file(f.bin / "lol") == test::fake_binary("0.2.0"));
+}
+
+TEST_CASE("install.sh works without awk, and a read-only rc file only costs a hint",
+          "[update][slow]") {
+    if (!have("curl")) {
+        SKIP("needs curl");
+    }
+    const Fixture f;
+    const auto path = f.box("", "apk");
+    std::filesystem::remove(std::filesystem::path{path} / "awk");
+    test::write_file(f.home / ".bashrc", "# mine\n", 0444);
+    if (::access((f.home / ".bashrc").c_str(), W_OK) == 0) {
+        SKIP("root writes through mode 0444");
+    }
+    REQUIRE(f.run(path, {"LOL_SKIP_SIGNATURE=1"}) == 0);
+    INFO(f.output());
+    CHECK(std::filesystem::exists(f.bin / "lol"));
+    CHECK(f.output().contains("cannot write"));
+    CHECK(f.output().contains(std::format("export PATH=\"{}:$PATH\"", f.bin.string())));
+    CHECK(test::read_file(f.home / ".bashrc") == "# mine\n");
+}
+
+TEST_CASE("install.sh runs nothing until the whole script has arrived", "[update]") {
+    // `curl | sh` cut mid-way must not run half a script: everything is in main, called last.
+    const auto script = test::read_file(install_sh());
+    CHECK(script.contains("\nmain() {\n"));
+    CHECK(script.ends_with("\nmain \"$@\"\n"));
 }

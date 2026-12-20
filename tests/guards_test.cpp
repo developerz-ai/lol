@@ -1,3 +1,4 @@
+#include "lol/config/scrub.hpp"
 #include "lol/guards/guards.hpp"
 
 #include "support/tools_fakes.hpp"
@@ -10,6 +11,7 @@
 #include <fstream>
 #include <string>
 #include <variant>
+#include <vector>
 
 using namespace lol::guards;
 
@@ -107,7 +109,7 @@ TEST_CASE("guards: every git stash form is refused", "[guards]") {
     const auto cmd = GENERATE(std::string("git stash"),
                               std::string("git stash pop"),
                               std::string("git stash push -m wip"),
-                              std::string("git -c core.pager=cat stash list"),
+                              std::string("git -c core.pager=cat stash drop"),
                               std::string("make && git stash"),
                               std::string("x=$(git stash create)"));
     INFO(cmd);
@@ -189,7 +191,7 @@ TEST_CASE("guards: poll loops get the background advice", "[guards]") {
                  std::string("while :\ndo\n  sleep 5\ndone"),
                  std::string("while sleep 5; do make check && break; done"),
                  std::string("if true; then while true; do sleep 1; done; fi"),
-                 std::string("for a in 1; do for b in 2; do echo; done; sleep 3; done"));
+                 std::string("for a in $(ls); do for b in 2; do echo; done; sleep 3; done"));
     INFO(cmd);
     const auto v = inspect_command(cmd, repo_where());
     REQUIRE_FALSE(allowed(v));
@@ -275,6 +277,48 @@ TEST_CASE("guards: a commit alone, after cd or with -C, is planned in its direct
     CHECK(c.dir == "/r/other");
 }
 
+TEST_CASE("guards: a redirection is an operator, never a word of the commit", "[guards]") {
+    // GF4: `2>&1` ended the commit at `&`, and the advice was `git commit -m 'fix: x' '2>'`.
+    for (const auto* alone : {"git commit -m 'fix: x' 2>&1",
+                              "git commit -m x >/dev/null 2>&1",
+                              "git commit -m x &>log",
+                              "git commit -m x 2> err.txt",
+                              "cd sub && git commit -m x 2>&1"}) {
+        CAPTURE(alone);
+        const auto plan = commit_plan(alone, "/r");
+        CHECK(plan.scope == CommitScope::staged);
+        CHECK(plan.refusal.empty());
+    }
+    const auto split = commit_plan("git add -A && git commit -m 'fix: x' 2>&1", "/r");
+    CHECK(split.refusal.contains("1. git add -A"));
+    CHECK(split.refusal.contains("2. git commit -m 'fix: x' 2>&1"));
+    CHECK_FALSE(split.refusal.contains("'2>'"));
+    const auto kept = commit_plan("make >build.log 2>&1 && git commit -m x", "/r");
+    CHECK(kept.refusal.contains("1. make >build.log 2>&1"));
+    const auto said = commit_plan("cd $HOME && git commit -m x", "/r");
+    CHECK(said.refusal.contains("1. cd \"$HOME\"")); // still expands where it is run
+}
+
+TEST_CASE("guards: a piped commit is refused with advice that runs", "[guards]") {
+    const auto tail = commit_plan("git commit -m 'fix: x' 2>&1 | tail -5", "/r");
+    CHECK(tail.scope == CommitScope::staged);
+    CHECK(tail.refusal.contains("Without the pipe"));
+    CHECK(tail.refusal.ends_with("\n  git commit -m 'fix: x' 2>&1"));
+    const auto more = commit_plan("git add a && git commit -m x | cat", "/r");
+    CHECK(more.refusal.contains("1. git add a"));
+    CHECK(more.refusal.contains("2. git commit -m x"));
+    CHECK_FALSE(more.refusal.contains("cat"));
+    // Everyday output plumbing elsewhere is no business of the guards.
+    for (const auto* runs : {"make 2>&1 | tail -20",
+                             "npm test >/dev/null 2>&1 && echo ok",
+                             "ls &>/dev/null",
+                             "git log --oneline | head -5"}) {
+        CAPTURE(runs);
+        CHECK(allowed(inspect_command(runs, repo_where())));
+        CHECK(commit_plan(runs, "/r").scope == CommitScope::none);
+    }
+}
+
 // ---- commits ------------------------------------------------------------------------------------
 
 TEST_CASE("guards: commit scope", "[guards]") {
@@ -338,12 +382,21 @@ TEST_CASE("guards: secrets in added lines are found with file:line and no value"
                  Row{"slack: xo"
                      "xb-1234567890-abcdefghij",
                      "Slack token"},
-                 Row{"-----BEGIN OPENSSH "
-                     "PRIVATE KEY-----",
+                 Row{"k = \"-----BEGIN OPENSSH "
+                     "PRIVATE KEY-----\\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAAB\"",
                      "PEM private key"},
-                 Row{"-----BEGIN RSA "
-                     "PRIVATE KEY-----",
-                     "PEM private key"});
+                 Row{"stripe = sk_"
+                     "live_4eC39HqLyjWDarjtT1zdp7dc9Xz2",
+                     "Stripe secret key"},
+                 Row{"maps: AI"
+                     "zaSyD3x9Fq0hK2mN8pL4tR7wB1cV6zX5yJ0uE",
+                     "Google API key"},
+                 Row{"//gitlab.com/:_authToken=glp"
+                     "at-x7Kp2mQ9vB4nR8tL1wZ6",
+                     "GitLab token"},
+                 Row{"//registry.npmjs.org/:_authToken=np"
+                     "m_a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8",
+                     "npm token"});
     INFO(row.line);
     const auto hits = scan_diff(diff_adding("src/config.py", row.line));
     REQUIRE(hits.size() == 1);
@@ -358,12 +411,17 @@ TEST_CASE("guards: secrets in added lines are found with file:line and no value"
 }
 
 TEST_CASE("guards: key-looking text that is not a key passes", "[guards]") {
-    const auto line = GENERATE(std::string("docs: set OPENAI_API_KEY=sk-..."),
-                               std::string("example: sk-xxxxxxxxxxxxxxxxxxxxxxxxxxxx"),
-                               std::string("const prefix = \"ghp_\";"),
-                               std::string("name: task-runner-sk-helper-module-for-docs"),
-                               std::string("-----BEGIN PUBLIC KEY-----"),
-                               std::string("AKIA is the AWS prefix"));
+    const auto line =
+        GENERATE(std::string("docs: set OPENAI_API_KEY=sk-..."),
+                 std::string("example: sk-xxxxxxxxxxxxxxxxxxxxxxxxxxxx"),
+                 std::string("const prefix = \"ghp_\";"),
+                 std::string("name: task-runner-sk-helper-module-for-docs"),
+                 std::string("-----BEGIN PUBLIC KEY-----"),
+                 std::string("AKIA is the AWS prefix"),
+                 // AWS's own documented example key
+                 std::string("aws_access_key_id = AK") + "IAIOSFODNN7EXAMPLE",
+                 // a parser's constant: a header, no key after it
+                 std::string("const kBegin = \"-----BEGIN RSA ") + "PRIVATE KEY-----\";");
     INFO(line);
     CHECK(scan_diff(diff_adding("README.md", line)).empty());
     CHECK(allowed(check_commit_diff(diff_adding("README.md", line))));
@@ -391,11 +449,29 @@ TEST_CASE("guards: a C-quoted .env path is still a .env", "[guards]") {
     CHECK(hits.front().kind == ".env file");
 }
 
-TEST_CASE("guards: a committed .env is a hit, examples are not", "[guards]") {
-    CHECK(scan_diff(diff_adding(".env", "DEBUG=1")).size() == 1);
-    CHECK(scan_diff(diff_adding("app/.env.production", "DEBUG=1")).size() == 1);
-    CHECK(scan_diff(diff_adding(".env.example", "API_KEY=")).empty());
-    CHECK(scan_diff(diff_adding(".env.sample", "API_KEY=")).empty());
+namespace {
+
+std::string diff_new_file(std::string_view file, std::string_view line) {
+    return std::format("diff --git a/{0} b/{0}\nnew file mode 100644\nindex 0000000..1234567\n"
+                       "--- /dev/null\n+++ b/{0}\n@@ -0,0 +1 @@\n+{1}\n",
+                       file,
+                       line);
+}
+
+} // namespace
+
+TEST_CASE("guards: a newly added .env is a hit, examples are not", "[guards]") {
+    CHECK(scan_diff(diff_new_file(".env", "DEBUG=1")).size() == 1);
+    CHECK(scan_diff(diff_new_file("app/.env.production", "DEBUG=1")).size() == 1);
+    CHECK(scan_diff(diff_new_file(".env.example", "API_KEY=")).empty());
+    CHECK(scan_diff(diff_new_file(".env.sample", "API_KEY=")).empty());
+    CHECK(scan_diff(diff_new_file(".env.test", "DATABASE_URL=postgres://localhost/t")).empty());
+    // One git already has is judged by what is added to it (GF10): a way out exists.
+    CHECK(scan_diff(diff_adding(".env", "DEBUG=1")).empty());
+    CHECK(scan_diff(diff_adding("app/.env.production",
+                                "API_KEY=sk-"
+                                "proj-4fH8kL2mN9pQ3rS7tV1wX5yZ"))
+              .size() == 1);
     // an empty new .env has no hunk at all
     CHECK(scan_diff("diff --git a/.env b/.env\nnew file mode 100644\nindex 0000000..e69de29\n")
               .size() == 1);
@@ -745,4 +821,129 @@ TEST_CASE("guards: a commit moves the HEAD stamp, without a reflog too", "[guard
     CHECK_FALSE(first.empty());
     git("commit -q --allow-empty -m two");
     CHECK(lol::guards::head_stamp(repo.path()) != first);
+}
+
+// ---- v1.1 rows ----------------------------------------------------------------------------------
+
+TEST_CASE("guards: a force-push goes by the branch of the checkout it runs in", "[guards]") {
+    // GF9: the main checkout is on main, a worktree of it on its own branch, and the other way.
+    const lol::test::TempDir dir;
+    put(dir, "main/.git/HEAD", "ref: refs/heads/main\n");
+    put(dir, "main/.git/worktrees/x/HEAD", "ref: refs/heads/feat/x\n");
+    put(dir,
+        "main/.claude/worktrees/x/.git",
+        "gitdir: " + (dir / "main/.git/worktrees/x").string());
+    const auto root = dir / "main";
+    const auto wt = root / ".claude/worktrees/x";
+    const Where in_main{.repo_root = root, .cwd = root};
+    CHECK(allowed(inspect_command("cd .claude/worktrees/x && git push --force", in_main)));
+    CHECK(allowed(inspect_command("git -C .claude/worktrees/x push -f origin HEAD", in_main)));
+    CHECK(allowed(inspect_command("git push -f", {.repo_root = root, .cwd = wt})));
+    CHECK_FALSE(allowed(inspect_command("git push --force", in_main)));
+    put(dir, "main/.git/HEAD", "ref: refs/heads/feat/y\n");
+    put(dir, "main/.git/worktrees/x/HEAD", "ref: refs/heads/main\n");
+    CHECK_FALSE(allowed(inspect_command("git push -f", {.repo_root = root, .cwd = wt})));
+    CHECK(allowed(inspect_command("git push -f", in_main)));
+}
+
+TEST_CASE("guards: a wait loop runs in the background or over a list given in full", "[guards]") {
+    // GF15
+    Where bg = repo_where();
+    bg.background = true;
+    for (const auto* runs : {"until pg_isready; do sleep 1; done",
+                             "while ! curl -sf localhost:3000; do sleep 2; done"}) {
+        CAPTURE(runs);
+        CHECK(allowed(inspect_command(runs, bg)));
+        const auto said = message(inspect_command(runs, repo_where()));
+        CHECK(said.contains("until:"));
+        CHECK(said.contains("curl --retry 30 --retry-connrefused"));
+    }
+    for (const auto* runs : {"for i in 1 2 3; do curl -sf localhost:3000 && break; sleep 2; done",
+                             "for f in a.txt b.txt\ndo\n  sleep 1\ndone"}) {
+        CAPTURE(runs);
+        CHECK(allowed(inspect_command(runs, repo_where())));
+    }
+    CHECK_FALSE(allowed(inspect_command("for i in $(seq 100); do sleep 1; done", repo_where())));
+    CHECK_FALSE(allowed(inspect_command("for i in $N; do sleep 1; done", repo_where())));
+}
+
+TEST_CASE("guards: words that only look like the danger run", "[guards]") {
+    // GF16-17
+    CHECK(allowed(inspect_command("git stash list", repo_where())));
+    CHECK(allowed(inspect_command("git stash show -p stash@{0}", repo_where())));
+    CHECK(commit_plan("grep -rn git commit src", "/r").scope == CommitScope::none);
+    CHECK(commit_plan("rg 'git commit' docs | head", "/r").scope == CommitScope::none);
+    CHECK_FALSE(commit_plan("timeout 60 git commit -m x", "/r").refusal.empty());
+    // Built from parts: the public-tree scan rightly refuses home-like literals.
+    const auto route = std::string("the app serves /ho") + "me/feed and /Us" + "ers/settings";
+    CHECK_FALSE(scan_public_text(route).has_value());
+    CHECK(scan_public_text("see " + home_path()).has_value()); // a path under it is a home
+    const lol::test::ScopedEnv user({{"USER", "zed"}});
+    CHECK(scan_public_text(std::string("logged in as /ho") + "me/zed").has_value());
+}
+
+TEST_CASE("guards: a push that deletes the default branch is refused", "[guards]") {
+    const Repo repo("feat/x");
+    for (const auto* refused :
+         {"git push origin --delete main", "git push origin :main", "git push -d origin master"}) {
+        CAPTURE(refused);
+        const auto v = inspect_command(refused, repo.where());
+        REQUIRE_FALSE(allowed(v));
+        CHECK(message(v).contains("deletes"));
+    }
+    CHECK(allowed(inspect_command("git push origin --delete feat/old", repo.where())));
+}
+
+TEST_CASE("guards: a source file beside its kind at the root is the project's", "[guards]") {
+    // GF13
+    const lol::test::TempDir repo;
+    const Where where{.repo_root = repo.path(), .cwd = repo.path()};
+    put(repo, "main.go", "package main");
+    put(repo, "app.py", "print(1)");
+    CHECK_FALSE(redirect_write(repo.path() / "debug.go", where));
+    CHECK_FALSE(redirect_write(repo.path() / "test_app.py", where));
+    CHECK(redirect_write(repo.path() / "debug_dump.txt", where)); // not source: scratch
+    CHECK(redirect_write(repo.path() / "scratch.cpp", where));    // no .cpp sibling
+}
+
+TEST_CASE("guards: a configured key is a secret in a commit and in public text", "[guards]") {
+    // GF6: a key of the user's own that has no known shape.
+    const std::vector<std::string> keys{"zq-9f8e7d6c5b4a39281706"};
+    const lol::config::Scrubber known(keys);
+    const auto line = "TOKEN = \"" + keys[0] + "\"";
+    CHECK(scan_diff(diff_adding("cfg.py", line)).empty());
+    const auto hits = scan_diff(diff_adding("cfg.py", line), &known);
+    REQUIRE(hits.size() == 1);
+    CHECK(hits[0].kind == "configured API key");
+    CHECK(scan_public_text("body " + keys[0], &known).value_or("").contains("configured API key"));
+    CHECK_FALSE(scan_public_text("body " + keys[0]).has_value());
+}
+
+TEST_CASE("guards: a PEM key in public text needs its body", "[guards]") {
+    const std::string header = std::string("-----BEGIN RSA ") + "PRIVATE KEY-----";
+    CHECK_FALSE(scan_public_text("the parser looks for " + header).has_value());
+    CHECK(scan_public_text(header + "\nMIIEowIBAAKCAQEA0Z3VS5JJcds3xfn/ygWyF8PbnGy0AHB7MaQ\n")
+              .value_or("")
+              .contains("line 1"));
+}
+
+TEST_CASE("guards: gh pr create runs with a literal title and a checked body file", "[guards]") {
+    // GF7: where the pr tools are off (Enterprise, a remote not named origin), this is the way.
+    const lol::test::TempDir dir;
+    put(dir, "tmp/lol/pr.md", "## Why\nfix the parser\n");
+    put(dir, "tmp/lol/bad.md", "see " + home_path() + "\n");
+    const Where where{.repo_root = dir.path(), .cwd = dir.path()};
+    for (const auto* runs : {"gh pr create --title 'fix: parser' --body-file tmp/lol/pr.md",
+                             "gh pr create -t 'fix: parser' -F tmp/lol/pr.md --base main",
+                             "gh pr create --fill",
+                             "cd tmp && gh pr create --title x --body-file lol/pr.md"}) {
+        CAPTURE(runs);
+        CHECK(allowed(inspect_command(runs, where)));
+    }
+    CHECK(message(inspect_command("gh pr create --title x --body-file tmp/lol/bad.md", where))
+              .contains("home directory"));
+    CHECK(message(inspect_command("gh pr create --title x --body-file tmp/lol/none.md", where))
+              .contains("could not read"));
+    CHECK(message(inspect_command("gh pr create --title x --body-file - <<<x", where))
+              .contains("pr_write"));
 }

@@ -14,6 +14,7 @@ FAKE_MCP_STDERR_ENV a variable name: print its value to stderr and exit 1 before
 FAKE_MCP_LOCK       a path: hold an exclusive lock on it, or exit 1 at once when another process does
 FAKE_MCP_TOOL       also list a read-only tool with this name; it echoes its arguments
 FAKE_MCP_ROWS       "1": also list `rows`, which returns `count` JSON rows {id, kind, name} as text
+FAKE_MCP_PROTOCOL   the protocolVersion initialize answers (default 2025-06-18)
 """
 import fcntl
 import json
@@ -153,7 +154,7 @@ def main():
         if method == "initialize":
             time.sleep(delay)
             send({"jsonrpc": "2.0", "id": mid, "result": {
-                "protocolVersion": "2025-06-18",
+                "protocolVersion": os.environ.get("FAKE_MCP_PROTOCOL", "2025-06-18"),
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "fake", "version": "1"}}})
         elif method == "tools/list":

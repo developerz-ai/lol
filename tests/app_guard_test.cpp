@@ -8,6 +8,7 @@
 #include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
+#include <termios.h>
 #include <unistd.h>
 
 #include <catch2/catch_test_macros.hpp>
@@ -17,6 +18,7 @@
 #include <chrono>
 #include <csignal>
 #include <cstddef>
+#include <cstdlib>
 #include <expected>
 #include <memory>
 #include <string>
@@ -216,4 +218,61 @@ TEST_CASE("guard: without close_range a second guard does not keep the first one
     REQUIRE(got == child);
     CHECK(WIFEXITED(status));
     CHECK(WEXITSTATUS(status) == 0);
+}
+
+TEST_CASE("guard: a TERM meant for lol leaves the guard to clean up", "[app][slow]") {
+    // UI6: `pkill -x lol` reached the guard too, and a tool's `sleep` lived on with ppid 1.
+    const pid_t group = spawn_group();
+    REQUIRE(group > 0);
+    {
+        auto guard = ProcessGuard::start(500ms);
+        REQUIRE(guard.has_value());
+        REQUIRE(guard->watch(group));
+        for (const int sig : {SIGTERM, SIGUSR1, SIGUSR2, SIGALRM}) {
+            REQUIRE(::kill(guard->pid(), sig) == 0);
+        }
+        CHECK(::kill(guard->pid(), 0) == 0);
+        int status = 0;
+        CHECK(::waitpid(guard->pid(), &status, WNOHANG) == 0); // signalled, not gone
+    }
+    const bool died = dies_within(group, 3s);
+    CHECK(died);
+    if (!died) {
+        ::kill(-group, SIGKILL);
+        (void)dies_within(group, 3s);
+    }
+}
+
+TEST_CASE("guard: the terminal is left as lol found it", "[app]") {
+    // A kill -9 of a REPL left the terminal without echo: the guard puts its settings back.
+    const int master = ::posix_openpt(O_RDWR | O_NOCTTY);
+    REQUIRE(master >= 0);
+    REQUIRE(::grantpt(master) == 0);
+    REQUIRE(::unlockpt(master) == 0);
+    const int tty = ::open(::ptsname(master), O_RDWR | O_NOCTTY); // NOLINT(concurrency-mt-unsafe)
+    REQUIRE(tty >= 0);
+    const int stdin_was = ::dup(0);
+    REQUIRE(::dup2(tty, 0) == 0);
+    termios before{};
+    REQUIRE(::tcgetattr(0, &before) == 0);
+    termios raw = before;
+    raw.c_lflag &= ~static_cast<tcflag_t>(ECHO | ICANON);
+    for (const bool given : {false, true}) {
+        CAPTURE(given);
+        // The REPL is raw before the guard starts: it hands over what it saved first.
+        REQUIRE(::tcsetattr(0, TCSANOW, given ? &raw : &before) == 0);
+        {
+            auto guard = given ? ProcessGuard::start(100ms, before) : ProcessGuard::start(100ms);
+            REQUIRE(guard.has_value());
+            REQUIRE(::tcsetattr(0, TCSANOW, &raw) == 0);
+        } // the pipe closes: the guard restores, then exits and is reaped
+        termios now{};
+        REQUIRE(::tcgetattr(0, &now) == 0);
+        CHECK((now.c_lflag & ECHO) == (before.c_lflag & ECHO));
+        CHECK((now.c_lflag & ICANON) == (before.c_lflag & ICANON));
+    }
+    ::dup2(stdin_was, 0);
+    ::close(stdin_was);
+    ::close(tty);
+    ::close(master);
 }

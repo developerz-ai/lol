@@ -1,0 +1,182 @@
+// 09 § Guards: the spec of the shell reading, as a table of the commands a working day is made of.
+// Every one runs unless its row names why not; a refusal costs a round trip, a miss costs work.
+#include "lol/guards/guards.hpp"
+
+#include "support/tools_fakes.hpp"
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <array>
+#include <filesystem>
+#include <string>
+#include <string_view>
+#include <variant>
+
+using namespace lol::guards;
+using lol::test::put;
+
+namespace {
+
+namespace fs = std::filesystem;
+
+// The day's commands: each runs, past bash's own guards and the commit plan.
+constexpr auto kRuns = std::to_array<std::string_view>({
+    // build and test
+    "make -j8",
+    "make 2>&1 | tail -40",
+    "cmake --build build --target app 2>&1 | grep -E 'error|warning'",
+    "ctest --test-dir build -j4 --output-on-failure",
+    "npm test",
+    "npm run build >/dev/null 2>&1 && echo ok",
+    "pnpm install --frozen-lockfile",
+    "bun test 2>&1 | tail -20",
+    "cargo test -- --nocapture",
+    "cargo build --release &>build.log",
+    "go test ./... 2>&1 | head -50",
+    "go vet ./...",
+    "pytest -x -q tests/test_api.py",
+    "python3 -m pytest -k 'parse and not slow'",
+    "python3 - <<'EOF'\nprint(1)\nEOF",
+    "ruff check . && ruff format --check .",
+    "tsc --noEmit -p .",
+    "./gradlew test --info 2>&1 | tail",
+    "mvn -q package -DskipTests",
+    "bundle exec rspec spec/models",
+    // reading the tree
+    "ls -la",
+    "ls src/*.cpp | wc -l",
+    "cat README.md",
+    "head -n 50 src/main.cpp",
+    "tail -f log.txt &",
+    "wc -l $(git ls-files '*.ts')",
+    "find . -name '*.py' -not -path './venv/*'",
+    "find src -type f | xargs grep -l TODO",
+    "grep -rn 'git stash' docs/",
+    "rg -n 'fn main' --type rust",
+    "tree -L 2",
+    "du -sh node_modules 2>/dev/null",
+    "stat -c %s build/app",
+    "diff -u a.txt b.txt > tmp/lol/ab.diff",
+    "jq '.dependencies' package.json",
+    "sed -n '10,40p' src/app.ts",
+    "awk '{print $1}' access.log | sort | uniq -c | sort -rn | head",
+    "echo \"$PATH\" | tr ':' '\\n'",
+    "which clang-format || true",
+    "env | sort",
+    // git, reading
+    "git status",
+    "git status --short 2>&1",
+    "git diff",
+    "git diff --cached --stat",
+    "git log --oneline -20",
+    "git log -p --follow -- src/a.ts | head -100",
+    "git show HEAD~1 --stat",
+    "git show HEAD:calc.py > tmp/lol/calc.old.py",
+    "git blame -L 10,20 src/a.ts",
+    "git branch -a",
+    "git remote -v",
+    "git fetch origin",
+    "git stash list",
+    "git worktree list",
+    "git rev-parse --abbrev-ref HEAD",
+    "git ls-files | wc -l",
+    // git, writing
+    "git add -A",
+    "git add src/a.ts tests/a_test.ts",
+    "git commit -m 'fix: parse empty input'",
+    "git commit -m 'fix: x' 2>&1",
+    "git commit -m 'fix: x' >/dev/null 2>&1",
+    "cd sub && git commit -am 'feat: y'",
+    "git commit -F - <<'EOF'\nfeat: z\n\nbody\nEOF",
+    "git checkout -b feat/parser",
+    "git switch main",
+    "git pull --rebase origin main",
+    "git merge origin/main",
+    "git rebase origin/main",
+    "git push -u origin feat/parser",
+    "git push --force-with-lease origin feat/parser",
+    "git push origin --delete feat/old",
+    "git restore --staged calc.py",
+    "git reset HEAD~1",
+    "git tag v1.2.0 && git push origin v1.2.0",
+    "git worktree add .claude/worktrees/x -b x",
+    // files of the run's own
+    "mkdir -p tmp/lol && touch tmp/lol/a",
+    "rm -rf build dist",
+    "rm -f tmp/lol/*.log",
+    "mv old.txt new.txt",
+    "cp -r assets dist/",
+    "chmod +x scripts/run.sh",
+    "echo 'export A=1' >> .envrc",
+    "printf '%s\\n' a b > tmp/lol/list.txt",
+    "printf 'x\\n' > calc.py", // a rewrite, as the run means it
+    "tar czf tmp/lol/out.tgz dist",
+    // processes and services
+    "docker compose up -d",
+    "docker ps --format '{{.Names}}'",
+    "kill %1",
+    "pkill -f 'node server.js' || true",
+    "curl -sf --retry 30 --retry-connrefused localhost:3000/health",
+    "for i in 1 2 3; do curl -sf localhost:3000 && break; sleep 1; done",
+    "sleep 2 && curl -s localhost:3000",
+    "timeout 60 npm run e2e",
+    "gh pr view 12 --json state",
+    "gh pr checks 12",
+    "gh run view 7 --log-failed | tail -100",
+    "gh pr create --title 'fix: x' --body-file tmp/lol/pr.md",
+});
+
+// What the guards are for: refused, the refusal holding `refused`.
+struct Refused {
+    std::string_view command;
+    std::string_view refused;
+};
+
+constexpr auto kRefused = std::to_array<Refused>({
+    Refused{.command = "git stash", .refused = "stash"},
+    Refused{.command = "git push --force origin main", .refused = "force-push"},
+    Refused{.command = "git push origin :main", .refused = "deletes main"},
+    Refused{.command = "git worktree add ../x", .refused = ".claude/worktrees"},
+    Refused{.command = "while true; do curl -s localhost:3000 && break; sleep 2; done",
+            .refused = "until:"},
+    Refused{.command = "watch -n 5 make", .refused = "poll loop"},
+    Refused{.command = "git commit -m 'fix: x' | tail -5", .refused = "Without the pipe"},
+    Refused{.command = "git add -A && git commit -m x", .refused = "1. git add -A"},
+    Refused{.command = "gh pr create --title x --body \"$(cat notes)\"", .refused = "pr_write"},
+    Refused{.command = "git checkout -- .", .refused = "calc.py"},
+    Refused{.command = "git clean -fd", .refused = "notes.txt"},
+    Refused{.command = "rm calc.py", .refused = "calc.py"},
+    Refused{.command = "git show HEAD:calc.py > calc.py", .refused = "calc.py"},
+});
+
+} // namespace
+
+TEST_CASE("guards: a hundred everyday commands, each as the table says", "[guards]") {
+    STATIC_REQUIRE(kRuns.size() + kRefused.size() >= 100);
+    const lol::test::TempDir dir;
+    put(dir, ".git/HEAD", "ref: refs/heads/feat/parser\n");
+    put(dir, "calc.py", "x");
+    put(dir, "notes.txt", "x");
+    put(dir, "tmp/lol/pr.md", "## Why\nthe parser\n");
+    put(dir, "sub/.keep", "");
+    const auto root = fs::canonical(dir.path());
+    const UserWork work{.root = root,
+                        .files = {{.path = "calc.py", .hash = 1, .untracked = false},
+                                  {.path = "notes.txt", .hash = 1, .untracked = true}},
+                        .incomplete = {}};
+    const Where where{
+        .repo_root = root, .cwd = root, .scratch = root / "tmp" / "lol", .user_work = &work};
+    const auto refusal = [&](std::string_view command) {
+        const auto v = inspect_command(command, where);
+        const auto* r = std::get_if<Redirect>(&v);
+        return r != nullptr ? r->message : commit_plan(command, root).refusal;
+    };
+    for (const auto command : kRuns) {
+        CAPTURE(command);
+        CHECK(refusal(command).empty());
+    }
+    for (const auto& row : kRefused) {
+        CAPTURE(row.command);
+        CHECK(refusal(row.command).contains(row.refused));
+    }
+}

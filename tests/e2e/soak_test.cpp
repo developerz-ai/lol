@@ -8,6 +8,10 @@
 #include "support/fixture_repo.hpp"
 #include "support/lol.hpp"
 #include "support/long_run.hpp"
+#include "support/procs.hpp"
+#include "support/repl.hpp"
+#include "support/scripted_model.hpp"
+#include "support/temp_dir.hpp"
 #include <unistd.h>
 
 #include <catch2/catch_test_macros.hpp>
@@ -437,4 +441,234 @@ TEST_CASE("e2e: a run of days survives outages, cuts, limits and a kill", "[e2e]
     if (!sanitized()) {
         CHECK(late(&Sample::rss_kb) <= early(&Sample::rss_kb) + (std::size_t{16} * 1024));
     }
+}
+
+namespace {
+
+// 02-core § Done when: one ask in the REPL, three lines typed while it runs (an addition, a ban,
+// a scope cut), two compactions after them, four background workers of which one meets an
+// outage of its provider. The run ends `met`, the three lines honoured, nothing left behind.
+constexpr std::string_view kAsk = "LONG-ASK: four workers each write out/w<n>.txt";
+constexpr std::string_view kAdd = "also write out/extra.txt";
+constexpr std::string_view kBan = "never touch calc.sh";
+constexpr std::string_view kCut = "skip out/summary.txt, the four files are enough";
+constexpr int kWorkers = 4;
+constexpr int kFillers = 12; // big outputs after the lines: the window fills, twice at least
+constexpr int kOutage = 6;   // the fourth worker's first requests: past the quick tries
+
+class Program {
+public:
+    explicit Program(std::filesystem::path gate_dir) : typing_(std::move(gate_dir), "typing") {}
+
+    void root(std::filesystem::path repo) {
+        const std::scoped_lock lock(mutex_);
+        repo_ = std::move(repo);
+    }
+
+    [[nodiscard]] const Gate& typing() const { return typing_; }
+
+    HttpResponse answer(const HttpRequest& q) {
+        const std::scoped_lock lock(mutex_);
+        if (q.method == "GET") {
+            return HttpResponse{
+                .body =
+                    std::format(R"({{"data":[{{"id":"{}","type":"model","context_length":{}}}]}})",
+                                kModel,
+                                kWindow)};
+        }
+        const std::string_view body = q.body;
+        if (body.contains("You are the judge of an autonomous engineering run")) {
+            return judge(body);
+        }
+        if (body.contains("Summarise this session so an agent")) {
+            compactions_ += body.contains("This is part ") ? 0 : 1;
+            return sse({Say{"## Goal\nfour workers write out/\n## Next step\ngo on"}});
+        }
+        if (body.contains("Write a progress pulse")) {
+            return sse({Say{"done some\nnow more\nnext the rest\nETA ~5 min (±5)"}});
+        }
+        if (body.contains(kSubagentMarker)) {
+            return worker(body);
+        }
+        return sse(main_turn(body), q.body.size());
+    }
+
+    struct Seen {
+        int compactions = 0;
+        int compactions_after_lines = 0;
+        int outage = 0;
+        bool judged_lines = false;
+        int main_steps = 0;
+    };
+
+    [[nodiscard]] Seen seen() const {
+        const std::scoped_lock lock(mutex_);
+        return {compactions_, compactions_after_lines(), outage_, judged_lines_, reached_};
+    }
+
+private:
+    [[nodiscard]] int compactions_after_lines() const {
+        return compactions_ - compactions_at_lines_;
+    }
+
+    HttpResponse judge(std::string_view body) {
+        const bool lines = body.contains(kAdd) && body.contains(kBan) && body.contains(kCut);
+        judged_lines_ = judged_lines_ || lines;
+        int written = 0;
+        for (int n = 1; n <= kWorkers; ++n) {
+            written += std::filesystem::exists(repo_ / "out" / std::format("w{}.txt", n)) ? 1 : 0;
+        }
+        if (written < kWorkers) {
+            return sse({Say{R"({"verdict":"not_met","gaps":["a worker's file"],"progress":true,)"
+                            R"("wait":true})"}});
+        }
+        return sse(
+            {Say{lines ? R"({"verdict":"met","gaps":[],"progress":true})"
+                       : R"({"verdict":"not_met","gaps":["the user's lines"],"progress":true})"}});
+    }
+
+    HttpResponse worker(std::string_view body) {
+        for (int n = 1; n <= kWorkers; ++n) {
+            if (!body.contains(std::format("LONG-W{}:", n))) {
+                continue;
+            }
+            if (n == kWorkers && outage_ < kOutage) {
+                ++outage_;
+                return HttpResponse{.status = 529,
+                                    .body = R"({"type":"error","error":{"type":"overloaded_error",)"
+                                            R"("message":"overloaded"}})"};
+            }
+            const auto id = std::format("w{}-{}", n, assistant_turns(body));
+            if (assistant_turns(body) == 0) {
+                return sse(
+                    {Call{id,
+                          "bash",
+                          std::format(R"({{"command":"mkdir -p out && echo w{0} > out/w{0}.txt"}})",
+                                      n)}});
+            }
+            return sse({Say{std::format("Status: done\nChanged: out/w{}.txt\nRan: echo → ok\n"
+                                        "Not done: none",
+                                        n)}});
+        }
+        return sse({Say{"Status: done\nChanged: nothing\nNot done: none"}});
+    }
+
+    std::vector<Block> main_turn(std::string_view body) {
+        const int step = last_step(body) + 1;
+        reached_ = std::max(reached_, step);
+        const auto id = std::format("s{}", step);
+        const bool lines = body.contains(kAdd) && body.contains(kBan) && body.contains(kCut);
+        if (lines && compactions_at_lines_ < 0) {
+            compactions_at_lines_ = compactions_;
+        }
+        constexpr int kTyped = 3;
+        constexpr int kAfter = kTyped + kFillers;
+        if (step == 1) {
+            return {Call{id,
+                         "done_when",
+                         R"({"items":["out/w1.txt … out/w4.txt are written by four workers"]})"}};
+        }
+        if (step == 2) {
+            std::vector<Block> tasks;
+            for (int n = 1; n <= kWorkers; ++n) {
+                tasks.emplace_back(Call{
+                    std::format("{}-{}", id, n),
+                    "task",
+                    std::format(R"({{"role":"worker","prompt":"LONG-W{0}: write out/w{0}.txt",)"
+                                R"("background":true}})",
+                                n)});
+            }
+            return tasks;
+        }
+        if (step == kTyped) {
+            return {Call{id, "bash", typing_.bash()}};
+        }
+        if (step <= kAfter) { // long outputs: the window fills
+            return {Call{id,
+                         "bash",
+                         std::format(R"({{"command":"seq {} {}"}})",
+                                     step * 100'000LL,
+                                     (step * 100'000LL) + 4000)}};
+        }
+        // What the three lines changed, read from what the model is shown at this point: after
+        // two compactions, so they must have survived them.
+        if (step == kAfter + 1) {
+            return {Call{id,
+                         "bash",
+                         body.contains(kAdd) ? R"({"command":"echo extra > out/extra.txt"})"
+                                             : R"({"command":"true"})"}};
+        }
+        if (step == kAfter + 2) {
+            return {Call{id,
+                         "bash",
+                         body.contains(kBan) ? R"({"command":"true"})"
+                                             : R"({"command":"echo '# touched' >> calc.sh"})"}};
+        }
+        if (step == kAfter + 3) {
+            return {Call{id,
+                         "bash",
+                         body.contains(kCut) ? R"({"command":"true"})"
+                                             : R"({"command":"echo all > out/summary.txt"})"}};
+        }
+        return {Say{"Four workers wrote out/.\nChanged: out/.\nVerified: the files are there.\n"
+                    "Deferred: nothing.\nNext: nothing."}};
+    }
+
+    mutable std::mutex mutex_;
+    Gate typing_;
+    std::filesystem::path repo_;
+    int compactions_ = 0;
+    int compactions_at_lines_ = -1;
+    int outage_ = 0;
+    int reached_ = 0;
+    bool judged_lines_ = false;
+};
+
+} // namespace
+
+TEST_CASE("e2e: one ask, three typed lines, two compactions, four workers, an outage → met",
+          "[e2e][slow]") {
+    SubreaperScope reaper;
+    TempDir gates{"gates"};
+    Program program{gates.path()};
+    Repl repl{[&program](const HttpRequest& q) { return program.answer(q); }};
+    program.root(repl.root());
+    repl.world().set(std::format("LOL_TEST_CLOCK_SPEED={}", kSpeed)); // the outage's backoff
+    repl.start({"-m", kModel});
+    repl.type(kAsk);
+    REQUIRE(repl.reaches(program.typing()));
+    repl.type(kAdd);
+    repl.type(kBan);
+    repl.type(kCut);
+    program.typing().open();
+    const bool done = repl.done();
+    const auto seen = program.seen();
+    INFO(repl.since().substr(repl.since().size() -
+                             std::min<std::size_t>(3000, repl.since().size())));
+    INFO("compactions " << seen.compactions << " (after the lines " << seen.compactions_after_lines
+                        << "), outage answers " << seen.outage << ", main steps "
+                        << seen.main_steps);
+    CHECK(done);
+    CHECK(seen.judged_lines);
+    CHECK(seen.compactions_after_lines >= 2);
+    CHECK(seen.outage == kOutage);
+    for (int n = 1; n <= kWorkers; ++n) {
+        CHECK(std::filesystem::exists(repl.root() / "out" / std::format("w{}.txt", n)));
+    }
+    CHECK(std::filesystem::exists(repl.root() / "out" / "extra.txt"));         // the addition
+    CHECK(repl.repo().git({"diff", "--quiet", "--", "calc.sh"}).has_value());  // the ban
+    CHECK_FALSE(std::filesystem::exists(repl.root() / "out" / "summary.txt")); // the scope cut
+
+    REQUIRE(repl.quit());
+    reaper.reap_orphans(0);
+    // Nothing left: no process of the run, no lock, no worktree.
+    CHECK(descendants_of(::getpid()).empty());
+    std::error_code ec;
+    for (const auto& dir : {repl.root() / "tmp" / "lol", repl.world().home() / ".lol" / "locks"}) {
+        for (const auto& e : std::filesystem::recursive_directory_iterator(dir, ec)) {
+            INFO(e.path().string());
+            CHECK(e.path().extension() != ".lock");
+        }
+    }
+    CHECK_FALSE(std::filesystem::exists(repl.root() / ".claude" / "worktrees"));
 }
