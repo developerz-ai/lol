@@ -83,24 +83,24 @@ schedules:
   - name: improve
     days: [mon]
     hours_utc: [6]
-    brief_file: .dz/briefs/improve.md
+    brief_file: .dz/schedules/improve.md
     mode: devops
     outcome: pr
   - name: spec-drift
     days: [tue]
     hours_utc: [6]
-    brief_file: .dz/briefs/spec-drift.md
+    brief_file: .dz/schedules/spec-drift.md
     mode: devops
     outcome: pr
   - name: evals-dry
     days: [wed]
     hours_utc: [3]
-    brief_file: .dz/briefs/evals-dry.md
+    brief_file: .dz/schedules/evals-dry.md
     mode: devops
     outcome: pr # the results and the budget line are committed; a quiet week owes none
   - name: release-due
     days: [thu]
     hours_utc: [9]
-    brief_file: .dz/briefs/release-due.md
+    brief_file: .dz/schedules/release-due.md
     mode: devops
     outcome: report
