@@ -46,7 +46,7 @@ Big on purpose: one integration, one gate, one review each. Split only if 02 is 
 - **`until` on `bash`** instead of a wait tool: one param, and the promise in the prompt becomes true.
 - **Aliases over lessons:** call shapes models are trained on are accepted; a refusal costs a round trip.
 - **Retention by age, then count:** a week of sessions, then the latest 4.
-- **The opening of `system.md` stays** (the owner's own words, pinned in `tests/embed_test.cpp:98-99`); only the sentences about the people who use the product are added (PS9). The owner may say otherwise.
+- **The opening of `system.md` may be rewritten** (owner, 2026-12-20: "if needed, to be much better"): bold, elite, proud of what it ships, aimed at the people who use it. The tests that pin the old words change with it. It must read better to a fresh agent, old against new; else the old one stays.
 - **Reasoning on Anthropic: adaptive + effort**, old form only when the model asks for it.
 - **A check after each edit in the background is not in v1.1:** which command is "the check" has no good answer yet; measured later.
 - **Findings apart from plan, few big PRs** (`.claude/commands/planx.md`): the finder writes the fact once; the plan says how to go about it, and leaves the solution to the seat that reads the code.
