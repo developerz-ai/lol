@@ -51,6 +51,19 @@ Measured 2026-12-20 on `a29bb59`. CI numbers come from run logs. Local numbers c
 | CI22 P3 | `scripts/test.ts:68` | `bin/test --chnged` goes to ctest as an argument, after a full build → refuse an unknown `--long` flag that is close to ours | typo → 64 |
 | CI23 P3 | `scripts/lib/log.ts`, `scripts/lib/exit.ts` | Ctrl-C prints "build is red" and then "interrupted" → only "interrupted". Children do die (run) | – |
 
+## Run only what the change can break
+Local knows this already (`scripts/lib/scope.ts`): `bin/test --changed` and `bin/check <paths>` on two `.md` files end in under 1 s with nothing built. CI has its own, cruder copy: a regex in `ci.yml`.
+
+| ID | Where | Problem → hint | Test |
+|---|---|---|---|
+| CI24 P1 | `ci.yml` `changes` | Its docs list lacks `.claude/`, `CLAUDE.md`, `SECURITY.md`: the PR of this plan changed only Markdown and one YAML, and ran all 7 build legs → `changes` asks the module the local scripts use (`scripts/ci-scope.ts` over `scope.ts`), one list for both. `prompts/*.md` and `skills/*.md` are compiled in: they stay code | table: path → legs; a Markdown-only PR builds nothing |
+| CI25 P1 | `ci.yml` `build` `if:` | `code` is yes or no: one line in `scripts/` or `site/` builds everything on gcc, clang, TSan and 4 tidy runners → the job says which legs: prose → public-tree and docs tests; `scripts/`, `bin/` → the scripts leg; tests only → no bench; no `.cpp` or `.hpp` touched → no tidy; C++ → all. Unknown path, or the detection failed → all (fails closed, as today) | same table; a path nobody listed → all |
+| CI26 P2 | `ci.yml` `build` `if:` | A push to main always runs everything, also after a docs merge and on the tree the PR just passed → same scope on main; a merge whose tree equals the PR's graded merge tree takes that verdict (`bin/pr-merge` already demands an up-to-date head). The nightly runs all | fake run list: equal tree → skipped with the run's link; other tree → all |
+| CI27 P2 | `ci.yml` tidy matrix | 4 tidy runners start, each installs LLVM, also when 0 to 5 files need linting → shard count from the size of the scope, 0 to 4 | scope of 0, 5, 200 files |
+| CI28 P2 | `scripts/ci.ts`, `bin/check` | Nothing tells a dev which legs CI will run → `bin/ci --list` marks them for the current change, and why | snapshot |
+
+Do not skip modules' tests in CI by label: on a PR the saving is seconds (the build is the cost), and the gate would no longer be the whole gate.
+
 ## Speed levers
 | Lever | Before → after | Basis |
 |---|---|---|
