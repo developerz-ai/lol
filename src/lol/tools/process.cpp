@@ -902,7 +902,11 @@ std::vector<std::string> child_environment(const ChildEnv& spec) {
     auto stripped = [&](std::string_view key) {
         return std::ranges::find(kAlwaysStripped, key) != kAlwaysStripped.end() ||
                std::ranges::find(spec.strip, key) != spec.strip.end() || key.starts_with("LOL_") ||
-               key == "GIT_CONFIG_COUNT" || (user_count == 0 && key.starts_with("GIT_CONFIG_"));
+               key == "GIT_CONFIG_COUNT" ||
+               // Numbered entries without a valid count are stale; GIT_CONFIG_GLOBAL and
+               // GIT_CONFIG_NOSYSTEM are the user's choice of files and always pass.
+               (user_count == 0 &&
+                (key.starts_with("GIT_CONFIG_KEY_") || key.starts_with("GIT_CONFIG_VALUE_")));
     };
     std::vector<std::string> env;
     for (char** e = environ; e != nullptr && *e != nullptr; ++e) {
