@@ -69,6 +69,11 @@ test("the reviewer's current form: two exact sentences, non-blocking findings co
   // Both forms in one body conflict: unreadable, never an approval.
   for (const older of ['**Verdict: Changes requested.**', 'Critical 0 · Major 1 · Minor 0 · Nit 0'])
     expect(parseDzReview(form('No blocking problems found.', older))).toBeUndefined();
+  // Text in the notes is not a metadata line: an approval that quotes "Major 1" stays one.
+  expect(
+    parseDzReview(form('No blocking problems found.', 'Note: the Major 1 from round 8 was fixed.'))
+      ?.verdict,
+  ).toBe('Approved.');
   // Anything else stays unreadable, never clean.
   for (const other of ['No problems found', 'Looks good.', 'No blocking problems found, but…'])
     expect(parseDzReview(form(other))).toBeUndefined();

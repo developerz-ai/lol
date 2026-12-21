@@ -424,13 +424,13 @@ TEST_CASE("install.sh puts the checked real dir on PATH, never the link it was g
     CHECK_FALSE(rc.contains(link.string()));
 }
 
-TEST_CASE("install.sh writes no PATH line for a dir whose name a shell would expand",
+TEST_CASE("install.sh writes no PATH line for a dir whose name a shell would expand or split",
           "[update][slow]") {
     if (!have("curl")) {
         SKIP("needs curl");
     }
     const Fixture f;
-    const auto odd = f.home / "bin-$USER";
+    const auto odd = f.home / GENERATE(std::string{"bin-$USER"}, std::string{"bin:tools"});
     std::filesystem::create_directories(odd);
     std::filesystem::permissions(odd, std::filesystem::perms::owner_all);
     REQUIRE(f.run("/usr/bin:/bin", {"LOL_SKIP_SIGNATURE=1", "LOL_INSTALL_DIR=" + odd.string()}) ==

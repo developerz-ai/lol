@@ -204,9 +204,10 @@ case ":$PATH:" in
     *) rc="$HOME/.profile" line="export PATH=\"$target:\$PATH\"" ;;
     esac
     case $target in
-    *[\$\`\"\'\\]* | *"
+    *[:\$\`\"\'\\]* | *"
 "*)
-        # A shell would expand or end the quotes on such a name when it reads the line.
+        # A shell would expand or end the quotes on such a name, and a `:` splits it into two
+        # PATH entries, the second one relative.
         say "add $target to your PATH yourself: its name has a character a shell would expand"
         ;;
     *) if ! grep -qsF "$line" "$rc"; then

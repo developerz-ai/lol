@@ -31,7 +31,15 @@ export function parseDzReview(body: string): DzReview | undefined {
     'Needs changes before merge.': 'Changes requested.',
     'Not an approval. See the comments.': 'Changes requested.',
   };
-  const older = /\*\*Verdict:|\b(Critical|Major|Minor|Nit) \d/.test(body);
+  // Only standalone metadata lines count: notes may quote "Major 1" in passing.
+  const older = body
+    .split('\n')
+    .map((l) => l.trim())
+    .some(
+      (l) =>
+        /^\*\*Verdict: [^*]+\*\*$/.test(l) ||
+        /^Critical \d+ · Major \d+ · Minor \d+ · Nit \d+$/.test(l),
+    );
   if (first !== undefined && first in sentences) {
     if (older) return undefined;
     const below = Number(/(\d+) non-blocking finding\(s\)/.exec(body)?.[1] ?? '0');
