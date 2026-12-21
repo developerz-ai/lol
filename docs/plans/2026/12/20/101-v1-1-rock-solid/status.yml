@@ -15,7 +15,7 @@ prs:
   - { id: all, slices: [01-hotfix.md, 02-core.md, 03-devex-ci.md, 04-prompts-docs-release.md], base: main, depends_on: [], gate: "heavy bin/check", number: 140, state: merged }
 evidence:
   - "PR #140 merged (c91f847) after every review thread was answered and resolved; ctest 2677 green; CI green on main"
-  - "v1.1.0 released: release.yml green (build both arches, sign, old-update from 1.0.1, publish, verify on 8 distro/arch pairs); SHA256SUMS.sig verified by hand"
+  - "v1.1.0 tag on c91f84704b8b0fd83c42775d784c2b9dada2f673; ci.yml run 50888229455 green on that commit; release.yml run 50888598647 green (build both arches, sign, old-update from 1.0.1, publish, verify on 8 distro/arch pairs); SHA256SUMS.sig verified by hand against install.sh's public key"
   - "bin/test: 2198 unit; ctest -L e2e|slow|fuzz: 351; all green (2026-12-21)"
   - "bin/ci clang-19 (format + ASan/UBSan/LSan, every test): green"
   - "11 replays and the long e2e red on v1.0.0, green on the branch"

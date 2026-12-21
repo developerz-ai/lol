@@ -5,7 +5,7 @@ created_by: "claude (opus 5.5), coordinator + one test hunter"
 worked_by: ""
 owner: developerz-ai
 percent: 0
-current_focus: "waits for #140 to merge; then the baseline runs (overview § Preflight)"
+current_focus: "the baseline runs (overview § Preflight): a small PR and a nightly on main after v1.1.0"
 slices:
   - { file: 01-fast-ci-and-dev.md, status: planned, percent: 0 }
 prs:

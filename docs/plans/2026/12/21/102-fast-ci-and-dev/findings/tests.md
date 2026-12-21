@@ -179,9 +179,11 @@ Fix that removes the timing and keeps the proof:
 - Make the bound a parameter: `WalkOptions::ahead` (default `kWalkAhead`). The test sets
   `ahead = 2,000` on 40 dirs × 100 files (4k files, < 0.5 s on any disk).
 - Replace the sleep by a gate: the first callback blocks on a latch the test releases once the
-  helpers are parked: the walk reports `held` through an optional `std::atomic<std::size_t>* held`
-  in WalkOptions (a parameter, not an interface), the callback waits (30 s cap) until it stops
-  rising with `queued_ > 0`, i.e. every lister is held back. Deterministic regardless of load.
+  helpers are parked: the walk signals from the backpressure wait itself (an optional
+  `std::atomic<std::size_t>* parked` in WalkOptions, a parameter, not an interface, incremented by
+  a lister as it blocks on the ahead limit), and the callback waits (30 s cap) until `parked`
+  equals the listers run. A counter that merely stops rising is not proof: a descheduled lister
+  stops it too, and the test would release the callback without exercising backpressure.
 - Assert the derived bound: `peak <= ahead + (listers) × (max dir entries) + root entries`, with
   listers = helpers actually run + 1 (report it in WalkStats), instead of a magic 10.
 - Keep the 120k-file version as the existing `[slow]` "100k-file tree" case only.
@@ -212,10 +214,12 @@ Fix (no weaker proof):
   wait"; a key's bytes come together, so the longer follow-up wait costs nothing in use, and a
   slow ssh line that cuts a paste mark no longer turns a paste into keys. The test's margin becomes
   2000 ms vs ~70 ms.
-- Test: drop the `sleep_for(60ms)`; instead write a piece, then wait until `lol` has *read* it
-  (the pty slave's input queue is empty: `ioctl(FIONREAD)` on an fd opened to the slave by
-  `ptsname`, O_NOCTTY, as a `Child::input_drained()` in tests/e2e/support/child.cpp). That proves
-  each piece is a separate read (what "cut" means) without a sleep.
+- Test: drop the `sleep_for(60ms)`; instead write a piece, then wait for a reader-side
+  acknowledgment that `lol` consumed it before writing the next: the paste reader reports the
+  bytes it has read through a test seam: an fd the e2e hands lol in a test-only variable, on which
+  the reader writes one byte per read (never the log: it keeps failures and decisions only).
+  Not the slave's `FIONREAD`: right after a master write it can still read 0
+  before the bytes reach the input queue, so both pieces could go out before lol read either.
 - Second half: if the 2 s silence becomes a parameter of the paste reader (it is a `#define`
   today), the unit-level test of `tty_read_paste` can prove "no end does not hang" with a pipe and
   50 ms; keep one e2e for the wiring.
