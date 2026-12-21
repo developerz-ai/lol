@@ -319,5 +319,12 @@ TEST_CASE("e2e: kill -9 of lol leaves no process behind, and the next start is c
     INFO(show(*next));
     INFO(quick.misses_text());
     CHECK(next->exit.code == 0);
+    // The second lol's guard outlives it by a moment and is orphaned to this test, the
+    // subreaper: give it the same 3 s, reaping as init would, before counting what is left.
+    (void)wait_for_procs(lol->pid(), 3s, [&](const std::vector<ProcInfo>& alive) {
+        reaper.reap_orphans(lol->pid());
+        return alive.empty();
+    });
+    reaper.reap_orphans(lol->pid());
     check_nothing_left(*lol, again, *repo);
 }
