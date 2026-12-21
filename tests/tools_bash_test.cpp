@@ -557,6 +557,16 @@ TEST_CASE("until keeps an explicit silence_ms after the match", "[tools][bash][c
     CHECK(killed);
 }
 
+TEST_CASE("until anchored at the line end ignores a piece of a longer line", "[tools][bash]") {
+    // A 64 KiB piece ending in READY matched `READY$` though the line went on.
+    lol::test::ToolHarness h;
+    auto args = cmd("printf '%065531d' 0; printf 'READY'; sleep 0.2; echo ' later'; echo done");
+    args["until"] = "READY$";
+    const auto r = h.call(bash_tool(), args);
+    INFO(r.content.substr(0, 200));
+    CHECK(r.content.ends_with("[until never matched]"));
+}
+
 TEST_CASE("until refuses a broken or runaway regex before running anything", "[tools][bash]") {
     lol::test::ToolHarness h;
     auto broken = cmd("touch ran");
@@ -912,4 +922,30 @@ TEST_CASE("a reset the user asked for keeps their staged version as well as the 
     CHECK(h.call(bash_tool(), cmd("git for-each-ref refs/lol/kept")).content.contains(sha));
     CHECK(h.call(bash_tool(), cmd("git stash list")).content.find("stash@") ==
           std::string::npos); // the stack is untouched
+}
+
+TEST_CASE("a loss the user asked for on an unborn branch keeps their staged version first",
+          "[tools][bash]") {
+    // `git stash create` fails without HEAD; that was taken for "nothing to keep", so `git rm -f`
+    // took the staged version of a new file with the edited one.
+    lol::test::ToolHarness h;
+    REQUIRE_FALSE(h.call(bash_tool(),
+                         cmd("git init -q && echo staged > n.txt && git add n.txt && "
+                             "echo edited > n.txt"))
+                      .is_error);
+    auto work = std::make_shared<lol::guards::UserWork>();
+    work->root = std::filesystem::canonical(h.dir.path());
+    work->files = {{.path = "n.txt", .hash = 1, .untracked = false}};
+    work->asked = {"remove n.txt"};
+    work->asked_all = true;
+    h.services.user_work = [work] { return work; };
+    const auto r = h.call(bash_tool(), cmd("git rm -qf n.txt"));
+    INFO(r.content);
+    REQUIRE_FALSE(r.is_error);
+    const auto at = r.content.find("git read-tree ");
+    REQUIRE(at != std::string::npos);
+    const auto sha = r.content.substr(at + 14, 40);
+    h.services.user_work = nullptr;
+    CHECK(h.call(bash_tool(), cmd("git show " + sha + ":n.txt")).content.contains("staged"));
+    CHECK(h.call(bash_tool(), cmd("git for-each-ref refs/lol/kept")).content.contains(sha));
 }

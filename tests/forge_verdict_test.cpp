@@ -346,13 +346,14 @@ TEST_CASE("jobs of one run, or of two workflows, that share a name both decide",
     CHECK(f.checks.size() == 2);
     CHECK(decide(f, test_now()).verdict == Verdict::failing);
 
-    // A re-run of the failed job, in the same run: it started once the failed one had ended.
+    // One after the other in the same run (a matrix with max-parallel: 1, or a re-run): GitHub
+    // names no attempt, so which replaced which is unknown, and the red one stays.
     f.checks = {job("build", CheckState::failure, 1, 10, "2026-12-14T10:00:00Z"),
                 job("build", CheckState::success, 1, 30, "2026-12-14T10:05:00Z")};
     f.checks[0].completed = t("2026-12-14T10:02:00Z");
     drop_superseded(f.checks);
-    REQUIRE(f.checks.size() == 1);
-    CHECK(f.checks.front().job_id == 30);
+    CHECK(f.checks.size() == 2);
+    CHECK(decide(f, test_now()).verdict == Verdict::failing);
 
     // Two workflow files with the same display name are two workflows.
     f.checks = {job("build", CheckState::failure, 1, 10, "2026-12-14T10:00:00Z"),

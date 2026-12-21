@@ -717,22 +717,30 @@ grep_rg(const search::GrepQuery& q, const std::filesystem::path& rg, const Ctx& 
     }
     // lol's scratch and its state dir (a dotfiles repo at $HOME holds ~/.lol), as walk() skips
     // them.
+    // The paths are literal: a `[`, `*` or `{` in a directory name is escaped, never a glob.
+    const auto exclude = [&argv, &q](const std::filesystem::path& path, std::string_view tail) {
+        const auto rel =
+            path.empty() ? std::string() : path.lexically_relative(q.root).generic_string();
+        if (rel.empty() || rel == "." || rel.starts_with("..")) {
+            return;
+        }
+        std::string literal;
+        for (const char c : rel) {
+            if (std::string_view("\\*?[]{}!").contains(c)) {
+                literal += '\\';
+            }
+            literal += c;
+        }
+        argv.emplace_back("--glob");
+        argv.push_back(std::format("!/{}{}", literal, tail));
+    };
     auto skipped = search::lol_state_dirs();
     skipped.push_back(q.scratch);
     for (const auto& dir : skipped) {
-        const auto rel =
-            dir.empty() ? std::string() : dir.lexically_relative(q.root).generic_string();
-        if (!rel.empty() && rel != "." && !rel.starts_with("..")) {
-            argv.emplace_back("--glob");
-            argv.push_back(std::format("!/{}/", rel));
-        }
+        exclude(dir, "/");
     }
     for (const auto& file : search::lol_state_files()) {
-        const auto rel = file.lexically_relative(q.root).generic_string();
-        if (!rel.empty() && rel != "." && !rel.starts_with("..")) {
-            argv.emplace_back("--glob");
-            argv.push_back(std::format("!/{}", rel));
-        }
+        exclude(file, "");
     }
     if (q.case_insensitive) {
         argv.emplace_back("-i");

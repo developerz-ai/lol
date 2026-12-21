@@ -233,13 +233,19 @@ TEST_CASE("hub: a gateway's slow pool status does not hold up its model list",
     r.net.gateway = true;
     r.net.pool_hangs = true;
     auto hub = r.hub(false);
+    const auto asked_pool = [&r] {
+        return std::ranges::count_if(
+            r.net.requests, [](const net::Request& q) { return q.url.contains("/providers"); });
+    };
     for (int warm = 0; warm < 2; ++warm) {
         INFO(warm);
+        const auto before = asked_pool();
         const auto start = std::chrono::steady_clock::now();
         const auto models = run(hub.models("openrouter"));
         REQUIRE(models.has_value());
         CHECK_FALSE(models->empty());
         CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds{10});
+        CHECK(asked_pool() == before + 1); // the status that hangs was asked, and not waited out
     }
 }
 

@@ -418,10 +418,38 @@ scan_commit(std::string_view command, const Ctx& ctx, std::vector<std::string> e
     co_return std::nullopt;
 }
 
+// A git command's stdout (its first 4 KiB), or why it failed.
+asio::awaitable<std::expected<std::string, std::string>>
+git_out(const Ctx& ctx,
+        const std::filesystem::path& root,
+        const std::vector<std::string>& env,
+        std::vector<std::string> argv) {
+    const auto what = std::format("git {}", argv.at(1));
+    auto run = co_await run_command(
+        SpawnSpec{.argv = std::move(argv),
+                  .cwd = root,
+                  .env = env,
+                  .hooks = {.on_spawn = ctx.services.on_spawn, .on_exit = ctx.services.on_exit}},
+        4096,
+        kGitDeadline);
+    if (!run) {
+        co_return std::unexpected(std::format("{}: {}", what, run.error()));
+    }
+    if (run->exit_code != 0) {
+        co_return std::unexpected(std::format(
+            "{}: exit {}: {}", what, run->exit_code, run->err.substr(0, run->err.find('\n'))));
+    }
+    co_return std::move(run->out);
+}
+
+std::string first_word(std::string_view out) {
+    return std::string(out.substr(0, out.find_first_of(" \n")));
+}
+
 // The tracked files' staged and unstaged state as one commit (`git stash create`: the stash stack
 // is not touched), under a ref of lol's own so no gc takes it. kept/ holds the working files only:
 // a staged version that differs from its working file would be lost to a reset. Empty: nothing
-// tracked differs from HEAD, or no git here.
+// tracked differs from HEAD (on an unborn branch: nothing staged), or no git here.
 asio::awaitable<std::expected<std::string, std::string>>
 keep_index(const Ctx& ctx, const std::filesystem::path& root, std::vector<std::string> env) {
     std::error_code ec;
@@ -442,42 +470,59 @@ keep_index(const Ctx& ctx, const std::filesystem::path& root, std::vector<std::s
                            "Move the files out of the way by name instead.",
                            why);
     };
-    SpawnSpec create{
-        .argv = {"git", "stash", "create", "lol: kept before a loss the user asked for"},
-        .cwd = root,
-        .env = env,
-        .hooks = {.on_spawn = ctx.services.on_spawn, .on_exit = ctx.services.on_exit},
+    const auto git = [&ctx, &root, &env](std::vector<std::string> argv) {
+        return git_out(ctx, root, env, std::move(argv));
     };
-    auto made = co_await run_command(std::move(create), 4096, kGitDeadline);
-    if (!made) {
-        co_return std::unexpected(cannot("git stash create: " + made.error()));
-    }
-    if (made->exit_code != 0) {
-        if (made->err.contains("initial commit")) {
-            co_return std::string(); // no HEAD: nothing to reset to, nothing to keep
+    // With HEAD: the index and the working files as one stash commit. Without (an unborn
+    // branch): `stash create` refuses, and the index alone is kept, as a root commit of its tree;
+    // the working files are in kept/.
+    bool unborn = false;
+    // (each argv named first: GCC 16 crashes on a braced list inside a co_await's call)
+    std::vector<std::string> stash{
+        "git", "stash", "create", "lol: kept before a loss the user asked for"};
+    auto made = co_await git(std::move(stash));
+    if (!made && made.error().contains("initial commit")) {
+        unborn = true;
+        std::vector<std::string> ls{"git", "ls-files", "--cached"};
+        auto listed = co_await git(std::move(ls));
+        if (!listed) {
+            co_return std::unexpected(cannot(listed.error()));
         }
-        co_return std::unexpected(cannot(std::format("git stash create: exit {}: {}",
-                                                     made->exit_code,
-                                                     made->err.substr(0, made->err.find('\n')))));
+        if (listed->empty()) {
+            co_return std::string(); // nothing staged, nothing tracked: nothing to keep
+        }
+        std::vector<std::string> write{"git", "write-tree"};
+        auto tree = co_await git(std::move(write));
+        if (!tree) {
+            co_return std::unexpected(cannot(tree.error()));
+        }
+        std::vector<std::string> commit{"git",
+                                        "commit-tree",
+                                        first_word(*tree),
+                                        "-m",
+                                        "lol: index kept before a loss the user asked for"};
+        made = co_await git(std::move(commit));
     }
-    auto sha = made->out.substr(0, made->out.find_first_of(" \n"));
+    if (!made) {
+        co_return std::unexpected(cannot(made.error()));
+    }
+    auto sha = first_word(*made);
     if (sha.empty()) {
         co_return std::string();
     }
     const auto ref = std::format("refs/lol/kept/{}",
                                  std::chrono::system_clock::now().time_since_epoch() /
                                      std::chrono::nanoseconds(1));
-    SpawnSpec pin{
-        .argv = {"git", "update-ref", ref, sha},
-        .cwd = root,
-        .env = std::move(env),
-        .hooks = {.on_spawn = ctx.services.on_spawn, .on_exit = ctx.services.on_exit},
-    };
-    auto pinned = co_await run_command(std::move(pin), 4096, kGitDeadline);
-    if (!pinned || pinned->exit_code != 0) {
-        co_return std::unexpected(
-            cannot(pinned ? std::format("git update-ref: exit {}", pinned->exit_code)
-                          : "git update-ref: " + pinned.error()));
+    std::vector<std::string> pin{"git", "update-ref", ref, sha};
+    if (auto pinned = co_await git(std::move(pin)); !pinned) {
+        co_return std::unexpected(cannot(pinned.error()));
+    }
+    if (unborn) {
+        co_return std::format("kept the user's staged files in commit {} ({}) first: `git "
+                              "read-tree {}` brings the index back",
+                              sha,
+                              ref,
+                              sha);
     }
     co_return std::format("kept the user's tracked files as staged and as edited in commit {} "
                           "({}) first: `git stash apply --index {}` brings both back",
@@ -506,7 +551,7 @@ asio::awaitable<std::string> tail_of(const std::shared_ptr<Job>& job) {
 }
 
 // `until` as a line matcher, or why the pattern cannot be one (a broken or runaway regex).
-std::expected<std::function<bool(std::string_view)>, std::string>
+std::expected<std::function<bool(std::string_view, LineEdges)>, std::string>
 until_matcher(std::string_view pattern) {
     if (pattern.empty()) {
         return std::unexpected(std::string("until is empty: give a regex for the ready line, as "
@@ -517,8 +562,15 @@ until_matcher(std::string_view pattern) {
     }
     try {
         auto re = std::make_shared<const boost::regex>(pattern.begin(), pattern.end());
-        return [re](std::string_view line) {
-            return boost::regex_search(line.begin(), line.end(), *re);
+        return [re](std::string_view line, LineEdges edges) {
+            auto flags = boost::match_default;
+            if (!edges.starts) {
+                flags |= boost::match_not_bol;
+            }
+            if (!edges.ends) {
+                flags |= boost::match_not_eol;
+            }
+            return boost::regex_search(line.begin(), line.end(), *re, flags);
         };
     } catch (const boost::regex_error& e) {
         return std::unexpected(std::format("until is not a valid regex: {}", e.what()));
@@ -546,7 +598,7 @@ asio::awaitable<ToolResult> run_bash(const Args& args, Ctx& ctx) {
     if (command.find_first_not_of(" \t\n") == std::string::npos) {
         co_return fail("command is empty");
     }
-    std::function<bool(std::string_view)> until;
+    std::function<bool(std::string_view, LineEdges)> until;
     if (args.contains("until")) {
         auto matcher = until_matcher(args.at("until").as_string());
         if (!matcher) {

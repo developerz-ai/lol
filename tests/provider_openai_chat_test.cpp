@@ -355,4 +355,19 @@ TEST_CASE("chat decoder: a named call after an id-less one with whole arguments 
          R"({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_9","function":{"name":"read","arguments":"\"a\"}"}}]}}]})"});
     REQUIRE(one.size() == 3);
     CHECK(one[0].ends_with(":read"));
+    // Its late id and name said again after whole arguments, and nothing more: still one call.
+    const auto late = starts(
+        {R"({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"read","arguments":"{\"path\":\"a\"}"}}]}}]})",
+         R"({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_9","function":{"name":"read"}}]}}]})"});
+    REQUIRE(late.size() == 2);
+    CHECK(late[0].ends_with(":read"));
+    CHECK(late[1].ends_with(R"({"path":"a"})"));
+    // The same header followed by arguments: the next call, under the id it was given.
+    const auto next = starts(
+        {R"({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"read","arguments":"{\"path\":\"a\"}"}}]}}]})",
+         R"({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_9","function":{"name":"read"}}]}}]})",
+         R"({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"path\":\"b\"}"}}]}}]})"});
+    REQUIRE(next.size() == 4);
+    CHECK(next[2] == "tool_start:call_9:read");
+    CHECK(next[3] == R"(tool_args:call_9:{"path":"b"})");
 }

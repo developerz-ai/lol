@@ -111,17 +111,19 @@ test("a file's Catch2 case names, literals joined across lines, escapes undone",
   ]);
 });
 
-test('a file whose cases cannot all be named runs the whole e2e suite, never nothing', async () => {
+test('a file whose cases cannot all be named runs the whole e2e suite, slow cases too', async () => {
   const root = mkdtempSync(join(tmpdir(), 'lol-ctest-'));
   try {
     mkdirSync(join(root, 'tests', 'e2e'), { recursive: true });
-    writeFileSync(join(root, 'tests/e2e/s_test.cpp'), 'SCENARIO("e2e: a story", "[e2e]") {}\n');
+    // A changed [slow] SCENARIO: excluding slow would leave the very case changed ungraded.
+    writeFileSync(
+      join(root, 'tests/e2e/s_test.cpp'),
+      'SCENARIO("e2e: a story", "[e2e][slow]") {}\n',
+    );
     const { run } = fakeRunner(() => ({ stdout: shown([]) }));
     expect(await e2eSelection(run, root, 'debug', ['tests/e2e/s_test.cpp'], 'bin/test')).toEqual([
       '-L',
       'e2e',
-      '-LE',
-      'slow',
     ]);
   } finally {
     rmSync(root, { recursive: true, force: true });

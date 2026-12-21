@@ -189,6 +189,19 @@ TEST_CASE("ui text: what a carriage return drew over is gone, as on a terminal",
     CHECK(text::overprinted("progress 1\r\x1b[Kprogress 2\r\x1b[Kdone\nnext") == "done\nnext");
     CHECK(text::overprinted("50%\r\x1b[0K9\xc3\xa9") == "9\xc3\xa9");
     CHECK(text::overprinted("\xc3\xa9t\xc3\xa9\rab") == "ab\xc3\xa9"); // characters, not bytes
+    // Colours take no column, on either side: one coloured character over the first column.
+    CHECK(text::overprinted("\x1b[31mERROR\x1b[0m: disk full\r\x1b[32mO\x1b[0m") ==
+          "\x1b[32mO\x1b[0mRROR\x1b[0m: disk full");
+    // A long line drawn over with two-byte characters: linear, the rest appended once.
+    const std::string wide(std::size_t{1} << 20U, 'a');
+    std::string redraw;
+    for (int i = 0; i < 1 << 18; ++i) {
+        redraw += "\xc3\xa9";
+    }
+    const auto drawn = text::overprinted(wide + "\r" + redraw);
+    CHECK(drawn.size() == redraw.size() + wide.size() - (std::size_t{1} << 18U));
+    CHECK(drawn.starts_with("\xc3\xa9\xc3\xa9"));
+    CHECK(drawn.ends_with("aa"));
     CHECK(text::overprinted("50%\r100%\r") == "100%");
     CHECK(text::overprinted("plain\ntext") == "plain\ntext");
     CHECK(text::overprinted("") == "");

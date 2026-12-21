@@ -514,10 +514,29 @@ TEST_CASE("edit: a regex capture's CR and new's line break make one CRLF", "[too
     const auto p = put(h.dir, "a.txt", "x\r\ny\r\n");
     const json::object args{
         {"path", p.string()},
-        {"edits", json::array{json::object{{"old", "(x\r)\n"}, {"new", "$1\n"}, {"regex", true}}}}};
+        {"edits",
+         json::array{json::object{{"old", "(x\r)\n"}, {"new", "A$1\n"}, {"regex", true}}}}};
     const auto r = h.call(lol::tools::edit_tool(), args);
     INFO(r.content);
-    CHECK(slurp(h.dir, "a.txt") == "x\r\ny\r\n");
+    CHECK_FALSE(r.is_error);
+    CHECK(slurp(h.dir, "a.txt") == "Ax\r\ny\r\n");
+}
+
+TEST_CASE("edit: one replacement budget holds across every edit of a file", "[tools][edit]") {
+    // Each edit's count started at zero: three 22 MiB replacements in one call held 66 MiB past
+    // the 64 MiB a file's plan may hold.
+    ToolHarness h;
+    const auto p = put(h.dir, "a.txt", "a\nb\nc\n");
+    read_it(h, p);
+    const std::string big(22UZ * 1024 * 1024, 'z');
+    json::array edits;
+    for (const auto* old : {"a", "b", "c"}) {
+        edits.push_back(json::object{{"old", old}, {"new", big}});
+    }
+    const auto r = h.call(lol::tools::edit_tool(),
+                          json::object{{"path", p.string()}, {"edits", edits}, {"dry_run", true}});
+    CHECK(r.is_error);
+    CHECK(has(r.content, "MiB of replacement text"));
 }
 
 TEST_CASE("edit: a dash that new changes is written as new spells it", "[tools][edit]") {

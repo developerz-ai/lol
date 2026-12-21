@@ -264,6 +264,15 @@ TEST_CASE("plan status: a proof is written once, whatever its lines, escapes or 
           "evidence:  # proofs\n  - \"a \\\"]\\\" → exit 0\"\n  - \"c → exit 0\"\n"
           "  - \"b → exit 0\"\n  - \"a → exit 0\"\nworks: []\n");
 
+    // A comment inside a flow list over several lines: left as written, never read as a proof
+    // or as the list's end.
+    for (const std::string commented :
+         {"evidence: [\"a → exit 0\",  # checked\n  \"c → exit 0\"\n]\nworks: []\n",
+          "evidence: [  # ]\n  \"a → exit 0\"\n]\nworks: []\n"}) {
+        INFO(commented);
+        CHECK(with_mechanics(commented, facts) == commented);
+    }
+
     // A flow list that never closes is left as written: nothing appended makes it worse.
     const std::string broken = "evidence: [\"a → exit 0\",\nworks: []\n";
     CHECK(with_mechanics(broken, facts) == broken);

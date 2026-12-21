@@ -530,6 +530,25 @@ TEST_CASE("grep: lol's own state dir is never searched, by either engine", "[too
     });
 }
 
+TEST_CASE("grep: a linked config under a name with glob characters is never searched, by "
+          "either engine",
+          "[tools][grep]") {
+    // `profile[1]/lol.toml` went to rg as a glob: `[1]` is a class there, so the exclusion missed
+    // the literal directory and the keys came back.
+    ToolHarness h;
+    const lol::test::ScopedEnv home({{"HOME", h.dir.path().c_str()}});
+    const auto real = put(h.dir, "profile[1]/lol{a,b}.toml", "key = \"sk-test\"\n");
+    (void)put(h.dir, "profile[1]/lol{a,b}.toml.bak", "key = \"sk-old\"\n");
+    (void)put(h.dir, ".profile", "export K=sk-mine\n");
+    std::filesystem::create_directories(h.dir / ".lol");
+    std::filesystem::create_symlink(real, h.dir / ".lol/config.toml");
+    with_each_engine([&](bool with_rg) {
+        const auto r = h.call(grep_tool(), {{"pattern", "sk-"}});
+        INFO(with_rg << ": " << r.content);
+        CHECK(r.content == ".profile:1:export K=sk-mine");
+    });
+}
+
 TEST_CASE("grep: a path that is not text is shown quoted, by either engine", "[tools][grep]") {
     // GX4: a name with a newline split one match line in two.
     ToolHarness h;

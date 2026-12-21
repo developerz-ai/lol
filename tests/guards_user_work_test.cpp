@@ -416,6 +416,8 @@ TEST_CASE("user work: untracked files asked for are no leave to discard tracked 
           "[guards]") {
     CHECK(asks_to_remove_untracked("Remove untracked files"));
     CHECK_FALSE(asks_to_remove_all("Remove untracked files"));
+    CHECK(asks_to_remove_untracked("Remove untracked files in this repo"));
+    CHECK_FALSE(asks_to_remove_all("Remove untracked files in this repo"));
     Tree t;
     lol::guards::RemovalAsked asked;
     asked.begin("Remove untracked files", 0);
@@ -478,4 +480,19 @@ TEST_CASE("user work: an unreadable kept/ fails the copy, it never loops", "[gua
     fs::permissions(kept, fs::perms::owner_all);
     REQUIRE_FALSE(copied.has_value());
     CHECK(copied.error().contains("could not be copied"));
+}
+
+TEST_CASE("user work: a later line that keeps a file keeps it", "[guards]") {
+    Tree t;
+    const auto base = t.work;
+    for (const auto* keep : {"don't delete calc.py", "keep calc.py"}) {
+        CAPTURE(keep);
+        lol::guards::RemovalAsked asked;
+        asked.begin("discard my changes", 0);
+        asked.typed(keep);
+        t.work = *asked.applied_to(std::make_shared<const UserWork>(base));
+        CHECK(t.refusal("rm calc.py").starts_with("refused: "));
+        CHECK(t.refusal("git reset --hard").starts_with("refused: "));
+        CHECK(t.refusal("rm 'my notes.txt'").empty()); // the rest goes, as asked
+    }
 }

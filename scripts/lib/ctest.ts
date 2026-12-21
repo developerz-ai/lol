@@ -108,8 +108,10 @@ const E2E_PREFIX = 'e2e/';
 
 /**
  * The ctest selection for e2eScope's answer: every e2e case but the slow ones for 'all'; else the
- * cases of the changed files by number. A case of those files that ctest does not list is red: the
- * change would otherwise go ungraded. undefined when there is nothing to run.
+ * cases of the changed files by number, slow ones included. A case of those files that ctest does
+ * not list is red: the change would otherwise go ungraded. A file with a case caseNames cannot
+ * name runs every e2e case, slow ones included: one of them is the changed case. undefined when
+ * there is nothing to run.
  */
 export async function e2eSelection(
   run: Runner,
@@ -118,14 +120,13 @@ export async function e2eSelection(
   scope: readonly string[] | 'all',
   script: string,
 ): Promise<string[] | undefined> {
-  const every = ['-L', 'e2e', '-LE', 'slow'];
-  if (scope === 'all') return every;
+  if (scope === 'all') return ['-L', 'e2e', '-LE', 'slow'];
   const sources = scope.map((f) => readFileSync(join(root, f), 'utf8'));
   // A case macro caseNames cannot name (SCENARIO, TEMPLATE_TEST_CASE, …): the whole suite, never
   // a silent nothing.
   const macros = sources.flatMap((s) => [...uncommented(s).matchAll(CASE_MACRO)]).length;
   const names = sources.flatMap(caseNames);
-  if (names.length < macros) return every;
+  if (names.length < macros) return ['-L', 'e2e'];
   if (names.length === 0) return undefined;
   const shown = await run(['ctest', '--preset', preset, '--show-only=json-v1'], { cwd: root });
   if (shown.code !== 0) throw red(`${script}: ctest --show-only failed: ${shown.stderr.trim()}`);

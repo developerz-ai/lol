@@ -322,9 +322,14 @@ bool asks_to_remove(std::string_view words) {
     return removal_parts(words, [](std::string_view) { return true; });
 }
 
+// What names the untracked files as a whole: "remove untracked files".
+constexpr std::array<std::string_view, 3> kUntracked{
+    "untracked", "unversioned", "nicht versioniert"};
+
 bool asks_to_remove_all(std::string_view words) {
-    // What names the uncommitted work, or the tree it is in, as a whole. Not "untracked": that
-    // asks for those files alone.
+    // What names the uncommitted work, or the tree it is in, as a whole. A part that names the
+    // untracked files asks for those alone, whatever else it says ("untracked files in this
+    // repo").
     static constexpr std::array<std::string_view, 19> kWhole{"changes",
                                                              "uncommitted",
                                                              "working tree",
@@ -347,13 +352,11 @@ bool asks_to_remove_all(std::string_view words) {
     return removal_parts(words, [](std::string_view part) {
         // "Throw away my changes to calc.py" names what goes: calc.py, not the tree.
         part = part.substr(0, exception_at(part));
-        return holds(part, kWhole, false) && !names_a_path(part);
+        return holds(part, kWhole, false) && !holds(part, kUntracked, false) && !names_a_path(part);
     });
 }
 
 bool asks_to_remove_untracked(std::string_view words) {
-    static constexpr std::array<std::string_view, 3> kUntracked{
-        "untracked", "unversioned", "nicht versioniert"};
     return removal_parts(words, [](std::string_view part) {
         part = part.substr(0, exception_at(part));
         return holds(part, kUntracked, false) && !names_a_path(part);
@@ -401,27 +404,26 @@ bool names(std::string_view words, std::string_view file) {
 }
 
 RemovalAsked::Asked RemovalAsked::read(std::string_view words) {
-    if (!asks_to_remove(words)) {
-        return {};
-    }
     // Kept for the names in it, copied into every bash call's view: a pasted log of megabytes is
     // cut. A name past the cut is not seen, and its file is refused, never lost.
     constexpr std::size_t kKept = std::size_t{16} * 1024;
+    const bool asks = asks_to_remove(words);
     Asked out{.words = {},
               .spared = {},
-              .all = asks_to_remove_all(words),
-              .untracked = asks_to_remove_untracked(words)};
+              .all = asks && asks_to_remove_all(words),
+              .untracked = asks && asks_to_remove_untracked(words)};
     const auto add = [](std::string& to, std::string_view part) {
         if (!part.empty() && to.size() < kKept) {
             to.append(part.substr(0, kKept - to.size())).push_back('\n');
         }
     };
     // Only the parts that may ask name what goes: "Remove temp.txt, but keep notes.txt" lets
-    // temp.txt go, and keeps notes.txt even when all of it is asked for.
+    // temp.txt go, and keeps notes.txt even when all of it is asked for. A line that only keeps
+    // ("keep notes.txt", "don't delete calc.py") keeps, whatever other lines ask.
     each_part(words, [&](std::string_view part, Part kind) {
         if (kind == Part::forbids || (kind == Part::other && spares(part))) {
             add(out.spared, part);
-        } else {
+        } else if (asks) {
             const auto except = exception_at(part);
             add(out.words, part.substr(0, except));
             add(out.spared, part.substr(std::min(except, part.size())));
@@ -463,9 +465,9 @@ RemovalAsked::applied_to(std::shared_ptr<const UserWork> work) const {
             waived->asked.push_back(a.words);
             waived->asked_all = waived->asked_all || a.all;
             waived->asked_untracked = waived->asked_untracked || a.untracked;
-            if (!a.spared.empty()) {
-                waived->spared.push_back(a.spared);
-            }
+        }
+        if (!a.spared.empty()) {
+            waived->spared.push_back(a.spared);
         }
     };
     add(goal_);

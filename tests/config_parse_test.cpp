@@ -353,3 +353,23 @@ TEST_CASE("config: save through a link whose target is not there yet writes the 
     CHECK(fs::is_symlink(link)); // still the link
     CHECK(lol::config::load(real).value().providers == config.providers);
 }
+
+TEST_CASE("config: save through a link the kernel cannot follow is refused", "[config]") {
+    namespace fs = std::filesystem;
+    const lol::test::TempDir home;
+    // `missing/..` does not resolve: the link dangles, and settings.toml beside it is not its
+    // target.
+    const auto other = home.path() / "settings.toml";
+    const std::string theirs = "# not lol's\n";
+    std::ofstream{other} << theirs;
+    const auto link = home.path() / "config.toml";
+    fs::create_symlink(fs::path("missing/../settings.toml"), link);
+    Config config;
+    config.providers = {{.name = "b", .profile = "", .url = "https://b.example.com", .key = "$B"}};
+    const auto saved = lol::config::save(link, config);
+    REQUIRE_FALSE(saved.has_value());
+    CHECK(saved.error().message.contains("missing"));
+    CHECK(fs::is_symlink(link));
+    std::ifstream in{other};
+    CHECK(std::string(std::istreambuf_iterator<char>(in), {}) == theirs);
+}

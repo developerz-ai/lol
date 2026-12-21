@@ -590,6 +590,36 @@ std::string proof_text(std::string_view text) {
     return std::string(trim(text));
 }
 
+// Where the flow list opened at `open` closes in `text` (lines joined with '\n'), quotes and
+// nesting minded; or that it does not close in it, or holds a comment before it does.
+constexpr std::size_t kUnclosed = std::string::npos;
+constexpr std::size_t kCommented = std::string::npos - 1;
+
+std::size_t list_end(std::string_view text, std::size_t from) {
+    int depth = 0;
+    char quote = 0;
+    for (auto i = from; i < text.size(); ++i) {
+        const char c = text[i];
+        if (quote != 0) {
+            if (c == '\\' && quote == '"') {
+                ++i; // an escaped character, never the closing quote
+            } else if (c == quote) {
+                quote = 0;
+            }
+        } else if (c == '#' && i > 0 &&
+                   (text[i - 1] == ' ' || text[i - 1] == '\t' || text[i - 1] == '\n')) {
+            return kCommented;
+        } else if (c == '"' || c == '\'') {
+            quote = c;
+        } else if (c == '[' || c == '{') {
+            ++depth;
+        } else if ((c == ']' || c == '}') && --depth == 0) {
+            return i;
+        }
+    }
+    return kUnclosed;
+}
+
 // `key: ["a", b]`, on one line or several, → a block list under `key:`, so items can be appended.
 // False when the list is in a form items cannot be appended to (a flow list that never closes):
 // it is left as written.
@@ -604,20 +634,23 @@ bool block_form(Doc& doc, std::string_view key) {
     if (!trim(head.substr(colon + 1)).starts_with('[')) {
         return true; // a block list (or empty) already
     }
-    // The flow list with the lines it runs over, joined as YAML reads them.
+    // The flow list with the lines it runs over. A comment inside it (`# checked`, `# ]`) is left
+    // as written with the list: read past, it would be taken for a proof or for the list's end.
     std::string text = head;
     std::size_t last = at->first;
     const auto open = head.find('[', colon);
-    auto close = closing(text, open);
-    while (close == std::string::npos && last + 1 < at->second) {
-        text += ' ' + lines[++last]; // a line break in a flow list is a space
-        close = closing(text, open);
+    auto close = list_end(text, open);
+    while (close == kUnclosed && last + 1 < at->second) {
+        text += '\n' + lines[++last];
+        close = list_end(text, open);
     }
-    if (close == std::string::npos) {
+    if (close == kUnclosed || close == kCommented) {
         return false;
     }
     std::vector<std::string> items;
-    const std::string_view body = std::string_view{text}.substr(open + 1, close - open - 1);
+    std::string flat = text.substr(open + 1, close - open - 1);
+    std::ranges::replace(flat, '\n', ' '); // a line break in a flow list is a space
+    const std::string_view body = flat;
     char quote = 0;
     std::size_t from = 0;
     for (std::size_t i = 0; i <= body.size(); ++i) {

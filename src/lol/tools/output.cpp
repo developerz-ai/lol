@@ -231,7 +231,7 @@ void OutputCapture::spill_partial() {
         partial_head_ = line_;
         partial_ = true;
     }
-    line_piece();
+    line_piece(false);
     line_.clear();
     reach_ = 0;
     back_to_ = std::string::npos;
@@ -244,7 +244,7 @@ void OutputCapture::end_line() {
     if (partial_) {
         write_spill(line_);
         write_spill("\n");
-        line_piece();
+        line_piece(true);
         seam_.clear();
         line_.clear();
         partial_ = false;
@@ -257,7 +257,7 @@ void OutputCapture::end_line() {
         return;
     }
     if (on_line_) {
-        on_line_(line_);
+        on_line_(line_, LineEdges{});
     }
     if (novel(line_)) {
         saw_novel_ = true;
@@ -266,13 +266,15 @@ void OutputCapture::end_line() {
     push_line(std::exchange(line_, {}), true);
 }
 
-// One piece of a line too long to hold, to on_line: led by the seam of the piece before.
-void OutputCapture::line_piece() {
+// One piece of a line too long to hold, to on_line: led by the seam of the piece before; `ends`
+// for the last one.
+void OutputCapture::line_piece(bool ends) {
     if (!on_line_) {
         return;
     }
+    const bool starts = seam_.empty(); // the first piece: nothing of the line came before
     seam_ += line_;
-    on_line_(seam_);
+    on_line_(seam_, LineEdges{.starts = starts, .ends = ends});
     seam_.erase(0, seam_.size() - std::min(seam_.size(), kSeam));
 }
 

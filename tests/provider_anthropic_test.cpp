@@ -288,3 +288,26 @@ TEST_CASE("anthropic: a refusal that names a picture's place gives its ordinal i
     CHECK_FALSE(at(R"({"error":{"message":"image exceeds 5 MB"}})"));
     CHECK_FALSE(named_image("messages.2", "not json"));
 }
+
+TEST_CASE("anthropic: a picture's ordinal counts only pictures sent, down the whole place",
+          "[provider][anthropic]") {
+    // Failure first: a call's input holding {"type":"image"} counted as a picture, and a place
+    // inside a tool result's content gave its first picture, not the one named.
+    const Request request{
+        .model = "claude-test",
+        .messages = {
+            Message{.role = Role::user, .parts = {Text{"draw"}}},
+            Message{.role = Role::assistant,
+                    .parts = {ToolCall{
+                        .id = "t1", .name = "render", .args = {{"block", {{"type", "image"}}}}}}},
+            Message{.role = Role::tool,
+                    .parts = {ToolResult{.call_id = "t1", .content = "two shots"},
+                              Image{.media_type = "image/png", .base64 = "QUFB"},
+                              Image{.media_type = "image/png", .base64 = "QkJC"}}}}};
+    const auto sent = encode_anthropic(anthropic_endpoint(), request).body;
+    // Wire: 0 user, 1 assistant (tool_use), 2 user [tool_result{content: [text, image, image]}].
+    CHECK(named_image("messages.2.content.0.content.1: image exceeds 5 MB", sent) == 0);
+    CHECK(named_image("messages.2.content.0.content.2: image exceeds 5 MB", sent) == 1);
+    CHECK(named_image("messages.2.content.0.content.2.source.data: image exceeds 5 MB", sent) == 1);
+    CHECK_FALSE(named_image("messages.1.content.0.input.block: image is bad", sent));
+}

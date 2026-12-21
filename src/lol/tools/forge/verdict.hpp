@@ -56,8 +56,7 @@ struct Check {
 
 // A check run again (a re-run, the same workflow on a newer push of the same head) replaces the
 // earlier one: only the newest per name, workflow, event and app stays. The rollup can hold both.
-// Within one workflow run only a job that started after the earlier one ended replaces it: two
-// jobs of one run that share a name both stay.
+// Two jobs of one workflow run that share a name both stay: GitHub names no attempt.
 void drop_superseded(std::vector<Check>& checks);
 
 struct PrFacts {

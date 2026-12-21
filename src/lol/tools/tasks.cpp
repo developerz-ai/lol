@@ -80,8 +80,8 @@ Job::Job(Strand strand, std::unique_ptr<Child> child, JobSpec spec)
     child_->set_grace(spec_.grace);
     if (spec_.until) {
         // on the strand: the capture is fed by read_loop
-        output_.on_line([this](std::string_view line) {
-            if (matched_ || !spec_.until(line)) {
+        output_.on_line([this](std::string_view line, LineEdges edges) {
+            if (matched_ || !spec_.until(line, edges)) {
                 return;
             }
             matched_ = std::string(line);

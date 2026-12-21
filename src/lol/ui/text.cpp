@@ -398,37 +398,64 @@ std::string_view tail_rows(std::string_view s, std::size_t rows, std::size_t col
 
 namespace {
 
-// One line of output as the terminal leaves it: `col` is a byte offset in `row`, always where a
-// character starts.
+// Bytes of the character starting at `s[i]` (UTF-8; a stray byte is one).
+std::size_t char_len(std::string_view s, std::size_t i) noexcept {
+    auto len = std::size_t{1};
+    while (i + len < s.size() && (static_cast<unsigned char>(s[i + len]) & 0xC0U) == 0x80U) {
+        ++len;
+    }
+    return len;
+}
+
+// `seg` written from the start of a line that shows `old`: its characters take the first columns,
+// escape sequences take none, ESC[K erases what is right of it. What it did not reach of `old`
+// follows, appended once: each segment costs its length plus the line's.
+std::string overprint(std::string_view old, std::string_view seg) {
+    std::string out;
+    out.reserve(std::max(old.size(), seg.size()));
+    std::size_t cols = 0;
+    bool erased = false;
+    for (std::size_t i = 0; i < seg.size();) {
+        if (seg[i] == '\x1b') {
+            const auto len = escape_len(seg, i);
+            const auto esc = seg.substr(i, len);
+            if (esc == "\x1b[K" || esc == "\x1b[0K") {
+                erased = true; // all of `old` from here on; what follows is drawn on blanks
+            } else {
+                out += esc;
+            }
+            i += len;
+            continue;
+        }
+        const auto len = char_len(seg, i);
+        out += seg.substr(i, len);
+        i += len;
+        ++cols;
+    }
+    if (erased) {
+        return out;
+    }
+    std::size_t at = 0; // past `cols` characters of `old`, its escapes not counted
+    for (std::size_t seen = 0; at < old.size() && seen < cols;) {
+        if (old[at] == '\x1b') {
+            at += escape_len(old, at);
+            continue;
+        }
+        at += char_len(old, at);
+        ++seen;
+    }
+    out += old.substr(at);
+    return out;
+}
+
+// One line of output as the terminal leaves it: each carriage return starts a segment drawn over
+// what the line shows.
 std::string overprint_line(std::string_view line) {
     std::string row;
-    std::size_t col = 0;
-    for (std::size_t i = 0; i < line.size();) {
-        if (line[i] == '\r') {
-            col = 0;
-            ++i;
-            continue;
-        }
-        if (const auto rest = line.substr(i);
-            rest.starts_with("\x1b[K") || rest.starts_with("\x1b[0K")) {
-            row.resize(col); // erase to the end of the line
-            i += rest.starts_with("\x1b[K") ? std::size_t{3} : std::size_t{4};
-            continue;
-        }
-        auto len = std::size_t{1};
-        while (i + len < line.size() &&
-               (static_cast<unsigned char>(line[i + len]) & 0xC0U) == 0x80U) {
-            ++len;
-        }
-        const auto ch = line.substr(i, len);
-        i += len;
-        auto old = std::size_t{0}; // the character it overwrites, in bytes
-        while (col + old < row.size() &&
-               (old == 0 || (static_cast<unsigned char>(row[col + old]) & 0xC0U) == 0x80U)) {
-            ++old;
-        }
-        row.replace(col, old, ch);
-        col += ch.size();
+    for (std::size_t from = 0; from <= line.size();) {
+        const auto cr = std::min(line.find('\r', from), line.size());
+        row = overprint(row, line.substr(from, cr - from));
+        from = cr + 1;
     }
     return row;
 }

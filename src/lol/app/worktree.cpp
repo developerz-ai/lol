@@ -422,9 +422,6 @@ namespace {
 
 // In the worktree's own git dir (.git/worktrees/<name>/): git never shows it in a status.
 constexpr std::string_view kSetupDone = "lol-setup-done";
-// Beside it: the submodules were checked out once. Apart from the setup's marker, so a failed
-// checkout is tried again on the next open even when the setup went through.
-constexpr std::string_view kSubmodulesDone = "lol-submodules-done";
 
 // Waits for, then holds, the flock of `dir` until destroyed: two `lol -w` starts for one name take
 // turns. The directory itself is locked, so no lock file is left behind. A filesystem that cannot
@@ -540,14 +537,46 @@ struct Prepared {
     Worktree wt;
     fs::path marker;
     std::optional<SetupCommand> setup;
-    bool submodules = false; // .gitmodules, and not checked out yet: before the setup
-    fs::path submodules_marker;
+    // The submodules `git submodule status` shows not checked out now (`-`): before the setup, on
+    // every open, so one a later revision adds, or one that failed before, is checked out too.
+    std::vector<std::string> submodules;
 };
 
 // `git worktree add` leaves a submodule's directory empty: reads, greps and builds there would
 // miss its code with no hint. Checked out like a clone would be, in the setup's time budget.
-std::array<std::string, 7> submodule_argv(const fs::path& tree) {
-    return {"git", "-C", tree.string(), "submodule", "update", "--init", "--recursive"};
+std::vector<std::string> submodule_argv(const fs::path& tree,
+                                        const std::vector<std::string>& paths) {
+    std::vector<std::string> argv{
+        "git", "-C", tree.string(), "submodule", "update", "--init", "--recursive", "--"};
+    argv.insert(argv.end(), paths.begin(), paths.end());
+    return argv;
+}
+
+// The submodules of `tree` that are not checked out: `-<sha> <path>[ (<describe>)]` lines.
+std::expected<std::vector<std::string>, Error> missing_submodules(const fs::path& tree,
+                                                                  const RunCommand& run) {
+    std::error_code ec;
+    if (!fs::exists(tree / ".gitmodules", ec)) {
+        return std::vector<std::string>{};
+    }
+    auto status = git_ok(run, tree, {"submodule", "status"});
+    if (!status) {
+        return std::unexpected(status.error());
+    }
+    std::vector<std::string> out;
+    std::istringstream lines(*status);
+    for (std::string line; std::getline(lines, line);) {
+        const auto space = line.find(' ');
+        if (!line.starts_with('-') || space == std::string::npos) {
+            continue;
+        }
+        auto path = line.substr(space + 1);
+        if (const auto described = path.rfind(" ("); described != std::string::npos) {
+            path.resize(described);
+        }
+        out.push_back(std::move(path));
+    }
+    return out;
 }
 
 std::string submodules_failed(std::string_view why) {
@@ -557,24 +586,48 @@ std::string submodules_failed(std::string_view why) {
 }
 
 // Drops git's record of the worktree at `path` when its directory is gone; nothing when git has
-// none. `git worktree remove` of a missing checkout removes the record alone.
+// none, or it is locked. The record alone: its admin dir under `<common>/worktrees/`, as
+// `git worktree prune` would for that one. Never the checkout, so a drive mounted again meanwhile
+// loses nothing (git then reports the worktree as broken; `git worktree repair` brings it back).
 std::expected<void, Error>
 drop_stale_record(const fs::path& repo_root, const fs::path& path, const RunCommand& run) {
-    auto listed = git_ok(run, repo_root, {"worktree", "list", "--porcelain", "-z"});
-    if (!listed) {
-        return std::unexpected(listed.error());
+    auto common = rev_parse_path(run, repo_root, "--git-common-dir");
+    if (!common) {
+        return std::unexpected(common.error());
+    }
+    const std::optional<fs::path> git_dir = std::move(*common);
+    if (!git_dir) {
+        return {};
     }
     std::error_code ec;
-    const auto real = fs::weakly_canonical(path, ec);
-    const auto wanted = std::format("worktree {}", (ec ? path : real).string());
-    for (const auto field : std::views::split(std::string_view{*listed}, '\0')) {
-        if (std::string_view{field} == wanted) {
-            if (auto removed = git_ok(run, repo_root, {"worktree", "remove", path.string()});
-                !removed) {
-                return std::unexpected(removed.error());
-            }
-            return {};
+    const auto wanted = fs::weakly_canonical(path / ".git", ec);
+    if (ec) {
+        return {};
+    }
+    const auto records = *git_dir / "worktrees";
+    for (fs::directory_iterator it(records, ec), end; !ec && it != end; it.increment(ec)) {
+        const auto admin = it->path();
+        auto text = read_if_exists(admin / "gitdir");
+        if (!text || text->empty()) {
+            continue;
         }
+        std::error_code same_ec;
+        if (fs::weakly_canonical(fs::path{std::string{trim(*text)}}, same_ec) != wanted ||
+            same_ec) {
+            continue;
+        }
+        if (fs::exists(admin / "locked", same_ec) || fs::exists(path, same_ec)) {
+            return {}; // kept on purpose, or there after all: git says what stands in the way
+        }
+        fs::remove_all(admin, same_ec);
+        if (same_ec) {
+            return std::unexpected(Error{.exit = Exit::stopped,
+                                         .message = std::format("cannot drop git's record {}: {}",
+                                                                admin.string(),
+                                                                same_ec.message()),
+                                         .fix = {}});
+        }
+        return {};
     }
     return {};
 }
@@ -658,9 +711,12 @@ prepare_worktree(const fs::path& start, std::string_view name, const RunCommand&
     Prepared out{.wt = std::move(wt),
                  .marker = *git_dir / kSetupDone,
                  .setup = std::nullopt,
-                 .submodules = false,
-                 .submodules_marker = *git_dir / kSubmodulesDone};
-    out.submodules = fs::exists(out.wt.path / ".gitmodules") && !fs::exists(out.submodules_marker);
+                 .submodules = {}};
+    auto missing = missing_submodules(out.wt.path, run);
+    if (!missing) {
+        return std::unexpected(missing.error());
+    }
+    out.submodules = std::move(*missing);
     if (fs::exists(out.marker)) {
         return out;
     }
@@ -697,14 +753,13 @@ std::expected<Worktree, Error> ensure_worktree(const fs::path& repo_root,
     if (!prepared) {
         return std::unexpected(std::move(prepared.error()));
     }
-    if (prepared->submodules) {
-        auto r = setup_run(submodule_argv(prepared->wt.path), prepared->wt.path);
+    if (!prepared->submodules.empty()) {
+        auto r =
+            setup_run(submodule_argv(prepared->wt.path, prepared->submodules), prepared->wt.path);
         if (!r || r->exit != 0) {
             prepared->wt.note = submodules_failed(
                 r ? std::string{trim(tail(r->err.empty() ? r->out : r->err, 300))} : r.error());
             log::warn("worktree {}: {}", prepared->wt.path.string(), prepared->wt.note);
-        } else if (auto ok = append_lines(prepared->submodules_marker, {}, {"ok"}); !ok) {
-            return std::unexpected(ok.error());
         }
     }
     const auto& wanted = prepared->setup;
@@ -1133,7 +1188,8 @@ struct PruneScope {
 // (another user's, or a non-dumpable one: EACCES, EPERM), that: the scan is inconclusive and the
 // caller keeps the worktree. nullopt = nothing can write there. A process that exits meanwhile
 // holds nothing.
-std::optional<std::string> held_inside(const fs::path& dir, const fs::path& proc, int skip) {
+std::optional<std::string>
+held_inside(const fs::path& dir, const fs::path& proc, int skip, bool unreadable_keeps = true) {
     const auto inside = [&dir](std::string_view p) {
         const auto rel = fs::path{p}.lexically_relative(dir);
         return !rel.empty() && *rel.begin() != "..";
@@ -1213,7 +1269,7 @@ std::optional<std::string> held_inside(const fs::path& dir, const fs::path& proc
     if (ec) {
         return std::format("{} cannot be read: {}", proc.string(), ec.message());
     }
-    return unreadable;
+    return unreadable_keeps ? unreadable : std::nullopt;
 }
 
 // Moves a worktree that is safe to lose into the trash: its new path, or why it stays.
@@ -1461,6 +1517,14 @@ std::expected<void, std::string> discard_unused(const fs::path& tree, const RunC
         }
         return std::unexpected(std::move(why));
     };
+    // What was opened in it before the move can still write there: a process of this user's with
+    // an fd, a working directory or a mapping inside keeps it. One that cannot be looked into
+    // (another user's, root's, a non-dumpable agent) is no reason here, unlike for the trash: no
+    // other user can write in a worktree lol made for a worker a moment ago, and counting them
+    // would keep every unused worktree on any machine.
+    if (auto busy = held_inside(gone, "/proc", held->get(), false)) {
+        return put_back(std::move(*busy));
+    }
     auto again = lost_with(root, gone, run);
     if (!again) {
         return put_back(again.error().message);
@@ -1678,10 +1742,9 @@ GitWorktrees::open(std::string name) {
     }
     auto& p = opened->prepared;
     std::string note;
-    if (p.submodules) {
+    if (!p.submodules.empty()) {
         tools::SpawnSpec spec;
-        const auto argv = submodule_argv(p.wt.path);
-        spec.argv.assign(argv.begin(), argv.end());
+        spec.argv = submodule_argv(p.wt.path, p.submodules);
         spec.cwd = p.wt.path;
         spec.env = tools::child_environment(env_);
         spec.separate_stderr = true;
@@ -1689,8 +1752,6 @@ GitWorktrees::open(std::string name) {
         if (!r || r->exit_code != 0) {
             note = submodules_failed(
                 r ? std::string{trim(tail(r->err.empty() ? r->out : r->err, 300))} : r.error());
-        } else if (auto ok = append_lines(p.submodules_marker, {}, {"ok"}); !ok) {
-            co_return std::unexpected(flat(ok.error()));
         }
     }
     if (p.setup) {

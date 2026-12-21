@@ -161,25 +161,10 @@ struct Fixture {
                                   std::string_view package_manager) const {
         const auto dir = tmp.path() / "box";
         std::filesystem::create_directories(dir);
-        for (const std::string_view tool : {"awk",
-                                            "cat",
-                                            "chmod",
-                                            "cp",
-                                            "curl",
-                                            "cut",
-                                            "dirname",
-                                            "grep",
-                                            "gzip",
-                                            "mkdir",
-                                            "mv",
-                                            "rm",
-                                            "sha256sum",
-                                            "sh",
-                                            "timeout",
-                                            "touch",
-                                            "tr",
-                                            "uname",
-                                            "mktemp"}) {
+        for (const std::string_view tool :
+             {"awk",     "cat",   "chmod", "cp",    "curl",   "cut",       "dirname",
+              "grep",    "gzip",  "mkdir", "mv",    "rm",     "sha256sum", "sh",
+              "timeout", "touch", "tr",    "uname", "mktemp", "id",        "ls"}) {
             const auto usr = std::filesystem::path{"/usr/bin"} / tool;
             std::filesystem::create_symlink(
                 std::filesystem::exists(usr) ? usr : std::filesystem::path{"/bin"} / tool,
@@ -389,6 +374,30 @@ TEST_CASE("install.sh checks the binary where it installs it, so a noexec /tmp w
     CHECK(std::filesystem::path{test::read_file(where)}.parent_path() == f.bin);
     CHECK(test::read_file(mode) == "700\n");
     CHECK(test::listing(f.bin) == std::vector<std::string>{"lol"});
+}
+
+TEST_CASE("install.sh refuses an install dir another user can change, and nothing runs there",
+          "[update][slow]") {
+    if (!have("curl") || !have("openssl")) {
+        SKIP("needs curl and openssl");
+    }
+    const Fixture f;
+    f.publish(std::format("#!/bin/sh\ntouch '{}'\necho 'lol 0.2.0'\n", f.payload_ran().string()));
+    namespace fs = std::filesystem;
+    // Writable by anyone, not sticky: another user could rename what is staged there.
+    const auto shared = f.tmp.path() / "shared";
+    fs::create_directories(shared / "bin");
+    fs::permissions(shared, fs::perms::all);
+    CHECK(f.run("/usr/bin:/bin", {"LOL_INSTALL_DIR=" + (shared / "bin").string()}) == 1);
+    INFO(f.output());
+    CHECK(f.output().contains("can be changed by another user"));
+    CHECK_FALSE(fs::exists(f.payload_ran()));
+    CHECK(test::listing(shared / "bin").empty());
+
+    // Sticky, as /tmp is: nobody else may rename what is not theirs.
+    fs::permissions(shared, fs::perms::all | fs::perms::sticky_bit);
+    REQUIRE(f.run("/usr/bin:/bin", {"LOL_INSTALL_DIR=" + (shared / "bin").string()}) == 0);
+    CHECK(fs::exists(shared / "bin" / "lol"));
 }
 
 TEST_CASE("install.sh leaves no partial file when the binary does not run", "[update][slow]") {

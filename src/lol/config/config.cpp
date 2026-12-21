@@ -574,6 +574,22 @@ std::expected<void, Error> save(const fs::path& file, const Config& config) {
         target = to.is_absolute() ? to : target.parent_path() / to; // the kernel's `..`
     }
     if (target != file) {
+        // The kernel walks `..` only out of a directory that is there: `missing/../x` does not
+        // resolve, though it reads like `x`. Nothing to write through, then.
+        fs::path walked;
+        bool gone = false;
+        for (const auto& part : target) {
+            if (gone && part == "..") {
+                return std::unexpected(
+                    Error{.code = Code::io,
+                          .message = std::format("cannot follow the link {}: {} does not exist",
+                                                 file.string(),
+                                                 walked.string()),
+                          .fix = {}});
+            }
+            walked /= part;
+            gone = gone || fs::symlink_status(walked, ec).type() == fs::file_type::not_found;
+        }
         // No link any more: its directories resolve now, as the kernel would.
         target = fs::weakly_canonical(target, ec);
         if (ec) {

@@ -128,6 +128,31 @@ done <"$tmp/SHA256SUMS"
 [ "$(sha256 "$tmp/$asset")" = "$want" ] || die "$asset checksum mismatch; nothing was installed"
 
 mkdir -p "$install_dir"
+# Another user who can rename entries in the install dir, or in a dir above it, could swap what
+# runs (the check below, `lol init`) for a binary of their own: every one of them must be this
+# user's or root's, and writable by nobody else unless sticky (as /tmp is). Group-writable is
+# fine for the user's own primary group (umask 002 with a group per user). Checked on the real
+# path, links resolved.
+real_dir=$(cd "$install_dir" && pwd -P) || die "cannot enter $install_dir"
+me=$(id -u)
+my_group=$(id -g)
+dir=$real_dir
+while :; do
+    # shellcheck disable=SC2012,SC2046 # ls -ldn is the portable way to read a mode and an owner
+    set -- $(ls -ldn "$dir") || die "cannot read $dir"
+    case $1 in
+    ?????????[tT]*) shared=no ;;
+    ????????w*) shared=yes ;;
+    ?????w*) if [ "$4" = "$my_group" ]; then shared=no; else shared=yes; fi ;;
+    *) shared=no ;;
+    esac
+    if [ "$3" != "$me" ] && [ "$3" != 0 ]; then
+        shared=yes
+    fi
+    [ "$shared" = no ] || die "$dir can be changed by another user, so what runs from $install_dir cannot be trusted; nothing was installed. Install where only you can write: LOL_INSTALL_DIR=\$HOME/.local/bin"
+    [ "$dir" = / ] && break
+    dir=$(dirname "$dir")
+done
 # Decompressed and run beside the target, never in TMPDIR: many machines mount /tmp noexec. In a
 # fresh 0700 directory of our own, never a guessable name: in an install dir another user can
 # write, they could otherwise swap the file between the check below and the rename. The trap

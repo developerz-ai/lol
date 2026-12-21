@@ -63,10 +63,13 @@ std::string too_many(std::string_view what) {
 }
 
 // The replacements of one edit's spans where the rung rewrites `new` per match (re-indented, or
-// the file's own quotes kept): one copy per distinct matched text, and a refusal once the distinct
-// ones pass kMaxPlanBytes. all:true over a million equal matches holds one.
+// the file's own quotes kept): one copy per distinct matched text. all:true over a million equal
+// matches holds one. `bytes` is the whole file plan's count, every edit's: past kMaxPlanBytes the
+// plan is refused.
 class SharedReplacements {
 public:
+    explicit SharedReplacements(std::size_t& bytes) : bytes_(&bytes) {}
+
     template <typename Make>
     std::expected<std::shared_ptr<const std::string>, std::string>
     get(std::string_view matched, std::size_t edit, Make&& make) {
@@ -77,8 +80,8 @@ public:
         if (!made) {
             return std::unexpected(std::move(made.error()));
         }
-        bytes_ += made->size();
-        if (bytes_ > kMaxPlanBytes) {
+        *bytes_ += made->size();
+        if (*bytes_ > kMaxPlanBytes) {
             return std::unexpected(too_many(std::format("edit {}", edit)));
         }
         auto shared = std::make_shared<const std::string>(std::move(*made));
@@ -88,7 +91,7 @@ public:
 
 private:
     std::unordered_map<std::string_view, std::shared_ptr<const std::string>> by_match_;
-    std::size_t bytes_ = 0;
+    std::size_t* bytes_;
 };
 
 // "3, 7, 19 and 41 more": line numbers of the first spans, in one forward scan.
@@ -154,6 +157,7 @@ std::expected<std::vector<Planned>, std::string> plan(std::string_view text,
                                                       bool never_read,
                                                       std::vector<std::string>& notes) {
     std::vector<Planned> planned;
+    std::size_t plan_bytes = 0; // every replacement held, across the edits: one budget per file
     for (std::size_t i = 0; i < specs.size(); ++i) {
         const auto& s = specs[i];
         const auto n = i + 1;
@@ -228,7 +232,7 @@ std::expected<std::vector<Planned>, std::string> plan(std::string_view text,
         if (match->rung == edit::Rung::whitespace) {
             // `new` takes the file's indentation where `old` was written at another depth.
             std::string shifted;
-            SharedReplacements shared;
+            SharedReplacements shared(plan_bytes);
             for (const auto& sp : match->spans) {
                 const auto matched = text.substr(sp.begin, sp.end - sp.begin);
                 auto with =
@@ -261,7 +265,7 @@ std::expected<std::vector<Planned>, std::string> plan(std::string_view text,
             continue;
         }
         if (match->rung == edit::Rung::typographic) {
-            SharedReplacements shared;
+            SharedReplacements shared(plan_bytes);
             for (const auto& sp : match->spans) {
                 const auto matched = text.substr(sp.begin, sp.end - sp.begin);
                 auto with =
@@ -282,6 +286,10 @@ std::expected<std::vector<Planned>, std::string> plan(std::string_view text,
         if (match->rung != edit::Rung::exact) {
             notes.push_back(std::format(
                 "edit {} matched {}; check the result", n, edit::to_string(match->rung)));
+        }
+        plan_bytes += replacement.size();
+        if (plan_bytes > kMaxPlanBytes) {
+            return std::unexpected(too_many(std::format("edit {}", n)));
         }
         const auto shared = std::make_shared<const std::string>(std::move(replacement));
         for (const auto& sp : match->spans) {

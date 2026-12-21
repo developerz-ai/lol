@@ -295,8 +295,11 @@ public:
         if (::pipe2(fds.data(), O_CLOEXEC | O_NONBLOCK) != 0) {
             return; // the default action stays: a signal kills lol, as before
         }
-        read_ = tools::UniqueFd{fds[0]};
-        write_ = tools::UniqueFd{fds[1]};
+        read_ = above_stdio(tools::UniqueFd{fds[0]});
+        write_ = above_stdio(tools::UniqueFd{fds[1]});
+        if (read_.get() < 0 || write_.get() < 0) {
+            return;
+        }
         g_early_stop_fd = write_.get();
         struct sigaction on_signal{};
         on_signal.sa_handler = note;
@@ -337,6 +340,15 @@ public:
     void handover() { installed_ = false; }
 
 private:
+    // A descriptor lol was started without (`lol -p <&-`) is the first pipe2 hands out: fd 0 as
+    // the pipe's end would be read as stdin. Moved to 3 or above.
+    static tools::UniqueFd above_stdio(tools::UniqueFd fd) {
+        if (fd.get() > STDERR_FILENO) {
+            return fd;
+        }
+        return tools::UniqueFd{::fcntl(fd.get(), F_DUPFD_CLOEXEC, STDERR_FILENO + 1)};
+    }
+
     static void note(int sig) {
         const auto saved = errno;
         const auto byte = static_cast<unsigned char>(sig);

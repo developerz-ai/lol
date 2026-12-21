@@ -354,18 +354,13 @@ void drop_superseded(std::vector<Check>& checks) {
         }
         return a.job_id > b.job_id;
     };
-    // `later` re-ran `c`: the same check, and in one run only once `c` had ended (a re-run of
-    // failed jobs starts after the attempt; two jobs of one attempt overlap).
+    // `later` re-ran `c`: the same check in a newer workflow run (or a status context posted
+    // again). Two jobs of one run that share a name stay both: GitHub's rollup names no attempt,
+    // so a job that ran after the other (a matrix with max-parallel: 1) is no proof of a re-run.
     const auto replaces = [&newer](const Check& later, const Check& c) {
-        if (later.name != c.name || later.workflow != c.workflow ||
-            later.workflow_id != c.workflow_id || later.event != c.event || later.app != c.app ||
-            !newer(later, c)) {
-            return false;
-        }
-        if (c.run_id == 0 || later.run_id != c.run_id) {
-            return true;
-        }
-        return c.completed && later.started && *c.completed <= *later.started;
+        return later.name == c.name && later.workflow == c.workflow &&
+               later.workflow_id == c.workflow_id && later.event == c.event && later.app == c.app &&
+               (c.run_id == 0 || later.run_id != c.run_id) && newer(later, c);
     };
     std::vector<bool> keep(checks.size(), true);
     for (std::size_t i = 0; i < checks.size(); ++i) {

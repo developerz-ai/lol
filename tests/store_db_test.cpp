@@ -9,11 +9,13 @@
 #include <SQLiteCpp/Database.h>
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <filesystem>
 #include <format>
 #include <string>
+#include <vector>
 
 using namespace lol::store;
 using lol::store::test::Child;
@@ -175,32 +177,45 @@ TEST_CASE("the dir lol.db creates is owner-only: transcripts are private", "[sto
 TEST_CASE("a damaged lol.db is named, and the fix moves its WAL with it", "[store]") {
     const TempDir dir;
     const auto path = dir.path() / "lol.db";
-    lol::store::test::write_file(path, std::string(4096, 'x'));
-    lol::store::test::write_file(dir.path() / "lol.db-wal", "");
-    auto db = Db::open(path);
-    REQUIRE_FALSE(db);
-    CHECK(db.error().code == Code::corrupt);
-    CHECK(db.error().message.contains(path.string()));
-    CHECK(db.error().message.contains("lol starts a fresh one"));
-    // The fix is a command as it is pasted: all three files go (the database alone, moved, would
-    // meet its old WAL again), and lol opens a fresh one afterwards.
-    lol::store::test::write_file(dir.path() / "lol.db-shm", "");
-    std::string sh = "/bin/sh";
-    std::string c = "-c";
-    std::string fix = db.error().fix;
-    const std::array<char*, 4> argv{sh.data(), c.data(), fix.data(), nullptr};
-    pid_t pid = 0;
-    REQUIRE(::posix_spawn(&pid, sh.c_str(), nullptr, nullptr, argv.data(), environ) == 0);
-    int status = 0;
-    REQUIRE(::waitpid(pid, &status, 0) == pid);
-    REQUIRE(WIFEXITED(status));
-    CHECK(WEXITSTATUS(status) == 0);
-    const auto aside = dir.path() / "broken-lol.db";
-    for (const auto* name : {"lol.db", "lol.db-wal", "lol.db-shm"}) {
-        INFO(name);
-        CHECK_FALSE(std::filesystem::exists(dir.path() / name));
-        CHECK(std::filesystem::exists(aside / name));
+    // Runs a fix as it is pasted.
+    const auto run_fix = [](std::string fix) {
+        std::string sh = "/bin/sh";
+        std::string c = "-c";
+        const std::array<char*, 4> argv{sh.data(), c.data(), fix.data(), nullptr};
+        pid_t pid = 0;
+        REQUIRE(::posix_spawn(&pid, sh.c_str(), nullptr, nullptr, argv.data(), environ) == 0);
+        int status = 0;
+        REQUIRE(::waitpid(pid, &status, 0) == pid);
+        REQUIRE(WIFEXITED(status));
+        CHECK(WEXITSTATUS(status) == 0);
+    };
+    // Damaged twice: each fix keeps its own copy, the second never overwrites the first.
+    for (int round = 1; round <= 2; ++round) {
+        INFO("round " << round);
+        lol::store::test::write_file(path, std::string(4096, static_cast<char>('0' + round)));
+        lol::store::test::write_file(dir.path() / "lol.db-wal", "");
+        lol::store::test::write_file(dir.path() / "lol.db-shm", "");
+        auto db = Db::open(path);
+        REQUIRE_FALSE(db);
+        CHECK(db.error().code == Code::corrupt);
+        CHECK(db.error().message.contains(path.string()));
+        CHECK(db.error().message.contains("lol starts a fresh one"));
+        // All three files go: the database alone, moved, would meet its old WAL again.
+        run_fix(db.error().fix);
+        for (const auto* name : {"lol.db", "lol.db-wal", "lol.db-shm"}) {
+            INFO(name);
+            CHECK_FALSE(std::filesystem::exists(dir.path() / name));
+        }
     }
+    std::vector<std::string> kept;
+    for (const auto& entry : std::filesystem::directory_iterator(dir.path())) {
+        if (entry.path().filename().string().starts_with("broken-lol.db")) {
+            kept.push_back(lol::store::test::read_file(entry.path() / "lol.db").substr(0, 1));
+            CHECK(std::filesystem::exists(entry.path() / "lol.db-wal"));
+        }
+    }
+    std::ranges::sort(kept);
+    CHECK(kept == std::vector<std::string>{"1", "2"});
     CHECK(Db::open(path));
 }
 

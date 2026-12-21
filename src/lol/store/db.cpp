@@ -24,10 +24,12 @@ namespace fs = std::filesystem;
 namespace {
 
 // Moves the database with its -wal and -shm aside (the database alone, moved, would meet its old
-// WAL again) into `aside`, a name the glob does not match. Both are shell words; the fix is the
-// command alone, so that it runs as pasted.
+// WAL again) into a directory made fresh from the `aside` template, a name the glob does not
+// match: a second recovery never overwrites the first one's copy, and nothing moves when the
+// directory cannot be made. Both are shell words; the fix is the command alone, so that it runs
+// as pasted.
 std::string broken_fix(std::string_view db, std::string_view aside) {
-    return std::format("mkdir -p {1} && mv {0}* {1}/", db, aside);
+    return std::format("lol_aside=$(mktemp -d {1}) && mv {0}* \"$lol_aside\"/", db, aside);
 }
 
 // The path as one shell word.
@@ -47,8 +49,9 @@ Error about(const fs::path& path, Error error) {
     if (error.code == Code::corrupt) {
         error.message += "; moved aside, lol starts a fresh one";
         // Quoted, then the glob outside the quotes: the file and its -wal, -shm.
-        error.fix = broken_fix(quoted(path),
-                               quoted(path.parent_path() / ("broken-" + path.filename().string())));
+        error.fix = broken_fix(
+            quoted(path),
+            quoted(path.parent_path() / ("broken-" + path.filename().string() + ".XXXXXX")));
     }
     return error;
 }
@@ -72,7 +75,7 @@ Error from_sqlite(const SQLite::Exception& e) {
     case SQLITE_NOTADB:
         return Error{.code = Code::corrupt,
                      .message = std::format("lol.db is damaged: {}", e.what()),
-                     .fix = broken_fix("~/.lol/lol.db", "~/.lol/broken-lol.db")};
+                     .fix = broken_fix("~/.lol/lol.db", "~/.lol/broken-lol.db.XXXXXX")};
     default:
         return Error{.code = Code::sqlite, .message = e.what(), .fix = {}};
     }

@@ -40,7 +40,8 @@ struct JobSpec {
     bool silence_after_match = false;
     std::chrono::milliseconds silence{120'000}; // zero: never killed for silence (a quiet server)
     // `until`: the first cleaned output line it accepts wakes whoever waits (bash `until`).
-    std::function<bool(std::string_view line)> until{};
+    // A piece of an over-long line comes with its edges: `$` matches only at a real line end.
+    std::function<bool(std::string_view line, LineEdges edges)> until{};
     std::chrono::milliseconds grace{2'000};
     std::chrono::milliseconds pipe_drain{2'000};
     std::unique_ptr<HeavyLease> heavy{}; // held until the job settles

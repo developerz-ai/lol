@@ -15,6 +15,7 @@
 #include <utility>
 #include <vector>
 
+using lol::tools::LineEdges;
 using lol::tools::OutputCapture;
 
 TEST_CASE("an unwritable spill path is reported, not swallowed", "[tools][output]") {
@@ -262,7 +263,7 @@ TEST_CASE("a line over 64 KiB is seen by on_line in pieces, a marker on a seam i
     for (const std::size_t lead : {std::size_t{100'000}, std::size_t{64 * 1024 - 3}}) {
         OutputCapture c(dir / std::format("{}.log", lead));
         std::vector<std::string> seen;
-        c.on_line([&seen](std::string_view line) { seen.emplace_back(line); });
+        c.on_line([&seen](std::string_view line, LineEdges) { seen.emplace_back(line); });
         c.feed(std::string(lead, 'x'));
         c.feed("READY\n");
         c.finish();
@@ -273,4 +274,28 @@ TEST_CASE("a line over 64 KiB is seen by on_line in pieces, a marker on a seam i
             CHECK(l.size() <= 66UZ * 1024); // a piece, never the whole line held
         }
     }
+}
+
+TEST_CASE("a piece of an over-long line says where it sits in the line", "[tools][output]") {
+    // A 64 KiB piece ending in READY was handed over as a whole line: `READY$` woke the agent
+    // while the line went on.
+    lol::test::TempDir dir;
+    OutputCapture c(dir / "x.log");
+    std::vector<std::pair<std::string, LineEdges>> seen;
+    c.on_line([&seen](std::string_view line, LineEdges edges) {
+        seen.emplace_back(std::string(line), edges);
+    });
+    c.feed(std::string(64UZ * 1024 - 5, 'x') + "READY");
+    c.feed(std::string(10, 'y') + "\n");
+    c.feed("short\n");
+    c.finish();
+    REQUIRE(seen.size() == 3);
+    CHECK(seen[0].first.ends_with("READY"));
+    CHECK(seen[0].second.starts);
+    CHECK_FALSE(seen[0].second.ends);
+    CHECK(seen[1].first.ends_with("READY" + std::string(10, 'y')));
+    CHECK_FALSE(seen[1].second.starts);
+    CHECK(seen[1].second.ends);
+    CHECK(seen[2].first == "short");
+    CHECK((seen[2].second.starts && seen[2].second.ends));
 }

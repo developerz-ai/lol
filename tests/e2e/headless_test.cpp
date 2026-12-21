@@ -984,6 +984,23 @@ TEST_CASE("e2e: SIGTERM mid-tool ends lol -p --json with `done`, and lol -c goes
     CHECK(again->exit.code == 0);
 }
 
+TEST_CASE("e2e: lol -p started with stdin closed runs, and does not wait on itself", "[e2e]") {
+    ScriptedModel model{kModel};
+    model.main({{Say{"Done.\nChanged: nothing.\nVerified: nothing to run.\nDeferred: "
+                     "nothing.\nNext: nothing."}}});
+    model.judge({ScriptedModel::met()});
+    auto r = rig(std::move(model));
+    const auto result =
+        run_capture({"/bin/sh", "-c", R"("$0" -p 'summarise this' <&-)", lol_binary().string()},
+                    r.repo.root(),
+                    r.world.env(),
+                    std::chrono::seconds{30});
+    REQUIRE(result.has_value());
+    INFO(show(*result));
+    CHECK(result->exit.code == 0);
+    CHECK_FALSE(result->err.contains("waiting for stdin"));
+}
+
 TEST_CASE("e2e: SIGTERM while lol -p --json waits for stdin still ends with `done`", "[e2e]") {
     ScriptedModel model{kModel};
     auto r = rig(std::move(model));
