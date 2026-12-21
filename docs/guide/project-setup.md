@@ -78,7 +78,7 @@ A `config.toml` that does not parse changes nothing; lol says so once:
 - `tmp/lol/`, only if the project has a `tmp/` directory: logs and downloads. Otherwise they go to `~/.cache/lol/`. Files older than 7 days are deleted.
 - `.claude/worktrees/`, only with `lol -w` or when a run needs a second branch.
 
-Outside it: one-off scripts and temp files go in the session's scratchpad, `$TMPDIR/lol-<uid>/scratchpad/<hash>-<session>-XXXXXX/` (/tmp when `TMPDIR` is unset), a new one each time lol opens the session, private to you and deleted when lol exits. When `lol-<uid>` is a symlink or another user's, there is none (lol logs why). Anything worth keeping goes in the repo or `tmp/lol/`.
+Outside it: one-off scripts and temp files go in the session's scratchpad, `$TMPDIR/lol-<uid>/scratchpad/<hash>-<session>-XXXXXX/` (/tmp when `TMPDIR` is unset), a new one each time lol opens the session, private to you and deleted when lol exits. When `lol-<uid>` is a symlink or another user's, or `TMPDIR` is a directory others can write that is not sticky, there is none (lol logs why). Anything worth keeping goes in the repo or `tmp/lol/`.
 
 git does not see either: lol adds both to `.git/info/exclude`; `/init` also writes them into your `.gitignore`, for your teammates.
 

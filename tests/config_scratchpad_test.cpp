@@ -3,17 +3,20 @@
 
 #include "support/process_state.hpp"
 #include "support/temp_dir.hpp"
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <array>
 #include <filesystem>
 #include <format>
 #include <fstream>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace fs = std::filesystem;
 using lol::config::open_scratchpads;
@@ -161,4 +164,55 @@ TEST_CASE("scratchpad: one moved away and replaced: its owner empties it, never 
     }
     CHECK(fs::exists(path / "theirs.txt"));
     CHECK(fs::is_empty(dir / "moved"));
+}
+
+TEST_CASE("scratchpad: a $TMPDIR others can write that is not sticky means none", "[config]") {
+    const lol::test::TempDir dir;
+    const auto tmp = dir / "shared";
+    fs::create_directory(tmp);
+    const auto root = tmp / user_dir() / "scratchpad";
+    REQUIRE(::chmod(tmp.c_str(), 0777) == 0);
+    auto pad = Scratchpad::open(root, "4");
+    REQUIRE_FALSE(pad);
+    CHECK(pad.error().message.contains("not sticky"));
+    CHECK(fs::is_empty(tmp));                  // nothing made there
+    REQUIRE(::chmod(tmp.c_str(), 01777) == 0); // like /tmp: nobody can rename our entry
+    CHECK(Scratchpad::open(root, "4"));
+}
+
+TEST_CASE("scratchpad: emptied as deep as the walk has room, the rest counted", "[config]") {
+    const lol::test::TempDir dir;
+    auto deep = dir / "pad";
+    for (int i = 0; i < 40; ++i) {
+        deep /= "d";
+    }
+    fs::create_directories(deep);
+    std::ofstream(deep / "x.txt") << "x";
+    std::ofstream(dir / "pad" / "top.txt") << "t";
+    const lol::config::Fd top{::open(dir.path().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)};
+    {
+        const lol::config::Fd pad{::open((dir / "pad").c_str(), O_RDONLY | O_DIRECTORY)};
+        std::array<lol::config::DirLevel, lol::config::kExitDepth> walk{};
+        CHECK(lol::config::remove_dir(top.get(), "pad", pad.get(), walk) > 0);
+        CHECK_FALSE(fs::exists(dir / "pad" / "top.txt"));
+        CHECK(fs::exists(deep / "x.txt")); // deeper than 16: stays
+    }
+    const lol::config::Fd pad{::open((dir / "pad").c_str(), O_RDONLY | O_DIRECTORY)};
+    std::vector<lol::config::DirLevel> walk(lol::config::kSweepDepth);
+    CHECK(lol::config::remove_dir(top.get(), "pad", pad.get(), walk) == 0);
+    CHECK_FALSE(fs::exists(dir / "pad"));
+}
+
+// A mount inside a pad needs root (or a user namespace) to make in a test: the predicate
+// remove_dir asks before it descends is checked on mounts every Linux box has.
+TEST_CASE("scratchpad: never descends into another mount", "[config]") {
+    const lol::test::TempDir dir;
+    fs::create_directory(dir / "sub");
+    const lol::config::Fd here{::open(dir.path().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)};
+    CHECK(lol::config::same_mount(here.get(), "sub"));
+    const lol::config::Fd root{::open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC)};
+    if (!fs::is_directory("/proc/self")) {
+        SKIP("no /proc mounted");
+    }
+    CHECK_FALSE(lol::config::same_mount(root.get(), "proc")); // another device, a mount root
 }

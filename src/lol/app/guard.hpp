@@ -43,10 +43,12 @@ public:
     [[nodiscard]] std::expected<void, std::string> unwatch(pid_t pgid);
 
     // Thread-safe. The directory the guard deletes at the EOF, after it stops the groups
-    // (config::remove_dir): the guard opens it when the line comes, so a directory moved or put
-    // in its place later is never touched. An empty path: none (lol deleted it itself). A path
-    // with a newline, or too long for one atomic pipe write, is refused.
-    [[nodiscard]] std::expected<void, std::string> remove_at_exit(const std::filesystem::path& dir);
+    // (config::remove_dir): `dir_fd` is lol's own fd on it, whose device and inode go with the
+    // path, so the guard opens and keeps the path only while it is that directory; one moved or
+    // put in its place, before or after, is never touched. An empty path: none (lol deleted it
+    // itself). A path with a newline, or too long for one atomic pipe write, is refused.
+    [[nodiscard]] std::expected<void, std::string> remove_at_exit(const std::filesystem::path& dir,
+                                                                  int dir_fd = -1);
 
     [[nodiscard]] pid_t pid() const { return pid_; }
 

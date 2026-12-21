@@ -98,12 +98,27 @@ esac
 
 # Another user who can rename entries in a dir on the way (it is theirs, or group/others-writable
 # without the sticky bit) could swap the verified bytes before they run or land. Group-writable
-# is fine when the group is the user's own private one (umask 002 distros).
-uid=$(id -u) gid=$(id -g)
-private_group=no
-[ "$(id -gn)" = "$(id -un)" ] && private_group=yes
+# is fine only for the user's primary group when nobody else is in it (umask 002 distros), as
+# far as getent can tell; without getent it is refused.
+uid=$(id -u) gid=$(id -g) user=$(id -un)
+exclusive_group=no
+if command -v getent >/dev/null 2>&1 && group=$(getent group "$gid"); then
+    case ${group##*:} in
+    "" | "$user")
+        # A subshell of its own: `exit` leaves the loop, never the installer.
+        getent passwd | (
+            while IFS=: read -r name _ _ primary _; do
+                [ "$primary" != "$gid" ] || [ "$name" = "$user" ] || exit 1
+            done
+        ) && exclusive_group=yes
+        ;;
+    esac
+fi
+# Prints the dir's real path (symlinks resolved) when every dir from it up to / is trusted: the
+# caller uses only that path from then on, never the one it was given.
 trusted_dir() {
     dir=$(cd -P "$1" 2>/dev/null && pwd -P) || return 1
+    real=$dir
     while :; do
         # shellcheck disable=SC2046 # split on purpose: mode, links, uid, gid, ...
         set -- $(ls -ldn "$dir")
@@ -111,18 +126,18 @@ trusted_dir() {
         case $1 in
         ?????????[tT]*) ;;
         ????????w*) return 1 ;;
-        ?????w*) [ "$4" = "$gid" ] && [ "$private_group" = yes ] || return 1 ;;
+        ?????w*) [ "$4" = "$gid" ] && [ "$exclusive_group" = yes ] || return 1 ;;
         esac
-        [ "$dir" = / ] && return 0
+        [ "$dir" = / ] && break
         dir=${dir%/*}
         dir=${dir:-/}
     done
+    printf '%s\n' "$real"
 }
-staging=${TMPDIR:-/tmp}
-trusted_dir "$staging" ||
-    die "another user can replace files in $staging (or a dir above it); use one only you can write: TMPDIR=\$HOME/.cache"
+staging=$(trusted_dir "${TMPDIR:-/tmp}") ||
+    die "another user can replace files in ${TMPDIR:-/tmp} (or a dir above it); use one only you can write: TMPDIR=\$HOME/.cache"
 mkdir -p "$install_dir" || die "cannot create $install_dir"
-trusted_dir "$install_dir" ||
+target=$(trusted_dir "$install_dir") ||
     die "another user can replace files in $install_dir (or a dir above it); use one only you can write: LOL_INSTALL_DIR=\$HOME/.local/bin"
 
 tmp=$(mktemp -d "$staging/lol-install.XXXXXX")
@@ -177,9 +192,9 @@ $want_version) ;;
 esac
 
 # Copied beside the target, then renamed over it: atomic, and a running lol keeps its old inode.
-copy=$(mktemp "$install_dir/.lol.XXXXXX") || die "cannot write $install_dir"
+copy=$(mktemp "$target/.lol.XXXXXX") || die "cannot write $install_dir"
 trap 'rm -rf "$tmp"; rm -f "$copy"' EXIT
-{ cp "$staged" "$copy" && chmod 0755 "$copy" && mv -f "$copy" "$install_dir/lol"; } ||
+{ cp "$staged" "$copy" && chmod 0755 "$copy" && mv -f "$copy" "$target/lol"; } ||
     die "cannot write $install_dir/lol"
 say "installed $installed to $install_dir/lol"
 

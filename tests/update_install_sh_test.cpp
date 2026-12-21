@@ -121,6 +121,8 @@ struct Fixture {
         test::write_file(script, text, 0644);
         std::filesystem::create_directories(assets);
         std::filesystem::create_directories(home);
+        // Only the owner can write, whatever the umask: install.sh judges these dirs.
+        std::filesystem::permissions(home, std::filesystem::perms::owner_all);
         publish(test::fake_binary("0.2.0"));
     }
 
@@ -142,7 +144,10 @@ struct Fixture {
                                      "LOL_RELEASES_URL=file://" +
                                          (tmp.path() / "releases").string()};
         env.insert(env.end(), extra.begin(), extra.end());
-        return spawn({"/bin/sh", script.string()}, std::move(env), log);
+        // umask 022: the dirs install.sh makes (the install dir) are the user's alone.
+        return spawn({"/bin/sh", "-c", "umask 022 && exec /bin/sh \"$0\"", script.string()},
+                     std::move(env),
+                     log);
     }
 
     // Somebody who can replace the assets but has no release key: a changed binary that says it
@@ -365,6 +370,7 @@ TEST_CASE("install.sh runs the binary only from a private dir of its own, never 
     // write the install dir can change what the installer runs.
     const auto tmpdir = f.tmp.path() / "tmpdir";
     std::filesystem::create_directories(tmpdir);
+    std::filesystem::permissions(tmpdir, std::filesystem::perms::owner_all);
     const auto where = f.tmp.path() / "ran-from";
     const auto mode = f.tmp.path() / "ran-from-mode";
     f.publish(std::format("#!/bin/sh\ndir=$(dirname \"$0\")\nprintf '%s' \"$dir\" > '{}'\n"
@@ -489,4 +495,74 @@ TEST_CASE("install.sh stages in a sticky shared dir like /tmp", "[update][slow]"
     INFO(f.output());
     CHECK(test::read_file(f.bin / "lol") == test::fake_binary("0.2.0"));
     CHECK(test::listing(sticky).empty());
+}
+
+TEST_CASE("install.sh stages under the real TMPDIR, never through a link in a writable dir",
+          "[update][slow]") {
+    if (!have("curl") || !have("openssl")) {
+        SKIP("needs curl and openssl");
+    }
+    const Fixture f;
+    // open/link -> mine: mine is the user's alone, but anybody can swap the link in open.
+    const auto mine = f.tmp.path() / "mine";
+    const auto open = f.tmp.path() / "open";
+    std::filesystem::create_directory(mine);
+    std::filesystem::create_directory(open);
+    std::filesystem::permissions(mine, std::filesystem::perms::owner_all);
+    std::filesystem::permissions(open, std::filesystem::perms::all);
+    std::filesystem::create_directory_symlink(mine, open / "link");
+    const auto where = f.tmp.path() / "ran-from";
+    f.publish(std::format("#!/bin/sh\nprintf '%s' \"$(dirname \"$0\")\" > '{}'\necho 'lol 0.2.0'\n",
+                          where.string()));
+    REQUIRE(f.run("/usr/bin:/bin", {"TMPDIR=" + (open / "link").string()}) == 0);
+    INFO(f.output());
+    CHECK(std::filesystem::path{test::read_file(where)}.parent_path() == mine);
+    CHECK(test::read_file(f.bin / "lol").starts_with("#!/bin/sh"));
+}
+
+TEST_CASE("install.sh trusts a dir writable by the user's group only while nobody else is in it",
+          "[update][slow]") {
+    if (!have("curl") || !have("openssl")) {
+        SKIP("needs curl and openssl");
+    }
+    const Fixture f;
+    // Owned by the user, in the user's primary group, writable by that group.
+    const auto grp = f.tmp.path() / "grp";
+    std::filesystem::create_directory(grp);
+    REQUIRE(::chown(grp.c_str(), static_cast<uid_t>(-1), ::getgid()) == 0);
+    std::filesystem::permissions(
+        grp, std::filesystem::perms::owner_all | std::filesystem::perms::group_all);
+    // getent as the system would answer: `members` of the user's primary group, and the user
+    // database with the user in it, then `more` (shell that prints more passwd lines).
+    const auto shim = [&](std::string_view members, std::string_view more) {
+        const auto dir = f.tmp.path() / "shim";
+        std::filesystem::create_directories(dir);
+        test::write_file(dir / "getent",
+                         std::format("#!/bin/sh\nme=$(id -un) gid=$(id -g)\ncase $1 in\n"
+                                     "group) echo \"$me:x:$gid:{}\" ;;\n"
+                                     "passwd) echo \"$me:x:$(id -u):$gid::/h:/bin/sh\"; {} ;;\n"
+                                     "esac\n",
+                                     members,
+                                     more),
+                         0755);
+        return dir.string() + ":/usr/bin:/bin";
+    };
+    const auto tmpdir = "TMPDIR=" + grp.string();
+    SECTION("nobody else in it: trusted") {
+        CHECK(f.run(shim("", ":"), {tmpdir}) == 0);
+        CHECK(std::filesystem::exists(f.bin / "lol"));
+    }
+    SECTION("another member: refused") {
+        CHECK(f.run(shim("someone", ":"), {tmpdir}) == 1);
+        CHECK(f.output().contains("TMPDIR=$HOME/.cache"));
+    }
+    SECTION("another user with it as primary group: refused") {
+        CHECK(f.run(shim("$me", R"(echo "someone:x:4242:$gid::/:/bin/sh")"), {tmpdir}) == 1);
+        CHECK(f.output().contains("TMPDIR=$HOME/.cache"));
+    }
+    SECTION("no getent: refused") {
+        CHECK(f.run(f.box("", "apk"), {tmpdir, "LOL_SKIP_SIGNATURE=1"}) == 1);
+        CHECK(f.output().contains("TMPDIR=$HOME/.cache"));
+    }
+    INFO(f.output());
 }

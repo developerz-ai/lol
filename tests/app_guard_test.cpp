@@ -1,4 +1,5 @@
 #include "lol/app/guard.hpp"
+#include "lol/config/fd.hpp"
 
 #include "support/process_state.hpp"
 #include "support/temp_dir.hpp"
@@ -66,6 +67,10 @@ bool dies_within(pid_t pid, std::chrono::milliseconds limit) {
     return false;
 }
 
+lol::config::Fd open_dir(const std::filesystem::path& dir) {
+    return lol::config::Fd{::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)};
+}
+
 // Whether `pid` has `dir` open within `limit`: the guard opens a scratchpad when it reads its line.
 bool holds_open(pid_t pid, const std::filesystem::path& dir, std::chrono::milliseconds limit) {
     const auto fds = std::filesystem::path("/proc") / std::to_string(pid) / "fd";
@@ -96,10 +101,13 @@ TEST_CASE("guard: refuses to guard pid 0, 1 or a negative group", "[app]") {
 }
 
 TEST_CASE("guard: a scratchpad path it could not take whole is refused", "[app]") {
+    const lol::test::TempDir dir;
+    const auto fd = open_dir(dir.path());
     auto guard = ProcessGuard::start(100ms);
     REQUIRE(guard.has_value());
-    CHECK_FALSE(guard->remove_at_exit("/tmp/a\nb").has_value());
-    CHECK_FALSE(guard->remove_at_exit(std::string(PIPE_BUF, 'a')).has_value());
+    CHECK_FALSE(guard->remove_at_exit("/tmp/a\nb", fd.get()).has_value());
+    CHECK_FALSE(guard->remove_at_exit(std::string(PIPE_BUF, 'a'), fd.get()).has_value());
+    CHECK_FALSE(guard->remove_at_exit(dir.path()).has_value()); // no fd: no identity
 }
 
 TEST_CASE("guard: at the EOF it deletes the scratchpad, never through a symlink", "[app]") {
@@ -119,21 +127,22 @@ TEST_CASE("guard: at the EOF it deletes the scratchpad, never through a symlink"
     {
         auto guard = ProcessGuard::start(100ms);
         REQUIRE(guard.has_value());
-        REQUIRE(guard->remove_at_exit(pad).has_value());
+        REQUIRE(guard->remove_at_exit(pad, open_dir(pad).get()).has_value());
     }
     CHECK_FALSE(fs::exists(pad));
     CHECK(fs::exists(dir / "outside" / "keep.txt"));
     {
         auto guard = ProcessGuard::start(100ms);
         REQUIRE(guard.has_value());
-        REQUIRE(guard->remove_at_exit(kept).has_value());
+        REQUIRE(guard->remove_at_exit(kept, open_dir(kept).get()).has_value());
         REQUIRE(guard->remove_at_exit({}).has_value()); // lol deleted it itself: none
     }
     CHECK(fs::exists(kept));
     {
         auto guard = ProcessGuard::start(100ms);
         REQUIRE(guard.has_value());
-        REQUIRE(guard->remove_at_exit(dir / "pad-link").has_value());
+        REQUIRE(
+            guard->remove_at_exit(dir / "pad-link", open_dir(dir / "outside").get()).has_value());
     }
     CHECK(fs::is_symlink(dir / "pad-link"));
     CHECK(fs::exists(dir / "outside" / "keep.txt"));
@@ -149,7 +158,7 @@ TEST_CASE("guard: a scratchpad moved and replaced: it empties the one it opened,
     {
         auto guard = ProcessGuard::start(100ms);
         REQUIRE(guard.has_value());
-        REQUIRE(guard->remove_at_exit(pad).has_value());
+        REQUIRE(guard->remove_at_exit(pad, open_dir(pad).get()).has_value());
         REQUIRE(holds_open(guard->pid(), pad, 5s));
         fs::rename(pad, dir / "moved");
         fs::create_directories(pad);
@@ -157,6 +166,25 @@ TEST_CASE("guard: a scratchpad moved and replaced: it empties the one it opened,
     }
     CHECK(fs::exists(pad / "theirs.txt"));
     CHECK(fs::is_empty(dir / "moved"));
+}
+
+TEST_CASE("guard: a scratchpad replaced before the guard opens it: it touches neither", "[app]") {
+    namespace fs = std::filesystem;
+    const lol::test::TempDir dir;
+    const auto pad = dir / "pad";
+    fs::create_directories(pad);
+    std::ofstream(pad / "x.py") << "print(1)";
+    const auto made = open_dir(pad); // lol's fd from creation
+    fs::rename(pad, dir / "moved");
+    fs::create_directories(pad);
+    std::ofstream(pad / "theirs.txt") << "keep";
+    {
+        auto guard = ProcessGuard::start(100ms);
+        REQUIRE(guard.has_value());
+        REQUIRE(guard->remove_at_exit(pad, made.get()).has_value());
+    }
+    CHECK(fs::exists(pad / "theirs.txt"));
+    CHECK(fs::exists(dir / "moved" / "x.py")); // the guard forgot the line: no identity at pad
 }
 
 TEST_CASE("guard: closing it kills the groups still listed, not the unlisted ones", "[app]") {

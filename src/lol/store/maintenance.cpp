@@ -368,6 +368,9 @@ Result<std::string> Maintenance::scratchpads() {
     // resume of its session never shares it.
     const auto home = config::path_hash(paths_.lol_dir()) + "-";
     int removed = 0;
+    std::string stayed; // what could not go, by pad: never silent
+    // Not in a signal: the walk's room is on the heap, so it goes deep on a thread's small stack.
+    std::vector<config::DirLevel> walk(config::kSweepDepth);
     std::error_code ec;
     // The names come by path; what is done with one, through `pads`.
     for (fs::directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
@@ -392,15 +395,20 @@ Result<std::string> Maintenance::scratchpads() {
             continue;
         }
         const config::Fd dir{::openat(pads.get(), name.c_str(), kDirFlags)};
-        if (dir) {
-            config::remove_dir(pads.get(), name.c_str(), dir.get());
-            removed += ::fstatat(pads.get(), name.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0 ? 1 : 0;
+        if (!dir) {
+            continue;
+        }
+        if (const auto left = config::remove_dir(pads.get(), name.c_str(), dir.get(), walk);
+            left > 0) {
+            stayed += std::format("; scratchpad {}: {} entries left", name, left);
+        } else {
+            ++removed;
         }
     }
     if (ec) {
         return fail(Code::io, std::format("cannot walk {}: {}", root.string(), ec.message()));
     }
-    return std::format("removed {} scratchpads", removed);
+    return std::format("removed {} scratchpads{}", removed, stayed);
 }
 
 Result<std::set<std::string, std::less<>>>

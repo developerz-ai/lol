@@ -1349,7 +1349,7 @@ TEST_CASE("app: a worktree with checked-out submodules is kept, untouched, with 
     CHECK(std::filesystem::exists(done / "sub/s.txt"));
 }
 
-TEST_CASE("app: a failed submodule checkout removes the fresh worktree; the next open starts clean",
+TEST_CASE("app: a failed submodule checkout fails the open with the fix and keeps the worktree",
           "[app][worktree]") {
     TempDir dir;
     GitRunner git{dir.path()};
@@ -1364,23 +1364,28 @@ TEST_CASE("app: a failed submodule checkout removes the fresh worktree; the next
     git.git(root, {"submodule", "add", "-q", sub.string(), "sub"});
     git.git(root, {"commit", "-q", "-m", "sub"});
 
-    // The submodule's remote is out of reach: the open fails and leaves no worktree behind.
+    // The submodule's remote is out of reach: the open fails, says how to fix it, removes nothing.
     const auto away = dir.path() / "subrepo-away";
     std::filesystem::rename(sub, away);
     const auto first = ensure_worktree(root, "wt", git.runner(), git.runner());
     REQUIRE_FALSE(first.has_value());
     CHECK(first.error().message.contains("could not be checked out"));
-    CHECK(first.error().message.contains("the worktree was removed"));
     const auto path = root / ".claude" / "worktrees" / "wt";
-    CHECK_FALSE(std::filesystem::exists(path));
-    CHECK_FALSE(git.git(root, {"worktree", "list"}).contains(path.string()));
+    CHECK(first.error().fix ==
+          std::format("git -C {} submodule update --init --recursive", path.string()));
+    REQUIRE(std::filesystem::exists(path / "README.md"));
+    CHECK(git.git(root, {"worktree", "list"}).contains(path.string()));
 
+    // Work another open put there meanwhile is never touched; the fix fills the submodule.
+    write_file(path / "notes.txt", "mine\n");
     std::filesystem::rename(away, sub);
     const auto again = ensure_worktree(root, "wt", git.runner(), git.runner());
     INFO((again ? std::string{} : again.error().message));
     REQUIRE(again.has_value());
-    CHECK(again->created);
-    CHECK(slurp(again->path / "sub/s.txt") == "from the submodule\n");
+    CHECK_FALSE(again->created);
+    CHECK(slurp(path / "notes.txt") == "mine\n");
+    git.git(path, {"submodule", "update", "-q", "--init", "--recursive"});
+    CHECK(slurp(path / "sub/s.txt") == "from the submodule\n");
 }
 
 TEST_CASE("app: reopening a worktree never runs a submodule command in it", "[app][worktree]") {

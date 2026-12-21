@@ -1491,7 +1491,7 @@ void Session::open_scratchpad() {
     }
     // A SIGTERM to the REPL or a kill -9 ends lol before its destructor: the guard deletes it then.
     if (guard_) {
-        if (auto told = guard_->remove_at_exit(pad->path()); !told) {
+        if (auto told = guard_->remove_at_exit(pad->path(), pad->fd()); !told) {
             log::warn("guard: {}", told.error());
         }
     }

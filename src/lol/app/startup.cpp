@@ -1,6 +1,7 @@
 #include "lol/app/startup.hpp"
 
 #include "lol/app/command.hpp"
+#include "lol/app/log.hpp"
 #include "lol/app/worktree.hpp"
 #include "lol/net/https_client.hpp"
 #include "lol/store/db.hpp"
@@ -150,6 +151,8 @@ BackgroundTasks::Task maintenance_task(store::Paths paths, store::Now now) {
             // A stop is lol exiting: nothing to tell.
             if (job.error && job.error->code != store::Code::interrupted) {
                 errors += std::format("{}: {}; ", job.job, job.error->message);
+            } else if (!job.error) {
+                log::info("maintenance {}: {}", job.job, job.summary); // what it did, or left
             }
         }
         if (!stop.stop_requested()) {

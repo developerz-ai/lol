@@ -190,6 +190,9 @@ fs::path pad_of(const Fixture& f, std::int64_t id, const fs::path& lol_dir = {})
 
 void make_root(const Fixture& f) {
     fs::create_directories(f.paths.scratchpads);
+    // Its $TMPDIR closed to others too, whatever the umask: Scratchpad::open refuses one others
+    // can write that is not sticky.
+    fs::permissions(f.paths.scratchpads.parent_path().parent_path(), fs::perms::owner_all);
     fs::permissions(f.paths.scratchpads.parent_path(), fs::perms::owner_all);
     fs::permissions(f.paths.scratchpads, fs::perms::owner_all);
 }
@@ -270,6 +273,32 @@ TEST_CASE("maintenance: a resume while the sweep runs gets its own pad, which su
     REQUIRE_FALSE(resumed_at.empty());
     CHECK(resumed_at != pad_of(f, 12));
     CHECK(fs::exists(resumed_at / "new.py"));
+}
+
+TEST_CASE("maintenance: a deep orphaned scratchpad goes whole; what it cannot take is named",
+          "[store]") {
+    Fixture f;
+    make_root(f);
+    const auto nest = [](fs::path at, int levels) {
+        for (int i = 0; i < levels; ++i) {
+            at /= "d";
+        }
+        return at;
+    };
+    const auto deep = pad_of(f, 4);
+    const auto deeper =
+        f.paths.scratchpads / (lol::config::scratchpad_name(5, f.paths.lol_dir()) + "-xyz789");
+    write_file(nest(deep, 100) / "x.txt", "x");   // past the exit's 16 levels
+    write_file(nest(deeper, 520) / "y.txt", "y"); // past the sweep's 512
+    for (const fs::path& dir : {deep, deeper}) {
+        set_mtime(dir, f.clock.at() - std::chrono::days(2));
+    }
+    const auto said = f.maintenance.scratchpads().value();
+    CHECK_FALSE(fs::exists(deep));
+    CHECK(fs::exists(nest(deeper, 520) / "y.txt"));
+    CHECK(
+        said.starts_with("removed 1 scratchpads; scratchpad " + deeper.filename().string() + ": "));
+    CHECK(said.ends_with(" entries left"));
 }
 
 TEST_CASE("maintenance: no job touches the logs directory, the logger keeps its own five files",

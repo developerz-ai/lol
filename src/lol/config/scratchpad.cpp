@@ -7,9 +7,11 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <format>
 #include <random>
@@ -22,10 +24,6 @@ namespace fs = std::filesystem;
 
 namespace {
 
-// How deep a scratchpad is emptied: a frame of 2 KiB each, in the guard's child too. What is
-// deeper stays, with the directories above it.
-constexpr int kDepth = 16;
-
 constexpr int kDirFlags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
 
 std::string errno_text(const fs::path& path) {
@@ -33,8 +31,10 @@ std::string errno_text(const fs::path& path) {
 }
 
 // Makes `name` in `at` 0700 whatever the umask: mkdirat takes the umask's bits off, fchmodat
-// puts them back. Relative to `at`, a directory already proven ours, or (lol-<uid>) in a sticky
-// /tmp where nobody else can rename our entry. errno is mkdirat's (EEXIST: it was there).
+// puts them back. fchmodat follows a symlink, so `at` must be a directory where nobody else can
+// rename or replace our new entry in between: ours and 0700, or (lol-<uid>) a $TMPDIR that
+// pads_dir checked is sticky or closed to group and others. errno is mkdirat's (EEXIST: it was
+// there).
 bool make_private_at(int at, const char* name) {
     return ::mkdirat(at, name, 0700) == 0 && ::fchmodat(at, name, 0700, 0) == 0;
 }
@@ -62,13 +62,24 @@ std::expected<Fd, std::string> own_dir_at(int at, const fs::path& name, bool clo
     return fd;
 }
 
-// Both levels of the root, made when missing.
+// Both levels of the root, made when missing, in a $TMPDIR where another user cannot swap our
+// entry between mkdirat and fchmodat: sticky (/tmp), or writable by its owner alone.
 std::expected<Fd, std::string> pads_dir(const fs::path& root) {
-    const auto base_name = root.parent_path();
-    if (!make_private_at(AT_FDCWD, base_name.c_str()) && errno != EEXIST) {
-        return std::unexpected(errno_text(base_name));
+    const auto tmp = root.parent_path().parent_path();
+    const Fd top{::open(tmp.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)};
+    struct stat st{};
+    if (!top || ::fstat(top.get(), &st) != 0) {
+        return std::unexpected(errno_text(tmp));
     }
-    auto base = own_dir_at(AT_FDCWD, base_name, true);
+    if ((st.st_mode & S_ISVTX) == 0 && (st.st_mode & 022) != 0) {
+        return std::unexpected(
+            std::format("{} is writable by others and not sticky", tmp.string()));
+    }
+    const auto base_name = root.parent_path().filename();
+    if (!make_private_at(top.get(), base_name.c_str()) && errno != EEXIST) {
+        return std::unexpected(errno_text(root.parent_path()));
+    }
+    auto base = own_dir_at(top.get(), base_name, true);
     if (!base) {
         return base;
     }
@@ -91,37 +102,100 @@ std::string suffix() {
     return out;
 }
 
-// Empties the directory `dir` is open on, never through a symlink: each entry is unlinked, a
-// directory emptied first and then removed. What cannot go (deeper, busy) stays.
-void empty_dir(int dir, int depth) noexcept {
+// The kernel's `linux_dirent64` (u64 ino, s64 off, u16 reclen, u8 type, name) and `struct statx`
+// at their fixed ABI offsets: musl declares neither `struct dirent64` nor (before 1.2.5) statx,
+// and <linux/stat.h> clashes with libc's. Read through memcpy, never a cast.
+constexpr std::size_t kOffAt = 8;
+constexpr std::size_t kReclenAt = 16;
+constexpr std::size_t kNameAt = 19;
+constexpr std::size_t kStatxSize = 256;
+constexpr std::size_t kAttributesAt = 8;
+constexpr std::size_t kAttributesMaskAt = 56;
+constexpr std::size_t kDevMajorAt = 136;
+constexpr std::size_t kDevMinorAt = 140;
+constexpr std::uint64_t kMountRoot = 0x2000; // STATX_ATTR_MOUNT_ROOT
+constexpr unsigned kNoAutomount = 0x800;     // AT_NO_AUTOMOUNT
+constexpr unsigned kEmptyPath = 0x1000;      // AT_EMPTY_PATH
+
+template <typename T>
+T field(const char* at) {
+    T value{};
+    std::memcpy(&value, at, sizeof value);
+    return value;
+}
+
+struct MountOf {
+    std::uint32_t major = 0;
+    std::uint32_t minor = 0;
+    bool root = false;
+};
+
+// The raw syscall: async-signal-safe, and there on musl.
+bool mount_of(int dir, const char* name, unsigned flags, MountOf& out) noexcept {
+    alignas(8) std::array<char, kStatxSize> buf{};
+    if (::syscall(
+            SYS_statx, dir, name, flags | AT_SYMLINK_NOFOLLOW | kNoAutomount, 0U, buf.data()) !=
+        0) {
+        return false;
+    }
+    const auto known = field<std::uint64_t>(&buf[kAttributesMaskAt]);
+    out = {.major = field<std::uint32_t>(&buf[kDevMajorAt]),
+           .minor = field<std::uint32_t>(&buf[kDevMinorAt]),
+           .root = (known & field<std::uint64_t>(&buf[kAttributesAt]) & kMountRoot) != 0};
+    return true;
+}
+
+// Empties the directory `top` is open on, never through a symlink nor into another mount: each
+// entry is unlinked, a directory emptied first and then removed. Iterative: `walk` holds the
+// directories above the one being emptied, so its depth is the caller's room, not the stack's.
+// What cannot go (deeper, another mount, busy) stays and is counted.
+std::size_t empty_dir(int top, std::span<DirLevel> walk) noexcept {
     alignas(8) std::array<char, 2048> buf{};
-    // The kernel's `linux_dirent64` (u64 ino, s64 off, u16 reclen, u8 type, name): a fixed ABI.
-    // Not `struct dirent64`, which musl does not declare; not readdir, which allocates.
-    constexpr std::size_t kReclenAt = 16;
-    constexpr std::size_t kNameAt = 19;
+    std::size_t left = 0;
+    std::size_t depth = 0;
+    int dir = top;
+    long long from = 0;
     for (;;) {
-        const long n = ::syscall(SYS_getdents64, dir, buf.data(), buf.size());
-        if (n <= 0) {
-            return;
-        }
-        for (std::size_t at = 0; at < static_cast<std::size_t>(n);) {
-            unsigned short reclen = 0;
-            std::memcpy(&reclen, &buf[at + kReclenAt], sizeof reclen);
-            const char* name = &buf[at + kNameAt];
-            at += reclen;
-            const std::string_view entry(name);
-            if (entry == "." || entry == ".." || ::unlinkat(dir, name, 0) == 0 || errno != EISDIR ||
-                depth == 0) {
-                continue;
+        bool down = false;
+        (void)::lseek(dir, from, SEEK_SET);
+        for (long n = 0;
+             !down && (n = ::syscall(SYS_getdents64, dir, buf.data(), buf.size())) > 0;) {
+            for (std::size_t at = 0; !down && at < static_cast<std::size_t>(n);) {
+                const char* entry = buf.data() + at;
+                const auto next = field<long long>(entry + kOffAt);
+                at += field<unsigned short>(entry + kReclenAt);
+                const char* name = entry + kNameAt;
+                const std::string_view view(name);
+                if (view == "." || view == ".." || ::unlinkat(dir, name, 0) == 0) {
+                    continue;
+                }
+                const int sub = errno != EISDIR || depth == walk.size() || !same_mount(dir, name)
+                                    ? -1
+                                    : ::openat(dir, name, kDirFlags);
+                if (sub < 0) {
+                    ++left;
+                    continue;
+                }
+                DirLevel& level = walk[depth++];
+                level.fd = dir;
+                level.resume = next;
+                std::memcpy(level.name.data(), name, std::min(view.size() + 1, level.name.size()));
+                dir = sub;
+                from = 0;
+                down = true;
             }
-            const int sub = ::openat(dir, name, kDirFlags);
-            if (sub < 0) {
-                continue;
-            }
-            empty_dir(sub, depth - 1);
-            (void)::close(sub);
-            (void)::unlinkat(dir, name, AT_REMOVEDIR);
         }
+        if (down) {
+            continue;
+        }
+        if (depth == 0) {
+            return left;
+        }
+        (void)::close(dir);
+        const DirLevel& up = walk[--depth];
+        dir = up.fd;
+        from = up.resume;
+        left += ::unlinkat(dir, up.name.data(), AT_REMOVEDIR) == 0 ? 0U : 1U;
     }
 }
 
@@ -145,17 +219,25 @@ Fd open_scratchpads(const fs::path& root) {
     return pads ? std::move(*pads) : Fd{};
 }
 
-void remove_dir(int at, const char* name, int dir) noexcept {
+bool same_mount(int dir, const char* name) noexcept {
+    MountOf here;
+    MountOf there;
+    return mount_of(dir, "", kEmptyPath, here) && mount_of(dir, name, 0, there) && !there.root &&
+           there.major == here.major && there.minor == here.minor;
+}
+
+std::size_t remove_dir(int at, const char* name, int dir, std::span<DirLevel> walk) noexcept {
     struct stat st{};
     if (::fstat(dir, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != ::geteuid()) {
-        return;
+        return 1;
     }
-    empty_dir(dir, kDepth);
+    const std::size_t left = empty_dir(dir, walk);
     struct stat named{};
     if (::fstatat(at, name, &named, AT_SYMLINK_NOFOLLOW) == 0 && named.st_dev == st.st_dev &&
-        named.st_ino == st.st_ino) {
-        (void)::unlinkat(at, name, AT_REMOVEDIR);
+        named.st_ino == st.st_ino && ::unlinkat(at, name, AT_REMOVEDIR) == 0) {
+        return left;
     }
+    return left + 1;
 }
 
 std::expected<Scratchpad, Error> Scratchpad::open(const fs::path& root, const std::string& name) {
@@ -188,7 +270,9 @@ std::expected<Scratchpad, Error> Scratchpad::open(const fs::path& root, const st
 
 Scratchpad::~Scratchpad() {
     if (dir_) {
-        remove_dir(root_.get(), path_.filename().c_str(), dir_.get());
+        // What stays (deeper, another mount) is the daily sweep's, which says so.
+        std::array<DirLevel, kExitDepth> walk{};
+        (void)remove_dir(root_.get(), path_.filename().c_str(), dir_.get(), walk);
     }
 }
 

@@ -5,6 +5,7 @@
 
 #include <fcntl.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <termios.h>
@@ -15,6 +16,7 @@
 #include <array>
 #include <csignal>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <ctime>
 #include <format>
@@ -56,7 +58,8 @@ constexpr std::size_t kLine = PIPE_BUF;
 // empty.
 [[noreturn]] void finish(const char* pad, int pad_fd) {
     if (pad_fd >= 0) {
-        config::remove_dir(AT_FDCWD, pad, pad_fd);
+        std::array<config::DirLevel, config::kExitDepth> walk{};
+        (void)config::remove_dir(AT_FDCWD, pad, pad_fd, walk);
     }
     ::_exit(0);
 }
@@ -132,17 +135,37 @@ constexpr std::size_t kLine = PIPE_BUF;
                 continue;
             }
             if (len > 0 && line[0] == '=') {
-                // Bound to the directory now: a path moved or replaced later is never touched.
-                // A path cut short is never opened: the guard then deletes none.
+                // `=<dev> <ino> <path>`: the directory lol made, by its identity. The path is
+                // opened and kept only when it still is that directory, so one moved and replaced
+                // before this line was read is never touched. A line cut short is never opened:
+                // the guard then deletes none.
                 if (pad_fd >= 0) {
                     (void)::close(pad_fd);
                     pad_fd = -1;
                 }
-                const std::size_t size = cut ? 0 : len - 1;
-                std::memcpy(pad.data(), &line[1], size);
-                pad[size] = '\0';
-                if (size > 0) {
+                pad[0] = '\0';
+                std::size_t j = 1;
+                const auto number = [&] {
+                    std::uint64_t value = 0;
+                    for (; j < len && line[j] >= '0' && line[j] <= '9'; ++j) {
+                        value = value * 10 + static_cast<std::uint64_t>(line[j] - '0');
+                    }
+                    const bool ended = j < len && line[j] == ' ';
+                    ++j;
+                    return ended ? value : 0;
+                };
+                const std::uint64_t dev = number();
+                const std::uint64_t ino = number();
+                if (!cut && ino != 0 && j < len) {
+                    std::memcpy(pad.data(), &line[j], len - j);
+                    pad[len - j] = '\0';
                     pad_fd = ::open(pad.data(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+                    struct stat st{};
+                    if (pad_fd >= 0 &&
+                        (::fstat(pad_fd, &st) != 0 || st.st_dev != dev || st.st_ino != ino)) {
+                        (void)::close(pad_fd);
+                        pad_fd = -1;
+                    }
                 }
                 len = 0;
                 cut = false;
@@ -272,12 +295,21 @@ std::expected<void, std::string> ProcessGuard::unwatch(pid_t pgid) {
     return send('-', pgid);
 }
 
-std::expected<void, std::string> ProcessGuard::remove_at_exit(const std::filesystem::path& dir) {
+std::expected<void, std::string> ProcessGuard::remove_at_exit(const std::filesystem::path& dir,
+                                                              int dir_fd) {
+    if (dir.empty()) {
+        return write_line("=\n");
+    }
     const auto& path = dir.native();
-    if (path.contains('\n') || path.contains('\0') || path.size() + 2 > kLine) {
+    struct stat st{};
+    if (::fstat(dir_fd, &st) != 0) {
+        return std::unexpected(errno_text(std::format("guard: {}", path)));
+    }
+    auto line = std::format("={} {} {}\n", st.st_dev, st.st_ino, path);
+    if (path.contains('\n') || path.contains('\0') || line.size() > kLine) {
         return std::unexpected(std::format("refusing to leave {} to the guard", path));
     }
-    return write_line(std::format("={}\n", path));
+    return write_line(line);
 }
 
 std::expected<void, std::string> ProcessGuard::send(char op, pid_t pgid) {

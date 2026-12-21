@@ -49,6 +49,7 @@ constexpr std::array kShapes{
     "kv replace {}: {e}"sv,
     "listing {e}"sv,
     "log: {e}"sv,
+    "maintenance {}: {}"sv,
     "--max-cost reached: ${n}"sv,
     "--max-cost: listing {} failed: {e}"sv,
     "--max-cost: {} has no known price, so it stands in for nothing"sv,
