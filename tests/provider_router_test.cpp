@@ -506,8 +506,8 @@ TEST_CASE("router: a gateway that may recover is tried once, its wait left to th
     CHECK(is_retryable(r.error()));
     const auto verdict = gateway_verdict(r.error());
     REQUIRE(verdict);
-    CHECK(verdict->retryable);
-    CHECK(verdict->retry_after == seconds{42});
+    CHECK(must(verdict).retryable);
+    CHECK(must(verdict).retry_after == seconds{42});
     CHECK_FALSE(gateway_verdict(Error{.kind = ErrorKind::http, .status = 503, .body = "busy"}));
 }
 
@@ -573,8 +573,8 @@ TEST_CASE("router: an hour-long cache write costs twice the input price", "[prov
     const Pricing price{.in = 5, .out = 25, .cache_read = 0.5, .cache_write = 6.25};
     const Usage five{.in = 0, .out = 0, .cache_write = 1'000'000};
     const Usage hour{.in = 0, .out = 0, .cache_write = 1'000'000, .cache_write_hour = 1'000'000};
-    CHECK_THAT(*cost_of(five, price), Catch::Matchers::WithinAbs(6.25, 1e-9));
-    CHECK_THAT(*cost_of(hour, price), Catch::Matchers::WithinAbs(10.0, 1e-9));
+    CHECK_THAT(must(cost_of(five, price)), Catch::Matchers::WithinAbs(6.25, 1e-9));
+    CHECK_THAT(must(cost_of(hour, price)), Catch::Matchers::WithinAbs(10.0, 1e-9));
     CHECK_THAT(cost_ceiling(hour, Pricing{.in = 5, .out = 25}),
                Catch::Matchers::WithinAbs(10.0, 1e-9));
 }

@@ -970,7 +970,7 @@ TEST_CASE("catalog: a gateway's list says output, reasoning and billing", "[prov
     CHECK(claude.reasoning == true);
     CHECK(claude.billing == "subscription");
     CHECK((*list)[1].reasoning == false);
-    CHECK(model_from_json(to_json(claude))->billing == "subscription");
+    CHECK(must(model_from_json(to_json(claude))).billing == "subscription");
 }
 
 TEST_CASE("catalog: a gateway's own catalog gives window, output and prices",
@@ -991,7 +991,8 @@ TEST_CASE("catalog: a gateway's own catalog gives window, output and prices",
     CHECK(models[0].context == 200000); // the smallest window of the accounts behind it
     CHECK(models[0].max_output == 64000);
     REQUIRE(models[0].pricing);
-    CHECK(*models[0].pricing == Pricing{.in = 2, .out = 10, .cache_read = 0.1, .cache_write = 2.5});
+    CHECK(must(models[0].pricing) ==
+          Pricing{.in = 2, .out = 10, .cache_read = 0.1, .cache_write = 2.5});
     CHECK(models[1].context == 0);
     CHECK_FALSE(models[1].pricing);
 }

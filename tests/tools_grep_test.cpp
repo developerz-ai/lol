@@ -551,7 +551,10 @@ TEST_CASE("grep: a checkout git refuses as another user's is searched, and said"
     (void)put(h.dir, "gen/x.txt", "needle\n");
     (void)put(h.dir, "src/y.txt", "needle\n");
     with_each_engine([&](bool with_rg) {
-        const lol::test::ScopedEnv other({{"GIT_TEST_ASSUME_DIFFERENT_OWNER", "1"}});
+        // GIT_CONFIG_*: a machine-wide `safe.directory = *` (CI runners) would let git trust it.
+        const lol::test::ScopedEnv other({{"GIT_TEST_ASSUME_DIFFERENT_OWNER", "1"},
+                                          {"GIT_CONFIG_NOSYSTEM", "1"},
+                                          {"GIT_CONFIG_GLOBAL", "/dev/null"}});
         const auto r = h.call(grep_tool(), {{"pattern", "needle"}});
         INFO(with_rg << ": " << r.content);
         CHECK(r.content == "src/y.txt:1:needle");

@@ -944,7 +944,7 @@ TEST_CASE("e2e: SIGTERM mid-tool ends lol -p --json with `done`, and lol -c goes
     REQUIRE(exit.has_value());
     INFO(child->out());
     INFO(child->err());
-    CHECK(exit->code == 1);
+    CHECK(exit.value_or(Exit{}).code == 1); // Exit{} is -1: fails when missing
     CHECK(child->out().contains(R"("t":"done")"));
 
     const auto again = r.world.run(r.repo.root(), {"-c", "-p", "go on"});
@@ -1016,7 +1016,7 @@ TEST_CASE("e2e: lol -p on a terminal prints the report without its escape sequen
     const auto exit = child->wait(std::chrono::seconds{60});
     REQUIRE(exit.has_value());
     INFO(child->out());
-    CHECK(exit->code == 0);
+    CHECK(exit.value_or(Exit{}).code == 0); // Exit{} is -1: fails when missing
     CHECK(child->out().contains("REPORT-TEXT"));
     CHECK_FALSE(child->out().contains("\x1b]0;"));
     CHECK_FALSE(child->out().contains("\x1b]52;"));

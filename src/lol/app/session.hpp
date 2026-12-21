@@ -475,13 +475,10 @@ private:
     // The session's stored secret: every model call's session key is hashed from it and the
     // provider's host (RT1), so the row id, a path or a name never leaves the machine.
     std::string session_secret_;
-    bool resumed_model_gone_ = false; // the resumed session's model is listed no more
-    std::string cwd_moved_;           // the reminder follow_session_cwd() leaves main; empty = none
+    std::string cwd_moved_; // the reminder follow_session_cwd() leaves main; empty = none
     std::size_t saved_messages_ = 0;
     provider::Message saved_last_{}; // the last of them, as it was then
     std::string cut_off_;            // names the run stopped_unexpectedly() tells of; empty = none
-    bool titled_ = false;
-    std::atomic<bool> compacted_{false}; // the history shrank: saved_messages_ no longer counts it
 
     config::Config config_{};
     std::vector<config::Provider> providers_;
@@ -584,9 +581,8 @@ private:
     std::unique_ptr<agent::LiveProject> live_;
     tools::FileWatch config_watch_; // ~/.lol/config.toml, the same
     std::filesystem::path config_path_;
-    std::mutex roles_mutex_;         // a spawn on any agent's strand asks
-    tools::FileWatch roles_watch_;   // under roles_mutex_
-    bool tool_settings_due_ = false; // apply_tool_settings() still has to run
+    std::mutex roles_mutex_;       // a spawn on any agent's strand asks
+    tools::FileWatch roles_watch_; // under roles_mutex_
     std::mutex step_mutex_;
     agent::imports::InstructionEdits edits_; // under step_mutex_
     agent::Environment env_;                 // what system_ was rendered with
@@ -622,18 +618,24 @@ private:
     guards::RemovalAsked asked_to_remove_; // guarded by agent_mutex_; bash then refuses nothing
     // A queued line and what it asks for come and go together. Taken before agent_mutex_.
     std::mutex queue_mutex_;
-    bool end_saved_ = true;            // the last run's end is in lol.db
     std::string end_status_;           // what its status is to be, when it is not
     agent::CompactPolicy autocompact_; // guarded by agent_mutex_
     std::function<void()> waker_;      // guarded by agent_mutex_
     // The goal of the run resumed from lol.db, while its provider is waited for from the start.
     std::optional<std::string> resumed_goal_; // guarded by agent_mutex_
+
+    std::unique_ptr<BackgroundTasks> background_;
+
+    // The flags last, together: spread among the members above, each one padded the class.
+    bool resumed_model_gone_ = false; // the resumed session's model is listed no more
+    bool titled_ = false;
+    std::atomic<bool> compacted_{false}; // the history shrank: saved_messages_ no longer counts it
+    bool tool_settings_due_ = false;     // apply_tool_settings() still has to run
+    bool end_saved_ = true;              // the last run's end is in lol.db
     bool resumed_ = false;         // unfinished_ came from lol.db: its run starts with a re-check
     bool cancelled_early_ = false; // cancel() came while the next run was still being prepared
     bool closing_ = false;         // stop_all() ran: no run starts any more
     bool auto_staff_on_ = false;   // on unless LOL_AUTO_STAFF=0
-
-    std::unique_ptr<BackgroundTasks> background_;
     std::atomic<bool> over_budget_{false};
 };
 

@@ -1054,7 +1054,9 @@ TEST_CASE("agent: a due compaction keeps the results the model has not seen yet"
                 spec,
                 Services{m, t, o, d.path(), d.path(), nullptr, nullptr, &compactor, nullptr});
             // ~190k tokens already in the window, as the provider counts them: the read tips it.
-            REQUIRE(agent.restore({user_message(std::string(760'000, 's')), std::move(earlier)}));
+            const auto restored =
+                agent.restore({user_message(std::string(760'000, 's')), std::move(earlier)});
+            REQUIRE(restored);
             (void)co_await agent.run("read big.log");
         }(ex, model, cheap, tools, obs, dir, seen_before);
     });

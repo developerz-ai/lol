@@ -266,42 +266,43 @@ private:
     AgentSpec spec_;
     Services services_;
     std::vector<provider::Message> history_;
-    bool started_ = false; // run() was called: restore() is refused from here on
-    bool heard_ = false;
     provider::Usage usage_;
     std::size_t model_index_ = 0;
-    int malformed_streak_ = 0;
-    bool switch_model_ = false;            // the streak crossed kMalformedSwitch in this reply
-    bool opens_batches_ = false;           // this step's agent has the batch tool
-    std::map<std::uint64_t, int> repeats_; // canonical call fingerprint → count
+    std::map<std::uint64_t, int> repeats_;           // canonical call fingerprint → count
     std::unordered_set<std::uint64_t> seen_results_; // tool + result since the last change
-    int same_results_ = 0;                           // calls in a row whose result was already seen
     std::uint64_t counted_at_epoch_ = 0;             // the edits and the HEAD repeats_ counts from
     std::string counted_at_head_;
     mutable std::mutex cancel_mu_;
     std::shared_ptr<boost::asio::cancellation_signal> cancel_signal_ =
         std::make_shared<boost::asio::cancellation_signal>();
-    int turns_ = 0;               // model requests over the agent's life: --max-turns spans a drive
-    bool overflow_tried_ = false; // compacted once for a request the window refused
-    bool thinking_retried_ = false; // sent once more without the thinking a 400 refused
-    std::uint64_t prefix_ = 0;      // fnv1a of the system prompt and tools last sent
+    std::uint64_t prefix_ = 0; // fnv1a of the system prompt and tools last sent
     // The last request, for whether its cache is still warm; unset = none sent yet.
     std::optional<std::chrono::steady_clock::time_point> sent_at_{};
     std::string sent_model_{};
-    bool elide_hard_ = false;    // the last compaction left it above kAfterCompactPercent
-    bool context_noted_ = false; // told of kContextNotePercent since the context last fell below
-    int truncated_streak_ = 0;   // text replies cut at max_tokens in a row
-    bool asked_empty_ = false;   // an empty final reply was asked again once
-    std::string cut_text_;       // their text, for the reply that continues them
+    std::string cut_text_;            // their text, for the reply that continues them
     std::size_t refused_in_step_ = 0; // calls guard() refused in this step
-    int refused_steps_ = 0;           // steps in a row whose every call was refused
     std::int64_t cut_at_ = 0;         // the last reply was cut at this output limit; 0 = it was not
     std::vector<std::string> user_lines_; // what the user typed while it ran, newest last
     std::vector<Mail> unsent_; // the user's lines taken since the last request, on the strand
-    std::atomic<bool> cancelled_{false};
     std::vector<std::function<void()>> cancel_listeners_;
     // Long-lived per-agent pool; each model turn bump-allocates from a monotonic arena over it.
     std::pmr::unsynchronized_pool_resource pool_;
+    // The ints and bools last, together: spread among the members above, they padded the class.
+    int malformed_streak_ = 0;
+    int same_results_ = 0;     // calls in a row whose result was already seen
+    int turns_ = 0;            // model requests over the agent's life: --max-turns spans a drive
+    int truncated_streak_ = 0; // text replies cut at max_tokens in a row
+    int refused_steps_ = 0;    // steps in a row whose every call was refused
+    bool started_ = false;     // run() was called: restore() is refused from here on
+    bool heard_ = false;
+    bool switch_model_ = false;     // the streak crossed kMalformedSwitch in this reply
+    bool opens_batches_ = false;    // this step's agent has the batch tool
+    bool overflow_tried_ = false;   // compacted once for a request the window refused
+    bool thinking_retried_ = false; // sent once more without the thinking a 400 refused
+    bool elide_hard_ = false;       // the last compaction left it above kAfterCompactPercent
+    bool context_noted_ = false;    // told of kContextNotePercent since the context last fell below
+    bool asked_empty_ = false;      // an empty final reply was asked again once
+    std::atomic<bool> cancelled_{false};
 };
 
 // Canonical form of a call for the loop detector: tool name + args with keys sorted, so

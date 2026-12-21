@@ -33,11 +33,19 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
     Sink sink;
     lol::net::SseParser parser;
     parser.feed(bytes);
-    for (auto ev = parser.next(); ev && *ev; ev = parser.next()) {
-        decoder->on_event((*ev)->event, (*ev)->data, sink);
+    for (auto ev = parser.next(); ev; ev = parser.next()) {
+        const auto& event = *ev;
+        if (!event) {
+            break;
+        }
+        decoder->on_event(event->event, event->data, sink);
     }
-    for (auto ev = parser.finish(); ev && *ev; ev = parser.finish()) {
-        decoder->on_event((*ev)->event, (*ev)->data, sink);
+    for (auto ev = parser.finish(); ev; ev = parser.finish()) {
+        const auto& event = *ev;
+        if (!event) {
+            break;
+        }
+        decoder->on_event(event->event, event->data, sink);
     }
     decoder->finish(sink);
     return 0;

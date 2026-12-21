@@ -15,12 +15,13 @@ namespace {
 
 std::string message_of(const std::optional<strict::Refusal>& r) {
     REQUIRE(r.has_value());
-    CHECK(r->status == 400);
-    const auto body = boost::json::parse(r->body).as_object();
+    const auto refusal = r.value_or(strict::Refusal{});
+    CHECK(refusal.status == 400);
+    const auto body = boost::json::parse(refusal.body).as_object();
     if (const auto* e = body.if_contains("error"); e != nullptr && e->is_object()) {
         return std::string{e->as_object().at("message").as_string()};
     }
-    FAIL("no error object in " << r->body);
+    FAIL("no error object in " << refusal.body);
     return {};
 }
 
@@ -45,7 +46,7 @@ TEST_CASE("strict: invalid UTF-8 is refused in every dialect", "[fakes]") {
               .starts_with("The request body is not valid JSON"));
     const auto chat = strict::check(Wire::openai_chat, bad);
     CHECK(message_of(chat).starts_with("We could not parse the JSON body"));
-    CHECK(chat->body.contains(R"("type":"invalid_request_error")"));
+    CHECK(chat.value_or(strict::Refusal{}).body.contains(R"("type":"invalid_request_error")"));
     // Overlong and surrogate forms are not UTF-8 either.
     CHECK(strict::check(Wire::openai_chat, "{\"a\":\"\xc0\xaf\"}"));
     CHECK(strict::check(Wire::openai_chat, "{\"a\":\"\xed\xa0\x80\"}"));

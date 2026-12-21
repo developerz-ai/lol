@@ -20,6 +20,6 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
         return std::nullopt;
     };
     (void)lol::tools::mcp::parse(text, "/repo/.mcp.json", env);
-    (void)lol::tools::mcp::expand(text, env);
+    [[maybe_unused]] const auto expanded = lol::tools::mcp::expand(text, env);
     return 0;
 }

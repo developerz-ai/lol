@@ -236,10 +236,11 @@ TEST_CASE("e2e: every replay in fixtures/replays reaches its recorded end", "[e2
                 INFO("call " << std::string_view{id});
                 const auto sent = sent_tool_result(requests, id);
                 REQUIRE(sent.has_value());
-                INFO(sent->text);
-                CHECK(sent->is_error == !want.as_object().at("ok").as_bool());
+                const auto got = sent.value_or(SentToolResult{});
+                INFO(got.text);
+                CHECK(got.is_error == !want.as_object().at("ok").as_bool());
                 if (const auto* contains = want.as_object().if_contains("contains")) {
-                    CHECK(sent->text.contains(bytes(*contains)));
+                    CHECK(got.text.contains(bytes(*contains)));
                 }
             }
         }

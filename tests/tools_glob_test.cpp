@@ -198,7 +198,10 @@ TEST_CASE("glob: a checkout git refuses as another user's is walked, and said", 
     (void)put(h.dir, ".gitignore", "gen/\n");
     (void)put(h.dir, "gen/x.ts", "x");
     (void)put(h.dir, "src/a.ts", "x");
-    const lol::test::ScopedEnv other({{"GIT_TEST_ASSUME_DIFFERENT_OWNER", "1"}});
+    // GIT_CONFIG_*: a machine-wide `safe.directory = *` (CI runners) would let git trust it anyway.
+    const lol::test::ScopedEnv other({{"GIT_TEST_ASSUME_DIFFERENT_OWNER", "1"},
+                                      {"GIT_CONFIG_NOSYSTEM", "1"},
+                                      {"GIT_CONFIG_GLOBAL", "/dev/null"}});
     const auto r = h.call(glob_tool(), {{"pattern", "**/*.ts"}});
     REQUIRE_FALSE(r.is_error);
     CHECK(r.content == "src/a.ts");
@@ -208,13 +211,19 @@ TEST_CASE("glob: a checkout git refuses as another user's is walked, and said", 
 }
 
 TEST_CASE("glob: a linked worktree honours the repository's info/exclude", "[tools][glob]") {
-    // FT32: in a linked worktree `.git` is a file, so info/exclude was never read. The layout
-    // `git worktree add` leaves, written by hand: `.git` names the worktree's own git dir, whose
-    // `commondir` leads to the main repository's.
+    // FT32: in a linked worktree `.git` is a file, so info/exclude was never read. A real linked
+    // worktree: its `.git` names its own git dir, whose `commondir` leads to the main repository's.
     ToolHarness h;
+    // Three calls: a commit runs alone (the commit guard).
+    for (const char* step :
+         {"git init -q main",
+          "git -C main -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m init",
+          "git -C main worktree add -q ../wt"}) {
+        const auto made = h.call(bash_tool(), {{"command", step}});
+        INFO(step << ": " << made.content);
+        REQUIRE_FALSE(made.is_error);
+    }
     (void)put(h.dir, "main/.git/info/exclude", "secret.txt\n");
-    (void)put(h.dir, "main/.git/worktrees/wt/commondir", "../..\n");
-    (void)put(h.dir, "wt/.git", "gitdir: " + (h.dir / "main/.git/worktrees/wt").string() + "\n");
     (void)put(h.dir, "wt/secret.txt", "x");
     (void)put(h.dir, "wt/a.txt", "x");
     CHECK(h.call(glob_tool(), {{"pattern", "*.txt"}, {"path", (h.dir / "wt").string()}}).content ==

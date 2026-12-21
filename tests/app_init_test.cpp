@@ -331,14 +331,15 @@ TEST_CASE("app: init replace with two Enters keeps the key; '-' makes it keyless
     TempDir dir;
     const auto file = dir.path() / "config.toml";
     const auto start = [&](std::string key, std::string url) {
-        REQUIRE(lol::config::save(file,
-                                  lol::config::Config{.providers = {{.name = "b",
-                                                                     .profile = {},
-                                                                     .url = std::move(url),
-                                                                     .key = std::move(key)}},
-                                                      .search = std::nullopt,
-                                                      .fallbacks = {}})
-                    .has_value());
+        const auto saved =
+            lol::config::save(file,
+                              lol::config::Config{.providers = {{.name = "b",
+                                                                 .profile = {},
+                                                                 .url = std::move(url),
+                                                                 .key = std::move(key)}},
+                                                  .search = std::nullopt,
+                                                  .fallbacks = {}});
+        REQUIRE(saved.has_value());
     };
     const auto ok = [](std::string_view) -> std::expected<void, std::string> { return {}; };
 

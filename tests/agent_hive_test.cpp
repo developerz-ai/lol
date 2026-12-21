@@ -755,7 +755,8 @@ TEST_CASE("hive: RSS stays flat over 200 finished members; an evicted one comes 
             auto reply = co_await task(hive, again, "f");
             o.follow_up = std::move(reply.result.content);
             const boost::json::object old{{"id", "explore:t3"}, {"prompt", "and again"}};
-            o.forgotten = (co_await task(hive, old, "g")).result.content;
+            auto gone = co_await task(hive, old, "g"); // GCC 14: a co_await in parentheses
+            o.forgotten = std::move(gone.result.content);
             co_await hive->shutdown();
             co_return o;
         }(ex, rig, model, quiet);

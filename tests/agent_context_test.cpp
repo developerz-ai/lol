@@ -2,6 +2,7 @@
 #include "lol/simd/utf8.hpp"
 
 #include "support/agent_fakes.hpp"
+#include "support/process_state.hpp"
 #include <unistd.h>
 
 #include <catch2/catch_test_macros.hpp>
@@ -297,9 +298,17 @@ TEST_CASE("system prompt: a Latin-1 byte in CLAUDE.md, a skill or the branch is 
 
 TEST_CASE("environment: the date is the user's, not UTC's", "[agent][context]") {
     // UTC+14 (POSIX TZ: the sign is reversed): from 10:00 UTC on, it is already tomorrow there.
-    const char* old = std::getenv("TZ");
-    const std::string kept = old != nullptr ? old : "";
-    ::setenv("TZ", "LOL-14", 1);
+    struct Retzset {
+        Retzset() = default;
+        Retzset(const Retzset&) = delete;
+        Retzset& operator=(const Retzset&) = delete;
+        Retzset(Retzset&&) = delete;
+        Retzset& operator=(Retzset&&) = delete;
+
+        ~Retzset() { ::tzset(); }
+    } const retzset; // declared before the guard: re-reads TZ after the guard puts it back
+
+    const lol::test::ScopedEnv tz{{"TZ", "LOL-14"}};
     ::tzset();
     TempDir d;
     FakeShell none;
@@ -310,17 +319,11 @@ TEST_CASE("environment: the date is the user's, not UTC's", "[agent][context]") 
         },
         none,
         d.path());
-    const auto there = std::time(nullptr) + 14 * 3600;
+    const auto there = std::time(nullptr) + (static_cast<std::time_t>(14) * 3600);
     std::tm tm{};
     ::gmtime_r(&there, &tm);
     std::array<char, 16> want{};
     (void)std::strftime(want.data(), want.size(), "%Y-%m-%d", &tm);
-    if (old != nullptr) {
-        ::setenv("TZ", kept.c_str(), 1);
-    } else {
-        ::unsetenv("TZ");
-    }
-    ::tzset();
     CHECK(env.date == std::string(want.data()));
 }
 

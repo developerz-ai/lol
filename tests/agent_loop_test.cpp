@@ -1741,10 +1741,12 @@ TEST_CASE("toolset: a local tool's args are repaired like every tool's: `subagen
         "required":["prompt"]})")
                           .as_object();
     std::string role_seen;
-    task.run = [&role_seen](const lol::provider::ToolCall& c,
-                            const CallContext&) -> asio::awaitable<CallOutcome> {
+    // Not a coroutine itself: a coroutine lambda's captures dangle once the closure is gone.
+    task.run = [&role_seen](const lol::provider::ToolCall& c, const CallContext&) {
         role_seen = string_arg(c, "role");
-        co_return CallOutcome{ok(c, "started")};
+        return [](CallOutcome out) -> asio::awaitable<CallOutcome> {
+            co_return out;
+        }(CallOutcome{ok(c, "started")});
     };
     ToolSet set(base, {task});
     auto out = run_co(
@@ -1890,7 +1892,8 @@ TEST_CASE("loop: a 400 naming a picture drops the newest pictures only, in the p
     auto end = run_async([&](auto ex) {
         return [](auto ex2, Rig& r, std::vector<Message> h) -> asio::awaitable<TurnEnd> {
             Agent agent(ex2, r.spec(), r.services());
-            REQUIRE(agent.restore(std::move(h)));
+            const auto restored = agent.restore(std::move(h));
+            REQUIRE(restored);
             co_return co_await agent.run("compare them");
         }(ex, rig, seed);
     });

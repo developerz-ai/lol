@@ -156,7 +156,9 @@ TEST_CASE("procs: a row whose group might be someone else's is settled, never re
         std::this_thread::yield();
     }
     const pid_t pgid = leader.pid();
-    const auto start = start_time(pgid).value();
+    const auto started = start_time(pgid);
+    REQUIRE(started.has_value());
+    const auto start = started.value_or(0);
     const ProcessId owner_gone{.pid = 0x3ffffffe, .start = 1};
     const auto booted = clock.at() - std::chrono::hours{1};
 

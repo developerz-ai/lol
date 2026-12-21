@@ -11,6 +11,6 @@
 extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size) {
     // NOLINTNEXTLINE(*-reinterpret-cast): libFuzzer hands bytes
     const std::string_view text(reinterpret_cast<const char*>(data), size);
-    (void)lol::config::parse(text, "fuzz.toml");
+    [[maybe_unused]] const auto parsed = lol::config::parse(text, "fuzz.toml");
     return 0;
 }

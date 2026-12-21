@@ -17,5 +17,5 @@ int main(int argc, char** /*argv*/) {
     if (argc > 1) {
         empty = argc; // engaged only with an argument: unknown to the optimizer
     }
-    return *empty;
+    return *empty; // NOLINT(bugprone-unchecked-optional-access): the unchecked read is the test
 }

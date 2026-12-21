@@ -193,7 +193,7 @@ TEST_CASE("model list: Anthropic's capabilities say the thinking form", "[provid
     CHECK((*list)[1].thinking_form == ThinkingForm::budget);
     CHECK_FALSE((*list)[2].thinking_form);
     // Kept through the catalog's cache.
-    CHECK(model_from_json(to_json((*list)[0]))->thinking_form == ThinkingForm::adaptive);
+    CHECK(must(model_from_json(to_json((*list)[0]))).thinking_form == ThinkingForm::adaptive);
 }
 
 TEST_CASE("cache ttl: a host that refuses it gets five-minute marks from then on",

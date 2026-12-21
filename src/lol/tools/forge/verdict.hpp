@@ -58,30 +58,25 @@ struct Check {
 void drop_superseded(std::vector<Check>& checks);
 
 struct PrFacts {
+    // Ordered by alignment, the ints and bools last, so the struct carries no padding to speak of.
     std::int64_t number = 0;
     std::string url;
     std::string state; // OPEN, MERGED, CLOSED
     std::string head_sha;
-    std::string base_ref;     // the branch it merges into
-    std::string head_ref;     // the branch it merges from
-    bool cross_repo = false;  // the head branch lives in another repository (a fork)
-    bool merge_queue = false; // the base has a merge queue: it builds on the base's tip itself
-    std::string mergeable;    // MERGEABLE, CONFLICTING, UNKNOWN
-    std::string merge_state;  // mergeStateStatus: CLEAN, BEHIND, BLOCKED, DIRTY, DRAFT, …
+    std::string base_ref;    // the branch it merges into
+    std::string head_ref;    // the branch it merges from
+    std::string mergeable;   // MERGEABLE, CONFLICTING, UNKNOWN
+    std::string merge_state; // mergeStateStatus: CLEAN, BEHIND, BLOCKED, DIRTY, DRAFT, …
     std::string review_decision;
-    bool draft = false;
     std::optional<TimePoint> opened;
     std::optional<TimePoint> head_committed;
     std::optional<TimePoint>
-        head_seen;                  // when lol first saw this head; the stall clocks run from it
-    bool checks_incomplete = false; // more contexts than the first page held (fetch_status pages)
-    std::string checks_cursor;      // where the next page of contexts starts
+        head_seen;             // when lol first saw this head; the stall clocks run from it
+    std::string checks_cursor; // where the next page of contexts starts
     std::vector<Check> checks;
-    int unresolved_threads = 0;
     std::vector<std::string> bots_here; // every bot that reviewed or commented on the PR
     std::vector<std::pair<std::string, std::string>> refusals; // bot → how it said it will not
-    int review_rounds = 0;            // heads of this PR that bots reviewed
-    std::set<std::string> outside;    // who said something outside threads
+    std::set<std::string> outside;                             // who said something outside threads
     std::vector<std::string> changed; // the paths it changes; empty when not all were read
     std::string
         files_cursor; // non-empty: `changed` holds a first page; fetch_status pages the rest
@@ -89,6 +84,12 @@ struct PrFacts {
     // the rest is green and GitHub still blocks the merge: a required check that never registered
     // on this head is absent from `checks`, and must not read as passed. nullopt: not read.
     std::optional<std::vector<std::string>> required_checks;
+    int unresolved_threads = 0;
+    int review_rounds = 0;    // heads of this PR that bots reviewed
+    bool cross_repo = false;  // the head branch lives in another repository (a fork)
+    bool merge_queue = false; // the base has a merge queue: it builds on the base's tip itself
+    bool draft = false;
+    bool checks_incomplete = false; // more contexts than the first page held (fetch_status pages)
     // Read only for a head with no check at all: the repository has no workflow, no check app
     // reported a suite on the head, the PR adds no workflow and the base requires no check.
     bool no_ci = false;

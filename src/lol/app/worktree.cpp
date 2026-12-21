@@ -485,8 +485,11 @@ namespace {
 // when git cannot say, or the repo has no such checkout (bare, or GIT_DIR elsewhere).
 fs::path main_checkout(const fs::path& dir, const RunCommand& run) {
     auto common = rev_parse_path(run, dir, "--git-common-dir");
-    if (common && *common && (*common)->filename() == ".git") {
-        return (*common)->parent_path();
+    if (!common) {
+        return dir;
+    }
+    if (const auto& path = *common; path && path->filename() == ".git") {
+        return path->parent_path();
     }
     return dir;
 }
@@ -1328,8 +1331,8 @@ std::expected<void, std::string> discard_unused(const fs::path& tree, const RunC
     if (!lost) {
         return std::unexpected(lost.error().message);
     }
-    if (*lost) {
-        return std::unexpected(std::move(**lost));
+    if (auto& reason = *lost; reason) {
+        return std::unexpected(std::move(*reason));
     }
     // No --force: should anything have appeared since the check, git refuses and it stays.
     if (auto removed = git_ok(run, root, {"worktree", "remove", tree.string()}); !removed) {
