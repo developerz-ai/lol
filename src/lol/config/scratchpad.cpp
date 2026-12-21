@@ -125,8 +125,7 @@ constexpr std::size_t kNameAt = 19;
 constexpr std::size_t kStatxSize = 256;
 constexpr std::size_t kMaskAt = 0;
 constexpr std::size_t kMntIdAt = 144;
-constexpr unsigned kNoAutomount = 0x800; // AT_NO_AUTOMOUNT
-constexpr unsigned kEmptyPath = 0x1000;  // AT_EMPTY_PATH
+constexpr unsigned kEmptyPath = 0x1000; // AT_EMPTY_PATH
 
 template <typename T>
 T field(const char* at) {
@@ -168,10 +167,15 @@ std::size_t empty_dir(int top, const MountId& mount, std::span<DirLevel> walk) n
                     continue;
                 }
                 const bool subdir = errno == EISDIR;
-                const int sub = !subdir || subdirs++ < skip || depth == walk.size() ||
-                                        !same_mount(mount_id(dir, name), mount)
-                                    ? -1
-                                    : ::openat(dir, name, kDirFlags);
+                int sub = !subdir || subdirs++ < skip || depth == walk.size()
+                              ? -1
+                              : ::openat(dir, name, kDirFlags);
+                // The proof is of what was opened: a mount put there after any check by name
+                // is what the fd is on.
+                if (sub >= 0 && !same_mount(mount_id(sub), mount)) {
+                    (void)::close(sub);
+                    sub = -1;
+                }
                 if (sub < 0) {
                     ++left;
                     continue;
@@ -220,10 +224,9 @@ Fd open_scratchpads(const fs::path& root) {
     return pads ? std::move(*pads) : Fd{};
 }
 
-MountId mount_id(int at, const char* name) noexcept {
+MountId mount_id(int fd) noexcept {
     alignas(8) std::array<char, kStatxSize> buf{};
-    const unsigned flags = AT_SYMLINK_NOFOLLOW | kNoAutomount | (*name == '\0' ? kEmptyPath : 0U);
-    if (::syscall(SYS_statx, at, name, flags, kStatxMntId, buf.data()) != 0) {
+    if (::syscall(SYS_statx, fd, "", kEmptyPath, kStatxMntId, buf.data()) != 0) {
         return {};
     }
     return {.mask = field<std::uint32_t>(&buf[kMaskAt]),
@@ -232,9 +235,9 @@ MountId mount_id(int at, const char* name) noexcept {
 
 std::size_t remove_dir(int at, const char* name, int dir, std::span<DirLevel> walk) noexcept {
     struct stat st{};
-    const MountId mount = mount_id(dir, "");
+    const MountId mount = mount_id(dir);
     if (::fstat(dir, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != ::geteuid() ||
-        !same_mount(mount, mount_id(at, ""))) {
+        !same_mount(mount, mount_id(at))) {
         return 1;
     }
     const std::size_t left = empty_dir(dir, mount, walk);

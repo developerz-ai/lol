@@ -5,6 +5,7 @@
 #include "lol/store/session_lock.hpp"
 #include "lol/store/sessions.hpp"
 
+#include "support/mount_ids.hpp"
 #include "support/store_fakes.hpp"
 #include <sqlite3.h>
 #include <unistd.h>
@@ -217,6 +218,9 @@ TEST_CASE("maintenance: a scratchpad under a symlinked lol-<uid> is never swept"
 
 TEST_CASE("maintenance: an orphaned scratchpad goes after a day, a live session's stays",
           "[store]") {
+    if (!lol::test::kernel_gives_mount_ids()) {
+        SKIP("no mount id from statx before Linux 5.8: pads stay whole (config_scratchpad_test)");
+    }
     Fixture f;
     make_root(f);
     const fs::path root = f.paths.scratchpads;
@@ -250,6 +254,9 @@ TEST_CASE("maintenance: an orphaned scratchpad goes after a day, a live session'
 
 TEST_CASE("maintenance: a resume while the sweep runs gets its own pad, which survives it",
           "[store]") {
+    if (!lol::test::kernel_gives_mount_ids()) {
+        SKIP("no mount id from statx before Linux 5.8: pads stay whole (config_scratchpad_test)");
+    }
     Fixture f;
     make_root(f);
     write_file(pad_of(f, 12) / "old.py", "print(1)");
@@ -277,6 +284,9 @@ TEST_CASE("maintenance: a resume while the sweep runs gets its own pad, which su
 
 TEST_CASE("maintenance: a deep orphaned scratchpad goes whole; what it cannot take is named",
           "[store]") {
+    if (!lol::test::kernel_gives_mount_ids()) {
+        SKIP("no mount id from statx before Linux 5.8: pads stay whole (config_scratchpad_test)");
+    }
     Fixture f;
     make_root(f);
     const auto nest = [](fs::path at, int levels) {

@@ -54,12 +54,13 @@ struct MountId {
 
 inline constexpr std::uint32_t kStatxMntId = 0x1000; // STATX_MNT_ID
 
-// `name` in `at` (empty: `at` itself), not following a symlink; nothing known when statx fails.
-// The raw syscall: async-signal-safe, and there on musl.
-[[nodiscard]] MountId mount_id(int at, const char* name) noexcept;
+// The mount of what `fd` is open on, never of a name that could change under a check: nothing
+// known when statx fails. The raw syscall: async-signal-safe, and there on musl.
+[[nodiscard]] MountId mount_id(int fd) noexcept;
 
-// The proof remove_dir asks before it empties a directory: statx gave its mount id, and it is the
-// mount of the one above. No proof (an older kernel, a failed call) is never the same mount.
+// The proof remove_dir asks of a directory it opened, before it empties it: statx gave its mount
+// id, and it is the mount of the one above. No proof (an older kernel, a failed call) is never the
+// same mount.
 [[nodiscard]] constexpr bool same_mount(const MountId& below, const MountId& above) noexcept {
     return (below.mask & kStatxMntId) != 0 && (above.mask & kStatxMntId) != 0 &&
            below.id == above.id;

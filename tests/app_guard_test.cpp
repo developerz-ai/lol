@@ -1,6 +1,7 @@
 #include "lol/app/guard.hpp"
 #include "lol/config/fd.hpp"
 
+#include "support/mount_ids.hpp"
 #include "support/process_state.hpp"
 #include "support/temp_dir.hpp"
 #include <fcntl.h>
@@ -111,6 +112,9 @@ TEST_CASE("guard: a scratchpad path it could not take whole is refused", "[app]"
 }
 
 TEST_CASE("guard: at the EOF it deletes the scratchpad, never through a symlink", "[app]") {
+    if (!lol::test::kernel_gives_mount_ids()) {
+        SKIP("no mount id from statx before Linux 5.8: pads stay whole (config_scratchpad_test)");
+    }
     namespace fs = std::filesystem;
     const lol::test::TempDir dir;
     const auto pad = dir / "pad";
@@ -150,6 +154,9 @@ TEST_CASE("guard: at the EOF it deletes the scratchpad, never through a symlink"
 
 TEST_CASE("guard: a scratchpad moved and replaced: it empties the one it opened, not the new",
           "[app]") {
+    if (!lol::test::kernel_gives_mount_ids()) {
+        SKIP("no mount id from statx before Linux 5.8: pads stay whole (config_scratchpad_test)");
+    }
     namespace fs = std::filesystem;
     const lol::test::TempDir dir;
     const auto pad = dir / "pad";

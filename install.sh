@@ -97,55 +97,42 @@ case $openssl_version in
 esac
 
 # Another user who can rename entries in a dir on the way (it is theirs, or group/others-writable
-# without the sticky bit) could swap the verified bytes before they run or land. Group-writable
-# is fine only for the user's primary group when nobody else is in it (umask 002 distros), as
-# far as getent can tell; without getent it is refused.
-uid=$(id -u) gid=$(id -g) user=$(id -un)
-exclusive_group=no
-# Both lookups must answer, and the user database must hold the user: no answer proves nothing.
-if command -v getent >/dev/null 2>&1 && group=$(getent group "$gid") && [ -n "$group" ] &&
-    users=$(getent passwd) && [ -n "$users" ]; then
-    case ${group##*:} in
-    "" | "$user")
-        seen=no others=no
-        while IFS=: read -r name _ _ primary _; do
-            if [ "$name" = "$user" ]; then
-                seen=yes
-            elif [ "$primary" = "$gid" ]; then
-                others=yes
-            fi
-        done <<EOF
-$users
-EOF
-        [ "$seen" = yes ] && [ "$others" = no ] && exclusive_group=yes
-        ;;
-    esac
-fi
+# without the sticky bit) could swap the verified bytes before they run or land. A group's members
+# cannot be known for sure (NSS may list only some accounts), so group-writable is refused too.
+uid=$(id -u)
 # Prints the dir's real path (symlinks resolved) when every dir from it up to / is trusted: the
-# caller uses only that path from then on, never the one it was given.
+# caller uses only that path from then on, never the one it was given. Else prints the dir that
+# is not, and fails.
 trusted_dir() {
-    dir=$(cd -P "$1" 2>/dev/null && pwd -P) || return 1
+    dir=$(cd -P "$1" 2>/dev/null && pwd -P) || {
+        printf '%s\n' "$1"
+        return 1
+    }
     real=$dir
     while :; do
-        # shellcheck disable=SC2046 # split on purpose: mode, links, uid, gid, ...
+        # shellcheck disable=SC2046 # split on purpose: mode, links, uid, ...
         set -- $(ls -ldn "$dir")
-        case $3 in 0 | "$uid") ;; *) return 1 ;; esac
+        case $3 in 0 | "$uid") ;; *) break ;; esac
         case $1 in
         ?????????[tT]*) ;;
-        ????????w*) return 1 ;;
-        ?????w*) [ "$4" = "$gid" ] && [ "$exclusive_group" = yes ] || return 1 ;;
+        ?????w* | ????????w*) break ;;
         esac
-        [ "$dir" = / ] && break
+        if [ "$dir" = / ]; then
+            printf '%s\n' "$real"
+            return 0
+        fi
         dir=${dir%/*}
         dir=${dir:-/}
     done
-    printf '%s\n' "$real"
+    printf '%s\n' "$dir"
+    return 1
 }
 staging=$(trusted_dir "${TMPDIR:-/tmp}") ||
-    die "another user can replace files in ${TMPDIR:-/tmp} (or a dir above it); use one only you can write: TMPDIR=\$HOME/.cache"
-mkdir -p "$install_dir" || die "cannot create $install_dir"
+    die "another user can replace files in $staging: chmod go-w $staging if it is yours, or use a dir only you can write: TMPDIR=\$HOME/.cache"
+# Made by us, made ours alone: a umask of 002 would leave it group-writable, and refused.
+[ -d "$install_dir" ] || (umask 022 && mkdir -p "$install_dir") || die "cannot create $install_dir"
 target=$(trusted_dir "$install_dir") ||
-    die "another user can replace files in $install_dir (or a dir above it); use one only you can write: LOL_INSTALL_DIR=\$HOME/.local/bin"
+    die "another user can replace files in $target: chmod go-w $target if it is yours, or use a dir only you can write: LOL_INSTALL_DIR=\$HOME/.local/bin"
 
 tmp=$(mktemp -d "$staging/lol-install.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT

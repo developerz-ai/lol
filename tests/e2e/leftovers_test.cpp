@@ -2,6 +2,7 @@
 // two subagents and an MCP stdio server ends — by Esc + /exit, or by kill -9 of lol — and
 // within 3 s no process of the run is alive, nothing is a zombie, and no lock or heavy slot is
 // held. After a crash, the next lol start must also leave nothing stale.
+#include "lol/config/fd.hpp"
 #include "lol/config/project.hpp"
 #include "lol/config/scratchpad.hpp"
 
@@ -10,6 +11,7 @@
 #include "support/lol.hpp"
 #include "support/procs.hpp"
 #include "support/scripted_model.hpp"
+#include <fcntl.h>
 #include <unistd.h>
 
 #include <catch2/catch_test_macros.hpp>
@@ -26,6 +28,7 @@
 #include <string_view>
 #include <system_error>
 #include <thread>
+#include <vector>
 
 #ifndef LOL_E2E_FAKE_MCP
 #error "LOL_E2E_FAKE_MCP must name the fake MCP server binary (set by CMake)"
@@ -162,7 +165,42 @@ void write_mcp_json(const FixtureRepo& repo) {
                        LOL_E2E_FAKE_MCP);
 }
 
-void check_nothing_left(const Child& lol, const LolWorld& world, const FixtureRepo& repo) {
+// This world's scratchpads, in the real /tmp (never $TMPDIR), named by its home's hash: another
+// lol's on this box are not ours.
+std::vector<std::filesystem::path> pads_of(const LolWorld& world) {
+    const auto home = lol::config::path_hash(world.home() / ".lol") + "-";
+    std::vector<std::filesystem::path> pads;
+    std::error_code ec;
+    for (std::filesystem::directory_iterator it(lol::config::scratchpads_root(), ec), end;
+         !ec && it != end;
+         it.increment(ec)) {
+        if (it->path().filename().string().starts_with(home)) {
+            pads.push_back(it->path());
+        }
+    }
+    return pads;
+}
+
+// The live lol's scratchpad, with a marker written in it: what its exit must take.
+std::filesystem::path marked_pad(const LolWorld& world) {
+    const auto pads = pads_of(world);
+    REQUIRE(pads.size() == 1);
+    std::ofstream(pads.front() / "marker.txt") << "made by the run";
+    REQUIRE(std::filesystem::exists(pads.front() / "marker.txt"));
+    return pads.front();
+}
+
+// Without a mount id from statx (Linux < 5.8) lol cannot prove a pad is on its root's mount and
+// keeps it whole by design (07-storage § The scratchpad): then it must still be there.
+bool kernel_gives_mount_ids() {
+    const lol::config::Fd root{::open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC)};
+    return (lol::config::mount_id(root.get()).mask & lol::config::kStatxMntId) != 0;
+}
+
+void check_nothing_left(const Child& lol,
+                        const LolWorld& world,
+                        const FixtureRepo& repo,
+                        const std::filesystem::path& pad) {
     const auto left = alive_in(lol.pid());
     INFO("alive after 3 s:\n" << describe(left));
     CHECK(left.empty());
@@ -171,15 +209,18 @@ void check_nothing_left(const Child& lol, const LolWorld& world, const FixtureRe
     CHECK(zombies.empty());
     CHECK(lock_files(repo.root() / "tmp" / "lol").empty());
     CHECK(lock_files(world.home() / ".lol" / "locks").empty());
-    // Every scratchpad of this world's home went, by lol or by its guard after a kill -9. They
-    // live in the real /tmp (never $TMPDIR), named by the home's hash: others' are not ours.
-    const auto home = lol::config::path_hash(world.home() / ".lol") + "-";
-    std::error_code ec;
-    for (std::filesystem::directory_iterator it(lol::config::scratchpads_root(), ec), end;
-         !ec && it != end;
-         it.increment(ec)) {
-        CHECK_FALSE(it->path().filename().string().starts_with(home));
+    // The run's own pad went, marker and all, by lol or by its guard after a kill -9; and so did
+    // every other of this home's (the next start's).
+    if (!kernel_gives_mount_ids()) {
+        CHECK(std::filesystem::exists(pad / "marker.txt"));
+        for (const auto& kept : pads_of(world)) {
+            std::error_code ignored;
+            std::filesystem::remove_all(kept, ignored); // ours to clean up, then
+        }
+        return;
     }
+    CHECK_FALSE(std::filesystem::exists(pad));
+    CHECK(pads_of(world).empty());
 }
 
 } // namespace
@@ -218,6 +259,7 @@ TEST_CASE("e2e: Esc then /exit leaves no process, zombie or lock behind", "[e2e]
     INFO("requests: " << (*provider)->requests().size());
     INFO("session:\n" << describe(run_members(lol->pid())));
     REQUIRE(busy);
+    const auto pad = marked_pad(world);
     // The MCP call is an earlier turn than main's ./long.sh, so the server is up once the
     // markers are. Keep the process assertion, without making readiness a comm-count race.
     CHECK(count_comm(alive_in(lol->pid()), "lol_e2e_fake_mc") >= 1);
@@ -251,7 +293,7 @@ TEST_CASE("e2e: Esc then /exit leaves no process, zombie or lock behind", "[e2e]
 
     std::this_thread::sleep_until(deadline);
     reaper.reap_orphans(lol->pid());
-    check_nothing_left(*lol, world, *repo);
+    check_nothing_left(*lol, world, *repo, pad);
 }
 
 TEST_CASE("e2e: kill -9 of lol leaves no process behind, and the next start is clean",
@@ -279,6 +321,7 @@ TEST_CASE("e2e: kill -9 of lol leaves no process behind, and the next start is c
     REQUIRE(busy);
     CHECK(count_comm(alive_in(lol->pid()), "lol_e2e_fake_mc") >= 1);
 
+    const auto pad = marked_pad(world);
     lol->signal(SIGKILL);
     // "Within 3 s" counts from the kill, not from when wait() finished draining lol's pipes.
     const auto deadline = std::chrono::steady_clock::now() + 3s;
@@ -326,5 +369,5 @@ TEST_CASE("e2e: kill -9 of lol leaves no process behind, and the next start is c
         return alive.empty();
     });
     reaper.reap_orphans(lol->pid());
-    check_nothing_left(*lol, again, *repo);
+    check_nothing_left(*lol, again, *repo, pad);
 }

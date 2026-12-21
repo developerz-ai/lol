@@ -1,6 +1,7 @@
 #include "lol/config/project.hpp"
 #include "lol/config/scratchpad.hpp"
 
+#include "support/mount_ids.hpp"
 #include "support/process_state.hpp"
 #include "support/temp_dir.hpp"
 #include <fcntl.h>
@@ -138,7 +139,9 @@ TEST_CASE("scratchpad: deleted when its owner goes; a symlink inside is not foll
         const Scratchpad moved(std::move(*pad)); // the moved-from one deletes nothing
         CHECK(fs::exists(path));
     }
-    CHECK_FALSE(fs::exists(path));
+    // No mount id from this kernel: nothing proves the pad is on its root's mount, so it stays.
+    CHECK(fs::exists(path / "sub" / "x.py") == !lol::test::kernel_gives_mount_ids());
+    CHECK(fs::exists(path) == !lol::test::kernel_gives_mount_ids());
     CHECK(fs::exists(dir / "outside" / "keep.txt"));
     CHECK(fs::is_directory(dir / user_dir() / "scratchpad")); // only the session's own dir goes
 }
@@ -157,7 +160,7 @@ TEST_CASE("scratchpad: one moved away and replaced: its owner empties it, never 
         std::ofstream(path / "theirs.txt") << "keep";
     }
     CHECK(fs::exists(path / "theirs.txt"));
-    CHECK(fs::is_empty(dir / "moved"));
+    CHECK(fs::is_empty(dir / "moved") == lol::test::kernel_gives_mount_ids());
 }
 
 TEST_CASE("scratchpad: a tmp, or a directory above it, others can change means none", "[config]") {
@@ -187,6 +190,13 @@ TEST_CASE("scratchpad: emptied as deep as the walk has room, the rest counted", 
     std::ofstream(deep / "x.txt") << "x";
     std::ofstream(dir / "pad" / "top.txt") << "t";
     const lol::config::Fd top{::open(dir.path().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)};
+    if (!lol::test::kernel_gives_mount_ids()) { // no proof of the mount: the pad stays whole
+        const lol::config::Fd pad{::open((dir / "pad").c_str(), O_RDONLY | O_DIRECTORY)};
+        std::array<lol::config::DirLevel, lol::config::kExitDepth> walk{};
+        CHECK(lol::config::remove_dir(top.get(), "pad", pad.get(), walk) == 1);
+        CHECK(fs::exists(dir / "pad" / "top.txt"));
+        return;
+    }
     {
         const lol::config::Fd pad{::open((dir / "pad").c_str(), O_RDONLY | O_DIRECTORY)};
         std::array<lol::config::DirLevel, lol::config::kExitDepth> walk{};
@@ -216,8 +226,11 @@ TEST_CASE("scratchpad: many siblings, files and dirs mixed, all go in passes fro
     const lol::config::Fd top{::open(dir.path().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)};
     const lol::config::Fd pad{::open((dir / "pad").c_str(), O_RDONLY | O_DIRECTORY)};
     std::array<lol::config::DirLevel, lol::config::kExitDepth> walk{};
-    CHECK(lol::config::remove_dir(top.get(), "pad", pad.get(), walk) == 0);
-    CHECK_FALSE(fs::exists(dir / "pad"));
+    // No mount id from this kernel: no proof, so the pad stays whole; else all of it goes.
+    const bool ids = lol::test::kernel_gives_mount_ids();
+    CHECK(lol::config::remove_dir(top.get(), "pad", pad.get(), walk) == (ids ? 0U : 1U));
+    CHECK(fs::exists(dir / "pad" / "e1") == !ids);
+    CHECK(fs::exists(dir / "pad") == !ids);
 }
 
 TEST_CASE("scratchpad: a directory is entered only on positive proof of the same mount",
@@ -234,15 +247,17 @@ TEST_CASE("scratchpad: a directory is entered only on positive proof of the same
     const lol::test::TempDir dir;
     fs::create_directory(dir / "sub");
     const lol::config::Fd here{::open(dir.path().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)};
-    const auto above = lol::config::mount_id(here.get(), "");
+    const lol::config::Fd sub{::open((dir / "sub").c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)};
+    const auto above = lol::config::mount_id(here.get());
     if ((above.mask & kStatxMntId) == 0) {
         SKIP("statx gives no mount id before Linux 5.8: nothing is entered there");
     }
-    CHECK(same_mount(lol::config::mount_id(here.get(), "sub"), above));
+    CHECK(same_mount(lol::config::mount_id(sub.get()), above));
     const lol::config::Fd root{::open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC)};
-    if (fs::is_directory("/proc/self")) { // another mount, by its id
-        CHECK_FALSE(same_mount(lol::config::mount_id(root.get(), "proc"),
-                               lol::config::mount_id(root.get(), "")));
+    const lol::config::Fd proc{::open("/proc", O_RDONLY | O_DIRECTORY | O_CLOEXEC)};
+    if (proc && fs::is_directory("/proc/self")) { // another mount, by its id
+        CHECK_FALSE(
+            same_mount(lol::config::mount_id(proc.get()), lol::config::mount_id(root.get())));
     }
 }
 

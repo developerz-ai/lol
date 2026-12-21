@@ -12,7 +12,7 @@ Most errors come with a `fix:` line. Try that first.
 | `unknown key "model" in [work] — only url and key are read` | delete that line from `~/.lol/config.toml` |
 | `no model matches "nosuch"` | `lol models` lists the names |
 | `lol.db is damaged` | run the `fix:` line it prints: it moves `lol.db` with its `-wal` and `-shm` into a new `~/.lol/broken-lol.db.*` directory, and lol starts a fresh one. You lose your sessions and the usage history, not your code |
-| `another user can replace files in …` (install.sh) | the installer stages in `$TMPDIR` and installs to `~/.local/bin` only where no other user can swap the files: run it again with `TMPDIR=$HOME/.cache` or `LOL_INSTALL_DIR=$HOME/.local/bin` (a directory only you can write) |
+| `another user can replace files in …` (install.sh) | the installer stages in `$TMPDIR` and installs to `~/.local/bin` only where no other user can swap the files, so a group-writable directory (made under umask 002) is refused too. If the named directory is yours, run the `chmod go-w` it prints; else run it again with `TMPDIR=$HOME/.cache` or `LOL_INSTALL_DIR=$HOME/.local/bin` |
 | `the downloaded binary does not run on this machine` (install.sh) | the installer runs it from `$TMPDIR`, the system temp dir by default; where that is mounted noexec, run it again with `TMPDIR` set to a directory of yours |
 | `session 1 is live in pid 768` | it is open in another window. Use that one, or start a new session with `lol` |
 | `the REPL needs a terminal` | use `lol -p "…"` in scripts |

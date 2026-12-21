@@ -12,7 +12,6 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
-#include <algorithm>
 #include <cerrno>
 #include <format>
 #include <stdexcept>
@@ -144,8 +143,8 @@ struct Fixture {
                                      "LOL_RELEASES_URL=file://" +
                                          (tmp.path() / "releases").string()};
         env.insert(env.end(), extra.begin(), extra.end());
-        // umask 022: the dirs install.sh makes (the install dir) are the user's alone.
-        return spawn({"/bin/sh", "-c", "umask 022 && exec /bin/sh \"$0\"", script.string()},
+        // umask 002, as on many distros: the dirs install.sh makes must still be the user's alone.
+        return spawn({"/bin/sh", "-c", "umask 002 && exec /bin/sh \"$0\"", script.string()},
                      std::move(env),
                      log);
     }
@@ -455,21 +454,22 @@ TEST_CASE("install.sh refuses a TMPDIR or install dir another user can write, an
         CHECK(f.run("/usr/bin:/bin", {"TMPDIR=" + (f.tmp.path() / "link").string()}) == 1);
         CHECK(f.output().contains("TMPDIR=$HOME/.cache"));
     }
-    SECTION("a TMPDIR writable by a group the user shares with others") {
-        std::vector<gid_t> groups(static_cast<std::size_t>(::getgroups(0, nullptr)));
-        groups.resize(
-            static_cast<std::size_t>(::getgroups(static_cast<int>(groups.size()), groups.data())));
-        const auto other = std::ranges::find_if(groups, [](gid_t g) { return g != ::getgid(); });
-        if (other == groups.end()) {
-            SKIP("needs a supplementary group");
-        }
+    SECTION("a group-writable TMPDIR, even the user's own group") {
         const auto shared = f.tmp.path() / "shared";
         std::filesystem::create_directory(shared);
-        REQUIRE(::chown(shared.c_str(), static_cast<uid_t>(-1), *other) == 0);
         std::filesystem::permissions(
             shared, std::filesystem::perms::owner_all | std::filesystem::perms::group_all);
         CHECK(f.run("/usr/bin:/bin", {"TMPDIR=" + shared.string()}) == 1);
-        CHECK(f.output().contains("TMPDIR=$HOME/.cache"));
+        CHECK(f.output().contains(std::format("chmod go-w {}", shared.string())));
+    }
+    SECTION("a group-writable install dir (~/.local/bin made under umask 002)") {
+        std::filesystem::create_directories(f.bin);
+        std::filesystem::permissions(f.bin.parent_path(), std::filesystem::perms::owner_all);
+        std::filesystem::permissions(
+            f.bin, std::filesystem::perms::owner_all | std::filesystem::perms::group_all);
+        CHECK(f.run() == 1);
+        CHECK(f.output().contains(std::format("chmod go-w {}", f.bin.string())));
+        CHECK(test::listing(f.bin).empty());
     }
     SECTION("an others-writable install dir") {
         CHECK(f.run("/usr/bin:/bin", {"LOL_INSTALL_DIR=" + open.string()}) == 1);
@@ -520,60 +520,20 @@ TEST_CASE("install.sh stages under the real TMPDIR, never through a link in a wr
     CHECK(test::read_file(f.bin / "lol").starts_with("#!/bin/sh"));
 }
 
-TEST_CASE("install.sh trusts a dir writable by the user's group only while nobody else is in it",
+TEST_CASE("install.sh makes a missing install dir the user's alone, whatever the umask",
           "[update][slow]") {
     if (!have("curl") || !have("openssl")) {
         SKIP("needs curl and openssl");
     }
-    const Fixture f;
-    // Owned by the user, in the user's primary group, writable by that group.
-    const auto grp = f.tmp.path() / "grp";
-    std::filesystem::create_directory(grp);
-    REQUIRE(::chown(grp.c_str(), static_cast<uid_t>(-1), ::getgid()) == 0);
-    std::filesystem::permissions(
-        grp, std::filesystem::perms::owner_all | std::filesystem::perms::group_all);
-    // getent as the system would answer: `members` of the user's primary group, and `passwd`, the
-    // shell that answers `getent passwd`.
-    const auto shim = [&](std::string_view members, std::string_view passwd) {
-        const auto dir = f.tmp.path() / "shim";
-        std::filesystem::create_directories(dir);
-        test::write_file(dir / "getent",
-                         std::format("#!/bin/sh\nme=$(id -un) gid=$(id -g)\ncase $1 in\n"
-                                     "group) echo \"$me:x:$gid:{}\" ;;\n"
-                                     "passwd) {} ;;\n"
-                                     "esac\n",
-                                     members,
-                                     passwd),
-                         0755);
-        return dir.string() + ":/usr/bin:/bin";
-    };
-    const auto tmpdir = "TMPDIR=" + grp.string();
-    const std::string me = R"(echo "$me:x:$(id -u):$gid::/h:/bin/sh")";
-    SECTION("nobody else in it: trusted") {
-        CHECK(f.run(shim("", me), {tmpdir}) == 0);
-        CHECK(std::filesystem::exists(f.bin / "lol"));
-    }
-    SECTION("another member: refused") {
-        CHECK(f.run(shim("someone", me), {tmpdir}) == 1);
-        CHECK(f.output().contains("TMPDIR=$HOME/.cache"));
-    }
-    SECTION("another user with it as primary group: refused") {
-        CHECK(f.run(shim("$me", me + R"(; echo "someone:x:4242:$gid::/:/bin/sh")"), {tmpdir}) == 1);
-        CHECK(f.output().contains("TMPDIR=$HOME/.cache"));
-    }
-    SECTION("no getent: refused") {
-        CHECK(f.run(f.box("", "apk"), {tmpdir, "LOL_SKIP_SIGNATURE=1"}) == 1);
-        CHECK(f.output().contains("TMPDIR=$HOME/.cache"));
-    }
-    SECTION("the user database cannot be listed: refused") {
-        CHECK(f.run(shim("", "exit 2"), {tmpdir}) == 1);
-        CHECK(f.output().contains("TMPDIR=$HOME/.cache"));
-        CHECK_FALSE(f.output().contains("downloading"));
-    }
-    SECTION("a user database without the user (a partial listing): refused") {
-        CHECK(f.run(shim("", R"(echo "root:x:0:0::/root:/bin/sh")"), {tmpdir}) == 1);
-        CHECK(f.output().contains("TMPDIR=$HOME/.cache"));
-        CHECK_FALSE(f.output().contains("downloading"));
-    }
+    const Fixture f; // runs install.sh under umask 002
+    REQUIRE(f.run() == 0);
     INFO(f.output());
+    using std::filesystem::perms;
+    const auto mode = [](const std::filesystem::path& p) {
+        return std::filesystem::status(p).permissions() & perms::mask;
+    };
+    CHECK(mode(f.bin) == (perms::owner_all | perms::group_read | perms::group_exec |
+                          perms::others_read | perms::others_exec));
+    CHECK(mode(f.bin.parent_path()) == mode(f.bin));
+    CHECK(std::filesystem::exists(f.bin / "lol"));
 }
