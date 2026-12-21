@@ -2,7 +2,6 @@
 
 #include "lol/app/log.hpp"
 
-#include <dirent.h>
 #include <fcntl.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
@@ -60,8 +59,10 @@ constexpr int kDepth = 16;
 // directory emptied first and then removed. What cannot go (deeper, busy) stays for maintenance.
 void empty_dir(int dir, int depth) {
     alignas(8) std::array<char, 2048> buf{};
-    constexpr auto kReclenAt = offsetof(struct dirent64, d_reclen);
-    constexpr auto kNameAt = offsetof(struct dirent64, d_name);
+    // The kernel's `linux_dirent64` (u64 ino, s64 off, u16 reclen, u8 type, name): a fixed ABI.
+    // Not `struct dirent64`, which musl does not declare.
+    constexpr std::size_t kReclenAt = 16;
+    constexpr std::size_t kNameAt = 19;
     for (;;) {
         const long n = ::syscall(SYS_getdents64, dir, buf.data(), buf.size());
         if (n <= 0) {
