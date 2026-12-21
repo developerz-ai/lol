@@ -429,6 +429,18 @@ describe('caches (CI16)', () => {
     expect(await pruned(caches, [6])).toEqual([1, 2, 3, 6, 8, 10, 12]);
   });
 
+  test('of the clang-tidy results the newest entry of each leg and branch stays', async () => {
+    const key = (lineage: string, c: string, run: string): string => `${lineage}-${sha(c)}${run}`;
+    const caches = [
+      { id: 1, key: key('tidy-1-main', 'a', '508981407191'), ref: main, createdAt: at(1) },
+      { id: 2, key: key('tidy-1-main', 'b', '509182013661'), ref: main, createdAt: at(2) },
+      { id: 3, key: key('tidy-2-main', 'a', '508981407191'), ref: main, createdAt: at(1) },
+      { id: 4, key: key('tidy-1-pr6', 'c', '1'), ref: 'refs/pull/6/merge', createdAt: at(1) },
+      { id: 5, key: key('tidy-1-pr6', 'c', '2'), ref: 'refs/pull/6/merge', createdAt: at(2) },
+    ];
+    expect(await pruned(caches, [6])).toEqual([1, 4]);
+  });
+
   test('a tag run saves no cache nothing else can restore', () => {
     const notOnTag = "!startsWith(github.ref, 'refs/tags/')";
     for (const name of ['Save vcpkg packages', 'Save ccache', 'Save vcpkg clone'])

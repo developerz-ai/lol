@@ -275,12 +275,12 @@ describe('lockBuild', () => {
 
   test("bin/lib.sh's take_build means the same directory and the same lock (bin/dev, bin/mem)", async () => {
     const lib = join(import.meta.dir, '..', '..', 'bin', 'lib.sh');
-    const take = (seat: string) =>
+    const take = (seat: string, more: Record<string, string | undefined> = {}) =>
       Bun.spawn(
         ['bash', '-c', 'source "$1" && take_build debug && echo "$build_dir"', 'bin/dev', lib],
         {
           cwd: root,
-          env: { ...process.env, LOL_SEAT: seat },
+          env: { ...process.env, ULTIMATE_HEAVY_HOLD: undefined, LOL_SEAT: seat, ...more },
           stdout: 'pipe',
           stderr: 'pipe',
         },
@@ -290,6 +290,12 @@ describe('lockBuild', () => {
     const waiting = take('ui');
     const first = await waiting.stderr.getReader().read();
     expect(new TextDecoder().decode(first.value)).toContain('waiting for another run to leave');
+    // Inside a heavy slot it must not wait: the holder may be waiting for a slot itself.
+    const slotted = take('ui', { ULTIMATE_HEAVY_HOLD: '/x' });
+    expect(await new Response(slotted.stderr).text()).toMatch(
+      /^bin\/dev: build\/debug@ui is in use by another run, .*LOL_SEAT=<name>/,
+    );
+    expect(await slotted.exited).toBe(75);
     held[Symbol.dispose]();
     expect(await new Response(waiting.stdout).text()).toBe('build/debug@ui\n');
     const bad = take('a/b');

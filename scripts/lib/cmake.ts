@@ -218,7 +218,13 @@ export async function configure(
     `${preset} configure`,
     ['cmake', '--preset', preset, '--log-level=WARNING', ...(fresh ? ['--fresh'] : [])],
     // The probed pair, exported: with CXX unset CMake would pick the system default instead.
-    { cwd: root, env: { CXX: cxx, CC: cc }, heavy: true, limitMs: CONFIGURE_LIMIT_MS },
+    {
+      cwd: root,
+      env: { CXX: cxx, CC: cc },
+      heavy: true,
+      builds: true,
+      limitMs: CONFIGURE_LIMIT_MS,
+    },
   );
   writeFileSync(record, `${deps}\n`);
 }
@@ -235,6 +241,7 @@ export async function build(
   await steps.step(name, ['cmake', '--build', '--preset', preset, ...target, '--', '-k', '0'], {
     cwd: root,
     heavy: true,
+    builds: true,
     limitMs: BUILD_LIMIT_MS,
   });
 }

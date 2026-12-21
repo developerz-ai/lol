@@ -18,6 +18,7 @@ import { join, relative } from 'node:path';
 import type { Runner, RunOptions, RunResult } from './exec';
 import { EXIT, ScriptExit, shutdown } from './exit';
 import { heavyWrap } from './heavy';
+import type { Lock } from './lock';
 
 const MAX_FILES = 200;
 const MAX_HITS = 60;
@@ -25,7 +26,9 @@ const TAIL = 15;
 
 const DIAGNOSTIC =
   /: (fatal )?error:|: warning:|FAILED:|\*\*\*(Failed|Timeout|Exception|Not Run)|undefined reference|Sanitizer|runtime error:|CMake Error|^ninja: error:/;
-const CTEST_FAILED = /^\s+\d+ - .* \((Failed|Timeout|SEGFAULT|Subprocess aborted|Not Run)\)$/;
+/** An entry of ctest's closing list; a ctest newer than 3.28 appends the case's labels. */
+const CTEST_FAILED =
+  /^\s+\d+ - .* \((Failed|Timeout|SEGFAULT|Subprocess aborted|Not Run)\)( [^()]*)?$/;
 const SCRIPT_REFUSAL = /^[a-z/_.-]+: .*(is red|refused|missing|no [a-z_/.]+ at )/;
 // biome-ignore lint/suspicious/noControlCharactersInRegex: ANSI colour codes are what it strips
 const ANSI = /\x1b\[[0-9;]*m/g;
@@ -166,6 +169,8 @@ export interface StepsOptions {
 }
 
 export interface StepOptions extends Pick<RunOptions, 'cwd' | 'env' | 'timeoutMs'> {
+  /** Writes in a build dir: the command keeps the run's locks on them too (Steps.locks). */
+  readonly builds?: boolean;
   /** Queue the command through `heavy` (builds, test suites). */
   readonly heavy?: boolean;
   /**
@@ -181,6 +186,9 @@ const TIMED_OUT = 124;
 
 export class Steps {
   readonly logs: string;
+  /** The build dirs' locks this run holds (Holds). A build that outlives a killed run holds them
+   * until it ends, so a rerun never puts a second ninja beside it. */
+  readonly locks: Lock[] = [];
   private readonly name: string;
   private readonly env: Readonly<Record<string, string | undefined>>;
   private readonly write: (text: string) => void;
@@ -247,6 +255,7 @@ export class Steps {
       ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
       ...(options.env === undefined ? {} : { env: options.env }),
       ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
+      ...(options.builds === true ? { fds: this.locks.map((l) => l.fd) } : {}),
       logFile: log,
       tee: this.verbose,
     });

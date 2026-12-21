@@ -43,11 +43,13 @@ describe('Digest', () => {
         '113/117 Test #121: lib_test ....***Failed   15.50 sec',
         'The following tests FAILED:',
         '\t121 - lib_test (Failed)',
+        '\t122 - e2e/a paste (of megabytes) (Timeout) e2e slow',
       ].join('\n'),
     );
     expect(got.join('\n')).not.toContain('a missing gh');
     expect(got).toContain('113/117 Test #121: lib_test ....***Failed   15.50 sec');
     expect(got).toContain('121 - lib_test (Failed)');
+    expect(got).toContain('122 - e2e/a paste (of megabytes) (Timeout) e2e slow');
   });
 
   test('a test ctest could not run is named, not hidden behind the tail', () => {

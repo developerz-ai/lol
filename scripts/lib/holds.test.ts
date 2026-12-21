@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, test } from 'bun:test';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { BUILD_LOCK } from './cmake';
+import { BUILD_LOCK, build } from './cmake';
 import { fakeRunner } from './fake-runner';
 import { heavyWrap } from './heavy';
 import { Holds } from './holds';
@@ -56,4 +56,25 @@ test('every build dir first, then one slot of the queue; all given back at the e
   }
   expect([free('asan'), free('tsan')]).toEqual([true, true]);
   expect(env['ULTIMATE_HEAVY_HOLD']).toBeUndefined();
+});
+
+test('the build gets the locks of the build dirs, a step that only reads them does not', async () => {
+  const fds: Record<string, number | undefined> = {};
+  const fake = fakeRunner(() => ({}));
+  const steps = new Steps({
+    script: 'bin/t',
+    root,
+    env: {},
+    write: () => undefined,
+    run: (argv, options) => {
+      fds[argv.includes('cmake') ? 'build' : 'tests'] = options?.fds?.length;
+      return fake.run(argv, options);
+    },
+  });
+  const env = { ULTIMATE_HEAVY_HOLD: '/slot' };
+  using holds = new Holds({ script: 'bin/t', root, run: fake.run, steps, env });
+  await holds.build('tsan', 'asan');
+  await build(steps, root, 'asan');
+  await steps.step('tests', ['ctest']);
+  expect(fds).toEqual({ build: 2, tests: undefined });
 });

@@ -1,22 +1,31 @@
 plan: 102-fast-ci-and-dev
 title: "fast CI and dev loop: fakes instead of waits, ASan e2e once, a tidy cache"
-status: planned
+status: done # but the merge of PR 144
 created_by: "claude (opus 5.5), coordinator + one test hunter"
-worked_by: ""
+worked_by: "claude (opus 5.6), coordinator + 6 seats"
 owner: developerz-ai
-percent: 0
-current_focus: "the baseline runs (overview § Preflight): a small PR and a nightly on main after v1.1.0"
+percent: 100
+current_focus: "the merge of PR 144"
 slices:
-  - { file: 01-fast-ci-and-dev.md, status: planned, percent: 0 }
+  - { file: 01-fast-ci-and-dev.md, status: done, percent: 100 }
 prs:
-  - { id: 1, slices: [01-fast-ci-and-dev.md], base: main, depends_on: ["#140"], gate: "heavy bin/check", number: null, state: planned }
+  - { id: 1, slices: [01-fast-ci-and-dev.md], base: main, depends_on: ["#140"], gate: "heavy bin/check", number: 144, state: open }
 evidence:
   - "baseline (#140 head 435997d, run 50816175140): wall 19.5 min; tidy legs 909-1150 s; gcc-14 989 s (build 593, unit 122, other 219); clang-19 643 s; tsan 382 s; bench 244 s"
   - "baseline (pre-#140 green code PRs): wall 399-511 s, median 444 s"
   - "baseline (local, 8 cores): bin/test 62-66 s; bin/check <kv.cpp> 54 s (tidy 34 s); one .cpp edit 16.8 s (archive 8.3 s); tidy kv.cpp 48.9 s vs compile 5.4 s"
   - "measured: tmpfs TMPDIR, ten disk-bound cases 137 -> 88 s summed; e2e no change"
+  - "baseline (main f8acd67, run 50898140719, 2026-12-21, by hand, cold: ccache 3 % hits): wall 47 min; gcc-14 2797 s (unit 109, other + e2e 190); clang-19 2303 s (92, 121); tsan 1487 s (tests 138); bench 964 s (eval harness 86); tidy 1064-1850 s"
+  - "after, partly cold (PR 144, run 50918201366): wall 18.9 min; clang-19 941 s (unit 57, other 9, e2e 83); tsan 351 s (tests 116); gcc-14-e2e 561 s (e2e 181); bench 114 s (eval harness 21); tidy 807-1082 s; gcc-14's build red on one conversion"
+  - "after, warm (PR 144 at ea18424, run 50924243918, one sample, every leg): wall 231 s; clang-19 208 s (bin/check 164: build 16, unit 54, other 8, e2e 81); gcc-14 156 s (115: build 23, unit 74, other 10); gcc-14-e2e 180 s; tsan 159 s (red: one racy case in paste_test); bench 126 s; tidy 81-128 s; lint 85 s"
+  - "local, through LOL_SEAT=gate at load 25-30: bin/test 2324 of 2324 green twice, tests step 78 and 81 s, /dev/shm peak 600 MiB, empty after; not a speed figure (62-66 s was on a quiet box)"
 works: []
-tried_failed: []
-deviations: []
-next_step: "/feature on 01-fast-ci-and-dev.md; first a baseline run of a small PR and a nightly (the after numbers are not measured yet)"
-last_updated: 2026-12-21
+tried_failed:
+  - "LOL_TEST_SHARDS in bin/test: three rounds on one binary, -22, -20 and -18 % wall (the bar was 20 %), and it loses the per-case timeout and the flaky verdict"
+deviations:
+  - "the eval harness runs as slices of its cases, not one process per file: two of the five files hold 95 % of the time"
+  - "format is in the lint leg, not in clang-19: it ran before asan, and one unformatted comment cost the leg its verdict"
+  - "gcc-14-e2e also runs when the gate's own scripts change, not only at night: a change there is graded on every leg it can break"
+  - "added: LOL_SEAT=<name> (a build dir per agent), a lock per build dir, one heavy slot per run"
+next_step: "merge PR 144; then two measurements the targets ask for: a small code PR, green, three runs, and a nightly with warm caches (docs/idea/00 § Limits)"
+last_updated: 2026-12-22

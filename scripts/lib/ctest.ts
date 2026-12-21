@@ -100,8 +100,9 @@ export function casesIn(
   return { numbers: numbers.sort((a, b) => a - b), missing };
 }
 
-/** Every Catch2 macro that declares a case. */
-const CASE_MACRO = /\b(?:TEST_CASE\w*|SCENARIO\w*|TEMPLATE_\w*TEST_CASE\w*)\s*\(/g;
+/** Everything that declares a case: Catch2's macros, and a file that registers its own (AutoReg). */
+const CASE_MACRO =
+  /\b(?:(?:TEST_CASE\w*|SCENARIO\w*|TEMPLATE_\w*TEST_CASE\w*)\s*\(|Catch::AutoReg\b)/g;
 
 /** The name prefix of the end-to-end suite's ctest cases (tests/e2e/CMakeLists.txt). */
 const E2E_PREFIX = 'e2e/';
@@ -128,8 +129,8 @@ export async function e2eSelection(
 ): Promise<string[] | undefined> {
   if (scope === 'all') return ['-L', 'e2e', '-LE', 'slow'];
   const sources = scope.map((f) => readFileSync(join(root, f), 'utf8'));
-  // A case macro caseNames cannot name (SCENARIO, TEMPLATE_TEST_CASE, …): the whole suite, never
-  // a silent nothing.
+  // A case caseNames cannot name (SCENARIO, TEMPLATE_TEST_CASE, an AutoReg per recorded replay, …):
+  // the whole suite, never a silent nothing.
   const macros = sources.flatMap((s) => [...uncommented(s).matchAll(CASE_MACRO)]).length;
   const names = sources.flatMap(caseNames);
   if (names.length < macros) return ['-L', 'e2e'];
@@ -174,7 +175,8 @@ export async function ctestStep(
     if (!(error instanceof ScriptExit) || error.code !== EXIT.red) throw error;
     const { failed } = await ctestResult(steps.logFor(name) ?? '');
     for (const entry of failed.slice(0, MAX_RERUNS)) {
-      const m = /^(\d+) - (.*) \([^)]*\)$/.exec(entry);
+      // "<n> - <name> (<how>)", then the case's labels when ctest is newer than 3.28.
+      const m = /^(\d+) - (.*) \([^)]*\)[^)]*$/.exec(entry);
       if (m === null) continue;
       const again = await run(
         ['ctest', '--preset', preset, '--output-on-failure', '-I', `0,0,0,${m[1]}`],

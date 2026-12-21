@@ -130,6 +130,14 @@ test('a file whose cases cannot all be named runs the whole e2e suite, slow case
   }
 });
 
+test('cases a file registers by hand are cases caseNames cannot name: the whole suite runs', async () => {
+  // tests/e2e/replay_test.cpp makes a case per recorded file; its one TEST_CASE only counts them.
+  const { run } = fakeRunner(() => ({ stdout: shown([]) }));
+  const root = join(import.meta.dir, '..', '..');
+  const file = 'tests/e2e/replay_test.cpp';
+  expect(await e2eSelection(run, root, 'debug', [file], 'bin/check')).toEqual(['-L', 'e2e']);
+});
+
 test('the ctest numbers of named cases; a case ctest does not list is reported', () => {
   const json = shown([{ name: 'net: a' }, { name: 'e2e/e2e: one' }, { name: 'e2e/e2e: two' }]);
   expect(casesIn(json, 'e2e/', ['e2e: two', 'e2e: one', 'e2e: gone'])).toEqual({
@@ -175,7 +183,8 @@ test('a red case is rerun alone: "passes alone: flaky" or "fails alone too", and
         code: 8,
         stdout: [
           'The following tests FAILED:',
-          '\t  7 - tools: bash prints its pid (Failed)',
+          // A newer ctest (CI's) appends the case's labels.
+          '\t  7 - tools: bash prints its pid (Failed) tools slow',
           '\t 12 - net: a timeout (Timeout)',
           'Errors while running CTest',
         ].join('\n'),

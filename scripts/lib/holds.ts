@@ -39,6 +39,7 @@ export class Holds implements Disposable {
     for (const preset of presets.sort()) {
       const lock = await lockBuild(steps, root, preset, script, { env, ...wait });
       locks.push(lock);
+      steps.locks.push(lock);
       this.held.push(lock);
     }
     const slot = await takeSlot({

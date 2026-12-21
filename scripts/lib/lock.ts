@@ -1,5 +1,6 @@
-// flock(2) held by an object: released by its disposer, and by the kernel when its process dies, so
-// a kill -9 never leaves a stale lock (a pid file would). Bun has no flock of its own.
+// flock(2) held by an object: released by its disposer, and by the kernel when its process dies (and
+// every process it passed the descriptor to), so a kill -9 never leaves a stale lock, as a pid file
+// would. Bun has no flock of its own.
 
 import { dlopen } from 'bun:ffi';
 import {
@@ -18,11 +19,14 @@ import { dirname } from 'node:path';
 
 const LOCK_EX = 2;
 const LOCK_NB = 4;
+const LOCK_UN = 8;
 
 const libc = dlopen('libc.so.6', { flock: { args: ['i32', 'i32'], returns: 'i32' } });
 
 export interface Lock extends Disposable {
   readonly path: string;
+  /** For a child that must keep the lock when this process is killed (RunOptions.fds). */
+  readonly fd: number;
   /** Replaces what the lock file says of its holder; nothing for a directory. */
   note(text: string): void;
 }
@@ -60,10 +64,14 @@ export function tryLock(path: string, note = ''): Lock | undefined {
   let open = true;
   return {
     path,
+    fd,
     note: write,
     [Symbol.dispose]: () => {
-      if (open) closeSync(fd);
+      if (!open) return;
       open = false;
+      // Unlocked, not only closed: a process it was passed to may live on with a copy.
+      libc.symbols.flock(fd, LOCK_UN);
+      closeSync(fd);
     },
   };
 }

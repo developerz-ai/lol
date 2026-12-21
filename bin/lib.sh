@@ -91,6 +91,11 @@ take_build() {
     mkdir -p "$build_dir"
     exec 9>>"$build_dir/.lol-lock"
     if ! flock -n 9; then
+        # Never wait inside a heavy slot: the holder may be waiting for one, and neither would move.
+        if [[ -n ${ULTIMATE_HEAVY_HOLD:-} ]]; then
+            echo "$lol_script: $build_dir is in use by another run, which may still wait for a heavy slot, and this run already holds one: run it without \`heavy\`, or with LOL_SEAT=<name> for a build dir of its own" >&2
+            exit 75
+        fi
         echo "$lol_script: waiting for another run to leave $build_dir (LOL_SEAT=<name> builds apart)" >&2
         flock 9
     fi
