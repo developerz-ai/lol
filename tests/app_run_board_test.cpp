@@ -23,6 +23,9 @@ struct Rig {
                    [](std::string_view model, const provider::Usage&) {
                        return model == "p/priced" ? std::optional{0.5} : std::nullopt;
                    },
+                   [](std::string_view model) -> std::int64_t {
+                       return model == "work.router/openai/gpt-6.2-sol" ? 400'000 : 0;
+                   },
                    [this] { return now; }};
     int next_id = 0;
 
@@ -336,4 +339,51 @@ TEST_CASE("app board: an item's need inside its own PR shows on the item", "[app
     CHECK(groups[0].items[1].waits == std::vector<std::string>{"schema"});
     CHECK(groups[1].waits == std::vector<std::string>{"db"});
     CHECK(groups[1].items[0].waits.empty()); // said once, on the PR's line
+}
+
+TEST_CASE("app board: a pulse ETA that ran out gives way to the pace, else to ?", "[app]") {
+    Rig r;
+    r.board.begin("g", "", {});
+    r.board.set_eta(5min);
+    r.todo(R"([{"text":"a","status":"in_progress"},{"text":"b","status":"pending"}])");
+    r.now += 10min;                                  // past it, and no pulse since
+    CHECK_FALSE(r.board.view({}, std::nullopt).eta); // no pace yet: `?`, not `~1m`
+    r.todo(R"([{"text":"a","status":"done"},{"text":"b","status":"in_progress"}])");
+    CHECK(r.board.view({}, std::nullopt).eta == 10min); // one item took 10 min: one is left
+}
+
+TEST_CASE("app board: a row has no speed before its first reply and no unknown window", "[app]") {
+    Rig r;
+    r.board.on_agent("worker:x", "worker", agent::AgentPhase::start, "p/unknown", {});
+    const auto rows = r.board.rows();
+    REQUIRE(rows.size() == 1);
+    CHECK(rows[0].out_tps == 0);
+    CHECK(rows[0].context_window == 0);
+}
+
+TEST_CASE("app board: a row's speed is its last reply's output over that reply's stream", "[app]") {
+    Rig r;
+    constexpr std::string_view kRef = "work.router/openai/gpt-6.2-sol";
+    r.board.on_agent("worker:x", "worker", agent::AgentPhase::start, kRef, {});
+    CHECK(r.board.rows()[0].context_window == 400'000);
+    // Asked, 3 s to the first token, then 168 tokens in 2 s: 84 t/s, the wait not counted.
+    r.now += 3s;
+    r.board.on_text("worker:x", "Looking");
+    r.now += 2s;
+    r.board.on_text("worker:x", " at it");
+    r.board.on_usage("worker:x", kRef, provider::Usage{.in = 10, .out = 168});
+    CHECK(r.board.rows()[0].out_tps == 84.0);
+    // A wait and a cut reply asked again: only the new stream counts.
+    r.now += 10min;
+    r.board.on_restart("worker:x");
+    r.now += 1s;
+    r.board.on_text("worker:x", "x");
+    r.now += 4s;
+    r.board.on_usage("worker:x", kRef, provider::Usage{.in = 10, .out = 100});
+    CHECK(r.board.rows()[0].out_tps == 25.0);
+    // Tool calls only, no text: timed from its tool result (the ask), 50 tokens in 5 s.
+    r.tool("worker:x", "bash", R"({"command":"ls"})", "ok");
+    r.now += 5s;
+    r.board.on_usage("worker:x", kRef, provider::Usage{.in = 10, .out = 50});
+    CHECK(r.board.rows()[0].out_tps == 10.0);
 }

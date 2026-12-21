@@ -21,6 +21,10 @@ namespace lol::provider {
                                                    const Request& request);
 [[nodiscard]] net::Request encode(const Endpoint& endpoint, const Request& request);
 
+// The thinking form an Anthropic-format request uses for its model: Endpoint::thinking (learned
+// from a 400), else Request::thinking_form (the list), else thinking_form_for(model).
+[[nodiscard]] ThinkingForm thinking_form(const Endpoint& endpoint, const Request& request);
+
 class Decoder {
 public:
     Decoder() = default;
@@ -36,6 +40,11 @@ public:
     // End of body: flushes what the dialect leaves implicit (open tool calls, a stop that only
     // `[DONE]` or the close implied).
     virtual void finish(EventSink& out) = 0;
+
+    // The dialect's last event has been seen (Anthropic `message_stop`, Chat `[DONE]`, Responses
+    // `response.completed`/`incomplete`): the reply is whole, and nothing more is read, so a
+    // connection that fails after it costs nothing.
+    [[nodiscard]] virtual bool done() const = 0;
 };
 
 [[nodiscard]] std::unique_ptr<Decoder> make_decoder(Dialect dialect);

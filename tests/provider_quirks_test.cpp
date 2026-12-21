@@ -7,12 +7,23 @@
 
 using namespace lol::provider;
 
+namespace {
+
+// A request body that sent every parameter a 400 can refuse.
+constexpr std::string_view kSentAll =
+    R"({"max_tokens":1,"max_completion_tokens":1,"stream_options":{},"role":"developer",)"
+    R"("prompt_cache_key":"k","reasoning_effort":"high","reasoning":{},"reasoning_content":"x",)"
+    R"("thinking":{},"enable_thinking":true,"cache_control":{}})";
+
+} // namespace
+
 TEST_CASE("learn_from_400 ignores errors that are not about a parameter", "[provider][quirks]") {
     Quirks q = quirks_for_host("api.openai.com");
     const Quirks before = q;
-    CHECK_FALSE(learn_from_400("prompt is too long: 210000 tokens > 200000 maximum", q));
-    CHECK_FALSE(learn_from_400("max_tokens: 100000 > 8192, which is the maximum allowed", q));
-    CHECK_FALSE(learn_from_400("", q));
+    CHECK_FALSE(learn_from_400("prompt is too long: 210000 tokens > 200000 maximum", kSentAll, q));
+    CHECK_FALSE(
+        learn_from_400("max_tokens: 100000 > 8192, which is the maximum allowed", kSentAll, q));
+    CHECK_FALSE(learn_from_400("", kSentAll, q));
     CHECK(q == before);
 }
 
@@ -94,9 +105,34 @@ TEST_CASE("learn_from_400 flips the flag the body names", "[provider][quirks]") 
         Case{"Unexpected role 'user' after role 'tool'", generic, bridge});
     Quirks q = c.start;
     CAPTURE(c.body);
-    CHECK(learn_from_400(c.body, q));
+    CHECK(learn_from_400(c.body, kSentAll, q));
     CHECK(q == c.want);
-    CHECK_FALSE(learn_from_400(c.body, q)); // a second time changes nothing: no retry loop
+    CHECK_FALSE(
+        learn_from_400(c.body, kSentAll, q)); // a second time changes nothing: no retry loop
+}
+
+TEST_CASE("learn_from_400 learns nothing from a parameter lol did not send", "[provider][quirks]") {
+    struct Case {
+        std::string_view body;
+        std::string_view sent;
+    };
+
+    const auto c = GENERATE(
+        // A gateway's 400 about its own upstream's parameter, which lol never sent.
+        Case{"Unsupported parameter: 'max_tokens' is not supported with this model.",
+             R"({"max_completion_tokens":1})"},
+        Case{"extra fields not permitted: stream_options", R"({"max_tokens":1})"},
+        Case{"Unknown parameter: 'prompt_cache_key'.", R"({"model":"m"})"},
+        Case{"Unrecognized request argument supplied: reasoning_effort", R"({"model":"m"})"},
+        Case{"cache_control is not supported on this model", R"({"model":"m"})"},
+        Case{"Invalid value: 'developer'.", R"({"role":"system"})"});
+    INFO(c.body);
+    for (Quirks q :
+         {Quirks{}, quirks_for_host("api.openai.com"), quirks_for_host("openrouter.ai")}) {
+        const Quirks before = q;
+        CHECK_FALSE(learn_from_400(c.body, c.sent, q));
+        CHECK(q == before);
+    }
 }
 
 TEST_CASE("learn_from_400 never turns replay off when the body asks for the reasoning",
@@ -106,6 +142,7 @@ TEST_CASE("learn_from_400 never turns replay off when the body asks for the reas
     CHECK_FALSE(learn_from_400(
         R"({"error":{"message":"The `reasoning_content` in the thinking mode must be passed back )"
         R"(to the API.","type":"invalid_request_error"}})",
+        kSentAll,
         q));
     CHECK(q == before);
 }
@@ -299,14 +336,16 @@ TEST_CASE("redaction: every secret an endpoint carries, short keys as whole toke
 TEST_CASE("quirks: a refused active field switches even without the other name",
           "[provider][quirks]") {
     Quirks q{.max_tokens_field = MaxTokensField::max_tokens};
-    CHECK(learn_from_400(R"({"error":{"message":"Unknown parameter: 'max_tokens'."}})", q));
+    CHECK(
+        learn_from_400(R"({"error":{"message":"Unknown parameter: 'max_tokens'."}})", kSentAll, q));
     CHECK(q.max_tokens_field == MaxTokensField::max_completion_tokens);
     CHECK(learn_from_400(
-        R"({"error":{"message":"Unsupported parameter: 'max_completion_tokens'."}})", q));
+        R"({"error":{"message":"Unsupported parameter: 'max_completion_tokens'."}})", kSentAll, q));
     CHECK(q.max_tokens_field == MaxTokensField::max_tokens);
 
     Quirks r{.thinking = ThinkingFormat::openai};
-    CHECK(learn_from_400(R"({"error":{"message":"Unsupported parameter: 'reasoning'."}})", r));
+    CHECK(learn_from_400(
+        R"({"error":{"message":"Unsupported parameter: 'reasoning'."}})", kSentAll, r));
     CHECK(r.thinking == ThinkingFormat::none);
 }
 
@@ -316,12 +355,48 @@ TEST_CASE("quirks: a value error never switches the token field; require_paramet
     const auto before = openai;
     CHECK_FALSE(learn_from_400(R"({"error":{"message":"Invalid value for 'max_completion_tokens': )"
                                R"(must be at least 1","type":"invalid_request_error"}})",
+                               kSentAll,
                                openai));
     CHECK(openai == before);
 
     auto openrouter = quirks_for_host("openrouter.ai");
-    CHECK_FALSE(learn_from_400("unsupported parameter: require_parameters", openrouter));
+    // Sent, and refused: still never learned away.
+    CHECK_FALSE(learn_from_400("unsupported parameter: require_parameters",
+                               R"({"model":"m","provider":{"require_parameters":true}})",
+                               openrouter));
     CHECK(openrouter.require_parameters);
+}
+
+TEST_CASE("learn_from_400: a tool's schema property is no parameter lol sent",
+          "[provider][quirks]") {
+    // Failure first: a `reasoning` property in a tool schema read as the reasoning option, and a
+    // refusal of the upstream's own `reasoning` turned thinking off for every later call.
+    constexpr std::string_view kSent =
+        R"({"model":"m","messages":[{"role":"assistant","tool_calls":[{"id":"c","type":"function",)"
+        R"("function":{"name":"plan","arguments":"{\"reasoning\":\"x\"}"}}]}],)"
+        R"("tools":[{"type":"function","function":{"name":"plan","parameters":{"type":"object",)"
+        R"("properties":{"reasoning":{"type":"string"},"cache_control":{"type":"string"}}}}}]})";
+    for (Quirks q :
+         {quirks_for_host("openrouter.ai"), Quirks{.thinking = ThinkingFormat::openai}}) {
+        const Quirks before = q;
+        CHECK_FALSE(learn_from_400(
+            R"({"error":{"message":"Unsupported parameter: 'reasoning'."}})", kSent, q));
+        CHECK_FALSE(learn_from_400("cache_control is not supported on this model", kSent, q));
+        CHECK(q == before);
+    }
+    // The same refusal for an Anthropic tool_use input or input_schema: nothing sent either.
+    auto openrouter = quirks_for_host("openrouter.ai");
+    CHECK_FALSE(learn_from_400(
+        "Unsupported parameter: 'reasoning'.",
+        R"({"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"t","name":"plan",)"
+        R"("input":{"reasoning":"x"}}]}],"tools":[{"name":"plan","input_schema":{"properties":)"
+        R"({"reasoning":{}}}}]})",
+        openrouter));
+    // Sent at the top level: learned.
+    CHECK(learn_from_400("Unsupported parameter: 'reasoning'.",
+                         R"({"model":"m","reasoning":{"effort":"high"}})",
+                         openrouter));
+    CHECK(openrouter.thinking == ThinkingFormat::none);
 }
 
 TEST_CASE("decision headers keep typed values unredacted and drop leaking ones",

@@ -1,5 +1,6 @@
 #include "lol/tools/executor.hpp"
 
+#include "lol/simd/utf8.hpp"
 #include "lol/tools/fs.hpp"
 #include "lol/tools/state.hpp"
 
@@ -59,37 +60,86 @@ std::size_t count_lines(std::string_view s) {
            (s.empty() || s.back() == '\n' ? 0 : 1);
 }
 
-// Past the cap the whole result goes to a file and the model gets the pointer (true). When saving
-// fails, the head of the result is kept, cut so that it and the note together fit in `cap` (a note
-// longer than `cap` is itself cut), and false is returned.
-bool bound(ToolResult& r, Ctx& ctx, std::size_t cap) {
-    const auto id = ctx.call_id.empty() ? std::string("call") : ctx.call_id;
-    auto saved = spill_text(ctx.scratch_dir / "out", id, r.content);
-    if (!saved) {
-        const auto note = std::format(
-            "\n[output cut to fit, of {} bytes; saving it failed: {}. Narrow the call (a "
-            "path, a filter, `| head -n 200`) to see what was cut]",
-            r.content.size(),
-            saved.error());
-        if (note.size() >= cap) {
-            r.content = note.substr(0, cap);
-            return false;
-        }
-        r.content =
-            std::format("{}{}", std::string_view(r.content).substr(0, cap - note.size()), note);
-        return false;
+// Where `text`'s last `n` bytes start, moved forward to a character boundary.
+std::size_t tail_start(std::string_view text, std::size_t n) {
+    auto at = text.size() - std::min(n, text.size());
+    while (at < text.size() && (static_cast<unsigned char>(text[at]) & 0xC0U) == 0x80U) {
+        ++at;
     }
-    // How a command ended stays in sight.
-    const auto exit = r.content.starts_with("exit=") ? r.content.substr(0, r.content.find('\n') + 1)
-                                                     : std::string{};
-    r.content = std::format("{}[left out: {} lines, saved to {}; next: {}, or grep {{\"pattern\": "
-                            "\"…\", \"path\": {}}}]",
-                            exit,
-                            count_lines(r.content),
-                            saved->string(),
-                            page_call(*saved, 1),
-                            boost::json::serialize(boost::json::string(saved->string())));
-    return true;
+    return at;
+}
+
+} // namespace
+
+std::string keep_ends(std::string_view text,
+                      std::size_t limit,
+                      const std::function<std::string(std::size_t, std::size_t)>& note) {
+    if (text.size() <= limit) {
+        return std::string(text);
+    }
+    // A first guess at the note's size: it names line numbers, which the cut only shortens.
+    const auto room = [&](std::size_t from_line) {
+        const auto n = note(from_line, text.size()).size();
+        return limit > n ? limit - n : 0;
+    };
+    // Less the two line breaks that may go around the note.
+    const auto budget = std::max<std::size_t>(room(count_lines(text)), 2) - 2;
+    const auto head_bytes = std::min(kKeepHead, budget / 5);
+    const auto tail_bytes = std::min(kKeepTail, budget - head_bytes);
+    auto head = text.substr(0, simd::utf8_floor(text, head_bytes));
+    // Whole lines where a line ends near the cut: the model reads lines, not bytes.
+    if (const auto nl = head.rfind('\n');
+        nl != std::string_view::npos && nl + 1 >= head.size() / 2) {
+        head = head.substr(0, nl + 1);
+    }
+    auto tail = text.substr(tail_start(text, tail_bytes));
+    if (const auto nl = tail.find('\n'); nl != std::string_view::npos && nl < tail.size() / 2) {
+        tail = tail.substr(nl + 1);
+    }
+    const auto from_line = count_lines(head) + (head.empty() || head.ends_with('\n') ? 1 : 0);
+    const auto cut = text.size() - head.size() - tail.size();
+    auto out = std::string(head);
+    if (!out.empty() && !out.ends_with('\n')) {
+        out += '\n';
+    }
+    auto line = note(from_line, cut);
+    out += line;
+    if (!tail.empty()) {
+        out += '\n';
+        out += tail;
+    }
+    // A limit below the note itself: the note alone, whole (the caller cuts it when it must).
+    return out.size() > limit ? line : out;
+}
+
+namespace {
+
+// Past `limit` the result keeps its head and tail (a command's exit line, a test's verdict) and
+// the whole goes to a file the note names with the exact next call (true). When saving fails the
+// note says so and to narrow the call (false).
+bool bound(ToolResult& r, Ctx& ctx, std::size_t limit, std::string_view whole) {
+    const auto id = ctx.call_id.empty() ? std::string("call") : ctx.call_id;
+    auto saved = spill_text(ctx.scratch_dir / "out", id, whole);
+    const auto lines = count_lines(whole);
+    r.content = keep_ends(whole, limit, [&](std::size_t from_line, std::size_t bytes) {
+        if (!saved) {
+            return std::format("[left out: {} bytes from line {} of {}; saving it failed: {}. "
+                               "Narrow the call (a path, a filter, `| tail -n 200`) to see it]",
+                               bytes,
+                               from_line,
+                               lines,
+                               saved.error());
+        }
+        return std::format("[left out: {} bytes from line {} of {}; saved to {}; next: {}, or "
+                           "grep {{\"pattern\": \"…\", \"path\": {}}}]",
+                           bytes,
+                           from_line,
+                           lines,
+                           saved->string(),
+                           page_call(*saved, from_line),
+                           boost::json::serialize(boost::json::string(saved->string())));
+    });
+    return saved.has_value();
 }
 
 } // namespace
@@ -106,6 +156,7 @@ LocalExecutor::dispatch(std::string_view name, const boost::json::value& args, C
     std::string tool_name(name);
     RunFn run;
     Args run_args;
+    std::string note; // arguments repair dropped on purpose
     ToolResult r;
     try {
         auto repaired = repair(registry_, name, args);
@@ -115,6 +166,7 @@ LocalExecutor::dispatch(std::string_view name, const boost::json::value& args, C
             tool_name = repaired->tool->name;
             run = repaired->tool->run;
             run_args = std::move(repaired->args);
+            note = std::move(repaired->note);
             if (!run) {
                 r = fail(std::format("{} has no implementation", tool_name));
             }
@@ -135,27 +187,38 @@ LocalExecutor::dispatch(std::string_view name, const boost::json::value& args, C
     } catch (const std::exception& e) {
         r = fail(std::format("{} failed: {}", tool_name, e.what()));
     }
-    // Spilled once at most: a pointer is never spilled over the output it points to.
+    if (!note.empty()) {
+        r.content += r.content.empty() ? note : "\n" + note;
+    }
+    // What reaches the model and lol.db is UTF-8 (a Latin-1 file, a cut line): one place for all.
+    r.content = simd::valid_utf8(std::move(r.content));
+    // The whole result is kept until it is bounded for the last time: every cut is taken from it.
     const auto whole = r.content.size();
-    bool pointer = false;
+    std::string original;
+    bool saved = false;
+    const auto shrink = [&](std::size_t limit) {
+        if (original.empty()) {
+            original = std::move(r.content);
+        }
+        saved = bound(r, ctx, limit, original);
+    };
     if (const auto cap = result_cap_bytes(ctx.context_window); r.content.size() > cap) {
-        pointer = bound(r, ctx, cap);
+        shrink(cap);
     }
-    // Whatever is returned is reserved against the step: what does not fit is spilled, or, when
-    // the spill fails, cut to what is left of the step (note included).
+    // Whatever is returned is reserved against the step: what does not fit is cut to what was
+    // granted, head and tail kept, the whole saved.
     if (ctx.step != nullptr && !ctx.step->take(r.content.size())) {
-        const auto left = ctx.step->left();
-        if (!pointer) {
-            pointer = bound(r, ctx, left);
-        }
-        // Cut to what was actually reserved: a parallel call may have taken bytes since `left`
-        // was read. A pointer stays whole (a fixed short line, the only way to the output).
+        // Cut to what was actually reserved: a parallel call may have taken bytes since it was
+        // read, and no two calls may be granted the same ones.
         const auto granted = ctx.step->take_up_to(r.content.size());
-        if (!pointer && r.content.size() > granted) {
-            r.content.resize(granted);
+        shrink(granted);
+        // A pointer to the saved whole stays whole: it is the only way to the output. Without one
+        // nothing passes the step.
+        if (!saved && r.content.size() > granted) {
+            r.content.resize(simd::utf8_floor(r.content, granted));
         }
     }
-    if (pointer || r.content.size() < whole) {
+    if (r.content.size() < whole) {
         // Not shown whole: what the tool recorded as read was not read (an edit reads it first).
         for (const auto& path : r.forget_on_spill) {
             ctx.agent.files.forget(path);

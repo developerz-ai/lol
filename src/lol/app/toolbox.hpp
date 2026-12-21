@@ -32,6 +32,7 @@ public:
         // Before each model step of an agent, on the blocking pool: the session's look at what
         // changed on disk (08 § When a change takes effect). Empty = none.
         std::function<void(std::string_view agent)> at_step{};
+        std::filesystem::path scratchpad{}; // set with the session
     };
 
     RegistryToolbox(const tools::Registry& registry,
@@ -41,11 +42,16 @@ public:
 
     [[nodiscard]] std::vector<provider::ToolDef> defs() const override;
     [[nodiscard]] bool parallel_safe(const provider::ToolCall& call) const override;
+    // web, pr and mcp wait on the network, not on the blocking pool: the per-core cap skips them.
+    [[nodiscard]] bool own_bound(const provider::ToolCall& call) const override;
     boost::asio::awaitable<agent::CallOutcome> call(const provider::ToolCall& call,
                                                     const agent::CallContext& ctx) override;
 
     // Children see it as LOL_SESSION_ID. Before the first call.
-    void set_session(std::string id) { where_.session_id = std::move(id); }
+    void set_session(std::string id, std::filesystem::path scratchpad) {
+        where_.session_id = std::move(id);
+        where_.scratchpad = std::move(scratchpad);
+    }
 
     // The hive's file sets (docs/idea/05): from here on every write of an edit tool, by whatever
     // name the model called it (`Edit`, `str_replace`, `write_file`), checks the calling agent's

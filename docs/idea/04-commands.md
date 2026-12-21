@@ -1,6 +1,6 @@
 # 04 — The five commands
 
-Prompts live in `prompts/commands/*.md`, embedded in the binary. A repo's own `.claude/commands/planx.md` or `feature.md` **wins** over the built-in (it carries that repo's real commands); lol appends its doctrine footer either way.
+Prompts live in `prompts/commands/*.md`, embedded in the binary. lol's own commands are **never overridden**: `/feature`, `/planx`, `/goal` and `/init` are always the built-in. A repo's own `.claude/commands/feature.md` or `planx.md` (any command file named like one of lol's commands, housekeeping included) is reached as `/lfeature`, `/lplanx`, `l` for local, and gets lol's doctrine footer (`/lfeature` and `/lgoal` are judged). `/init` does not write them: the repo's gate goes in `CLAUDE.md`, which the built-in reads.
 
 ## A plain goal: no command needed
 Type the goal, no slash. lol sizes it and runs the whole thing in one go:
@@ -66,7 +66,6 @@ docs/idea/README.md  index
 docs/idea/NN-*.md    thesis, users+flows, architecture, data model, surfaces, risks, roadmap, inspirations…
 docs/decisions/      one record per one-way door (stack, naming, licence)
 docs/plans/          empty, .gitkeep
-.claude/commands/planx.md, feature.md   adapted to this repo's real gate
 .gitignore .editorconfig LICENSE(MIT unless told)   tmp/ ignored
 ```
 Then `git init`, first commit. (`gh repo create --private` only when the idea or the user asks for a repo.)
@@ -75,7 +74,6 @@ Then `git init`, first commit. (`gh repo create --private` only when the idea or
 Claude Code's `/init`, done properly: read the tree, build files, CI config, test layout, recent `git log`; then write or **update** (never clobber):
 - `CLAUDE.md`: stack + versions, exact commands (setup/dev/test/lint/gate), layout map, conventions observed in code, preventive rules (bugs an agent would write without the rule), status. Under ~200 lines; index, don't inline.
 - `AGENTS.md` symlink if absent.
-- `.claude/commands/planx.md`, `feature.md` with the repo's real gate command.
 - `docs/idea/` only when the repo has no design docs and the code shows a non-obvious design worth recording.
 - `tmp/` in `.gitignore`.
 Existing `.claude/` content is kept; lol merges, and reports what it added or changed.
@@ -97,12 +95,12 @@ Pick by number (`/resume 1`, `lol -r 1`), arrows + Enter, or `lol -c` for the ne
 ## `/model [ref]` — pick once, every role follows
 `/model` opens a fuzzy picker: profile → provider → model (or type a name: `/model opus`, `/model glm 5.4`). The choice is the persistent default (`lol.db`; `config.toml` holds only providers), and it applies between turns: `/model` while a run works says so and changes nothing.
 
-**`main` is what you picked, always.** The other roles run on it too, unless your words name a model for one. With `LOL_AUTO_STAFF=1` lol picks them from the same profile, by capability and price (auto staff, below); one model in the profile, no list, or no scores → every role runs on main.
+**`main` is what you picked, always.** The other roles run on it too, unless your words name a model for one. By default lol picks them from the same profile, by capability and price (auto staff, below): main is the boss, the plan role gets the strongest model, workers a cheap capable one; one model in the profile, no list, or no scores → every role runs on main.
 
 ### Auto staff: a smart plan, cheap code, a strong check
 For a bigger goal lol plans with the smartest model, codes with the cheapest one that is good enough, and has the work checked by a strong model of another family. Small tasks stay on main: no planner, no staff.
 
-**Off by default.** `LOL_AUTO_STAFF=1` turns it on. It goes on by default only when measured runs show it beats main alone. The one comparison so far (one task, 2026-12): auto staff passed it at $1.75 in 30 min; Claude Fable alone at $1.02 in 3 min; GLM alone at $0.76 in 16 min. Off, every role runs on main unless your words name a model (below), and nothing here applies.
+**On by default** (owner, 2026-12-20: "main = boss, plan = smart guys, feature = workers"); `LOL_AUTO_STAFF=0` keeps every role on main. Without Epoch's index, prices stand for strength. The one measured comparison so far (one task, 2026-12): auto staff passed it at $1.75 in 30 min; Claude Fable alone at $1.02 in 3 min; GLM alone at $0.76 in 16 min: the default is the owner's call, the A/B is still owed (§ Limits).
 
 **Capability** is the [Epoch Capabilities Index](https://epoch.ai/benchmarks) (Epoch AI, CC BY 4.0; [decision 012](../decisions/012-auto-staff-on-an-open-index.md)). It says how capable a model is in general, not how well it codes. Two models are equal when each score lies inside the other's interval. "Top" is the best score in the index.
 **Price** is $ per million tokens at the mix lol's runs have: 94 % cached reads, 4 % input, 2 % output, so a cheap input price with a dear cache does not look cheap. An unknown cache price counts as the input price.
@@ -124,7 +122,7 @@ For a bigger goal lol plans with the smartest model, codes with the cheapest one
 - **A pick whose provider is down** (5xx, 429, no connection after the quick tries) is not waited for: main answers that call, and the pick is asked again on the next one. Main itself is waited for ([15 § 2](15-contracts.md)).
 - **Who did what**: each agent row shows its model; a run that used several ends with a line `models: claude-fable-5.2 $0.62 · glm-5.4 $0.41`, plus `· N failover(s)` when a model stood in for another ([02](02-providers-and-profiles.md)); `/model` shows the staff after every pick: `staff: every role on X`, or `staff: main X · worker Y · judge Z` with only the roles that differ.
 - **Off**: "just opus". With "from now on" it is remembered until you pick a model with `/model`.
-- Order of precedence: your words, then `model:` in a command or role file, then auto staff. Never across profiles: a work `/model` never spends a personal account.
+- Order of precedence: your words (a model or a list, § Dynamic), then `model:` in a command or role file, then a plan seat's `Model` cell ([05](05-subagents.md)), then auto staff. Never across profiles: a work `/model` never spends a personal account.
 
 What it picks, worked out on the lists of 2026-12-16 (score; $ per million tokens at lol's mix):
 | Profile, main | plan | worker, explore | judge |
@@ -145,11 +143,20 @@ How words map to roles:
 | "X plans" / "X for explore" / "X judges" | unchanged | unchanged | that role = X |
 The orchestrator is the one model you chose with `/model`; a plain "using X" never silently swaps it.
 
+**A list for any role.** Every role but main takes several models, one rule for all (plan, explore, worker, judge/review, compact, advisor through plan, custom roles through worker):
+- **Commas or "and" mix**: "workers deepseek 4, hy4 flash, sonnet". Agents of the role started in parallel rotate across the mix; each call falls back through the rest of it.
+- **` then ` falls back** ([decision 016](../decisions/016-provider-failover-words.md)): "workers deepseek 4 then hy4 flash then sonnet". Every agent starts on the first; the others stand in for that call only, in order, when a call fails on 016's conditions (before any output: a 429, a 5xx, no connection, 401/403/404, no credit), after the ref's own chain.
+- **Both**: "workers ds 4, hy4 flash then sonnet" is a mix of two with sonnet behind both. Split on ` then ` first: the head is the mix, the tail the fallbacks.
+- **The judge** starts on the first model of its list of a family that did none of the work; none → the list's order.
+- **Main is one model**, the boss with its prompt cache: a mix for it ("main kimi, glm", "just kimi, glm") is refused with the `then` form as the fix; "kimi then glm orchestrates" sets its fallbacks as `/model kimi then glm` does.
+- A name the catalog lacks in a list is said, and main takes its seat; a list of which nothing resolves is refused.
+- Auto staff still picks one model per role; your list for a role replaces it. `/model` shows a list as its first model and how many more: `worker ds-4 +2`.
+
 **When a change takes hold.** Subagents started after it use it at once. The main agent, the command's judge and the compactor cannot switch while a command runs: a change until exit or "from now on" moves them from your next message, one for this command never does, and `set_models` answers with what did not switch and names `/model`.
 
 Model choices in plain words apply to **that command only**, unless the words say "from now on" / "always" (then the main model persists like `/model`; the other roles last until lol exits). lol resolves names against the catalog of the profile in use ([15 § 5](15-contracts.md) `set_models`).
 
-Worked example (one router, several upstreams behind it, `LOL_AUTO_STAFF=1`):
+Worked example (one router, several upstreams behind it, auto staff on, the default):
 ```
 $ lol
 /model glm 5.4                    → work/mar/glm-5.4 (persisted); the other roles: auto staff from mar's catalog
@@ -161,7 +168,7 @@ $ lol
                                   → this run: workers = kimi-k3; main stays, plan and judge = auto staff
 from now on just glm 5.4          → persisted: every role = glm-5.4, auto staff off
 ```
-The status line always shows the live staff (`opus + glm`), `/model` prints it after every pick, and each subagent row in the agent panel shows its model, so nothing is hidden.
+The status line always shows the live staff (`opus + glm`), `/model` prints it after every pick, and each subagent row in the agent panel shows its model as `provider/model[window]` (`zai/glm-5.4[200k]`), so nothing is hidden.
 
 ## Limits
 `/feature` merges when CI is green and every review thread and comment is answered and resolved; no review or approval is waited for. A red or pending check, an open thread or requested changes are a signal to fix, never to bypass. When only a rule no agent can meet still blocks (a required approval), lol merges with `--admin` if the user has admin permission on the repo, pinned to the head it checked, and the report names the rule; without that permission it reports blocked ([decision 007](../decisions/007-admin-merge-opt-in.md)).

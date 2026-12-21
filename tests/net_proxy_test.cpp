@@ -165,3 +165,24 @@ TEST_CASE("ca: probe order for a static OpenSSL", "[net][ca]") {
               CaSource{.kind = CaSource::Kind::file, .path = "/etc/pki/tls/certs/ca-bundle.crt"});
     }
 }
+
+TEST_CASE("proxy: ALL_PROXY stands in for an unset scheme variable", "[net][proxy]") {
+    const auto config = ProxyConfig::from_env(
+        env_of({{"ALL_PROXY", "http://all:1"}, {"HTTP_PROXY", "http://web:2"}}));
+    CHECK(config.https == "http://all:1");
+    CHECK(config.http == "http://web:2");
+    CHECK(ProxyConfig::from_env(env_of({{"all_proxy", "http://low:3"}})).http == "http://low:3");
+}
+
+TEST_CASE("proxy: NO_PROXY networks in CIDR form", "[net][proxy]") {
+    using lol::net::no_proxy_matches;
+    CHECK(no_proxy_matches("10.0.0.0/8", "10.20.30.40", 443));
+    CHECK_FALSE(no_proxy_matches("10.0.0.0/8", "11.0.0.1", 443));
+    CHECK(no_proxy_matches("example.com, 192.168.1.0/24", "192.168.1.255", 80));
+    CHECK_FALSE(no_proxy_matches("192.168.1.0/24", "192.168.2.1", 80));
+    CHECK(no_proxy_matches("fd00::/8", "fd12::1", 443));
+    CHECK_FALSE(no_proxy_matches("fd00::/8", "fe80::1", 443));
+    CHECK(no_proxy_matches("0.0.0.0/0", "8.8.8.8", 443));
+    CHECK_FALSE(no_proxy_matches("10.0.0.0/33", "10.0.0.1", 443));   // not a network
+    CHECK_FALSE(no_proxy_matches("10.0.0.0/8", "ten.example", 443)); // names never match a range
+}

@@ -49,7 +49,8 @@ std::size_t wire_bytes(const provider::Message& message) {
         } else if (const auto* r = std::get_if<provider::ToolResult>(&part)) {
             n += r->content.size();
         } else if (const auto* img = std::get_if<provider::Image>(&part)) {
-            n += img->base64.size() / 4; // images bill far below their base64 size
+            // Billed by pixels, not bytes: at most kImageTokens, however big the file.
+            n += std::min(img->base64.size() / 4, kImageTokens * 4);
         }
     }
     return n;
@@ -93,6 +94,16 @@ bool append_to_last_result(provider::Message& message, std::string_view text) {
         }
     }
     return false;
+}
+
+std::size_t strip_thinking_from(std::vector<provider::Message>& history, std::size_t from) {
+    std::size_t dropped = 0;
+    for (auto i = from; i < history.size(); ++i) {
+        dropped += std::erase_if(history[i].parts, [](const provider::Part& p) {
+            return std::holds_alternative<provider::Thinking>(p);
+        });
+    }
+    return dropped;
 }
 
 } // namespace lol::agent

@@ -2,6 +2,7 @@
 
 #include "lol/tools/process.hpp"
 #include "lol/tools/services.hpp"
+#include "lol/tools/state.hpp"
 
 #include <algorithm>
 #include <array>
@@ -43,6 +44,15 @@ void sort_unique(std::vector<std::string>& v) {
     v.erase(dup.begin(), dup.end());
 }
 
+// The command git suggests for a repo it refuses as owned by another user, else the usual one.
+std::string safe_directory_command(std::string_view err, const std::filesystem::path& dir) {
+    constexpr std::string_view kCall = "git config --global --add safe.directory ";
+    if (const auto at = err.find(kCall); at != std::string_view::npos) {
+        return std::string(first_line(err.substr(at)));
+    }
+    return std::format("{}{}", kCall, dir.string());
+}
+
 // Outside a repo, or with no git at all: nullopt, and the caller uses the walk's own rules. Any
 // other failure (a timeout, a list past kListCap, a broken repo) is an error the caller reports:
 // never mistaken for "not a repo", which would silently search the wrong file set.
@@ -71,6 +81,16 @@ git(std::vector<std::string> args,
         co_return std::unexpected(std::format("git {}: {}", sub, run.error()));
     }
     if (run->exit_code == 128 && run->err.find("not a git repository") != std::string::npos) {
+        co_return std::nullopt;
+    }
+    if (run->exit_code == 128 && run->err.find("dubious ownership") != std::string::npos) {
+        // A checkout another user owns (a mount in a container): git refuses it, the walk still
+        // honours .gitignore. Said, with git's own fix, never an error that stops the search.
+        ctx.agent.reminders->push(std::format(
+            "git refuses {} (\"dubious ownership\": another user owns it), so it was searched "
+            "without git; .gitignore still applied. To let git in: {}",
+            dir.string(),
+            safe_directory_command(run->err, dir)));
         co_return std::nullopt;
     }
     if (run->exit_code != 0) {

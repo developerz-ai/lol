@@ -23,6 +23,8 @@ inline constexpr std::string_view kProtocol = "2025-06-18";
 // Versions this client speaks: the one it asks for, and the previous streamable-HTTP revision a
 // server may answer with. Anything else ends the handshake (the spec's "disconnect").
 inline constexpr std::array<std::string_view, 2> kSupportedProtocols{"2025-06-18", "2025-03-26"};
+// Accepted from a stdio server only (Transport::speaks_first_protocol).
+inline constexpr std::string_view kFirstProtocol = "2024-11-05";
 
 struct ToolDef {
     std::string name;
@@ -47,7 +49,9 @@ struct Handshake {
 deserialize_tools(std::string_view json_text);
 
 // A tools/call result → text (+ at most one image); isError → is_error. Base64 is kept as given.
-[[nodiscard]] ToolResult convert_result(const boost::json::value& result);
+// With `more`, every image after the first goes there instead of a line saying it was omitted.
+[[nodiscard]] ToolResult convert_result(const boost::json::value& result,
+                                        std::vector<Image>* more = nullptr);
 
 class Client {
 public:

@@ -9,8 +9,8 @@ import { CI_SCRIPT_JOBS, WORKFLOW } from './ci';
 import { flagBool, flagRepo, flagString, onlyFlags, parseArgs } from './lib/args';
 import { Causes, cleanLine } from './lib/ci-log';
 import { run } from './lib/exec';
-import { EXIT, main, refuse, ScriptExit, usage } from './lib/exit';
-import { Gh, type JobInfo, type RunInfo } from './lib/gh';
+import { EXIT, main, ScriptExit, usage } from './lib/exit';
+import { Gh, type JobInfo, needGh, type RunInfo } from './lib/gh';
 import { eachLine } from './lib/log';
 import { printable } from './lib/terminal';
 import { parseLegs } from './lib/workflow';
@@ -207,8 +207,7 @@ if (import.meta.main) {
     if (pr !== undefined && (!Number.isInteger(pr) || pr <= 0)) throw usage(HELP);
     if (repo !== undefined && pr === undefined && runId === undefined)
       throw usage('bin/ci-failures: --repo needs a <pr> or a --run <id>');
-    if (Bun.which('gh') === null)
-      throw refuse('bin/ci-failures: gh not found: install the GitHub CLI');
+    needGh('bin/ci-failures');
     const root = join(import.meta.dir, '..');
     const legs = parseLegs(readFileSync(join(root, WORKFLOW), 'utf8')).map((l) => l.name);
     const save = flagString(args, 'save');

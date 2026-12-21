@@ -99,9 +99,14 @@ constexpr std::array kToolAliases{
     Alias{"run_shell_command", "bash"},
     Alias{"read_file", "read"},
     Alias{"view", "read"},
+    Alias{"ls", "read"}, // a directory reads as its listing
     Alias{"str_replace", "edit"},
     Alias{"replace", "edit"},
+    Alias{"MultiEdit", "edit"},
     Alias{"write_file", "write"},
+    Alias{"WebFetch", "web"},
+    Alias{"WebSearch", "web"},
+    Alias{"TodoWrite", "todo"},
 };
 
 // Argument names from the same harnesses; applied only when the schema lacks the alias itself.
@@ -116,6 +121,38 @@ constexpr std::array kArgAliases{
     Alias{"new_str", "new"},
     Alias{"replace_all", "all"},
     Alias{"replaceAll", "all"},
+    Alias{"run_in_background", "background"},
+    Alias{"-i", "case_insensitive"},
+    Alias{"-C", "context"},
+    Alias{"head_limit", "max"},
+    Alias{"start_line", "offset"},
+    Alias{"url", "urls"},
+    Alias{"query", "queries"},
+    Alias{"prompt", "question"},
+    Alias{"skill", "name"},
+    Alias{"todos", "items"},
+    Alias{"content", "text"},
+    Alias{"subagent_type", "role"},
+};
+
+// Enum values from the same harnesses (TodoWrite's statuses), where the schema's enum lacks them.
+constexpr std::array kValueAliases{
+    Alias{"completed", "done"},
+    Alias{"cancelled", "dropped"},
+};
+
+// Arguments other harnesses send that lol has no use for, on a tool whose schema has `instead`:
+// dropped, and the result says why.
+struct Dropped {
+    std::string_view from;
+    std::string_view instead;
+    std::string_view why;
+};
+
+constexpr std::array kDroppedArgs{
+    Dropped{"timeout",
+            "silence_ms",
+            "no wall-clock limit: a command is killed only after silence_ms without output"},
 };
 
 std::string fold(std::string_view s, bool drop_separators) {
@@ -236,6 +273,17 @@ json::object coerce_object(json::object obj, const json::object& schema) {
 
 json::value coerce(json::value v, const json::object& schema) {
     const auto type = type_of(schema);
+    if (const auto* e = schema.if_contains("enum");
+        e != nullptr && e->is_array() && v.is_string()) {
+        const auto& values = e->get_array();
+        for (const auto& a : kValueAliases) {
+            if (v.get_string() == a.from &&
+                std::ranges::find(values, json::value(a.from)) == values.end() &&
+                std::ranges::find(values, json::value(a.to)) != values.end()) {
+                return json::value(a.to);
+            }
+        }
+    }
     if (v.is_string()) {
         const std::string_view s = v.get_string();
         if (type == "integer") {
@@ -494,7 +542,31 @@ bool fits(const json::value& v, std::string_view type) {
            (type == "object" && v.is_object());
 }
 
+constexpr std::string_view kMadeUp = "…"; // the text placeholder of a suggestion
+
 json::value placeholder(const json::object& schema);
+json::object example_of(const json::object& schema, const json::object& sent);
+
+// A sent value that fits its field, repaired inside: an object (or each object of an array) keeps
+// what of it is valid and gets placeholders for what it lacks.
+json::value example_value(const json::value& v, const json::object& schema) {
+    const auto type = type_of(schema);
+    if (type == "object" && v.is_object()) {
+        return example_of(schema, v.get_object());
+    }
+    const auto* items = schema.if_contains("items");
+    if (type == "array" && v.is_array() && items != nullptr && items->is_object() &&
+        type_of(items->get_object()) == "object") {
+        json::array out;
+        for (const auto& item : v.get_array()) {
+            out.push_back(item.is_object()
+                              ? json::value(example_of(items->get_object(), item.get_object()))
+                              : placeholder(items->get_object()));
+        }
+        return out;
+    }
+    return v;
+}
 
 // The smallest valid call: every required field, from what was sent when it fits (a stray key
 // whose value fits a missing field is taken as that field: `file` → `path`), else a placeholder;
@@ -524,7 +596,7 @@ json::object example_of(const json::object& schema, const json::object& sent) {
         const auto& sub = field.is_object() ? field.get_object() : empty;
         const auto type = type_of(sub);
         if (const auto* v = sent.if_contains(name); v != nullptr && fits(*v, type)) {
-            out[name] = type == "object" ? json::value(example_of(sub, v->get_object())) : *v;
+            out[name] = example_value(*v, sub);
             continue;
         }
         const auto stray = std::ranges::find_if(
@@ -627,7 +699,23 @@ json::value placeholder(const json::object& schema) {
         e != nullptr && e->is_array() && !e->get_array().empty()) {
         return e->get_array().front();
     }
-    return "…";
+    return json::string(kMadeUp);
+}
+
+// Whether a suggestion holds a text no one sent (kMadeUp): run as it stands it would write that
+// placeholder (an edit's missing `new` put an ellipsis over the match), so it is not offered.
+bool made_up(const json::value& v) {
+    if (v.is_string()) {
+        return v.get_string() == kMadeUp;
+    }
+    if (v.is_array()) {
+        return std::ranges::any_of(v.get_array(), made_up);
+    }
+    if (v.is_object()) {
+        return std::ranges::any_of(
+            v.get_object(), [](const json::key_value_pair& kv) { return made_up(kv.value()); });
+    }
+    return false;
 }
 
 // "<tool>: <why>; you sent <args>. Try: <tool> <a valid call>": the fix, not the schema.
@@ -652,6 +740,25 @@ std::string corrected(const Tool& t, std::string_view why, const json::value& se
         }
     }
     auto example = example_of(t.schema, small);
+    // A suggestion that would fail again, is the call that just failed, or holds a text made up
+    // for a field never sent, is no help: then the field list in `why` is the whole answer.
+    // Checked with the big fields as they were sent.
+    auto whole = example;
+    for (const auto k : as_sent) {
+        whole[k] = sent.get_object().at(k);
+    }
+    if (!validate(t.schema, whole) || json::value(whole) == sent || made_up(whole)) {
+        return std::format("{}: {}; you sent {}", t.name, why, shown);
+    }
+    // A declared field sent with a bad value is left out of the suggestion: named, so the model
+    // does not think it was kept (an unknown field is named in `why` already).
+    std::string dropped;
+    for (const auto& [k, v] : small) {
+        if (props != nullptr && props->is_object() && props->get_object().contains(k) &&
+            !example.contains(k)) {
+            dropped += std::format("{}{}", dropped.empty() ? "" : ", ", std::string_view(k));
+        }
+    }
     std::string rest;
     for (const auto k : as_sent) {
         example.erase(k);
@@ -659,6 +766,9 @@ std::string corrected(const Tool& t, std::string_view why, const json::value& se
     }
     if (!rest.empty()) {
         rest = std::format(", with {} as you sent {}", rest, as_sent.size() == 1 ? "it" : "them");
+    }
+    if (!dropped.empty()) {
+        rest += std::format(" ({} left out: the value sent was not valid)", dropped);
     }
     return std::format("{}: {}; you sent {}. Try: {} {}{}",
                        t.name,
@@ -671,13 +781,25 @@ std::string corrected(const Tool& t, std::string_view why, const json::value& se
 
 } // namespace
 
+const Tool* resolve_tool(const Registry& registry, std::string_view name) {
+    auto tool = resolve_name(registry, name);
+    return tool ? *tool : nullptr;
+}
+
 std::expected<Repaired, std::string>
 repair(const Registry& registry, std::string_view name, const json::value& raw_args) {
     auto tool = resolve_name(registry, name);
     if (!tool) {
         return std::unexpected(tool.error());
     }
-    const Tool& t = **tool;
+    auto args = repair_args(**tool, raw_args);
+    if (!args) {
+        return std::unexpected(std::move(args.error()));
+    }
+    return Repaired{.tool = *tool, .args = std::move(args->args), .note = std::move(args->note)};
+}
+
+std::expected<RepairedArgs, std::string> repair_args(const Tool& t, const json::value& raw_args) {
     json::value v = raw_args;
     if (v.is_string()) {
         auto parsed = parse_json(v.get_string());
@@ -713,11 +835,22 @@ repair(const Registry& registry, std::string_view name, const json::value& raw_a
             raw["edits"] = json::array{std::move(e)};
         }
     }
+    std::string note;
+    if (const auto* props = t.schema.if_contains("properties");
+        props != nullptr && props->is_object()) {
+        for (const auto& d : kDroppedArgs) {
+            if (raw.contains(d.from) && !props->get_object().contains(d.from) &&
+                props->get_object().contains(d.instead)) {
+                raw.erase(d.from);
+                note += std::format("{}[{} ignored: {}]", note.empty() ? "" : "\n", d.from, d.why);
+            }
+        }
+    }
     auto args = coerce_object(std::move(raw), t.schema);
     if (auto valid = validate(t.schema, args); !valid) {
         return std::unexpected(corrected(t, valid.error(), json::value(args)));
     }
-    return Repaired{.tool = &t, .args = std::move(args)};
+    return RepairedArgs{.args = std::move(args), .note = std::move(note)};
 }
 
 } // namespace lol::tools

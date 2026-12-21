@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { doctor } from './doctor';
+import { builds, doctor, linters } from './doctor';
 import { type Runner, run } from './lib/exec';
 import { shq } from './lib/terminal';
 
@@ -187,4 +187,56 @@ describe('doctor --prune', () => {
 
 test('shq: a pasted path stays one shell word', () => {
   expect(shq(".claude/worktrees/a b;$(x)'q")).toBe("'.claude/worktrees/a b;$(x)'\\''q'");
+});
+
+describe('the linters', () => {
+  const v =
+    (major: number): Runner =>
+    () =>
+      Promise.resolve({
+        code: 0,
+        stdout: `Ubuntu clang-format version ${major}.1.0\n`,
+        stderr: '',
+        timedOut: false,
+        ms: 0,
+      });
+  test("only another LLVM major (22) is a FIX naming CI's, not ok", async () => {
+    const r = { lines: [] as string[], fixes: 0 };
+    await linters(r, v(22), (name) => (/-\d+$/.test(name) ? null : `/usr/bin/${name}`));
+    expect(r.fixes).toBe(2);
+    expect(r.lines.join('\n')).toContain('sudo apt-get install -y clang-tidy-19');
+  });
+  test('the pinned major is ok', async () => {
+    const r = { lines: [] as string[], fixes: 0 };
+    await linters(r, v(19), (name) => `/usr/bin/${name}`);
+    expect(r.fixes).toBe(0);
+  });
+});
+
+describe('build dirs', () => {
+  test("bench's and the musl build's dirs are known; a stale dependency record is a note", async () => {
+    const root = mkdtempSync(join(tmpdir(), 'lol-doctor-builds-'));
+    try {
+      copyFileSync(
+        join(import.meta.dir, '..', 'CMakePresets.json'),
+        join(root, 'CMakePresets.json'),
+      );
+      writeFileSync(join(root, 'vcpkg.json'), '{"name":"lol"}\n');
+      for (const d of ['bench', 'dist-linux', 'debug'])
+        mkdirSync(join(root, 'build', d), { recursive: true });
+      writeFileSync(join(root, 'build/bench/CMakeCache.txt'), '');
+      writeFileSync(join(root, 'build/dist-linux/CMakeCache.txt'), '');
+      writeFileSync(join(root, 'build/debug/CMakeCache.txt'), '');
+      writeFileSync(join(root, 'build/debug/lol-deps.sha256'), 'an older set\n');
+      const r = { lines: [] as string[], fixes: 0 };
+      await builds(r, run, root);
+      expect(r.fixes).toBe(0);
+      const text = r.lines.join('\n');
+      expect(text).toContain('ok    build/bench');
+      expect(text).toContain('note  build/debug');
+      expect(text).toContain('configured for another dependency set');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });

@@ -1,54 +1,65 @@
 width 200
- ● graph-lite   opus   checking huge page grants                                      27m   239k
- ● engine       glm    generating goldens for engine_mcp_tools_test                   26m   217k
- ◐ mcp          glm    waiting: build blocked on graph-lite/src/traversal.cpp         23m   188k
- ● analysis     glm    running goldens and incremental-facts suite                    22m   187k
- ✓ ci           glm    done: ASan 6 shards, macOS nightly                             26m   201k
-   agent       model     in    out cached    cost   time
- ● graph-lite  opus    200k    39k   150k   $1.20    27m
- ● engine      glm        0      0      0            26m
- ◐ mcp         glm        0      0      0            23m
- ● analysis    glm        0      0      0            22m
- ✓ ci          glm        0      0      0            26m
+ ● graph-lite   router/claude-opus-5-5[1m]   checking huge page grants                                      27m   239k · 84 t/s
+ ● engine       glm                          generating goldens for engine_mcp_tools_test                   26m   217k
+ ◐ mcp          glm                          waiting: build blocked on graph-lite/src/traversal.cpp         23m   188k
+ ● analysis     glm                          running goldens and incremental-facts suite                    22m   187k
+ ✓ ci           glm                          done: ASan 6 shards, macOS nightly                             26m   201k
+   agent       model                        in    out cached    cost   time
+ ● graph-lite  work.router/anthropic/c…   200k    39k   150k   $1.20    27m
+ ● engine      glm                           0      0      0            26m
+ ◐ mcp         glm                           0      0      0            23m
+ ● analysis    glm                           0      0      0            22m
+ ✓ ci          glm                           0      0      0            26m
 width 100
- ● graph-lite   opus   checking huge page grants                                      27m   239k
- ● engine       glm    generating goldens for engine_mcp_tools_test                   26m   217k
- ◐ mcp          glm    waiting: build blocked on graph-lite/src/traversal.cpp         23m   188k
- ● analysis     glm    running goldens and incremental-facts suite                    22m   187k
- ✓ ci           glm    done: ASan 6 shards, macOS nightly                             26m   201k
-   agent       model     in    out cached    cost   time
- ● graph-lite  opus    200k    39k   150k   $1.20    27m
- ● engine      glm        0      0      0            26m
- ◐ mcp         glm        0      0      0            23m
- ● analysis    glm        0      0      0            22m
- ✓ ci          glm        0      0      0            26m
+ ● graph-lite   router/claude-opus-5-5[1m]   checking huge page grants           27m   239k · 84 t/s
+ ● engine       glm                          generating goldens for engine_mc…   26m   217k
+ ◐ mcp          glm                          waiting: build blocked on graph-…   23m   188k
+ ● analysis     glm                          running goldens and incremental-…   22m   187k
+ ✓ ci           glm                          done: ASan 6 shards, macOS night…   26m   201k
+   agent       model                        in    out cached    cost   time
+ ● graph-lite  work.router/anthropic/c…   200k    39k   150k   $1.20    27m
+ ● engine      glm                           0      0      0            26m
+ ◐ mcp         glm                           0      0      0            23m
+ ● analysis    glm                           0      0      0            22m
+ ✓ ci          glm                           0      0      0            26m
 width 60
- ● graph-lite   opus   checking huge page gran…   27m   239k
- ● engine       glm    generating goldens for…    26m   217k
- ◐ mcp          glm    waiting: build blocked…    23m   188k
- ● analysis     glm    running goldens and inc…   22m   187k
- ✓ ci           glm    done: ASan 6 shards, ma…   26m   201k
-   agent       model     in    out cached    cost   time
- ● graph-lite  opus    200k    39k   150k   $1.20    27m
- ● engine      glm        0      0      0            26m
- ◐ mcp         glm        0      0      0            23m
- ● analysis    glm        0      0      0            22m
- ✓ ci          glm        0      0      0            26m
+ ● graph-lite   router/claude-opus-5-5[1m]        27m   239k
+ ● engine       glm                               26m   217k
+ ◐ mcp          glm                               23m   188k
+ ● analysis     glm                               22m   187k
+ ✓ ci           glm                               26m   201k
+   agent       model                      time
+ ● graph-lite  work.router/anthropic/c…    27m
+   in 200k  out 39k  cached 150k  cost $1.20
+ ● engine      glm                         26m
+   in 0  out 0  cached 0
+ ◐ mcp         glm                         23m
+   in 0  out 0  cached 0
+ ● analysis    glm                         22m
+   in 0  out 0  cached 0
+ ✓ ci          glm                         26m
+   in 0  out 0  cached 0
 width 30
- ● graph-lite   opus
- ● engine       glm 
- ◐ mcp          glm 
- ● analysis     glm 
- ✓ ci           glm 
-   agent       model   time
- ● graph-lite  opus     27m
-   in 200k  out 39k
-   cached 150k  cost $1.20
- ● engine      glm      26m
-   in 0  out 0  cached 0
- ◐ mcp         glm      23m
-   in 0  out 0  cached 0
- ● analysis    glm      22m
-   in 0  out 0  cached 0
- ✓ ci          glm      26m
-   in 0  out 0  cached 0
+ ● graph-lite
+ ● engine
+ ◐ mcp
+ ● analysis
+ ✓ ci
+   agent        time
+ ● graph-lite    27m
+model work.router/anthropic/cl
+aude-opus-5-5  in 200k
+   out 39k  cached 150k
+   cost $1.20
+ ● engine        26m
+   model glm  in 0  out 0
+   cached 0
+ ◐ mcp           23m
+   model glm  in 0  out 0
+   cached 0
+ ● analysis      22m
+   model glm  in 0  out 0
+   cached 0
+ ✓ ci            26m
+   model glm  in 0  out 0
+   cached 0

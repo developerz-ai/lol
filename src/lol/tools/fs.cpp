@@ -7,6 +7,7 @@
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -20,6 +21,7 @@
 #include <cstring>
 #include <format>
 #include <functional>
+#include <map>
 #include <optional>
 #include <random>
 #include <set>
@@ -75,14 +77,37 @@ read_fd(int fd, const std::filesystem::path& p, std::size_t max_bytes) {
     }
 }
 
-// Makes a rename durable: the new directory entry survives a crash only once the directory
-// itself is synced.
-std::expected<void, std::string> sync_dir(const std::filesystem::path& dir) {
+// Makes a rename into `dir` durable: the new directory entry survives a crash only once the
+// directory itself is synced. A directory the user may write but not read (mode 0300) cannot be
+// opened to fsync: the file just renamed into it (`inside`) is opened instead, for reading or else
+// for writing (a write-only file; never truncated), and its whole file system synced; a file
+// neither way open (mode 0000) leaves sync(2). A file system that takes no fsync of a directory
+// (EINVAL) keeps no state to flush. None of these turns a write that landed into an error.
+std::expected<void, std::string> sync_dir(const std::filesystem::path& dir,
+                                          const std::filesystem::path& inside) {
     const UniqueFd fd(::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
     if (!fd) {
-        return std::unexpected(sys_error(dir, "open"));
+        if (errno != EACCES && errno != EPERM) {
+            return std::unexpected(sys_error(dir, "open"));
+        }
+        int raw = ::open(inside.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+        if (raw < 0 && (errno == EACCES || errno == EPERM)) {
+            raw = ::open(inside.c_str(), O_WRONLY | O_CLOEXEC | O_NOFOLLOW);
+        }
+        if (raw < 0) {
+            if (errno != EACCES && errno != EPERM) {
+                return std::unexpected(sys_error(inside, "open"));
+            }
+            ::sync();
+            return {};
+        }
+        const UniqueFd file(raw);
+        if (::syncfs(file.get()) != 0) {
+            return std::unexpected(sys_error(dir, "syncfs"));
+        }
+        return {};
     }
-    if (::fsync(fd.get()) != 0) {
+    if (::fsync(fd.get()) != 0 && errno != EINVAL) {
         return std::unexpected(sys_error(dir, "fsync"));
     }
     return {};
@@ -288,6 +313,34 @@ struct Staged {
     std::uint64_t hash = 0;
 };
 
+// Best effort, as `cp -p` does: the new file keeps the old one's owner (when lol may set it), its
+// extended attributes and so its ACL (`system.posix_acl_access` is one). A file system without
+// them, or an attribute lol may not set, leaves the new file as created.
+void keep_owner_and_xattrs(const std::filesystem::path& old, const struct stat& st, int fd) {
+    // Compared with what the new file got, not with the effective ids: a setgid directory hands
+    // its own group to every file made in it.
+    struct stat now{};
+    if (::fstat(fd, &now) != 0 || now.st_uid != st.st_uid || now.st_gid != st.st_gid) {
+        if (::fchown(fd, st.st_uid, st.st_gid) != 0) {
+            // Best effort: a file lol may not hand over stays the caller's.
+        }
+    }
+    std::array<char, 4096> names{};
+    const auto listed = ::llistxattr(old.c_str(), names.data(), names.size());
+    if (listed <= 0) {
+        return;
+    }
+    std::array<char, 4096> value{};
+    for (std::size_t at = 0; at < static_cast<std::size_t>(listed);) {
+        const char* name = names.data() + at;
+        at += std::strlen(name) + 1;
+        const auto n = ::lgetxattr(old.c_str(), name, value.data(), value.size());
+        if (n >= 0) {
+            static_cast<void>(::fsetxattr(fd, name, value.data(), static_cast<std::size_t>(n), 0));
+        }
+    }
+}
+
 // The new content of `p` in a temp file beside where it lands (O_EXCL, the old mode or `only`,
 // fsynced): renaming it in is the only step left. A symlink chain is followed to its final target;
 // a file with more than one hard link is refused.
@@ -329,6 +382,9 @@ stage_file(const std::filesystem::path& p, std::optional<mode_t> only, const Fil
     } else if (exists && ::fchmod(fd.get(), mode) != 0) {
         return std::unexpected(sys_error(tmp, "chmod"));
     }
+    if (exists && !only) {
+        keep_owner_and_xattrs(target, st, fd.get());
+    }
     auto hash = fill(fd.get(), tmp);
     if (!hash) {
         return std::unexpected(hash.error());
@@ -349,7 +405,7 @@ std::expected<void, std::string> install(const Staged& staged) {
         return std::unexpected(sys_error(staged.target, "rename"));
     }
     guard.armed = false;
-    if (auto synced = sync_dir(staged.target.parent_path()); !synced) {
+    if (auto synced = sync_dir(staged.target.parent_path(), staged.target); !synced) {
         return std::unexpected(std::format("{} was written, but making it durable failed: {}",
                                            staged.target.string(),
                                            synced.error()));
@@ -472,12 +528,14 @@ FileBatch::~FileBatch() {
 
 std::expected<void, std::string> FileBatch::stage(const std::filesystem::path& p,
                                                   const ByteSource& source,
-                                                  std::span<const Splice> splices) {
+                                                  std::span<const Splice> splices,
+                                                  const std::optional<FileStamp>& before) {
     auto staged = stage_file(p, std::nullopt, spliced(source, splices));
     if (!staged) {
         return std::unexpected(staged.error());
     }
-    staged_.push_back(Staged{.target = staged->target, .tmp = staged->tmp, .hash = staged->hash});
+    staged_.push_back(Staged{
+        .target = staged->target, .tmp = staged->tmp, .hash = staged->hash, .before = before});
     return {};
 }
 
@@ -510,6 +568,13 @@ std::expected<std::vector<Written>, std::string> FileBatch::commit() {
     };
     std::string failure;
     for (const auto& s : staged_) {
+        // Compared before the link below, which moves the ctime of the file it names.
+        if (stamp_of(s.target) != s.before) {
+            failure = std::format("{} changed on disk while the batch was prepared (saved by "
+                                  "someone else); read it again, then repeat the edit",
+                                  s.target.string());
+            break;
+        }
         std::filesystem::path saved;
         if (::access(s.target.c_str(), F_OK) == 0) {
             saved = s.target.parent_path() / temp_name(s.target);
@@ -540,19 +605,19 @@ std::expected<std::vector<Written>, std::string> FileBatch::commit() {
             "{}; {} files of the batch could not be put back:{}", failure, stuck.size(), list));
     }
     std::vector<Written> out;
-    std::set<std::filesystem::path> dirs;
+    std::map<std::filesystem::path, std::filesystem::path> dirs; // → one file renamed into it
     for (std::size_t i = 0; i < staged_.size(); ++i) {
         if (!done[i].saved.empty()) {
             (void)::unlink(done[i].saved.c_str()); // the old inode, kept only for an undo
         }
-        dirs.insert(staged_[i].target.parent_path());
+        dirs.emplace(staged_[i].target.parent_path(), staged_[i].target);
         out.push_back(Written{.path = staged_[i].target,
                               .hash = staged_[i].hash,
                               .stamp = stamp_of(staged_[i].target)});
     }
     staged_.clear();
-    for (const auto& d : dirs) {
-        if (auto synced = sync_dir(d); !synced) {
+    for (const auto& [d, inside] : dirs) {
+        if (auto synced = sync_dir(d, inside); !synced) {
             return std::unexpected(std::format(
                 "the files were written, but making them durable failed: {}", synced.error()));
         }

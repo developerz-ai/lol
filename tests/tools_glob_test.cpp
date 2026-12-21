@@ -164,3 +164,68 @@ TEST_CASE("glob: errors and empty results name the call to try next", "[tools][g
     r = h.call(glob_tool(), {{"pattern", "*.ts"}});
     CHECK(r.content == "no files match *.ts\n[in subdirectories too: glob {pattern: \"**/*.ts\"}]");
 }
+
+TEST_CASE("glob: lol's own state dir is never listed (HOME as the repo)", "[tools][glob]") {
+    // GX10: a dotfiles repo at $HOME walked into ~/.lol (lol.db, locks, logs, config.toml).
+    ToolHarness h;
+    const lol::test::ScopedEnv home({{"HOME", h.dir.path().c_str()}});
+    (void)put(h.dir, ".lol/config.toml", "key = \"sk-test\"\n");
+    (void)put(h.dir, ".lol/logs/lol.log", "x\n");
+    (void)put(h.dir, ".bashrc", "x\n");
+    CHECK(h.call(glob_tool(), {{"pattern", "**/*"}}).content == ".bashrc");
+}
+
+TEST_CASE("glob: a name that is not text is listed quoted, one path per line", "[tools][glob]") {
+    // GX3: `bad\xff\xfe.txt` went raw into the next request (not UTF-8: refused). GX4: a name
+    // with a newline printed as two paths.
+    ToolHarness h;
+    touch(put(h.dir, std::string("bad\xff\xfe.txt"), "x"), 3);
+    touch(put(h.dir, "new\nline.txt", "x"), 2);
+    touch(put(h.dir, "café.txt", "x"), 1);
+    const auto r = h.call(glob_tool(), {{"pattern", "*.txt"}});
+    REQUIRE_FALSE(r.is_error);
+    CHECK(r.content == "café.txt\n"
+                       "\"new\\nline.txt\"\n"
+                       "\"bad\\xff\\xfe.txt\"\n"
+                       "[a quoted name holds bytes that are not text, written as C escapes: bash "
+                       "reads it as $'new\\nline.txt']");
+}
+
+TEST_CASE("glob: a checkout git refuses as another user's is walked, and said", "[tools][glob]") {
+    // FT8: "dubious ownership" (a mounted checkout in a container) failed glob and grep.
+    ToolHarness h;
+    REQUIRE_FALSE(h.call(bash_tool(), {{"command", "git init -q"}}).is_error);
+    (void)put(h.dir, ".gitignore", "gen/\n");
+    (void)put(h.dir, "gen/x.ts", "x");
+    (void)put(h.dir, "src/a.ts", "x");
+    // GIT_CONFIG_*: a machine-wide `safe.directory = *` (CI runners) would let git trust it anyway.
+    const lol::test::ScopedEnv other({{"GIT_TEST_ASSUME_DIFFERENT_OWNER", "1"},
+                                      {"GIT_CONFIG_NOSYSTEM", "1"},
+                                      {"GIT_CONFIG_GLOBAL", "/dev/null"}});
+    const auto r = h.call(glob_tool(), {{"pattern", "**/*.ts"}});
+    REQUIRE_FALSE(r.is_error);
+    CHECK(r.content == "src/a.ts");
+    const auto said = h.agent.reminders->drain();
+    REQUIRE_FALSE(said.empty());
+    CHECK(said.front().find("safe.directory") != std::string::npos);
+}
+
+TEST_CASE("glob: a linked worktree honours the repository's info/exclude", "[tools][glob]") {
+    // FT32: in a linked worktree `.git` is a file, so info/exclude was never read. A real linked
+    // worktree: its `.git` names its own git dir, whose `commondir` leads to the main repository's.
+    ToolHarness h;
+    // Three calls: a commit runs alone (the commit guard).
+    for (const char* step :
+         {"git init -q main",
+          "git -C main -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m init",
+          "git -C main worktree add -q ../wt"}) {
+        const auto made = h.call(bash_tool(), {{"command", step}});
+        INFO(step << ": " << made.content);
+        REQUIRE_FALSE(made.is_error);
+    }
+    (void)put(h.dir, "main/.git/info/exclude", "secret.txt\n");
+    (void)put(h.dir, "wt/secret.txt", "x");
+    (void)put(h.dir, "wt/a.txt", "x");
+    CHECK(h.call(glob_tool(), {{"pattern", "*.txt"}, {"path", (h.dir / "wt").string()}}).content ==
+          "wt/a.txt");
+}

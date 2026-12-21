@@ -44,7 +44,9 @@ describe('configure', () => {
     const fake = fakeRunner(() => ({}));
     await configure(harness(fake), root, 'asan', compiler, true);
     expect(fake.calls).toHaveLength(1);
-    expect(line(fake.calls[0] ?? [])).toBe('cmake --preset asan --log-level=WARNING --fresh');
+    expect(line(fake.calls[0] ?? [])).toBe(
+      'timeout -k 30s 2700s cmake --preset asan --log-level=WARNING --fresh',
+    );
   });
 
   test('a stale toolchain also refreshes an incremental configure with build.ninja', async () => {
@@ -65,7 +67,9 @@ describe('configure', () => {
     // always=true: rerun even with build.ninja, as bin/check does for asan/tidy/tsan.
     const fake = fakeRunner(() => ({}));
     await configure(harness(fake), root, 'asan', compiler, true);
-    expect(line(fake.calls[0] ?? [])).toBe('cmake --preset asan --log-level=WARNING');
+    expect(line(fake.calls[0] ?? [])).toBe(
+      'timeout -k 30s 2700s cmake --preset asan --log-level=WARNING',
+    );
   });
 
   test('an unchanged cache with build.ninja and no always skips configure', async () => {
@@ -91,7 +95,9 @@ describe('configure', () => {
     writeFileSync(join(root, 'vcpkg-ports', 'isocline', 'paste.patch'), 'new');
     const fake = fakeRunner(() => ({}));
     await configure(harness(fake), root, 'asan', compiler);
-    expect(line(fake.calls[0] ?? [])).toBe('cmake --preset asan --log-level=WARNING --fresh');
+    expect(line(fake.calls[0] ?? [])).toBe(
+      'timeout -k 30s 2700s cmake --preset asan --log-level=WARNING --fresh',
+    );
     expect(readFileSync(join(build, DEPS_RECORD), 'utf8').trim()).toBe(dependencySet(root));
     // Recorded: the next run builds on it.
     const again = fakeRunner(() => ({}));
@@ -106,7 +112,9 @@ describe('configure', () => {
     writeFileSync(join(build, DEPS_RECORD), 'an-older-set\n');
     const fake = fakeRunner(() => ({}));
     await configure(harness(fake), root, 'asan', compiler);
-    expect(line(fake.calls[0] ?? [])).toBe('cmake --preset asan --log-level=WARNING --fresh');
+    expect(line(fake.calls[0] ?? [])).toBe(
+      'timeout -k 30s 2700s cmake --preset asan --log-level=WARNING --fresh',
+    );
   });
 
   test('a build dir from before the record configures fresh once', async () => {

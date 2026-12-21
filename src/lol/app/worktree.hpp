@@ -50,7 +50,7 @@ struct SetupCommand {
 
 // The setup command named in a CLAUDE.md "Commands" block: the first command line whose
 // command is a setup script (`bin/setup`, `./setup`, `script/setup`, `make setup`, …) or whose
-// trailing `# comment` says setup/install/bootstrap. nullopt when none.
+// trailing `# comment` begins with setup, install or bootstrap. nullopt when none.
 [[nodiscard]] std::optional<SetupCommand> setup_command(std::string_view claude_md);
 
 // Creates (or reuses) the worktree for `name` in the repo at `repo_root`: `git worktree add
@@ -60,10 +60,13 @@ struct SetupCommand {
 // worktree first, never copied where git would show it), then runs the setup command when
 // CLAUDE.md names one, until it has succeeded once. A failed setup is an error: a worktree
 // without its deps fails its first gate for the wrong reason. An existing checkout is reused
-// only when it is a worktree of this repo on lol/<name>.
+// only when it is a worktree of this repo on lol/<name>. `run` is git's; `setup` runs only the
+// project's setup line: an install or a first build, so the caller gives it kSetupTimeout and a
+// heavy slot, never git's short limit.
 [[nodiscard]] std::expected<Worktree, Error> ensure_worktree(const std::filesystem::path& repo_root,
                                                              std::string_view name,
-                                                             const RunCommand& run);
+                                                             const RunCommand& run,
+                                                             const RunCommand& setup);
 
 // The shared flock of the worktree at `dir` that marks it live: a prune never moves one while it is
 // held (it takes the exclusive lock first). nullopt when `dir` was moved away before the lock
@@ -114,6 +117,13 @@ struct PruneReport {
 [[nodiscard]] std::expected<PruneReport, Error> prune_worktrees(
     const std::filesystem::path& repo_root, const PruneOptions& options, const RunCommand& run);
 
+// A worktree a worker opened and left as it found it: on its own lol/<name>, no commit of its own,
+// nothing changed, untracked or ignored that no build makes again, nobody inside it, no live hold.
+// Removed with its branch, so unused worktrees never pile up under the cap: nothing can be lost.
+// Why it stays otherwise.
+[[nodiscard]] std::expected<void, std::string> discard_unused(const std::filesystem::path& tree,
+                                                              const RunCommand& run);
+
 // ---- stacked branches --------------------------------------------------------------------------
 
 enum class Restacked { not_stacked, merged };
@@ -150,6 +160,8 @@ public:
     boost::asio::awaitable<std::expected<Lease, std::string>> open(std::string name) override;
     boost::asio::awaitable<std::expected<std::string, std::string>>
     restack(std::filesystem::path tree, std::string base, std::string merged_head) override;
+    boost::asio::awaitable<std::expected<void, std::string>>
+    discard(std::filesystem::path tree) override;
 
 private:
     std::filesystem::path repo_root_;

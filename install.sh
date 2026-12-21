@@ -13,8 +13,14 @@
 #                     arrived intact, not who made it. Ignored where OpenSSL 3 is installed.
 set -eu
 
+# Everything runs from main, called on the last line: `curl | sh` cut mid-way runs nothing.
+main() {
 releases=${LOL_RELEASES_URL:-https://github.com/developerz-ai/lol/releases}
 version=${LOL_VERSION:-latest}
+case $version in
+latest | v*) ;;
+*) version="v$version" ;; # 0.2.0 is the tag v0.2.0
+esac
 install_dir=${LOL_INSTALL_DIR:-${HOME:?HOME is not set}/.local/bin}
 
 # The release signing key (src/lol/update/pubkey.hpp holds the same key, raw).
@@ -90,7 +96,45 @@ case $openssl_version in
     ;;
 esac
 
-tmp=$(mktemp -d "${TMPDIR:-/tmp}/lol-install.XXXXXX")
+# Another user who can rename entries in a dir on the way (it is theirs, or group/others-writable
+# without the sticky bit) could swap the verified bytes before they run or land. A group's members
+# cannot be known for sure (NSS may list only some accounts), so group-writable is refused too.
+uid=$(id -u)
+# Prints the dir's real path (symlinks resolved) when every dir from it up to / is trusted: the
+# caller uses only that path from then on, never the one it was given. Else prints the dir that
+# is not, and fails.
+trusted_dir() {
+    dir=$(cd -P "$1" 2>/dev/null && pwd -P) || {
+        printf '%s\n' "$1"
+        return 1
+    }
+    real=$dir
+    while :; do
+        # shellcheck disable=SC2046 # split on purpose: mode, links, uid, ...
+        set -- $(ls -ldn "$dir")
+        case $3 in 0 | "$uid") ;; *) break ;; esac
+        case $1 in
+        ?????????[tT]*) ;;
+        ?????w* | ????????w*) break ;;
+        esac
+        if [ "$dir" = / ]; then
+            printf '%s\n' "$real"
+            return 0
+        fi
+        dir=${dir%/*}
+        dir=${dir:-/}
+    done
+    printf '%s\n' "$dir"
+    return 1
+}
+staging=$(trusted_dir "${TMPDIR:-/tmp}") ||
+    die "another user can replace files in $staging: chmod go-w $staging if it is yours, or use a dir only you can write: TMPDIR=\$HOME/.cache"
+# Made by us, made ours alone: a umask of 002 would leave it group-writable, and refused.
+[ -d "$install_dir" ] || (umask 022 && mkdir -p "$install_dir") || die "cannot create $install_dir"
+target=$(trusted_dir "$install_dir") ||
+    die "another user can replace files in $target: chmod go-w $target if it is yours, or use a dir only you can write: LOL_INSTALL_DIR=\$HOME/.local/bin"
+
+tmp=$(mktemp -d "$staging/lol-install.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 130' INT TERM
 
@@ -110,14 +154,26 @@ else
     say "WARNING: the release signature was NOT verified (LOL_SKIP_SIGNATURE=1): checking SHA-256 only"
 fi
 
-want=$(awk -v name="$asset" '$2 == name || $2 == "*" name { print $1; exit }' "$tmp/SHA256SUMS")
+# Plain sh, no awk: "<sha256>  <name>" or "<sha256> *<name>" (binary mode).
+want=
+while read -r sum name; do
+    if [ "$name" = "$asset" ] || [ "$name" = "*$asset" ]; then
+        want=$sum
+        break
+    fi
+done <"$tmp/SHA256SUMS"
 [ -n "$want" ] || die "SHA256SUMS does not list $asset"
 [ "$(sha256 "$tmp/$asset")" = "$want" ] || die "$asset checksum mismatch; nothing was installed"
 
-gzip -dc "$tmp/$asset" >"$tmp/lol" || die "$asset does not decompress"
-chmod 0755 "$tmp/lol"
+# Decompressed, checked and run (the version, `lol init`) only in our own 0700 dir under a trusted TMPDIR:
+# nothing ever runs from the install dir, so what another user can do there cannot change what
+# this script executes.
+staged="$tmp/lol"
+gzip -dc "$tmp/$asset" >"$staged" || die "$asset does not decompress"
+chmod 0755 "$staged"
 # A binary that hangs must not hang the installer: TERM after 10 s, KILL 2 s later.
-installed=$(timeout -k 2 10 "$tmp/lol" --version) || die "the downloaded binary does not run on this machine"
+installed=$(timeout -k 2 10 "$staged" --version) ||
+    die "the downloaded binary does not run on this machine (a TMPDIR mounted noexec stops it: set TMPDIR to a directory of yours)"
 # A pinned tag must get exactly that version, not an older signed release replayed in its place.
 case $version in
 latest) want_version="lol *" ;;
@@ -129,33 +185,47 @@ $want_version) ;;
 *) die "the downloaded binary printed '$installed', want '$want_version'; nothing was installed" ;;
 esac
 
-mkdir -p "$install_dir"
-# Copy next to the target, then rename: atomic, and a running lol keeps its old inode.
-cp "$tmp/lol" "$install_dir/.lol.install.$$"
-mv -f "$install_dir/.lol.install.$$" "$install_dir/lol" || {
-    rm -f "$install_dir/.lol.install.$$"
+# Copied beside the target, then renamed over it: atomic, and a running lol keeps its old inode.
+copy=$(mktemp "$target/.lol.XXXXXX") || die "cannot write $install_dir"
+trap 'rm -rf "$tmp"; rm -f "$copy"' EXIT
+{ cp "$staged" "$copy" && chmod 0755 "$copy" && mv -f "$copy" "$target/lol"; } ||
     die "cannot write $install_dir/lol"
-}
 say "installed $installed to $install_dir/lol"
 
+# PATH gets the checked real dir, never the name it was given: a link to it in a dir others can
+# write could be pointed elsewhere later.
 case ":$PATH:" in
-*":$install_dir:"*) ;;
+*":$target:"*) ;;
 *)
     case ${SHELL:-} in
-    */zsh) rc="$HOME/.zshrc" line="export PATH=\"$install_dir:\$PATH\"" ;;
-    */bash) rc="$HOME/.bashrc" line="export PATH=\"$install_dir:\$PATH\"" ;;
-    */fish) rc="$HOME/.config/fish/config.fish" line="fish_add_path \"$install_dir\"" ;;
-    *) rc="$HOME/.profile" line="export PATH=\"$install_dir:\$PATH\"" ;;
+    */zsh) rc="$HOME/.zshrc" line="export PATH=\"$target:\$PATH\"" ;;
+    */bash) rc="$HOME/.bashrc" line="export PATH=\"$target:\$PATH\"" ;;
+    */fish) rc="$HOME/.config/fish/config.fish" line="fish_add_path \"$target\"" ;;
+    *) rc="$HOME/.profile" line="export PATH=\"$target:\$PATH\"" ;;
     esac
-    if ! grep -qsF "$line" "$rc"; then
-        mkdir -p "$(dirname "$rc")"
-        printf '\n%s\n' "$line" >>"$rc"
-        say "added $install_dir to PATH in $rc (open a new shell, or: $line)"
-    fi
+    case $target in
+    *[:\$\`\"\'\\]* | *"
+"*)
+        # A shell would expand or end the quotes on such a name, and a `:` splits it into two
+        # PATH entries, the second one relative.
+        say "add $target to your PATH yourself: its name has a character a shell would expand"
+        ;;
+    *) if ! grep -qsF "$line" "$rc"; then
+        # A read-only rc file (managed by a dotfiles tool) costs a hint, not the rest.
+        if mkdir -p "$(dirname "$rc")" 2>/dev/null && { printf '\n%s\n' "$line" >>"$rc"; } 2>/dev/null; then
+            say "added $target to PATH in $rc (open a new shell, or: $line)"
+        else
+            say "cannot write $rc: add this line to your shell's startup file yourself: $line"
+        fi
+    fi ;;
+    esac
     ;;
 esac
 
 # `curl | sh` keeps stdin on the pipe, so ask the terminal directly.
 if [ -t 1 ] && (: </dev/tty) 2>/dev/null; then
-    "$install_dir/lol" init </dev/tty || say "lol init did not finish; run it any time: lol init"
+    "$staged" init </dev/tty || say "lol init did not finish; run it any time: lol init"
 fi
+}
+
+main "$@"

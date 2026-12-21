@@ -1,17 +1,17 @@
 # Idea — the design of lol
 
-Read in order the first time; each file stands alone after that. `As of 2026-12-18`: built as on main (v1.0.0 in progress), except what a file marks as planned; gaps in [00-thesis.md § Limits](00-thesis.md#limits).
+Read in order the first time; each file stands alone after that. `As of 2026-12-20`: built as on main (v1.1, on top of v1.0.0), except what a file marks as planned; gaps in [00-thesis.md § Limits](00-thesis.md#limits).
 
 | File | Hook |
 |---|---|
 | [00-thesis.md](00-thesis.md) | why lol: yolo only, autonomy, done means verified, not building |
 | [01-cli.md](01-cli.md) | the whole CLI: flags, REPL commands, keys, exit codes |
-| [02-providers-and-profiles.md](02-providers-and-profiles.md) | providers-only config (url + key), live model names, auto-detected context/prices, mixing providers in words |
+| [02-providers-and-profiles.md](02-providers-and-profiles.md) | providers-only config (url + key), live model names, auto-detected context/prices, mixing providers in words, a router's pool |
 | [03-agent-loop.md](03-agent-loop.md) | loop, tools, context, compaction, the judge that never lets it stop early |
 | [04-commands.md](04-commands.md) | `/planx`, `/feature`, `/init` (new vs existing repo), `/resume`, `/model` |
-| [05-subagents.md](05-subagents.md) | the hive: one checkout, file sets as locks, roles → models |
+| [05-subagents.md](05-subagents.md) | the hive: main is the boss, workers in the background on file sets as locks, roles → models (auto staff), the rare `advisor` |
 | [06-worktrees-and-queues.md](06-worktrees-and-queues.md) | worktrees under `.claude/worktrees/`, message / heavy / run queues |
-| [07-storage.md](07-storage.md) | `~/.lol/lol.db`, `.claude/`, `./tmp/lol/` |
+| [07-storage.md](07-storage.md) | `~/.lol/lol.db` (sessions kept a week, then the latest 4), `.claude/`, `./tmp/lol/` |
 | [08-prompts-and-skills.md](08-prompts-and-skills.md) | built-in prompts and skills; what lol imports from a repo |
 | [09-hygiene.md](09-hygiene.md) | the only guards: repo cleanliness, redirect never ask |
 | [10-ui.md](10-ui.md) | status line: tokens, subagent tokens, cost, ETA, PRs |

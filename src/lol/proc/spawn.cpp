@@ -16,29 +16,6 @@ namespace lol::proc {
 
 namespace {
 
-// Blocks every signal in this thread for a scope: a forked child must not run lol's handlers,
-// which would answer for lol (asio's write to a pipe the two share).
-class SignalsBlocked {
-public:
-    SignalsBlocked() {
-        sigset_t all;
-        ::sigfillset(&all);
-        (void)::pthread_sigmask(SIG_SETMASK, &all, &before_);
-    }
-
-    ~SignalsBlocked() { (void)::pthread_sigmask(SIG_SETMASK, &before_, nullptr); }
-
-    SignalsBlocked(const SignalsBlocked&) = delete;
-    SignalsBlocked& operator=(const SignalsBlocked&) = delete;
-    SignalsBlocked(SignalsBlocked&&) = delete;
-    SignalsBlocked& operator=(SignalsBlocked&&) = delete;
-
-    [[nodiscard]] const sigset_t& before() const noexcept { return before_; }
-
-private:
-    sigset_t before_{};
-};
-
 // Both ends CLOEXEC, closed on scope exit.
 class Pipe {
 public:

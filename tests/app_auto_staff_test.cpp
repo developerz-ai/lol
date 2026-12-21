@@ -93,8 +93,17 @@ struct World {
 
 } // namespace
 
-TEST_CASE("auto staff: no scores, a changed format or no list leaves everything on main",
-          "[app][staff]") {
+TEST_CASE("auto staff: one model or an unknown main leaves everything on main", "[app][staff]") {
+    World w;
+    w.web.list = R"({"data":[{"id":"z-ai/glm-5.4"}]})"; // nothing to choose: nobody asks Epoch
+    const auto picks = w.pick("work/z-ai/glm-5.4");
+    CHECK_FALSE(picks.any());
+    CHECK(picks.worker == "work/z-ai/glm-5.4");
+    CHECK(w.web.asked("epoch.ai") == 0);
+    CHECK_FALSE(w.pick("nobody/model").any());
+}
+
+TEST_CASE("auto staff: without the score index, prices stand for strength", "[app][staff]") {
     World w;
     SECTION("the index is gone") {
         w.web.scores_status = 404;
@@ -102,15 +111,12 @@ TEST_CASE("auto staff: no scores, a changed format or no list leaves everything 
     SECTION("the index has other columns") {
         w.web.scores = "model,points\nGLM,3\n";
     }
-    SECTION("the provider lists one model: nobody asks Epoch") {
-        w.web.list = R"({"data":[{"id":"z-ai/glm-5.4"}]})";
-    }
-    const bool one = !w.web.list.contains("claude");
     const auto picks = w.pick("work/z-ai/glm-5.4");
-    CHECK_FALSE(picks.any());
-    CHECK(picks.worker == "work/z-ai/glm-5.4");
-    CHECK(w.web.asked("epoch.ai") == (one ? 0 : 1));
-    CHECK_FALSE(w.pick("nobody/model").any());
+    CHECK(w.web.asked("epoch.ai") == 1);
+    CHECK(picks.any()); // pick_staff by price (agent/staffing.cpp), not all on main
+    for (const auto* ref : {&picks.plan, &picks.worker, &picks.explore}) {
+        CHECK(ref->starts_with("work/")); // never another profile
+    }
 }
 
 TEST_CASE("auto staff: picks from main's profile only, and asks for the scores once",
@@ -150,16 +156,16 @@ TEST_CASE("auto staff: a resumed session has the staff it was saved with", "[app
     }
 }
 
-TEST_CASE("auto staff: off unless LOL_AUTO_STAFF=1", "[app][staff]") {
+TEST_CASE("auto staff: on unless LOL_AUTO_STAFF=0", "[app][staff]") {
     const auto env = [](std::optional<std::string> value) {
         return [value](std::string_view name) -> std::optional<std::string> {
             return name == "LOL_AUTO_STAFF" ? value : std::nullopt;
         };
     };
-    CHECK_FALSE(lol::app::auto_staff_on(env(std::nullopt)));
-    CHECK_FALSE(lol::app::auto_staff_on(env("0")));
-    CHECK_FALSE(lol::app::auto_staff_on(env("yes")));
+    CHECK(lol::app::auto_staff_on(env(std::nullopt)));
     CHECK(lol::app::auto_staff_on(env("1")));
+    CHECK(lol::app::auto_staff_on(env("yes")));
+    CHECK_FALSE(lol::app::auto_staff_on(env("0")));
 }
 
 TEST_CASE("auto staff: saved picks are kept only while every one is in main's profile",

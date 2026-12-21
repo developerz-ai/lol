@@ -10,13 +10,78 @@
 #include <cstdint>
 #include <stop_token>
 #include <string>
+#include <string_view>
 #include <utility>
+#include <vector>
 
 namespace lol::app {
 
-bool only_reads(const provider::ToolCall& call) {
-    if (call.name == "mcp") { // arguments that did not parse may hide a call
+namespace {
+
+// A command that only looks: one program from a short list, plain words only (no redirect, pipe,
+// list, substitution or expansion: any of those may act), and none of the flags that write.
+bool looks_only(std::string_view command) {
+    if (command.empty() ||
+        command.find_first_of(";&|<>$`()\n\\{}*?[]!#=") != std::string_view::npos) {
+        return false;
+    }
+    std::vector<std::string_view> words;
+    for (std::size_t at = 0; at < command.size();) {
+        const auto start = command.find_first_not_of(" \t", at);
+        if (start == std::string_view::npos) {
+            break;
+        }
+        const auto end = std::min(command.find_first_of(" \t", start), command.size());
+        words.push_back(command.substr(start, end - start));
+        at = end;
+    }
+    if (words.empty() || std::ranges::any_of(words, [](std::string_view w) {
+            return w.starts_with('"') || w.starts_with('\'') || w.starts_with('~') ||
+                   w == "-delete" || w == "-exec" || w == "-execdir" || w == "-ok" ||
+                   w.starts_with("-fprint") || w == "-fls" || w.starts_with("--output") ||
+                   w.starts_with("--pre") || w == "-o";
+        })) {
+        return false;
+    }
+    static constexpr std::array kPrograms = {std::string_view{"ls"},
+                                             std::string_view{"pwd"},
+                                             std::string_view{"cat"},
+                                             std::string_view{"head"},
+                                             std::string_view{"tail"},
+                                             std::string_view{"wc"},
+                                             std::string_view{"stat"},
+                                             std::string_view{"file"},
+                                             std::string_view{"rg"},
+                                             std::string_view{"grep"},
+                                             std::string_view{"find"},
+                                             std::string_view{"which"}};
+    // `file -C` compiles a magic file: it writes `<name>.mgc`.
+    if (words[0] == "file" && std::ranges::any_of(words, [](std::string_view w) {
+            return w == "--compile" ||
+                   (w.starts_with('-') && !w.starts_with("--") && w.contains('C'));
+        })) {
+        return false;
+    }
+    if (std::ranges::find(kPrograms, words[0]) != kPrograms.end()) {
+        return true;
+    }
+    static constexpr std::array kGit = {std::string_view{"status"},
+                                        std::string_view{"log"},
+                                        std::string_view{"diff"},
+                                        std::string_view{"show"},
+                                        std::string_view{"rev-parse"},
+                                        std::string_view{"ls-files"},
+                                        std::string_view{"blame"}};
+    return words[0] == "git" && words.size() > 1 && std::ranges::find(kGit, words[1]) != kGit.end();
+}
+
+bool reads(std::string_view name, const provider::ToolCall& call) {
+    if (name == "mcp") { // arguments that did not parse may hide a call
         return call.raw_args.empty() && !tools::mcp::is_call(call.args);
+    }
+    if (name == "bash") {
+        const auto* command = call.raw_args.empty() ? call.args.if_contains("command") : nullptr;
+        return command != nullptr && command->is_string() && looks_only(command->get_string());
     }
     static constexpr std::array kReadOnly = {std::string_view{"read"},
                                              std::string_view{"grep"},
@@ -24,7 +89,13 @@ bool only_reads(const provider::ToolCall& call) {
                                              std::string_view{"web"},
                                              std::string_view{"skill"},
                                              std::string_view{"pr"}};
-    return std::ranges::find(kReadOnly, call.name) != kReadOnly.end();
+    return std::ranges::find(kReadOnly, name) != kReadOnly.end();
+}
+
+} // namespace
+
+bool only_reads(const provider::ToolCall& call) {
+    return reads(call.name, call);
 }
 
 RegistryToolbox::RegistryToolbox(const tools::Registry& registry,
@@ -48,7 +119,16 @@ std::vector<provider::ToolDef> RegistryToolbox::defs() const {
 }
 
 bool RegistryToolbox::parallel_safe(const provider::ToolCall& call) const {
-    return only_reads(call);
+    // By the tool the name means: a `Read` reads as `read` does.
+    const auto* tool = tools::resolve_tool(registry_, call.name);
+    return reads(tool != nullptr ? std::string_view(tool->name) : std::string_view(call.name),
+                 call);
+}
+
+bool RegistryToolbox::own_bound(const provider::ToolCall& call) const {
+    const auto* tool = tools::resolve_tool(registry_, call.name);
+    const std::string_view name = tool != nullptr ? std::string_view(tool->name) : call.name;
+    return name == "web" || name == "pr" || name == "mcp";
 }
 
 tools::AgentState& RegistryToolbox::state(std::string_view agent) {
@@ -133,6 +213,7 @@ boost::asio::awaitable<agent::CallOutcome> RegistryToolbox::call(const provider:
     tools::Ctx tool_ctx{.cwd = dir,
                         .repo_root = project_root(where_.repo_root, ctx.cwd),
                         .scratch_dir = where_.scratch_dir,
+                        .scratchpad = where_.scratchpad,
                         .session_id = where_.session_id,
                         .call_id = call.id,
                         .services = services_,
@@ -144,7 +225,7 @@ boost::asio::awaitable<agent::CallOutcome> RegistryToolbox::call(const provider:
     // Unparseable streamed args reach the executor as a string: its repair pass owns them.
     const boost::json::value args =
         call.raw_args.empty() ? boost::json::value(call.args) : boost::json::value(call.raw_args);
-    const bool known = registry_.find(call.name) != nullptr;
+    const bool known = tools::resolve_tool(registry_, call.name) != nullptr;
     auto ran = co_await executor_.dispatch(call.name, args, tool_ctx);
     auto& result = ran.result;
     // What each allowed write left: an audit tells it apart from a later change by a command.

@@ -160,9 +160,11 @@ TEST_CASE("e2e: a start never deletes a merged worktree or its branch; one with 
         const auto now = find_worktree(repo->root(), "done1").value_or(std::filesystem::path{});
         REQUIRE_FALSE(now.empty());
         CHECK(std::filesystem::exists(now / "NOTES"));
-        const auto branches = repo->git({"branch", "--list", "lol/done1"});
+        // Its work stays on a branch: lol/done1, or lol/trash/<secs>-done1 once it is in the
+        // trash (the name is free again for a new `lol -w done1`).
+        const auto branches = repo->git({"branch", "--list", "lol/done1", "lol/trash/*-done1"});
         REQUIRE(branches.has_value());
-        CHECK(branches->contains("lol/done1"));
+        CHECK(branches->contains("done1"));
         CHECK(std::filesystem::exists(kept / "LOCAL-NOTES"));
     }
 }

@@ -17,7 +17,10 @@ std::string sec_ch_ua() {
 } // namespace
 
 Headers chrome_headers() {
+    // A navigation over HTTP/1.1 as Chrome 143 sends it, in its order (net puts Host first).
+    // Accept-Encoding lacks Chrome's br and zstd: lol decodes only what it advertises.
     return {
+        {"Connection", "keep-alive"},
         {"sec-ch-ua", sec_ch_ua()},
         {"sec-ch-ua-mobile", "?0"},
         {"sec-ch-ua-platform", "\"Linux\""},
@@ -30,7 +33,7 @@ Headers chrome_headers() {
         {"Sec-Fetch-Mode", "navigate"},
         {"Sec-Fetch-User", "?1"},
         {"Sec-Fetch-Dest", "document"},
-        {"Accept-Encoding", "gzip, deflate, br"},
+        {"Accept-Encoding", "gzip, deflate"},
         {"Accept-Language", "en-US,en;q=0.9"},
     };
 }
@@ -39,7 +42,7 @@ Headers api_headers() {
     return {
         {"User-Agent", std::string(kUserAgent)},
         {"Accept", "application/json"},
-        {"Accept-Encoding", "gzip, deflate, br"},
+        {"Accept-Encoding", "gzip, deflate"},
         {"Accept-Language", "en-US,en;q=0.9"},
     };
 }

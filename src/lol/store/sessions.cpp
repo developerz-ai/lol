@@ -1,13 +1,19 @@
 #include "lol/store/sessions.hpp"
 
+#include "lol/simd/utf8.hpp"
 #include "lol/store/session_lock.hpp"
 #include "lol/store/sql.hpp"
 
+#include <openssl/rand.h>
+
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <filesystem>
 #include <format>
 #include <functional>
+#include <iterator>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -53,11 +59,6 @@ namespace {
 
 // NOLINTNEXTLINE(cppcoreguidelines-macro-usage)
 #define LOL_SESSIONS_KEPT_FIRST "SELECT id FROM (" LOL_SESSIONS_RANKED ")" LOL_SESSIONS_ORDER
-
-// What retention counts against the cap: all but the `kept` runs.
-// NOLINTNEXTLINE(cppcoreguidelines-macro-usage)
-#define LOL_SESSIONS_CAPPED                                                                        \
-    "SELECT id FROM (" LOL_SESSIONS_RANKED ") WHERE NOT kept" LOL_SESSIONS_ORDER
 
 Session read_session(SQLite::Statement& q) {
     const auto parent = q.getColumn(1);
@@ -141,7 +142,9 @@ Result<std::vector<std::int64_t>> prune_in_txn(Db& db,
                                                const fs::path& locks_dir,
                                                std::vector<SessionLock>& claims) {
     auto victims = guard([&] {
-        auto q = db.stmt("SELECT id FROM (" LOL_SESSIONS_CAPPED " LIMIT -1 OFFSET ?2)"
+        auto q = db.stmt("SELECT id FROM (SELECT id, updated_at FROM (" LOL_SESSIONS_RANKED
+                         ") WHERE NOT kept" LOL_SESSIONS_ORDER " LIMIT -1 OFFSET ?2)"
+                         " WHERE updated_at < ?5"
                          " UNION ALL SELECT id FROM sessions"
                          " WHERE scope = ?1 AND parent_id IS NULL AND id != ?3"
                          " AND NOT " LOL_SESSION_USED);
@@ -149,6 +152,7 @@ Result<std::vector<std::int64_t>> prune_in_txn(Db& db,
         q->bind(2, keep);
         q->bind(3, fresh);
         q->bind(4, to_ms(now - kUnfinishedKept));
+        q->bind(5, to_ms(now - kRecentKept));
         std::vector<std::int64_t> ids;
         while (q->executeStep()) {
             ids.push_back(q->getColumn(0).getInt64());
@@ -343,6 +347,55 @@ Result<std::vector<std::string>> repo_roots(Db& db) {
     });
 }
 
+Result<std::string> secret(Db& db, std::int64_t id) {
+    std::array<unsigned char, 16> bytes{};
+    if (RAND_bytes(bytes.data(), static_cast<int>(bytes.size())) != 1) {
+        return fail(Code::io, "no random bytes for the session secret (OpenSSL RAND_bytes)");
+    }
+    std::string made;
+    made.reserve(bytes.size() * 2);
+    for (const unsigned char b : bytes) {
+        std::format_to(std::back_inserter(made), "{:02x}", b);
+    }
+    auto txn = Txn::begin(db);
+    if (!txn) {
+        return std::unexpected(txn.error());
+    }
+    // One statement: the first writer's secret wins, a later ask (or a racing process) reads it.
+    auto kept = guard([&]() -> Result<std::string> {
+        auto q = db.stmt("UPDATE sessions SET secret = CASE WHEN secret = '' THEN ?1 ELSE secret"
+                         " END WHERE id = ?2 RETURNING secret");
+        q->bind(1, made);
+        q->bind(2, id);
+        if (!q->executeStep()) {
+            return fail(Code::not_found, std::format("session {} does not exist", id));
+        }
+        return q->getColumn(0).getString();
+    });
+    if (!kept) {
+        return kept;
+    }
+    if (auto committed = txn->commit(); !committed) {
+        return std::unexpected(committed.error());
+    }
+    return kept;
+}
+
+Result<void> set_place(Db& db, std::int64_t id, std::string_view cwd, std::string_view branch) {
+    auto txn = Txn::begin(db);
+    if (!txn) {
+        return std::unexpected(txn.error());
+    }
+    if (auto done = update_column(db, "UPDATE sessions SET cwd = ? WHERE id = ?", id, cwd); !done) {
+        return done;
+    }
+    if (auto done = update_column(db, "UPDATE sessions SET branch = ? WHERE id = ?", id, branch);
+        !done) {
+        return done;
+    }
+    return txn->commit();
+}
+
 Result<void> set_title(Db& db, std::int64_t id, std::string_view title) {
     return update_column(db, "UPDATE sessions SET title = ? WHERE id = ?", id, title);
 }
@@ -458,7 +511,7 @@ append(Db& db, std::int64_t session_id, const NewMessage& message, TimePoint now
         q->bind(1, session_id);
         q->bind(2, seq);
         q->bind(3, message.role);
-        q->bind(4, message.content_json);
+        q->bind(4, simd::valid_utf8(message.content_json));
         q->bind(5, message.model);
         q->bind(6, message.tokens.in);
         q->bind(7, message.tokens.out);
@@ -490,7 +543,7 @@ Result<void> update(Db& db,
     auto done = guard([&]() -> Result<void> {
         auto q = db.stmt("UPDATE messages SET content_json = ?, complete = ?, tokens_in = ?,"
                          " tokens_out = ?, tokens_cached = ? WHERE id = ? RETURNING session_id");
-        q->bind(1, std::string(content_json));
+        q->bind(1, simd::valid_utf8(std::string(content_json)));
         q->bind(2, complete ? 1 : 0);
         q->bind(3, tokens.in);
         q->bind(4, tokens.out);
@@ -666,6 +719,7 @@ std::vector<StoredMessage> read_messages(SQLite::Statement& q) {
                              .cached = q.getColumn(7).getInt64()},
             .complete = q.getColumn(8).getInt() != 0,
             .created_at = from_ms(q.getColumn(9).getInt64()),
+            .repaired = false,
         });
     }
     return out;
@@ -674,13 +728,50 @@ std::vector<StoredMessage> read_messages(SQLite::Statement& q) {
 } // namespace
 
 Result<std::vector<StoredMessage>> list(Db& db, std::int64_t session_id) {
-    return guard([&] {
+    auto listed = guard([&] {
         auto q = db.stmt("SELECT id, seq, role, content_json, model, tokens_in, tokens_out,"
                          " tokens_cached, complete, created_at FROM messages"
                          " WHERE session_id = ? ORDER BY seq");
         q->bind(1, session_id);
         return read_messages(*q);
     });
+    if (!listed) {
+        return listed;
+    }
+    // A lol before v1.1 stored bytes that are not UTF-8 (a Latin-1 file a tool read): such a row
+    // no longer parses, and every resume would stop on it. valid_utf8 turns each bad byte into
+    // the three of U+FFFD, so a longer result is a repaired row: written back once, and marked.
+    std::optional<Txn> txn;
+    for (auto& m : *listed) {
+        auto valid = simd::valid_utf8(m.content_json);
+        if (valid.size() == m.content_json.size()) {
+            continue;
+        }
+        if (!txn) {
+            auto begun = Txn::begin(db);
+            if (!begun) {
+                return std::unexpected(begun.error());
+            }
+            txn.emplace(std::move(*begun));
+        }
+        m.content_json = std::move(valid);
+        m.repaired = true;
+        auto fixed = guard([&] {
+            auto q = db.stmt("UPDATE messages SET content_json = ? WHERE id = ?");
+            q->bind(1, m.content_json);
+            q->bind(2, m.id);
+            q->exec();
+        });
+        if (!fixed) {
+            return std::unexpected(fixed.error());
+        }
+    }
+    if (txn) {
+        if (auto committed = txn->commit(); !committed) {
+            return std::unexpected(committed.error());
+        }
+    }
+    return listed;
 }
 
 Result<std::vector<StoredMessage>> archived(Db& db, std::int64_t session_id) {
@@ -697,7 +788,6 @@ Result<std::vector<StoredMessage>> archived(Db& db, std::int64_t session_id) {
 
 #undef LOL_SESSION_COLUMNS
 #undef LOL_SESSIONS_KEPT_FIRST
-#undef LOL_SESSIONS_CAPPED
 #undef LOL_SESSIONS_ORDER
 #undef LOL_SESSIONS_RANKED
 #undef LOL_SESSION_USED

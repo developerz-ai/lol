@@ -21,7 +21,12 @@ tool_calls_of(const provider::Message& message);
 // True when every part is a ToolResult (the user turn that answers a tool step).
 [[nodiscard]] bool is_tool_result_turn(const provider::Message& message);
 
-// Bytes the message puts on the wire, roughly: text, args and results.
+// The most a picture costs in input tokens: providers scale it to ~1568 px a side, which is
+// ~4.8k tokens however big the file was.
+inline constexpr std::size_t kImageTokens = 4784;
+
+// Bytes the message puts on the wire, roughly: text, args and results; a picture as the bytes
+// worth its tokens.
 [[nodiscard]] std::size_t wire_bytes(const provider::Message& message);
 
 // The longest prefix of `text` of at most `max` bytes that does not end inside a UTF-8 character.
@@ -36,5 +41,11 @@ bool drop_images(provider::Message& message, std::string_view note);
 // Appends `<lol-reminder>` text to the last tool result of the message (contracts § 3
 // reminders channel). Returns false when the message has no tool result.
 bool append_to_last_result(provider::Message& message, std::string_view text);
+
+// Drops every Thinking part from message `from` on (0 = all). Signed thinking is valid only
+// behind the exact bytes it was produced after: once lol rewrites message i (an elision, a
+// summary) or the system prompt or tools (from = 0), replaying it is refused with a 400.
+// Returns how many parts were dropped.
+std::size_t strip_thinking_from(std::vector<provider::Message>& history, std::size_t from);
 
 } // namespace lol::agent

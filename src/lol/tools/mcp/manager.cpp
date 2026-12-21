@@ -28,6 +28,7 @@
 #include <set>
 #include <system_error>
 #include <utility>
+#include <vector>
 
 namespace lol::tools::mcp {
 
@@ -40,6 +41,8 @@ namespace {
 
 // idle: configured, never dialled (or retired after a config write); dialled on first use.
 enum class State : std::uint8_t { idle, connecting, ready, down };
+
+constexpr std::chrono::milliseconds kRefreshGap{1000}; // list_changed: one tools/list a second
 
 } // namespace
 
@@ -58,6 +61,8 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
         bool ever_connected = false;
         int failures = 0;
         Clock::time_point retry_at{};
+        // When the last list_changed refresh started: the next waits out kRefreshGap from it.
+        Clock::time_point last_refresh{};
         std::uint64_t gen = 0;
         std::uint64_t entry = 0; // this entry's identity: a reload's replacement gets a new one
         std::vector<asio::steady_timer*> waiters; // calls waiting for this connect
@@ -352,10 +357,14 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
         asio::co_spawn(strand, refresh_loop(shared_from_this(), name, gen), asio::detached);
     }
 
+    // A server that announces a change on every list would keep this busy: at most one list a
+    // second, counted from the last one's start whether or not a refresh ran in between, and the
+    // announcements in the gap coalesced into it.
     static asio::awaitable<void>
     refresh_loop(std::shared_ptr<Impl> self, std::string name, std::uint64_t gen) {
         for (;;) {
             std::shared_ptr<Client> client;
+            auto not_before = Clock::time_point::min();
             {
                 const std::scoped_lock lock(self->mu);
                 const auto it = self->servers.find(name);
@@ -365,26 +374,39 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
                     }
                     co_return;
                 }
-                it->second.refresh_pending = false;
-                client = it->second.client;
+                const auto now = Clock::now();
+                if (now < it->second.last_refresh + kRefreshGap) {
+                    not_before = it->second.last_refresh + kRefreshGap;
+                } else {
+                    it->second.refresh_pending = false;
+                    it->second.last_refresh = now;
+                    client = it->second.client;
+                }
+            }
+            if (!client) {
+                asio::steady_timer gap(self->strand, not_before);
+                (void)co_await gap.async_wait(asio::as_tuple(asio::use_awaitable));
+                continue; // the server is looked up again: it may have gone meanwhile
             }
             auto listed =
                 co_await client->list_tools(Clock::now() + self->options.connect_deadline);
-            const std::scoped_lock lock(self->mu);
-            const auto it = self->servers.find(name);
-            if (it == self->servers.end() || it->second.gen != gen) {
-                co_return;
-            }
-            if (listed) {
-                // The gateway's next list or describe sees the new list.
-                it->second.tools = std::move(listed->tools);
-                if (self->cache != nullptr) {
-                    self->cache->put(it->second.hash, serialize_tools(it->second.tools));
+            {
+                const std::scoped_lock lock(self->mu);
+                const auto it = self->servers.find(name);
+                if (it == self->servers.end() || it->second.gen != gen) {
+                    co_return;
                 }
-            }
-            if (!it->second.refresh_pending) {
-                it->second.refreshing = false;
-                co_return;
+                if (listed) {
+                    // The gateway's next list or describe sees the new list.
+                    it->second.tools = std::move(listed->tools);
+                    if (self->cache != nullptr) {
+                        self->cache->put(it->second.hash, serialize_tools(it->second.tools));
+                    }
+                }
+                if (!it->second.refresh_pending) {
+                    it->second.refreshing = false;
+                    co_return;
+                }
             }
         }
     }
@@ -429,6 +451,10 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
         return retiring.emplace_back(Closing{.client = std::move(client),
                                              .closed = std::make_shared<asio::steady_timer>(
                                                  strand, asio::steady_timer::time_point::max())});
+    }
+
+    static asio::awaitable<void> close_client(std::shared_ptr<Client> client) {
+        co_await client->transport().close();
     }
 
     static asio::awaitable<void> close_old(std::shared_ptr<Impl> self, Closing c) {
@@ -554,8 +580,18 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
                 self->wake(s);
             }
         }
-        for (auto& c : clients) {
-            co_await c->transport().close();
+        // All at once: each may take its exit window and kill grace, and they do not wait on each
+        // other.
+        if (!clients.empty()) {
+            using Op = decltype(asio::co_spawn(
+                self->strand, close_client(std::shared_ptr<Client>{}), asio::deferred));
+            std::vector<Op> ops;
+            ops.reserve(clients.size());
+            for (auto& c : clients) {
+                ops.push_back(asio::co_spawn(self->strand, close_client(c), asio::deferred));
+            }
+            (void)co_await asio::experimental::make_parallel_group(std::move(ops))
+                .async_wait(asio::experimental::wait_for_all(), asio::use_awaitable);
         }
         for (auto& c : retiring) { // being closed already
             (void)co_await c.closed->async_wait(asio::as_tuple(asio::use_awaitable));
@@ -698,46 +734,54 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
             json::object args,
             Tier tier) {
         std::string name;
-        std::optional<Watch> watch;
-        Pending pending;
-        bool wait = false;
-        {
-            const std::scoped_lock lock(self->mu);
-            if (self->stopped) {
-                co_return std::unexpected(std::string("mcp is shut down"));
-            }
-            auto* s = self->by_id(id);
-            if (s == nullptr) {
-                co_return std::unexpected(std::format("mcp server {} is no longer configured", id));
-            }
-            name = s->config.name;
-            watch.emplace(*self, *s);
-            wait = self->want_connect(*s, pending);
-        }
-        self->spawn(pending);
-        if (wait) {
-            co_await self->wait_connect(name);
-        }
         std::shared_ptr<Client> client;
-        {
+        // A server that died while idle is dialled again before anything is sent: nothing of this
+        // call reached it, so a fresh connection is safe. Once only.
+        for (int attempt = 0; !client; ++attempt) {
+            std::optional<Watch> watch;
+            Pending pending;
+            bool wait = false;
+            {
+                const std::scoped_lock lock(self->mu);
+                if (self->stopped) {
+                    co_return std::unexpected(std::string("mcp is shut down"));
+                }
+                auto* s = self->by_id(id);
+                if (s == nullptr) {
+                    co_return std::unexpected(
+                        std::format("mcp server {} is no longer configured", id));
+                }
+                name = s->config.name;
+                watch.emplace(*self, *s);
+                wait = self->want_connect(*s, pending);
+            }
+            self->spawn(pending);
+            if (wait) {
+                co_await self->wait_connect(name);
+            }
             const std::scoped_lock lock(self->mu);
             watch->release_locked();
             const auto it = self->servers.find(name);
             if (it == self->servers.end()) {
                 co_return std::unexpected(std::format("mcp server {} is no longer configured", id));
             }
-            if (it->second.state != State::ready || !it->second.client) {
+            auto& s = it->second;
+            if (s.state != State::ready || !s.client) {
                 co_return std::unexpected(
-                    std::format("mcp server {} is {}", id, self->state_of(it->second)));
+                    std::format("mcp server {} is {}", id, self->state_of(s)));
             }
-            if (tier == Tier::read_only &&
-                std::ranges::none_of(it->second.tools, [&tool](const ToolDef& t) {
+            if (tier == Tier::read_only && std::ranges::none_of(s.tools, [&tool](const ToolDef& t) {
                     return t.name == tool && t.read_only;
                 })) {
                 co_return std::unexpected(
                     std::format("not sent: `{}` is no longer marked read-only", tool));
             }
-            client = it->second.client;
+            if (s.client->transport().alive() || attempt > 0) {
+                client = s.client;
+            } else {
+                s.state = State::idle; // dialled at once by the next round, no backoff
+                s.client.reset();
+            }
         }
         // Never retried: a call that may have taken effect is not repeated by lol.
         auto r =
@@ -1007,6 +1051,10 @@ std::vector<std::string> Manager::handles() const {
 
 std::size_t Manager::result_cap() const {
     return impl_->options.result_cap;
+}
+
+std::size_t Manager::image_cap() const {
+    return impl_->options.image_cap;
 }
 
 asio::awaitable<void> Manager::shutdown() {

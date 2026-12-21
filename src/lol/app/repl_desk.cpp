@@ -29,10 +29,12 @@ namespace {
 
 constexpr std::chrono::milliseconds kBusyTick{100}; // 10 Hz while something moves
 constexpr std::chrono::milliseconds kIdleTick{500}; // a resize still shows at once enough
-constexpr std::size_t kDetailLines = 40;            // of one output in the scrollback
-constexpr std::size_t kNoteCap = 16UZ * 1024;       // of a `!cmd`'s output in the context
-constexpr std::chrono::hours kShellTimeout{24};     // Esc ends it; this only bounds a forgotten one
-constexpr std::chrono::seconds kShellGrace{2};      // for a stopped `!cmd` to end by itself
+// Command names are a dozen directory stats: looked at this often, not at every tick.
+constexpr std::chrono::seconds kNamesEvery{3};
+constexpr std::size_t kDetailLines = 40;        // of one output in the scrollback
+constexpr std::size_t kNoteCap = 16UZ * 1024;   // of a `!cmd`'s output in the context
+constexpr std::chrono::hours kShellTimeout{24}; // Esc ends it; this only bounds a forgotten one
+constexpr std::chrono::seconds kShellGrace{2};  // for a stopped `!cmd` to end by itself
 
 std::string typed_text(const ui::Input& input) {
     using K = ui::Input::Kind;
@@ -98,6 +100,7 @@ ReplDesk::ReplDesk(Deps deps)
     , schedule_(pulse_interval())
     , pulser_(session_.io().get_executor(),
               session_.model_calls(),
+              session_.session_secret(),
               [this](auto written) { pulse_written(std::move(written)); })
     , worker_([this](const std::stop_token& stop) { work(stop); }) {
     if (const auto unfinished = session_.unfinished(); unfinished && unfinished->paused) {
@@ -204,7 +207,6 @@ void ReplDesk::begin(const std::string& prompt) {
 // --- what was typed -----------------------------------------------------------------------------
 
 void ReplDesk::submit(ui::Input input) {
-    log::info("repl: submit kind={} name={}", static_cast<int>(input.kind), input.name);
     using K = ui::Input::Kind;
     switch (input.kind) {
     case K::shell:
@@ -497,7 +499,6 @@ void ReplDesk::run(const Job& job) {
         const std::scoped_lock lock(mutex_);
         pulses_ = !quiet_; // the board is this run's now; after an Esc there is nothing to tell
     }
-    log::info("repl: run starts");
     const auto run_typed = [&] {
         return job.command.empty() ? session_.run_text(job.line) : session_.run_line(job.line);
     };
@@ -763,11 +764,17 @@ std::string ReplDesk::staff_text() const {
     }
     const auto staff = session_.staff_now(); // the views below point into it
     const auto main = ui::show::model(staff.main);
-    const std::array<std::pair<std::string_view, std::string_view>, 4> roles{{
-        {"worker", ui::show::model(staff.worker.empty() ? staff.main : staff.worker.front())},
-        {"explore", ui::show::model(staff.explore)},
-        {"judge", ui::show::model(staff.judge)},
-        {"compact", ui::show::model(staff.compact)},
+    // A role's list, short: its first model and how many more (`worker ds-4 +3`).
+    const auto shown = [](const agent::Lineup& lineup) {
+        const auto more = lineup.mix.size() + lineup.fallbacks.size();
+        const auto first = std::string{ui::show::model(lineup.first())};
+        return more > 1 ? std::format("{} +{}", first, more - 1) : first;
+    };
+    const std::array<std::pair<std::string_view, std::string>, 4> roles{{
+        {"worker", shown(staff.worker)},
+        {"explore", shown(staff.explore)},
+        {"judge", shown(staff.judge)},
+        {"compact", shown(staff.compact)},
     }};
     std::string others;
     for (const auto& [role, model] : roles) {
@@ -917,10 +924,10 @@ void ReplDesk::bug(const std::string& text) {
          .owner = session_.command_owner(),
          .session = session_.id(),
          .models = {{"main", staff.main},
-                    {"worker", staff.worker.empty() ? staff.main : staff.worker.front()},
-                    {"explore", staff.explore},
-                    {"judge", staff.judge},
-                    {"compact", staff.compact}},
+                    {"worker", staff.worker.first()},
+                    {"explore", staff.explore.first()},
+                    {"judge", staff.judge.first()},
+                    {"compact", staff.compact.first()}},
          .scrubber = &session_.scrubber(),
          .narrow = true});
     std::ranges::transform(lines, lines.begin(), [this](const auto& l) { return clean(l); });
@@ -1044,7 +1051,7 @@ void ReplDesk::run_shell(const std::stop_token& stop, const std::string& command
         how = ran->stopped      ? "stopped: Esc"
               : ran->exit == -1 ? "killed by a signal"
                                 : std::format("exit {}", ran->exit);
-        line.output = clean(ran->out + ran->err);
+        line.output = clean(ui::text::overprinted(ran->out + ran->err));
     }
     const auto took = std::chrono::duration_cast<std::chrono::seconds>(
         std::chrono::steady_clock::now() - started);
@@ -1200,12 +1207,18 @@ void ReplDesk::tick() {
         const auto staff = session_.staff_now();
         staff_models.emplace_back(
             ui::show::model(staff.main.empty() ? session_.model() : staff.main));
-        for (const auto& worker : staff.worker) {
+        for (const auto& worker : staff.worker.mix) {
             staff_models.emplace_back(ui::show::model(worker));
         }
     }
     auto agents = session_.agents();
-    auto names = commands(); // a command file added since shows at the next Tab
+    // A command file added since shows at the next Tab after the next look.
+    const auto now = std::chrono::steady_clock::now();
+    const bool look = !completions_given_ || now - names_looked_ >= kNamesEvery;
+    auto names = look ? commands() : std::vector<std::string>{};
+    if (look) {
+        names_looked_ = now;
+    }
     bool changed = false;
     {
         const std::scoped_lock lock(mutex_);
@@ -1226,10 +1239,14 @@ void ReplDesk::tick() {
         if (woken_) {
             wake_.notify_all();
         }
-        changed = !completions_given_ || agents != agents_ || names != commands_;
+        changed = !completions_given_ || agents != agents_ || (look && names != commands_);
         completions_given_ = true;
         agents_ = agents;
-        commands_ = names;
+        if (look) {
+            commands_ = names;
+        } else if (changed) {
+            names = commands_; // only new agents to tell Tab of
+        }
     }
     if (changed) {
         completions_(

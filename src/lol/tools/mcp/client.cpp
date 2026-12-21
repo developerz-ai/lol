@@ -74,7 +74,7 @@ std::expected<std::vector<ToolDef>, std::string> deserialize_tools(std::string_v
     return parse_tools(v.get_array(), dropped);
 }
 
-ToolResult convert_result(const json::value& result) {
+ToolResult convert_result(const json::value& result, std::vector<Image>* more) {
     ToolResult r;
     if (!result.is_object()) {
         r.content = json::serialize(result);
@@ -107,12 +107,19 @@ ToolResult convert_result(const json::value& result) {
             } else if (kind == "image") {
                 const auto* data = p.if_contains("data");
                 const auto* mime = p.if_contains("mimeType");
-                if (!r.image && data != nullptr && data->is_string()) {
-                    // Every image is expensive context: keep one, as given (no double decode).
-                    r.image = Image{.media_type = (mime != nullptr && mime->is_string())
-                                                      ? std::string(mime->get_string())
-                                                      : std::string("image/png"),
-                                    .base64 = std::string(data->get_string())};
+                if (data == nullptr || !data->is_string()) {
+                    add("[image omitted: no data]");
+                    continue;
+                }
+                // Every image is expensive context: one goes on, as given (no double decode).
+                auto image = Image{.media_type = (mime != nullptr && mime->is_string())
+                                                     ? std::string(mime->get_string())
+                                                     : std::string("image/png"),
+                                   .base64 = std::string(data->get_string())};
+                if (!r.image) {
+                    r.image = std::move(image);
+                } else if (more != nullptr) {
+                    more->push_back(std::move(image));
                 } else {
                     add("[image omitted: one image per result]");
                 }
@@ -166,7 +173,8 @@ Client::initialize(Clock::time_point deadline) {
     {
         const auto& o = init->get_object();
         protocol_ = std::string(pv->get_string());
-        if (std::ranges::find(kSupportedProtocols, protocol_) == kSupportedProtocols.end()) {
+        if (std::ranges::find(kSupportedProtocols, protocol_) == kSupportedProtocols.end() &&
+            !(protocol_ == kFirstProtocol && transport_->speaks_first_protocol())) {
             co_return std::unexpected(RpcError{
                 .kind = RpcError::Kind::transport,
                 .message = std::format("initialize: the server answered protocol version \"{}\"; "

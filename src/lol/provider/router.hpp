@@ -2,7 +2,9 @@
 
 // One model ref and its fallbacks (e.g. [zai/glm-5.4, openrouter/z-ai/glm-5.4], decision 016)
 // behind one call. Contracts § 2 Retry: 408, 429, every 5xx but 501 and 505, and connect errors →
-// backoff 1 s, 2 s, 4 s, 8 s (retry-after honoured), only before the first byte of output; then
+// backoff 1 s, 2 s, 4 s, 8 s (a longer retry-after wins; up to 20 % spread), only before the
+// first byte of output; a gateway's own refusal (`error.router`) is tried once, as each try walks
+// all its accounts, and the outage wait takes it from there; then
 // the next model in the list (also after 401, 403, 404 and 402); then the error. Never across
 // profiles: a work key never spends a personal account.
 // Out of fuel everywhere → park until the earliest reset, then start over (docs/idea/02 § Fuel).
@@ -20,6 +22,10 @@
 #include <array>
 #include <chrono>
 #include <expected>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -32,9 +38,12 @@ struct Target {
     // Takes a reasoning request. False: the request's reasoning is dropped for this target, so a
     // fallback that cannot reason gets no parameter it would refuse with a 400.
     bool reasons = true;
+    // How the model list says it takes thinking (Request::thinking_form); unset = not said.
+    std::optional<ThinkingForm> thinking_form{};
 };
 
 struct UsageRecord {
+    std::string agent{}; // Request::agent: "main", a subagent's name, "judge"; empty = unnamed
     std::string profile{};
     std::string provider{};
     std::string model{};
@@ -67,6 +76,9 @@ struct RouterDeps {
     FuelGauge& gauge;
     const Catalog* catalog = nullptr; // prices for cost; nullptr = cost unknown
     RouterListener* listener = nullptr;
+    // Uniform in [0, 1): spreads each backoff wait up to 20 % longer, so the agents of a hive that
+    // failed together do not retry in step. Empty: no spread (tests).
+    std::function<double()> roll{};
 };
 
 // Cost of one call from per-million prices; nullopt when the call used a token class (cache
@@ -74,8 +86,8 @@ struct RouterDeps {
 [[nodiscard]] std::optional<double> cost_of(const Usage& usage, const Pricing& pricing);
 
 // The same, with a cache price the list leaves out taken at its upper bound: a cached token read
-// for the full input price, a written one for 1.25 times it (Anthropic's five-minute cache, the
-// only kind lol asks for). For a spending cap, never for display.
+// for the full input price, a written one for 1.25 times it (Anthropic's five-minute cache); an
+// hour-long write is twice the input price either way. For a spending cap, never for display.
 [[nodiscard]] double cost_ceiling(const Usage& usage, const Pricing& pricing);
 
 class Router {
@@ -92,19 +104,46 @@ public:
     [[nodiscard]] const std::vector<Target>& targets() const { return targets_; }
 
     // `request.model` is replaced by each target's model in turn, and its reasoning is sent only
-    // to a target that reasons.
+    // to a target that reasons. An agent that once waited past kLongGap between calls gets hour
+    // long cache marks from then on (Request::cache_hour).
     [[nodiscard]] boost::asio::awaitable<std::expected<Message, Error>> stream(Request request,
                                                                                EventSink& sink);
+
+    // How many agents' call gaps the router keeps: those that called within kForgetAfter.
+    [[nodiscard]] std::size_t remembered_agents() const;
 
 private:
     Router(std::vector<Target> targets, RouterDeps deps)
         : targets_(std::move(targets)), deps_(deps) {}
 
-    void report_usage(const Target& target, const Usage& usage) const;
-    void report_cut(const Target& target, const Error& error) const;
+    // The wait before the next try: the ladder's step or a longer retry-after, spread by roll.
+    [[nodiscard]] std::chrono::milliseconds
+    backoff(std::chrono::milliseconds step, std::optional<std::chrono::milliseconds> told) const;
+    // `request` says whose call it was and whether it asked for the hour-long cache.
+    void report_usage(const Target& target, const Request& request, const Usage& usage) const;
+    void report_cut(const Target& target, const Request& request, const Error& error) const;
+
+    // The calls of one turn, without the gap bookkeeping.
+    [[nodiscard]] boost::asio::awaitable<std::expected<Message, Error>>
+    stream_targets(Request request, EventSink& sink);
+    // Whether this agent (session secret + name) ever waited past kLongGap between two calls.
+    [[nodiscard]] bool waits_long(std::string_view agent);
+    void call_ended(std::string_view agent);
+
+    // Past it, a five-minute cache mark has expired: the agent's marks last an hour from then.
+    static constexpr std::chrono::minutes kLongGap{4};
+    // Past it, an hour-long mark has expired too: what the router knew of the agent is moot.
+    static constexpr std::chrono::hours kForgetAfter{1};
+
+    struct Gaps {
+        std::mutex mutex;
+        // Per session and agent: when its last call ended, and whether it ever waited long.
+        std::map<std::string, std::pair<SystemTime, bool>, std::less<>> by_agent;
+    };
 
     std::vector<Target> targets_{};
     RouterDeps deps_;
+    std::shared_ptr<Gaps> gaps_ = std::make_shared<Gaps>();
 };
 
 } // namespace lol::provider

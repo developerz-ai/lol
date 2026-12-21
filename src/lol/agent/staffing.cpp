@@ -66,6 +66,55 @@ void add_choice(std::vector<Pick>& choices, const Pick& pick, std::string_view m
     }
 }
 
+// No score for main (no index, or one that does not list it): the price is the proxy for
+// strength. The dearest fit model plans, when it is dearer than main; the cheapest fit one in the
+// cheap tier works and explores, when it is cheaper than main. Judge and compactor stay on main.
+// Main without a price, or nothing fit beside it: everything on main.
+StaffPicks
+by_price(StaffPicks picks, const ServedModel& main, std::span<const ServedModel> served) {
+    if (!main.info.pricing || main.info.pricing->in <= 0) {
+        return picks;
+    }
+    std::vector<Candidate> fit;
+    for (const auto& m : served) {
+        // A fit model has a price (unfit_reason says so); the check keeps the access local.
+        if (m.ref != main.ref && unfit_reason(m.info).empty() && m.info.pricing) {
+            fit.push_back(Candidate{.pick = {.ref = m.ref,
+                                             .family = model_family(m.info.id),
+                                             .score = {},
+                                             .price = price_at_mix(*m.info.pricing)},
+                                    .info = &m.info,
+                                    .pricing = *m.info.pricing});
+        }
+    }
+    if (fit.empty()) {
+        return picks;
+    }
+    const Pick self{.ref = main.ref,
+                    .family = model_family(main.info.id),
+                    .score = {},
+                    .price = price_at_mix(*main.info.pricing)};
+    picks.main = self;
+    picks.judges = {self};
+    std::ranges::sort(
+        fit, {}, [](const Candidate& c) { return std::tie(c.pick.price, c.pick.ref); });
+    if (const auto& dearest = fit.back(); dearest.pick.price > self.price) {
+        picks.plan = dearest.pick.ref;
+    }
+    // The cheapest in the cheap tier: a cache-cheap model over the input ceiling can rank first
+    // at the mix and must not hide one below it.
+    if (const auto cheapest = std::ranges::find_if(fit,
+                                                   [&](const Candidate& c) {
+                                                       return c.pick.price < self.price &&
+                                                              c.pricing.in < kCheapWorkerInput;
+                                                   });
+        cheapest != fit.end()) {
+        picks.worker = cheapest->pick.ref;
+        picks.explore = cheapest->pick.ref;
+    }
+    return picks;
+}
+
 } // namespace
 
 bool StaffPicks::any() const {
@@ -124,7 +173,7 @@ StaffPicks pick_staff(std::string_view main_ref,
     const auto at = std::ranges::find(served, main_ref, &ServedModel::ref);
     const auto main = at != served.end() ? candidate(*at, scores) : std::nullopt;
     if (!main) {
-        return picks; // better or dearer than what? Unknown stays on main
+        return at != served.end() ? by_price(std::move(picks), *at, served) : picks;
     }
     picks.main = main->pick;
 
@@ -213,16 +262,17 @@ StaffPicks pick_staff(std::string_view main_ref,
 
 std::string staff_brief(const Staff& staff, const StaffPicks& picks, bool judge_named) {
     const double main_price = picks.main ? picks.main->price : 0;
-    const bool plans_higher = staff.plan != staff.main;
-    const auto worker = staff.worker.empty() ? staff.main : staff.worker.front();
+    const auto& plan = staff.plan.empty() ? staff.main : staff.plan.first();
+    const bool plans_higher = plan != staff.main;
+    const auto& worker = staff.worker.empty() ? staff.main : staff.worker.first();
     std::string out =
         std::format("main {}; lol picked by capability and price: plan {}, worker {}, "
                     "explore {}, judge and review {}",
                     staff.main,
-                    staff.plan,
+                    plan,
                     worker,
-                    staff.explore,
-                    judge_named ? staff.judge : "of another family than the worker");
+                    staff.explore.first(),
+                    judge_named ? staff.judge.first() : "of another family than the worker");
     if (plans_higher) {
         out += "\n  - A goal you would plan first: `task {role: \"plan\"}` plans it, from the goal "
                "in the "
@@ -232,8 +282,10 @@ std::string staff_brief(const Staff& staff, const StaffPicks& picks, bool judge_
         out += "\n  - Workers are cheap: give each one slice with exact files, steps, checks and "
                "traps. A slice you cannot specify that far goes to the planner's model, or to you.";
     }
-    out += "\n  - After a slice, `task {role: \"review\"}` checks it. Failed → `task {id, prompt}` "
-           "with the findings, to the same worker; its third round runs on the planner's model.";
+    // A review per slice doubles the cost of every one: only the slices where a miss is dear.
+    out += "\n  - A risky slice (a contract, concurrency, security, data) can get a `task {role: "
+           "\"review\"}`. Failed → `task {id, prompt}` with the findings, to the same worker; its "
+           "third round runs on the planner's model.";
     if (!picks.choices.empty()) {
         out += std::format("\n  - `task {{model}}` sends one job elsewhere; say why in one line. "
                            "Price against main ({}):",

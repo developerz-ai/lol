@@ -31,7 +31,11 @@ public:
     using Done = std::function<void(std::expected<Written, std::string>)>;
 
     // `model` and `done`'s captures outlive this; the executor's threads run until it is gone.
-    Pulser(const boost::asio::any_io_executor& executor, agent::Model& model, Done done);
+    // `session_secret`: the session's, so the pulse goes out under its key (agent `pulse`).
+    Pulser(const boost::asio::any_io_executor& executor,
+           agent::Model& model,
+           std::string session_secret,
+           Done done);
     Pulser(const Pulser&) = delete;
     Pulser& operator=(const Pulser&) = delete;
     Pulser(Pulser&&) = delete;
@@ -49,6 +53,7 @@ public:
 private:
     boost::asio::strand<boost::asio::any_io_executor> strand_;
     agent::Model& model_;
+    std::string session_secret_;
     Done done_;
     std::mutex mutex_;
     std::condition_variable ended_;
@@ -65,5 +70,13 @@ private:
 
 // How often a run pulses: 10 minutes. LOL_TEST_PULSE_S shortens it, for the e2e tests alone.
 [[nodiscard]] std::chrono::seconds pulse_interval();
+
+// How often a run without a terminal UI tells its status (`lol -p`): 30 s, LOL_TEST_STATUS_S in
+// the e2e tests that wait for one.
+[[nodiscard]] int status_interval_s();
+
+// How long a git or gh call the start waits for may take: 10 s, LOL_TEST_PROBE_S in the e2e tests
+// that make one hang.
+[[nodiscard]] std::chrono::seconds probe_limit();
 
 } // namespace lol::app

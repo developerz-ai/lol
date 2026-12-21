@@ -308,3 +308,26 @@ TEST_CASE("evidence: a start known at the first collect is asked again after a f
     CHECK(second == first);
     CHECK(asked == 2);
 }
+
+TEST_CASE("user work: a git status cut at its cap is an incomplete record, not a short list",
+          "[agent][judge]") {
+    // A list cut at the cap misses files: the user's work in them would count as the run's.
+    struct CutShell final : Shell {
+        std::string root;
+
+        asio::awaitable<std::expected<ShellResult, std::string>>
+        run(std::string command, std::filesystem::path /*cwd*/) override {
+            if (command.starts_with("git rev-parse")) {
+                co_return ShellResult{0, root + "\n", false};
+            }
+            co_return ShellResult{0, "1 .M N... 100644 100644 100644 a a a.txt", true};
+        }
+    };
+
+    const TempDir dir;
+    CutShell shell;
+    shell.root = dir.path().string();
+    const auto work = record(shell, dir.path());
+    CHECK(work.incomplete.contains("git status"));
+    CHECK(work.incomplete.contains("cut"));
+}

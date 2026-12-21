@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { parseShard, shardOf, testScope, tidyScope, tidyScopeKind } from './scope';
+import { e2eScope, parseShard, shardOf, testScope, tidyScope, tidyScopeKind } from './scope';
 
 const sources = new Map([
   ['src/lol/a/a.hpp', '#pragma once\n'],
@@ -109,5 +109,38 @@ describe('testScope', () => {
 
   test("a header's includers bring their modules", () => {
     expect(testScope(['src/lol/a/a.hpp'], sources)).toEqual({ kind: 'labels', labels: ['a', 'b'] });
+  });
+});
+
+describe('e2eScope', () => {
+  test('a changed end-to-end test file is built and its cases run, not dropped', () => {
+    expect(e2eScope(['tests/e2e/ask_test.cpp', 'src/lol/net/x.cpp'])).toEqual([
+      'tests/e2e/ask_test.cpp',
+    ]);
+    // It is not "a file of no module" either: the fast tests stay as the rest of the change says.
+    expect(testScope(['tests/e2e/ask_test.cpp'], sources)).toEqual({ kind: 'none' });
+  });
+
+  test('the e2e harness, fixtures or fake server: every e2e case', () => {
+    for (const f of [
+      'tests/e2e/support/runner.hpp',
+      'tests/e2e/fixtures/x.jsonl',
+      'tests/e2e/CMakeLists.txt',
+      'tests/e2e/fake_mcp_server.cpp',
+    ])
+      expect(e2eScope([f])).toBe('all');
+  });
+
+  test('a deleted fixture or harness file: every e2e case; a deleted case file: nothing to run', () => {
+    expect(e2eScope([], ['tests/e2e/fixtures/x.jsonl'])).toBe('all');
+    expect(e2eScope([], ['tests/e2e/support/runner.hpp'])).toBe('all');
+    expect(e2eScope(['tests/e2e/ask_test.cpp'], ['tests/e2e/gone_test.cpp'])).toEqual([
+      'tests/e2e/ask_test.cpp',
+    ]);
+    expect(e2eScope([], ['tests/e2e/gone_test.cpp'])).toEqual([]);
+  });
+
+  test('nothing under tests/e2e: none', () => {
+    expect(e2eScope(['src/lol/net/x.cpp', 'docs/a.md'])).toEqual([]);
   });
 });

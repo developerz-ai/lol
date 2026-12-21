@@ -6,6 +6,11 @@
 #include <boost/json/serialize.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
+#include <iterator>
+#include <string>
+#include <vector>
+
 using namespace lol::provider;
 using lol::provider::testing::decode_fixture;
 using lol::provider::testing::RecordingSink;
@@ -38,7 +43,8 @@ Request conversation(std::string model, std::string producer) {
             .name = "read", .description = "Read a file", .schema = {{"type", "object"}}}},
         .max_tokens = 8000,
         .reasoning = Reasoning::high,
-        .cache_key = "session-1"};
+        .agent = "main",
+        .session_secret = "s3cret"};
 }
 
 boost::json::object body_of(const lol::net::Request& r) {
@@ -122,7 +128,7 @@ TEST_CASE("chat encoder: api.openai.com spelling", "[provider][chat]") {
     CHECK(body.at("max_completion_tokens") == 8000);
     CHECK_FALSE(body.contains("max_tokens"));
     CHECK(body.at("reasoning_effort") == "high");
-    CHECK(body.at("prompt_cache_key") == "session-1");
+    CHECK(body.at("prompt_cache_key") == "5d87f453769cd530caf0f856cae3c5ce:main");
     CHECK(body.at("messages").as_array()[0].at("role") == "developer");
     CHECK_FALSE(body.contains("provider"));
 }
@@ -291,4 +297,66 @@ TEST_CASE("chat decoder: hostile token counts never overflow", "[provider][chat]
         R"({"choices":[],"usage":{"prompt_tokens":9223372036854775807,"completion_tokens":1,"prompt_cache_hit_tokens":-1}})",
         sink);
     CHECK(std::ranges::find(sink.lines, "usage:9223372036854775807/1/0/0") != sink.lines.end());
+}
+
+TEST_CASE("chat encoder: Claude's cache mark sits on a tool result that ends the history",
+          "[provider][chat]") {
+    auto ep = endpoint_for("openrouter", "https://openrouter.ai/api/v1");
+    auto req = conversation("anthropic/claude-test", "openrouter");
+    req.messages.pop_back(); // ends in the tool result: a tool loop's step
+    const auto body = body_of(encode_openai_chat(ep, req));
+    const auto& messages = body.at("messages").as_array();
+    const auto& tool = messages.back().as_object();
+    CHECK(tool.at("role") == "tool");
+    CHECK(tool.at("content") == boost::json::parse(R"([{"type": "text", "text": "int main() {}",
+                                                       "cache_control": {"type": "ephemeral"}}])"));
+    CHECK(messages[1].at("content") == "read main"); // the first user turn stays plain
+}
+
+TEST_CASE("chat decoder: content as typed parts is text", "[provider][chat]") {
+    auto decoder = make_decoder(Dialect::openai_chat);
+    RecordingSink sink;
+    decoder->on_event(
+        "message",
+        R"({"choices":[{"index":0,"delta":{"content":[{"type":"text","text":"Hel"},{"type":"image_url"},{"type":"text","text":"lo"}]}}]})",
+        sink);
+    CHECK(sink.lines == std::vector<std::string>{"text:Hel", "text:lo"});
+}
+
+TEST_CASE("chat decoder: calls are keyed by index; a late id and name are the call's own",
+          "[provider][chat]") {
+    const auto starts = [](const std::vector<std::string>& chunks) {
+        auto decoder = make_decoder(Dialect::openai_chat);
+        RecordingSink sink;
+        for (const auto& c : chunks) {
+            decoder->on_event("", c, sink);
+        }
+        decoder->on_event(
+            "", R"({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]})", sink);
+        decoder->finish(sink);
+        std::vector<std::string> out;
+        std::ranges::copy_if(sink.lines, std::back_inserter(out), [](const std::string& l) {
+            return l.starts_with("tool_start:") || l.starts_with("tool_args:");
+        });
+        return out;
+    };
+    // A late id and the name said again, before or after the arguments are whole: one call.
+    const auto mid = starts(
+        {R"({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"read","arguments":"{\"path\":"}}]}}]})",
+         R"({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_9","function":{"name":"read","arguments":"\"a\"}"}}]}}]})"});
+    REQUIRE(mid.size() == 3);
+    CHECK(mid[0].ends_with(":read"));
+    const auto after = starts(
+        {R"({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"read","arguments":"{\"path\":\"a\"}"}}]}}]})",
+         R"({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_9","function":{"name":"read"}}]}}]})",
+         R"({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_9","function":{"arguments":""}}]}}]})"});
+    REQUIRE(after.size() == 2);
+    CHECK(after[1].ends_with(R"({"path":"a"})"));
+    // A new index is a new call.
+    const auto two = starts(
+        {R"({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"read","arguments":{"path":"a"}}}]}}]})",
+         R"({"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"call_2","function":{"name":"grep","arguments":{"pattern":"x"}}}]}}]})"});
+    REQUIRE(two.size() == 4);
+    CHECK(two[2] == "tool_start:call_2:grep");
+    CHECK(two[3] == R"(tool_args:call_2:{"pattern":"x"})");
 }

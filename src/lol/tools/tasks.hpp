@@ -18,6 +18,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <expected>
 #include <filesystem>
 #include <functional>
@@ -26,6 +27,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace lol::tools {
@@ -34,7 +36,11 @@ struct JobSpec {
     SpawnSpec spawn{};
     std::filesystem::path log{}; // the full-output file (written on overflow, or always)
     bool log_always = false;     // background: the model can read it while it runs
-    std::chrono::milliseconds silence{120'000};
+    // An explicit silence_ms: an `until` match keeps it (else a ready, quiet server is fine).
+    bool silence_after_match = false;
+    std::chrono::milliseconds silence{120'000}; // zero: never killed for silence (a quiet server)
+    // `until`: the first cleaned output line it accepts wakes whoever waits (bash `until`).
+    std::function<bool(std::string_view line)> until{};
     std::chrono::milliseconds grace{2'000};
     std::chrono::milliseconds pipe_drain{2'000};
     std::unique_ptr<HeavyLease> heavy{}; // held until the job settles
@@ -63,8 +69,13 @@ public:
     Job& operator=(Job&&) = delete;
     ~Job();
 
-    // Resumes on the caller's executor. true = settled; false = still running after `limit`.
-    [[nodiscard]] boost::asio::awaitable<bool> wait_for(std::chrono::milliseconds limit);
+    struct Waited {
+        bool settled = false;
+        std::optional<std::string> matched{}; // the line `until` accepted, once it has
+    };
+
+    // Resumes on the caller's executor once the job settled, `until` matched, or `limit` passed.
+    [[nodiscard]] boost::asio::awaitable<Waited> wait_for(std::chrono::milliseconds limit);
     // Asks the job to die (ladder on its strand); settles normally afterwards.
     void kill(std::string reason);
     // Blocking ladder, for owners that are going away (TaskTable destructor). Callable from any
@@ -78,6 +89,9 @@ public:
 
     // Callbacks run on the job's strand once it settles (registered before or after).
     void on_settled(std::function<void(const Job&)> fn);
+    // Runs on the job's strand with the line `until` accepted (at once when it already did); never
+    // when the job settles without a match.
+    void on_matched(std::function<void(std::string_view line)> fn);
 
     // Valid once settled; the capture is safe to read once settled.
     [[nodiscard]] bool settled() const noexcept { return settled_; }
@@ -118,6 +132,8 @@ private:
     boost::asio::steady_timer watch_timer_;           // the silence watchdog; cancelled on settle
     std::vector<boost::asio::steady_timer*> waiters_; // wait_for() timers, cancelled on settle
     std::vector<std::function<void(const Job&)>> on_settled_;
+    std::optional<std::string> matched_;
+    std::vector<std::function<void(std::string_view)>> on_matched_;
 };
 
 struct TaskInfo {
@@ -143,10 +159,14 @@ public:
     // Reserves the next id (bg_1, bg_2, …): ids never carry command text (it may hold a secret).
     [[nodiscard]] std::string next_id();
     // Takes ownership; on settle a reminder with the exit code and output tail goes to `notify`.
+    // A new task past the running cap is refused; one that already runs (a foreground command
+    // moved to the background) is always taken: refusing it would kill work in progress.
+    enum class Origin : std::uint8_t { started, moved };
     [[nodiscard]] std::expected<void, std::string> adopt(std::string id,
                                                          std::shared_ptr<Job> job,
                                                          std::string description,
-                                                         std::shared_ptr<Reminders> notify);
+                                                         std::shared_ptr<Reminders> notify,
+                                                         Origin origin = Origin::started);
     [[nodiscard]] std::vector<TaskInfo> list() const; // the oldest first
     // What a task that has ended printed; empty for one that runs or is not known.
     [[nodiscard]] std::string output_of(const std::string& id) const;

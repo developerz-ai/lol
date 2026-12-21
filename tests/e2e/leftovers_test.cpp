@@ -2,11 +2,17 @@
 // two subagents and an MCP stdio server ends — by Esc + /exit, or by kill -9 of lol — and
 // within 3 s no process of the run is alive, nothing is a zombie, and no lock or heavy slot is
 // held. After a crash, the next lol start must also leave nothing stale.
+#include "lol/config/project.hpp"
+#include "lol/config/scratchpad.hpp"
+
+#include "../support/mount_ids.hpp" // shared with the unit tests
 #include "support/fake_provider.hpp"
 #include "support/fixture_repo.hpp"
 #include "support/lol.hpp"
 #include "support/procs.hpp"
 #include "support/scripted_model.hpp"
+#include <fcntl.h>
+#include <unistd.h>
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -20,7 +26,9 @@
 #include <ranges>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
+#include <vector>
 
 #ifndef LOL_E2E_FAKE_MCP
 #error "LOL_E2E_FAKE_MCP must name the fake MCP server binary (set by CMake)"
@@ -50,9 +58,18 @@ ScriptedModel busy_script() {
     return model;
 }
 
-// Alive (not zombie) processes of the run's session, except lol itself.
-std::vector<ProcInfo> alive_in(pid_t sid, pid_t lol) {
-    auto procs = session_members(sid, lol);
+// Every process of the run but lol itself, zombies included. lol starts each tool in a session of
+// its own (no controlling terminal), so the run is not lol's session: it is what descends from
+// this test, the subreaper of whatever lol leaves orphaned.
+std::vector<ProcInfo> run_members(pid_t lol) {
+    auto procs = descendants_of(::getpid());
+    std::erase_if(procs, [lol](const ProcInfo& p) { return p.pid == lol; });
+    return procs;
+}
+
+// The run's processes that are alive (not zombies).
+std::vector<ProcInfo> alive_in(pid_t lol) {
+    auto procs = run_members(lol);
     std::erase_if(procs, [](const ProcInfo& p) { return p.state == 'Z'; });
     return procs;
 }
@@ -112,10 +129,10 @@ bool wait_until_busy(const std::filesystem::path& ready_dir, std::chrono::second
 
 // Polls until `done` holds for the run's live processes; false at the timeout.
 template <class Pred>
-bool wait_for_procs(pid_t sid, pid_t lol, std::chrono::seconds timeout, Pred done) {
+bool wait_for_procs(pid_t lol, std::chrono::seconds timeout, Pred done) {
     const auto deadline = std::chrono::steady_clock::now() + timeout;
     while (std::chrono::steady_clock::now() < deadline) {
-        if (done(alive_in(sid, lol))) {
+        if (done(alive_in(lol))) {
             return true;
         }
         std::this_thread::sleep_for(100ms);
@@ -148,15 +165,58 @@ void write_mcp_json(const FixtureRepo& repo) {
                        LOL_E2E_FAKE_MCP);
 }
 
-void check_nothing_left(const Child& lol, const LolWorld& world, const FixtureRepo& repo) {
-    const auto left = alive_in(lol.pid(), lol.pid());
+// This world's scratchpads, in the real /tmp (never $TMPDIR), named by its home's hash: another
+// lol's on this box are not ours.
+std::vector<std::filesystem::path> pads_of(const LolWorld& world) {
+    const auto home = lol::config::path_hash(world.home() / ".lol") + "-";
+    std::vector<std::filesystem::path> pads;
+    std::error_code ec;
+    for (std::filesystem::directory_iterator it(lol::config::scratchpads_root(), ec), end;
+         !ec && it != end;
+         it.increment(ec)) {
+        if (it->path().filename().string().starts_with(home)) {
+            pads.push_back(it->path());
+        }
+    }
+    return pads;
+}
+
+// The live lol's scratchpad, with a marker written in it: what its exit must take.
+std::filesystem::path marked_pad(const LolWorld& world) {
+    const auto pads = pads_of(world);
+    REQUIRE(pads.size() == 1);
+    std::ofstream(pads.front() / "marker.txt") << "made by the run";
+    REQUIRE(std::filesystem::exists(pads.front() / "marker.txt"));
+    return pads.front();
+}
+
+// Without a mount id from statx (Linux < 5.8) lol cannot prove a pad is on its root's mount and
+// keeps it whole by design (07-storage § The scratchpad): then it must still be there.
+
+void check_nothing_left(const Child& lol,
+                        const LolWorld& world,
+                        const FixtureRepo& repo,
+                        const std::filesystem::path& pad) {
+    const auto left = alive_in(lol.pid());
     INFO("alive after 3 s:\n" << describe(left));
     CHECK(left.empty());
-    const auto zombies = session_members(lol.pid(), lol.pid());
+    const auto zombies = run_members(lol.pid());
     INFO("zombies:\n" << describe(zombies));
     CHECK(zombies.empty());
     CHECK(lock_files(repo.root() / "tmp" / "lol").empty());
     CHECK(lock_files(world.home() / ".lol" / "locks").empty());
+    // The run's own pad went, marker and all, by lol or by its guard after a kill -9; and so did
+    // every other of this home's (the next start's).
+    if (!lol::test::kernel_gives_mount_ids()) {
+        CHECK(std::filesystem::exists(pad / "marker.txt"));
+        for (const auto& kept : pads_of(world)) {
+            std::error_code ignored;
+            std::filesystem::remove_all(kept, ignored); // ours to clean up, then
+        }
+        return;
+    }
+    CHECK_FALSE(std::filesystem::exists(pad));
+    CHECK(pads_of(world).empty());
 }
 
 } // namespace
@@ -193,22 +253,23 @@ TEST_CASE("e2e: Esc then /exit leaves no process, zombie or lock behind", "[e2e]
     INFO("output so far:\n" << lol->out());
     INFO(model.misses_text());
     INFO("requests: " << (*provider)->requests().size());
-    INFO("session:\n" << describe(session_members(lol->pid(), lol->pid())));
+    INFO("session:\n" << describe(run_members(lol->pid())));
     REQUIRE(busy);
+    const auto pad = marked_pad(world);
     // The MCP call is an earlier turn than main's ./long.sh, so the server is up once the
     // markers are. Keep the process assertion, without making readiness a comm-count race.
-    CHECK(count_comm(alive_in(lol->pid(), lol->pid()), "lol_e2e_fake_mc") >= 1);
+    CHECK(count_comm(alive_in(lol->pid()), "lol_e2e_fake_mc") >= 1);
 
     // Three foreground ./long.sh (main and the two agents) and the background dev server.
-    REQUIRE(count_comm(alive_in(lol->pid(), lol->pid()), "long.sh") == 3);
+    REQUIRE(count_comm(alive_in(lol->pid()), "long.sh") == 3);
     REQUIRE(lol->write("\x1b"));
     // Esc interrupts main's step: its foreground command stops, while the background dev
     // server (a task that outlives the step) keeps running until /exit.
     const bool interrupted =
-        wait_for_procs(lol->pid(), lol->pid(), 10s, [](const std::vector<ProcInfo>& procs) {
+        wait_for_procs(lol->pid(), 10s, [](const std::vector<ProcInfo>& procs) {
             return count_comm(procs, "long.sh") < 3;
         });
-    const auto after_esc = alive_in(lol->pid(), lol->pid());
+    const auto after_esc = alive_in(lol->pid());
     INFO("after Esc:\n" << describe(after_esc));
     CHECK(interrupted);
     CHECK(count_comm(after_esc, "devserver.sh") == 1);
@@ -228,7 +289,7 @@ TEST_CASE("e2e: Esc then /exit leaves no process, zombie or lock behind", "[e2e]
 
     std::this_thread::sleep_until(deadline);
     reaper.reap_orphans(lol->pid());
-    check_nothing_left(*lol, world, *repo);
+    check_nothing_left(*lol, world, *repo, pad);
 }
 
 TEST_CASE("e2e: kill -9 of lol leaves no process behind, and the next start is clean",
@@ -252,10 +313,11 @@ TEST_CASE("e2e: kill -9 of lol leaves no process behind, and the next start is c
     INFO("stderr so far:\n" << lol->err());
     INFO(model.misses_text());
     INFO("requests: " << (*provider)->requests().size());
-    INFO("session:\n" << describe(session_members(lol->pid(), lol->pid())));
+    INFO("session:\n" << describe(run_members(lol->pid())));
     REQUIRE(busy);
-    CHECK(count_comm(alive_in(lol->pid(), lol->pid()), "lol_e2e_fake_mc") >= 1);
+    CHECK(count_comm(alive_in(lol->pid()), "lol_e2e_fake_mc") >= 1);
 
+    const auto pad = marked_pad(world);
     lol->signal(SIGKILL);
     // "Within 3 s" counts from the kill, not from when wait() finished draining lol's pipes.
     const auto deadline = std::chrono::steady_clock::now() + 3s;
@@ -269,7 +331,7 @@ TEST_CASE("e2e: kill -9 of lol leaves no process behind, and the next start is c
             std::this_thread::sleep_for(50ms);
         }
         reaper.reap_orphans(lol->pid());
-        left = session_members(lol->pid(), lol->pid()); // a zombie is a leftover too
+        left = run_members(lol->pid()); // a zombie is a leftover too
         gone_in_time = left.empty() && std::chrono::steady_clock::now() <= deadline;
     }
     INFO("left 3 s after kill -9:\n" << describe(left));
@@ -296,5 +358,12 @@ TEST_CASE("e2e: kill -9 of lol leaves no process behind, and the next start is c
     INFO(show(*next));
     INFO(quick.misses_text());
     CHECK(next->exit.code == 0);
-    check_nothing_left(*lol, again, *repo);
+    // The second lol's guard outlives it by a moment and is orphaned to this test, the
+    // subreaper: give it the same 3 s, reaping as init would, before counting what is left.
+    (void)wait_for_procs(lol->pid(), 3s, [&](const std::vector<ProcInfo>& alive) {
+        reaper.reap_orphans(lol->pid());
+        return alive.empty();
+    });
+    reaper.reap_orphans(lol->pid());
+    check_nothing_left(*lol, again, *repo, pad);
 }

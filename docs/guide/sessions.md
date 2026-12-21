@@ -6,19 +6,22 @@ Everything is saved while lol works. You can close the window and go on later.
 ```bash
 lol -c        # the last session in this project
 lol -r        # choose one
+lol -r 2      # the second in that list
 ```
 ```
  /resume  ❯
  ▸ 1  just now      add a discount to the shop      stopped: --max-turns 4 reached
    2  just now      average of an empty list cras…  done · 90.7k tok
 ```
-`/resume` does the same inside lol, without the session you are in.
+`/resume` does the same inside lol, without the session you are in. A number after `-r` is always a session from that list, never the start of a task.
 
 - A run that was cut off goes on by itself, from the last finished step. It first checks what has changed in the project since.
 - A run that you paused with Esc, or that reached a limit you set, waits for your next line.
 - A finished one is a conversation you can go on with.
 
-**lol keeps 4 sessions per project besides the one you are in.** Starting another deletes the oldest. Only sessions with something in them count: if you open lol and leave without typing, nothing is kept, and `lol -c` still finds your last real conversation. Your code and commits are not touched by that.
+**lol keeps every session of the last 7 days, then the latest 4 per project** besides the one you are in, so a burst of quick `lol -p` runs never pushes out this morning's long session. Older ones go when a new session starts. A run that was cut off before it was done stays 14 days, outside the 4. Only sessions with something in them count: if you open lol and leave without typing, nothing is kept, and `lol -c` still finds your last real conversation. Your code and commits are not touched by that.
+
+`lol -c` goes on in the directory the session ran in, when it still exists in the same project; else the agent is told where it was and where it is now.
 
 `/clear` starts a new session without leaving lol. Use it for a new topic: the old conversation would cost tokens and distract the model. `/clear` and `/resume` also stop commands and agents that the session you leave still has in the background.
 

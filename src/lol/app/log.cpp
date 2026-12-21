@@ -14,6 +14,7 @@
 #include <chrono>
 #include <cstddef>
 #include <ctime>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -227,8 +228,12 @@ private:
 
 using Scrubbers = std::vector<config::Scrubber>;
 
+constexpr std::size_t kHeld = 64; // lines kept while no log is open, the newest
+
 std::mutex g_mutex;
 std::optional<File> g_file;                   // guarded by g_mutex
+std::deque<std::string> g_held;               // guarded by g_mutex: "level line", unscrubbed
+std::size_t g_dropped = 0;                    // guarded by g_mutex: held lines pushed out
 std::shared_ptr<const Scrubbers> g_scrubbers; // guarded by g_mutex; replaced, never changed
 
 // Every scrubber sees the original line: after another one's cut, a longer key that holds a
@@ -275,12 +280,23 @@ std::expected<void, std::string> open(const fs::path& dir, const config::Scrubbe
         all.push_back(scrubber);
         g_scrubbers = std::make_shared<const Scrubbers>(std::move(all));
     }
+    if (g_dropped > 0) {
+        g_file->append(
+            std::format("warn {} earlier lines dropped before the log opened", g_dropped));
+    }
+    for (const auto& held : g_held) {
+        g_file->append(scrub(*g_scrubbers, held));
+    }
+    g_held.clear();
+    g_dropped = 0;
     return {};
 }
 
 void close() {
     const std::scoped_lock lock(g_mutex);
     g_file.reset();
+    g_held.clear();
+    g_dropped = 0;
     // Not the scrubbers: a line on its way may hold an old key and meet a new open().
 }
 
@@ -293,6 +309,12 @@ void write(std::string_view level, std::string_view line) {
         {
             const std::scoped_lock lock(g_mutex);
             if (!g_file || !g_scrubbers) {
+                // Kept for the open() to come, which scrubs it with the keys it brings.
+                if (g_held.size() == kHeld) {
+                    g_held.pop_front();
+                    ++g_dropped;
+                }
+                g_held.push_back(std::format("{} {}", level, line));
                 return;
             }
             if (scrubbers == g_scrubbers) {

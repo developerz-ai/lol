@@ -17,6 +17,7 @@
 
 **Consequences.**
 - No new flag and no new command; one config table and one word (`then`).
+- A role's list in words (2026-12-21, [04](../idea/04-commands.md) § Dynamic) reuses the same word and the same conditions (`provider::can_fail_over`): after a ref's chain, a call goes to the next model of the role's list; commas there mix models across parallel agents.
 - Retry still happens only before the first byte; after that the reply is lost on any target, as before.
 - Thinking parts still replay only to the provider that wrote them, so a switch drops them (encoders already key on `Message::provider`).
 - Not built here: fuel pools and provider credit, and an automatic "same model on another provider" without the user naming it. Both build on this list.

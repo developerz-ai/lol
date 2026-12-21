@@ -145,7 +145,7 @@ Error smoke_error(const fs::path& binary, std::string_view why) {
 constexpr std::string_view kStagePrefix = ".lol.update.";
 
 // A `lol update` killed mid-way (kill -9, power loss) leaves its stage file: remove those whose
-// pid is gone. A live pid is another update in flight and is left alone.
+// pid is gone or is ours. Another live pid is another update in flight and is left alone.
 void remove_stale_stages(const fs::path& dir) {
     std::error_code ec;
     for (const auto& entry : fs::directory_iterator(dir, ec)) {
@@ -159,7 +159,9 @@ void remove_stale_stages(const fs::path& dir) {
         if (perr != std::errc{} || end != digits.data() + digits.size() || pid <= 0) {
             continue;
         }
-        if (::kill(pid, 0) != 0 && errno == ESRCH) {
+        // Our own pid: an earlier lol that had it died mid-update (a container restarts lol with
+        // the same low pid), and nobody else writes a file by this name.
+        if (pid == ::getpid() || (::kill(pid, 0) != 0 && errno == ESRCH)) {
             ::unlink(entry.path().c_str());
         }
     }

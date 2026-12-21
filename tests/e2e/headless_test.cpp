@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <csignal>
 #include <cstdlib>
 #include <filesystem>
 #include <format>
@@ -641,12 +642,13 @@ TEST_CASE("e2e: a git that hangs costs the first request its answer, not the sta
           "[e2e][slow]") {
     auto r = rig(idle_script());
     shadow(r, "git", "case \"$*\" in *--porcelain=v2*) exec sleep 30;; esac");
+    r.world.set("LOL_TEST_PROBE_S=1"); // the git limit, 10 s in use
     const auto start = std::chrono::steady_clock::now();
     const auto ran = r.world.run(r.repo.root(), {"-p", "look around"});
     REQUIRE(ran.has_value());
     INFO(show(*ran));
     CHECK(ran->exit.code == 0);
-    CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds{25});
+    CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds{20});
     CHECK(any_request_contains(*r.provider, "unknown (git status:"));
 }
 
@@ -841,4 +843,289 @@ TEST_CASE("e2e: lol -p resumes a failed run by itself and finishes it", "[e2e]")
     CHECK(result->err.contains("resuming it (1 of 3)"));
     CHECK_FALSE(result->err.contains("(2 of 3)"));
     CHECK(result->out.contains(R"("t":"done")"));
+}
+
+TEST_CASE("e2e: Latin-1 on stdin is made UTF-8 and said, and lol -c goes on afterwards", "[e2e]") {
+    ScriptedModel model{kModel};
+    model.main({{Say{"Read it.\nChanged: nothing.\nVerified: nothing to run.\nDeferred: "
+                     "nothing.\nNext: nothing."}},
+                {Say{"Again.\nChanged: nothing.\nVerified: nothing to run.\nDeferred: "
+                     "nothing.\nNext: nothing."}}});
+    model.judge({ScriptedModel::met()});
+    auto r = rig(std::move(model));
+    const auto first = r.world.run(r.repo.root(), {"-p", "summarise this"}, "caf\xe9 au lait\n");
+    REQUIRE(first.has_value());
+    INFO(show(*first));
+    INFO(r.model.misses_text());
+    CHECK(first->exit.code == 0);
+    CHECK(first->err.contains("stdin is not UTF-8"));
+    CHECK((any_request_contains(*r.provider, "caf\xEF\xBF\xBD au lait") ||
+           any_request_contains(*r.provider, R"(caf\ufffd au lait)")));
+    const auto again = r.world.run(r.repo.root(), {"-c", "-p", "go on"});
+    REQUIRE(again.has_value());
+    INFO(show(*again));
+    CHECK(again->exit.code == 0);
+}
+
+TEST_CASE("e2e: lol -p with an empty prompt and nothing piped says so on stderr", "[e2e]") {
+    auto r = rig(fix_calc_script());
+    for (const auto* prompt : {"", "  \n"}) {
+        const auto result = r.world.run(r.repo.root(), {"-p", prompt});
+        REQUIRE(result.has_value());
+        INFO(show(*result));
+        CHECK(result->exit.code == 2);
+        CHECK(result->err.contains("the prompt is empty"));
+        CHECK(result->out.empty());
+    }
+    CHECK(std::ranges::none_of(r.provider->requests(), [](const auto& req) {
+        return req.body.contains("\"messages\"");
+    })); // refused before any model call
+}
+
+TEST_CASE("e2e: a provider error ends lol -p on stderr, stdout stays empty", "[e2e]") {
+    ScriptedModel model{kModel};
+    model.main({{Say{"never reached"}}});
+    model.refuses_once(0, "model-refusal-e2e: this request is not allowed");
+    model.judge({ScriptedModel::met()});
+    auto r = rig(std::move(model));
+    const auto result = r.world.run(r.repo.root(), {"-p", "say hello"});
+    REQUIRE(result.has_value());
+    INFO(show(*result));
+    CHECK(result->exit.code == 2);
+    CHECK(result->err.contains("model-refusal-e2e"));
+    CHECK_FALSE(result->out.contains("model-refusal-e2e"));
+}
+
+TEST_CASE("e2e: lol -c from the repo root goes on in the subdirectory the session ran in",
+          "[e2e]") {
+    constexpr auto kDone =
+        "ok\nChanged: nothing.\nVerified: nothing to run.\nDeferred: nothing.\nNext: nothing.";
+    ScriptedModel model{kModel};
+    model.main(
+        {{Say{kDone}}, {Call{"t1", "read", R"({"path":"note.txt"})"}}, {Say{kDone}}, {Say{kDone}}});
+    model.judge({ScriptedModel::met()});
+    auto r = rig(std::move(model));
+    const auto deep = r.repo.root() / "sub" / "deep";
+    std::filesystem::create_directories(deep);
+    std::ofstream(deep / "note.txt") << "NOTE-IN-DEEP\n";
+    const auto first = r.world.run(deep, {"-p", "look around"});
+    REQUIRE(first.has_value());
+    INFO(show(*first));
+    REQUIRE(first->exit.code == 0);
+
+    const auto again = r.world.run(r.repo.root(), {"-c", "-p", "read note.txt"});
+    REQUIRE(again.has_value());
+    INFO(show(*again));
+    INFO(r.model.misses_text());
+    CHECK(again->exit.code == 0);
+    CHECK(any_request_contains(*r.provider, "NOTE-IN-DEEP"));
+    CHECK_FALSE(any_request_contains(*r.provider, "The working directory was"));
+
+    std::filesystem::remove_all(r.repo.root() / "sub");
+    const auto gone = r.world.run(r.repo.root(), {"-c", "-p", "go on"});
+    REQUIRE(gone.has_value());
+    INFO(show(*gone));
+    CHECK(gone->exit.code == 0);
+    CHECK(any_request_contains(*r.provider, "The working directory was"));
+}
+
+TEST_CASE("e2e: lol -c does not follow a subdirectory that became a link out of the repo",
+          "[e2e]") {
+    constexpr auto kDone =
+        "ok\nChanged: nothing.\nVerified: nothing to run.\nDeferred: nothing.\nNext: nothing.";
+    ScriptedModel model{kModel};
+    model.main({{Say{kDone}}, {Call{"t1", "read", R"({"path":"note.txt"})"}}, {Say{kDone}}});
+    model.judge({ScriptedModel::met()});
+    auto r = rig(std::move(model));
+    const auto deep = r.repo.root() / "sub" / "deep";
+    std::filesystem::create_directories(deep);
+    const auto first = r.world.run(deep, {"-p", "look around"});
+    REQUIRE(first.has_value());
+    INFO(show(*first));
+    REQUIRE(first->exit.code == 0);
+
+    // `sub` is now a link to another checkout, which has the same path inside it.
+    const auto other = r.repo.root().parent_path() / "other-checkout";
+    std::filesystem::create_directories(other / "deep");
+    std::ofstream(other / "deep" / "note.txt") << "NOTE-ELSEWHERE\n";
+    std::filesystem::remove_all(r.repo.root() / "sub");
+    std::filesystem::create_directory_symlink(other, r.repo.root() / "sub");
+    const auto again = r.world.run(r.repo.root(), {"-c", "-p", "read note.txt"});
+    REQUIRE(again.has_value());
+    INFO(show(*again));
+    INFO(r.model.misses_text());
+    CHECK(again->exit.code == 0);
+    CHECK_FALSE(any_request_contains(*r.provider, "NOTE-ELSEWHERE"));
+    CHECK(any_request_contains(*r.provider, "The working directory was"));
+}
+
+TEST_CASE("e2e: SIGTERM mid-tool ends lol -p --json with `done`, and lol -c goes on", "[e2e]") {
+    constexpr auto kDone =
+        "ok\nChanged: nothing.\nVerified: nothing to run.\nDeferred: nothing.\nNext: nothing.";
+    ScriptedModel model{kModel};
+    model.main({{Call{"t1", "bash", R"({"command":"sleep 60"})"}}, {Say{kDone}}});
+    model.judge({ScriptedModel::met()});
+    auto r = rig(std::move(model));
+    auto child = r.world.start(r.repo.root(), {"-p", "--json", "wait a minute"}, false);
+    REQUIRE(child.has_value());
+    REQUIRE(child->wait_for_output(R"("t":"tool")", std::chrono::seconds{60}));
+    child->signal(SIGTERM);
+    const auto exit = child->wait(std::chrono::seconds{30});
+    REQUIRE(exit.has_value());
+    INFO(child->out());
+    INFO(child->err());
+    CHECK(exit.value_or(Exit{}).code == 1); // Exit{} is -1: fails when missing
+    CHECK(child->out().contains(R"("t":"done")"));
+
+    const auto again = r.world.run(r.repo.root(), {"-c", "-p", "go on"});
+    REQUIRE(again.has_value());
+    INFO(show(*again));
+    INFO(r.model.misses_text());
+    CHECK(again->exit.code == 0);
+}
+
+TEST_CASE("e2e: lol -p started with stdin closed runs, and does not wait on itself", "[e2e]") {
+    ScriptedModel model{kModel};
+    model.main({{Say{"Done.\nChanged: nothing.\nVerified: nothing to run.\nDeferred: "
+                     "nothing.\nNext: nothing."}}});
+    model.judge({ScriptedModel::met()});
+    auto r = rig(std::move(model));
+    const auto result =
+        run_capture({"/bin/sh", "-c", R"("$0" -p 'summarise this' <&-)", lol_binary().string()},
+                    r.repo.root(),
+                    r.world.env(),
+                    std::chrono::seconds{30});
+    REQUIRE(result.has_value());
+    INFO(show(*result));
+    CHECK(result->exit.code == 0);
+    CHECK_FALSE(result->err.contains("waiting for stdin"));
+}
+
+TEST_CASE("e2e: SIGTERM while lol -p --json waits for stdin still ends with `done`", "[e2e]") {
+    ScriptedModel model{kModel};
+    auto r = rig(std::move(model));
+    const auto result = run_capture(
+        {"/bin/sh",
+         "-c",
+         // stdin is a fifo the shell holds open: lol waits for its end, says so, then is stopped.
+         R"(d=$(mktemp -d); trap 'cat "$d/err" >&2; rm -rf "$d"' EXIT; mkfifo "$d/in"; )"
+         R"("$0" -p --json 'summarise this' <"$d/in" 2>"$d/err" & lol=$!; exec 3>"$d/in"; )"
+         R"(i=0; until grep -q 'waiting for stdin' "$d/err" || [ $i -ge 600 ]; )"
+         R"(do i=$((i+1)); sleep 0.1; done; kill -TERM $lol; wait $lol)",
+         lol_binary().string()},
+        r.repo.root(),
+        r.world.env());
+    REQUIRE(result.has_value());
+    INFO(show(*result));
+    CHECK(result->exit.code == 1);
+    CHECK(result->err.contains("waiting for stdin"));
+    CHECK(result->out.contains(R"("t":"done")"));
+    CHECK(result->out.contains("stopped by signal"));
+}
+
+TEST_CASE("e2e: lol -p into a closed pipe exits 141 quietly, --json | head -1 too", "[e2e]") {
+    ScriptedModel model{kModel};
+    model.main({{Call{"t1", "bash", R"({"command":"sleep 60"})"}},
+                {Say{"ok\nChanged: nothing.\nVerified: nothing to run.\nDeferred: "
+                     "nothing.\nNext: nothing."}}});
+    model.judge({ScriptedModel::met()});
+    auto r = rig(std::move(model));
+    // The stream: the reader leaves after the first event, while a tool would run a minute.
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto json =
+        run_capture({"bash",
+                     "-c",
+                     "\"$0\" -p --json 'wait' </dev/null 2>err.txt | head -1 >/dev/null; "
+                     "echo \"status=${PIPESTATUS[0]}\"; cat err.txt",
+                     lol_binary().string()},
+                    r.repo.root(),
+                    r.world.env());
+    REQUIRE(json.has_value());
+    INFO(show(*json));
+    CHECK(json->out.starts_with("status=141\n"));
+    CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds{40});
+
+    // The report, as the run goes on: its reader is gone before lol starts.
+    const auto plain = run_capture({"bash",
+                                    "-c",
+                                    "exec 3>&1; exec 1> >(true); sleep 0.5; \"$0\" -c -p 'say ok' "
+                                    "</dev/null 2>err.txt; echo \"status=$?\" >&3; cat err.txt >&3",
+                                    lol_binary().string()},
+                                   r.repo.root(),
+                                   r.world.env());
+    REQUIRE(plain.has_value());
+    INFO(show(*plain));
+    CHECK(plain->out.starts_with("status=141\n"));
+    CHECK_FALSE(plain->out.contains("lol: "));
+}
+
+TEST_CASE("e2e: lol --version onto a full disk exits 1 and says so", "[e2e]") {
+    const TempDir dir{"lol-e2e-full"}; // err.txt is this test's own
+    const auto result =
+        run_capture({"bash",
+                     "-c",
+                     "\"$0\" --version >/dev/full 2>err.txt; echo \"status=$?\"; cat err.txt",
+                     lol_binary().string()},
+                    dir.path(),
+                    {"PATH=/usr/bin:/bin"});
+    REQUIRE(result.has_value());
+    INFO(show(*result));
+    CHECK(result->out.starts_with("status=1\n"));
+    CHECK(result->out.contains("lol: "));
+}
+
+TEST_CASE("e2e: lol -p on a terminal prints the report without its escape sequences", "[e2e]") {
+    ScriptedModel model{kModel};
+    model.main({{Say{"\x1b]0;pwned-title\x07"
+                     "REPORT-TEXT\x1b[2J\x1b]52;c;cHduZWQ=\x07\nChanged: nothing.\n"
+                     "Verified: nothing to run.\nDeferred: nothing.\nNext: nothing."}}});
+    model.judge({ScriptedModel::met()});
+    auto r = rig(std::move(model));
+    auto child = r.world.start(r.repo.root(), {"-p", "say it"}, true);
+    REQUIRE(child.has_value());
+    const auto exit = child->wait(std::chrono::seconds{60});
+    REQUIRE(exit.has_value());
+    INFO(child->out());
+    CHECK(exit.value_or(Exit{}).code == 0); // Exit{} is -1: fails when missing
+    CHECK(child->out().contains("REPORT-TEXT"));
+    CHECK_FALSE(child->out().contains("\x1b]0;"));
+    CHECK_FALSE(child->out().contains("\x1b]52;"));
+    CHECK_FALSE(child->out().contains("\x1b[2J"));
+}
+
+TEST_CASE("e2e: the `!command` keys of several providers are run side by side at start", "[e2e]") {
+    constexpr auto kDone =
+        "ok\nChanged: nothing.\nVerified: nothing to run.\nDeferred: nothing.\nNext: nothing.";
+    ScriptedModel model{kModel};
+    model.main({{Say{kDone}}, {Say{kDone}}});
+    model.judge({ScriptedModel::met()});
+    auto r = rig(std::move(model));
+    // A fresh HOME each: what one run caches in lol.db must not speed up the other.
+    const auto with_keys = [&](std::string_view command) {
+        const LolWorld world{r.provider->base_url()};
+        std::string toml;
+        // Three commands, not one: the same command runs once for all who ask.
+        for (const auto* name : {"slow-a", "slow-b", "slow-c"}) {
+            toml += std::format("[{}]\nurl = \"{}\"\nkey = \"!{}; echo {}\"\n\n",
+                                name,
+                                r.provider->base_url(),
+                                command,
+                                name);
+        }
+        std::filesystem::create_directories(world.home() / ".lol");
+        std::ofstream(world.home() / ".lol" / "config.toml") << toml;
+        const auto t0 = std::chrono::steady_clock::now();
+        const auto ran = world.run(r.repo.root(), {"-p", "say ok"});
+        REQUIRE(ran.has_value());
+        INFO(show(*ran));
+        CHECK(ran->exit.code == 0);
+        return std::chrono::steady_clock::now() - t0;
+    };
+    const auto quick = with_keys("true");
+    const auto slow = with_keys("sleep 2");
+    INFO("quick " << std::chrono::duration_cast<std::chrono::milliseconds>(quick).count()
+                  << " ms, slow "
+                  << std::chrono::duration_cast<std::chrono::milliseconds>(slow).count() << " ms");
+    // Side by side: 2 s more; one after another: 6 s more. The middle leaves room for a busy box.
+    CHECK(slow - quick < std::chrono::seconds{4});
 }

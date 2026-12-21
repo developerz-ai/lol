@@ -16,7 +16,7 @@ import {
 } from 'node:fs';
 import { join, relative } from 'node:path';
 import type { Runner, RunOptions, RunResult } from './exec';
-import { EXIT, ScriptExit } from './exit';
+import { EXIT, ScriptExit, shutdown } from './exit';
 import { heavyWrap } from './heavy';
 
 const MAX_FILES = 200;
@@ -24,8 +24,8 @@ const MAX_HITS = 60;
 const TAIL = 15;
 
 const DIAGNOSTIC =
-  /: (fatal )?error:|: warning:|FAILED:|\*\*\*(Failed|Timeout|Exception)|undefined reference|Sanitizer|runtime error:|CMake Error|^ninja: error:/;
-const CTEST_FAILED = /^\s+\d+ - .* \((Failed|Timeout|SEGFAULT|Subprocess aborted)\)$/;
+  /: (fatal )?error:|: warning:|FAILED:|\*\*\*(Failed|Timeout|Exception|Not Run)|undefined reference|Sanitizer|runtime error:|CMake Error|^ninja: error:/;
+const CTEST_FAILED = /^\s+\d+ - .* \((Failed|Timeout|SEGFAULT|Subprocess aborted|Not Run)\)$/;
 const SCRIPT_REFUSAL = /^[a-z/_.-]+: .*(is red|refused|missing|no [a-z_/.]+ at )/;
 // biome-ignore lint/suspicious/noControlCharactersInRegex: ANSI colour codes are what it strips
 const ANSI = /\x1b\[[0-9;]*m/g;
@@ -161,12 +161,23 @@ export interface StepsOptions {
   readonly env?: Readonly<Record<string, string | undefined>>;
   /** Where messages go (stderr by default). */
   readonly write?: (text: string) => void;
+  /** Ctrl-C (exit.ts's shutdown by default): a step it cut is not red, just over. */
+  readonly signal?: AbortSignal;
 }
 
 export interface StepOptions extends Pick<RunOptions, 'cwd' | 'env' | 'timeoutMs'> {
   /** Queue the command through `heavy` (builds, test suites). */
   readonly heavy?: boolean;
+  /**
+   * The longest the command itself may run, its whole process group killed past it (coreutils
+   * `timeout`, inside the heavy queue: the wait for a slot does not count). A stalled download
+   * must not hold a slot for ever.
+   */
+  readonly limitMs?: number;
 }
+
+/** coreutils timeout's exit when the limit hit. */
+const TIMED_OUT = 124;
 
 export class Steps {
   readonly logs: string;
@@ -228,7 +239,10 @@ export class Steps {
     );
     this.logPaths.set(name, log);
     if (this.ci) this.write(`::group::${this.options.script}: ${name}\n`);
-    const command = options.heavy === true ? heavyWrap(argv, this.env) : argv;
+    const limit = options.limitMs;
+    const bounded =
+      limit === undefined ? argv : ['timeout', '-k', '30s', `${Math.ceil(limit / 1000)}s`, ...argv];
+    const command = options.heavy === true ? heavyWrap(bounded, this.env) : bounded;
     const result = await this.options.run(command, {
       ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
       ...(options.env === undefined ? {} : { env: options.env }),
@@ -241,6 +255,10 @@ export class Steps {
     this.times.push(`${name} ${secs}s`);
     this.summaryRow(name, result.code, secs);
     const where = relative(this.options.root, log);
+    if (result.code !== 0 && (this.options.signal ?? shutdown.signal).aborted) {
+      // Cut by Ctrl-C: main prints "interrupted" and exits 130; a digest or "is red" would lie.
+      throw new ScriptExit(130, '');
+    }
     if (result.code !== 0) {
       // A command that never started (127) has no log: its stderr says why.
       const digest = existsSync(log) ? await digestFile(log) : result.stderr.trim().split('\n');
@@ -251,10 +269,12 @@ export class Steps {
           `${this.options.script}: ${name} refused to grade (a precondition is missing) after ${secs}s · log ${where}`,
         );
       }
-      const why = result.timedOut ? 'timed out' : 'is red';
+      const hitLimit = limit !== undefined && result.code === TIMED_OUT;
+      const why = result.timedOut || hitLimit ? 'timed out' : 'is red';
+      const cap = hitLimit ? ` (limit ${Math.round(limit / 60_000)} min)` : '';
       throw new ScriptExit(
         EXIT.red,
-        `${this.options.script}: ${name} ${why} after ${secs}s · log ${where}`,
+        `${this.options.script}: ${name} ${why} after ${secs}s${cap} · log ${where}`,
       );
     }
     if (!this.verbose && process.stderr.isTTY) this.write(`  ${name} ${secs}s\n`);
@@ -264,6 +284,11 @@ export class Steps {
   /** The log file of the step named `name` in this run. */
   logFor(name: string): string | undefined {
     return this.logPaths.get(name);
+  }
+
+  /** A line of output now, beside the step lines (stderr by default). */
+  say(text: string): void {
+    this.write(`  ${text}\n`);
   }
 
   /** A line in the summary for something decided without a command. */

@@ -80,6 +80,30 @@ std::string unfit_by(const boost::json::object& m) {
                : "";
 }
 
+// capabilities.thinking: {supported, types: {enabled: {supported}, adaptive: {supported}}}.
+void read_thinking(const boost::json::object& caps, ModelInfo& info) {
+    const auto* thinking = json::object_at(caps, "thinking");
+    if (thinking == nullptr) {
+        return;
+    }
+    const auto supported = [](const boost::json::object& o) -> std::optional<bool> {
+        const auto* v = o.if_contains("supported");
+        return v != nullptr && v->is_bool() ? std::optional{v->get_bool()} : std::nullopt;
+    };
+    info.reasoning = supported(*thinking);
+    const auto* types = json::object_at(*thinking, "types");
+    if (types == nullptr) {
+        return;
+    }
+    const auto* adaptive = json::object_at(*types, "adaptive");
+    const auto* enabled = json::object_at(*types, "enabled");
+    if (adaptive != nullptr && supported(*adaptive) == true) {
+        info.thinking_form = ThinkingForm::adaptive;
+    } else if (enabled != nullptr && supported(*enabled) == true) {
+        info.thinking_form = ThinkingForm::budget;
+    }
+}
+
 std::optional<ModelInfo> model_from_list_entry(const boost::json::object& m) {
     ModelInfo info{.id = std::string{json::string_at(m, "id")}};
     if (info.id.empty()) {
@@ -107,8 +131,18 @@ std::optional<ModelInfo> model_from_list_entry(const boost::json::object& m) {
     if (info.max_output == 0) {
         info.max_output = json::int_at(m, "max_tokens")
                               .or_else([&] { return json::int_at(m, "max_output_tokens"); })
+                              .or_else([&] { return json::int_at(m, "max_completion_tokens"); })
                               .value_or(0);
     }
+    // A gateway's own fields (multi-ai-router): `reasoning: {supported, effort?}` and how the key
+    // is billed for the model.
+    if (const auto* r = json::object_at(m, "reasoning")) {
+        if (const auto* supported = r->if_contains("supported");
+            supported != nullptr && supported->is_bool()) {
+            info.reasoning = supported->get_bool();
+        }
+    }
+    info.billing = json::string_at(m, "billing_class");
     if (const auto* p = json::object_at(m, "pricing")) { // OpenRouter: USD per token, as strings
         const auto in = json::number_at(*p, "prompt");
         const auto out = json::number_at(*p, "completion");
@@ -129,6 +163,9 @@ std::optional<ModelInfo> model_from_list_entry(const boost::json::object& m) {
         if (const auto* inputs = json::array_at(*shape, "input_modalities")) {
             info.images = contains(inputs, "image");
         }
+    }
+    if (const auto* caps = json::object_at(m, "capabilities")) { // Anthropic
+        read_thinking(*caps, info);
     }
     info.unfit = unfit_by(m);
     return info;
@@ -496,6 +533,43 @@ void enrich(std::vector<ModelInfo>& models, const ModelsDev& dev, std::string_vi
     }
 }
 
+void apply_gateway_catalog(std::string_view body, std::vector<ModelInfo>& models) {
+    boost::system::error_code ec{};
+    const auto v = boost::json::parse(body, ec);
+    const auto* root = ec ? nullptr : v.if_object();
+    const auto* data = root != nullptr ? json::array_at(*root, "data") : nullptr;
+    if (data == nullptr) {
+        return;
+    }
+    for (const auto& e : *data) {
+        const auto* entry = e.if_object();
+        if (entry == nullptr) {
+            continue;
+        }
+        const auto it = std::ranges::find(models, json::string_at(*entry, "id"), &ModelInfo::id);
+        if (it == models.end()) {
+            continue;
+        }
+        // The smallest window and output of every account behind the name: what any takes.
+        if (const auto context = json::int_at(*entry, "context_length"); context && *context > 0) {
+            it->context = *context;
+        }
+        if (const auto output = json::int_at(*entry, "max_output_tokens"); output && *output > 0) {
+            it->max_output = *output;
+        }
+        if (const auto* p = json::object_at(*entry, "pricing")) {
+            const auto in = json::number_at(*p, "input_per_mtok");
+            const auto out = json::number_at(*p, "output_per_mtok");
+            if (in && out) {
+                it->pricing = Pricing{.in = *in,
+                                      .out = *out,
+                                      .cache_read = json::number_at(*p, "cache_read_per_mtok"),
+                                      .cache_write = json::number_at(*p, "cache_write_per_mtok")};
+            }
+        }
+    }
+}
+
 std::optional<std::int64_t> context_limit_from_error(std::string_view body) {
     if (auto n = number_after(body, "maximum context length is")) {
         return n;
@@ -509,7 +583,35 @@ std::optional<std::int64_t> context_limit_from_error(std::string_view body) {
     if (auto n = number_after(body, "context length of")) {
         return n;
     }
+    // Anthropic: "input length and `max_tokens` exceed context limit: 188240 + 21333 > 200000".
+    if (const auto at = body.find("exceed context limit"); at != std::string_view::npos) {
+        if (auto n = number_after(body.substr(at), ">")) {
+            return n;
+        }
+    }
     return std::nullopt;
+}
+
+bool is_context_overflow(const Error& error) {
+    if (error.output_started || (error.status != 400 && error.status != 413) ||
+        (error.kind != ErrorKind::http && error.kind != ErrorKind::stream)) {
+        return false;
+    }
+    if (context_limit_from_error(error.body) || context_limit_from_error(error.message)) {
+        return true;
+    }
+    // Without a number: OpenAI's and Codex's code, Anthropic's words (a Claude subscription
+    // behind a gateway: "the prompt exceeds the model's context window"), a gateway's signal.
+    static constexpr std::array<std::string_view, 7> kSaid{"context_length_exceeded",
+                                                           "prompt is too long",
+                                                           "prompt-too-long",
+                                                           "exceeds the model's context window",
+                                                           "exceeds the context window",
+                                                           "exceed context limit",
+                                                           "context length exceeded"};
+    return std::ranges::any_of(kSaid, [&](std::string_view words) {
+        return error.body.contains(words) || error.message.contains(words);
+    });
 }
 
 boost::json::value to_json(const ModelInfo& m) {
@@ -537,6 +639,12 @@ boost::json::value to_json(const ModelInfo& m) {
     if (m.images) {
         o["images"] = *m.images;
     }
+    if (!m.billing.empty()) {
+        o["billing"] = m.billing;
+    }
+    if (m.thinking_form) {
+        o["thinking_form"] = *m.thinking_form == ThinkingForm::adaptive ? "adaptive" : "budget";
+    }
     if (!m.unfit.empty()) {
         o["unfit"] = m.unfit;
     }
@@ -553,7 +661,8 @@ std::optional<ModelInfo> model_from_json(const boost::json::value& v) {
                 .context = json::int_at(*o, "context").value_or(0),
                 .max_output = json::int_at(*o, "max_output").value_or(0),
                 .created = json::int_at(*o, "created").value_or(0),
-                .unfit = std::string{json::string_at(*o, "unfit")}};
+                .unfit = std::string{json::string_at(*o, "unfit")},
+                .billing = std::string{json::string_at(*o, "billing")}};
     if (const auto* p = json::object_at(*o, "pricing")) {
         m.pricing = Pricing{.in = json::number_at(*p, "in").value_or(0),
                             .out = json::number_at(*p, "out").value_or(0),
@@ -568,6 +677,9 @@ std::optional<ModelInfo> model_from_json(const boost::json::value& v) {
     }
     if (const auto* i = o->if_contains("images"); i != nullptr && i->is_bool()) {
         m.images = i->get_bool();
+    }
+    if (const auto form = json::string_at(*o, "thinking_form"); !form.empty()) {
+        m.thinking_form = form == "adaptive" ? ThinkingForm::adaptive : ThinkingForm::budget;
     }
     return m;
 }
@@ -740,6 +852,23 @@ boost::asio::awaitable<std::expected<void, Error>> Catalog::refresh(const Endpoi
 
 boost::asio::awaitable<std::expected<std::vector<ModelInfo>, Error>>
 Catalog::fetch_list(const Endpoint& endpoint) {
+    auto models = co_await fetch_pages(endpoint);
+    if (models &&
+        std::ranges::any_of(*models, [](const ModelInfo& m) { return !m.billing.empty(); })) {
+        // A gateway: its own catalog has the prices and the window every account can take. Not
+        // there (an older gateway, a hiccup): the list stands, priced by models.dev as before.
+        auto r = co_await transport_.request(
+            http_get(api_url(endpoint.base_url, "/catalog"),
+                     auth_headers(endpoint.dialect, endpoint.key, endpoint.bearer)));
+        if (r && r->status == 200) {
+            apply_gateway_catalog(r->body, *models);
+        }
+    }
+    co_return models;
+}
+
+boost::asio::awaitable<std::expected<std::vector<ModelInfo>, Error>>
+Catalog::fetch_pages(const Endpoint& endpoint) {
     std::vector<ModelInfo> models{};
     std::string after{}; // Anthropic pagination; other lists come in one page
     for (int page = 0;; ++page) {

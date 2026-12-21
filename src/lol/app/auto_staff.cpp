@@ -69,7 +69,7 @@ asio::awaitable<std::optional<provider::ScoreIndex>> AutoStaff::scores() {
     if (!copy) {
         auto fetched = co_await provider::fetch_doc(deps_.transport, deps_.cache, deps_.clock, doc);
         if (!fetched) {
-            log::warn("auto staff: no model scores, so every role runs on main: {}",
+            log::warn("auto staff: no model scores, so prices stand for strength: {}",
                       fetched.error().message);
             co_return std::nullopt;
         }
@@ -81,7 +81,7 @@ asio::awaitable<std::optional<provider::ScoreIndex>> AutoStaff::scores() {
     }
     auto index = provider::ScoreIndex::parse(copy->digest);
     if (!index) {
-        log::warn("auto staff: model scores cannot be read, so every role runs on main: {}",
+        log::warn("auto staff: model scores cannot be read, so prices stand for strength: {}",
                   index.error());
         co_return std::nullopt;
     }
@@ -122,7 +122,8 @@ asio::awaitable<agent::StaffPicks> AutoStaff::pick(std::string main_ref) {
         }
         const auto index = co_await asio::co_spawn(
             here, scores(), asio::cancel_after(kFirstUse, asio::use_awaitable));
-        co_return index ? agent::pick_staff(main_ref, served, *index) : nothing;
+        // Without Epoch's index, pick_staff falls back to prices.
+        co_return agent::pick_staff(main_ref, served, index ? *index : provider::ScoreIndex{});
     } catch (const std::exception& e) { // a list or the index took too long, or Esc
         log::warn("auto staff: every role runs on main: {}", e.what());
     }

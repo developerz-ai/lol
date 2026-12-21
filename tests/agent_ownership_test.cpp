@@ -166,3 +166,20 @@ TEST_CASE("ownership: claims, writes and releases from many threads keep one own
     }
     CHECK(own.writes() >= static_cast<std::uint64_t>(kThreads * kRounds));
 }
+
+TEST_CASE("ownership: `.` owns the whole tree; an empty entry is refused", "[agent][ownership]") {
+    TempDir dir;
+    for (const auto* whole : {".", "./", "**"}) {
+        INFO(whole);
+        Ownership own(dir.path());
+        // Failure first: `.` was kept literal and owned nothing, so every write was refused.
+        REQUIRE(own.claim("worker:all", {whole}));
+        CHECK(own.check_write("worker:all", dir.path() / "src/net/a.cpp"));
+        CHECK(own.owner_of("README.md") == "worker:all");
+        CHECK_FALSE(own.claim("worker:b", {"src/**"}));
+    }
+    Ownership own(dir.path());
+    const auto empty = own.claim("worker:x", {""});
+    REQUIRE_FALSE(empty);
+    CHECK(empty.error().contains("empty entry"));
+}

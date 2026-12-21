@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { flagBool, flagRepo, flagString, onlyFlags, parseArgs } from './lib/args';
 import { run } from './lib/exec';
 import { EXIT, main, red, ScriptExit, usage } from './lib/exit';
-import { Gh, type ReplyItem, sameBody } from './lib/gh';
+import { Gh, needGh, type ReplyItem, sameBody } from './lib/gh';
 import { printable } from './lib/terminal';
 
 export const HELP = `Usage: bin/pr-reply <pr> --file <replies.json|dir> [<file|dir> ...] [--expect <threads.json|dir>]
@@ -239,6 +239,7 @@ if (import.meta.main) {
     const file = flagString(args, 'file');
     if (args.positional.length < 1 || !Number.isInteger(pr) || pr <= 0 || file === undefined)
       throw usage(HELP);
+    needGh('bin/pr-reply');
     const entries = readReplies([file, ...args.positional.slice(1)], !flagBool(args, 'no-resolve'));
     const expect = flagString(args, 'expect');
     return replyPr(

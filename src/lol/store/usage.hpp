@@ -28,6 +28,9 @@ struct UsageRow {
     std::string model;
     Tokens tokens;
     std::optional<double> cost_usd; // nullopt = price unknown: shown blank, never $0
+    // Made by a worker that has no session row of its own: it counts in the session's
+    // tokens_subs (the subagents' share), not in its own tokens. Its cost is the session's alike.
+    bool subagent = false;
 };
 
 struct UsageTotal {

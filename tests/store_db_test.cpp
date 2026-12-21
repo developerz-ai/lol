@@ -2,13 +2,20 @@
 #include "lol/store/kv.hpp"
 
 #include "support/store_fakes.hpp"
+#include <spawn.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include <SQLiteCpp/Database.h>
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
+#include <array>
 #include <chrono>
 #include <filesystem>
+#include <format>
 #include <string>
+#include <vector>
 
 using namespace lol::store;
 using lol::store::test::Child;
@@ -165,4 +172,80 @@ TEST_CASE("the dir lol.db creates is owner-only: transcripts are private", "[sto
     REQUIRE(Db::open(home / "lol.db"));
     namespace fs = std::filesystem;
     CHECK(fs::status(home).permissions() == fs::perms::owner_all);
+}
+
+TEST_CASE("a damaged lol.db is named, and the fix moves its WAL with it", "[store]") {
+    const TempDir dir;
+    const auto path = dir.path() / "lol.db";
+    // Runs a fix as it is pasted.
+    const auto run_fix = [](std::string fix) {
+        std::string sh = "/bin/sh";
+        std::string c = "-c";
+        const std::array<char*, 4> argv{sh.data(), c.data(), fix.data(), nullptr};
+        pid_t pid = 0;
+        REQUIRE(::posix_spawn(&pid, sh.c_str(), nullptr, nullptr, argv.data(), environ) == 0);
+        int status = 0;
+        REQUIRE(::waitpid(pid, &status, 0) == pid);
+        REQUIRE(WIFEXITED(status));
+        CHECK(WEXITSTATUS(status) == 0);
+    };
+    // Damaged twice: each fix keeps its own copy, the second never overwrites the first.
+    for (int round = 1; round <= 2; ++round) {
+        INFO("round " << round);
+        lol::store::test::write_file(path, std::string(4096, static_cast<char>('0' + round)));
+        lol::store::test::write_file(dir.path() / "lol.db-wal", "");
+        lol::store::test::write_file(dir.path() / "lol.db-shm", "");
+        auto db = Db::open(path);
+        REQUIRE_FALSE(db);
+        CHECK(db.error().code == Code::corrupt);
+        CHECK(db.error().message.contains(path.string()));
+        CHECK(db.error().message.contains("lol starts a fresh one"));
+        // All three files go: the database alone, moved, would meet its old WAL again.
+        run_fix(db.error().fix);
+        for (const auto* name : {"lol.db", "lol.db-wal", "lol.db-shm"}) {
+            INFO(name);
+            CHECK_FALSE(std::filesystem::exists(dir.path() / name));
+        }
+    }
+    std::vector<std::string> kept;
+    for (const auto& entry : std::filesystem::directory_iterator(dir.path())) {
+        if (entry.path().filename().string().starts_with("broken-lol.db")) {
+            kept.push_back(lol::store::test::read_file(entry.path() / "lol.db").substr(0, 1));
+            CHECK(std::filesystem::exists(entry.path() / "lol.db-wal"));
+        }
+    }
+    std::ranges::sort(kept);
+    CHECK(kept == std::vector<std::string>{"1", "2"});
+    CHECK(Db::open(path));
+}
+
+TEST_CASE("a lol.db that stays busy is named, and says to wait", "[store][concurrency][slow]") {
+    const TempDir dir;
+    const auto path = dir.path() / "lol.db";
+    REQUIRE(Db::open(path));
+    // Another process holds an exclusive lock past busy_timeout: even reading the version waits.
+    SQLite::Database holder(path.string(), SQLite::OPEN_READWRITE);
+    holder.exec("PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE");
+    holder.exec("CREATE TABLE hold (x)"); // takes the lock now
+    auto db = Db::open(path);
+    REQUIRE_FALSE(db);
+    CHECK(db.error().code == Code::busy);
+    CHECK(db.error().message.contains(path.string()));
+    CHECK_FALSE(db.error().fix.empty());
+}
+
+TEST_CASE("a second lol opens lol.db while another holds the write lock", "[store][concurrency]") {
+    const TempDir dir;
+    const auto path = dir.path() / "lol.db";
+    REQUIRE(Db::open(path));
+    // A long write (a VACUUM of a big lol.db takes seconds): readers go on, a migration would wait.
+    SQLite::Database writer(path.string(), SQLite::OPEN_READWRITE);
+    writer.exec("BEGIN IMMEDIATE");
+    writer.exec("INSERT INTO kv (key, value) VALUES ('w', 'x')");
+    const auto started = std::chrono::steady_clock::now();
+    auto db = Db::open(path);
+    REQUIRE(db.has_value());
+    CHECK(std::chrono::steady_clock::now() - started < std::chrono::seconds(2));
+    CHECK(db->user_version().value() == schema_version());
+    writer.exec("ROLLBACK");
 }

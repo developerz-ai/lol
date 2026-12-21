@@ -1,0 +1,21 @@
+{
+  "why": "GX1: a Latin-1 byte in a skill's description: put invalid UTF-8 in the skills index of the system prompt",
+  "files": {
+    ".claude/skills/menu/SKILL.md": {
+      "latin1": "---\nname: menu\ndescription: Prints the café menu\n---\n\nPrint the menu.\n"
+    }
+  },
+  "ask": "say hello",
+  "main": [
+    [
+      {
+        "say": "Hello."
+      }
+    ]
+  ],
+  "expect": {
+    "exit": 0,
+    "bytes_sent": 35611
+  },
+  "fixture": "calc"
+}

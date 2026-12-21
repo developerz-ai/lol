@@ -56,6 +56,17 @@ expect_extra() { local want=$1 pattern=$2 got=0; shift 2
 }
 expect_extra 0 "glibc, not graded" --baseline "$tmp/half.json" --budgets "$tmp/tight.json" \
   --ungraded "startup_ms:glibc"
+# --memory (CI14, a PR's musl binary on a shared runner): the memory budgets grade, the timings are
+# reported. Every budget tight: only the memory ones fail; only the timings tight: green.
+echo '{"startup_ms":{"budget":0.001},"first_token_ms":{"budget":0.001},"binary_mb":{"budget":0.001},"idle_rss_mb":{"budget":0.001},"stream_rss_mb":{"budget":0.001}}' >"$tmp/all-tight.json"
+timings=$(memory_ungraded "$tmp/all-tight.json")
+[[ $timings == "first_token_ms:timing on a shared runner,startup_ms:timing on a shared runner" ]] ||
+  fail "memory_ungraded named '$timings'"
+expect_extra 1 "idle_rss_mb .*FAIL: over budget" --baseline "$tmp/results.json" \
+  --budgets "$tmp/all-tight.json" --ungraded "$timings"
+echo '{"startup_ms":{"budget":0.001},"first_token_ms":{"budget":0.001},"binary_mb":{"budget":100000},"idle_rss_mb":{"budget":100000},"stream_rss_mb":{"budget":100000}}' >"$tmp/slow.json"
+expect_extra 0 "timing on a shared runner, not graded" --baseline "$tmp/results.json" \
+  --budgets "$tmp/slow.json" --ungraded "$(memory_ungraded "$tmp/slow.json")"
 # Over budget but named with a number in a ## Limits section: a known limit, not red; a regression
 # still is, and a name without a number, or outside the section, is not a known limit.
 # shellcheck disable=SC2016 # literal backticks: markdown

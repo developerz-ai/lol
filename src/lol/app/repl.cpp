@@ -12,6 +12,7 @@
 #include "lol/ui/terminal.hpp"
 #include "lol/update/self_update.hpp"
 
+#include <termios.h>
 #include <unistd.h>
 
 #include <chrono>
@@ -39,6 +40,7 @@ struct Window {
     ui::Style style;
     cli::Run flags; // as they now are: a later session gets what is left of --max-cost
     const std::filesystem::path& cwd;
+    std::optional<termios> terminal; // before lol changed it: for the process guard
     ui::Pastes pastes{};
     std::string typed; // before the first prompt was there
 };
@@ -64,9 +66,11 @@ void greet(Window& w, Session& session, std::string_view what) {
 // The session's board, told of its events from the first one on.
 std::unique_ptr<RunBoard> watch(Session& session) {
     auto board = std::make_unique<RunBoard>(
-        session.facts(), [&session](std::string_view model, const provider::Usage& usage) {
+        session.facts(),
+        [&session](std::string_view model, const provider::Usage& usage) {
             return session.price(model, usage);
-        });
+        },
+        [&session](std::string_view model) { return session.context_window(model); });
     session.observers().add(*board);
     return board;
 }
@@ -76,8 +80,12 @@ std::expected<std::unique_ptr<ReplDesk::Next>, ui::Error>
 run_session(Window& w, Session& session, RunBoard& board, const std::string& prompt) {
     ui::Repl* editor = nullptr;
     const auto open = [&w](std::optional<std::int64_t> id, cli::Run run) {
-        return Session::open(
-            Launch{.run = std::move(run), .cwd = w.cwd, .pick = {}, .resume_id = id}, &w.out);
+        return Session::open(Launch{.run = std::move(run),
+                                    .cwd = w.cwd,
+                                    .pick = {},
+                                    .resume_id = id,
+                                    .terminal = w.terminal},
+                             &w.out);
     };
     ReplDesk desk({.session = session,
                    .board = board,
@@ -137,7 +145,9 @@ int run_repl(const cli::Run& run, const std::filesystem::path& cwd) {
         std::println(stderr, "fix: lol -p \"<prompt>\" for scripts and pipes");
         return code(Exit::config);
     }
-    auto guard = ui::TerminalGuard::install(STDIN_FILENO);
+    // A terminal an earlier program left O_NONBLOCK: blocking while lol runs, as it was after.
+    const ui::Blocking blocking({STDIN_FILENO, STDOUT_FILENO});
+    auto guard = ui::TerminalGuard::install(STDIN_FILENO, STDOUT_FILENO);
     if (!guard) {
         std::println(stderr, "lol: {}", guard.error().message);
         return code(Exit::config);
@@ -147,6 +157,10 @@ int run_repl(const cli::Run& run, const std::filesystem::path& cwd) {
     const bool edits = ui::can_edit(term);
     // Until lol leaves: between two prompts nothing typed or answered is echoed into the screen.
     // Without a line editor the terminal's own echo and Backspace are all there is.
+    std::optional<termios> terminal{termios{}};
+    if (::tcgetattr(STDIN_FILENO, &*terminal) != 0) {
+        terminal.reset();
+    }
     std::optional<std::expected<ui::RawMode, ui::Error>> quiet;
     if (edits) {
         quiet.emplace(ui::RawMode::quiet(STDIN_FILENO));
@@ -192,8 +206,8 @@ int run_repl(const cli::Run& run, const std::filesystem::path& cwd) {
         return pick_session(screen, style, sessions, std::exchange(typed, {}));
     };
     std::unique_ptr<RunBoard> board; // outlives the session, whose agents report to it to the end
-    auto session =
-        Session::open(Launch{.run = run, .cwd = cwd, .pick = pick, .resume_id = {}}, &out);
+    auto session = Session::open(
+        Launch{.run = run, .cwd = cwd, .pick = pick, .resume_id = {}, .terminal = terminal}, &out);
     if (const auto ok = open_screen(); !ok) {
         std::println(stderr, "lol: {}", ok.error().message);
         return code(Exit::config);
@@ -213,6 +227,7 @@ int run_repl(const cli::Run& run, const std::filesystem::path& cwd) {
                   .style = style,
                   .flags = run,
                   .cwd = cwd,
+                  .terminal = terminal,
                   .typed = std::move(typed)};
     board = watch(**session);
     greet(window, **session, "");

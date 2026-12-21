@@ -2,7 +2,8 @@
 
 // The one HTTP seam the tools use (fetch, web_search, MCP over HTTP). The app backs it with
 // net::HttpsClient; tests back it with a scripted fake or a local 127.0.0.1:0 server.
-// Redirects are NOT followed here: fetch follows them itself so cookies apply at every hop.
+// The transport follows redirects unless told not to: fetch follows them itself, so its cookie
+// jar applies at every hop. The body comes back decoded (gzip, deflate) and capped.
 
 #include <boost/asio/awaitable.hpp>
 
@@ -22,13 +23,14 @@ struct HttpRequest {
     Headers headers{};
     std::string body{};
     std::chrono::milliseconds idle_timeout{30'000}; // no bytes for this long → error
-    std::size_t max_body = 16UZ * 1024 * 1024;      // larger → error, never a silent cut
+    std::size_t max_body = 16UZ * 1024 * 1024;      // decoded, larger → error, never a silent cut
+    bool follow_redirects = true;                   // false: a 3xx comes back as the response
 };
 
 struct HttpResponse {
     int status = 0;
     Headers headers{};  // as received; names compared case-insensitively
-    std::string body{}; // decoded (gzip/deflate/br removed)
+    std::string body{}; // decoded: Content-Encoding (gzip, deflate) removed, header too
 
     [[nodiscard]] std::string header(std::string_view name) const;
     [[nodiscard]] std::vector<std::string> headers_named(std::string_view name) const;

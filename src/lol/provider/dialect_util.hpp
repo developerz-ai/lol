@@ -3,13 +3,18 @@
 // Helpers shared by the three dialect .cpp files. Internal to src/lol/provider.
 
 #include "lol/provider/dialect.hpp"
+#include "lol/provider/session_key.hpp"
+#include "lol/simd/utf8.hpp"
 
 #include <boost/json/monotonic_resource.hpp>
 #include <boost/json/parse.hpp>
 #include <boost/json/serialize.hpp>
 
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <string>
 #include <string_view>
 
@@ -71,22 +76,67 @@ inline void malformed(std::string_view data, EventSink& out) {
     return "data:" + image.media_type + ";base64," + image.base64;
 }
 
+// An id for a tool call the server sent without one: unique in the process, so two such calls in
+// one history (another turn's, another index's) are never taken for each other.
+[[nodiscard]] inline std::string synthetic_call_id() {
+    static std::atomic<std::uint64_t> next{0};
+    return "call_lol_" + std::to_string(next.fetch_add(1, std::memory_order_relaxed));
+}
+
 // The args exactly as the model sent them when they never parsed; else re-serialised.
 [[nodiscard]] inline std::string args_text(const ToolCall& call) {
     return call.raw_args.empty() ? boost::json::serialize(call.args) : call.raw_args;
 }
 
-[[nodiscard]] inline net::Request
-json_post(std::string url, const boost::json::value& body, std::vector<net::Header> headers) {
+// How long a model call waits for its first byte (contracts § 2; 16 § Sockets): a local model
+// loading, a long think, a gateway that tries each account for 5 minutes before the next. Asking
+// again sooner starts it all over, and a gateway counts a client cancel, not a slow account.
+// Between bytes the 120 s idle limit stays.
+inline constexpr std::chrono::milliseconds kFirstByte{std::chrono::minutes{10}};
+
+// A Claude model, by its id ("claude-opus-5-5", "anthropic/claude-sonnet-4.6").
+[[nodiscard]] inline bool is_claude(std::string_view model) {
+    return model.find("claude") != std::string_view::npos;
+}
+
+// The conversation's key at this endpoint's host (session_key.hpp); empty without a session.
+[[nodiscard]] inline std::string session_of(const Endpoint& endpoint, const Request& request) {
+    return session_key(request.session_secret, host_of(endpoint.base_url), request.agent);
+}
+
+// `session`: session_of(), sent as `x-session-id` when not empty (a host that does not know the
+// header ignores it; a gateway keeps the conversation on one account by it).
+[[nodiscard]] inline net::Request json_post(std::string url,
+                                            const boost::json::value& body,
+                                            std::vector<net::Header> headers,
+                                            std::string_view session) {
     headers.push_back({"content-type", "application/json"});
     headers.push_back({"accept", "text/event-stream"});
+    if (!session.empty()) {
+        headers.push_back({"x-session-id", std::string{session}});
+    }
     // replay_unanswered: a stale pooled connection that drops the call before any byte is
     // retried once on a fresh one (the server never answered; a long tool phase idles the pool).
+    // valid_utf8: a byte that is no character (a Latin-1 file read, a cut line, a CLAUDE.md) would
+    // make the body invalid JSON a strict API refuses; the serializer copies such bytes as they are
+    // and everything JSON itself writes is ASCII, so the repair touches only text.
     return net::Request{.method = net::Method::post,
                         .url = std::move(url),
                         .headers = std::move(headers),
-                        .body = boost::json::serialize(body),
+                        .body = simd::valid_utf8(boost::json::serialize(body)),
+                        .first_byte_timeout = kFirstByte,
                         .replay_unanswered = true};
+}
+
+// System prompt and its volatile tail as one text, for the formats with one system slot.
+[[nodiscard]] inline std::string whole_system(const Request& request) {
+    if (request.system_tail.empty()) {
+        return request.system;
+    }
+    if (request.system.empty()) {
+        return request.system_tail;
+    }
+    return request.system + "\n\n" + request.system_tail;
 }
 
 [[nodiscard]] inline bool has_tool_history(const Request& request) {

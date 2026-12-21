@@ -1,5 +1,7 @@
 #include "lol/app/input.hpp"
 
+#include "lol/simd/utf8.hpp"
+
 #include <fcntl.h>
 #include <poll.h>
 #include <unistd.h>
@@ -24,10 +26,19 @@ std::string with_stdin(std::string_view prompt, std::string_view piped) {
     return std::format("{}\n\n<stdin>\n{}{}</stdin>", prompt, piped, nl);
 }
 
+Utf8Text as_utf8(std::string text) {
+    const auto before = text.size();
+    auto valid = simd::valid_utf8(std::move(text));
+    // Each replaced byte grows by two (U+FFFD is three), so a changed text is a longer one.
+    const bool replaced = valid.size() != before;
+    return {.text = std::move(valid), .replaced = replaced};
+}
+
 namespace {
 
-// Until stdin has something to read (its end and an error count), however long that takes.
-void await_stdin(std::function<void()>& waiting) {
+// Until stdin has something to read (its end and an error count), however long that takes, or
+// `stop_fd` is readable: false then.
+bool await_stdin(std::function<void()>& waiting, int stop_fd) {
     const auto patience = std::chrono::duration_cast<std::chrono::milliseconds>(kStdinPatience);
     const auto until = std::chrono::steady_clock::now() + patience;
     for (;;) {
@@ -36,18 +47,23 @@ void await_stdin(std::function<void()>& waiting) {
         if (waiting && left.count() <= 0) {
             std::exchange(waiting, nullptr)();
         }
-        pollfd in{.fd = STDIN_FILENO, .events = POLLIN, .revents = 0};
-        const auto n = ::poll(&in, 1, waiting ? static_cast<int>(left.count()) : -1);
+        std::array<pollfd, 2> fds{{{.fd = STDIN_FILENO, .events = POLLIN, .revents = 0},
+                                   {.fd = stop_fd, .events = POLLIN, .revents = 0}}};
+        const auto n =
+            ::poll(fds.data(), stop_fd < 0 ? 1 : 2, waiting ? static_cast<int>(left.count()) : -1);
+        if (n > 0 && fds[1].revents != 0) {
+            return false;
+        }
         if (n > 0 || (n < 0 && errno != EINTR)) {
-            return; // read() says what is wrong
+            return true; // read() says what is wrong
         }
     }
 }
 
 } // namespace
 
-std::expected<std::string, std::string> read_piped_stdin(std::size_t max_bytes,
-                                                         const std::function<void()>& waiting) {
+std::expected<std::string, std::string>
+read_piped_stdin(std::size_t max_bytes, const std::function<void()>& waiting, int stop_fd) {
     if (::isatty(STDIN_FILENO) != 0) {
         return std::string{};
     }
@@ -59,7 +75,9 @@ std::expected<std::string, std::string> read_piped_stdin(std::size_t max_bytes,
     std::array<char, 65536> buf{};
     auto not_told = waiting;
     while (true) {
-        await_stdin(not_told);
+        if (!await_stdin(not_told, stop_fd)) {
+            return std::unexpected(std::string{kStdinStopped});
+        }
         const auto n = ::read(STDIN_FILENO, buf.data(), buf.size());
         if (n == 0) {
             return out;

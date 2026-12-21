@@ -320,7 +320,10 @@ std::optional<RateLimit> rate_limited(const GhOutput& out) {
                                                      "http 429",
                                                      "abuse detection",
                                                      "too many requests"};
-    if (std::ranges::none_of(kSigns, [&text](std::string_view s) { return text.contains(s); })) {
+    // "API rate limit already exceeded for user ID …" names both words apart.
+    const bool exceeded = text.contains("rate limit") && text.contains("exceeded");
+    if (!exceeded &&
+        std::ranges::none_of(kSigns, [&text](std::string_view s) { return text.contains(s); })) {
         return std::nullopt;
     }
     RateLimit limit;

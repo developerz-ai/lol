@@ -4,6 +4,12 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
+#include <chrono>
+#include <format>
+#include <stop_token>
+#include <string>
+
 using namespace lol::tools::web;
 
 TEST_CASE("malformed HTML never crashes and keeps its text", "[tools][web][html]") {
@@ -73,8 +79,11 @@ TEST_CASE("relative URLs resolve against the base", "[tools][web][html]") {
 }
 
 TEST_CASE("the article is extracted and page chrome dropped", "[tools][web][html]") {
-    const auto page =
-        extract(lol::test::web_fixture("article.html"), "https://blog.example/posts/ring");
+    const auto html = lol::test::web_fixture("article.html");
+    const auto doc = parse_html(html);
+    REQUIRE_FALSE(find_all(*doc, "title").empty());
+    CHECK(text_of(*find_all(*doc, "title").front()) == "Ring buffers in practice — Example Blog");
+    const auto page = extract(html, "https://blog.example/posts/ring");
     CHECK(page.title == "Ring buffers in practice — Example Blog");
     CHECK(page.markdown == lol::test::web_fixture("article.md"));
     CHECK(page.markdown.find("cookies") == std::string::npos);
@@ -251,4 +260,91 @@ TEST_CASE("hidden list items, rows, cells and code parts are dropped", "[tools][
     CHECK(md("<p><code>a<span hidden>no</span>b</code></p>") == "`ab`");
     // a highlighter's class names are not chrome
     CHECK(md("<pre><span class=\"related\">kept</span></pre>") == "```\nkept\n```");
+}
+
+TEST_CASE("a layout class that only contains a boilerplate word keeps the page",
+          "[tools][web][html]") {
+    // `has-sidebar` says the page has a sidebar; it is not one.
+    const auto page = extract("<body class=\"has-sidebar\"><div class=\"no-ads wrap\"><p>the one "
+                              "paragraph of this page, long enough to count</p></div>"
+                              "<div class=\"sidebar\"><p>links to the rest of the site, also "
+                              "long enough</p></div></body>",
+                              "https://a.example/");
+    CHECK(page.markdown == "the one paragraph of this page, long enough to count");
+}
+
+TEST_CASE("a page inside a form is still the page", "[tools][web][html]") {
+    // ASP.NET wraps every page in one <form>.
+    const auto page = extract("<body><form id=\"aspnetForm\" action=\"/\"><main><p>the main "
+                              "text of a page in a form</p></main><input name=\"q\"></form></body>",
+                              "https://a.example/");
+    CHECK(page.markdown == "the main text of a page in a form");
+}
+
+TEST_CASE("rows of divs are not lost to a small paragraph elsewhere", "[tools][web][html]") {
+    std::string html = "<body><div class=\"grid\">";
+    for (int i = 0; i < 20; ++i) {
+        html += std::format(
+            "<div class=\"row\"><div>row {} holds a line of the page's real text</div></div>", i);
+    }
+    html +=
+        "</div><div class=\"teaser\"><p>a short teaser paragraph somewhere else</p></div></body>";
+    const auto page = extract(html, "https://a.example/");
+    CHECK(page.markdown.find("row 0 holds") != std::string::npos);
+    CHECK(page.markdown.find("row 19 holds") != std::string::npos);
+}
+
+TEST_CASE("a meta refresh is followed only when it is soon", "[tools][web][html]") {
+    CHECK_FALSE(meta_refresh("<meta http-equiv=refresh content=\"1800;url=/later\">"));
+    CHECK(meta_refresh("<meta http-equiv=refresh content=\"5; url=/soon\">") == "/soon");
+}
+
+namespace {
+
+// Nested comment threads: each level a paragraph with links and a reply below it, `depth` deep,
+// `threads` side by side. What a forum or an issue page with a long discussion looks like.
+std::string threads_page(int threads, int depth) {
+    std::string html = "<html><body><nav><a href=\"/\">home</a></nav>";
+    for (int t = 0; t < threads; ++t) {
+        for (int d = 0; d < depth; ++d) {
+            html +=
+                std::format("<div class=\"comment\"><p>reply {} of thread {}, with a comma, and "
+                            "<a href=\"/u/{}\">a link</a> to someone</p>",
+                            d,
+                            t,
+                            d);
+        }
+        for (int d = 0; d < depth; ++d) {
+            html += "</div>";
+        }
+    }
+    return html + "</body></html>";
+}
+
+std::chrono::nanoseconds time_extract(const std::string& html) {
+    auto best = std::chrono::nanoseconds::max();
+    for (int i = 0; i < 3; ++i) {
+        const auto start = std::chrono::steady_clock::now();
+        const auto page = extract(html, "https://a.example/");
+        best = std::min(best, std::chrono::steady_clock::now() - start);
+        REQUIRE_FALSE(page.markdown.empty());
+    }
+    return best;
+}
+
+} // namespace
+
+TEST_CASE("extraction grows with the page, not with its square", "[tools][web][html]") {
+    // Four times the depth is four times the page: a pass per node and per vote keeps it linear.
+    const auto small = time_extract(threads_page(4, 50));
+    const auto large = time_extract(threads_page(4, 200));
+    INFO("small " << small.count() << " ns, large " << large.count() << " ns");
+    CHECK(large < small * 8);
+}
+
+TEST_CASE("a stopped extraction returns at once with nothing", "[tools][web][html]") {
+    std::stop_source stop;
+    stop.request_stop();
+    const auto page = extract(threads_page(1, 10), "https://a.example/", true, stop.get_token());
+    CHECK(page.markdown.empty());
 }

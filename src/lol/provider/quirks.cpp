@@ -2,9 +2,12 @@
 
 #include "lol/provider/json_util.hpp"
 
+#include <boost/json/parse.hpp>
+
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <format>
 #include <string>
 #include <utility>
 
@@ -17,7 +20,7 @@ struct BoolField {
     bool Quirks::* member;
 };
 
-constexpr std::array<BoolField, 11> kBoolFields{{
+constexpr std::array<BoolField, 12> kBoolFields{{
     {"developer_role", &Quirks::developer_role},
     {"usage_in_streaming", &Quirks::usage_in_streaming},
     {"non_null_assistant_content", &Quirks::non_null_assistant_content},
@@ -29,6 +32,7 @@ constexpr std::array<BoolField, 11> kBoolFields{{
     {"prompt_cache_key", &Quirks::prompt_cache_key},
     {"claude_cache_control", &Quirks::claude_cache_control},
     {"require_parameters", &Quirks::require_parameters},
+    {"cache_ttl", &Quirks::cache_ttl},
 }};
 
 constexpr std::array<std::string_view, 5> kThinking{
@@ -102,7 +106,115 @@ bool wants_assistant_after_tool(std::string_view body) {
     return mentions(body, "unexpected role 'user' after role 'tool'");
 }
 
+// Whether the request body `v` sent `param`: as a key, or as a role (`developer`), anywhere but
+// in what the model's tools and calls hold. A tool schema's `reasoning` property, or a call's
+// argument of that name, is no parameter lol sent.
+bool sent_param(const boost::json::value& v, std::string_view param) {
+    if (const auto* a = v.if_array()) {
+        return std::ranges::any_of(
+            *a, [&](const boost::json::value& e) { return sent_param(e, param); });
+    }
+    const auto* o = v.if_object();
+    if (o == nullptr) {
+        return false;
+    }
+    const bool tool_use = json::string_at(*o, "type") == "tool_use";
+    for (const auto& field : *o) {
+        const std::string_view key = field.key();
+        if (key == param) {
+            return true;
+        }
+        if (key == "role" && field.value().is_string() && field.value().as_string() == param) {
+            return true;
+        }
+        if (key == "parameters" || key == "input_schema" || key == "schema" ||
+            (tool_use && key == "input")) {
+            continue;
+        }
+        if (sent_param(field.value(), param)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 } // namespace
+
+ThinkingForm thinking_form_for(std::string_view model) {
+    const auto name = lower(model);
+    const auto at = name.find("claude");
+    if (at == std::string::npos) {
+        return ThinkingForm::budget;
+    }
+    // The first short number after "claude" is the major version, the next one (if short too) the
+    // minor: "claude-opus-4-6", "claude-sonnet-4.6", "claude-3-7-sonnet"; a date
+    // ("claude-opus-4-20250514") is no minor.
+    std::optional<int> major;
+    int minor = 0;
+    std::size_t i = at;
+    while (i < name.size()) {
+        if (std::isdigit(static_cast<unsigned char>(name[i])) == 0) {
+            ++i;
+            continue;
+        }
+        std::size_t end = i;
+        while (end < name.size() && std::isdigit(static_cast<unsigned char>(name[end])) != 0) {
+            ++end;
+        }
+        const bool short_number = end - i <= 2;
+        const int value = short_number ? std::stoi(name.substr(i, end - i)) : 0;
+        if (!major) {
+            if (!short_number) {
+                break;
+            }
+            major = value;
+        } else {
+            minor = short_number ? value : 0;
+            break;
+        }
+        // Only a number right after a separator is the minor: "4-6", "4.6".
+        if (end + 1 >= name.size() || (name[end] != '-' && name[end] != '.') ||
+            std::isdigit(static_cast<unsigned char>(name[end + 1])) == 0) {
+            break;
+        }
+        i = end + 1;
+    }
+    if (!major) {
+        return ThinkingForm::adaptive; // a new name without a number: current models are adaptive
+    }
+    constexpr int kAdaptiveMajor = 4;
+    constexpr int kAdaptiveMinor = 6;
+    return *major > kAdaptiveMajor || (*major == kAdaptiveMajor && minor >= kAdaptiveMinor)
+               ? ThinkingForm::adaptive
+               : ThinkingForm::budget;
+}
+
+std::optional<ThinkingForm> thinking_form_from_400(std::string_view raw_body, ThinkingForm sent) {
+    const auto body = lower(raw_body);
+    // `"thinking.type.<form>" is not supported`, quoted plainly or JSON-escaped: the form the
+    // refusal is about, not the one it recommends in the same sentence.
+    const auto refuses = [&](std::string_view form) {
+        const auto said = std::format("thinking.type.{}", form);
+        for (auto at = body.find(said); at != std::string::npos; at = body.find(said, at + 1)) {
+            auto rest = std::string_view{body}.substr(at + said.size());
+            while (!rest.empty() && (rest.front() == '"' || rest.front() == '\\')) {
+                rest.remove_prefix(1);
+            }
+            if (rest.starts_with(" is not supported")) {
+                return true;
+            }
+        }
+        return false;
+    };
+    if (sent == ThinkingForm::budget && refuses("enabled")) {
+        return ThinkingForm::adaptive;
+    }
+    if (sent == ThinkingForm::adaptive &&
+        (mentions(body, "adaptive thinking is not supported") || refuses("adaptive"))) {
+        return ThinkingForm::budget;
+    }
+    return std::nullopt;
+}
 
 Quirks quirks_for_host(std::string_view host) {
     Quirks q{};
@@ -134,8 +246,15 @@ Quirks quirks_for_host(std::string_view host) {
     return q;
 }
 
-bool learn_from_400(std::string_view raw_body, Quirks& quirks) {
+bool learn_from_400(std::string_view raw_body, std::string_view sent, Quirks& quirks) {
     const std::string body = lower(raw_body);
+    // The parameter as a key (or a role) of what was sent, never a word inside its text.
+    boost::system::error_code ec;
+    const auto request = boost::json::parse(sent, ec);
+    const auto was_sent = [&](std::string_view param) { return !ec && sent_param(request, param); };
+    const auto refused = [&](std::string_view param) {
+        return mentions(body, param) && was_sent(param);
+    };
     const Quirks before = quirks;
     if (wants_reasoning_back(body)) {
         // Behind a gateway the host does not say which vendor answers; its 400 does.
@@ -170,34 +289,37 @@ bool learn_from_400(std::string_view raw_body, Quirks& quirks) {
         const auto refused_field = max_tokens_at < completion_at
                                        ? MaxTokensField::max_tokens
                                        : MaxTokensField::max_completion_tokens;
-        if (quirks.max_tokens_field == refused_field) {
+        const auto name =
+            refused_field == MaxTokensField::max_tokens ? "max_tokens" : "max_completion_tokens";
+        if (quirks.max_tokens_field == refused_field && was_sent(name)) {
             quirks.max_tokens_field = refused_field == MaxTokensField::max_tokens
                                           ? MaxTokensField::max_completion_tokens
                                           : MaxTokensField::max_tokens;
         }
     }
 
-    if (mentions(body, "stream_options")) {
+    if (refused("stream_options")) {
         quirks.usage_in_streaming = false;
     }
-    if (mentions(body, "developer")) {
+    if (refused("developer")) {
         quirks.developer_role = false;
     }
-    if (mentions(body, "prompt_cache_key")) {
+    if (refused("prompt_cache_key")) {
         quirks.prompt_cache_key = false;
     }
     // ThinkingFormat::openai is reasoning_effort in Chat and a reasoning object in Responses: a
     // refusal naming either turns it off.
-    if (mentions(body, "reasoning_content")) {
+    if (refused("reasoning_content")) {
         quirks.replay_reasoning = false;
     } else if (((quirks.thinking == ThinkingFormat::openai ||
                  quirks.thinking == ThinkingFormat::openrouter) &&
-                mentions(body, "reasoning")) ||
-               (quirks.thinking == ThinkingFormat::thinking_object && mentions(body, "thinking")) ||
-               (quirks.thinking == ThinkingFormat::qwen && mentions(body, "enable_thinking"))) {
+                mentions(body, "reasoning") &&
+                (was_sent("reasoning") || was_sent("reasoning_effort"))) ||
+               (quirks.thinking == ThinkingFormat::thinking_object && refused("thinking")) ||
+               (quirks.thinking == ThinkingFormat::qwen && refused("enable_thinking"))) {
         quirks.thinking = ThinkingFormat::none;
     }
-    if (mentions(body, "cache_control")) {
+    if (refused("cache_control")) {
         quirks.claude_cache_control = false;
     }
     // require_parameters is never learned away: it is what keeps OpenRouter from routing to a

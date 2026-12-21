@@ -2,6 +2,7 @@
 
 #include "ui_pty.hpp"
 #include <fcntl.h>
+#include <poll.h>
 #include <pty.h>
 #include <sys/ioctl.h>
 #include <termios.h>
@@ -87,6 +88,20 @@ TEST_CASE("ui terminal: not a terminal is an error", "[ui]") {
     CHECK_FALSE(terminal_size(p.r).has_value());
 }
 
+TEST_CASE("ui terminal: descriptors made blocking get their O_NONBLOCK back", "[ui]") {
+    Pipe p;
+    REQUIRE(::fcntl(p.r, F_SETFL, ::fcntl(p.r, F_GETFL) | O_NONBLOCK) == 0);
+    const int w_flags = ::fcntl(p.w, F_GETFL);
+    {
+        const Blocking blocking({p.r, p.w});
+        CHECK((::fcntl(p.r, F_GETFL) & O_NONBLOCK) == 0);
+        CHECK(::fcntl(p.w, F_GETFL) == w_flags);
+    }
+    // The open file description is shared with whoever started lol: it is left as it was.
+    CHECK((::fcntl(p.r, F_GETFL) & O_NONBLOCK) != 0);
+    CHECK(::fcntl(p.w, F_GETFL) == w_flags);
+}
+
 TEST_CASE("ui terminal: a failed write is reported", "[ui]") {
     const int full = ::open("/dev/full", O_WRONLY | O_CLOEXEC);
     REQUIRE(full >= 0);
@@ -104,6 +119,33 @@ TEST_CASE("ui terminal: FdSink writes everything", "[ui]") {
     std::array<char, 8> buf{};
     CHECK(::read(p.r, buf.data(), buf.size()) == 5);
     CHECK(std::string_view{buf.data(), 5} == "hello");
+}
+
+TEST_CASE("ui terminal: FdSink writes everything to a non-blocking fd whose reader is slow",
+          "[ui]") {
+    // A tty an earlier program left O_NONBLOCK: a full buffer is a wait, not a failed frame.
+    const Pipe p;
+    REQUIRE(::fcntl(p.w, F_SETFL, ::fcntl(p.w, F_GETFL) | O_NONBLOCK) == 0);
+    const std::string frame(std::size_t{1} << 20U, 'x');
+    std::size_t got = 0;
+    std::jthread reader{[&] {
+        std::array<char, 65536> buf{};
+        while (got < frame.size()) {
+            pollfd in{.fd = p.r, .events = POLLIN, .revents = 0};
+            if (::poll(&in, 1, 5000) != 1) {
+                return; // the writer gave up: nothing more comes
+            }
+            const auto n = ::read(p.r, buf.data(), buf.size());
+            if (n <= 0) {
+                return;
+            }
+            got += static_cast<std::size_t>(n);
+        }
+    }};
+    FdSink sink{p.w};
+    CHECK(sink.write(frame).has_value());
+    reader.join();
+    CHECK(got == frame.size());
 }
 
 TEST_CASE("ui terminal: raw mode is undone by its destructor, also after a move", "[ui]") {
@@ -161,6 +203,64 @@ TEST_CASE("ui terminal: a fatal signal restores the terminal before it kills", "
     CHECK(child.output().contains("\r\n\x1b[J"));
     CHECK_FALSE(child.output().contains("\x1b[r"));
     CHECK(echo_on(child.slave()));
+}
+
+TEST_CASE("ui terminal: a fatal signal gives back the title lol pushed, and only then",
+          "[ui][pty]") {
+    for (const bool pushed : {true, false}) {
+        INFO("title pushed: " << pushed);
+        test::PtyChild child{24, 80, [pushed] {
+                                 auto guard = TerminalGuard::install(STDIN_FILENO);
+                                 auto raw = RawMode::enter(STDIN_FILENO);
+                                 if (!guard || !raw) {
+                                     return 3;
+                                 }
+                                 TerminalGuard::title_pushed(pushed);
+                                 static constexpr std::string_view kReady = "raw\n";
+                                 if (::write(STDOUT_FILENO, kReady.data(), kReady.size()) < 0) {
+                                     return 5;
+                                 }
+                                 if (::raise(SIGTERM) != 0) {
+                                     return 6;
+                                 }
+                                 return 4; // not reached
+                             }};
+        REQUIRE(child.ok());
+        REQUIRE(child.wait_for("raw"));
+        CHECK(child.wait_exit() == 128 + SIGTERM);
+        CHECK(child.output().contains("\x1b[23;2t") == pushed);
+    }
+}
+
+TEST_CASE("ui terminal: with stdin read-only, a fatal signal still gives back the title on stdout",
+          "[ui][pty]") {
+    test::PtyChild child{24, 80, [] {
+                             // `lol </dev/tty`: the same terminal, opened for reading only.
+                             const int ro = ::open("/proc/self/fd/0", O_RDONLY | O_CLOEXEC);
+                             if (ro < 0 || ::dup2(ro, STDIN_FILENO) < 0) {
+                                 return 7;
+                             }
+                             ::close(ro);
+                             auto guard = TerminalGuard::install(STDIN_FILENO, STDOUT_FILENO);
+                             auto raw = RawMode::enter(STDIN_FILENO);
+                             if (!guard || !raw) {
+                                 return 3;
+                             }
+                             TerminalGuard::title_pushed(true);
+                             static constexpr std::string_view kReady = "raw\n";
+                             if (::write(STDOUT_FILENO, kReady.data(), kReady.size()) < 0) {
+                                 return 5;
+                             }
+                             if (::raise(SIGTERM) != 0) {
+                                 return 6;
+                             }
+                             return 4; // not reached
+                         }};
+    REQUIRE(child.ok());
+    REQUIRE(child.wait_for("raw"));
+    CHECK(child.wait_exit() == 128 + SIGTERM);
+    CHECK(child.output().contains("\x1b[23;2t"));
+    CHECK(child.output().contains("\x1b[?25h"));
 }
 
 TEST_CASE("ui terminal: a fatal signal while another writer holds the terminal still ends paste "

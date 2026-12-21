@@ -24,7 +24,9 @@ std::vector<AgentRow> sample_rows() {
                .action = "checking huge page grants",
                .elapsed = 27min,
                .tokens = 239'000,
-               .model = "opus",
+               .model = "work.router/anthropic/claude-opus-5-5",
+               .context_window = 1'000'000,
+               .out_tps = 84,
                .tokens_in = 200'000,
                .tokens_out = 39'000,
                .tokens_cached = 150'000,
@@ -277,4 +279,113 @@ TEST_CASE("ui panel: a long call is cut before how it went", "[ui]") {
     CHECK(text::width(line) <= 40);
     CHECK(line.ends_with("… (exit 2)"));
     CHECK(text::width(tool_line(tool, 8, Style{})) <= 8);
+}
+
+TEST_CASE("ui panel: an unknown window has no brackets, an unknown speed no t/s", "[ui]") {
+    const std::vector<AgentRow> rows{{.name = "worker:x",
+                                      .action = "edit a.cpp",
+                                      .elapsed = 27min,
+                                      .tokens = 239'000,
+                                      .model = "personal.zai/glm-5.4"}};
+    const auto lines = panel(rows, kNow, 100, Style{});
+    REQUIRE(lines.size() == 1);
+    CHECK(lines[0].find("zai/glm-5.4   edit a.cpp") != std::string::npos);
+    CHECK(lines[0].find('[') == std::string::npos);
+    CHECK(lines[0].find("personal") == std::string::npos);
+    CHECK(lines[0].find("t/s") == std::string::npos);
+    CHECK(lines[0].ends_with("27m   239k"));
+}
+
+TEST_CASE("ui panel: a row shows provider/model[window] and its output speed", "[ui]") {
+    std::vector<AgentRow> rows{{.name = "worker:x",
+                                .action = "edit a.cpp",
+                                .elapsed = 27min,
+                                .tokens = 239'000,
+                                .model = "work.router/openai/gpt-6.2-sol",
+                                .context_window = 400'000,
+                                .out_tps = 84.4}};
+    const auto wide = panel(rows, kNow, 100, Style{});
+    REQUIRE(wide.size() == 1);
+    CHECK(wide[0].starts_with(" ● worker:x   router/gpt-6.2-sol[400k]   edit a.cpp"));
+    CHECK(wide[0].ends_with("27m   239k · 84 t/s"));
+    CHECK(text::width(wide[0]) <= 100);
+    rows[0].model = "anthropic/claude-opus-5-5";
+    rows[0].context_window = 1'000'000;
+    CHECK(panel(rows, kNow, 100, Style{})[0].find("anthropic/claude-opus-5-5[1m]   edit") !=
+          std::string::npos);
+}
+
+TEST_CASE("ui panel: a short row sheds the action, the speed, the time, the model; never the "
+          "name",
+          "[ui]") {
+    const std::vector<AgentRow> rows{{.name = "worker:x",
+                                      .action = "edit a.cpp",
+                                      .elapsed = 27min,
+                                      .tokens = 239'000,
+                                      .model = "work.router/openai/gpt-6.2-sol",
+                                      .context_window = 400'000,
+                                      .out_tps = 84}};
+    const auto at = [&](std::size_t w) {
+        const auto lines = panel(rows, kNow, w, Style{});
+        REQUIRE(lines.size() == 1);
+        CHECK(text::width(lines[0]) <= w);
+        return lines[0];
+    };
+    // ` ● worker:x   router/gpt-6.2-sol[400k]` is 38 columns; time and tokens 13, the speed 9.
+    CHECK(at(60) == " ● worker:x   router/gpt-6.2-sol[400k]   27m   239k · 84 t/s");
+    CHECK(at(51) == " ● worker:x   router/gpt-6.2-sol[400k]   27m   239k");
+    CHECK(at(38) == " ● worker:x   router/gpt-6.2-sol[400k]");
+    CHECK(at(20) == " ● worker:x");
+    CHECK(at(8) == " ● work…");
+}
+
+TEST_CASE("ui panel: the speed is a whole number under 1000, then compact", "[ui]") {
+    std::vector<AgentRow> rows{{.name = "w", .tokens = 1'000, .model = "p/m"}};
+    const auto speed = [&](double tps) {
+        rows[0].out_tps = tps;
+        return panel(rows, kNow, 100, Style{})[0];
+    };
+    CHECK(speed(84.4).ends_with("1k · 84 t/s"));
+    CHECK(speed(999.4).ends_with(" · 999 t/s"));
+    CHECK(speed(999.6).ends_with(" · 1k t/s"));
+    CHECK(speed(1'449).ends_with(" · 1.4k t/s"));
+    CHECK(speed(9'960).ends_with(" · 10k t/s"));
+    CHECK(speed(12'345).ends_with(" · 12k t/s"));
+}
+
+TEST_CASE("ui panel: a coloured row strips back to the plain one; plain has no escapes", "[ui]") {
+    const std::vector<AgentRow> rows{{.name = "worker:x",
+                                      .action = "edit a.cpp",
+                                      .elapsed = 27min,
+                                      .tokens = 239'000,
+                                      .model = "work.router/openai/gpt-6.2-sol",
+                                      .context_window = 400'000,
+                                      .out_tps = 84},
+                                     {.name = "worker:slow",
+                                      .action = "read b.cpp",
+                                      .elapsed = 3min,
+                                      .tokens = 12'000,
+                                      .model = "personal.zai/glm-5.4",
+                                      .out_tps = 12},
+                                     {.name = "worker:new", .model = "p/m"}};
+    for (const std::size_t w : {120UZ, 70UZ, 45UZ, 20UZ, 8UZ}) {
+        INFO("width " << w);
+        const auto plain = panel(rows, kNow, w, Style{});
+        const auto color = panel(rows, kNow, w, Style{.color = true});
+        REQUIRE(plain.size() == color.size());
+        for (std::size_t i = 0; i < plain.size(); ++i) {
+            CHECK(plain[i].find('\x1b') == std::string::npos);
+            CHECK(text::strip_ansi(color[i]) == plain[i]);
+        }
+    }
+    // Name 11 wide (worker:slow), model 24, the action 54: what is left of 120.
+    CHECK(panel(rows, kNow, 120, Style{})[0] ==
+          " ● worker:x      router/gpt-6.2-sol[400k]   edit a.cpp" + std::string(47, ' ') +
+              "27m   239k · 84 t/s");
+    const auto color = panel(rows, kNow, 120, Style{.color = true});
+    const Style s{.color = true};
+    CHECK(color[0].find(s.paint(Tone::magenta, "gpt-6.2-sol")) != std::string::npos);
+    CHECK(color[0].find(s.paint(Tone::dim, "[400k]")) != std::string::npos);
+    CHECK(color[0].find(s.paint(Tone::green, "84 t/s")) != std::string::npos);
+    CHECK(color[1].find(s.paint(Tone::yellow, "12 t/s")) != std::string::npos);
 }

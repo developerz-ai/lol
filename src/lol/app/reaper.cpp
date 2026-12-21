@@ -1,6 +1,7 @@
 #include "lol/app/reaper.hpp"
 
 #include "lol/app/log.hpp"
+#include "lol/store/process.hpp"
 #include "lol/store/procs.hpp"
 
 #include <cerrno>
@@ -32,8 +33,10 @@ bool kill_group(pid_t pgid, std::chrono::milliseconds grace) {
     if (pgid <= 1) {
         return false; // never signal "every process" or init's group
     }
-    if (::kill(-pgid, SIGTERM) != 0 && errno == ESRCH) {
-        return true;
+    if (::kill(-pgid, SIGTERM) != 0) {
+        // Gone (ESRCH), or no longer a group lol may signal (EPERM: another user's, which no
+        // lol of ours started): either way nothing of ours is left to kill.
+        return errno == ESRCH || errno == EPERM;
     }
     if (wait_gone(pgid, grace)) {
         return true;
@@ -44,7 +47,13 @@ bool kill_group(pid_t pgid, std::chrono::milliseconds grace) {
 
 std::expected<std::vector<Reaped>, std::string> reap_orphans(store::Db& db,
                                                              std::chrono::milliseconds grace) {
-    auto orphans = store::procs::orphans(db);
+    // Without the boot, a row of an earlier one looks like this one's: its pid may be anyone's now.
+    const auto booted = store::boot_time();
+    if (!booted) {
+        log::warn("reap: the boot time cannot be read from /proc/stat: nothing is signalled");
+        return std::vector<Reaped>{};
+    }
+    auto orphans = store::procs::orphans(db, *booted);
     if (!orphans) {
         return std::unexpected(orphans.error().message);
     }

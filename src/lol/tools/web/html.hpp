@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <memory>
 #include <optional>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -20,6 +21,15 @@ struct Node {
     std::string text; // text nodes only (entities decoded)
     std::vector<std::unique_ptr<Node>> children;
     Node* parent = nullptr;
+
+    // What extract() measured in its one pass over the tree (parse_html leaves these zero).
+    struct Facts {
+        bool chrome = false;     // page chrome, or never shown: not content
+        bool pruned = false;     // chrome, or inside chrome
+        bool holds_main = false; // an ancestor of the page's main content: never chrome by markup
+        std::size_t text = 0;    // visible text bytes, whitespace collapsed, chrome left out
+        std::size_t links = 0;   // the part of `text` inside links
+    } facts{};
 
     [[nodiscard]] bool is_text() const noexcept { return tag.empty(); }
 
@@ -37,6 +47,8 @@ struct Node {
 [[nodiscard]] std::string text_of(const Node& node);
 
 [[nodiscard]] std::string decode_entities(std::string_view text);
+// Windows-1252 (and Latin-1, which browsers read as it, WHATWG Encoding) as UTF-8.
+[[nodiscard]] std::string windows1252_to_utf8(std::string_view text);
 // ref resolved against base (absolute, relative, scheme-relative); nullopt when unparseable.
 [[nodiscard]] std::optional<std::string> resolve_url(std::string_view base, std::string_view ref);
 
@@ -46,9 +58,14 @@ struct Page {
 };
 
 // main_only: the article / main / densest block with page chrome dropped; else the whole body.
-[[nodiscard]] Page extract(std::string_view html, std::string_view base_url, bool main_only = true);
+// Linear in the page; a stop request returns an empty page early (it runs on the blocking pool).
+[[nodiscard]] Page extract(std::string_view html,
+                           std::string_view base_url,
+                           bool main_only = true,
+                           std::stop_token stop = {});
 
-// The target of <meta http-equiv="refresh" content="N; url=…"> (unresolved), if any.
+// The target of <meta http-equiv="refresh" content="N; url=…"> (unresolved), if any, when N is at
+// most 5 s: a later refresh is a page that reloads itself, not a redirect.
 [[nodiscard]] std::optional<std::string> meta_refresh(std::string_view html);
 
 } // namespace lol::tools::web

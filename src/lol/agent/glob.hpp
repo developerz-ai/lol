@@ -26,4 +26,8 @@ namespace lol::agent {
 
 inline constexpr std::size_t kOverlapAlternatives = 256;
 
+// Does `pattern` spell at most kOverlapAlternatives brace-free patterns? Matching one with more
+// costs time exponential in its groups: refused where a glob comes in (claims, rule files).
+[[nodiscard]] bool glob_expands(std::string_view pattern);
+
 } // namespace lol::agent

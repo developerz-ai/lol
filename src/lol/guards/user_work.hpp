@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -31,6 +32,16 @@ struct UserWork {
     // Nanoseconds since the epoch, the last time the run it belongs to was at work. What changed
     // later is the user's too.
     std::int64_t as_of = 0;
+    // The parts of the user's own lines that ask for a removal (RemovalAsked::applied_to). The
+    // files they name may go; all of it when one names the uncommitted changes or the tree as a
+    // whole, every untracked file when one names those. Either way a copy goes to <scratch>/kept/
+    // first.
+    std::vector<std::string> asked{};
+    bool asked_all = false;
+    bool asked_untracked = false;
+    // The parts of the same lines that say to keep something, or not to remove it ("but keep
+    // notes.txt", "don't delete calc.py"): what they name stays, whatever else is asked.
+    std::vector<std::string> spared{};
 
     bool operator==(const UserWork&) const = default;
 
@@ -38,9 +49,21 @@ struct UserWork {
     [[nodiscard]] const UserFile* find(std::string_view path) const;
 };
 
-// Do the user's own words ask for something to go: a deletion, a clean-up, a reset? Then it goes,
-// and nothing is refused for their uncommitted work.
+// Do the user's own words ask for something to go: a deletion, a clean-up, a reset? Then what they
+// name goes. "Write clean code", "a DELETE endpoint" ask for nothing of the user's files.
 [[nodiscard]] bool asks_to_remove(std::string_view words);
+
+// Do they ask for the uncommitted changes or the tree as a whole to go ("discard my changes",
+// "reset everything", "clean up this repo")? Only then may a bulk command (`git checkout .`,
+// `git clean`, `reset --hard`) lose what they name nowhere.
+[[nodiscard]] bool asks_to_remove_all(std::string_view words);
+
+// Do they ask for the untracked files as a whole to go ("remove untracked files")? Then those may
+// go, and no tracked edit.
+[[nodiscard]] bool asks_to_remove_untracked(std::string_view words);
+
+// Do `words` name `file` (its path, its name, or a directory it is in)?
+[[nodiscard]] bool names(std::string_view words, std::string_view file);
 
 // The same of a request and of the lines typed while it runs, as long as they are not taken back.
 class RemovalAsked {
@@ -51,9 +74,22 @@ public:
     void recalled(); // the last line typed
     [[nodiscard]] bool any() const;
 
+    // `work` with what was asked (UserWork::asked): itself when nothing was.
+    [[nodiscard]] std::shared_ptr<const UserWork>
+    applied_to(std::shared_ptr<const UserWork> work) const;
+
 private:
-    bool goal_ = false;
-    std::vector<bool> lines_{}; // in the order typed
+    struct Asked {
+        std::string words{};  // the parts that ask; empty when they ask for nothing
+        std::string spared{}; // the parts that keep something
+        bool all = false;
+        bool untracked = false;
+    };
+
+    static Asked read(std::string_view words);
+
+    Asked goal_{};
+    std::vector<Asked> lines_{}; // in the order typed
 };
 
 enum class Glob : std::uint8_t {
@@ -62,13 +98,14 @@ enum class Glob : std::uint8_t {
 };
 
 // The files of `work` that are lost with `word` (a path as a command names it in `dir`, which may
-// hold globs), at most three. Only what exists now: a file that was moved away has nothing left to
+// hold globs), at most `most`. Only what exists now: a file that was moved away has nothing left to
 // lose.
 [[nodiscard]] std::vector<std::string> lost_with(const UserWork& work,
                                                  const std::filesystem::path& dir,
                                                  const std::filesystem::path& word,
                                                  Glob glob,
-                                                 bool untracked_only = false);
+                                                 bool untracked_only = false,
+                                                 std::size_t most = 3);
 
 // `find`'s -name or -path pattern: does it match the file, or a directory it is in?
 [[nodiscard]] bool named_by(const UserFile& file, std::string_view pattern);

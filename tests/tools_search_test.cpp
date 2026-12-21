@@ -300,3 +300,46 @@ TEST_CASE("dedupe keys ignore fragments, trailing slashes and case of scheme and
     CHECK(dedupe_key("https://example.com/") == dedupe_key("https://example.com"));
     CHECK(dedupe_key("https://example.com/a?q=1") != dedupe_key("https://example.com/a?q=2"));
 }
+
+TEST_CASE("a DuckDuckGo page without result markup is an error, not zero results",
+          "[tools][web][search]") {
+    // What an undecoded gzip body, a consent page or a new layout looks like to the parser.
+    const auto bytes = parse_duckduckgo(std::string("\x1f\x8b\x08\x00 binary", 11));
+    REQUIRE_FALSE(bytes);
+    CHECK(bytes.error().starts_with("duckduckgo: no results markup in the page (11 bytes)"));
+    const auto other = parse_duckduckgo("<html><body><p>Welcome</p></body></html>");
+    CHECK_FALSE(other);
+}
+
+TEST_CASE("a DuckDuckGo page that says no results is zero hits", "[tools][web][search]") {
+    const auto none = parse_duckduckgo(
+        R"(<div id="links" class="results"><div class="no-results">No results.</div></div>)");
+    REQUIRE(none);
+    CHECK(none->empty());
+}
+
+TEST_CASE("a DuckDuckGo search arrives as one typed into its own page", "[tools][web][search]") {
+    test::ToolHarness h;
+    test::ScriptedHttp http;
+    http.on(
+        "https://html.duckduckgo.com/html/?q=x",
+        test::response(
+            200,
+            R"(<div class="results"><a class="result__a" href="https://a.example/">A</a></div>)"));
+    auto ddg = make_search_backend({.backend = "duckduckgo"}, http);
+    REQUIRE(ddg);
+    REQUIRE(test::run(h.io, (*ddg)->search("x", 3)));
+    REQUIRE(http.requests.size() == 1);
+    const auto& headers = http.requests.front().headers;
+    const auto value = [&headers](std::string_view name) {
+        for (const auto& [k, v] : headers) {
+            if (k == name) {
+                return v;
+            }
+        }
+        return std::string();
+    };
+    CHECK(value("Sec-Fetch-Site") == "same-origin");
+    CHECK(value("Referer") == "https://html.duckduckgo.com/");
+    CHECK(value("User-Agent").find("Chrome/") != std::string::npos);
+}

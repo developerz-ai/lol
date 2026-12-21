@@ -120,6 +120,43 @@ TEST_CASE("context limits from overflow errors", "[provider][catalog]") {
               "requested 140000 tokens") == 131072);
     CHECK(context_limit_from_error("prompt is too long: 210000 tokens > 200000 maximum") == 200000);
     CHECK(context_limit_from_error("input exceeds the context window of 128000 tokens") == 128000);
+    CHECK(context_limit_from_error("input length and `max_tokens` exceed context limit: 188240 + "
+                                   "21333 > 200000, decrease input length or `max_tokens` and try "
+                                   "again") == 200000);
+}
+
+TEST_CASE("context overflow: with or without a number, never another 400", "[provider][catalog]") {
+    struct Case {
+        int status;
+        std::string_view body;
+        bool overflow;
+    };
+
+    const auto c = GENERATE(
+        Case{400,
+             R"({"error":{"message":"prompt is too long: 210000 tokens > 200000 maximum"}})",
+             true},
+        Case{
+            400,
+            R"({"type":"error","error":{"type":"invalid_request_error","message":"input length and `max_tokens` exceed context limit: 188240 + 21333 > 200000, decrease input length or `max_tokens` and try again"}})",
+            true},
+        // A Claude subscription through multi-ai-router: no number, the gateway's signal.
+        Case{
+            400,
+            R"({"type":"error","error":{"type":"invalid_request_error","message":"the prompt exceeds the model's context window; compact and try again","router":{"wall":"request","retryable":false,"signal":"claude-sdk:prompt-too-long"}}})",
+            true},
+        // Codex behind it: the code alone.
+        Case{
+            400,
+            R"({"error":{"message":"Your input is too large.","type":"invalid_request_error","param":null,"code":"context_length_exceeded"}})",
+            true},
+        Case{413, R"({"error":{"message":"prompt is too long"}})", true},
+        Case{400, R"({"error":{"message":"Unsupported parameter: 'max_tokens'"}})", false},
+        Case{429, R"({"error":{"message":"context_length_exceeded"}})", false},
+        Case{400, R"({"error":{"message":"invalid signature in thinking block"}})", false});
+    INFO(c.body);
+    const Error error{.kind = ErrorKind::http, .status = c.status, .body = std::string{c.body}};
+    CHECK(is_context_overflow(error) == c.overflow);
 }
 
 TEST_CASE("catalog: a failed list is an error; models.dev failure is reported, not fatal",
@@ -914,4 +951,48 @@ TEST_CASE("alias lookups: an unpriced exact entry takes the alias price", "[prov
     CHECK(models[0].name == "Exact"); // exact metadata kept
     CHECK(models[0].context == 7);
     CHECK(models[0].pricing == Pricing{.in = 2, .out = 3});
+}
+
+TEST_CASE("catalog: a gateway's list says output, reasoning and billing", "[provider][catalog]") {
+    // multi-ai-router's OpenAI-shaped /v1/models (a Bearer key gets this shape).
+    const auto list = parse_model_list(R"({"object":"list","data":[
+      {"id":"claude-sonnet-5-5","object":"model","created":1765000000,"owned_by":"anthropic",
+       "context_length":200000,"max_completion_tokens":8192,
+       "reasoning":{"supported":true,"effort":["low","medium","high"]},
+       "billing_class":"subscription","billing_classes":["subscription","metered"]},
+      {"id":"glm-5.4","object":"model","created":1765000000,"owned_by":"zai",
+       "reasoning":{"supported":false},"billing_class":"metered","billing_classes":["metered"]}]})");
+    REQUIRE(list);
+    REQUIRE(list->size() == 2);
+    const auto& claude = (*list)[0];
+    CHECK(claude.context == 200000);
+    CHECK(claude.max_output == 8192);
+    CHECK(claude.reasoning == true);
+    CHECK(claude.billing == "subscription");
+    CHECK((*list)[1].reasoning == false);
+    CHECK(must(model_from_json(to_json(claude))).billing == "subscription");
+}
+
+TEST_CASE("catalog: a gateway's own catalog gives window, output and prices",
+          "[provider][catalog]") {
+    std::vector<ModelInfo> models{ModelInfo{.id = "claude-sonnet-5-5", .context = 1000000},
+                                  ModelInfo{.id = "glm-5.4"}};
+    // multi-ai-router's GET /v1/catalog (routes/v1/catalog.ts renderCatalog).
+    apply_gateway_catalog(R"({"object":"catalog","context_table_as_of":"2026-12-01","data":[
+      {"id":"claude-sonnet-5-5","providers":["claude","anthropic"],"accounts":3,
+       "context_length":200000,"max_output_tokens":64000,"context_source":"shipped",
+       "pricing":{"currency":"USD","input_per_mtok":2,"output_per_mtok":10,
+                  "cache_read_per_mtok":0.1,"cache_write_per_mtok":2.5},
+       "offers":[]},
+      {"id":"glm-5.4","providers":["zai"],"accounts":1,"context_length":null,
+       "max_output_tokens":null,"context_source":null,"pricing":null,"offers":[]},
+      {"id":"not-listed","context_length":5}]})",
+                          models);
+    CHECK(models[0].context == 200000); // the smallest window of the accounts behind it
+    CHECK(models[0].max_output == 64000);
+    REQUIRE(models[0].pricing);
+    CHECK(must(models[0].pricing) ==
+          Pricing{.in = 2, .out = 10, .cache_read = 0.1, .cache_write = 2.5});
+    CHECK(models[1].context == 0);
+    CHECK_FALSE(models[1].pricing);
 }

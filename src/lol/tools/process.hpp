@@ -108,7 +108,7 @@ private:
     // True when no live process of the group is left; then reports the exit once (hooks.on_exit).
     // Latched once the leader is reaped too: the numeric id may be reused by an unrelated group
     // afterwards, so it is never probed or signalled again.
-    bool group_gone() noexcept;
+    bool group_gone(bool scan = true) noexcept; // scan: also read /proc (zombies are not alive)
     void record_status(int status) noexcept;
 
     boost::asio::any_io_executor executor_;

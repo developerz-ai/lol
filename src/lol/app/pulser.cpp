@@ -29,6 +29,7 @@ constexpr int kMaxTokens = 4096; // four lines, with room for a model that think
 using Reply = std::expected<ui::Pulse, std::string>;
 
 asio::awaitable<Reply> write_pulse(agent::Model& model,
+                                   std::string session_secret,
                                    std::string model_ref,
                                    std::string prompt,
                                    std::optional<std::chrono::seconds> pace) {
@@ -37,6 +38,9 @@ asio::awaitable<Reply> write_pulse(agent::Model& model,
     req.model = std::move(model_ref);
     req.messages = messages;
     req.max_tokens = kMaxTokens;
+    req.agent = "pulse";
+    req.session_secret = std::move(session_secret);
+    req.cache = false; // nothing reads a cache written for one pulse
     provider::NullSink sink;
     const auto reply = co_await model.stream(req, sink);
     if (!reply) {
@@ -65,8 +69,14 @@ std::expected<std::string, std::string> pulse_prompt(const ui::PulseSnapshot& st
 
 } // namespace
 
-Pulser::Pulser(const asio::any_io_executor& executor, agent::Model& model, Done done)
-    : strand_(asio::make_strand(executor)), model_(model), done_(std::move(done)) {
+Pulser::Pulser(const asio::any_io_executor& executor,
+               agent::Model& model,
+               std::string session_secret,
+               Done done)
+    : strand_(asio::make_strand(executor))
+    , model_(model)
+    , session_secret_(std::move(session_secret))
+    , done_(std::move(done)) {
 }
 
 Pulser::~Pulser() {
@@ -109,17 +119,19 @@ bool Pulser::start(std::string model_ref,
         running_ = true;
         dropped_ = false;
         if (prompt) { // posted under the lock: a cancel() comes after it on the strand
-            asio::post(strand_,
-                       [this,
-                        model_ref = std::move(model_ref),
-                        prompt = std::move(*prompt),
-                        pace,
-                        finish = std::move(finish)]() mutable {
-                           asio::co_spawn(
-                               strand_,
-                               write_pulse(model_, std::move(model_ref), std::move(prompt), pace),
-                               asio::bind_cancellation_slot(signal_->slot(), std::move(finish)));
-                       });
+            asio::post(
+                strand_,
+                [this,
+                 model_ref = std::move(model_ref),
+                 prompt = std::move(*prompt),
+                 pace,
+                 finish = std::move(finish)]() mutable {
+                    asio::co_spawn(
+                        strand_,
+                        write_pulse(
+                            model_, session_secret_, std::move(model_ref), std::move(prompt), pace),
+                        asio::bind_cancellation_slot(signal_->slot(), std::move(finish)));
+                });
             return true;
         }
     }
@@ -162,6 +174,17 @@ int test_clock_speed() {
 std::chrono::seconds pulse_interval() {
     constexpr int kEvery = 10 * 60;
     return std::chrono::seconds{positive_env("LOL_TEST_PULSE_S").value_or(kEvery)};
+}
+
+std::chrono::seconds probe_limit() {
+    constexpr int kLimit = 10;
+    static const std::chrono::seconds limit{positive_env("LOL_TEST_PROBE_S").value_or(kLimit)};
+    return limit;
+}
+
+int status_interval_s() {
+    constexpr int kEvery = 30;
+    return positive_env("LOL_TEST_STATUS_S").value_or(kEvery);
 }
 
 } // namespace lol::app

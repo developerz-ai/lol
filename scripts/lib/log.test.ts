@@ -50,6 +50,23 @@ describe('Digest', () => {
     expect(got).toContain('121 - lib_test (Failed)');
   });
 
+  test('a test ctest could not run is named, not hidden behind the tail', () => {
+    const got = digest(
+      [
+        '  1/117 Test   #1: lol_e2e_tests_NOT_BUILT ...........***Not Run   0.00 sec',
+        ...Array.from({ length: 20 }, (_, i) => `noise ${i}`),
+        'The following tests FAILED:',
+        '\t  1 - lol_e2e_tests_NOT_BUILT (Not Run)',
+        'Errors while running CTest',
+      ].join('\n'),
+    );
+    expect(got).toContain(
+      '1/117 Test   #1: lol_e2e_tests_NOT_BUILT ...........***Not Run   0.00 sec',
+    );
+    expect(got).toContain('1 - lol_e2e_tests_NOT_BUILT (Not Run)');
+    expect(got.join('\n')).not.toContain('noise');
+  });
+
   test('CMake and ninja errors are diagnostics', () => {
     const got = digest(
       '-- noise\nCMake Error: CMake was unable to find a build program\nninja: error: loading build.ninja',
@@ -132,6 +149,37 @@ describe('Steps', () => {
     const error = (await s.step('setup', ['x']).catch((e: unknown) => e)) as ScriptExit;
     expect(error.code).toBe(75);
     expect(error.message).toContain('refused to grade');
+  });
+
+  test('a step with a limit runs under timeout, outside the heavy queue wait, and says "timed out"', async () => {
+    const { steps: s, fake } = steps(() => ({ code: 124 }), { GITHUB_ACTIONS: 'true' });
+    const error = (await s
+      .step('debug build', ['cmake', '--build'], { heavy: true, limitMs: 60 * 60_000 })
+      .catch((e: unknown) => e)) as ScriptExit;
+    expect(line(fake.calls[0] ?? [])).toBe('timeout -k 30s 3600s cmake --build');
+    expect(error.code).toBe(1);
+    expect(error.message).toContain('debug build timed out after');
+    expect(error.message).toContain('(limit 60 min)');
+  });
+
+  test('a step cut by Ctrl-C says nothing of red: main prints "interrupted" alone', async () => {
+    const stop = new AbortController();
+    const fake = fakeRunner(() => {
+      stop.abort();
+      return { code: 130, stdout: 'FAILED: a.o\n' };
+    });
+    const said: string[] = [];
+    const s = new Steps({
+      script: 'bin/t',
+      root,
+      run: fake.run,
+      env: { LOL_LOGS: join(root, 'cut') },
+      write: (t) => said.push(t),
+      signal: stop.signal,
+    });
+    const error = (await s.step('build', ['ninja']).catch((e: unknown) => e)) as ScriptExit;
+    expect(error.message).toBe('');
+    expect(said.join('')).not.toContain('a.o');
   });
 
   test('heavy steps are queued through heavy on a shared box, not in CI', async () => {

@@ -15,22 +15,26 @@
 
 #include <boost/asio/awaitable.hpp>
 
+#include <chrono>
 #include <expected>
+#include <map>
 #include <mutex>
+#include <optional>
 #include <string>
 
 namespace lol::provider {
 
 struct ProviderDeps {
     Transport& transport;
-    KvCache* cache = nullptr;     // learned quirks per host; nullptr = this process only
+    KvCache* cache = nullptr;     // learned quirks per host and model; nullptr = this process
+                                  // only
     FuelGauge* gauge = nullptr;   // fed from every response's rate-limit headers
     const Clock* clock = nullptr; // for fuel readings; required when gauge is set
 };
 
 class Provider {
 public:
-    // Loads the quirks learned for this host earlier, when a cache is given.
+    // What earlier 400s taught is read from the cache per model, on its first request.
     Provider(Endpoint endpoint, ProviderDeps deps);
 
     [[nodiscard]] const std::string& name() const { return name_; }
@@ -39,8 +43,11 @@ public:
 
     [[nodiscard]] Dialect dialect() const { return dialect_; }
 
-    // A copy: quirks may be learned concurrently.
+    // A copy, with the host's quirks (a model's learned ones: quirks_for).
     [[nodiscard]] Endpoint endpoint() const;
+
+    // The quirks `model` is sent with: the host's, with what 400s taught for it.
+    [[nodiscard]] Quirks quirks_for(std::string_view model);
 
     // From the next request on.
     void set_key(std::string key);
@@ -51,18 +58,38 @@ public:
     stream(const Request& request, EventSink& sink);
 
 private:
-    // Learns from a 400 to the encoding made with `tried`; true when a re-send may succeed.
-    [[nodiscard]] bool learn(std::string_view body, const Quirks& tried);
+    // What 400s taught about one model on this host (quirks:v2:<host>:<model>, kLearnedLife).
+    struct Learned {
+        Quirks quirks{};
+        std::optional<ThinkingForm> thinking{};
+    };
+
+    static constexpr std::chrono::hours kLearnedLife{24 * 7};
+
+    [[nodiscard]] SystemTime now() const;
+    // The endpoint as `model` is sent to: the host's, with what 400s taught for that model.
+    [[nodiscard]] Endpoint endpoint_for(std::string_view model);
+    // Loaded from the cache on first use. Requires mutex_.
+    [[nodiscard]] Learned& learned_for(std::string_view model);
+    // Requires mutex_.
+    void remember(std::string_view model, const Learned& learned);
+    // Learns from a 400 to `sent` (the body encoded with `tried`): a quirk, or in the Anthropic
+    // format the other thinking form. True when a re-send may succeed.
+    [[nodiscard]] bool learn(std::string_view body,
+                             std::string_view sent,
+                             const Endpoint& tried,
+                             const Request& request);
 
     std::string name_{};
     std::string profile_{};
     Dialect dialect_{};
     ProviderDeps deps_;
     mutable std::mutex mutex_;
-    Endpoint endpoint_; // guarded by mutex_ (quirks change on learning)
+    Endpoint endpoint_;                                     // guarded by mutex_
+    std::map<std::string, Learned, std::less<>> learned_{}; // per model, guarded by mutex_
 };
 
-// KvCache key for the quirks learned on a host.
-[[nodiscard]] std::string quirks_cache_key(std::string_view host);
+// KvCache key for what 400s taught about a model on a host.
+[[nodiscard]] std::string quirks_cache_key(std::string_view host, std::string_view model);
 
 } // namespace lol::provider

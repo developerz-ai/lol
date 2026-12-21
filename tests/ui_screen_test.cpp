@@ -193,6 +193,25 @@ TEST_CASE("ui screen: the preview shows the open block and gives way to committe
     CHECK(sink.vt().screen() == V{"Some bold text", "4", "5", "6", "7", "8", "9", rule(20)});
 }
 
+TEST_CASE("ui screen: a preview that changes in place repaints its rows, not the live area",
+          "[ui]") {
+    test::VtSink sink{8, 20};
+    Screen screen{sink, opts(8, 20)};
+    REQUIRE(screen.open(1));
+    screen.set_preview(V{"line one", "line tw"});
+    REQUIRE(screen.paint_now());
+    const auto before = sink.bytes().size();
+    screen.set_preview(V{"line one", "line two"});
+    REQUIRE(screen.paint_now());
+    const auto painted = sink.bytes().substr(before);
+    CHECK_FALSE(painted.contains("\x1b[J"));
+    CHECK_FALSE(painted.contains("line one")); // unchanged: not written again
+    CHECK(sink.vt().screen()[1] == "line two");
+    screen.set_preview(V{"line one", "line two", "three"}); // one more row: laid out again
+    REQUIRE(screen.paint_now());
+    CHECK(sink.vt().screen()[2] == "three");
+}
+
 TEST_CASE("ui screen: frames repaint at most 10 times a second", "[ui]") {
     test::VtSink sink{10, 40};
     Screen screen{sink, opts(10, 40)};
@@ -276,6 +295,12 @@ TEST_CASE("ui screen: resize re-lays out at the new width", "[ui]") {
     REQUIRE(screen.paint_now());
     CHECK(sink.vt().screen()[1] == "a status line that…");
     REQUIRE(screen.resize({6, 10}));
+    CHECK(screen.size().cols == 10);
+    CHECK(sink.vt().screen()[1].starts_with("a status…"));
+
+    // Ctrl-L lays it out again at the size it has then, read under the same lock: a resize that
+    // lands between a read and a write of the size cannot be undone by it.
+    REQUIRE(screen.relayout());
     CHECK(screen.size().cols == 10);
     CHECK(sink.vt().screen()[1].starts_with("a status…"));
 }

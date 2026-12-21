@@ -1,0 +1,1 @@
+while true; do curl -s localhost:3000 && break; sleep 1; done

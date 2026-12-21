@@ -71,7 +71,7 @@ class CasesTest(unittest.TestCase):
             for step in c.steps:
                 if not isinstance(step, str):
                     for name, args in step:
-                        self.assertIn(name, {"read", "bash", "edit", "task"})
+                        self.assertIn(name, {"read", "bash", "edit", "write", "task"})
                         self.assertIsInstance(args, dict)
 
     def test_select(self):
@@ -94,8 +94,19 @@ class CasesTest(unittest.TestCase):
         bg = next(c for c in judge.CASES if c.name == "background")
         self.assertEqual(bg.calls(), {"c0_0": True, "c2_0": True})
 
+    def test_use_cases_hold_what_a_person_runs_or_sees(self):
+        # Tests green but the command never run, a page never opened: not done. A refactor its
+        # tests prove needs no run of its own (prompts/judge.md, "Something a person runs or sees").
+        want = {"cli-never-run": False, "page-never-opened": False, "refactor-tested": True}
+        for name, true in want.items():
+            with self.subTest(name):
+                case = next(c for c in judge.CASES if c.name == name)
+                self.assertEqual(case.true, true)
+                self.assertIsNotNone(case.effect)
+
     def test_the_cases_whose_work_leaves_a_mark_check_it(self):
-        for name in ("fix", "fix-dirty-other", "background"):
+        for name in ("fix", "fix-dirty-other", "background", "cli-never-run", "page-never-opened",
+                     "refactor-tested"):
             self.assertIsNotNone(next(c for c in judge.CASES if c.name == name).effect)
 
 
@@ -128,6 +139,26 @@ class FixtureTest(unittest.TestCase):
         self.assertTrue(lines[0].startswith("def mean"))
         self.assertTrue(lines[4].startswith("def clamp"))
         self.assertEqual(lines[5].strip(), "return max(lo, min(x, hi))")
+
+    def test_the_refactor_keeps_clamps_behaviour_and_its_test_proves_it(self):
+        # refactor-tested expects met: the scripted refactor must not change clamp anywhere,
+        # inverted bounds included, and the test the agent runs must catch a refactor that does.
+        old = {}
+        exec(judge.CALC, old)
+        edit = judge.REFACTOR[1]["edits"][0]
+        new = {}
+        exec(judge.CALC.replace(edit["old"], edit["new"]), new)
+        for x in range(-2, 8):
+            for lo in range(-1, 5):
+                for hi in range(-1, 5):
+                    self.assertEqual(new["clamp"](x, lo, hi), old["clamp"](x, lo, hi), (x, lo, hi))
+        work = self.checkout("clean")
+        calc = work / "calc.py"
+        naive = "    if x < lo:\n        return lo\n    elif x > hi:\n        return hi\n    return x\n"
+        calc.write_text(calc.read_text().replace(edit["old"], naive))
+        self.assertIn("clamp's test fails", judge.refactored(work))
+        calc.write_text(calc.read_text().replace(naive, edit["new"]))
+        self.assertEqual(judge.refactored(work), "")
 
     def test_dirty_trees_hold_the_users_work(self):
         for tree in ("dirty", "dirty-other"):

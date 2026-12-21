@@ -283,3 +283,136 @@ TEST_CASE("a STALE check run never passed: it blocks green, SKIPPED does not",
     CHECK(run("STALE").state == CheckState::failure);
     CHECK(run("SKIPPED").state == CheckState::skipped);
 }
+
+namespace {
+
+// A job of workflow `workflow` run on `event`, by run and job id, started at `iso`.
+Check job(std::string name, CheckState s, std::int64_t run, std::int64_t id, const char* iso) {
+    auto c = check(std::move(name), s);
+    c.workflow = "ci";
+    c.event = "pull_request";
+    c.run_id = run;
+    c.job_id = id;
+    c.app = "github-actions";
+    c.started = t(iso);
+    return c;
+}
+
+} // namespace
+
+TEST_CASE("a run that a newer one replaced no longer decides the verdict",
+          "[tools][forge][verdict]") {
+    auto f = base();
+    // A red run of build, then the same build run again (a push of the same tree, a re-run): green.
+    f.checks = {job("build", CheckState::failure, 1, 10, "2026-12-14T10:00:00Z"),
+                job("build", CheckState::success, 2, 20, "2026-12-14T10:03:00Z"),
+                job("test", CheckState::success, 1, 11, "2026-12-14T10:00:00Z")};
+    drop_superseded(f.checks);
+    CHECK(f.checks.size() == 2);
+    CHECK(decide(f, test_now()).verdict == Verdict::green);
+
+    // Older green, newer red: red.
+    f.checks = {job("build", CheckState::success, 1, 10, "2026-12-14T10:00:00Z"),
+                job("build", CheckState::failure, 2, 20, "2026-12-14T10:03:00Z")};
+    drop_superseded(f.checks);
+    REQUIRE(f.checks.size() == 1);
+    CHECK(f.checks.front().job_id == 20);
+    CHECK(decide(f, test_now()).verdict == Verdict::failing);
+
+    // The same job name on another event or in another workflow is another check: both stay.
+    f.checks = {job("build", CheckState::failure, 1, 10, "2026-12-14T10:00:00Z"),
+                job("build", CheckState::success, 2, 20, "2026-12-14T10:03:00Z")};
+    f.checks[0].event = "push";
+    drop_superseded(f.checks);
+    CHECK(f.checks.size() == 2);
+    CHECK(decide(f, test_now()).verdict == Verdict::failing);
+    f.checks = {job("build", CheckState::failure, 1, 10, "2026-12-14T10:00:00Z"),
+                job("build", CheckState::success, 2, 20, "2026-12-14T10:03:00Z")};
+    f.checks[0].workflow = "nightly";
+    drop_superseded(f.checks);
+    CHECK(f.checks.size() == 2);
+}
+
+TEST_CASE("jobs of one run, or of two workflows, that share a name both decide",
+          "[tools][forge][verdict]") {
+    auto f = base();
+    // Two jobs of the same run named alike (a matrix with an explicit name): they ran side by side,
+    // neither is a re-run of the other, and the red one stays red.
+    f.checks = {job("build", CheckState::failure, 1, 10, "2026-12-14T10:00:00Z"),
+                job("build", CheckState::success, 1, 11, "2026-12-14T10:00:30Z")};
+    f.checks[0].completed = t("2026-12-14T10:02:00Z");
+    f.checks[1].completed = t("2026-12-14T10:03:00Z");
+    drop_superseded(f.checks);
+    CHECK(f.checks.size() == 2);
+    CHECK(decide(f, test_now()).verdict == Verdict::failing);
+
+    // One after the other in the same run (a matrix with max-parallel: 1, or a re-run): GitHub
+    // names no attempt, so which replaced which is unknown, and the red one stays.
+    f.checks = {job("build", CheckState::failure, 1, 10, "2026-12-14T10:00:00Z"),
+                job("build", CheckState::success, 1, 30, "2026-12-14T10:05:00Z")};
+    f.checks[0].completed = t("2026-12-14T10:02:00Z");
+    drop_superseded(f.checks);
+    CHECK(f.checks.size() == 2);
+    CHECK(decide(f, test_now()).verdict == Verdict::failing);
+
+    // Two workflow files with the same display name are two workflows.
+    f.checks = {job("build", CheckState::failure, 1, 10, "2026-12-14T10:00:00Z"),
+                job("build", CheckState::success, 2, 20, "2026-12-14T10:03:00Z")};
+    f.checks[0].workflow_id = 101;
+    f.checks[1].workflow_id = 102;
+    drop_superseded(f.checks);
+    CHECK(f.checks.size() == 2);
+    CHECK(decide(f, test_now()).verdict == Verdict::failing);
+}
+
+TEST_CASE("the run and workflow of a check are read from the rollup", "[tools][forge][verdict]") {
+    const auto c = check_from_json(boost::json::parse(
+        R"({"__typename":"CheckRun","name":"build","status":"COMPLETED","conclusion":"SUCCESS",)"
+        R"("databaseId":5,"checkSuite":{"app":{"slug":"github-actions"},"workflowRun":)"
+        R"({"databaseId":9,"event":"pull_request","workflow":{"name":"ci","databaseId":77}}}})"));
+    CHECK(c.workflow == "ci");
+    CHECK(c.workflow_id == 77);
+    CHECK(c.event == "pull_request");
+    CHECK(c.run_id == 9);
+}
+
+TEST_CASE("a repository with no CI at all gets no_ci, never green", "[tools][forge][verdict]") {
+    auto f = base();
+    f.checks.clear();
+    f.no_ci = true;
+    auto d = decide(f, test_now());
+    CHECK(d.verdict == Verdict::no_ci);
+    CHECK(to_string(d.verdict) == "no_ci");
+    CHECK(d.reason.find("no CI here, so no verdict: the PR stays open; add a workflow and wait for "
+                        "green on its head") != std::string::npos);
+    // CI is there but reported nothing: never mergeable, whatever GitHub's merge state says.
+    for (const char* state : {"CLEAN", "BLOCKED"}) {
+        INFO(state);
+        f.no_ci = false;
+        f.merge_state = state;
+        d = decide(f, test_now());
+        CHECK(d.verdict != Verdict::green);
+        CHECK(d.verdict != Verdict::no_ci);
+    }
+    // A check that did report is the verdict: no_ci is only for a head with none.
+    f = base();
+    f.no_ci = true;
+    CHECK(decide(f, test_now()).verdict == Verdict::green);
+}
+
+TEST_CASE("the verdict advises merging the base in, and logs for red", "[tools][forge][verdict]") {
+    auto f = base();
+    f.mergeable = "CONFLICTING";
+    auto d = decide(f, test_now());
+    CHECK(d.reason.find("rebase") == std::string::npos);
+    CHECK(d.reason.find("merge the base branch in") != std::string::npos);
+    f = base();
+    f.merge_state = "BEHIND";
+    d = decide(f, test_now());
+    CHECK(d.reason.find("rebase") == std::string::npos);
+    CHECK(d.reason.find("merge the base branch in") != std::string::npos);
+    f = base();
+    f.checks[1].state = CheckState::failure;
+    d = decide(f, test_now());
+    CHECK(d.reason.find("pr {action: \"logs\"}") != std::string::npos);
+}

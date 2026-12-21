@@ -68,10 +68,6 @@ public:
     [[nodiscard]] std::expected<std::string, std::string>
     send(std::string_view from, std::string_view to, std::string_view text);
 
-    // A line typed while lol works: `@name text` mails that agent, anything else mails main.
-    // Esc is not mail; the REPL cancels the turn instead.
-    [[nodiscard]] std::expected<std::string, std::string> route_user(std::string_view line);
-
     [[nodiscard]] std::vector<std::string> names() const;
 
 private:

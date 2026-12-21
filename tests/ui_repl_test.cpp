@@ -206,6 +206,17 @@ TEST_CASE("ui repl: typing while busy queues; Esc interrupts; keys reach the app
     REQUIRE(seen("[queued 3: command feature add tests]"));
     REQUIRE(child.wait_raw());
 
+    // F1 opens no help of the editor's own, Ctrl-L wipes nothing: neither draws rows the screen
+    // does not know of. Then a line still goes through.
+    const auto keys = child.output().size();
+    child.type("\x1bOP");
+    child.type("\x0c");
+    child.type("after keys\r");
+    REQUIRE(seen("[queued 4: prompt after keys]", std::chrono::seconds{10}, keys));
+    REQUIRE(child.wait_raw());
+    CHECK_FALSE(child.output().substr(keys).contains("Navigation:"));
+    CHECK_FALSE(child.output().substr(keys).contains("\x1b[23A"));
+
     const auto mark = child.output().size();
     child.type("\r"); // Enter on an empty prompt does nothing
     child.type("abc");
@@ -217,7 +228,7 @@ TEST_CASE("ui repl: typing while busy queues; Esc interrupts; keys reach the app
     CHECK(child.wait_exit() == 0);
 
     const auto after = child.output().substr(mark);
-    CHECK(after.find("[queued 4") == std::string::npos);
+    CHECK(after.find("[queued 5") == std::string::npos);
     std::size_t interrupts = 0;
     for (auto at = after.find("[interrupt]"); at != std::string::npos;
          at = after.find("[interrupt]", at + 1)) {

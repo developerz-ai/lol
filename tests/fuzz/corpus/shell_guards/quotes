@@ -1,0 +1,4 @@
+echo 'a "b"' $(cat <<'EOF'
+x
+EOF
+) && ls | tail -n 3 &

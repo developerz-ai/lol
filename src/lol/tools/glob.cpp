@@ -74,6 +74,9 @@ asio::awaitable<ToolResult> run_glob(const Args& args, Ctx& ctx) {
         co_return fail("pattern is empty");
     }
     const auto base = args.contains("path") ? ctx.resolve(args.at("path").as_string()) : ctx.cwd;
+    if (search::in_lol_state(base)) {
+        co_return fail(search::lol_state_refused(search::display_path(base, ctx.cwd)));
+    }
     std::error_code ec;
     if (!std::filesystem::is_directory(base, ec)) {
         const auto near = std::filesystem::exists(base, ec) ? std::nullopt : nearest_path(base);
@@ -118,6 +121,9 @@ asio::awaitable<ToolResult> run_glob(const Args& args, Ctx& ctx) {
         jobs.push_back(std::move(job));
     }
     for (const auto& [root, patterns] : plan.outside) {
+        if (search::in_lol_state(root)) {
+            co_return fail(search::lol_state_refused(search::display_path(root, ctx.cwd)));
+        }
         if (!std::filesystem::is_directory(root, ec)) {
             continue;
         }
@@ -167,8 +173,13 @@ asio::awaitable<ToolResult> run_glob(const Args& args, Ctx& ctx) {
         return a.mtime_ns != b.mtime_ns ? a.mtime_ns > b.mtime_ns : a.path < b.path;
     });
     std::string out;
+    std::string first_quoted;
     for (std::size_t i = 0; i < found.size() && i < kMaxResults; ++i) {
-        out += search::display_path(found[i].path, ctx.cwd);
+        auto shown = search::quoted_name(search::display_path(found[i].path, ctx.cwd));
+        if (first_quoted.empty() && shown.starts_with('"')) {
+            first_quoted = shown;
+        }
+        out += shown;
         out += '\n';
     }
     if (found.empty()) {
@@ -181,6 +192,9 @@ asio::awaitable<ToolResult> run_glob(const Args& args, Ctx& ctx) {
                            "search inside one: glob {{pattern: \"{}\", path: \"<dir>\"}}\n",
                            found.size() - kMaxResults,
                            pattern);
+    }
+    if (!first_quoted.empty()) {
+        out += search::quoted_note(first_quoted) + "\n";
     }
     if (unreadable > 0) {
         out += std::format("[{} directories could not be read]\n", unreadable);

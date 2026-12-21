@@ -60,6 +60,7 @@ struct Ctx {
     std::filesystem::path cwd{};         // the session cwd; bash moves it when a command cd's
     std::filesystem::path repo_root{};   // git root, empty outside a repo
     std::filesystem::path scratch_dir{}; // tmp/lol (config::project decides where)
+    std::filesystem::path scratchpad{};  // the session's, deleted when lol exits (07 § Where)
     std::string session_id{};
     std::string call_id{};
     Services& services;         // process-wide: tasks, path locks, heavy, web, forge, skills
@@ -107,6 +108,12 @@ private:
 struct Repaired {
     const Tool* tool = nullptr;
     Args args{};
+    std::string note{}; // arguments dropped on purpose (`timeout`), said in the result
+};
+
+struct RepairedArgs {
+    Args args{};
+    std::string note{};
 };
 
 // Parses a JSON Schema literal written in a tool's source; a typo is a programming error caught by
@@ -115,6 +122,11 @@ struct Repaired {
 
 [[nodiscard]] std::expected<Repaired, std::string>
 repair(const Registry& registry, std::string_view name, const boost::json::value& raw_args);
+// The arguments half of repair(), for a tool outside the registry (the agent's own `task`).
+[[nodiscard]] std::expected<RepairedArgs, std::string>
+repair_args(const Tool& tool, const boost::json::value& raw_args);
+// The tool a called name means (alias, case, separators), or null when none or several.
+[[nodiscard]] const Tool* resolve_tool(const Registry& registry, std::string_view name);
 
 // Validates already-repaired args against a schema; the error names the field and the schema.
 [[nodiscard]] std::expected<void, std::string> validate(const boost::json::object& schema,

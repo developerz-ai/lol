@@ -3,7 +3,7 @@
 // "nothing there".
 
 import type { Runner, RunOptions, RunResult } from './exec';
-import { EXIT, ScriptExit } from './exit';
+import { EXIT, refuse, ScriptExit } from './exit';
 
 export interface PrView {
   readonly number: number;
@@ -217,6 +217,14 @@ const SECONDARY_LIMIT = /secondary rate limit|abuse|HTTP 403|was submitted too q
  * `{owner}/{repo}` of an api path filled in, `--repo` added to pr and run commands. Unchanged
  * when repo is undefined.
  */
+/** Refuse (75) without the gh CLI: every GitHub read and write of the scripts goes through it. */
+export function needGh(script: string, which: (name: string) => string | null = Bun.which): void {
+  if (which('gh') === null)
+    throw refuse(
+      `${script}: gh not found: install the GitHub CLI (https://cli.github.com), then gh auth login`,
+    );
+}
+
 export function withRepo(args: readonly string[], repo: string | undefined): string[] {
   if (repo === undefined) return [...args];
   const out = args.map((a) => a.replaceAll('{owner}/{repo}', repo));
@@ -359,25 +367,26 @@ export class Gh {
   }
 
   /** The body of the newest review by exactly `login` whose body passes `keep`, or undefined. */
-  async latestReviewBody(
+  /** The newest review of `login` that passes `keep`: its body and GitHub's state for it. */
+  async latestReview(
     pr: number,
     login: string,
     keep: (body: string) => boolean,
-  ): Promise<string | undefined> {
+  ): Promise<{ body: string; state: string } | undefined> {
     // Every page (oldest first): the newest review can be past the first hundred.
     const out = await this.call([
       'api',
       '--paginate',
       `repos/{owner}/{repo}/pulls/${pr}/reviews?per_page=100`,
       '--jq',
-      '.[] | {login: (.user.login // ""), body} | @json',
+      '.[] | {login: (.user.login // ""), body, state: (.state // "")} | @json',
     ]);
-    let newest: string | undefined;
+    let newest: { body: string; state: string } | undefined;
     for (const text of out.split('\n')) {
       if (text.trim() === '') continue;
-      const r = JSON.parse(text) as { login: string; body: string };
+      const r = JSON.parse(text) as { login: string; body: string; state?: string };
       // The exact account: a look-alike login must never pass for the reviewer.
-      if (r.login === login && keep(r.body)) newest = r.body;
+      if (r.login === login && keep(r.body)) newest = { body: r.body, state: r.state ?? '' };
     }
     return newest;
   }

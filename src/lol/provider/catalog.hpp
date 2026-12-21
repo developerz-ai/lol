@@ -46,10 +46,15 @@ struct ModelInfo {
     std::optional<bool> tools{};
     std::optional<bool> reasoning{};
     std::optional<bool> images{}; // takes image input
-    std::int64_t created = 0;     // unix seconds, 0 = unknown
+    // Anthropic's list: `capabilities.thinking.types.adaptive.supported`. Unset: not said.
+    std::optional<ThinkingForm> thinking_form{};
+    std::int64_t created = 0; // unix seconds, 0 = unknown
     // Why lol never picks it by itself, from what its publisher says: "deprecated", "expires",
     // "not final", "uses your data". Empty = nothing said. A name the user gives still reaches it.
     std::string unfit{};
+    // How a gateway bills the key for it: "subscription", "metered", "free"; empty = not said. A
+    // subscription's price is what the same tokens would cost metered, not what is paid.
+    std::string billing{};
 
     bool operator==(const ModelInfo&) const = default;
 };
@@ -84,9 +89,18 @@ parse_model_list(std::string_view body);
 // an unknown seller (a local server, a router lol has no table for) never gets someone else's.
 void enrich(std::vector<ModelInfo>& models, const ModelsDev& dev, std::string_view seller);
 
+// multi-ai-router's `GET /v1/catalog` ({"data": [{id, context_length, max_output_tokens,
+// pricing: {input_per_mtok, output_per_mtok, cache_read_per_mtok, cache_write_per_mtok}}]}) onto
+// the listed models: its window, output and prices win (null = unknown, kept).
+void apply_gateway_catalog(std::string_view body, std::vector<ModelInfo>& models);
+
 // The real context limit a context-overflow error states, e.g. "maximum context length is
 // 131072 tokens" or "prompt is too long: 210000 tokens > 200000 maximum".
 [[nodiscard]] std::optional<std::int64_t> context_limit_from_error(std::string_view body);
+
+// The request did not fit the model's window: a 400 or 413 (or the same in-stream) that states the
+// limit, or says so without a number (then the known window stands). Compaction is the cure.
+[[nodiscard]] bool is_context_overflow(const Error& error);
 
 [[nodiscard]] boost::json::value to_json(const ModelInfo& model);
 [[nodiscard]] std::optional<ModelInfo> model_from_json(const boost::json::value& json);
@@ -195,8 +209,11 @@ private:
     [[nodiscard]] SystemTime relisted_at(const Endpoint& endpoint) const;
     [[nodiscard]] Missed take_missed(std::string_view provider);
     void apply_learned(const Endpoint& endpoint, std::vector<ModelInfo>& models) const;
+    // The provider's list, and for a gateway (a list that says `billing_class`) its own catalog.
     [[nodiscard]] boost::asio::awaitable<std::expected<std::vector<ModelInfo>, Error>>
     fetch_list(const Endpoint& endpoint);
+    [[nodiscard]] boost::asio::awaitable<std::expected<std::vector<ModelInfo>, Error>>
+    fetch_pages(const Endpoint& endpoint);
     void remember(std::string_view provider, Stamped<std::vector<ModelInfo>> list);
 
     Transport& transport_;

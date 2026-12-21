@@ -1,0 +1,10 @@
+data: {"id":"gen-1","created":1765713600,"model":"glm-test","choices":[{"index":0,"delta":{"role":"assistant","content":"Hello"},"finish_reason":null}]}
+
+data: {"id":"gen-1","created":1765713600,"model":"glm-test","choices":[{"index":0,"delta":{"role":"assistant","content":" from"},"finish_reason":null}]}
+
+data: {"id":"gen-1","created":1765713600,"model":"glm-test","choices":[{"index":0,"delta":{"role":"assistant","content":" lol."},"finish_reason":null}]}
+
+data: {"id":"gen-1","created":1765713600,"model":"glm-test","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":"stop"}],"usage":{"prompt_tokens":112,"completion_tokens":5,"total_tokens":117,"prompt_tokens_details":{"cached_tokens":100}}}
+
+data: [DONE]
+

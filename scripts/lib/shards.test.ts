@@ -1,8 +1,9 @@
 import { describe, expect, test } from 'bun:test';
 import { join } from 'node:path';
 import { testPresetEnv } from './cmake';
+import type { Runner } from './exec';
 import { fakeRunner } from './fake-runner';
-import { casesRun, runShards, shardArgv, shardCount, splitCtest } from './shards';
+import { casesRun, runShards, shardArgv, shardCount, shortfall, splitCtest } from './shards';
 
 describe('shardCount', () => {
   test('a bad count is NaN, so the gate refuses it instead of running unsharded', () => {
@@ -82,4 +83,44 @@ describe('runShards', () => {
     expect(v.failed).toEqual([]);
     expect(v.cases).toBe(6);
   });
+});
+
+test('shards that ran fewer cases than ctest lists are red: a case was lost, not passed', async () => {
+  // A binary that runs 3 of the 4 listed cases (one shard died before its summary counted).
+  const { run } = fakeRunner((argv) =>
+    argv.at(-1) === '0'
+      ? { stdout: 'All tests passed (5 assertions in 3 test cases)\n' }
+      : { stdout: 'All tests passed (0 assertions in 0 test cases)\n' },
+  );
+  const v = await runShards(run, '/b/lol_tests', 2);
+  expect(shortfall(v.cases, 4)).toBe('the shards ran 3 test cases, ctest lists 4: 1 never ran');
+  expect(shortfall(4, 4)).toBeUndefined();
+  expect(shortfall(5, 4)).toBeUndefined();
+});
+
+test('more shards than slots: at most `slots` run at once, every shard runs once', async () => {
+  let live = 0;
+  let peak = 0;
+  const seen: string[] = [];
+  const run: Runner = async (argv) => {
+    live += 1;
+    peak = Math.max(peak, live);
+    seen.push(argv.at(-1) ?? '');
+    await Bun.sleep(1);
+    live -= 1;
+    return {
+      code: 0,
+      stdout: 'All tests passed (1 assertion in 1 test case)\n',
+      stderr: '',
+      timedOut: false,
+      ms: 0,
+    };
+  };
+  const v = await runShards(run, '/b/lol_tests', 12, 5000, 4);
+  expect(peak).toBe(4);
+  expect(seen.sort((a, b) => Number(a) - Number(b))).toEqual(
+    Array.from({ length: 12 }, (_, k) => String(k)),
+  );
+  expect(v.cases).toBe(12);
+  expect(v.report.indexOf('shard 1/12')).toBeLessThan(v.report.indexOf('shard 12/12'));
 });

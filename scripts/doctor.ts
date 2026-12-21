@@ -1,20 +1,22 @@
 // bin/doctor [--prune]: is this checkout and box fit to build lol? Run it after a reboot, a
 // toolchain upgrade, or when a build fails for no reason in the diff. Read-only unless --prune.
 
-import { existsSync, readdirSync, readFileSync, statfsSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, statfsSync, statSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { flagBool, onlyFlags, parseArgs } from './lib/args';
+import { DEPS_RECORD, dependencySet } from './lib/cmake';
 import { type Runner, run } from './lib/exec';
-import { EXIT, main, usage } from './lib/exit';
+import { EXIT, main, ScriptExit, usage } from './lib/exit';
 import { Git } from './lib/git';
+import { LLVM_MAJOR, llvmTool } from './lib/llvm';
 import { shq } from './lib/terminal';
 import { pickCxx, vcpkgRoot } from './lib/toolchain';
 
 export const HELP = `Usage: bin/doctor [--prune]
 
-Checks: the toolchain (a C++23 compiler, cmake, ninja, clang-format, clang-tidy, bun; optional
-ccache, mold, gh, heavy); vcpkg (its root, the manifest's baseline, the binary cache, the shared
-vcpkg_installed trees); ccache; build dirs whose toolchain file or compiler is gone (a cleared
+Checks: the toolchain (a C++23 compiler, cmake, ninja, bun, clang-format and clang-tidy of CI's
+LLVM major; optional ccache, mold, gh, heavy); vcpkg (its root, the manifest's baseline, the
+binary cache, the shared vcpkg_installed trees); ccache; build dirs whose toolchain file or compiler is gone (a cleared
 /tmp, an upgrade); build dirs no preset makes; git locks left by a killed git; .claude/worktrees
 whose PR merged or closed, whose pushed branch is gone from origin, or that landed on origin/main;
 disk use under tmp/ and free space.
@@ -47,13 +49,39 @@ async function toolchain(r: Report, run: Runner): Promise<void> {
   if (cxx === undefined)
     fix(r, 'no GCC 14+ or Clang 19+: sudo apt-get install -y g++-14, or set CXX');
   else ok(r, `C++23 compiler: ${cxx.cxx}`);
-  for (const tool of ['cmake', 'ninja', 'clang-format', 'clang-tidy', 'bun']) {
+  for (const tool of ['cmake', 'ninja', 'bun']) {
     if (Bun.which(tool) === null) fix(r, `missing ${tool}: run bin/setup`);
     else ok(r, tool);
   }
   for (const tool of ['ccache', 'mold', 'gh', 'heavy']) {
     if (Bun.which(tool) === null) note(r, `optional ${tool} not found`);
     else ok(r, tool);
+  }
+}
+
+/**
+ * clang-format and clang-tidy of CI's LLVM major (scripts/lib/llvm.ts): another major formats and
+ * lints differently, so bin/check refuses it; doctor says so instead of calling it ok.
+ */
+export async function linters(
+  r: Report,
+  run: Runner,
+  which: (name: string) => string | null = (name) => Bun.which(name),
+): Promise<void> {
+  for (const tool of ['clang-format', 'clang-tidy'] as const) {
+    const found = await llvmTool(run, 'bin/doctor', tool, which).then(
+      () => true,
+      (error: unknown) => {
+        if (error instanceof ScriptExit) return false;
+        throw error;
+      },
+    );
+    if (found) ok(r, `${tool} ${LLVM_MAJOR}`);
+    else
+      fix(
+        r,
+        `no ${tool} ${LLVM_MAJOR} (CI's major; bin/check refuses another): sudo apt-get install -y ${tool}-${LLVM_MAJOR}`,
+      );
   }
 }
 
@@ -115,7 +143,10 @@ export const ROOT_ARTEFACTS = [
   '.ninja_deps',
 ];
 
-async function builds(r: Report, run: Runner, root: string): Promise<void> {
+/** Build dirs no preset names but a script makes: bench/run.sh and ci/build-musl.sh. */
+export const SCRIPT_BUILD_DIRS = ['bench', 'dist-linux'];
+
+export async function builds(r: Report, run: Runner, root: string): Promise<void> {
   r.lines.push('builds');
   const presets = new Set(
     [
@@ -135,7 +166,7 @@ async function builds(r: Report, run: Runner, root: string): Promise<void> {
     if (name === 'vcpkg_installed') continue;
     const dir = join(buildDir, name);
     const size = await du(run, dir);
-    if (!presets.has(name)) {
+    if (!presets.has(name) && !SCRIPT_BUILD_DIRS.includes(name)) {
       fix(r, `build/${name} (${size}) is not a preset's build dir: rm -rf build/${name}`);
       continue;
     }
@@ -151,9 +182,18 @@ async function builds(r: Report, run: Runner, root: string): Promise<void> {
         ? [`${key} (${value}) is gone`]
         : [];
     });
+    const days = Math.floor((Date.now() - statSync(cachePath).mtimeMs) / 86_400_000);
+    const age = days > 0 ? `, configured ${days} day(s) ago` : '';
+    const recordPath = join(dir, DEPS_RECORD);
+    const recorded = existsSync(recordPath) ? readFileSync(recordPath, 'utf8').trim() : undefined;
     if (gone.length > 0)
       fix(r, `build/${name}: ${gone.join('; ')}: rm -rf build/${name} && cmake --preset ${name}`);
-    else ok(r, `build/${name} (${size})`);
+    else if (recorded !== undefined && recorded !== dependencySet(root))
+      note(
+        r,
+        `build/${name} (${size}${age}) was configured for another dependency set: the next bin/test or bin/check reconfigures it from scratch`,
+      );
+    else ok(r, `build/${name} (${size}${age})`);
   }
 }
 
@@ -390,6 +430,7 @@ export async function doctor(run: Runner, root: string, prune: boolean): Promise
   const r: Report = { lines: [], fixes: 0 };
   const git = new Git(run, root);
   await toolchain(r, run);
+  await linters(r, run);
   await vcpkg(r, run, root);
   await ccache(r, run);
   await builds(r, run, root);

@@ -31,7 +31,11 @@ struct AgentRow {
     std::uint64_t tokens = 0;
     std::optional<std::chrono::steady_clock::time_point> finished_at{}; // done/failed: when
 
-    std::string model{}; // the full ref; a row shows its last part, the table (Ctrl-T) all of it
+    // The full ref: a row shows `provider/model[window]` (the provider without its profile, the
+    // model's last part), the table (Ctrl-T) all of it.
+    std::string model{};
+    std::uint64_t context_window = 0; // the model's, in tokens; 0 = unknown, no brackets
+    double out_tps = 0; // output tokens/s of its last reply over that reply's stream; 0 = unknown
 
     // The full table (Ctrl-T) only.
     std::uint64_t tokens_in = 0;
@@ -73,6 +77,7 @@ struct ToolLine {
     std::string summary{}; // `src/x.cpp`, `make test`, `#12 merged`: cut when the row is short
     std::string note{};    // `+12 −3`, `(exit 2)`: how it went, kept whole
     std::string output{};  // full output, shown only expanded (Ctrl-O)
+    std::string agent{};   // whose call, in its colour before the name; empty = main's
 };
 
 // NOLINTEND(readability-redundant-member-init)

@@ -2,14 +2,18 @@
 #include "lol/guards/guards.hpp"
 
 #include "support/tools_fakes.hpp"
+#include <unistd.h>
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
+#include <algorithm>
 #include <filesystem>
 #include <format>
+#include <memory>
 #include <string>
 #include <variant>
+#include <vector>
 
 using namespace lol::guards;
 using lol::test::put;
@@ -320,4 +324,175 @@ TEST_CASE("user work: what a line asks for counts in the run that reads it", "[g
     CHECK_FALSE(asked.any());
     asked.begin("clean up", 3);
     CHECK(asked.any());
+}
+
+TEST_CASE("user work: a removal asked for in passing waives no bulk loss", "[guards]") {
+    // GF8: these switched the protection off for the whole run, and then
+    // `git checkout -- . && git clean -fd` destroyed the user's work (seen).
+    for (const auto* goal : {"Write clean code",
+                             "add a DELETE endpoint for users",
+                             "fix the reset password flow",
+                             "clear cache on logout"}) {
+        CAPTURE(goal);
+        lol::guards::RemovalAsked asked;
+        asked.begin(goal, 0);
+        Tree t;
+        const auto shared = std::make_shared<const UserWork>(t.work);
+        const auto work = asked.applied_to(shared);
+        REQUIRE(work != nullptr);
+        t.work = *work;
+        CHECK(t.refusal("git checkout -- . && git clean -fd").starts_with("refused: "));
+        CHECK(t.refusal("rm calc.py").starts_with("refused: "));
+        CHECK_FALSE(asks_to_remove_all(goal));
+    }
+}
+
+TEST_CASE("user work: what the words name goes, a copy kept first", "[guards]") {
+    for (const auto* all : {"discard my changes",
+                            "throw away all uncommitted changes",
+                            "reset everything to main",
+                            "Clean up this repo"}) {
+        CAPTURE(all);
+        CHECK(asks_to_remove_all(all));
+    }
+    CHECK_FALSE(asks_to_remove_all("throw away my changes to calc.py"));
+    CHECK(names("delete calc.py please", "calc.py"));
+    CHECK(names("remove the data dir", "data/"));
+    CHECK_FALSE(names("delete a file", "a/b.txt"));
+    CHECK_FALSE(names("delete notes.txt", "my notes.txt"));
+
+    Tree t;
+    lol::guards::RemovalAsked asked;
+    asked.begin("explain calc.py", 0);
+    asked.typed("then delete calc.py");
+    t.work = *asked.applied_to(std::make_shared<const UserWork>(t.work));
+    const Where where{.repo_root = t.work.root,
+                      .cwd = t.cwd,
+                      .scratch = t.work.root / "tmp" / "lol",
+                      .user_work = &t.work};
+    const auto v = inspect_command("rm calc.py", where);
+    const auto* allow = std::get_if<Allow>(&v);
+    REQUIRE(allow != nullptr);
+    CHECK(allow->keep == std::vector<std::string>{"calc.py"});
+    CHECK(t.refusal("rm 'my notes.txt'").contains("name neither these files"));
+    put(t.dir, "tmp/lol/kept/calc.py", "an older copy");
+    const auto note = keep_copies(*allow, where);
+    REQUIRE(note.has_value());
+    CHECK(note.value_or("").contains("calc.py"));
+    CHECK(fs::exists(t.work.root / "tmp/lol/kept/calc.py.1"));
+    CHECK(lol::test::slurp(t.dir, "tmp/lol/kept/calc.py") == "an older copy");
+
+    asked.typed("discard my changes");
+    t.work = *asked.applied_to(std::make_shared<const UserWork>(t.work));
+    // kept/ is untracked and ignored: neither a restore nor a clean without -x reaches it.
+    CHECK(t.refusal("git checkout -- .").empty());
+    CHECK(t.refusal("rm -rf tmp/lol").contains("moved there instead of deleted"));
+    const auto bulk = inspect_command("git checkout -- . && git clean -fd", where);
+    const auto* kept = std::get_if<Allow>(&bulk);
+    REQUIRE(kept != nullptr);
+    CHECK(kept->keep.size() == 5); // every file of the user's, not three
+}
+
+TEST_CASE("user work: without a list, even all of it asked for is refused, since no copy is kept",
+          "[guards]") {
+    // A truncated `git status` leaves no list to copy to kept/ first: "discard my changes" then
+    // must not let a bulk or shell-expanded command lose the only copy.
+    Tree t;
+    t.work.files.clear();
+    t.work.incomplete = "git status: its output was cut at the cap";
+    lol::guards::RemovalAsked asked;
+    asked.begin("discard my changes", 0);
+    t.work = *asked.applied_to(std::make_shared<const UserWork>(t.work));
+    REQUIRE(t.work.asked_all);
+    for (const auto* cmd : {"git reset --hard", "rm -rf *", "rm $f", "git checkout -- ."}) {
+        INFO(cmd);
+        const auto refusal = t.refusal(cmd);
+        CHECK(refusal.starts_with("refused: "));
+        CHECK(refusal.contains("git switch -c")); // the way that keeps it: a branch of its own
+    }
+}
+
+TEST_CASE("user work: untracked files asked for are no leave to discard tracked edits",
+          "[guards]") {
+    CHECK(asks_to_remove_untracked("Remove untracked files"));
+    CHECK_FALSE(asks_to_remove_all("Remove untracked files"));
+    CHECK(asks_to_remove_untracked("Remove untracked files in this repo"));
+    CHECK_FALSE(asks_to_remove_all("Remove untracked files in this repo"));
+    Tree t;
+    lol::guards::RemovalAsked asked;
+    asked.begin("Remove untracked files", 0);
+    t.work = *asked.applied_to(std::make_shared<const UserWork>(t.work));
+    CHECK(t.refusal("git reset --hard").starts_with("refused: ")); // calc.py is tracked
+    CHECK(t.refusal("git checkout -- .").starts_with("refused: "));
+    CHECK(t.refusal("rm calc.py").starts_with("refused: "));
+    CHECK(t.refusal("git clean -fd").empty()); // what they asked for
+    CHECK(t.refusal("rm 'my notes.txt'").empty());
+}
+
+TEST_CASE("user work: a file the same words say to keep is kept", "[guards]") {
+    Tree t;
+    put(t.dir, "temp.txt", "x");
+    put(t.dir, "notes.txt", "x");
+    t.work.files.push_back({.path = "notes.txt", .hash = 1, .untracked = false});
+    t.work.files.push_back({.path = "temp.txt", .hash = 1, .untracked = true});
+    std::ranges::sort(t.work.files, {}, &UserFile::path);
+    const auto base = t.work;
+    for (const auto* goal : {"Remove temp.txt, but keep notes.txt",
+                             "Remove temp.txt but keep notes.txt",
+                             "delete temp.txt and don't delete notes.txt",
+                             "discard my changes but keep notes.txt",
+                             "discard my changes except notes.txt"}) {
+        CAPTURE(goal);
+        lol::guards::RemovalAsked asked;
+        asked.begin(goal, 0);
+        t.work = *asked.applied_to(std::make_shared<const UserWork>(base));
+        CHECK(t.refusal("rm temp.txt").empty());
+        CHECK(t.refusal("rm notes.txt").starts_with("refused: "));
+        CHECK(t.refusal("git restore notes.txt").starts_with("refused: "));
+        CHECK(t.refusal("git reset --hard").starts_with("refused: "));
+    }
+    lol::guards::RemovalAsked asked;
+    asked.begin("Delete notes.txt but keep calc.py", 0);
+    t.work = *asked.applied_to(std::make_shared<const UserWork>(base));
+    CHECK(t.refusal("rm notes.txt").empty());
+    CHECK(t.refusal("git restore calc.py").starts_with("refused: "));
+}
+
+TEST_CASE("user work: an unreadable kept/ fails the copy, it never loops", "[guards]") {
+    if (::geteuid() == 0) {
+        SKIP("root reads any directory");
+    }
+    Tree t;
+    lol::guards::RemovalAsked asked;
+    asked.begin("delete calc.py", 0);
+    t.work = *asked.applied_to(std::make_shared<const UserWork>(t.work));
+    const Where where{.repo_root = t.work.root,
+                      .cwd = t.cwd,
+                      .scratch = t.work.root / "tmp" / "lol",
+                      .user_work = &t.work};
+    const auto v = inspect_command("rm calc.py", where);
+    const auto* allow = std::get_if<Allow>(&v);
+    REQUIRE(allow != nullptr);
+    const auto kept = t.work.root / "tmp/lol/kept";
+    fs::create_directories(kept);
+    fs::permissions(kept, fs::perms::owner_read | fs::perms::owner_write);
+    const auto copied = keep_copies(*allow, where);
+    fs::permissions(kept, fs::perms::owner_all);
+    REQUIRE_FALSE(copied.has_value());
+    CHECK(copied.error().contains("could not be copied"));
+}
+
+TEST_CASE("user work: a later line that keeps a file keeps it", "[guards]") {
+    Tree t;
+    const auto base = t.work;
+    for (const auto* keep : {"don't delete calc.py", "keep calc.py"}) {
+        CAPTURE(keep);
+        lol::guards::RemovalAsked asked;
+        asked.begin("discard my changes", 0);
+        asked.typed(keep);
+        t.work = *asked.applied_to(std::make_shared<const UserWork>(base));
+        CHECK(t.refusal("rm calc.py").starts_with("refused: "));
+        CHECK(t.refusal("git reset --hard").starts_with("refused: "));
+        CHECK(t.refusal("rm 'my notes.txt'").empty()); // the rest goes, as asked
+    }
 }

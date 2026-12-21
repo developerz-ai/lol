@@ -92,7 +92,8 @@ public:
             return sse({Say{"Status: blocked\nNot done: an unexpected brief"}});
         }
         return sse(coordinator(answered(q.body, "s1") + std::min(answered(q.body, "s2"), 1) +
-                               answered(q.body, "s3")));
+                                   answered(q.body, "s3"),
+                               reported(q.body)));
     }
 
     [[nodiscard]] bool met() const {
@@ -108,7 +109,17 @@ public:
 private:
     static HttpResponse sse(const std::vector<Block>& blocks) { return sized_sse(blocks, kModel); }
 
-    static std::vector<Block> coordinator(int done) {
+    // The workers whose report reached main: two tasks in one reply run in the background, and
+    // each report comes as mail.
+    static int reported(std::string_view body) {
+        int n = 0;
+        for (int w = 1; w <= kPrs; ++w) {
+            n += body.contains(std::format("from worker:w{}: finished:", w)) ? 1 : 0;
+        }
+        return n;
+    }
+
+    static std::vector<Block> coordinator(int done, int reports) {
         if (done == 0) {
             std::string items;
             for (int n = 1; n <= kPrs; ++n) {
@@ -130,6 +141,11 @@ private:
                 both.emplace_back(pr(n));
             }
             return both;
+        }
+        // The two background workers still run: the worktree cap holds the third until they
+        // have reported, and the final report waits for them too.
+        if (reports < kPrs - 1) {
+            return {Say{"two workers still running"}};
         }
         if (done == 2) {
             return {pr(kPrs)};

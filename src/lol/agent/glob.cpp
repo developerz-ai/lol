@@ -369,6 +369,11 @@ bool expand(std::string pattern, std::size_t cap, std::vector<std::string>& out)
 
 } // namespace
 
+bool glob_expands(std::string_view pattern) {
+    std::vector<std::string> spelled;
+    return expand(std::string(pattern), kOverlapAlternatives, spelled);
+}
+
 std::optional<bool> globs_overlap(std::string_view a, std::string_view b) {
     std::vector<std::string> as;
     std::vector<std::string> bs;

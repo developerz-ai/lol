@@ -26,9 +26,13 @@ Result<void> record(Db& db, const UsageRow& row, TimePoint now) {
         return std::unexpected(txn.error());
     }
     auto written = guard([&]() -> Result<void> {
-        // cost_usd: adding an unknown cost keeps the known total; a known one starts it.
-        auto own = db.stmt("UPDATE sessions SET tokens_in = tokens_in + ?1,"
-                           " tokens_out = tokens_out + ?2, tokens_cached = tokens_cached + ?3,"
+        // cost_usd: adding an unknown cost keeps the known total; a known one starts it. A
+        // worker without a row of its own counts in the subagents' share (?7).
+        auto own = db.stmt("UPDATE sessions SET"
+                           " tokens_in = tokens_in + CASE WHEN ?7 THEN 0 ELSE ?1 END,"
+                           " tokens_out = tokens_out + CASE WHEN ?7 THEN 0 ELSE ?2 END,"
+                           " tokens_cached = tokens_cached + CASE WHEN ?7 THEN 0 ELSE ?3 END,"
+                           " tokens_subs = tokens_subs + CASE WHEN ?7 THEN ?1 + ?2 + ?3 ELSE 0 END,"
                            " updated_at = ?4,"
                            " cost_usd = CASE WHEN ?5 IS NULL THEN cost_usd"
                            "            ELSE COALESCE(cost_usd, 0) + ?5 END"
@@ -39,6 +43,7 @@ Result<void> record(Db& db, const UsageRow& row, TimePoint now) {
         own->bind(4, to_ms(now));
         bind_cost(*own, 5, row.cost_usd);
         own->bind(6, row.session_id);
+        own->bind(7, row.subagent ? 1 : 0);
         if (own->exec() == 0) {
             return fail(Code::not_found, std::format("session {} does not exist", row.session_id));
         }

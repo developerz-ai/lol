@@ -1,8 +1,10 @@
 #include "lol/agent/imports.hpp"
 
+#include "lol/agent/commands.hpp"
 #include "lol/agent/files.hpp"
 #include "lol/agent/frontmatter.hpp"
 #include "lol/agent/glob.hpp"
+#include "lol/tools/skill.hpp"
 
 #include <boost/json.hpp>
 #include <toml++/toml.hpp>
@@ -88,7 +90,8 @@ constexpr std::array kUserInstructions = {
 struct CommandSource {
     std::string_view dir;
     CommandDef::Syntax syntax = CommandDef::Syntax::markdown;
-    bool recursive = true; // subdirs → `dir:name`
+    bool recursive = true;    // subdirs → `dir:name`
+    std::string_view strip{}; // a suffix this dir's names drop: Copilot's `x.prompt.md` is `/x`
 };
 
 // Within a level: lol's own first, then `.claude`, then `.opencode`, then the rest.
@@ -99,6 +102,7 @@ constexpr std::array kProjectCommands = {
     CommandSource{".gemini/commands", CommandDef::Syntax::gemini_toml, true},
     CommandSource{".qwen/commands", CommandDef::Syntax::gemini_toml, true},
     CommandSource{".cursor/commands", CommandDef::Syntax::markdown, false},
+    CommandSource{".github/prompts", CommandDef::Syntax::markdown, false, ".prompt"},
 };
 
 constexpr std::array kUserCommands = {
@@ -109,23 +113,33 @@ constexpr std::array kUserCommands = {
     CommandSource{".gemini/commands", CommandDef::Syntax::gemini_toml, true},
     CommandSource{".qwen/commands", CommandDef::Syntax::gemini_toml, true},
     CommandSource{".codex/prompts", CommandDef::Syntax::markdown, false},
+    CommandSource{".cursor/commands", CommandDef::Syntax::markdown, false},
+};
+
+struct RoleSource {
+    std::string_view dir;
+    std::string_view strip{}; // a suffix this dir's names drop: Copilot's `x.agent.md` is `x`
 };
 
 constexpr std::array kRoleDirs = {
-    std::string_view{".claude/agents"},
-    std::string_view{".opencode/agent"},
-    std::string_view{".opencode/agents"},
-    std::string_view{".qwen/agents"},
-    std::string_view{".gemini/agents"},
+    RoleSource{".claude/agents"},
+    RoleSource{".opencode/agent"},
+    RoleSource{".opencode/agents"},
+    RoleSource{".qwen/agents"},
+    RoleSource{".gemini/agents"},
+    RoleSource{".cursor/agents"},
+    RoleSource{".github/agents", ".agent"},
 };
 
 constexpr std::array kUserRoleDirs = {
-    std::string_view{".lol/agents"},
-    std::string_view{".claude/agents"},
-    std::string_view{".config/opencode/agent"},
-    std::string_view{".config/opencode/agents"},
-    std::string_view{".qwen/agents"},
-    std::string_view{".gemini/agents"},
+    RoleSource{".lol/agents"},
+    RoleSource{".claude/agents"},
+    RoleSource{".config/opencode/agent"},
+    RoleSource{".config/opencode/agents"},
+    RoleSource{".qwen/agents"},
+    RoleSource{".gemini/agents"},
+    RoleSource{".cursor/agents"},
+    RoleSource{".copilot/agents", ".agent"},
 };
 
 constexpr std::array kSkillDirs = {
@@ -136,6 +150,8 @@ constexpr std::array kSkillDirs = {
     std::string_view{".gemini/skills"},
     std::string_view{".qwen/skills"},
     std::string_view{".kimi/skills"},
+    std::string_view{".cursor/skills"},
+    std::string_view{".github/skills"},
     std::string_view{".lol/skills"},
 };
 
@@ -144,6 +160,8 @@ constexpr std::array kUserSkillDirs = {
     std::string_view{".agents/skills"},
     std::string_view{".codex/skills"},
     std::string_view{".config/opencode/skills"},
+    std::string_view{".cursor/skills"},
+    std::string_view{".copilot/skills"},
     std::string_view{".lol/skills"},
 };
 
@@ -154,9 +172,16 @@ enum class McpFormat {
     gemini_settings // `.gemini/settings.json` `mcpServers` (httpUrl for http)
 };
 
+// A config file (aider, opencode, MCP) is a few KB; anything this big is not one.
+constexpr std::size_t kMaxConfigFile = std::size_t{1024} * 1024;
+// ~/.claude.json is Claude Code's state too (every project's history): megabytes, its
+// `mcpServers` among them.
+constexpr std::size_t kMaxClaudeState = std::size_t{64} * 1024 * 1024;
+
 struct McpSource {
     std::string_view path;
     McpFormat format;
+    std::size_t limit = kMaxConfigFile;
 };
 
 constexpr std::array kProjectMcp = {
@@ -169,7 +194,7 @@ constexpr std::array kProjectMcp = {
 
 constexpr std::array kGlobalMcp = {
     McpSource{".lol/mcp.json", McpFormat::mcp_servers},
-    McpSource{".claude.json", McpFormat::mcp_servers},
+    McpSource{".claude.json", McpFormat::mcp_servers, kMaxClaudeState},
     McpSource{".codex/config.toml", McpFormat::codex_toml},
     McpSource{".cursor/mcp.json", McpFormat::mcp_servers},
     McpSource{".gemini/settings.json", McpFormat::gemini_settings},
@@ -213,9 +238,6 @@ fs::path canonical_or_self(const fs::path& p) {
     auto c = fs::canonical(p, ec);
     return ec ? p.lexically_normal() : c;
 }
-
-// A config file (aider, opencode, MCP) is a few KB; anything this big is not one.
-constexpr std::size_t kMaxConfigFile = std::size_t{1024} * 1024;
 
 // Why a file was not loaded: it resolves (through a symlink or `..`) outside `root`, the tree it
 // was found for; it is over the limit; or the OS failed. `too_large` lets a caller list a big
@@ -286,7 +308,10 @@ std::vector<fs::path> expand_glob(const fs::path& base, std::string_view pattern
          !ec && it != fs::recursive_directory_iterator();
          it.increment(ec)) {
         std::error_code fec;
-        if (it->is_directory(fec) && skipped_dir(it->path().filename().string())) {
+        // Another branch's checkout (lol -w, a worktree worker): its files are not this one's.
+        if (it->is_directory(fec) && (skipped_dir(it->path().filename().string()) ||
+                                      (it->path().filename() == "worktrees" &&
+                                       it->path().parent_path().filename() == ".claude"))) {
             it.disable_recursion_pending();
             continue;
         }
@@ -510,12 +535,29 @@ void InstructionSet::load_dir(const fs::path& dir, std::vector<Loaded>& out) {
                 }
                 auto fm = parse_frontmatter(*text);
                 auto body = std::string(trim(fm.body));
+                // A glob past the brace alternatives that are expanded would make every file
+                // lookup exponential: dropped, and said.
+                const auto matchable = [&](std::vector<std::string> globs) {
+                    std::erase_if(globs, [&](const std::string& g) {
+                        if (glob_expands(g)) {
+                            return false;
+                        }
+                        listed_.push_back(Listed{
+                            f.string(),
+                            std::format("glob {} has more than {} {{a,b}} alternatives: split it; "
+                                        "ignored",
+                                        g.substr(0, 80),
+                                        kOverlapAlternatives)});
+                        return true;
+                    });
+                    return globs;
+                };
                 if (src.rules == Rules::cursor_mdc) {
                     // alwaysApply → always; globs → lazy; description only (or nothing) → listed.
                     if (fm.get("alwaysApply") == "true") {
                         out.push_back(
                             Loaded{f.string(), "cursor", body, dir, false, roots_.git_root});
-                    } else if (auto globs = fm.list("globs"); !globs.empty()) {
+                    } else if (auto globs = matchable(fm.list("globs")); !globs.empty()) {
                         scoped_.push_back(ScopedRule{f.string(), "cursor", dir, globs, body});
                         scoped_shown_.push_back(false);
                     } else {
@@ -523,7 +565,11 @@ void InstructionSet::load_dir(const fs::path& dir, std::vector<Loaded>& out) {
                             Listed{f.string(), fm.get("description").value_or("cursor rule")});
                     }
                 } else {
-                    auto globs = fm.list("applyTo");
+                    const auto asked = fm.list("applyTo");
+                    auto globs = matchable(asked);
+                    if (globs.empty() && !asked.empty()) {
+                        continue; // every glob of it refused: it applies nowhere
+                    }
                     const bool everywhere = globs.empty() ||
                                             std::ranges::find(globs, "**") != globs.end() ||
                                             std::ranges::find(globs, "**/*") != globs.end();
@@ -711,10 +757,18 @@ const CommandDef* CommandCatalog::find(std::string_view name) const {
 
 namespace {
 
-std::string command_name(const fs::path& base, const fs::path& file) {
+// `name` without `suffix` (none: unchanged).
+std::string without(std::string name, std::string_view suffix) {
+    if (!suffix.empty() && name.ends_with(suffix)) {
+        name.resize(name.size() - suffix.size());
+    }
+    return name;
+}
+
+std::string command_name(const fs::path& base, const fs::path& file, std::string_view strip) {
     auto rel = file.lexically_relative(base);
     rel.replace_extension();
-    auto name = rel.generic_string();
+    auto name = without(rel.generic_string(), strip);
     std::ranges::replace(name, '/', ':');
     return name;
 }
@@ -722,18 +776,18 @@ std::string command_name(const fs::path& base, const fs::path& file) {
 std::expected<CommandDef, std::string> load_command(const fs::path& base,
                                                     const fs::path& file,
                                                     const fs::path& trust,
-                                                    CommandDef::Syntax syntax,
+                                                    const CommandSource& src,
                                                     bool project) {
     auto text = load_inside(file, trust, kMaxInlineFile);
     if (!text) {
         return std::unexpected(std::move(text.error().why));
     }
     CommandDef def;
-    def.name = command_name(base, file);
+    def.name = command_name(base, file, src.strip);
     def.path = file.string();
-    def.syntax = syntax;
+    def.syntax = src.syntax;
     def.project = project;
-    if (syntax == CommandDef::Syntax::markdown) {
+    if (src.syntax == CommandDef::Syntax::markdown) {
         auto fm = parse_frontmatter(*text);
         def.description = fm.get("description").value_or("");
         def.argument_hint = fm.get("argument-hint").value_or("");
@@ -777,7 +831,7 @@ void collect_commands(const fs::path& root,
         auto base = root / src.dir;
         auto suffix = src.syntax == CommandDef::Syntax::gemini_toml ? ".toml" : ".md";
         for (const auto& f : files_in(base, suffix, src.recursive)) {
-            auto def = load_command(base, f, trust, src.syntax, project);
+            auto def = load_command(base, f, trust, src, project);
             if (!def) {
                 cat.problems.push_back(Listed{f.string(), def.error()});
                 continue;
@@ -808,6 +862,25 @@ CommandCatalog discover_commands(const Roots& roots) {
     if (!roots.home.empty()) {
         collect_commands(roots.home, roots.home, kUserCommands, false, cat);
     }
+    // lol's own commands are never overridden: the repo's `feature.md` is `/lfeature`, unless a
+    // file of that name is there: a real name beats a renamed one, which is then shadowed.
+    std::vector<std::string> real;
+    for (const auto& c : cat.commands) {
+        real.push_back(c.name);
+    }
+    std::vector<CommandDef> kept;
+    for (auto& c : cat.commands) {
+        if (std::ranges::contains(kRunCommands, c.name) ||
+            std::ranges::contains(kHousekeeping, c.name)) {
+            if (std::ranges::contains(real, "l" + c.name)) {
+                cat.shadowed.push_back(std::move(c));
+                continue;
+            }
+            c.name.insert(0, "l");
+        }
+        kept.push_back(std::move(c));
+    }
+    cat.commands = std::move(kept);
     return cat;
 }
 
@@ -913,13 +986,13 @@ std::vector<tools::Watched> command_paths(const Roots& roots) {
 std::vector<tools::Watched> role_paths(const Roots& roots) {
     WatchList out;
     for (const auto& dir : project_dirs(roots)) {
-        for (const auto d : kRoleDirs) {
-            out.add(dir / d, 1, roots.git_root);
+        for (const auto& src : kRoleDirs) {
+            out.add(dir / src.dir, 1, roots.git_root);
         }
     }
     if (!roots.home.empty()) {
-        for (const auto d : kUserRoleDirs) {
-            out.add(roots.home / d, 1, roots.home);
+        for (const auto& src : kUserRoleDirs) {
+            out.add(roots.home / src.dir, 1, roots.home);
         }
     }
     return out.take();
@@ -996,7 +1069,7 @@ const RoleDef* RoleCatalog::find(std::string_view name) const {
 RoleCatalog discover_roles(const Roots& roots) {
     RoleCatalog cat;
     auto& roles = cat.roles;
-    auto collect = [&](const fs::path& base, const fs::path& trust) {
+    auto collect = [&](const fs::path& base, const fs::path& trust, std::string_view strip) {
         for (const auto& f : files_in(base, ".md", false)) {
             auto text = load_inside(f, trust, kMaxInlineFile);
             if (!text) {
@@ -1005,7 +1078,7 @@ RoleCatalog discover_roles(const Roots& roots) {
             }
             auto fm = parse_frontmatter(*text);
             RoleDef role;
-            role.name = fm.get("name").value_or(f.stem().string());
+            role.name = fm.get("name").value_or(without(f.stem().string(), strip));
             if (std::ranges::find(roles, role.name, &RoleDef::name) != roles.end()) {
                 continue; // first wins: project before user, .claude before .opencode
             }
@@ -1018,13 +1091,13 @@ RoleCatalog discover_roles(const Roots& roots) {
         }
     };
     for (const auto& dir : project_dirs(roots)) {
-        for (auto d : kRoleDirs) {
-            collect(dir / d, roots.git_root);
+        for (const auto& src : kRoleDirs) {
+            collect(dir / src.dir, roots.git_root, src.strip);
         }
     }
     if (!roots.home.empty()) {
-        for (auto d : kUserRoleDirs) {
-            collect(roots.home / d, roots.home);
+        for (const auto& src : kUserRoleDirs) {
+            collect(roots.home / src.dir, roots.home, src.strip);
         }
     }
     return cat;
@@ -1101,6 +1174,13 @@ std::string render_skill_index(std::span<const SkillDef> skills) {
     std::string out;
     for (const auto& s : skills) {
         out += std::format("- {}: {}\n", s.name, s.description);
+    }
+    // The built-in commands load by name too (`skill {name: "planx"}`); a skill of that name
+    // wins, as the tool tries skills first.
+    for (const auto& c : tools::command_skills()) {
+        if (std::ranges::none_of(skills, [&](const SkillDef& s) { return s.name == c.name; })) {
+            out += std::format("- {}: {}\n", c.name, c.line);
+        }
     }
     return out;
 }
@@ -1258,7 +1338,7 @@ void collect_mcp(const fs::path& root,
             continue;
         }
         // A config linked in from outside its root is not this project's (or user's) config.
-        auto text = load_inside(p, root, kMaxConfigFile);
+        auto text = load_inside(p, root, src.limit);
         if (!text) {
             cfg.problems.push_back(Listed{p.string(), std::move(text.error().why)});
             continue;

@@ -7,9 +7,163 @@
 #include <array>
 #include <cctype>
 #include <format>
+#include <span>
 #include <utility>
+#include <vector>
 
 namespace lol::provider {
+
+namespace {
+
+// The index at `at` in a location (`3`, `[3]`, `.3`, `.[3]`), and `at` moved past it.
+std::optional<std::size_t> location_index(std::string_view text, std::size_t& at) {
+    constexpr std::size_t kMaxDigits = 6;
+    if (at < text.size() && text[at] == '.') {
+        ++at;
+    }
+    const bool bracket = at < text.size() && text[at] == '[';
+    if (bracket) {
+        ++at;
+    }
+    std::size_t n = 0;
+    const auto from = at;
+    while (at < text.size() && std::isdigit(static_cast<unsigned char>(text[at])) != 0 &&
+           at - from < kMaxDigits) {
+        n = (n * 10) + static_cast<std::size_t>(text[at] - '0');
+        ++at;
+    }
+    if (at == from) {
+        return std::nullopt;
+    }
+    if (bracket) {
+        if (at >= text.size() || text[at] != ']') {
+            return std::nullopt;
+        }
+        ++at;
+    }
+    return n;
+}
+
+bool is_image(const boost::json::object& o) {
+    const auto type = json::string_at(o, "type");
+    return type == "image" || type == "image_url" || type == "input_image";
+}
+
+// The pictures in `v`, in document order: Anthropic `image`, Chat `image_url`, Responses
+// `input_image` blocks, in arrays and under `content` (a tool result's too), where every dialect
+// keeps them. Nothing else is searched: a call's arguments may hold `{"type":"image"}` as data.
+std::size_t count_images(const boost::json::value& v) {
+    if (const auto* a = v.if_array()) {
+        std::size_t n = 0;
+        for (const auto& e : *a) {
+            n += count_images(e);
+        }
+        return n;
+    }
+    const auto* o = v.if_object();
+    if (o == nullptr) {
+        return 0;
+    }
+    if (is_image(*o)) {
+        return 1;
+    }
+    const auto* content = o->if_contains("content");
+    return content != nullptr ? count_images(*content) : 0;
+}
+
+// One step of a location after its first key: an index (`.3`, `[3]`, `.[3]`) or a key.
+struct Step {
+    std::optional<std::size_t> index;
+    std::string_view key;
+};
+
+std::vector<Step> location_steps(std::string_view text, std::size_t at) {
+    std::vector<Step> steps;
+    while (at < text.size()) {
+        auto pos = at;
+        if (const auto index = location_index(text, pos)) {
+            steps.push_back({.index = index, .key = {}});
+            at = pos;
+            continue;
+        }
+        if (text[at] != '.') {
+            break;
+        }
+        const auto from = at + 1;
+        auto end = from;
+        while (end < text.size() &&
+               (std::isalpha(static_cast<unsigned char>(text[end])) != 0 || text[end] == '_')) {
+            ++end;
+        }
+        if (end == from) {
+            break;
+        }
+        steps.push_back({.index = std::nullopt, .key = text.substr(from, end - from)});
+        at = end;
+    }
+    return steps;
+}
+
+// Walks `steps` down from `root` through arrays and `content` (where every dialect keeps its
+// pictures), counting the pictures before each step's target. The ordinal only when the place is
+// a picture or inside one (`.source.data`); any other place, or one that is not in what was
+// sent, is no picture: never a guess.
+std::optional<std::size_t> image_at(const boost::json::value& root, std::span<const Step> steps) {
+    const boost::json::value* node = &root;
+    std::size_t before = 0;
+    for (const auto& step : steps) {
+        if (const auto* o = node->if_object(); o != nullptr && is_image(*o)) {
+            break;
+        }
+        if (!step.index) {
+            const auto* o = node->if_object();
+            node = o != nullptr && step.key == "content" ? o->if_contains(step.key) : nullptr;
+        } else if (const auto* a = node->if_array(); a != nullptr && *step.index < a->size()) {
+            for (std::size_t i = 0; i < *step.index; ++i) {
+                before += count_images((*a)[i]);
+            }
+            node = &(*a)[*step.index];
+        } else {
+            node = nullptr;
+        }
+        if (node == nullptr) {
+            return std::nullopt;
+        }
+    }
+    const auto* o = node->if_object();
+    return o != nullptr && is_image(*o) ? std::optional{before} : std::nullopt;
+}
+
+} // namespace
+
+std::optional<std::size_t> named_image(std::string_view error_body, std::string_view sent) {
+    std::optional<boost::json::value> root;
+    for (const std::string_view key : {std::string_view{"messages"}, std::string_view{"input"}}) {
+        for (auto at = error_body.find(key); at != std::string_view::npos;
+             at = error_body.find(key, at + 1)) {
+            auto steps = location_steps(error_body, at + key.size());
+            if (steps.empty() || !steps.front().index) {
+                continue; // a word, not a place: `input_tokens`, "messages must alternate"
+            }
+            if (!root) {
+                boost::system::error_code ec;
+                root = boost::json::parse(sent, ec);
+                if (ec) {
+                    return std::nullopt;
+                }
+            }
+            const auto* body = root->if_object();
+            const auto* items = body != nullptr ? body->if_contains(key) : nullptr;
+            if (items == nullptr) {
+                continue;
+            }
+            if (auto ordinal = image_at(*items, steps)) {
+                return ordinal;
+            }
+        }
+    }
+    return std::nullopt;
+}
 
 std::string_view to_string(ErrorKind kind) {
     static constexpr std::array<std::string_view, 8> kNames{
@@ -46,6 +200,11 @@ bool out_of_credit(const Error& error) {
     return error.status == 402 || error.body.contains("insufficient_quota");
 }
 
+bool gateway_refuses(const Error& error) {
+    const auto verdict = gateway_verdict(error);
+    return verdict && !verdict->retryable;
+}
+
 bool passes_by_itself(const Error& error) {
     switch (error.kind) {
     case ErrorKind::transport:
@@ -53,7 +212,8 @@ bool passes_by_itself(const Error& error) {
         return true;
     case ErrorKind::http:
     case ErrorKind::stream:
-        if (out_of_credit(error) || error.status == 501 || error.status == 505) {
+        if (out_of_credit(error) || error.status == 501 || error.status == 505 ||
+            gateway_refuses(error)) {
             return false;
         }
         return error.status == 408 || error.status == 429 ||
@@ -84,11 +244,48 @@ bool can_fail_over(const Error& error) {
     if (is_retryable(error)) {
         return true;
     }
-    if (error.kind != ErrorKind::http && error.kind != ErrorKind::stream) {
+    if ((error.kind != ErrorKind::http && error.kind != ErrorKind::stream) ||
+        gateway_refuses(error)) {
         return false;
     }
     return error.status == 401 || error.status == 403 || error.status == 404 ||
            out_of_credit(error);
+}
+
+std::optional<GatewayVerdict> gateway_verdict(const Error& error) {
+    if ((error.kind != ErrorKind::http && error.kind != ErrorKind::stream) ||
+        !error.body.contains("\"router\"")) {
+        return std::nullopt;
+    }
+    boost::system::error_code ec{};
+    const auto body = boost::json::parse(error.body, ec);
+    const auto* o = ec ? nullptr : body.if_object();
+    const auto* inner = o != nullptr ? json::object_at(*o, "error") : nullptr;
+    const auto* router = inner != nullptr ? json::object_at(*inner, "router") : nullptr;
+    if (router == nullptr) {
+        return std::nullopt;
+    }
+    GatewayVerdict verdict{};
+    if (const auto* retryable = router->if_contains("retryable");
+        retryable != nullptr && retryable->is_bool()) {
+        verdict.retryable = retryable->get_bool();
+    }
+    if (const auto after = json::int_at(*router, "retry_after_s"); after && *after >= 0) {
+        verdict.retry_after = std::chrono::seconds{*after};
+    }
+    return verdict;
+}
+
+bool refuses_thinking(const Error& error) {
+    if (error.status != 400 || (error.kind != ErrorKind::http && error.kind != ErrorKind::stream)) {
+        return false;
+    }
+    const auto said = [&](std::string_view words) {
+        return error.body.contains(words) || error.message.contains(words);
+    };
+    return said("bound to a different conversation") ||
+           (said("signature") && (said("invalid") || said("Invalid"))) ||
+           (said("thinking") && said("cannot be modified"));
 }
 
 std::string redact(std::string text, std::string_view secret) {

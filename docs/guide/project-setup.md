@@ -26,7 +26,7 @@ Check the prices in $ARGUMENTS.
 ```
 Then type `/prices data/2026.csv`. Tab completes the name. Commands written for opencode, Gemini CLI, Cursor and Codex work as well.
 
-A file named `feature.md`, `planx.md` or `init.md` replaces lol's own command of that name.
+lol's own commands are never replaced. A file named like one of them, such as `feature.md` or `planx.md`, is your local version: type `/lfeature`, `/lplanx`, `/lgoal` or `/linit` (`l` for local). `/feature` stays lol's; to give it your repo's gate, write the command into `CLAUDE.md`.
 
 ## Skills and agents
 A **skill** is a longer procedure that the model loads when it fits: `.claude/skills/release/SKILL.md`. Its description says when to use it. You can also start it by name: `/release`.
@@ -77,6 +77,8 @@ A `config.toml` that does not parse changes nothing; lol says so once:
 ## What lol puts into your project
 - `tmp/lol/`, only if the project has a `tmp/` directory: logs and downloads. Otherwise they go to `~/.cache/lol/`. Files older than 7 days are deleted.
 - `.claude/worktrees/`, only with `lol -w` or when a run needs a second branch.
+
+Outside it: one-off scripts and temp files go in the session's scratchpad, `/tmp/lol-<uid>/scratchpad/<hash>-<session>-XXXXXX/` (always the system temp dir, never `TMPDIR`), a new one each time lol opens the session, private to you and deleted when lol exits. When `lol-<uid>` is a symlink or another user's, or the system temp dir is not root's and sticky, there is none (lol logs why). A directory you mount inside it is never emptied. Anything worth keeping goes in the repo or `tmp/lol/`.
 
 git does not see either: lol adds both to `.git/info/exclude`; `/init` also writes them into your `.gitignore`, for your teammates.
 

@@ -1,5 +1,7 @@
 #include "lol/agent/run.hpp"
 
+#include "lol/agent/failover.hpp"
+
 #include <boost/asio/bind_cancellation_slot.hpp>
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/steady_timer.hpp>
@@ -225,7 +227,11 @@ private:
 // The judge's verdict, asked again after a cut or failed reply with a growing pause: never a
 // failed run. Unset: Esc. An error: it never answered.
 boost::asio::awaitable<std::optional<std::expected<Verdict, Failure>>>
-verdict_of(Agent& agent, Judging& judging, const Pins& pins, const Evidence& evidence) {
+verdict_of(Agent& agent,
+           Judging& judging,
+           const Pins& pins,
+           const Evidence& evidence,
+           Observer& observer) {
     std::expected<Verdict, Failure> verdict = std::unexpected(Failure{});
     auto pause = judging.judge_backoff;
     for (int attempt = 0; attempt < kJudgeTries && !agent.cancelled(); ++attempt) {
@@ -236,12 +242,17 @@ verdict_of(Agent& agent, Judging& judging, const Pins& pins, const Evidence& evi
                 break;
             }
         }
-        auto judged =
-            co_await on_behalf(agent, judging.judge.judge(pins.goal, pins.done_when, evidence));
+        auto judged = co_await on_behalf(
+            agent,
+            judging.judge.judge(
+                pins.goal_with_user_lines(), pins.done_when, evidence, failover_notice(observer)));
         if (judged && *judged) {
             co_return std::move(*judged);
         }
         verdict = std::unexpected(judged ? judged->error() : Failure{.message = judged.error()});
+        if (verdict.error().cause == Failure::Cause::human) {
+            break; // a key or a payment: asking again changes nothing until a person acts
+        }
     }
     if (agent.cancelled()) {
         co_return std::nullopt;
@@ -319,6 +330,7 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
     std::string strong_try; // set while the strongest model has its one try: what came before
     std::string last_text;
     std::vector<std::string> last_gaps;
+    int same_gaps = 0; // rounds in a row whose gaps were those of the round before
     bool talked = false;
     const auto sample = [judging] {
         return Watchdog::Sample{.at = judging->now(),
@@ -353,6 +365,7 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
         }
 
         auto pins = goal.pins();
+        pins.user_lines = agent.user_lines();
         // Esc during evidence or judging aborts them and ends the drive; a late verdict is dropped.
         auto collected = co_await on_behalf(
             agent, judging->evidence.collect(end.text, judging->commands, pins.goal));
@@ -370,7 +383,7 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
         }
         collected->conversation = conversation;
         const auto& evidence = *collected;
-        auto judged = co_await verdict_of(agent, *judging, pins, evidence);
+        auto judged = co_await verdict_of(agent, *judging, pins, evidence, observer);
         if (!judged) {
             result.status = RunResult::Status::cancelled;
             co_return result;
@@ -425,7 +438,9 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
         goal.set_gaps(verdict.gaps);
         // No new fact, and the same words or the same gaps again: another round would bring the
         // same.
-        const bool repeats = end.text == last_text || verdict.gaps == last_gaps;
+        const bool same = verdict.gaps == last_gaps;
+        same_gaps = same ? same_gaps + 1 : 0;
+        const bool repeats = end.text == last_text || same;
         const bool stuck = last_fingerprint == fp && (repeats || talked);
         talked = last_fingerprint == fp; // one round of mere rewording may fix an answer
         last_text = end.text;
@@ -434,7 +449,10 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
         std::string why; // the run ends here
         // An item far slower than the run's others climbs as if nothing moved.
         const auto overdue = stuck ? std::optional<std::string>{} : watchdog->overdue(sample());
-        const bool moved = verdict.progress && !overdue;
+        // Progress is what changed, not what the judge says: a verdict without the field counts
+        // only when its gaps moved, and the third round on the same gaps climbs whatever it says.
+        const bool moved = (verdict.progress_said ? verdict.progress : !same) &&
+                           same_gaps < kSameGapsClimb && !overdue;
         if (stuck) {
             why = not_proven(verdict.gaps);
         } else if (!strong_try.empty() && !moved) {

@@ -1,0 +1,19 @@
+{
+  "why": "GX1: a Latin-1 branch name in the git: line put invalid UTF-8 in the system prompt",
+  "branch": {
+    "latin1": "café"
+  },
+  "ask": "say hello",
+  "main": [
+    [
+      {
+        "say": "Hello."
+      }
+    ]
+  ],
+  "expect": {
+    "exit": 0,
+    "bytes_sent": 35556
+  },
+  "fixture": "calc"
+}

@@ -8,7 +8,8 @@
 namespace lol::agent {
 
 // The `---`-fenced YAML header every agent ecosystem puts on commands, subagents, skills and
-// rules. Only the flat subset those files use: `key: scalar`, `key: [a, b]`, and block lists.
+// rules. Only the flat subset those files use: `key: scalar` (carried on to more indented lines),
+// `key: [a, b]`, block lists, and block scalars (`key: >` folded, `key: |` literal).
 struct Frontmatter {
     struct Field {
         std::string key;

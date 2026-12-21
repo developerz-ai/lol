@@ -36,10 +36,12 @@ public:
     // The price of a usage on a model ref, when the catalog knows it.
     using Price = std::function<std::optional<double>(std::string_view model_ref,
                                                       const provider::Usage& usage)>;
+    // The context window of a model ref in tokens, when the catalog knows it; 0 = unknown.
+    using Window = std::function<std::int64_t(std::string_view model_ref)>;
 
     // `facts` says how far the run's plan is; it hears of an event before the board does.
     RunBoard(
-        std::shared_ptr<const RunFacts> facts, Price price, Clock clock = [] {
+        std::shared_ptr<const RunFacts> facts, Price price, Window window, Clock clock = [] {
             return std::chrono::steady_clock::now();
         });
 
@@ -88,6 +90,8 @@ public:
     void
     on_usage(std::string_view agent, std::string_view model, const provider::Usage& usage) override;
     void on_judge(const agent::Verdict& verdict) override;
+    void on_text(std::string_view agent, std::string_view delta) override;
+    void on_restart(std::string_view agent) override;
     void on_compact(std::string_view agent, std::int64_t before, std::int64_t after) override;
     void on_park(std::chrono::system_clock::time_point until) override;
     void on_wait(std::string_view provider,
@@ -102,6 +106,11 @@ private:
         ui::AgentRow row;
         TimePoint started;
         bool unpriced = false; // a reply of unknown cost: a sum without it would mislead
+        // The reply in flight, for its output speed: when it was asked for (the agent's start or
+        // its last tool result), and its first text delta. A reply of tool calls only streams no
+        // text: it is timed from the ask, its wait for the first token counted.
+        TimePoint asked;
+        std::optional<TimePoint> streaming;
     };
 
     struct File {
@@ -145,6 +154,7 @@ private:
 
     std::shared_ptr<const RunFacts> facts_;
     Price price_;
+    Window window_;
     Clock clock_;
     mutable std::mutex mutex_;
     Run run_;

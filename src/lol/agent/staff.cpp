@@ -1,5 +1,7 @@
 #include "lol/agent/staff.hpp"
 
+#include "lol/agent/context.hpp"
+
 #include <boost/json.hpp>
 
 #include <algorithm>
@@ -30,7 +32,7 @@ boost::json::object set_models_schema() {
              {"role", one_of({"all", "main", "plan", "worker", "explore", "judge", "compact"})},
              {"model",
               boost::json::object{{"type", "string"},
-                                  {"description", "several workers: comma-separated"}}},
+                                  {"description", "several: a, b rotate, fall back; a then b"}}},
              {"until", std::move(until)},
          }},
         {"required", boost::json::array{"role", "model"}},
@@ -47,6 +49,86 @@ std::string short_name(std::string_view id) {
     return std::string(slash == std::string_view::npos ? id : id.substr(slash + 1));
 }
 
+// `glm-5.4 +2`: the first model and how many more stand behind it.
+std::string shown(const Lineup& lineup) {
+    const auto more = lineup.mix.size() + lineup.fallbacks.size();
+    return more > 1 ? std::format("{} +{}", short_name(lineup.first()), more - 1)
+                    : short_name(lineup.first());
+}
+
+// `a, b then c`: the lineup as the user would say it.
+std::string listed(const Lineup& lineup) {
+    std::string out;
+    for (const auto& m : lineup.mix) {
+        out += out.empty() ? m : ", " + m;
+    }
+    for (const auto& m : lineup.fallbacks) {
+        out += " then " + m;
+    }
+    return out;
+}
+
+std::string_view trimmed(std::string_view text) {
+    const auto first = text.find_first_not_of(" \t,");
+    if (first == std::string_view::npos) {
+        return {};
+    }
+    return text.substr(first, text.find_last_not_of(" \t,") - first + 1);
+}
+
+// Calls `each` with every non-empty part of `text` between `seps`.
+template <typename Each>
+void split(std::string_view text, std::string_view sep, Each&& each) {
+    while (true) {
+        const auto at = text.find(sep);
+        if (const auto part = trimmed(text.substr(0, at)); !part.empty()) {
+            each(part);
+        }
+        if (at == std::string_view::npos) {
+            return;
+        }
+        text.remove_prefix(at + sep.size());
+    }
+}
+
+// The names in a mix: "a, b and c".
+void names_in(std::string_view text, std::vector<std::string>& out) {
+    split(text, ",", [&](std::string_view part) {
+        split(part, " and ", [&](std::string_view name) { out.emplace_back(name); });
+    });
+}
+
+constexpr std::string_view kThen = " then ";
+
+// Who judges first: the first model of the mix of a family that did none of the work. Only the
+// mix: a `then` fallback stands in after a failure, never before.
+void prefer_other_family(std::span<std::string> order, std::span<const std::string> worked) {
+    const auto other = std::ranges::find_if(order, [&](const std::string& ref) {
+        return std::ranges::none_of(
+            worked, [&](const auto& w) { return model_family(w) == model_family(ref); });
+    });
+    if (other != order.end()) {
+        std::rotate(order.begin(), other, std::next(other));
+    }
+}
+
+template <typename S>
+auto& role_of(S& staff, std::string_view key) {
+    if (key == "explore") {
+        return staff.explore;
+    }
+    if (key == "judge") {
+        return staff.judge;
+    }
+    if (key == "compact") {
+        return staff.compact;
+    }
+    if (key == "plan") {
+        return staff.plan;
+    }
+    return staff.worker;
+}
+
 // What the answer must not claim: a running command keeps its main agent, its judge and its
 // compactor, and only the main model is saved. Empty when the change is all in force.
 std::string not_yet(const Staff& asked, const Staff& running, std::string_view until, bool just) {
@@ -57,8 +139,8 @@ std::string not_yet(const Staff& asked, const Staff& running, std::string_view u
         }
     };
     keep("the main agent", asked.main, running.main);
-    keep("this command's judge", asked.judge, running.judge);
-    keep("the compactor", asked.compact, running.compact);
+    keep("this command's judge", listed(asked.judge), listed(running.judge));
+    keep("the compactor", listed(asked.compact), listed(running.compact));
     std::string out;
     if (!kept.empty()) {
         out = ". NOT switched while this command runs: " + kept;
@@ -76,9 +158,32 @@ std::string not_yet(const Staff& asked, const Staff& running, std::string_view u
 
 } // namespace
 
+const std::string& Lineup::first() const {
+    static const std::string none;
+    return mix.empty() ? none : mix.front();
+}
+
+std::vector<std::string> Lineup::all() const {
+    auto out = mix;
+    out.insert(out.end(), fallbacks.begin(), fallbacks.end());
+    return out;
+}
+
+Lineup lineup_words(std::string_view text) {
+    Lineup out;
+    const auto at = text.find(kThen);
+    names_in(text.substr(0, at), out.mix);
+    if (at != std::string_view::npos) {
+        split(text.substr(at + kThen.size()), kThen, [&](std::string_view part) {
+            names_in(part, out.fallbacks);
+        });
+    }
+    return out;
+}
+
 std::string Staff::line() const {
     std::vector<std::string> names{short_name(main)};
-    for (const auto& w : worker) {
+    for (const auto& w : worker.mix) {
         auto n = short_name(w);
         if (std::ranges::find(names, n) == names.end()) {
             names.push_back(n);
@@ -92,17 +197,7 @@ std::string Staff::line() const {
 }
 
 std::vector<std::string> model_refs(std::string_view text) {
-    std::vector<std::string> refs;
-    while (!text.empty()) {
-        const auto comma = std::min(text.find(','), text.size());
-        auto ref = text.substr(0, comma);
-        text.remove_prefix(std::min(comma + 1, text.size()));
-        const auto first = ref.find_first_not_of(' ');
-        if (first != std::string_view::npos) {
-            refs.emplace_back(ref.substr(first, ref.find_last_not_of(' ') - first + 1));
-        }
-    }
-    return refs;
+    return lineup_words(text).all();
 }
 
 StaffBoard::StaffBoard(Staff base, const ModelResolver& resolver, Persist persist)
@@ -118,33 +213,33 @@ bool StaffBoard::picks_hold(const Words& words) const {
 
 Staff StaffBoard::filled(const Words& words) const {
     auto staff = words.staff;
-    if (staff.plan.empty()) {
-        staff.plan = staff.main;
+    for (const auto role : kRoles) {
+        if (auto& lineup = role_of(staff, role); lineup.empty()) {
+            lineup = Lineup::one(staff.main);
+        }
     }
     if (picks_hold(words)) {
-        const auto fill = [&](std::string_view role, std::string& to, const std::string& pick) {
+        const auto fill = [&](std::string_view role, const std::string& pick) {
             if (!words.said.contains(role)) {
-                to = usable(pick) ? pick : staff.main;
+                role_of(staff, role) = Lineup::one(usable(pick) ? pick : staff.main);
             }
         };
-        fill("plan", staff.plan, picks_.plan);
-        fill("explore", staff.explore, picks_.explore);
-        fill("compact", staff.compact, picks_.compact);
-        if (!words.said.contains("worker")) {
-            staff.worker = {usable(picks_.worker) ? picks_.worker : staff.main};
-        }
+        fill("plan", picks_.plan);
+        fill("explore", picks_.explore);
+        fill("compact", picks_.compact);
+        fill("worker", picks_.worker);
     }
     return staff;
 }
 
-std::string StaffBoard::judge_for(const Words& words) const {
+Lineup StaffBoard::judge_for(const Words& words) const {
     // Nobody but main worked: a small task, and it stays on main.
     if (words.said.contains("judge") || !picks_hold(words) || worked_.empty()) {
-        return words.staff.judge;
+        return words.staff.judge.empty() ? Lineup::one(words.staff.main) : words.staff.judge;
     }
     auto fit = picks_;
     std::erase_if(fit.judges, [&](const Pick& p) { return !usable(p.ref); });
-    return fit.judge_of(worked_, words.staff.main);
+    return Lineup::one(fit.judge_of(worked_, words.staff.main));
 }
 
 Staff StaffBoard::current() const {
@@ -170,7 +265,7 @@ void StaffBoard::run_on(Staff staff) {
 
 bool StaffBoard::pick_compacts(const Words& words) const {
     return !words.said.contains("compact") && picks_hold(words) &&
-           words.staff.compact == picks_.compact;
+           words.staff.compact == Lineup::one(picks_.compact);
 }
 
 StaffBoard::Words StaffBoard::in_force() const {
@@ -182,21 +277,33 @@ StaffBoard::Words StaffBoard::in_force() const {
         words.said.emplace("judge"); // judge_for() leaves the picks alone then
     }
     if (latest.said.contains("compact") && pick_compacts(words)) {
-        words.staff.compact = words.staff.main;
+        words.staff.compact = Lineup::one(words.staff.main);
         words.said.emplace("compact");
     }
     return words;
 }
 
-std::string StaffBoard::judge_now() const {
+std::vector<std::string> StaffBoard::judge_now() const {
     const std::scoped_lock lock(mu_);
-    return judge_for(in_force());
+    const auto lineup = judge_for(in_force());
+    auto order = lineup.all();
+    prefer_other_family(std::span(order).first(lineup.mix.size()), worked_);
+    return order;
 }
 
-std::string StaffBoard::compact_now() const {
+std::vector<std::string> StaffBoard::compact_now() const {
     const std::scoped_lock lock(mu_);
-    const auto model = in_force().staff.compact;
-    return usable(model) ? model : running_.main;
+    auto order = in_force().staff.compact.all();
+    std::erase_if(order, [&](const std::string& ref) { return !usable(ref); });
+    if (order.empty()) {
+        order.push_back(running_.main);
+    }
+    return order;
+}
+
+void StaffBoard::chain_main(Chain chain) {
+    const std::scoped_lock lock(mu_);
+    chain_ = std::move(chain);
 }
 
 std::string StaffBoard::model_for(std::string_view role) {
@@ -207,41 +314,33 @@ std::vector<std::string> StaffBoard::models_for(std::string_view role) {
     const std::scoped_lock lock(mu_);
     const auto& words = command_ ? *command_ : base_;
     const auto s = filled(words);
-    const auto with_main = [&](std::string_view key, std::string model) {
-        std::vector<std::string> out{std::move(model)};
-        if (!words.said.contains(key) && out.front() != s.main && picks_hold(words)) {
-            out.push_back(s.main);
-        }
-        return out;
-    };
     if (role == "main") {
         return {s.main};
     }
-    if (role == "explore") {
-        return with_main(role, s.explore);
+    const std::string_view key = role == "review"                      ? std::string_view{"judge"}
+                                 : std::ranges::contains(kRoles, role) ? role
+                                                                       : "worker";
+    const auto lineup = key == "judge" ? judge_for(words) : role_of(s, key);
+    // Agents started in parallel take the mix's seats in turn; each call falls back through
+    // the rest of the mix, then the fallbacks.
+    auto order = lineup.all();
+    if (lineup.mix.size() > 1) {
+        auto seat = next_.find(key);
+        if (seat == next_.end()) {
+            seat = next_.emplace(std::string{key}, 0).first;
+        }
+        const auto first = static_cast<std::ptrdiff_t>(seat->second++ % lineup.mix.size());
+        std::rotate(order.begin(),
+                    order.begin() + first,
+                    order.begin() + static_cast<std::ptrdiff_t>(lineup.mix.size()));
     }
-    if (role == "plan") {
-        return with_main(role, s.plan);
+    if (key == "judge") {
+        prefer_other_family(std::span(order).first(lineup.mix.size()), worked_);
     }
-    if (role == "judge" || role == "review") {
-        return with_main("judge", judge_for(words));
+    if (!words.said.contains(key) && order.front() != s.main && picks_hold(words)) {
+        order.push_back(s.main);
     }
-    if (role == "compact") {
-        return {s.compact};
-    }
-    // worker and custom roles: rotate, then fall back through the rest of the list.
-    if (s.worker.empty()) {
-        return {s.main};
-    }
-    if (s.worker.size() == 1) {
-        return with_main("worker", s.worker.front());
-    }
-    auto first = next_worker_++ % s.worker.size();
-    std::vector<std::string> out;
-    for (std::size_t i = 0; i < s.worker.size(); ++i) {
-        out.push_back(s.worker[(first + i) % s.worker.size()]);
-    }
-    return out;
+    return order;
 }
 
 void StaffBoard::end_command() {
@@ -317,10 +416,10 @@ std::string StaffBoard::summary() const {
     }
     const auto s = filled(base_);
     return std::format("staff: plan {} · worker {} · explore {} · judge {} ({})",
-                       short_name(s.plan),
-                       short_name(s.worker.empty() ? s.main : s.worker.front()),
-                       short_name(s.explore),
-                       base_.said.contains("judge") ? short_name(s.judge)
+                       shown(s.plan),
+                       shown(s.worker),
+                       shown(s.explore),
+                       base_.said.contains("judge") ? shown(s.judge)
                                                     : "of another family than the worker",
                        provider::ScoreIndex::kCredit);
 }
@@ -334,29 +433,21 @@ std::string StaffBoard::brief() const {
     return staff_brief(s, picks_, base_.said.contains("judge"));
 }
 
-void StaffBoard::put(Words& words, std::string_view role, const std::vector<std::string>& refs) {
+void StaffBoard::put(Words& words, std::string_view role, const Lineup& lineup) {
     auto& staff = words.staff;
-    const auto& ref = refs.front();
     if (role == "all") {
-        staff = Staff::all(ref);
+        staff = Staff::all(lineup.first());
+        for (const auto r : kRoles) {
+            role_of(staff, r) = lineup;
+        }
         words.said = {kRoles.begin(), kRoles.end()};
         return;
     }
     if (role == "main") {
-        staff.main = ref;
+        staff.main = lineup.first();
         return;
     }
-    if (role == "worker") {
-        staff.worker = refs;
-    } else if (role == "explore") {
-        staff.explore = ref;
-    } else if (role == "judge") {
-        staff.judge = ref;
-    } else if (role == "compact") {
-        staff.compact = ref;
-    } else {
-        staff.plan = ref;
-    }
+    role_of(staff, role) = lineup;
     words.said.emplace(role);
 }
 
@@ -373,24 +464,56 @@ std::expected<std::string, std::string> StaffBoard::apply(const boost::json::obj
     if (until != "command" && until != "exit" && until != "always") {
         return std::unexpected("until must be command, exit or always");
     }
-    const auto names = model_refs(text_at(args, "model"));
+    const auto names = lineup_words(text_at(args, "model"));
     if (names.empty()) {
         return std::unexpected("model must name a model");
     }
-    if (names.size() > 1 && role != "worker") {
-        return std::unexpected("only the worker role takes several models");
+    // One boss: main keeps its prompt cache on one model, and others stand in only on failover.
+    const bool boss = role == "main" || role == "all";
+    if (boss && names.mix.size() > 1) {
+        return std::unexpected(std::format("{} takes one model; for fallbacks say \"{} then {}\"",
+                                           role,
+                                           names.mix[0],
+                                           names.mix[1]));
     }
-    std::vector<std::string> refs;
+    // Named in plain words ("deepseek, hy4, gpt"): a word the catalog does not hold is said once,
+    // and its seat goes to main, so the rest of the request still runs as asked. Main's own
+    // models, and a list of which nothing resolves, must all be found.
+    Lineup refs;
     std::string resolved;
-    for (const auto& name : names) {
-        auto id = resolver_.resolve(name);
-        if (!id) {
-            return std::unexpected(std::move(id.error()));
+    std::string unmatched;
+    std::optional<std::string> refused;
+    const auto resolve = [&](const std::vector<std::string>& from, std::vector<std::string>& to) {
+        for (const auto& name : from) {
+            auto id = resolver_.resolve(name);
+            if (!id) {
+                refused = refused.value_or(id.error());
+                unmatched += std::format("{}{}", unmatched.empty() ? "" : "; ", id.error());
+                to.emplace_back(); // main's, filled below
+                continue;
+            }
+            resolved += std::format("{}{} → {}", resolved.empty() ? "" : "; ", name, *id);
+            to.push_back(std::move(*id));
         }
-        resolved += std::format("{}{} → {}", resolved.empty() ? "" : "; ", name, *id);
-        refs.push_back(std::move(*id));
+    };
+    resolve(names.mix, refs.mix);
+    resolve(names.fallbacks, refs.fallbacks);
+    if (refused && (boss || resolved.empty())) {
+        return std::unexpected(std::move(*refused));
     }
-
+    if (boss && !refs.fallbacks.empty()) {
+        Chain chain;
+        {
+            const std::scoped_lock lock(mu_);
+            chain = chain_;
+        }
+        if (!chain) {
+            return std::unexpected("main's fallbacks: name them with /model");
+        }
+        if (auto set = chain(refs.all()); !set) {
+            return std::unexpected("main's fallbacks: " + set.error());
+        }
+    }
     // A change for this command edits what is in force now; a longer one edits the base, so a
     // temporary override never leaks into it (or into the saved config).
     const bool passing = until == "command";
@@ -399,12 +522,21 @@ std::expected<std::string, std::string> StaffBoard::apply(const boost::json::obj
     Staff asked;
     {
         const std::scoped_lock lock(mu_);
+        if (!unmatched.empty()) {
+            // The main of the same span: the one running for this command, else the base's
+            // (a main asked for until exit runs only from the next command on).
+            const auto main = passing ? running_.main : filled(base_).main;
+            std::ranges::replace(refs.mix, std::string{}, main);
+            std::ranges::replace(refs.fallbacks, std::string{}, main);
+            unmatched =
+                std::format(". Not found, so main ({}) takes their seats: {}", main, unmatched);
+        }
         words = passing && command_ ? *command_ : base_;
         put(words, role, refs);
         running = running_;
         if (words.said.contains("compact") &&
             pick_compacts({.staff = running_, .said = running_said_})) {
-            running.compact = running.main; // in_force()
+            running.compact = Lineup::one(running.main); // in_force()
         }
         asked = filled(words);
     }
@@ -434,23 +566,20 @@ std::expected<std::string, std::string> StaffBoard::apply(const boost::json::obj
         }
     }
     const auto now = passing ? current() : base();
-    std::string workers;
-    for (const auto& w : now.worker) {
-        workers += workers.empty() ? w : ", " + w;
-    }
     return std::format(
         "staff (until {}): main {}, worker {}, explore {}, judge {}, compact {}, plan {}. "
-        "Resolved: {}{}",
+        "Resolved: {}{}{}",
         until == "command" ? "this command ends"
         : until == "exit"  ? "exit"
                            : "changed",
         now.main,
-        workers,
-        now.explore,
-        now.judge,
-        now.compact,
-        now.plan,
-        resolved,
+        listed(now.worker),
+        listed(now.explore),
+        listed(now.judge),
+        listed(now.compact),
+        listed(now.plan),
+        resolved.empty() ? "none" : resolved,
+        unmatched,
         later);
 }
 
@@ -459,10 +588,10 @@ LocalTool StaffBoard::tool() {
     t.def.name = "set_models";
     // Without "first" a model starts on the work and the choice comes too late, or never.
     t.def.description =
-        "Change which model does a role. When the user's message names a model or provider for the "
-        "work, call this first, "
-        "before reading or running anything; never otherwise. \"using X\", \"X codes\": worker; "
-        "\"just X\": all; \"X plans\": plan; \"X judges\": judge; \"X orchestrates\": main.";
+        "Change which model does a role. Call it first when the user's message names a model or "
+        "provider for the work, never otherwise. \"using X\": worker; \"just X\": all; \"X "
+        "plans\": plan; \"X judges\": judge; \"X orchestrates\": main. The user's words as "
+        "written; tell the user what was not found.";
     t.def.schema = set_models_schema();
     t.run = [this](const provider::ToolCall& call, const CallContext& /*ctx*/) {
         auto r = apply(call.args);

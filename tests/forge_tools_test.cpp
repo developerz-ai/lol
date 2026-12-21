@@ -1,3 +1,4 @@
+#include "lol/config/scrub.hpp"
 #include "lol/tools/builtin.hpp"
 #include "lol/tools/forge/ci_logs.hpp"
 #include "lol/tools/forge/common.hpp"
@@ -28,6 +29,7 @@
 #include <format>
 #include <fstream>
 #include <functional>
+#include <initializer_list>
 #include <iterator>
 #include <optional>
 #include <string>
@@ -439,14 +441,18 @@ TEST_CASE(
 
 TEST_CASE("pr_write merge merges exactly the green head sha", "[tools][forge]") {
     ForgeHarness f;
-    f.gh.on_json({"api", "graphql", "number=12"}, gh_fixture("status_green.json"));
+    f.gh.on_json({"api", "graphql", "number=12"}, green_with("headRefName", "feat/x"));
     f.gh.on({"pr merge 12"}, {.exit_code = 0, .out = "", .err = {}});
+    f.gh.on({"-X DELETE repos/{owner}/{repo}/git/refs/heads/feat/x"},
+            {.exit_code = 0, .out = "", .err = {}});
+    f.gh.on({"repos/{owner}/{repo}/git/ref/heads/feat/x"},
+            {.exit_code = 0, .out = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\n", .err = {}});
     f.gh.on_json({"pr", "view", "12"}, gh_fixture("pr_view_merged.json"));
     REQUIRE_FALSE(f.h.call(forge::pr_tool(), {{"pr", 12}}).is_error);
     const auto r =
         f.h.call(forge::pr_write_tool(), {{"action", "merge"}, {"pr", 12}, {"method", "rebase"}});
     REQUIRE_FALSE(r.is_error);
-    CHECK(f.gh.count("pr merge 12 --rebase --delete-branch --match-head-commit "
+    CHECK(f.gh.count("pr merge 12 --rebase --match-head-commit "
                      "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678") == 1);
     CHECK(f.gh.count("--admin") == 0); // a merge GitHub allows needs no admin
     CHECK(has(r.content, "merge sha 0123456789abcdef0123456789abcdef01234567"));
@@ -454,6 +460,81 @@ TEST_CASE("pr_write merge merges exactly the green head sha", "[tools][forge]") 
     CHECK(f.gh.count("compare/main...a1b2c3d4e5f60718293a4b5c6d7e8f9012345678 --jq .behind_by") ==
           1); // built on the base's tip
     CHECK(has(r.content, "branch deleted"));
+    // The remote branch goes in a call of its own: `gh pr merge --delete-branch` would also
+    // switch the user's checkout and delete the local branch.
+    CHECK(f.gh.count("--delete-branch") == 0);
+    CHECK(f.gh.count("api -X DELETE repos/{owner}/{repo}/git/refs/heads/feat/x") == 1);
+}
+
+TEST_CASE("pr_write merge: merged on GitHub at the same head is merged, whatever gh said after",
+          "[tools][forge]") {
+    ForgeHarness f;
+    f.gh.on_json({"api", "graphql", "number=12"}, green_with("headRefName", "feat/x"));
+    f.gh.on_json({"viewerPermission"},
+                 R"({"data":{"repository":{"nameWithOwner":"o/r","defaultBranchRef":)"
+                 R"({"name":"main"},"viewerPermission":"ADMIN"}}})");
+    f.gh.on({"--admin"}, {.exit_code = 0, .out = "", .err = {}});
+    f.gh.on({"pr merge 12"},
+            {.exit_code = 1,
+             .out = "",
+             .err = "failed to run git: fatal: 'main' is already used by worktree at '/w'"});
+    f.gh.on_json({"pr", "view", "12"},
+                 R"({"state":"MERGED","headRefOid":"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",)"
+                 R"("mergeCommit":{"oid":"0123456789abcdef"},"url":"u"})");
+    // GitHub deleted it already (the repository's auto-delete): that is deleted too.
+    f.gh.on({"git/ref/heads/feat/x"},
+            {.exit_code = 1, .out = "", .err = "gh: Not Found (HTTP 404)"});
+    f.gh.on({"-X DELETE"},
+            {.exit_code = 1, .out = "", .err = "gh: Reference does not exist (HTTP 422)"});
+    const auto r = f.h.call(forge::pr_write_tool(), {{"action", "merge"}, {"pr", 12}});
+    INFO(r.content);
+    REQUIRE_FALSE(r.is_error);
+    CHECK(has(r.content, "PR #12 merged: merge sha 0123456789abcdef"));
+    CHECK(has(r.content, "already used by worktree")); // told, as a note
+    CHECK(has(r.content, "branch deleted"));
+    CHECK(f.gh.count("--admin") == 0);
+    CHECK(f.gh.count("pr merge") == 1);
+
+    // A branch GitHub would not delete is kept, and said so; the merge still stands.
+    ForgeHarness g;
+    g.gh.on_json({"api", "graphql", "number=12"}, green_with("headRefName", "feat/x"));
+    g.gh.on({"pr merge 12"}, {.exit_code = 0, .out = "", .err = {}});
+    g.gh.on_json({"pr", "view", "12"}, gh_fixture("pr_view_merged.json"));
+    g.gh.on({"git/ref/heads/feat/x"},
+            {.exit_code = 0, .out = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\n", .err = {}});
+    g.gh.on({"-X DELETE"}, {.exit_code = 1, .out = "", .err = "HTTP 403: protected branch"});
+    const auto kept = g.h.call(forge::pr_write_tool(), {{"action", "merge"}, {"pr", 12}});
+    REQUIRE_FALSE(kept.is_error);
+    CHECK(has(kept.content, "PR #12 merged"));
+    CHECK(has(kept.content, "branch kept: "));
+    CHECK(has(kept.content, "protected branch"));
+}
+
+TEST_CASE("pr_write merge keeps a head branch pushed to after the merge", "[tools][forge]") {
+    // A collaborator's commit landed on the branch between the merge and the cleanup: deleting
+    // the branch would lose it, since the PR merged only the head before it.
+    ForgeHarness f;
+    f.gh.on_json({"api", "graphql", "number=12"}, green_with("headRefName", "feat/x"));
+    f.gh.on({"pr merge 12"}, {.exit_code = 0, .out = "", .err = {}});
+    f.gh.on_json({"pr", "view", "12"}, gh_fixture("pr_view_merged.json"));
+    f.gh.on({"git/ref/heads/feat/x"},
+            {.exit_code = 0, .out = "ffffffffffffffffffffffffffffffffffffffff\n", .err = {}});
+    f.gh.on({"-X DELETE"}, {.exit_code = 0, .out = "", .err = {}});
+    const auto r = f.h.call(forge::pr_write_tool(), {{"action", "merge"}, {"pr", 12}});
+    INFO(r.content);
+    REQUIRE_FALSE(r.is_error);
+    CHECK(has(r.content, "PR #12 merged"));
+    CHECK(has(r.content, "branch kept: feat/x moved to ffffffffffff"));
+    CHECK(f.gh.count("-X DELETE") == 0);
+    // Unreadable: no proof it is still the merged head, so it stays.
+    ForgeHarness g;
+    g.gh.on_json({"api", "graphql", "number=12"}, green_with("headRefName", "feat/x"));
+    g.gh.on({"pr merge 12"}, {.exit_code = 0, .out = "", .err = {}});
+    g.gh.on_json({"pr", "view", "12"}, gh_fixture("pr_view_merged.json"));
+    g.gh.on({"git/ref/heads/feat/x"}, {.exit_code = 1, .out = "", .err = "HTTP 502"});
+    const auto unread = g.h.call(forge::pr_write_tool(), {{"action", "merge"}, {"pr", 12}});
+    CHECK(has(unread.content, "branch kept: "));
+    CHECK(g.gh.count("-X DELETE") == 0);
 }
 
 TEST_CASE("pr_write merge updates, and never merges, a green head the base moved past",
@@ -501,12 +582,42 @@ TEST_CASE("pr_write merge leaves a base with a merge queue to the queue", "[tool
     auto v = boost::json::parse(gh_fixture("status_green.json"));
     v.at("data").at("repository").at("pullRequest").as_object()["isMergeQueueEnabled"] = true;
     f.gh.on_json({"api", "graphql", "number=12"}, boost::json::serialize(v));
+    // A queue sets the method and deletes the branch itself; gh refuses both flags there.
+    f.gh.on({"pr merge 12", "--squash"},
+            {.exit_code = 1, .out = "", .err = "the merge strategy for main is set by the queue"});
+    f.gh.on({"pr merge 12", "--delete-branch"},
+            {.exit_code = 1, .out = "", .err = "cannot delete the branch of a queued PR"});
     f.gh.on({"pr merge 12"}, {.exit_code = 0, .out = "", .err = {}});
-    f.gh.on_json({"pr", "view", "12"}, gh_fixture("pr_view_merged.json"));
+    f.gh.on_json({"pr", "view", "12"}, R"({"state":"OPEN","mergeCommit":null,"url":"u"})");
     const auto r = f.h.call(forge::pr_write_tool(), {{"action", "merge"}, {"pr", 12}});
+    INFO(r.content);
     REQUIRE_FALSE(r.is_error);
     CHECK(f.gh.count("compare/") == 0);
-    CHECK(f.gh.count("pr merge 12") == 1);
+    CHECK(f.gh.count("pr merge 12 --match-head-commit a1b2c3d4e5f60718293a4b5c6d7e8f9012345678") ==
+          1);
+    CHECK(f.gh.count("--squash") == 0);
+    CHECK(f.gh.count("--delete-branch") == 0);
+    CHECK(f.gh.count("--admin") == 0); // an admin merge would jump the queue
+    CHECK(f.gh.count("git/refs") == 0);
+    CHECK(has(r.content, "queued to merge"));
+}
+
+TEST_CASE("pr_write merge never jumps a merge queue as an admin", "[tools][forge]") {
+    ForgeHarness f;
+    const auto queued = green_with("isMergeQueueEnabled", true);
+    f.gh.on_json({"api", "graphql", "number=12"}, queued);
+    f.gh.on_json({"viewerPermission"},
+                 R"({"data":{"repository":{"nameWithOwner":"o/r","defaultBranchRef":)"
+                 R"({"name":"main"},"viewerPermission":"ADMIN"}}})");
+    f.gh.on({"--admin"}, {.exit_code = 0, .out = "", .err = {}});
+    f.gh.on({"pr merge 12"},
+            {.exit_code = 1, .out = "", .err = "GraphQL: Base branch policy prohibits the merge."});
+    f.gh.on_json({"pr", "view", "12"}, R"({"state":"OPEN","mergeCommit":null,"url":"u"})");
+    const auto r = f.h.call(forge::pr_write_tool(), {{"action", "merge"}, {"pr", 12}});
+    INFO(r.content);
+    CHECK(r.is_error);
+    CHECK(f.gh.count("--admin") == 0);
+    CHECK(has(r.content, "Base branch policy prohibits the merge"));
 }
 
 TEST_CASE("pr_write merge reports the forge's refusal with the current verdict", "[tools][forge]") {
@@ -577,7 +688,7 @@ TEST_CASE("pr_write merge goes past a branch rule as an admin, and only then", "
     INFO(r.content);
     REQUIRE_FALSE(r.is_error);
     CHECK(has(r.content, "PR #12 merged (admin: a required review (REVIEW_REQUIRED)): merge sha"));
-    CHECK(admin.f.gh.count("pr merge 12 --squash --delete-branch --match-head-commit "
+    CHECK(admin.f.gh.count("pr merge 12 --squash --match-head-commit "
                            "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678") == 2); // normal first
     CHECK(admin.f.gh.count("--match-head-commit a1b2c3d4e5f60718293a4b5c6d7e8f9012345678 "
                            "--admin") == 1);
@@ -963,6 +1074,8 @@ TEST_CASE("rate_limited tells GitHub's limits from other failures", "[tools][for
     CHECK_FALSE(forge::rate_limited(GhOutput{.exit_code = 1, .out = {}, .err = "HTTP 404"}));
     CHECK(
         forge::rate_limited(GhOutput{.exit_code = 1, .out = {}, .err = "API rate limit exceeded"}));
+    CHECK(forge::rate_limited(GhOutput{
+        .exit_code = 1, .out = {}, .err = "API rate limit already exceeded for user ID 1."}));
     const auto after = forge::rate_limited(
         GhOutput{.exit_code = 1, .out = {}, .err = "HTTP 429\nretry-after: 99999"});
     REQUIRE(after);
@@ -1543,6 +1656,9 @@ TEST_CASE("pr threads reads the whole conversation, page by page, and says who h
     CAPTURE(s);
     CHECK(f.gh.count("comments(first: 100, after: $cursor)") == 1);
     CHECK(has(s, "conversation: 4 comments (2 by bots); last word: greta (human): answer it"));
+    // The one rule the prompt and the bash guard hold: text outside a thread from a file the
+    // write tool wrote, never a body a shell expands.
+    CHECK(has(s, "--body-file <a file you wrote with the write tool>"));
     CHECK(has(s, "2 before your last word not shown (all: true)"));
     CHECK(has(s, "- codecov [bot]: coverage 81%"));
     CHECK(has(s, "- greta: please also rename the flag"));
@@ -1856,4 +1972,188 @@ TEST_CASE("pr status stops paging changed files that never end", "[tools][forge]
     CHECK(f.gh.count("files(first: 100, after: $cursor)") == 1); // a repeated cursor stops it
     CHECK(has(s, "verdict: failing"));
     CHECK(f.gh.count("run rerun") == 0); // the change is not known whole: nothing is excused
+}
+
+namespace {
+
+// status_green.json with no check on its head and one changed file, `fields` of the PR replaced.
+std::string
+no_checks(std::initializer_list<std::pair<std::string_view, boost::json::value>> fields) {
+    auto v = boost::json::parse(gh_fixture("status_green.json"));
+    auto& pr = v.at("data").at("repository").at("pullRequest").as_object();
+    pr.at("commits")
+        .at("nodes")
+        .as_array()
+        .back()
+        .at("commit")
+        .at("statusCheckRollup")
+        .at("contexts")
+        .at("nodes") = boost::json::array{};
+    pr["files"] = boost::json::object{
+        {"pageInfo", {{"hasNextPage", false}, {"endCursor", nullptr}}},
+        {"nodes", boost::json::array{boost::json::object{{"path", "src/a.cpp"}}}}};
+    for (const auto& [key, value] : fields) {
+        pr[key] = value;
+    }
+    return boost::json::serialize(v);
+}
+
+// What GitHub says about CI in this repository: workflows on the default branch, check suites
+// with runs on the head, and no required check on main.
+void ci_here(FakeGhRunner& gh, int workflows, int suites) {
+    gh.on({"actions/workflows"},
+          {.exit_code = 0, .out = std::format("{}\n", workflows), .err = {}});
+    gh.on({"check-suites"}, {.exit_code = 0, .out = std::format("{}\n", suites), .err = {}});
+    gh.on_json({"api", "repos/{owner}/{repo}/rules/branches/main"}, "[]");
+    gh.on_json({"api", "repos/{owner}/{repo}/branches/main"},
+               R"({"name":"main","protected":false})");
+}
+
+} // namespace
+
+TEST_CASE("pr status: a repository with no CI at all is no_ci at once, and merge refuses it",
+          "[tools][forge]") {
+    ForgeHarness f;
+    f.gh.on_json({"api", "graphql", "number=12"}, no_checks({}));
+    ci_here(f.gh, 0, 0);
+    f.gh.on({"pr merge 12"}, {.exit_code = 0, .out = "", .err = {}});
+    const auto r = f.h.call(forge::pr_tool(), {{"pr", 12}});
+    INFO(r.content);
+    REQUIRE_FALSE(r.is_error);
+    CHECK(has(r.content, "verdict: no_ci"));
+    CHECK(has(r.content, "no CI here, so no verdict: the PR stays open"));
+    const auto m = f.h.call(forge::pr_write_tool(), {{"action", "merge"}, {"pr", 12}});
+    CHECK(m.is_error);
+    CHECK(has(m.content, "no CI here"));
+    CHECK(f.gh.count("pr merge") == 0);
+}
+
+TEST_CASE("pr status: CI that reported nothing is never mergeable, whatever GitHub's state says",
+          "[tools][forge]") {
+    for (const char* state : {"CLEAN", "BLOCKED"}) {
+        INFO(state);
+        ForgeHarness f;
+        f.gh.on_json({"api", "graphql", "number=12"}, no_checks({{"mergeStateStatus", state}}));
+        ci_here(f.gh, 2, 0);
+        f.gh.on({"pr merge 12"}, {.exit_code = 0, .out = "", .err = {}});
+        f.gh.on({"--admin"}, {.exit_code = 0, .out = "", .err = {}});
+        const auto r = f.h.call(forge::pr_tool(), {{"pr", 12}});
+        CHECK(has(r.content, "verdict: pending"));
+        const auto m = f.h.call(forge::pr_write_tool(), {{"action", "merge"}, {"pr", 12}});
+        CHECK(m.is_error);
+        CHECK(f.gh.count("pr merge") == 0);
+    }
+    // A check app's suite on the head, or a workflow the PR itself adds: CI is coming.
+    ForgeHarness g;
+    g.gh.on_json({"api", "graphql", "number=12"}, no_checks({}));
+    ci_here(g.gh, 0, 1);
+    CHECK(has(g.h.call(forge::pr_tool(), {{"pr", 12}}).content, "verdict: pending"));
+    ForgeHarness w;
+    w.gh.on_json({"api", "graphql", "number=12"},
+                 no_checks({{"files",
+                             boost::json::object{
+                                 {"pageInfo", {{"hasNextPage", false}, {"endCursor", nullptr}}},
+                                 {"nodes",
+                                  boost::json::array{boost::json::object{
+                                      {"path", ".github/workflows/ci.yml"}}}}}}}));
+    ci_here(w.gh, 0, 0);
+    CHECK(has(w.h.call(forge::pr_tool(), {{"pr", 12}}).content, "verdict: pending"));
+    // What cannot be read is no proof of no CI: pending, as before.
+    ForgeHarness u;
+    u.gh.on_json({"api", "graphql", "number=12"}, no_checks({}));
+    CHECK(has(u.h.call(forge::pr_tool(), {{"pr", 12}}).content, "verdict: pending"));
+}
+
+TEST_CASE("pr {} picks this repository's PR for the branch, not a fork's of the same name",
+          "[tools][forge]") {
+    auto v = boost::json::parse(gh_fixture("status_branch.json"));
+    auto& data = v.at("data").as_object();
+    auto& nodes = data.at("repository").at("pullRequests").at("nodes").as_array();
+    auto ours = nodes.front().as_object();
+    ours["isCrossRepository"] = false;
+    auto fork = ours;
+    fork["number"] = 99;
+    fork["url"] = "https://github.com/acme/widget/pull/99";
+    fork["isCrossRepository"] = true;
+    fork["headRepositoryOwner"] = boost::json::object{{"login", "someone"}};
+    data["viewer"] = boost::json::object{{"login", "me"}};
+    // The fork's PR is the newest; ours is older, and merged, beside an open one of ours.
+    auto merged = ours;
+    merged["number"] = 30;
+    merged["state"] = "MERGED";
+    nodes = boost::json::array{fork, merged, ours};
+    ForgeHarness f;
+    f.gh.on_json({"api", "graphql", "branch={branch}"}, boost::json::serialize(v));
+    const auto r = f.h.call(forge::pr_tool(), {});
+    INFO(r.content);
+    REQUIRE_FALSE(r.is_error);
+    CHECK(has(r.content, "pr: #34 (OPEN)"));
+    CHECK(f.gh.calls.size() == 1);
+    // Our own fork, pushed from: a cross-repository head of the viewer's is ours too.
+    auto own_fork = fork;
+    own_fork["headRepositoryOwner"] = boost::json::object{{"login", "me"}};
+    own_fork["number"] = 41;
+    nodes = boost::json::array{fork, own_fork};
+    ForgeHarness g;
+    g.gh.on_json({"api", "graphql", "branch={branch}"}, boost::json::serialize(v));
+    CHECK(has(g.h.call(forge::pr_tool(), {}).content, "pr: #41 (OPEN)"));
+    // Only forks' PRs of that name (ours is older than the newest few): none is this checkout's.
+    nodes = boost::json::array{fork};
+    ForgeHarness k;
+    k.gh.on_json({"api", "graphql", "branch={branch}"}, boost::json::serialize(v));
+    const auto none = k.h.call(forge::pr_tool(), {});
+    INFO(none.content);
+    CHECK(none.is_error);
+    CHECK(has(none.content, "pr {pr: <number>}"));
+    CHECK_FALSE(has(none.content, "#99"));
+}
+
+TEST_CASE("digest_log ranks the real error over earlier noise, and keeps the last",
+          "[tools][forge]") {
+    std::string log;
+    for (int i = 0; i < 900; ++i) {
+        log += std::format("warning: error-prone call deprecated, noise {:03}\n", i);
+    }
+    log += "src/parse.cpp:12:5: error: no member named 'x' in 'Token'\n";
+    for (int i = 0; i < 150; ++i) {
+        log += std::format("step output {}\n", i);
+    }
+    log += "##[error]Process completed with exit code 1.\n";
+    const auto d = forge::digest_log(log);
+    const auto errors = d.substr(0, d.find("last 100 lines:"));
+    CHECK(has(errors, "src/parse.cpp:12:5: error: no member named 'x'"));
+    CHECK(has(errors, "noise 899")); // the last of the noise, not the first
+    CHECK_FALSE(has(errors, "noise 000"));
+    CHECK(has(errors, "error lines not shown"));
+    CHECK(has(d, "##[error]Process completed with exit code 1."));
+    // ##[error] lines outrank plain noise as well.
+    std::string marked = "##[error]the build broke here\n";
+    for (int i = 0; i < 900; ++i) {
+        marked += std::format("error-prone noise {:03}\n", i);
+    }
+    for (int i = 0; i < 150; ++i) {
+        marked += std::format("step output {}\n", i);
+    }
+    CHECK(has(forge::digest_log(marked), "##[error]the build broke here"));
+}
+
+TEST_CASE("pr_write posts no configured key, in a PR or a reply", "[tools][forge]") {
+    const std::vector<std::string> keys{"plainkeyvalue1234"}; // no known shape: only configured
+    const lol::config::Scrubber scrubber{keys};
+    ForgeHarness f;
+    f.h.services.scrubber = [&scrubber] { return &scrubber; };
+    auto r = f.h.call(forge::pr_write_tool(),
+                      {{"action", "create"}, {"title", "t"}, {"body", "token plainkeyvalue1234"}});
+    CHECK(r.is_error);
+    CHECK(has(r.content, "not posted"));
+    CHECK_FALSE(has(r.content, "plainkeyvalue1234"));
+    r = f.h.call(forge::pr_write_tool(),
+                 {{"action", "reply"},
+                  {"pr", 12},
+                  {"replies",
+                   boost::json::array{boost::json::object{{"thread_id", "PRRT_1"},
+                                                          {"body", "use plainkeyvalue1234"}}}}});
+    CHECK(r.is_error);
+    CHECK(has(r.content, "not posted"));
+    CHECK(f.gh.calls.empty());
 }

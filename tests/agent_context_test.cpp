@@ -1,11 +1,15 @@
 #include "lol/agent/context.hpp"
+#include "lol/simd/utf8.hpp"
 
 #include "support/agent_fakes.hpp"
+#include "support/process_state.hpp"
 #include <unistd.h>
 
 #include <catch2/catch_test_macros.hpp>
 
 #include <array>
+#include <cstdlib>
+#include <ctime>
 #include <filesystem>
 #include <format>
 #include <functional>
@@ -270,4 +274,91 @@ TEST_CASE("live project: a glob's old dir is watched no more", "[agent]") {
     (void)live->reload();
     r.repo.write("old/b.md", "nobody reads this");
     CHECK(live->reload() == nullptr); // before: `old` stayed scanned, and read all again
+}
+
+TEST_CASE("system prompt: a Latin-1 byte in CLAUDE.md, a skill or the branch is made valid",
+          "[agent][context]") {
+    // One bad byte anywhere in the system prompt and every request is refused as invalid JSON.
+    constexpr std::array kBare{lol::embedded::Entry{"prompts/system.md", kEntries[0].content}};
+    lol::prompt::Library lib(kBare);
+    TempDir d;
+    fs::create_directories(d.path() / ".git");
+    d.write("CLAUDE.md", "caf\xe9 rule.");
+    d.write(".claude/skills/menu/SKILL.md",
+            "---\nname: menu\ndescription: the caf\xe9 menu\n---\nbody\n");
+    auto ctx = ProjectContext::discover(imports::find_roots(d.path(), {}), lib);
+    Environment env;
+    env.git = "branch caf\xe9, 0 changed";
+    auto r = system_prompt(lib, env, ctx, "tmp/lol");
+    REQUIRE(r);
+    CHECK(lol::simd::valid_utf8(*r) == *r);
+    CHECK(r->contains("caf\xef\xbf\xbd rule.")); // U+FFFD where the byte was
+    CHECK(r->contains("branch caf\xef\xbf\xbd"));
+}
+
+TEST_CASE("environment: the date is the user's, not UTC's", "[agent][context]") {
+    // UTC+14 (POSIX TZ: the sign is reversed): from 10:00 UTC on, it is already tomorrow there.
+    struct Retzset {
+        Retzset() = default;
+        Retzset(const Retzset&) = delete;
+        Retzset& operator=(const Retzset&) = delete;
+        Retzset(Retzset&&) = delete;
+        Retzset& operator=(Retzset&&) = delete;
+
+        ~Retzset() { ::tzset(); }
+    } const retzset; // declared before the guard: re-reads TZ after the guard puts it back
+
+    const lol::test::ScopedEnv tz{{"TZ", "LOL-14"}};
+    ::tzset();
+    TempDir d;
+    FakeShell none;
+    none.on("git", 128, "fatal: not a git repository");
+    const auto env = run_co(
+        [](FakeShell& shell, const fs::path& dir) -> asio::awaitable<Environment> {
+            co_return co_await probe_environment(shell, dir, "m", "m");
+        },
+        none,
+        d.path());
+    const auto there = std::time(nullptr) + (static_cast<std::time_t>(14) * 3600);
+    std::tm tm{};
+    ::gmtime_r(&there, &tm);
+    std::array<char, 16> want{};
+    (void)std::strftime(want.data(), want.size(), "%Y-%m-%d", &tm);
+    CHECK(env.date == std::string(want.data()));
+}
+
+TEST_CASE("system prompt: the environment is the volatile tail, the rest a stable block",
+          "[agent][context]") {
+    const std::string full = "SYS\n# Project instructions\nrules\n# Environment\n- date: "
+                             "2026-12-20\n- staff: a + b\n\nGPT ADDON";
+    const auto split = split_volatile(full);
+    CHECK(split.stable == "SYS\n# Project instructions\nrules");
+    CHECK(split.tail == "# Environment\n- date: 2026-12-20\n- staff: a + b\n\nGPT ADDON");
+    // A resume a day later, with another staff: the stable block is byte for byte the same.
+    const auto later = split_volatile("SYS\n# Project instructions\nrules\n# Environment\n- date: "
+                                      "2026-12-21\n- staff: c\n\nGPT ADDON");
+    CHECK(later.stable == split.stable);
+    // No environment heading: all of it is stable.
+    const auto plain = split_volatile("just a prompt");
+    CHECK(plain.stable == "just a prompt");
+    CHECK(plain.tail.empty());
+}
+
+TEST_CASE("system prompt: the scratchpad and its rule are in the volatile environment block",
+          "[agent][context][prompt]") {
+    Environment env;
+    env.cwd = "/work/repo";
+    auto without = system_prompt(lol::prompt::Library::builtin(), env, ProjectContext{}, "tmp/lol");
+    REQUIRE(without);
+    CHECK_FALSE(without->contains("- scratchpad:")); // none could be made: no line, no dead path
+    CHECK(without->contains("one-off scripts, temp files: the scratchpad"));
+
+    env.scratchpad = "/tmp/lol-1000/scratchpad/7";
+    auto with = system_prompt(lol::prompt::Library::builtin(), env, ProjectContext{}, "tmp/lol");
+    REQUIRE(with);
+    const auto split = split_volatile(*with);
+    CHECK_FALSE(split.stable.contains("/tmp/lol-1000")); // the cached part is the same per session
+    CHECK(split.tail.contains("- cwd: /work/repo\n- scratchpad: /tmp/lol-1000/scratchpad/7 ("));
+    CHECK(split.tail.contains("`python3 /tmp/lol-1000/scratchpad/7/x.py`"));
+    CHECK(split.tail.contains("deleted when lol exits"));
 }

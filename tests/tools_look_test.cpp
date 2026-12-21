@@ -1,0 +1,390 @@
+#include "lol/tools/builtin.hpp"
+#include "lol/tools/process.hpp"
+#include "lol/tools/web/look.hpp"
+
+#include "support/cdp_fakes.hpp"
+#include "support/net_fakes.hpp"
+#include "support/process_state.hpp"
+#include "support/tools_fakes.hpp"
+
+#include <boost/asio/bind_cancellation_slot.hpp>
+#include <boost/asio/cancellation_signal.hpp>
+#include <boost/asio/co_spawn.hpp>
+#include <boost/asio/post.hpp>
+#include <boost/json/parse.hpp>
+#include <catch2/catch_test_macros.hpp>
+
+#include <atomic>
+#include <chrono>
+#include <exception>
+#include <expected>
+#include <filesystem>
+#include <fstream>
+#include <optional>
+#include <sstream>
+#include <string>
+
+using namespace lol;
+using namespace std::chrono_literals;
+
+namespace {
+
+using lol::test::FakeDevTools;
+
+std::string slurp(const std::filesystem::path& p) {
+    const std::ifstream f(p);
+    std::stringstream ss;
+    ss << f.rdbuf();
+    return ss.str();
+}
+
+// What a look leaves behind: the process group it started, and its profile directory.
+struct Traces {
+    std::atomic<pid_t> group{0};
+
+    tools::SpawnHooks hooks() {
+        return {.on_spawn =
+                    [this](pid_t pgid, std::string_view) {
+                        group = pgid;
+                        return std::uint64_t{1};
+                    },
+                .on_exit = [](std::uint64_t) {}};
+    }
+};
+
+// Launch, one look, close: what run_look does.
+boost::asio::awaitable<std::expected<tools::web::Look, std::string>>
+look_once(tools::web::Browser::Spec spec, std::string url, tools::web::Viewport viewport) {
+    const auto deadline = std::chrono::steady_clock::now() + spec.page_limit; // one for the look
+    auto browser = co_await tools::web::Browser::launch(std::move(spec));
+    if (!browser) {
+        co_return std::unexpected(browser.error());
+    }
+    auto got = co_await (*browser)->look(std::move(url), viewport, deadline);
+    co_await (*browser)->close();
+    co_return got;
+}
+
+// A browser script in `dir` that does `before` (shell), then prints where `devtools` listens and
+// runs `after` in its place.
+std::filesystem::path browser_script(const std::filesystem::path& dir,
+                                     const FakeDevTools& devtools,
+                                     std::string_view before,
+                                     std::string_view after) {
+    const auto path = dir / "chromium";
+    std::ofstream f(path);
+    f << "#!/bin/sh\n"
+      << before << "\necho 'DevTools listening on " << devtools.ws_url() << "' >&2\nexec " << after
+      << "\n";
+    f.close();
+    std::filesystem::permissions(path, std::filesystem::perms::owner_all);
+    return path;
+}
+
+void check_nothing_left(const Traces& traces, const std::filesystem::path& profile) {
+    REQUIRE(traces.group.load() > 0);
+    CHECK(tools::group_members(traces.group.load()).empty());
+    CHECK(tools::zombie_children().empty());
+    CHECK_FALSE(std::filesystem::exists(profile));
+}
+
+} // namespace
+
+TEST_CASE("look: the page as text first, then the picture, and nothing left behind",
+          "[tools][web][look]") {
+    lol::test::TempDir dir;
+    FakeDevTools devtools;
+    Traces traces;
+    boost::asio::io_context ioc;
+    const auto profile = dir.path() / "profile";
+    auto got = lol::test::net::run(
+        ioc,
+        look_once(
+            {.exe = devtools.browser(dir.path()), .profile_dir = profile, .hooks = traces.hooks()},
+            "http://127.0.0.1:1/",
+            tools::web::kDesktop));
+    REQUIRE(got.has_value());
+    CHECK(got->title == "Shop");
+    CHECK(got->final_url == "http://127.0.0.1:1/cart");
+    CHECK(got->outline == "heading \"Cart\" level=1\n"
+                          "button \"Pay\"\n"
+                          "textbox \"Email\" value=\"a@b.c\"\n"
+                          "text \"Total: 3 items\"");
+    CHECK(got->errors == std::vector<std::string>{"cart failed", "TypeError: total is undefined"});
+    CHECK(got->failed ==
+          std::vector<std::string>{"net::ERR_CONNECTION_REFUSED http://127.0.0.1:1/app.js",
+                                   "404 http://127.0.0.1:1/a.css"});
+    CHECK(got->png_base64 == "iVBORw0KGgo=");
+    const auto argv = slurp(dir.path() / "argv");
+    CHECK(argv.find("--user-data-dir=" + profile.string() + "\n") != std::string::npos);
+    CHECK(argv.find("--remote-debugging-port=0\n") != std::string::npos);
+    CHECK(argv.find("--headless=new\n") != std::string::npos);
+    bool sized = false;
+    for (const auto& call : devtools.calls()) {
+        if (call.at("method") == "Emulation.setDeviceMetricsOverride") {
+            sized =
+                call.at("params").at("width") == 1280 && call.at("params").at("mobile") == false;
+        }
+    }
+    CHECK(sized);
+    check_nothing_left(traces, profile);
+}
+
+TEST_CASE("look: phone width is a mobile viewport", "[tools][web][look]") {
+    lol::test::TempDir dir;
+    FakeDevTools devtools;
+    boost::asio::io_context ioc;
+    auto got = lol::test::net::run(
+        ioc,
+        look_once({.exe = devtools.browser(dir.path()), .profile_dir = dir.path() / "profile"},
+                  "http://127.0.0.1:1/",
+                  tools::web::kPhone));
+    REQUIRE(got.has_value());
+    bool phone = false;
+    for (const auto& call : devtools.calls()) {
+        if (call.at("method") == "Emulation.setDeviceMetricsOverride") {
+            phone = call.at("params").at("width") == 390 && call.at("params").at("mobile") == true;
+        }
+    }
+    CHECK(phone);
+}
+
+TEST_CASE("look: a browser that exits at once says what it printed", "[tools][web][look]") {
+    lol::test::TempDir dir;
+    FakeDevTools devtools;
+    Traces traces;
+    boost::asio::io_context ioc;
+    const auto profile = dir.path() / "profile";
+    auto got = lol::test::net::run(ioc,
+                                   look_once({.exe = devtools.browser(dir.path(), "chromium", true),
+                                              .profile_dir = profile,
+                                              .hooks = traces.hooks()},
+                                             "http://127.0.0.1:1/",
+                                             tools::web::kDesktop));
+    REQUIRE_FALSE(got.has_value());
+    CHECK(got.error().starts_with("chrome: exited before it opened a page: "));
+    CHECK(got.error().find("cannot open display") != std::string::npos);
+    check_nothing_left(traces, profile);
+}
+
+TEST_CASE("look: a page that never loads stops at the limit and kills the browser",
+          "[tools][web][look]") {
+    lol::test::TempDir dir;
+    FakeDevTools devtools({.answer_navigate = false});
+    Traces traces;
+    boost::asio::io_context ioc;
+    const auto profile = dir.path() / "profile";
+    auto got = lol::test::net::run(ioc,
+                                   look_once({.exe = devtools.browser(dir.path()),
+                                              .profile_dir = profile,
+                                              .hooks = traces.hooks(),
+                                              .page_limit = 300ms},
+                                             "http://127.0.0.1:1/",
+                                             tools::web::kDesktop));
+    REQUIRE_FALSE(got.has_value());
+    CHECK(got.error() == "chrome: http://127.0.0.1:1/ did not finish loading within 0 s");
+    check_nothing_left(traces, profile);
+}
+
+TEST_CASE("look: a cancelled look kills the browser and removes its profile",
+          "[tools][web][look]") {
+    lol::test::TempDir dir;
+    boost::asio::io_context ioc;
+    boost::asio::cancellation_signal cancel;
+    FakeDevTools devtools({.answer_navigate = false, .on_navigate = [&ioc, &cancel] {
+                               boost::asio::post(ioc, [&cancel] {
+                                   cancel.emit(boost::asio::cancellation_type::terminal);
+                               });
+                           }});
+    Traces traces;
+    const auto profile = dir.path() / "profile";
+    std::exception_ptr error;
+    bool finished = false;
+    boost::asio::co_spawn(
+        ioc,
+        look_once(
+            {.exe = devtools.browser(dir.path()), .profile_dir = profile, .hooks = traces.hooks()},
+            "http://127.0.0.1:1/",
+            tools::web::kDesktop),
+        boost::asio::bind_cancellation_slot(cancel.slot(), [&](std::exception_ptr e, const auto&) {
+            error = std::move(e);
+            finished = true;
+        }));
+    ioc.run();
+    CHECK(finished);
+    check_nothing_left(traces, profile);
+}
+
+TEST_CASE("look: the outline names roles, skips what is hidden and repeats no name",
+          "[tools][web][look]") {
+    const auto nodes = boost::json::parse(R"([
+        {"nodeId":"1","role":{"value":"RootWebArea"},"childIds":["2","4"]},
+        {"nodeId":"2","parentId":"1","role":{"value":"link"},"name":{"value":"Docs"},"childIds":["3"]},
+        {"nodeId":"3","parentId":"2","role":{"value":"StaticText"},"name":{"value":"Docs"}},
+        {"nodeId":"4","parentId":"1","role":{"value":"navigation"},"childIds":["5"]},
+        {"nodeId":"5","parentId":"4","role":{"value":"link"},"name":{"value":"Home"}}
+    ])")
+                           .as_array();
+    CHECK(tools::web::ax_outline(nodes, 1024) == "link \"Docs\"\nnavigation\n  link \"Home\"");
+    CHECK(tools::web::ax_outline(nodes, 16) == "link \"Docs\"\n[outline cut at 0 KB]");
+}
+
+TEST_CASE("web look: no browser on the machine says how to get one", "[tools][web][look]") {
+    lol::test::TempDir empty;
+    const lol::test::ScopedEnv env{{"PATH", empty.path().c_str()}, {"HOME", empty.path().c_str()}};
+    test::ToolHarness h;
+    const auto r = h.call(
+        tools::web_tool(),
+        boost::json::parse(R"({"urls":["http://127.0.0.1:1/"],"look":"desktop"})").as_object());
+    CHECK(r.is_error);
+    CHECK(r.content == "web: no Chrome or Chromium: npx playwright install chromium, or a browser "
+                       "MCP");
+    // true is taken as "desktop": the shape a model may send
+    const auto alias =
+        h.call(tools::web_tool(),
+               boost::json::parse(R"({"urls":["http://127.0.0.1:1/"],"look":true})").as_object());
+    CHECK(alias.content == r.content);
+}
+
+TEST_CASE("web look: one URL, and true or \"phone\"", "[tools][web][look]") {
+    test::ToolHarness h;
+    const auto two = h.call(
+        tools::web_tool(),
+        boost::json::parse(R"({"urls":["http://a.example/","http://b.example/"],"look":"desktop"})")
+            .as_object());
+    CHECK(two.is_error);
+    CHECK(two.content ==
+          "web: `look` takes one URL (one picture per call): make one call per page");
+    const auto bad =
+        h.call(tools::web_tool(),
+               boost::json::parse(R"({"urls":["http://a.example/"],"look":"tablet"})").as_object());
+    CHECK(bad.is_error);
+    CHECK(bad.content == "web: `look` is \"desktop\" (1280×800) or \"phone\" (390×844)");
+}
+
+TEST_CASE("web look: through the tool, the text then the picture", "[tools][web][look]") {
+    lol::test::TempDir bin;
+    FakeDevTools devtools;
+    (void)devtools.browser(bin.path(), "chromium");
+    const lol::test::ScopedEnv env{{"PATH", bin.path().c_str()}};
+    test::ToolHarness h;
+    const auto r = h.call(
+        tools::web_tool(),
+        boost::json::parse(R"({"urls":["http://127.0.0.1:1/"],"look":"phone"})").as_object());
+    REQUIRE_FALSE(r.is_error);
+    CHECK(r.content.starts_with("## http://127.0.0.1:1/cart\ntitle: Shop\nviewport: 390×844 "
+                                "(phone)\n\noutline:\nheading \"Cart\" level=1\n"));
+    CHECK(r.content.find("\nconsole errors:\n- cart failed\n- TypeError: total is undefined\n") !=
+          std::string::npos);
+    CHECK(r.content.find("\nfailed requests:\n- net::ERR_CONNECTION_REFUSED "
+                         "http://127.0.0.1:1/app.js\n- 404 http://127.0.0.1:1/a.css\n") !=
+          std::string::npos);
+    CHECK(r.content.find("\nscreenshot: ") != std::string::npos);
+    const auto image = test::must(r.image);
+    CHECK(image.media_type == "image/png");
+    CHECK(image.base64 == "iVBORw0KGgo=");
+}
+
+TEST_CASE("look: the browser's start counts against the one limit of the look",
+          "[tools][web][look]") {
+    lol::test::TempDir dir;
+    FakeDevTools devtools({.load_delay = 400ms});
+    Traces traces;
+    boost::asio::io_context ioc;
+    const auto profile = dir.path() / "profile";
+    // Each part alone is under the limit; together they are not.
+    auto got = lol::test::net::run(
+        ioc,
+        look_once({.exe = browser_script(dir.path(), devtools, "sleep 0.4", "/bin/sleep 600"),
+                   .profile_dir = profile,
+                   .hooks = traces.hooks(),
+                   .page_limit = 600ms},
+                  "http://127.0.0.1:1/",
+                  tools::web::kDesktop));
+    REQUIRE_FALSE(got.has_value());
+    CHECK(got.error().find("did not finish loading") != std::string::npos);
+    check_nothing_left(traces, profile);
+}
+
+TEST_CASE("look: a profile path that already exists is refused and left as it was",
+          "[tools][web][look]") {
+    lol::test::TempDir dir;
+    FakeDevTools devtools;
+    boost::asio::io_context ioc;
+    const auto profile = dir.path() / "profile";
+    std::filesystem::create_directories(profile);
+    std::ofstream(profile / "keep") << "not the browser's";
+    auto got =
+        lol::test::net::run(ioc,
+                            look_once({.exe = devtools.browser(dir.path()), .profile_dir = profile},
+                                      "http://127.0.0.1:1/",
+                                      tools::web::kDesktop));
+    REQUIRE_FALSE(got.has_value());
+    CHECK(got.error().starts_with("chrome: " + profile.string() + ": "));
+    CHECK(slurp(profile / "keep") == "not the browser's");
+    CHECK(devtools.calls().empty()); // no browser ran on it
+}
+
+TEST_CASE("look: a cancelled look of a browser that never stops printing leaves nothing",
+          "[tools][web][look]") {
+    // The output reader may have a read completed when the Browser goes: it owns its pipe.
+    lol::test::TempDir dir;
+    boost::asio::io_context ioc;
+    boost::asio::cancellation_signal cancel;
+    FakeDevTools devtools({.answer_navigate = false, .on_navigate = [&ioc, &cancel] {
+                               boost::asio::post(ioc, [&cancel] {
+                                   cancel.emit(boost::asio::cancellation_type::terminal);
+                               });
+                           }});
+    Traces traces;
+    const auto profile = dir.path() / "profile";
+    bool finished = false;
+    boost::asio::co_spawn(
+        ioc,
+        look_once({.exe = browser_script(dir.path(), devtools, "", "yes noise >&2"),
+                   .profile_dir = profile,
+                   .hooks = traces.hooks()},
+                  "http://127.0.0.1:1/",
+                  tools::web::kDesktop),
+        boost::asio::bind_cancellation_slot(
+            cancel.slot(), [&](const std::exception_ptr&, const auto&) { finished = true; }));
+    ioc.run();
+    CHECK(finished);
+    check_nothing_left(traces, profile);
+}
+
+TEST_CASE("look: a browser that never closes its tab still ends the look, at the limit",
+          "[tools][web][look]") {
+    lol::test::TempDir dir;
+    FakeDevTools devtools({.answer_navigate = false, .answer_close = false});
+    Traces traces;
+    boost::asio::io_context ioc;
+    const auto profile = dir.path() / "profile";
+    const auto start = std::chrono::steady_clock::now();
+    auto got = lol::test::net::run(ioc,
+                                   look_once({.exe = devtools.browser(dir.path()),
+                                              .profile_dir = profile,
+                                              .hooks = traces.hooks(),
+                                              .page_limit = 300ms},
+                                             "http://127.0.0.1:1/",
+                                             tools::web::kDesktop));
+    REQUIRE_FALSE(got.has_value());
+    CHECK(got.error() == "chrome: http://127.0.0.1:1/ did not finish loading within 0 s");
+    CHECK(std::chrono::steady_clock::now() - start < 5s);
+    check_nothing_left(traces, profile);
+}
+
+TEST_CASE("look: a request that redirects and then fails names where it went",
+          "[tools][web][look]") {
+    lol::test::TempDir dir;
+    FakeDevTools devtools({.redirect_to = "http://127.0.0.1:1/moved.js"});
+    boost::asio::io_context ioc;
+    auto got = lol::test::net::run(
+        ioc,
+        look_once({.exe = devtools.browser(dir.path()), .profile_dir = dir.path() / "profile"},
+                  "http://127.0.0.1:1/",
+                  tools::web::kDesktop));
+    REQUIRE(got.has_value());
+    REQUIRE_FALSE(got->failed.empty());
+    CHECK(got->failed.front() == "net::ERR_CONNECTION_REFUSED http://127.0.0.1:1/moved.js");
+}

@@ -4,8 +4,11 @@
 #include "lol/ui/text.hpp"
 
 #include <algorithm>
+#include <cctype>
+#include <cmath>
 #include <format>
 #include <iterator>
+#include <string_view>
 #include <utility>
 
 namespace lol::ui {
@@ -13,11 +16,13 @@ namespace lol::ui {
 namespace {
 
 constexpr std::size_t kNameMax = 14;
-constexpr std::size_t kModelMax = 16; // `claude-opus-5-1…`: enough to tell two models apart
+constexpr std::size_t kModelMax = 32; // `router/gpt-6.2-sol[400k]`, `anthropic/claude-opus-5-5[1m]`
 constexpr std::size_t kElapsedCols = 5;
 constexpr std::size_t kTokenCols = 6;
 constexpr std::size_t kActionMin = 8;
 constexpr std::size_t kActionMax = 60; // a wide terminal keeps time and tokens near the action
+constexpr std::size_t kSpeedMax = 8;   // `9.9k t/s`, `120k t/s`
+constexpr double kSlowTps = 20;        // a reply slower than this reads yellow
 
 std::string glyph(AgentState state, const Style& style) {
     switch (state) {
@@ -40,9 +45,68 @@ std::string one_line(std::string_view s) {
     return out;
 }
 
-// The model as a row shows it: `opus`, not `openrouter/anthropic/opus`.
-std::string short_model(const AgentRow& row) {
-    return one_line(show::model(row.model));
+// A context window as a row's brackets show it: `400k`, `1m`.
+std::string window(std::uint64_t tokens) {
+    auto out = show::tokens(tokens);
+    std::ranges::transform(out, out.begin(), [](unsigned char c) { return std::tolower(c); });
+    return out;
+}
+
+// A row's model in its parts: `router/` `gpt-6.2-sol` `[400k]` for `work.router/openai/gpt-6.2-sol`
+// with a 400k window. The provider loses its profile (staff never crosses profiles, so it is
+// noise); the model is its last part (show::model); the window is unknown → no brackets. The ref's
+// shape is the config's (`[<profile>.]<provider>/<model>`), split here because `ui` sits below
+// `config` (12-architecture § dependency rule).
+struct RowModel {
+    std::string provider, name, window;
+
+    [[nodiscard]] std::string plain() const { return provider + name + window; }
+};
+
+RowModel row_model(const AgentRow& row) {
+    const std::string_view ref = row.model;
+    RowModel m{.provider = {}, .name = one_line(show::model(ref)), .window = {}};
+    if (const auto slash = ref.find('/'); slash != std::string_view::npos) {
+        auto provider = ref.substr(0, slash);
+        if (const auto dot = provider.find('.'); dot != std::string_view::npos) {
+            provider.remove_prefix(dot + 1);
+        }
+        m.provider = one_line(provider) + "/";
+    }
+    if (row.context_window > 0) {
+        m.window = "[" + window(row.context_window) + "]";
+    }
+    return m;
+}
+
+// `router/gpt-6.2-sol[400k]` fitted to `cols`: provider and window dim, the model in an accent. A
+// cut one is dim whole: its parts no longer line up.
+std::string model_cell(const AgentRow& row, std::size_t cols, const Style& s) {
+    const auto m = row_model(row);
+    const auto plain = m.plain();
+    const auto w = text::width(plain);
+    if (w > cols) {
+        return s.paint(Tone::dim, text::fit(plain, cols));
+    }
+    return s.paint(Tone::dim, m.provider) + s.paint(Tone::magenta, m.name) +
+           s.paint(Tone::dim, m.window) + text::repeat(" ", cols - w);
+}
+
+// Output speed: `84 t/s` under 1000, then `1.4k t/s` under 10k, then `12k t/s`. Empty: unknown.
+std::string speed(double tps) {
+    if (!(tps > 0)) {
+        return {};
+    }
+    const auto whole = std::llround(tps);
+    if (whole < 1000) {
+        return std::format("{} t/s", whole);
+    }
+    const auto tenths = std::llround(tps / 100.0); // in 0.1k
+    if (tenths < 100) {
+        return tenths % 10 == 0 ? std::format("{}k t/s", tenths / 10)
+                                : std::format("{}.{}k t/s", tenths / 10, tenths % 10);
+    }
+    return std::format("{}k t/s", std::llround(tps / 1000.0));
 }
 
 // The widest `text_of(row)` among `rows`, at most `cap` columns: one column for every row.
@@ -55,40 +119,50 @@ std::size_t column(std::span<const AgentRow* const> rows, TextOf text_of, std::s
     return std::min(cols, cap);
 }
 
-// ` ● name   model   action …   27m   239k`. When the row is short the action goes first, then
-// the time and tokens, then the model: the name stays.
-std::string row_line(const AgentRow& row,
-                     std::size_t name_w,
-                     std::size_t model_w,
-                     std::size_t width,
-                     const Style& s) {
-    const auto right = " " + text::fit_right(show::duration(row.elapsed), kElapsedCols) + " " +
-                       text::fit_right(show::tokens(row.tokens), kTokenCols);
-    const auto model = model_w == 0
-                           ? std::string{}
-                           : "   " + s.paint(Tone::dim, text::fit(short_model(row), model_w));
-    const std::size_t model_room = model_w == 0 ? 0 : 3 + model_w;
-    const std::size_t fixed = 3 + name_w + model_room + 3 + text::width(right);
-    std::string line = " " + glyph(row.state, s) + " " + text::fit(one_line(row.name), name_w);
+// The columns every shown row shares.
+struct Columns {
+    std::size_t name = 0;
+    std::size_t model = 0;
+    std::size_t speed = 0; // 0: no row has one
+};
+
+// ` ● name   provider/model[window]   action …   27m   239k · 84 t/s`. When the row is short the
+// action goes first, then the speed, then the time and tokens, then the model: the name stays.
+std::string row_line(const AgentRow& row, const Columns& cols, std::size_t width, const Style& s) {
+    const auto times = s.paint(Tone::dim,
+                               " " + text::fit_right(show::duration(row.elapsed), kElapsedCols) +
+                                   " " + text::fit_right(show::tokens(row.tokens), kTokenCols));
+    const std::size_t times_w = 1 + kElapsedCols + 1 + kTokenCols;
+    const auto tps = speed(row.out_tps);
+    const auto fast = s.paint(row.out_tps < kSlowTps ? Tone::yellow : Tone::green,
+                              text::fit_right(tps, cols.speed));
+    // A row without a speed ends at its tokens: no trailing blanks.
+    const auto rate = tps.empty() ? std::string{} : s.paint(Tone::dim, " · ") + fast;
+    const std::size_t rate_w = cols.speed == 0 ? 0 : 3 + cols.speed;
+    const auto model = cols.model == 0 ? std::string{} : "   " + model_cell(row, cols.model, s);
+    const std::size_t model_room = cols.model == 0 ? 0 : 3 + cols.model;
+    const std::size_t named = 3 + cols.name + model_room;
+    std::string line = " " + glyph(row.state, s) + " " +
+                       s.agent(row.name, text::fit(one_line(row.name), cols.name));
+    const std::size_t fixed = named + 3 + times_w + rate_w;
     if (fixed + kActionMin <= width) {
         const auto action = text::fit(one_line(row.action), std::min(width - fixed, kActionMax));
         line += model;
         line += "   " + (row.state == AgentState::done ? s.paint(Tone::dim, action) : action);
-        line += s.paint(Tone::dim, right);
-        return line;
+        return line + times + rate;
     }
-    const std::size_t named = 3 + name_w + model_room;
-    if (named + text::width(right) <= width) {
-        line += model;
-        line += text::repeat(" ", width - named - text::width(right));
-        line += s.paint(Tone::dim, right);
-        return line;
+    for (const auto right_w : {times_w + rate_w, times_w}) {
+        if (named + right_w <= width) {
+            line += model;
+            line += text::repeat(" ", width - named - right_w);
+            return line + times + (right_w == times_w ? std::string{} : rate);
+        }
     }
     if (named <= width) {
         return line + model;
     }
     line = " " + glyph(row.state, s) + " " +
-           text::truncate(one_line(row.name), width > 3 ? width - 3 : 0);
+           s.agent(row.name, text::truncate(one_line(row.name), width > 3 ? width - 3 : 0));
     return text::width(line) > width ? text::truncate(text::strip_ansi(line), width) : line;
 }
 
@@ -114,13 +188,18 @@ std::vector<std::string> panel(std::span<const AgentRow> rows,
     }
     const auto shown = live.size() > kPanelMaxRows ? kPanelMaxRows : live.size();
     const auto rows_shown = std::span{live}.first(shown);
-    const auto name_w =
-        column(rows_shown, [](const AgentRow& r) { return one_line(r.name); }, kNameMax);
-    const auto model_w = column(rows_shown, short_model, kModelMax);
+    const Columns cols{
+        .name = column(
+            rows_shown, [](const AgentRow& r) { return one_line(r.name); }, kNameMax),
+        .model = column(
+            rows_shown, [](const AgentRow& r) { return row_model(r).plain(); }, kModelMax),
+        .speed = column(
+            rows_shown, [](const AgentRow& r) { return speed(r.out_tps); }, kSpeedMax),
+    };
     std::vector<std::string> out;
     out.reserve(shown + 1);
     for (std::size_t i = 0; i < shown; ++i) {
-        out.push_back(row_line(*live[i], name_w, model_w, width, style));
+        out.push_back(row_line(*live[i], cols, width, style));
     }
     if (live.size() > shown) {
         out.push_back(style.paint(
@@ -274,18 +353,21 @@ queued_rows(std::span<const std::string> queued, std::size_t width, const Style&
 }
 
 std::string tool_line(const ToolLine& tool, std::size_t width, const Style& style) {
+    const auto who = text::sanitize(tool.agent);
     auto plain = text::sanitize(tool.name);
     if (!tool.summary.empty()) {
         plain += " " + text::sanitize(tool.summary);
     }
     std::ranges::replace(plain, '\n', ' ');
-    const auto room = width > 4 ? width - 4 : 0;
+    const auto who_w = who.empty() ? 0 : text::width(who) + 1;
+    const auto room = width > 4 + who_w ? width - 4 - who_w : 0;
     const auto note = tool.note.empty() ? std::string{} : " " + text::sanitize(tool.note);
     const auto note_w = text::width(note);
     const auto body = note_w < room ? text::truncate(plain, room - note_w) + note
                                     : text::truncate(plain + note, room);
     const auto mark = tool.ok ? style.paint(Tone::green, "✓") : style.paint(Tone::red, "✗");
-    return "  " + mark + " " + (tool.ok ? style.paint(Tone::dim, body) : body);
+    const auto by = who.empty() ? std::string{} : style.agent(tool.agent, who) + " ";
+    return "  " + mark + " " + by + (tool.ok ? style.paint(Tone::dim, body) : body);
 }
 
 std::vector<std::string>

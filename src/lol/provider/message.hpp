@@ -67,6 +67,9 @@ struct Usage {
     std::int64_t out = 0;
     std::int64_t cache_read = 0;
     std::int64_t cache_write = 0;
+    // Of cache_write, the tokens written to the one-hour cache: priced at twice the input price,
+    // not the five-minute 1.25 times.
+    std::int64_t cache_write_hour = 0;
 
     bool operator==(const Usage&) const = default;
 
@@ -75,6 +78,7 @@ struct Usage {
         out += other.out;
         cache_read += other.cache_read;
         cache_write += other.cache_write;
+        cache_write_hour += other.cache_write_hour;
         return *this;
     }
 };

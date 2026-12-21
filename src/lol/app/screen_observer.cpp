@@ -18,8 +18,11 @@ void ScreenObserver::on_text(std::string_view agent, std::string_view delta) {
         return;
     }
     const std::scoped_lock lock(mutex_);
+    markdown_.set_width(screen_.size().cols); // the window may have changed since the last one
     print(markdown_.feed(delta));
-    const std::vector<std::string> preview{std::string{markdown_.pending()}};
+    // Only what can fill the preview's rows: the whole open block, at each delta, is O(n²).
+    const std::vector<std::string> preview{std::string{
+        ui::text::tail_rows(markdown_.pending(), ui::kPreviewMaxRows, screen_.size().cols)}};
     screen_.set_preview(preview);
 }
 
@@ -50,7 +53,7 @@ void ScreenObserver::show_call(std::string_view agent,
                                const provider::ToolResult& result) {
     auto line = tool_line_of(call, result);
     if (agent != "main") {
-        line.name = std::format("{} {}", agent, line.name);
+        line.agent = std::string{agent};
     }
     // What cannot be taken back is worth a second and third row before it is cut.
     const std::size_t rows = final_commands(call).empty() ? 1 : 3;
@@ -91,7 +94,10 @@ void ScreenObserver::on_judge(const agent::Verdict& verdict) {
 
 void ScreenObserver::on_mail(std::string_view from, std::string_view to, std::string_view text) {
     const std::scoped_lock lock(mutex_);
-    print({std::format("✉ {} → {}: {}", from, to, ui::text::sanitize(agent::first_line(text)))});
+    print({std::format("✉ {} → {}: {}",
+                       style_.agent(from, ui::text::sanitize(from)),
+                       style_.agent(to, ui::text::sanitize(to)),
+                       ui::text::sanitize(agent::first_line(text)))});
 }
 
 void ScreenObserver::on_park(std::chrono::system_clock::time_point until) {

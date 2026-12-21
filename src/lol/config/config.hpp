@@ -56,6 +56,8 @@ inline constexpr std::string_view kEnvProfile = "env";
 [[nodiscard]] std::expected<Config, Error> load(const std::filesystem::path& file);
 
 // Writes the config atomically (temp file + rename), mode 0600, creating the parent dir 0700.
+// A `file` that is a symlink (a dotfiles repo) stays one: the file it names is written. The text
+// is rebuilt from the config, so the old file is kept beside it as <name>.bak (0600) first.
 // Providers are written in vector order. A config that would not load back as written (a provider
 // named like a profile) is refused before the file is touched.
 [[nodiscard]] std::expected<void, Error> save(const std::filesystem::path& file,

@@ -1,5 +1,6 @@
 #include "lol/ui/screen.hpp"
 
+#include "lol/ui/terminal.hpp"
 #include "lol/ui/text.hpp"
 
 #include <algorithm>
@@ -106,6 +107,10 @@ std::vector<std::string> Screen::shown_frame(const Fit& fit) const {
     return {frame_.begin(), frame_.begin() + static_cast<std::ptrdiff_t>(fit.frame)};
 }
 
+std::vector<std::string> Screen::shown_preview(const Fit& fit) const {
+    return {preview_.end() - static_cast<std::ptrdiff_t>(fit.preview), preview_.end()};
+}
+
 std::vector<std::string> Screen::live_rows(const Fit& fit) const {
     const auto& st = options_.style;
     const auto rule = st.paint(Tone::dim, text::repeat("─", options_.size.cols));
@@ -193,6 +198,7 @@ std::expected<void, Error> Screen::redraw(std::span<const std::string> committed
     drawn_height_ = live.size();
     drawn_block_top_ = shown.preview;
     drawn_frame_ = shown_frame(shown);
+    drawn_preview_ = shown_preview(shown);
     layout_dirty_ = false;
     return emit(out);
 }
@@ -223,6 +229,7 @@ std::expected<void, Error> Screen::close() {
     // The title from before lol, or none where the terminal keeps no stack of them.
     const std::string title = drawn_title_.empty() ? "" : "\x1b]2;\x07\x1b[23;2t";
     drawn_title_.clear();
+    TerminalGuard::title_pushed(false);
     return emit(title + cup(top, 1) + std::string{kEraseBelow} + "\x1b[?25h");
 }
 
@@ -254,8 +261,9 @@ void Screen::set_preview(std::span<const std::string> lines) {
                    rows.begin() + static_cast<std::ptrdiff_t>(rows.size() - kPreviewMaxRows));
     }
     if (rows != preview_) {
+        // As many rows as before: painted in place, row by row (paint_locked), like the frame.
+        layout_dirty_ = layout_dirty_ || rows.size() != preview_.size();
         preview_ = std::move(rows);
-        layout_dirty_ = true;
     }
 }
 
@@ -278,6 +286,9 @@ void Screen::set_title(std::string_view title) {
 std::expected<void, Error> Screen::paint_locked() {
     if (title_ != drawn_title_ || title_moved_) {
         const std::string keep = drawn_title_.empty() ? "\x1b[22;2t" : "";
+        if (!keep.empty()) {
+            TerminalGuard::title_pushed(true);
+        }
         auto osc = keep + "\x1b]2;" + title_ + "\x07";
         if (auto r = emit(osc); !r) {
             return r;
@@ -288,10 +299,12 @@ std::expected<void, Error> Screen::paint_locked() {
     ++frames_;
     const auto shown = fit();
     const auto frame = shown_frame(shown);
-    if (layout_dirty_ || frame.size() != drawn_frame_.size()) {
+    const auto preview = shown_preview(shown);
+    if (layout_dirty_ || frame.size() != drawn_frame_.size() ||
+        preview.size() != drawn_preview_.size()) {
         return redraw({}, input_active_ ? Cursor::keep : Cursor::end);
     }
-    if (frame == drawn_frame_) {
+    if (frame == drawn_frame_ && preview == drawn_preview_) {
         return {};
     }
     const auto rows = options_.size.rows;
@@ -302,6 +315,13 @@ std::expected<void, Error> Screen::paint_locked() {
         out += kSyncOn;
     }
     out += kSave;
+    for (std::size_t i = 0; i < preview.size(); ++i) { // the preview's rows open the live area
+        if (preview[i] != drawn_preview_[i]) {
+            out += cup(top + i, 1);
+            out += kEraseLine;
+            out += options_.style.paint(Tone::dim, fit_row(preview[i]));
+        }
+    }
     for (std::size_t i = 0; i < frame.size(); ++i) {
         if (frame[i] != drawn_frame_[i]) {
             out += cup(first + i, 1);
@@ -314,6 +334,7 @@ std::expected<void, Error> Screen::paint_locked() {
         out += kSyncOff;
     }
     drawn_frame_ = frame;
+    drawn_preview_ = preview;
     return emit(out);
 }
 
@@ -322,8 +343,8 @@ std::expected<bool, Error> Screen::tick(std::chrono::steady_clock::time_point no
     if (!open_) {
         return false;
     }
-    const bool pending =
-        layout_dirty_ || shown_frame(fit()) != drawn_frame_ || title_ != drawn_title_;
+    const bool pending = layout_dirty_ || shown_frame(fit()) != drawn_frame_ ||
+                         shown_preview(fit()) != drawn_preview_ || title_ != drawn_title_;
     if (!pending || (last_paint_ && now - *last_paint_ < options_.min_frame)) {
         return false;
     }
@@ -387,6 +408,15 @@ bool Screen::fits_input(std::string_view input) const {
 
 std::expected<void, Error> Screen::resize(Size size) {
     const std::scoped_lock lock{mutex_};
+    return resize_locked(size);
+}
+
+std::expected<void, Error> Screen::relayout() {
+    const std::scoped_lock lock{mutex_};
+    return resize_locked(options_.size);
+}
+
+std::expected<void, Error> Screen::resize_locked(Size size) {
     options_.size = size;
     if (!open_) {
         return {};

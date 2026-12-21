@@ -1,0 +1,47 @@
+import { expect, test } from 'bun:test';
+import { listLines, needsCompiler } from './ci';
+import { ciScope } from './lib/ci-scope';
+import type { Leg } from './lib/workflow';
+
+const leg = (name: string, args: string, shard = '1/1'): Leg => ({
+  name,
+  cc: 'clang-19',
+  cxx: 'clang++-19',
+  args: args.split(' '),
+  shard,
+});
+const legs = [
+  leg('lint', '--only public-tree,scripts'),
+  leg('gcc-14', '--only asan'),
+  leg('bench', '--only bench'),
+  leg('tidy-1', '--only tidy', '1/2'),
+  leg('tidy-2', '--only tidy', '2/2'),
+];
+
+test('bin/ci --list marks the legs CI runs for this change, and why', () => {
+  const scope = ciScope(legs, {
+    event: 'local',
+    changed: ['tests/net_test.cpp'],
+    deleted: [],
+    sources: new Map([['tests/net_test.cpp', '\n']]),
+    gate: new Set(),
+  });
+  expect(listLines(scope)).toEqual([
+    'lint             runs   every change: public tree and scripts',
+    'gcc-14           runs   tests/net_test.cpp can break it',
+    'bench            skips  only tests changed (tests/net_test.cpp)',
+    'tidy-1           runs   shard 1/1: 1 file(s) to lint in 1 leg(s)',
+    'tidy-2           skips  1 file(s) need 1 leg(s)',
+    'revert-guard     job    a CI job of its own',
+    'fuzz             job    a CI job of its own',
+    'release-bench    job    release.yml',
+    'release-budgets  job    release.yml',
+    'scope: tests/net_test.cpp: tests only, no bench; tidy: 1 file(s), 1 leg(s)',
+  ]);
+});
+
+test('the lint leg needs no compiler; a leg that builds does', () => {
+  expect(needsCompiler(leg('lint', '--only public-tree,scripts'))).toBe(false);
+  expect(needsCompiler(leg('gcc-14', '--only asan'))).toBe(true);
+  expect(needsCompiler(leg('x', '--skip tidy'))).toBe(true);
+});

@@ -11,15 +11,26 @@ export interface DzReview {
 }
 
 /**
- * undefined when the body lacks the head marker, the verdict line or the counts line. Only an
- * approval that finds nothing may leave the counts out: the reviewer then writes just
- * "0 finding(s)", or no number at all.
+ * undefined when the body lacks the head marker, or (older form) its verdict or counts line.
+ *
+ * What the reviewer decided is GitHub's state for the review, `state` here: when it is known
+ * it decides alone. Only APPROVED is an approval; any other state blocks. The text is then
+ * never read for a verdict, so no wording in it (a quoted verdict line included) can approve.
+ *
+ * Without a state, only the older text form is read: `**Verdict: …**` and a counts line. Only an approval that finds
+ * nothing may leave the counts out: the reviewer then writes just "0 finding(s)", or no number.
  */
-export function parseDzReview(body: string): DzReview | undefined {
+export function parseDzReview(body: string, state?: string): DzReview | undefined {
   const head = /<!-- dz-reviewed-head: ([0-9a-f]{7,40}) -->/.exec(body)?.[1];
+  if (head === undefined) return undefined;
+  // A known state decides alone: text that quotes a verdict line can never outvote it.
+  if (state !== undefined && state !== '') {
+    const verdict = state === 'APPROVED' ? 'Approved.' : 'Changes requested.';
+    return { head, verdict, critical: 0, major: 0, minor: 0, nit: 0 };
+  }
   const verdict = /\*\*Verdict: ([^*]+)\*\*/.exec(body)?.[1]?.trim();
   const counts = /Critical (\d+) · Major (\d+) · Minor (\d+) · Nit (\d+)/.exec(body);
-  if (head === undefined || verdict === undefined) return undefined;
+  if (verdict === undefined) return undefined;
   if (counts === null) {
     const found = /(\d+) finding\(s\)/.exec(body)?.[1] ?? '0';
     const broken = /\b(Critical|Major|Minor|Nit) \d/.test(body); // a counts line, cut or reworded

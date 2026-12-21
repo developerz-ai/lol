@@ -1,11 +1,14 @@
 #include "lol/agent/context.hpp"
 
+#include "lol/simd/utf8.hpp"
+
 #include <sys/utsname.h>
 
 #include <algorithm>
 #include <array>
 #include <cctype>
 #include <chrono>
+#include <ctime>
 #include <format>
 #include <functional>
 #include <iterator>
@@ -139,6 +142,20 @@ void sort_unique(std::vector<std::string>& names) {
     names.erase(first, last);
 }
 
+// Today where the user is: "tomorrow" in a goal means their tomorrow. localtime_r reads TZ and
+// /etc/localtime, and needs no tz database in a static build.
+std::string local_date() {
+    const auto now = std::time(nullptr);
+    std::tm tm{};
+    std::array<char, 16> out{};
+    if (::localtime_r(&now, &tm) == nullptr ||
+        std::strftime(out.data(), out.size(), "%Y-%m-%d", &tm) == 0) {
+        return std::format("{:%Y-%m-%d}",
+                           std::chrono::floor<std::chrono::days>(std::chrono::system_clock::now()));
+    }
+    return out.data();
+}
+
 std::string os_name() {
     utsname u{};
     if (::uname(&u) != 0) {
@@ -153,9 +170,17 @@ std::string os_name() {
 } // namespace
 
 std::string Environment::render() const {
-    return std::format("- cwd: {}\n- OS: {}\n- date: {}\n- model: {}\n- staff: {}\n- git: {}\n"
+    // The rule beside the path: subagents read this block too.
+    const auto pad = scratchpad.empty()
+                         ? std::string{}
+                         : std::format("- scratchpad: {0} (one-off scripts and temp files, run by "
+                                       "path: `python3 {0}/x.py`; deleted when lol exits: what to "
+                                       "keep goes in the repo or the scratch dir)\n",
+                                       scratchpad);
+    return std::format("- cwd: {}\n{}- OS: {}\n- date: {}\n- model: {}\n- staff: {}\n- git: {}\n"
                        "- tree (2 levels):\n{}",
                        cwd,
+                       pad,
                        os,
                        date,
                        model,
@@ -230,8 +255,7 @@ probe_environment(Shell& shell, fs::path cwd, std::string model, std::string sta
     Environment env;
     env.cwd = cwd.string();
     env.os = os_name();
-    env.date = std::format("{:%Y-%m-%d}",
-                           std::chrono::floor<std::chrono::days>(std::chrono::system_clock::now()));
+    env.date = local_date();
     env.model = std::move(model);
     env.staff = std::move(staff);
     // One shell for the branch, the counts and the tree: the first request waits for it. The
@@ -399,6 +423,17 @@ std::expected<std::string, prompt::RenderError> system_prompt(const prompt::Libr
         *out += "\n\n";
         *out += *addon;
     }
+    // A Latin-1 byte in CLAUDE.md, a skill or a branch name makes every request invalid JSON.
+    return simd::valid_utf8(std::move(*out));
+}
+
+SystemPrompt split_volatile(std::string full) {
+    constexpr std::string_view kEnvironment = "\n# Environment\n";
+    const auto at = std::string_view(full).rfind(kEnvironment);
+    if (at == std::string_view::npos) {
+        return SystemPrompt{.stable = std::move(full), .tail = {}};
+    }
+    SystemPrompt out{.stable = full.substr(0, at), .tail = full.substr(at + 1)};
     return out;
 }
 

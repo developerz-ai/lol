@@ -176,3 +176,54 @@ TEST_CASE("cli: help lists every flag the parser takes", "[cli]") {
     }
     CHECK(help.find("4 needs input") != std::string_view::npos); // decision 017
 }
+
+TEST_CASE("cli: a flag's value that is empty or another flag is an error", "[cli]") {
+    using lol::cli::parse;
+    // `lol -m $EMPTY -p fix`: the shell drops the empty word, -m would take -p.
+    for (const auto& args : {Args{"-m", "-p", "fix"},
+                             Args{"-m", "", "-p", "fix"},
+                             Args{"-w", "--json"},
+                             Args{"--model=", "-p", "x"},
+                             Args{"--max-turns", "-p"}}) {
+        const auto parsed = parse(args);
+        REQUIRE_FALSE(parsed.has_value());
+        CHECK(parsed.error().message.contains("needs a value"));
+    }
+}
+
+TEST_CASE("cli: --flag=value works for every flag that takes one", "[cli]") {
+    const auto run =
+        run_of({"--model=kimi", "--worktree=wt1", "--max-cost=2.5", "--max-turns=4", "-p", "go"});
+    CHECK(run.model == "kimi");
+    CHECK(run.worktree == "wt1");
+    CHECK(run.max_cost_usd == 2.5);
+    CHECK(run.max_turns == 4);
+    CHECK(run_of({"--resume=2"}).resume == "2");
+    CHECK_FALSE(lol::cli::parse(Args{"--json=1", "-p"}).has_value()); // takes no value
+}
+
+TEST_CASE("cli: a number after -r is always an index, never a paid prompt", "[cli]") {
+    using lol::cli::parse;
+    CHECK(run_of({"-r", "5"}).resume == "5"); // past the 4th kept: the session layer checks
+    CHECK(run_of({"-r", "5"}).prompt.empty());
+    CHECK(run_of({"-r", "12", "go", "on"}).prompt == "go on");
+    for (const auto* bad : {"0", "007x"}) {
+        INFO(bad);
+        const auto parsed = parse(Args{"-r", bad});
+        if (std::string_view{bad} == "0") {
+            REQUIRE_FALSE(parsed.has_value());
+        } else {
+            CHECK(std::get<lol::cli::Run>(*parsed).prompt == bad); // a word, not a number
+        }
+    }
+}
+
+TEST_CASE("cli: a prompt that is not UTF-8 is made valid, and says so", "[cli]") {
+    const auto run = run_of({"-p", "fix", "caf\xe9"});
+    CHECK(run.prompt == "fix caf\xEF\xBF\xBD");
+    CHECK(run.notice.contains("UTF-8"));
+    CHECK(run_of({"-p", "café"}).notice.empty());
+    const auto bug = lol::cli::parse(Args{"bug", "\xff"});
+    REQUIRE(bug.has_value());
+    CHECK(std::get<lol::cli::Bug>(*bug).text == "\xEF\xBF\xBD");
+}

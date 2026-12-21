@@ -1,6 +1,9 @@
 #include "lol/app/guard.hpp"
+#include "lol/config/fd.hpp"
 
+#include "support/mount_ids.hpp"
 #include "support/process_state.hpp"
+#include "support/temp_dir.hpp"
 #include <fcntl.h>
 #include <linux/filter.h>
 #include <linux/seccomp.h>
@@ -8,18 +11,24 @@
 #include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
+#include <termios.h>
 #include <unistd.h>
 
 #include <catch2/catch_test_macros.hpp>
+#include <climits>
 
 #include <array>
 #include <cerrno>
 #include <chrono>
 #include <csignal>
 #include <cstddef>
+#include <cstdlib>
 #include <expected>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <string>
+#include <system_error>
 #include <thread>
 
 extern char**
@@ -59,6 +68,29 @@ bool dies_within(pid_t pid, std::chrono::milliseconds limit) {
     return false;
 }
 
+lol::config::Fd open_dir(const std::filesystem::path& dir) {
+    return lol::config::Fd{::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)};
+}
+
+// Whether `pid` has `dir` open within `limit`: the guard opens a scratchpad when it reads its line.
+bool holds_open(pid_t pid, const std::filesystem::path& dir, std::chrono::milliseconds limit) {
+    const auto fds = std::filesystem::path("/proc") / std::to_string(pid) / "fd";
+    const auto real = std::filesystem::canonical(dir); // what the kernel names it by
+    const auto end = std::chrono::steady_clock::now() + limit;
+    while (std::chrono::steady_clock::now() < end) {
+        std::error_code ec;
+        for (std::filesystem::directory_iterator it(fds, ec), stop; !ec && it != stop;
+             it.increment(ec)) {
+            std::error_code gone;
+            if (std::filesystem::read_symlink(it->path(), gone) == real) {
+                return true;
+            }
+        }
+        std::this_thread::sleep_for(20ms);
+    }
+    return false;
+}
+
 } // namespace
 
 TEST_CASE("guard: refuses to guard pid 0, 1 or a negative group", "[app]") {
@@ -67,6 +99,99 @@ TEST_CASE("guard: refuses to guard pid 0, 1 or a negative group", "[app]") {
     CHECK_FALSE(guard->watch(0).has_value());
     CHECK_FALSE(guard->watch(1).has_value());
     CHECK_FALSE(guard->watch(-5).has_value());
+}
+
+TEST_CASE("guard: a scratchpad path it could not take whole is refused", "[app]") {
+    const lol::test::TempDir dir;
+    const auto fd = open_dir(dir.path());
+    auto guard = ProcessGuard::start(100ms);
+    REQUIRE(guard.has_value());
+    CHECK_FALSE(guard->remove_at_exit("/tmp/a\nb", fd.get()).has_value());
+    CHECK_FALSE(guard->remove_at_exit(std::string(PIPE_BUF, 'a'), fd.get()).has_value());
+    CHECK_FALSE(guard->remove_at_exit(dir.path()).has_value()); // no fd: no identity
+}
+
+TEST_CASE("guard: at the EOF it deletes the scratchpad, never through a symlink", "[app]") {
+    if (!lol::test::kernel_gives_mount_ids()) {
+        SKIP("no mount id from statx before Linux 5.8: pads stay whole (config_scratchpad_test)");
+    }
+    namespace fs = std::filesystem;
+    const lol::test::TempDir dir;
+    const auto pad = dir / "pad";
+    const auto kept = dir / "kept";
+    fs::create_directories(pad / "a" / "b");
+    fs::create_directories(dir / "outside");
+    std::ofstream(pad / "x.py") << "print(1)";
+    std::ofstream(pad / "a" / "b" / "y.txt") << "y";
+    std::ofstream(dir / "outside" / "keep.txt") << "mine";
+    fs::create_directory_symlink(dir / "outside", pad / "a" / "link");
+    fs::create_symlink(dir / "outside" / "keep.txt", pad / "file-link");
+    fs::create_directories(kept);
+    fs::create_directory_symlink(dir / "outside", dir / "pad-link");
+    {
+        auto guard = ProcessGuard::start(100ms);
+        REQUIRE(guard.has_value());
+        REQUIRE(guard->remove_at_exit(pad, open_dir(pad).get()).has_value());
+    }
+    CHECK_FALSE(fs::exists(pad));
+    CHECK(fs::exists(dir / "outside" / "keep.txt"));
+    {
+        auto guard = ProcessGuard::start(100ms);
+        REQUIRE(guard.has_value());
+        REQUIRE(guard->remove_at_exit(kept, open_dir(kept).get()).has_value());
+        REQUIRE(guard->remove_at_exit({}).has_value()); // lol deleted it itself: none
+    }
+    CHECK(fs::exists(kept));
+    {
+        auto guard = ProcessGuard::start(100ms);
+        REQUIRE(guard.has_value());
+        REQUIRE(
+            guard->remove_at_exit(dir / "pad-link", open_dir(dir / "outside").get()).has_value());
+    }
+    CHECK(fs::is_symlink(dir / "pad-link"));
+    CHECK(fs::exists(dir / "outside" / "keep.txt"));
+}
+
+TEST_CASE("guard: a scratchpad moved and replaced: it empties the one it opened, not the new",
+          "[app]") {
+    if (!lol::test::kernel_gives_mount_ids()) {
+        SKIP("no mount id from statx before Linux 5.8: pads stay whole (config_scratchpad_test)");
+    }
+    namespace fs = std::filesystem;
+    const lol::test::TempDir dir;
+    const auto pad = dir / "pad";
+    fs::create_directories(pad);
+    std::ofstream(pad / "x.py") << "print(1)";
+    {
+        auto guard = ProcessGuard::start(100ms);
+        REQUIRE(guard.has_value());
+        REQUIRE(guard->remove_at_exit(pad, open_dir(pad).get()).has_value());
+        REQUIRE(holds_open(guard->pid(), pad, 5s));
+        fs::rename(pad, dir / "moved");
+        fs::create_directories(pad);
+        std::ofstream(pad / "theirs.txt") << "keep";
+    }
+    CHECK(fs::exists(pad / "theirs.txt"));
+    CHECK(fs::is_empty(dir / "moved"));
+}
+
+TEST_CASE("guard: a scratchpad replaced before the guard opens it: it touches neither", "[app]") {
+    namespace fs = std::filesystem;
+    const lol::test::TempDir dir;
+    const auto pad = dir / "pad";
+    fs::create_directories(pad);
+    std::ofstream(pad / "x.py") << "print(1)";
+    const auto made = open_dir(pad); // lol's fd from creation
+    fs::rename(pad, dir / "moved");
+    fs::create_directories(pad);
+    std::ofstream(pad / "theirs.txt") << "keep";
+    {
+        auto guard = ProcessGuard::start(100ms);
+        REQUIRE(guard.has_value());
+        REQUIRE(guard->remove_at_exit(pad, made.get()).has_value());
+    }
+    CHECK(fs::exists(pad / "theirs.txt"));
+    CHECK(fs::exists(dir / "moved" / "x.py")); // the guard forgot the line: no identity at pad
 }
 
 TEST_CASE("guard: closing it kills the groups still listed, not the unlisted ones", "[app]") {
@@ -216,4 +341,61 @@ TEST_CASE("guard: without close_range a second guard does not keep the first one
     REQUIRE(got == child);
     CHECK(WIFEXITED(status));
     CHECK(WEXITSTATUS(status) == 0);
+}
+
+TEST_CASE("guard: a TERM meant for lol leaves the guard to clean up", "[app][slow]") {
+    // UI6: `pkill -x lol` reached the guard too, and a tool's `sleep` lived on with ppid 1.
+    const pid_t group = spawn_group();
+    REQUIRE(group > 0);
+    {
+        auto guard = ProcessGuard::start(500ms);
+        REQUIRE(guard.has_value());
+        REQUIRE(guard->watch(group));
+        for (const int sig : {SIGTERM, SIGUSR1, SIGUSR2, SIGALRM}) {
+            REQUIRE(::kill(guard->pid(), sig) == 0);
+        }
+        CHECK(::kill(guard->pid(), 0) == 0);
+        int status = 0;
+        CHECK(::waitpid(guard->pid(), &status, WNOHANG) == 0); // signalled, not gone
+    }
+    const bool died = dies_within(group, 3s);
+    CHECK(died);
+    if (!died) {
+        ::kill(-group, SIGKILL);
+        (void)dies_within(group, 3s);
+    }
+}
+
+TEST_CASE("guard: the terminal is left as lol found it", "[app]") {
+    // A kill -9 of a REPL left the terminal without echo: the guard puts its settings back.
+    const int master = ::posix_openpt(O_RDWR | O_NOCTTY);
+    REQUIRE(master >= 0);
+    REQUIRE(::grantpt(master) == 0);
+    REQUIRE(::unlockpt(master) == 0);
+    const int tty = ::open(::ptsname(master), O_RDWR | O_NOCTTY); // NOLINT(concurrency-mt-unsafe)
+    REQUIRE(tty >= 0);
+    const int stdin_was = ::dup(0);
+    REQUIRE(::dup2(tty, 0) == 0);
+    termios before{};
+    REQUIRE(::tcgetattr(0, &before) == 0);
+    termios raw = before;
+    raw.c_lflag &= ~static_cast<tcflag_t>(ECHO | ICANON);
+    for (const bool given : {false, true}) {
+        CAPTURE(given);
+        // The REPL is raw before the guard starts: it hands over what it saved first.
+        REQUIRE(::tcsetattr(0, TCSANOW, given ? &raw : &before) == 0);
+        {
+            auto guard = given ? ProcessGuard::start(100ms, before) : ProcessGuard::start(100ms);
+            REQUIRE(guard.has_value());
+            REQUIRE(::tcsetattr(0, TCSANOW, &raw) == 0);
+        } // the pipe closes: the guard restores, then exits and is reaped
+        termios now{};
+        REQUIRE(::tcgetattr(0, &now) == 0);
+        CHECK((now.c_lflag & ECHO) == (before.c_lflag & ECHO));
+        CHECK((now.c_lflag & ICANON) == (before.c_lflag & ICANON));
+    }
+    ::dup2(stdin_was, 0);
+    ::close(stdin_was);
+    ::close(tty);
+    ::close(master);
 }

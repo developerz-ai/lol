@@ -121,28 +121,36 @@ HeavyQueue::wait_in(std::string_view pool, int slots, std::string label) {
         }
     } place{ledger_};
 
-    {
-        const std::scoped_lock lock(ledger_->mutex);
-        auto queued = store::heavy::Ticket::enqueue(
-            ledger_->db,
-            {.repo = repo_, .cmd = std::move(label), .pool = std::string{pool}},
-            slots,
-            std::chrono::system_clock::now());
-        if (!queued) {
-            co_return std::unexpected(queued.error().message);
-        }
-        place.ticket.emplace(std::move(*queued));
-    }
+    // Another lol holding lol.db's write lock (a save, a rare VACUUM) is a wait like a full queue:
+    // tried again on the next poll, never the end of the command.
+    const auto busy = [](const store::Error& e) { return e.code == store::Code::busy; };
     asio::steady_timer timer(co_await asio::this_coro::executor);
     for (;;) {
         {
             const std::scoped_lock lock(ledger_->mutex);
-            auto taken = place.ticket->try_take(std::chrono::system_clock::now());
-            if (!taken) {
-                co_return std::unexpected(taken.error().message);
+            if (!place.ticket) {
+                auto queued = store::heavy::Ticket::enqueue(
+                    ledger_->db,
+                    {.repo = repo_, .cmd = label, .pool = std::string{pool}},
+                    slots,
+                    std::chrono::system_clock::now());
+                if (!queued && !busy(queued.error())) {
+                    co_return std::unexpected(queued.error().message);
+                }
+                if (queued) {
+                    place.ticket.emplace(std::move(*queued));
+                }
             }
-            if (auto& slot = *taken; slot.has_value()) {
-                co_return std::make_unique<Lease>(ledger_, std::move(*slot));
+            if (place.ticket) {
+                auto taken = place.ticket->try_take(std::chrono::system_clock::now());
+                if (!taken && !busy(taken.error())) {
+                    co_return std::unexpected(taken.error().message);
+                }
+                if (taken) {
+                    if (auto& slot = *taken; slot.has_value()) {
+                        co_return std::make_unique<Lease>(ledger_, std::move(*slot));
+                    }
+                }
             }
         }
         timer.expires_after(kRetry);

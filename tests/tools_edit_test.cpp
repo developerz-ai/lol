@@ -1,6 +1,7 @@
 #include "lol/tools/builtin.hpp"
 
 #include "support/tools_fakes.hpp"
+#include <sys/resource.h>
 #include <sys/stat.h>
 
 #include <boost/asio/co_spawn.hpp>
@@ -233,6 +234,83 @@ TEST_CASE("edit: regex replace with groups, in one file or many", "[tools][edit]
     CHECK(has(r.content, "no edit matched"));
 }
 
+TEST_CASE("edit: a regex dot stops at the end of the line; (?s) crosses it", "[tools][edit]") {
+    // FT3: `.` matched a newline, so `from .*;` ate everything up to the last `;` of the file.
+    ToolHarness h;
+    const auto regex_edit = [](std::string_view path, std::string_view old) {
+        return json::object{
+            {"path", path},
+            {"edits", json::array{json::object{{"old", old}, {"new", "X;"}, {"regex", true}}}}};
+    };
+    for (const std::string eol : {"\n", "\r\n"}) {
+        // "Å" is C3 85: its second byte is NEL in Latin-1 and must not end a line.
+        const auto name = eol == "\n" ? "lf.py" : "crlf.py";
+        const auto p =
+            put(h.dir, name, "from a import b;" + eol + "keep();" + eol + "from Å import d;" + eol);
+        const auto r = h.call(lol::tools::edit_tool(), regex_edit(p.string(), "from .*;"));
+        INFO(r.content);
+        REQUIRE_FALSE(r.is_error);
+        CHECK(slurp(h.dir, name) == "X;" + eol + "keep();" + eol + "X;" + eol);
+    }
+    const auto p = put(h.dir, "b.py", "from a\nimport b;\n");
+    const auto r = h.call(lol::tools::edit_tool(), regex_edit(p.string(), "(?s)from .*;"));
+    REQUIRE_FALSE(r.is_error);
+    CHECK(slurp(h.dir, "b.py") == "X;\n");
+}
+
+TEST_CASE("edit: a regex replacement expands only $N, ${N}, $& and $$", "[tools][edit]") {
+    // FT14: `\n` in new became a line break, `\d` lost its backslash, `$5` vanished.
+    ToolHarness h;
+    const auto p = put(h.dir, "a.c", "log(1);\r\nlog(22);\r\n");
+    const json::object args{
+        {"path", p.string()},
+        {"edits",
+         json::array{json::object{{"old", R"(log\((\d+)\);)"},
+                                  {"new", "printf(\"%d\\n $5 \\d $$ ${1}0 $&\", $1);\nx();"},
+                                  {"regex", true}}}}};
+    const auto r = h.call(lol::tools::edit_tool(), args);
+    REQUIRE_FALSE(r.is_error);
+    CHECK(slurp(h.dir, "a.c") == "printf(\"%d\\n $5 \\d $ 10 log(1);\", 1);\r\nx();\r\n"
+                                 "printf(\"%d\\n $5 \\d $ 220 log(22);\", 22);\r\nx();\r\n");
+}
+
+TEST_CASE("edit: dry_run on one file takes the plan the real call takes", "[tools][edit]") {
+    // TS11: dry_run counted 2 matches of a literal old; the same call without it refused them.
+    ToolHarness h;
+    const auto p = put(h.dir, "a.txt", "x = 1\nx = 1\n");
+    read_it(h, p);
+    json::object args = one_edit(p, "x = 1", "x = 2");
+    args["dry_run"] = true;
+    auto r = h.call(lol::tools::edit_tool(), args);
+    CHECK(r.is_error);
+    CHECK(has(r.content, "matches 2 places"));
+    args.erase("dry_run");
+    CHECK(has(h.call(lol::tools::edit_tool(), args).content, "matches 2 places"));
+    args = one_edit(p, "x = 1\nx", "y = 1\nx");
+    args["dry_run"] = true;
+    r = h.call(lol::tools::edit_tool(), args);
+    REQUIRE_FALSE(r.is_error);
+    CHECK(r.content == "dry run: 1 edits, +2 −2; nothing written\nThe same call without dry_run "
+                       "applies it.");
+    CHECK(slurp(h.dir, "a.txt") == "x = 1\nx = 1\n");
+}
+
+TEST_CASE("edit paths: an edit that matched nothing is named", "[tools][edit]") {
+    // FT16: two edits, one absent everywhere: the result said nothing of it.
+    ToolHarness h;
+    put(h.dir, "a.txt", "foo\n");
+    put(h.dir, "b.txt", "foo\n");
+    const auto r =
+        h.call(lol::tools::edit_tool(),
+               json::object{{"paths", "*.txt"},
+                            {"edits",
+                             json::array{json::object{{"old", "foo"}, {"new", "bar"}},
+                                         json::object{{"old", "absent"}, {"new", "x"}}}}});
+    REQUIRE_FALSE(r.is_error);
+    CHECK(has(r.content, "edit 2 matched nothing in any file"));
+    CHECK(slurp(h.dir, "a.txt") == "bar\n");
+}
+
 TEST_CASE("edit: a mistyped path names the near one", "[tools][edit]") {
     ToolHarness h;
     put(h.dir, "src/config.cpp", "x\n");
@@ -378,15 +456,43 @@ TEST_CASE("edit: multiple edits against the original, with counts", "[tools][edi
     CHECK_FALSE(h.call(lol::tools::edit_tool(), one_edit(p, "d", "D")).is_error);
 }
 
-TEST_CASE("edit: whitespace rung is reported", "[tools][edit]") {
+TEST_CASE("edit: whitespace rung shifts new by the file's indentation, or refuses",
+          "[tools][edit]") {
+    // FT6: `new` was written at the model's indentation, not the file's.
     ToolHarness h;
-    const auto p = put(h.dir, "a.py", "def f():\n    return 1\n");
+    auto p = put(h.dir, "a.py", "class A:\n    def f(self):\n        return 1\n");
     read_it(h, p);
-    const auto r = h.call(lol::tools::edit_tool(),
-                          one_edit(p, "def f():\n  return 1\n", "def f():\n    return 2\n"));
-    CHECK_FALSE(r.is_error);
+    auto r = h.call(
+        lol::tools::edit_tool(),
+        one_edit(p, "def f(self):\n    return 1\n", "def f(self):\n    x = 2\n\n    return x\n"));
+    REQUIRE_FALSE(r.is_error);
     CHECK(has(r.content, "ignoring indentation"));
-    CHECK(slurp(h.dir, "a.py") == "def f():\n    return 2\n");
+    CHECK(has(r.content, "re-indented"));
+    CHECK(slurp(h.dir, "a.py") ==
+          "class A:\n    def f(self):\n        x = 2\n\n        return x\n");
+    // One level too deep: removed again.
+    p = put(h.dir, "b.py", "def g():\n    return 1\n");
+    read_it(h, p);
+    r = h.call(lol::tools::edit_tool(),
+               one_edit(p, "    def g():\n        return 1\n", "    def g():\n        return 2\n"));
+    REQUIRE_FALSE(r.is_error);
+    CHECK(slurp(h.dir, "b.py") == "def g():\n    return 2\n");
+    // Tabs in the file, spaces in old: refused with the lines to copy.
+    p = put(h.dir, "c.py", "\tif x:\n\t\ty()\n");
+    read_it(h, p);
+    r = h.call(lol::tools::edit_tool(),
+               one_edit(p, "    if x:\n        y()\n", "    if x:\n        z()\n"));
+    CHECK(r.is_error);
+    CHECK(has(r.content, "no uniform way"));
+    CHECK(has(r.content, "1: \tif x:"));
+    CHECK(slurp(h.dir, "c.py") == "\tif x:\n\t\ty()\n");
+    // Lines shifted by different amounts: refused, nothing written.
+    p = put(h.dir, "d.py", "def f():\n    return 1\n");
+    read_it(h, p);
+    r = h.call(lol::tools::edit_tool(),
+               one_edit(p, "def f():\n  return 1\n", "def f():\n    return 2\n"));
+    CHECK(r.is_error);
+    CHECK(slurp(h.dir, "d.py") == "def f():\n    return 1\n");
 }
 
 TEST_CASE("edit: CRLF file keeps CRLF, BOM kept, untouched lines byte-identical", "[tools][edit]") {
@@ -400,6 +506,82 @@ TEST_CASE("edit: CRLF file keeps CRLF, BOM kept, untouched lines byte-identical"
     CHECK_FALSE(r.is_error);
     CHECK(slurp(h.dir, "w.txt") == "\xEF\xBB\xBF"
                                    "one\r\n2\r\n3\r\n");
+}
+
+TEST_CASE("edit: a regex capture's CR and new's line break make one CRLF", "[tools][edit]") {
+    // `(x\r)\n` → `$1\n` wrote `x\r\r\n`: the capture's CR, then the file's CRLF for `\n`.
+    ToolHarness h;
+    const auto p = put(h.dir, "a.txt", "x\r\ny\r\n");
+    const json::object args{
+        {"path", p.string()},
+        {"edits",
+         json::array{json::object{{"old", "(x\r)\n"}, {"new", "A$1\n"}, {"regex", true}}}}};
+    const auto r = h.call(lol::tools::edit_tool(), args);
+    INFO(r.content);
+    CHECK_FALSE(r.is_error);
+    CHECK(slurp(h.dir, "a.txt") == "Ax\r\ny\r\n");
+}
+
+TEST_CASE("edit: one replacement budget holds across every edit of a file", "[tools][edit]") {
+    // Each loose edit's count started at zero: three 22 MiB replacements in one call, each under
+    // the cap, held 66 MiB past the 64 MiB a file's plan may hold. Two match on the typographic
+    // rung, one on the whitespace rung: no exact match among them.
+    ToolHarness h;
+    const auto p = put(h.dir, "a.txt", "x = \u2018a\u2019\ny = \u2018b\u2019\n    if (c)  {\n");
+    read_it(h, p);
+    const std::string big(22UZ * 1024 * 1024, 'z');
+    json::array edits;
+    for (const auto* old : {"x = 'a'", "y = 'b'", "if (c) {"}) {
+        edits.push_back(json::object{{"old", old}, {"new", big}});
+    }
+    const auto r = h.call(lol::tools::edit_tool(),
+                          json::object{{"path", p.string()}, {"edits", edits}, {"dry_run", true}});
+    CHECK(r.is_error);
+    CHECK(has(r.content, "MiB of replacement text"));
+}
+
+TEST_CASE("edit: a dash that new changes is written as new spells it", "[tools][edit]") {
+    // The file's em dash, `-` in old and an en dash in new: all three fold to `-`, so the change
+    // was taken for none and the em dash kept, while the call reported success.
+    ToolHarness h;
+    const auto p = put(h.dir, "a.txt", "a \u2014 b\n");
+    read_it(h, p);
+    const auto r = h.call(lol::tools::edit_tool(), one_edit(p, "a - b", "a \u2013 b"));
+    INFO(r.content);
+    CHECK_FALSE(r.is_error);
+    CHECK(slurp(h.dir, "a.txt") == "a \u2013 b\n");
+    // A dash new leaves as old wrote it is still the file's own.
+    put(h.dir, "b.txt", "\u201chi\u201d \u2014 x\n");
+    read_it(h, h.dir / "b.txt");
+    const auto kept =
+        h.call(lol::tools::edit_tool(), one_edit(h.dir / "b.txt", "\"hi\" - x", "\"hi\" - y"));
+    CHECK_FALSE(kept.is_error);
+    CHECK(slurp(h.dir, "b.txt") == "\u201chi\u201d \u2014 y\n");
+}
+
+TEST_CASE("edit: all:true on the typographic rung holds one copy of an equal replacement",
+          "[tools][edit]") {
+    // 40,000 em dashes to a 4 KiB text: one copy per match held 160 MiB before a byte was written.
+    ToolHarness h;
+    std::string text;
+    for (int i = 0; i < 40'000; ++i) {
+        text += "\u2014\n";
+    }
+    const auto p = put(h.dir, "a.txt", text);
+    read_it(h, p);
+    const auto peak = [] {
+        rusage u{};
+        ::getrusage(RUSAGE_SELF, &u);
+        return static_cast<std::size_t>(u.ru_maxrss) * 1024;
+    };
+    const auto before = peak();
+    auto args = one_edit(p, "-\n", std::string(4096, 'z') + "\n", true);
+    args["dry_run"] = true;
+    const auto r = h.call(lol::tools::edit_tool(), args);
+    INFO(r.content);
+    CHECK_FALSE(r.is_error);
+    CHECK(peak() - before < 64UZ * 1024 * 1024);
+    CHECK(slurp(h.dir, "a.txt") == text);
 }
 
 TEST_CASE("edit: XML-escaped arguments are unescaped on a miss", "[tools][edit]") {

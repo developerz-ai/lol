@@ -102,7 +102,8 @@ TEST_CASE("e2e: /feature fixes a failing test and the judge says met", "[agent][
             CHECK(system->find("- verify: ") != std::string::npos);
 
             auto inv = parse_input("/feature fix add() so test.sh passes", project.commands);
-            auto prepared = co_await prepare(inv, lib, project.commands, sh, r.path(), "tmp/lol");
+            auto prepared = co_await prepare(
+                inv, lib, project.commands, sh, r.path(), "tmp/lol", "/tmp/lol-1000/scratchpad/1");
             REQUIRE(prepared);
             CHECK(prepared->judged);
             CHECK(prepared->prompt.find("fix add() so test.sh passes") != std::string::npos);

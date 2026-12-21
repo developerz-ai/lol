@@ -18,9 +18,10 @@
 #include <string_view>
 #include <vector>
 
-// The prompt: isocline line editing with history in ~/.lol/history and Tab completion for
-// `/commands`, `@path` and `@<agent>` (01-cli § Keys, 10-ui § Layout). The input is
-// always live: what is typed while the agent works is handed over at once and the app queues it.
+// The prompt: isocline line editing with Tab completion for `/commands`, `@path` and `@<agent>`
+// (01-cli § Keys, 10-ui § Layout). Its history lives as long as the process: lol writes nothing
+// typed to disk, as a prompt can hold a key, and isocline's own file is never scrubbed. The input
+// is always live: what is typed while the agent works is handed over at once and the app queues it.
 namespace lol::ui {
 
 // One submitted line, classified.

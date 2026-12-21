@@ -12,6 +12,7 @@
 #include "lol/provider/seams.hpp"
 
 #include "support/net_fakes.hpp"
+#include "support/strict_wire.hpp"
 
 #include <boost/asio/io_context.hpp>
 
@@ -106,6 +107,8 @@ inline net::Response fixture(std::string_view relative) {
 
 // A scripted Transport: each call takes the next reply. Streams deliver the body in
 // `chunk_size`-byte pieces, so every test also exercises events split across reads.
+// Strict: a model call the vendor would refuse (tests/support/strict_wire.hpp) gets the
+// vendor's 400 and leaves the script as it was.
 class FakeTransport final : public Transport {
 public:
     using Reply = std::variant<net::Response, net::Error>;
@@ -153,7 +156,16 @@ public:
 
 private:
     Reply next(net::Request request) {
+        const auto wire = request.method == net::Method::post
+                              ? ::lol::test::strict::wire_of("POST", request.url)
+                              : std::nullopt;
+        auto refusal = wire ? ::lol::test::strict::check(*wire, request.body) : std::nullopt;
         requests.push_back(std::move(request));
+        if (refusal) {
+            return response(static_cast<unsigned>(refusal->status),
+                            std::move(refusal->body),
+                            {{"content-type", "application/json"}});
+        }
         if (replies_.empty()) {
             return net_error(net::Code::connect, "fake: no scripted reply");
         }

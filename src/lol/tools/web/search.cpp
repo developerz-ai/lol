@@ -138,10 +138,18 @@ public:
                                                                                int max) override {
         boost::urls::url u("https://html.duckduckgo.com/html/");
         u.params().append({"q", query});
+        // As a search typed into DuckDuckGo's own page: same-origin, with its page as referrer.
+        auto headers = chrome_headers();
+        for (auto& [name, value] : headers) {
+            if (name == "Sec-Fetch-Site") {
+                value = "same-origin";
+            }
+        }
+        headers.emplace_back("Referer", "https://html.duckduckgo.com/");
         auto wait = backoff_;
         for (int attempt = 0;; ++attempt) {
-            auto r = co_await http_.request(HttpRequest{
-                .method = "GET", .url = std::string(u.buffer()), .headers = chrome_headers()});
+            auto r = co_await http_.request(
+                HttpRequest{.method = "GET", .url = std::string(u.buffer()), .headers = headers});
             if (!r) {
                 co_return std::unexpected(std::format("duckduckgo: {}", r.error()));
             }
@@ -158,8 +166,8 @@ public:
             if (attempt == 2) {
                 co_return std::unexpected(std::string(
                     "duckduckgo rate-limited this box; try again later, or set a backend in "
-                    "~/.lol/config.toml [search] (searxng = \"https://your-searxng/\", or "
-                    "brave/tavily/exa/jina with a key)"));
+                    "~/.lol/config.toml [search]: url = \"https://your-searxng/\", or "
+                    "brave = \"$BRAVE_KEY\""));
             }
             asio::steady_timer t(co_await asio::this_coro::executor, wait);
             co_await t.async_wait(asio::use_awaitable);
@@ -349,6 +357,18 @@ std::expected<std::vector<SearchHit>, std::string> parse_duckduckgo(std::string_
                    out.back().snippet.empty()) {
             out.back().snippet = clean(text_of(*n));
         }
+    }
+    // No hit and no results block (nor DuckDuckGo's "No results."): not a results page at all
+    // (an undecoded body, a consent page, a new layout), so "zero results" would be a lie.
+    if (out.empty() && std::ranges::none_of(find_all(*doc, ""), [](const Node* n) {
+            return n->has_class("results") || n->has_class("no-results") ||
+                   n->attr("id") == "links";
+        })) {
+        return std::unexpected(std::format(
+            "duckduckgo: no results markup in the page ({} bytes): its format changed or the reply "
+            "was not a results page; try again, or set a backend in ~/.lol/config.toml [search] "
+            "(searxng = \"https://your-searxng/\", or brave with a key)",
+            html.size()));
     }
     return out;
 }

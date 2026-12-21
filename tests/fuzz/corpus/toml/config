@@ -1,0 +1,10 @@
+[providers.zai]
+base_url = "https://api.z.ai/api/anthropic"
+key = "env:ZAI_KEY"
+dialect = "anthropic"
+
+[search]
+engine = "duckduckgo"
+
+[[fallback]]
+model = "zai/glm-4.6"

@@ -7,6 +7,7 @@
 #include <openssl/pem.h>
 #include <spawn.h>
 #include <sys/wait.h>
+#include <unistd.h>
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
@@ -119,6 +120,8 @@ struct Fixture {
         test::write_file(script, text, 0644);
         std::filesystem::create_directories(assets);
         std::filesystem::create_directories(home);
+        // Only the owner can write, whatever the umask: install.sh judges these dirs.
+        std::filesystem::permissions(home, std::filesystem::perms::owner_all);
         publish(test::fake_binary("0.2.0"));
     }
 
@@ -140,7 +143,10 @@ struct Fixture {
                                      "LOL_RELEASES_URL=file://" +
                                          (tmp.path() / "releases").string()};
         env.insert(env.end(), extra.begin(), extra.end());
-        return spawn({"/bin/sh", script.string()}, std::move(env), log);
+        // umask 002, as on many distros: the dirs install.sh makes must still be the user's alone.
+        return spawn({"/bin/sh", "-c", "umask 002 && exec /bin/sh \"$0\"", script.string()},
+                     std::move(env),
+                     log);
     }
 
     // Somebody who can replace the assets but has no release key: a changed binary that says it
@@ -160,25 +166,10 @@ struct Fixture {
                                   std::string_view package_manager) const {
         const auto dir = tmp.path() / "box";
         std::filesystem::create_directories(dir);
-        for (const std::string_view tool : {"awk",
-                                            "cat",
-                                            "chmod",
-                                            "cp",
-                                            "curl",
-                                            "cut",
-                                            "dirname",
-                                            "grep",
-                                            "gzip",
-                                            "mkdir",
-                                            "mv",
-                                            "rm",
-                                            "sha256sum",
-                                            "sh",
-                                            "timeout",
-                                            "touch",
-                                            "tr",
-                                            "uname",
-                                            "mktemp"}) {
+        for (const std::string_view tool :
+             {"awk",     "cat",   "chmod", "cp",    "curl",   "cut",       "dirname",
+              "grep",    "gzip",  "mkdir", "mv",    "rm",     "sha256sum", "sh",
+              "timeout", "touch", "tr",    "uname", "mktemp", "id",        "ls"}) {
             const auto usr = std::filesystem::path{"/usr/bin"} / tool;
             std::filesystem::create_symlink(
                 std::filesystem::exists(usr) ? usr : std::filesystem::path{"/bin"} / tool,
@@ -366,4 +357,220 @@ TEST_CASE("install.sh ships the same release key as the binary", "[update]") {
     REQUIRE(EVP_PKEY_get_raw_public_key(key.get(), raw.data(), &len) == 1);
     CHECK(len == 32);
     CHECK(raw == kReleasePublicKey);
+}
+
+TEST_CASE("install.sh runs the binary only from a private dir of its own, never the install dir",
+          "[update][slow]") {
+    if (!have("curl") || !have("openssl")) {
+        SKIP("needs curl and openssl");
+    }
+    const Fixture f;
+    // The binary says where it ran from: a fresh 0700 dir under TMPDIR, so nobody else who can
+    // write the install dir can change what the installer runs.
+    const auto tmpdir = f.tmp.path() / "tmpdir";
+    std::filesystem::create_directories(tmpdir);
+    std::filesystem::permissions(tmpdir, std::filesystem::perms::owner_all);
+    const auto where = f.tmp.path() / "ran-from";
+    const auto mode = f.tmp.path() / "ran-from-mode";
+    f.publish(std::format("#!/bin/sh\ndir=$(dirname \"$0\")\nprintf '%s' \"$dir\" > '{}'\n"
+                          "stat -c %a \"$dir\" > '{}'\necho 'lol 0.2.0'\n",
+                          where.string(),
+                          mode.string()));
+    REQUIRE(f.run("/usr/bin:/bin", {"TMPDIR=" + tmpdir.string()}) == 0);
+    INFO(f.output());
+    CHECK(std::filesystem::path{test::read_file(where)}.parent_path() == tmpdir);
+    CHECK(test::read_file(mode) == "700\n");
+    CHECK(test::listing(f.bin) == std::vector<std::string>{"lol"});
+    CHECK(test::listing(tmpdir).empty());
+}
+
+TEST_CASE("install.sh leaves no partial file when the binary does not run", "[update][slow]") {
+    if (!have("curl") || !have("openssl")) {
+        SKIP("needs curl and openssl");
+    }
+    const Fixture f;
+    f.publish("#!/bin/sh\nexit 3\n");
+    CHECK(f.run() == 1);
+    CHECK(f.output().contains("does not run on this machine"));
+    CHECK((!std::filesystem::exists(f.bin) || test::listing(f.bin).empty()));
+}
+
+TEST_CASE("install.sh takes a version without its v", "[update][slow]") {
+    if (!have("curl") || !have("openssl")) {
+        SKIP("needs curl and openssl");
+    }
+    const Fixture f;
+    REQUIRE(f.run("/usr/bin:/bin", {"LOL_VERSION=0.2.0"}) == 0);
+    CHECK(test::read_file(f.bin / "lol") == test::fake_binary("0.2.0"));
+}
+
+TEST_CASE("install.sh puts the checked real dir on PATH, never the link it was given",
+          "[update][slow]") {
+    if (!have("curl")) {
+        SKIP("needs curl");
+    }
+    const Fixture f;
+    const auto real = f.home / "real-bin";
+    std::filesystem::create_directories(real);
+    std::filesystem::permissions(real, std::filesystem::perms::owner_all);
+    const auto link = f.home / "bin-link";
+    std::filesystem::create_directory_symlink(real, link);
+    REQUIRE(f.run("/usr/bin:/bin", {"LOL_SKIP_SIGNATURE=1", "LOL_INSTALL_DIR=" + link.string()}) ==
+            0);
+    INFO(f.output());
+    CHECK(std::filesystem::exists(real / "lol"));
+    const auto rc = test::read_file(f.home / ".bashrc");
+    CHECK(rc.contains(std::format("export PATH=\"{}:$PATH\"", real.string())));
+    CHECK_FALSE(rc.contains(link.string()));
+}
+
+TEST_CASE("install.sh writes no PATH line for a dir whose name a shell would expand or split",
+          "[update][slow]") {
+    if (!have("curl")) {
+        SKIP("needs curl");
+    }
+    const Fixture f;
+    const auto odd = f.home / GENERATE(std::string{"bin-$USER"}, std::string{"bin:tools"});
+    std::filesystem::create_directories(odd);
+    std::filesystem::permissions(odd, std::filesystem::perms::owner_all);
+    REQUIRE(f.run("/usr/bin:/bin", {"LOL_SKIP_SIGNATURE=1", "LOL_INSTALL_DIR=" + odd.string()}) ==
+            0);
+    INFO(f.output());
+    CHECK(std::filesystem::exists(odd / "lol"));
+    CHECK_FALSE(std::filesystem::exists(f.home / ".bashrc"));
+    CHECK(f.output().contains("add " + odd.string() + " to your PATH yourself"));
+}
+
+TEST_CASE("install.sh works without awk, and a read-only rc file only costs a hint",
+          "[update][slow]") {
+    if (!have("curl")) {
+        SKIP("needs curl");
+    }
+    const Fixture f;
+    const auto path = f.box("", "apk");
+    std::filesystem::remove(std::filesystem::path{path} / "awk");
+    test::write_file(f.home / ".bashrc", "# mine\n", 0444);
+    if (::access((f.home / ".bashrc").c_str(), W_OK) == 0) {
+        SKIP("root writes through mode 0444");
+    }
+    REQUIRE(f.run(path, {"LOL_SKIP_SIGNATURE=1"}) == 0);
+    INFO(f.output());
+    CHECK(std::filesystem::exists(f.bin / "lol"));
+    CHECK(f.output().contains("cannot write"));
+    CHECK(f.output().contains(std::format("export PATH=\"{}:$PATH\"", f.bin.string())));
+    CHECK(test::read_file(f.home / ".bashrc") == "# mine\n");
+}
+
+TEST_CASE("install.sh runs nothing until the whole script has arrived", "[update]") {
+    // `curl | sh` cut mid-way must not run half a script: everything is in main, called last.
+    const auto script = test::read_file(install_sh());
+    CHECK(script.contains("\nmain() {\n"));
+    CHECK(script.ends_with("\nmain \"$@\"\n"));
+}
+
+TEST_CASE("install.sh refuses a TMPDIR or install dir another user can write, and installs nothing",
+          "[update][slow]") {
+    if (!have("curl") || !have("openssl")) {
+        SKIP("needs curl and openssl");
+    }
+    const Fixture f;
+    const auto open = f.tmp.path() / "open";
+    std::filesystem::create_directories(open / "mine");
+    std::filesystem::permissions(open, std::filesystem::perms::all);
+    std::filesystem::permissions(open / "mine", std::filesystem::perms::owner_all);
+    SECTION("an others-writable TMPDIR") {
+        CHECK(f.run("/usr/bin:/bin", {"TMPDIR=" + open.string()}) == 1);
+        CHECK(f.output().contains("TMPDIR=$HOME/.cache"));
+    }
+    SECTION("a private TMPDIR under an others-writable dir") {
+        CHECK(f.run("/usr/bin:/bin", {"TMPDIR=" + (open / "mine").string()}) == 1);
+        CHECK(f.output().contains("TMPDIR=$HOME/.cache"));
+    }
+    SECTION("a TMPDIR symlink to an others-writable dir") {
+        std::filesystem::create_directory_symlink(open, f.tmp.path() / "link");
+        CHECK(f.run("/usr/bin:/bin", {"TMPDIR=" + (f.tmp.path() / "link").string()}) == 1);
+        CHECK(f.output().contains("TMPDIR=$HOME/.cache"));
+    }
+    SECTION("a group-writable TMPDIR, even the user's own group") {
+        const auto shared = f.tmp.path() / "shared";
+        std::filesystem::create_directory(shared);
+        std::filesystem::permissions(
+            shared, std::filesystem::perms::owner_all | std::filesystem::perms::group_all);
+        CHECK(f.run("/usr/bin:/bin", {"TMPDIR=" + shared.string()}) == 1);
+        CHECK(f.output().contains(std::format("chmod go-w {}", shared.string())));
+    }
+    SECTION("a group-writable install dir (~/.local/bin made under umask 002)") {
+        std::filesystem::create_directories(f.bin);
+        std::filesystem::permissions(f.bin.parent_path(), std::filesystem::perms::owner_all);
+        std::filesystem::permissions(
+            f.bin, std::filesystem::perms::owner_all | std::filesystem::perms::group_all);
+        CHECK(f.run() == 1);
+        CHECK(f.output().contains(std::format("chmod go-w {}", f.bin.string())));
+        CHECK(test::listing(f.bin).empty());
+    }
+    SECTION("an others-writable install dir") {
+        CHECK(f.run("/usr/bin:/bin", {"LOL_INSTALL_DIR=" + open.string()}) == 1);
+        CHECK(f.output().contains("LOL_INSTALL_DIR=$HOME/.local/bin"));
+        CHECK(test::listing(open) == std::vector<std::string>{"mine"});
+    }
+    INFO(f.output());
+    CHECK_FALSE(f.output().contains("downloading"));
+    CHECK(!std::filesystem::exists(f.bin / "lol"));
+    CHECK(!std::filesystem::exists(f.home / ".bashrc"));
+}
+
+TEST_CASE("install.sh stages in a sticky shared dir like /tmp", "[update][slow]") {
+    if (!have("curl") || !have("openssl")) {
+        SKIP("needs curl and openssl");
+    }
+    const Fixture f;
+    const auto sticky = f.tmp.path() / "sticky";
+    std::filesystem::create_directory(sticky);
+    std::filesystem::permissions(sticky,
+                                 std::filesystem::perms::all | std::filesystem::perms::sticky_bit);
+    REQUIRE(f.run("/usr/bin:/bin", {"TMPDIR=" + sticky.string()}) == 0);
+    INFO(f.output());
+    CHECK(test::read_file(f.bin / "lol") == test::fake_binary("0.2.0"));
+    CHECK(test::listing(sticky).empty());
+}
+
+TEST_CASE("install.sh stages under the real TMPDIR, never through a link in a writable dir",
+          "[update][slow]") {
+    if (!have("curl") || !have("openssl")) {
+        SKIP("needs curl and openssl");
+    }
+    const Fixture f;
+    // open/link -> mine: mine is the user's alone, but anybody can swap the link in open.
+    const auto mine = f.tmp.path() / "mine";
+    const auto open = f.tmp.path() / "open";
+    std::filesystem::create_directory(mine);
+    std::filesystem::create_directory(open);
+    std::filesystem::permissions(mine, std::filesystem::perms::owner_all);
+    std::filesystem::permissions(open, std::filesystem::perms::all);
+    std::filesystem::create_directory_symlink(mine, open / "link");
+    const auto where = f.tmp.path() / "ran-from";
+    f.publish(std::format("#!/bin/sh\nprintf '%s' \"$(dirname \"$0\")\" > '{}'\necho 'lol 0.2.0'\n",
+                          where.string()));
+    REQUIRE(f.run("/usr/bin:/bin", {"TMPDIR=" + (open / "link").string()}) == 0);
+    INFO(f.output());
+    CHECK(std::filesystem::path{test::read_file(where)}.parent_path() == mine);
+    CHECK(test::read_file(f.bin / "lol").starts_with("#!/bin/sh"));
+}
+
+TEST_CASE("install.sh makes a missing install dir the user's alone, whatever the umask",
+          "[update][slow]") {
+    if (!have("curl") || !have("openssl")) {
+        SKIP("needs curl and openssl");
+    }
+    const Fixture f; // runs install.sh under umask 002
+    REQUIRE(f.run() == 0);
+    INFO(f.output());
+    using std::filesystem::perms;
+    const auto mode = [](const std::filesystem::path& p) {
+        return std::filesystem::status(p).permissions() & perms::mask;
+    };
+    CHECK(mode(f.bin) == (perms::owner_all | perms::group_read | perms::group_exec |
+                          perms::others_read | perms::others_exec));
+    CHECK(mode(f.bin.parent_path()) == mode(f.bin));
+    CHECK(std::filesystem::exists(f.bin / "lol"));
 }

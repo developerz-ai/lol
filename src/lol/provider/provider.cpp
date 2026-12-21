@@ -1,12 +1,15 @@
 #include "lol/provider/provider.hpp"
 
 #include "lol/net/sse.hpp"
+#include "lol/provider/dialect_util.hpp"
+#include "lol/provider/json_util.hpp"
 
 #include <boost/json/parse.hpp>
 #include <boost/json/serialize.hpp>
 
 #include <algorithm>
 #include <format>
+#include <map>
 #include <memory_resource>
 #include <optional>
 #include <utility>
@@ -100,7 +103,7 @@ std::int64_t tokens_in(std::size_t bytes) {
 
 std::int64_t tokens_in(const Request& request) {
     constexpr std::int64_t kPicture = 2000; // what one costs, however many bytes it has
-    std::size_t bytes = request.system.size();
+    std::size_t bytes = request.system.size() + request.system_tail.size();
     std::int64_t pictures = 0;
     for (const auto& tool : request.tools) {
         bytes +=
@@ -138,11 +141,67 @@ bool is_2xx(unsigned status) {
     return status >= 200 && status < 300;
 }
 
+// What a 200 that is no event stream keeps of its body to say why.
+constexpr std::size_t kHeadBytes = std::size_t{64} << 10U;
+
+// A payload a stream can end on: `[DONE]`, or whole JSON. Anything else was cut mid-line.
+bool whole_payload(std::string_view data) {
+    if (data == "[DONE]") {
+        return true;
+    }
+    boost::system::error_code ec{};
+    (void)boost::json::parse(data, ec);
+    return !ec;
+}
+
+// The error a 2xx body that is no SSE stands for: its JSON `error` mapped like one in a stream
+// (status from its code, else its type), else `broken` with its first line and content type.
+void not_a_stream(std::string_view head,
+                  std::string_view type,
+                  const Endpoint& endpoint,
+                  Error& error) {
+    boost::system::error_code ec{};
+    const auto json = boost::json::parse(head, ec);
+    const auto* o = ec ? nullptr : json.if_object();
+    if (const auto* e = o != nullptr ? o->if_contains("error") : nullptr; e != nullptr) {
+        int status = 0;
+        if (const auto* inner = e->if_object()) {
+            const auto code = json::int_at(*inner, "code");
+            if (code && *code >= 400 && *code < 600) {
+                status = static_cast<int>(*code);
+            } else {
+                status = detail::status_for_error_type(json::string_at(*inner, "code"));
+                if (status == 400) {
+                    status = detail::status_for_error_type(json::string_at(*inner, "type"));
+                }
+            }
+        } else {
+            status = 400;
+        }
+        error.kind = ErrorKind::stream;
+        error.status = status;
+        error.message = "error in a 200 reply";
+        error.body = redact(std::string{head}, endpoint);
+        return;
+    }
+    auto line = head.substr(0, std::min(head.find_first_of("\r\n"), std::size_t{200}));
+    error.kind = ErrorKind::broken;
+    error.message =
+        redact(std::format("the reply is no event stream ({}): {}", type, line), endpoint);
+}
+
 } // namespace
 
-std::string quirks_cache_key(std::string_view host) {
-    return "quirks:" + std::string{host};
+std::string quirks_cache_key(std::string_view host, std::string_view model) {
+    return std::format("quirks:v2:{}:{}", host, model);
 }
+
+namespace {
+
+constexpr std::string_view kAdaptive = "adaptive";
+constexpr std::string_view kBudget = "budget";
+
+} // namespace
 
 Provider::Provider(Endpoint endpoint, ProviderDeps deps)
     : name_(endpoint.name)
@@ -150,18 +209,6 @@ Provider::Provider(Endpoint endpoint, ProviderDeps deps)
     , dialect_(endpoint.dialect)
     , deps_(deps)
     , endpoint_(std::move(endpoint)) {
-    if (deps_.cache == nullptr) {
-        return;
-    }
-    if (const auto cached = deps_.cache->get(quirks_cache_key(host_of(endpoint_.base_url)))) {
-        boost::system::error_code ec{};
-        const auto json = boost::json::parse(*cached, ec);
-        if (!ec) {
-            if (auto learned = quirks_from_json(json, endpoint_.quirks)) {
-                endpoint_.quirks = *learned;
-            }
-        }
-    }
 }
 
 Endpoint Provider::endpoint() const {
@@ -174,28 +221,99 @@ void Provider::set_key(std::string key) {
     endpoint_.key = std::move(key);
 }
 
-bool Provider::learn(std::string_view body, const Quirks& tried) {
-    const std::scoped_lock lock(mutex_);
-    if (endpoint_.quirks != tried) {
-        return true; // another turn already learned from this 400: re-send with what it found
+SystemTime Provider::now() const {
+    return deps_.clock != nullptr ? deps_.clock->now() : std::chrono::system_clock::now();
+}
+
+Provider::Learned& Provider::learned_for(std::string_view model) {
+    if (const auto it = learned_.find(model); it != learned_.end()) {
+        return it->second;
     }
-    if (!learn_from_400(body, endpoint_.quirks)) {
-        return false;
-    }
-    // Persisted under the lock, so an older snapshot can never overwrite a newer one.
+    Learned learned{.quirks = endpoint_.quirks};
     if (deps_.cache != nullptr) {
-        deps_.cache->put(quirks_cache_key(host_of(endpoint_.base_url)),
-                         boost::json::serialize(to_json(endpoint_.quirks)));
+        // What a week-old 400 taught may no longer hold: the host's defaults come back.
+        const auto cached = deps_.cache->get(quirks_cache_key(host_of(endpoint_.base_url), model));
+        boost::system::error_code ec{};
+        const auto json = cached ? boost::json::parse(*cached, ec) : boost::json::value{};
+        const auto* o = cached && !ec ? json.if_object() : nullptr;
+        const auto at = o != nullptr ? json::int_at(*o, "at") : std::nullopt;
+        const auto age = at ? now() - SystemTime{std::chrono::seconds{*at}} : kLearnedLife;
+        if (o != nullptr && age < kLearnedLife) {
+            if (const auto* quirks = o->if_contains("quirks")) {
+                learned.quirks =
+                    quirks_from_json(*quirks, endpoint_.quirks).value_or(learned.quirks);
+            }
+            const auto form = json::string_at(*o, "thinking");
+            if (form == kAdaptive || form == kBudget) {
+                learned.thinking =
+                    form == kAdaptive ? ThinkingForm::adaptive : ThinkingForm::budget;
+            }
+        }
     }
+    return learned_.emplace(std::string{model}, learned).first->second;
+}
+
+Endpoint Provider::endpoint_for(std::string_view model) {
+    const std::scoped_lock lock(mutex_);
+    Endpoint endpoint = endpoint_;
+    const auto& learned = learned_for(model);
+    endpoint.quirks = learned.quirks;
+    endpoint.thinking = learned.thinking;
+    return endpoint;
+}
+
+Quirks Provider::quirks_for(std::string_view model) {
+    return endpoint_for(model).quirks;
+}
+
+void Provider::remember(std::string_view model, const Learned& learned) {
+    if (deps_.cache == nullptr) {
+        return;
+    }
+    boost::json::object o{
+        {"at", std::chrono::duration_cast<std::chrono::seconds>(now().time_since_epoch()).count()},
+        {"quirks", to_json(learned.quirks)}};
+    if (learned.thinking) {
+        o["thinking"] = *learned.thinking == ThinkingForm::adaptive ? kAdaptive : kBudget;
+    }
+    // Under the lock, so an older snapshot can never overwrite a newer one.
+    deps_.cache->put(quirks_cache_key(host_of(endpoint_.base_url), model),
+                     boost::json::serialize(o));
+}
+
+bool Provider::learn(std::string_view body,
+                     std::string_view sent,
+                     const Endpoint& tried,
+                     const Request& request) {
+    const std::scoped_lock lock(mutex_);
+    auto& learned = learned_for(request.model);
+    if (dialect_ == Dialect::anthropic) {
+        if (auto wanted = thinking_form_from_400(body, thinking_form(tried, request))) {
+            learned.thinking = wanted;
+        } else if (learned.quirks.cache_ttl && body.contains("ttl") && sent.contains("\"ttl\"")) {
+            learned.quirks.cache_ttl = false; // a host that takes only five-minute marks
+        } else {
+            return false;
+        }
+    } else {
+        if (learned.quirks != tried.quirks) {
+            return true; // another turn already learned from this 400: re-send with what it found
+        }
+        if (!learn_from_400(body, sent, learned.quirks)) {
+            return false;
+        }
+    }
+    remember(request.model, learned);
     return true;
 }
 
 boost::asio::awaitable<std::expected<Message, Error>> Provider::stream(const Request& request,
                                                                        EventSink& sink) {
-    // Quirk learning is the only re-send: the first 400 that names a parameter flips its flag.
+    // Learning is the only re-send: the first 400 that names a parameter flips its flag, or (in
+    // the Anthropic format) names the other thinking form.
     constexpr int kAttempts = 2;
     for (int attempt = 1;; ++attempt) {
-        const Endpoint endpoint = this->endpoint();
+        const Endpoint endpoint = endpoint_for(request.model);
         Error base{.provider = name_, .model = request.model};
         if (auto safe = check_endpoint(endpoint); !safe) {
             co_return std::unexpected(std::move(safe.error()));
@@ -207,6 +325,8 @@ boost::asio::awaitable<std::expected<Message, Error>> Provider::stream(const Req
         Assembler assembler{};
         TurnSink turn(sink, assembler, endpoint);
         std::optional<std::string> parse_error{};
+        bool any_event = false;
+        std::string head{}; // the body's start while no event came: what a 200 that is no SSE said
 
         const auto drain = [&](auto&& pull) {
             while (true) {
@@ -218,18 +338,26 @@ boost::asio::awaitable<std::expected<Message, Error>> Provider::stream(const Req
                 if (!*next) {
                     return true;
                 }
+                any_event = true;
                 decoder->on_event((*next)->event, (*next)->data, turn);
-                if (turn.error() || turn.over_budget()) {
-                    return false; // an error event or a runaway turn ends it; stop reading
+                if (turn.error() || turn.over_budget() || decoder->done()) {
+                    // An error event or a runaway turn ends it; after the dialect's last event
+                    // nothing more is read, so a failing read cannot cost a whole reply.
+                    return false;
                 }
             }
         };
 
         auto response = co_await deps_.transport.stream(
             encode(endpoint, request), [&](std::span<const char> chunk) {
-                parser.feed(std::string_view{chunk.data(), chunk.size()});
+                const std::string_view bytes{chunk.data(), chunk.size()};
+                if (!any_event && head.size() < kHeadBytes) {
+                    head.append(bytes.substr(0, kHeadBytes - head.size()));
+                }
+                parser.feed(bytes);
                 return drain([&] { return parser.next(); });
             });
+        const bool whole = decoder->done() && assembler.stopped() && !turn.error();
 
         const auto note_output = [&] {
             base.output_started = turn.output_started();
@@ -238,11 +366,17 @@ boost::asio::awaitable<std::expected<Message, Error>> Provider::stream(const Req
                 base.at_most = at_most(base.usage, request, turn.bytes());
             }
         };
-        if (!response) {
+        if (!response && !whole) {
             base.kind = kind_of(response.error().code);
             base.message = response.error().message;
             note_output();
             co_return std::unexpected(std::move(base));
+        }
+        if (!response) { // failed after the reply was whole: it is kept, not paid for again
+            Message message = assembler.take();
+            message.model = request.model;
+            message.provider = name_;
+            co_return message;
         }
         if (deps_.gauge != nullptr && deps_.clock != nullptr) {
             if (auto reading =
@@ -251,12 +385,19 @@ boost::asio::awaitable<std::expected<Message, Error>> Provider::stream(const Req
             }
         }
         if (!is_2xx(response->status)) {
-            if (response->status == 400 && attempt < kAttempts && dialect_ != Dialect::anthropic &&
-                learn(response->body, endpoint.quirks)) {
-                continue;
-            }
             base.kind = ErrorKind::http;
             base.status = static_cast<int>(response->status);
+            if (base.status == 400 || base.status == 413 || base.status == 422) {
+                // What was sent is encoded once more, on this rare path only: a 400 teaches only
+                // about a parameter lol sent, never about one it merely mentions, and a refusal
+                // that names a picture's place names it in what was sent.
+                const auto sent = encode(endpoint, request).body;
+                if (base.status == 400 && attempt < kAttempts &&
+                    learn(response->body, sent, endpoint, request)) {
+                    continue;
+                }
+                base.image = named_image(response->body, sent);
+            }
             base.body = redact(std::move(response->body), endpoint);
             base.headers = decision_headers(std::move(response->headers), endpoint);
             co_return std::unexpected(std::move(base));
@@ -267,11 +408,26 @@ boost::asio::awaitable<std::expected<Message, Error>> Provider::stream(const Req
             base.message = std::format("turn output over {} MiB", kMaxTurnBytes >> 20U);
             co_return std::unexpected(std::move(base));
         }
-        if (!turn.error() && !parse_error) {
-            drain([&] { return parser.finish(); });
+        if (!turn.error() && !parse_error && !decoder->done()) {
+            // The body's end. A last line cut short is a cut reply (asked again), not a broken
+            // provider: its event is no whole payload, so it is not decoded.
+            // An event over the size limit at the very end is a cut reply too.
+            // A record cut short is a stream all the same, the first one too: truncated, never
+            // a body that is no stream.
+            const auto event = parser.finish().value_or(std::nullopt);
+            if (event) {
+                any_event = true;
+                if (whole_payload(event->data)) {
+                    decoder->on_event(event->event, event->data, turn);
+                }
+            }
             decoder->finish(turn);
         }
         note_output();
+        // Read before the headers move into the error: a 200 that is no stream names its type.
+        const std::string content_type =
+            any_event ? std::string{}
+                      : std::string{response->header("content-type").value_or("no content type")};
         base.headers = decision_headers(std::move(response->headers), endpoint);
         if (parse_error) {
             base.kind = ErrorKind::stream;
@@ -283,6 +439,12 @@ boost::asio::awaitable<std::expected<Message, Error>> Provider::stream(const Req
             base.status = e->first;
             base.message = e->first == 0 ? "malformed stream event" : "error event in stream";
             base.body = e->second; // redacted when the event arrived
+            co_return std::unexpected(std::move(base));
+        }
+        if (!any_event && !head.empty()) {
+            // A 200 whose body is no event stream: a JSON error (a gateway out of credit), a login
+            // page. Asking again gets the same.
+            not_a_stream(head, content_type, endpoint, base);
             co_return std::unexpected(std::move(base));
         }
         if (!assembler.stopped()) {

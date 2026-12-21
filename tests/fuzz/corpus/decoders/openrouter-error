@@ -1,0 +1,4 @@
+data: {"id":"gen-1","object":"chat.completion.chunk","created":1765713600,"model":"anthropic/claude-test","provider":"Anthropic","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}
+
+data: {"id":"gen-1","object":"chat.completion.chunk","created":1765713600,"model":"anthropic/claude-test","provider":"Anthropic","error":{"code":502,"message":"Provider disconnected"},"choices":[{"index":0,"delta":{"content":""},"finish_reason":"error"}]}
+

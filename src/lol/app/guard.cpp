@@ -1,17 +1,26 @@
 #include "lol/app/guard.hpp"
 
 #include "lol/app/log.hpp"
+#include "lol/config/scratchpad.hpp"
 
 #include <fcntl.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
+#include <termios.h>
 #include <unistd.h>
+
+#include <climits>
 
 #include <array>
 #include <csignal>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
 #include <ctime>
 #include <format>
+#include <string_view>
 #include <system_error>
 
 namespace lol::app {
@@ -38,16 +47,51 @@ void close_from(int first) {
     }
 }
 
-[[noreturn]] void guard_main(int in, std::chrono::milliseconds::rep grace_ms) {
+// The terminal the guard puts back as it was (fd 4), when lol had one.
+constexpr int kTty = 4;
+
+// One line of the pipe: `+<pgid>`, `-<pgid>`, or `=<dir>` (the scratchpad, opened as it is read;
+// `=` alone: none). One atomic write at most, so never a line torn by another thread's.
+constexpr std::size_t kLine = PIPE_BUF;
+
+// The guard's end, after the groups: a tool still writing in the scratchpad would leave it not
+// empty.
+[[noreturn]] void finish(int parent_fd, const char* name, int pad_fd) {
+    if (pad_fd >= 0 && parent_fd >= 0) {
+        std::array<config::DirLevel, config::kExitDepth> walk{};
+        (void)config::remove_dir(parent_fd, name, pad_fd, walk);
+    }
+    ::_exit(0);
+}
+
+[[noreturn]] void guard_main(int in,
+                             std::chrono::milliseconds::rep grace_ms,
+                             const termios* terminal,
+                             const sigset_t& mask) {
     // Own group: a Ctrl-C at the terminal reaches lol, not the guard.
     (void)::setpgid(0, 0);
-    for (const int sig : {SIGINT, SIGHUP, SIGQUIT, SIGTSTP, SIGPIPE, SIGTTIN, SIGTTOU}) {
+    // Its only end is the pipe's EOF: `pkill lol` or a TERM to the group must not take it first,
+    // or a tool's process outlives lol.
+    for (const int sig : {SIGINT,
+                          SIGHUP,
+                          SIGQUIT,
+                          SIGTSTP,
+                          SIGPIPE,
+                          SIGTTIN,
+                          SIGTTOU,
+                          SIGTERM,
+                          SIGUSR1,
+                          SIGUSR2,
+                          SIGALRM}) {
         (void)::signal(sig, SIG_IGN);
     }
-    // The pipe goes to fd 3 before anything else is opened (start() keeps it above 2).
+    (void)::pthread_sigmask(SIG_SETMASK, &mask, nullptr); // what came meanwhile is ignored now
+    // The pipe goes to fd 3 before anything else is opened (start() keeps it above 2), the
+    // terminal to fd 4.
     if (in != 3) {
         (void)::dup2(in, 3);
     }
+    const bool tty = terminal != nullptr && ::dup2(0, kTty) == kTty;
     // Nothing of lol's stays open here (a pty or pipe held by the guard would delay EOF).
     const int null = ::open("/dev/null", O_RDWR);
     if (null >= 0) {
@@ -57,15 +101,23 @@ void close_from(int first) {
     }
     // The raw syscall, like tools/process.cpp: a kernel before 5.9 has none, and another guard's
     // pipe left open here would keep that guard from ever seeing EOF.
-    if (::syscall(SYS_close_range, 4U, ~0U, 0U) != 0) {
-        close_from(4);
+    if (::syscall(SYS_close_range, 5U, ~0U, 0U) != 0) {
+        close_from(5);
+    }
+    if (!tty) {
+        (void)::close(kTty);
     }
 
     std::array<pid_t, kMaxGroups> groups{};
     std::size_t count = 0;
     std::array<char, 512> buf{};
-    std::array<char, 32> line{};
+    std::array<char, kLine> line{};
+    std::array<char, kLine> pad{}; // the scratchpad's path, NUL-terminated
+    int pad_fd = -1;               // and the directory itself, open since its line came: none, -1
+    int parent_fd = -1;            // the directory it is in, whose mount it must be on
+    const char* pad_name = "";     // its name there, in `pad`
     std::size_t len = 0;
+    bool cut = false; // the line was longer than kLine: it is dropped
     for (;;) {
         const ssize_t n = ::read(3, buf.data(), buf.size());
         if (n < 0 && errno == EINTR) {
@@ -79,9 +131,60 @@ void close_from(int first) {
             if (c != '\n') {
                 if (len < line.size()) {
                     line[len++] = c;
+                } else {
+                    cut = true;
                 }
                 continue;
             }
+            if (len > 0 && line[0] == '=') {
+                // `=<dev> <ino> <path>`: the directory lol made, by its identity. The path is
+                // opened and kept only when it still is that directory, so one moved and replaced
+                // before this line was read is never touched. A line cut short is never opened:
+                // the guard then deletes none.
+                for (int* fd : {&pad_fd, &parent_fd}) {
+                    if (*fd >= 0) {
+                        (void)::close(*fd);
+                        *fd = -1;
+                    }
+                }
+                pad[0] = '\0';
+                std::size_t j = 1;
+                const auto number = [&] {
+                    std::uint64_t value = 0;
+                    for (; j < len && line[j] >= '0' && line[j] <= '9'; ++j) {
+                        value = value * 10 + static_cast<std::uint64_t>(line[j] - '0');
+                    }
+                    const bool ended = j < len && line[j] == ' ';
+                    ++j;
+                    return ended ? value : 0;
+                };
+                const std::uint64_t dev = number();
+                const std::uint64_t ino = number();
+                if (!cut && ino != 0 && j < len) {
+                    std::memcpy(pad.data(), &line[j], len - j);
+                    pad[len - j] = '\0';
+                    pad_fd = ::open(pad.data(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+                    struct stat st{};
+                    if (pad_fd >= 0 &&
+                        (::fstat(pad_fd, &st) != 0 || st.st_dev != dev || st.st_ino != ino)) {
+                        (void)::close(pad_fd);
+                        pad_fd = -1;
+                    }
+                    // The parent, by the path up to the last `/` (lol's paths are absolute).
+                    char* slash = std::strrchr(pad.data(), '/');
+                    if (pad_fd >= 0 && slash != nullptr) {
+                        *slash = '\0';
+                        parent_fd = ::open(slash == pad.data() ? "/" : pad.data(),
+                                           O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+                        *slash = '/';
+                        pad_name = slash + 1;
+                    }
+                }
+                len = 0;
+                cut = false;
+                continue;
+            }
+            cut = false;
             pid_t pgid = 0;
             for (std::size_t j = 1; j < len; ++j) {
                 pgid = pgid * 10 + (line[j] - '0');
@@ -99,6 +202,10 @@ void close_from(int first) {
             len = 0;
         }
     }
+    // A kill -9 leaves the terminal as lol's line editor set it: no echo, raw keys.
+    if (tty) {
+        (void)::tcsetattr(kTty, TCSANOW, terminal);
+    }
     for (std::size_t k = 0; k < count; ++k) {
         (void)::kill(-groups[k], SIGTERM);
     }
@@ -108,14 +215,15 @@ void close_from(int first) {
             alive = alive || ::kill(-groups[k], 0) == 0;
         }
         if (!alive) {
-            ::_exit(0);
+            finish(
+                parent_fd, pad_name, pad_fd); // no SIGKILL to a group id that may be another's now
         }
         sleep_ms(50);
     }
     for (std::size_t k = 0; k < count; ++k) {
         (void)::kill(-groups[k], SIGKILL);
     }
-    ::_exit(0);
+    finish(parent_fd, pad_name, pad_fd);
 }
 
 std::string errno_text(std::string_view what) {
@@ -124,7 +232,8 @@ std::string errno_text(std::string_view what) {
 
 } // namespace
 
-std::expected<ProcessGuard, std::string> ProcessGuard::start(std::chrono::milliseconds grace) {
+std::expected<ProcessGuard, std::string> ProcessGuard::start(std::chrono::milliseconds grace,
+                                                             std::optional<termios> terminal) {
     std::array<int, 2> raw{};
     if (::pipe2(raw.data(), O_CLOEXEC) != 0) {
         return std::unexpected(errno_text("guard pipe"));
@@ -148,16 +257,29 @@ std::expected<ProcessGuard, std::string> ProcessGuard::start(std::chrono::millis
         errno = dup_errno;
         return std::unexpected(errno_text("guard pipe"));
     }
+    // The terminal as it was before any line editor: what a kill -9 must leave behind.
+    if (!terminal && ::isatty(0) == 1) {
+        terminal.emplace();
+        if (::tcgetattr(0, &*terminal) != 0) {
+            terminal.reset();
+        }
+    }
+    // Signals wait until the child ignores them: a TERM right at the start must not end it.
+    sigset_t all{};
+    sigset_t was{};
+    ::sigfillset(&all);
+    ::pthread_sigmask(SIG_BLOCK, &all, &was);
     const pid_t pid = ::fork();
+    if (pid == 0) {
+        ::close(fds[1]);
+        guard_main(fds[0], grace.count(), terminal ? &*terminal : nullptr, was);
+    }
+    ::pthread_sigmask(SIG_SETMASK, &was, nullptr);
     if (pid < 0) {
         const auto err = errno_text("guard fork");
         ::close(fds[0]);
         ::close(fds[1]);
         return std::unexpected(err);
-    }
-    if (pid == 0) {
-        ::close(fds[1]);
-        guard_main(fds[0], grace.count());
     }
     ::close(fds[0]);
     return ProcessGuard(pid, fds[1]);
@@ -187,13 +309,33 @@ std::expected<void, std::string> ProcessGuard::unwatch(pid_t pgid) {
     return send('-', pgid);
 }
 
+std::expected<void, std::string> ProcessGuard::remove_at_exit(const std::filesystem::path& dir,
+                                                              int dir_fd) {
+    if (dir.empty()) {
+        return write_line("=\n");
+    }
+    const auto& path = dir.native();
+    struct stat st{};
+    if (::fstat(dir_fd, &st) != 0) {
+        return std::unexpected(errno_text(std::format("guard: {}", path)));
+    }
+    auto line = std::format("={} {} {}\n", st.st_dev, st.st_ino, path);
+    if (path.contains('\n') || path.contains('\0') || line.size() > kLine) {
+        return std::unexpected(std::format("refusing to leave {} to the guard", path));
+    }
+    return write_line(line);
+}
+
 std::expected<void, std::string> ProcessGuard::send(char op, pid_t pgid) {
     if (pgid <= 1) {
         return std::unexpected(std::format("refusing to guard process group {}", pgid));
     }
-    const auto msg = std::format("{}{}\n", op, pgid);
+    return write_line(std::format("{}{}\n", op, pgid));
+}
+
+std::expected<void, std::string> ProcessGuard::write_line(const std::string& msg) {
     const std::scoped_lock lock(mutex_);
-    const ssize_t n = ::write(fd_, msg.data(), msg.size()); // < PIPE_BUF: atomic
+    const ssize_t n = ::write(fd_, msg.data(), msg.size()); // <= PIPE_BUF: atomic
     if (n != static_cast<ssize_t>(msg.size())) {
         return std::unexpected(errno_text("guard write"));
     }

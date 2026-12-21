@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cstddef>
 #include <expected>
+#include <initializer_list>
 #include <memory>
 #include <optional>
 #include <string>
@@ -64,10 +65,11 @@ private:
 // paste off. Input nobody read is dropped, or the shell would run the rest of a paste as commands;
 // its destructor also waits for what is still coming in, a signal cannot.
 // Then the signal does what it would have done. SIGWINCH is recorded for take_resize(). One
-// guard per process; a second one fails with Code::busy.
+// guard per process; a second one fails with Code::busy. `fd` is the terminal's input, whose mode
+// it keeps; the reset bytes go to `out` (`fd` when -1): with `lol </dev/tty` stdin is read-only.
 class TerminalGuard {
 public:
-    [[nodiscard]] static std::expected<TerminalGuard, Error> install(int fd);
+    [[nodiscard]] static std::expected<TerminalGuard, Error> install(int fd, int out = -1);
 
     TerminalGuard(const TerminalGuard&) = delete;
     TerminalGuard& operator=(const TerminalGuard&) = delete;
@@ -78,11 +80,30 @@ public:
 
     // True once per SIGWINCH since the last call.
     [[nodiscard]] static bool take_resize() noexcept;
+    // The window title lol pushed (`ESC[22;2t`) is on the terminal's stack, or was popped again: a
+    // fatal signal pops it, or the tab keeps lol's last title.
+    static void title_pushed(bool pushed) noexcept;
 
 private:
     TerminalGuard() noexcept = default;
 
     bool owner_ = true;
+};
+
+// While alive, each of `fds` that was O_NONBLOCK is blocking (an editor would spin on EAGAIN);
+// then it gets its flags back. The open file description is shared with the program that started
+// lol, which may rely on O_NONBLOCK after lol exits. Best effort: FdSink waits either way.
+class Blocking {
+public:
+    explicit Blocking(std::initializer_list<int> fds);
+    Blocking(const Blocking&) = delete;
+    Blocking& operator=(const Blocking&) = delete;
+    Blocking(Blocking&&) = delete;
+    Blocking& operator=(Blocking&&) = delete;
+    ~Blocking();
+
+private:
+    std::vector<std::pair<int, int>> restore_; // fd, the flags it had
 };
 
 // Asks the terminal where the cursor is (DSR 6). Needs a RawMode, or it echoes its answer.

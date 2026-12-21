@@ -10,10 +10,12 @@ FAKE_MCP_CYCLE      "1": always answer tools/list with the same nextCursor (pagi
 FAKE_MCP_IGNORE_EOF "1": keep running after stdin closes (forces the kill ladder)
 FAKE_MCP_EXIT_DELAY seconds to keep running after stdin closes (default 0)
 FAKE_MCP_NOTES      a path: every notification received is appended to it, one JSON line each
+FAKE_MCP_LISTS      a path: every tools/list appends the monotonic clock in seconds, one line each
 FAKE_MCP_STDERR_ENV a variable name: print its value to stderr and exit 1 before answering anything
 FAKE_MCP_LOCK       a path: hold an exclusive lock on it, or exit 1 at once when another process does
 FAKE_MCP_TOOL       also list a read-only tool with this name; it echoes its arguments
 FAKE_MCP_ROWS       "1": also list `rows`, which returns `count` JSON rows {id, kind, name} as text
+FAKE_MCP_PROTOCOL   the protocolVersion initialize answers (default 2025-06-18)
 """
 import fcntl
 import json
@@ -31,6 +33,7 @@ cycle = os.environ.get("FAKE_MCP_CYCLE") == "1"
 ignore_eof = os.environ.get("FAKE_MCP_IGNORE_EOF") == "1"
 exit_delay = float(os.environ.get("FAKE_MCP_EXIT_DELAY", "0"))
 notes = os.environ.get("FAKE_MCP_NOTES")
+lists = os.environ.get("FAKE_MCP_LISTS")
 rows = os.environ.get("FAKE_MCP_ROWS") == "1"
 extra_tool = os.environ.get("FAKE_MCP_TOOL")
 changed = False
@@ -153,10 +156,13 @@ def main():
         if method == "initialize":
             time.sleep(delay)
             send({"jsonrpc": "2.0", "id": mid, "result": {
-                "protocolVersion": "2025-06-18",
+                "protocolVersion": os.environ.get("FAKE_MCP_PROTOCOL", "2025-06-18"),
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "fake", "version": "1"}}})
         elif method == "tools/list":
+            if lists:
+                with open(lists, "a") as f:
+                    f.write("%f\n" % time.monotonic())
             send({"jsonrpc": "2.0", "id": mid, "result": page((msg.get("params") or {}).get("cursor"))})
         elif method == "tools/call":
             params = msg.get("params") or {}

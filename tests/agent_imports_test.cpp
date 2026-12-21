@@ -182,6 +182,50 @@ TEST_CASE("imports: aider CONVENTIONS.md and read: files", "[agent][imports]") {
     CHECK(sources(set, r.dir.path()) == std::vector<std::string>{"CONVENTIONS.md", "STYLE.md"});
 }
 
+TEST_CASE("imports: a ~/.claude.json of megabytes still gives its MCP servers",
+          "[agent][imports]") {
+    Repo r;
+    // Claude Code keeps every project's history in it: past 1 MiB is common.
+    std::string history(std::size_t{3} * 1024 * 1024, 'x');
+    r.home.write(".claude.json",
+                 R"({"projects": {"/p": {"notes": ")" + history +
+                     R"("}}, "mcpServers": {"mem": {"command": "mem"}}})");
+    r.home.write(".cursor/mcp.json",
+                 R"({"mcpServers": {"big": {"command": ")" + history + R"("}}})");
+    const auto cfg = imports::discover_mcp(r.roots());
+    // Failure first: over 1 MiB it was "too large", and its servers were gone.
+    CHECK(std::ranges::find(cfg.servers, "mem", &imports::McpServer::name) != cfg.servers.end());
+    // Any other config that size is still no config, and says so with its name.
+    REQUIRE(cfg.problems.size() == 1);
+    CHECK(cfg.problems[0].path.ends_with(".cursor/mcp.json"));
+    CHECK(cfg.problems[0].why.starts_with("too large: "));
+}
+
+TEST_CASE("imports: a glob of instruction files never reaches into another worktree",
+          "[agent][imports]") {
+    Repo r;
+    r.dir.write("opencode.json", R"({"instructions": ["**/STYLE.md"]})");
+    r.dir.write("docs/STYLE.md", "Ours.");
+    // Failure first: lol -w's checkout of another branch had its STYLE.md loaded too.
+    r.dir.write(".claude/worktrees/other/docs/STYLE.md", "Another branch's.");
+    const auto set = imports::InstructionSet::discover(r.roots());
+    CHECK(set.render().find("Ours.") != std::string::npos);
+    CHECK(set.render().find("Another branch's.") == std::string::npos);
+}
+
+TEST_CASE("imports: the skills index names the built-in commands a skill does not shadow",
+          "[agent][imports]") {
+    // Failure first: `skill {name: "planx"}` loads, but no index said so.
+    const auto empty = imports::render_skill_index({});
+    CHECK(empty.contains("- planx: "));
+    CHECK(empty.contains("- feature: "));
+    const std::vector<imports::SkillDef> own{
+        {.name = "planx", .description = "our own planx", .path = "x", .builtin = false}};
+    const auto shadowed = imports::render_skill_index(own);
+    CHECK(shadowed.starts_with("- planx: our own planx\n"));
+    CHECK(shadowed.find("- planx: ", 1) == std::string::npos);
+}
+
 TEST_CASE("imports: cursor rules, always / globs / description", "[agent][imports]") {
     Repo r;
     r.dir.write(".cursorrules", "legacy");
@@ -202,6 +246,29 @@ TEST_CASE("imports: cursor rules, always / globs / description", "[agent][import
     REQUIRE(hit.size() == 1);
     CHECK(hit[0].find("TS rule.") != std::string::npos);
     CHECK(set.on_touch(r.dir.path() / "src/other.ts").empty()); // once per session
+}
+
+TEST_CASE("imports: a rule glob past 256 brace alternatives is dropped and said, never matched",
+          "[agent][imports]") {
+    Repo r;
+    std::string groups;
+    for (int i = 0; i < 40; ++i) {
+        groups += "{a,b}";
+    }
+    // Failure first: each touched file tried 2^40 spellings.
+    r.dir.write(".cursor/rules/x.mdc", "---\nglobs: " + groups + ", src/**/*.go\n---\nGo rule.");
+    r.dir.write(".github/instructions/y.instructions.md",
+                "---\napplyTo: \"" + groups + "\"\n---\nNowhere.");
+    auto set = imports::InstructionSet::discover(r.roots());
+    REQUIRE(set.scoped().size() == 1);
+    CHECK(listed(set, "x.mdc"));
+    CHECK(listed(set, "y.instructions.md"));
+    CHECK(set.render().find("more than 256 {a,b} alternatives") != std::string::npos);
+    CHECK(set.on_touch(r.dir.path() / "src/a/b.cpp").empty());
+    const auto hit = set.on_touch(r.dir.path() / "src/main.go");
+    REQUIRE(hit.size() == 1);
+    CHECK(hit[0].find("Go rule.") != std::string::npos);
+    CHECK(set.render().find("Nowhere.") == std::string::npos);
 }
 
 TEST_CASE("imports: copilot instructions and applyTo", "[agent][imports]") {
@@ -362,6 +429,9 @@ TEST_CASE("imports: commands from every ecosystem, project beats user, .claude f
                 "description = \"Commit\"\nprompt = \"\"\"Commit {{args}}\"\"\"\n");
     r.dir.write(".gemini/commands/bad.toml", "prompt = ");
     r.dir.write(".cursor/commands/review.md", "Review it.");
+    r.dir.write(".claude/commands/feature.md", "Repo feature.");
+    r.dir.write(".claude/commands/status.md", "Repo status.");
+    r.dir.write(".github/prompts/explain-code.prompt.md", "Explain ${input:file}.");
     r.home.write(".claude/commands/ship.md", "user ship");
     r.home.write(".codex/prompts/explain.md", "Explain $1");
     auto cat = imports::discover_commands(r.roots());
@@ -381,10 +451,48 @@ TEST_CASE("imports: commands from every ecosystem, project beats user, .claude f
     CHECK(commit->body == "Commit {{args}}");
     CHECK(commit->description == "Commit");
     CHECK(cat.find("review") != nullptr);
+    // lol's own command names stay lol's: the repo's are reached as `/l<name>`, l for local.
+    CHECK(cat.find("feature") == nullptr);
+    REQUIRE(cat.find("lfeature") != nullptr);
+    CHECK(cat.find("lfeature")->body == "Repo feature.");
+    CHECK(cat.find("status") == nullptr);
+    CHECK(cat.find("lstatus") != nullptr);
+    REQUIRE(cat.find("explain-code") != nullptr); // Copilot's `.prompt.md` suffix is not the name
+    CHECK(cat.find("explain-code")->body == "Explain ${input:file}.");
     CHECK(cat.find("explain") != nullptr);
     CHECK(cat.shadowed.size() == 2); // opencode ship, user ship
     REQUIRE(cat.problems.size() == 1);
     CHECK(cat.problems[0].path.ends_with("bad.toml"));
+}
+
+TEST_CASE("imports: only Copilot's dirs drop `.prompt` and `.agent` from a name",
+          "[agent][imports]") {
+    Repo r;
+    r.dir.write(".claude/commands/release.prompt.md", "Release.");
+    r.dir.write(".claude/agents/docs.agent.md", "Docs.");
+    r.home.write(".copilot/agents/scribe.agent.md", "Scribe.");
+    auto commands = imports::discover_commands(r.roots());
+    CHECK(commands.find("release.prompt") != nullptr);
+    CHECK(commands.find("release") == nullptr);
+    auto roles = imports::discover_roles(r.roots());
+    CHECK(roles.find("docs.agent") != nullptr);
+    CHECK(roles.find("scribe") != nullptr);
+}
+
+TEST_CASE("imports: a real lfeature.md keeps /lfeature; feature.md is then shadowed",
+          "[agent][imports]") {
+    Repo r;
+    r.dir.write(".claude/commands/feature.md", "Repo feature.");
+    r.dir.write(".claude/commands/lfeature.md", "The repo's own lfeature.");
+    r.dir.write(".claude/commands/planx.md", "Repo planx.");
+    auto cat = imports::discover_commands(r.roots());
+    REQUIRE(cat.find("lfeature") != nullptr);
+    CHECK(cat.find("lfeature")->body == "The repo's own lfeature.");
+    CHECK(cat.find("feature") == nullptr);
+    REQUIRE(cat.find("lplanx") != nullptr);
+    CHECK(cat.find("lplanx")->body == "Repo planx.");
+    REQUIRE(cat.shadowed.size() == 1);
+    CHECK(cat.shadowed[0].body == "Repo feature.");
 }
 
 TEST_CASE("imports: subagent roles with model and tools", "[agent][imports]") {
@@ -394,8 +502,14 @@ TEST_CASE("imports: subagent roles with model and tools", "[agent][imports]") {
                 "grep\n---\nYou review.");
     r.dir.write(".opencode/agent/reviewer.md", "---\nname: reviewer\n---\nshadowed");
     r.dir.write(".gemini/agents/docs.md", "Docs writer.");
+    r.dir.write(".cursor/agents/tester.md", "---\ndescription: Writes tests\n---\nYou test.");
+    r.dir.write(".github/agents/triage.agent.md", "Triage issues.");
+    r.home.write(".copilot/agents/scribe.md", "Scribe.");
     auto cat = imports::discover_roles(r.roots());
-    REQUIRE(cat.roles.size() == 2);
+    REQUIRE(cat.roles.size() == 5);
+    CHECK(cat.find("tester") != nullptr);
+    CHECK(cat.find("triage") != nullptr); // Copilot's `.agent.md` suffix is not the name
+    CHECK(cat.find("scribe") != nullptr);
     const auto* rev = cat.find("reviewer");
     REQUIRE(rev != nullptr);
     CHECK(rev->model == "sonnet");
@@ -411,6 +525,8 @@ TEST_CASE("imports: skills, project > user > built-in", "[agent][imports]") {
     r.dir.write(".agents/skills/deploy/SKILL.md", "---\ndescription: deploy it\n---\nbody");
     r.home.write(".claude/skills/deploy/SKILL.md", "---\ndescription: user deploy\n---\nbody");
     r.home.write(".lol/skills/notes/SKILL.md", "---\ndescription: notes\n---\nbody");
+    r.dir.write(".cursor/skills/lint/SKILL.md", "---\ndescription: lint it\n---\nbody");
+    r.dir.write(".github/skills/triage/SKILL.md", "---\ndescription: triage\n---\nbody");
     std::array entries{
         lol::embedded::Entry{"skills/verify/SKILL.md",
                              "---\nname: verify\ndescription: builtin\n---\n"},
@@ -423,6 +539,8 @@ TEST_CASE("imports: skills, project > user > built-in", "[agent][imports]") {
     CHECK_FALSE(cat.find("verify")->builtin);
     CHECK(cat.find("deploy")->description == "deploy it");
     CHECK(cat.find("notes") != nullptr);
+    CHECK(cat.find("lint") != nullptr);
+    CHECK(cat.find("triage") != nullptr);
     CHECK(cat.find("review")->builtin);
     CHECK(imports::render_skill_index(cat.skills).find("- review: review a diff\n") !=
           std::string::npos);

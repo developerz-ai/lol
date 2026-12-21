@@ -1,0 +1,112 @@
+#pragma once
+
+// The machine's Chrome or Chromium, headless, driven over the DevTools protocol on a loopback
+// websocket (decision 018). One Browser is one process with its own temp profile, owned here: its
+// own process group, the tree killed and the profile removed when the Browser goes. Pages open in
+// tabs side by side (at most kTabs at once), each with a limit. Two uses:
+// - web {urls, look}: a page as text (title, an outline of roles and names, console errors, failed
+//   requests), then a screenshot.
+// - fetch's fallback: a page that is blocked or builds itself with JavaScript, loaded for real and
+//   read back as its rendered HTML.
+// No stealth: `--headless=new` is the real browser; what still blocks it is a browser MCP's job.
+
+#include "lol/tools/process.hpp"
+#include "lol/tools/tool.hpp"
+#include "lol/tools/web/limiter.hpp"
+
+#include <boost/asio/awaitable.hpp>
+#include <boost/json/array.hpp>
+
+#include <chrono>
+#include <cstddef>
+#include <expected>
+#include <filesystem>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace lol::tools::web {
+
+struct Viewport {
+    int width = 1280;
+    int height = 800;
+    bool mobile = false;
+};
+
+inline constexpr Viewport kDesktop{.width = 1280, .height = 800, .mobile = false};
+inline constexpr Viewport kPhone{.width = 390, .height = 844, .mobile = true};
+
+struct Look {
+    std::string final_url;
+    std::string title;
+    std::string outline;             // one line per role "name", indented by nesting
+    std::vector<std::string> errors; // console errors and uncaught exceptions
+    std::vector<std::string> failed; // requests that failed or answered >= 400
+    std::string png_base64;          // the screenshot
+};
+
+struct Rendered {
+    std::string final_url;
+    std::string html; // the DOM after the page's scripts ran
+};
+
+class Browser {
+public:
+    static constexpr std::size_t kTabs = 4;
+    static constexpr std::chrono::milliseconds kPageLimit{20'000};
+
+    struct Spec {
+        std::filesystem::path exe;
+        std::filesystem::path profile_dir; // created here, removed when the Browser goes
+        SpawnHooks hooks{};
+        std::chrono::milliseconds page_limit = kPageLimit; // one page: load, read, picture
+    };
+
+    // Starts the browser and connects to it.
+    [[nodiscard]] static boost::asio::awaitable<
+        std::expected<std::unique_ptr<Browser>, std::string>>
+    launch(Spec spec);
+
+    Browser(const Browser&) = delete;
+    Browser& operator=(const Browser&) = delete;
+    Browser(Browser&&) = delete;
+    Browser& operator=(Browser&&) = delete;
+    // The tree killed (blocking, bounded) unless close() ran; the profile removed.
+    ~Browser();
+
+    // One page, ended at `deadline`: a look's whole limit, its browser's start included.
+    [[nodiscard]] boost::asio::awaitable<std::expected<Look, std::string>>
+    look(std::string url, Viewport viewport, std::chrono::steady_clock::time_point deadline);
+
+    [[nodiscard]] boost::asio::awaitable<std::expected<Rendered, std::string>>
+    render(std::string url);
+
+    // Kills the tree without blocking a thread.
+    boost::asio::awaitable<void> close();
+
+    struct Impl;
+
+private:
+    explicit Browser(std::unique_ptr<Impl> impl);
+
+    std::unique_ptr<Impl> impl_;
+};
+
+// Chrome or Chromium on PATH, then Playwright's download (what `npx playwright install chromium`
+// puts in ~/.cache/ms-playwright); empty when there is none.
+[[nodiscard]] std::filesystem::path find_browser();
+
+inline constexpr std::string_view kNoBrowser =
+    "no Chrome or Chromium: npx playwright install chromium, or a browser MCP";
+
+// The DevTools accessibility tree (Accessibility.getFullAXTree's `nodes`) as an outline: one line
+// per node that has a role worth naming, at most `max` bytes.
+[[nodiscard]] std::string ax_outline(const boost::json::array& nodes, std::size_t max);
+
+// web with `urls` (one) and `look` (args already validated): the look as a tool result, the
+// screenshot attached and saved under <scratch>/web.
+[[nodiscard]] boost::asio::awaitable<ToolResult>
+run_look(std::string url, Viewport viewport, Ctx& ctx);
+
+} // namespace lol::tools::web

@@ -9,6 +9,11 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
+#include <functional>
+#include <span>
+#include <string>
+#include <vector>
+
 using namespace lol::provider;
 using namespace lol::provider::testing;
 
@@ -170,12 +175,32 @@ TEST_CASE("stream: a 400 naming a parameter teaches a quirk, re-sends once, and 
     CHECK(boost::json::parse(transport.requests[1].body)
               .as_object()
               .contains("max_completion_tokens"));
-    CHECK(p.endpoint().quirks.max_tokens_field == MaxTokensField::max_completion_tokens);
-    REQUIRE(kv.values.contains("quirks:llm.example.test"));
+    CHECK(p.quirks_for("m").max_tokens_field == MaxTokensField::max_completion_tokens);
+    CHECK(p.endpoint().quirks.max_tokens_field == MaxTokensField::max_tokens); // the host's stay
+    REQUIRE(kv.values.contains("quirks:v2:llm.example.test:m"));
 
-    // A new Provider for the same host starts with what was learned.
+    // A new Provider for the same host starts with what was learned, for that model only.
     Provider again(chat_endpoint(), {.transport = transport, .cache = &kv});
-    CHECK(again.endpoint().quirks.max_tokens_field == MaxTokensField::max_completion_tokens);
+    CHECK(again.quirks_for("m").max_tokens_field == MaxTokensField::max_completion_tokens);
+    CHECK(again.quirks_for("other").max_tokens_field == MaxTokensField::max_tokens);
+}
+
+TEST_CASE("stream: what a 400 taught is forgotten after a week", "[provider][stream]") {
+    FakeTransport transport;
+    MemoryKv kv;
+    FakeClock clock;
+    transport.push_fixture("router/400-max-tokens.http");
+    transport.push_fixture("vllm/text.sse");
+    Provider p(chat_endpoint(), {.transport = transport, .cache = &kv, .clock = &clock});
+    RecordingSink sink;
+    REQUIRE(run(p.stream(hello(), sink)).has_value());
+
+    clock.advance(std::chrono::hours{24 * 6});
+    Provider within(chat_endpoint(), {.transport = transport, .cache = &kv, .clock = &clock});
+    CHECK(within.quirks_for("m").max_tokens_field == MaxTokensField::max_completion_tokens);
+    clock.advance(std::chrono::hours{24 * 2});
+    Provider after(chat_endpoint(), {.transport = transport, .cache = &kv, .clock = &clock});
+    CHECK(after.quirks_for("m").max_tokens_field == MaxTokensField::max_tokens);
 }
 
 TEST_CASE("stream: behind a gateway, a 400 asking for reasoning_content gets it on the re-send",
@@ -203,8 +228,8 @@ TEST_CASE("stream: behind a gateway, a 400 asking for reasoning_content gets it 
     CHECK_FALSE(assistant(0).contains("reasoning_content"));
     CHECK(assistant(1).at("reasoning_content") == "look first");
     // A new Provider for the same host sends it at once.
-    const Provider again(chat_endpoint(), {.transport = transport, .cache = &kv});
-    CHECK(again.endpoint().quirks.replay_reasoning);
+    Provider again(chat_endpoint(), {.transport = transport, .cache = &kv});
+    CHECK(again.quirks_for("m").replay_reasoning);
 }
 
 TEST_CASE("stream: a 400 that teaches nothing is returned at once", "[provider][stream]") {
@@ -525,7 +550,7 @@ TEST_CASE("stream: a 400 asking for what the history needs turns its quirk on fo
     transport.push_fixture(c.fixture);
     transport.push_fixture("vllm/text.sse");
     Provider p(chat_endpoint(), {.transport = transport, .cache = &kv});
-    REQUIRE_FALSE(p.endpoint().quirks.*c.flag);
+    REQUIRE_FALSE(p.quirks_for("m").*c.flag);
     // A compaction call: a tool history, no tools, then the user's turn.
     Request request = hello();
     request.messages.push_back(
@@ -536,7 +561,7 @@ TEST_CASE("stream: a 400 asking for what the history needs turns its quirk on fo
     RecordingSink sink;
     REQUIRE(run(p.stream(request, sink)).has_value());
     REQUIRE(transport.requests.size() == 2);
-    CHECK(p.endpoint().quirks.*c.flag);
+    CHECK(p.quirks_for("m").*c.flag);
     CHECK(transport.requests[0].body != transport.requests[1].body);
     const auto sent = boost::json::parse(transport.requests[1].body).as_object();
     const auto& messages = sent.at("messages").as_array();
@@ -548,6 +573,223 @@ TEST_CASE("stream: a 400 asking for what the history needs turns its quirk on fo
         CHECK(messages.at(3).at("role") == "assistant");
         CHECK(messages.at(4).at("role") == "user");
     }
-    const Provider again(chat_endpoint(), {.transport = transport, .cache = &kv});
-    CHECK(again.endpoint().quirks.*c.flag);
+    Provider again(chat_endpoint(), {.transport = transport, .cache = &kv});
+    CHECK(again.quirks_for("m").*c.flag);
+}
+
+namespace {
+
+// Streams a recorded body, then fails the read: a connection dropped after the reply.
+class BodyThenError final : public Transport {
+public:
+    explicit BodyThenError(std::string body) : body_(std::move(body)) {}
+
+    boost::asio::awaitable<std::expected<lol::net::Response, lol::net::Error>>
+    request(lol::net::Request /*request*/) override {
+        co_return std::unexpected(net_error(lol::net::Code::connect, "unused"));
+    }
+
+    boost::asio::awaitable<std::expected<lol::net::Response, lol::net::Error>>
+    stream(lol::net::Request /*request*/,
+           std::function<bool(std::span<const char>)> on_chunk) override {
+        ++calls;
+        on_chunk(std::span<const char>(body_.data(), body_.size()));
+        co_return std::unexpected(net_error(lol::net::Code::timeout, "idle timeout"));
+    }
+
+    int calls = 0;
+
+private:
+    std::string body_;
+};
+
+Endpoint endpoint_for(Dialect dialect) {
+    auto ep = chat_endpoint();
+    ep.dialect = dialect;
+    return ep;
+}
+
+} // namespace
+
+TEST_CASE("stream: a 200 that is a JSON error is that error, not a cut stream",
+          "[provider][stream]") {
+    FakeTransport transport;
+    transport.push_fixture("vllm/text.sse");
+    transport.push(response(200,
+                            R"({"error":{"message":"Insufficient credits","code":402}})",
+                            {{"content-type", "application/json"}}));
+    Provider p(chat_endpoint(), {.transport = transport});
+    RecordingSink sink;
+    REQUIRE(run(p.stream(hello(), sink)).has_value()); // one good reply first
+    const auto r = run(p.stream(hello(), sink));
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().kind == ErrorKind::stream);
+    CHECK(r.error().status == 402);
+    CHECK_FALSE(is_retryable(r.error()));
+    CHECK(describe(r.error()).contains("Insufficient credits"));
+}
+
+TEST_CASE("stream: a 200 that is a page is broken, with its first line and type",
+          "[provider][stream]") {
+    FakeTransport transport;
+    transport.push(
+        response(200, "<html><title>Sign in</title>\n<body>…", {{"content-type", "text/html"}}));
+    Provider p(chat_endpoint(), {.transport = transport});
+    RecordingSink sink;
+    const auto r = run(p.stream(hello(), sink));
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().kind == ErrorKind::broken);
+    INFO(r.error().message);
+    CHECK(r.error().message.contains("text/html"));
+    CHECK(r.error().message.contains("<title>Sign in</title>"));
+    CHECK_FALSE(is_retryable(r.error()));
+}
+
+TEST_CASE("stream: a read that fails after the last event keeps the reply", "[provider][stream]") {
+    struct Case {
+        Dialect dialect;
+        std::string_view fixture;
+    };
+
+    const auto c = GENERATE(Case{Dialect::anthropic, "anthropic/text.sse"},
+                            Case{Dialect::openai_chat, "openrouter/text.sse"},
+                            Case{Dialect::openai_responses, "openai/text.sse"});
+    INFO(c.fixture);
+    BodyThenError transport(fixture(c.fixture).body);
+    Provider p(endpoint_for(c.dialect), {.transport = transport});
+    RecordingSink sink;
+    const auto r = run(p.stream(hello(), sink));
+    REQUIRE(r.has_value());
+    CHECK(text_of(*r) == "Hello from lol.");
+    CHECK(transport.calls == 1);
+}
+
+TEST_CASE("stream: a body cut at any byte of its last event is truncated or whole, never broken",
+          "[provider][stream][slow]") {
+    struct Case {
+        Dialect dialect;
+        std::string_view fixture;
+    };
+
+    const auto c = GENERATE(Case{Dialect::anthropic, "anthropic/text.sse"},
+                            Case{Dialect::anthropic, "anthropic/tool_call.sse"},
+                            Case{Dialect::openai_chat, "openrouter/text.sse"},
+                            Case{Dialect::openai_chat, "zai/tool_call.sse"},
+                            Case{Dialect::openai_responses, "openai/text.sse"},
+                            Case{Dialect::openai_responses, "openai/tool_call.sse"});
+    INFO(c.fixture);
+    const auto body = fixture(c.fixture).body;
+    auto trimmed = std::string_view{body};
+    while (trimmed.ends_with('\n')) {
+        trimmed.remove_suffix(1);
+    }
+    const auto last = trimmed.rfind("\n\n") + 2;
+    const auto reply_of = [&](std::string_view cut_body) {
+        FakeTransport transport;
+        transport.push(
+            response(200, std::string{cut_body}, {{"content-type", "text/event-stream"}}));
+        Provider p(endpoint_for(c.dialect), {.transport = transport});
+        RecordingSink sink;
+        return run(p.stream(hello(), sink));
+    };
+    const auto whole = reply_of(body);
+    REQUIRE(whole.has_value());
+    // The terminal event's place: a cut that keeps its payload whole keeps the reply.
+    const auto terminal_end = trimmed.size();
+    for (auto cut = last; cut < body.size(); ++cut) {
+        INFO(cut);
+        const auto r = reply_of(std::string_view{body}.substr(0, cut));
+        if (!r) {
+            CHECK(r.error().kind == ErrorKind::truncated);
+            CHECK(cut < terminal_end);
+            continue;
+        }
+        // Accepted only with the stop the provider sent and the whole reply, never a part.
+        CHECK(*r == *whole);
+    }
+}
+
+TEST_CASE("stream: a body cut inside its first event is truncated, never a broken provider",
+          "[provider][stream]") {
+    // Failure first: no whole event meant "no event stream", a broken provider never retried.
+    struct Case {
+        Dialect dialect;
+        std::string body;
+    };
+
+    const auto c = GENERATE(
+        Case{Dialect::anthropic,
+             "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":"},
+        Case{Dialect::openai_chat, "data: {\"choices\":[{\"index\":0,\"delta\":{\"cont"},
+        Case{Dialect::openai_responses, "event: response.created\ndata: {\"type\":\"resp"});
+    INFO(c.body);
+    FakeTransport transport;
+    transport.push(response(200, c.body, {{"content-type", "text/event-stream"}}));
+    Provider p(endpoint_for(c.dialect), {.transport = transport});
+    RecordingSink sink;
+    const auto r = run(p.stream(hello(), sink));
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().kind == ErrorKind::truncated);
+    CHECK(is_retryable(r.error()));
+}
+
+TEST_CASE("chat decoder: two calls on index 0 with their own ids stay two calls",
+          "[provider][stream]") {
+    const std::string body =
+        R"(data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_a","function":{"name":"read","arguments":"{\"path\":"}}]}}]})"
+        "\n\n"
+        R"(data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"a\"}"}}]}}]})"
+        "\n\n"
+        R"(data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_b","function":{"name":"read","arguments":{"path":"b"}}}]}}]})"
+        "\n\n"
+        R"(data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"grep"}}]}}]})"
+        "\n\n"
+        R"(data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"grep"}}]}}]})"
+        "\n\n"
+        R"(data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]})"
+        "\n\ndata: [DONE]\n\n";
+    FakeTransport transport;
+    transport.push(response(200, body, {{"content-type", "text/event-stream"}}));
+    Provider p(chat_endpoint(), {.transport = transport});
+    RecordingSink sink;
+    const auto r = run(p.stream(hello(), sink));
+    REQUIRE(r.has_value());
+    std::vector<ToolCall> calls;
+    for (const auto& part : r->parts) {
+        if (const auto* call = std::get_if<ToolCall>(&part)) {
+            calls.push_back(*call);
+        }
+    }
+    REQUIRE(calls.size() == 2);
+    CHECK(calls[0].id == "call_a");
+    CHECK(calls[0].args == boost::json::parse(R"({"path":"a"})"));
+    CHECK(calls[1].id == "call_b");
+    CHECK(calls[1].args == boost::json::parse(R"({"path":"b"})"));
+}
+
+TEST_CASE("chat decoder: calls without an id get ids unique across turns", "[provider][stream]") {
+    const std::string body =
+        R"(data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"read","arguments":"{}"}}]}}]})"
+        "\n\n"
+        R"(data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]})"
+        "\n\ndata: [DONE]\n\n";
+    FakeTransport transport;
+    transport.push(response(200, body, {{"content-type", "text/event-stream"}}));
+    transport.push(response(200, body, {{"content-type", "text/event-stream"}}));
+    Provider p(chat_endpoint(), {.transport = transport});
+    RecordingSink sink;
+    const auto first = run(p.stream(hello(), sink));
+    const auto second = run(p.stream(hello(), sink));
+    REQUIRE(first.has_value());
+    REQUIRE(second.has_value());
+    const auto id = [](const Message& m) {
+        for (const auto& part : m.parts) {
+            if (const auto* call = std::get_if<ToolCall>(&part)) {
+                return call->id;
+            }
+        }
+        return std::string{};
+    };
+    CHECK_FALSE(id(*first).empty());
+    CHECK(id(*first) != id(*second));
 }

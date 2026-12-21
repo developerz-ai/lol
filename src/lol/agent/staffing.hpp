@@ -20,6 +20,9 @@ inline constexpr double kJudgeFloor = 10;
 // What a worker's price may be of a main that is good enough itself.
 inline constexpr double kWorthSwitching = 0.6;
 inline constexpr std::int64_t kStaffContext = 128'000;
+// Without a capability score, price stands for strength: a worker must cost under this per
+// million input tokens (the catalog's cheap tier, app/model_hub.hpp kCheapInputUsdPerMtok).
+inline constexpr double kCheapWorkerInput = 1.0;
 inline constexpr std::size_t kMaxChoices = 6;
 
 // A model of the profile in use.
@@ -64,6 +67,11 @@ struct StaffPicks {
 // Why lol must not pick it by itself; empty = it may.
 [[nodiscard]] std::string_view unfit_reason(const provider::ModelInfo& info);
 
+// The default staff (owner, 2026-12-20): main stays the user's pick, the plan goes to the
+// strongest model the profile serves, workers and explorers to a cheap capable one, the judge
+// as judge_of() says. Strength is the score index's where it knows main, else the price: the
+// dearest fit model plans, the cheapest fit one under kCheapWorkerInput works. Unknown prices,
+// or nothing fit beside main: everything stays on main (`main` unset).
 [[nodiscard]] StaffPicks pick_staff(std::string_view main_ref,
                                     std::span<const ServedModel> served,
                                     const provider::ScoreIndex& scores);

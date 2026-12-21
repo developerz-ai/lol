@@ -1,0 +1,6 @@
+a = """multi
+line"""
+b = 'lit\n'
+c = [1, 2, [3]]
+d = { x = 1, y = "z" }
+[x.y."z w"]

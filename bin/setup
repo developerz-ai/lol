@@ -3,8 +3,9 @@
 # the bin/ scripts' pinned dev tools (bun install).
 # vcpkg lives in ${VCPKG_ROOT:-$HOME/.cache/lol-vcpkg}; export VCPKG_ROOT to that path in your shell.
 #
-# Exit codes: 0 ready · 75 a tool is missing or too old (the message says which and how to fix it)
-#             · other: vcpkg could not be cloned or bootstrapped
+# Exit codes: 0 ready (a missing clang-format or clang-tidy of CI's major is a note: bin/check
+#             refuses without them) · 75 a tool is missing or too old (the message says which and
+#             how to fix it) · other: vcpkg could not be cloned or bootstrapped
 set -euo pipefail
 case ${1:-} in -h | --help) sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0 ;; esac
 cd "$(dirname "$0")/.."
@@ -30,11 +31,13 @@ fi
 source bin/lib.sh
 pick_cxx || missing+=("g++ 14+ or clang++ 19+${CXX:+ (CXX=$CXX is too old)}")
 # The gate grades format and lint with CI's LLVM major (scripts/lib/llvm.ts), never another one.
+# Without them everything else still builds and tests; bin/check refuses (75) until they exist.
 llvm=19
+linters=()
 for tool in clang-format clang-tidy; do
   if ! command -v "$tool-$llvm" >/dev/null &&
     ! { command -v "$tool" >/dev/null && "$tool" --version | grep -q "version $llvm\."; }; then
-    missing+=("$tool-$llvm (sudo apt-get install -y $tool-$llvm)")
+    linters+=("$tool-$llvm")
   fi
 done
 if [[ ${#missing[@]} -gt 0 ]]; then
@@ -44,13 +47,45 @@ if [[ ${#missing[@]} -gt 0 ]]; then
   exit 75
 fi
 
+# tries <what> <command...>: 3 tries of 300 s each: a stalled download must not hold a run (or a CI
+# leg) for ever, and one dropped connection must not fail it. Before each try $retry_clean, a path
+# a cut try left behind, is removed.
+retry_clean=
+tries() {
+  local what=$1 n
+  shift
+  for n in 1 2 3; do
+    if [[ -n $retry_clean ]]; then rm -rf "$retry_clean"; fi
+    timeout 300 "$@" && return 0
+    echo "bin/setup: $what failed (try $n of 3)" >&2
+  done
+  if [[ -n $retry_clean ]]; then rm -rf "$retry_clean"; fi
+  echo "bin/setup: $what failed 3 times: check the network, then run bin/setup again" >&2
+  return 1
+}
+# A full clone, never --filter=blob:none: a partial clone fetches blobs from github.com lazily at
+# configure time (issue #127), and never --depth 1: vcpkg's version database names git trees the
+# baseline commit alone does not hold. Cloned into a directory of this run's own, then moved: a cut
+# clone leaves nothing behind, and two setups at once do not share one. An empty $vcpkg_root is
+# taken; one that holds anything else is never touched.
 if [[ ! -d $vcpkg_root/.git ]]; then
+  if [[ -e $vcpkg_root && -n $(ls -A "$vcpkg_root" 2>/dev/null || echo x) ]]; then
+    echo "bin/setup: $vcpkg_root is not empty and is not a vcpkg clone: export VCPKG_ROOT to a vcpkg clone or a new path" >&2
+    exit 75
+  fi
   echo "bin/setup: cloning vcpkg into $vcpkg_root" >&2
-  git clone --quiet --filter=blob:none https://github.com/microsoft/vcpkg "$vcpkg_root"
+  mkdir -p "$(dirname "$vcpkg_root")"
+  stage=$(mktemp -d "$vcpkg_root.part.XXXXXX")
+  trap 'rm -rf "$stage"' EXIT
+  retry_clean=$stage/vcpkg
+  tries "cloning vcpkg" git clone --quiet https://github.com/microsoft/vcpkg "$stage/vcpkg"
+  retry_clean=
+  if [[ -d $vcpkg_root ]]; then rmdir "$vcpkg_root"; fi
+  mv -T "$stage/vcpkg" "$vcpkg_root"
 fi
 # The manifest's builtin-baseline must be reachable in the vcpkg clone.
 if ! git -C "$vcpkg_root" cat-file -e "$baseline^{commit}" 2>/dev/null; then
-  git -C "$vcpkg_root" fetch --quiet origin
+  tries "fetching vcpkg's baseline $baseline" git -C "$vcpkg_root" fetch --quiet origin
 fi
 if [[ ! -x $vcpkg_root/vcpkg ]]; then
   "$vcpkg_root/bootstrap-vcpkg.sh" -disableMetrics >&2
@@ -62,6 +97,9 @@ bun install --frozen-lockfile >&2
 for tool in ccache mold; do
   command -v "$tool" >/dev/null || echo "bin/setup: optional $tool not found: builds work, slower" >&2
 done
+if [[ ${#linters[@]} -gt 0 ]]; then
+  echo "bin/setup: note: no ${linters[*]}: bin/test works; bin/check refuses until: sudo apt-get install -y ${linters[*]}" >&2
+fi
 if [[ $shell_vcpkg_root != "$vcpkg_root" ]]; then
   echo "bin/setup: add to your shell profile: export VCPKG_ROOT=$vcpkg_root" >&2
 fi

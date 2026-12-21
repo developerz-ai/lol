@@ -1,12 +1,16 @@
 #include "lol/tools/builtin.hpp"
+#include "lol/tools/fs.hpp"
 
 #include "support/tools_fakes.hpp"
 #include <sys/stat.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 
 #include <boost/json.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
+#include <array>
 #include <expected>
 #include <filesystem>
 #include <string>
@@ -197,4 +201,80 @@ TEST_CASE("write: no temp files left behind", "[tools][write]") {
     for (const auto& e : std::filesystem::directory_iterator(h.dir.path())) {
         CHECK_FALSE(e.path().filename().string().starts_with(".a.txt.lol-"));
     }
+}
+
+TEST_CASE("write: a directory that cannot be listed still takes the file, as a success",
+          "[tools][write]") {
+    // FT18: the directory fsync failed (mode 0300: no read), so a write that landed was an error.
+    if (::geteuid() == 0) {
+        SKIP("root reads every directory");
+    }
+    ToolHarness h;
+    std::filesystem::create_directories(h.dir / "drop");
+    REQUIRE(::chmod((h.dir / "drop").c_str(), 0300) == 0);
+    const auto r = write(h, "drop/new.txt", "a\n");
+    REQUIRE(::chmod((h.dir / "drop").c_str(), 0700) == 0);
+    CHECK_FALSE(r.is_error);
+    CHECK(slurp(h.dir, "drop/new.txt") == "a\n");
+}
+
+TEST_CASE("write: a write-only file in a directory that cannot be listed is replaced, as a success",
+          "[tools][write]") {
+    // The fsync fallback reopened the new file for reading: mode 0200 made a write that landed
+    // an error.
+    if (::geteuid() == 0) {
+        SKIP("root reads every file");
+    }
+    ToolHarness h;
+    std::filesystem::create_directories(h.dir / "drop");
+    const auto file = put(h.dir, "drop/a.txt", "old\n");
+    REQUIRE(::chmod(file.c_str(), 0200) == 0);
+    REQUIRE(::chmod((h.dir / "drop").c_str(), 0300) == 0);
+    const auto w = lol::tools::write_atomic(file, "new\n");
+    REQUIRE(::chmod((h.dir / "drop").c_str(), 0700) == 0);
+    REQUIRE(::chmod(file.c_str(), 0600) == 0);
+    INFO((w ? std::string() : w.error()));
+    CHECK(w.has_value());
+    CHECK(slurp(h.dir, "drop/a.txt") == "new\n");
+}
+
+TEST_CASE("write: the old file's group is kept in a setgid directory of another group",
+          "[tools][write]") {
+    // The new file took the directory's group: it was compared with the effective group, not
+    // with the group the new file really got.
+    std::array<gid_t, 64> groups{};
+    const auto n = ::getgroups(static_cast<int>(groups.size()), groups.data());
+    const auto mine = ::getegid();
+    const auto* other = std::find_if(
+        groups.begin(), groups.begin() + std::max(n, 0), [mine](gid_t g) { return g != mine; });
+    if (n <= 0 || other == groups.begin() + n) {
+        SKIP("needs a second group");
+    }
+    ToolHarness h;
+    const auto dir = h.dir / "shared";
+    std::filesystem::create_directories(dir);
+    REQUIRE(::chown(dir.c_str(), static_cast<uid_t>(-1), *other) == 0);
+    REQUIRE(::chmod(dir.c_str(), 02775) == 0);
+    const auto file = put(h.dir, "shared/a.txt", "old\n");
+    REQUIRE(::chown(file.c_str(), static_cast<uid_t>(-1), mine) == 0);
+    REQUIRE(lol::tools::write_atomic(file, "new\n"));
+    struct stat st{};
+    REQUIRE(::stat(file.c_str(), &st) == 0);
+    CHECK(st.st_gid == mine);
+}
+
+TEST_CASE("write: the old file's extended attributes are kept", "[tools][write]") {
+    // FT27: owner, ACL and xattrs were lost on every rewrite (a new inode is renamed in).
+    ToolHarness h;
+    const auto p = put(h.dir, "a.txt", "a\n");
+    constexpr std::string_view kValue = "kept";
+    if (::setxattr(p.c_str(), "user.lol_test", kValue.data(), kValue.size(), 0) != 0) {
+        SKIP("this file system takes no user xattrs");
+    }
+    read_it(h, "a.txt");
+    REQUIRE_FALSE(write(h, "a.txt", "b\n").is_error);
+    std::array<char, 16> got{};
+    const auto n = ::getxattr(p.c_str(), "user.lol_test", got.data(), got.size());
+    REQUIRE(n == static_cast<ssize_t>(kValue.size()));
+    CHECK(std::string_view(got.data(), kValue.size()) == kValue);
 }

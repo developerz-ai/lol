@@ -5,6 +5,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <cstdint>
 #include <random>
 #include <string>
 #include <string_view>
@@ -149,4 +150,80 @@ TEST_CASE("ui text: every SIMD implementation sanitizes and measures like the sc
         const lol::test::ScopedImplementation use(name);
         CHECK(run() == want);
     }
+}
+
+TEST_CASE("ui text: the code points terminals draw in two cells count two", "[ui]") {
+    // Wide (EastAsianWidth.txt) and missed before: coloured circles and squares, trigrams,
+    // digrams, hexagrams, the round symbols for fortune.
+    for (const char32_t cp : {U'\U0001F7E0',
+                              U'\U0001F7EB',
+                              U'\U0001F7F0',
+                              U'\u2630',
+                              U'\u2637',
+                              U'\u268A',
+                              U'\u268F',
+                              U'\u4DC0',
+                              U'\u4DFF',
+                              U'\U0001F260',
+                              U'\U0001F265',
+                              U'\U00017000',
+                              U'\U0001B000',
+                              U'\U0001AFF0'}) {
+        INFO(static_cast<std::uint32_t>(cp));
+        CHECK(text::codepoint_width(cp) == 2);
+    }
+    // Neutral, so one cell, though a block around them is wide.
+    for (const char32_t cp : {U'\U0001F321', U'\U0001F336', U'\U0001F6C6', U'\u303F'}) {
+        INFO(static_cast<std::uint32_t>(cp));
+        CHECK(text::codepoint_width(cp) == 1);
+    }
+    CHECK(text::width("🟢 ok") == 5);
+}
+
+TEST_CASE("ui text: what a carriage return drew over is gone, as on a terminal", "[ui]") {
+    CHECK(text::overprinted("a\r\nb\r\n") == "a\nb\n");
+    CHECK(text::overprinted("progress 1\rprogress 2\rdone\nnext") == "doneress 2\nnext");
+    // What a carriage return did not reach stays, as on the terminal: a diagnostic is not lost.
+    CHECK(text::overprinted("ERROR: disk full\rOK\n") == "OKROR: disk full\n");
+    // A bar that clears its line (ESC[K) leaves only its last state.
+    CHECK(text::overprinted("progress 1\r\x1b[Kprogress 2\r\x1b[Kdone\nnext") == "done\nnext");
+    CHECK(text::overprinted("50%\r\x1b[0K9\xc3\xa9") == "9\xc3\xa9");
+    CHECK(text::overprinted("\xc3\xa9t\xc3\xa9\rab") == "ab\xc3\xa9"); // characters, not bytes
+    // Colours take no column, on either side: one coloured character over the first column.
+    CHECK(text::overprinted("\x1b[31mERROR\x1b[0m: disk full\r\x1b[32mO\x1b[0m") ==
+          "\x1b[32mO\x1b[0mRROR\x1b[0m: disk full");
+    // A long line drawn over with two-byte characters: linear, the rest appended once.
+    const std::string wide(std::size_t{1} << 20U, 'a');
+    std::string redraw;
+    for (int i = 0; i < 1 << 18; ++i) {
+        redraw += "\xc3\xa9";
+    }
+    const auto drawn = text::overprinted(wide + "\r" + redraw);
+    CHECK(drawn.size() == redraw.size() + wide.size() - (std::size_t{1} << 18U));
+    CHECK(drawn.starts_with("\xc3\xa9\xc3\xa9"));
+    CHECK(drawn.ends_with("aa"));
+    // Many short redraws over a long line: each touches its own cells, never the rest.
+    constexpr std::string_view kSpin = "|/-\\";
+    std::string spinner = wide;
+    for (std::size_t i = 0; i < 10'000; ++i) {
+        spinner += '\r';
+        spinner += kSpin.at(i % kSpin.size());
+    }
+    const auto spun = text::overprinted(spinner);
+    CHECK(spun.size() == wide.size());
+    CHECK(spun.starts_with("\\a"));
+    CHECK(text::overprinted("50%\r100%\r") == "100%");
+    CHECK(text::overprinted("plain\ntext") == "plain\ntext");
+    CHECK(text::overprinted("") == "");
+}
+
+TEST_CASE("ui text: the tail that fills the last rows, never more", "[ui]") {
+    CHECK(text::tail_rows("a\nb\nc\nd", 2, 80) == "c\nd");
+    CHECK(text::tail_rows("a\nb", 6, 80) == "a\nb");
+    // One long line: at most rows × cols × 4 bytes, cut where a character starts.
+    const std::string euros(3000, 'x');
+    CHECK(text::tail_rows(euros, 2, 10).size() == 80);
+    const auto cut = text::tail_rows("\xe2\x82\xac\xe2\x82\xac\xe2\x82\xac", 1, 1);
+    CHECK(cut == "\xe2\x82\xac");
+    CHECK(text::tail_rows("", 6, 80).empty());
 }

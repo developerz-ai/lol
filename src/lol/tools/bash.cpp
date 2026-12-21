@@ -1,11 +1,13 @@
-// bash (contracts § 3): no wall-clock kill. A command dies only after silence_ms without new
-// output; a foreground command still running at the window moves to the background; background
-// commands are checked for an instant failure, then report back through a reminder.
+// bash (contracts § 3): no wall-clock kill. A foreground command dies only after silence_ms without
+// new output and moves to the background when still running at the window; background commands
+// (no silence kill unless asked) are checked for an instant failure, then report back through a
+// reminder. `until` (decision 019) returns, or wakes the agent, at the first line that matches.
 
 #include "lol/guards/guards.hpp"
 #include "lol/tools/builtin.hpp"
 #include "lol/tools/heavy.hpp"
 #include "lol/tools/process.hpp"
+#include "lol/tools/regex_guard.hpp"
 #include "lol/tools/services.hpp"
 #include "lol/tools/state.hpp"
 #include "lol/tools/tasks.hpp"
@@ -15,10 +17,17 @@
 #include <boost/regex.hpp>
 
 #include <algorithm>
+#include <chrono>
+#include <expected>
+#include <filesystem>
 #include <format>
+#include <functional>
 #include <initializer_list>
 #include <memory>
 #include <span>
+#include <string>
+#include <string_view>
+#include <system_error>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -29,6 +38,9 @@ namespace asio = boost::asio;
 using std::chrono::milliseconds;
 
 namespace {
+
+// A shorter silence window kills a command before its shell has started.
+constexpr std::int64_t kMinSilenceMs = 100;
 
 using Words = std::vector<std::string>;
 
@@ -325,7 +337,7 @@ scan_diff_of(std::vector<std::string> argv,
         .env = std::move(env),
         .hooks = {.on_spawn = ctx.services.on_spawn, .on_exit = ctx.services.on_exit},
     };
-    guards::SecretScanner scanner;
+    guards::SecretScanner scanner(ctx.services.scrubber ? ctx.services.scrubber() : nullptr);
     auto diff = co_await stream_command(
         std::move(spec),
         [&scanner](std::string_view chunk) { // the stream ends before this frame does
@@ -406,6 +418,119 @@ scan_commit(std::string_view command, const Ctx& ctx, std::vector<std::string> e
     co_return std::nullopt;
 }
 
+// A git command's stdout (its first 4 KiB), or why it failed.
+asio::awaitable<std::expected<std::string, std::string>>
+git_out(const Ctx& ctx,
+        const std::filesystem::path& root,
+        const std::vector<std::string>& env,
+        std::vector<std::string> argv) {
+    const auto what = std::format("git {}", argv.at(1));
+    auto run = co_await run_command(
+        SpawnSpec{.argv = std::move(argv),
+                  .cwd = root,
+                  .env = env,
+                  .hooks = {.on_spawn = ctx.services.on_spawn, .on_exit = ctx.services.on_exit}},
+        4096,
+        kGitDeadline);
+    if (!run) {
+        co_return std::unexpected(std::format("{}: {}", what, run.error()));
+    }
+    if (run->exit_code != 0) {
+        co_return std::unexpected(std::format(
+            "{}: exit {}: {}", what, run->exit_code, run->err.substr(0, run->err.find('\n'))));
+    }
+    co_return std::move(run->out);
+}
+
+std::string first_word(std::string_view out) {
+    return std::string(out.substr(0, out.find_first_of(" \n")));
+}
+
+// The tracked files' staged and unstaged state as one commit (`git stash create`: the stash stack
+// is not touched), under a ref of lol's own so no gc takes it. kept/ holds the working files only:
+// a staged version that differs from its working file would be lost to a reset. Empty: nothing
+// tracked differs from HEAD (on an unborn branch: nothing staged), or no git here.
+asio::awaitable<std::expected<std::string, std::string>>
+keep_index(const Ctx& ctx, const std::filesystem::path& root, std::vector<std::string> env) {
+    std::error_code ec;
+    if (!std::filesystem::exists(root / ".git", ec)) {
+        co_return std::string();
+    }
+    // The commit is lol's backup, never published: any identity does, the user's may be unset.
+    for (const auto* e : {"LC_ALL=C",
+                          "GIT_OPTIONAL_LOCKS=0",
+                          "GIT_AUTHOR_NAME=lol",
+                          "GIT_AUTHOR_EMAIL=lol@localhost",
+                          "GIT_COMMITTER_NAME=lol",
+                          "GIT_COMMITTER_EMAIL=lol@localhost"}) {
+        env.emplace_back(e);
+    }
+    const auto cannot = [](std::string_view why) {
+        return std::format("not run: the user's staged changes could not be kept first ({}). "
+                           "Move the files out of the way by name instead.",
+                           why);
+    };
+    const auto git = [&ctx, &root, &env](std::vector<std::string> argv) {
+        return git_out(ctx, root, env, std::move(argv));
+    };
+    // With HEAD: the index and the working files as one stash commit. Without (an unborn
+    // branch): `stash create` refuses, and the index alone is kept, as a root commit of its tree;
+    // the working files are in kept/.
+    bool unborn = false;
+    // (each argv named first: GCC 16 crashes on a braced list inside a co_await's call)
+    std::vector<std::string> stash{
+        "git", "stash", "create", "lol: kept before a loss the user asked for"};
+    auto made = co_await git(std::move(stash));
+    if (!made && made.error().contains("initial commit")) {
+        unborn = true;
+        std::vector<std::string> ls{"git", "ls-files", "--cached"};
+        auto listed = co_await git(std::move(ls));
+        if (!listed) {
+            co_return std::unexpected(cannot(listed.error()));
+        }
+        if (listed->empty()) {
+            co_return std::string(); // nothing staged, nothing tracked: nothing to keep
+        }
+        std::vector<std::string> write{"git", "write-tree"};
+        auto tree = co_await git(std::move(write));
+        if (!tree) {
+            co_return std::unexpected(cannot(tree.error()));
+        }
+        std::vector<std::string> commit{"git",
+                                        "commit-tree",
+                                        first_word(*tree),
+                                        "-m",
+                                        "lol: index kept before a loss the user asked for"};
+        made = co_await git(std::move(commit));
+    }
+    if (!made) {
+        co_return std::unexpected(cannot(made.error()));
+    }
+    auto sha = first_word(*made);
+    if (sha.empty()) {
+        co_return std::string();
+    }
+    const auto ref = std::format("refs/lol/kept/{}",
+                                 std::chrono::system_clock::now().time_since_epoch() /
+                                     std::chrono::nanoseconds(1));
+    std::vector<std::string> pin{"git", "update-ref", ref, sha};
+    if (auto pinned = co_await git(std::move(pin)); !pinned) {
+        co_return std::unexpected(cannot(pinned.error()));
+    }
+    if (unborn) {
+        co_return std::format("kept the user's staged files in commit {} ({}) first: `git "
+                              "read-tree {}` brings the index back",
+                              sha,
+                              ref,
+                              sha);
+    }
+    co_return std::format("kept the user's tracked files as staged and as edited in commit {} "
+                          "({}) first: `git stash apply --index {}` brings both back",
+                          sha,
+                          ref,
+                          sha);
+}
+
 asio::awaitable<std::string> log_note_of(const std::shared_ptr<Job>& job) {
     co_return co_await asio::co_spawn(
         job->strand(),
@@ -425,6 +550,26 @@ asio::awaitable<std::string> tail_of(const std::shared_ptr<Job>& job) {
         asio::use_awaitable);
 }
 
+// `until` as a line matcher, or why the pattern cannot be one (a broken or runaway regex).
+std::expected<std::function<bool(std::string_view)>, std::string>
+until_matcher(std::string_view pattern) {
+    if (pattern.empty()) {
+        return std::unexpected(std::string("until is empty: give a regex for the ready line, as "
+                                           "until: \"Listening on\""));
+    }
+    if (auto safe = search::check_regex(pattern); !safe) {
+        return std::unexpected(std::format("until: {}", safe.error()));
+    }
+    try {
+        auto re = std::make_shared<const boost::regex>(pattern.begin(), pattern.end());
+        return [re](std::string_view line) {
+            return boost::regex_search(line.begin(), line.end(), *re);
+        };
+    } catch (const boost::regex_error& e) {
+        return std::unexpected(std::format("until is not a valid regex: {}", e.what()));
+    }
+}
+
 ToolResult finished(const Job& job, Ctx& ctx) {
     const auto& r = job.result();
     if (r.cwd && std::filesystem::is_directory(*r.cwd)) {
@@ -434,24 +579,64 @@ ToolResult finished(const Job& job, Ctx& ctx) {
     return r.exit_code == 0 ? ok(std::move(text)) : fail(std::move(text));
 }
 
+// A background task's `until` match, pushed as a reminder: the agent wakes on readiness.
+void remind_on_match(Job& job, const std::string& id, const Ctx& ctx) {
+    job.on_matched([id, notify = ctx.agent.reminders](std::string_view line) {
+        notify->push(std::format("task {} matched: {}", id, line));
+    });
+}
+
 asio::awaitable<ToolResult> run_bash(const Args& args, Ctx& ctx) {
     const std::string command(args.at("command").as_string());
     if (command.find_first_not_of(" \t\n") == std::string::npos) {
         co_return fail("command is empty");
     }
+    std::function<bool(std::string_view)> until;
+    if (args.contains("until")) {
+        auto matcher = until_matcher(args.at("until").as_string());
+        if (!matcher) {
+            co_return fail(std::move(matcher.error()));
+        }
+        until = std::move(*matcher);
+    }
     auto& svc = ctx.services;
     const auto user_work = svc.user_work ? svc.user_work() : nullptr;
-    const auto verdict = guards::inspect_command(command,
-                                                 {.repo_root = ctx.repo_root,
-                                                  .cwd = ctx.cwd,
-                                                  .scratch = ctx.scratch_dir,
-                                                  .user_work = user_work.get()});
+    const bool background = args.contains("background") && args.at("background").as_bool();
+    // A readiness loop is allowed where it cannot block the agent: in the background, or behind
+    // `until`.
+    const guards::Where where{.repo_root = ctx.repo_root,
+                              .cwd = ctx.cwd,
+                              .scratch = ctx.scratch_dir,
+                              .user_work = user_work.get(),
+                              .background = background || static_cast<bool>(until)};
+    const auto verdict = guards::inspect_command(command, where);
     if (const auto* r = std::get_if<guards::Redirect>(&verdict)) {
         co_return fail(r->message);
     }
     auto env = child_environment({.strip = svc.secret_env,
                                   .set = {std::format("LOL_SESSION_ID={}", ctx.session_id),
                                           std::format("LOL_TOOL_CALL_ID={}", ctx.call_id)}});
+    // A loss of the user's files their own words asked for: a copy first, named in the result.
+    std::string kept;
+    if (const auto* a = std::get_if<guards::Allow>(&verdict); a != nullptr && !a->keep.empty()) {
+        auto copied = guards::keep_copies(*a, where);
+        if (!copied) {
+            co_return fail(std::move(copied.error()));
+        }
+        kept = std::move(*copied);
+        if (std::ranges::any_of(a->keep, [&user_work](const std::string& file) {
+                const auto* entry = user_work->find(file);
+                return entry == nullptr || !entry->untracked;
+            })) {
+            auto index = co_await keep_index(ctx, user_work->root, env);
+            if (!index) {
+                co_return fail(std::move(index.error()));
+            }
+            if (!index->empty()) {
+                kept += (kept.empty() ? "" : "; ") + *index;
+            }
+        }
+    }
     if (auto refused = co_await scan_commit(command, ctx, env)) {
         co_return fail(std::move(*refused));
     }
@@ -472,11 +657,11 @@ asio::awaitable<ToolResult> run_bash(const Args& args, Ctx& ctx) {
         lease = std::move(*got);
     }
 
-    const bool background = args.contains("background") && args.at("background").as_bool();
+    // A background command is a server or a watcher: quiet is fine unless the call says otherwise.
     const auto silence =
         args.contains("silence_ms")
-            ? milliseconds(std::max<std::int64_t>(args.at("silence_ms").as_int64(), 1))
-            : svc.bash.default_silence;
+            ? milliseconds(std::max<std::int64_t>(args.at("silence_ms").as_int64(), kMinSilenceMs))
+            : (background ? milliseconds(0) : svc.bash.default_silence);
     const auto id = background ? svc.tasks.next_id()
                                : (ctx.call_id.empty() ? svc.tasks.next_id() : ctx.call_id);
     JobSpec spec{
@@ -486,9 +671,13 @@ asio::awaitable<ToolResult> run_bash(const Args& args, Ctx& ctx) {
                            .nice = heavy ? 10 : 5,
                            .report_cwd = true,
                            .hooks = {.on_spawn = svc.on_spawn, .on_exit = svc.on_exit}},
-        .log = ctx.scratch_dir / "bash" / std::format("{}.log", safe_stem(id)),
+        .log = ctx.scratch_dir / "bash" /
+               safe_stem(ctx.session_id.empty() ? "run" : ctx.session_id) /
+               std::format("{}.log", safe_stem(id)),
         .log_always = background,
+        .silence_after_match = args.contains("silence_ms"),
         .silence = silence,
+        .until = std::move(until),
         .grace = svc.bash.kill_grace,
         .pipe_drain = svc.bash.pipe_drain,
         .heavy = std::move(lease),
@@ -504,38 +693,74 @@ asio::awaitable<ToolResult> run_bash(const Args& args, Ctx& ctx) {
         description = name_of(command);
     }
 
+    const bool waits_for_line = args.contains("until");
+    const auto with_kept = [&kept](ToolResult r) {
+        if (!kept.empty()) {
+            r.content = kept + "\n" + r.content;
+        }
+        return r;
+    };
     ForegroundLease owner(*job);
     if (background) {
-        if (co_await (*job)->wait_for(svc.bash.fast_fail_window)) {
-            co_return finished(**job, ctx); // died at once: bad flag, port in use
+        // The fast-fail window only: a match in it is reported by the reminder below.
+        const auto start = co_await (*job)->wait_for(svc.bash.fast_fail_window);
+        if (start.settled) {
+            co_return with_kept(finished(**job, ctx)); // died at once: bad flag, port in use
         }
         if (auto adopted = svc.tasks.adopt(id, *job, description, ctx.agent.reminders); !adopted) {
             co_return fail(adopted.error());
         }
         owner.release();
+        if (waits_for_line) {
+            remind_on_match(**job, id, ctx);
+        }
         const auto log = co_await log_note_of(*job);
-        co_return ok(std::format("task {} started (pgid {}); a reminder arrives when it exits\n"
-                                 "{}\nstop it: kill -TERM -{}",
-                                 id,
-                                 (*job)->pgid(),
-                                 log,
-                                 (*job)->pgid()));
+        co_return with_kept(
+            ok(std::format("task {} started (pgid {}); a reminder arrives {}when it exits\n"
+                           "{}\nstop it: kill -TERM -{}",
+                           id,
+                           (*job)->pgid(),
+                           waits_for_line ? "when a line matches `until`, and " : "",
+                           log,
+                           (*job)->pgid())));
     }
-    if (co_await (*job)->wait_for(svc.bash.foreground_window)) {
-        co_return finished(**job, ctx);
+    const auto waited = co_await (*job)->wait_for(svc.bash.foreground_window);
+    if (waited.settled) {
+        auto r = finished(**job, ctx);
+        if (waits_for_line && !waited.matched) {
+            r.content += "\n[until never matched]";
+        }
+        co_return with_kept(std::move(r));
     }
     const auto bg = svc.tasks.next_id();
-    if (auto adopted = svc.tasks.adopt(bg, *job, description, ctx.agent.reminders); !adopted) {
+    if (auto adopted =
+            svc.tasks.adopt(bg, *job, description, ctx.agent.reminders, TaskTable::Origin::moved);
+        !adopted) {
         co_return fail(adopted.error()); // the lease kills it: nothing runs unowned
     }
     owner.release();
+    if (waits_for_line && !waited.matched) {
+        remind_on_match(**job, bg, ctx); // the ready line may still come
+    }
     const auto tail = co_await tail_of(*job);
-    co_return ok(std::format("still running after {} s; moved to the background as {} (pgid {}), "
-                             "not killed. A reminder arrives when it exits.\noutput so far:\n{}",
-                             svc.bash.foreground_window.count() / 1000,
-                             bg,
-                             (*job)->pgid(),
-                             tail));
+    if (waited.matched) {
+        co_return with_kept(
+            ok(std::format("matched: {}\nstill running as {} (pgid {}); a reminder arrives "
+                           "when it exits. stop it: kill -TERM -{}\noutput so far:\n{}",
+                           *waited.matched,
+                           bg,
+                           (*job)->pgid(),
+                           (*job)->pgid(),
+                           tail)));
+    }
+    co_return with_kept(
+        ok(std::format("still running after {} s; moved to the background as {} (pgid {}), "
+                       "not killed. A reminder arrives {}when it exits.\noutput so far:\n{}",
+                       svc.bash.foreground_window.count() / 1000,
+                       bg,
+                       (*job)->pgid(),
+                       waits_for_line ? "when a line matches `until`, and " : "",
+                       tail)));
 }
 
 } // namespace
@@ -549,13 +774,16 @@ Tool bash_tool() {
             "persists; stdin is /dev/null. No time limit: killed only after silence_ms without "
             "output, moved to the background after 10 min. background: for servers and "
             "watchers; returns a task id, and a reminder arrives when it ends, so never poll "
-            "with sleep. Long output keeps its tail and the path of the full log.",
+            "with sleep. until: a regex; the call returns at the first output line that "
+            "matches and the command keeps running (a server's ready line). Long output keeps "
+            "its tail and the path of the full log.",
         .schema = schema(R"json({
             "type": "object",
             "properties": {
                 "command": {"type": "string"},
-                "silence_ms": {"type": "integer", "description": "default 120000"},
+                "silence_ms": {"type": "integer", "description": "default 120000; background: none"},
                 "background": {"type": "boolean"},
+                "until": {"type": "string"},
                 "description": {"type": "string", "description": "a few words: what it does"}
             },
             "required": ["command"]

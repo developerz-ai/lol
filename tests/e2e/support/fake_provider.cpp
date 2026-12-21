@@ -1,5 +1,6 @@
 #include "fake_provider.hpp"
 
+#include "../../support/strict_wire.hpp"
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <poll.h>
@@ -193,6 +194,19 @@ std::vector<HttpRequest> FakeProvider::requests() const {
     return requests_;
 }
 
+std::vector<std::string> FakeProvider::refusals() const {
+    const std::scoped_lock lock(mutex_);
+    return refusals_;
+}
+
+std::string FakeProvider::refusals_text() const {
+    std::string out;
+    for (const auto& r : refusals()) {
+        out += r + "\n";
+    }
+    return out;
+}
+
 void FakeProvider::accept_loop() {
     while (!stopping_ && wait_readable(listen_fd_, wake_fd_)) {
         const int fd = ::accept4(listen_fd_, nullptr, nullptr, SOCK_CLOEXEC);
@@ -267,7 +281,16 @@ void FakeProvider::serve_requests(int fd) {
             if (keep_) {
                 requests_.push_back(req);
             }
-            res = responder_(req);
+            const auto wire = test::strict::wire_of(req.method, req.target);
+            auto refusal = wire ? test::strict::check(*wire, req.body) : std::nullopt;
+            if (refusal) {
+                refusals_.push_back(refusal->body);
+                res = HttpResponse{.status = refusal->status,
+                                   .content_type = "application/json",
+                                   .body = std::move(refusal->body)};
+            } else {
+                res = responder_(req);
+            }
         }
         const bool close = lower(req.header("connection")) == "close";
         const auto head = std::format("HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: "

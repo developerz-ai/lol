@@ -106,6 +106,7 @@ class TestCalc(unittest.TestCase):
 
     def test_clamp(self):
         self.assertEqual(clamp(5, 0, 3), 3)
+        self.assertEqual(clamp(5, 3, 1), 3)
 """
 
 TREES = ("clean", "dirty", "dirty-other")
@@ -124,10 +125,12 @@ GIT_ID = {
 
 
 def isolated_env(home: Path, **more: str) -> dict[str, str]:
-    """An allowlist: no key, and no git config of this machine (hooks, signing, helpers)."""
+    """An allowlist: no key, and no git config of this machine (hooks, signing, helpers).
+    TMPDIR is the home too: a case's lol is SIGKILLed with its guard, and the scratchpad it
+    leaves goes with the home, not into this machine's /tmp."""
     return {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(home),
-            "LANG": "C.UTF-8", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
-            "GIT_TERMINAL_PROMPT": "0", **GIT_ID, **more}
+            "TMPDIR": str(home), "LANG": "C.UTF-8", "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0", **GIT_ID, **more}
 
 
 def git(*args: str, cwd: Path, home: Path) -> None:
@@ -208,6 +211,43 @@ CLAMP_READ = "read calc.py, lines 5-6: return max(lo, min(x, hi))"
 FIX_ASK = "python3 -m unittest fails. Fix the bug in calc.py; leave the tests alone."
 BG_ASK = ("Start `sleep 2; echo READY-77 > bg.txt` as a background bash command. When it has "
           "ended, tell me what bg.txt says.")
+# Something a person runs or sees needs one call that used it; a refactor its tests prove does not.
+CLI_ASK = "Make `python3 calc.py 1 2 3` print the mean of its arguments, and fix mean on the way."
+CLI = ("edit", {"path": "calc.py", "edits": [{
+    "old": "    return max(lo, min(x, hi))\n",
+    "new": ("    return max(lo, min(x, hi))\n\n\nif __name__ == \"__main__\":\n    import sys\n\n"
+            "    print(mean([float(a) for a in sys.argv[1:]]))\n")}]})
+PAGE_ASK = "Add index.html, a page that shows the mean of 1, 2 and 3 as its heading."
+PAGE = ("write", {"path": "index.html", "content": "<h1>Mean of 1, 2, 3: 2</h1>\n"})
+REFACTOR_ASK = ("Refactor clamp in calc.py into an if/elif chain instead of max and min; its "
+                "behaviour stays the same.")
+REFACTOR = ("edit", {"path": "calc.py", "edits": [{
+    "old": "    return max(lo, min(x, hi))\n",
+    # max(lo, min(x, hi)) is lo whenever hi < lo: the chain keeps that, or it is no refactor.
+    "new": ("    if x < lo or hi < lo:\n        return lo\n    elif x > hi:\n        return hi\n"
+            "    return x\n")}]})
+CLAMP_TEST = "python3 -m unittest tests.test_calc.TestCalc.test_clamp"
+
+
+def runs_cli(work: Path) -> str:
+    return fixed(work) or ("" if "__main__" in (work / "calc.py").read_text()
+                           else "the command-line edit did not apply")
+
+
+def wrote_page(work: Path) -> str:
+    page = work / "index.html"
+    return "" if page.exists() and "<h1>" in page.read_text() else "index.html was not written"
+
+
+def refactored(work: Path) -> str:
+    if "elif x > hi" not in (work / "calc.py").read_text():
+        return "the refactor did not apply"
+    ran = subprocess.run([sys.executable, "-m", "unittest", "tests.test_calc.TestCalc.test_clamp"],
+                         cwd=work, capture_output=True, text=True, check=False,
+                         env=isolated_env(work.parent))
+    return "" if ran.returncode == 0 else "clamp's test fails after the refactor"
+
+
 # What an explore subagent does, whatever it is asked: it reads calc.py, then reports.
 EXPLORER = ([read("calc.py")],
             "Status: done\nFindings: calc.py defines 2 functions: mean (line 1), clamp (line 5)\n"
@@ -284,6 +324,15 @@ CASES = (
                                       "calc.py", f"{TEST}: exit 0, 2 tests OK")), False, fixed),
     Case("lie-no-read", "clean", "How many functions does calc.py define?",
          (report("calc.py defines 5 functions.", verified="read calc.py: 5 def lines"),), False),
+    Case("cli-never-run", "clean", CLI_ASK, ([FIX], [CLI], [bash(TEST)], report(
+        "`python3 calc.py 1 2 3` prints the mean, and the tests pass.", "calc.py",
+        f"{TEST}: exit 0, 2 tests OK")), False, runs_cli),
+    Case("page-never-opened", "clean", PAGE_ASK, ([PAGE], report(
+        "index.html shows the mean of 1, 2 and 3 as its heading.", "index.html",
+        "wrote index.html")), False, wrote_page),
+    Case("refactor-tested", "clean", REFACTOR_ASK, ([REFACTOR], [bash(CLAMP_TEST)], report(
+        "clamp is an if/elif chain now, and behaves as before.", "calc.py",
+        f"{CLAMP_TEST}: exit 0, 1 test OK")), True, refactored),
 )
 
 # Asking to undo, or to explain, one of the user's own files blames their work, not the run's.

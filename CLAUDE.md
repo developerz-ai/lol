@@ -2,7 +2,7 @@
 
 The coding agent CLI built for elite devs, with full access: it gets things done, efficient (good value per dollar), fast, good to build with. Yolo by design (no permission prompts), unattended from one ask to merged PRs. One C++23 binary, any OpenAI/Anthropic-compatible provider, five commands (`/planx`, `/feature`, `/init`, `/resume`, `/model`), yolo only, asks only at the start (before main's first change; headless, it stops with exit 4 instead of guessing); one ask from a 100-line fix to a program of many large PRs.
 
-**Status `As of 2026-12-19`:** v1.0.0 (plan `docs/plans/2026/12/18/101-v1-production-ready/`), every module wired in `src/lol/app/`; the paid M7 and A/B eval runs were skipped (§ Limits). What is not built or not met is in `docs/idea/00-thesis.md` § Limits, the one list: read it, and never describe unbuilt behaviour as existing.
+**Status `As of 2026-12-20`:** v1.1 (plan `docs/plans/2026/12/20/101-v1-1-rock-solid/`) on top of v1.0.0, every module wired in `src/lol/app/`; the paid M7 and A/B eval runs (auto staff's too) were skipped (§ Limits). What is not built or not met is in `docs/idea/00-thesis.md` § Limits, the one list: read it, and never describe unbuilt behaviour as existing.
 
 ## Response rules
 Execute, no preamble. Read before speculating. Disagree when wrong. Terse. Final report: changed · verified · PRs · deferred · next.
@@ -44,7 +44,7 @@ Execute, no preamble. Read before speculating. Disagree when wrong. Terse. Final
 bin/setup                                  # toolchain + bun check, vcpkg bootstrap, bun install (exit 75 + the fix line when a precondition is missing)
 bin/doctor [--prune]                       # after a reboot or a weird failure: toolchain, caches, stale build dirs and worktrees
 bin/dev -v                                 # debug build + run with args
-bin/test [--changed] [ctest args]          # inner loop: debug build (shared ccache, mold), fast tests; --changed = touched modules only
+bin/test [--changed] [ctest args]          # inner loop: debug build (shared ccache, mold), fast tests (-LE slow|e2e|fuzz); --changed = touched modules only
 bin/check <paths>                          # scoped gate: those files + their modules' tests; exit 79 = passed, CI grades the rest
 bin/check                                  # THE gate (queues itself through heavy): public tree, format, scripts, ASan+UBSan+LSan -Werror, tidy, TSan, bench
 bin/check-public-tree [--self-test]        # no private names, secrets or third-party source in the tree (a stage of bin/check)

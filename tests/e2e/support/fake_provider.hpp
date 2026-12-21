@@ -41,6 +41,8 @@ using Responder = std::function<HttpResponse(const HttpRequest&)>;
 // request is recorded and answered by the responder (called on the connection's thread,
 // serialised by a mutex, so a scripted responder needs no locking of its own). The
 // destructor closes the listener and every connection and joins all threads.
+// Strict: a model call the vendor would refuse (tests/support/strict_wire.hpp) never reaches
+// the responder; it gets the vendor's 400 and is listed by refusals().
 class FakeProvider {
 public:
     [[nodiscard]] static std::expected<std::unique_ptr<FakeProvider>, std::string>
@@ -62,6 +64,11 @@ public:
     // A copy of every request so far, in arrival order.
     [[nodiscard]] std::vector<HttpRequest> requests() const;
 
+    // The vendor's error body of each model call the strict checker refused, in order.
+    [[nodiscard]] std::vector<std::string> refusals() const;
+    // The refusals, one per line, for a failing test's INFO.
+    [[nodiscard]] std::string refusals_text() const;
+
 private:
     FakeProvider(int listen_fd, int wake_fd, std::uint16_t port, Responder responder);
     void accept_loop();
@@ -72,8 +79,10 @@ private:
     int wake_fd_; // eventfd: written once by the destructor to stop every loop
     std::uint16_t port_;
     Responder responder_;
-    mutable std::mutex mutex_; // guards requests_, conns_ (open sockets only), responder_ calls
+    mutable std::mutex
+        mutex_; // guards requests_, refusals_, conns_ (open sockets only), responder_ calls
     std::vector<HttpRequest> requests_;
+    std::vector<std::string> refusals_;
     std::vector<int> conns_;
     std::vector<std::thread> threads_;
     std::atomic<bool> keep_{true};

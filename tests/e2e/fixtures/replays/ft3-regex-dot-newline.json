@@ -1,0 +1,45 @@
+{
+  "why": "FT3: in a regex edit . matched a newline: from .*; deleted everything up to the last match and said ok",
+  "files": {
+    "imports.txt": "keep 1;\nfrom x;\nkeep 2;\nfrom y;\nkeep 3;\n"
+  },
+  "ask": "rewrite the from lines",
+  "main": [
+    [
+      {
+        "call": "edit",
+        "id": "t1",
+        "input": {
+          "path": "imports.txt",
+          "edits": [
+            {
+              "old": "from .*;",
+              "new": "to;",
+              "regex": true
+            }
+          ]
+        }
+      }
+    ],
+    [
+      {
+        "say": "Changed: nothing.\nVerified: read the output.\nDeferred: nothing.\nNext: nothing."
+      }
+    ]
+  ],
+  "expect": {
+    "exit": 0,
+    "calls": {
+      "t1": {
+        "ok": true
+      }
+    },
+    "files": {
+      "imports.txt": {
+        "equals": "keep 1;\nto;\nkeep 2;\nto;\nkeep 3;\n"
+      }
+    },
+    "bytes_sent": 64248
+  },
+  "fixture": "calc"
+}

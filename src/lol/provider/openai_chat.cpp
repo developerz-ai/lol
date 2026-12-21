@@ -18,10 +18,6 @@ namespace lol::provider {
 
 namespace {
 
-bool is_claude(std::string_view model) {
-    return model.find("claude") != std::string_view::npos;
-}
-
 // Content of a user-side turn: a plain string when it is only text, else typed parts.
 boost::json::value user_content(const Message& m) {
     const bool has_image = std::ranges::any_of(
@@ -68,25 +64,34 @@ public:
         body["messages"] = messages();
         add_tools(body);
         add_reasoning(body);
-        if (q_.prompt_cache_key && !request_.cache_key.empty()) {
-            body["prompt_cache_key"] = request_.cache_key;
+        const auto session = detail::session_of(endpoint_, request_);
+        if (q_.prompt_cache_key && !session.empty()) {
+            body["prompt_cache_key"] = session;
         }
         detail::add_routing(body, endpoint_);
         detail::add_data_policy(body, endpoint_, request_);
         return detail::json_post(api_url(endpoint_.base_url, "/chat/completions"),
                                  body,
-                                 auth_headers(Dialect::openai_chat, endpoint_.key));
+                                 auth_headers(Dialect::openai_chat, endpoint_.key),
+                                 session);
     }
 
 private:
     boost::json::array messages() {
-        const bool cache = q_.claude_cache_control && is_claude(request_.model);
+        const bool cache =
+            request_.cache && q_.claude_cache_control && detail::is_claude(request_.model);
         boost::json::array out{};
-        if (!request_.system.empty()) {
-            boost::json::object sys{{"role", q_.developer_role ? "developer" : "system"},
-                                    {"content", request_.system}};
-            if (cache) {
+        if (!request_.system.empty() || !request_.system_tail.empty()) {
+            const auto role = q_.developer_role ? "developer" : "system";
+            boost::json::object sys{{"role", role}, {"content", detail::whole_system(request_)}};
+            if (cache && !request_.system.empty()) {
+                // The mark ends the stable part; the volatile tail follows it unmarked.
+                sys["content"] = request_.system;
                 mark_cached(sys);
+                if (!request_.system_tail.empty()) {
+                    sys["content"].as_array().push_back(
+                        {{"type", "text"}, {"text", request_.system_tail}});
+                }
             }
             out.push_back(std::move(sys));
         }
@@ -102,12 +107,19 @@ private:
         }
         flush_images(out);
         if (cache) {
-            const auto last_user =
+            // The newest turn that carries content: in a tool loop that is a tool result, so the
+            // mark moves with every step instead of staying on the first user message.
+            const auto last =
                 std::ranges::find_if(out | std::views::reverse, [](const boost::json::value& v) {
-                    return json::string_at(v.as_object(), "role") == "user";
+                    const auto& m = v.as_object();
+                    const auto role = json::string_at(m, "role");
+                    const auto* content = m.if_contains("content");
+                    return (role == "user" || role == "tool") && content != nullptr &&
+                           ((content->is_string() && !content->as_string().empty()) ||
+                            (content->is_array() && !content->as_array().empty()));
                 });
-            if (last_user != out.rend()) {
-                mark_cached(last_user->as_object());
+            if (last != out.rend()) {
+                mark_cached(last->as_object());
             }
         }
         return out;
@@ -293,6 +305,7 @@ public:
     void on_event(std::string_view /*event*/, std::string_view data, EventSink& out) override {
         if (data == "[DONE]") {
             finish(out);
+            done_ = true;
             return;
         }
         const detail::EventJson parsed(data);
@@ -333,6 +346,8 @@ public:
     // A body that ends without finish_reason gets no Stop: the caller sees a truncated stream.
     void finish(EventSink& out) override { close_calls(out); }
 
+    [[nodiscard]] bool done() const override { return done_; }
+
 private:
     void on_choice(const boost::json::object& choice, EventSink& out) {
         if (const auto* delta = json::object_at(choice, "delta")) {
@@ -346,6 +361,16 @@ private:
             }
             if (const auto text = json::string_at(*delta, "content"); !text.empty()) {
                 out.on_event(TextDelta{text});
+            } else if (const auto* parts = json::array_at(*delta, "content")) {
+                // Typed parts (Mistral and others): [{"type": "text", "text": "…"}].
+                for (const auto& p : *parts) {
+                    const auto* part = p.if_object();
+                    if (part != nullptr && json::string_at(*part, "type") == "text") {
+                        if (const auto piece = json::string_at(*part, "text"); !piece.empty()) {
+                            out.on_event(TextDelta{piece});
+                        }
+                    }
+                }
             }
             if (const auto refusal = json::string_at(*delta, "refusal"); !refusal.empty()) {
                 refused_ = true;
@@ -382,19 +407,30 @@ private:
     void on_tool_delta(const boost::json::object& call, std::int64_t position, EventSink& out) {
         const auto index = json::int_at(call, "index").value_or(position);
         const auto* fn = json::object_at(call, "function");
-        auto it = std::ranges::find(calls_, index, &Call::index);
-        if (it == calls_.end()) {
-            auto id = std::string{json::string_at(call, "id")};
-            if (id.empty()) {
-                id = "call_" + std::to_string(index);
-            }
-            calls_.push_back({index, std::move(id), false});
-            it = std::prev(calls_.end());
-            out.on_event(ToolCallStart{it->id, fn != nullptr ? json::string_at(*fn, "name") : ""});
+        const auto said_id = json::string_at(call, "id");
+        // Calls are keyed by `index`, the wire's own key: an id or name on an index that has a
+        // call is that call's (a late id), and a new index starts one. Only two ids the server
+        // gave on one index are two calls: some servers number every call 0.
+        auto it = std::ranges::find(calls_ | std::views::reverse, index, &Call::index).base();
+        if (it == calls_.begin() ||
+            (!said_id.empty() && std::prev(it)->named && std::prev(it)->id != said_id)) {
+            const bool named = !said_id.empty();
+            calls_.push_back(
+                {index, named ? std::string{said_id} : detail::synthetic_call_id(), false, named});
+            it = calls_.end();
+            out.on_event(
+                ToolCallStart{calls_.back().id, fn != nullptr ? json::string_at(*fn, "name") : ""});
         }
-        if (fn != nullptr) {
-            if (const auto args = json::string_at(*fn, "arguments"); !args.empty()) {
-                out.on_event(ToolCallArgsDelta{it->id, args});
+        const auto& id = std::prev(it)->id;
+        if (fn == nullptr) {
+            return;
+        }
+        if (const auto* args = fn->if_contains("arguments"); args != nullptr) {
+            // A string of JSON, as the API says; some servers send the object itself.
+            if (const auto* text = args->if_string(); text != nullptr && !text->empty()) {
+                out.on_event(ToolCallArgsDelta{id, *text});
+            } else if (args->is_object()) {
+                out.on_event(ToolCallArgsDelta{id, boost::json::serialize(*args)});
             }
         }
     }
@@ -412,9 +448,11 @@ private:
         std::int64_t index{};
         std::string id{};
         bool closed{};
+        bool named{}; // the id is the server's, not made up here
     };
 
     bool refused_ = false;
+    bool done_ = false;
 
     std::vector<Call> calls_{};
 };

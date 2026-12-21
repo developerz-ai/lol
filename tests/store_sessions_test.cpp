@@ -123,6 +123,7 @@ TEST_CASE("retention: 6 sessions in one repo leave the latest 4, usage totals un
     }
     // An unrelated repo is untouched.
     (void)used(f, in_repo("/other"));
+    f.clock.advance(std::chrono::days(8)); // past the week: the count decides (decision 020)
     REQUIRE(sessions::create(f.db, in_repo("/r"), f.clock.at())); // a lol starts
 
     const auto kept = sessions::latest(f.db, "/r", 10).value();
@@ -156,7 +157,7 @@ TEST_CASE("retention: create reports the pruned ids, subagents included", "[stor
         f.clock.advance(std::chrono::seconds(1));
         (void)used(f, in_repo("/r"));
     }
-    f.clock.advance(std::chrono::seconds(1));
+    f.clock.advance(std::chrono::days(8)); // past the week: the count decides (decision 020)
     const auto next = sessions::create(f.db, in_repo("/r"), f.clock.at()).value();
     CHECK(next.pruned == std::vector<std::int64_t>{first, sub});
 }
@@ -174,6 +175,8 @@ TEST_CASE("retention: an unfinished run outlives any number of finished sessions
     for (int i = 0; i < 20; ++i) {
         (void)add("done", R"({"todo":[{"text":"\"run\"","status":"done"}]})");
     }
+    f.clock.advance(std::chrono::days(8)); // past the week: the count decides (decision 020)
+    REQUIRE(sessions::create(f.db, in_repo("/r"), f.clock.at())); // the next lol starts
     CHECK(sessions::get(f.db, open));
     // It is on the list to resume from, too, though 20 others are newer.
     const auto listed = sessions::latest(f.db, "/r").value();
@@ -213,7 +216,8 @@ TEST_CASE("retention: sessions held by live windows survive four newer sessions"
     {
         const auto released = std::move(first_lock);
     }
-    f.clock.advance(std::chrono::seconds(1));
+    f.clock.advance(std::chrono::days(8)); // past the week: the count decides (decision 020)
+
     const auto after = sessions::create(f.db, in_repo("/r"), f.clock.at(), locks).value();
     CHECK(after.pruned == std::vector<std::int64_t>{first});
     CHECK(sessions::get(f.db, second));
@@ -230,6 +234,7 @@ TEST_CASE("retention claims each candidate's lock until the delete commits", "[s
         ids.push_back(used(f, in_repo("/r"), locks));
         f.clock.advance(std::chrono::seconds(1));
     }
+    f.clock.advance(std::chrono::days(8)); // past the week: the count decides (decision 020)
     const auto oldest = ids.front();
 
     SECTION("a resume that locks first keeps its session") {
@@ -486,6 +491,7 @@ TEST_CASE("retention: an unfinished judged run under 14 days is kept beyond the 
     for (int i = 0; i < 6; ++i) {
         finished.push_back(add("done", R"({"todo":[]})"));
     }
+    f.clock.advance(std::chrono::days(8)); // past the week: the count decides (decision 020)
     REQUIRE(sessions::create(f.db, in_repo("/r"), f.clock.at()));
     for (const auto id : runs) {
         CHECK(sessions::get(f.db, id)); // none counts against the 4
@@ -514,7 +520,8 @@ TEST_CASE("retention: an unfinished run nobody judges is capped like any other",
         REQUIRE(sessions::set_run(f.db, id, R"({"run":{"goal":"chat","judged":false}})"));
         ids.push_back(id);
     }
-    // Each start pruned already; what is left is the cap.
+    // Past the week, what is left is the cap.
+    f.clock.advance(std::chrono::days(8)); // past the week: the count decides (decision 020)
     REQUIRE(sessions::prune(f.db, "/r", f.clock.at()));
     CHECK(sessions::latest(f.db, "/r", 100).value().size() == 4);
     CHECK(sessions::get(f.db, ids.front()).error().code == Code::not_found);
@@ -697,4 +704,112 @@ TEST_CASE("archive: past the cap per session the oldest goes first", "[store]") 
     CHECK(archived.back().content_json.starts_with(R"({"n":11,)"));
     CHECK_FALSE(archived.front().content_json.starts_with(R"({"n":0,)"));
     CHECK(messages::archived(f.db, other).value().size() == 1); // another session's is its own
+}
+
+TEST_CASE("sessions: secret is made on first ask, then the same, per session", "[store]") {
+    Fixture f;
+    CHECK(sessions::secret(f.db, 42).error().code == Code::not_found);
+    const auto a = used(f, in_repo("/r"));
+    const auto b = used(f, in_repo("/r"));
+    const auto first = sessions::secret(f.db, a).value();
+    CHECK(first.size() == 32); // 128 bits, hex
+    CHECK(first.find_first_not_of("0123456789abcdef") == std::string::npos);
+    CHECK(sessions::secret(f.db, a).value() == first);
+    CHECK(sessions::secret(f.db, b).value() != first);
+    const auto path = f.dir.path() / "lol.db";
+    auto again = Db::open(path).value();
+    CHECK(sessions::secret(again, a).value() == first); // a resume keeps the key
+}
+
+TEST_CASE("messages: text that is not UTF-8 is stored valid, U+FFFD in place", "[store]") {
+    Fixture f;
+    const auto id = sessions::create(f.db, in_repo("/r"), f.clock.at()).value().id;
+    const auto m =
+        messages::append(
+            f.db, id, {.role = "tool", .content_json = "{\"t\":\"caf\xe9\"}"}, f.clock.at())
+            .value();
+    REQUIRE(messages::update(f.db, m, "{\"t\":\"caf\xe9!\"}", true, Tokens{}, f.clock.at()));
+    REQUIRE(messages::append(
+        f.db, id, {.role = "user", .content_json = "{\"t\":\"\xff\"}"}, f.clock.at()));
+    const auto stored = messages::list(f.db, id).value();
+    REQUIRE(stored.size() == 2);
+    CHECK(stored[0].content_json == "{\"t\":\"caf\xEF\xBF\xBD!\"}");
+    CHECK(stored[1].content_json == "{\"t\":\"\xEF\xBF\xBD\"}");
+    CHECK_FALSE(stored[0].repaired);
+}
+
+TEST_CASE("messages: a row an older lol stored with bad bytes is repaired once, and says so",
+          "[store]") {
+    Fixture f;
+    const auto id = sessions::create(f.db, in_repo("/r"), f.clock.at()).value().id;
+    REQUIRE(messages::append(f.db, id, {.role = "user", .content_json = "{}"}, f.clock.at()));
+    // A lone Latin-1 \xe9, as a lol before FT1 stored it.
+    f.db.raw().exec("UPDATE messages SET content_json = CAST(X'7B2274223A22636166E9227D' AS TEXT)");
+    const auto first = messages::list(f.db, id).value();
+    REQUIRE(first.size() == 1);
+    CHECK(first[0].repaired);
+    CHECK(first[0].content_json == "{\"t\":\"caf\xEF\xBF\xBD\"}");
+    const auto second = messages::list(f.db, id).value();
+    CHECK_FALSE(second[0].repaired); // the row itself was rewritten
+    CHECK(second[0].content_json == first[0].content_json);
+}
+
+TEST_CASE("usage: a worker's usage on its lead's row counts as the subagents' share", "[store]") {
+    Fixture f;
+    const auto main = used(f, in_repo("/r"));
+    const auto parent = used(f, in_repo("/p"));
+    const auto child = sessions::create(f.db, in_repo("/p", parent), f.clock.at()).value().id;
+    auto own = usage_of(main, 100, 0.5);
+    auto worker = usage_of(main, 1000, 1.0);
+    worker.subagent = true;
+    REQUIRE(usage::record(f.db, own, f.clock.at()));
+    REQUIRE(usage::record(f.db, worker, f.clock.at()));
+    const auto row = sessions::get(f.db, main).value();
+    CHECK(row.tokens == Tokens{.in = 100, .out = 50, .cached = 25});
+    CHECK(row.tokens_subs == 1000 + 500 + 250); // what the status event says
+    CHECK(row.cost_usd == 1.5);
+    // On a subagent's own row it is that row's own, and its lead's share, as before.
+    auto nested = usage_of(child, 10, std::nullopt);
+    nested.subagent = true;
+    REQUIRE(usage::record(f.db, nested, f.clock.at()));
+    CHECK(sessions::get(f.db, child).value().tokens_subs == 17);
+    CHECK(sessions::get(f.db, parent).value().tokens_subs == 17);
+}
+
+TEST_CASE("retention: everything used in the last week stays, then the latest 4", "[store]") {
+    Fixture f;
+    // Ten windows in an hour (four quick `lol -p` among them): none of them goes.
+    std::vector<std::int64_t> ids;
+    for (int i = 0; i < 10; ++i) {
+        ids.push_back(used(f, in_repo("/r")));
+        f.clock.advance(std::chrono::minutes(6));
+    }
+    CHECK(sessions::create(f.db, in_repo("/r"), f.clock.at()).value().pruned.empty());
+    CHECK(sessions::latest(f.db, "/r").value().size() == 10); // all of them can be resumed
+
+    // Six days later one more is used: all eleven are still in the week.
+    f.clock.advance(std::chrono::days(6));
+    const auto later = used(f, in_repo("/r"));
+    CHECK(sessions::latest(f.db, "/r").value().size() == 11);
+
+    // Past the week the latest 4 stay: `later` and the three newest of the ten.
+    f.clock.advance(std::chrono::days(2));
+    const auto pruned = sessions::create(f.db, in_repo("/r"), f.clock.at()).value().pruned;
+    CHECK(pruned.size() == 7);
+    const auto kept = sessions::latest(f.db, "/r").value();
+    REQUIRE(kept.size() == 4);
+    CHECK(kept[0].id == later);
+    CHECK(kept[3].id == ids[7]);
+}
+
+TEST_CASE("sessions: where a session runs (cwd, branch) follows a resume", "[store]") {
+    Fixture f;
+    const auto id = used(f, in_repo("/r"));
+    CHECK(sessions::get(f.db, id).value().branch == "main");
+    REQUIRE(sessions::set_place(f.db, id, "/r", "feat/x"));
+    const auto row = sessions::get(f.db, id).value();
+    CHECK(row.cwd == "/r");
+    CHECK(row.branch == "feat/x");
+    CHECK(row.scope == "/r"); // the repo, unchanged
+    CHECK(sessions::set_place(f.db, 999, "/r", "").error().code == Code::not_found);
 }

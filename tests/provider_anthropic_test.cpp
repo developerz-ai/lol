@@ -1,4 +1,5 @@
 #include "lol/provider/dialect.hpp"
+#include "lol/provider/error.hpp"
 
 #include "support/provider_fakes.hpp"
 
@@ -91,7 +92,8 @@ TEST_CASE("anthropic encoder golden request", "[provider][anthropic]") {
         {"name": "read", "description": "Read a file", "input_schema": {"type": "object"}},
         {"name": "bash", "description": "Run", "input_schema": {"type": "object"},
          "cache_control": {"type": "ephemeral"}}],
-      "thinking": {"type": "enabled", "budget_tokens": 24576}
+      "thinking": {"type": "adaptive"},
+      "output_config": {"effort": "high"}
     })");
     const auto body = body_of(r);
     INFO(boost::json::serialize(body));
@@ -124,9 +126,10 @@ TEST_CASE("anthropic encoder: redacted thinking replays as redacted_thinking",
     CHECK(content[0] == boost::json::parse(R"({"type":"redacted_thinking","data":"blob"})"));
 }
 
-TEST_CASE("anthropic encoder: small max_tokens or reasoning off sends no thinking",
+TEST_CASE("anthropic encoder: small max_tokens or reasoning off sends no thinking budget",
           "[provider][anthropic]") {
     auto req = conversation();
+    req.model = "claude-sonnet-4-5"; // a budget model (provider_thinking_test.cpp: the forms)
     req.max_tokens = 1500;
     CHECK_FALSE(
         body_of(encode_anthropic(anthropic_endpoint(), req)).as_object().contains("thinking"));
@@ -254,4 +257,59 @@ TEST_CASE("anthropic encoder: a token goes as Bearer, an API key as x-api-key",
     CHECK(lol::net::find_header(r.headers, "authorization") == "Bearer test-key");
     CHECK_FALSE(lol::net::find_header(r.headers, "x-api-key"));
     CHECK(lol::net::find_header(r.headers, "anthropic-version") == "2023-06-01");
+}
+
+TEST_CASE("anthropic: a refusal that names a picture's place gives its ordinal in the request",
+          "[provider][anthropic]") {
+    const auto shot = [](std::string id, std::string data) {
+        return Message{.role = Role::tool,
+                       .parts = {ToolResult{.call_id = std::move(id), .content = "read"},
+                                 Image{.media_type = "image/png", .base64 = std::move(data)}}};
+    };
+    const auto read = [](std::string id) {
+        return Message{.role = Role::assistant,
+                       .parts = {ToolCall{.id = std::move(id), .name = "read", .args = {}}}};
+    };
+    const Request request{.model = "claude-test",
+                          .messages = {Message{.role = Role::user, .parts = {Text{"look"}}},
+                                       read("t1"),
+                                       shot("t1", "QUFB"),
+                                       read("t2"),
+                                       shot("t2", "QkJC")}};
+    const auto sent = encode_anthropic(anthropic_endpoint(), request).body;
+    const auto at = [&](std::string_view body) { return named_image(body, sent); };
+    // Wire turns: 0 user, 1 assistant, 2 user (first picture, in its tool result), 3, 4 user.
+    CHECK(at(R"({"error":{"message":"messages.2.content.0.content.1: image exceeds 5 MB"}})") == 0);
+    CHECK(at(R"({"error":{"param":"messages.[4].content.[0].content.[1]","message":"bad"}})") == 1);
+    // A place that is no picture (a message, a tool result) names none: never a guess.
+    CHECK_FALSE(at(R"({"error":{"message":"messages.4.content.0: image exceeds 5 MB"}})"));
+    CHECK_FALSE(at(R"({"error":{"message":"messages.4: image exceeds 5 MB"}})"));
+    CHECK_FALSE(at(R"({"error":{"message":"messages.0.content.0: image is bad"}})"));
+    CHECK_FALSE(at(R"({"error":{"message":"messages.9.content.0: image is bad"}})"));
+    CHECK_FALSE(at(R"({"error":{"message":"image exceeds 5 MB"}})"));
+    CHECK_FALSE(named_image("messages.2", "not json"));
+}
+
+TEST_CASE("anthropic: a picture's ordinal counts only pictures sent, down the whole place",
+          "[provider][anthropic]") {
+    // Failure first: a call's input holding {"type":"image"} counted as a picture, and a place
+    // inside a tool result's content gave its first picture, not the one named.
+    const Request request{
+        .model = "claude-test",
+        .messages = {
+            Message{.role = Role::user, .parts = {Text{"draw"}}},
+            Message{.role = Role::assistant,
+                    .parts = {ToolCall{
+                        .id = "t1", .name = "render", .args = {{"block", {{"type", "image"}}}}}}},
+            Message{.role = Role::tool,
+                    .parts = {ToolResult{.call_id = "t1", .content = "two shots"},
+                              Image{.media_type = "image/png", .base64 = "QUFB"},
+                              Image{.media_type = "image/png", .base64 = "QkJC"}}}}};
+    const auto sent = encode_anthropic(anthropic_endpoint(), request).body;
+    // Wire: 0 user, 1 assistant (tool_use), 2 user [tool_result{content: [text, image, image]}].
+    CHECK(named_image("messages.2.content.0.content.1: image exceeds 5 MB", sent) == 0);
+    CHECK(named_image("messages.2.content.0.content.2: image exceeds 5 MB", sent) == 1);
+    CHECK(named_image("messages.2.content.0.content.2.source.data: image exceeds 5 MB", sent) == 1);
+    CHECK_FALSE(named_image("messages.1.content.0.input.block: image is bad", sent));
+    CHECK_FALSE(named_image("messages.2.content.0.content.99: image exceeds 5 MB", sent));
 }

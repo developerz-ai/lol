@@ -395,12 +395,11 @@ std::expected<ssl::context, Error> make_tls_context(const std::string& ca_file) 
         }
     }
     if (ec) {
-        return std::unexpected(
-            make_error(Code::tls,
-                       std::format("cannot load CA certificates from '{}': {}",
-                                   source ? source->path : "OpenSSL defaults",
-                                   ec.message()),
-                       "set SSL_CERT_FILE or [network] ca_file to a PEM CA bundle"));
+        return std::unexpected(make_error(Code::tls,
+                                          std::format("cannot load CA certificates from '{}': {}",
+                                                      source ? source->path : "OpenSSL defaults",
+                                                      ec.message()),
+                                          "set SSL_CERT_FILE to a PEM CA bundle"));
     }
     return ctx;
 }
@@ -827,12 +826,11 @@ ClientCore::handshake(beast::tcp_stream stream, const Url& url) {
             co_return std::unexpected(make_error(Code::cancelled, "TLS handshake cancelled"));
         }
         if (const long verify = SSL_get_verify_result(native); verify != X509_V_OK) {
-            co_return std::unexpected(
-                make_error(Code::tls,
-                           std::format("TLS certificate of {} rejected: {}",
-                                       url.host,
-                                       X509_verify_cert_error_string(verify)),
-                           "set SSL_CERT_FILE or [network] ca_file to the CA that signed it"));
+            co_return std::unexpected(make_error(Code::tls,
+                                                 std::format("TLS certificate of {} rejected: {}",
+                                                             url.host,
+                                                             X509_verify_cert_error_string(verify)),
+                                                 "set SSL_CERT_FILE to the CA that signed it"));
         }
         co_return std::unexpected(
             to_error(ec, std::format("TLS handshake with {}", url.host), Code::tls));
@@ -934,6 +932,8 @@ struct Stream::Impl {
     std::vector<Header> headers;
     std::string url;
     std::chrono::milliseconds idle_timeout{};
+    std::chrono::milliseconds first_byte_timeout{}; // until the body's first byte
+    bool body_started = false;
     std::optional<Error> error; // set once; every later read() returns it
 
     // Records the failure, closes the socket now (cancellation = close), returns the error.
@@ -996,6 +996,7 @@ asio::awaitable<std::expected<std::span<const char>, Error>> Stream::read() {
                 // Deliver what arrived before the failure; the next read() reports it.
             }
             if (got > 0) {
+                s.body_started = true;
                 co_return std::span<const char>(s.conn->body->data(), got);
             }
             if (used > 0) {
@@ -1010,7 +1011,7 @@ asio::awaitable<std::expected<std::span<const char>, Error>> Stream::read() {
         }
         // A raw read, so the idle timeout restarts on every byte, chunk framing included
         // (Beast's read_some waits under one deadline until it can parse something).
-        s.conn->expires_after(s.idle_timeout);
+        s.conn->expires_after(s.body_started ? s.idle_timeout : s.first_byte_timeout);
         auto [ec, n] = co_await s.conn->with_stream([&](auto& stream) {
             return stream.async_read_some(buffer.prepare(kReadBuffer), kTuple);
         });
@@ -1036,6 +1037,17 @@ asio::awaitable<std::expected<std::span<const char>, Error>> Stream::read() {
 
 asio::awaitable<std::expected<Stream, Error>>
 ClientCore::open_once(std::shared_ptr<ClientCore> self, const Url& url, const Request& request) {
+    // A line break in a header would end it and start another the caller never wrote (a key
+    // read from a file with its newline, most often). Named, never sent.
+    for (const auto& header : request.headers) {
+        if (header.name.find_first_of("\r\n:") != std::string::npos ||
+            header.value.find_first_of(std::string_view{"\r\n\0", 3}) != std::string::npos) {
+            co_return std::unexpected(make_error(
+                Code::bad_url,
+                std::format("header '{}' holds a line break or a NUL", header.name.substr(0, 64)),
+                "remove the line break from its value (a key read from a file keeps its newline)"));
+        }
+    }
     auto proxy = proxy_for(options.proxy, url);
     if (!proxy) {
         co_return std::unexpected(std::move(proxy.error()));
@@ -1090,6 +1102,7 @@ ClientCore::open_once(std::shared_ptr<ClientCore> self, const Url& url, const Re
             std::make_unique<Stream::Impl>(self, std::move(conn), request.method == Method::head);
         impl->url = std::format("{}{}", url.origin(), url.target);
         impl->idle_timeout = request.idle_timeout;
+        impl->first_byte_timeout = std::max(request.idle_timeout, request.first_byte_timeout);
         Connection& c = *impl->conn;
         c.expires_after(request.idle_timeout);
         auto [wec, wn] = co_await c.with_stream(
@@ -1124,7 +1137,7 @@ ClientCore::open_once(std::shared_ptr<ClientCore> self, const Url& url, const Re
                     continue;
                 }
             }
-            c.expires_after(request.idle_timeout);
+            c.expires_after(answered ? request.idle_timeout : impl->first_byte_timeout);
             auto [rec, rn] = co_await c.with_stream([&](auto& stream) {
                 return stream.async_read_some(c.buffer.prepare(kHeadRead), kTuple);
             });

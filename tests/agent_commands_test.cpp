@@ -48,7 +48,7 @@ prep(const Invocation& inv, const imports::CommandCatalog& cat, Shell& sh, const
            const imports::CommandCatalog& c,
            Shell& shell,
            const fs::path& r) -> asio::awaitable<std::expected<Prepared, std::string>> {
-            co_return co_await prepare(i, l, c, shell, r, "tmp/lol");
+            co_return co_await prepare(i, l, c, shell, r, "tmp/lol", "/tmp/lol-1000/scratchpad/1");
         },
         inv,
         lib,
@@ -158,19 +158,25 @@ TEST_CASE("prepare: built-in commands render, /feature and goals are judged", "[
     CHECK(g->prompt == "why is it slow?");
 }
 
-TEST_CASE("prepare: a repo feature.md overrides the built-in and gets the footer",
+TEST_CASE("prepare: a repo feature.md is /lfeature, gets the footer, and /feature stays lol's",
           "[agent][commands]") {
     imports::CommandCatalog cat;
-    auto own = md("feature", "Repo feature: $ARGUMENTS. Gate: bun run verify.");
+    auto own = md("lfeature", "Repo feature: $ARGUMENTS. Gate: bun run verify.");
     own.model = "opus";
     cat.commands.push_back(own);
     FakeShell sh;
     TempDir d;
-    auto f = prep(parse_input("/feature add retries", cat), cat, sh, d.path());
+    auto builtin = prep(parse_input("/feature add retries", cat), cat, sh, d.path());
+    REQUIRE(builtin);
+    CHECK(builtin->prompt == "FEATURE add retries");
+    auto f = prep(parse_input("/lfeature add retries", cat), cat, sh, d.path());
     REQUIRE(f);
     CHECK(f->prompt.starts_with(
-        "Repo feature: add retries. Gate: bun run verify.\n\n---\nlol: never ask"));
-    CHECK(f->prompt.find("Call done_when first") != std::string::npos);
+        "Repo feature: add retries. Gate: bun run verify.\n\n---\nlol: questions go through "
+        "`ask`, before your first change"));
+    // Recorded after a look at the repo, not before it: a list made blind is a wrong list.
+    CHECK(f->prompt.find("once you have looked at the repo, before the first change") !=
+          std::string::npos);
     CHECK(f->model == "opus");
     CHECK(f->judged);
 }
@@ -353,4 +359,38 @@ TEST_CASE("expand: an @ref to a file an earlier span creates is included", "[age
     auto out = expand(
         md("r", "!`printf 'ok' > report.txt` See @report.txt and @absent.txt"), "", sh, d.path());
     CHECK(out == " See <file path=\"report.txt\">\nok\n</file> and @absent.txt");
+}
+
+TEST_CASE("parse: a goal that starts with a path is a goal, not an unknown command",
+          "[agent][commands]") {
+    imports::CommandCatalog cat;
+    const auto inv = parse_input("/home/me/app/src/main.cpp crashes on start; fix it", cat);
+    CHECK(inv.kind == Invocation::Kind::goal);
+    CHECK(inv.args == "/home/me/app/src/main.cpp crashes on start; fix it");
+    CHECK(parse_input("/main.cpp crashes", cat).kind == Invocation::Kind::goal);
+    CHECK(parse_input("/nosuch thing", cat).kind == Invocation::Kind::unknown);
+}
+
+namespace {
+struct DottedSkills final : lol::tools::SkillSource {
+    [[nodiscard]] std::optional<lol::tools::SkillBody>
+    find(std::string_view /*name*/) const override {
+        return std::nullopt;
+    }
+
+    [[nodiscard]] std::vector<std::string> names() const override { return {"lint.fast"}; }
+};
+} // namespace
+
+TEST_CASE("parse: a known command or skill with a dot in its name is that, not a path",
+          "[agent][commands]") {
+    imports::CommandCatalog cat;
+    cat.commands.push_back(md("release.v2", "Release."));
+    const DottedSkills skills;
+    const auto inv = parse_input("/release.v2 now", cat, &skills);
+    CHECK(inv.kind == Invocation::Kind::repo);
+    CHECK(inv.name == "release.v2");
+    CHECK(inv.args == "now");
+    CHECK(parse_input("/lint.fast", cat, &skills).kind == Invocation::Kind::skill);
+    CHECK(parse_input("/main.cpp crashes", cat, &skills).kind == Invocation::Kind::goal);
 }

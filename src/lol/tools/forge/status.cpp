@@ -8,9 +8,12 @@
 #include "lol/tools/services.hpp"
 
 #include <algorithm>
+#include <cctype>
+#include <charconv>
 #include <format>
 #include <functional>
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <utility>
@@ -28,7 +31,8 @@ constexpr std::string_view kContextFields = R"(
       __typename
       ... on CheckRun {
         name status conclusion startedAt completedAt databaseId
-        title checkSuite { app { slug } workflowRun { databaseId } }
+        title checkSuite { app { slug }
+          workflowRun { databaseId event workflow { name databaseId } } }
         steps(first: 1) { totalCount }
         annotations(first: 5) { nodes { message } }
       }
@@ -46,11 +50,12 @@ fragment reviewed on PullRequestReview {
 })";
 
 constexpr int kMaxContextPages = 20; // 2000 checks: past this a server is minting cursors forever
+constexpr int kBranchCandidates = 5; // PRs of one branch name: ours, and forks' of the same name
 
 std::string status_fragment() {
     return std::format(R"(
 fragment pr on PullRequest {{
-  number url state createdAt headRefOid baseRefName isMergeQueueEnabled mergeable mergeStateStatus reviewDecision isDraft ...reviews
+  number url state createdAt headRefOid headRefName baseRefName isCrossRepository headRepositoryOwner {{ login }} isMergeQueueEnabled mergeable mergeStateStatus reviewDecision isDraft ...reviews
   reviews(last: 50) {{ nodes {{ ...reviewed }} }}
   files(first: 100) {{ pageInfo {{ hasNextPage endCursor }} nodes {{ path }} }}
   said: reviews(last: 50) {{ nodes {{
@@ -236,15 +241,89 @@ required_checks(GhRunner& gh, const std::string& base, const std::filesystem::pa
     co_return names;
 }
 
+// The PR of the current branch among the newest few with that branch name: one whose head is
+// in this repository or the viewer's own fork (another fork can use the same name), an open one
+// before a closed one, then the newest. nullptr when none is: never a stranger's verdict.
+const json::value* branch_pr(const json::value& response) {
+    const auto* nodes = at(response, {"data", "repository", "pullRequests", "nodes"});
+    if (nodes == nullptr || !nodes->is_array() || nodes->as_array().empty()) {
+        return nullptr;
+    }
+    const auto viewer = str_at(response, {"data", "viewer", "login"});
+    const auto rank = [&viewer](const json::value& n) {
+        const auto* cross = at(n, {"isCrossRepository"});
+        const bool ours =
+            cross == nullptr || !cross->is_bool() || !cross->as_bool() ||
+            (!viewer.empty() && str_at(n, {"headRepositoryOwner", "login"}) == viewer);
+        return (ours ? 2 : 0) + (str_at(n, {"state"}) == "OPEN" ? 1 : 0);
+    };
+    const json::value* best = nullptr;
+    int best_rank = 1;                        // a fork's of the same name is never this checkout's
+    for (const auto& n : nodes->as_array()) { // newest first: a tie keeps the newer
+        if (const auto r = rank(n); r > best_rank) {
+            best = &n;
+            best_rank = r;
+        }
+    }
+    return best;
+}
+
+// A count GitHub printed through --jq; nullopt when it is not one.
+std::optional<long long> count_of(const std::expected<std::string, std::string>& out) {
+    if (!out) {
+        return std::nullopt;
+    }
+    std::string_view text = *out;
+    while (!text.empty() && std::isspace(static_cast<unsigned char>(text.back())) != 0) {
+        text.remove_suffix(1);
+    }
+    long long n = -1;
+    const auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), n);
+    if (ec != std::errc{} || end != text.data() + text.size() || n < 0) {
+        return std::nullopt;
+    }
+    return n;
+}
+
+// A head with no check at all: is there CI to give one? True only when GitHub says, now, that
+// nothing will: no check app reported a suite with runs on this head, the default branch has no
+// workflow, the PR adds none, and the base requires no check. Anything unread is no proof: false.
+asio::awaitable<bool>
+no_ci_at_all(GhRunner& gh, const PrFacts& f, const std::filesystem::path& cwd) {
+    if (f.changed.empty() || std::ranges::any_of(f.changed, [](const std::string& p) {
+            return p.starts_with(".github/workflows/");
+        })) {
+        co_return false; // the PR brings its own workflow, or its files are not known
+    }
+    // An Actions suite with no run is what every push leaves; another app's suite is CI to come.
+    std::vector<std::string> suites_args{
+        "api",
+        std::format("repos/{{owner}}/{{repo}}/commits/{}/check-suites", f.head_sha),
+        "--jq",
+        "[.check_suites[] | select(.latest_check_runs_count > 0 or .app.slug != "
+        "\"github-actions\")] | length"};
+    if (count_of(co_await run_text(gh, std::move(suites_args), cwd)) != 0) {
+        co_return false;
+    }
+    std::vector<std::string> workflows_args{
+        "api", "repos/{owner}/{repo}/actions/workflows", "--jq", ".total_count"};
+    if (count_of(co_await run_text(gh, std::move(workflows_args), cwd)) != 0) {
+        co_return false;
+    }
+    auto required = co_await required_checks(gh, f.base_ref, cwd);
+    co_return required && required->empty();
+}
+
 } // namespace
 
 std::string status_query(bool by_branch) {
     if (by_branch) {
         return std::format(
-            "query($owner: String!, $name: String!, $branch: String!) {{ "
+            "query($owner: String!, $name: String!, $branch: String!) {{ viewer {{ login }} "
             "repository(owner: $owner, "
-            "name: $name) {{ pullRequests(headRefName: $branch, first: 1, orderBy: {{field: "
+            "name: $name) {{ pullRequests(headRefName: $branch, first: {}, orderBy: {{field: "
             "CREATED_AT, direction: DESC}}) {{ nodes {{ ...pr }} }} }} }}{}{}",
+            kBranchCandidates,
             kReviewsFragment,
             status_fragment());
     }
@@ -268,16 +347,14 @@ fetch_status(GhRunner& gh, std::optional<std::int64_t> pr, const std::filesystem
     if (!v) {
         co_return std::unexpected(v.error());
     }
-    const json::value* node = pr ? at(*v, {"data", "repository", "pullRequest"})
-                                 : at(*v, {"data", "repository", "pullRequests", "nodes"});
-    if (!pr && node != nullptr) {
-        node = node->is_array() && !node->as_array().empty() ? &node->as_array().front() : nullptr;
-    }
+    const json::value* node = pr ? at(*v, {"data", "repository", "pullRequest"}) : branch_pr(*v);
     if (node == nullptr || node->is_null()) {
         co_return std::unexpected(
             pr ? std::format("PR #{} not found", *pr)
-               : std::string(
-                     "no PR for the current branch; open one with pr_write {action: \"create\"}"));
+               : std::format("no PR of this repository or your fork for the current branch "
+                             "among the newest {} of that name; open one with pr_write {{action: "
+                             "\"create\"}}, or name it: pr {{pr: <number>}}",
+                             kBranchCandidates));
     }
     if (auto whole = refuse_partial(*v); !whole) {
         co_return std::unexpected(whole.error());
@@ -296,8 +373,12 @@ fetch_status(GhRunner& gh, std::optional<std::int64_t> pr, const std::filesystem
     if (auto paged = co_await page_contexts(gh, *facts, cwd); !paged) {
         co_return std::unexpected(paged.error());
     }
+    drop_superseded(facts->checks);
     if (!facts->files_cursor.empty()) {
         co_await page_files(gh, *facts, cwd);
+    }
+    if (facts->checks.empty() && facts->state == "OPEN") {
+        facts->no_ci = co_await no_ci_at_all(gh, *facts, cwd);
     }
     // Over 100 threads: the first page alone would undercount and could read as merge-ready.
     if (const auto* more = at(*node, {"reviewThreads", "pageInfo", "hasNextPage"});

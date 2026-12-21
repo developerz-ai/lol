@@ -2,6 +2,7 @@
 
 #include "support/app_fakes.hpp"
 #include "support/tools_fakes.hpp"
+#include <fcntl.h>
 #include <signal.h>
 #include <spawn.h>
 #include <sys/wait.h>
@@ -78,6 +79,12 @@ TEST_CASE("app: setup_command reads the Commands block of CLAUDE.md", "[app]") {
     CHECK(line_of("## Commands\n```\nbun install   # install deps\n```\n") ==
           "bun install   # install deps");
     CHECK(line_of("## Commands\n```\n./scripts/bootstrap.sh\n```\n") == "./scripts/bootstrap.sh");
+    // A comment that only mentions setup further in says nothing about its own line.
+    CHECK(line_of("## Commands\n```\nbin/rails db:reset   # wipes the db; run setup after\n"
+                  "bin/setup   # Setup: deps and the db\n```\n") ==
+          "bin/setup   # Setup: deps and the db");
+    CHECK_FALSE(setup_command("## Commands\n```\nmake db   # the db, needs bootstrap first\n```\n")
+                    .has_value());
     // Only the Commands section counts; a later section with a setup line does not.
     CHECK_FALSE(
         setup_command("## Commands\n```\nmake\n```\n## Other\n```\nbin/setup\n```\n").has_value());
@@ -86,7 +93,7 @@ TEST_CASE("app: setup_command reads the Commands block of CLAUDE.md", "[app]") {
 TEST_CASE("app: ensure_worktree outside a git repo fails with git's reason", "[app]") {
     TempDir dir;
     GitRunner git{dir.path()};
-    const auto r = ensure_worktree(dir.path(), "wt", git.runner());
+    const auto r = ensure_worktree(dir.path(), "wt", git.runner(), git.runner());
     REQUIRE(!r.has_value());
     CHECK(r.error().message.contains("git"));
 }
@@ -106,7 +113,7 @@ TEST_CASE("app: ensure_worktree creates, hides, copies .env, runs setup, then re
     git.git(root, {"add", ".gitignore", ".env.example", "CLAUDE.md", "setup.sh"});
     git.git(root, {"commit", "-q", "-m", "setup"});
 
-    const auto wt = ensure_worktree(root, "wt1", git.runner());
+    const auto wt = ensure_worktree(root, "wt1", git.runner(), git.runner());
     INFO((wt ? std::string{} : wt.error().message));
     REQUIRE(wt.has_value());
     CHECK(wt->created);
@@ -120,7 +127,7 @@ TEST_CASE("app: ensure_worktree creates, hides, copies .env, runs setup, then re
     CHECK(std::filesystem::exists(wt->path / ".setup-ran"));
     CHECK(git.git(root, {"status", "--porcelain"}).find(".claude") == std::string::npos);
 
-    const auto again = ensure_worktree(root, "wt1", git.runner());
+    const auto again = ensure_worktree(root, "wt1", git.runner(), git.runner());
     REQUIRE(again.has_value());
     CHECK_FALSE(again->created);
     CHECK_FALSE(again->setup.has_value()); // setup runs once, at creation
@@ -138,10 +145,43 @@ TEST_CASE("app: a failing setup command is an error with the fix", "[app]") {
     write_file(root / "CLAUDE.md", "## Commands\n```\nbin/setup\n```\n");
     git.git(root, {"add", "CLAUDE.md"});
     git.git(root, {"commit", "-q", "-m", "c"});
-    const auto r = ensure_worktree(root, "wt", git.runner());
+    const auto r = ensure_worktree(root, "wt", git.runner(), git.runner());
     REQUIRE(!r.has_value());
     CHECK(r.error().message.contains("bin/setup"));
     CHECK(r.error().fix.contains("bin/setup"));
+}
+
+TEST_CASE("app: the setup runs on its own runner, never under git's short limit", "[app]") {
+    TempDir dir;
+    GitRunner git{dir.path()};
+    const auto root = make_repo(git, dir.path(), false);
+    write_file(root / "CLAUDE.md", "## Commands\n```\n./setup.sh   # install deps\n```\n");
+    write_file(root / "setup.sh", "#!/bin/sh\necho ran > .setup-ran\n");
+    std::filesystem::permissions(
+        root / "setup.sh", std::filesystem::perms::owner_exec, std::filesystem::perm_options::add);
+    git.git(root, {"add", "-A"});
+    git.git(root, {"commit", "-q", "-m", "setup"});
+    // Failure first: git's runner refuses the setup, as a 2-minute limit kills a long install.
+    const auto inner = git.runner();
+    const RunCommand git_only = [&](std::span<const std::string> argv,
+                                    const std::filesystem::path& cwd) {
+        if (argv.front() != "git") {
+            return std::expected<CommandResult, std::string>(
+                std::unexpected("timed out after 2 min"));
+        }
+        return inner(argv, cwd);
+    };
+    std::vector<std::string> setups;
+    const RunCommand setup = [&](std::span<const std::string> argv,
+                                 const std::filesystem::path& cwd) {
+        setups.push_back(argv.back());
+        return inner(argv, cwd);
+    };
+    const auto wt = ensure_worktree(root, "wt", git_only, setup);
+    INFO((wt ? std::string{} : wt.error().message));
+    REQUIRE(wt.has_value());
+    CHECK(setups == std::vector<std::string>{"./setup.sh   # install deps"});
+    CHECK(std::filesystem::exists(wt->path / ".setup-ran"));
 }
 
 TEST_CASE("app: a .env ignored only by an uncommitted .gitignore stays ignored in the worktree",
@@ -152,7 +192,7 @@ TEST_CASE("app: a .env ignored only by an uncommitted .gitignore stays ignored i
     write_file(root / ".gitignore", ".env\n"); // never committed: the worktree has no copy of it
     write_file(root / ".env", "TOKEN=x\n");
 
-    const auto wt = ensure_worktree(root, "wt", git.runner());
+    const auto wt = ensure_worktree(root, "wt", git.runner(), git.runner());
     INFO((wt ? std::string{} : wt.error().message));
     REQUIRE(wt.has_value());
     REQUIRE(wt->copied_env.size() == 1);
@@ -173,7 +213,7 @@ TEST_CASE("app: a .env the worktree deliberately un-ignores is not copied", "[ap
     write_file(root / ".gitignore", ".env.shared\n"); // ignored in this checkout only (uncommitted)
     write_file(root / ".env.shared", "S=1\n");
 
-    const auto wt = ensure_worktree(root, "wt", git.runner());
+    const auto wt = ensure_worktree(root, "wt", git.runner(), git.runner());
     INFO((wt ? std::string{} : wt.error().message));
     REQUIRE(wt.has_value());
     CHECK(wt->copied_env.empty());
@@ -186,11 +226,11 @@ TEST_CASE("app: a worktree switched off its lol/<name> branch is not reused", "[
     const auto base = dir.path() / "a b; exit 3";
     std::filesystem::create_directories(base);
     const auto root = make_repo(git, base, false);
-    const auto wt = ensure_worktree(root, "demo", git.runner());
+    const auto wt = ensure_worktree(root, "demo", git.runner(), git.runner());
     REQUIRE(wt.has_value());
     git.git(wt->path, {"switch", "-q", "-c", "other"});
 
-    const auto again = ensure_worktree(root, "demo", git.runner());
+    const auto again = ensure_worktree(root, "demo", git.runner(), git.runner());
     REQUIRE(!again.has_value());
     CHECK(again.error().exit == Exit::config);
     CHECK(again.error().message.contains("other"));
@@ -200,7 +240,7 @@ TEST_CASE("app: a worktree switched off its lol/<name> branch is not reused", "[
     REQUIRE(fixed.has_value());
     INFO(again.error().fix << "\n" << fixed->err);
     CHECK(fixed->exit == 0);
-    CHECK(ensure_worktree(root, "demo", git.runner()).has_value());
+    CHECK(ensure_worktree(root, "demo", git.runner(), git.runner()).has_value());
 }
 
 TEST_CASE("app: a separate repository in the worktree slot is not reused", "[app]") {
@@ -214,7 +254,7 @@ TEST_CASE("app: a separate repository in the worktree slot is not reused", "[app
     git.git(slot, {"add", "f"});
     git.git(slot, {"commit", "-q", "-m", "alien"});
 
-    const auto r = ensure_worktree(root, "alien", git.runner());
+    const auto r = ensure_worktree(root, "alien", git.runner(), git.runner());
     REQUIRE(!r.has_value());
     CHECK(r.error().exit == Exit::config);
 }
@@ -233,12 +273,12 @@ TEST_CASE("app: a setup that failed runs again when the worktree is reused", "[a
     git.git(root, {"add", "CLAUDE.md", "setup.sh"});
     git.git(root, {"commit", "-q", "-m", "setup"});
 
-    const auto failed = ensure_worktree(root, "wt", git.runner());
+    const auto failed = ensure_worktree(root, "wt", git.runner(), git.runner());
     REQUIRE(!failed.has_value());
     CHECK(failed.error().message.contains("./setup.sh"));
 
     write_file(flag, "");
-    const auto retried = ensure_worktree(root, "wt", git.runner());
+    const auto retried = ensure_worktree(root, "wt", git.runner(), git.runner());
     INFO((retried ? std::string{} : retried.error().message));
     REQUIRE(retried.has_value());
     CHECK_FALSE(retried->created);
@@ -247,7 +287,7 @@ TEST_CASE("app: a setup that failed runs again when the worktree is reused", "[a
     // The setup marker lives in git's own dir: the status shows only what the script wrote.
     CHECK(git.git(retried->path, {"status", "--porcelain"}) == "?? .setup-ran\n");
 
-    const auto done = ensure_worktree(root, "wt", git.runner());
+    const auto done = ensure_worktree(root, "wt", git.runner(), git.runner());
     REQUIRE(done.has_value());
     CHECK_FALSE(done->setup.has_value()); // succeeded once: not run again
 }
@@ -257,7 +297,7 @@ TEST_CASE("app: a dir in the worktree slot that is not a worktree is refused", "
     GitRunner git{dir.path()};
     const auto root = make_repo(git, dir.path(), false);
     std::filesystem::create_directories(root / ".claude" / "worktrees" / "junk");
-    const auto r = ensure_worktree(root, "junk", git.runner());
+    const auto r = ensure_worktree(root, "junk", git.runner(), git.runner());
     REQUIRE(!r.has_value());
     CHECK(r.error().exit == Exit::config);
 }
@@ -280,13 +320,14 @@ TEST_CASE("app: two `lol -w` starts for one new name share the checkout, set up 
     const RunCommand first = [&, run = git.runner()](std::span<const std::string> argv,
                                                      const std::filesystem::path& cwd) {
         if (!other.valid() && std::ranges::find(argv, "add") != argv.end()) {
-            other = std::async(std::launch::async,
-                               [&] { return ensure_worktree(root, "demo", other_git.runner()); });
+            other = std::async(std::launch::async, [&] {
+                return ensure_worktree(root, "demo", other_git.runner(), other_git.runner());
+            });
             (void)other.wait_for(std::chrono::seconds{1});
         }
         return run(argv, cwd);
     };
-    const auto a = ensure_worktree(root, "demo", first);
+    const auto a = ensure_worktree(root, "demo", first, first);
     REQUIRE(other.valid());
     const auto b = other.get();
     INFO((a ? std::string{} : a.error().message) << (b ? std::string{} : b.error().message));
@@ -337,6 +378,37 @@ TEST_CASE("app: first use adds tmp/lol/ and .claude/worktrees/ to info/exclude, 
     CHECK(git.git(root, {"status", "--porcelain"}).empty());
 }
 
+TEST_CASE("app: a repo that holds lol's own state dir ($HOME as dotfiles) never stages it",
+          "[app]") {
+    const TempDir dir;
+    GitRunner git{dir.path()};
+    const auto root = make_repo(git, dir.path(), false);
+    const lol::test::ScopedEnv home{{"HOME", root.c_str()}};
+    REQUIRE(exclude_lol_state(root, git.runner()).value());
+    CHECK(slurp(root / ".git" / "info" / "exclude").contains("/.lol/\n"));
+    write_file(root / ".lol" / "lol.db", "db");
+    write_file(root / ".lol" / "lol.db-wal", "wal");
+    write_file(root / ".lol" / "logs" / "lol.log", "log");
+    CHECK(git.git(root, {"status", "--porcelain"}).empty());
+    CHECK_FALSE(exclude_lol_state(root, git.runner()).value()); // once
+}
+
+TEST_CASE("app: a state dir whose path has ignore metacharacters is hidden literally", "[app]") {
+    const TempDir dir;
+    GitRunner git{dir.path()};
+    const auto root = make_repo(git, dir.path(), false);
+    const auto home = root / "profile[1]" / "#x *";
+    std::filesystem::create_directories(home);
+    const lol::test::ScopedEnv env{{"HOME", home.c_str()}};
+    REQUIRE(exclude_lol_state(root, git.runner()).value());
+    write_file(home / ".lol" / "lol.db", "db");
+    write_file(root / "profile1" / "#x a" / ".lol" / "keep", "not lol's"); // the glob's other match
+    const auto status = git.git(root, {"status", "--porcelain", "--untracked-files=all"});
+    CHECK(status.contains("profile1/"));
+    CHECK_FALSE(status.contains("profile[1]"));
+    CHECK_FALSE(exclude_lol_state(root, git.runner()).value()); // once
+}
+
 TEST_CASE("app: lol state is excluded where GIT_COMMON_DIR or GIT_DIR points git", "[app]") {
     const TempDir dir;
     GitRunner git{dir.path()};
@@ -385,7 +457,7 @@ TEST_CASE("app: a setup line in a bash fence runs in bash, and so does the print
     std::filesystem::permissions(root / "setup.sh", std::filesystem::perms::owner_all);
     git.git(root, {"add", "-A"});
     git.git(root, {"commit", "-q", "-m", "setup"});
-    const auto failed = ensure_worktree(root, "demo", git.runner());
+    const auto failed = ensure_worktree(root, "demo", git.runner(), git.runner());
     REQUIRE(!failed.has_value());
     write_file(deps, "");
     // The printed retry, pasted into a POSIX shell, runs the same line in the same shell.
@@ -395,7 +467,7 @@ TEST_CASE("app: a setup line in a bash fence runs in bash, and so does the print
     INFO(failed.error().fix << "\n" << retried->err);
     CHECK(retried->exit == 0);
 
-    const auto wt = ensure_worktree(root, "demo", git.runner());
+    const auto wt = ensure_worktree(root, "demo", git.runner(), git.runner());
     INFO((wt ? std::string{} : wt.error().message));
     REQUIRE(wt.has_value());
     CHECK(slurp(wt->path / "ran") == "fed\n");
@@ -437,7 +509,7 @@ struct Pruning {
     }
 
     std::filesystem::path worktree(const std::string& name) {
-        auto wt = ensure_worktree(root, name, git.runner());
+        auto wt = ensure_worktree(root, name, git.runner(), git.runner());
         REQUIRE(wt.has_value());
         write_file(wt->path / (name + ".txt"), name + "\n");
         git.git(wt->path, {"add", "-A"});
@@ -965,7 +1037,7 @@ TEST_CASE("app: two prunes at once move a worktree once and lose nothing",
 TEST_CASE("app: a worktree never committed to is not merged, only cut from the base",
           "[app][worktree]") {
     Pruning p;
-    const auto fresh = ensure_worktree(p.root, "fresh", p.git.runner());
+    const auto fresh = ensure_worktree(p.root, "fresh", p.git.runner(), p.git.runner());
     REQUIRE(fresh.has_value());
     const auto r = p.prune();
     CHECK(r.quarantined.empty());
@@ -1033,4 +1105,321 @@ TEST_CASE("app: a live agent's worktree is never pruned; its setup waits for a h
     const auto freed = p.prune();
     CHECK(listed(freed, busy));
     pool.join();
+}
+
+TEST_CASE("app: a worktree opened from inside another is the main checkout's, never nested",
+          "[app][worktree]") {
+    Pruning p;
+    const auto outer = ensure_worktree(p.root, "a", p.git.runner(), p.git.runner());
+    REQUIRE(outer.has_value());
+    // Failure first: from inside `lol -w a`, a worker's worktree went under a/.claude/worktrees.
+    const auto inner = ensure_worktree(outer->path, "b", p.git.runner(), p.git.runner());
+    INFO((inner ? std::string{} : inner.error().message));
+    REQUIRE(inner.has_value());
+    CHECK(same(inner->path, p.root / ".claude/worktrees/b"));
+    CHECK_FALSE(std::filesystem::exists(outer->path / ".claude/worktrees/b"));
+}
+
+TEST_CASE("app: a repo whose git dir is elsewhere still opens worktrees in its main checkout",
+          "[app][worktree]") {
+    TempDir dir;
+    GitRunner git{dir.path()};
+    const auto root = dir.path() / "repo";
+    std::filesystem::create_directories(root);
+    git.git(root,
+            {"init", "-q", "-b", "main", "--separate-git-dir", (dir.path() / "repo.git").string()});
+    write_file(root / "README.md", "# fixture\n");
+    git.git(root, {"add", "-A"});
+    git.git(root, {"commit", "-q", "-m", "init"});
+    const auto outer = ensure_worktree(root, "a", git.runner(), git.runner());
+    REQUIRE(outer.has_value());
+    const auto inner = ensure_worktree(outer->path, "b", git.runner(), git.runner());
+    INFO((inner ? std::string{} : inner.error().message));
+    REQUIRE(inner.has_value());
+    CHECK(same(inner->path, root / ".claude/worktrees/b"));
+    CHECK_FALSE(std::filesystem::exists(outer->path / ".claude/worktrees/b"));
+}
+
+TEST_CASE("app: a worktree that is gone but still git's is refused, and git's record kept",
+          "[app][worktree]") {
+    Pruning p;
+    const auto wt = ensure_worktree(p.root, "mnt", p.git.runner(), p.git.runner());
+    const auto other = ensure_worktree(p.root, "other", p.git.runner(), p.git.runner());
+    REQUIRE(wt.has_value());
+    REQUIRE(other.has_value());
+    // A staged edit that is in no file: only git's record (its index) holds it.
+    write_file(wt->path / "README.md", "staged\n");
+    p.git.git(wt->path, {"add", "README.md"});
+    write_file(wt->path / "README.md", "# fixture\n");
+    // Both out of sight: a drive not mounted now.
+    const auto away = p.dir.path() / "unmounted";
+    const auto other_away = p.dir.path() / "other-unmounted";
+    std::filesystem::rename(wt->path, away);
+    std::filesystem::rename(other->path, other_away);
+
+    const auto reopened = ensure_worktree(p.root, "mnt", p.git.runner(), p.git.runner());
+    REQUIRE_FALSE(reopened.has_value());
+    CHECK(reopened.error().message.contains("still has it as a worktree"));
+    CHECK(reopened.error().fix.contains("worktree remove"));
+    // Mounted again: nothing of either was dropped, the staged edit included.
+    std::filesystem::rename(away, wt->path);
+    std::filesystem::rename(other_away, other->path);
+    CHECK(p.git.git(wt->path, {"diff", "--cached", "--name-only"}) == "README.md\n");
+    CHECK(p.git.git(p.root, {"worktree", "list"}).contains("/.claude/worktrees/other "));
+    REQUIRE(ensure_worktree(p.root, "mnt", p.git.runner(), p.git.runner()).has_value());
+}
+
+TEST_CASE("app: a pruned or removed name opens again on a fresh branch, never a merged one",
+          "[app][worktree]") {
+    Pruning p;
+    const auto done = p.worktree("done");
+    p.land(done);
+    REQUIRE(listed(p.prune(), done));
+    // Failure first: lol/done was still checked out in the trash, so the name was dead.
+    const auto again = ensure_worktree(p.root, "done", p.git.runner(), p.git.runner());
+    INFO((again ? std::string{} : again.error().message));
+    REQUIRE(again.has_value());
+    CHECK(again->created);
+    CHECK(p.head(again->path) == p.head(p.root));
+    CHECK(p.git.git(p.root, {"branch", "--list", "lol/trash/*-done"}).contains("lol/trash/"));
+
+    // A merged branch whose worktree was deleted by hand: refused while git has its record; once
+    // the user drops it, the landed PR is not joined again.
+    const auto gone = p.worktree("gone");
+    p.land(gone);
+    std::filesystem::remove_all(gone);
+    CHECK_FALSE(ensure_worktree(p.root, "gone", p.git.runner(), p.git.runner()).has_value());
+    p.git.git(p.root, {"worktree", "remove", gone.string()});
+    const auto back = ensure_worktree(p.root, "gone", p.git.runner(), p.git.runner());
+    INFO((back ? std::string{} : back.error().message));
+    REQUIRE(back.has_value());
+    CHECK(p.head(back->path) == p.head(p.root));
+
+    // Work not merged is joined, as before.
+    const auto open = p.worktree("open");
+    const auto open_head = p.head(open);
+    p.git.git(p.root, {"worktree", "remove", "--force", open.string()});
+    const auto joined = ensure_worktree(p.root, "open", p.git.runner(), p.git.runner());
+    REQUIRE(joined.has_value());
+    CHECK(p.head(joined->path) == open_head);
+}
+
+TEST_CASE("app: a trashed worktree's removal deletes only lol's own branch", "[app][worktree]") {
+    Pruning p;
+    const auto done = p.worktree("done");
+    p.git.git(done, {"switch", "-q", "-c", "keep-me"}); // the user's branch now
+    write_file(done / "more.txt", "more\n");
+    p.git.git(done, {"add", "-A"});
+    p.git.git(done, {"commit", "-q", "-m", "more"});
+    p.land(done);
+    PruneOptions later;
+    later.now = std::chrono::system_clock::now();
+    REQUIRE(listed(p.prune(later), done));
+    later.now += kTrashFor + std::chrono::hours{1};
+    const auto r = p.prune(later);
+    CHECK(r.removed.size() == 1);
+    CHECK(p.git.git(p.root, {"branch", "--list", "keep-me"}).contains("keep-me"));
+}
+
+TEST_CASE("app: a worktree left as it was found goes with its branch; one with work stays",
+          "[app][worktree]") {
+    Pruning p;
+    const auto unused = ensure_worktree(p.root, "unused", p.git.runner(), p.git.runner());
+    REQUIRE(unused.has_value());
+    cmake_tree(unused->path / "build/debug", {"out"}); // only what a build makes again
+    const auto worked = p.worktree("worked");
+    const auto dirty = ensure_worktree(p.root, "dirty", p.git.runner(), p.git.runner());
+    REQUIRE(dirty.has_value());
+    write_file(dirty->path / "notes.txt", "mine\n");
+
+    CHECK(discard_unused(worked, p.git.runner()).error() == "lol/worked has commits of its own");
+    CHECK(discard_unused(dirty->path, p.git.runner()).error() ==
+          "untracked notes.txt would be lost");
+    {
+        const auto held = hold_live(unused->path);
+        REQUIRE(held.has_value());
+        CHECK(discard_unused(unused->path, p.git.runner()).error() == "a live agent holds it");
+    }
+    const auto gone = discard_unused(unused->path, p.git.runner());
+    INFO((gone ? std::string{} : gone.error()));
+    REQUIRE(gone.has_value());
+    CHECK_FALSE(std::filesystem::exists(unused->path));
+    CHECK(p.git.git(p.root, {"branch", "--list", "lol/unused"}).empty());
+    CHECK_FALSE(p.git.git(p.root, {"worktree", "list"}).contains("unused"));
+    CHECK(std::filesystem::exists(worked / "worked.txt"));
+    CHECK(std::filesystem::exists(dirty->path / "notes.txt"));
+}
+
+TEST_CASE("app: an ignored file that appears after the check stops an unused worktree's removal",
+          "[app][worktree]") {
+    Pruning p;
+    const auto unused = ensure_worktree(p.root, "late", p.git.runner(), p.git.runner());
+    REQUIRE(unused.has_value());
+    const auto env = unused->path / ".env";
+    // Something writes the ignored .env right after the first look at what would be lost.
+    bool written = false;
+    const RunCommand racing = [&](std::span<const std::string> argv,
+                                  const std::filesystem::path& cwd) {
+        auto r = p.git.runner()(argv, cwd);
+        if (!written && std::ranges::find(argv, "--ignored") != argv.end()) {
+            write_file(env, "TOKEN=mine\n");
+            written = true;
+        }
+        return r;
+    };
+    const auto gone = discard_unused(unused->path, racing);
+    REQUIRE(written);
+    REQUIRE_FALSE(gone.has_value());
+    CHECK(gone.error() == "ignored .env would be lost");
+    CHECK(slurp(env) == "TOKEN=mine\n");
+    CHECK(p.git.git(p.root, {"branch", "--list", "lol/late"}).contains("lol/late"));
+    CHECK(p.git.git(p.root, {"worktree", "list"}).contains("/.claude/worktrees/late "));
+}
+
+TEST_CASE("app: a directory held open across the move keeps an unused worktree",
+          "[app][worktree]") {
+    Pruning p;
+    const auto unused = ensure_worktree(p.root, "held", p.git.runner(), p.git.runner());
+    REQUIRE(unused.has_value());
+    // Opened before the move: through it, a file can still be made after every check.
+    const int dir_fd = ::open(unused->path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    REQUIRE(dir_fd >= 0);
+    const auto gone = discard_unused(unused->path, p.git.runner());
+    ::close(dir_fd);
+    REQUIRE_FALSE(gone.has_value());
+    CHECK(gone.error().contains(std::format("process {} has", ::getpid())));
+    CHECK(std::filesystem::exists(unused->path / "README.md"));
+    CHECK(p.git.git(p.root, {"branch", "--list", "lol/held"}).contains("lol/held"));
+    // Let go, it goes.
+    REQUIRE(discard_unused(unused->path, p.git.runner()).has_value());
+    CHECK_FALSE(std::filesystem::exists(unused->path));
+}
+
+TEST_CASE("app: a worktree of a repo with a submodule holds the submodule's files",
+          "[app][worktree]") {
+    TempDir dir;
+    GitRunner git{dir.path()};
+    write_file(dir.path() / ".gitconfig", "[protocol \"file\"]\n\tallow = always\n");
+    const auto sub = dir.path() / "subrepo";
+    std::filesystem::create_directories(sub);
+    git.git(sub, {"init", "-q", "-b", "main"});
+    write_file(sub / "s.txt", "from the submodule\n");
+    git.git(sub, {"add", "-A"});
+    git.git(sub, {"commit", "-q", "-m", "s"});
+    const auto root = make_repo(git, dir.path(), false);
+    git.git(root, {"submodule", "add", "-q", sub.string(), "sub"});
+    git.git(root, {"commit", "-q", "-m", "sub"});
+
+    // Failure first: `git worktree add` leaves sub/ empty.
+    const auto wt = ensure_worktree(root, "wt", git.runner(), git.runner());
+    INFO((wt ? std::string{} : wt.error().message));
+    REQUIRE(wt.has_value());
+    CHECK(slurp(wt->path / "sub/s.txt") == "from the submodule\n");
+}
+
+TEST_CASE("app: a worktree with checked-out submodules is kept, untouched, with the reason",
+          "[app][worktree]") {
+    Pruning p;
+    write_file(p.dir.path() / ".gitconfig", "[protocol \"file\"]\n\tallow = always\n");
+    const auto sub = p.dir.path() / "subrepo";
+    std::filesystem::create_directories(sub);
+    p.git.git(sub, {"init", "-q", "-b", "main"});
+    write_file(sub / "s.txt", "from the submodule\n");
+    p.git.git(sub, {"add", "-A"});
+    p.git.git(sub, {"commit", "-q", "-m", "s"});
+    p.git.git(p.root, {"submodule", "add", "-q", sub.string(), "sub"});
+    p.git.git(p.root, {"commit", "-q", "-m", "sub"});
+    p.git.git(p.root, {"push", "-q", "origin", "main"});
+
+    // Opened, never worked on: git refuses to move or remove it, so lol says why it stays.
+    const auto unused = ensure_worktree(p.root, "unused", p.git.runner(), p.git.runner());
+    REQUIRE(unused.has_value());
+    REQUIRE(std::filesystem::exists(unused->path / "sub/s.txt"));
+    const auto discarded = discard_unused(unused->path, p.git.runner());
+    REQUIRE_FALSE(discarded.has_value());
+    CHECK(discarded.error().contains("submodules are checked out"));
+    CHECK(std::filesystem::exists(unused->path / "sub/s.txt"));
+
+    // Merged: kept by the prune too, with the same reason, nothing moved.
+    const auto done = p.worktree("done");
+    p.land(done);
+    const auto r = p.prune();
+    CHECK_FALSE(listed(r, done));
+    CHECK(p.kept_why(r, done).contains("submodules are checked out"));
+    CHECK(std::filesystem::exists(done / "sub/s.txt"));
+}
+
+TEST_CASE("app: a failed submodule checkout fails the open with the fix and keeps the worktree",
+          "[app][worktree]") {
+    TempDir dir;
+    GitRunner git{dir.path()};
+    write_file(dir.path() / ".gitconfig", "[protocol \"file\"]\n\tallow = always\n");
+    const auto sub = dir.path() / "subrepo";
+    std::filesystem::create_directories(sub);
+    git.git(sub, {"init", "-q", "-b", "main"});
+    write_file(sub / "s.txt", "from the submodule\n");
+    git.git(sub, {"add", "-A"});
+    git.git(sub, {"commit", "-q", "-m", "s"});
+    const auto root = make_repo(git, dir.path(), false);
+    git.git(root, {"submodule", "add", "-q", sub.string(), "sub"});
+    git.git(root, {"commit", "-q", "-m", "sub"});
+
+    // The submodule's remote is out of reach: the open fails, says how to fix it, removes nothing.
+    const auto away = dir.path() / "subrepo-away";
+    std::filesystem::rename(sub, away);
+    const auto first = ensure_worktree(root, "wt", git.runner(), git.runner());
+    REQUIRE_FALSE(first.has_value());
+    CHECK(first.error().message.contains("could not be checked out"));
+    const auto path = root / ".claude" / "worktrees" / "wt";
+    CHECK(first.error().fix ==
+          std::format("git -C {} submodule update --init --recursive", path.string()));
+    REQUIRE(std::filesystem::exists(path / "README.md"));
+    CHECK(git.git(root, {"worktree", "list"}).contains(path.string()));
+
+    // Work another open put there meanwhile is never touched; the fix fills the submodule.
+    write_file(path / "notes.txt", "mine\n");
+    std::filesystem::rename(away, sub);
+    const auto again = ensure_worktree(root, "wt", git.runner(), git.runner());
+    INFO((again ? std::string{} : again.error().message));
+    REQUIRE(again.has_value());
+    CHECK_FALSE(again->created);
+    CHECK(slurp(path / "notes.txt") == "mine\n");
+    git.git(path, {"submodule", "update", "-q", "--init", "--recursive"});
+    CHECK(slurp(path / "sub/s.txt") == "from the submodule\n");
+}
+
+TEST_CASE("app: reopening a worktree never runs a submodule command in it", "[app][worktree]") {
+    TempDir dir;
+    GitRunner git{dir.path()};
+    write_file(dir.path() / ".gitconfig", "[protocol \"file\"]\n\tallow = always\n");
+    const auto sub = dir.path() / "subrepo";
+    std::filesystem::create_directories(sub);
+    git.git(sub, {"init", "-q", "-b", "main"});
+    write_file(sub / "s.txt", "from the submodule\n");
+    git.git(sub, {"add", "-A"});
+    git.git(sub, {"commit", "-q", "-m", "s"});
+    const auto root = make_repo(git, dir.path(), false);
+    git.git(root, {"submodule", "add", "-q", sub.string(), "sub"});
+    git.git(root, {"commit", "-q", "-m", "sub"});
+    // Made and filled before (by hand here): a populated worktree with ignored files in it,
+    // which an update to another recorded commit could overwrite.
+    const auto path = root / ".claude" / "worktrees" / "wt";
+    git.git(root, {"worktree", "add", "-q", "-b", "lol/wt", path.string()});
+    git.git(path, {"submodule", "update", "-q", "--init", "--recursive"});
+
+    // So a reopen runs nothing that touches submodules, through either runner.
+    std::vector<std::string> ran;
+    const auto runner = git.runner();
+    const RunCommand recording = [&ran, &runner](std::span<const std::string> argv,
+                                                 const std::filesystem::path& cwd) {
+        for (const auto& word : argv) {
+            ran.push_back(word);
+        }
+        return runner(argv, cwd);
+    };
+    const auto again = ensure_worktree(root, "wt", recording, recording);
+    REQUIRE(again.has_value());
+    CHECK_FALSE(again->created);
+    CHECK_FALSE(std::ranges::contains(ran, std::string{"submodule"}));
+    CHECK(slurp(again->path / "sub/s.txt") == "from the submodule\n");
 }

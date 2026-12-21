@@ -1,0 +1,8 @@
+data: {"id":"gen-1","created":1765713600,"model":"glm-test","choices":[{"index":0,"delta":{"role":"assistant","content":"Reading it."},"finish_reason":null}]}
+
+data: {"id":"gen-1","created":1765713600,"model":"glm-test","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"id":"call_-8251","index":0,"type":"function","function":{"name":"read","arguments":"{\"path\":\"src/main.cpp\"}"}}]},"finish_reason":null}]}
+
+data: {"id":"gen-1","created":1765713600,"model":"glm-test","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":20,"completion_tokens":15,"total_tokens":35,"prompt_tokens_details":{"cached_tokens":0}}}
+
+data: [DONE]
+

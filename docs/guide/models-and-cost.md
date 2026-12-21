@@ -8,16 +8,45 @@ staff: every role on glm-5.4
 ```
 Part of a name is enough. `/model` alone opens a list, and `lol models` prints it. The choice stays until you change it. `lol -m "glm 5.4"` uses another model for one run only.
 
-Every part of lol runs on that model: the agent, its helpers and the judge.
+## Who runs on what
+The model you pick runs the main agent, always: it talks to you, decides and hands out the work. For the other roles lol picks from the same profile by itself (auto staff, on by default):
 
-You can also say it in the task:
+| Role | Runs on |
+|---|---|
+| main | your model |
+| plan | the strongest model of the profile |
+| workers, explore, summaries | the cheapest one that is good enough, never dearer than yours |
+| judge, review | a strong one of another family than the one that did the work |
+| advisor | the planner's model; called rarely, for a hard question or a second opinion: it gets a brief and gives advice, with no tools |
 
+Small tasks stay on your model. With one model in the profile, or a list without prices, every role runs on yours, and `/model` says so (`staff: every role on glm-5.4`, above). To keep every role on your model for good, start lol with `LOL_AUTO_STAFF=0`. When it has picked, the status shows it as `staff: plan … · worker … · explore … · judge …`, each agent row names its model, and a run that used several ends with a `models:` line and what each cost. How it picks, and what it never picks: [auto staff](../idea/04-commands.md#auto-staff-a-smart-plan-cheap-code-a-strong-check).
+
+## Say it in the task
 | You write | Effect |
 |---|---|
 | "… using glm 5.4" | the workers use it, the main agent stays |
+| "… workers on deepseek and gpt" | the workers take turns between the two, and each stands in when the other fails |
+| "… workers deepseek 4 then hy4 flash then sonnet" | every worker on deepseek 4; the others only stand in when it fails, in order |
+| "… workers ds 4, hy4 flash then sonnet" | workers take turns between ds 4 and hy4 flash, sonnet stands in after both |
+| "… opus, gpt 6.2 plans" | any role takes a list the same way (plan, explore, judge, compact); the judge starts with the first of another family than the work |
+| "… with just opus" | every role on opus, for this task |
+| "from now on just glm 5.4" | every role on it, also in later sessions, until you pick with `/model` |
 | "… from now on use haiku for explore" | until you leave lol |
+| "use planx", "with 4 agents" | the workflow and how many helpers; see [Big tasks](big-tasks.md#what-happens-then) |
 
-It holds for this task, unless you say "from now on". The main agent can't change in the middle of a task: use `/model` before you start. More wordings: [the commands](../idea/04-commands.md#dynamic-say-it-in-words-per-command).
+It holds for this task, unless you say "from now on". The main agent can't change in the middle of a task: use `/model` before you start. It is one model, never a mix: "kimi then glm orchestrates" gives it a fallback instead. `/model` shows a role with a list as its first model and how many more (`worker ds-4 +2`). More wordings: [the commands](../idea/04-commands.md#dynamic-say-it-in-words-per-command).
+
+## A model that stands in when one goes down
+A model can have fallbacks, tried in order when it fails ([decision 016](../decisions/016-provider-failover-words.md)). Say it in words; the first model is the one used, the rest stand in:
+```
+/model glm 5.1, then openrouter/z-ai/glm-5.1
+```
+The comma is optional and each part is any name `/model` takes; a command file's `model:` line takes the same words. To keep fallbacks, add a table to `~/.lol/config.toml`, with full names:
+```toml
+[fallback]
+"zai/glm-5.1" = ["openrouter/z-ai/glm-5.1"]
+```
+A fallback in another profile is refused, so a work key never pays for a personal account. Each switch is shown as one line, `▶ failover: zai/glm-5.1 → openrouter/z-ai/glm-5.1 (503)`, and the run's `models:` line ends with how many there were (`· 1 failover`). A model lol picked for a role that goes down is not waited for: your model takes that call over.
 
 ## See what was spent
 The status line under the prompt is always there. While a task runs it shows that task's time, ETA, tokens and cost; between tasks it shows the model and what the session spent so far:

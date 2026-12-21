@@ -23,6 +23,7 @@ void merge_usage(Usage& into, const Usage& reading) {
     keep(into.out, reading.out);
     keep(into.cache_read, reading.cache_read);
     keep(into.cache_write, reading.cache_write);
+    keep(into.cache_write_hour, reading.cache_write_hour);
 }
 
 } // namespace

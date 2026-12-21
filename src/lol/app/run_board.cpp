@@ -31,8 +31,11 @@ int merged_of(const std::vector<ui::PrState>& prs) {
 
 } // namespace
 
-RunBoard::RunBoard(std::shared_ptr<const RunFacts> facts, Price price, Clock clock)
-    : facts_(std::move(facts)), price_(std::move(price)), clock_(std::move(clock)) {
+RunBoard::RunBoard(std::shared_ptr<const RunFacts> facts, Price price, Window window, Clock clock)
+    : facts_(std::move(facts))
+    , price_(std::move(price))
+    , window_(std::move(window))
+    , clock_(std::move(clock)) {
 }
 
 void RunBoard::begin(std::string goal, std::string_view command, const Ledger::Totals& spent) {
@@ -123,8 +126,11 @@ RunBoard::Agent& RunBoard::agent_locked(std::string_view name) {
     if (it != run_.agents.end()) {
         return *it;
     }
-    return run_.agents.emplace_back(
-        Agent{.row = {.name = std::string{name}, .action = "starting"}, .started = clock_()});
+    const auto now = clock_();
+    return run_.agents.emplace_back(Agent{.row = {.name = std::string{name}, .action = "starting"},
+                                          .started = now,
+                                          .asked = now,
+                                          .streaming = std::nullopt});
 }
 
 std::pair<int, int> RunBoard::progress_locked() const {
@@ -208,10 +214,14 @@ ui::RunView RunBoard::view(const Ledger::Totals& spent, std::optional<std::int64
     const auto [done, total] = progress_locked();
     v.done = done;
     v.total = total;
-    if (run_.eta) {
-        const auto [said, eta] = *run_.eta;
-        const auto gone = std::chrono::duration_cast<std::chrono::seconds>(clock_() - said);
-        v.eta = std::max(eta - gone, std::chrono::seconds{60});
+    // A pulse's estimate counts down; once it ran out, the pace of the items says more, or
+    // nothing does (`?`), never a stale `~1m`.
+    const auto left = run_.eta.transform([this](const auto& said_eta) {
+        const auto [said, eta] = said_eta;
+        return eta - std::chrono::duration_cast<std::chrono::seconds>(clock_() - said);
+    });
+    if (left && *left > std::chrono::seconds{0}) {
+        v.eta = std::max(*left, std::chrono::seconds{60});
     } else if (total > done) {
         v.eta = run_.pace.eta(total - done);
     }
@@ -470,6 +480,9 @@ void RunBoard::on_tool(std::string_view agent, const provider::ToolCall& call) {
 
 void RunBoard::on_tool_result(std::string_view agent, const provider::ToolResult& result) {
     const std::scoped_lock lock(mutex_);
+    auto& who = agent_locked(agent);
+    who.asked = clock_(); // the next reply is asked for once its calls have their results
+    who.streaming.reset();
     const auto it = calls_.find({std::string{agent}, result.call_id});
     if (it == calls_.end()) {
         return;
@@ -522,10 +535,14 @@ void RunBoard::on_agent(std::string_view name,
                         agent::AgentPhase state,
                         std::string_view model,
                         const std::vector<std::string>& /*files*/) {
+    const auto window = window_ ? window_(model) : 0;
     const std::scoped_lock lock(mutex_);
     auto& a = agent_locked(name);
     a.row.model = model;
+    a.row.context_window = unsigned_of(window);
     if (state == agent::AgentPhase::start) {
+        a.asked = clock_();
+        a.streaming.reset();
         a.row.state = ui::AgentState::working;
         a.row.action = "starting";
         a.row.finished_at.reset(); // back for a follow-up
@@ -542,10 +559,19 @@ void RunBoard::on_usage(std::string_view agent,
                         std::string_view model,
                         const provider::Usage& usage) {
     const auto cost = price_ ? price_(model, usage) : std::nullopt;
+    const auto window = window_ ? window_(model) : 0;
     const std::scoped_lock lock(mutex_);
     auto& a = agent_locked(agent);
     auto& row = a.row;
     row.model = model;
+    row.context_window = unsigned_of(window);
+    const auto now = clock_();
+    const std::chrono::duration<double> streamed = now - a.streaming.value_or(a.asked);
+    if (usage.out > 0 && streamed.count() > 0) {
+        row.out_tps = static_cast<double>(usage.out) / streamed.count();
+    }
+    a.asked = now; // a reply with no calls is followed by the next one at once
+    a.streaming.reset();
     row.tokens_in += unsigned_of(usage.in + usage.cache_write);
     row.tokens_out += unsigned_of(usage.out);
     row.tokens_cached += unsigned_of(usage.cache_read);
@@ -555,6 +581,21 @@ void RunBoard::on_usage(std::string_view agent,
     if (agent == kMain) {
         run_.main_context = usage.in + usage.cache_read + usage.cache_write + usage.out;
     }
+}
+
+void RunBoard::on_text(std::string_view agent, std::string_view /*delta*/) {
+    const std::scoped_lock lock(mutex_);
+    auto& a = agent_locked(agent);
+    if (!a.streaming) {
+        a.streaming = clock_();
+    }
+}
+
+void RunBoard::on_restart(std::string_view agent) {
+    const std::scoped_lock lock(mutex_);
+    auto& a = agent_locked(agent);
+    a.asked = clock_(); // asked again: the cut reply's time is no part of the next one
+    a.streaming.reset();
 }
 
 void RunBoard::on_judge(const agent::Verdict& verdict) {

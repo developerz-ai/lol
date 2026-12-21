@@ -137,6 +137,14 @@ private:
 // disk) is no reason to end a run, so nothing is thrown, as std::print would.
 void tell_stderr(std::string_view text) noexcept;
 
+// stdout is a pipe nobody reads any more (`lol -p x | head -1`): its end is the reader's choice,
+// so lol stops quietly with kClosedPipe instead of an error.
+[[nodiscard]] bool stdout_widowed() noexcept;
+
+// Text a model, a provider or a tool wrote, for `fd`: on a terminal made safe to print (no escape
+// sequence retitles the window or rewrites the screen, 10-ui.md); to a pipe or file byte for byte.
+[[nodiscard]] std::string for_fd(int fd, std::string_view text);
+
 // `lol -p` on stderr: why the run stands still, and what the user should know. stdout stays the
 // report's, or the --json stream's.
 class StderrObserver final : public agent::Observer {

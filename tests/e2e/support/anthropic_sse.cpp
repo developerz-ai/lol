@@ -1,5 +1,9 @@
 #include "anthropic_sse.hpp"
 
+#include "../../support/strict_wire.hpp"
+
+#include <boost/json.hpp>
+
 #include <cstdio>
 #include <format>
 
@@ -51,7 +55,9 @@ std::string json_quote(std::string_view text) {
     return out;
 }
 
-std::string anthropic_sse(std::span<const Block> blocks, std::string_view model) {
+std::string anthropic_sse(std::span<const Block> blocks,
+                          std::string_view model,
+                          std::string_view request_body) {
     std::string out;
     event(
         out,
@@ -62,10 +68,14 @@ std::string anthropic_sse(std::span<const Block> blocks, std::string_view model)
                     json_quote(model)));
     bool calls = false;
     std::size_t index = 0;
+    boost::json::array before; // the blocks so far, as lol sends them back
     for (const auto& block : blocks) {
         std::visit(
             Overloaded{
                 [&](const Say& say) {
+                    if (!say.text.empty()) {
+                        before.push_back({{"type", "text"}, {"text", say.text}});
+                    }
                     event(out,
                           "content_block_start",
                           std::format(R"({{"type":"content_block_start","index":{},)"
@@ -82,8 +92,37 @@ std::string anthropic_sse(std::span<const Block> blocks, std::string_view model)
                                           json_quote(piece)));
                     }
                 },
+                [&](const Think& think) {
+                    const auto signature =
+                        test::strict::sign_thinking(request_body, before, think.text);
+                    event(out,
+                          "content_block_start",
+                          std::format(R"({{"type":"content_block_start","index":{},)"
+                                      R"("content_block":{{"type":"thinking","thinking":""}}}})",
+                                      index));
+                    event(out,
+                          "content_block_delta",
+                          std::format(R"({{"type":"content_block_delta","index":{},)"
+                                      R"("delta":{{"type":"thinking_delta","thinking":{}}}}})",
+                                      index,
+                                      json_quote(think.text)));
+                    event(out,
+                          "content_block_delta",
+                          std::format(R"({{"type":"content_block_delta","index":{},)"
+                                      R"("delta":{{"type":"signature_delta","signature":{}}}}})",
+                                      index,
+                                      json_quote(signature)));
+                    before.push_back(
+                        {{"type", "thinking"}, {"thinking", think.text}, {"signature", signature}});
+                },
                 [&](const Call& call) {
                     calls = true;
+                    boost::system::error_code ec;
+                    auto input = boost::json::parse(call.input_json, ec);
+                    before.push_back({{"type", "tool_use"},
+                                      {"id", call.id},
+                                      {"name", call.name},
+                                      {"input", ec ? boost::json::object{} : std::move(input)}});
                     event(out,
                           "content_block_start",
                           std::format(R"({{"type":"content_block_start","index":{},)"
@@ -121,11 +160,19 @@ std::string anthropic_sse(std::span<const Block> blocks, std::string_view model)
 }
 
 std::string models_json(std::span<const std::string> models,
-                        std::optional<double> usd_per_million) {
+                        std::optional<double> usd_per_million,
+                        std::optional<std::int64_t> context,
+                        bool reasoning) {
     std::string pricing;
     if (usd_per_million) { // per token, as strings
         const auto each = std::format("\"{:.10f}\"", *usd_per_million / 1e6);
         pricing = std::format(R"(,"pricing":{{"prompt":{0},"completion":{0}}})", each);
+    }
+    if (context) {
+        pricing += std::format(R"(,"context_length":{})", *context);
+    }
+    if (reasoning) {
+        pricing += R"(,"supported_parameters":["tools","reasoning"])";
     }
     std::string data;
     for (const auto& id : models) {

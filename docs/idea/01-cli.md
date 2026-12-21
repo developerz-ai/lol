@@ -8,7 +8,7 @@ lol                         REPL in this dir (resumes nothing; new session)
 lol "fix the flaky test"    REPL, first prompt sent
 lol -p "…"                  headless: run to done, print the final report, exit 0/1
 lol -c                      continue the last session in this dir
-lol -r [1-4]                resume one of the latest 4 sessions here; no number: the only one opens directly, several open the picker (with -p, several exit 2 and list them); same as /resume
+lol -r [n]                   resume a session kept here (the week's, then the latest 4; a number after -r is always an index); no number: the only one opens directly, several open the picker (with -p, several exit 2 and list them); same as /resume
 lol -m <ref>                model for this run: alias | profile/provider/model  (see 02)
 lol -w <name>               run in worktree .claude/worktrees/<name> (created on demand, see 06)
 lol --json                  with -p: stream events as JSON lines (for scripts / CI; 15 § 6)
@@ -24,7 +24,7 @@ lol -v | --version          version (planned: commit + build date; a hash taken 
 lol -h | --help             this table; lol <subcommand> -h: that subcommand's help
 ```
 Long forms: `--print`, `--continue`, `--resume`, `--model`, `--worktree`. A subcommand given an argument it does not take exits 2 with its usage line; an unknown flag exits 2 (`unknown flag --x (lol -h)`).
-Stdin is input: `git diff | lol -p "review this"`. `lol -p` reads it to its end also when there is a prompt, as nothing tells a slow producer from a pipe nobody will write to. After 3 s without input it says so on stderr, once. In a CI job that leaves stdin open, start it with `</dev/null`.
+Stdin is input: `git diff | lol -p "review this"`. `lol -p` reads it to its end also when there is a prompt, as nothing tells a slow producer from a pipe nobody will write to. After 3 s without input it says so on stderr, once. In a CI job that leaves stdin open, start it with `</dev/null`. Stdin or a prompt that is not UTF-8 is made so (U+FFFD), and stderr says so.
 
 ## In the REPL
 | Command | Does |
@@ -32,8 +32,8 @@ Stdin is input: `git diff | lol -p "review this"`. `lol -p` reads it to its end 
 | `/planx <goal>` | plan only → `docs/plans/YYYY/MM/DD/1NN-slug/` ([04](04-commands.md)) |
 | `/feature <goal>` | build to done, loops until the judge confirms ([04](04-commands.md)) |
 | `/init [idea]` | set up a repo for agents: new or existing ([04](04-commands.md)) |
-| `/resume [1-4]` | back into one of the latest 4 sessions here; an unfinished `/feature` continues its loop ([04](04-commands.md)) |
-| `/model [ref]` | pick profile → provider → model (fuzzy picker, or type a name: `/model opus`); becomes the persistent default; every role follows it ([04](04-commands.md)) |
+| `/resume [n]` | back into a session kept here (the week's, then the latest 4); an unfinished `/feature` continues its loop ([04](04-commands.md)) |
+| `/model [ref]` | pick profile → provider → model (fuzzy picker, or type a name: `/model opus`); becomes the persistent default for main; the other roles are staffed around it unless `LOL_AUTO_STAFF=0` ([04](04-commands.md)) |
 | `/<name>` | any command found in the repo's `.claude/commands`, `.opencode/command`, skills |
 
 Housekeeping, not features: `/exit` (also as the first prompt: `lol "/exit"` quits as the line editor does), `/clear`, `/compact` (now; refused once `--max-cost` is spent), `/autocompact [N% | auto | off]` (sets the threshold, persisted; `auto` = the default rule in [03](03-agent-loop.md)), `/usage`, `/status` (progress pulse now; with no run working, what lol knows, without a model call), `/mcp` (list servers + state), `/bug [what went wrong]` (§ Bug reports). Tab completes all of them, `/help` lists every command. lol answers these itself, also while a run works: none is ever sent to a model. `/clear`, `/resume`, `/compact`, `/autocompact` and `/model` need the session to themselves, so during a run they say so and change nothing. `/clear` starts a new session; the old one stays in `/resume`. Leaving a session (`/clear`, `/resume`, `/exit`) ends its background commands and subagents. A line still queued at `/exit` is stored with the session, and the model reads it when `lol -c` goes on; a queued command is named and dropped. `--max-cost` covers the whole lol, across both.
@@ -103,7 +103,7 @@ If the last run in this repo was cut off (a crash, a kill, a closed window), the
 
 A run that failed with work left (not paused by Esc or a signal, not over a cap, not blocked on what only a person can fix) resumes itself, up to 3 times (`app/headless.cpp`), before it exits 1.
 
-`-p` whose report cannot be written to stdout (a full disk) exits 1 instead of 0, and says so on stderr. Any command whose stdout is a closed pipe (`lol models | head -1`) exits `141`, as a shell reports a process a closed pipe killed. `lol models` exits 1 when a provider fails to list its models (the others are still printed), 2 with no provider.
+`-p` whose report cannot be written to stdout (a full disk) exits 1 instead of 0, and says so on stderr. Any command whose stdout is a closed pipe (`lol models | head -1`) exits `141`, as a shell reports a process a closed pipe killed. `lol models` exits 1 when a provider fails to list its models (the others are still printed), 2 with no provider. `-p` and `--json` too: a closed stdout ends the run quietly with 141. SIGTERM, SIGINT or SIGHUP stops a `-p` run like Esc: the report or `done` is written, exit 1, `lol -c` goes on; a second signal kills. An empty prompt without `-c` exits 2. A provider error is printed on stderr; stdout holds only the report.
 
 ## Limits
 Flags are the contract; adding one needs a decision record.

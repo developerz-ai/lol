@@ -1,3 +1,4 @@
+#include "lol/simd/utf8.hpp"
 #include "lol/tools/builtin.hpp"
 #include "lol/tools/executor.hpp"
 #include "lol/tools/tool.hpp"
@@ -8,7 +9,11 @@
 #include <boost/json/serialize.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <cstdint>
+#include <format>
 #include <string>
+#include <utility>
+#include <vector>
 
 using namespace lol::tools;
 namespace json = boost::json;
@@ -43,6 +48,24 @@ Registry registry() {
     return r;
 }
 
+// n euro signs: three bytes each, so a cut at most byte counts lands inside one.
+std::string euros(std::int64_t n) {
+    std::string s;
+    for (std::int64_t i = 0; i < n; ++i) {
+        s += "\u20AC";
+    }
+    return s;
+}
+
+// A failing test run: 4,000 lines of debug output, then the one line that says what failed.
+std::string noisy_failure() {
+    std::string s = "exit=1 (900 ms)\n";
+    for (int step = 1; step <= 4000; ++step) {
+        s += std::format("debug: step {} of the fixture went fine\n", step);
+    }
+    return s + "ASSERTION FAILED: expected 3, got 4";
+}
+
 json::object args_of(const Registry& r, std::string_view name, std::string_view raw) {
     auto rep = repair(r, name, json::parse(raw));
     REQUIRE(rep);
@@ -63,8 +86,8 @@ TEST_CASE("unrepairable args return the error with a corrected call", "[tools][r
     const auto r = registry();
     auto rep = repair(r, "read", json::parse(R"({"path": 12})"));
     REQUIRE_FALSE(rep);
-    CHECK(rep.error() ==
-          R"(read: path must be string; you sent {"path":12}. Try: read {"path":"…"})");
+    // No string is made up for the retry: the field list is the answer.
+    CHECK(rep.error() == R"(read: path must be string; you sent {"path":12})");
     // A long call is cut on a character boundary, never inside a UTF-8 sequence.
     std::string accents;
     for (int i = 0; i < 200; ++i) {
@@ -100,7 +123,120 @@ TEST_CASE("a corrected call keeps the valid optional fields that were sent", "[t
     // An optional sent invalid is left out, never offered back.
     auto bad = repair(r, "read", json::parse(R"({"path":12,"offset":"x"})"));
     REQUIRE_FALSE(bad);
-    CHECK(bad.error().ends_with(R"(Try: read {"path":"…"})"));
+    CHECK(bad.error().find("Try:") == std::string::npos);
+}
+
+TEST_CASE("every Try: is a call that validates and differs from the one sent", "[tools][repair]") {
+    // `Try: grep {}` failed again: a suggestion that does not validate is not shown
+    const auto r = registry();
+    const std::vector<std::pair<std::string_view, std::string_view>> calls{
+        {"read", R"({"path": 12})"},
+        {"read", R"({})"},
+        {"bash", R"({"cmd": "ls"})"},
+        {"edit", R"({"path": "a", "edits": [{"old": "x"}]})"},
+        {"edit", R"({"path": "a", "edits": [{"old": "x", "new": 1}]})"},
+        {"todo", R"({"items": [{"text": "x"}]})"},
+        {"web_search", R"({"queries": []})"},
+        {"web_search", R"({})"},
+    };
+    for (const auto& [name, raw] : calls) {
+        const auto sent = json::parse(raw);
+        auto rep = repair(r, name, sent);
+        INFO(name << " " << raw);
+        REQUIRE_FALSE(rep);
+        const auto at = rep.error().find(std::format(". Try: {} ", name));
+        if (at == std::string::npos) {
+            continue; // no suggestion: the error's field list is the answer
+        }
+        auto text = rep.error().substr(at + 7 + name.size());
+        text = text.substr(0, text.find(" ("));
+        const auto suggested = json::parse(text);
+        INFO(text);
+        CHECK(suggested != sent);
+        CHECK(repair(r, name, suggested));
+    }
+    // nested items are repaired, not copied as they failed
+    auto nested = repair(r, "todo", json::parse(R"({"items": [{"text": "x"}]})"));
+    REQUIRE_FALSE(nested);
+    CHECK(nested.error().find(R"(Try: todo {"items":[{"text":"x","status":)") != std::string::npos);
+    // A missing text is asked for, never made up: `new: "…"` was a runnable edit that wrote an
+    // ellipsis over the match.
+    auto no_new = repair(r, "edit", json::parse(R"({"path": "a", "edits": [{"old": "x"}]})"));
+    REQUIRE_FALSE(no_new);
+    CHECK(no_new.error().find("Try:") == std::string::npos);
+    CHECK(no_new.error().find("new") != std::string::npos);
+    // nothing valid to offer: no Try at all
+    auto none = repair(r, "web_search", json::parse(R"({"queries": []})"));
+    REQUIRE_FALSE(none);
+    CHECK(none.error().find("Try:") == std::string::npos);
+}
+
+TEST_CASE("call shapes from other harnesses are taken as lol's", "[tools][repair]") {
+    Registry r;
+    REQUIRE(r.add(echo("bash", R"({"type":"object","properties":{"command":{"type":"string"},
+        "silence_ms":{"type":"integer"},"background":{"type":"boolean"}},"required":["command"]})")));
+    REQUIRE(r.add(echo("read", R"({"type":"object","properties":{"path":{"type":"string"},
+        "offset":{"type":"integer"}},"required":["path"]})")));
+    REQUIRE(r.add(echo("edit", R"({"type":"object","properties":{"path":{"type":"string"},
+        "edits":{"type":"array","items":{"type":"object","properties":{"old":{"type":"string"},
+        "new":{"type":"string"},"all":{"type":"boolean"}},"required":["old","new"]}}},
+        "required":["path","edits"]})")));
+    REQUIRE(r.add(echo("grep", R"({"type":"object","properties":{"pattern":{"type":"string"},
+        "context":{"type":"integer"},"case_insensitive":{"type":"boolean"},
+        "max":{"type":"integer"}}})")));
+    REQUIRE(r.add(echo("web", R"({"type":"object","properties":{"urls":{"type":"array",
+        "items":{"type":"string"}},"queries":{"type":"array","items":{"type":"string"}},
+        "question":{"type":"string"}}})")));
+    REQUIRE(r.add(echo("todo", R"({"type":"object","properties":{"items":{"type":"array","items":{
+        "type":"object","properties":{"text":{"type":"string"},"status":{"type":"string",
+        "enum":["pending","in_progress","done","dropped"]}},"required":["text","status"]}}},
+        "required":["items"]})")));
+    REQUIRE(r.add(echo("skill", R"({"type":"object","properties":{"name":{"type":"string"}},
+        "required":["name"]})")));
+    REQUIRE(r.add(echo("write", R"({"type":"object","properties":{"path":{"type":"string"},
+        "content":{"type":"string"}},"required":["path","content"]})")));
+    const auto check = [&](std::string_view name,
+                           std::string_view raw,
+                           std::string_view tool,
+                           std::string_view args) {
+        auto rep = repair(r, name, json::parse(raw));
+        INFO(name << " " << raw << (rep ? "" : " → " + rep.error()));
+        REQUIRE(rep);
+        CHECK(rep->tool->name == tool);
+        CHECK(json::value(rep->args) == json::parse(args)); // key order aside
+    };
+    check("MultiEdit",
+          R"({"file_path":"a","edits":[{"old_string":"x","new_string":"y","replace_all":true}]})",
+          "edit",
+          R"({"path":"a","edits":[{"old":"x","new":"y","all":true}]})");
+    check("WebFetch",
+          R"({"url":"https://x.test","prompt":"the price"})",
+          "web",
+          R"({"urls":["https://x.test"],"question":"the price"})");
+    check("WebSearch", R"({"query":"boost asio"})", "web", R"({"queries":["boost asio"]})");
+    check("TodoWrite",
+          R"({"todos":[{"content":"ship","status":"completed"}]})",
+          "todo",
+          R"({"items":[{"text":"ship","status":"done"}]})");
+    check("ls", R"({"path":"src"})", "read", R"({"path":"src"})");
+    check("Read", R"({"file_path":"a","start_line":40})", "read", R"({"path":"a","offset":40})");
+    check("Grep",
+          R"({"pattern":"x","-i":true,"-C":2,"head_limit":20})",
+          "grep",
+          R"({"pattern":"x","case_insensitive":true,"context":2,"max":20})");
+    check("Bash",
+          R"({"command":"make","run_in_background":true})",
+          "bash",
+          R"({"command":"make","background":true})");
+    check("Skill", R"({"skill":"release"})", "skill", R"({"name":"release"})");
+    check("Write", R"({"file_path":"a","content":"x"})", "write", R"({"path":"a","content":"x"})");
+    // `timeout` means nothing to a command with no wall clock: dropped, and said
+    auto timed = repair(r, "bash", json::parse(R"({"command":"make","timeout":600000})"));
+    REQUIRE(timed);
+    CHECK(json::serialize(timed->args) == R"({"command":"make"})");
+    CHECK(timed->note.starts_with("[timeout ignored: "));
+    // on a tool without silence_ms it is still an unknown field
+    CHECK_FALSE(repair(r, "read", json::parse(R"({"path":"a","timeout":5})")));
 }
 
 TEST_CASE("a corrected call shows a huge value cut and leaves it out of the retry",
@@ -344,6 +480,72 @@ TEST_CASE("a duplicate registration is an error; definitions keep the order", "[
     CHECK(defs[0].as_object().contains("input_schema"));
 }
 
+TEST_CASE("the executor hands the model UTF-8 only", "[tools][executor]") {
+    // `cat` of a Latin-1 file: a strict API answers 400 to the raw byte, and lol.db can no longer
+    // parse the row
+    lol::test::ToolHarness h;
+    Registry r;
+    REQUIRE(r.add(Tool{.name = "latin1",
+                       .description = "",
+                       .schema = schema(R"({"type":"object","properties":{}})"),
+                       .run = [](const Args&, Ctx&) -> boost::asio::awaitable<ToolResult> {
+                           co_return ok(std::string("caf\xe9 cr\xe8me"));
+                       }}));
+    LocalExecutor exec(r);
+    const auto res = h.call(exec, "latin1", json::object{});
+    CHECK(res.content == "caf\uFFFD cr\uFFFDme");
+}
+
+TEST_CASE("a result cut to fit is cut between characters", "[tools][executor]") {
+    // Spill fails, so the result is cut: by the cap, then by what is left of the step. Neither cut
+    // may split a three-byte character.
+    lol::test::ToolHarness h;
+    Registry r;
+    REQUIRE(r.add(Tool{.name = "euros",
+                       .description = "",
+                       .schema = schema(R"({"type":"object","properties":{"n":{"type":"integer"}},
+                           "required":["n"]})"),
+                       .run = [](const Args& a, Ctx&) -> boost::asio::awaitable<ToolResult> {
+                           co_return ok(euros(a.at("n").as_int64()));
+                       }}));
+    put(h.dir, "tmp/lol/out", "a file where the spill dir should be");
+    LocalExecutor exec(r);
+    StepBudget step(30UZ * 1024); // the first result leaves ~20 KB of it
+    auto ctx = h.ctx();
+    ctx.step = &step;
+    const auto over_cap =
+        lol::test::run(h.io, exec.call("euros", json::object{{"n", 20'000}}, ctx));
+    CHECK(over_cap.content.find("saving it failed") != std::string::npos);
+    CHECK(lol::simd::valid_utf8(over_cap.content) == over_cap.content);
+    // under the result cap, over what the first left of the step
+    const auto over_step =
+        lol::test::run(h.io, exec.call("euros", json::object{{"n", 9'001}}, ctx));
+    CHECK(over_step.content.size() < 9'001UZ * 3);
+    CHECK(lol::simd::valid_utf8(over_step.content) == over_step.content);
+}
+
+TEST_CASE("a noisy result over the cap keeps its head and its verdict at the end",
+          "[tools][executor]") {
+    // 4,000 debug lines, then the line that says what failed: the model must see that line
+    lol::test::ToolHarness h;
+    Registry r;
+    REQUIRE(r.add(Tool{.name = "noisy",
+                       .description = "",
+                       .schema = schema(R"({"type":"object","properties":{}})"),
+                       .run = [](const Args&, Ctx&) -> boost::asio::awaitable<ToolResult> {
+                           co_return fail(noisy_failure());
+                       }}));
+    LocalExecutor exec(r);
+    const auto res = h.call(exec, "noisy", json::object{});
+    INFO(res.content);
+    CHECK(res.content.starts_with("exit=1 (900 ms)\ndebug: step 1 of"));
+    CHECK(res.content.find("ASSERTION FAILED: expected 3, got 4") != std::string::npos);
+    CHECK(res.content.find("[left out: ") != std::string::npos);
+    CHECK(res.content.find(" of 4002; saved to ") != std::string::npos);
+    CHECK(res.content.find(R"("offset": )") != std::string::npos);
+    CHECK(res.content.size() < 11UZ * 1024);
+}
+
 TEST_CASE("the executor bounds a huge result and appends reminders", "[tools][executor]") {
     lol::test::ToolHarness h;
     Registry r;
@@ -361,7 +563,8 @@ TEST_CASE("the executor bounds a huge result and appends reminders", "[tools][ex
     h.agent.reminders->push("task bg_1 exited=0");
     auto res = h.call(exec, "big", json::object{});
     CHECK_FALSE(res.is_error);
-    CHECK(res.content.starts_with("[left out: 20000 lines, saved to "));
+    CHECK(res.content.starts_with("0123456789\n")); // the head stays, then what was left out
+    CHECK(res.content.find(" of 20000; saved to ") != std::string::npos);
     CHECK(res.content.ends_with("<lol-reminder>task bg_1 exited=0</lol-reminder>"));
     CHECK(std::filesystem::exists(h.dir / "tmp" / "lol" / "out" / "call_1.txt"));
 }
@@ -403,7 +606,10 @@ TEST_CASE("the step budget shows the first results and spills the rest", "[tools
     c2.step = &step;
     auto second = lol::test::run(h.io, exec.call("kb40", json::object{}, c2));
     CHECK(first.content.size() == 40 * 1024);
-    CHECK(second.content.starts_with("[left out: "));
+    // what is left of the step: the head and tail of the second, the rest saved and named
+    CHECK(second.content.contains("[left out: "));
+    CHECK(second.content.contains("; saved to "));
+    CHECK(first.content.size() + second.content.size() <= kStepCapBytes);
 }
 
 TEST_CASE("StepBudget::take is all or nothing", "[tools][executor]") {
@@ -434,5 +640,6 @@ TEST_CASE("executor: a command whose output is saved to a file still says how it
                        }}));
     LocalExecutor exec(r);
     const auto res = h.call(exec, "bash", json::object{});
-    CHECK(res.content.starts_with("exit=0 (12 ms)\n[left out: "));
+    CHECK(res.content.starts_with("exit=0 (12 ms)\n"));
+    CHECK(res.content.contains("[left out: "));
 }

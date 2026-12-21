@@ -59,10 +59,10 @@ Binary size and `lol -v` startup keep their own budgets ([12](12-architecture.md
 | **`TCP_NODELAY` on, `SO_KEEPALIVE` on with 30 s idle** | requests go out immediately; dead routers/NATs are detected instead of hanging a stream |
 | **Happy eyeballs** (Asio `async_connect` over all resolved endpoints, IPv6 first with 250 ms head start) | broken IPv6 on a box doesn't add a 30 s stall |
 | **DNS cache** 60 s in-process | many subagents → one lookup |
-| **Stream read timeout = no bytes for 120 s** (reset per chunk), not a total timeout | long generations are fine; a silently dead stream is not |
+| **Stream read timeout = no bytes for 120 s** (reset per chunk), not a total timeout; a model call waits up to 10 min for its first byte (a router gives each account 5 min) | long generations are fine; a silently dead stream is not |
 | **Pre-warm**: open the connection to the default provider while the user is still typing | first token appears one RTT sooner |
 | **Fixed 64 KB read buffer per connection, SSE parsed in place** (`string_view` lines, partial line kept at buffer start) | zero allocations in the hot path |
-| **gzip off for streams, on for `/models` and `web` fetches** | compression adds latency per SSE chunk |
+| **gzip off for streams and model lists (`/models`, [00 § Limits](00-thesis.md#limits)), on for `web` fetches** | compression adds latency per SSE chunk |
 | **`HTTPS_PROXY`/`NO_PROXY` via CONNECT**; CA bundle probe order in [research/cpp-stack.md § 8](../research/cpp-stack.md) | works on corp networks and static OpenSSL |
 | **Cancellation = close the socket** (per-turn `cancellation_signal` bound into reads) | Esc stops token spend immediately; the provider sees the disconnect |
 | **Ignore `SIGPIPE`** (`signal(SIGPIPE, SIG_IGN)`) | a peer closing mid-write is an error code, not a dead process; a closed stdout (`lol models \| head`) ends lol quietly with status 141, never with an abort or a core dump |
@@ -70,7 +70,7 @@ Binary size and `lol -v` startup keep their own budgets ([12](12-architecture.md
 ## Processes
 | Trick | Why |
 |---|---|
-| **Every child in its own process group** (`setpgid(0,0)` in the child); kill = `kill(-pgid, SIGTERM)`, 2 s, then `SIGKILL` | `npm test` spawns 40 grandchildren; they all die with it. No orphaned dev servers |
+| **Every child in its own session** (`setsid()` in the child: its own process group, no controlling terminal, so a tty prompt like `sudo`'s fails at once instead of reading the user's keys); kill = `kill(-pgid, SIGTERM)`, 2 s, then `SIGKILL` | `npm test` spawns 40 grandchildren; they all die with it. No orphaned dev servers |
 | **Own `fork`/`execve`, nothing allocated between them** (`tools/process.cpp`, `proc/spawn.cpp`: plain syscalls, the plan built before the fork) | a fork in a threaded process may only call async-signal-safe functions; 200 spawns under allocating threads never hang (a test) |
 | **All fds `O_CLOEXEC`; `close_range(3, ~0, CLOSE_RANGE_CLOEXEC)` before exec** where available | children don't inherit the DB, sockets, or log fds |
 | **stdin = `/dev/null`** for tool commands | commands that prompt (`git` credential, `npm init`) fail fast instead of hanging forever |
@@ -128,7 +128,7 @@ Binary size and `lol -v` startup keep their own budgets ([12](12-architecture.md
 | Message queue (REPL) | a line typed during a run is posted to the agent strand and queued there | Enter never blocks on a busy agent |
 | Usage totals | per-agent counters (atomics), rolled up on repaint | status line math is O(agents), not O(rows) |
 | Status/panel repaint | **line diff** against the previous frame | only changed rows are rewritten |
-| Retention | per-repo sessions ordered by `updated_at` (index), delete beyond 4 | O(log n) per new session |
+| Retention | per-repo sessions ordered by `updated_at` (index): every one used in the last 7 days kept, delete beyond 4 past that ([decision 020](../decisions/020-session-retention.md)) | O(log n) per new session |
 
 Logic rules that go with them:
 - Pure functions for everything decidable without I/O (parsing, matching, resolution, scoring, rendering, ETA, verdict parsing): table-driven tests, fuzzed where input is external (SSE, tool args, config).
@@ -150,7 +150,7 @@ Logic rules that go with them:
 
 ## FS and process essentials
 - stdin `/dev/null`, forced non-interactive env applied last (`CI=1`, `GIT_TERMINAL_PROMPT=0`, `GIT_PAGER=cat`, `PAGER=cat`, `EDITOR=true`, `DEBIAN_FRONTEND=noninteractive`, `NO_COLOR=1`); lol's own provider keys removed from the child env.
-- One kill ladder for bash, background tasks and MCP servers: `SIGTERM` the group → 2 s → `SIGKILL` → verify gone. Pgids recorded in `lol.db`; the next start reaps leftovers whose start time still matches (no reused-pid accidents).
+- One kill ladder for bash, background tasks and MCP servers: `SIGTERM` the group → 2 s → `SIGKILL` → verify gone. Pgids recorded in `lol.db`; the next start reaps leftovers whose start time still matches (no reused-pid accidents); a row older than this boot, with an unknown start time, whose pgid leader started at another time, or whose group answers EPERM is settled, never signalled.
 - Read: binary = NUL in the first 8 KB (git's rule); > 5 MB pages via offset; BOM and line endings preserved on write.
 - Write: temp file in the same dir → `fsync` → `rename`, keeping mode; writing through a symlink edits the target.
 - Walk: `.gitignore` honoured, never descend `.git`, don't follow dir symlinks, skip files > 5 MB in grep fallback.

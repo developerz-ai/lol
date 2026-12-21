@@ -18,10 +18,11 @@
 // The rules are agent::pick_staff().
 namespace lol::app {
 
-// Off by default: every role runs on main unless words name a model. LOL_AUTO_STAFF=1 turns it on
-// until measured runs show it does better than main alone (docs/idea/04-commands.md § Auto staff).
+// On by default (owner, 2026-12-20): main stays the user's pick, the plan goes to the strongest
+// model of its profile, workers to a cheap capable one (agent::pick_staff). LOL_AUTO_STAFF=0
+// keeps every role on main.
 [[nodiscard]] inline bool auto_staff_on(const config::EnvLookup& env) {
-    return env("LOL_AUTO_STAFF") == "1";
+    return env("LOL_AUTO_STAFF") != "0";
 }
 
 struct AutoStaffDeps {

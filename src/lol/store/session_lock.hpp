@@ -22,6 +22,10 @@ public:
     // takes nothing). Retention asks it so a window idle in a long tool call keeps its session.
     [[nodiscard]] static bool held(const std::filesystem::path& locks_dir, std::int64_t session_id);
 
+    // Whether this process is the one that holds the session (the pid in its file is ours).
+    [[nodiscard]] static bool held_by_me(const std::filesystem::path& locks_dir,
+                                         std::int64_t session_id);
+
     SessionLock(SessionLock&& other) noexcept;
     SessionLock& operator=(SessionLock&&) = delete;
     SessionLock(const SessionLock&) = delete;

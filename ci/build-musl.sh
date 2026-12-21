@@ -1,9 +1,10 @@
 #!/bin/sh
 # Builds the release binary: fully static (musl) inside Alpine, used by .github/workflows/release.yml.
 #   docker run --rm -v "$PWD:/src" -w /src -e LOL_VERSION=0.1.0 alpine:3.23 sh ci/build-musl.sh
-# Output: build/dist-linux/lol, stripped, `lol --version` checked. vcpkg (pinned to the
-# manifest's baseline) downloads and builds every dependency; set VCPKG_BINARY_SOURCES to cache
-# them, and CCACHE_DIR to keep lol's own objects (cmake/speed.cmake uses ccache when found).
+# Output: build/dist-linux/lol, stripped, `lol --version` checked, and its symbols in lol.debug.
+# vcpkg (pinned to the manifest's baseline) downloads and builds every dependency; set
+# VCPKG_BINARY_SOURCES to cache them, CCACHE_DIR to keep lol's own objects (cmake/speed.cmake uses
+# ccache when found), and VCPKG_ROOT to keep vcpkg's clone.
 set -eu
 : "${LOL_VERSION:?set LOL_VERSION to the release version, e.g. 0.1.0}"
 sh ci/check-version.sh "$LOL_VERSION" # before building for ten minutes
@@ -13,11 +14,38 @@ apk add --no-cache build-base cmake ninja-build git curl zip unzip tar pkgconf l
 
 export PATH="/usr/lib/ninja-build/bin:$PATH" # where Alpine's ninja-build puts `ninja`
 export VCPKG_FORCE_SYSTEM_BINARIES=1 # vcpkg ships no musl or arm64 tool binaries
-export VCPKG_ROOT=/opt/vcpkg
+# release.yml mounts a cached clone here (keyed by the baseline); by hand it is cloned.
+export VCPKG_ROOT="${VCPKG_ROOT:-/opt/vcpkg}"
 baseline=$(jq -r '."builtin-baseline"' vcpkg.json)
-[ -d "$VCPKG_ROOT" ] || git clone --filter=blob:none https://github.com/microsoft/vcpkg "$VCPKG_ROOT"
+git config --global --add safe.directory "$VCPKG_ROOT" # the mounted clone is not root's
+# A whole clone, not --filter=blob:none: a partial one fetches the baseline's files from
+# github.com in the middle of configure, which once hung for 300 s (issue #127); --depth 1 lacks
+# the older port trees vcpkg's version database names. 3 tries of 5 minutes each.
+retry() {
+    for pause in 10 30 0; do
+        timeout 300 "$@" && return 0
+        [ "$1" != git ] || [ "$2" != clone ] || rm -rf "$VCPKG_ROOT" # a cut clone is no clone
+        sleep "$pause"
+    done
+    echo "build-musl: failed 3 times: $*" >&2
+    return 1
+}
+if [ ! -d "$VCPKG_ROOT/.git" ]; then
+    # release.yml creates the cache's directory empty, and git clones into an empty one. Anything
+    # else there is the caller's: never removed (retry's rm -rf only meets this run's own clone).
+    if [ -e "$VCPKG_ROOT" ] && [ -n "$(ls -A "$VCPKG_ROOT" 2>/dev/null || echo x)" ]; then
+        echo "build-musl: VCPKG_ROOT=$VCPKG_ROOT is not empty and is not a vcpkg clone" >&2
+        exit 1
+    fi
+    retry git clone --quiet https://github.com/microsoft/vcpkg "$VCPKG_ROOT"
+fi
+git -C "$VCPKG_ROOT" cat-file -e "$baseline^{commit}" 2>/dev/null || retry git -C "$VCPKG_ROOT" fetch --quiet origin
 git -C "$VCPKG_ROOT" checkout -q "$baseline"
-"$VCPKG_ROOT/bootstrap-vcpkg.sh" -disableMetrics
+# The vcpkg tool the baseline asks for, once per baseline: a warm clone reaches no network here.
+if [ "$(cat "$VCPKG_ROOT/.lol-bootstrapped" 2>/dev/null)" != "$baseline" ] || [ ! -x "$VCPKG_ROOT/vcpkg" ]; then
+    "$VCPKG_ROOT/bootstrap-vcpkg.sh" -disableMetrics
+    echo "$baseline" >"$VCPKG_ROOT/.lol-bootstrapped"
+fi
 
 cmake --preset dist-linux -DVCPKG_OVERLAY_TRIPLETS="$PWD/ci/triplets" -DLOL_VERSION_STRING="$LOL_VERSION"
 # lol only: the kernel bench in this preset is graded elsewhere (bench/run.sh, CI's kernel bench).
@@ -29,6 +57,9 @@ file "$bin" | grep -Eq 'statically linked|static-pie linked' || {
     echo "build-musl: $bin is not fully static" >&2
     exit 1
 }
+# The symbols, kept beside (release.yml keeps them as a workflow artifact): a crash report's
+# addresses map back to functions through the build id, while the shipped binary stays stripped.
+objcopy --only-keep-debug "$bin" "$bin.debug"
 strip "$bin"
 got=$("$bin" --version)
 [ "$got" = "lol $LOL_VERSION" ] || {

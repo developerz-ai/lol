@@ -61,6 +61,13 @@ const real = (path: string): string => {
 };
 
 /**
+ * Past these a step is stuck (a stalled download), not slow. A cold configure builds every
+ * dependency (Boost, OpenSSL) through vcpkg: half an hour on a laptop, so the limit sits above it.
+ */
+export const CONFIGURE_LIMIT_MS = 45 * 60_000;
+export const BUILD_LIMIT_MS = 60 * 60_000;
+
+/**
  * Configure build/<preset> when it has no build files (or always), and from scratch (--fresh)
  * when it was configured with another compiler than `cxx`, or when its cached toolchain file has
  * vanished: CMake would otherwise keep the old compiler silently (bin/ci gcc-14 grading with
@@ -101,7 +108,7 @@ export async function configure(
     `${preset} configure`,
     ['cmake', '--preset', preset, '--log-level=WARNING', ...(fresh ? ['--fresh'] : [])],
     // The probed pair, exported: with CXX unset CMake would pick the system default instead.
-    { cwd: root, env: { CXX: cxx, CC: cc }, heavy: true },
+    { cwd: root, env: { CXX: cxx, CC: cc }, heavy: true, limitMs: CONFIGURE_LIMIT_MS },
   );
   writeFileSync(record, `${deps}\n`);
 }
@@ -118,6 +125,7 @@ export async function build(
   await steps.step(name, ['cmake', '--build', '--preset', preset, ...target, '--', '-k', '0'], {
     cwd: root,
     heavy: true,
+    limitMs: BUILD_LIMIT_MS,
   });
 }
 

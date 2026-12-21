@@ -17,26 +17,6 @@ constexpr std::size_t kMaxHold = std::size_t{64} * 1024;
 // A PEM header line ends within this many bytes of its BEGIN marker.
 constexpr std::size_t kMaxPemHeader = 128;
 
-struct Shape {
-    std::string_view prefix;
-    std::size_t min_tail;
-    bool mixed; // random keys of this kind always mix digits and letters
-};
-
-constexpr std::array kShapes{
-    // OpenAI, Anthropic (sk-ant-), OpenRouter (sk-or-): the digit+letter rule spares prose like
-    // "sk-learn-is-a-python-library-name".
-    Shape{.prefix = "sk-", .min_tail = 16, .mixed = true},
-    Shape{.prefix = "mar_live_", .min_tail = 8, .mixed = true}, // multi-ai-router
-    // GitHub: personal, OAuth, user, server, refresh tokens are 36 random alphanumerics.
-    Shape{.prefix = "ghp_", .min_tail = 36, .mixed = false},
-    Shape{.prefix = "gho_", .min_tail = 36, .mixed = false},
-    Shape{.prefix = "ghu_", .min_tail = 36, .mixed = false},
-    Shape{.prefix = "ghs_", .min_tail = 36, .mixed = false},
-    Shape{.prefix = "ghr_", .min_tail = 36, .mixed = false},
-    Shape{.prefix = "github_pat_", .min_tail = 30, .mixed = false},
-};
-
 constexpr std::string_view kPemBegin = "-----BEGIN ";
 constexpr std::string_view kPemEnd = "-----END ";
 constexpr std::string_view kPemDashes = "-----";
@@ -72,7 +52,7 @@ Scrubber::Scrubber(std::span<const std::string> secrets) {
                     .length = secret.size(), .kind = Kind::literal, .min_tail = 0, .mixed = false});
         }
     }
-    for (const auto& shape : kShapes) {
+    for (const auto& shape : kKeyShapes) {
         texts.emplace_back(shape.prefix);
         add(shape.prefix,
             Pattern{.length = shape.prefix.size(),
@@ -153,6 +133,17 @@ std::uint32_t Scrubber::step(std::uint32_t node, unsigned char byte) const {
         }
         node = nodes_.at(node).fail;
     }
+}
+
+bool Scrubber::holds_literal(std::string_view text) const {
+    std::uint32_t node = 0;
+    for (const char c : text) {
+        node = step(node, static_cast<unsigned char>(c));
+        if (nodes_.at(node).longest_literal > 0) {
+            return true;
+        }
+    }
+    return false;
 }
 
 std::size_t Scrubber::literal_prefix(std::string_view text) const {

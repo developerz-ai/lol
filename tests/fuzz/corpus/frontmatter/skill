@@ -1,0 +1,14 @@
+---
+name: review
+description: >
+  Reads the diff
+  and says
+tools: [read, grep]
+list:
+  - a
+  - b
+body: |
+  kept
+---
+
+Body text.

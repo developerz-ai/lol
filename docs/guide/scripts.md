@@ -1,6 +1,6 @@
 # Scripts
 
-`lol -p` runs a task without a terminal: the report on stdout, everything else on stderr. It never waits for an answer: when it needs one, it stops (exit 4).
+`lol -p` runs a task without a terminal: the report on stdout, everything else on stderr, a provider's error too. It never waits for an answer: when it needs one, it stops (exit 4).
 ```
 $ lol -p "average of an empty list crashes" </dev/null
 The average of no prices is 0.
@@ -14,7 +14,7 @@ What you pipe in becomes part of the task:
 ```bash
 git diff | lol -p "review this, change nothing"
 ```
-If nothing is piped in, add `</dev/null`. lol reads stdin to its end, and some CI systems never close it. After 3 seconds it tells you what it is waiting for:
+Text that is not UTF-8 (a Latin-1 file, an old terminal) is made so, each bad byte replaced by `�`, and stderr says so. If nothing is piped in, add `</dev/null`. lol reads stdin to its end, and some CI systems never close it. After 3 seconds it tells you what it is waiting for:
 ```
 lol: waiting for stdin to close (its text is part of the prompt); if nothing is piped in, start lol with </dev/null
 ```
@@ -34,6 +34,9 @@ Into a pipe or a file, stderr gets only the pulses. `--json` sends both as `stat
 | 2 | setup or provider problem: no key, a refused key, wrong model name, a provider that never answered; or a wrong argument, with the usage line |
 | 3 | `--max-cost` or `--max-turns` reached |
 | 4 | needs input: it stopped to ask, the questions are on stdout |
+| 141 | whoever read stdout went away (`lol -p … \| head -1`): the run ends quietly |
+
+An empty task without `-c` is exit 2. SIGTERM, SIGINT or SIGHUP stops a run like Esc: the report (or the `done` event) is still written, the exit is 1, and `lol -c` goes on with it; a second signal ends lol at once.
 
 A provider that goes down after it has answered makes `lol -p` wait until it is back (it says so on stderr, and `--json` sends `wait`). Wrap lol in `timeout` when a script needs a bound.
 
@@ -76,5 +79,4 @@ lol -p --json "…" </dev/null | jq -r 'select(.t=="done") | .report'
 For the total cost, take the last `status` line. The `usage` lines leave out the judge, summaries and progress notes. All event types: [contracts § 6](../idea/15-contracts.md#6---json-events-one-json-object-per-line-stdout).
 
 ## In CI
-- Set the provider key as a secret in the environment, for example `ANTHROPIC_API_KEY`.
-- **Everything the job can reach, the model can use**: lol runs commands without asking. Give the job's token only the rights the task needs, and think twice before you run it on text that strangers write, such as issues or pull requests from forks.
+A whole GitHub Actions job, with what to do on exits 3 and 4: [lol in CI](ci.md).

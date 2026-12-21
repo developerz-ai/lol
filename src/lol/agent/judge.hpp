@@ -1,5 +1,6 @@
 #pragma once
 
+#include "lol/agent/failover.hpp"
 #include "lol/agent/ports.hpp"
 #include "lol/agent/pr_ledger.hpp"
 #include "lol/guards/user_work.hpp"
@@ -28,6 +29,7 @@ struct Verdict {
     bool met = false;
     std::vector<std::string> gaps;
     bool progress = false;
+    bool progress_said = false; // the judge wrote `progress`; else `progress` is a default
     // Not met, and the goal needs the result of something that still runs; unset: the judge did not
     // say.
     std::optional<bool> wait{};
@@ -266,13 +268,14 @@ public:
     Judge(Model& provider, std::string model, std::string prompt, Redact redact = {})
         : Judge(
               provider,
-              [m = std::move(model)] { return m; },
+              [m = std::move(model)] { return std::vector<std::string>{m}; },
               std::move(prompt),
               std::move(redact)) {}
 
-    // `model` is asked before each verdict: who judges depends on who did the work.
+    // `models` is asked before each verdict: who judges depends on who did the work. The first
+    // judges; the rest stand in, in order, when it fails (stream_through).
     Judge(Model& provider,
-          std::function<std::string()> model,
+          std::function<std::vector<std::string>()> model,
           std::string prompt,
           Redact redact = {})
         : provider_(provider)
@@ -280,14 +283,22 @@ public:
         , prompt_(std::move(prompt))
         , redact_(std::move(redact)) {}
 
-    [[nodiscard]] boost::asio::awaitable<std::expected<Verdict, Failure>> judge(
-        std::string_view goal, const std::vector<std::string>& done_when, const Evidence& evidence);
+    // `on_switch`: told when another model of the list stands in (failover_notice).
+    [[nodiscard]] boost::asio::awaitable<std::expected<Verdict, Failure>>
+    judge(std::string_view goal,
+          const std::vector<std::string>& done_when,
+          const Evidence& evidence,
+          OnSwitch on_switch = {});
+
+    // The session's secret (Sessions::secret): the judge's requests carry it as agent `judge`.
+    void set_session(std::string secret) { session_ = std::move(secret); }
 
 private:
     Model& provider_;
-    std::function<std::string()> model_;
+    std::function<std::vector<std::string>()> model_;
     std::string prompt_;
     Redact redact_;
+    std::string session_;
 };
 
 // `Not done yet. Gaps:\n- …\nContinue.` (contracts § 4)

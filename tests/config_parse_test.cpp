@@ -309,3 +309,77 @@ TEST_CASE("config: [fallback] takes full refs only, each with a list", "[config]
           std::vector<std::string>{"openrouter/z-ai/glm-5.1", "zai/glm-5"});
     CHECK(parsed->fallbacks[1].ref == "openrouter/a/b");
 }
+
+TEST_CASE("config: save writes through a symlink and keeps the old file as .bak", "[config]") {
+    namespace fs = std::filesystem;
+    const lol::test::TempDir home;
+    // A dotfiles repo: ~/.lol/config.toml links to the tracked file.
+    const auto real = home.path() / "dotfiles" / "lol.toml";
+    fs::create_directories(real.parent_path());
+    const std::string existing = "# my comment\n[mar]\nurl = \"https://m.example.com\"\n";
+    std::ofstream{real} << existing;
+    const auto link = home.path() / ".lol" / "config.toml";
+    fs::create_directories(link.parent_path());
+    fs::create_symlink(real, link);
+
+    Config config;
+    config.providers = {{.name = "b", .profile = "", .url = "https://b.example.com", .key = "$B"}};
+    REQUIRE(lol::config::save(link, config).has_value());
+    CHECK(fs::is_symlink(link)); // still the link
+    CHECK(lol::config::load(real).value().providers == config.providers);
+    const auto bak = real.parent_path() / "lol.toml.bak";
+    REQUIRE(fs::exists(bak));
+    std::string kept(fs::file_size(bak), '\0');
+    std::ifstream{bak, std::ios::binary}.read(kept.data(),
+                                              static_cast<std::streamsize>(kept.size()));
+    CHECK(kept == existing);
+    struct stat st{};
+    REQUIRE(::stat(bak.c_str(), &st) == 0);
+    CHECK((st.st_mode & 0777) == 0600); // a key may be in it
+}
+
+TEST_CASE("config: save through a link whose file is not there yet writes the file", "[config]") {
+    namespace fs = std::filesystem;
+    const lol::test::TempDir home;
+    // A fresh dotfiles checkout: the link and its directory are there, the file it names is not.
+    const auto real = home.path() / "dotfiles" / "lol" / "config.toml";
+    fs::create_directories(real.parent_path());
+    const auto link = home.path() / ".lol" / "config.toml";
+    fs::create_directories(link.parent_path());
+    fs::create_symlink(fs::path("../dotfiles/lol/config.toml"), link); // relative, dangling
+    Config config;
+    config.providers = {{.name = "b", .profile = "", .url = "https://b.example.com", .key = "$B"}};
+    REQUIRE(lol::config::save(link, config).has_value());
+    CHECK(fs::is_symlink(link)); // still the link
+    CHECK(lol::config::load(real).value().providers == config.providers);
+}
+
+TEST_CASE("config: save through a link whose directory does not resolve is refused", "[config]") {
+    namespace fs = std::filesystem;
+    // Each target is what the kernel cannot reach, though it reads like a path to settings.toml
+    // or into a directory lol could make: realpath(3) of its directory fails, nothing is written.
+    for (const auto* to : {"missing/dir/config.toml",
+                           "missing/../settings.toml",
+                           "dangling/../settings.toml",
+                           "to_missing/../settings.toml"}) {
+        CAPTURE(to);
+        const lol::test::TempDir home;
+        const auto other = home.path() / "settings.toml";
+        const std::string theirs = "# not lol's\n";
+        std::ofstream{other} << theirs;
+        fs::create_symlink(home.path() / "nowhere", home.path() / "dangling");
+        fs::create_symlink(fs::path("missing/dir"), home.path() / "to_missing");
+        const auto link = home.path() / "config.toml";
+        fs::create_symlink(fs::path(to), link);
+        Config config;
+        config.providers = {
+            {.name = "b", .profile = "", .url = "https://b.example.com", .key = "$B"}};
+        const auto saved = lol::config::save(link, config);
+        CHECK_FALSE(saved.has_value());
+        CHECK((saved ? std::string() : saved.error().message).contains("cannot follow the link"));
+        CHECK(fs::is_symlink(link));
+        std::ifstream in{other};
+        CHECK(std::string(std::istreambuf_iterator<char>(in), {}) == theirs);
+        CHECK_FALSE(fs::exists(home.path() / "missing"));
+    }
+}

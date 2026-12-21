@@ -23,7 +23,7 @@ using PathProbe = std::function<bool(const std::string& path, bool dir)>;
 
 // A statically linked OpenSSL's OPENSSLDIR points into the build tree, so the
 // system CA store has to be found by hand (research cpp-stack.md § 8):
-// `configured` ([network] ca_file) → $SSL_CERT_FILE → $SSL_CERT_DIR → the distro
+// `configured` (ClientOptions::ca_file) → $SSL_CERT_FILE → $SSL_CERT_DIR → the distro
 // bundles. nullopt = nothing found; the caller falls back to OpenSSL defaults.
 [[nodiscard]] std::optional<CaSource>
 find_ca_bundle(const std::string& configured, const EnvLookup& env, const PathProbe& exists);

@@ -111,6 +111,8 @@ public:
 
     // The terminal changed size: re-lay out the live area in place.
     [[nodiscard]] std::expected<void, Error> resize(Size size);
+    // The same at the size it has (Ctrl-L), the size read under the lock the layout takes.
+    [[nodiscard]] std::expected<void, Error> relayout();
 
     [[nodiscard]] Size size() const;
     [[nodiscard]] std::size_t frames() const; // paints so far (tests count them)
@@ -134,6 +136,7 @@ private:
     [[nodiscard]] std::vector<std::string> input_rows(std::string_view input) const;
     [[nodiscard]] std::vector<std::string> live_rows(const Fit& fit) const;
     [[nodiscard]] std::vector<std::string> shown_frame(const Fit& fit) const;
+    [[nodiscard]] std::vector<std::string> shown_preview(const Fit& fit) const;
     [[nodiscard]] std::string fit_row(std::string_view row) const;
 
     enum class Cursor : std::uint8_t {
@@ -145,6 +148,7 @@ private:
     [[nodiscard]] std::expected<void, Error> redraw(std::span<const std::string> committed,
                                                     Cursor cursor);
     [[nodiscard]] std::expected<void, Error> paint_locked();
+    [[nodiscard]] std::expected<void, Error> resize_locked(Size size);
     [[nodiscard]] std::expected<void, Error> emit(const std::string& bytes);
 
     mutable std::mutex mutex_;
@@ -159,6 +163,7 @@ private:
     std::size_t drawn_height_ = 0;
     std::size_t drawn_block_top_ = 0; // offset of the prompt block inside the live area
     std::vector<std::string> drawn_frame_;
+    std::vector<std::string> drawn_preview_;
 
     // What the live area should show.
     std::vector<std::string> preview_;

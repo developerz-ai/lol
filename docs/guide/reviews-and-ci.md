@@ -12,10 +12,13 @@ lol takes its pull requests to the merge by itself. This needs a GitHub remote a
 If a bot usually reviews your pull requests, lol waits for its review too, up to 15 minutes after the checks finished (30 while the bot's own check runs). If it does not come, or says it did not review (out of quota, paused, too large), lol has its own review agent read the diff, fixes what matters, merges, and says so in the report.
 
 ## When it stops
-lol does not merge past your branch rules. It reports the pull request as blocked when:
+lol never merges past a red or pending check, an open thread or requested changes. It reports the pull request as blocked when:
 
-- a person has to approve it, or asked for changes;
-- a required check can't be fixed from the code.
+- a person asked for changes;
+- a required check can't be fixed from the code;
+- a rule only a person can meet still blocks a green head with every thread resolved (a required approval), and you are not an admin of the repo: the report says `blocked: needs admin` and names the rule.
+
+**With admin rights, lol merges past that last kind of rule** (`gh pr merge --admin`, pinned to the head it checked), and the report names the rule it merged past ([decision 007](../decisions/007-admin-merge-opt-in.md)). Where an approval must hold, run lol as a user without admin rights on the repo, or give it a token of one ([lol in CI](ci.md)).
 
 Approve or fix what it names, then type a line such as "go on".
 

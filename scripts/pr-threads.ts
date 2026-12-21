@@ -6,8 +6,8 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { flagBool, flagRepo, flagString, onlyFlags, parseArgs } from './lib/args';
 import { run } from './lib/exec';
-import { EXIT, main, red, refuse, usage } from './lib/exit';
-import { Gh } from './lib/gh';
+import { EXIT, main, red, usage } from './lib/exit';
+import { Gh, needGh } from './lib/gh';
 import { printable, shq } from './lib/terminal';
 import {
   CONVERSATION,
@@ -175,8 +175,7 @@ if (import.meta.main) {
     const rulesFile = flagString(args, 'split');
     if (rulesFile !== undefined && flagBool(args, 'json'))
       throw usage('bin/pr-threads: --json prints; --split writes files: pick one');
-    if (Bun.which('gh') === null)
-      throw refuse('bin/pr-threads: gh not found: install the GitHub CLI');
+    needGh('bin/pr-threads');
     const root = join(import.meta.dir, '..');
     const out = flagString(args, 'out');
     let rules: Rule[] | undefined;

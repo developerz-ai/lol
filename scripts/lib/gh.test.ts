@@ -11,7 +11,7 @@ describe('Gh', () => {
     const error = (await gh.prView(7).catch((e: unknown) => e)) as ScriptExit;
     expect(error).toBeInstanceOf(ScriptExit);
     expect(error.message).toContain('gh pr view 7 failed (1): HTTP 502: bad gateway');
-    expect(await gh.latestReviewBody(7, 'x', () => true).catch((e: unknown) => e)).toBeInstanceOf(
+    expect(await gh.latestReview(7, 'x', () => true).catch((e: unknown) => e)).toBeInstanceOf(
       ScriptExit,
     );
   });
@@ -38,11 +38,11 @@ describe('Gh', () => {
     ];
     const gh = new Gh(fakeRunner(() => ({ stdout: reviewLines(reviews) })).run);
     expect(
-      await gh.latestReviewBody(7, 'developerz-ai[bot]', (b) => b.includes('dz-reviewed-head')),
+      (await gh.latestReview(7, 'developerz-ai[bot]', (b) => b.includes('dz-reviewed-head')))?.body,
     ).toContain('new');
     // A prefix is not the account.
-    expect(await gh.latestReviewBody(7, 'developerz-ai', () => true)).toBeUndefined();
-    expect(await gh.latestReviewBody(7, 'nobody', () => true)).toBeUndefined();
+    expect(await gh.latestReview(7, 'developerz-ai', () => true)).toBeUndefined();
+    expect(await gh.latestReview(7, 'nobody', () => true)).toBeUndefined();
   });
 
   test('threads: every page, deduped by id', async () => {

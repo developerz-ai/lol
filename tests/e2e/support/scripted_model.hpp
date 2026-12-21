@@ -5,9 +5,11 @@
 
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -41,6 +43,13 @@ public:
     // USD per million tokens, in and out alike, that GET …/models lists for every model; without
     // it the price is unknown.
     ScriptedModel& priced(double usd_per_million);
+    // The context window GET …/models lists for every model; without it lol uses its default.
+    ScriptedModel& context(std::int64_t tokens);
+    // GET …/models says every model reasons (supported_parameters), as models.dev does.
+    ScriptedModel& reasons();
+    // Every reply says it read the request's bytes / 4 tokens, as a provider counts, instead of
+    // a fixed 120: what lol sent decides when it compacts.
+    ScriptedModel& counts_input();
     // Every reply also read this many cached tokens; priced() lists no price for those.
     ScriptedModel& cached(int tokens);
     // Main's first request with `turn` assistant turns is refused (a 400 that says `why`); the
@@ -56,6 +65,9 @@ public:
     // The misses, one per line, for a failing test's INFO.
     [[nodiscard]] std::string misses_text() const;
     [[nodiscard]] int judge_calls() const;
+    // How many of main's scripted turns a request was answered with: a run that stopped early
+    // served fewer than main() holds.
+    [[nodiscard]] std::size_t main_served() const;
 
     [[nodiscard]] static std::string met();
     [[nodiscard]] static std::string not_met(std::string_view gap);
@@ -76,12 +88,16 @@ private:
         std::vector<std::string> verdicts;
         std::string pulse = "done nothing yet\nnow e2e run\nnext the rest\nETA ~30 min (±5)";
         std::optional<double> usd_per_million;
+        std::optional<std::int64_t> context;
         int cached_tokens = 0;
+        bool counts_input = false;
+        bool reasons = false;
         std::size_t refused_turn = 0;
         std::string refusal; // empty: none, or said already
         std::chrono::milliseconds compact_gap{2};
         mutable std::mutex mutex;
         int judge_calls = 0;
+        std::set<std::size_t> main_served;
         std::vector<std::string> misses;
     };
 

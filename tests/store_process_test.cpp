@@ -2,13 +2,19 @@
 #include "lol/store/procs.hpp"
 
 #include "support/store_fakes.hpp"
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <SQLiteCpp/Database.h>
 #include <catch2/catch_test_macros.hpp>
 
 #include <array>
+#include <cerrno>
 #include <csignal>
+#include <cstdlib>
+#include <filesystem>
+#include <format>
+#include <string>
 #include <thread>
 
 using namespace lol::store;
@@ -40,6 +46,23 @@ TEST_CASE("process: a zombie counts as dead", "[store]") {
     CHECK(child.wait() == 0);
 }
 
+TEST_CASE("process: boot time is read past many CPUs' lines, and unknown is not the epoch",
+          "[store]") {
+    const TempDir dir;
+    const auto stat = dir.path() / "stat";
+    std::string text = "cpu  1 2 3 4 5 6 7 0 0 0\n";
+    for (int cpu = 0; text.size() < std::size_t{200} * 1024; ++cpu) {
+        text += std::format("cpu{} 123456789 0 123456789 987654321 1234 0 5678 0 0 0\n", cpu);
+    }
+    lol::store::test::write_file(stat, text + "intr 1 2 3\nctxt 42\nbtime 1766300000\n");
+    CHECK(boot_time(stat) == TimePoint{std::chrono::seconds{1766300000}});
+
+    lol::store::test::write_file(stat, text);
+    CHECK_FALSE(boot_time(stat).has_value());
+    CHECK_FALSE(boot_time(dir.path() / "missing").has_value());
+    CHECK(boot_time().has_value()); // this machine's
+}
+
 TEST_CASE("procs: orphans are records whose owner died while the child lives",
           "[store][concurrency]") {
     const TempDir dir;
@@ -62,7 +85,7 @@ TEST_CASE("procs: orphans are records whose owner died while the child lives",
     REQUIRE(procs::record(
         db, owner_gone, 0x3ffffffd, {.pid = 0x3ffffffd, .start = 1}, "gone", clock.at()));
 
-    const auto found = procs::orphans(db).value();
+    const auto found = procs::orphans(db, clock.at() - std::chrono::hours{1}).value();
     REQUIRE(found.size() == 1);
     CHECK(found[0].id == orphan);
     CHECK(found[0].cmd == "npm test");
@@ -71,7 +94,7 @@ TEST_CASE("procs: orphans are records whose owner died while the child lives",
     // The dead-child record was settled on the way; the live owner's record stays.
     CHECK(db.raw().execAndGet("SELECT COUNT(*) FROM procs").getInt() == 2);
     REQUIRE(procs::forget(db, orphan));
-    CHECK(procs::orphans(db).value().empty());
+    CHECK(procs::orphans(db, clock.at() - std::chrono::hours{1}).value().empty());
     REQUIRE(procs::forget(db, mine));
     CHECK(db.raw().execAndGet("SELECT COUNT(*) FROM procs").getInt() == 0);
 }
@@ -123,8 +146,88 @@ TEST_CASE("procs: a group whose leader exited still counts while a member runs",
 
     const ProcessId owner_gone{.pid = 0x3ffffffe, .start = 1};
     const auto id = procs::record(db, owner_gone, pgid, child, "npm run dev", clock.at()).value();
-    const auto found = procs::orphans(db).value();
+    const auto found = procs::orphans(db, clock.at() - std::chrono::hours{1}).value();
     REQUIRE(found.size() == 1);
     CHECK(found[0].id == id);
     CHECK(found[0].pgid == pgid);
+}
+
+namespace {
+
+// A process that leads its own group and waits to be killed.
+int lead_group() {
+    ::setpgid(0, 0);
+    for (;;) {
+        ::pause();
+    }
+    return 0;
+}
+
+} // namespace
+
+TEST_CASE("procs: a row whose group might be someone else's is settled, never reaped",
+          "[store][concurrency]") {
+    const TempDir dir;
+    const FakeClock clock;
+    auto db = Db::open(dir.path() / "lol.db").value();
+    const Child leader(lead_group);
+    while (::getpgid(leader.pid()) != leader.pid()) {
+        std::this_thread::yield();
+    }
+    const pid_t pgid = leader.pid();
+    const auto started = start_time(pgid);
+    REQUIRE(started.has_value());
+    const auto start = started.value_or(0);
+    const ProcessId owner_gone{.pid = 0x3ffffffe, .start = 1};
+    const auto booted = clock.at() - std::chrono::hours{1};
+
+    SECTION("the leader has another start time: the pid was reused") {
+        REQUIRE(procs::record(
+            db, owner_gone, pgid, {.pid = pgid, .start = start + 1}, "old", clock.at()));
+    }
+    SECTION("the row is older than this boot") {
+        REQUIRE(procs::record(db,
+                              owner_gone,
+                              pgid,
+                              {.pid = pgid, .start = start},
+                              "before reboot",
+                              booted - std::chrono::minutes{1}));
+    }
+    SECTION("the recorded start is unknown") {
+        REQUIRE(procs::record(db, owner_gone, pgid, {.pid = pgid, .start = 0}, "?", clock.at()));
+    }
+    CHECK(procs::orphans(db, booted).value().empty());
+    CHECK(db.raw().execAndGet("SELECT COUNT(*) FROM procs").getInt() == 0);
+    CHECK(alive({.pid = pgid, .start = start}));
+}
+
+TEST_CASE("procs: a group lol may not signal is not lol's", "[store][concurrency]") {
+    const TempDir dir;
+    const FakeClock clock;
+    auto db = Db::open(dir.path() / "lol.db").value();
+    if (::geteuid() == 0) {
+        SKIP("root may signal any group");
+    }
+    // A live group led by a process of another user (root's daemons): kill() answers EPERM.
+    pid_t pgid = 0;
+    for (const auto& entry : std::filesystem::directory_iterator("/proc")) {
+        const auto name = entry.path().filename().string();
+        struct stat st{};
+        const pid_t pid = static_cast<pid_t>(std::strtol(name.c_str(), nullptr, 10));
+        if (pid > 1 && ::stat(entry.path().c_str(), &st) == 0 && st.st_uid != ::geteuid() &&
+            ::getpgid(pid) == pid && ::kill(-pid, 0) != 0 && errno == EPERM) {
+            pgid = pid;
+            break;
+        }
+    }
+    if (pgid == 0) {
+        SKIP("no group of another user here");
+    }
+    const auto start = start_time(pgid).value_or(0);
+    REQUIRE(start != 0);
+    const ProcessId owner_gone{.pid = 0x3ffffffe, .start = 1};
+    REQUIRE(procs::record(
+        db, owner_gone, pgid, {.pid = pgid, .start = start}, "someone's daemon", clock.at()));
+    CHECK(procs::orphans(db, clock.at() - std::chrono::hours{1}).value().empty());
+    CHECK(db.raw().execAndGet("SELECT COUNT(*) FROM procs").getInt() == 0);
 }

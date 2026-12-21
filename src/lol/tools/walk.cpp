@@ -1,5 +1,7 @@
 #include "lol/tools/walk.hpp"
 
+#include "lol/config/config.hpp"
+#include "lol/config/env.hpp"
 #include "lol/tools/fs.hpp"
 #include "lol/tools/workers.hpp"
 
@@ -297,6 +299,33 @@ IgnoreRules load_rules(const std::filesystem::path& file) {
     return rules_from(UniqueFd(::open(file.c_str(), kIgnoreOpen)));
 }
 
+// Where a work tree's info/exclude lives: its `.git` directory, or for a linked worktree (a
+// `.git` file, `gitdir: …`) the main repository's, which its `commondir` names. Empty when
+// `.git` is neither. Two small reads, no git process.
+std::filesystem::path git_common_dir(const std::filesystem::path& tree) {
+    std::error_code ec;
+    const auto dot_git = tree / ".git";
+    if (std::filesystem::is_directory(dot_git, ec)) {
+        return dot_git;
+    }
+    const auto first_line = [](const std::filesystem::path& file) {
+        auto text = read_file_upto(file, 4096);
+        std::string line = text && *text ? std::move(**text) : std::string();
+        line.erase(std::min(line.find('\n'), line.size()));
+        if (line.ends_with('\r')) {
+            line.pop_back();
+        }
+        return line;
+    };
+    auto gitdir = first_line(dot_git);
+    if (!gitdir.starts_with("gitdir: ")) {
+        return {};
+    }
+    const std::filesystem::path own = tree / gitdir.substr(8); // an absolute path replaces tree
+    const auto common = first_line(own / "commondir");
+    return common.empty() ? own : (own / common).lexically_normal();
+}
+
 struct Scope {
     IgnoreRules rules;
     std::string lead;      // prepended to the walk-relative path (scopes above the walk root)
@@ -384,6 +413,12 @@ public:
         : opt_(options), on_file_(on_file) {
         for (const auto& s : opt_.skip) {
             skip_.push_back(normal_path(s));
+        }
+        for (const auto& s : lol_state_dirs()) {
+            skip_.push_back(normal_path(s));
+        }
+        for (const auto& f : lol_state_files()) {
+            skip_files_.push_back(normal_path(f));
         }
     }
 
@@ -487,8 +522,8 @@ private:
             auto rel = opt_.root.lexically_relative(base).generic_string();
             return rel == "." ? std::string() : rel + "/";
         };
-        if (std::filesystem::is_directory(repo / ".git", ec)) {
-            auto ex = load_rules(repo / ".git" / "info" / "exclude");
+        if (const auto common = git_common_dir(repo); !common.empty()) {
+            auto ex = load_rules(common / "info" / "exclude");
             if (!ex.empty()) {
                 ancestors_.push_back(Scope{.rules = std::move(ex), .lead = lead_of(repo)});
             }
@@ -755,6 +790,13 @@ private:
                 (opt_.keep && !opt_.keep(rel))) {
                 continue;
             }
+            if (!skip_files_.empty()) {
+                abs.resize(abs_base);
+                abs += name;
+                if (std::ranges::find(skip_files_, abs) != skip_files_.end()) {
+                    continue;
+                }
+            }
             std::int64_t mtime = 0;
             if (opt_.mtime) {
                 struct stat st{};
@@ -838,6 +880,7 @@ private:
     const WalkOptions& opt_;
     const std::function<bool(const WalkEntry&)>& on_file_;
     std::vector<std::string> skip_;
+    std::vector<std::string> skip_files_; // lol_state_files(): never listed
     std::vector<Scope> ancestors_;
     Node root_;
     std::vector<std::unique_ptr<Lane>> lanes_;
@@ -1017,6 +1060,9 @@ GlobSplit split_glob(std::string_view pattern) {
 
 IgnoreRules IgnoreRules::parse(std::string_view text) {
     IgnoreRules out;
+    if (text.starts_with("\xEF\xBB\xBF")) {
+        text.remove_prefix(3); // a BOM an editor saved: git skips it too
+    }
     while (!text.empty()) {
         const auto nl = text.find('\n');
         auto line = text.substr(0, nl);
@@ -1186,6 +1232,167 @@ std::string pruned_note(const std::vector<std::string>& pruned) {
                        "the path to search it)",
                        pruned.size(),
                        names);
+}
+
+std::vector<std::filesystem::path> lol_state_dirs() {
+    auto home = config::lol_home(config::process_env());
+    if (!home) {
+        return {};
+    }
+    std::vector<std::filesystem::path> out{home->lexically_normal()};
+    std::error_code ec;
+    if (auto real = std::filesystem::weakly_canonical(*home, ec); !ec && real != out.front()) {
+        out.push_back(std::move(real));
+    }
+    return out;
+}
+
+std::vector<std::filesystem::path> lol_state_files() {
+    const auto home = config::lol_home(config::process_env());
+    if (!home) {
+        return {};
+    }
+    const auto config = *home / "config.toml";
+    std::error_code ec;
+    if (!std::filesystem::is_symlink(config, ec)) {
+        return {}; // a plain file (and its .bak) is inside the state dir already
+    }
+    auto target = std::filesystem::weakly_canonical(config, ec);
+    if (ec) {
+        return {};
+    }
+    auto backup = std::filesystem::path(target.string() + ".bak"); // config::save's name for it
+    return {std::move(target), std::move(backup)};
+}
+
+bool within(const std::filesystem::path& path, const std::filesystem::path& dir) {
+    if (dir.empty()) {
+        return false;
+    }
+    const auto rel = path.lexically_normal().lexically_relative(dir);
+    return !rel.empty() && *rel.begin() != "..";
+}
+
+bool in_lol_state(const std::filesystem::path& path) {
+    const auto dirs = lol_state_dirs();
+    if (dirs.empty()) {
+        return false;
+    }
+    std::error_code ec;
+    const auto real = std::filesystem::weakly_canonical(path, ec);
+    if (std::ranges::any_of(dirs, [&](const std::filesystem::path& dir) {
+            return within(path, dir) || (!ec && within(real, dir));
+        })) {
+        return true;
+    }
+    return std::ranges::any_of(lol_state_files(), [&](const std::filesystem::path& file) {
+        return path.lexically_normal() == file || (!ec && real == file);
+    });
+}
+
+std::string lol_state_refused(std::string_view shown) {
+    return std::format(
+        "{} is lol's own state (provider keys, sessions, logs): tools do not read it "
+        "into the conversation. `lol init` changes providers and keys",
+        shown);
+}
+
+namespace {
+
+// The length of the valid UTF-8 character at s[i] (RFC 3629: no overlong form, no surrogate,
+// nothing past U+10FFFF), 0 when the byte starts none.
+std::size_t char_length(std::string_view s, std::size_t i) {
+    const auto at = [&](std::size_t k) { return static_cast<unsigned char>(s[i + k]); };
+    const auto b0 = at(0);
+    if (b0 < 0x80U) {
+        return 1;
+    }
+    std::size_t n = 0;
+    unsigned char lo = 0x80U;
+    unsigned char hi = 0xBFU;
+    if (b0 >= 0xC2U && b0 <= 0xDFU) {
+        n = 2;
+    } else if (b0 >= 0xE0U && b0 <= 0xEFU) {
+        n = 3;
+        lo = b0 == 0xE0U ? 0xA0U : 0x80U;
+        hi = b0 == 0xEDU ? 0x9FU : 0xBFU;
+    } else if (b0 >= 0xF0U && b0 <= 0xF4U) {
+        n = 4;
+        lo = b0 == 0xF0U ? 0x90U : 0x80U;
+        hi = b0 == 0xF4U ? 0x8FU : 0xBFU;
+    } else {
+        return 0;
+    }
+    if (i + n > s.size() || at(1) < lo || at(1) > hi) {
+        return 0;
+    }
+    for (std::size_t k = 2; k < n; ++k) {
+        if (at(k) < 0x80U || at(k) > 0xBFU) {
+            return 0;
+        }
+    }
+    return n;
+}
+
+bool control(unsigned char c) {
+    return c < 0x20U || c == 0x7FU;
+}
+
+} // namespace
+
+std::string quoted_name(std::string_view name) {
+    bool plain = !name.starts_with('"');
+    for (std::size_t i = 0; plain && i < name.size();) {
+        const auto n = char_length(name, i);
+        plain = n != 0 && !control(static_cast<unsigned char>(name[i]));
+        i += std::max<std::size_t>(n, 1);
+    }
+    if (plain) {
+        return std::string(name);
+    }
+    std::string out = "\"";
+    for (std::size_t i = 0; i < name.size();) {
+        const auto c = static_cast<unsigned char>(name[i]);
+        const auto n = char_length(name, i);
+        if (n > 1) {
+            out += name.substr(i, n);
+            i += n;
+            continue;
+        }
+        switch (c) {
+        case '\n':
+            out += "\\n";
+            break;
+        case '\t':
+            out += "\\t";
+            break;
+        case '\r':
+            out += "\\r";
+            break;
+        case '"':
+            out += "\\\"";
+            break;
+        case '\\':
+            out += "\\\\";
+            break;
+        default:
+            if (n == 0 || control(c)) {
+                out += std::format("\\x{:02x}", c);
+            } else {
+                out += static_cast<char>(c);
+            }
+        }
+        ++i;
+    }
+    out += '"';
+    return out;
+}
+
+std::string quoted_note(std::string_view example) {
+    auto inner = example.substr(1, example.size() - 2);
+    return std::format("[a quoted name holds bytes that are not text, written as C escapes: bash "
+                       "reads it as $'{}']",
+                       inner);
 }
 
 std::string display_path(const std::filesystem::path& abs, const std::filesystem::path& cwd) {

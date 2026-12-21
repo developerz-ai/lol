@@ -1,9 +1,11 @@
+#include "lol/config/scratchpad.hpp"
 #include "lol/store/heavy.hpp"
 #include "lol/store/kv.hpp"
 #include "lol/store/maintenance.hpp"
 #include "lol/store/session_lock.hpp"
 #include "lol/store/sessions.hpp"
 
+#include "support/mount_ids.hpp"
 #include "support/store_fakes.hpp"
 #include <sqlite3.h>
 #include <unistd.h>
@@ -12,12 +14,16 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <format>
+#include <optional>
 #include <stop_token>
+#include <string>
 #include <string_view>
 #include <thread>
+#include <vector>
 
 using namespace lol::store;
 using lol::store::test::FakeClock;
@@ -90,6 +96,7 @@ TEST_CASE("maintenance: sessions keeps the latest 4 and drops repos that are gon
     }
     f.session_in(gone);
     fs::remove_all(gone);
+    f.clock.advance(std::chrono::days(8)); // gone for good only after a week unused
 
     auto done = f.maintenance.sessions();
     REQUIRE(done);
@@ -104,6 +111,7 @@ TEST_CASE("maintenance: a window still open in a deleted dir keeps its session",
     fs::create_directories(gone);
     const auto id = f.session_in(gone);
     fs::remove_all(gone);
+    f.clock.advance(std::chrono::days(8)); // gone for good only after a week unused
     {
         const auto window = SessionLock::acquire(f.paths.locks(), id).value();
         REQUIRE(f.maintenance.sessions());
@@ -172,6 +180,137 @@ TEST_CASE("maintenance: scratch deletes only old files, only inside tmp/lol and 
     CHECK(f.maintenance.scratch().value() == "removed 0 scratch files");
 }
 
+namespace {
+
+// A pad as Scratchpad::open names one: `<home hash>-<session>-XXXXXX`.
+fs::path pad_of(const Fixture& f, std::int64_t id, const fs::path& lol_dir = {}) {
+    return f.paths.scratchpads /
+           (lol::config::scratchpad_name(id, lol_dir.empty() ? f.paths.lol_dir() : lol_dir) +
+            "-abc123");
+}
+
+void make_root(const Fixture& f) {
+    fs::create_directories(f.paths.scratchpads);
+    // Its $TMPDIR closed to others too, whatever the umask: Scratchpad::open refuses one others
+    // can write that is not sticky.
+    fs::permissions(f.paths.scratchpads.parent_path().parent_path(), fs::perms::owner_all);
+    fs::permissions(f.paths.scratchpads.parent_path(), fs::perms::owner_all);
+    fs::permissions(f.paths.scratchpads, fs::perms::owner_all);
+}
+
+} // namespace
+
+TEST_CASE("maintenance: a scratchpad under a symlinked lol-<uid> is never swept", "[store]") {
+    Fixture f;
+    const fs::path root = f.paths.scratchpads;
+    const auto theirs = f.dir.path() / "theirs";
+    // Named as this home's: only the symlink check keeps it.
+    const auto pad = theirs / "scratchpad" / pad_of(f, 12).filename();
+    write_file(pad / "x.py", "print(1)");
+    fs::permissions(theirs, fs::perms::owner_all);
+    fs::permissions(theirs / "scratchpad", fs::perms::owner_all);
+    fs::create_directories(root.parent_path().parent_path());
+    fs::create_directory_symlink(theirs, root.parent_path());
+    set_mtime(pad, f.clock.at() - std::chrono::days(3));
+    CHECK(f.maintenance.scratchpads().value() == "removed 0 scratchpads");
+    CHECK(fs::exists(pad / "x.py"));
+}
+
+TEST_CASE("maintenance: an orphaned scratchpad goes after a day, a live session's stays",
+          "[store]") {
+    if (!lol::test::kernel_gives_mount_ids()) {
+        SKIP("no mount id from statx before Linux 5.8: pads stay whole (config_scratchpad_test)");
+    }
+    Fixture f;
+    make_root(f);
+    const fs::path root = f.paths.scratchpads;
+    const auto old = f.clock.at() - std::chrono::days(2);
+    const auto pad = [&](std::int64_t id) { return pad_of(f, id); };
+    // 1: killed -9 two days ago; 2: open in a lol right now; 3: an hour old; another home's
+    // session 1; a dir lol never makes.
+    const auto theirs = pad_of(f, 1, f.dir.path() / "other" / ".lol");
+    write_file(f.dir.path() / "outside" / "keep.txt", "mine");
+    write_file(pad(1) / "x.py", "print(1)");
+    fs::create_directory_symlink(f.dir.path() / "outside", pad(1) / "link");
+    write_file(pad(2) / "y.py", "print(2)");
+    write_file(pad(3) / "z.py", "print(3)");
+    write_file(theirs / "t.py", "print(4)");
+    write_file(root / "notes" / "n.txt", "n");
+    for (const fs::path& dir : {pad(1), pad(2), theirs, root / "notes"}) {
+        set_mtime(dir, old);
+    }
+    set_mtime(pad(3), f.clock.at() - std::chrono::hours(1));
+    const auto live = SessionLock::acquire(f.paths.locks(), 2);
+    REQUIRE(live);
+
+    CHECK(f.maintenance.scratchpads().value() == "removed 1 scratchpads");
+    CHECK_FALSE(fs::exists(pad(1)));
+    CHECK(fs::exists(f.dir.path() / "outside" / "keep.txt")); // the link was not followed
+    CHECK(fs::exists(pad(2) / "y.py"));
+    CHECK(fs::exists(pad(3) / "z.py"));
+    CHECK(fs::exists(theirs / "t.py"));
+    CHECK(fs::exists(root / "notes" / "n.txt"));
+}
+
+TEST_CASE("maintenance: a resume while the sweep runs gets its own pad, which survives it",
+          "[store]") {
+    if (!lol::test::kernel_gives_mount_ids()) {
+        SKIP("no mount id from statx before Linux 5.8: pads stay whole (config_scratchpad_test)");
+    }
+    Fixture f;
+    make_root(f);
+    write_file(pad_of(f, 12) / "old.py", "print(1)");
+    set_mtime(pad_of(f, 12), f.clock.at() - std::chrono::days(2));
+    // The sweep reads the clock once it holds the root, before it picks: the resume lands there.
+    std::optional<lol::config::Scratchpad> resumed;
+    fs::path resumed_at;
+    Maintenance sweep(f.db, f.paths, [&] {
+        if (!resumed) {
+            auto pad = lol::config::Scratchpad::open(
+                f.paths.scratchpads, lol::config::scratchpad_name(12, f.paths.lol_dir()));
+            REQUIRE(pad);
+            resumed_at = pad->path();
+            write_file(resumed_at / "new.py", "print(2)");
+            resumed.emplace(std::move(*pad));
+        }
+        return f.clock.at();
+    });
+    CHECK(sweep.scratchpads().value() == "removed 1 scratchpads");
+    CHECK_FALSE(fs::exists(pad_of(f, 12)));
+    REQUIRE_FALSE(resumed_at.empty());
+    CHECK(resumed_at != pad_of(f, 12));
+    CHECK(fs::exists(resumed_at / "new.py"));
+}
+
+TEST_CASE("maintenance: a deep orphaned scratchpad goes whole; what it cannot take is named",
+          "[store]") {
+    if (!lol::test::kernel_gives_mount_ids()) {
+        SKIP("no mount id from statx before Linux 5.8: pads stay whole (config_scratchpad_test)");
+    }
+    Fixture f;
+    make_root(f);
+    const auto nest = [](fs::path at, int levels) {
+        for (int i = 0; i < levels; ++i) {
+            at /= "d";
+        }
+        return at;
+    };
+    const auto deep = pad_of(f, 4);
+    const auto deeper =
+        f.paths.scratchpads / (lol::config::scratchpad_name(5, f.paths.lol_dir()) + "-xyz789");
+    write_file(nest(deep, 100) / "x.txt", "x");   // past the exit's 16 levels
+    write_file(nest(deeper, 520) / "y.txt", "y"); // past the sweep's 512
+    for (const fs::path& dir : {deep, deeper}) {
+        set_mtime(dir, f.clock.at() - std::chrono::days(2));
+    }
+    const auto said = f.maintenance.scratchpads().value();
+    CHECK_FALSE(fs::exists(deep));
+    CHECK(fs::exists(nest(deeper, 520) / "y.txt"));
+    CHECK(
+        said.starts_with("removed 1 scratchpads; scratchpad " + deeper.filename().string() + ": "));
+    CHECK(said.ends_with(" entries left"));
+}
+
 TEST_CASE("maintenance: no job touches the logs directory, the logger keeps its own five files",
           "[store]") {
     Fixture f;
@@ -212,13 +351,14 @@ TEST_CASE("maintenance: heavy frees rows of dead pids, keeps live ones", "[store
 
 TEST_CASE("maintenance: database checkpoints and vacuums a mostly empty file", "[store]") {
     Fixture f;
+    Maintenance small{f.db, f.paths, f.clock.now(), 0}; // any size: the file here is 2 MiB
     REQUIRE(f.db.exec("CREATE TABLE junk (b BLOB)"));
     REQUIRE(
         f.db.exec("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 500)"
                   " INSERT INTO junk SELECT randomblob(4096) FROM n"));
     REQUIRE(f.db.exec("DROP TABLE junk"));
-    CHECK(f.maintenance.database().value() == "checkpointed, optimized, vacuumed");
-    CHECK(f.maintenance.database().value() == "checkpointed, optimized");
+    CHECK(small.database().value() == "checkpointed, optimized, vacuumed");
+    CHECK(small.database().value() == "checkpointed, optimized");
 }
 
 TEST_CASE("maintenance: an unreadable repo is not a deleted one", "[store]") {
@@ -325,7 +465,8 @@ TEST_CASE("maintenance: a stop as the VACUUM starts keeps it from running", "[st
             return 0;
         },
         &stop);
-    const auto report = f.maintenance.run(stop.get_token());
+    Maintenance small{f.db, f.paths, f.clock.now(), 0}; // the file here is 8 MiB
+    const auto report = small.run(stop.get_token());
     sqlite3_trace_v2(f.db.raw().getHandle(), 0, nullptr, nullptr);
     REQUIRE_FALSE(report.empty());
     const auto& last = report.back();
@@ -442,4 +583,168 @@ TEST_CASE("maintenance: a stop interrupts a running VACUUM at once, and lol.db i
     CHECK(error->code == Code::interrupted);
     CHECK(f.db.raw().execAndGet("PRAGMA integrity_check").getString() == "ok");
     CHECK(f.db.raw().execAndGet("SELECT COUNT(*) FROM kept").getInt() == 12000);
+}
+
+TEST_CASE("maintenance: VACUUM waits for a lol.db over 64 MiB and no other live session",
+          "[store][concurrency]") {
+    Fixture f;
+    // More than a quarter free, but small: rewriting it would buy nothing worth a write lock.
+    REQUIRE(f.db.exec("CREATE TABLE junk (b BLOB)"));
+    REQUIRE(
+        f.db.exec("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 500)"
+                  " INSERT INTO junk SELECT randomblob(4096) FROM n"));
+    REQUIRE(f.db.exec("DROP TABLE junk"));
+    CHECK(f.maintenance.database().value() == "checkpointed, optimized");
+
+    // Any size, but a session is live in another lol: its saves would wait out the VACUUM.
+    const auto id = f.session_in(f.dir.path());
+    std::array<int, 2> ready{};
+    REQUIRE(::pipe(ready.data()) == 0);
+    const lol::store::test::Child window([&] {
+        auto lock = SessionLock::acquire(f.paths.locks(), id);
+        const char byte = lock ? 'y' : 'n';
+        [[maybe_unused]] const auto sent = ::write(ready[1], &byte, 1);
+        for (;;) {
+            ::pause();
+        }
+        return 0;
+    });
+    char byte = 0;
+    REQUIRE(::read(ready[0], &byte, 1) == 1);
+    ::close(ready[0]);
+    ::close(ready[1]);
+    REQUIRE(byte == 'y');
+    Maintenance any_size{f.db, f.paths, f.clock.now(), 0};
+    CHECK(any_size.database().value() ==
+          "checkpointed, optimized (no VACUUM: another lol is live)");
+    // This lol's own session does not count.
+    const auto mine = SessionLock::acquire(f.paths.locks(), f.session_in(f.dir.path() / "x"));
+    REQUIRE(mine);
+}
+
+TEST_CASE("maintenance: the WAL is capped, VACUUM's temp goes to a file", "[store]") {
+    Fixture f;
+    CHECK(f.db.raw().execAndGet("PRAGMA journal_size_limit").getInt64() == 64LL << 20U);
+    Maintenance any_size{f.db, f.paths, f.clock.now(), 0};
+    REQUIRE(f.db.exec("CREATE TABLE junk (b BLOB)"));
+    REQUIRE(
+        f.db.exec("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 500)"
+                  " INSERT INTO junk SELECT randomblob(4096) FROM n"));
+    REQUIRE(f.db.exec("DROP TABLE junk"));
+    CHECK(any_size.database().value() == "checkpointed, optimized, vacuumed");
+    // Checkpointed after the VACUUM: the WAL it wrote is gone, and temp_store is back to RAM.
+    std::error_code ec;
+    CHECK(fs::file_size(fs::path(f.paths.db().string() + "-wal"), ec) == 0);
+    CHECK(f.db.raw().execAndGet("PRAGMA temp_store").getInt() == 2);
+}
+
+TEST_CASE("maintenance: one unreadable directory in scratch is skipped, the rest is cleaned",
+          "[store]") {
+    if (::geteuid() == 0) {
+        SKIP("root reads through mode 000");
+    }
+    Fixture f;
+    const auto repo = make_repo(f.dir.path() / "repo");
+    f.session_in(repo);
+    const fs::path scratch = repo / "tmp" / "lol";
+    write_file(scratch / "locked" / "inside.txt", "x");
+    write_file(scratch / "z" / "old.log", "x");
+    set_mtime(scratch / "z" / "old.log", f.clock.at() - std::chrono::days(8));
+    fs::permissions(scratch / "locked", fs::perms::none);
+    auto swept = f.maintenance.scratch();
+    fs::permissions(scratch / "locked", fs::perms::owner_all);
+    REQUIRE(swept);
+    CHECK(*swept == "removed 1 scratch files");
+    CHECK_FALSE(fs::exists(scratch / "z" / "old.log"));
+    CHECK(fs::exists(scratch / "locked" / "inside.txt"));
+}
+
+TEST_CASE("maintenance: a stamp from a clock that was once ahead does not stop it for good",
+          "[store]") {
+    Fixture f;
+    REQUIRE(kv::set(
+        f.db, "maintenance_at", std::to_string(to_ms(f.clock.at() + std::chrono::days(300)))));
+    CHECK(f.maintenance.claim().value());
+    CHECK_FALSE(f.maintenance.claim().value()); // and then once a day again
+}
+
+TEST_CASE("maintenance: a repo dir that is gone keeps its sessions for 7 days, while its parent "
+          "is there",
+          "[store]") {
+    Fixture f;
+    const fs::path parent = f.dir.path() / "work";
+    const fs::path gone = parent / "repo";
+    fs::create_directories(gone);
+    const auto id = f.session_in(gone);
+    fs::remove_all(gone);
+    // Day 1: maybe moved, maybe a disk not mounted yet: kept.
+    REQUIRE(f.maintenance.sessions());
+    CHECK(sessions::get(f.db, id));
+    f.clock.advance(std::chrono::days(6));
+    REQUIRE(f.maintenance.sessions());
+    CHECK(sessions::get(f.db, id));
+    // Day 8, its parent still there: it is gone for good.
+    f.clock.advance(std::chrono::days(2));
+    REQUIRE(f.maintenance.sessions());
+    CHECK(sessions::get(f.db, id).error().code == Code::not_found);
+}
+
+TEST_CASE("maintenance: a repo whose whole mount is missing keeps its sessions", "[store]") {
+    Fixture f;
+    const fs::path mount = f.dir.path() / "mnt" / "disk";
+    fs::create_directories(mount / "repo");
+    const auto id = f.session_in(mount / "repo");
+    fs::remove_all(mount); // the parent is gone too: an unmounted disk, not a deleted repo
+    f.clock.advance(std::chrono::days(30));
+    REQUIRE(f.maintenance.sessions());
+    CHECK(sessions::get(f.db, id));
+}
+
+TEST_CASE("maintenance: runs cut short by quick lol -p exits still get through every job",
+          "[store]") {
+    Fixture f;
+    const auto repo = make_repo(f.dir.path() / "repo");
+    // A window holds a session: the scratch job reads its messages for the spills it names.
+    const auto window = SessionLock::acquire(f.paths.locks(), f.session_in(repo)).value();
+    // Each lol exits while the scratch job works: the stop lands as its query starts.
+    std::stop_source stop;
+    const auto cut_at_scratch = [&stop](Db& db) {
+        sqlite3_trace_v2(
+            db.raw().getHandle(),
+            SQLITE_TRACE_STMT,
+            [](unsigned, void* context, void* statement, void*) -> int {
+                const char* sql = sqlite3_sql(static_cast<sqlite3_stmt*>(statement));
+                if (sql != nullptr && std::string_view{sql}.starts_with("WITH RECURSIVE tree")) {
+                    static_cast<std::stop_source*>(context)->request_stop();
+                }
+                return 0;
+            },
+            &stop);
+    };
+    const auto jobs_of = [](const std::vector<JobResult>& report) {
+        std::vector<std::string> done;
+        for (const auto& job : report) {
+            if (!job.error) {
+                done.push_back(job.job);
+            }
+        }
+        return done;
+    };
+    cut_at_scratch(f.db);
+    REQUIRE(f.maintenance.claim().value());
+    CHECK(jobs_of(f.maintenance.run(stop.get_token())) == std::vector<std::string>{"sessions"});
+    REQUIRE(f.maintenance.unclaim().value());
+    sqlite3_trace_v2(f.db.raw().getHandle(), 0, nullptr, nullptr);
+
+    // The next short run starts where the last one stopped: sessions is done for today.
+    Maintenance next{f.db, f.paths, f.clock.now()};
+    REQUIRE(next.claim().value());
+    CHECK(jobs_of(next.run()) ==
+          std::vector<std::string>{"scratch", "scratchpads", "heavy", "database"});
+
+    // A day later every job is due again.
+    f.clock.advance(std::chrono::hours(25));
+    Maintenance tomorrow{f.db, f.paths, f.clock.now()};
+    REQUIRE(tomorrow.claim().value());
+    CHECK(jobs_of(tomorrow.run()).size() == 5);
 }

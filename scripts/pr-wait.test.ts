@@ -291,7 +291,12 @@ describe('waitPr: bounded and consistent', () => {
     const answer = (code: number, stdout: string, stderr = '') =>
       fakeRunner(() => ({ code, stdout, stderr })).run;
     expect(await basePolicy(answer(0, 'pr:\n'), '.')).toBe('pr:\n');
-    expect(await basePolicy(answer(1, '', 'gh: Not Found (HTTP 404)'), '.')).toBeUndefined();
+    // Another repo may have no policy; lol's own always has one, so a 404 there is red, not "none".
+    const missing = answer(1, '', 'gh: Not Found (HTTP 404)');
+    expect(await basePolicy(missing, '.', 'acme/app')).toBeUndefined();
+    const own = (await basePolicy(missing, '.').catch((e: unknown) => e)) as ScriptExit;
+    expect(own).toBeInstanceOf(ScriptExit);
+    expect(own.code).toBe(1);
     const error = (await basePolicy(answer(1, '', 'HTTP 502'), '.').catch(
       (e: unknown) => e,
     )) as ScriptExit;

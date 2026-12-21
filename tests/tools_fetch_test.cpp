@@ -1,8 +1,11 @@
 #include "lol/tools/builtin.hpp"
+#include "lol/tools/fs.hpp"
+#include "lol/tools/process.hpp"
 #include "lol/tools/web/chrome.hpp"
 #include "lol/tools/web/fetch.hpp"
 #include "lol/tools/web/limiter.hpp"
 
+#include "support/cdp_fakes.hpp"
 #include "support/tools_fakes.hpp"
 #include "support/tools_web_fakes.hpp"
 
@@ -17,8 +20,15 @@
 #include <boost/json/parse.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <exception>
+#include <expected>
+#include <format>
+#include <memory>
 #include <optional>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -36,10 +46,15 @@ boost::json::object urls(std::initializer_list<std::string_view> list) {
     return boost::json::object{{"urls", a}};
 }
 
+// No browser unless a test gives one: the machine's Chrome must never load a test's URL.
+std::shared_ptr<FetchState> no_browser() {
+    return std::make_shared<FetchState>(tools::web::FetchLimits{.browser = {}});
+}
+
 struct Fixture {
     test::ToolHarness h;
     test::ScriptedHttp http;
-    tools::Tool tool = tools::web_tool();
+    tools::Tool tool = tools::web::web_tool_on(no_browser());
 
     Fixture() { h.services.http = &http; }
 
@@ -118,7 +133,7 @@ TEST_CASE("requests carry a desktop Chrome's headers in Chrome's order", "[tools
     for (std::size_t i = 0; i < expected.size(); ++i) {
         CHECK(headers[i].first == expected[i].first);
     }
-    CHECK(headers.front().first == "sec-ch-ua");
+    CHECK(headers.front().first == "Connection"); // then sec-ch-ua: net puts Host first
 }
 
 TEST_CASE("a meta refresh is followed once, never twice", "[tools][web][fetch]") {
@@ -334,7 +349,8 @@ TEST_CASE("challenge pages are reported as blocked", "[tools][web][fetch]") {
     f.http.on("https://cf.example/", test::response(403, test::web_fixture("blocked_cf.html")));
     const auto r = f.fetch(urls({"https://cf.example/"}));
     CHECK(r.is_error);
-    CHECK(r.content.find("blocked: needs a real browser") != std::string::npos);
+    CHECK(r.content.find("blocked (no Chrome or Chromium: npx playwright install chromium") !=
+          std::string::npos);
     CHECK(r.content.find("browser MCP") != std::string::npos);
 }
 
@@ -441,4 +457,283 @@ TEST_CASE("a question with neither an answer nor a saved page is a failure",
     const auto r = f.fetch(args);
     CHECK(r.is_error); // the page reached no one
     CHECK(r.content.find("not saved") != std::string::npos);
+}
+
+TEST_CASE("requests ask only for encodings lol decodes", "[tools][web][fetch]") {
+    for (const auto& headers : {tools::web::chrome_headers(), tools::web::api_headers()}) {
+        const auto it = std::ranges::find_if(
+            headers, [](const auto& h) { return h.first == "Accept-Encoding"; });
+        REQUIRE(it != headers.end());
+        CHECK(it->second == "gzip, deflate");
+    }
+}
+
+TEST_CASE("fetch follows redirects itself: the transport is told not to", "[tools][web][fetch]") {
+    Fixture f;
+    f.http.on("https://a.example/", test::response(200, "<p>x</p>"));
+    (void)f.fetch(urls({"https://a.example/"}));
+    REQUIRE(f.http.requests.size() == 1);
+    CHECK_FALSE(f.http.requests[0].follow_redirects);
+}
+
+TEST_CASE("loopback and private hosts are never cached: a fix shows on the next fetch",
+          "[tools][web][fetch]") {
+    for (const auto* url : {"http://127.0.0.1:8080/",
+                            "http://localhost:3000/app",
+                            "http://[::1]:8080/",
+                            "http://192.168.1.20/",
+                            "http://10.0.0.7/",
+                            "http://devbox:8000/",
+                            "http://app.localhost/"}) {
+        Fixture f;
+        f.http.on(url, test::response(200, "<p>build one</p>"));
+        (void)f.fetch(urls({url}));
+        f.http.on(url, test::response(200, "<p>build two</p>"));
+        const auto r = f.fetch(urls({url}));
+        INFO(url);
+        CHECK(f.http.count(url) == 2);
+        CHECK(r.content.ends_with("build two"));
+        CHECK(r.content.find("cached") == std::string::npos);
+    }
+}
+
+TEST_CASE("a page served from the cache says how old it is", "[tools][web][fetch]") {
+    Fixture f;
+    f.http.on("https://a.example/", test::response(200, "<p>first</p>"));
+    const auto first = f.fetch(urls({"https://a.example/"}));
+    CHECK(first.content.find("cached") == std::string::npos);
+    const auto again = f.fetch(urls({"https://a.example/"}));
+    CHECK(f.http.count("https://a.example/") == 1);
+    CHECK(again.content.starts_with("## https://a.example/\nstatus: 200\ncached: 0 min ago\n"));
+}
+
+TEST_CASE("a page that builds itself with JavaScript says so and names the next call",
+          "[tools][web][fetch]") {
+    Fixture f;
+    f.http.on("https://a.example/",
+              test::response(200,
+                             "<html><head><title>App</title><script src=\"/app.js\"></script>"
+                             "</head><body><div id=\"root\"></div></body></html>"));
+    const auto r = f.fetch(urls({"https://a.example/"}));
+    CHECK(r.content.ends_with(
+        "(no text: the page builds itself with JavaScript, and headless Chrome could not read "
+        "it: no Chrome or Chromium: npx playwright install chromium, or a browser MCP; see it "
+        "with web {urls: [\"https://a.example/\"], look: \"desktop\"})"));
+}
+
+TEST_CASE("a picture URL is shown as a picture and saved with its own extension",
+          "[tools][web][fetch]") {
+    Fixture f;
+    const std::string png("\x89PNG\r\n\x1a\n\0\0\0\rIHDR", 16);
+    f.http.on("https://a.example/logo", test::response(200, png, {{"Content-Type", "image/png"}}));
+    const auto r = f.fetch(urls({"https://a.example/logo"}));
+    REQUIRE_FALSE(r.is_error);
+    CHECK(test::must(r.image).media_type == "image/png");
+    CHECK(r.content.find("[picture, 16 bytes, image/png] saved: ") != std::string::npos);
+    CHECK(r.content.ends_with(".png"));
+}
+
+TEST_CASE("a non-ASCII URL is percent-encoded, not refused", "[tools][web][fetch]") {
+    Fixture f;
+    f.http.on("https://a.example/Z%C3%BCrich?q=s%C3%BC%C3%9F",
+              test::response(200, "<p>city page</p>"));
+    const auto r = f.fetch(urls({"https://a.example/Zürich?q=süß"}));
+    REQUIRE_FALSE(r.is_error);
+    CHECK(r.content.ends_with("city page"));
+}
+
+TEST_CASE("Latin-1 and Windows-1252 pages read as UTF-8", "[tools][web][fetch]") {
+    Fixture f;
+    f.http.on("https://a.example/header",
+              test::response(200,
+                             "<p>caf\xe9 cr\xe8me</p>",
+                             {{"Content-Type", "text/html; charset=ISO-8859-1"}}));
+    f.http.on(
+        "https://a.example/meta",
+        test::response(200,
+                       "<html><head><meta charset=\"windows-1252\"></head><body><p>\x93quoted\x94 "
+                       "\x80 5</p></body></html>",
+                       {{"Content-Type", "text/html"}}));
+    CHECK(f.fetch(urls({"https://a.example/header"})).content.ends_with("café crème"));
+    CHECK(f.fetch(urls({"https://a.example/meta"})).content.ends_with("“quoted” € 5"));
+}
+
+TEST_CASE("cancelling the first caller of a URL lets the next one take over",
+          "[tools][web][fetch][concurrency]") {
+    boost::asio::io_context io;
+    test::ScriptedHttp http;
+    http.on("https://a.example/", test::response(200, "<p>page</p>"), 20ms);
+    FetchState state;
+    boost::asio::cancellation_signal cancel;
+    boost::asio::co_spawn(io,
+                          state.get(http, "https://a.example/"),
+                          boost::asio::bind_cancellation_slot(
+                              cancel.slot(), [](const std::exception_ptr&, const auto&) {}));
+    std::optional<std::expected<tools::web::Fetched, std::string>> second;
+    boost::asio::co_spawn(io,
+                          state.get(http, "https://a.example/"),
+                          [&second](std::exception_ptr, auto r) { second.emplace(std::move(r)); });
+    while (http.requests.empty()) {
+        io.run_one();
+    }
+    cancel.emit(boost::asio::cancellation_type::terminal);
+    io.run();
+    const auto got = test::must(std::move(second));
+    REQUIRE(got.has_value());
+    CHECK(got->body == "<p>page</p>");
+    CHECK(http.count("https://a.example/") == 2);
+}
+
+namespace {
+
+// A fetch tool whose fallback browser is the fake one, and the process groups it started.
+struct ChromeFixture {
+    lol::test::TempDir bin;
+    lol::test::FakeDevTools devtools;
+    test::ToolHarness h;
+    test::ScriptedHttp http;
+    std::vector<pid_t> groups;
+    tools::Tool tool;
+
+    explicit ChromeFixture(lol::test::FakeDevTools::Options options = {})
+        : devtools(std::move(options))
+        , tool(tools::web::web_tool_on(std::make_shared<FetchState>(tools::web::FetchLimits{
+              .browser = [exe = devtools.browser(bin.path())] { return exe; }}))) {
+        h.services.http = &http;
+        h.services.on_spawn = [this](pid_t pgid, std::string_view) {
+            groups.push_back(pgid);
+            return std::uint64_t{1};
+        };
+        h.services.on_exit = [](std::uint64_t) {};
+    }
+
+    tools::ToolResult fetch(boost::json::object args) { return h.call(tool, std::move(args)); }
+
+    void check_nothing_left() const {
+        for (const auto g : groups) {
+            CHECK(tools::group_members(g).empty());
+        }
+        CHECK(tools::zombie_children().empty());
+    }
+};
+
+std::size_t count_calls(const lol::test::FakeDevTools& d, std::string_view method) {
+    const auto calls = d.calls();
+    return static_cast<std::size_t>(std::ranges::count_if(
+        calls, [method](const auto& c) { return c.at("method").as_string() == method; }));
+}
+
+} // namespace
+
+TEST_CASE("a blocked page is read through headless Chrome before it is called blocked",
+          "[tools][web][fetch][chrome]") {
+    ChromeFixture f;
+    f.http.on("https://cf.example/", test::response(403, test::web_fixture("blocked_cf.html")));
+    const auto r = f.fetch(urls({"https://cf.example/"}));
+    INFO(r.content);
+    REQUIRE_FALSE(r.is_error);
+    CHECK(r.content.find("\nread by: headless Chrome: the plain request was blocked\n") !=
+          std::string::npos);
+    CHECK(r.content.ends_with("the page as the browser rendered it"));
+    CHECK(count_calls(f.devtools, "Target.closeTarget") == 1);
+    REQUIRE(f.groups.size() == 1);
+    f.check_nothing_left();
+}
+
+TEST_CASE("a page that builds itself with JavaScript is read through headless Chrome",
+          "[tools][web][fetch][chrome]") {
+    ChromeFixture f;
+    f.http.on("https://app.example/",
+              test::response(200,
+                             "<html><head><script src=\"/app.js\"></script></head><body><div "
+                             "id=\"root\"></div></body></html>"));
+    const auto r = f.fetch(urls({"https://app.example/"}));
+    INFO(r.content);
+    REQUIRE_FALSE(r.is_error);
+    CHECK(r.content.find("\nread by: headless Chrome: the page builds itself with JavaScript\n") !=
+          std::string::npos);
+    CHECK(r.content.ends_with("the page as the browser rendered it"));
+    f.check_nothing_left();
+}
+
+TEST_CASE("a page still blocked in headless Chrome names a browser MCP",
+          "[tools][web][fetch][chrome]") {
+    ChromeFixture f({.html = test::web_fixture("blocked_cf.html")});
+    f.http.on("https://cf.example/", test::response(403, test::web_fixture("blocked_cf.html")));
+    const auto r = f.fetch(urls({"https://cf.example/"}));
+    CHECK(r.is_error);
+    CHECK(r.content.find("blocked (still a challenge page in headless Chrome)") !=
+          std::string::npos);
+    CHECK(r.content.find("browser MCP") != std::string::npos);
+    f.check_nothing_left();
+}
+
+TEST_CASE("eight pages, some through Chrome, take about the time of the slowest",
+          "[tools][web][fetch][chrome][concurrency]") {
+    // Each plain request takes 100 ms, each Chrome page 300 ms to load and 500 ms to settle: in
+    // series the four fallbacks alone take 3.2 s; one browser, its tabs side by side, one page.
+    ChromeFixture f({.load_delay = 300ms});
+    boost::json::array list;
+    for (int i = 0; i < 8; ++i) {
+        const auto url = std::format("https://h{}.example/", i);
+        f.http.on(url,
+                  i % 2 == 0 ? test::response(403, test::web_fixture("blocked_cf.html"))
+                             : test::response(200, std::format("<p>plain page {}</p>", i)),
+                  100ms);
+        list.emplace_back(url);
+    }
+    const auto start = std::chrono::steady_clock::now();
+    const auto r = f.fetch(boost::json::object{{"urls", list}});
+    const auto took = std::chrono::steady_clock::now() - start;
+    INFO(r.content);
+    REQUIRE_FALSE(r.is_error);
+    CHECK(count_calls(f.devtools, "Target.createTarget") == 4);
+    CHECK(f.groups.size() == 1); // one browser for the call
+    CHECK(took < 2s);
+    f.check_nothing_left();
+}
+
+TEST_CASE("a public URL that redirects to a loopback server is never cached",
+          "[tools][web][fetch]") {
+    Fixture f;
+    f.http.on("https://a.example/dev",
+              test::response(302, "", {{"Location", "http://127.0.0.1:8080/"}}));
+    f.http.on("http://127.0.0.1:8080/", test::response(200, "<p>build one</p>"));
+    (void)f.fetch(urls({"https://a.example/dev"}));
+    f.http.on("http://127.0.0.1:8080/", test::response(200, "<p>build two</p>"));
+    const auto r = f.fetch(urls({"https://a.example/dev"}));
+    CHECK(f.http.count("http://127.0.0.1:8080/") == 2);
+    CHECK(r.content.ends_with("build two"));
+}
+
+TEST_CASE("a script page whose browser fallback fails keeps the little text it has",
+          "[tools][web][fetch]") {
+    Fixture f;
+    f.http.on("https://a.example/",
+              test::response(200,
+                             "<html><body><p>All systems up.</p>"
+                             "<script src=\"/analytics.js\"></script></body></html>"));
+    const auto r = f.fetch(urls({"https://a.example/"}));
+    CHECK_FALSE(r.is_error);
+    CHECK(r.content.ends_with("All systems up."));
+    CHECK(r.content.find("\nnote: the page may build itself with JavaScript, and headless Chrome "
+                         "could not read it: no Chrome or Chromium") != std::string::npos);
+    const auto saved = r.content.substr(r.content.find("\nsaved: ") + 8);
+    const auto file = tools::read_file(saved.substr(0, saved.find('\n')));
+    REQUIRE(file.has_value());
+    CHECK(file->find("All systems up.") != std::string::npos);
+}
+
+TEST_CASE("of many pictures the first URL's is attached, whichever lands first",
+          "[tools][web][fetch]") {
+    Fixture f;
+    const std::string png("\x89PNG\r\n\x1a\n\0\0\0\rIHDR", 16);
+    f.http.on("https://a.example/1.gif",
+              test::response(200, "GIF89a", {{"Content-Type", "image/gif"}}),
+              30ms);
+    f.http.on("https://a.example/2.png", test::response(200, png, {{"Content-Type", "image/png"}}));
+    const auto r = f.fetch(urls({"https://a.example/1.gif", "https://a.example/2.png"}));
+    REQUIRE_FALSE(r.is_error);
+    CHECK(test::must(r.image).media_type == "image/gif");
+    CHECK(r.content.find("[picture, 16 bytes, image/png] saved: ") != std::string::npos);
 }

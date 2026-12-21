@@ -11,12 +11,14 @@ Most errors come with a `fix:` line. Try that first.
 | `key $WORK_KEY is not set` | export the variable in the shell that starts lol |
 | `unknown key "model" in [work] — only url and key are read` | delete that line from `~/.lol/config.toml` |
 | `no model matches "nosuch"` | `lol models` lists the names |
-| `lol.db is damaged` | `mv ~/.lol/lol.db ~/.lol/lol.db.broken`. You lose your sessions and the usage history, not your code |
+| `lol.db is damaged` | run the `fix:` line it prints: it moves `lol.db` with its `-wal` and `-shm` into a new `~/.lol/broken-lol.db.*` directory, and lol starts a fresh one. You lose your sessions and the usage history, not your code |
+| `another user can replace files in …` (install.sh) | the installer stages in `$TMPDIR` and installs to `~/.local/bin` only where no other user can swap the files, so a group-writable directory (made under umask 002) is refused too. If the named directory is yours, run the `chmod go-w` it prints; else run it again with `TMPDIR=$HOME/.cache` or `LOL_INSTALL_DIR=$HOME/.local/bin` |
+| `the downloaded binary does not run on this machine` (install.sh) | the installer runs it from `$TMPDIR`, the system temp dir by default; where that is mounted noexec, run it again with `TMPDIR` set to a directory of yours |
 | `session 1 is live in pid 768` | it is open in another window. Use that one, or start a new session with `lol` |
 | `the REPL needs a terminal` | use `lol -p "…"` in scripts |
 
 ## During a run
-**The provider goes down.** lol tries again for about 15 seconds. Then, for a provider that has answered before, the run waits: `⏸ waiting for work since 14:05`, asking again every few minutes, and goes on by itself when the provider is back, also overnight. Esc ends the wait. A provider that never answered in this lol ends the run after the quick tries, so a wrong URL doesn't hang it. Nothing that was finished is lost; `lol -c` goes on with a stopped run. More in [Runs that last for days](long-runs.md).
+**The provider goes down.** lol tries again for about 15 seconds. Then, for a provider that has answered before, the run waits: `⏸ waiting for work since 14:05`, asking again every few minutes, and goes on by itself when the provider is back, also overnight. Esc ends the wait. A provider that never answered in this lol ends the run after the quick tries, so a wrong URL doesn't hang it; a 429 is waited out even then. A router that says no wait can help (its accounts need a login) ends the run at once with its own message: do what it says. Nothing that was finished is lost; `lol -c` goes on with a stopped run. More in [Runs that last for days](long-runs.md).
 
 **It goes in the wrong direction.** Press Esc and write what is wrong. The run goes on from there.
 

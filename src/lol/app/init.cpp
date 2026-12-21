@@ -1,5 +1,6 @@
 #include "lol/app/init.hpp"
 
+#include "lol/net/url.hpp"
 #include "lol/ui/pastes.hpp"
 
 #include <termios.h>
@@ -8,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <csignal>
 #include <cstdio>
 #include <format>
 #include <map>
@@ -94,24 +96,55 @@ struct Checked {
     std::vector<std::string> models;
 };
 
-// Asks for the key until the live check passes. `url` and `name` are fixed by then.
+// What Enter at the key prompt means: keep the key the provider has (a replace), the usual env
+// var (a preset), or nothing (keyless).
+struct KeyDefault {
+    std::string_view keep; // the current key, when replacing one
+    std::string_view hint; // the env var a preset suggests
+
+    [[nodiscard]] std::string prompt() const {
+        if (!keep.empty()) {
+            return "  key [keep current] > ";
+        }
+        if (!hint.empty()) {
+            return std::format("  key [${}] > ", hint);
+        }
+        return "  key ['-' none] > ";
+    }
+
+    // What Enter stands for.
+    [[nodiscard]] std::string key() const {
+        if (!keep.empty()) {
+            return std::string{keep};
+        }
+        return hint.empty() ? std::string{} : std::format("${}", hint);
+    }
+};
+
+// Whether a key meant for `before` may go to `after`: the same scheme, host and port. An url that
+// does not parse is another origin.
+bool same_origin(std::string_view before, std::string_view after) {
+    const auto a = net::parse_url(before);
+    const auto b = net::parse_url(after);
+    return a && b && a->origin() == b->origin();
+}
+
+// Asks for the key until the live check passes. `url` and `name` are fixed by then. `-` is keyless
+// whatever the default.
 std::expected<Checked, Error> ask_key(const InitIo& io,
                                       const ListModels& list_models,
                                       config::Provider provider,
-                                      std::string_view hint) {
+                                      KeyDefault fallback) {
     while (true) {
-        const auto prompt =
-            hint.empty() ? std::string{"key       > "} : std::format("key [${}] > ", hint);
-        auto key = io.ask_secret(prompt);
+        auto key = io.ask_secret(fallback.prompt());
         if (!key) {
             return std::unexpected(cancelled());
         }
         provider.key = trim(*key);
-        if (provider.key.empty()) {
-            if (!hint.empty()) {
-                provider.key = std::format("${}", hint);
-            }
-            // Else keyless (a local server, a free gateway): the live check below decides.
+        if (provider.key == "-") {
+            provider.key.clear(); // keyless (a local server, a free gateway): the check decides
+        } else if (provider.key.empty()) {
+            provider.key = fallback.key();
         }
         auto models = list_models(provider);
         if (!models) {
@@ -128,8 +161,39 @@ std::expected<Checked, Error> ask_key(const InitIo& io,
     }
 }
 
-bool name_taken(const config::Config& cfg, std::string_view name) {
-    return std::ranges::any_of(cfg.providers, [&](const auto& p) { return p.name == name; });
+std::string lower(std::string_view s) {
+    std::string out{s};
+    std::ranges::transform(
+        out, out.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return out;
+}
+
+// Why config::save would refuse `name` beside the providers there are, or nothing: refs match
+// names case-insensitively, `[search]` and `[fallback]` are tables of their own, `env` is the
+// profile of what the environment holds, and `a.b` makes `a` a profile, which a provider named `a`
+// cannot be (nor the other way round).
+std::optional<std::string> name_problem(const config::Config& cfg, std::string_view name) {
+    const auto wanted = lower(name);
+    const auto dot = wanted.find('.');
+    const auto profile = wanted.substr(0, dot);
+    if (wanted == "search" || wanted == "fallback" || profile == "env" ||
+        (dot != std::string::npos && (profile == "search" || profile == "fallback"))) {
+        return std::format("{} is a name lol keeps for itself", name);
+    }
+    for (const auto& p : cfg.providers) {
+        const auto theirs = lower(p.name);
+        const auto their_dot = theirs.find('.');
+        if (theirs == wanted) {
+            return std::format("{} is taken", name);
+        }
+        if ((dot == std::string::npos && their_dot != std::string::npos &&
+             theirs.substr(0, their_dot) == wanted) ||
+            (dot != std::string::npos && their_dot == std::string::npos && theirs == profile)) {
+            return std::format(
+                "{} would clash with {} (a profile and a provider share a name)", name, p.name);
+        }
+    }
+    return std::nullopt;
 }
 
 std::expected<Checked, Error>
@@ -168,8 +232,8 @@ add_provider(const InitIo& io, const ListModels& list_models, const config::Conf
         if (!valid_name(name)) {
             io.say("  use letters, digits, '_' or '-' (profile.name for a profile)");
             name.clear();
-        } else if (name_taken(cfg, name) || name.starts_with("env.") || name == "env") {
-            io.say(std::format("  {} is taken: pick another name, or replace it", name));
+        } else if (const auto problem = name_problem(cfg, name)) {
+            io.say(std::format("  {}: pick another name, or replace it", *problem));
             name.clear();
         }
     }
@@ -194,7 +258,7 @@ add_provider(const InitIo& io, const ListModels& list_models, const config::Conf
                          .profile = dot == std::string::npos ? std::string{} : name.substr(0, dot),
                          .url = url,
                          .key = {}},
-        preset->key_hint);
+        KeyDefault{.keep = {}, .hint = preset->key_hint});
 }
 
 // Resolves the typed default against the checked catalogs: `provider/model` exact, whichever
@@ -316,7 +380,12 @@ std::expected<void, Error> run_init(const std::filesystem::path& config_file,
                 if (!url->empty()) {
                     replacement.url = *url;
                 }
-                auto ok = ask_key(io, list_models, replacement, {});
+                // The key is offered again only where it was sent before: Enter must not hand
+                // the old credential to whatever server the new url names.
+                const auto keep = same_origin(it->url, replacement.url) ? std::string_view{it->key}
+                                                                        : std::string_view{};
+                auto ok =
+                    ask_key(io, list_models, replacement, KeyDefault{.keep = keep, .hint = {}});
                 if (!ok) {
                     return std::unexpected(ok.error());
                 }
@@ -372,20 +441,45 @@ std::expected<void, Error> run_init(const std::filesystem::path& config_file,
 
 namespace {
 
-// Echo off on the terminal while alive; restored on every exit path.
+// The terminal as it was before EchoOff, for its signal handler: a signal kills the process
+// before any destructor runs. Written before the handlers are installed, read only by them; a
+// handler can reach nothing but a global.
+termios g_echo_saved{}; // NOLINT(cppcoreguidelines-avoid-non-const-global-variables)
+
+// Ctrl-C (or a kill) at the hidden prompt: the echo comes back, then the signal does what it
+// would have done. Only async-signal-safe calls.
+void restore_echo_and_die(int sig) {
+    // Nothing to do on failure: the process is on its way out.
+    static_cast<void>(::tcsetattr(STDIN_FILENO, TCSANOW, &g_echo_saved));
+    static_cast<void>(::signal(sig, SIG_DFL));
+    static_cast<void>(::raise(sig));
+}
+
+// Echo off on the terminal while alive; restored on every exit path, a fatal signal included.
 class EchoOff {
 public:
     EchoOff() {
-        if (::isatty(STDIN_FILENO) != 0 && ::tcgetattr(STDIN_FILENO, &saved_) == 0) {
-            termios quiet = saved_;
-            quiet.c_lflag &= ~static_cast<tcflag_t>(ECHO);
-            active_ = ::tcsetattr(STDIN_FILENO, TCSAFLUSH, &quiet) == 0;
+        if (::isatty(STDIN_FILENO) == 0 || ::tcgetattr(STDIN_FILENO, &g_echo_saved) != 0) {
+            return;
+        }
+        struct sigaction on_signal{};
+        on_signal.sa_handler = restore_echo_and_die;
+        ::sigemptyset(&on_signal.sa_mask);
+        for (auto& [sig, before] : before_) {
+            ::sigaction(sig, &on_signal, &before);
+        }
+        termios quiet = g_echo_saved;
+        quiet.c_lflag &= ~static_cast<tcflag_t>(ECHO);
+        active_ = ::tcsetattr(STDIN_FILENO, TCSAFLUSH, &quiet) == 0;
+        if (!active_) {
+            restore_handlers();
         }
     }
 
     ~EchoOff() {
         if (active_) {
-            ::tcsetattr(STDIN_FILENO, TCSAFLUSH, &saved_);
+            ::tcsetattr(STDIN_FILENO, TCSAFLUSH, &g_echo_saved);
+            restore_handlers();
         }
     }
 
@@ -395,7 +489,15 @@ public:
     EchoOff& operator=(EchoOff&&) = delete;
 
 private:
-    termios saved_{};
+    void restore_handlers() {
+        for (const auto& [sig, before] : before_) {
+            ::sigaction(sig, &before, nullptr);
+        }
+    }
+
+    // Each signal with the action it had before.
+    std::array<std::pair<int, struct sigaction>, 4> before_{
+        {{SIGINT, {}}, {SIGTERM, {}}, {SIGHUP, {}}, {SIGQUIT, {}}}};
     bool active_ = false;
 };
 

@@ -29,7 +29,7 @@ bool pick_to_blame(const provider::Error& error, const provider::Request& reques
     if (error.status == 401 || error.status == 402) {
         return false;
     }
-    if (error.status == 413 || provider::context_limit_from_error(error.body)) {
+    if (error.status == 413 || provider::is_context_overflow(error)) {
         return false; // too long: the agent compacts and asks again
     }
     const bool pictures = std::ranges::any_of(request.messages, [](const auto& m) {

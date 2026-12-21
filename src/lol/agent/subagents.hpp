@@ -51,6 +51,10 @@ public:
     // it, `base` is merged in. One line saying what it did.
     virtual boost::asio::awaitable<std::expected<std::string, std::string>>
     restack(std::filesystem::path tree, std::string base, std::string merged_head) = 0;
+    // A worktree its worker left as it found it (clean, no commit of its own) is removed with its
+    // branch; why it stays otherwise. The caller has let go of its hold first.
+    virtual boost::asio::awaitable<std::expected<void, std::string>>
+    discard(std::filesystem::path tree) = 0;
 };
 
 // 0: the machine decides (machine_width()); `--width N` caps it instead.
@@ -61,6 +65,9 @@ inline constexpr int kFailedChecks = 2;
 // Finished members whose agent stays in memory; the others keep a short report and come back
 // from their saved history on a follow-up.
 inline constexpr std::size_t kWarmMembers = 4;
+// Finished members kept by name (for a follow-up) past the warm ones; past it the oldest are
+// forgotten, their saved histories removed, so a long run's hive stays bounded.
+inline constexpr std::size_t kIdleMembers = 64;
 // The short report an evicted member keeps.
 inline constexpr std::size_t kSummaryBytes = 600;
 // A report's "passed" claims are checked against this many of the session's latest commands.
@@ -83,11 +90,17 @@ struct HiveSetup {
     // environment (its own model) and the project's instructions.
     std::string brief_template;
     std::string plan_brief; // prompts/plan.md, in front of a planner's task
+    // prompts/advisor.md: an `advisor` member's whole system prompt. It gets no tools, no
+    // environment, no project instructions: only this and main's brief.
+    std::string advisor_brief;
     int max_tokens = 32000;
     std::int64_t window = 128'000;
     CompactPolicy compact;
     std::optional<imports::InstructionSet> instructions;
-    std::string session{}; // the session's id: members' prompt-cache keys are `<session>:<name>`
+    std::string session{}; // the session's secret: members' prompt-cache keys are built from it
+    std::string id{};      // the session's row id: names its scratch files, never the secret
+    // The skills a member may load with `skill`: its brief lists them (`{{skills_index}}`).
+    std::vector<imports::SkillDef> skills{};
     // The environment block; unset = probed once, at the first spawn, with the hive's shell.
     std::optional<Environment> environment{};
     // Worktrees live at once; 0 = max_worktrees(heavy slots). Each costs a full build dir.
@@ -122,6 +135,7 @@ struct HiveDeps {
     // Where an evicted member's history is written and read back; empty = on the caller's
     // thread (tests). The app's blocking pool: never an agent's strand or the I/O thread.
     boost::asio::any_io_executor blocking{};
+    std::filesystem::path scratchpad{}; // the session's: its members share it
 };
 
 class Hive : public std::enable_shared_from_this<Hive> {
@@ -144,6 +158,7 @@ public:
     void use(Compactor& compactor);
     void use(CompactPolicy policy);
     void use(imports::InstructionSet instructions);
+    void use(std::vector<imports::SkillDef> skills);
 
     // Esc on main: every member stops its model stream and tools.
     void cancel_all();
@@ -153,6 +168,8 @@ public:
     [[nodiscard]] std::size_t running() const;
     // Members whose agent is in memory (the rest are evicted: a short report and a saved history).
     [[nodiscard]] std::size_t resident() const;
+    // Members known by name: running, warm, or evicted with a saved history.
+    [[nodiscard]] std::size_t known() const;
 
     // A PR of the run merged (PrLedger's on_merged): every worktree stacked on its head gets the
     // base merged in, and its worker (else main) is told to push.
@@ -172,6 +189,8 @@ private:
                                                             const provider::ToolCall& call,
                                                             const CallContext& ctx);
     static boost::asio::awaitable<void> restack_all(std::shared_ptr<Hive> self, PrEntry entry);
+    // At shutdown: each idle member's worktree that it left as it found it goes, with its branch.
+    boost::asio::awaitable<void> discard_unused_worktrees();
     // Idle worktree members get the merged base merged in; busy ones are told to do it.
     boost::asio::awaitable<void> restack_each(const PrEntry& entry);
 
@@ -190,12 +209,36 @@ private:
         std::string worktree_;
     };
 
+    // A member taken for a run (a spawn, or a follow-up marked busy) until run_member takes it
+    // over: an Esc or an error in between (a role or model lookup, the worktree, `limits()`) lets
+    // it go in the destructor. A fresh one leaves no ghost holding its name, files and inbox; a
+    // follow-up is not left busy.
+    class Unstarted {
+    public:
+        Unstarted(Hive& hive, std::shared_ptr<Member> member, bool fresh);
+        Unstarted(Unstarted&& other) noexcept;
+        Unstarted(const Unstarted&) = delete;
+        Unstarted& operator=(const Unstarted&) = delete;
+        Unstarted& operator=(Unstarted&&) = delete;
+        ~Unstarted();
+
+        [[nodiscard]] const std::shared_ptr<Member>& member() const { return member_; }
+
+        // run_member owns it from here on.
+        void hand_over() { member_.reset(); }
+
+    private:
+        Hive* hive_;
+        std::shared_ptr<Member> member_;
+        bool fresh_;
+    };
+
     static boost::asio::awaitable<void> run_background(std::shared_ptr<Hive> self,
                                                        std::shared_ptr<Member> member,
                                                        std::string brief,
                                                        std::string parent,
                                                        std::shared_ptr<void> held);
-    boost::asio::awaitable<std::expected<std::shared_ptr<Member>, std::string>>
+    boost::asio::awaitable<std::expected<Unstarted, std::string>>
     spawn(const boost::json::object& args);
     // The member's tools and agent, from its role and saved fields (a spawn, or a reload).
     void build(const std::shared_ptr<Member>& member);
@@ -257,6 +300,7 @@ private:
     // Finished members whose agent is in memory, oldest first: past kWarmMembers the oldest go.
     std::deque<std::shared_ptr<Member>> warm_;
     std::uint64_t spills_ = 0;                   // names each saved history's file
+    std::uint64_t finished_ = 0;                 // orders members by when their last run ended
     std::set<std::string, std::less<>> opening_; // worktrees whose spawn is under way
     std::optional<Environment> env_;
     std::mutex roles_mutex_;

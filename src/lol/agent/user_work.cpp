@@ -173,6 +173,14 @@ record_user_work(Shell& shell, fs::path cwd, UserWorkLimits limits) {
                                      : "git status: " + status.error();
             co_return work;
         }
+        if (status->truncated) {
+            if (untracked == "all") {
+                continue; // untracked directories as one may fit
+            }
+            // The files past the cut would count as the run's: no list beats a short one.
+            work.incomplete = "git status: its output was cut at the cap";
+            co_return work;
+        }
         work.files = listed(status->output);
         if (work.files.size() <= limits.files) {
             std::ranges::sort(work.files, {}, &guards::UserFile::path);

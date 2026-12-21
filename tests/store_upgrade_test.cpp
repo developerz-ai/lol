@@ -61,6 +61,12 @@ std::map<std::string, std::string> schema_of(Db& db) {
     return out;
 }
 
+bool session_secret_empty(Db& db, std::int64_t id) {
+    SQLite::Statement q(db.raw(), "SELECT secret = '' FROM sessions WHERE id = ?");
+    q.bind(1, id);
+    return q.executeStep() && q.getColumn(0).getInt() == 1;
+}
+
 } // namespace
 
 TEST_CASE("upgrade: a newer lol.db than this lol is refused, not changed", "[store][upgrade]") {
@@ -78,7 +84,9 @@ TEST_CASE("upgrade: a newer lol.db than this lol is refused, not changed", "[sto
 
 TEST_CASE("upgrade: lol.db of an earlier release opens, migrated, with nothing lost",
           "[store][upgrade]") {
-    const auto release = GENERATE(as<std::string>{}, "v0.1.0", "v0.1.3");
+    const auto release = GENERATE(as<std::string>{}, "v0.1.0", "v0.1.3", "v1.0.0");
+    // v1.0.0 carried v0.1.3's rows up and archived one message in a compaction.
+    const int archived_before = release == "v1.0.0" ? 1 : 0;
     INFO(release);
     const TempDir dir;
     const auto path = restore(dir, release);
@@ -99,7 +107,7 @@ TEST_CASE("upgrade: lol.db of an earlier release opens, migrated, with nothing l
     CHECK(count(*db, "usage_daily") == 1);
     CHECK(count(*db, "catalog") == 2);
     CHECK(count(*db, "kv") == 3);
-    CHECK(count(*db, "messages_archive") == 0);
+    CHECK(count(*db, "messages_archive") == archived_before);
     CHECK(kv::get(*db, "autocompact").value() == "80%");
     CHECK(kv::get(*db, "default_model").value() == "work/claude-x");
     const auto spent = db->raw().execAndGet("SELECT SUM(cost_usd) FROM usage").getDouble();
@@ -135,7 +143,13 @@ TEST_CASE("upgrade: lol.db of an earlier release opens, migrated, with nothing l
     FakeClock clock;
     REQUIRE(messages::append(*db, session.id, {.role = "user", .content_json = "{}"}, clock.at()));
     REQUIRE(messages::clear(*db, session.id));
-    CHECK(messages::archived(*db, session.id).value().size() == 5);
+    CHECK(messages::archived(*db, session.id).value().size() ==
+          5 + static_cast<std::size_t>(archived_before));
+    // RT1: a session of an older lol gets its secret when it is resumed, and keeps it.
+    CHECK(session_secret_empty(*db, session.id));
+    const auto secret = sessions::secret(*db, session.id).value();
+    CHECK(secret.size() == 32);
+    CHECK(sessions::secret(*db, session.id).value() == secret);
     REQUIRE(sessions::create(
         *db, {.cwd = std::string{kRepo}, .repo_root = std::string{kRepo}}, clock.at()));
     CHECK(sessions::get(*db, session.id));

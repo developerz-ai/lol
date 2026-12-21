@@ -1,3 +1,4 @@
+#include "lol/simd/utf8.hpp"
 #include "lol/tools/output.hpp"
 
 #include "support/process_state.hpp"
@@ -6,11 +7,13 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <format>
 #include <fstream>
 #include <optional>
 #include <string>
 #include <utility>
+#include <vector>
 
 using lol::tools::OutputCapture;
 
@@ -94,8 +97,49 @@ TEST_CASE("a repeated line is not new output; a new one is", "[tools][output]") 
     CHECK(c.feed("waiting\n"));
     CHECK_FALSE(c.feed("waiting\n"));
     CHECK_FALSE(c.feed("waiting\nwaiting\n"));
-    CHECK_FALSE(c.feed("partial line without newline"));
+    CHECK(c.feed("partial line without newline")); // a line still being written is progress
     CHECK(c.feed(" done\n"));
+}
+
+TEST_CASE("a repeated line written in two chunks is not new output", "[tools][output]") {
+    // `waiting` then its newline, flushed apart: each `waiting` looked like a growing line, so a
+    // command that only repeats itself was never silent.
+    lol::test::TempDir dir;
+    OutputCapture c(dir / "x.log");
+    CHECK(c.feed("waiting"));
+    CHECK(c.feed("\n"));
+    for (int i = 0; i < 5; ++i) {
+        CHECK_FALSE(c.feed("waiting"));
+        CHECK_FALSE(c.feed("\n"));
+    }
+    CHECK(c.feed("waiting longer")); // past the line it repeated: new
+    CHECK(c.feed("\n"));
+}
+
+TEST_CASE("progress dots on an unfinished line are new output", "[tools][output]") {
+    // rspec and minitest print one dot per test and no newline until the end
+    lol::test::TempDir dir;
+    OutputCapture c(dir / "x.log");
+    CHECK(c.feed("Running: "));
+    for (int i = 0; i < 30; ++i) {
+        CHECK(c.feed("."));
+    }
+    c.finish();
+    CHECK(c.render() == "Running: " + std::string(30, '.'));
+}
+
+TEST_CASE("a backspace spinner only overwrites: not new output", "[tools][output]") {
+    lol::test::TempDir dir;
+    OutputCapture c(dir / "x.log");
+    CHECK(c.feed("working |\b"));
+    for (int i = 0; i < 8; ++i) {
+        CHECK_FALSE(c.feed("/\b"));
+        CHECK_FALSE(c.feed("-\b"));
+        CHECK_FALSE(c.feed("\\\b"));
+        CHECK_FALSE(c.feed("|\b"));
+    }
+    CHECK(c.feed(" done\n")); // writing past the spinner is
+    CHECK(c.render() == "working  done");
 }
 
 TEST_CASE("a FIFO at the spill path is reported, not waited on", "[tools][output]") {
@@ -188,4 +232,39 @@ TEST_CASE("the spilled log is for its owner only, one from an older lol too", "[
         REQUIRE(::stat((dir / name).c_str(), &st) == 0);
         CHECK((st.st_mode & 0777) == 0600);
     }
+}
+
+TEST_CASE("a long line is cut between characters", "[tools][output]") {
+    // a valid line whose 4 KiB cut lands inside a three-byte character
+    lol::test::TempDir dir;
+    OutputCapture c(dir / "x.log");
+    c.feed(std::string(4095, 'a') + "\u20AC\u20AC tail\n");
+    c.finish();
+    const auto text = c.render();
+    CHECK(text.starts_with(std::string(4095, 'a') + " …[line cut]"));
+    CHECK(lol::simd::valid_utf8(text) == text);
+}
+
+TEST_CASE("a character-set escape leaves no letter behind", "[tools][output]") {
+    // tput sgr0 and ncurses programs print ESC ( B: the B is part of the escape
+    lol::test::TempDir dir;
+    OutputCapture c(dir / "x.log");
+    c.feed("\x1b(Bplain\x1b[0m\x1b)0 text\n");
+    c.finish();
+    CHECK(c.render() == "plain text");
+}
+
+TEST_CASE("a line over 64 KiB never reaches on_line; the lines around it do", "[tools][output]") {
+    // A piece of it fakes a line start or end to `^`, `$`, `\A` and `\z` (`READY\z` matched a
+    // 64 KiB piece ending in READY while the line went on), and it is never held whole.
+    lol::test::TempDir dir;
+    OutputCapture c(dir / "x.log");
+    std::vector<std::string> seen;
+    c.on_line([&seen](std::string_view line) { seen.emplace_back(line); });
+    c.feed("before\n");
+    c.feed(std::string(64UZ * 1024 - 5, 'x') + "READY");
+    c.feed(std::string(10, 'y') + "READY\n");
+    c.feed("after\n");
+    c.finish();
+    CHECK(seen == std::vector<std::string>{"before", "after"});
 }

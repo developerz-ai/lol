@@ -81,6 +81,18 @@ TEST_CASE("miss_hint: already applied", "[tools][edit_match]") {
     CHECK(hint.find("line 2") != std::string::npos);
 }
 
+TEST_CASE("miss_hint: a failed deletion is never called already applied", "[tools][edit_match]") {
+    // FT5: deleting `b();` with a wrong quote of it: `new` ("a();\n") is part of `old`, so its
+    // presence in the file proves nothing.
+    const std::string text = "a();\nb();\nc();\n";
+    auto hint = miss_hint(text, "a();\nB();\n", "a();\n");
+    CHECK(hint.find("already applied") == std::string::npos);
+    CHECK(hint.find("1: a();") != std::string::npos);
+    // `new` twice in the file: no proof either.
+    hint = miss_hint("x = 1\nx = 1\n", "x = 0", "x = 1");
+    CHECK(hint.find("already applied") == std::string::npos);
+}
+
 TEST_CASE("miss_hint: nearest numbered lines by line vote", "[tools][edit_match]") {
     std::string text;
     for (int i = 1; i <= 40; ++i) {
@@ -181,6 +193,27 @@ TEST_CASE("omission_placeholder", "[tools][edit_match]") {
     CHECK(omission_placeholder("<!-- ... remaining code … -->\n") == 1);
     CHECK(omission_placeholder("// rest of the file parses headers\nx = ...\n") == 0);
     CHECK(omission_placeholder("def f():\n    ...\n") == 0);
+}
+
+TEST_CASE("write's placeholder checks pass real files", "[tools][edit_match]") {
+    // FT20: a YAML map of status codes read as pasted read output; a JSDoc with "..." in its
+    // prose read as an omission.
+    CHECK(pasted_read_prefix("codes:\n  200: OK\n  404: Not found\n  500: Server error\n") == 0);
+    CHECK(pasted_read_prefix("x\n7: a\n8: b\n9: c\n") == 2);
+    CHECK(omission_placeholder("/**\n * Keeps the rest of the options... and drops the others.\n "
+                               "*/\n") == 0);
+    CHECK(omission_placeholder("  // rest of the handlers ...\n") == 1);
+}
+
+TEST_CASE("keep_typography: the file's curly quotes stay around the change",
+          "[tools][edit_match]") {
+    // FT21: the typographic rung wrote `new` with straight quotes over the file's curly ones.
+    const std::string file = "const s = \u201chello\u201d + \u2018x\u2019;";
+    CHECK(keep_typography(file, "const s = \"hello\" + 'x';", "const s = \"hello world\" + 'x';") ==
+          "const s = \u201chello world\u201d + \u2018x\u2019;");
+    // A change that touches a quote takes the model's spelling for that part only.
+    CHECK(keep_typography(file, "const s = \"hello\" + 'x';", "const s = 'hi' + 'x';") ==
+          "const s = 'hi' + \u2018x\u2019;");
 }
 
 TEST_CASE("pasted_read_prefix", "[tools][edit_match]") {

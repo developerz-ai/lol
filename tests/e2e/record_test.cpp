@@ -228,6 +228,7 @@ TEST_CASE("e2e: a git slower than the probe's limit holds no run for ever", "[e2
     Rig r = rig({{bash("rm", "rm notes.txt")}, {Say{report("Left it.")}}});
     put(r.repo.root() / "notes.txt");
     const HeldGit git{r.world, kUserStatus}; // never released: killed at the limit
+    r.world.set("LOL_TEST_PROBE_S=1");       // the limit, 10 s in use
 
     const auto from = std::chrono::steady_clock::now();
     const auto ran = r.world.run(r.repo.root(), {"-p", "What is here?"});

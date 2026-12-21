@@ -6,6 +6,7 @@
 #include "lol/store/paths.hpp"
 
 #include <chrono>
+#include <cstdint>
 #include <functional>
 #include <optional>
 #include <set>
@@ -24,14 +25,23 @@ struct JobResult {
 // The daily jobs of docs/idea/07-storage.md § Auto maintenance. The app runs them in the
 // background, at idle priority, whenever kv.maintenance_at is over 24 h old: at start and every
 // 24 h while lol lives. Every job is idempotent, safe on an empty DB, and deletes only inside
-// ~/.lol, <repo>/tmp/lol/ and the lol cache dir. Merged worktrees are the app's to prune
-// (app::prune_merged_worktrees, after these jobs): the store knows no git.
+// ~/.lol, <repo>/tmp/lol/, the lol cache dir and $TMPDIR/lol-<uid>/scratchpad/. Merged worktrees
+// are the app's to prune (app::prune_merged_worktrees, after these jobs): the store knows no git.
 class Maintenance {
 public:
     static constexpr std::chrono::hours kEvery{24};
     static constexpr std::chrono::days kScratchAge{7};
+    // A scratchpad its lol did not delete (a kill -9, a crash) goes after this, unless its
+    // session is open again.
+    static constexpr std::chrono::days kScratchpadAge{1};
+    // A session whose directory is gone (and whose parent is there) stays this long unused: the
+    // repo may have moved and come back.
+    static constexpr std::chrono::days kGoneKept{7};
+    // A smaller lol.db is not worth a VACUUM: it holds the write lock for as long as it rewrites.
+    static constexpr std::int64_t kVacuumFrom = std::int64_t{64} << 20U;
 
-    Maintenance(Db& db, Paths paths, Now now);
+    // `vacuum_from`: the size in bytes below which database() never vacuums (tests pass 0).
+    Maintenance(Db& db, Paths paths, Now now, std::int64_t vacuum_from = kVacuumFrom);
 
     // True when this process won the day's run: the stamp was older than 24 h and this process
     // moved it (compare-and-swap, so two starts at once run the jobs once).
@@ -42,24 +52,36 @@ public:
     // or another process moved the stamp since.
     [[nodiscard]] Result<bool> unclaim();
 
-    // Every job in order; a failing job does not stop the next. A stop request ends the run
+    // Every job in order that has not finished in the last 24 h (each stamps
+    // kv.maintenance_at.<job>); a failing job does not stop the next. A stop request ends the run
     // between jobs, and interrupts a statement in flight (a VACUUM of a big lol.db) at once: the
     // jobs left out are not in the report, the interrupted one reports Code::interrupted.
     [[nodiscard]] std::vector<JobResult> run(const std::stop_token& stop = {});
 
-    // Latest-4 per repo (unfinished judged runs of the last 14 days aside); drops sessions whose
-    // repo dir (or cwd outside a repo) is gone.
+    // Retention per repo (the week's, then the latest 4; unfinished judged runs of the last 14 days
+    // aside); drops sessions unused for 7 days whose repo dir (or cwd outside a repo) is gone while
+    // its parent is there.
     [[nodiscard]] Result<std::string> sessions();
     // Deletes files older than 7 days in each known tmp/lol/ and the cache dir, except what a live
     // session (one a lol holds open) names in its messages: a spill its model may still read.
     [[nodiscard]] Result<std::string> scratch();
+    // Deletes this home's scratchpads (Paths::scratchpads) older than a day whose session no lol
+    // holds: what a lol killed or crashed left. Only when lol-<uid> and the root are real dirs of
+    // ours, each through an opened fd (config::remove_dir), kSweepDepth deep; the summary names
+    // each pad that could not wholly go ("scratchpad <name>: N entries left").
+    [[nodiscard]] Result<std::string> scratchpads();
     // Deletes heavy_slots/heavy_queue rows whose pid is dead.
     [[nodiscard]] Result<std::string> heavy();
-    // wal_checkpoint(TRUNCATE), optimize, VACUUM when over 25 % free pages.
+    // wal_checkpoint(TRUNCATE), optimize; VACUUM when over 25 % free pages in a file of at least
+    // `vacuum_from` bytes, and no other lol holds a session open.
     [[nodiscard]] Result<std::string> database();
 
 private:
     [[nodiscard]] Result<std::vector<std::filesystem::path>> repos();
+    // Whether the job stamped `key` finished at or after `since` (and not in the future).
+    [[nodiscard]] bool done_since(const std::string& key, TimePoint since);
+    // Whether a lol other than this process holds a session open (or that cannot be told).
+    [[nodiscard]] bool another_lol_live();
     [[nodiscard]] Result<std::set<std::string, std::less<>>>
     referenced(const std::vector<std::filesystem::path>& dirs);
     Db* db_;
@@ -71,6 +93,7 @@ private:
     };
 
     Now now_;
+    std::int64_t vacuum_from_;
     std::stop_token stop_;         // run()'s, while it runs
     std::optional<Claim> claimed_; // set by a claim() this object won
 };

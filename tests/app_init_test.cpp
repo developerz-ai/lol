@@ -1,11 +1,14 @@
 #include "lol/app/init.hpp"
 
 #include "support/app_fakes.hpp"
+#include "ui_pty.hpp"
 #include <sys/stat.h>
+#include <termios.h>
 
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
+#include <csignal>
 #include <deque>
 #include <fstream>
 #include <iterator>
@@ -322,4 +325,122 @@ TEST_CASE("app: deleting the default's provider forgets the default, another one
     CHECK(delete_a("a/glm-5.4") == std::vector<std::string>{""});
     CHECK(delete_a("b/glm-5.4").empty());
     CHECK(delete_a("env.anthropic/claude-x").empty()); // never in this file
+}
+
+TEST_CASE("app: init replace with two Enters keeps the key; '-' makes it keyless", "[app][init]") {
+    TempDir dir;
+    const auto file = dir.path() / "config.toml";
+    const auto start = [&](std::string key, std::string url) {
+        const auto saved =
+            lol::config::save(file,
+                              lol::config::Config{.providers = {{.name = "b",
+                                                                 .profile = {},
+                                                                 .url = std::move(url),
+                                                                 .key = std::move(key)}},
+                                                  .search = std::nullopt,
+                                                  .fallbacks = {}});
+        REQUIRE(saved.has_value());
+    };
+    const auto ok = [](std::string_view) -> std::expected<void, std::string> { return {}; };
+
+    SECTION("Enter keeps the key") {
+        start("good-key", "https://b.example");
+        User user{.answers = {"r b", "", "", "", ""}, .prompts = {}, .said = {}, .secrets = 0};
+        REQUIRE(run_init(file, user.io(), fake_catalog(), ok).has_value());
+        CHECK(std::ranges::any_of(user.prompts,
+                                  [](const auto& p) { return p.contains("keep current"); }));
+        CHECK(lol::config::load(file).value().providers.at(0).key == "good-key");
+    }
+    SECTION("'-' is keyless") {
+        start("k-old", "http://localhost:8080");
+        User user{.answers = {"r b", "", "-", "", ""}, .prompts = {}, .said = {}, .secrets = 0};
+        REQUIRE(run_init(file, user.io(), fake_catalog(), ok).has_value());
+        CHECK(lol::config::load(file).value().providers.at(0).key.empty());
+    }
+    SECTION("a url on another origin never gets the old key") {
+        start("good-key", "https://b.example/v1");
+        std::vector<std::string> sent;
+        const ListModels spy = [&](const lol::config::Provider& p)
+            -> std::expected<std::vector<std::string>, std::string> {
+            sent.push_back(p.url + " " + p.key);
+            return fake_catalog()(p);
+        };
+        // Enter at the key prompt: keyless on the new origin, which refuses it; then a new key.
+        User user{.answers = {"r b", "https://evil.example/v1", "", "good-key", "", ""},
+                  .prompts = {},
+                  .said = {},
+                  .secrets = 0};
+        REQUIRE(run_init(file, user.io(), spy, ok).has_value());
+        CHECK(std::ranges::none_of(user.prompts,
+                                   [](const auto& p) { return p.contains("keep current"); }));
+        REQUIRE(sent.size() == 2);
+        CHECK(sent.at(0) == "https://evil.example/v1 ");
+        CHECK(sent.at(1) == "https://evil.example/v1 good-key");
+    }
+    SECTION("the same origin on another path keeps the key") {
+        start("good-key", "https://b.example/v1");
+        User user{.answers = {"r b", "https://b.example/v2", "", "", ""},
+                  .prompts = {},
+                  .said = {},
+                  .secrets = 0};
+        REQUIRE(run_init(file, user.io(), fake_catalog(), ok).has_value());
+        CHECK(lol::config::load(file).value().providers.at(0).key == "good-key");
+    }
+}
+
+TEST_CASE("app: init refuses a name it could not save when it is typed, not at the end",
+          "[app][init]") {
+    TempDir dir;
+    const auto file = dir.path() / "config.toml";
+    REQUIRE(lol::config::save(file,
+                              lol::config::Config{.providers = {{.name = "mar",
+                                                                 .profile = {},
+                                                                 .url = "https://m.example",
+                                                                 .key = "good-key"}},
+                                                  .search = std::nullopt,
+                                                  .fallbacks = {}})
+                .has_value());
+    // `search` and `fallback` are tables of their own, `Mar` is `mar` to a ref, `mar.x` would
+    // make `mar` a profile: each is said at once, and the next name is asked.
+    User user{.answers = {"a",
+                          "7",
+                          "search",
+                          "fallback",
+                          "Mar",
+                          "mar.x",
+                          "m2",
+                          "https://m2.example",
+                          "good-key",
+                          "",
+                          ""},
+              .prompts = {},
+              .said = {},
+              .secrets = 0};
+    const auto r = run_init(
+        file, user.io(), fake_catalog(), [](std::string_view) -> std::expected<void, std::string> {
+            return {};
+        });
+    INFO((r ? std::string{} : r.error().message));
+    REQUIRE(r.has_value());
+    CHECK(std::ranges::count_if(user.said,
+                                [](const auto& s) { return s.contains("pick another"); }) == 4);
+    const auto cfg = lol::config::load(file).value();
+    REQUIRE(cfg.providers.size() == 2);
+    CHECK(cfg.providers[1].name == "m2");
+}
+
+TEST_CASE("app: Ctrl-C at the hidden key prompt gives the terminal its echo back", "[app][init]") {
+    lol::ui::test::PtyChild child(24, 80, [] {
+        auto io = terminal_io();
+        (void)io.ask_secret("key > ");
+        return 0;
+    });
+    REQUIRE(child.ok());
+    REQUIRE(child.wait_for("key > "));
+    REQUIRE(child.wait_raw());                // echo is off while the key is typed
+    child.type("\x03");                       // Ctrl-C: SIGINT to the prompt
+    CHECK(child.wait_exit() == 128 + SIGINT); // it still dies of the signal
+    termios after{};
+    REQUIRE(::tcgetattr(child.slave(), &after) == 0);
+    CHECK((after.c_lflag & ECHO) != 0);
 }

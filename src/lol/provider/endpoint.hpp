@@ -33,6 +33,9 @@ struct Endpoint {
     bool bearer = false;
     Quirks quirks{};
     boost::json::object openrouter_routing{}; // order / sort / only / ignore, passed through
+    // The thinking form a 400 asked for (Anthropic format), for the model this copy is sent to:
+    // it wins over the list and the name.
+    std::optional<ThinkingForm> thinking{};
 };
 
 // Host of a URL, lower-cased, without port: "https://API.z.ai:443/x" → "api.z.ai".

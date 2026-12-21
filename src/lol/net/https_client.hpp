@@ -43,6 +43,10 @@ struct Request {
     // No bytes for this long = Code::timeout. Reset on every read, so a long
     // generation is fine and a silently dead stream is not.
     std::chrono::milliseconds idle_timeout{std::chrono::seconds{120}};
+    // The wait for the first byte of the body, when longer than idle_timeout: a model call, whose
+    // first byte comes after a local model loads, a long think, or a gateway's walk over its
+    // accounts (5 min each). 0 = idle_timeout.
+    std::chrono::milliseconds first_byte_timeout{0};
     bool follow_redirects = true;
     // A POST/PATCH that a reused pooled connection drops before any response byte is sent once
     // more on a fresh connection. Off by default: the server may have acted on it. A model call
@@ -67,7 +71,7 @@ struct Response {
 
 struct ClientOptions {
     ProxyConfig proxy{};      // default: direct; the app passes ProxyConfig::from_env(std::getenv)
-    std::string ca_file{};    // [network] ca_file; empty = probe (find_ca_bundle)
+    std::string ca_file{};    // a PEM bundle; empty = probe (find_ca_bundle)
     std::string user_agent{}; // empty = "lol/<version>"
     HostResolver resolver{};  // empty = the system's getaddrinfo; tests pass a fake
     std::size_t max_idle_per_host = 8;

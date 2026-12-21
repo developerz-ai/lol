@@ -359,7 +359,8 @@ render_conversation(const std::vector<ConversationComment>& comments, std::int64
                            bots,
                            last.ours ? std::string("yours")
                                      : std::format("{} ({}): answer it in the conversation "
-                                                   "(`gh pr comment {} --body-file <file>`) or "
+                                                   "(`gh pr comment {} --body-file <a file you "
+                                                   "wrote with the write tool>`) or "
                                                    "list it in the report",
                                                    last.author,
                                                    last.bot ? "bot" : "human",

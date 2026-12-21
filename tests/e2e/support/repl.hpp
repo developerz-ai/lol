@@ -46,6 +46,8 @@ class Repl {
 public:
     // The script is complete before this: the first request may come at once.
     explicit Repl(const ScriptedModel& model);
+    // A model of the test's own: `responder` answers every request.
+    explicit Repl(Responder responder);
 
     LolWorld& world() { return world_; }
 

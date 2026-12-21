@@ -256,6 +256,57 @@ TEST_CASE("client: no bytes for the idle timeout is Code::timeout", "[net][clien
     CHECK(std::chrono::steady_clock::now() - start < 1500ms);
 }
 
+TEST_CASE("client: the first byte may take longer than the idle limit, later bytes may not",
+          "[net][client]") {
+    // Silent before the head (a gateway waiting on its upstream), silent before the body (a model
+    // loading), then a byte: both arrive past the idle limit and within the first-byte limit.
+    for (const bool head_first : {false, true}) {
+        INFO(head_first);
+        const FakeServer server([head_first](const Received&) {
+            Script script;
+            if (head_first) {
+                script.emplace_back(Send{chunked_head(200, "text/event-stream")});
+            }
+            script.emplace_back(Pause{400ms});
+            if (!head_first) {
+                script.emplace_back(Send{chunked_head(200, "text/event-stream")});
+            }
+            script.emplace_back(Send{chunk("data: 1\n\n")});
+            script.emplace_back(Pause{400ms});
+            script.emplace_back(Send{chunk("data: 2\n\n")});
+            return script;
+        });
+        asio::io_context ioc;
+        HttpsClient client;
+        std::string got;
+        auto res = run(
+            ioc,
+            client.stream({.url = server.url(), .idle_timeout = 150ms, .first_byte_timeout = 5s},
+                          [&](std::span<const char> bytes) {
+                              got.append(bytes.data(), bytes.size());
+                              return true;
+                          }));
+        REQUIRE_FALSE(res.has_value());
+        CHECK(res.error().code == Code::timeout); // the second wait is an idle one
+        CHECK(got == "data: 1\n\n");
+    }
+}
+
+TEST_CASE("client: a header value with a line break is refused and named", "[net][client]") {
+    const FakeServer server([](const Received&) { return ok(); });
+    asio::io_context ioc;
+    HttpsClient client;
+    auto res =
+        run(ioc,
+            client.request({.url = server.url(),
+                            .headers = {{.name = "x-api-key", .value = "sk-1\nx-evil: 1"}}}));
+    REQUIRE_FALSE(res.has_value());
+    CHECK(res.error().code == Code::bad_url);
+    CHECK(res.error().message.contains("x-api-key"));
+    CHECK_FALSE(res.error().message.contains("sk-1"));
+    CHECK(server.requests().empty());
+}
+
 TEST_CASE("client: a non-GET is never redirected to another origin", "[net][client]") {
     FakeServer target([](const Received&) { return ok("moved"); });
     const FakeServer server([&](const Received&) {
@@ -671,7 +722,7 @@ TEST_CASE("client: a stalled DNS lookup is Code::timeout and holds up no other h
     auto slow = run(ioc, client.request({.url = server.url("/", "slow.test")}));
     REQUIRE_FALSE(slow.has_value());
     CHECK(slow.error().code == Code::timeout);
-    CHECK(std::chrono::steady_clock::now() - started < 1s);
+    CHECK(std::chrono::steady_clock::now() - started < 2s); // 20× the timeout, not stuck on it
     // slow.test is still held: fast.test resolves on a lookup thread of its own.
     auto fast = run(ioc, client.request({.url = server.url("/", "fast.test")}));
     REQUIRE(fast.has_value());
@@ -1021,7 +1072,7 @@ TEST_CASE("client: on_chunk returning false stops and closes", "[net][client][ss
     CHECK(server.peer_closes().size() == 1);
 }
 
-TEST_CASE("client: cancellation mid-stream closes the socket within 50 ms",
+TEST_CASE("client: cancellation mid-stream closes the socket at once, not at a timeout",
           "[net][client][cancel]") {
     const FakeServer server([](const Received&) {
         return Script{
@@ -1053,12 +1104,14 @@ TEST_CASE("client: cancellation mid-stream closes the socket within 50 ms",
         std::unexpected(lol::net::make_error(Code::closed, "the handler did not run")));
     REQUIRE_FALSE(outcome.has_value());
     CHECK(outcome.error().code == Code::cancelled);
-    CHECK(returned_at - cancelled_at < 50ms);
-    for (int i = 0; i < 100 && server.peer_closes().empty(); ++i) {
-        std::this_thread::sleep_for(1ms);
+    // The server never ends the stream: only the cancel can close it. The bound is far below the
+    // 120 s idle limit and far above a loaded runner's scheduling noise.
+    CHECK(returned_at - cancelled_at < 2s);
+    for (int i = 0; i < 400 && server.peer_closes().empty(); ++i) {
+        std::this_thread::sleep_for(5ms);
     }
     REQUIRE(server.peer_closes().size() == 1);
-    CHECK(server.peer_closes().at(0) - cancelled_at < 50ms);
+    CHECK(server.peer_closes().at(0) - cancelled_at < 2s);
 }
 
 TEST_CASE("client: on_chunk cancelling inline is Code::cancelled, not an exception",

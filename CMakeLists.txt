@@ -29,6 +29,7 @@ option(LOL_WERROR "Treat warnings as errors (CI)" OFF)
 option(LOL_USE_MOLD "Link with mold, else lld, when installed (Linux dev builds)" OFF)
 option(LOL_SPLIT_DWARF "Debug info in .dwo files beside the objects (Debug)" OFF)
 option(LOL_FULLY_STATIC "Fully static binary (musl/Alpine only)" OFF)
+option(LOL_FUZZ "libFuzzer targets in tests/fuzz (Clang only); off: each replays its corpus once" OFF)
 option(LOL_PCH "Precompile heavy third-party headers (cmake/pch.cmake; measured, off by default)" OFF)
 set(LOL_SANITIZE "" CACHE STRING "Sanitizers, e.g. address,undefined or thread")
 set(LOL_VERSION_STRING "" CACHE STRING "Version baked into the binary; empty = <last tag>-dev (CI passes the tag)")
@@ -73,11 +74,16 @@ target_compile_definitions(lol_options INTERFACE
   BOOST_ASIO_SEPARATE_COMPILATION # Asio/Beast implementation compiled once, in src/boost_impl.cpp
   BOOST_BEAST_SEPARATE_COMPILATION
   BOOST_BEAST_USE_STD_STRING_VIEW
+  # libstdc++'s bounds and precondition checks (an empty optional, a span index, front() of an
+  # empty vector): on in Debug, and in every sanitizer build below.
   $<$<CONFIG:Debug>:_GLIBCXX_ASSERTIONS>)
 
 if(LOL_SANITIZE)
   target_compile_options(lol_options INTERFACE -fsanitize=${LOL_SANITIZE} -fno-sanitize-recover=all)
   target_link_options(lol_options INTERFACE -fsanitize=${LOL_SANITIZE})
+  # The sanitizer legs are the gate's only C++ builds: libstdc++'s assertions run there too
+  # (canary_assertions_fail proves it).
+  target_compile_definitions(lol_options INTERFACE _GLIBCXX_ASSERTIONS)
   # GCC + TSan only: -Wnull-dereference fires in shared_ptr::get inlined from
   # asio::operator==(strand, strand) (a pointer Asio has checked). The GCC ASan build compiles the
   # same sources at the same -O2 with the warning as an error, so lol's own code stays covered.
@@ -168,6 +174,8 @@ if(LOL_BUILD_TESTS)
   catch_discover_tests(lol_tests DISCOVERY_MODE PRE_TEST ADD_TAGS_AS_LABELS
     PROPERTIES TIMEOUT 120)
 
+  include(cmake/fuzz.cmake) # tests/fuzz: each target's seed corpus replayed, label fuzz
+
   # embed.cmake refuses a file that would break out of its raw string literal.
   add_test(NAME embed_rejects_delimiter
     COMMAND ${CMAKE_COMMAND} -DLOL_EMBED_ROOT=${CMAKE_SOURCE_DIR}/tests/fixtures/embed
@@ -211,6 +219,14 @@ if(LOL_BUILD_TESTS)
       COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR} --target lol_canary_mismatch_static)
     set_tests_properties(canary_mismatch_refused_by_clang PROPERTIES LABELS canary
       PASS_REGULAR_EXPRESSION "error: .*Wmismatched-new-delete")
+  endif()
+  if(LOL_SANITIZE)
+    # The sanitizer legs are the gate's only C++ builds: libstdc++'s assertions must be on there.
+    add_executable(lol_canary_assertions tests/canary/assertions.cpp)
+    target_link_libraries(lol_canary_assertions PRIVATE lol_options)
+    add_test(NAME canary_assertions_fail COMMAND lol_canary_assertions)
+    set_tests_properties(canary_assertions_fail PROPERTIES LABELS canary
+      PASS_REGULAR_EXPRESSION "Assertion '.*' failed")
   endif()
   if(LOL_SANITIZE MATCHES "undefined")
     add_executable(lol_canary_ub tests/canary/ub.cpp)

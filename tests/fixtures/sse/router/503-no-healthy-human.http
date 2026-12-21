@@ -1,0 +1,4 @@
+HTTP/1.1 503 Service Unavailable
+content-type: application/json
+
+{"type":"error","error":{"type":"overloaded_error","message":"no healthy account in pool default: every account needs a login; reconnect one at https://router.example.test/accounts","router":{"wall":"human","scope":"pool","retryable":false,"reset_at":null,"reset_source":null,"retry_after_s":null,"accounts":[{"account":"acct_7f3a","state":"needs-reauth","reset_at":null}],"pools":["default"],"signal":null,"attempts":0,"request_id":"req_fixture","reconnect":[]}}}

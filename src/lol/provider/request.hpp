@@ -3,10 +3,12 @@
 // What a caller asks a provider for: one model turn.
 
 #include "lol/provider/message.hpp"
+#include "lol/provider/quirks.hpp"
 
 #include <boost/json/object.hpp>
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -23,6 +25,10 @@ enum class Reasoning : std::uint8_t { off, low, medium, high };
 struct Request {
     std::string model{};
     std::string system{};
+    // The volatile end of the system prompt (date, staff, git, tree): after the cached part, so a
+    // change to it leaves the long stable part warm. Anthropic: a second system block without a
+    // mark; the OpenAI formats: appended after a blank line.
+    std::string system_tail{};
     std::vector<Message> messages{};
     std::vector<ToolDef> tools{};
     std::int64_t max_tokens = 16384;
@@ -36,8 +42,21 @@ struct Request {
     // False: a provider that is down ends the call after the quick tries, for a caller that has
     // another model to turn to (an automatic pick, which main replaces; docs/idea/15 § 2).
     bool wait_out_outages = true;
-    std::string cache_key{}; // session id; OpenAI-compat `prompt_cache_key` when the quirk says so
-    std::string agent{};     // the asking agent's name ("main", a subagent's); empty = unnamed
+    std::string agent{}; // the asking agent's name ("main", a subagent's); empty = unnamed
+    // How the model list says this model takes thinking (Anthropic format); the router sets it per
+    // target. Unset: a form learned from a 400, else the model's name decides.
+    std::optional<ThinkingForm> thinking_form{};
+    // The session's random secret (the store keeps it, Sessions::secret). The provider layer turns
+    // it into session_key(secret, host, agent) for the host it calls: the `x-session-id` header,
+    // and `prompt_cache_key` where the quirk allows. Empty: no session header.
+    std::string session_secret{};
+    // False for a one-shot request (judge, pulse): nothing will read a cache written for it, so no
+    // cache mark is sent.
+    bool cache = true;
+    // The agent waits long between calls (it has waited past 4 minutes once, or it is main with
+    // subagents): cache marks last an hour (2x a write, against rewriting all after each gap).
+    // The provider also sets it for an agent it saw wait that long.
+    bool cache_hour = false;
 };
 
 } // namespace lol::provider

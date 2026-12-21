@@ -3,6 +3,7 @@
 
 #include "lol/tools/web/fetch.hpp"
 
+#include "lol/simd/utf8.hpp"
 #include "lol/tools/fs.hpp"
 #include "lol/tools/process.hpp"
 #include "lol/tools/services.hpp"
@@ -10,10 +11,14 @@
 #include "lol/tools/web/chrome.hpp"
 #include "lol/tools/web/html.hpp"
 #include "lol/tools/web/summarizer.hpp"
+#include "lol/tools/workers.hpp"
+
+#include <openssl/evp.h>
 
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/deferred.hpp>
 #include <boost/asio/experimental/parallel_group.hpp>
+#include <boost/asio/ip/address.hpp>
 #include <boost/asio/this_coro.hpp>
 #include <boost/asio/use_awaitable.hpp>
 #include <boost/json/parse.hpp>
@@ -24,6 +29,9 @@
 #include <cctype>
 #include <exception>
 #include <format>
+#include <limits>
+#include <mutex>
+#include <optional>
 #include <system_error>
 #include <utility>
 
@@ -38,6 +46,8 @@ constexpr std::size_t kMaxHosts = 256;
 constexpr std::size_t kShownBytes = 100UZ * 1024;
 constexpr std::size_t kTinyBody = 2048;
 constexpr std::chrono::milliseconds kPdfDeadline{60'000};
+constexpr std::size_t kMaxPicture = 5UZ * 1024 * 1024; // as read: what a provider takes
+constexpr std::size_t kNoText = 50;                    // fewer visible bytes: an empty page
 
 std::string lower(std::string_view s) {
     std::string out(s);
@@ -146,17 +156,102 @@ save(const std::filesystem::path& dir, const std::string& name, std::string_view
     return path;
 }
 
+std::string base64(std::string_view bytes) {
+    std::string out(4 * ((bytes.size() + 2) / 3), '\0');
+    const auto n = EVP_EncodeBlock(reinterpret_cast<unsigned char*>(out.data()),
+                                   reinterpret_cast<const unsigned char*>(bytes.data()),
+                                   static_cast<int>(bytes.size()));
+    out.resize(static_cast<std::size_t>(std::max(n, 0)));
+    return out;
+}
+
 struct Item {
     std::string text;
     bool ok = false;
 };
 
+// The one picture a result carries: the first URL's that has one. Only the best so far is
+// encoded and held, so a call of many large pictures keeps one, not all of them.
+class FirstPicture {
+public:
+    void offer(std::size_t index, std::string_view type, std::string_view bytes) {
+        {
+            const std::scoped_lock lock(mutex_);
+            if (index >= index_) {
+                return;
+            }
+        }
+        auto encoded = base64(bytes); // outside the lock: megabytes
+        const std::scoped_lock lock(mutex_);
+        if (index < index_) {
+            index_ = index;
+            image_ = Image{.media_type = std::string(type), .base64 = std::move(encoded)};
+        }
+    }
+
+    std::optional<Image> take() {
+        const std::scoped_lock lock(mutex_);
+        return std::exchange(image_, std::nullopt);
+    }
+
+private:
+    std::mutex mutex_;
+    std::size_t index_ = std::numeric_limits<std::size_t>::max();
+    std::optional<Image> image_;
+};
+
+// The browser a call's pages fall back to: launched by the first page that needs it, shared by the
+// call's other pages (tabs side by side, Browser::kTabs at once), closed when the call ends.
+class Chrome {
+public:
+    Chrome(std::function<std::filesystem::path()> find,
+           std::filesystem::path profile,
+           SpawnHooks hooks)
+        : find_(std::move(find)), profile_(std::move(profile)), hooks_(std::move(hooks)) {}
+
+    asio::awaitable<std::expected<Browser*, std::string>> get() {
+        const auto permit = co_await gate_.take();
+        if (!tried_) {
+            tried_ = true;
+            auto exe = find_ ? find_() : std::filesystem::path();
+            if (exe.empty()) {
+                browser_ = std::unexpected(std::string(kNoBrowser));
+            } else {
+                browser_ = co_await Browser::launch(
+                    {.exe = std::move(exe), .profile_dir = profile_, .hooks = hooks_});
+            }
+        }
+        if (!browser_) {
+            co_return std::unexpected(browser_.error());
+        }
+        co_return browser_->get();
+    }
+
+    asio::awaitable<void> close() {
+        if (browser_) {
+            co_await (*browser_)->close();
+        }
+    }
+
+private:
+    std::function<std::filesystem::path()> find_;
+    std::filesystem::path profile_;
+    SpawnHooks hooks_;
+    Semaphore gate_{1};
+    bool tried_ = false;
+    std::expected<std::unique_ptr<Browser>, std::string> browser_ =
+        std::unexpected(std::string("not launched"));
+};
+
 struct Request {
     std::shared_ptr<FetchState> state;
+    std::shared_ptr<Chrome> chrome;
     Http* http = nullptr;
     Summarizer* summarizer = nullptr;
     SpawnHooks hooks;
-    std::filesystem::path dir; // <scratch>/web
+    std::shared_ptr<FirstPicture> picture;
+    boost::asio::any_io_executor pool; // the blocking pool: page extraction runs there
+    std::filesystem::path dir;         // <scratch>/web
     bool raw = false;
     std::string question;
 };
@@ -181,7 +276,109 @@ asio::awaitable<std::string> pdf_text(const std::filesystem::path& pdf, SpawnHoo
     co_return out->out;
 }
 
-asio::awaitable<Item> fetch_one(Request req, std::string url) {
+// The charset a page declares: its Content-Type, else a <meta> in its first 1024 bytes.
+std::string declared_charset(std::string_view content_type, std::string_view body) {
+    const auto find = [](std::string_view s) {
+        const auto low = lower(s);
+        auto at = low.find("charset=");
+        if (at == std::string::npos) {
+            return std::string();
+        }
+        at += std::string_view("charset=").size();
+        while (at < low.size() && (low[at] == '"' || low[at] == '\'' || low[at] == ' ')) {
+            ++at;
+        }
+        auto end = at;
+        while (end < low.size() && (std::isalnum(static_cast<unsigned char>(low[end])) != 0 ||
+                                    low[end] == '-' || low[end] == '_')) {
+            ++end;
+        }
+        return low.substr(at, end - at);
+    };
+    auto declared = find(content_type);
+    constexpr std::size_t kPrescan = 1024; // as a browser's prescan
+    return declared.empty() ? find(body.substr(0, kPrescan)) : declared;
+}
+
+// A Latin-1 or Windows-1252 page as UTF-8. A page that declares one but is valid UTF-8 was
+// mislabelled (common), and is kept as it is.
+void to_utf8(std::string& body, std::string_view charset) {
+    static constexpr std::array<std::string_view, 8> kWestern{"iso-8859-1",
+                                                              "iso8859-1",
+                                                              "latin1",
+                                                              "l1",
+                                                              "windows-1252",
+                                                              "cp1252",
+                                                              "x-cp1252",
+                                                              "us-ascii"};
+    if (std::ranges::find(kWestern, charset) == kWestern.end()) {
+        return;
+    }
+    if (const auto checked = simd::valid_utf8(body); checked == body) {
+        return;
+    }
+    body = windows1252_to_utf8(body);
+}
+
+std::string_view picture_type(std::string_view content_type) {
+    for (const std::string_view t : {"image/png", "image/jpeg", "image/gif", "image/webp"}) {
+        if (content_type.starts_with(t)) {
+            return t;
+        }
+    }
+    return {};
+}
+
+// A picture URL: saved with its own extension, and shown when a provider takes its size.
+Item picture(const Request& req,
+             std::size_t index,
+             const Fetched& f,
+             std::string_view type,
+             const std::string& id) {
+    const auto ext = type.substr(type.find('/') + 1);
+    auto saved = save(req.dir, std::format("{}.{}", id, ext == "jpeg" ? "jpg" : ext), f.body);
+    auto text =
+        std::format("## {}\nstatus: {}\n[picture, {} bytes, {}] {}",
+                    f.final_url,
+                    f.status,
+                    f.body.size(),
+                    type,
+                    saved ? "saved: " + saved->string() : "saving failed: " + saved.error());
+    const bool shown = f.body.size() <= kMaxPicture;
+    if (shown) {
+        req.picture->offer(index, type, f.body);
+    } else {
+        text += std::format("\n(too large to show: over {} MB)", kMaxPicture / (1024UZ * 1024));
+    }
+    return Item{.text = std::move(text), .ok = f.status < 400 && (saved.has_value() || shown)};
+}
+
+// The page as headless Chrome renders it, extracted; why not when it cannot be.
+struct Shown {
+    Page page;
+    std::string final_url;
+};
+
+asio::awaitable<std::expected<Shown, std::string>> through_chrome(const Request& req,
+                                                                  const std::string& url) {
+    auto browser = co_await req.chrome->get();
+    if (!browser) {
+        co_return std::unexpected(browser.error());
+    }
+    auto r = co_await (*browser)->render(url);
+    if (!r) {
+        co_return std::unexpected(r.error());
+    }
+    if (looks_blocked(200, "text/html", r->html)) {
+        co_return std::unexpected(std::string("still a challenge page in headless Chrome"));
+    }
+    auto page = co_await offload(req.pool, [&r](std::stop_token stop) {
+        return extract(r->html, r->final_url, true, std::move(stop));
+    });
+    co_return Shown{.page = std::move(page), .final_url = std::move(r->final_url)};
+}
+
+asio::awaitable<Item> fetch_one(Request req, std::string url, std::size_t index) {
     auto got = co_await req.state->get(*req.http, url);
     if (!got) {
         co_return Item{.text = std::format("## {}\nerror: {}", url, got.error()), .ok = false};
@@ -190,21 +387,37 @@ asio::awaitable<Item> fetch_one(Request req, std::string url) {
     const auto type = lower(f.content_type);
     // Two URLs can land on one final URL with different bodies: each keeps its own file.
     const auto id = hex_id(std::format("{}\n{}", f.url, f.final_url));
-    if (looks_blocked(f.status, type, f.body)) {
-        co_return Item{.text = std::format(
-                           "## {}\nstatus: {}\nblocked: needs a real browser. Use a browser MCP "
-                           "tool (playwright, browser-use, chrome-devtools) if one is "
-                           "configured; lol ships no browser.",
-                           f.final_url,
-                           f.status),
-                       .ok = false};
+    std::optional<Shown> shown;
+    std::string via;  // how the page was read, when not by a plain request
+    std::string note; // what the reader should know about the text below
+    if (!req.raw && looks_blocked(f.status, type, f.body)) {
+        auto r = co_await through_chrome(req, f.final_url);
+        if (!r) {
+            co_return Item{
+                .text = std::format("## {}\nstatus: {}\nblocked ({}). A browser MCP server can do "
+                                    "what lol cannot (logins, challenges): use its tool if one is "
+                                    "configured, or add one to .mcp.json (Playwright MCP, Chrome "
+                                    "DevTools MCP).",
+                                    f.final_url,
+                                    f.status,
+                                    r.error()),
+                .ok = false};
+        }
+        shown = std::move(*r);
+        via = "headless Chrome: the plain request was blocked";
+    }
+    if (const auto pictured = picture_type(type); !shown && !pictured.empty()) {
+        co_return picture(req, index, f, pictured, id);
     }
     std::string title;
     std::string content;
     std::string ext = "md";
     const bool pdf_body =
         type.find("application/pdf") != std::string::npos || f.body.starts_with("%PDF-");
-    if (req.raw && (pdf_body || looks_binary(f.body))) {
+    if (shown) {
+        title = std::move(shown->page.title);
+        content = std::move(shown->page.markdown);
+    } else if (req.raw && (pdf_body || looks_binary(f.body))) {
         // raw: no extraction. A body that is not text is saved and pointed at, never decoded.
         auto bin = save(req.dir, id + (pdf_body ? ".pdf" : ".bin"), f.body);
         co_return Item{
@@ -215,9 +428,7 @@ asio::awaitable<Item> fetch_one(Request req, std::string url) {
                                 f.content_type.empty() ? "unknown type" : f.content_type,
                                 bin ? "saved: " + bin->string() : "saving failed: " + bin.error()),
             .ok = f.status < 400 && bin.has_value()}; // unsaved, the body reached no one
-    }
-    // raw: the body as is (the final branch); otherwise by what the body is
-    if (!req.raw && pdf_body) {
+    } else if (!req.raw && pdf_body) {                // raw: the body as is (the last branch)
         auto pdf = save(req.dir, id + ".pdf", f.body);
         if (!pdf) {
             co_return Item{
@@ -230,9 +441,36 @@ asio::awaitable<Item> fetch_one(Request req, std::string url) {
         content = pretty_json(f.body).value_or(f.body);
         ext = "json";
     } else if (!req.raw && looks_html(type, f.body)) {
-        auto page = extract(f.body, f.final_url);
+        auto body = f.body;
+        to_utf8(body, declared_charset(type, body));
+        // Off the agent's strand: a page of megabytes must not hold the agent's other calls.
+        auto page = co_await offload(req.pool, [&body, &f](std::stop_token stop) {
+            return extract(body, f.final_url, true, std::move(stop));
+        });
         title = std::move(page.title);
         content = std::move(page.markdown);
+        const auto visible =
+            std::ranges::count_if(content, [](unsigned char c) { return std::isspace(c) == 0; });
+        if (static_cast<std::size_t>(visible) < kNoText &&
+            lower(body).find("<script") != std::string::npos) {
+            if (auto r = co_await through_chrome(req, f.final_url);
+                r && !r->page.markdown.empty()) {
+                title = r->page.title.empty() ? title : std::move(r->page.title);
+                content = std::move(r->page.markdown);
+                via = "headless Chrome: the page builds itself with JavaScript";
+            } else {
+                const auto failed = std::format("headless Chrome could not read it: {}; see it "
+                                                "with web {{urls: [\"{}\"], look: \"desktop\"}}",
+                                                r ? std::string("it rendered no text") : r.error(),
+                                                f.url);
+                if (visible == 0) {
+                    content = std::format(
+                        "(no text: the page builds itself with JavaScript, and {})", failed);
+                } else { // what little it has is kept, and saved: the fallback's failure is a note
+                    note = std::format("the page may build itself with JavaScript, and {}", failed);
+                }
+            }
+        }
     } else if (!req.raw && looks_binary(f.body)) {
         auto bin = save(req.dir, id + ".bin", f.body);
         content = bin ? std::format("[binary content, {} bytes, {}] saved: {}",
@@ -246,6 +484,9 @@ asio::awaitable<Item> fetch_one(Request req, std::string url) {
                        .ok = f.status < 400 && bin.has_value()};
     } else {
         content = f.body;
+        if (type.starts_with("text/")) {
+            to_utf8(content, declared_charset(type, {}));
+        }
         ext = "txt";
     }
     auto saved = save(req.dir, std::format("{}.{}", id, ext), content);
@@ -271,13 +512,23 @@ asio::awaitable<Item> fetch_one(Request req, std::string url) {
         content += std::format("\n[cut at 100 KB; full text: {}]", saved_note);
     }
     std::string head = std::format("## {}\nstatus: {}", f.final_url, f.status);
+    if (!via.empty()) {
+        head += std::format("\nread by: {}", via);
+    }
+    if (f.age) {
+        head += std::format("\ncached: {} min ago",
+                            std::chrono::duration_cast<std::chrono::minutes>(*f.age).count());
+    }
     if (!title.empty()) {
         head += std::format("\ntitle: {}", title);
+    }
+    if (!note.empty()) {
+        head += std::format("\nnote: {}", note);
     }
     head += std::format("\nsaved: {}", saved_note);
     // Neither an answer nor a file: the page reached no one.
     co_return Item{.text = std::format("{}\n\n{}", head, content),
-                   .ok = f.status < 400 && delivered};
+                   .ok = (shown || f.status < 400) && delivered};
 }
 
 } // namespace
@@ -287,25 +538,35 @@ run_fetch(std::shared_ptr<FetchState> state, const Args& args, Ctx& ctx) {
     if (ctx.services.http == nullptr) {
         co_return fail("web: no HTTP client in this session");
     }
+    const auto& limits = state->limits();
+    auto chrome = std::make_shared<Chrome>(
+        limits.browser,
+        ctx.scratch_dir / "web" /
+            std::format("chrome-{:016x}", hash_bytes(ctx.call_id + ctx.session_id)),
+        SpawnHooks{.on_spawn = ctx.services.on_spawn, .on_exit = ctx.services.on_exit});
     const Request req{.state = std::move(state),
+                      .chrome = chrome,
                       .http = ctx.services.http,
                       .summarizer = ctx.services.summarizer,
                       .hooks = {.on_spawn = ctx.services.on_spawn, .on_exit = ctx.services.on_exit},
+                      .picture = std::make_shared<FirstPicture>(),
+                      .pool = ctx.services.blocking,
                       .dir = ctx.scratch_dir / "web",
                       .raw = args.contains("raw") && args.at("raw").as_bool(),
                       .question = args.contains("question")
                                       ? std::string(args.at("question").as_string())
                                       : std::string()};
     const auto ex = co_await asio::this_coro::executor;
-    using Op = decltype(asio::co_spawn(ex, fetch_one(req, std::string()), asio::deferred));
+    using Op = decltype(asio::co_spawn(ex, fetch_one(req, std::string(), 0), asio::deferred));
     std::vector<Op> ops;
     for (const auto& u : args.at("urls").as_array()) {
-        ops.push_back(
-            asio::co_spawn(ex, fetch_one(req, std::string(u.as_string())), asio::deferred));
+        ops.push_back(asio::co_spawn(
+            ex, fetch_one(req, std::string(u.as_string()), ops.size()), asio::deferred));
     }
     auto [order, errors, items] =
         co_await asio::experimental::make_parallel_group(std::move(ops))
             .async_wait(asio::experimental::wait_for_all(), asio::use_awaitable);
+    co_await chrome->close(); // on an exception instead, its destructor kills the tree
     for (const auto& e : errors) {
         if (e) {
             std::rethrow_exception(e); // cancellation (or a bug) surfaces to the executor
@@ -313,12 +574,14 @@ run_fetch(std::shared_ptr<FetchState> state, const Args& args, Ctx& ctx) {
     }
     std::string out;
     bool any_ok = false;
-    for (const auto& item : items) {
+    for (auto& item : items) {
         out += out.empty() ? "" : "\n\n";
         out += item.text;
         any_ok = any_ok || item.ok;
     }
-    co_return any_ok ? ok(std::move(out)) : fail(std::move(out));
+    auto result = any_ok ? ok(std::move(out)) : fail(std::move(out));
+    result.image = req.picture->take();
+    co_return result;
 }
 
 bool looks_blocked(int status, std::string_view content_type, std::string_view body) {
@@ -356,6 +619,51 @@ bool looks_blocked(int status, std::string_view content_type, std::string_view b
            looks_html(content_type, body);
 }
 
+bool private_host(std::string_view host) {
+    if (host.size() > 2 && host.front() == '[' && host.back() == ']') {
+        host = host.substr(1, host.size() - 2);
+    }
+    boost::system::error_code ec;
+    auto address = asio::ip::make_address(host, ec);
+    if (!ec) {
+        if (address.is_v6() && address.to_v6().is_v4_mapped()) {
+            address = asio::ip::make_address_v4(asio::ip::v4_mapped, address.to_v6());
+        }
+        if (address.is_loopback() || address.is_unspecified()) {
+            return true;
+        }
+        if (address.is_v4()) {
+            const auto b = address.to_v4().to_bytes();
+            return b[0] == 10 || (b[0] == 172 && (b[1] & 0xF0U) == 16) ||
+                   (b[0] == 192 && b[1] == 168) || (b[0] == 169 && b[1] == 254) ||
+                   (b[0] == 100 && (b[1] & 0xC0U) == 64); // carrier-grade NAT (Tailscale)
+        }
+        const auto v6 = address.to_v6();
+        return v6.is_link_local() || (v6.to_bytes()[0] & 0xFEU) == 0xFC; // fc00::/7
+    }
+    const auto name = lower(host);
+    return name == "localhost" || name.find('.') == std::string::npos ||
+           std::ranges::any_of(
+               std::array<std::string_view, 5>{
+                   ".localhost", ".local", ".internal", ".lan", ".home.arpa"},
+               [&name](std::string_view tld) { return name.ends_with(tld); });
+}
+
+std::string encode_url(std::string_view url) {
+    constexpr std::string_view kNever = "\"<>\\^`{|}";
+    std::string out;
+    out.reserve(url.size());
+    for (const char ch : url) {
+        const auto c = static_cast<unsigned char>(ch);
+        if (c <= 0x20 || c >= 0x7F || kNever.find(ch) != std::string_view::npos) {
+            out += std::format("%{:02X}", c);
+        } else {
+            out += ch;
+        }
+    }
+    return out;
+}
+
 std::shared_ptr<Semaphore> FetchState::host_slots(const std::string& host) {
     const std::scoped_lock lock(mutex_);
     auto& slot = hosts_[host];
@@ -388,7 +696,13 @@ void FetchState::finish(const std::string& url,
         // Errors, HTTP errors (a 429 must not stick for 15 minutes) and challenge pages are
         // not cached; the waiters of this flight still get the result.
         const auto& r = flight->result;
-        if (!r || r->status >= 400 || looks_blocked(r->status, lower(r->content_type), r->body)) {
+        // A local server's page changes with every build, whether asked for or redirected to.
+        const auto local = [](const std::string& u) {
+            const auto parts = split_url(u);
+            return parts && private_host(parts->host);
+        };
+        if (!r || r->status >= 400 || looks_blocked(r->status, lower(r->content_type), r->body) ||
+            local(url) || local(r->final_url)) {
             if (auto it = flights_.find(url); it != flights_.end() && it->second == flight) {
                 flights_.erase(it);
             }
@@ -421,29 +735,55 @@ void FetchState::finish(const std::string& url,
     flight->gate.release();
 }
 
-asio::awaitable<std::expected<Fetched, std::string>> FetchState::get(Http& http, std::string url) {
-    std::shared_ptr<Flight> flight;
-    bool leader = false;
+void FetchState::abandon(const std::string& url, const std::shared_ptr<Flight>& flight) {
     {
         const std::scoped_lock lock(mutex_);
-        const auto now = std::chrono::steady_clock::now();
-        if (auto it = flights_.find(url);
-            it != flights_.end() && (!it->second->done || now - it->second->at <= limits_.ttl)) {
-            flight = it->second;
-        } else {
-            flight = std::make_shared<Flight>();
-            flights_[url] = flight;
-            leader = true;
+        if (auto it = flights_.find(url); it != flights_.end() && it->second == flight) {
+            flights_.erase(it);
         }
+        flight->abandoned = true;
+        flight->done = true;
     }
-    if (!leader) {
+    flight->gate.release();
+}
+
+asio::awaitable<std::expected<Fetched, std::string>> FetchState::get(Http& http, std::string url) {
+    std::shared_ptr<Flight> flight;
+    for (;;) {
+        bool leader = false;
+        bool cached = false;
+        {
+            const std::scoped_lock lock(mutex_);
+            const auto now = std::chrono::steady_clock::now();
+            if (auto it = flights_.find(url);
+                it != flights_.end() &&
+                (!it->second->done || now - it->second->at <= limits_.ttl)) {
+                flight = it->second;
+                cached = flight->done;
+            } else {
+                flight = std::make_shared<Flight>();
+                flights_[url] = flight;
+                leader = true;
+            }
+        }
+        if (leader) {
+            break;
+        }
         co_await flight->gate.acquire();
         flight->gate.release(); // pass it on to the next waiter
         const std::scoped_lock lock(mutex_);
-        co_return flight->result;
+        if (flight->abandoned) {
+            continue; // its leader was cancelled: this caller fetches (or joins who does)
+        }
+        auto result = flight->result;
+        if (cached && result) {
+            result->age = std::chrono::steady_clock::now() - flight->at;
+        }
+        co_return result;
     }
 
-    // The leader settles the flight on every exit, cancellation included, so waiters never hang.
+    // The leader settles the flight on every exit. Cancelled, it abandons it: the waiters do not
+    // inherit its cancellation, the next one fetches.
     struct Settle {
         FetchState& self;
         const std::string& url;
@@ -460,7 +800,7 @@ asio::awaitable<std::expected<Fetched, std::string>> FetchState::get(Http& http,
 
         ~Settle() {
             if (!settled) {
-                self.finish(url, flight, std::unexpected(std::string("cancelled")));
+                self.abandon(url, flight);
             }
         }
     } settle{*this, url, flight};
@@ -473,7 +813,7 @@ asio::awaitable<std::expected<Fetched, std::string>> FetchState::get(Http& http,
 
 asio::awaitable<std::expected<Fetched, std::string>> FetchState::fetch(Http& http,
                                                                        std::string url) {
-    Fetched out{.url = url, .final_url = url};
+    Fetched out{.url = url, .final_url = encode_url(url)};
     bool refreshed = false;
     for (;;) {
         const auto parts = split_url(out.final_url);
@@ -481,7 +821,11 @@ asio::awaitable<std::expected<Fetched, std::string>> FetchState::fetch(Http& htt
             parts->host.empty()) {
             co_return std::unexpected(std::format("not an http(s) URL: {}", out.final_url));
         }
-        HttpRequest req{.method = "GET", .url = out.final_url, .headers = chrome_headers()};
+        // The transport never follows: each hop comes back here, through the cookie jar.
+        HttpRequest req{.method = "GET",
+                        .url = out.final_url,
+                        .headers = chrome_headers(),
+                        .follow_redirects = false};
         if (auto cookie = jar_.header_for(out.final_url); !cookie.empty()) {
             req.headers.emplace_back("Cookie", std::move(cookie));
         }
@@ -519,7 +863,7 @@ asio::awaitable<std::expected<Fetched, std::string>> FetchState::fetch(Http& htt
             co_return std::unexpected(std::format(
                 "more than {} redirects (last: {})", limits_.max_redirects, out.final_url));
         }
-        auto resolved = resolve_url(out.final_url, *next);
+        auto resolved = resolve_url(out.final_url, encode_url(*next));
         if (!resolved) {
             co_return std::unexpected(
                 std::format("bad redirect target \"{}\" from {}", *next, out.final_url));

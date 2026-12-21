@@ -1,0 +1,1 @@
+{"mcpServers":{"fs":{"command":"npx","args":["-y","@x/fs","${HOME}"],"env":{"K":"${MISSING:-d}"}},"web":{"type":"http","url":"https://x.test/mcp","headers":{"Authorization":"Bearer ${TOKEN}"}}}}

@@ -121,17 +121,34 @@ TEST_CASE("tail: one long goal still keeps its latest tool exchanges", "[agent][
     CHECK(h[s].role == Role::assistant); // the call, with its result after it
 }
 
-TEST_CASE("elision: usage readings that counted the old text are dropped", "[agent][compact]") {
+TEST_CASE("elision: the provider's count stays the base, less what was elided",
+          "[agent][compact]") {
+    // What cannot be elided (call arguments, text) is in the provider's count and not in the
+    // bytes: an estimate from bytes alone (18k for a real 80k) never reaches the threshold.
     auto h = rounds(12, std::string(4000, 'q'));
-    h.back().usage = {}; // the tool turn; give the last assistant a stale big reading
-    h[h.size() - 2].usage = {90'000, 100, 0, 0};
-    const auto before = estimate_tokens(h);
+    h[h.size() - 4].usage = {50'000, 100, 0, 0}; // an older reading: superseded by the last
+    h[h.size() - 2].usage = {60'000, 100, 30'000, 0};
+    const auto before = estimate_tokens(h); // 90'100 + the last result's 1k
     REQUIRE(elide_old_tool_output(h) == 2);
-    for (const auto& m : h) {
-        CHECK(m.usage == lol::provider::Usage{});
-    }
-    CHECK(estimate_tokens(h) < before);
-    CHECK(estimate_tokens(h) < 20'000);
+    const auto after = estimate_tokens(h);
+    const auto saved = before - after; // two results of ~4 KB: ~2k tokens
+    CHECK(saved > 1'900);
+    CHECK(saved < 2'100);
+    CHECK(h[h.size() - 4].usage == lol::provider::Usage{});
+
+    auto r = rounds(3, "x");
+    auto read = [](std::string id) {
+        return calls({call(std::move(id), "read", {{"path", "a.cpp"}})});
+    };
+    r.push_back(read("r1"));
+    r.push_back(tool_turn("r1", std::string(8000, 'a')));
+    r.push_back(read("r2"));
+    r.push_back(tool_turn("r2", std::string(8000, 'A')));
+    r[r.size() - 2].usage = {80'000, 10, 0, 0};
+    const auto read_before = estimate_tokens(r);
+    REQUIRE(elide_superseded_reads(r, 1, *std::pmr::get_default_resource()) > 1'900);
+    CHECK(estimate_tokens(r) > read_before - 2'100);
+    CHECK(estimate_tokens(r) > 70'000);
 }
 
 TEST_CASE("summary: a failing compact call is an error, history untouched", "[agent][compact]") {
@@ -378,6 +395,41 @@ TEST_CASE("agent: compacts before the request that would not fit, and /compact n
         }(ex, model, cheap, tools, obs, dir, pins);
     });
     CHECK(obs.saw("compact main"));
+}
+
+TEST_CASE("agent: a compact model that fails over is reported like the agent's own",
+          "[agent][compact]") {
+    FakeProvider model;
+    FakeProvider cheap;
+    FakeTools tools;
+    RecordingObserver obs;
+    TempDir dir;
+    cheap.respond([](const auto& req) {
+        return req.model == "cheap-a"
+                   ? FakeProvider::Reply(std::unexpected(fake_error(429, "slow down")))
+                   : FakeProvider::Reply(say("summary"));
+    });
+    auto r = run_async([&](auto ex) {
+        return [](auto ex2,
+                  FakeProvider& m,
+                  FakeProvider& c,
+                  FakeTools& t,
+                  RecordingObserver& o,
+                  TempDir& d) -> asio::awaitable<std::expected<void, Failure>> {
+            Compactor compactor(
+                c, [] { return std::vector<std::string>{"cheap-a", "cheap-b"}; }, "SUMMARISE", 0);
+            AgentSpec spec;
+            spec.models = {"main"};
+            Agent agent(
+                ex2,
+                spec,
+                Services{m, t, o, d.path(), d.path(), nullptr, nullptr, &compactor, nullptr});
+            REQUIRE(agent.restore(rounds(12, "old tool output")));
+            co_return co_await agent.compact_now();
+        }(ex, model, cheap, tools, obs, dir);
+    });
+    REQUIRE(r);
+    CHECK(std::ranges::contains(obs.notices, "▶ failover: cheap-a → cheap-b (429)"));
 }
 
 TEST_CASE("agent: /compact without a compact model says so and changes nothing",
@@ -716,9 +768,8 @@ TEST_CASE("elision: superseded and stale reads become stubs, in batches", "[agen
     CHECK(std::get<lol::provider::ToolResult>(h[4].parts[0]).content ==
           "[dropped: b.cpp was edited after this read; read it again if needed]");
     CHECK(std::get<lol::provider::ToolResult>(h[8].parts[0]).content == std::string(8000, 'A'));
-    for (const auto& m : h) {
-        CHECK(m.usage == lol::provider::Usage{});
-    }
+    CHECK(h[7].usage.in < 9'000); // the reading stays, less what the stubs took out
+    CHECK(h[7].usage.in > 4'000);
     CHECK(elide_superseded_reads(h, 1, *std::pmr::get_default_resource()) == 0); // once
 }
 
@@ -879,4 +930,371 @@ TEST_CASE("agent: a compaction that leaves it near the threshold elides harder",
             return r != nullptr && r->content.starts_with("[elided: ");
         });
     }));
+}
+
+namespace {
+
+// An assistant turn that thought (signed) before its calls.
+Message thought(Message m, std::string sig) {
+    m.parts.insert(m.parts.begin(), lol::provider::Thinking{"hmm", std::move(sig)});
+    return m;
+}
+
+std::size_t thinking_parts(std::span<const Message> h, std::size_t from = 0) {
+    std::size_t n = 0;
+    for (auto i = from; i < h.size(); ++i) {
+        n += static_cast<std::size_t>(std::ranges::count_if(h[i].parts, [](const auto& p) {
+            return std::holds_alternative<lol::provider::Thinking>(p);
+        }));
+    }
+    return n;
+}
+
+} // namespace
+
+TEST_CASE("thinking: stripped from the edited message on, the prefix before it keeps its own",
+          "[agent][compact]") {
+    std::vector<Message> h{user_message("go"),
+                           thought(say("a"), "s1"),
+                           user_message("more"),
+                           thought(say("b"), "s2"),
+                           thought(say("c"), "s3")};
+    CHECK(strip_thinking_from(h, 3) == 2);
+    CHECK(thinking_parts(h) == 1);
+    CHECK(std::holds_alternative<lol::provider::Thinking>(h[1].parts[0]));
+    CHECK(strip_thinking_from(h, 0) == 1);
+    CHECK(thinking_parts(h) == 0);
+    CHECK(strip_thinking_from(h, 99) == 0); // past the end: nothing
+}
+
+TEST_CASE("thinking: an elision drops every thinking block after the first rewritten result",
+          "[agent][compact]") {
+    auto h = rounds(12, "line one\nline two");
+    for (auto& m : h) {
+        if (m.role == Role::assistant) {
+            m = thought(std::move(m), "sig");
+        }
+    }
+    REQUIRE(elide_old_tool_output(h) == 2);
+    // h[2] is the first rewritten result: h[1] (before it) keeps its thinking, nothing after does.
+    CHECK(thinking_parts(h, 0) == 1);
+    CHECK(thinking_parts(h, 2) == 0);
+}
+
+TEST_CASE("thinking: superseded reads drop thinking from the first stub on", "[agent][compact]") {
+    auto read = [](std::string id, std::string path) {
+        return thought(calls({call(std::move(id), "read", {{"path", std::move(path)}})}), "sig");
+    };
+    std::vector<Message> h{user_message("go")};
+    h.push_back(read("r0", "z.cpp"));
+    h.push_back(tool_turn("r0", "short"));
+    h.push_back(read("r1", "a.cpp"));
+    h.push_back(tool_turn("r1", std::string(8000, 'a')));
+    h.push_back(read("r2", "a.cpp"));
+    h.push_back(tool_turn("r2", std::string(8000, 'A')));
+    REQUIRE(elide_superseded_reads(h, 1, *std::pmr::get_default_resource()) > 0);
+    CHECK(thinking_parts(h, 0) == 2); // h[1], h[3]: before the stub at h[4]
+    CHECK(thinking_parts(h, 4) == 0);
+}
+
+TEST_CASE("thinking: a summary leaves no signed thinking behind it", "[agent][compact]") {
+    std::vector<Message> h{user_message("go")};
+    for (int i = 0; i < 6; ++i) {
+        h.push_back(thought(say(std::string(400, 'x')), "sig"));
+        h.push_back(user_message("next"));
+    }
+    pin_without_summary(h, Pins{.goal = "g"}, 1'000'000, "test");
+    CHECK(thinking_parts(h) == 0);
+}
+
+TEST_CASE("elision: a line the user typed, carried on a tool result, survives it",
+          "[agent][compact]") {
+    constexpr std::string_view kLine =
+        "<lol-reminder>\u2709 from user: never touch db/migrations</lol-reminder>";
+    auto h = rounds(12, "line one\nline two");
+    std::get<lol::provider::ToolResult>(h[2].parts[0]).content += "\n" + std::string(kLine);
+    REQUIRE(elide_old_tool_output(h) == 2);
+    const auto& stub = std::get<lol::provider::ToolResult>(h[2].parts[0]).content;
+    CHECK(stub.starts_with("[elided: bash"));
+    CHECK(stub.contains(kLine));
+
+    auto read = [](std::string id) {
+        return calls({call(std::move(id), "read", {{"path", "a.cpp"}})});
+    };
+    std::vector<Message> r{user_message("go"), read("r1")};
+    r.push_back(tool_turn("r1", std::string(8000, 'a') + "\n" + std::string(kLine)));
+    r.push_back(read("r2"));
+    r.push_back(tool_turn("r2", std::string(8000, 'A')));
+    REQUIRE(elide_superseded_reads(r, 1, *std::pmr::get_default_resource()) > 0);
+    CHECK(std::get<lol::provider::ToolResult>(r[2].parts[0]).content.contains(kLine));
+}
+
+TEST_CASE("pins: the user's lines are pinned above the goal's items and survive a summary",
+          "[agent][compact]") {
+    std::vector<Message> h{user_message("go"), say("ok")};
+    pin_without_summary(
+        h, Pins{.goal = "ship it", .user_lines = {"never touch db/migrations"}}, 1, "test");
+    const auto head = lol::provider::text_of(h[0]);
+    CHECK(head.contains("win over the goal"));
+    CHECK(head.contains("- never touch db/migrations"));
+}
+
+TEST_CASE("estimate: a picture costs what the provider bills, never its base64 size",
+          "[agent][compact]") {
+    // A provider bills a picture by its pixels, at most ~4.8k tokens (a 1568 px square), however
+    // big its file: base64/16 summarised three 1 MB screenshots away unseen.
+    Message shot;
+    shot.role = Role::tool;
+    shot.parts.emplace_back(lol::provider::ToolResult{"r", "read shot.png"});
+    for (int i = 0; i < 3; ++i) {
+        shot.parts.emplace_back(lol::provider::Image{"image/png", std::string(1'400'000, 'A')});
+    }
+    std::vector<Message> h{user_message("look"), shot};
+    CHECK(estimate_tokens(h) <= 3 * 4'784 + 16);
+    Message small;
+    small.role = Role::tool;
+    small.parts.emplace_back(lol::provider::Image{"image/png", std::string(16'000, 'A')});
+    CHECK(wire_bytes(small) == 16'000 / 4); // a small one: as before
+}
+
+TEST_CASE("agent: a due compaction keeps the results the model has not seen yet",
+          "[agent][compact]") {
+    FakeProvider model;
+    FakeProvider cheap;
+    FakeTools tools;
+    RecordingObserver obs;
+    TempDir dir;
+    const std::string page(100'000, 'p'); // ~25k tokens: over the 20k kept word for word
+    tools.add("read", [&page](const auto& c, const auto&) { return ok(c, page); }, true);
+    model.push(calls({call("r1", "read", {{"path", "big.log"}})}));
+    model.push(say("done"));
+    cheap.respond([](const auto&) { return FakeProvider::Reply(say("summary")); });
+    auto seen_before = say("earlier");
+    run_async([&](auto ex) {
+        return [](auto ex2,
+                  FakeProvider& m,
+                  FakeProvider& c,
+                  FakeTools& t,
+                  RecordingObserver& o,
+                  TempDir& d,
+                  Message earlier) -> asio::awaitable<void> {
+            Compactor compactor(c, "cheap", "SUMMARISE", 0);
+            AgentSpec spec;
+            spec.models = {"main"};
+            spec.window = 400'000; // a step may carry 160 KB here
+            spec.max_tokens = 2'000;
+            spec.compact = *CompactPolicy::parse("50%");
+            Agent agent(
+                ex2,
+                spec,
+                Services{m, t, o, d.path(), d.path(), nullptr, nullptr, &compactor, nullptr});
+            // ~190k tokens already in the window, as the provider counts them: the read tips it.
+            const auto restored =
+                agent.restore({user_message(std::string(760'000, 's')), std::move(earlier)});
+            REQUIRE(restored);
+            (void)co_await agent.run("read big.log");
+        }(ex, model, cheap, tools, obs, dir, seen_before);
+    });
+    REQUIRE(cheap.requests().size() >= 1); // it did compact
+    const auto reqs = model.requests();
+    REQUIRE(reqs.size() == 2);
+    CHECK(all_text(reqs[1].messages).contains(page)); // read once by the model, whole
+}
+
+namespace {
+
+// Five reads of one file, 50 KB each, on a 100k window: past half the threshold, below it.
+struct RereadRig {
+    FakeProvider model;
+    FakeTools tools;
+    RecordingObserver obs;
+    TempDir dir;
+    std::chrono::steady_clock::time_point clock{};
+    std::chrono::minutes step{0}; // the gap before each request
+
+    RereadRig() {
+        tools.add(
+            "read",
+            [](const auto& c, const auto&) { return ok(c, std::string(50'000, 'r')); },
+            true);
+        for (int i = 0; i < 5; ++i) {
+            model.push(calls({call(std::format("r{}", i), "read", {{"path", "a.cpp"}})}));
+        }
+        model.push(say("done"));
+    }
+
+    void run() {
+        run_async([this](auto ex) {
+            return [](auto ex2, RereadRig& r) -> asio::awaitable<void> {
+                AgentSpec spec;
+                spec.models = {"main"};
+                spec.window = 100'000;
+                spec.max_tokens = 2'000;
+                Services services{r.model, r.tools, r.obs, r.dir.path(), r.dir.path(), nullptr};
+                services.now = [&r] { return r.clock += r.step; };
+                Agent agent(ex2, spec, services);
+                (void)co_await agent.run("read a.cpp, five times");
+            }(ex, *this);
+        });
+    }
+
+    [[nodiscard]] bool elided() const {
+        return std::ranges::any_of(model.requests(), [](const Recorded& rec) {
+            return all_text(rec.messages).contains("[superseded:");
+        });
+    }
+};
+
+} // namespace
+
+TEST_CASE("elision: a warm cache is not rewritten below the threshold", "[agent][compact]") {
+    // Each rewrite invalidates the cached prefix: at 0.1x for a cached token, saving 10k tokens
+    // pays back a 90k rewrite only after ~200 steps.
+    RereadRig warm;
+    warm.step = std::chrono::minutes{1};
+    warm.run();
+    CHECK_FALSE(warm.elided());
+    CHECK(warm.model.requests().size() == 6);
+
+    // Past the cache's lifetime the prefix is cold anyway: then elision is free.
+    RereadRig cold;
+    cold.step = std::chrono::minutes{10};
+    cold.run();
+    CHECK(cold.elided());
+}
+
+TEST_CASE("summary: on the agent's model it sends the agent's tools, system and session",
+          "[agent][compact]") {
+    // At Anthropic the tools lead the cached prefix: a summary without them reads the whole
+    // history uncached and writes it again at 1.25x.
+    for (const bool same : {true, false}) {
+        INFO("compact model is the agent's: " << same);
+        FakeProvider model;
+        FakeTools tools;
+        RecordingObserver obs;
+        TempDir dir;
+        tools.add(
+            "read",
+            [](const auto& c, const auto&) { return ok(c, std::string(40'000, 'r')); },
+            true);
+        model.push(calls({call("r1", "read", {{"path", "a"}})}));
+        model.push(calls({call("r2", "read", {{"path", "b"}})}));
+        model.respond([](const lol::provider::Request& req) {
+            return FakeProvider::Reply(
+                say(last_text(req).contains("SUMMARISE") ? "summary" : "done"));
+        });
+        run_async([&](auto ex) {
+            return [](auto ex2,
+                      FakeProvider& m,
+                      FakeTools& t,
+                      RecordingObserver& o,
+                      TempDir& d,
+                      bool on_same) -> asio::awaitable<void> {
+                Compactor compactor(m, on_same ? "main" : "cheap", "SUMMARISE", 0);
+                AgentSpec spec;
+                spec.models = {"main"};
+                spec.window = 20'000;
+                spec.max_tokens = 2'000;
+                spec.system = "SYS";
+                spec.system_tail = "# Environment\n- date: today";
+                spec.session = "5ec2e7";
+                Agent agent(
+                    ex2,
+                    spec,
+                    Services{m, t, o, d.path(), d.path(), nullptr, nullptr, &compactor, nullptr});
+                (void)co_await agent.run("read a and b");
+            }(ex, model, tools, obs, dir, same);
+        });
+        const auto reqs = model.requests();
+        const auto summary = std::ranges::find_if(
+            reqs, [](const Recorded& r) { return last_text(r.messages).contains("SUMMARISE"); });
+        REQUIRE(summary != reqs.end());
+        const auto& main_req = reqs.front();
+        CHECK(summary->session_secret == "5ec2e7");
+        CHECK(summary->system == main_req.system);
+        if (same) {
+            CHECK(summary->tools == main_req.tools);
+            CHECK(summary->agent == main_req.agent);
+            CHECK(summary->cache);
+            CHECK(last_text(summary->messages).contains("do not call a tool"));
+        } else {
+            CHECK(summary->tools.empty());
+            CHECK_FALSE(summary->cache); // nothing on another model reads that cache
+        }
+    }
+}
+
+TEST_CASE("pins: the user's answers to `ask` survive a compaction without a summary",
+          "[agent][compact]") {
+    std::vector<Message> h{user_message("go"), say("ok")};
+    pin_without_summary(
+        h, Pins{.goal = "ship it", .decisions = {"Q: which database? A: keep SQLite"}}, 1, "test");
+    const auto head = lol::provider::text_of(h[0]);
+    CHECK(head.contains("Decisions the user gave"));
+    CHECK(head.contains("- Q: which database? A: keep SQLite"));
+}
+
+TEST_CASE("agent: a 400 that says the prompt is too long, with no number, compacts and goes on",
+          "[agent][compact]") {
+    FakeProvider model;
+    FakeProvider cheap;
+    FakeTools tools;
+    RecordingObserver obs;
+    TempDir dir;
+    model.push(FakeProvider::Reply(std::unexpected(fake_error(
+        400,
+        R"({"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long"}})"))));
+    model.push(say("answered"));
+    cheap.respond([](const auto&) { return FakeProvider::Reply(say("summary")); });
+    auto end = run_async([&](auto ex) {
+        return [](auto ex2,
+                  FakeProvider& m,
+                  FakeProvider& c,
+                  FakeTools& t,
+                  RecordingObserver& o,
+                  TempDir& d) -> asio::awaitable<TurnEnd> {
+            Compactor compactor(c, "cheap", "SUMMARISE", 0);
+            AgentSpec spec;
+            spec.models = {"main"};
+            Agent agent(
+                ex2,
+                spec,
+                Services{m, t, o, d.path(), d.path(), nullptr, nullptr, &compactor, nullptr});
+            REQUIRE(agent.restore({user_message("old"), say("old answer")}));
+            co_return co_await agent.run("go on");
+        }(ex, model, cheap, tools, obs, dir);
+    });
+    CHECK(end.status == TurnEnd::Status::end_turn);
+    CHECK(end.text == "answered");
+    CHECK(cheap.requests().size() == 1);
+}
+
+TEST_CASE("thinking: a summary request after the tools changed replays no signed thinking",
+          "[agent][compact]") {
+    FakeProvider model;
+    FakeTools tools;
+    RecordingObserver obs;
+    TempDir dir;
+    model.push(thought(say("first"), "sig"));
+    model.respond(
+        [](const lol::provider::Request&) { return FakeProvider::Reply(say("summary")); });
+    run_async([&](auto ex) {
+        return [](auto ex2, FakeProvider& m, FakeTools& t, RecordingObserver& o, TempDir& d)
+                   -> asio::awaitable<void> {
+            Compactor compactor(m, "main", "SUMMARISE", 0); // the agent's model: tools ride along
+            AgentSpec spec;
+            spec.models = {"main"};
+            Agent agent(
+                ex2,
+                spec,
+                Services{m, t, o, d.path(), d.path(), nullptr, nullptr, &compactor, nullptr});
+            (void)co_await agent.run("one");
+            t.add("mcp_new", [](const auto& c, const auto&) { return ok(c, "x"); });
+            (void)co_await agent.compact_now();
+        }(ex, model, tools, obs, dir);
+    });
+    const auto reqs = model.requests();
+    REQUIRE(reqs.size() == 2);
+    CHECK(reqs[1].tools.size() == reqs[0].tools.size() + 1);
+    CHECK(thinking_parts(reqs[1].messages) == 0); // signed behind the old tools
 }

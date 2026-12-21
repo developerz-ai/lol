@@ -4,7 +4,7 @@
 // case, so `ctest -R <name>` selects exactly as before. Everything that is not a lol_tests case
 // (e2e, canaries, the binary's own checks) still runs through ctest.
 
-import type { Runner } from './exec';
+import type { Runner, RunResult } from './exec';
 
 /** The binary the shards run: every tests/*_test.cpp in one Catch2 program (CMakeLists.txt). */
 export const UNIT_BINARY = 'lol_tests';
@@ -84,16 +84,26 @@ export interface ShardsVerdict {
   readonly report: string;
 }
 
-/** Runs the n shards of `binary` side by side, each bounded by `timeoutMs`. */
+/** Runs the n shards of `binary`, `slots` at a time, each bounded by `timeoutMs`. */
 export async function runShards(
   run: Runner,
   binary: string,
   n: number,
   timeoutMs = SHARD_TIMEOUT_MS,
+  slots = n,
 ): Promise<ShardsVerdict> {
-  const results = await Promise.all(
-    Array.from({ length: n }, (_, k) => run(shardArgv(binary, k, n), { timeoutMs })),
-  );
+  // A pool of `slots`: more, smaller shards than cores even out (one long shard no longer ends last
+  // alone), and never more processes than cores at once.
+  const results: RunResult[] = new Array(n);
+  let next = 0;
+  const worker = async (): Promise<void> => {
+    while (next < n) {
+      const k = next;
+      next += 1;
+      results[k] = await run(shardArgv(binary, k, n), { timeoutMs });
+    }
+  };
+  await Promise.all(Array.from({ length: Math.max(1, Math.min(slots, n)) }, worker));
   const failed: number[] = [];
   let report = '';
   results.forEach((r, k) => {
@@ -109,4 +119,11 @@ export async function runShards(
   });
   const cases = results.reduce((sum, r) => sum + casesRun(r.stdout), 0);
   return { failed, cases, report };
+}
+
+/** Why the shards' case count is short of the count ctest listed, or undefined when it is not. */
+export function shortfall(ran: number, listed: number): string | undefined {
+  return ran < listed
+    ? `the shards ran ${ran} test cases, ctest lists ${listed}: ${listed - ran} never ran`
+    : undefined;
 }

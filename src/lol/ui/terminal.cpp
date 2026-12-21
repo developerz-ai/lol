@@ -35,7 +35,9 @@ constexpr std::array kFatalSignals{
 struct RestoreState {
     std::atomic<bool> owned{false};
     std::atomic<bool> armed{false};
-    int fd = -1;
+    std::atomic<bool> title_pushed{false};
+    int fd = -1;  // the input: its mode is restored
+    int out = -1; // where the reset bytes go
     termios saved{};
     std::array<struct sigaction, kFatalSignals.size()> previous{};
     struct sigaction previous_winch{};
@@ -87,13 +89,19 @@ void restore_terminal(bool cut_off) noexcept {
     // On a line of its own, with the rows that were below it gone: the shell goes on there.
     static constexpr std::string_view kCutOff = "\x1b[?2026l\x1b[?2004l\x1b[0m\r\n\x1b[J\x1b[?25h";
     const auto reset = cut_off ? kCutOff : kReset;
-    const int flags = ::fcntl(g_restore.fd, F_GETFL);
+    // The title from before lol, which Screen pushed: else the tab keeps lol's last one.
+    static constexpr std::string_view kPopTitle = "\x1b]2;\x07\x1b[23;2t";
+    const bool pop = g_restore.title_pushed.exchange(false);
+    const int flags = ::fcntl(g_restore.out, F_GETFL);
     if (flags < 0) {
         return;
     }
-    if (::fcntl(g_restore.fd, F_SETFL, flags | O_NONBLOCK) == 0) {
-        write_soon(g_restore.fd, reset);
-        ::fcntl(g_restore.fd, F_SETFL, flags);
+    if (::fcntl(g_restore.out, F_SETFL, flags | O_NONBLOCK) == 0) {
+        if (pop) {
+            write_soon(g_restore.out, kPopTitle);
+        }
+        write_soon(g_restore.out, reset);
+        ::fcntl(g_restore.out, F_SETFL, flags);
     }
 }
 
@@ -158,6 +166,13 @@ std::expected<void, Error> FdSink::write(std::string_view bytes) {
         if (n < 0) {
             if (errno == EINTR) {
                 continue;
+            }
+            if (errno == EAGAIN) { // EWOULDBLOCK is EAGAIN on Linux
+                // Left O_NONBLOCK by an earlier program: a full buffer is a wait, not a failure.
+                pollfd out{.fd = fd_, .events = POLLOUT, .revents = 0};
+                if (::poll(&out, 1, -1) >= 0 || errno == EINTR) {
+                    continue;
+                }
             }
             return std::unexpected(io_error("terminal write failed"));
         }
@@ -225,7 +240,7 @@ RawMode::~RawMode() {
     }
 }
 
-std::expected<TerminalGuard, Error> TerminalGuard::install(int fd) {
+std::expected<TerminalGuard, Error> TerminalGuard::install(int fd, int out) {
     bool expected = false;
     if (!g_restore.owned.compare_exchange_strong(expected, true)) {
         return std::unexpected(Error{
@@ -237,6 +252,7 @@ std::expected<TerminalGuard, Error> TerminalGuard::install(int fd) {
             .code = Code::not_tty, .message = "the terminal guard needs a terminal", .fix = ""});
     }
     g_restore.fd = fd;
+    g_restore.out = out < 0 ? fd : out;
 
     struct sigaction fatal{};
     fatal.sa_sigaction = &on_fatal;
@@ -284,8 +300,28 @@ TerminalGuard::~TerminalGuard() {
     g_restore.owned.store(false); // only now may another guard take the record
 }
 
+Blocking::Blocking(std::initializer_list<int> fds) {
+    for (const int fd : fds) {
+        if (const int flags = ::fcntl(fd, F_GETFL);
+            flags >= 0 && (flags & O_NONBLOCK) != 0 &&
+            ::fcntl(fd, F_SETFL, flags & ~O_NONBLOCK) == 0) {
+            restore_.emplace_back(fd, flags);
+        }
+    }
+}
+
+Blocking::~Blocking() {
+    for (const auto& [fd, flags] : restore_) {
+        ::fcntl(fd, F_SETFL, flags); // nothing to report to: lol is leaving
+    }
+}
+
 bool TerminalGuard::take_resize() noexcept {
     return g_resized.exchange(false);
+}
+
+void TerminalGuard::title_pushed(bool pushed) noexcept {
+    g_restore.title_pushed.store(pushed);
 }
 
 namespace {

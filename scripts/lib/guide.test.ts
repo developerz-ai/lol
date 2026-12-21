@@ -26,6 +26,10 @@ const commandsHpp = read('src/lol/agent/commands.hpp');
 const slash = new Set([
   ...quoted(commandsHpp, 'kRunCommands{'),
   ...quoted(commandsHpp, 'kHousekeeping{'),
+  // A repo's own command named like one of lol's is `/l<name>`, l for local (agent/imports.cpp).
+  ...(read('src/lol/agent/imports.cpp').includes('.name.insert(0, "l")')
+    ? quoted(commandsHpp, 'kRunCommands{').map((n) => `l${n}`)
+    : []),
   // The REPL answers /help itself, from the lists above.
   ...(read('src/lol/app/repl_desk.cpp').includes('input.name == "help"') ? ['help'] : []),
 ]);
@@ -88,7 +92,10 @@ describe('the guide', () => {
       const found = named(md);
       // Commands and skills the page itself defines as an example.
       const own = [...md.matchAll(/\.claude\/(?:commands|skills)\/([a-z]+)/g)].map((m) => m[1]);
-      const sources = read('install.sh') + read('src/lol/update/self_update.hpp');
+      const sources =
+        read('install.sh') +
+        read('src/lol/update/self_update.hpp') +
+        read('src/lol/app/auto_staff.hpp');
       expect(found.flags.filter((f) => !flags.has(f))).toEqual([]);
       expect(found.subcommands.filter((s) => !subcommands.has(s))).toEqual([]);
       expect(found.slash.filter((s) => !slash.has(s) && !own.includes(s))).toEqual([]);

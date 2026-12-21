@@ -231,3 +231,49 @@ TEST_CASE("plan status: block PR rows, deeper indentation, `}, ]` and closed PRs
                          done)
               .contains("status: complete"));
 }
+
+TEST_CASE("plan status: a proof is written once, whatever its lines, escapes or list form",
+          "[app][plan_status]") {
+    // Failure first: a multi-line proof was appended again every round.
+    PlanStatusFacts facts{.evidence = {"make test\n  && make lint → exit 0"}};
+    const auto once = with_mechanics("evidence: []\nworks: []\n", facts);
+    CHECK(once == "evidence:\n  - \"make test\\n  && make lint → exit 0\"\nworks: []\n");
+    CHECK(with_mechanics(once, facts) == once);
+
+    // Its lines are kept: two commands on two lines are not the one command on one line.
+    facts.evidence = {"make test make lint → exit 0"};
+    CHECK(with_mechanics(once, facts) == "evidence:\n  - \"make test\\n  && make lint → exit 0\"\n"
+                                         "  - \"make test make lint → exit 0\"\nworks: []\n");
+
+    // Escapes in what is there are read: the same proof is not added again.
+    facts.evidence = {"grep \"x\" a\\b → exit 0"};
+    const std::string escaped = "evidence:\n  - \"grep \\\"x\\\" a\\\\b → exit 0\"\n";
+    CHECK(with_mechanics(escaped, facts) == escaped);
+
+    // An inline list becomes a block list the new proof can join: valid YAML, nothing lost.
+    facts.evidence = {"b → exit 0", "a → exit 0"};
+    CHECK(with_mechanics("evidence: [\"a → exit 0\", 'it''s → exit 0']  # proofs\nworks: []\n",
+                         facts) ==
+          "evidence:  # proofs\n  - \"a → exit 0\"\n  - \"it's → exit 0\"\n  - \"b → exit 0\"\n"
+          "works: []\n");
+
+    // Over several lines, an escaped quote and a bracket in an item: the same block list.
+    CHECK(with_mechanics("evidence: [\n  \"a \\\"]\\\" → exit 0\",\n  'c → exit 0'\n]  # proofs\n"
+                         "works: []\n",
+                         facts) ==
+          "evidence:  # proofs\n  - \"a \\\"]\\\" → exit 0\"\n  - \"c → exit 0\"\n"
+          "  - \"b → exit 0\"\n  - \"a → exit 0\"\nworks: []\n");
+
+    // A comment inside a flow list over several lines: left as written, never read as a proof
+    // or as the list's end.
+    for (const std::string commented :
+         {"evidence: [\"a → exit 0\",  # checked\n  \"c → exit 0\"\n]\nworks: []\n",
+          "evidence: [  # ]\n  \"a → exit 0\"\n]\nworks: []\n"}) {
+        INFO(commented);
+        CHECK(with_mechanics(commented, facts) == commented);
+    }
+
+    // A flow list that never closes is left as written: nothing appended makes it worse.
+    const std::string broken = "evidence: [\"a → exit 0\",\nworks: []\n";
+    CHECK(with_mechanics(broken, facts) == broken);
+}

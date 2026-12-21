@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { flagBool, flagRepo, onlyFlags, parseArgs } from './lib/args';
 import { run } from './lib/exec';
 import { EXIT, main, usage } from './lib/exit';
-import { Gh } from './lib/gh';
+import { Gh, needGh } from './lib/gh';
 import { printable } from './lib/terminal';
 
 export const HELP = `Usage: bin/pr-resolve <pr> [--list] [--repo <owner/name>]
@@ -69,6 +69,7 @@ if (import.meta.main) {
     }
     const pr = Number((args.positional[0] ?? '').replace(/^#/, ''));
     if (args.positional.length !== 1 || !Number.isInteger(pr) || pr <= 0) throw usage(HELP);
+    needGh('bin/pr-resolve');
     return resolvePr(
       new Gh(run, join(import.meta.dir, '..'), undefined, repo),
       pr,
