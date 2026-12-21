@@ -34,8 +34,10 @@ namespace lol::ui::text {
 // would wrap it; escape sequences stay with the text that follows them.
 [[nodiscard]] std::vector<std::string> split_cols(std::string_view s, std::size_t cols);
 
-// Command output as a terminal shows it: of each line, what the last carriage return left (a
-// progress bar's final state); a CR right before the newline (CRLF) leaves the line whole.
+// Command output as a terminal shows it: a carriage return goes back to the start of the line and
+// what follows overwrites, character by character; what it did not reach stays, unless ESC[K
+// erased it (a progress bar's final state). A CR right before the newline (CRLF) leaves the line
+// whole.
 [[nodiscard]] std::string overprinted(std::string_view s);
 
 // The end of `s` that can fill its last `rows` rows of `cols` columns: no more than `rows` lines

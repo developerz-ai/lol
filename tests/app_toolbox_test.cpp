@@ -141,7 +141,9 @@ TEST_CASE("toolbox: a read-only command without redirects runs beside other read
                               "pwd",
                               "wc -l src/main.cpp",
                               "rg -n foo src",
-                              "cat README.md"}) {
+                              "cat README.md",
+                              "file -b src/main.cpp",
+                              "file -m magic x.bin"}) {
         INFO(reads);
         CHECK(bash(reads));
     }
@@ -160,6 +162,9 @@ TEST_CASE("toolbox: a read-only command without redirects runs beside other read
                              "sed -i s/a/b/ f",
                              "git status &",
                              "echo `rm x`",
+                             "file -C -m magic",
+                             "file -bC -m magic",
+                             "file --compile -m magic",
                              ""}) {
         INFO(acts);
         CHECK_FALSE(bash(acts));

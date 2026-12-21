@@ -11,7 +11,15 @@
   ],
   "expect": {
     "exit": 0,
-    "bytes_sent": 35697
+    "bytes_sent": 35697,
+    "request": {
+      "thinking": {
+        "type": "adaptive"
+      },
+      "output_config": {
+        "effort": "low"
+      }
+    }
   },
   "fixture": "calc",
   "reasons": true

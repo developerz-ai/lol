@@ -109,6 +109,9 @@ public:
     [[nodiscard]] boost::asio::awaitable<std::expected<Message, Error>> stream(Request request,
                                                                                EventSink& sink);
 
+    // How many agents' call gaps the router keeps: those that called within kForgetAfter.
+    [[nodiscard]] std::size_t remembered_agents() const;
+
 private:
     Router(std::vector<Target> targets, RouterDeps deps)
         : targets_(std::move(targets)), deps_(deps) {}
@@ -116,8 +119,9 @@ private:
     // The wait before the next try: the ladder's step or a longer retry-after, spread by roll.
     [[nodiscard]] std::chrono::milliseconds
     backoff(std::chrono::milliseconds step, std::optional<std::chrono::milliseconds> told) const;
-    void report_usage(const Target& target, std::string_view agent, const Usage& usage) const;
-    void report_cut(const Target& target, std::string_view agent, const Error& error) const;
+    // `request` says whose call it was and whether it asked for the hour-long cache.
+    void report_usage(const Target& target, const Request& request, const Usage& usage) const;
+    void report_cut(const Target& target, const Request& request, const Error& error) const;
 
     // The calls of one turn, without the gap bookkeeping.
     [[nodiscard]] boost::asio::awaitable<std::expected<Message, Error>>
@@ -128,6 +132,8 @@ private:
 
     // Past it, a five-minute cache mark has expired: the agent's marks last an hour from then.
     static constexpr std::chrono::minutes kLongGap{4};
+    // Past it, an hour-long mark has expired too: what the router knew of the agent is moot.
+    static constexpr std::chrono::hours kForgetAfter{1};
 
     struct Gaps {
         std::mutex mutex;

@@ -1,4 +1,5 @@
 #include "lol/tools/builtin.hpp"
+#include "lol/tools/fs.hpp"
 #include "lol/tools/process.hpp"
 #include "lol/tools/web/chrome.hpp"
 #include "lol/tools/web/fetch.hpp"
@@ -690,4 +691,49 @@ TEST_CASE("eight pages, some through Chrome, take about the time of the slowest"
     CHECK(f.groups.size() == 1); // one browser for the call
     CHECK(took < 2s);
     f.check_nothing_left();
+}
+
+TEST_CASE("a public URL that redirects to a loopback server is never cached",
+          "[tools][web][fetch]") {
+    Fixture f;
+    f.http.on("https://a.example/dev",
+              test::response(302, "", {{"Location", "http://127.0.0.1:8080/"}}));
+    f.http.on("http://127.0.0.1:8080/", test::response(200, "<p>build one</p>"));
+    (void)f.fetch(urls({"https://a.example/dev"}));
+    f.http.on("http://127.0.0.1:8080/", test::response(200, "<p>build two</p>"));
+    const auto r = f.fetch(urls({"https://a.example/dev"}));
+    CHECK(f.http.count("http://127.0.0.1:8080/") == 2);
+    CHECK(r.content.ends_with("build two"));
+}
+
+TEST_CASE("a script page whose browser fallback fails keeps the little text it has",
+          "[tools][web][fetch]") {
+    Fixture f;
+    f.http.on("https://a.example/",
+              test::response(200,
+                             "<html><body><p>All systems up.</p>"
+                             "<script src=\"/analytics.js\"></script></body></html>"));
+    const auto r = f.fetch(urls({"https://a.example/"}));
+    CHECK_FALSE(r.is_error);
+    CHECK(r.content.ends_with("All systems up."));
+    CHECK(r.content.find("\nnote: the page may build itself with JavaScript, and headless Chrome "
+                         "could not read it: no Chrome or Chromium") != std::string::npos);
+    const auto saved = r.content.substr(r.content.find("\nsaved: ") + 8);
+    const auto file = tools::read_file(saved.substr(0, saved.find('\n')));
+    REQUIRE(file.has_value());
+    CHECK(file->find("All systems up.") != std::string::npos);
+}
+
+TEST_CASE("of many pictures the first URL's is attached, whichever lands first",
+          "[tools][web][fetch]") {
+    Fixture f;
+    const std::string png("\x89PNG\r\n\x1a\n\0\0\0\rIHDR", 16);
+    f.http.on("https://a.example/1.gif",
+              test::response(200, "GIF89a", {{"Content-Type", "image/gif"}}),
+              30ms);
+    f.http.on("https://a.example/2.png", test::response(200, png, {{"Content-Type", "image/png"}}));
+    const auto r = f.fetch(urls({"https://a.example/1.gif", "https://a.example/2.png"}));
+    REQUIRE_FALSE(r.is_error);
+    CHECK(test::must(r.image).media_type == "image/gif");
+    CHECK(r.content.find("[picture, 16 bytes, image/png] saved: ") != std::string::npos);
 }

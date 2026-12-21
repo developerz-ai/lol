@@ -385,14 +385,19 @@ boost::asio::awaitable<std::expected<Message, Error>> Provider::stream(const Req
             }
         }
         if (!is_2xx(response->status)) {
-            // What was sent is encoded once more, on this rare path only: a 400 teaches only about
-            // a parameter lol sent, never about one it merely mentions.
-            if (response->status == 400 && attempt < kAttempts &&
-                learn(response->body, encode(endpoint, request).body, endpoint, request)) {
-                continue;
-            }
             base.kind = ErrorKind::http;
             base.status = static_cast<int>(response->status);
+            if (base.status == 400 || base.status == 413 || base.status == 422) {
+                // What was sent is encoded once more, on this rare path only: a 400 teaches only
+                // about a parameter lol sent, never about one it merely mentions, and a refusal
+                // that names a picture's place names it in what was sent.
+                const auto sent = encode(endpoint, request).body;
+                if (base.status == 400 && attempt < kAttempts &&
+                    learn(response->body, sent, endpoint, request)) {
+                    continue;
+                }
+                base.image = named_image(response->body, sent);
+            }
             base.body = redact(std::move(response->body), endpoint);
             base.headers = decision_headers(std::move(response->headers), endpoint);
             co_return std::unexpected(std::move(base));
@@ -407,10 +412,14 @@ boost::asio::awaitable<std::expected<Message, Error>> Provider::stream(const Req
             // The body's end. A last line cut short is a cut reply (asked again), not a broken
             // provider: its event is no whole payload, so it is not decoded.
             // An event over the size limit at the very end is a cut reply too.
+            // A record cut short is a stream all the same, the first one too: truncated, never
+            // a body that is no stream.
             const auto event = parser.finish().value_or(std::nullopt);
-            if (event && whole_payload(event->data)) {
+            if (event) {
                 any_event = true;
-                decoder->on_event(event->event, event->data, turn);
+                if (whole_payload(event->data)) {
+                    decoder->on_event(event->event, event->data, turn);
+                }
             }
             decoder->finish(turn);
         }

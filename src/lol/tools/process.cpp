@@ -882,8 +882,9 @@ std::string_view key_of(std::string_view kv) {
     return kv.substr(0, kv.find('='));
 }
 
-// The user's GIT_CONFIG_COUNT when it is a number, else 0: its entries are then ignored by git
-// too, and lol's take their place.
+// The user's GIT_CONFIG_COUNT when it is a number and each of its entries has a key and a value,
+// else 0: git refuses to run on a count with an entry missing, so such entries are dropped and
+// lol's take their place.
 std::size_t user_git_config_count() {
     const char* v = std::getenv("GIT_CONFIG_COUNT"); // NOLINT(concurrency-mt-unsafe): read-only
     std::size_t n = 0;
@@ -892,7 +893,25 @@ std::size_t user_git_config_count() {
     }
     const std::string_view text(v);
     const auto r = std::from_chars(text.data(), text.data() + text.size(), n);
-    return r.ec == std::errc{} && r.ptr == text.data() + text.size() ? n : 0;
+    if (r.ec != std::errc{} || r.ptr != text.data() + text.size()) {
+        return 0;
+    }
+    std::size_t vars = 0; // a count past what the environment could hold is not looked up
+    for (char** e = environ; e != nullptr && *e != nullptr; ++e) {
+        ++vars;
+    }
+    if (n > vars / 2) {
+        return 0;
+    }
+    for (std::size_t i = 0; i < n; ++i) {
+        // NOLINTBEGIN(concurrency-mt-unsafe): read-only after start
+        if (std::getenv(std::format("GIT_CONFIG_KEY_{}", i).c_str()) == nullptr ||
+            std::getenv(std::format("GIT_CONFIG_VALUE_{}", i).c_str()) == nullptr) {
+            return 0;
+        }
+        // NOLINTEND(concurrency-mt-unsafe)
+    }
+    return n;
 }
 
 } // namespace

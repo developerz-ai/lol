@@ -398,12 +398,6 @@ std::expected<std::string, std::string> StaffBoard::apply(const boost::json::obj
         resolved += std::format("{}{} → {}", resolved.empty() ? "" : "; ", name, *id);
         refs.push_back(std::move(*id));
     }
-    if (!unmatched.empty()) {
-        const auto main = base().main;
-        std::ranges::replace(refs, std::string{}, main);
-        unmatched = std::format(". Not found, so main ({}) takes their seats: {}", main, unmatched);
-    }
-
     // A change for this command edits what is in force now; a longer one edits the base, so a
     // temporary override never leaks into it (or into the saved config).
     const bool passing = until == "command";
@@ -412,6 +406,14 @@ std::expected<std::string, std::string> StaffBoard::apply(const boost::json::obj
     Staff asked;
     {
         const std::scoped_lock lock(mu_);
+        if (!unmatched.empty()) {
+            // The main of the same span: the one running for this command, else the base's
+            // (a main asked for until exit runs only from the next command on).
+            const auto main = passing ? running_.main : filled(base_).main;
+            std::ranges::replace(refs, std::string{}, main);
+            unmatched =
+                std::format(". Not found, so main ({}) takes their seats: {}", main, unmatched);
+        }
         words = passing && command_ ? *command_ : base_;
         put(words, role, refs);
         running = running_;

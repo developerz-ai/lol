@@ -217,8 +217,13 @@ std::set<std::string> commands() {
     return out;
 }
 
+// What the skill tool loads: a built-in skill, else a built-in command's prompt
+// (src/lol/tools/skill.cpp, command_body).
 std::set<std::string> skills() {
     std::set<std::string> out;
+    for (const auto& e : fs::directory_iterator(repo_root() / "prompts" / "commands")) {
+        out.insert(e.path().stem().string());
+    }
     for (const auto& e : fs::directory_iterator(repo_root() / "skills")) {
         if (fs::exists(e.path() / "SKILL.md")) {
             out.insert(e.path().filename().string());
@@ -245,7 +250,10 @@ std::vector<std::string> lint(std::string_view text,
             }
         }
         if (span.starts_with("skill ") && !span.contains('{')) {
-            const auto name = std::string{trim(span.substr(6))};
+            // The skill tool's rule (src/lol/tools/skill.cpp): the first word is the name, the
+            // rest the args ("planx ship the v2 api").
+            const auto words = trim(span.substr(6));
+            const auto name = std::string{words.substr(0, words.find(' '))};
             if (!name.empty() && !name.starts_with('<') && !known_skills.contains(name)) {
                 problems.push_back("no skill `" + name + "`");
             }
@@ -280,6 +288,18 @@ TEST_CASE("reference lint: a wrong tool, parameter, value, command or skill is c
     CHECK(lint("`/usr/bin` `.env*`/vault `a {b}` is not a tool? `x`", tools, cmds, sks) ==
           std::vector<std::string>{"no tool `a`"});
     CHECK(lint("```\nbash {nope}\n```", tools, cmds, sks).empty());
+    // The skill tool's own rule: the name is the first word, the rest is the args.
+    CHECK(lint("`skill review the v2 api`", tools, cmds, sks).empty());
+    CHECK(lint("`skill land the v2 api`", tools, cmds, sks) ==
+          std::vector<std::string>{"no skill `land`"});
+}
+
+TEST_CASE("reference lint: a built-in command loads by the skill tool too", "[prompts]") {
+    // src/lol/tools/skill.cpp falls back to prompts/commands/<name>.md.
+    const auto sks = skills();
+    CHECK(sks.contains("planx"));
+    CHECK(sks.contains("feature"));
+    CHECK(sks.contains("init"));
 }
 
 TEST_CASE("reference lint: prompts and skills name only what lol has", "[prompts]") {

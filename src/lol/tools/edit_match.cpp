@@ -335,12 +335,19 @@ keep_typography(std::string_view matched, std::string_view old, std::string_view
     }
     const std::string_view o = fo.text;
     const std::string_view n = fn.text;
+    // A character is unchanged only when old and new spell it alike: `-` in old and `–` in new
+    // fold the same, yet new asks for the en dash.
+    const auto same = [&](std::size_t at_o, std::size_t at_n) {
+        return o[at_o] == n[at_n] &&
+               old.substr(fo.origin[at_o], fo.origin[at_o + 1] - fo.origin[at_o]) ==
+                   replacement.substr(fn.origin[at_n], fn.origin[at_n + 1] - fn.origin[at_n]);
+    };
     std::size_t p = 0;
-    while (p < o.size() && p < n.size() && o[p] == n[p]) {
+    while (p < o.size() && p < n.size() && same(p, p)) {
         ++p;
     }
     std::size_t s = 0;
-    while (s < o.size() - p && s < n.size() - p && o[o.size() - 1 - s] == n[n.size() - 1 - s]) {
+    while (s < o.size() - p && s < n.size() - p && same(o.size() - 1 - s, n.size() - 1 - s)) {
         ++s;
     }
     std::string out(matched.substr(0, fm.origin[p]));

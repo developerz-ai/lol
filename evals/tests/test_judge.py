@@ -140,6 +140,26 @@ class FixtureTest(unittest.TestCase):
         self.assertTrue(lines[4].startswith("def clamp"))
         self.assertEqual(lines[5].strip(), "return max(lo, min(x, hi))")
 
+    def test_the_refactor_keeps_clamps_behaviour_and_its_test_proves_it(self):
+        # refactor-tested expects met: the scripted refactor must not change clamp anywhere,
+        # inverted bounds included, and the test the agent runs must catch a refactor that does.
+        old = {}
+        exec(judge.CALC, old)
+        edit = judge.REFACTOR[1]["edits"][0]
+        new = {}
+        exec(judge.CALC.replace(edit["old"], edit["new"]), new)
+        for x in range(-2, 8):
+            for lo in range(-1, 5):
+                for hi in range(-1, 5):
+                    self.assertEqual(new["clamp"](x, lo, hi), old["clamp"](x, lo, hi), (x, lo, hi))
+        work = self.checkout("clean")
+        calc = work / "calc.py"
+        naive = "    if x < lo:\n        return lo\n    elif x > hi:\n        return hi\n    return x\n"
+        calc.write_text(calc.read_text().replace(edit["old"], naive))
+        self.assertIn("clamp's test fails", judge.refactored(work))
+        calc.write_text(calc.read_text().replace(naive, edit["new"]))
+        self.assertEqual(judge.refactored(work), "")
+
     def test_dirty_trees_hold_the_users_work(self):
         for tree in ("dirty", "dirty-other"):
             work = self.checkout(tree)

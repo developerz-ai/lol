@@ -61,6 +61,8 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
         bool ever_connected = false;
         int failures = 0;
         Clock::time_point retry_at{};
+        // When the last list_changed refresh started: the next waits out kRefreshGap from it.
+        Clock::time_point last_refresh{};
         std::uint64_t gen = 0;
         std::uint64_t entry = 0; // this entry's identity: a reload's replacement gets a new one
         std::vector<asio::steady_timer*> waiters; // calls waiting for this connect
@@ -355,10 +357,14 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
         asio::co_spawn(strand, refresh_loop(shared_from_this(), name, gen), asio::detached);
     }
 
+    // A server that announces a change on every list would keep this busy: at most one list a
+    // second, counted from the last one's start whether or not a refresh ran in between, and the
+    // announcements in the gap coalesced into it.
     static asio::awaitable<void>
     refresh_loop(std::shared_ptr<Impl> self, std::string name, std::uint64_t gen) {
         for (;;) {
             std::shared_ptr<Client> client;
+            auto not_before = Clock::time_point::min();
             {
                 const std::scoped_lock lock(self->mu);
                 const auto it = self->servers.find(name);
@@ -368,10 +374,20 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
                     }
                     co_return;
                 }
-                it->second.refresh_pending = false;
-                client = it->second.client;
+                const auto now = Clock::now();
+                if (now < it->second.last_refresh + kRefreshGap) {
+                    not_before = it->second.last_refresh + kRefreshGap;
+                } else {
+                    it->second.refresh_pending = false;
+                    it->second.last_refresh = now;
+                    client = it->second.client;
+                }
             }
-            const auto started = std::chrono::steady_clock::now();
+            if (!client) {
+                asio::steady_timer gap(self->strand, not_before);
+                (void)co_await gap.async_wait(asio::as_tuple(asio::use_awaitable));
+                continue; // the server is looked up again: it may have gone meanwhile
+            }
             auto listed =
                 co_await client->list_tools(Clock::now() + self->options.connect_deadline);
             {
@@ -392,10 +408,6 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
                     co_return;
                 }
             }
-            // A server that announces a change on every list would keep this busy: at most one
-            // list a second, the announcements between them coalesced.
-            asio::steady_timer gap(self->strand, started + kRefreshGap);
-            (void)co_await gap.async_wait(asio::as_tuple(asio::use_awaitable));
         }
     }
 

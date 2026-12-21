@@ -62,7 +62,7 @@ Binary size and `lol -v` startup keep their own budgets ([12](12-architecture.md
 | **Stream read timeout = no bytes for 120 s** (reset per chunk), not a total timeout; a model call waits up to 10 min for its first byte (a router gives each account 5 min) | long generations are fine; a silently dead stream is not |
 | **Pre-warm**: open the connection to the default provider while the user is still typing | first token appears one RTT sooner |
 | **Fixed 64 KB read buffer per connection, SSE parsed in place** (`string_view` lines, partial line kept at buffer start) | zero allocations in the hot path |
-| **gzip off for streams, on for `/models` and `web` fetches** | compression adds latency per SSE chunk |
+| **gzip off for streams and model lists (`/models`, [00 § Limits](00-thesis.md#limits)), on for `web` fetches** | compression adds latency per SSE chunk |
 | **`HTTPS_PROXY`/`NO_PROXY` via CONNECT**; CA bundle probe order in [research/cpp-stack.md § 8](../research/cpp-stack.md) | works on corp networks and static OpenSSL |
 | **Cancellation = close the socket** (per-turn `cancellation_signal` bound into reads) | Esc stops token spend immediately; the provider sees the disconnect |
 | **Ignore `SIGPIPE`** (`signal(SIGPIPE, SIG_IGN)`) | a peer closing mid-write is an error code, not a dead process; a closed stdout (`lol models \| head`) ends lol quietly with status 141, never with an abort or a core dump |
@@ -128,7 +128,7 @@ Binary size and `lol -v` startup keep their own budgets ([12](12-architecture.md
 | Message queue (REPL) | a line typed during a run is posted to the agent strand and queued there | Enter never blocks on a busy agent |
 | Usage totals | per-agent counters (atomics), rolled up on repaint | status line math is O(agents), not O(rows) |
 | Status/panel repaint | **line diff** against the previous frame | only changed rows are rewritten |
-| Retention | per-repo sessions ordered by `updated_at` (index), delete beyond 4 | O(log n) per new session |
+| Retention | per-repo sessions ordered by `updated_at` (index): every one used in the last 7 days kept, delete beyond 4 past that ([decision 020](../decisions/020-session-retention.md)) | O(log n) per new session |
 
 Logic rules that go with them:
 - Pure functions for everything decidable without I/O (parsing, matching, resolution, scoring, rendering, ETA, verdict parsing): table-driven tests, fuzzed where input is external (SSE, tool args, config).

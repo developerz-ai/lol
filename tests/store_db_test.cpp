@@ -2,10 +2,14 @@
 #include "lol/store/kv.hpp"
 
 #include "support/store_fakes.hpp"
+#include <spawn.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include <SQLiteCpp/Database.h>
 #include <catch2/catch_test_macros.hpp>
 
+#include <array>
 #include <chrono>
 #include <filesystem>
 #include <format>
@@ -177,9 +181,27 @@ TEST_CASE("a damaged lol.db is named, and the fix moves its WAL with it", "[stor
     REQUIRE_FALSE(db);
     CHECK(db.error().code == Code::corrupt);
     CHECK(db.error().message.contains(path.string()));
-    // All three files go: the database alone, moved, would meet its old WAL again.
-    CHECK(db.error().fix.contains(std::format("'{}'*", path.string())));
-    CHECK(db.error().fix.contains("broken"));
+    CHECK(db.error().message.contains("lol starts a fresh one"));
+    // The fix is a command as it is pasted: all three files go (the database alone, moved, would
+    // meet its old WAL again), and lol opens a fresh one afterwards.
+    lol::store::test::write_file(dir.path() / "lol.db-shm", "");
+    std::string sh = "/bin/sh";
+    std::string c = "-c";
+    std::string fix = db.error().fix;
+    const std::array<char*, 4> argv{sh.data(), c.data(), fix.data(), nullptr};
+    pid_t pid = 0;
+    REQUIRE(::posix_spawn(&pid, sh.c_str(), nullptr, nullptr, argv.data(), environ) == 0);
+    int status = 0;
+    REQUIRE(::waitpid(pid, &status, 0) == pid);
+    REQUIRE(WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == 0);
+    const auto aside = dir.path() / "broken-lol.db";
+    for (const auto* name : {"lol.db", "lol.db-wal", "lol.db-shm"}) {
+        INFO(name);
+        CHECK_FALSE(std::filesystem::exists(dir.path() / name));
+        CHECK(std::filesystem::exists(aside / name));
+    }
+    CHECK(Db::open(path));
 }
 
 TEST_CASE("a lol.db that stays busy is named, and says to wait", "[store][concurrency][slow]") {

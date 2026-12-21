@@ -5,7 +5,7 @@
 // thread (a required review nobody can give), the merge is retried as an admin, and only by one;
 // never on a base with a merge queue, which it would jump. What GitHub says after a failed call
 // decides: merged at the green head is merged. The head branch is deleted on GitHub in a call of
-// its own, so the user's checkout never moves.
+// its own, so the user's checkout never moves, and only while its tip is the merged head.
 // A head the base branch has moved past is updated, not merged: its checks never ran on top of
 // the new commits.
 
@@ -97,7 +97,9 @@ read_back(GhRunner& gh, std::int64_t pr, const std::filesystem::path& cwd) {
 }
 
 // The merged PR's head branch, deleted on GitHub alone: the user's checkout and local branches
-// are not touched. Says what became of it.
+// are not touched. Only while its tip is still the merged head: a commit pushed since would go
+// with it. GitHub's REST has no compare-and-delete, so the tip is read right before the delete.
+// Says what became of it.
 asio::awaitable<std::string>
 delete_head(GhRunner& gh, const PrFacts& f, const std::filesystem::path& cwd) {
     if (f.head_ref.empty() || f.head_ref == f.base_ref) {
@@ -105,6 +107,26 @@ delete_head(GhRunner& gh, const PrFacts& f, const std::filesystem::path& cwd) {
     }
     if (f.cross_repo) {
         co_return std::format("branch kept: {} lives in a fork", f.head_ref);
+    }
+    std::vector<std::string> tip_argv{
+        "api",
+        std::format("repos/{{owner}}/{{repo}}/git/ref/heads/{}", url_segment(f.head_ref)),
+        "--jq",
+        ".object.sha"};
+    auto tip = co_await run_text(gh, std::move(tip_argv), cwd);
+    if (!tip) {
+        // GitHub's own auto-delete may have been first.
+        if (tip.error().contains("Not Found") || tip.error().contains("HTTP 404")) {
+            co_return "branch deleted";
+        }
+        co_return std::format("branch kept: its tip could not be read ({})",
+                              first_line(tip.error()));
+    }
+    if (const auto now = trim(*tip); now != f.head_sha) {
+        co_return std::format("branch kept: {} moved to {} after the merge; those commits are "
+                              "not in the PR",
+                              f.head_ref,
+                              now.substr(0, 12));
     }
     std::vector<std::string> argv{
         "api",

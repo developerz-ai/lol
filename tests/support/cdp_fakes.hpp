@@ -44,6 +44,9 @@ struct FakeDevToolsOptions {
     bool answer_navigate = true; // false: the page never loads
     std::function<void()> on_navigate{};
     std::chrono::milliseconds load_delay{0}; // per page, the pages of several tabs at once
+    bool answer_close = true; // false: Target.closeTarget is never answered (a browser that stalls)
+    std::string
+        redirect_to{}; // set: app.js's request redirects there (same request id) before it fails
     std::string html = "<html><head><title>Shop</title></head><body><main><p>the page as "
                        "the browser rendered it</p></main></body></html>";
 };
@@ -140,7 +143,7 @@ private:
             boost::asio::steady_timer t(ioc_, options_.load_delay);
             (void)co_await t.async_wait(kTuple);
         }
-        const std::vector<boost::json::object> events{
+        std::vector<boost::json::object> events{
             event("Network.requestWillBeSent",
                   {{"requestId", "r1"}, {"request", {{"url", url + "app.js"}}}},
                   sid),
@@ -160,6 +163,14 @@ private:
                      {"exception", {{"description", "TypeError: total is undefined"}}}}}},
                   sid),
             event("Page.loadEventFired", {{"timestamp", 1.0}}, sid)};
+        if (!options_.redirect_to.empty()) {
+            events.insert(events.begin() + 1,
+                          event("Network.requestWillBeSent",
+                                {{"requestId", "r1"},
+                                 {"request", {{"url", options_.redirect_to}}},
+                                 {"redirectResponse", {{"status", 302}}}},
+                                sid));
+        }
         for (const auto& e : events) {
             if (!co_await send(*shared, e)) {
                 co_return; // the client hung up mid-load
@@ -262,6 +273,8 @@ private:
                 if (!co_await send(ws, reply(call, {{"data", "iVBORw0KGgo="}}))) {
                     co_return;
                 }
+            } else if (method == "Target.closeTarget" && !options_.answer_close) {
+                continue;
             } else {
                 if (!co_await send(ws, reply(call, {}))) {
                     co_return;

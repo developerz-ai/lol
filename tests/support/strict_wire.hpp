@@ -22,7 +22,7 @@
 // |                         | Claude ≥ 4.6                       | assistant/tool                |
 // | empty text              | text blocks non-empty, non-blank;  | an assistant message says     |
 // |                         | content non-empty                  | something or calls            |
-// | ≤ 4 cache marks         | `cache_control` anywhere           | the same (OpenRouter passes   |
+// | ≤ 4 cache marks         | `cache_control` on a block         | the same (OpenRouter passes   |
 // |                         |                                    | it to Anthropic)              |
 //
 // The messages are the vendors' documented ones (platform.claude.com/docs/en/api/errors and
@@ -155,46 +155,68 @@ inline boost::json::value canonical(const boost::json::value& v) {
     return v;
 }
 
-inline boost::json::value as_blocks(const boost::json::value* v) {
-    if (v == nullptr) {
-        return boost::json::array{};
+// Always an array: a bare string is its one text block, canonical like any other; anything else
+// that is not a list holds no blocks (check_anthropic refuses it first).
+inline boost::json::array as_blocks(const boost::json::value* v) {
+    if (v != nullptr && v->is_string()) {
+        return canonical(boost::json::array{{{"type", "text"}, {"text", v->get_string()}}})
+            .get_array();
     }
-    if (v->is_string()) {
-        return boost::json::array{{{"type", "text"}, {"text", v->get_string()}}};
+    if (v != nullptr && v->is_array()) {
+        return canonical(*v).get_array();
     }
-    return canonical(*v);
+    return {};
 }
 
-// The prefix of block `block` of message `message`: system, tools, the messages before it and
-// the blocks before it in its own message.
-inline std::uint64_t
-prefix_hash(const boost::json::object& body, std::size_t message, std::size_t block) {
-    boost::json::object prefix{{"system", as_blocks(body.if_contains("system"))},
-                               {"tools", as_blocks(body.if_contains("tools"))}};
-    boost::json::array messages;
-    const auto* all = body.if_contains("messages");
-    if (all != nullptr && all->is_array()) {
-        for (std::size_t i = 0; i < message && i < all->get_array().size(); ++i) {
-            const auto& m = all->get_array()[i];
-            if (!m.is_object()) {
-                continue;
-            }
-            messages.push_back({{"role", str(m.get_object(), "role")},
-                                {"content", as_blocks(m.get_object().if_contains("content"))}});
+// The prefix hashes of one request's blocks: system, tools, the messages before a block and the
+// blocks before it in its own message. Each message is made canonical and hashed once, as the
+// running hash moves forward; ask for blocks in order (message, then block) or it starts over.
+class Prefixes {
+public:
+    explicit Prefixes(const boost::json::object& body) : body_(body) { reset(); }
+
+    std::uint64_t at(std::size_t message, std::size_t block) {
+        if (message < done_) {
+            reset();
         }
-        if (message < all->get_array().size() && all->get_array()[message].is_object()) {
+        const auto* all = body_.if_contains("messages");
+        const auto* messages = all != nullptr && all->is_array() ? &all->get_array() : nullptr;
+        for (; done_ < message && messages != nullptr && done_ < messages->size(); ++done_) {
+            const auto& m = (*messages)[done_];
+            if (m.is_object()) {
+                hash_ = fnv(boost::json::serialize(boost::json::object{
+                                {"role", str(m.get_object(), "role")},
+                                {"content", as_blocks(m.get_object().if_contains("content"))}}),
+                            hash_);
+                hash_ = fnv(",", hash_);
+            }
+        }
+        done_ = message;
+        auto h = fnv(R"({"role":"assistant","content":[)", hash_);
+        if (messages != nullptr && message < messages->size() && (*messages)[message].is_object()) {
             const auto content =
-                as_blocks(all->get_array()[message].get_object().if_contains("content"));
-            boost::json::array before;
-            for (std::size_t j = 0; j < block && j < content.get_array().size(); ++j) {
-                before.push_back(content.get_array()[j]);
+                as_blocks((*messages)[message].get_object().if_contains("content"));
+            for (std::size_t j = 0; j < block && j < content.size(); ++j) {
+                h = fnv(j == 0 ? "" : ",", h);
+                h = fnv(boost::json::serialize(content[j]), h);
             }
-            messages.push_back({{"role", "assistant"}, {"content", std::move(before)}});
         }
+        return fnv("]}]}", h);
     }
-    prefix["messages"] = std::move(messages);
-    return fnv(boost::json::serialize(prefix));
-}
+
+private:
+    void reset() {
+        done_ = 0;
+        hash_ = fnv(boost::json::serialize(
+            boost::json::object{{"system", as_blocks(body_.if_contains("system"))},
+                                {"tools", as_blocks(body_.if_contains("tools"))}}));
+        hash_ = fnv(R"("messages":[)", hash_);
+    }
+
+    const boost::json::object& body_;
+    std::uint64_t hash_ = 0;
+    std::size_t done_ = 0;
+};
 
 constexpr std::string_view kSigned = "strict:";
 
@@ -233,12 +255,13 @@ inline std::optional<Claude> claude(std::string_view model) {
             break;
         }
     }
-    if (numbers.empty()) {
+    const bool five_line = c.family == "fable" || c.family == "mythos"; // first released at 5
+    if (numbers.empty() && !five_line) {
         return std::nullopt;
     }
-    c.major = numbers[0];
+    c.major = numbers.empty() ? 0 : numbers[0];
     c.minor = numbers.size() > 1 ? numbers[1] : 0;
-    if (c.family == "fable" || c.family == "mythos") { // first released at 5: the 5.x line
+    if (five_line) { // "claude-mythos-preview" has no version: still the 5.x line
         c.major = std::max(c.major, 5);
     }
     return c;
@@ -322,6 +345,7 @@ inline std::optional<Refusal> check_anthropic(const boost::json::object& body) {
         return refuse(Wire::anthropic, "messages: at least one message is required");
     }
     const auto model = claude(str(body, "model"));
+    Prefixes prefixes{body};
     std::vector<std::string> open_calls; // tool_use ids of the previous assistant turn
     std::size_t open_turn = 0;
     std::size_t last_assistant = messages.size();
@@ -342,8 +366,18 @@ inline std::optional<Refusal> check_anthropic(const boost::json::object& body) {
                 Wire::anthropic,
                 std::format(R"(messages.{}.role: Input should be 'user' or 'assistant')", i));
         }
-        const auto content = as_blocks(m.if_contains("content"));
-        if (content.get_array().empty()) {
+        const auto* raw = m.if_contains("content");
+        if (raw == nullptr) {
+            return refuse(Wire::anthropic, std::format("messages.{}.content: Field required", i));
+        }
+        if (!raw->is_string() && !raw->is_array()) {
+            return refuse(Wire::anthropic,
+                          std::format("messages.{}.content: Input should be a valid string or a "
+                                      "valid list",
+                                      i));
+        }
+        const auto content = as_blocks(raw);
+        if (content.empty()) {
             return refuse(Wire::anthropic,
                           std::format("messages.{}: all messages must have non-empty content "
                                       "except for the optional final assistant message",
@@ -351,8 +385,8 @@ inline std::optional<Refusal> check_anthropic(const boost::json::object& body) {
         }
         std::vector<std::string> calls;
         std::set<std::string, std::less<>> results;
-        for (std::size_t j = 0; j < content.get_array().size(); ++j) {
-            const auto& b = content.get_array()[j];
+        for (std::size_t j = 0; j < content.size(); ++j) {
+            const auto& b = content[j];
             if (!b.is_object()) {
                 continue;
             }
@@ -402,7 +436,6 @@ inline std::optional<Refusal> check_anthropic(const boost::json::object& body) {
                 if (!sig.starts_with(kSigned) || !model) {
                     continue; // not produced by a strict fake: nothing to bind it to
                 }
-                const auto want_prefix = std::format("{:016x}", prefix_hash(body, i, j));
                 const auto want_text = std::format("{:016x}", fnv(str(block, "thinking")));
                 const auto got = sig.substr(kSigned.size());
                 if (i == last_assistant && !got.ends_with(want_text)) {
@@ -414,7 +447,8 @@ inline std::optional<Refusal> check_anthropic(const boost::json::object& body) {
                                               i,
                                               j));
                 }
-                if (preserves_thinking(*model) && !got.starts_with(want_prefix)) {
+                if (preserves_thinking(*model) &&
+                    !got.starts_with(std::format("{:016x}", prefixes.at(i, j)))) {
                     return refuse(
                         Wire::anthropic,
                         std::format("messages.{}.content.{}: Invalid `signature` in `thinking` "
@@ -598,16 +632,27 @@ inline std::optional<Refusal> check_openai_responses(const boost::json::object& 
     return std::nullopt;
 }
 
-inline std::size_t cache_marks(const boost::json::value& v) {
+// The cache marks of a list of blocks (system, tools, messages, input items): each item's own
+// `cache_control`, and those of the blocks in its `content` (a message's, a tool result's).
+// A tool's schema or a call's input is data: a key there named cache_control marks nothing.
+inline std::size_t cache_marks(const boost::json::value* v) {
     std::size_t n = 0;
-    if (v.is_object()) {
-        for (const auto& [k, x] : v.get_object()) {
-            n += k == "cache_control" ? 1 : cache_marks(x);
+    if (v == nullptr || !v->is_array()) {
+        return n;
+    }
+    for (const auto& x : v->get_array()) {
+        if (x.is_object()) {
+            n += x.get_object().contains("cache_control") ? 1 : 0;
+            n += cache_marks(x.get_object().if_contains("content"));
         }
-    } else if (v.is_array()) {
-        for (const auto& x : v.get_array()) {
-            n += cache_marks(x);
-        }
+    }
+    return n;
+}
+
+inline std::size_t cache_marks(const boost::json::object& body) {
+    std::size_t n = 0;
+    for (const auto* list : {"system", "tools", "messages", "input"}) {
+        n += cache_marks(body.if_contains(list));
     }
     return n;
 }
@@ -638,7 +683,7 @@ inline std::size_t cache_marks(const boost::json::value& v) {
                                                 "request."});
     }
     const auto& object = parsed.get_object();
-    if (const auto marks = detail::cache_marks(parsed); marks > 4) {
+    if (const auto marks = detail::cache_marks(object); marks > 4) {
         return detail::refuse(
             wire,
             std::format("A maximum of 4 blocks with cache_control may be provided. Found {}.",
@@ -695,7 +740,7 @@ inline std::size_t cache_marks(const boost::json::value& v) {
     const auto at = messages.get_array().size() - 1;
     return std::format("{}{:016x}{:016x}",
                        detail::kSigned,
-                       detail::prefix_hash(body, at, before.size()),
+                       detail::Prefixes{body}.at(at, before.size()),
                        detail::fnv(text));
 }
 

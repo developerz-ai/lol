@@ -42,7 +42,8 @@ struct FuelReading {
 // OpenAI-style reset durations: "1s", "6m0s", "20ms", "1h2m3.5s".
 [[nodiscard]] std::optional<std::chrono::milliseconds> parse_duration(std::string_view text);
 
-// `retry-after-ms`, then `retry-after` (seconds or an HTTP date).
+// `retry-after-ms`, then `retry-after` (seconds or an HTTP date). A wait past the longest park
+// (eight days) is a wrong number: none.
 [[nodiscard]] std::optional<std::chrono::milliseconds>
 retry_after(std::span<const net::Header> headers, SystemTime now);
 

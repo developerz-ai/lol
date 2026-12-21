@@ -373,7 +373,7 @@ Repl::on_key(long key, std::string_view input, std::chrono::steady_clock::time_p
         return KeyAction::handled; // the editor's help scrolls in rows the screen does not know
     case kCtrlL:
         // Not the editor's clear: it wipes the live area. The screen lays out what it shows again.
-        if (auto r = screen_.resize(screen_.size()); !r) {
+        if (auto r = screen_.relayout(); !r) {
             const std::scoped_lock lock{mutex_};
             screen_error_ = std::move(r.error());
         }

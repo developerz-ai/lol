@@ -16,7 +16,10 @@
   ],
   "expect": {
     "exit": 0,
-    "bytes_sent": 35642
+    "bytes_sent": 35642,
+    "stored": [
+      "caf�"
+    ]
   },
   "fixture": "calc"
 }

@@ -299,7 +299,9 @@ std::optional<milliseconds> parse_duration(std::string_view text) {
     return to_wait(total_ms);
 }
 
-std::optional<milliseconds> retry_after(std::span<const net::Header> headers, SystemTime now) {
+namespace {
+
+std::optional<milliseconds> told_wait(std::span<const net::Header> headers, SystemTime now) {
     if (const auto ms = net::find_header(headers, "retry-after-ms")) {
         if (const auto v = to_double(*ms)) {
             if (const auto wait = to_wait(*v)) {
@@ -318,6 +320,14 @@ std::optional<milliseconds> retry_after(std::span<const net::Header> headers, Sy
         return std::max(milliseconds{0}, std::chrono::duration_cast<milliseconds>(*at - now));
     }
     return std::nullopt;
+}
+
+} // namespace
+
+std::optional<milliseconds> retry_after(std::span<const net::Header> headers, SystemTime now) {
+    // Past the longest park the number is wrong: no wait at all, never years of sleep.
+    auto wait = told_wait(headers, now);
+    return wait && *wait <= kLongestPark ? wait : std::nullopt;
 }
 
 namespace {

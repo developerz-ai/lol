@@ -15,6 +15,7 @@
 #include <boost/asio/experimental/concurrent_channel.hpp>
 #include <boost/asio/ip/address.hpp>
 #include <boost/asio/ip/tcp.hpp>
+#include <boost/asio/readable_pipe.hpp>
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/this_coro.hpp>
 #include <boost/asio/use_awaitable.hpp>
@@ -90,12 +91,17 @@ const json::object* obj_at(const json::object& o, std::string_view key) {
     return nullptr;
 }
 
-// The profile directory: made before the browser starts, removed after it is gone (declared
-// before the Child, so destroyed after it).
+// The profile directory: made fresh before the browser starts, removed after it is gone
+// (declared before the Child, so destroyed after it). A path that already exists is an error, and
+// is never removed: it is not this browser's.
 class ProfileDir {
 public:
     explicit ProfileDir(std::filesystem::path dir) : dir_(std::move(dir)) {
-        std::filesystem::create_directories(dir_, ec_);
+        std::filesystem::create_directories(dir_.parent_path(), ec_);
+        if (!ec_ && !std::filesystem::create_directory(dir_, ec_) && !ec_) {
+            ec_ = std::make_error_code(std::errc::file_exists);
+        }
+        owned_ = !ec_;
     }
 
     ProfileDir(const ProfileDir&) = delete;
@@ -104,8 +110,10 @@ public:
     ProfileDir& operator=(ProfileDir&&) = delete;
 
     ~ProfileDir() {
-        std::error_code ignored; // nothing to report to from a destructor; the dir is scratch
-        std::filesystem::remove_all(dir_, ignored);
+        if (owned_) {
+            std::error_code ignored; // nothing to report to from a destructor; the dir is scratch
+            std::filesystem::remove_all(dir_, ignored);
+        }
     }
 
     [[nodiscard]] const std::error_code& error() const noexcept { return ec_; }
@@ -113,6 +121,7 @@ public:
 private:
     std::filesystem::path dir_;
     std::error_code ec_;
+    bool owned_ = false;
 };
 
 // What the page said while it loaded.
@@ -168,9 +177,14 @@ struct Events {
                 add(look.errors, std::string(str_at(*e, "text")));
             }
         } else if (method == "Network.requestWillBeSent") {
-            if (const auto* r = obj_at(*params, "request");
-                r != nullptr && urls.size() < kMaxTracked) {
-                urls.emplace(str_at(*params, "requestId"), str_at(*r, "url"));
+            // A redirect sends its request id again with the new URL: the failure is the last's.
+            if (const auto* r = obj_at(*params, "request"); r != nullptr) {
+                std::string id(str_at(*params, "requestId"));
+                if (const auto it = urls.find(id); it != urls.end()) {
+                    it->second = str_at(*r, "url");
+                } else if (urls.size() < kMaxTracked) {
+                    urls.emplace(std::move(id), str_at(*r, "url"));
+                }
             }
         } else if (method == "Network.responseReceived") {
             if (const auto* r = obj_at(*params, "response")) {
@@ -259,11 +273,12 @@ asio::awaitable<std::expected<std::string, std::string>> listening(Child& child)
 }
 
 // The rest of the browser's output, read and dropped so its pipe never fills; ends at its exit.
-asio::awaitable<void> drain(Child& child) {
+// It owns the pipe: a read that completes after the Browser (and its Child) is gone reads on.
+asio::awaitable<void> drain(asio::readable_pipe pipe) {
     std::array<char, 4096> chunk{};
     for (;;) {
-        auto [ec, n] = co_await child.out().async_read_some(asio::buffer(chunk),
-                                                            asio::as_tuple(asio::use_awaitable));
+        auto [ec, n] =
+            co_await pipe.async_read_some(asio::buffer(chunk), asio::as_tuple(asio::use_awaitable));
         if (ec) {
             co_return;
         }
@@ -540,14 +555,24 @@ render_in(Wire& w, Opened& o, std::string url) {
     co_return out;
 }
 
-// Closes the tab, whatever became of its page.
+// Closes the tab, whatever became of its page. A browser that does not answer within the grace
+// has stopped: the connection is closed, so every other call on it ends too.
 asio::awaitable<void> close_tab(Wire& w, const Opened& o) {
     if (!o.session.empty()) {
         const std::scoped_lock lock(w.mutex);
         w.tabs.erase(o.session);
     }
-    if (!o.target.empty()) {
-        (void)co_await call(w, "Target.closeTarget", {{"targetId", o.target}});
+    if (o.target.empty()) {
+        co_return;
+    }
+    asio::steady_timer limit(co_await asio::this_coro::executor, kGrace);
+    using namespace asio::experimental::awaitable_operators;
+    const auto closed = co_await (call(w, "Target.closeTarget", {{"targetId", o.target}}) ||
+                                  limit.async_wait(asio::use_awaitable));
+    if (closed.index() == 1) {
+        hang_up(w, "chrome: stopped answering");
+        boost::system::error_code ignored; // the reader sees its read fail and ends
+        beast::get_lowest_layer(w.ws).socket().close(ignored);
     }
 }
 
@@ -676,14 +701,14 @@ asio::awaitable<std::expected<std::unique_ptr<Browser>, std::string>> Browser::l
         co_return std::unexpected(r.error());
     }
     asio::co_spawn(ex, read_loop(impl->wire), asio::detached);
-    asio::co_spawn(ex, drain(*impl->child), asio::detached);
+    asio::co_spawn(ex, drain(std::move(impl->child->out())), asio::detached);
     co_return std::unique_ptr<Browser>(new Browser(std::move(impl)));
 }
 
-asio::awaitable<std::expected<Look, std::string>> Browser::look(std::string url,
-                                                                Viewport viewport) {
+asio::awaitable<std::expected<Look, std::string>>
+Browser::look(std::string url, Viewport viewport, std::chrono::steady_clock::time_point deadline) {
     const auto permit = co_await impl_->tabs.take();
-    asio::steady_timer limit(co_await asio::this_coro::executor, impl_->spec.page_limit);
+    asio::steady_timer limit(co_await asio::this_coro::executor, deadline);
     Opened opened;
     using namespace asio::experimental::awaitable_operators;
     auto got = co_await (look_in(*impl_->wire, opened, url, viewport) ||
@@ -870,6 +895,8 @@ asio::awaitable<ToolResult> run_look(std::string url, Viewport viewport, Ctx& ct
     }
     const auto dir = ctx.scratch_dir / "web";
     const auto id = std::format("{:016x}", hash_bytes(std::format("{}\n{}", url, ctx.call_id)));
+    // One limit for the whole look (decision 018): the browser's start counts against the page.
+    const auto deadline = std::chrono::steady_clock::now() + Browser::kPageLimit;
     auto browser = co_await Browser::launch(
         {.exe = std::move(exe),
          .profile_dir = dir / ("chrome-" + id),
@@ -877,7 +904,7 @@ asio::awaitable<ToolResult> run_look(std::string url, Viewport viewport, Ctx& ct
     if (!browser) {
         co_return fail(std::format("## {}\nerror: {}", url, browser.error()));
     }
-    auto got = co_await (*browser)->look(url, viewport);
+    auto got = co_await (*browser)->look(url, viewport, deadline);
     co_await (*browser)->close();
     if (!got) {
         co_return fail(std::format("## {}\nerror: {}", url, got.error()));

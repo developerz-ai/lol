@@ -36,6 +36,8 @@ struct JobSpec {
     SpawnSpec spawn{};
     std::filesystem::path log{}; // the full-output file (written on overflow, or always)
     bool log_always = false;     // background: the model can read it while it runs
+    // An explicit silence_ms: an `until` match keeps it (else a ready, quiet server is fine).
+    bool silence_after_match = false;
     std::chrono::milliseconds silence{120'000}; // zero: never killed for silence (a quiet server)
     // `until`: the first cleaned output line it accepts wakes whoever waits (bash `until`).
     std::function<bool(std::string_view line)> until{};

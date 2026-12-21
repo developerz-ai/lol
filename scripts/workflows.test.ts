@@ -297,7 +297,10 @@ esac`,
 describe('memory budgets on a PR (CI14)', () => {
   test('release.yml grades the musl binary of a PR and of main, memory only', () => {
     const budgets = jobBody(release, 'budgets');
-    expect(budgets).toContain(`if: ${expr("!startsWith(github.ref, 'refs/tags/')")}`);
+    // build's preflight is skipped on a PR and on main: the implicit success() would skip this too.
+    expect(budgets).toContain(
+      `if: ${expr("!cancelled() && needs.build.result == 'success' && !startsWith(github.ref, 'refs/tags/')")}`,
+    );
     expect(budgets).toContain(
       '- run: bench/run.sh --budgets-only --memory --lol build/dist-linux/lol',
     );

@@ -46,6 +46,25 @@ test('the gate refuses green for a selected module with no test, and names it', 
   expect(await needTestedLabels(run, '/r', 'debug', ['net'], 'bin/test')).toBeUndefined();
 });
 
+test("a module whose only cases the run's filter leaves out is untested: red", async () => {
+  // store has a slow case only; bin/test --changed excludes slow, so store would go untested.
+  const { run, calls } = fakeRunner((argv) => ({
+    stdout: argv.includes('-LE')
+      ? shown([{ name: 'net: a', labels: ['net'] }])
+      : shown([
+          { name: 'net: a', labels: ['net'] },
+          { name: 'store: b', labels: ['store', 'slow'] },
+        ]),
+  }));
+  const got = await needTestedLabels(run, '/r', 'debug', ['net', 'store'], 'bin/test', [
+    '-LE',
+    'slow|e2e|fuzz',
+  ]).catch((e: unknown) => e);
+  expect((got as ScriptExit).message).toContain('[store]');
+  expect(calls.at(-1)).toContain('-LE');
+  expect(await needTestedLabels(run, '/r', 'debug', ['net', 'store'], 'bin/check')).toBeUndefined();
+});
+
 test('a target the run did not build is not graded: its _NOT_BUILT placeholder is excluded', () => {
   expect(ctestArgs(['-LE', 'slow|e2e'], ['lol_tests', 'lol'])).toEqual([
     '-LE',
@@ -87,6 +106,26 @@ test("a file's Catch2 case names, literals joined across lines, escapes undone",
     '  // TEST_CASE("e2e: commented out", "[e2e]") {}',
   ].join('\n');
   expect(caseNames(src)).toEqual(['e2e: one', 'e2e: two, split over "lines"']);
+  expect(caseNames('TEST_CASE_METHOD(Fixture, "e2e: method", "[e2e]") {}')).toEqual([
+    'e2e: method',
+  ]);
+});
+
+test('a file whose cases cannot all be named runs the whole e2e suite, never nothing', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'lol-ctest-'));
+  try {
+    mkdirSync(join(root, 'tests', 'e2e'), { recursive: true });
+    writeFileSync(join(root, 'tests/e2e/s_test.cpp'), 'SCENARIO("e2e: a story", "[e2e]") {}\n');
+    const { run } = fakeRunner(() => ({ stdout: shown([]) }));
+    expect(await e2eSelection(run, root, 'debug', ['tests/e2e/s_test.cpp'], 'bin/test')).toEqual([
+      '-L',
+      'e2e',
+      '-LE',
+      'slow',
+    ]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test('the ctest numbers of named cases; a case ctest does not list is reported', () => {

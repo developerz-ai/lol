@@ -31,7 +31,12 @@ retry() {
     return 1
 }
 if [ ! -d "$VCPKG_ROOT/.git" ]; then
-    rm -rf "$VCPKG_ROOT" # release.yml creates the cache's directory empty
+    # release.yml creates the cache's directory empty, and git clones into an empty one. Anything
+    # else there is the caller's: never removed (retry's rm -rf only meets this run's own clone).
+    if [ -e "$VCPKG_ROOT" ] && [ -n "$(ls -A "$VCPKG_ROOT" 2>/dev/null || echo x)" ]; then
+        echo "build-musl: VCPKG_ROOT=$VCPKG_ROOT is not empty and is not a vcpkg clone" >&2
+        exit 1
+    fi
     retry git clone --quiet https://github.com/microsoft/vcpkg "$VCPKG_ROOT"
 fi
 git -C "$VCPKG_ROOT" cat-file -e "$baseline^{commit}" 2>/dev/null || retry git -C "$VCPKG_ROOT" fetch --quiet origin

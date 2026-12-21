@@ -256,3 +256,32 @@ TEST_CASE("web http: a page request arrives as desktop Chrome sends it, nothing 
                                             "Accept-Language"});
     CHECK(got.front().header("Connection") == "keep-alive");
 }
+
+TEST_CASE("web http: bytes on the wire past max_body are refused, decoded or not", "[app][web]") {
+    // A small page, then bytes after its gzip trailer that decode to nothing: only a count of the
+    // encoded bytes stops them.
+    const auto gz = lol::test::gzip("<html><p>hi</p></html>") + std::string(256UZ * 1024, '\0');
+    const FakeServer server([&gz](const Received&) { return encoded(gz, "gzip", 4096); });
+    boost::asio::io_context ioc;
+    HttpsClient client;
+    NetWebHttp http(client);
+    auto res = run(ioc, http.request(get(server, 64UZ * 1024)));
+    REQUIRE_FALSE(res.has_value());
+    CHECK(res.error() == "response body over 65536 bytes");
+}
+
+TEST_CASE("web http: a redirect not followed comes back without reading its body", "[app][web]") {
+    const FakeServer server([](const Received&) {
+        return Script{Send{http_response(302, std::string(4096, 'x'), "Location: /next\r\n")}};
+    });
+    boost::asio::io_context ioc;
+    HttpsClient client;
+    NetWebHttp http(client);
+    auto req = get(server, 1024);
+    req.follow_redirects = false;
+    auto res = run(ioc, http.request(std::move(req)));
+    REQUIRE(res.has_value());
+    CHECK(res->status == 302);
+    CHECK(res->header("location") == "/next");
+    CHECK(res->body.empty());
+}

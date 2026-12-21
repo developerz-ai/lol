@@ -111,6 +111,8 @@ public:
 
     // The terminal changed size: re-lay out the live area in place.
     [[nodiscard]] std::expected<void, Error> resize(Size size);
+    // The same at the size it has (Ctrl-L), the size read under the lock the layout takes.
+    [[nodiscard]] std::expected<void, Error> relayout();
 
     [[nodiscard]] Size size() const;
     [[nodiscard]] std::size_t frames() const; // paints so far (tests count them)
@@ -146,6 +148,7 @@ private:
     [[nodiscard]] std::expected<void, Error> redraw(std::span<const std::string> committed,
                                                     Cursor cursor);
     [[nodiscard]] std::expected<void, Error> paint_locked();
+    [[nodiscard]] std::expected<void, Error> resize_locked(Size size);
     [[nodiscard]] std::expected<void, Error> emit(const std::string& bytes);
 
     mutable std::mutex mutex_;

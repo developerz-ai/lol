@@ -36,7 +36,8 @@ struct RestoreState {
     std::atomic<bool> owned{false};
     std::atomic<bool> armed{false};
     std::atomic<bool> title_pushed{false};
-    int fd = -1;
+    int fd = -1;  // the input: its mode is restored
+    int out = -1; // where the reset bytes go
     termios saved{};
     std::array<struct sigaction, kFatalSignals.size()> previous{};
     struct sigaction previous_winch{};
@@ -91,16 +92,16 @@ void restore_terminal(bool cut_off) noexcept {
     // The title from before lol, which Screen pushed: else the tab keeps lol's last one.
     static constexpr std::string_view kPopTitle = "\x1b]2;\x07\x1b[23;2t";
     const bool pop = g_restore.title_pushed.exchange(false);
-    const int flags = ::fcntl(g_restore.fd, F_GETFL);
+    const int flags = ::fcntl(g_restore.out, F_GETFL);
     if (flags < 0) {
         return;
     }
-    if (::fcntl(g_restore.fd, F_SETFL, flags | O_NONBLOCK) == 0) {
+    if (::fcntl(g_restore.out, F_SETFL, flags | O_NONBLOCK) == 0) {
         if (pop) {
-            write_soon(g_restore.fd, kPopTitle);
+            write_soon(g_restore.out, kPopTitle);
         }
-        write_soon(g_restore.fd, reset);
-        ::fcntl(g_restore.fd, F_SETFL, flags);
+        write_soon(g_restore.out, reset);
+        ::fcntl(g_restore.out, F_SETFL, flags);
     }
 }
 
@@ -239,7 +240,7 @@ RawMode::~RawMode() {
     }
 }
 
-std::expected<TerminalGuard, Error> TerminalGuard::install(int fd) {
+std::expected<TerminalGuard, Error> TerminalGuard::install(int fd, int out) {
     bool expected = false;
     if (!g_restore.owned.compare_exchange_strong(expected, true)) {
         return std::unexpected(Error{
@@ -251,6 +252,7 @@ std::expected<TerminalGuard, Error> TerminalGuard::install(int fd) {
             .code = Code::not_tty, .message = "the terminal guard needs a terminal", .fix = ""});
     }
     g_restore.fd = fd;
+    g_restore.out = out < 0 ? fd : out;
 
     struct sigaction fatal{};
     fatal.sa_sigaction = &on_fatal;
@@ -296,6 +298,22 @@ TerminalGuard::~TerminalGuard() {
     }
     ::sigaction(SIGWINCH, &g_restore.previous_winch, nullptr);
     g_restore.owned.store(false); // only now may another guard take the record
+}
+
+Blocking::Blocking(std::initializer_list<int> fds) {
+    for (const int fd : fds) {
+        if (const int flags = ::fcntl(fd, F_GETFL);
+            flags >= 0 && (flags & O_NONBLOCK) != 0 &&
+            ::fcntl(fd, F_SETFL, flags & ~O_NONBLOCK) == 0) {
+            restore_.emplace_back(fd, flags);
+        }
+    }
+}
+
+Blocking::~Blocking() {
+    for (const auto& [fd, flags] : restore_) {
+        ::fcntl(fd, F_SETFL, flags); // nothing to report to: lol is leaving
+    }
 }
 
 bool TerminalGuard::take_resize() noexcept {

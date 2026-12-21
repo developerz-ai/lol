@@ -22,6 +22,7 @@
 #include <charconv>
 #include <cstddef>
 #include <deque>
+#include <expected>
 #include <format>
 #include <memory>
 #include <optional>
@@ -29,6 +30,7 @@
 #include <string>
 #include <system_error>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace lol::tools {
@@ -44,6 +46,50 @@ struct Planned {
 };
 
 constexpr std::size_t kShownLocations = 10;
+
+// One file's match plan is held in RAM until it is staged: past these it is refused, and the error
+// says what to use instead. Equal replacements are stored once, so the text cap only binds a plan
+// of distinct ones.
+constexpr std::size_t kMaxMatches = 1'000'000;
+constexpr std::size_t kMaxPlanBytes = 64UZ * 1024 * 1024; // 12x a 5 MiB file regex mode reads
+
+std::string too_many(std::string_view what) {
+    return std::format("{}: more than {} matches, or over {} MiB of replacement text, in one file: "
+                       "a rewrite this size is a byte-level job (bash: `sed -i`, `perl -pi`), or "
+                       "make old more specific",
+                       what,
+                       kMaxMatches,
+                       kMaxPlanBytes / (1024UZ * 1024));
+}
+
+// The replacements of one edit's spans where the rung rewrites `new` per match (re-indented, or
+// the file's own quotes kept): one copy per distinct matched text, and a refusal once the distinct
+// ones pass kMaxPlanBytes. all:true over a million equal matches holds one.
+class SharedReplacements {
+public:
+    template <typename Make>
+    std::expected<std::shared_ptr<const std::string>, std::string>
+    get(std::string_view matched, std::size_t edit, Make&& make) {
+        if (const auto it = by_match_.find(matched); it != by_match_.end()) {
+            return it->second;
+        }
+        auto made = std::forward<Make>(make)();
+        if (!made) {
+            return std::unexpected(std::move(made.error()));
+        }
+        bytes_ += made->size();
+        if (bytes_ > kMaxPlanBytes) {
+            return std::unexpected(too_many(std::format("edit {}", edit)));
+        }
+        auto shared = std::make_shared<const std::string>(std::move(*made));
+        by_match_.emplace(matched, shared);
+        return shared;
+    }
+
+private:
+    std::unordered_map<std::string_view, std::shared_ptr<const std::string>> by_match_;
+    std::size_t bytes_ = 0;
+};
 
 // "3, 7, 19 and 41 more": line numbers of the first spans, in one forward scan.
 std::string locations(std::string_view text, const std::vector<edit::Span>& spans) {
@@ -182,40 +228,50 @@ std::expected<std::vector<Planned>, std::string> plan(std::string_view text,
         if (match->rung == edit::Rung::whitespace) {
             // `new` takes the file's indentation where `old` was written at another depth.
             std::string shifted;
+            SharedReplacements shared;
             for (const auto& sp : match->spans) {
                 const auto matched = text.substr(sp.begin, sp.end - sp.begin);
-                auto re = edit::reindent(matched, old, replacement);
-                if (!re) {
-                    return std::unexpected(std::format(
-                        "edit {}: old matches lines {}-{} only with indentation ignored, and the "
-                        "file indents them differently in no uniform way (tabs against spaces, or "
-                        "lines shifted by different amounts); nothing was changed. Copy old "
-                        "exactly from these lines:\n{}",
-                        n,
-                        edit::line_of(text, sp.begin),
-                        edit::line_of(text, sp.end == sp.begin ? sp.end : sp.end - 1),
-                        numbered_span(text, sp)));
+                auto with =
+                    shared.get(matched, n, [&]() -> std::expected<std::string, std::string> {
+                        auto re = edit::reindent(matched, old, replacement);
+                        if (!re) {
+                            return std::unexpected(std::format(
+                                "edit {}: old matches lines {}-{} only with indentation ignored, "
+                                "and the file indents them differently in no uniform way (tabs "
+                                "against spaces, or lines shifted by different amounts); nothing "
+                                "was changed. Copy old exactly from these lines:\n{}",
+                                n,
+                                edit::line_of(text, sp.begin),
+                                edit::line_of(text, sp.end == sp.begin ? sp.end : sp.end - 1),
+                                numbered_span(text, sp)));
+                        }
+                        if (!re->shift.empty() || !re->unshift.empty()) {
+                            shifted = std::format("; new re-indented by {} the file's indentation",
+                                                  re->shift.empty() ? "removing" : "adding");
+                        }
+                        return std::move(re->text);
+                    });
+                if (!with) {
+                    return std::unexpected(std::move(with.error()));
                 }
-                if (!re->shift.empty() || !re->unshift.empty()) {
-                    shifted = std::format("; new re-indented by {} the file's indentation",
-                                          re->shift.empty() ? "removing" : "adding");
-                }
-                planned.push_back(
-                    {.edit = n,
-                     .span = sp,
-                     .replacement = std::make_shared<const std::string>(std::move(re->text))});
+                planned.push_back({.edit = n, .span = sp, .replacement = std::move(*with)});
             }
             notes.push_back(
                 std::format("edit {} matched {}{}", n, edit::to_string(match->rung), shifted));
             continue;
         }
         if (match->rung == edit::Rung::typographic) {
+            SharedReplacements shared;
             for (const auto& sp : match->spans) {
-                planned.push_back(
-                    {.edit = n,
-                     .span = sp,
-                     .replacement = std::make_shared<const std::string>(edit::keep_typography(
-                         text.substr(sp.begin, sp.end - sp.begin), old, replacement))});
+                const auto matched = text.substr(sp.begin, sp.end - sp.begin);
+                auto with =
+                    shared.get(matched, n, [&]() -> std::expected<std::string, std::string> {
+                        return edit::keep_typography(matched, old, replacement);
+                    });
+                if (!with) {
+                    return std::unexpected(std::move(with.error()));
+                }
+                planned.push_back({.edit = n, .span = sp, .replacement = std::move(*with)});
             }
             notes.push_back(std::format("edit {} matched {}; the file's own quotes and dashes "
                                         "were kept around the change",
@@ -320,7 +376,9 @@ std::expected<BigText, std::string> open_big(const std::filesystem::path& path,
 
 // The replacement of one regex match: `$N` and `${N}` a group the regex has, `$&` the whole match,
 // `$$` one `$`; every other byte as written, so `\d`, `\n` and `$5` of a regex with fewer groups
-// stay the text the model typed (code is full of them). nullopt once it would pass `room` bytes:
+// stay the text the model typed (code is full of them). `with` has the file's line breaks: a CRLF
+// of it after a capture that ends on `\r` gives that CR its LF only. nullopt once it would pass
+// `room` bytes:
 // `$1$1$1…` of a big capture is refused before it is held.
 std::optional<std::string> expand(const boost::cmatch& m, std::string_view with, std::size_t room) {
     std::string out;
@@ -334,7 +392,10 @@ std::optional<std::string> expand(const boost::cmatch& m, std::string_view with,
     for (std::size_t i = 0; i < with.size();) {
         std::string_view part = with.substr(i, 1);
         std::size_t used = 1;
-        if (with[i] == '$' && i + 1 < with.size()) {
+        if (with[i] == '\r' && i + 1 < with.size() && with[i + 1] == '\n' && out.ends_with('\r')) {
+            // a CRLF file's line break after a capture that ends on the CR: one CRLF, not two CRs
+            part = {};
+        } else if (with[i] == '$' && i + 1 < with.size()) {
             const auto rest = with.substr(i + 1);
             const bool braced = rest.starts_with('{');
             const auto digits = rest.substr(braced ? 1 : 0);
@@ -362,22 +423,6 @@ std::optional<std::string> expand(const boost::cmatch& m, std::string_view with,
         i += used;
     }
     return out;
-}
-
-// Every non-overlapping occurrence of `needle`, in order, through the mapping.
-// One file's match plan is held in RAM until it is staged: past these it is refused, and the error
-// says what to use instead. Equal regex replacements are stored once, so the text cap only binds
-// a plan of distinct expansions.
-constexpr std::size_t kMaxMatches = 1'000'000;
-constexpr std::size_t kMaxPlanBytes = 64UZ * 1024 * 1024; // 12x a 5 MiB file regex mode reads
-
-std::string too_many(std::string_view what) {
-    return std::format("{}: more than {} matches, or over {} MiB of replacement text, in one file: "
-                       "a rewrite this size is a byte-level job (bash: `sed -i`, `perl -pi`), or "
-                       "make old more specific",
-                       what,
-                       kMaxMatches,
-                       kMaxPlanBytes / (1024UZ * 1024));
 }
 
 // Every non-overlapping occurrence of `needle`, in order, through the mapping; more than
@@ -679,7 +724,13 @@ std::expected<EditDone, std::string> edit_one(PathLocks& locks,
     // whitespace rung re-indented them apart); the new file is streamed from the old bytes and
     // these, never built whole. A deque: the splices' views into it stay valid as it grows.
     std::deque<std::string> encoded;
-    std::unordered_map<const std::string*, std::string_view> encoded_of;
+
+    struct Encoded {
+        std::string_view text;
+        std::size_t lines = 0;
+    };
+
+    std::unordered_map<const std::string*, Encoded> encoded_of;
     std::vector<Splice> splices;
     splices.reserve(planned->size());
     std::size_t added = 0;
@@ -687,13 +738,15 @@ std::expected<EditDone, std::string> edit_one(PathLocks& locks,
     for (const auto& p : *planned) {
         auto [with, fresh_text] = encoded_of.try_emplace(p.replacement.get());
         if (fresh_text) {
-            with->second = encoded.emplace_back(edit::with_endings(*p.replacement, crlf));
+            with->second =
+                Encoded{.text = encoded.emplace_back(edit::with_endings(*p.replacement, crlf)),
+                        .lines = edit::count_lines(*p.replacement)};
         }
         splices.push_back(Splice{.begin = norm.raw_offset(p.span.begin),
                                  .end = norm.raw_offset(p.span.end),
-                                 .with = with->second});
+                                 .with = with->second.text});
         removed += edit::count_lines(norm.text().substr(p.span.begin, p.span.end - p.span.begin));
-        added += edit::count_lines(*p.replacement);
+        added += with->second.lines;
     }
     if (dry) {
         auto done = dry_result(planned->size(), added, removed);

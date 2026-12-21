@@ -7,11 +7,13 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <format>
 #include <fstream>
 #include <optional>
 #include <string>
 #include <utility>
+#include <vector>
 
 using lol::tools::OutputCapture;
 
@@ -97,6 +99,21 @@ TEST_CASE("a repeated line is not new output; a new one is", "[tools][output]") 
     CHECK_FALSE(c.feed("waiting\nwaiting\n"));
     CHECK(c.feed("partial line without newline")); // a line still being written is progress
     CHECK(c.feed(" done\n"));
+}
+
+TEST_CASE("a repeated line written in two chunks is not new output", "[tools][output]") {
+    // `waiting` then its newline, flushed apart: each `waiting` looked like a growing line, so a
+    // command that only repeats itself was never silent.
+    lol::test::TempDir dir;
+    OutputCapture c(dir / "x.log");
+    CHECK(c.feed("waiting"));
+    CHECK(c.feed("\n"));
+    for (int i = 0; i < 5; ++i) {
+        CHECK_FALSE(c.feed("waiting"));
+        CHECK_FALSE(c.feed("\n"));
+    }
+    CHECK(c.feed("waiting longer")); // past the line it repeated: new
+    CHECK(c.feed("\n"));
 }
 
 TEST_CASE("progress dots on an unfinished line are new output", "[tools][output]") {
@@ -235,4 +252,25 @@ TEST_CASE("a character-set escape leaves no letter behind", "[tools][output]") {
     c.feed("\x1b(Bplain\x1b[0m\x1b)0 text\n");
     c.finish();
     CHECK(c.render() == "plain text");
+}
+
+TEST_CASE("a line over 64 KiB is seen by on_line in pieces, a marker on a seam included",
+          "[tools][output]") {
+    // Only the first 64 KiB reached the callback: a ready line printed after a long prefix never
+    // matched `until`.
+    lol::test::TempDir dir;
+    for (const std::size_t lead : {std::size_t{100'000}, std::size_t{64 * 1024 - 3}}) {
+        OutputCapture c(dir / std::format("{}.log", lead));
+        std::vector<std::string> seen;
+        c.on_line([&seen](std::string_view line) { seen.emplace_back(line); });
+        c.feed(std::string(lead, 'x'));
+        c.feed("READY\n");
+        c.finish();
+        INFO(lead);
+        CHECK(std::ranges::any_of(
+            seen, [](const std::string& l) { return l.find("READY") != std::string::npos; }));
+        for (const auto& l : seen) {
+            CHECK(l.size() <= 66UZ * 1024); // a piece, never the whole line held
+        }
+    }
 }

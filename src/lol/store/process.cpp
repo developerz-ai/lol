@@ -5,6 +5,8 @@
 
 #include <array>
 #include <charconv>
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -90,30 +92,29 @@ bool alive(const ProcessId& id) {
     return start && (id.start == 0 || *start == id.start);
 }
 
-TimePoint boot_time() {
-    const int fd = ::open("/proc/stat", O_RDONLY | O_CLOEXEC);
-    if (fd < 0) {
-        return {};
+std::optional<TimePoint> boot_time(const std::filesystem::path& stat) {
+    // btime sits after the per-CPU lines and the interrupt counts: far in on a big machine. All of
+    // it, then: a cut file would leave the boot unknown.
+    std::ifstream in(stat, std::ios::binary);
+    if (!in) {
+        return std::nullopt;
     }
-    // btime sits after the per-CPU lines: a few KiB in on a big machine.
-    std::string text(std::size_t{64} << 10U, '\0');
-    std::size_t got = 0;
-    for (ssize_t n = 0;
-         got < text.size() && (n = ::read(fd, text.data() + got, text.size() - got)) > 0;) {
-        got += static_cast<std::size_t>(n);
+    const std::string text{std::istreambuf_iterator<char>(in), {}};
+    if (in.bad()) {
+        return std::nullopt;
     }
-    ::close(fd);
-    const std::string_view stat{text.data(), got};
-    constexpr std::string_view kKey = "\nbtime ";
-    const auto at = stat.find(kKey);
+    constexpr std::string_view kKey = "btime ";
+    const std::string_view all = text;
+    auto at = all.starts_with(kKey) ? 0 : all.find("\nbtime ");
     if (at == std::string_view::npos) {
-        return {};
+        return std::nullopt;
     }
-    const auto digits = stat.substr(at + kKey.size());
+    at += all.starts_with(kKey) ? kKey.size() : kKey.size() + 1;
+    const auto digits = all.substr(at);
     std::int64_t seconds = 0;
     const auto [ptr, ec] = std::from_chars(digits.data(), digits.data() + digits.size(), seconds);
-    if (ec != std::errc{}) {
-        return {};
+    if (ec != std::errc{} || seconds <= 0) {
+        return std::nullopt;
     }
     return TimePoint{std::chrono::seconds{seconds}};
 }

@@ -49,12 +49,25 @@ TEST_CASE("session key: HMAC of the host, per agent, never the secret", "[provid
     // HMAC-SHA256("s3cret", host), the first 16 bytes in hex.
     CHECK(session_key("s3cret", "api.anthropic.com", "main") ==
           "3360edeae3bfb8dbe0008519ce71e832:main");
+    // Any agent but lol's fixed ones goes as HMAC-SHA256("s3cret", host + "\n" + name).
     CHECK(session_key("s3cret", "openrouter.ai", "worker") ==
-          "ae913fc8c79e25a318f935e84e14622f:worker");
+          "ae913fc8c79e25a318f935e84e14622f:bbc3df9f76da70fa03116d455528b7b4");
     CHECK(session_key("s3cret", "openrouter.ai", "") == "ae913fc8c79e25a318f935e84e14622f:main");
     CHECK(session_key("other", "openrouter.ai", "main") !=
           session_key("s3cret", "openrouter.ai", "main"));
     CHECK_FALSE(session_key("s3cret", "openrouter.ai", "main").contains("s3cret"));
+}
+
+TEST_CASE("session key: a worker's name, a path, never leaves as such", "[provider][session]") {
+    // Failure first: `worker:src/net` went out in the header, the repo's layout with it.
+    const auto key = session_key("s3cret", "openrouter.ai", "worker:src/net");
+    CHECK_FALSE(key.contains("src"));
+    CHECK_FALSE(key.contains("worker"));
+    CHECK(key.size() == 32 + 1 + 32);
+    CHECK(key == session_key("s3cret", "openrouter.ai", "worker:src/net")); // stable
+    CHECK(key != session_key("s3cret", "openrouter.ai", "worker:src/ui"));  // one per agent
+    CHECK(key.substr(33) != session_key("s3cret", "api.z.ai", "worker:src/net").substr(33));
+    CHECK(session_key("s3cret", "openrouter.ai", "pulse").ends_with(":pulse"));
 }
 
 TEST_CASE("session key: every dialect sends x-session-id, the same on every step",

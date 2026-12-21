@@ -37,9 +37,18 @@ struct Error {
     std::string model{};
     Usage usage{};   // what the provider had reported before the call failed
     Usage at_most{}; // what a reply that was cut off may have used: for a spending cap only
+    // The picture a refusal names by its place in the request: its ordinal among the request's
+    // pictures, in order (named_image).
+    std::optional<std::size_t> image{};
 };
 
 [[nodiscard]] std::string_view to_string(ErrorKind kind);
+
+// The picture a refusal's body names by where it sits in `sent` (`messages.3.content.1…`,
+// `messages.[3].content.[1]`, the Responses `input.3…`): its ordinal among the pictures of the
+// request, in order, nested tool results included. None when the body names no picture's place.
+[[nodiscard]] std::optional<std::size_t> named_image(std::string_view error_body,
+                                                     std::string_view sent);
 
 // The kind of a call that got no response: transport when the network may come back (DNS,
 // connect, TLS, timeout, a closed connection, the proxy), broken when asking again gets the same.

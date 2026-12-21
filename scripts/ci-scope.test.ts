@@ -16,7 +16,10 @@ const env = {
 /** A merge on main: HEAD a, parent b, tree t; its PR's head h; gh's answers overridable. */
 function world(over: Record<string, unknown> = {}) {
   const gh: Record<string, unknown> = {
-    [`repos/o/r/commits/${sha('a')}/pulls`]: [{ merged_at: '2026-12-20', head: { sha: sha('d') } }],
+    [`repos/o/r/commits/${sha('a')}/pulls`]: [
+      { number: 7, merged_at: '2026-12-20', head: { sha: sha('d') } },
+    ],
+    [`repos/o/r/commits/${sha('d')}/pulls`]: [{ number: 7 }],
     [`repos/o/r/git/commits/${sha('d')}`]: { tree: { sha: sha('t') } },
     [`repos/o/r/compare/${sha('b')}...${sha('d')}`]: { status: 'ahead' },
     [`repos/o/r/actions/workflows/ci.yml/runs?head_sha=${sha('d')}&event=pull_request&per_page=1`]:
@@ -66,6 +69,16 @@ describe('a merge takes its PR verdict only for the very tree the PR graded', ()
     expect(await takenVerdict(none.run, '.', env)).toBeUndefined();
   });
 
+  test('a head two PRs share: the newest run may be the other PR one, so not taken', async () => {
+    // PR 8 has the same head on another base: its green run graded another merge tree.
+    const shared = world({
+      [`repos/o/r/commits/${sha('d')}/pulls`]: [{ number: 7 }, { number: 8 }],
+    });
+    expect(await takenVerdict(shared.run, '.', env)).toBeUndefined();
+    const other = world({ [`repos/o/r/commits/${sha('d')}/pulls`]: [{ number: 8 }] });
+    expect(await takenVerdict(other.run, '.', env)).toBeUndefined();
+  });
+
   test('a push of several commits, a PR run, a branch: never taken', async () => {
     expect(
       await takenVerdict(world().run, '.', { ...env, LOL_PUSH_BEFORE: sha('c') }),
@@ -100,7 +113,10 @@ test('stdout is exactly the three output lines', () => {
     'legs=[{"name":"lint","cc":"c","cxx":"c++","args":"--only public-tree,scripts","shard":"1/1"},' +
       '{"name":"gcc-14","cc":"g","cxx":"g++","args":"--only asan","shard":"1/1"}]\nwhy=x: every leg\ntaken=\n',
   );
+  // Taken: the build legs' verdict, never the lint leg's (main's public-tree scan has the
+  // private-word list a fork PR's run lacks).
   expect(outputLines(everyLeg(legs, 'x'), 'https://run/1')).toBe(
-    "legs=[]\nwhy=this tree is the one its PR's green run graded\ntaken=https://run/1\n",
+    'legs=[{"name":"lint","cc":"c","cxx":"c++","args":"--only public-tree,scripts","shard":"1/1"}]\n' +
+      "why=this tree is the one its PR's green run graded: lint only\ntaken=https://run/1\n",
   );
 });

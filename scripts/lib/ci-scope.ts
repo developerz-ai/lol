@@ -29,7 +29,8 @@ const LINT_ONLY = /^(\.github\/(?!workflows\/ci\.yml$)|ci\/)/;
 const TESTS = /^tests\//;
 
 /**
- * The scripts the build legs themselves run (bin/check and what it starts, bin/setup, bin/tidy):
+ * The scripts the build legs themselves run (bin/check and what it starts, bin/setup, bin/tidy,
+ * ci/apt-tools.sh, which installs every leg's tools):
  * a change there can break a leg, so it runs every leg. Other scripts (pr-*, doctor, integrate,
  * …) are graded by the lint leg's scripts stage alone.
  */
@@ -39,6 +40,7 @@ export const GATE_ENTRY_POINTS = [
   'bin/lib.sh',
   'bin/setup',
   'bin/tidy',
+  'ci/apt-tools.sh',
   'scripts/check.ts',
   'scripts/check-public-tree.ts',
   'scripts/ci-scope.ts',

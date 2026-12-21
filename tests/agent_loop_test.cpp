@@ -1911,6 +1911,52 @@ TEST_CASE("loop: a 400 naming a picture drops the newest pictures only, in the p
     CHECK_FALSE(said.contains("cannot see images"));
 }
 
+TEST_CASE("loop: a 400 naming an older picture by its place drops that one, never a newer one",
+          "[agent][loop]") {
+    Rig rig;
+    rig.provider.known.images = true;
+    const auto shot = [](std::string id, std::string data) {
+        Message m;
+        m.role = lol::provider::Role::tool;
+        m.parts.emplace_back(lol::provider::ToolResult{std::move(id), "read shot.png"});
+        m.parts.emplace_back(
+            lol::provider::Image{.media_type = "image/png", .base64 = std::move(data)});
+        return m;
+    };
+    std::vector<Message> seed{user_message("look"),
+                              calls({call("r1", "read", {{"path", "huge.png"}})}),
+                              shot("r1", "T0xE"),
+                              say("seen"),
+                              user_message("and this one"),
+                              calls({call("r2", "read", {{"path", "small.png"}})}),
+                              shot("r2", "TkVX"),
+                              say("seen too")};
+    auto refusal = fake_error(
+        400,
+        R"({"error":{"message":"messages.2.content.0.content.0: image exceeds 5 MB maximum"}})");
+    refusal.image = 0; // the provider layer placed it: the request's first picture
+    rig.provider.push(FakeProvider::Reply(std::unexpected(std::move(refusal))));
+    rig.provider.push(say("compared"));
+    auto end = run_async([&](auto ex) {
+        return [](auto ex2, Rig& r, std::vector<Message> h) -> asio::awaitable<TurnEnd> {
+            Agent agent(ex2, r.spec(), r.services());
+            const auto restored = agent.restore(std::move(h));
+            REQUIRE(restored);
+            co_return co_await agent.run("compare them");
+        }(ex, rig, seed);
+    });
+    CHECK(end.status == TurnEnd::Status::end_turn);
+    const auto reqs = rig.provider.requests();
+    REQUIRE(reqs.size() == 2);
+    const auto images = [](const Message& m) {
+        return std::ranges::count_if(
+            m.parts, [](const auto& p) { return std::holds_alternative<lol::provider::Image>(p); });
+    };
+    CHECK(images(reqs[1].messages[2]) == 0);
+    CHECK(images(reqs[1].messages[6]) == 1); // the newer, valid picture stays
+    CHECK(all_text(std::span(reqs[1].messages).subspan(2, 1)).contains("5 MB"));
+}
+
 TEST_CASE("loop: a report continued after a cut is the whole report, first line included",
           "[agent][loop]") {
     Rig rig;

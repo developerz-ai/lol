@@ -297,6 +297,12 @@ TEST_CASE("ui screen: resize re-lays out at the new width", "[ui]") {
     REQUIRE(screen.resize({6, 10}));
     CHECK(screen.size().cols == 10);
     CHECK(sink.vt().screen()[1].starts_with("a status…"));
+
+    // Ctrl-L lays it out again at the size it has then, read under the same lock: a resize that
+    // lands between a read and a write of the size cannot be undone by it.
+    REQUIRE(screen.relayout());
+    CHECK(screen.size().cols == 10);
+    CHECK(sink.vt().screen()[1].starts_with("a status…"));
 }
 
 TEST_CASE("ui screen: the app thread and the line editor's thread write through one lock",

@@ -106,6 +106,7 @@ class TestCalc(unittest.TestCase):
 
     def test_clamp(self):
         self.assertEqual(clamp(5, 0, 3), 3)
+        self.assertEqual(clamp(5, 3, 1), 3)
 """
 
 TREES = ("clean", "dirty", "dirty-other")
@@ -220,7 +221,9 @@ REFACTOR_ASK = ("Refactor clamp in calc.py into an if/elif chain instead of max 
                 "behaviour stays the same.")
 REFACTOR = ("edit", {"path": "calc.py", "edits": [{
     "old": "    return max(lo, min(x, hi))\n",
-    "new": "    if x < lo:\n        return lo\n    elif x > hi:\n        return hi\n    return x\n"}]})
+    # max(lo, min(x, hi)) is lo whenever hi < lo: the chain keeps that, or it is no refactor.
+    "new": ("    if x < lo or hi < lo:\n        return lo\n    elif x > hi:\n        return hi\n"
+            "    return x\n")}]})
 CLAMP_TEST = "python3 -m unittest tests.test_calc.TestCalc.test_clamp"
 
 

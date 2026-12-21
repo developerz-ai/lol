@@ -68,6 +68,13 @@ TEST_CASE("strict: thinking form per model", "[fakes]") {
     CHECK(message_of(strict::check(Wire::anthropic,
                                    anthropic("anthropic/claude-sonnet-5.5", kHello, kEnabled))) ==
           enabled_refused);
+    // A name without a version: Mythos is adaptive-only all the same.
+    CHECK(message_of(strict::check(Wire::anthropic,
+                                   anthropic("claude-mythos-preview", kHello, kEnabled))) ==
+          enabled_refused);
+    CHECK(message_of(
+              strict::check(Wire::anthropic, anthropic("claude-mythos-preview", kHello, kDisabled)))
+              .starts_with(R"("thinking.type.disabled" is not supported)"));
     CHECK(message_of(strict::check(Wire::anthropic,
                                    anthropic("claude-haiku-4-5-20251001", kHello, kAdaptive))) ==
           "adaptive thinking is not supported on this model");
@@ -129,6 +136,60 @@ TEST_CASE("strict: a thinking block is bound to what came before it", "[fakes]")
     auto old = turn2("sys v2", "plan", user);
     old.replace(old.find("claude-opus-5-5"), 15, "claude-opus-4-6");
     CHECK_FALSE(strict::check(Wire::anthropic, old));
+}
+
+TEST_CASE("strict: a bare string and its one text block are the same prefix", "[fakes]") {
+    const std::string first = anthropic("claude-opus-5-5", R"([{"role":"user","content":"hi"}])");
+    const auto sig = strict::sign_thinking(first, boost::json::array{}, "plan");
+    const auto turn2 = std::format(
+        R"([{{"role":"user","content":[{{"type":"text","text":"hi"}}]}},{{"role":"assistant","content":[{{"type":"thinking","thinking":"plan","signature":"{}"}},{{"type":"text","text":"ok"}}]}},{{"role":"user","content":"next"}}])",
+        sig);
+    const auto refusal = strict::check(Wire::anthropic, anthropic("claude-opus-5-5", turn2));
+    CHECK_FALSE(refusal);
+    INFO(refusal.value_or(strict::Refusal{}).body);
+}
+
+TEST_CASE("strict: a chain of signed turns is taken unchanged and refused edited", "[fakes]") {
+    // Each turn signed behind the one before, as a long run sends them: every block is checked
+    // against its own prefix in one request.
+    boost::json::array messages{{{"role", "user"}, {"content", "go"}}};
+    const auto body = [&] {
+        return boost::json::serialize(boost::json::object{
+            {"model", "claude-opus-5-5"}, {"max_tokens", 16384}, {"messages", messages}});
+    };
+    for (int t = 0; t < 6; ++t) {
+        const auto thought = std::format("step {}", t);
+        const auto sig = strict::sign_thinking(body(), boost::json::array{}, thought);
+        messages.push_back({{"role", "assistant"},
+                            {"content",
+                             {{{"type", "thinking"}, {"thinking", thought}, {"signature", sig}},
+                              {{"type", "tool_use"},
+                               {"id", std::format("t{}", t)},
+                               {"name", "bash"},
+                               {"input", boost::json::object{}}}}}});
+        messages.push_back({{"role", "user"},
+                            {"content",
+                             {{{"type", "tool_result"},
+                               {"tool_use_id", std::format("t{}", t)},
+                               {"content", "ok"}}}}});
+        const auto refusal = strict::check(Wire::anthropic, body());
+        INFO(refusal.value_or(strict::Refusal{}).body);
+        CHECK_FALSE(refusal);
+    }
+    // A tool result in the middle rewritten: every later block is bound to something else.
+    messages[6].as_object()["content"].as_array()[0].as_object()["content"] = "elided";
+    CHECK(message_of(strict::check(Wire::anthropic, body()))
+              .starts_with("messages.7.content.0: Invalid `signature` in `thinking` block."));
+}
+
+TEST_CASE("strict: content that is neither a string nor blocks is refused", "[fakes]") {
+    CHECK(message_of(
+              strict::check(Wire::anthropic,
+                            anthropic("claude-opus-4-6", R"([{"role":"user","content":null}])"))) ==
+          "messages.0.content: Input should be a valid string or a valid list");
+    CHECK(message_of(strict::check(Wire::anthropic,
+                                   anthropic("claude-opus-4-6", R"([{"role":"user"}])"))) ==
+          "messages.0.content: Field required");
 }
 
 TEST_CASE("strict: every call is answered, and only calls are", "[fakes]") {
@@ -226,6 +287,18 @@ TEST_CASE("strict: roles, empty text, cache marks", "[fakes]") {
           "A maximum of 4 blocks with cache_control may be provided. Found 5.");
     five.erase(five.rfind(R"(,"cache_control":{"type":"ephemeral"})"), 37);
     CHECK_FALSE(strict::check(Wire::anthropic, five));
+
+    // A key named cache_control inside a tool's schema or a call's input marks nothing.
+    std::string schemas = R"({"model":"claude-opus-4-6","max_tokens":100,"tools":[)";
+    for (int i = 0; i < 5; ++i) {
+        schemas += std::format(
+            R"({}{{"name":"t{}","input_schema":{{"type":"object","properties":{{"cache_control":{{"type":"string"}}}}}}}})",
+            i == 0 ? "" : ",",
+            i);
+    }
+    schemas +=
+        R"(],"messages":[{"role":"user","content":"go"},{"role":"assistant","content":[{"type":"tool_use","id":"a","name":"t0","input":{"cache_control":"x"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":[{"type":"text","text":"ok","cache_control":{"type":"ephemeral"}}],"cache_control":{"type":"ephemeral"}}]}]})";
+    CHECK_FALSE(strict::check(Wire::anthropic, schemas));
 }
 
 TEST_CASE("strict: the dialect of a model call comes from its URL", "[fakes]") {

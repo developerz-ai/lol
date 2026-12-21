@@ -16,6 +16,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <csignal>
+#include <fstream>
 #include <optional>
 #include <sstream>
 #include <thread>
@@ -185,6 +186,32 @@ TEST_CASE("mcp manager: calls are forwarded once; list_changed refreshes the lis
     REQUIRE(lol::test::run(h.io, m.call("fake", "trigger_change", {})));
     REQUIRE(lol::test::run_until(h.io, [&m] { return m.settled(); }));
     CHECK(has_tool(listed_one(h, m, "fake"), "added"));
+    lol::test::run(h.io, m.shutdown());
+}
+
+TEST_CASE("mcp manager: list_changed refreshes at most one list a second",
+          "[tools][mcp][concurrency]") {
+    // Two announcements less than a second apart each listed at once when the first list had
+    // finished before the second came: the gap held only while a refresh was still running.
+    if (lol::test::python3().empty()) {
+        SKIP("python3 not installed");
+    }
+    lol::test::ToolHarness h;
+    const auto lists = h.dir / "lists.txt";
+    Manager m(h.io.get_executor(), fast_options(), nullptr, nullptr);
+    m.start({fake_stdio("fake", {{"FAKE_MCP_LISTS", lists.string()}})});
+    REQUIRE(lol::test::run_until(h.io, [&m] { return m.settled(); }));
+    REQUIRE(lol::test::run(h.io, m.call("fake", "trigger_change", {})));
+    REQUIRE(lol::test::run_until(h.io, [&m] { return m.settled(); }));
+    REQUIRE(lol::test::run(h.io, m.call("fake", "trigger_change", {})));
+    REQUIRE(lol::test::run_until(h.io, [&m] { return m.settled(); }));
+    std::vector<double> at;
+    std::ifstream in(lists);
+    for (double t = 0; in >> t;) {
+        at.push_back(t);
+    }
+    REQUIRE(at.size() == 3); // the connect, then one list per announcement
+    CHECK(at[2] - at[1] >= 0.9);
     lol::test::run(h.io, m.shutdown());
 }
 

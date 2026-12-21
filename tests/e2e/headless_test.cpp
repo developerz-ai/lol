@@ -929,6 +929,36 @@ TEST_CASE("e2e: lol -c from the repo root goes on in the subdirectory the sessio
     CHECK(any_request_contains(*r.provider, "The working directory was"));
 }
 
+TEST_CASE("e2e: lol -c does not follow a subdirectory that became a link out of the repo",
+          "[e2e]") {
+    constexpr auto kDone =
+        "ok\nChanged: nothing.\nVerified: nothing to run.\nDeferred: nothing.\nNext: nothing.";
+    ScriptedModel model{kModel};
+    model.main({{Say{kDone}}, {Call{"t1", "read", R"({"path":"note.txt"})"}}, {Say{kDone}}});
+    model.judge({ScriptedModel::met()});
+    auto r = rig(std::move(model));
+    const auto deep = r.repo.root() / "sub" / "deep";
+    std::filesystem::create_directories(deep);
+    const auto first = r.world.run(deep, {"-p", "look around"});
+    REQUIRE(first.has_value());
+    INFO(show(*first));
+    REQUIRE(first->exit.code == 0);
+
+    // `sub` is now a link to another checkout, which has the same path inside it.
+    const auto other = r.repo.root().parent_path() / "other-checkout";
+    std::filesystem::create_directories(other / "deep");
+    std::ofstream(other / "deep" / "note.txt") << "NOTE-ELSEWHERE\n";
+    std::filesystem::remove_all(r.repo.root() / "sub");
+    std::filesystem::create_directory_symlink(other, r.repo.root() / "sub");
+    const auto again = r.world.run(r.repo.root(), {"-c", "-p", "read note.txt"});
+    REQUIRE(again.has_value());
+    INFO(show(*again));
+    INFO(r.model.misses_text());
+    CHECK(again->exit.code == 0);
+    CHECK_FALSE(any_request_contains(*r.provider, "NOTE-ELSEWHERE"));
+    CHECK(any_request_contains(*r.provider, "The working directory was"));
+}
+
 TEST_CASE("e2e: SIGTERM mid-tool ends lol -p --json with `done`, and lol -c goes on", "[e2e]") {
     constexpr auto kDone =
         "ok\nChanged: nothing.\nVerified: nothing to run.\nDeferred: nothing.\nNext: nothing.";
@@ -952,6 +982,28 @@ TEST_CASE("e2e: SIGTERM mid-tool ends lol -p --json with `done`, and lol -c goes
     INFO(show(*again));
     INFO(r.model.misses_text());
     CHECK(again->exit.code == 0);
+}
+
+TEST_CASE("e2e: SIGTERM while lol -p --json waits for stdin still ends with `done`", "[e2e]") {
+    ScriptedModel model{kModel};
+    auto r = rig(std::move(model));
+    const auto result = run_capture(
+        {"/bin/sh",
+         "-c",
+         // stdin is a fifo the shell holds open: lol waits for its end, says so, then is stopped.
+         R"(d=$(mktemp -d); trap 'cat "$d/err" >&2; rm -rf "$d"' EXIT; mkfifo "$d/in"; )"
+         R"("$0" -p --json 'summarise this' <"$d/in" 2>"$d/err" & lol=$!; exec 3>"$d/in"; )"
+         R"(i=0; until grep -q 'waiting for stdin' "$d/err" || [ $i -ge 600 ]; )"
+         R"(do i=$((i+1)); sleep 0.1; done; kill -TERM $lol; wait $lol)",
+         lol_binary().string()},
+        r.repo.root(),
+        r.world.env());
+    REQUIRE(result.has_value());
+    INFO(show(*result));
+    CHECK(result->exit.code == 1);
+    CHECK(result->err.contains("waiting for stdin"));
+    CHECK(result->out.contains(R"("t":"done")"));
+    CHECK(result->out.contains("stopped by signal"));
 }
 
 TEST_CASE("e2e: lol -p into a closed pipe exits 141 quietly, --json | head -1 too", "[e2e]") {
@@ -991,12 +1043,13 @@ TEST_CASE("e2e: lol -p into a closed pipe exits 141 quietly, --json | head -1 to
 }
 
 TEST_CASE("e2e: lol --version onto a full disk exits 1 and says so", "[e2e]") {
+    const TempDir dir{"lol-e2e-full"}; // err.txt is this test's own
     const auto result =
         run_capture({"bash",
                      "-c",
                      "\"$0\" --version >/dev/full 2>err.txt; echo \"status=$?\"; cat err.txt",
                      lol_binary().string()},
-                    std::filesystem::temp_directory_path(),
+                    dir.path(),
                     {"PATH=/usr/bin:/bin"});
     REQUIRE(result.has_value());
     INFO(show(*result));

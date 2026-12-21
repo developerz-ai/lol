@@ -39,13 +39,16 @@ public:
     ~OutputCapture();
 
     // Feeds raw bytes; true when at least one completed line was new, or the unfinished line grew
-    // (the silence detector's signal: a loop printing the same line forever, or a spinner, is
-    // silence; progress dots are not).
+    // past what the last completed line already said (the silence detector's signal: a loop
+    // printing the same line forever, in one chunk or several, or a spinner, is silence; progress
+    // dots are not).
     bool feed(std::string_view raw);
     // Flushes the partial last line (call once the child's output ended).
     void finish();
 
-    // Called with each completed line as the model would see it (cleaned, before any cut).
+    // Called with each completed line as the model would see it (cleaned, before any cut). A line
+    // longer than 64 KiB is never held whole: it comes in pieces as it is read, each piece led by
+    // the last 1 KiB of the one before, so a short marker on a seam is still seen whole.
     void on_line(std::function<void(std::string_view)> fn) { on_line_ = std::move(fn); }
 
     // Opens the log now and writes every line held so far: a job moved to the background
@@ -80,6 +83,7 @@ private:
     void end_line();
     void push_line(std::string line, bool to_spill);
     void spill_partial();
+    void line_piece();
     void overflow_to_disk();
     void flush_spill();
     void write_spill(std::string_view text);
@@ -92,6 +96,8 @@ private:
     // A line longer than kMaxPartialLine: its first chunk (kept in RAM, cut like any long line);
     // the whole line goes to the spill in pieces, with no newline invented between them.
     std::string partial_head_;
+    std::string seam_;      // on_line: the last bytes of the piece before, for the next one
+    std::string last_line_; // the last completed line (its first kMaxLineInRam bytes)
     std::vector<std::string> head_;
     std::deque<std::string> tail_;
     std::deque<std::uint64_t> recent_; // hashes of recent lines (novelty)

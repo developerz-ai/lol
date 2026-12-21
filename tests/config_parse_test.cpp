@@ -337,3 +337,19 @@ TEST_CASE("config: save writes through a symlink and keeps the old file as .bak"
     REQUIRE(::stat(bak.c_str(), &st) == 0);
     CHECK((st.st_mode & 0777) == 0600); // a key may be in it
 }
+
+TEST_CASE("config: save through a link whose target is not there yet writes the target",
+          "[config]") {
+    namespace fs = std::filesystem;
+    const lol::test::TempDir home;
+    // A fresh dotfiles checkout: the link is made, the file it names is not.
+    const auto real = home.path() / "dotfiles" / "lol" / "config.toml";
+    const auto link = home.path() / ".lol" / "config.toml";
+    fs::create_directories(link.parent_path());
+    fs::create_symlink(fs::path("../dotfiles/lol/config.toml"), link); // relative, dangling
+    Config config;
+    config.providers = {{.name = "b", .profile = "", .url = "https://b.example.com", .key = "$B"}};
+    REQUIRE(lol::config::save(link, config).has_value());
+    CHECK(fs::is_symlink(link)); // still the link
+    CHECK(lol::config::load(real).value().providers == config.providers);
+}

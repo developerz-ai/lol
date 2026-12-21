@@ -75,8 +75,9 @@ public:
     // The tree killed (blocking, bounded) unless close() ran; the profile removed.
     ~Browser();
 
-    [[nodiscard]] boost::asio::awaitable<std::expected<Look, std::string>> look(std::string url,
-                                                                                Viewport viewport);
+    // One page, ended at `deadline`: a look's whole limit, its browser's start included.
+    [[nodiscard]] boost::asio::awaitable<std::expected<Look, std::string>>
+    look(std::string url, Viewport viewport, std::chrono::steady_clock::time_point deadline);
 
     [[nodiscard]] boost::asio::awaitable<std::expected<Rendered, std::string>>
     render(std::string url);

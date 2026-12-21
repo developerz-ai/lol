@@ -396,6 +396,45 @@ std::string_view tail_rows(std::string_view s, std::size_t rows, std::size_t col
     return tail.substr(at + 1);
 }
 
+namespace {
+
+// One line of output as the terminal leaves it: `col` is a byte offset in `row`, always where a
+// character starts.
+std::string overprint_line(std::string_view line) {
+    std::string row;
+    std::size_t col = 0;
+    for (std::size_t i = 0; i < line.size();) {
+        if (line[i] == '\r') {
+            col = 0;
+            ++i;
+            continue;
+        }
+        if (const auto rest = line.substr(i);
+            rest.starts_with("\x1b[K") || rest.starts_with("\x1b[0K")) {
+            row.resize(col); // erase to the end of the line
+            i += rest.starts_with("\x1b[K") ? std::size_t{3} : std::size_t{4};
+            continue;
+        }
+        auto len = std::size_t{1};
+        while (i + len < line.size() &&
+               (static_cast<unsigned char>(line[i + len]) & 0xC0U) == 0x80U) {
+            ++len;
+        }
+        const auto ch = line.substr(i, len);
+        i += len;
+        auto old = std::size_t{0}; // the character it overwrites, in bytes
+        while (col + old < row.size() &&
+               (old == 0 || (static_cast<unsigned char>(row[col + old]) & 0xC0U) == 0x80U)) {
+            ++old;
+        }
+        row.replace(col, old, ch);
+        col += ch.size();
+    }
+    return row;
+}
+
+} // namespace
+
 std::string overprinted(std::string_view s) {
     if (!s.contains('\r')) {
         return std::string{s};
@@ -408,10 +447,7 @@ std::string overprinted(std::string_view s) {
         while (line.ends_with('\r')) {
             line.remove_suffix(1);
         }
-        if (const auto cr = line.rfind('\r'); cr != std::string_view::npos) {
-            line.remove_prefix(cr + 1);
-        }
-        out += line;
+        out += overprint_line(line);
         if (nl == std::string_view::npos) {
             break;
         }

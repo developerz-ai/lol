@@ -65,14 +65,23 @@ tries() {
 }
 # A full clone, never --filter=blob:none: a partial clone fetches blobs from github.com lazily at
 # configure time (issue #127), and never --depth 1: vcpkg's version database names git trees the
-# baseline commit alone does not hold. Cloned beside, then moved: a cut clone leaves nothing behind.
+# baseline commit alone does not hold. Cloned into a directory of this run's own, then moved: a cut
+# clone leaves nothing behind, and two setups at once do not share one. An empty $vcpkg_root is
+# taken; one that holds anything else is never touched.
 if [[ ! -d $vcpkg_root/.git ]]; then
+  if [[ -e $vcpkg_root && -n $(ls -A "$vcpkg_root" 2>/dev/null || echo x) ]]; then
+    echo "bin/setup: $vcpkg_root is not empty and is not a vcpkg clone: export VCPKG_ROOT to a vcpkg clone or a new path" >&2
+    exit 75
+  fi
   echo "bin/setup: cloning vcpkg into $vcpkg_root" >&2
   mkdir -p "$(dirname "$vcpkg_root")"
-  retry_clean=$vcpkg_root.part
-  tries "cloning vcpkg" git clone --quiet https://github.com/microsoft/vcpkg "$vcpkg_root.part"
+  stage=$(mktemp -d "$vcpkg_root.part.XXXXXX")
+  trap 'rm -rf "$stage"' EXIT
+  retry_clean=$stage/vcpkg
+  tries "cloning vcpkg" git clone --quiet https://github.com/microsoft/vcpkg "$stage/vcpkg"
   retry_clean=
-  mv "$vcpkg_root.part" "$vcpkg_root"
+  if [[ -d $vcpkg_root ]]; then rmdir "$vcpkg_root"; fi
+  mv -T "$stage/vcpkg" "$vcpkg_root"
 fi
 # The manifest's builtin-baseline must be reachable in the vcpkg clone.
 if ! git -C "$vcpkg_root" cat-file -e "$baseline^{commit}" 2>/dev/null; then

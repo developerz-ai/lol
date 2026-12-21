@@ -157,6 +157,11 @@ std::vector<std::string> ScriptedModel::misses() const {
     return state_->misses;
 }
 
+std::size_t ScriptedModel::main_served() const {
+    const std::scoped_lock lock(state_->mutex);
+    return state_->main_served.size();
+}
+
 int ScriptedModel::judge_calls() const {
     const std::scoped_lock lock(state_->mutex);
     return state_->judge_calls;
@@ -234,6 +239,7 @@ HttpResponse ScriptedModel::answer(State& state, const HttpRequest& request) {
         return miss(state.misses,
                     std::format("main turn {} unscripted; request ends: {}", turn, tail));
     }
+    state.main_served.insert(turn);
     return sse(state.main[turn], state.model_id, body);
 }
 

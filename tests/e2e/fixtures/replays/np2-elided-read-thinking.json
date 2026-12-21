@@ -46,9 +46,12 @@
     "calls": {
       "r2": {
         "ok": true,
-        "contains": "line 00000"
+        "contains": "more lines follow; continue with offset="
       }
     },
-    "bytes_sent": 245064
+    "bytes_sent": 245064,
+    "stdout": [
+      "line 00799"
+    ]
   }
 }

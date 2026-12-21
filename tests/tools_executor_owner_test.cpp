@@ -141,3 +141,19 @@ TEST_CASE("executor: a result not shown whole is not read", "[tools][executor]")
     (void)lol::test::run(h.io, exec.call("sized", json::object{{"kb", 70}}, ctx));
     CHECK_FALSE(h.agent.files.seen(file));
 }
+
+TEST_CASE("executor: a cut result keeps its ends when the line breaks around the note fill the "
+          "limit",
+          "[tools][executor]") {
+    // A long result without newlines: the head and tail filled every byte the note left, then the
+    // two line breaks around the note pushed it past the limit and only the note was kept.
+    const std::string text = std::string(50'000, 'a') + std::string(50'000, 'z');
+    const auto note = [](std::size_t, std::size_t) { return std::string(100, '#'); };
+    for (const std::size_t limit : {std::size_t{4096}, std::size_t{1000}}) {
+        const auto out = lol::tools::keep_ends(text, limit, note);
+        INFO(limit);
+        CHECK(out.size() <= limit);
+        CHECK(out.starts_with('a'));
+        CHECK(out.ends_with('z'));
+    }
+}

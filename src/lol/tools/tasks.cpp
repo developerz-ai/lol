@@ -85,7 +85,9 @@ Job::Job(Strand strand, std::unique_ptr<Child> child, JobSpec spec)
                 return;
             }
             matched_ = std::string(line);
-            spec_.silence = milliseconds(0); // ready: a quiet server from here on is fine
+            if (!spec_.silence_after_match) {
+                spec_.silence = milliseconds(0); // ready: a quiet server from here on is fine
+            }
             for (auto* w : waiters_) {
                 w->cancel();
             }

@@ -29,6 +29,7 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -481,8 +482,12 @@ public:
             return judge(body);
         }
         if (body.contains("Summarise this session so an agent")) {
+            // Each summary names its compaction: main's next request carries the number only
+            // when the compaction was main's own (a worker's goes back to that worker).
             compactions_ += body.contains("This is part ") ? 0 : 1;
-            return sse({Say{"## Goal\nfour workers write out/\n## Next step\ngo on"}});
+            return sse({Say{
+                std::format("## Goal\nfour workers write out/ (summary {})\n## Next step\ngo on",
+                            compactions_)}});
         }
         if (body.contains("Write a progress pulse")) {
             return sse({Say{"done some\nnow more\nnext the rest\nETA ~5 min (±5)"}});
@@ -507,8 +512,10 @@ public:
     }
 
 private:
+    // Main's compactions after its first request that carried the three lines: the summaries
+    // main was shown that were written after that request.
     [[nodiscard]] int compactions_after_lines() const {
-        return compactions_ - compactions_at_lines_;
+        return static_cast<int>(main_summaries_.size());
     }
 
     HttpResponse judge(std::string_view body) {
@@ -560,6 +567,12 @@ private:
         const bool lines = body.contains(kAdd) && body.contains(kBan) && body.contains(kCut);
         if (lines && compactions_at_lines_ < 0) {
             compactions_at_lines_ = compactions_;
+        }
+        for (int n = compactions_at_lines_ + 1; compactions_at_lines_ >= 0 && n <= compactions_;
+             ++n) {
+            if (body.contains(std::format("(summary {})", n))) {
+                main_summaries_.insert(n);
+            }
         }
         constexpr int kTyped = 3;
         constexpr int kAfter = kTyped + kFillers;
@@ -619,6 +632,7 @@ private:
     std::filesystem::path repo_;
     int compactions_ = 0;
     int compactions_at_lines_ = -1;
+    std::set<int> main_summaries_; // numbers of the summaries main was shown after the lines
     int outage_ = 0;
     int reached_ = 0;
     bool judged_lines_ = false;

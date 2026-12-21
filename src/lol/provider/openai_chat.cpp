@@ -7,10 +7,13 @@
 #include "lol/provider/dialect_util.hpp"
 #include "lol/provider/json_util.hpp"
 
+#include <boost/json/parse.hpp>
+
 #include <algorithm>
 #include <iterator>
 #include <ranges>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -408,30 +411,54 @@ private:
         const auto index = json::int_at(call, "index").value_or(position);
         const auto* fn = json::object_at(call, "function");
         const auto said_id = json::string_at(call, "id");
+        const auto said_name = fn != nullptr ? json::string_at(*fn, "name") : std::string_view{};
         // The latest call at this index. Some servers number every call 0: a new id there is a
-        // new call, not more of the old one.
+        // new call, not more of the old one. After an id-less call, a new id is that call's late
+        // id, unless it comes with a name once the call's arguments are whole: then it is the next.
         auto it = std::ranges::find(calls_ | std::views::reverse, index, &Call::index).base();
-        if (it == calls_.begin() ||
-            (!said_id.empty() && std::prev(it)->named && std::prev(it)->id != said_id)) {
+        const auto next_call = [&] {
+            const auto& last = *std::prev(it);
+            return !said_id.empty() && last.id != said_id &&
+                   (last.named || (!said_name.empty() && whole_json(last.args)));
+        };
+        if (it == calls_.begin() || next_call()) {
             const bool named = !said_id.empty();
-            calls_.push_back(
-                {index, named ? std::string{said_id} : detail::synthetic_call_id(), false, named});
+            calls_.push_back({.index = index,
+                              .id = named ? std::string{said_id} : detail::synthetic_call_id(),
+                              .closed = false,
+                              .named = named,
+                              .args = {}});
             it = calls_.end();
-            out.on_event(
-                ToolCallStart{calls_.back().id, fn != nullptr ? json::string_at(*fn, "name") : ""});
+            out.on_event(ToolCallStart{calls_.back().id, said_name});
         }
-        const auto& id = std::prev(it)->id;
+        auto& current = *std::prev(it);
         if (fn == nullptr) {
             return;
         }
         if (const auto* args = fn->if_contains("arguments"); args != nullptr) {
             // A string of JSON, as the API says; some servers send the object itself.
+            std::string piece;
             if (const auto* text = args->if_string(); text != nullptr && !text->empty()) {
-                out.on_event(ToolCallArgsDelta{id, *text});
+                piece = *text;
             } else if (args->is_object()) {
-                out.on_event(ToolCallArgsDelta{id, boost::json::serialize(*args)});
+                piece = boost::json::serialize(*args);
+            }
+            if (!piece.empty()) {
+                if (!current.named) {
+                    current.args += piece;
+                }
+                out.on_event(ToolCallArgsDelta{current.id, piece});
             }
         }
+    }
+
+    static bool whole_json(std::string_view text) {
+        if (text.empty()) {
+            return false;
+        }
+        boost::system::error_code ec;
+        (void)boost::json::parse(text, ec);
+        return !ec;
     }
 
     void close_calls(EventSink& out) {
@@ -447,7 +474,8 @@ private:
         std::int64_t index{};
         std::string id{};
         bool closed{};
-        bool named{}; // the id is the server's, not made up here
+        bool named{};       // the id is the server's, not made up here
+        std::string args{}; // an id-less call's arguments so far: is a new id its, or the next?
     };
 
     bool refused_ = false;

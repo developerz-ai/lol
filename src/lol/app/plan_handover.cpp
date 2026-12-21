@@ -25,13 +25,15 @@ std::string numbers(const std::vector<int>& prs) {
 boost::asio::awaitable<bool> PlanHandover::committed(std::string dir) {
     // Exit 0 = yes. Without a remote any branch will do. With one it is the default branch, pushed
     // to the branch's own remote (else origin, else the first): a plan on another branch still
-    // waits for its PR.
+    // waits for its PR. A branch that tracks a local one has `.` for its remote: no remote of its
+    // own.
     const auto plan = agent::shell_quote(dir);
     const auto asked = co_await shell_.run(
         std::format(
             "git ls-files --error-unmatch -- {0} > /dev/null 2>&1 && "
             "test -z \"$(git status --porcelain -- {0})\" || exit 1\n"
             "remote=$(git config --get \"branch.$(git symbolic-ref -q --short HEAD).remote\")\n"
+            "test \"$remote\" != . || remote=\n"
             "test -n \"$remote\" || remote=$(git remote | grep -x origin || "
             "git remote | head -n 1)\n"
             "test -n \"$remote\" || exit 0\n"

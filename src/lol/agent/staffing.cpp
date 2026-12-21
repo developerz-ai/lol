@@ -101,10 +101,16 @@ by_price(StaffPicks picks, const ServedModel& main, std::span<const ServedModel>
     if (const auto& dearest = fit.back(); dearest.pick.price > self.price) {
         picks.plan = dearest.pick.ref;
     }
-    if (const auto& cheapest = fit.front();
-        cheapest.pick.price < self.price && cheapest.pricing.in < kCheapWorkerInput) {
-        picks.worker = cheapest.pick.ref;
-        picks.explore = cheapest.pick.ref;
+    // The cheapest in the cheap tier: a cache-cheap model over the input ceiling can rank first
+    // at the mix and must not hide one below it.
+    if (const auto cheapest = std::ranges::find_if(fit,
+                                                   [&](const Candidate& c) {
+                                                       return c.pick.price < self.price &&
+                                                              c.pricing.in < kCheapWorkerInput;
+                                                   });
+        cheapest != fit.end()) {
+        picks.worker = cheapest->pick.ref;
+        picks.explore = cheapest->pick.ref;
     }
     return picks;
 }

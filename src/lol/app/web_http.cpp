@@ -26,6 +26,11 @@ bool iequals(std::string_view a, std::string_view b) {
     });
 }
 
+// The statuses a caller that follows redirects itself acts on (fetch.cpp's is_redirect).
+bool is_redirect(int status) {
+    return status == 301 || status == 302 || status == 303 || status == 307 || status == 308;
+}
+
 } // namespace
 
 std::optional<net::Method> method_from(std::string_view name) {
@@ -75,16 +80,19 @@ NetWebHttp::request(tools::web::HttpRequest request) {
     if (!stream) {
         co_return std::unexpected(describe(stream.error()));
     }
-    const auto too_large = std::format("response body over {} bytes", request.max_body);
-    const auto length = stream->content_length();
-    if (length && *length > request.max_body) {
-        co_return std::unexpected(too_large); // closing the stream drops the connection
-    }
     tools::web::HttpResponse in{
         .status = static_cast<int>(stream->status()), .headers = {}, .body = {}};
     in.headers.reserve(stream->headers().size());
     for (const auto& h : stream->headers()) {
         in.headers.emplace_back(h.name, h.value);
+    }
+    if (!request.follow_redirects && is_redirect(in.status) && !in.header("location").empty()) {
+        co_return in; // the caller follows it: its body is never read (closing drops it)
+    }
+    const auto too_large = std::format("response body over {} bytes", request.max_body);
+    const auto length = stream->content_length();
+    if (length && *length > request.max_body) {
+        co_return std::unexpected(too_large); // closing the stream drops the connection
     }
     const auto coding = tools::web::coding_of(in.header("content-encoding"));
     if (!coding) {
@@ -94,6 +102,7 @@ NetWebHttp::request(tools::web::HttpRequest request) {
         in.body.reserve(static_cast<std::size_t>(*length));
     }
     tools::web::BodyDecoder decoder(*coding);
+    std::size_t wire = 0; // encoded bytes: the decoder caps only what they decode to
     for (;;) {
         auto chunk = co_await stream->read();
         if (!chunk) {
@@ -101,6 +110,10 @@ NetWebHttp::request(tools::web::HttpRequest request) {
         }
         if (chunk->empty()) {
             break;
+        }
+        wire += chunk->size();
+        if (wire > request.max_body) {
+            co_return std::unexpected(too_large);
         }
         if (auto r = decoder.write({chunk->data(), chunk->size()}, in.body, request.max_body); !r) {
             co_return std::unexpected(r.error());

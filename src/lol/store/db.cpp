@@ -24,10 +24,10 @@ namespace fs = std::filesystem;
 namespace {
 
 // Moves the database with its -wal and -shm aside (the database alone, moved, would meet its old
-// WAL again) into `aside`, a name the glob does not match; lol starts a fresh one. Both are shell
-// words.
+// WAL again) into `aside`, a name the glob does not match. Both are shell words; the fix is the
+// command alone, so that it runs as pasted.
 std::string broken_fix(std::string_view db, std::string_view aside) {
-    return std::format("mkdir -p {1} && mv {0}* {1}/ (lol starts a fresh one)", db, aside);
+    return std::format("mkdir -p {1} && mv {0}* {1}/", db, aside);
 }
 
 // The path as one shell word.
@@ -45,6 +45,7 @@ Error about(const fs::path& path, Error error) {
         error.message = std::format("{}: {}", path.string(), error.message);
     }
     if (error.code == Code::corrupt) {
+        error.message += "; moved aside, lol starts a fresh one";
         // Quoted, then the glob outside the quotes: the file and its -wal, -shm.
         error.fix = broken_fix(quoted(path),
                                quoted(path.parent_path() / ("broken-" + path.filename().string())));

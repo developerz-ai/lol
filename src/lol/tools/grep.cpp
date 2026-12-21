@@ -727,6 +727,13 @@ grep_rg(const search::GrepQuery& q, const std::filesystem::path& rg, const Ctx& 
             argv.push_back(std::format("!/{}/", rel));
         }
     }
+    for (const auto& file : search::lol_state_files()) {
+        const auto rel = file.lexically_relative(q.root).generic_string();
+        if (!rel.empty() && rel != "." && !rel.starts_with("..")) {
+            argv.emplace_back("--glob");
+            argv.push_back(std::format("!/{}", rel));
+        }
+    }
     if (q.case_insensitive) {
         argv.emplace_back("-i");
     }
@@ -851,8 +858,11 @@ grep_rg(const search::GrepQuery& q, const std::filesystem::path& rg, const Ctx& 
         findings.notes.push_back(
             std::format("rg reported errors: {}", search::first_line(run->err)));
     }
-    LeftOut left; // a file named outright is searched whatever its size
-    if (!one_file) {
+    // A file named outright is searched whatever its size. A result cut by max is partial and
+    // says so: the tree past where rg stopped is not walked for what it left out (the fallback
+    // stops its walk there too).
+    LeftOut left;
+    if (!one_file && !findings.more) {
         const auto& pool = ctx.services.blocking;
         left = co_await offload(pool, [&q, &pool](const std::stop_token& stop) {
             return left_out_by_rg(q, pool, stop);
@@ -971,24 +981,34 @@ std::vector<search::Site> definition_sites(const symbols::Index& index,
 
 // The last component of a symbol (`Foo::bar` → bar) as a whole word, its regex syntax escaped.
 // `\b` stands only beside a word character: `empty?`, `save!` and `$x` end or start on a
-// character `\b` cannot sit next to.
+// character `\b` cannot sit next to. An edge on a non-ASCII character (`café`, `été`) is a letter
+// to rg and none to the fallback's byte regex, so neither engine's `\b` holds there: the edge is
+// "the line's start (end) or a character that is no word character" instead, the same to both.
 std::string word_pattern(std::string_view name) {
     const auto at = name.find_last_of(":.");
     if (at != std::string_view::npos) {
         name.remove_prefix(at + 1);
     }
-    const auto word = [](char c) {
-        return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '_';
+    // The boundary beside an edge character `c`: `\b`, the look-free one for a non-ASCII
+    // character, or none.
+    const auto edge = [](char c, std::string_view wide) -> std::string_view {
+        if (std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '_') {
+            return "\\b";
+        }
+        return (static_cast<unsigned char>(c) & 0x80U) != 0 ? wide : std::string_view();
     };
-    std::string out = !name.empty() && word(name.front()) ? "\\b" : "";
+    std::string out;
+    if (!name.empty()) {
+        out = edge(name.front(), "(?:^|[^\\w])");
+    }
     for (const char c : name) {
         if (std::string_view("\\^$.|?*+()[]{}").find(c) != std::string_view::npos) {
             out += '\\';
         }
         out += c;
     }
-    if (!name.empty() && word(name.back())) {
-        out += "\\b";
+    if (!name.empty()) {
+        out += edge(name.back(), "(?:[^\\w]|$)");
     }
     return out;
 }

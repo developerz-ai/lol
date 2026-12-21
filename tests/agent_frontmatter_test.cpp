@@ -45,3 +45,17 @@ TEST_CASE("frontmatter: an empty block scalar and a block list still read",
     CHECK_FALSE(fm.get("description").has_value());
     CHECK(fm.list("globs") == std::vector<std::string>{"a/**", "b/**"});
 }
+
+TEST_CASE("frontmatter: an indented --- inside a block scalar is its text, not the closing fence",
+          "[agent][frontmatter]") {
+    const auto fm = parse_frontmatter("---\n"
+                                      "description: |\n"
+                                      "  Before.\n"
+                                      "  ---\n"
+                                      "  After.\n"
+                                      "model: m\n"
+                                      "---\nbody");
+    CHECK(fm.get("description") == "Before.\n---\nAfter.");
+    CHECK(fm.get("model") == "m");
+    CHECK(fm.body == "body");
+}

@@ -231,7 +231,16 @@ std::expected<bool, Error> exclude_lol_state(const fs::path& root, const RunComm
         const auto rel =
             home->lexically_normal().lexically_relative(root.lexically_normal()).generic_string();
         if (!rel.empty() && rel != "." && !rel.starts_with("..")) {
-            state_line = rel.ends_with('/') ? rel : rel + "/";
+            // Literal, not a pattern: `profile[1]` would otherwise hide `profile1` instead.
+            for (const char c : rel) {
+                if (c == '\\' || c == '*' || c == '?' || c == '[') {
+                    state_line.push_back('\\');
+                }
+                state_line.push_back(c);
+            }
+            if (!state_line.ends_with('/')) {
+                state_line.push_back('/');
+            }
             if (!covered(state_line)) {
                 state_line.insert(0, "/");
                 missing.push_back(state_line);
@@ -413,6 +422,9 @@ namespace {
 
 // In the worktree's own git dir (.git/worktrees/<name>/): git never shows it in a status.
 constexpr std::string_view kSetupDone = "lol-setup-done";
+// Beside it: the submodules were checked out once. Apart from the setup's marker, so a failed
+// checkout is tried again on the next open even when the setup went through.
+constexpr std::string_view kSubmodulesDone = "lol-submodules-done";
 
 // Waits for, then holds, the flock of `dir` until destroyed: two `lol -w` starts for one name take
 // turns. The directory itself is locked, so no lock file is left behind. A filesystem that cannot
@@ -481,15 +493,39 @@ check_reusable(const fs::path& repo_root, const Worktree& wt, const RunCommand& 
 namespace {
 
 // The main checkout of the repo `dir` is in: from inside a linked worktree (`lol -w a`, then a
-// worker's own), the one whose `.git` is the common dir, so worktrees never nest. `dir` itself
-// when git cannot say, or the repo has no such checkout (bare, or GIT_DIR elsewhere).
+// worker's own), the one whose `.git` is the common dir, so worktrees never nest. A git dir kept
+// elsewhere (`git init --separate-git-dir`) names no checkout, and git keeps no record of it (its
+// worktree list names the git dir): lol's worktrees sit at <main>/.claude/worktrees/<name>, so
+// the main checkout is the one above that whose git dir is the same. `dir` itself when git cannot
+// say, or the repo has no such checkout (bare).
 fs::path main_checkout(const fs::path& dir, const RunCommand& run) {
-    auto common = rev_parse_path(run, dir, "--git-common-dir");
-    if (!common) {
+    // A path git names for `dir`, or nothing when git cannot say.
+    const auto path_of = [&run](const fs::path& at,
+                                std::string_view what) -> std::optional<fs::path> {
+        auto found = rev_parse_path(run, at, what);
+        return found ? std::move(*found) : std::nullopt;
+    };
+    const auto git_dir = path_of(dir, "--git-common-dir");
+    if (!git_dir) {
         return dir;
     }
-    if (const auto& path = *common; path && path->filename() == ".git") {
-        return path->parent_path();
+    if (git_dir->filename() == ".git") {
+        return git_dir->parent_path();
+    }
+    const auto top = path_of(dir, "--show-toplevel");
+    if (!top) {
+        return dir;
+    }
+    std::error_code ec;
+    for (auto at = *top; at.has_relative_path(); at = at.parent_path()) {
+        if (at.filename() != "worktrees" || at.parent_path().filename() != ".claude") {
+            continue;
+        }
+        const auto candidate = at.parent_path().parent_path();
+        if (const auto theirs = path_of(candidate, "--git-common-dir");
+            theirs && fs::equivalent(*theirs, *git_dir, ec)) {
+            return candidate;
+        }
     }
     return dir;
 }
@@ -504,7 +540,8 @@ struct Prepared {
     Worktree wt;
     fs::path marker;
     std::optional<SetupCommand> setup;
-    bool submodules = false; // .gitmodules, and not set up yet: checked out before the setup
+    bool submodules = false; // .gitmodules, and not checked out yet: before the setup
+    fs::path submodules_marker;
 };
 
 // `git worktree add` leaves a submodule's directory empty: reads, greps and builds there would
@@ -517,6 +554,29 @@ std::string submodules_failed(std::string_view why) {
     return std::format("its submodules could not be checked out ({}): their directories are empty "
                        "there; run `git submodule update --init --recursive` in it",
                        why);
+}
+
+// Drops git's record of the worktree at `path` when its directory is gone; nothing when git has
+// none. `git worktree remove` of a missing checkout removes the record alone.
+std::expected<void, Error>
+drop_stale_record(const fs::path& repo_root, const fs::path& path, const RunCommand& run) {
+    auto listed = git_ok(run, repo_root, {"worktree", "list", "--porcelain", "-z"});
+    if (!listed) {
+        return std::unexpected(listed.error());
+    }
+    std::error_code ec;
+    const auto real = fs::weakly_canonical(path, ec);
+    const auto wanted = std::format("worktree {}", (ec ? path : real).string());
+    for (const auto field : std::views::split(std::string_view{*listed}, '\0')) {
+        if (std::string_view{field} == wanted) {
+            if (auto removed = git_ok(run, repo_root, {"worktree", "remove", path.string()});
+                !removed) {
+                return std::unexpected(removed.error());
+            }
+            return {};
+        }
+    }
+    return {};
 }
 
 std::expected<Prepared, Error>
@@ -550,8 +610,10 @@ prepare_worktree(const fs::path& start, std::string_view name, const RunCommand&
         }
     } else {
         // A worktree removed by hand leaves git's record, which holds its branch: dropped first.
-        if (auto pruned = git_ok(run, repo_root, {"worktree", "prune"}); !pruned) {
-            return std::unexpected(pruned.error());
+        // Only this one's: another whose directory is out of sight (a drive not mounted now) keeps
+        // its record, which a repo-wide `git worktree prune` would drop.
+        if (auto dropped = drop_stale_record(repo_root, wt.path, run); !dropped) {
+            return std::unexpected(dropped.error());
         }
         auto branch =
             git(run, repo_root, {"rev-parse", "--verify", "--quiet", "refs/heads/" + wt.branch});
@@ -596,11 +658,12 @@ prepare_worktree(const fs::path& start, std::string_view name, const RunCommand&
     Prepared out{.wt = std::move(wt),
                  .marker = *git_dir / kSetupDone,
                  .setup = std::nullopt,
-                 .submodules = false};
+                 .submodules = false,
+                 .submodules_marker = *git_dir / kSubmodulesDone};
+    out.submodules = fs::exists(out.wt.path / ".gitmodules") && !fs::exists(out.submodules_marker);
     if (fs::exists(out.marker)) {
         return out;
     }
-    out.submodules = fs::exists(out.wt.path / ".gitmodules");
     const auto claude_md = out.wt.path / "CLAUDE.md";
     if (!fs::exists(claude_md)) {
         return out;
@@ -640,6 +703,8 @@ std::expected<Worktree, Error> ensure_worktree(const fs::path& repo_root,
             prepared->wt.note = submodules_failed(
                 r ? std::string{trim(tail(r->err.empty() ? r->out : r->err, 300))} : r.error());
             log::warn("worktree {}: {}", prepared->wt.path.string(), prepared->wt.note);
+        } else if (auto ok = append_lines(prepared->submodules_marker, {}, {"ok"}); !ok) {
+            return std::unexpected(ok.error());
         }
     }
     const auto& wanted = prepared->setup;
@@ -1009,6 +1074,31 @@ std::expected<fs::path, Error> own_git_dir(const fs::path& tree, const RunComman
                                  .fix = {}});
 }
 
+// Why git will neither move nor remove `tree` unforced: a submodule checked out in it. nullopt
+// = none. Said up front, so the worktree stays with a reason a person can act on; lol never
+// forces the removal (that would take the submodules' own changes and ignored files with it).
+std::expected<std::optional<std::string>, Error> submodules_in(const fs::path& tree,
+                                                               const RunCommand& run) {
+    std::error_code ec;
+    if (!fs::exists(tree / ".gitmodules", ec)) {
+        return std::optional<std::string>{};
+    }
+    auto status = git_ok(run, tree, {"submodule", "status"});
+    if (!status) {
+        return std::unexpected(status.error());
+    }
+    std::istringstream lines(*status);
+    for (std::string line; std::getline(lines, line);) {
+        if (!line.empty() && line.front() != '-') { // '-' = not checked out
+            return std::optional<std::string>{std::format(
+                "its submodules are checked out, and git moves or removes no such worktree: "
+                "check them, then `git worktree remove --force {}`",
+                shell_word(tree.string()))};
+        }
+    }
+    return std::optional<std::string>{};
+}
+
 std::optional<std::chrono::system_clock::time_point> trashed_at(std::string_view name) {
     const auto dash = name.find('-');
     std::int64_t secs = 0;
@@ -1138,6 +1228,13 @@ std::expected<fs::path, std::string> quarantine(const PruneScope& at, const List
         return std::unexpected(why.error().message);
     }
     if (auto reason = std::move(*why)) {
+        return std::unexpected(std::move(*reason));
+    }
+    auto pinned = submodules_in(wt.path, at.run);
+    if (!pinned) {
+        return std::unexpected(pinned.error().message);
+    }
+    if (auto reason = std::move(*pinned)) {
         return std::unexpected(std::move(*reason));
     }
     auto git_dir = own_git_dir(wt.path, at.run);
@@ -1334,9 +1431,46 @@ std::expected<void, std::string> discard_unused(const fs::path& tree, const RunC
     if (auto& reason = *lost; reason) {
         return std::unexpected(std::move(*reason));
     }
-    // No --force: should anything have appeared since the check, git refuses and it stays.
-    if (auto removed = git_ok(run, root, {"worktree", "remove", tree.string()}); !removed) {
-        return std::unexpected(removed.error().message);
+    auto pinned = submodules_in(tree, run);
+    if (!pinned) {
+        return std::unexpected(pinned.error().message);
+    }
+    if (auto& reason = *pinned; reason) {
+        return std::unexpected(std::move(*reason));
+    }
+    // Out of reach, then checked again: git's unforced removal still deletes ignored files, so an
+    // ignored `.env` written after the check above would go with it. Renamed in one step (git keeps
+    // its record), the old path opens nothing new; what was written before is seen below.
+    const auto trash = tree.parent_path() / std::string{kTrash};
+    std::error_code ec;
+    fs::create_directories(trash, ec);
+    if (ec) {
+        return std::unexpected(std::format("cannot create {}: {}", trash.string(), ec.message()));
+    }
+    const auto gone = trash / std::format("discarding-{}", tree.filename().string());
+    if (auto moved = git_ok(run, root, {"worktree", "move", tree.string(), gone.string()});
+        !moved) {
+        return std::unexpected(moved.error().message);
+    }
+    const auto put_back = [&](std::string why) -> std::expected<void, std::string> {
+        if (auto back = git_ok(run, root, {"worktree", "move", gone.string(), tree.string()});
+            !back) {
+            why += std::format("; and it could not be moved back from {}: {}",
+                               gone.string(),
+                               back.error().message);
+        }
+        return std::unexpected(std::move(why));
+    };
+    auto again = lost_with(root, gone, run);
+    if (!again) {
+        return put_back(again.error().message);
+    }
+    if (auto& reason = *again; reason) {
+        return put_back(std::move(*reason));
+    }
+    // No --force: should anything else have appeared, git refuses and it stays.
+    if (auto removed = git_ok(run, root, {"worktree", "remove", gone.string()}); !removed) {
+        return put_back(removed.error().message);
     }
     if (auto dropped = git_ok(run, root, {"branch", "-D", name}); !dropped) {
         return std::unexpected(dropped.error().message);
@@ -1555,6 +1689,8 @@ GitWorktrees::open(std::string name) {
         if (!r || r->exit_code != 0) {
             note = submodules_failed(
                 r ? std::string{trim(tail(r->err.empty() ? r->out : r->err, 300))} : r.error());
+        } else if (auto ok = append_lines(p.submodules_marker, {}, {"ok"}); !ok) {
+            co_return std::unexpected(flat(ok.error()));
         }
     }
     if (p.setup) {

@@ -405,6 +405,10 @@ private:
     // `lol -c` from elsewhere in the repo goes on in the directory the session ran in, where its
     // history's relative paths point; when that is gone, main is told the directory changed.
     void follow_session_cwd(const store::Session& row);
+    // `dir` resolved, when it is a directory of this repo itself: not outside it through a link,
+    // nor in a checkout of its own inside it.
+    [[nodiscard]] std::optional<std::filesystem::path>
+    inside_repo(const std::filesystem::path& dir) const;
     // A resumed session's model that its provider lists no more: a request would only be a 404.
     [[nodiscard]] bool listed_no_more(const std::string& model);
     // The newest of `recent` that no other lol holds open; the newest when all are.

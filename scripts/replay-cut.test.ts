@@ -3,7 +3,7 @@
 
 import { Database } from 'bun:sqlite';
 import { afterEach, beforeEach, expect, test } from 'bun:test';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ScriptExit } from './lib/exit';
@@ -138,5 +138,65 @@ test('renames the longest path first, and a login of three letters or more', () 
     ['/srv/jo/app', '.'],
     ['/srv/jo', '~'],
   ]);
-  expect(renames('', '', '/h', 'alice').map(([from]) => from)).toEqual(['alice', '/h']);
+  expect(renames('', '', '/h', 'alice').map(([from]) => String(from))).toEqual([
+    '/h',
+    '/(?<=\\/)alice(?![A-Za-z0-9_.-])|(?<![A-Za-z0-9_.-])alice(?=@)/g',
+  ]);
+});
+
+test('the login is renamed where it names the account, never inside a command', () => {
+  const [from, to] =
+    renames('', '', '/h', 'cat').find(([f]) => typeof f !== 'string') ?? (['', ''] as const);
+  const login = {
+    sessionId: 1,
+    why: 'w',
+    fixture: 'calc',
+    model: '',
+    renames: [[from, to]] as const,
+  };
+  const replay = cut({
+    ...login,
+    rows: [
+      { role: 'user', content_json: '{"parts":[{"type":"text","text":"cat latin.txt"}]}' },
+      {
+        role: 'assistant',
+        content_json: '{"parts":[{"type":"text","text":"/srv/cat/x and cat@box, cat latin.txt"}]}',
+      },
+    ],
+  });
+  expect(replay['ask']).toBe('cat latin.txt');
+  expect(replay['main']).toEqual([[{ say: '/srv/user/x and user@box, cat latin.txt' }]]);
+});
+
+test('a session with a second ask after a reply is refused: the replay sends one ask', () => {
+  const text = (role: string, t: string) => ({
+    role,
+    content_json: JSON.stringify({ parts: [{ type: 'text', text: t }] }),
+  });
+  expect(() =>
+    cut({
+      sessionId: 3,
+      why: 'w',
+      fixture: 'calc',
+      model: '',
+      rows: [
+        text('user', 'one'),
+        text('assistant', 'a'),
+        text('user', 'two'),
+        text('assistant', 'b'),
+      ],
+      renames: [],
+    }),
+  ).toThrow(/session 3: a second user message/);
+});
+
+test('an existing replay is never overwritten: its hand-written setup would be lost', () => {
+  const db = seed([
+    ['user', [{ type: 'text', text: 'go' }]],
+    ['assistant', [{ type: 'text', text: 'Done.' }]],
+  ]);
+  const path = write(opts(argv(db)), { USER: 'runner' });
+  writeFileSync(path, '{"edited": true}\n');
+  expect(() => write(opts(argv(db)), { USER: 'runner' })).toThrow(/already exists/);
+  expect(readFileSync(path, 'utf8')).toBe('{"edited": true}\n');
 });

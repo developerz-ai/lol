@@ -516,6 +516,47 @@ TEST_CASE("until on a background task wakes the agent with the line",
     CHECK(h.tasks.running() == 1);
 }
 
+TEST_CASE("until that matches after the call moved to the background still wakes the agent",
+          "[tools][bash][concurrency]") {
+    // The ready line came after the foreground window: only the exit was ever reported.
+    lol::test::ToolHarness h;
+    h.services.bash.foreground_window = milliseconds(200);
+    auto args = cmd("sleep 0.6; echo 'Listening on 8080'; sleep 30");
+    args["until"] = R"(Listening on \d+)";
+    auto r = h.call(bash_tool(), args);
+    INFO(r.content);
+    REQUIRE(r.content.find("moved to the background as bg_1") != std::string::npos);
+    CHECK(r.content.find("when a line matches `until`") != std::string::npos);
+    std::vector<std::string> notes;
+    REQUIRE(lol::test::run_until(h.io, [&] {
+        for (auto& n : h.agent.reminders->drain()) {
+            notes.push_back(std::move(n));
+        }
+        return !notes.empty();
+    }));
+    CHECK(notes == std::vector<std::string>{"task bg_1 matched: Listening on 8080"});
+    CHECK(h.tasks.running() == 1);
+}
+
+TEST_CASE("until keeps an explicit silence_ms after the match", "[tools][bash][concurrency]") {
+    // Decision 019: a background task is killed for silence only when silence_ms is given, and
+    // `until` does not change that; the match used to lift the given limit.
+    lol::test::ToolHarness h;
+    h.services.bash.fast_fail_window = milliseconds(50);
+    auto args = cmd("echo ready; sleep 30");
+    args["background"] = true;
+    args["until"] = "ready";
+    args["silence_ms"] = 300;
+    auto r = h.call(bash_tool(), args);
+    REQUIRE(r.content.starts_with("task bg_1 started"));
+    REQUIRE(lol::test::run_until(h.io, [&] { return h.tasks.running() == 0; }));
+    bool killed = false;
+    for (const auto& n : h.agent.reminders->drain()) {
+        killed = killed || n.find("[killed by lol: silence") != std::string::npos;
+    }
+    CHECK(killed);
+}
+
 TEST_CASE("until refuses a broken or runaway regex before running anything", "[tools][bash]") {
     lol::test::ToolHarness h;
     auto broken = cmd("touch ran");
@@ -838,4 +879,37 @@ TEST_CASE("a staged diff over 8 MiB is scanned whole, not refused", "[tools][bas
     // the fix stages and commits
     REQUIRE_FALSE(h.call(bash_tool(), cmd("sed -i '$d' big.txt && git add big.txt")).is_error);
     CHECK_FALSE(h.call(bash_tool(), cmd("git " + id + " commit -qm big")).is_error);
+}
+
+TEST_CASE("a reset the user asked for keeps their staged version as well as the edited one",
+          "[tools][bash]") {
+    // kept/ copies the working file; the index's version, staged and edited again since, would be
+    // lost to `git reset --hard` without a commit of its own.
+    lol::test::ToolHarness h;
+    const std::string id = "-c user.name=t -c user.email=t@example.com";
+    REQUIRE_FALSE(
+        h.call(bash_tool(), cmd("git init -q && echo base > c.txt && git add c.txt")).is_error);
+    REQUIRE_FALSE(h.call(bash_tool(), cmd("git " + id + " commit -qm base")).is_error);
+    REQUIRE_FALSE(
+        h.call(bash_tool(), cmd("echo staged > c.txt && git add c.txt && echo edited > c.txt"))
+            .is_error);
+    auto work = std::make_shared<lol::guards::UserWork>();
+    work->root = std::filesystem::canonical(h.dir.path());
+    work->files = {{.path = "c.txt", .hash = 1, .untracked = false}};
+    work->asked = {"discard my changes"};
+    work->asked_all = true;
+    h.services.user_work = [work] { return work; };
+    const auto r = h.call(bash_tool(), cmd("git reset -q --hard"));
+    INFO(r.content);
+    REQUIRE_FALSE(r.is_error);
+    CHECK(r.content.contains("kept a copy of the user's c.txt"));
+    const auto at = r.content.find("git stash apply --index ");
+    REQUIRE(at != std::string::npos);
+    const auto sha = r.content.substr(at + 24, 40);
+    h.services.user_work = nullptr;
+    CHECK(h.call(bash_tool(), cmd("git show " + sha + "^2:c.txt")).content.contains("staged"));
+    CHECK(h.call(bash_tool(), cmd("git show " + sha + ":c.txt")).content.contains("edited"));
+    CHECK(h.call(bash_tool(), cmd("git for-each-ref refs/lol/kept")).content.contains(sha));
+    CHECK(h.call(bash_tool(), cmd("git stash list")).content.find("stash@") ==
+          std::string::npos); // the stack is untouched
 }

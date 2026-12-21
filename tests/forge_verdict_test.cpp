@@ -333,12 +333,44 @@ TEST_CASE("a run that a newer one replaced no longer decides the verdict",
     CHECK(f.checks.size() == 2);
 }
 
+TEST_CASE("jobs of one run, or of two workflows, that share a name both decide",
+          "[tools][forge][verdict]") {
+    auto f = base();
+    // Two jobs of the same run named alike (a matrix with an explicit name): they ran side by side,
+    // neither is a re-run of the other, and the red one stays red.
+    f.checks = {job("build", CheckState::failure, 1, 10, "2026-12-14T10:00:00Z"),
+                job("build", CheckState::success, 1, 11, "2026-12-14T10:00:30Z")};
+    f.checks[0].completed = t("2026-12-14T10:02:00Z");
+    f.checks[1].completed = t("2026-12-14T10:03:00Z");
+    drop_superseded(f.checks);
+    CHECK(f.checks.size() == 2);
+    CHECK(decide(f, test_now()).verdict == Verdict::failing);
+
+    // A re-run of the failed job, in the same run: it started once the failed one had ended.
+    f.checks = {job("build", CheckState::failure, 1, 10, "2026-12-14T10:00:00Z"),
+                job("build", CheckState::success, 1, 30, "2026-12-14T10:05:00Z")};
+    f.checks[0].completed = t("2026-12-14T10:02:00Z");
+    drop_superseded(f.checks);
+    REQUIRE(f.checks.size() == 1);
+    CHECK(f.checks.front().job_id == 30);
+
+    // Two workflow files with the same display name are two workflows.
+    f.checks = {job("build", CheckState::failure, 1, 10, "2026-12-14T10:00:00Z"),
+                job("build", CheckState::success, 2, 20, "2026-12-14T10:03:00Z")};
+    f.checks[0].workflow_id = 101;
+    f.checks[1].workflow_id = 102;
+    drop_superseded(f.checks);
+    CHECK(f.checks.size() == 2);
+    CHECK(decide(f, test_now()).verdict == Verdict::failing);
+}
+
 TEST_CASE("the run and workflow of a check are read from the rollup", "[tools][forge][verdict]") {
     const auto c = check_from_json(boost::json::parse(
         R"({"__typename":"CheckRun","name":"build","status":"COMPLETED","conclusion":"SUCCESS",)"
         R"("databaseId":5,"checkSuite":{"app":{"slug":"github-actions"},"workflowRun":)"
-        R"({"databaseId":9,"event":"pull_request","workflow":{"name":"ci"}}}})"));
+        R"({"databaseId":9,"event":"pull_request","workflow":{"name":"ci","databaseId":77}}}})"));
     CHECK(c.workflow == "ci");
+    CHECK(c.workflow_id == 77);
     CHECK(c.event == "pull_request");
     CHECK(c.run_id == 9);
 }

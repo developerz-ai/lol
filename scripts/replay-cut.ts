@@ -24,10 +24,13 @@ Writes <out>/<name>.json: the session's first user line as "ask", each assistant
 turn of "main" (text → say, thinking → think, tool calls with their arguments), and an "expect"
 of exit 0. Add the starting files ("files", "branch") and the end it must reach by hand, run
 the replay once and record the "bytes_sent" the failing test prints: its ceiling is 1.2× that.
-Paths of the repo and the home dir become "." and "~", the login "user"; a replay that still
-breaks a public-tree rule is not written.
+Paths of the repo and the home dir become "." and "~", the login "user" where it names the
+account (a path segment, before an @); a replay that still breaks a public-tree rule is not
+written. A session with a second user message after a reply is refused: a replay sends one ask.
+An existing <out>/<name>.json is never overwritten.
 
-Exit codes: 0 written · 64 bad usage · 75 no such db or session · 1 it holds something private`;
+Exit codes: 0 written · 64 bad usage or the replay exists · 75 no such db or session, or two asks ·
+1 it holds something private`;
 
 export interface Row {
   readonly role: string;
@@ -40,8 +43,8 @@ export interface Cut {
   readonly fixture: string;
   readonly model: string;
   readonly rows: readonly Row[];
-  /** Replaced, longest first, by their stand-ins. */
-  readonly renames: ReadonlyArray<readonly [string, string]>;
+  /** Replaced, in order, by their stand-ins: a string everywhere, a RegExp where it matches. */
+  readonly renames: ReadonlyArray<readonly [string | RegExp, string]>;
 }
 
 type Part = Record<string, unknown>;
@@ -55,7 +58,8 @@ function parts(row: Row): Part[] {
 function rename(text: string, renames: Cut['renames']): string {
   let out = text;
   for (const [from, to] of renames) {
-    if (from !== '') out = out.split(from).join(to);
+    if (typeof from !== 'string') out = out.replace(from, to);
+    else if (from !== '') out = out.split(from).join(to);
   }
   return out;
 }
@@ -79,6 +83,21 @@ export function cut(c: Cut): Record<string, unknown> {
     .flatMap(parts)
     .find((p) => p['type'] === 'text' && typeof p['text'] === 'string');
   if (ask === undefined) throw refuse(`session ${c.sessionId}: no line typed by the user`);
+  // replay_test.cpp sends one ask (lol -p): replies to a later one would be served to a run that
+  // never asked it. The store cannot tell a typed line from one lol wrote (a judge nudge, mail),
+  // so any later one refuses.
+  const replied = c.rows.findIndex((r) => r.role === 'assistant');
+  const later = c.rows.findIndex(
+    (r, i) =>
+      replied >= 0 &&
+      i > replied &&
+      r.role === 'user' &&
+      parts(r).some((p) => p['type'] === 'text'),
+  );
+  if (later >= 0)
+    throw refuse(
+      `session ${c.sessionId}: a second user message (row ${later + 1}) after a reply; a replay sends one ask: cut a session of one ask`,
+    );
   const main: Part[][] = [];
   for (const row of c.rows) {
     if (row.role !== 'assistant') continue;
@@ -104,20 +123,32 @@ export function cut(c: Cut): Record<string, unknown> {
   return renamed(replay, c.renames) as Record<string, unknown>;
 }
 
-/** The stand-ins for what is private, longest first so a repo inside the home goes first. */
+/**
+ * The stand-ins for what is private: paths longest first, so a repo inside the home goes first;
+ * then the login, only where it names the account (a path segment, the name before an @), never
+ * a word of a command (`cat latin.txt` for the login cat). One left elsewhere is the
+ * public-tree scan's to refuse.
+ */
 export function renames(
   repoRoot: string,
   cwd: string,
   home: string,
   login: string,
-): Array<[string, string]> {
-  const pairs: Array<[string, string]> = [
+): Array<[string | RegExp, string]> {
+  const paths: Array<[string, string]> = [
     [repoRoot, '.'],
     [cwd, '.'],
     [home, '~'],
   ];
-  if (login.length >= 3) pairs.push([login, 'user']);
-  return pairs.filter(([from]) => from !== '').sort((a, b) => b[0].length - a[0].length);
+  const pairs: Array<[string | RegExp, string]> = paths
+    .filter(([from]) => from !== '')
+    .sort((a, b) => b[0].length - a[0].length);
+  if (login.length >= 3) {
+    const l = login.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const edge = '[A-Za-z0-9_.-]';
+    pairs.push([new RegExp(`(?<=/)${l}(?!${edge})|(?<!${edge})${l}(?=@)`, 'g'), 'user']);
+  }
+  return pairs;
 }
 
 interface Options {
@@ -186,7 +217,14 @@ export function write(o: Options, env: Readonly<Record<string, string | undefine
     if (findings.length > 0) {
       throw red(`not written, it still holds something private:\n${findings.join('\n')}`);
     }
-    writeFileSync(path, text);
+    try {
+      // Exclusive: the replay's hand-written files and expectations are never overwritten.
+      writeFileSync(path, text, { flag: 'wx' });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'EEXIST')
+        throw usage(`${path} already exists: pick another --name, or delete it first`);
+      throw error;
+    }
     return path;
   } finally {
     db.close();

@@ -360,8 +360,43 @@ TEST_CASE("quirks: a value error never switches the token field; require_paramet
     CHECK(openai == before);
 
     auto openrouter = quirks_for_host("openrouter.ai");
-    CHECK_FALSE(learn_from_400("unsupported parameter: require_parameters", kSentAll, openrouter));
+    // Sent, and refused: still never learned away.
+    CHECK_FALSE(learn_from_400("unsupported parameter: require_parameters",
+                               R"({"model":"m","provider":{"require_parameters":true}})",
+                               openrouter));
     CHECK(openrouter.require_parameters);
+}
+
+TEST_CASE("learn_from_400: a tool's schema property is no parameter lol sent",
+          "[provider][quirks]") {
+    // Failure first: a `reasoning` property in a tool schema read as the reasoning option, and a
+    // refusal of the upstream's own `reasoning` turned thinking off for every later call.
+    constexpr std::string_view kSent =
+        R"({"model":"m","messages":[{"role":"assistant","tool_calls":[{"id":"c","type":"function",)"
+        R"("function":{"name":"plan","arguments":"{\"reasoning\":\"x\"}"}}]}],)"
+        R"("tools":[{"type":"function","function":{"name":"plan","parameters":{"type":"object",)"
+        R"("properties":{"reasoning":{"type":"string"},"cache_control":{"type":"string"}}}}}]})";
+    for (Quirks q :
+         {quirks_for_host("openrouter.ai"), Quirks{.thinking = ThinkingFormat::openai}}) {
+        const Quirks before = q;
+        CHECK_FALSE(learn_from_400(
+            R"({"error":{"message":"Unsupported parameter: 'reasoning'."}})", kSent, q));
+        CHECK_FALSE(learn_from_400("cache_control is not supported on this model", kSent, q));
+        CHECK(q == before);
+    }
+    // The same refusal for an Anthropic tool_use input or input_schema: nothing sent either.
+    auto openrouter = quirks_for_host("openrouter.ai");
+    CHECK_FALSE(learn_from_400(
+        "Unsupported parameter: 'reasoning'.",
+        R"({"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"t","name":"plan",)"
+        R"("input":{"reasoning":"x"}}]}],"tools":[{"name":"plan","input_schema":{"properties":)"
+        R"({"reasoning":{}}}}]})",
+        openrouter));
+    // Sent at the top level: learned.
+    CHECK(learn_from_400("Unsupported parameter: 'reasoning'.",
+                         R"({"model":"m","reasoning":{"effort":"high"}})",
+                         openrouter));
+    CHECK(openrouter.thinking == ThinkingFormat::none);
 }
 
 TEST_CASE("decision headers keep typed values unredacted and drop leaking ones",

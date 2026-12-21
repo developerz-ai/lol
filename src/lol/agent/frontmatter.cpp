@@ -229,20 +229,19 @@ Frontmatter parse_frontmatter(std::string_view text) {
     };
     while (pos < text.size()) {
         auto line = take_line(text, pos);
-        if (trim(line) == "---") {
+        auto t = trim(line);
+        // A block scalar's lines first: an indented `---` in it is its text, not the fence.
+        if (block && (t.empty() || indent_of(line) > block->indent)) {
+            block->lines.push_back(line);
+            continue;
+        }
+        if (t == "---") {
             finish();
             fm.fields = std::move(fields);
             fm.body = text.substr(pos);
             return fm;
         }
-        auto t = trim(line);
-        if (block) {
-            if (t.empty() || indent_of(line) > block->indent) {
-                block->lines.push_back(line);
-                continue;
-            }
-            finish();
-        }
+        finish();
         if (t.empty() || t.front() == '#') {
             continue;
         }

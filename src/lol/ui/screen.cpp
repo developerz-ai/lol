@@ -408,6 +408,15 @@ bool Screen::fits_input(std::string_view input) const {
 
 std::expected<void, Error> Screen::resize(Size size) {
     const std::scoped_lock lock{mutex_};
+    return resize_locked(size);
+}
+
+std::expected<void, Error> Screen::relayout() {
+    const std::scoped_lock lock{mutex_};
+    return resize_locked(options_.size);
+}
+
+std::expected<void, Error> Screen::resize_locked(Size size) {
     options_.size = size;
     if (!open_) {
         return {};

@@ -55,6 +55,13 @@ bool looks_only(std::string_view command) {
                                              std::string_view{"grep"},
                                              std::string_view{"find"},
                                              std::string_view{"which"}};
+    // `file -C` compiles a magic file: it writes `<name>.mgc`.
+    if (words[0] == "file" && std::ranges::any_of(words, [](std::string_view w) {
+            return w == "--compile" ||
+                   (w.starts_with('-') && !w.starts_with("--") && w.contains('C'));
+        })) {
+        return false;
+    }
     if (std::ranges::find(kPrograms, words[0]) != kPrograms.end()) {
         return true;
     }

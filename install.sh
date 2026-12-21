@@ -128,10 +128,13 @@ done <"$tmp/SHA256SUMS"
 [ "$(sha256 "$tmp/$asset")" = "$want" ] || die "$asset checksum mismatch; nothing was installed"
 
 mkdir -p "$install_dir"
-# Decompressed and run beside the target, never in TMPDIR: many machines mount /tmp noexec. The
-# trap removes it on every way out until it is renamed into place.
-staged="$install_dir/.lol.install.$$"
-trap 'rm -rf "$tmp"; rm -f "$staged"' EXIT
+# Decompressed and run beside the target, never in TMPDIR: many machines mount /tmp noexec. In a
+# fresh 0700 directory of our own, never a guessable name: in an install dir another user can
+# write, they could otherwise swap the file between the check below and the rename. The trap
+# removes it on every way out.
+stage=$(umask 077 && mktemp -d "$install_dir/.lol.install.XXXXXX") || die "cannot write $install_dir"
+staged="$stage/lol"
+trap 'rm -rf "$tmp" "$stage"' EXIT
 gzip -dc "$tmp/$asset" >"$staged" || die "$asset does not decompress"
 chmod 0755 "$staged"
 # A binary that hangs must not hang the installer: TERM after 10 s, KILL 2 s later.

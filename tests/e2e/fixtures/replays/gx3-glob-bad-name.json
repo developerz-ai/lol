@@ -34,7 +34,7 @@
       },
       "t2": {
         "ok": true,
-        "contains": "calc.sh"
+        "contains": "\"bad\\xff\\xfe.txt\""
       }
     },
     "bytes_sent": 92820

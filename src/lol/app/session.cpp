@@ -1060,16 +1060,41 @@ bool Session::listed_no_more(const std::string& model) {
                                 [&](const config::CatalogModel& m) { return m.id == ref->model; });
 }
 
+std::optional<fs::path> Session::inside_repo(const fs::path& dir) const {
+    if (repo_root_.empty()) {
+        return std::nullopt;
+    }
+    // Where it leads now, not what it was called: a directory that became a link to another
+    // checkout is not this repo's.
+    std::error_code ec;
+    auto real = fs::canonical(dir, ec);
+    if (ec || !fs::is_directory(real, ec)) {
+        return std::nullopt;
+    }
+    const auto root = fs::canonical(repo_root_, ec);
+    if (ec) {
+        return std::nullopt;
+    }
+    const auto rel = real.lexically_relative(root);
+    if (rel.empty() || *rel.begin() == "..") {
+        return std::nullopt;
+    }
+    // A checkout of its own inside it (a clone, a submodule) is another repository.
+    for (auto at = real; at != root && at.has_relative_path(); at = at.parent_path()) {
+        if (fs::exists(at / ".git", ec)) {
+            return std::nullopt;
+        }
+    }
+    return real;
+}
+
 void Session::follow_session_cwd(const store::Session& row) {
     const fs::path was{row.cwd};
     if (row.cwd.empty() || was == cwd_) {
         return;
     }
-    std::error_code ec;
-    const auto rel = was.lexically_relative(repo_root_);
-    const bool in_repo = !repo_root_.empty() && !rel.empty() && *rel.begin() != "..";
-    if (in_repo && fs::is_directory(was, ec)) {
-        cwd_ = was;
+    if (const auto real = inside_repo(was)) {
+        cwd_ = *real;
         // The first probe looked at the caller's directory: the tree and counts are of this one.
         repo_probe_.environment = start(agent::probe_environment(*probe_shell_, cwd_, {}, {}));
         return;

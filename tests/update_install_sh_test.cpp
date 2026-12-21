@@ -375,12 +375,19 @@ TEST_CASE("install.sh checks the binary where it installs it, so a noexec /tmp w
         SKIP("needs curl and openssl");
     }
     const Fixture f;
-    // The binary says where it ran from: not TMPDIR (noexec on many hardened machines).
+    // The binary says where it ran from: not TMPDIR (noexec on many hardened machines), but a
+    // fresh directory of the installer's own inside the install dir, so another user who can write
+    // that dir cannot swap the file between the check and the rename.
     const auto where = f.tmp.path() / "ran-from";
-    f.publish(std::format("#!/bin/sh\ndirname \"$0\" > '{}'\necho 'lol 0.2.0'\n", where.string()));
+    const auto mode = f.tmp.path() / "ran-from-mode";
+    f.publish(std::format("#!/bin/sh\ndir=$(dirname \"$0\")\nprintf '%s' \"$dir\" > '{}'\n"
+                          "stat -c %a \"$dir\" > '{}'\necho 'lol 0.2.0'\n",
+                          where.string(),
+                          mode.string()));
     REQUIRE(f.run() == 0);
     INFO(f.output());
-    CHECK(test::read_file(where) == f.bin.string() + "\n");
+    CHECK(std::filesystem::path{test::read_file(where)}.parent_path() == f.bin);
+    CHECK(test::read_file(mode) == "700\n");
     CHECK(test::listing(f.bin) == std::vector<std::string>{"lol"});
 }
 

@@ -36,8 +36,9 @@ export function untestedLabels(json: string, wanted: readonly string[]): string[
 }
 
 /**
- * Red unless every module label in `labels` selects at least one test: `--no-tests=error` alone
- * passes `-L ^(net|proc)$` while proc has none.
+ * Red unless every module label in `labels` selects at least one test that `filter` (the run's
+ * own exclusions, e.g. FAST's -LE) keeps: `--no-tests=error` alone passes `-L ^(net|proc)$`
+ * while proc has none, or only slow ones the run leaves out.
  */
 export async function needTestedLabels(
   run: Runner,
@@ -45,22 +46,33 @@ export async function needTestedLabels(
   preset: string,
   labels: readonly string[],
   script: string,
+  filter: readonly string[] = [],
 ): Promise<void> {
   if (labels.length === 0) return;
-  const shown = await run(['ctest', '--preset', preset, '--show-only=json-v1'], { cwd: root });
+  const shown = await run(['ctest', '--preset', preset, '--show-only=json-v1', ...filter], {
+    cwd: root,
+  });
   if (shown.code !== 0) throw red(`${script}: ctest --show-only failed: ${shown.stderr.trim()}`);
   const missing = untestedLabels(shown.stdout, labels);
   if (missing.length > 0)
     throw red(
-      `${script}: no test is tagged ${missing.map((m) => `[${m}]`).join(' ')}, so the change is untested: tag the module's TEST_CASEs in tests/<module>_test.cpp`,
+      `${script}: no test this run selects is tagged ${missing.map((m) => `[${m}]`).join(' ')}${filter.length > 0 ? ` (${filter.join(' ')})` : ''}, so the change is untested: tag the module's TEST_CASEs in tests/<module>_test.cpp, or run bin/check on the files`,
     );
 }
 
-/** The names of the TEST_CASEs in a Catch2 source: adjacent string literals joined. */
+/** A commented-out case is no case. */
+const uncommented = (source: string): string => source.replace(/^[ \t]*\/\/.*$/gm, '');
+
+/**
+ * The names of the TEST_CASEs (and TEST_CASE_METHODs) in a Catch2 source: adjacent string
+ * literals joined.
+ */
 export function caseNames(source: string): string[] {
   const names: string[] = [];
-  const code = source.replace(/^[ \t]*\/\/.*$/gm, ''); // a commented-out case is no case
-  for (const m of code.matchAll(/TEST_CASE\(\s*((?:"(?:[^"\\]|\\.)*"\s*)+),/g)) {
+  const code = uncommented(source);
+  for (const m of code.matchAll(
+    /\bTEST_CASE(?:\(|_METHOD\(\s*[\w:<>]+\s*,)\s*((?:"(?:[^"\\]|\\.)*"\s*)+),/g,
+  )) {
     const literals = [...(m[1] ?? '').matchAll(/"((?:[^"\\]|\\.)*)"/g)];
     names.push(literals.map((l) => (l[1] ?? '').replace(/\\(.)/g, '$1')).join(''));
   }
@@ -88,6 +100,9 @@ export function casesIn(
   return { numbers: numbers.sort((a, b) => a - b), missing };
 }
 
+/** Every Catch2 macro that declares a case. */
+const CASE_MACRO = /\b(?:TEST_CASE\w*|SCENARIO\w*|TEMPLATE_\w*TEST_CASE\w*)\s*\(/g;
+
 /** catch_discover_tests' TEST_PREFIX for lol_e2e_tests (tests/e2e/CMakeLists.txt). */
 const E2E_PREFIX = 'e2e/';
 
@@ -103,8 +118,14 @@ export async function e2eSelection(
   scope: readonly string[] | 'all',
   script: string,
 ): Promise<string[] | undefined> {
-  if (scope === 'all') return ['-L', 'e2e', '-LE', 'slow'];
-  const names = scope.flatMap((f) => caseNames(readFileSync(join(root, f), 'utf8')));
+  const every = ['-L', 'e2e', '-LE', 'slow'];
+  if (scope === 'all') return every;
+  const sources = scope.map((f) => readFileSync(join(root, f), 'utf8'));
+  // A case macro caseNames cannot name (SCENARIO, TEMPLATE_TEST_CASE, …): the whole suite, never
+  // a silent nothing.
+  const macros = sources.flatMap((s) => [...uncommented(s).matchAll(CASE_MACRO)]).length;
+  const names = sources.flatMap(caseNames);
+  if (names.length < macros) return every;
   if (names.length === 0) return undefined;
   const shown = await run(['ctest', '--preset', preset, '--show-only=json-v1'], { cwd: root });
   if (shown.code !== 0) throw red(`${script}: ctest --show-only failed: ${shown.stderr.trim()}`);

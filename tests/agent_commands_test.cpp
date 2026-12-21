@@ -367,3 +367,27 @@ TEST_CASE("parse: a goal that starts with a path is a goal, not an unknown comma
     CHECK(parse_input("/main.cpp crashes", cat).kind == Invocation::Kind::goal);
     CHECK(parse_input("/nosuch thing", cat).kind == Invocation::Kind::unknown);
 }
+
+namespace {
+struct DottedSkills final : lol::tools::SkillSource {
+    [[nodiscard]] std::optional<lol::tools::SkillBody>
+    find(std::string_view /*name*/) const override {
+        return std::nullopt;
+    }
+
+    [[nodiscard]] std::vector<std::string> names() const override { return {"lint.fast"}; }
+};
+} // namespace
+
+TEST_CASE("parse: a known command or skill with a dot in its name is that, not a path",
+          "[agent][commands]") {
+    imports::CommandCatalog cat;
+    cat.commands.push_back(md("release.v2", "Release."));
+    const DottedSkills skills;
+    const auto inv = parse_input("/release.v2 now", cat, &skills);
+    CHECK(inv.kind == Invocation::Kind::repo);
+    CHECK(inv.name == "release.v2");
+    CHECK(inv.args == "now");
+    CHECK(parse_input("/lint.fast", cat, &skills).kind == Invocation::Kind::skill);
+    CHECK(parse_input("/main.cpp crashes", cat, &skills).kind == Invocation::Kind::goal);
+}

@@ -66,6 +66,7 @@ constexpr std::array kShapes{
     "provider {}: {e}"sv,
     "pulse: {e}"sv,
     "reap: group {n} ({}) survived SIGKILL"sv,
+    "reap: the boot time cannot be read from /proc/stat: nothing is signalled"sv,
     "reaped group {n} left by pid {n}: {}"sv,
     "reaping leftovers: {e}"sv,
     "recording process group {n}: {e}"sv,
@@ -108,6 +109,7 @@ constexpr std::array kShapes{
     "sessions held: {e}"sv,
     "signal {n}: stopping the run"sv,
     "worktree {}: {e}"sv,
+    "{}: no pool status within {n} s"sv,
     "{}: no pool status: {e}"sv,
     "{w}: {e}"sv, // a background task; the last, as it takes any `a: b`
 };

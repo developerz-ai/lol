@@ -357,6 +357,35 @@ TEST_CASE("app: init replace with two Enters keeps the key; '-' makes it keyless
         REQUIRE(run_init(file, user.io(), fake_catalog(), ok).has_value());
         CHECK(lol::config::load(file).value().providers.at(0).key.empty());
     }
+    SECTION("a url on another origin never gets the old key") {
+        start("good-key", "https://b.example/v1");
+        std::vector<std::string> sent;
+        const ListModels spy = [&](const lol::config::Provider& p)
+            -> std::expected<std::vector<std::string>, std::string> {
+            sent.push_back(p.url + " " + p.key);
+            return fake_catalog()(p);
+        };
+        // Enter at the key prompt: keyless on the new origin, which refuses it; then a new key.
+        User user{.answers = {"r b", "https://evil.example/v1", "", "good-key", "", ""},
+                  .prompts = {},
+                  .said = {},
+                  .secrets = 0};
+        REQUIRE(run_init(file, user.io(), spy, ok).has_value());
+        CHECK(std::ranges::none_of(user.prompts,
+                                   [](const auto& p) { return p.contains("keep current"); }));
+        REQUIRE(sent.size() == 2);
+        CHECK(sent.at(0) == "https://evil.example/v1 ");
+        CHECK(sent.at(1) == "https://evil.example/v1 good-key");
+    }
+    SECTION("the same origin on another path keeps the key") {
+        start("good-key", "https://b.example/v1");
+        User user{.answers = {"r b", "https://b.example/v2", "", "", ""},
+                  .prompts = {},
+                  .said = {},
+                  .secrets = 0};
+        REQUIRE(run_init(file, user.io(), fake_catalog(), ok).has_value());
+        CHECK(lol::config::load(file).value().providers.at(0).key == "good-key");
+    }
 }
 
 TEST_CASE("app: init refuses a name it could not save when it is typed, not at the end",

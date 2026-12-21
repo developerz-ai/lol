@@ -45,16 +45,19 @@ struct Check {
     std::optional<TimePoint> completed;
     int steps = -1; // recorded steps of a job; -1 = unknown (a status context)
     std::vector<std::string> annotations;
-    std::int64_t run_id = 0; // workflow run (for `gh run rerun`)
-    std::int64_t job_id = 0; // check run databaseId = Actions job id (for its log)
-    std::string app;         // slug of the GitHub App that posted it, also of a status context
-    std::string title;       // its own summary line ("Review rate limited")
-    std::string workflow;    // the workflow of its run, when Actions ran it
-    std::string event;       // what started that run: push, pull_request, …
+    std::int64_t run_id = 0;      // workflow run (for `gh run rerun`)
+    std::int64_t job_id = 0;      // check run databaseId = Actions job id (for its log)
+    std::int64_t workflow_id = 0; // its workflow's databaseId: display names can repeat
+    std::string app;              // slug of the GitHub App that posted it, also of a status context
+    std::string title;            // its own summary line ("Review rate limited")
+    std::string workflow;         // the workflow of its run, when Actions ran it
+    std::string event;            // what started that run: push, pull_request, …
 };
 
 // A check run again (a re-run, the same workflow on a newer push of the same head) replaces the
 // earlier one: only the newest per name, workflow, event and app stays. The rollup can hold both.
+// Within one workflow run only a job that started after the earlier one ended replaces it: two
+// jobs of one run that share a name both stay.
 void drop_superseded(std::vector<Check>& checks);
 
 struct PrFacts {

@@ -82,7 +82,8 @@ std::string keep_ends(std::string_view text,
         const auto n = note(from_line, text.size()).size();
         return limit > n ? limit - n : 0;
     };
-    const auto budget = room(count_lines(text));
+    // Less the two line breaks that may go around the note.
+    const auto budget = std::max<std::size_t>(room(count_lines(text)), 2) - 2;
     const auto head_bytes = std::min(kKeepHead, budget / 5);
     const auto tail_bytes = std::min(kKeepTail, budget - head_bytes);
     auto head = text.substr(0, simd::utf8_floor(text, head_bytes));

@@ -13,6 +13,8 @@
 #include <csignal>
 #include <cstdlib>
 #include <filesystem>
+#include <format>
+#include <string>
 #include <thread>
 
 using namespace lol::store;
@@ -42,6 +44,23 @@ TEST_CASE("process: a zombie counts as dead", "[store]") {
     }
     CHECK_FALSE(start_time(child.pid()));
     CHECK(child.wait() == 0);
+}
+
+TEST_CASE("process: boot time is read past many CPUs' lines, and unknown is not the epoch",
+          "[store]") {
+    const TempDir dir;
+    const auto stat = dir.path() / "stat";
+    std::string text = "cpu  1 2 3 4 5 6 7 0 0 0\n";
+    for (int cpu = 0; text.size() < std::size_t{200} * 1024; ++cpu) {
+        text += std::format("cpu{} 123456789 0 123456789 987654321 1234 0 5678 0 0 0\n", cpu);
+    }
+    lol::store::test::write_file(stat, text + "intr 1 2 3\nctxt 42\nbtime 1766300000\n");
+    CHECK(boot_time(stat) == TimePoint{std::chrono::seconds{1766300000}});
+
+    lol::store::test::write_file(stat, text);
+    CHECK_FALSE(boot_time(stat).has_value());
+    CHECK_FALSE(boot_time(dir.path() / "missing").has_value());
+    CHECK(boot_time().has_value()); // this machine's
 }
 
 TEST_CASE("procs: orphans are records whose owner died while the child lives",

@@ -9,6 +9,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -64,6 +65,9 @@ public:
     // The misses, one per line, for a failing test's INFO.
     [[nodiscard]] std::string misses_text() const;
     [[nodiscard]] int judge_calls() const;
+    // How many of main's scripted turns a request was answered with: a run that stopped early
+    // served fewer than main() holds.
+    [[nodiscard]] std::size_t main_served() const;
 
     [[nodiscard]] static std::string met();
     [[nodiscard]] static std::string not_met(std::string_view gap);
@@ -93,6 +97,7 @@ private:
         std::chrono::milliseconds compact_gap{2};
         mutable std::mutex mutex;
         int judge_calls = 0;
+        std::set<std::size_t> main_served;
         std::vector<std::string> misses;
     };
 

@@ -51,7 +51,8 @@ printf '%s\n' "${names[@]}" | xargs -P "$jobs" -I{} bash -c 'fuzz_one "$1"' _ {}
 
 if [[ -s $out/crashed ]]; then
   sort "$out/crashed" | while read -r name; do
-    found=$(compgen -G "$out/crashes/$name-*" | tr '\n' ' ')
+    # No artifact: compgen exits 1, which pipefail and errexit would turn into a silent exit.
+    found=$(compgen -G "$out/crashes/$name-*" | tr '\n' ' ' || true)
     echo "fuzz: $name crashed: ${found:-no input saved (see $out/$name.log)}" >&2
   done
   exit 1

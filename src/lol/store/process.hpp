@@ -5,6 +5,7 @@
 #include <sys/types.h>
 
 #include <cstdint>
+#include <filesystem>
 #include <optional>
 #include <string>
 
@@ -27,10 +28,10 @@ struct ProcessId {
 
 [[nodiscard]] bool alive(const ProcessId& id);
 
-// When this machine booted (/proc/stat btime). A row written before it names a process of an
-// earlier boot: its pid and start time say nothing about the processes running now. The epoch when
-// /proc cannot tell, so every row counts as this boot's.
-[[nodiscard]] TimePoint boot_time();
+// When this machine booted (`btime` of /proc/stat, however far in). A row written before it names a
+// process of an earlier boot: its pid and start time say nothing about the processes running now.
+// nullopt when it cannot tell: then no row can be told to be this boot's.
+[[nodiscard]] std::optional<TimePoint> boot_time(const std::filesystem::path& stat = "/proc/stat");
 
 // This machine's hostname: ledger rows from another host (a shared home) are never swept.
 [[nodiscard]] std::string hostname();

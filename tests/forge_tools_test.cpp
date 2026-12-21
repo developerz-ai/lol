@@ -445,6 +445,8 @@ TEST_CASE("pr_write merge merges exactly the green head sha", "[tools][forge]") 
     f.gh.on({"pr merge 12"}, {.exit_code = 0, .out = "", .err = {}});
     f.gh.on({"-X DELETE repos/{owner}/{repo}/git/refs/heads/feat/x"},
             {.exit_code = 0, .out = "", .err = {}});
+    f.gh.on({"repos/{owner}/{repo}/git/ref/heads/feat/x"},
+            {.exit_code = 0, .out = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\n", .err = {}});
     f.gh.on_json({"pr", "view", "12"}, gh_fixture("pr_view_merged.json"));
     REQUIRE_FALSE(f.h.call(forge::pr_tool(), {{"pr", 12}}).is_error);
     const auto r =
@@ -480,6 +482,8 @@ TEST_CASE("pr_write merge: merged on GitHub at the same head is merged, whatever
                  R"({"state":"MERGED","headRefOid":"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",)"
                  R"("mergeCommit":{"oid":"0123456789abcdef"},"url":"u"})");
     // GitHub deleted it already (the repository's auto-delete): that is deleted too.
+    f.gh.on({"git/ref/heads/feat/x"},
+            {.exit_code = 1, .out = "", .err = "gh: Not Found (HTTP 404)"});
     f.gh.on({"-X DELETE"},
             {.exit_code = 1, .out = "", .err = "gh: Reference does not exist (HTTP 422)"});
     const auto r = f.h.call(forge::pr_write_tool(), {{"action", "merge"}, {"pr", 12}});
@@ -496,12 +500,41 @@ TEST_CASE("pr_write merge: merged on GitHub at the same head is merged, whatever
     g.gh.on_json({"api", "graphql", "number=12"}, green_with("headRefName", "feat/x"));
     g.gh.on({"pr merge 12"}, {.exit_code = 0, .out = "", .err = {}});
     g.gh.on_json({"pr", "view", "12"}, gh_fixture("pr_view_merged.json"));
+    g.gh.on({"git/ref/heads/feat/x"},
+            {.exit_code = 0, .out = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\n", .err = {}});
     g.gh.on({"-X DELETE"}, {.exit_code = 1, .out = "", .err = "HTTP 403: protected branch"});
     const auto kept = g.h.call(forge::pr_write_tool(), {{"action", "merge"}, {"pr", 12}});
     REQUIRE_FALSE(kept.is_error);
     CHECK(has(kept.content, "PR #12 merged"));
     CHECK(has(kept.content, "branch kept: "));
     CHECK(has(kept.content, "protected branch"));
+}
+
+TEST_CASE("pr_write merge keeps a head branch pushed to after the merge", "[tools][forge]") {
+    // A collaborator's commit landed on the branch between the merge and the cleanup: deleting
+    // the branch would lose it, since the PR merged only the head before it.
+    ForgeHarness f;
+    f.gh.on_json({"api", "graphql", "number=12"}, green_with("headRefName", "feat/x"));
+    f.gh.on({"pr merge 12"}, {.exit_code = 0, .out = "", .err = {}});
+    f.gh.on_json({"pr", "view", "12"}, gh_fixture("pr_view_merged.json"));
+    f.gh.on({"git/ref/heads/feat/x"},
+            {.exit_code = 0, .out = "ffffffffffffffffffffffffffffffffffffffff\n", .err = {}});
+    f.gh.on({"-X DELETE"}, {.exit_code = 0, .out = "", .err = {}});
+    const auto r = f.h.call(forge::pr_write_tool(), {{"action", "merge"}, {"pr", 12}});
+    INFO(r.content);
+    REQUIRE_FALSE(r.is_error);
+    CHECK(has(r.content, "PR #12 merged"));
+    CHECK(has(r.content, "branch kept: feat/x moved to ffffffffffff"));
+    CHECK(f.gh.count("-X DELETE") == 0);
+    // Unreadable: no proof it is still the merged head, so it stays.
+    ForgeHarness g;
+    g.gh.on_json({"api", "graphql", "number=12"}, green_with("headRefName", "feat/x"));
+    g.gh.on({"pr merge 12"}, {.exit_code = 0, .out = "", .err = {}});
+    g.gh.on_json({"pr", "view", "12"}, gh_fixture("pr_view_merged.json"));
+    g.gh.on({"git/ref/heads/feat/x"}, {.exit_code = 1, .out = "", .err = "HTTP 502"});
+    const auto unread = g.h.call(forge::pr_write_tool(), {{"action", "merge"}, {"pr", 12}});
+    CHECK(has(unread.content, "branch kept: "));
+    CHECK(g.gh.count("-X DELETE") == 0);
 }
 
 TEST_CASE("pr_write merge updates, and never merges, a green head the base moved past",
@@ -2064,6 +2097,15 @@ TEST_CASE("pr {} picks this repository's PR for the branch, not a fork's of the 
     ForgeHarness g;
     g.gh.on_json({"api", "graphql", "branch={branch}"}, boost::json::serialize(v));
     CHECK(has(g.h.call(forge::pr_tool(), {}).content, "pr: #41 (OPEN)"));
+    // Only forks' PRs of that name (ours is older than the newest few): none is this checkout's.
+    nodes = boost::json::array{fork};
+    ForgeHarness k;
+    k.gh.on_json({"api", "graphql", "branch={branch}"}, boost::json::serialize(v));
+    const auto none = k.h.call(forge::pr_tool(), {});
+    INFO(none.content);
+    CHECK(none.is_error);
+    CHECK(has(none.content, "pr {pr: <number>}"));
+    CHECK_FALSE(has(none.content, "#99"));
 }
 
 TEST_CASE("digest_log ranks the real error over earlier noise, and keeps the last",

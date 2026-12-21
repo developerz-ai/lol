@@ -9,9 +9,7 @@
 #include <charconv>
 #include <format>
 #include <iterator>
-#include <map>
 #include <set>
-#include <tuple>
 #include <utility>
 
 namespace lol::tools::forge {
@@ -343,6 +341,7 @@ Check check_from_json(const json::value& node) {
     c.job_id = int_at(node, {"databaseId"});
     c.run_id = int_at(node, {"checkSuite", "workflowRun", "databaseId"});
     c.workflow = str_at(node, {"checkSuite", "workflowRun", "workflow", "name"});
+    c.workflow_id = int_at(node, {"checkSuite", "workflowRun", "workflow", "databaseId"});
     c.event = str_at(node, {"checkSuite", "workflowRun", "event"});
     return c;
 }
@@ -355,21 +354,24 @@ void drop_superseded(std::vector<Check>& checks) {
         }
         return a.job_id > b.job_id;
     };
-    using Key = std::tuple<std::string_view, std::string_view, std::string_view, std::string_view>;
-    std::map<Key, std::size_t> newest;
-    for (std::size_t i = 0; i < checks.size(); ++i) {
-        const auto& c = checks[i];
-        const auto [it, fresh] = newest.try_emplace(Key{c.name, c.workflow, c.event, c.app}, i);
-        if (!fresh && newer(c, checks[it->second])) {
-            it->second = i;
+    // `later` re-ran `c`: the same check, and in one run only once `c` had ended (a re-run of
+    // failed jobs starts after the attempt; two jobs of one attempt overlap).
+    const auto replaces = [&newer](const Check& later, const Check& c) {
+        if (later.name != c.name || later.workflow != c.workflow ||
+            later.workflow_id != c.workflow_id || later.event != c.event || later.app != c.app ||
+            !newer(later, c)) {
+            return false;
         }
-    }
-    if (newest.size() == checks.size()) {
-        return;
-    }
-    std::vector<bool> keep(checks.size(), false);
-    for (const auto& [key, i] : newest) {
-        keep[i] = true;
+        if (c.run_id == 0 || later.run_id != c.run_id) {
+            return true;
+        }
+        return c.completed && later.started && *c.completed <= *later.started;
+    };
+    std::vector<bool> keep(checks.size(), true);
+    for (std::size_t i = 0; i < checks.size(); ++i) {
+        for (std::size_t j = 0; j < checks.size() && keep[i]; ++j) {
+            keep[i] = j == i || !replaces(checks[j], checks[i]);
+        }
     }
     std::size_t out = 0;
     for (std::size_t i = 0; i < checks.size(); ++i) {

@@ -542,6 +542,8 @@ bool fits(const json::value& v, std::string_view type) {
            (type == "object" && v.is_object());
 }
 
+constexpr std::string_view kMadeUp = "…"; // the text placeholder of a suggestion
+
 json::value placeholder(const json::object& schema);
 json::object example_of(const json::object& schema, const json::object& sent);
 
@@ -697,7 +699,23 @@ json::value placeholder(const json::object& schema) {
         e != nullptr && e->is_array() && !e->get_array().empty()) {
         return e->get_array().front();
     }
-    return "…";
+    return json::string(kMadeUp);
+}
+
+// Whether a suggestion holds a text no one sent (kMadeUp): run as it stands it would write that
+// placeholder (an edit's missing `new` put an ellipsis over the match), so it is not offered.
+bool made_up(const json::value& v) {
+    if (v.is_string()) {
+        return v.get_string() == kMadeUp;
+    }
+    if (v.is_array()) {
+        return std::ranges::any_of(v.get_array(), made_up);
+    }
+    if (v.is_object()) {
+        return std::ranges::any_of(
+            v.get_object(), [](const json::key_value_pair& kv) { return made_up(kv.value()); });
+    }
+    return false;
 }
 
 // "<tool>: <why>; you sent <args>. Try: <tool> <a valid call>": the fix, not the schema.
@@ -722,13 +740,14 @@ std::string corrected(const Tool& t, std::string_view why, const json::value& se
         }
     }
     auto example = example_of(t.schema, small);
-    // A suggestion that would fail again, or is the call that just failed, is no help: then the
-    // field list in `why` is the whole answer. Checked with the big fields as they were sent.
+    // A suggestion that would fail again, is the call that just failed, or holds a text made up
+    // for a field never sent, is no help: then the field list in `why` is the whole answer.
+    // Checked with the big fields as they were sent.
     auto whole = example;
     for (const auto k : as_sent) {
         whole[k] = sent.get_object().at(k);
     }
-    if (!validate(t.schema, whole) || json::value(whole) == sent) {
+    if (!validate(t.schema, whole) || json::value(whole) == sent || made_up(whole)) {
         return std::format("{}: {}; you sent {}", t.name, why, shown);
     }
     // A declared field sent with a bad value is left out of the suggestion: named, so the model

@@ -5,7 +5,7 @@
 
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { type CiScope, ciScope, everyLeg, gateFiles, matrixJson } from './lib/ci-scope';
+import { type CiScope, ciScope, everyLeg, gateFiles, LINT_LEG, matrixJson } from './lib/ci-scope';
 import { type Runner, run } from './lib/exec';
 import { EXIT, main } from './lib/exit';
 import { Git } from './lib/git';
@@ -16,7 +16,7 @@ CI's changes job: prints three lines for $GITHUB_OUTPUT, nothing else on stdout:
   legs=<JSON>   the legs of .github/workflows/ci.yml this change runs ([] when none)
   why=<text>    why that set
   taken=<url>   on a push to main whose tree is the one its PR's green run graded: that run, and
-                legs=[]; empty otherwise
+                legs is the lint leg alone; empty otherwise
 Reads GITHUB_EVENT_NAME, GITHUB_REF, GITHUB_REPOSITORY, LOL_PUSH_BEFORE; gh for the PR run.
 A path it does not know runs every build leg; an error of its own runs every leg.
 
@@ -40,8 +40,9 @@ async function ghJson(runner: Runner, root: string, path: string): Promise<unkno
 /**
  * CI26: on a push to main, the url of the PR run whose verdict this merge may take, else
  * undefined. All must hold: the push is one commit (before == HEAD^1); its PR's head H contains
- * HEAD^1 (bin/pr-merge lands only an up-to-date head); tree(HEAD) == tree(H); the newest
- * pull_request run of ci.yml on H succeeded. Then the PR graded this exact tree.
+ * HEAD^1 (bin/pr-merge lands only an up-to-date head); tree(HEAD) == tree(H); H is the head of
+ * that PR alone (the newest run on a head two PRs share may be the other one's, on another base);
+ * the newest pull_request run of ci.yml on H succeeded. Then the PR graded this exact tree.
  */
 export async function takenVerdict(
   runner: Runner,
@@ -60,12 +61,19 @@ export async function takenVerdict(
     return undefined;
   const pulls = await ghJson(runner, root, `repos/${repo}/commits/${head}/pulls`);
   const pr = Array.isArray(pulls)
-    ? (pulls as { merged_at?: string | null; head?: { sha?: string } }[]).find(
+    ? (pulls as { number?: number; merged_at?: string | null; head?: { sha?: string } }[]).find(
         (p) => p.merged_at !== null && p.merged_at !== undefined,
       )
     : undefined;
   const h = pr?.head?.sha ?? '';
   if (!/^[0-9a-f]{40}$/.test(h)) return undefined;
+  const sharing = await ghJson(runner, root, `repos/${repo}/commits/${h}/pulls`);
+  if (
+    !Array.isArray(sharing) ||
+    sharing.length !== 1 ||
+    (sharing[0] as { number?: number }).number !== pr?.number
+  )
+    return undefined;
   const commit = (await ghJson(runner, root, `repos/${repo}/git/commits/${h}`)) as
     | { tree?: { sha?: string } }
     | undefined;
@@ -117,10 +125,17 @@ export async function scopeHere(
   }
 }
 
-/** The three $GITHUB_OUTPUT lines. */
+/**
+ * The three $GITHUB_OUTPUT lines. A taken verdict covers the build legs; the lint leg still runs:
+ * main's public-tree scan has the private-word list a fork PR's run is never given.
+ */
 export function outputLines(scope: CiScope, taken: string | undefined): string {
-  if (taken !== undefined)
-    return `legs=[]\nwhy=this tree is the one its PR's green run graded\ntaken=${taken}\n`;
+  if (taken !== undefined) {
+    const lint = scope.legs
+      .filter((c) => c.leg.name === LINT_LEG)
+      .map((c) => ({ ...c, runs: true }));
+    return `legs=${matrixJson({ legs: lint, why: '' })}\nwhy=this tree is the one its PR's green run graded: lint only\ntaken=${taken}\n`;
+  }
   return `legs=${matrixJson(scope)}\nwhy=${scope.why.replaceAll('\n', ' ')}\ntaken=\n`;
 }
 

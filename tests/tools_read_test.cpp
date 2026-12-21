@@ -357,6 +357,30 @@ TEST_CASE("read: lol's own state dir is refused, with what to do instead", "[too
     CHECK_FALSE(has(r.content, "sk-test"));
 }
 
+TEST_CASE("read: a config.toml linked into a dotfiles repo is refused there too, with its backup",
+          "[tools][read]") {
+    // ~/.lol/config.toml → ~/dotfiles/lol.toml: the state dir was protected, the file it names and
+    // the .bak lol saves beside that file were not.
+    ToolHarness h;
+    const lol::test::ScopedEnv home({{"HOME", h.dir.path().c_str()}});
+    const auto real = lol::test::put(h.dir, "dotfiles/lol.toml", "key = \"sk-test\"\n");
+    (void)lol::test::put(h.dir, "dotfiles/lol.toml.bak", "key = \"sk-old\"\n");
+    (void)lol::test::put(h.dir, "dotfiles/vimrc", "set nu\n");
+    std::filesystem::create_directories(h.dir / ".lol");
+    std::filesystem::create_symlink(real, h.dir / ".lol/config.toml");
+    auto r = read(h, "dotfiles/lol.toml");
+    CHECK(r.is_error);
+    CHECK_FALSE(has(r.content, "sk-test"));
+    r = read(h, "dotfiles/lol.toml.bak");
+    CHECK(r.is_error);
+    CHECK_FALSE(has(r.content, "sk-old"));
+    CHECK_FALSE(read(h, "dotfiles/vimrc").is_error);
+    const auto found = h.call(lol::tools::grep_tool(), {{"pattern", "sk-"}});
+    INFO(found.content);
+    CHECK_FALSE(has(found.content, "sk-test"));
+    CHECK_FALSE(has(found.content, "sk-old"));
+}
+
 namespace {
 
 std::string be(std::uint32_t v, int bytes) {

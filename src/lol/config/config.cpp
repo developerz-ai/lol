@@ -557,10 +557,25 @@ std::expected<Config, Error> load(const fs::path& file) {
 
 std::expected<void, Error> save(const fs::path& file, const Config& config) {
     // A config.toml that links into a dotfiles repo stays a link: the file it names is written.
+    // Followed link by link: weakly_canonical stops at one whose target is not there yet, and the
+    // rename would then replace the link itself.
     std::error_code ec; // a missing file is no link: written as is
     fs::path target = file;
-    if (fs::is_symlink(file, ec)) {
-        target = fs::weakly_canonical(file, ec);
+    for (int hops = 0; fs::is_symlink(target, ec); ++hops) {
+        const auto to = fs::read_symlink(target, ec);
+        if (ec || hops == 40) { // the kernel's own limit: a loop
+            return std::unexpected(
+                Error{.code = Code::io,
+                      .message = std::format("cannot follow the link {}: {}",
+                                             file.string(),
+                                             ec ? ec.message() : std::string("too many links")),
+                      .fix = {}});
+        }
+        target = to.is_absolute() ? to : target.parent_path() / to; // the kernel's `..`
+    }
+    if (target != file) {
+        // No link any more: its directories resolve now, as the kernel would.
+        target = fs::weakly_canonical(target, ec);
         if (ec) {
             return std::unexpected(
                 Error{.code = Code::io,

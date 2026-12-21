@@ -12,7 +12,6 @@
 #include "lol/ui/terminal.hpp"
 #include "lol/update/self_update.hpp"
 
-#include <fcntl.h>
 #include <termios.h>
 #include <unistd.h>
 
@@ -144,13 +143,9 @@ int run_repl(const cli::Run& run, const std::filesystem::path& cwd) {
         std::println(stderr, "fix: lol -p \"<prompt>\" for scripts and pipes");
         return code(Exit::config);
     }
-    // A terminal an earlier program left O_NONBLOCK: the editor would spin on EAGAIN.
-    for (const int fd : {STDIN_FILENO, STDOUT_FILENO}) {
-        if (const int flags = ::fcntl(fd, F_GETFL); flags >= 0 && (flags & O_NONBLOCK) != 0) {
-            (void)::fcntl(fd, F_SETFL, flags & ~O_NONBLOCK); // best effort: FdSink waits anyway
-        }
-    }
-    auto guard = ui::TerminalGuard::install(STDIN_FILENO);
+    // A terminal an earlier program left O_NONBLOCK: blocking while lol runs, as it was after.
+    const ui::Blocking blocking({STDIN_FILENO, STDOUT_FILENO});
+    auto guard = ui::TerminalGuard::install(STDIN_FILENO, STDOUT_FILENO);
     if (!guard) {
         std::println(stderr, "lol: {}", guard.error().message);
         return code(Exit::config);

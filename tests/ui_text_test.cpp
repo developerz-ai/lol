@@ -182,7 +182,13 @@ TEST_CASE("ui text: the code points terminals draw in two cells count two", "[ui
 
 TEST_CASE("ui text: what a carriage return drew over is gone, as on a terminal", "[ui]") {
     CHECK(text::overprinted("a\r\nb\r\n") == "a\nb\n");
-    CHECK(text::overprinted("progress 1\rprogress 2\rdone\nnext") == "done\nnext");
+    CHECK(text::overprinted("progress 1\rprogress 2\rdone\nnext") == "doneress 2\nnext");
+    // What a carriage return did not reach stays, as on the terminal: a diagnostic is not lost.
+    CHECK(text::overprinted("ERROR: disk full\rOK\n") == "OKROR: disk full\n");
+    // A bar that clears its line (ESC[K) leaves only its last state.
+    CHECK(text::overprinted("progress 1\r\x1b[Kprogress 2\r\x1b[Kdone\nnext") == "done\nnext");
+    CHECK(text::overprinted("50%\r\x1b[0K9\xc3\xa9") == "9\xc3\xa9");
+    CHECK(text::overprinted("\xc3\xa9t\xc3\xa9\rab") == "ab\xc3\xa9"); // characters, not bytes
     CHECK(text::overprinted("50%\r100%\r") == "100%");
     CHECK(text::overprinted("plain\ntext") == "plain\ntext");
     CHECK(text::overprinted("") == "");

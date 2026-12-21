@@ -60,6 +60,12 @@ TEST_CASE("retry_after: values the clock cannot hold are no hint", "[provider][f
         CHECK_FALSE(retry_after(std::vector<lol::net::Header>{{"retry-after", v}}, now));
         CHECK_FALSE(retry_after(std::vector<lol::net::Header>{{"retry-after-ms", v}}, now));
     }
+    // Past the longest park (eight days): a wrong number, never years of sleep.
+    CHECK_FALSE(retry_after(std::vector<lol::net::Header>{{"retry-after", "100000000"}}, now));
+    CHECK_FALSE(retry_after(
+        std::vector<lol::net::Header>{{"retry-after", "Mon, 14 Dec 2099 12:00:00 GMT"}}, now));
+    CHECK(retry_after(std::vector<lol::net::Header>{{"retry-after", "604800"}}, now) ==
+          std::chrono::seconds{604800});
     CHECK_FALSE(parse_duration("99999999999999999999h").has_value());
     CHECK_FALSE(
         reading_from_openrouter_key(R"({"data":{"limit":1e308,"limit_remaining":1e308}})", now));

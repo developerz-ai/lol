@@ -170,7 +170,10 @@ WalkStats walk(const WalkOptions& options, const std::function<bool(const WalkEn
 // resolved; empty without HOME. A dotfiles repo at $HOME holds it: every walk skips it, and read,
 // glob and grep refuse a path inside it, so its keys never reach a model.
 [[nodiscard]] std::vector<std::filesystem::path> lol_state_dirs();
-// Whether `path` (absolute) is that dir or inside it, in any spelling.
+// lol's files outside that dir: when ~/.lol/config.toml links into a dotfiles repo, the file it
+// names and the `.bak` lol saves beside it (both hold provider keys). Empty when it is no link.
+[[nodiscard]] std::vector<std::filesystem::path> lol_state_files();
+// Whether `path` (absolute) is that dir, inside it, or one of those files, in any spelling.
 [[nodiscard]] bool in_lol_state(const std::filesystem::path& path);
 // The refusal a tool gives for such a path (`shown` as the call named it).
 [[nodiscard]] std::string lol_state_refused(std::string_view shown);

@@ -13,6 +13,8 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 
+#include <format>
+
 using namespace lol::provider;
 using namespace lol::provider::testing;
 using std::chrono::milliseconds;
@@ -299,6 +301,38 @@ TEST_CASE("router: cost from catalog prices", "[provider][router]") {
                Catch::Matchers::WithinAbs((12 * 1.0 + 5 * 2.0 + 100 * 0.1) / 1e6, 1e-12));
 }
 
+TEST_CASE("router: the cap counts hour-long writes a reply reports without the hour split",
+          "[provider][router]") {
+    // Failure first: a gateway that drops `cache_creation` made hour writes count at 1.25x.
+    const auto ceiling = [](bool hour) {
+        World w;
+        MemoryKv kv;
+        Catalog catalog(w.transport, kv, w.clock);
+        w.transport.push(response(
+            200,
+            R"({"data":[{"id":"glm","pricing":{"prompt":"0.000001","completion":"0.000002"}}]})"));
+        w.transport.push(response(200, "{}")); // models.dev
+        REQUIRE(run(catalog.models(endpoint("zai"))).has_value());
+        w.transport.push(response(
+            200,
+            R"(data: {"choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":"stop"}],)"
+            R"("usage":{"prompt_tokens":1000,"completion_tokens":5,)"
+            R"("prompt_tokens_details":{"cache_write_tokens":1000}}})"
+            "\n\ndata: [DONE]\n\n",
+            {{"content-type", "text/event-stream"}}));
+        auto router = w.router({{&w.first, "glm"}}, &catalog);
+        auto request = hello();
+        request.cache_hour = hour;
+        RecordingSink sink;
+        REQUIRE(run(router.stream(request, sink)).has_value());
+        REQUIRE(w.listener.usage.size() == 1);
+        return must(w.listener.usage[0].ceiling_usd);
+    };
+    CHECK_THAT(ceiling(true), Catch::Matchers::WithinAbs((1000 * 1.0 * 2 + 5 * 2.0) / 1e6, 1e-12));
+    CHECK_THAT(ceiling(false),
+               Catch::Matchers::WithinAbs((1000 * 1.0 * 1.25 + 5 * 2.0) / 1e6, 1e-12));
+}
+
 TEST_CASE("router: no park while another target failed for a reason other than fuel",
           "[provider][router]") {
     World w;
@@ -536,6 +570,17 @@ TEST_CASE("router: retry-after 0 keeps the ladder, and the spread differs by rol
     }
 }
 
+TEST_CASE("router: a retry-after past the longest park is no wait, the ladder is",
+          "[provider][router]") {
+    World w;
+    w.transport.push(response(429, "slow", {{"retry-after", "100000000"}})); // over three years
+    w.transport.push_fixture("zai/text.sse");
+    auto router = w.router({{&w.first, "glm"}});
+    RecordingSink sink;
+    REQUIRE(run(router.stream(hello(), sink)).has_value());
+    CHECK(w.clock.sleeps == std::vector<milliseconds>{seconds{1}});
+}
+
 TEST_CASE("router: an agent that waited past five minutes gets hour-long cache marks",
           "[provider][router]") {
     World w;
@@ -569,6 +614,23 @@ TEST_CASE("router: an agent that waited past five minutes gets hour-long cache m
     CHECK(has_ttl(3));
 }
 
+TEST_CASE("router: an agent idle past its hour-long marks is forgotten", "[provider][router]") {
+    // Failure first: one entry per worker ever spawned, kept for the whole run.
+    World w;
+    auto router = w.router({{&w.first, "glm"}});
+    auto request = hello();
+    request.session_secret = "s";
+    RecordingSink sink;
+    for (int i = 0; i < 50; ++i) {
+        w.transport.push_fixture("zai/text.sse");
+        request.agent = std::format("worker:{}", i);
+        REQUIRE(run(router.stream(request, sink)).has_value());
+        w.clock.advance(std::chrono::minutes{10});
+    }
+    // Ten minutes apart: only the agents of the last hour are kept.
+    CHECK(router.remembered_agents() <= 7);
+}
+
 TEST_CASE("router: an hour-long cache write costs twice the input price", "[provider][router]") {
     const Pricing price{.in = 5, .out = 25, .cache_read = 0.5, .cache_write = 6.25};
     const Usage five{.in = 0, .out = 0, .cache_write = 1'000'000};
@@ -577,6 +639,11 @@ TEST_CASE("router: an hour-long cache write costs twice the input price", "[prov
     CHECK_THAT(must(cost_of(hour, price)), Catch::Matchers::WithinAbs(10.0, 1e-9));
     CHECK_THAT(cost_ceiling(hour, Pricing{.in = 5, .out = 25}),
                Catch::Matchers::WithinAbs(10.0, 1e-9));
+    // Hour-only writes need no five-minute price: the input price makes them exact.
+    CHECK_THAT(must(cost_of(hour, Pricing{.in = 5, .out = 25, .cache_read = 0.5})),
+               Catch::Matchers::WithinAbs(10.0, 1e-9));
+    const Usage mixed{.in = 0, .out = 0, .cache_write = 2'000'000, .cache_write_hour = 1'000'000};
+    CHECK_FALSE(cost_of(mixed, Pricing{.in = 5, .out = 25, .cache_read = 0.5}));
 }
 
 TEST_CASE("router: a usage record names the agent that asked", "[provider][router]") {

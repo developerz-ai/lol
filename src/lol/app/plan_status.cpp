@@ -35,7 +35,7 @@ std::string unquoted(std::string_view v) {
         for (std::size_t i = 1; i + 1 < v.size(); ++i) {
             if (v[i] == '\\' && v.front() == '"' && i + 2 < v.size()) {
                 const char e = v[++i];
-                out += e == 'n' ? '\n' : e == 't' ? '\t' : e;
+                out += e == 'n' ? '\n' : e == 't' ? '\t' : e == 'r' ? '\r' : e;
             } else if (v[i] == '\'' && v.front() == '\'' && i + 2 < v.size() && v[i + 1] == '\'') {
                 out += v[++i];
             } else {
@@ -50,10 +50,14 @@ std::string unquoted(std::string_view v) {
 std::string yaml_quoted(std::string_view v) {
     std::string out = "\"";
     for (const char c : v) {
+        if (c == '\n' || c == '\r' || c == '\t') { // escaped: its lines are part of what it says
+            out += c == '\n' ? "\\n" : c == '\r' ? "\\r" : "\\t";
+            continue;
+        }
         if (c == '"' || c == '\\') {
             out += '\\';
         }
-        out += c == '\n' ? ' ' : c;
+        out += c;
     }
     return out + '"';
 }
@@ -258,7 +262,11 @@ std::size_t closing(std::string_view text, std::size_t open) {
     for (auto i = open; i < text.size(); ++i) {
         const char c = text[i];
         if (quote != 0) {
-            quote = c == quote ? '\0' : quote;
+            if (c == '\\' && quote == '"') {
+                ++i; // an escaped character, never the closing quote
+            } else if (c == quote) {
+                quote = 0;
+            }
         } else if (c == '"' || c == '\'') {
             quote = c;
         } else if (c == '[' || c == '{') {
@@ -576,32 +584,40 @@ bool update_prs(Doc& doc, const std::vector<agent::PrEntry>& prs) {
            std::ranges::all_of(items, settled);
 }
 
-// An evidence line as it is compared: on one line, as yaml_quoted writes it, so a proof that
-// spans lines is the same proof the next round.
-std::string one_line(std::string_view text) {
-    std::string out(trim(text));
-    std::ranges::replace_if(out, [](char c) { return c == '\n' || c == '\r' || c == '\t'; }, ' ');
-    return out;
+// An evidence line as it is compared and written: trimmed, its line breaks kept (yaml_quoted
+// escapes them), so `make test` and `make lint` on two lines stay two commands.
+std::string proof_text(std::string_view text) {
+    return std::string(trim(text));
 }
 
-// `key: ["a", b]` on one line → a block list under `key:`, so items can be appended.
-void block_form(Doc& doc, std::string_view key) {
+// `key: ["a", b]`, on one line or several, → a block list under `key:`, so items can be appended.
+// False when the list is in a form items cannot be appended to (a flow list that never closes):
+// it is left as written.
+bool block_form(Doc& doc, std::string_view key) {
     const auto at = doc.section(key);
     if (!at) {
-        return;
+        return true;
     }
     auto& lines = doc.lines();
-    const std::string head = lines[at->first];
-    const auto open = head.find('[', head.find(':'));
-    if (open == std::string::npos || !trim(head.substr(head.find(':') + 1)).starts_with('[')) {
-        return;
+    const std::string& head = lines[at->first];
+    const auto colon = head.find(':');
+    if (!trim(head.substr(colon + 1)).starts_with('[')) {
+        return true; // a block list (or empty) already
     }
-    const auto close = closing(head, open);
-    if (close == std::string_view::npos) {
-        return; // not one line: left as written
+    // The flow list with the lines it runs over, joined as YAML reads them.
+    std::string text = head;
+    std::size_t last = at->first;
+    const auto open = head.find('[', colon);
+    auto close = closing(text, open);
+    while (close == std::string::npos && last + 1 < at->second) {
+        text += ' ' + lines[++last]; // a line break in a flow list is a space
+        close = closing(text, open);
+    }
+    if (close == std::string::npos) {
+        return false;
     }
     std::vector<std::string> items;
-    const std::string_view body = std::string_view{head}.substr(open + 1, close - open - 1);
+    const std::string_view body = std::string_view{text}.substr(open + 1, close - open - 1);
     char quote = 0;
     std::size_t from = 0;
     for (std::size_t i = 0; i <= body.size(); ++i) {
@@ -621,9 +637,12 @@ void block_form(Doc& doc, std::string_view key) {
             from = i + 1;
         }
     }
-    lines[at->first] = std::format("{}:{}", key, head.substr(close + 1));
-    lines.insert(
-        lines.begin() + static_cast<std::ptrdiff_t>(at->first + 1), items.begin(), items.end());
+    const auto first = static_cast<std::ptrdiff_t>(at->first);
+    const auto key_line = std::format("{}:{}", key, std::string_view{text}.substr(close + 1));
+    lines.erase(lines.begin() + first, lines.begin() + static_cast<std::ptrdiff_t>(last + 1));
+    lines.insert(lines.begin() + first, key_line);
+    lines.insert(lines.begin() + first + 1, items.begin(), items.end());
+    return true;
 }
 
 void update_evidence(Doc& doc, const std::vector<std::string>& evidence) {
@@ -631,7 +650,9 @@ void update_evidence(Doc& doc, const std::vector<std::string>& evidence) {
         return;
     }
     open_list(doc, "evidence", "works");
-    block_form(doc, "evidence");
+    if (!block_form(doc, "evidence")) {
+        return; // appended to, it would be YAML no reader takes
+    }
     auto& lines = doc.lines();
     const auto at = doc.section("evidence");
     if (!at) { // open_list made it
@@ -645,12 +666,12 @@ void update_evidence(Doc& doc, const std::vector<std::string>& evidence) {
     for (auto i = at->first + 1; i < end; ++i) {
         const auto item = trim(lines[i]);
         if (item.starts_with("- ")) {
-            known.push_back(one_line(unquoted(item.substr(2))));
+            known.push_back(proof_text(unquoted(item.substr(2))));
         }
     }
     std::vector<std::string> added;
     for (const auto& e : evidence) {
-        if (auto line = one_line(e); !std::ranges::contains(known, line)) {
+        if (auto line = proof_text(e); !std::ranges::contains(known, line)) {
             added.push_back("  - " + yaml_quoted(line));
             known.push_back(std::move(line));
         }

@@ -23,18 +23,27 @@
 //     "files":  {"path": {"equals"|"contains"|"lacks": <bytes>} | {"absent": true}},
 //     "calls":  {"<id>": {"ok": true, "contains": "text"}},
 //     "stdout": ["text"],
+//     "stored": ["text"],                   // in a message lol.db holds
+//     "request": {...},                     // fields the first model call carries (a subset)
 //     "bytes_sent": 12345                   // bodies of every model call, when recorded
 //   }
 // }
 // <bytes> is a JSON string (UTF-8), {"latin1": "café"} (one byte per code point < 256) or
 // {"hex": "636166e9"}: the ways to put bytes that are not UTF-8 in a JSON file.
+// Every replay also serves each turn of "main", and leaves only UTF-8 in lol.db. A path in
+// "files" stays inside the repo.
 
+#include "lol/store/db.hpp"
+
+#include "../support/strict_wire.hpp"
 #include "support/fake_provider.hpp"
 #include "support/fixture_repo.hpp"
 #include "support/lol.hpp"
 #include "support/requests.hpp"
 #include "support/scripted_model.hpp"
 
+#include <SQLiteCpp/Column.h>
+#include <SQLiteCpp/Statement.h>
 #include <boost/json.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
@@ -150,6 +159,47 @@ ScriptedModel script(const json::object& replay) {
     return scripted;
 }
 
+// `rel` under `root`, symlinks followed, or a failed test: a replay touches only its own repo.
+std::filesystem::path inside(const std::filesystem::path& root, std::string_view rel) {
+    INFO("path " << rel);
+    const std::filesystem::path p{rel};
+    REQUIRE((!p.empty() && p.is_relative()));
+    const auto base = std::filesystem::weakly_canonical(root);
+    const auto full = std::filesystem::weakly_canonical(base / p);
+    const auto [b, f] = std::ranges::mismatch(base, full);
+    REQUIRE((b == base.end() && f != full.end()));
+    return full;
+}
+
+// Does `got` hold every field of `want`, objects compared field by field?
+bool holds(const json::value& got, const json::value& want) {
+    if (!want.is_object()) {
+        return got == want;
+    }
+    if (!got.is_object()) {
+        return false;
+    }
+    return std::ranges::all_of(want.get_object(), [&](const auto& field) {
+        const auto* g = got.get_object().if_contains(field.key());
+        return g != nullptr && holds(*g, field.value());
+    });
+}
+
+// Every message and session title lol.db holds, read raw: messages::list() would repair bytes
+// that are not UTF-8 on the way out.
+std::vector<std::string> stored(const LolWorld& world) {
+    auto db = lol::store::Db::open(world.home() / ".lol" / "lol.db");
+    REQUIRE(db.has_value());
+    std::vector<std::string> out;
+    for (const auto* sql : {"SELECT content_json FROM messages", "SELECT title FROM sessions"}) {
+        SQLite::Statement q(db->raw(), sql);
+        while (q.executeStep()) {
+            out.push_back(q.getColumn(0).getString());
+        }
+    }
+    return out;
+}
+
 void write_file(const std::filesystem::path& path, const std::string& content) {
     std::filesystem::create_directories(path.parent_path());
     std::ofstream out(path, std::ios::binary);
@@ -159,7 +209,7 @@ void write_file(const std::filesystem::path& path, const std::string& content) {
 
 void check_file(const FixtureRepo& repo, const std::string& rel, const json::object& want) {
     INFO("file " << rel);
-    const auto path = repo.root() / rel;
+    const auto path = inside(repo.root(), rel);
     if (want.contains("absent")) {
         CHECK_FALSE(std::filesystem::exists(path));
         return;
@@ -196,7 +246,7 @@ TEST_CASE("e2e: every replay in fixtures/replays reaches its recorded end", "[e2
         REQUIRE(repo.has_value());
         if (const auto* files = replay.if_contains("files")) {
             for (const auto& [rel, content] : files->as_object()) {
-                write_file(repo->root() / std::string{rel}, bytes(content));
+                write_file(inside(repo->root(), rel), bytes(content));
             }
             REQUIRE(repo->git({"add", "-A"}).has_value());
             REQUIRE(repo->git({"commit", "-q", "-m", "replay files"}).has_value());
@@ -224,6 +274,7 @@ TEST_CASE("e2e: every replay in fixtures/replays reaches its recorded end", "[e2
         const auto& expect = replay.at("expect").as_object();
         CHECK((*provider)->refusals().empty());
         CHECK(model.misses().empty());
+        CHECK(model.main_served() == replay.at("main").as_array().size());
         CHECK(result->exit.code == expect.at("exit").as_int64());
         if (const auto* files = expect.if_contains("files")) {
             for (const auto& [rel, want] : files->as_object()) {
@@ -247,6 +298,27 @@ TEST_CASE("e2e: every replay in fixtures/replays reaches its recorded end", "[e2
         if (const auto* stdout_has = expect.if_contains("stdout")) {
             for (const auto& s : stdout_has->as_array()) {
                 CHECK(result->out.contains(bytes(s)));
+            }
+        }
+        if (const auto* want = expect.if_contains("request")) {
+            const auto first = std::ranges::find_if(requests, [](const HttpRequest& r) {
+                return lol::test::strict::wire_of(r.method, r.target).has_value();
+            });
+            REQUIRE(first != requests.end());
+            INFO("first model call: " << first->body);
+            CHECK(holds(json::parse(first->body), *want));
+        }
+        const auto rows = stored(world);
+        for (const auto& row : rows) {
+            INFO("stored: " << row);
+            CHECK(lol::test::strict::detail::bad_utf8_at(row) == std::string_view::npos);
+        }
+        if (const auto* stored_has = expect.if_contains("stored")) {
+            for (const auto& s : stored_has->as_array()) {
+                const auto want = bytes(s);
+                INFO("stored text: " << want);
+                CHECK(
+                    std::ranges::any_of(rows, [&](const auto& row) { return row.contains(want); }));
             }
         }
         std::size_t sent_bytes = 0;

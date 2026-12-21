@@ -194,6 +194,24 @@ TEST_CASE("a broken GIT_CONFIG_COUNT in the environment is replaced by lol's own
     CHECK(std::ranges::find(env, std::string("GIT_CONFIG_COUNT=2")) != env.end());
 }
 
+TEST_CASE("a GIT_CONFIG_COUNT whose entries are missing is replaced by lol's own",
+          "[tools][process]") {
+    // A count of 1 without GIT_CONFIG_KEY_0 became a count of 3 with entry 0 missing: git then
+    // refused to run at all.
+    const lol::test::ScopedEnv vars{{"GIT_CONFIG_COUNT", "2"},
+                                    {"GIT_CONFIG_KEY_0", "user.name"},
+                                    {"GIT_CONFIG_VALUE_0", "someone"},
+                                    {"GIT_CONFIG_KEY_1", "user.email"}};
+    ::unsetenv("GIT_CONFIG_VALUE_1"); // NOLINT(concurrency-mt-unsafe): one thread here
+    const auto env = child_environment({});
+    auto has = [&](std::string_view kv) { return std::ranges::find(env, kv) != env.end(); };
+    CHECK(has("GIT_CONFIG_COUNT=2"));
+    CHECK(has("GIT_CONFIG_KEY_0=core.pager"));
+    CHECK(has("GIT_CONFIG_KEY_1=core.editor"));
+    CHECK(has("GIT_CONFIG_VALUE_1=true"));
+    CHECK_FALSE(has("GIT_CONFIG_KEY_1=user.email"));
+}
+
 TEST_CASE("the environment points gpg at no terminal", "[tools][process]") {
     // pinentry opens $GPG_TTY even when the command has no controlling terminal
     const lol::test::ScopedEnv vars{{"GPG_TTY", "/dev/pts/0"}};

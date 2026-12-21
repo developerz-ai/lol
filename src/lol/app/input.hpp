@@ -29,8 +29,11 @@ inline constexpr std::chrono::seconds kStdinPatience{3};
 // Reads all of fd 0 when it is not a terminal; empty when it is one. Nothing tells a slow producer
 // from a pipe nobody will ever write to, so it waits for the end, and calls `waiting` once when
 // kStdinPatience passes with nothing to read. Fails on a read error, or past `max_bytes` (the model
-// would only see a truncated mess).
+// would only see a truncated mess). `stop_fd`, when not -1, is waited on with stdin: once it is
+// readable (a signal arrived), the read ends with kStdinStopped.
 [[nodiscard]] std::expected<std::string, std::string>
-read_piped_stdin(std::size_t max_bytes, const std::function<void()>& waiting);
+read_piped_stdin(std::size_t max_bytes, const std::function<void()>& waiting, int stop_fd = -1);
+
+inline constexpr std::string_view kStdinStopped = "stopped while waiting for stdin";
 
 } // namespace lol::app

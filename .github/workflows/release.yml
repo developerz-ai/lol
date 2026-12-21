@@ -177,7 +177,8 @@ jobs:
   # binary, so growth shows before a tag. The timings are reported, not graded: a shared runner
   # is not a quiet box. Locally: bin/ci release-budgets, after ci/build-musl.sh.
   budgets:
-    if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+    # Explicit: the implicit success() also sees build's skipped preflight and skips this job.
+    if: ${{ !cancelled() && needs.build.result == 'success' && !startsWith(github.ref, 'refs/tags/') }}
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 20

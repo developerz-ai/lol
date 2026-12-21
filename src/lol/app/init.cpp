@@ -1,5 +1,6 @@
 #include "lol/app/init.hpp"
 
+#include "lol/net/url.hpp"
 #include "lol/ui/pastes.hpp"
 
 #include <termios.h>
@@ -119,6 +120,14 @@ struct KeyDefault {
         return hint.empty() ? std::string{} : std::format("${}", hint);
     }
 };
+
+// Whether a key meant for `before` may go to `after`: the same scheme, host and port. An url that
+// does not parse is another origin.
+bool same_origin(std::string_view before, std::string_view after) {
+    const auto a = net::parse_url(before);
+    const auto b = net::parse_url(after);
+    return a && b && a->origin() == b->origin();
+}
 
 // Asks for the key until the live check passes. `url` and `name` are fixed by then. `-` is keyless
 // whatever the default.
@@ -371,8 +380,12 @@ std::expected<void, Error> run_init(const std::filesystem::path& config_file,
                 if (!url->empty()) {
                     replacement.url = *url;
                 }
+                // The key is offered again only where it was sent before: Enter must not hand
+                // the old credential to whatever server the new url names.
+                const auto keep = same_origin(it->url, replacement.url) ? std::string_view{it->key}
+                                                                        : std::string_view{};
                 auto ok =
-                    ask_key(io, list_models, replacement, KeyDefault{.keep = it->key, .hint = {}});
+                    ask_key(io, list_models, replacement, KeyDefault{.keep = keep, .hint = {}});
                 if (!ok) {
                     return std::unexpected(ok.error());
                 }

@@ -77,12 +77,12 @@ read_fd(int fd, const std::filesystem::path& p, std::size_t max_bytes) {
     }
 }
 
-// Makes a rename durable: the new directory entry survives a crash only once the directory
-// itself is synced.
-// Makes a rename into `dir` durable. A directory the user may write but not read (mode 0300)
-// cannot be opened to fsync: the file just renamed into it (`inside`) is opened instead and its
-// whole file system synced. A file system that takes no fsync of a directory (EINVAL) keeps no
-// state to flush. Neither turns a write that landed into an error.
+// Makes a rename into `dir` durable: the new directory entry survives a crash only once the
+// directory itself is synced. A directory the user may write but not read (mode 0300) cannot be
+// opened to fsync: the file just renamed into it (`inside`) is opened instead, for reading or else
+// for writing (a write-only file; never truncated), and its whole file system synced; a file
+// neither way open (mode 0000) leaves sync(2). A file system that takes no fsync of a directory
+// (EINVAL) keeps no state to flush. None of these turns a write that landed into an error.
 std::expected<void, std::string> sync_dir(const std::filesystem::path& dir,
                                           const std::filesystem::path& inside) {
     const UniqueFd fd(::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
@@ -90,9 +90,20 @@ std::expected<void, std::string> sync_dir(const std::filesystem::path& dir,
         if (errno != EACCES && errno != EPERM) {
             return std::unexpected(sys_error(dir, "open"));
         }
-        const UniqueFd file(::open(inside.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
-        if (!file || ::syncfs(file.get()) != 0) {
-            return std::unexpected(sys_error(dir, "open"));
+        int raw = ::open(inside.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+        if (raw < 0 && (errno == EACCES || errno == EPERM)) {
+            raw = ::open(inside.c_str(), O_WRONLY | O_CLOEXEC | O_NOFOLLOW);
+        }
+        if (raw < 0) {
+            if (errno != EACCES && errno != EPERM) {
+                return std::unexpected(sys_error(inside, "open"));
+            }
+            ::sync();
+            return {};
+        }
+        const UniqueFd file(raw);
+        if (::syncfs(file.get()) != 0) {
+            return std::unexpected(sys_error(dir, "syncfs"));
         }
         return {};
     }
@@ -306,7 +317,10 @@ struct Staged {
 // extended attributes and so its ACL (`system.posix_acl_access` is one). A file system without
 // them, or an attribute lol may not set, leaves the new file as created.
 void keep_owner_and_xattrs(const std::filesystem::path& old, const struct stat& st, int fd) {
-    if (st.st_uid != ::geteuid() || st.st_gid != ::getegid()) {
+    // Compared with what the new file got, not with the effective ids: a setgid directory hands
+    // its own group to every file made in it.
+    struct stat now{};
+    if (::fstat(fd, &now) != 0 || now.st_uid != st.st_uid || now.st_gid != st.st_gid) {
         if (::fchown(fd, st.st_uid, st.st_gid) != 0) {
             // Best effort: a file lol may not hand over stays the caller's.
         }

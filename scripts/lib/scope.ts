@@ -101,12 +101,17 @@ const E2E = 'tests/e2e/';
 
 /**
  * The end-to-end cases a change needs: each changed tests/e2e/*_test.cpp file's own cases; every
- * case when the harness, fixtures, fake server or CMake of the suite changed ('all'). A deleted
- * test file has no case left to run.
+ * case when the harness, fixtures, fake server or CMake of the suite changed or was deleted
+ * ('all'): a surviving case may need what went. A deleted test file has no case left to run.
  */
-export function e2eScope(changed: readonly string[]): readonly string[] | 'all' {
+export function e2eScope(
+  changed: readonly string[],
+  deleted: readonly string[] = [],
+): readonly string[] | 'all' {
+  const isCase = (f: string): boolean => /^tests\/e2e\/[^/]+_test\.cpp$/.test(f);
+  if (deleted.some((f) => f.startsWith(E2E) && !isCase(f))) return 'all';
   const mine = changed.filter((f) => f.startsWith(E2E));
-  const files = mine.filter((f) => /^tests\/e2e\/[^/]+_test\.cpp$/.test(f));
+  const files = mine.filter(isCase);
   return files.length < mine.length ? 'all' : files;
 }
 

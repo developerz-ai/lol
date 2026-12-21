@@ -2,6 +2,8 @@
 
 #include "lol/provider/json_util.hpp"
 
+#include <boost/json/parse.hpp>
+
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -102,6 +104,38 @@ bool wants_tool_result_name(std::string_view body) {
 // 'user' after role 'tool'").
 bool wants_assistant_after_tool(std::string_view body) {
     return mentions(body, "unexpected role 'user' after role 'tool'");
+}
+
+// Whether the request body `v` sent `param`: as a key, or as a role (`developer`), anywhere but
+// in what the model's tools and calls hold. A tool schema's `reasoning` property, or a call's
+// argument of that name, is no parameter lol sent.
+bool sent_param(const boost::json::value& v, std::string_view param) {
+    if (const auto* a = v.if_array()) {
+        return std::ranges::any_of(
+            *a, [&](const boost::json::value& e) { return sent_param(e, param); });
+    }
+    const auto* o = v.if_object();
+    if (o == nullptr) {
+        return false;
+    }
+    const bool tool_use = json::string_at(*o, "type") == "tool_use";
+    for (const auto& field : *o) {
+        const std::string_view key = field.key();
+        if (key == param) {
+            return true;
+        }
+        if (key == "role" && field.value().is_string() && field.value().as_string() == param) {
+            return true;
+        }
+        if (key == "parameters" || key == "input_schema" || key == "schema" ||
+            (tool_use && key == "input")) {
+            continue;
+        }
+        if (sent_param(field.value(), param)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 } // namespace
@@ -214,10 +248,10 @@ Quirks quirks_for_host(std::string_view host) {
 
 bool learn_from_400(std::string_view raw_body, std::string_view sent, Quirks& quirks) {
     const std::string body = lower(raw_body);
-    // The parameter as a JSON key or value of what was sent.
-    const auto was_sent = [sent](std::string_view param) {
-        return sent.find(std::format("\"{}\"", param)) != std::string_view::npos;
-    };
+    // The parameter as a key (or a role) of what was sent, never a word inside its text.
+    boost::system::error_code ec;
+    const auto request = boost::json::parse(sent, ec);
+    const auto was_sent = [&](std::string_view param) { return !ec && sent_param(request, param); };
     const auto refused = [&](std::string_view param) {
         return mentions(body, param) && was_sent(param);
     };

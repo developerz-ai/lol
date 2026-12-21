@@ -335,7 +335,12 @@ export async function scoped(c: Ctx, paths: readonly string[]): Promise<number> 
   let linted = 0;
   // Prompts and skills are compiled in (generated/lol/embedded.hpp): any test may read them.
   const embedded = rel.some((p) => /^(prompts|skills)\//.test(p));
-  const e2e = e2eScope(rel.filter((p) => existsSync(join(c.root, p))));
+  // needPaths proved a path that is gone was deleted in git.
+  const there = (p: string): boolean => existsSync(join(c.root, p));
+  const e2e = e2eScope(
+    rel.filter(there),
+    rel.filter((p) => !there(p)),
+  );
   if (cpp.length > 0 || modules.length > 0 || embedded || e2e.length > 0) {
     needTools(SCRIPT, ['cmake', 'ninja']);
     needVcpkg(SCRIPT);

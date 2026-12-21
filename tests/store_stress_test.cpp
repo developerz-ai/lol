@@ -12,6 +12,7 @@
 
 #include <array>
 #include <cerrno>
+#include <csignal>
 #include <cstdint>
 #include <format>
 #include <map>
@@ -24,6 +25,9 @@ using lol::store::test::Child;
 using lol::store::test::TempDir;
 
 namespace {
+
+// How often a writer asks again while lol.db stays busy past its timeout, before it gives up.
+constexpr int kBusyTries = 100;
 
 // What a writer reports after each commit: its session and the seq it got.
 struct Saved {
@@ -49,23 +53,27 @@ public:
             if (!made) {
                 return 3;
             }
+            // The session is this writer's alone: message i, once committed, has seq i + 1.
             for (std::int64_t i = 0;; ++i) {
-                auto id = messages::append(
-                    *db,
-                    made->id,
-                    {.role = "user", .content_json = std::format(R"({{"i":{}}})", i)},
-                    std::chrono::system_clock::now());
-                if (!id) {
-                    continue; // busy past the timeout: try again, nothing was promised
+                for (int busy = 0;; ++busy) {
+                    auto id = messages::append(
+                        *db,
+                        made->id,
+                        {.role = "user", .content_json = std::format(R"({{"i":{}}})", i)},
+                        std::chrono::system_clock::now());
+                    if (id) {
+                        break;
+                    }
+                    // Busy past the timeout: the same message again, nothing was promised.
+                    if (id.error().code != Code::busy || busy == kBusyTries) {
+                        return 5;
+                    }
                 }
-                const auto rows = messages::list(*db, made->id);
-                const Saved saved{.session = made->id,
-                                  .seq = rows ? static_cast<std::int64_t>(rows->size()) : 0};
+                const Saved saved{.session = made->id, .seq = i + 1};
                 if (::write(out, &saved, sizeof saved) != sizeof saved) {
                     return 4;
                 }
             }
-            return 0;
         });
         ::close(fds_[1]);
     }
@@ -95,6 +103,9 @@ public:
     }
 
     [[nodiscard]] pid_t pid() const { return child_->pid(); }
+
+    // Its exit code, or 128 + the signal that ended it.
+    int wait() { return child_->wait(); }
 
 private:
     static std::array<int, 2> make_pipe() {
@@ -134,13 +145,17 @@ TEST_CASE("stress: 10 writers on one lol.db, 40 killed with -9: nothing reported
         // Let it commit a few, then kill it wherever it is: mid-statement, mid-commit, mid-report.
         const int before = std::uniform_int_distribution<int>{1, 25}(rng);
         Saved saved;
-        for (int n = 0; n < before && victim->next(saved); ++n) {
+        for (int n = 0; n < before; ++n) {
+            // One that stopped by itself (lol.db would not open, a write failed) fails the test:
+            // only a kill may end a writer.
+            REQUIRE(victim->next(saved));
             note(saved);
         }
         ::kill(victim->pid(), SIGKILL);
         while (victim->next(saved)) { // what it reported before it died
             note(saved);
         }
+        CHECK(victim->wait() == 128 + SIGKILL);
         victim = std::make_unique<Writer>(path, kWriters + kill);
     }
     for (auto& w : writers) {
@@ -149,6 +164,7 @@ TEST_CASE("stress: 10 writers on one lol.db, 40 killed with -9: nothing reported
         while (w->next(saved)) {
             note(saved);
         }
+        CHECK(w->wait() == 128 + SIGKILL);
     }
     writers.clear();
 

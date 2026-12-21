@@ -86,8 +86,8 @@ TEST_CASE("unrepairable args return the error with a corrected call", "[tools][r
     const auto r = registry();
     auto rep = repair(r, "read", json::parse(R"({"path": 12})"));
     REQUIRE_FALSE(rep);
-    CHECK(rep.error() ==
-          R"(read: path must be string; you sent {"path":12}. Try: read {"path":"…"})");
+    // No string is made up for the retry: the field list is the answer.
+    CHECK(rep.error() == R"(read: path must be string; you sent {"path":12})");
     // A long call is cut on a character boundary, never inside a UTF-8 sequence.
     std::string accents;
     for (int i = 0; i < 200; ++i) {
@@ -123,8 +123,7 @@ TEST_CASE("a corrected call keeps the valid optional fields that were sent", "[t
     // An optional sent invalid is left out, never offered back.
     auto bad = repair(r, "read", json::parse(R"({"path":12,"offset":"x"})"));
     REQUIRE_FALSE(bad);
-    CHECK(bad.error().ends_with(
-        R"(Try: read {"path":"…"} (offset left out: the value sent was not valid))"));
+    CHECK(bad.error().find("Try:") == std::string::npos);
 }
 
 TEST_CASE("every Try: is a call that validates and differs from the one sent", "[tools][repair]") {
@@ -157,9 +156,15 @@ TEST_CASE("every Try: is a call that validates and differs from the one sent", "
         CHECK(repair(r, name, suggested));
     }
     // nested items are repaired, not copied as they failed
-    auto nested = repair(r, "edit", json::parse(R"({"path": "a", "edits": [{"old": "x"}]})"));
+    auto nested = repair(r, "todo", json::parse(R"({"items": [{"text": "x"}]})"));
     REQUIRE_FALSE(nested);
-    CHECK(nested.error().ends_with(R"(Try: edit {"path":"a","edits":[{"old":"x","new":"…"}]})"));
+    CHECK(nested.error().find(R"(Try: todo {"items":[{"text":"x","status":)") != std::string::npos);
+    // A missing text is asked for, never made up: `new: "…"` was a runnable edit that wrote an
+    // ellipsis over the match.
+    auto no_new = repair(r, "edit", json::parse(R"({"path": "a", "edits": [{"old": "x"}]})"));
+    REQUIRE_FALSE(no_new);
+    CHECK(no_new.error().find("Try:") == std::string::npos);
+    CHECK(no_new.error().find("new") != std::string::npos);
     // nothing valid to offer: no Try at all
     auto none = repair(r, "web_search", json::parse(R"({"queries": []})"));
     REQUIRE_FALSE(none);

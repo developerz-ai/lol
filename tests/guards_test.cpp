@@ -840,6 +840,10 @@ TEST_CASE("guards: a force-push goes by the branch of the checkout it runs in", 
     CHECK(allowed(inspect_command("git -C .claude/worktrees/x push -f origin HEAD", in_main)));
     CHECK(allowed(inspect_command("git push -f", {.repo_root = root, .cwd = wt})));
     CHECK_FALSE(allowed(inspect_command("git push --force", in_main)));
+    // A subshell's cd ends with it; a cd that may not take effect leaves both places possible.
+    CHECK_FALSE(allowed(
+        inspect_command("(cd .claude/worktrees/x && git status); git push --force", in_main)));
+    CHECK_FALSE(allowed(inspect_command("cd nowhere; git push --force", in_main)));
     put(dir, "main/.git/HEAD", "ref: refs/heads/feat/y\n");
     put(dir, "main/.git/worktrees/x/HEAD", "ref: refs/heads/main\n");
     CHECK_FALSE(allowed(inspect_command("git push -f", {.repo_root = root, .cwd = wt})));
@@ -935,7 +939,6 @@ TEST_CASE("guards: gh pr create runs with a literal title and a checked body fil
     const Where where{.repo_root = dir.path(), .cwd = dir.path()};
     for (const auto* runs : {"gh pr create --title 'fix: parser' --body-file tmp/lol/pr.md",
                              "gh pr create -t 'fix: parser' -F tmp/lol/pr.md --base main",
-                             "gh pr create --fill",
                              "cd tmp && gh pr create --title x --body-file lol/pr.md"}) {
         CAPTURE(runs);
         CHECK(allowed(inspect_command(runs, where)));
@@ -946,4 +949,9 @@ TEST_CASE("guards: gh pr create runs with a literal title and a checked body fil
               .contains("could not read"));
     CHECK(message(inspect_command("gh pr create --title x --body-file - <<<x", where))
               .contains("pr_write"));
+    // --fill publishes commit messages lol never read (the user's own, made before the run).
+    for (const auto* refused : {"gh pr create --fill", "gh pr create --fill-verbose"}) {
+        CAPTURE(refused);
+        CHECK(message(inspect_command(refused, where)).contains("--body-file"));
+    }
 }

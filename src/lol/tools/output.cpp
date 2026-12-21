@@ -24,6 +24,7 @@ constexpr std::size_t kMaxLineInRam = 4UZ * 1024;    // longer lines are cut in 
 constexpr std::size_t kMaxPartialLine = 64UZ * 1024; // a newline-free stream is broken here
 constexpr std::size_t kSpillBuffer = 64UZ * 1024;    // pending log bytes before a write(2)
 constexpr int kMaxLogSuffix = 1000;                  // fresh_log: `<stem>.2.log` … then an error
+constexpr std::size_t kSeam = 1024; // an over-long line's piece repeats this much of the last one
 
 std::string cut_line(std::string line) {
     if (line.size() > kMaxLineInRam) {
@@ -72,7 +73,10 @@ bool OutputCapture::feed(std::string_view raw) {
     flush_spill(); // the log is read live (`read` on a running task), not only after finish()
     if (!pending_cr_ && line_.size() > reach_) {
         reach_ = line_.size();
-        saw_novel_ = true;
+        // `waiting` flushed before its newline, again and again, is a repeat, not progress
+        if (!last_line_.starts_with(line_)) {
+            saw_novel_ = true;
+        }
     }
     return saw_novel_;
 }
@@ -227,6 +231,7 @@ void OutputCapture::spill_partial() {
         partial_head_ = line_;
         partial_ = true;
     }
+    line_piece();
     line_.clear();
     reach_ = 0;
     back_to_ = std::string::npos;
@@ -239,15 +244,15 @@ void OutputCapture::end_line() {
     if (partial_) {
         write_spill(line_);
         write_spill("\n");
+        line_piece();
+        seam_.clear();
         line_.clear();
         partial_ = false;
         auto head = std::exchange(partial_head_, {});
-        if (on_line_) {
-            on_line_(head);
-        }
         if (novel(head)) {
             saw_novel_ = true;
         }
+        last_line_.assign(head, 0, std::min(head.size(), kMaxLineInRam));
         push_line(std::move(head), false);
         return;
     }
@@ -257,7 +262,18 @@ void OutputCapture::end_line() {
     if (novel(line_)) {
         saw_novel_ = true;
     }
+    last_line_.assign(line_, 0, std::min(line_.size(), kMaxLineInRam));
     push_line(std::exchange(line_, {}), true);
+}
+
+// One piece of a line too long to hold, to on_line: led by the seam of the piece before.
+void OutputCapture::line_piece() {
+    if (!on_line_) {
+        return;
+    }
+    seam_ += line_;
+    on_line_(seam_);
+    seam_.erase(0, seam_.size() - std::min(seam_.size(), kSeam));
 }
 
 void OutputCapture::push_line(std::string line, bool to_spill) {

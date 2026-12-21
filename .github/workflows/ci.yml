@@ -23,7 +23,8 @@ jobs:
   # Which legs this change can break: scripts/ci-scope.ts, the module `bin/test --changed` and
   # `bin/ci --list` use too, so laptop and CI answer the same. It fails closed: a path it does not
   # know, or an error of its own, runs every leg; the nightly and a run by hand run every leg.
-  # A push to main whose tree is the one its PR's green run graded takes that verdict (`taken`).
+  # A push to main whose tree is the one its PR's green run graded takes that verdict (`taken`)
+  # for the build legs; lint still runs (the private-word list a fork PR's run never gets).
   # If this job itself dies, `check` is red: nothing is ever skipped on a guess.
   changes:
     runs-on: ubuntu-24.04

@@ -32,11 +32,16 @@ struct UserWork {
     // Nanoseconds since the epoch, the last time the run it belongs to was at work. What changed
     // later is the user's too.
     std::int64_t as_of = 0;
-    // The user's own lines that ask for a removal (RemovalAsked::applied_to). The files they name
-    // may go; all of it when one names the uncommitted changes or the tree as a whole. Either way a
-    // copy goes to <scratch>/kept/ first.
+    // The parts of the user's own lines that ask for a removal (RemovalAsked::applied_to). The
+    // files they name may go; all of it when one names the uncommitted changes or the tree as a
+    // whole, every untracked file when one names those. Either way a copy goes to <scratch>/kept/
+    // first.
     std::vector<std::string> asked{};
     bool asked_all = false;
+    bool asked_untracked = false;
+    // The parts of the same lines that say to keep something, or not to remove it ("but keep
+    // notes.txt", "don't delete calc.py"): what they name stays, whatever else is asked.
+    std::vector<std::string> spared{};
 
     bool operator==(const UserWork&) const = default;
 
@@ -52,6 +57,10 @@ struct UserWork {
 // "reset everything", "clean up this repo")? Only then may a bulk command (`git checkout .`,
 // `git clean`, `reset --hard`) lose what they name nowhere.
 [[nodiscard]] bool asks_to_remove_all(std::string_view words);
+
+// Do they ask for the untracked files as a whole to go ("remove untracked files")? Then those may
+// go, and no tracked edit.
+[[nodiscard]] bool asks_to_remove_untracked(std::string_view words);
 
 // Do `words` name `file` (its path, its name, or a directory it is in)?
 [[nodiscard]] bool names(std::string_view words, std::string_view file);
@@ -71,8 +80,10 @@ public:
 
 private:
     struct Asked {
-        std::string words{}; // empty when they ask for nothing
+        std::string words{};  // the parts that ask; empty when they ask for nothing
+        std::string spared{}; // the parts that keep something
         bool all = false;
+        bool untracked = false;
     };
 
     static Asked read(std::string_view words);

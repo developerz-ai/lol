@@ -131,6 +131,15 @@ describe('e2eScope', () => {
       expect(e2eScope([f])).toBe('all');
   });
 
+  test('a deleted fixture or harness file: every e2e case; a deleted case file: nothing to run', () => {
+    expect(e2eScope([], ['tests/e2e/fixtures/x.jsonl'])).toBe('all');
+    expect(e2eScope([], ['tests/e2e/support/runner.hpp'])).toBe('all');
+    expect(e2eScope(['tests/e2e/ask_test.cpp'], ['tests/e2e/gone_test.cpp'])).toEqual([
+      'tests/e2e/ask_test.cpp',
+    ]);
+    expect(e2eScope([], ['tests/e2e/gone_test.cpp'])).toEqual([]);
+  });
+
   test('nothing under tests/e2e: none', () => {
     expect(e2eScope(['src/lol/net/x.cpp', 'docs/a.md'])).toEqual([]);
   });

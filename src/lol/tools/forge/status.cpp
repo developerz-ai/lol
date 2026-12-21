@@ -31,7 +31,8 @@ constexpr std::string_view kContextFields = R"(
       __typename
       ... on CheckRun {
         name status conclusion startedAt completedAt databaseId
-        title checkSuite { app { slug } workflowRun { databaseId event workflow { name } } }
+        title checkSuite { app { slug }
+          workflowRun { databaseId event workflow { name databaseId } } }
         steps(first: 1) { totalCount }
         annotations(first: 5) { nodes { message } }
       }
@@ -241,8 +242,8 @@ required_checks(GhRunner& gh, const std::string& base, const std::filesystem::pa
 }
 
 // The PR of the current branch among the newest few with that branch name: one whose head is
-// in this repository or the viewer's own fork first (another fork can use the same name), an
-// open one before a closed one, then the newest.
+// in this repository or the viewer's own fork (another fork can use the same name), an open one
+// before a closed one, then the newest. nullptr when none is: never a stranger's verdict.
 const json::value* branch_pr(const json::value& response) {
     const auto* nodes = at(response, {"data", "repository", "pullRequests", "nodes"});
     if (nodes == nullptr || !nodes->is_array() || nodes->as_array().empty()) {
@@ -257,7 +258,7 @@ const json::value* branch_pr(const json::value& response) {
         return (ours ? 2 : 0) + (str_at(n, {"state"}) == "OPEN" ? 1 : 0);
     };
     const json::value* best = nullptr;
-    int best_rank = -1;
+    int best_rank = 1;                        // a fork's of the same name is never this checkout's
     for (const auto& n : nodes->as_array()) { // newest first: a tie keeps the newer
         if (const auto r = rank(n); r > best_rank) {
             best = &n;
@@ -350,8 +351,10 @@ fetch_status(GhRunner& gh, std::optional<std::int64_t> pr, const std::filesystem
     if (node == nullptr || node->is_null()) {
         co_return std::unexpected(
             pr ? std::format("PR #{} not found", *pr)
-               : std::string(
-                     "no PR for the current branch; open one with pr_write {action: \"create\"}"));
+               : std::format("no PR of this repository or your fork for the current branch "
+                             "among the newest {} of that name; open one with pr_write {{action: "
+                             "\"create\"}}, or name it: pr {{pr: <number>}}",
+                             kBranchCandidates));
     }
     if (auto whole = refuse_partial(*v); !whole) {
         co_return std::unexpected(whole.error());

@@ -27,7 +27,7 @@
     "calls": {
       "t1": {
         "ok": true,
-        "contains": "caf"
+        "contains": "caf� au lait"
       }
     },
     "bytes_sent": 63965

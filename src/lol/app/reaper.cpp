@@ -47,7 +47,13 @@ bool kill_group(pid_t pgid, std::chrono::milliseconds grace) {
 
 std::expected<std::vector<Reaped>, std::string> reap_orphans(store::Db& db,
                                                              std::chrono::milliseconds grace) {
-    auto orphans = store::procs::orphans(db, store::boot_time());
+    // Without the boot, a row of an earlier one looks like this one's: its pid may be anyone's now.
+    const auto booted = store::boot_time();
+    if (!booted) {
+        log::warn("reap: the boot time cannot be read from /proc/stat: nothing is signalled");
+        return std::vector<Reaped>{};
+    }
+    auto orphans = store::procs::orphans(db, *booted);
     if (!orphans) {
         return std::unexpected(orphans.error().message);
     }

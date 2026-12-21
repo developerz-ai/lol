@@ -66,6 +66,10 @@ describe('path → legs', () => {
     );
   });
 
+  test('ci/apt-tools.sh installs every leg its tools: it runs every leg', () => {
+    expect(running(['ci/apt-tools.sh'])).toEqual([...every, ...tidy4]);
+  });
+
   test('C++ tests only: no bench; their files are linted', () => {
     expect(running(['tests/net_test.cpp'])).toEqual([
       'lint',

@@ -30,6 +30,8 @@ namespace asio = boost::asio;
 namespace {
 
 constexpr auto kListWait = std::chrono::seconds{5};
+// How long a model list waits for a gateway's pool status, which only the status line shows.
+constexpr auto kPoolWait = std::chrono::seconds{2};
 
 // Before a reply that was cut off is asked again. One more cut in a row ends the call: each costs
 // tokens, and what cuts every long reply would never let one through.
@@ -382,10 +384,19 @@ ModelHub::listing(std::string_view provider_name) {
     if (listed && listed->stale && deps_.on_stale) {
         deps_.on_stale(std::string{provider_name});
     }
-    if (listed && std::ranges::any_of(listed->models, [](const provider::ModelInfo& m) {
-            return !m.billing.empty();
-        })) {
-        co_await read_pool(*ep); // a gateway: how many of its accounts are ready
+    // A gateway: how many of its accounts are ready. Read once, and not for longer than
+    // kPoolWait: a slow status endpoint must not hold up the list, cached or not. An outage reads
+    // it again (stream()).
+    if (listed && !deps_.gauge.reading(provider_name) &&
+        std::ranges::any_of(listed->models,
+                            [](const provider::ModelInfo& m) { return !m.billing.empty(); })) {
+        const auto [failed] = co_await asio::co_spawn(
+            co_await asio::this_coro::executor,
+            read_pool(*ep),
+            asio::as_tuple(asio::cancel_after(kPoolWait, asio::use_awaitable)));
+        if (failed) {
+            log::warn("{}: no pool status within {} s", provider_name, kPoolWait.count());
+        }
     }
     co_return listed;
 }

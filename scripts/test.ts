@@ -40,6 +40,12 @@ export function testArgs(argv: readonly string[]): { changed: boolean; ctest: st
   return { changed, ctest: argv.slice(changed ? 1 : 0) };
 }
 
+/** The e2e cases' ctest selection: the caller's filters narrow it too, never ignored. */
+export const e2eArgs = (select: readonly string[], argv: readonly string[]): string[] => [
+  ...select,
+  ...argv,
+];
+
 if (import.meta.main) {
   await main(async () => {
     if (process.argv[2] === '-h' || process.argv[2] === '--help') {
@@ -63,8 +69,9 @@ if (import.meta.main) {
         steps.note('no merge base with origin/main: every module');
       } else {
         const files = await git.changedFiles(base);
-        const scope = testScope(files, await git.sources(), await git.deletedFiles(base));
-        e2e = e2eScope(files);
+        const deleted = await git.deletedFiles(base);
+        const scope = testScope(files, await git.sources(), deleted);
+        e2e = e2eScope(files, deleted);
         if (scope.kind === 'none' && e2e.length === 0) {
           await steps.summary('green', 'no module changed: nothing built, no tests run');
           return EXIT.ok;
@@ -101,7 +108,7 @@ if (import.meta.main) {
     ];
     const passed: string[] = [];
     if (fast) {
-      await needTestedLabels(run, root, 'debug', labels, SCRIPT);
+      await needTestedLabels(run, root, 'debug', labels, SCRIPT, [...FAST, ...argv]);
       await ctestStep(steps, run, root, 'debug', 'tests', ctest(chosen), {
         cwd: root,
         heavy: true,
@@ -110,7 +117,8 @@ if (import.meta.main) {
     }
     const e2eSelect = await e2eSelection(run, root, 'debug', e2e, SCRIPT);
     if (e2e.length > 0 && e2eSelect !== undefined) {
-      await ctestStep(steps, run, root, 'debug', 'e2e tests', ctest(e2eSelect), {
+      // An empty intersection with the caller's filters is red (--no-tests=error).
+      await ctestStep(steps, run, root, 'debug', 'e2e tests', ctest(e2eArgs(e2eSelect, argv)), {
         cwd: root,
         heavy: true,
       });

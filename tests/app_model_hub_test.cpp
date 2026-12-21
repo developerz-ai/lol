@@ -74,7 +74,9 @@ class OpenRouter final : public provider::Transport {
 public:
     std::vector<net::Request> requests;
     bool lists = true;
-    bool hangs = false; // the list never comes
+    bool hangs = false;      // the list never comes
+    bool gateway = false;    // its models have a billing class: it has a pool status too
+    bool pool_hangs = false; // that status never comes
     std::chrono::milliseconds slow{0};
     std::deque<std::variant<net::Response, net::Error>> script; // replies before the good one
     std::string before_error; // what arrives before an error of the script
@@ -87,6 +89,14 @@ public:
         if (url.contains("models.dev")) {
             co_return response(503, "down"); // every price below is the router's own
         }
+        if (url.contains("/providers")) {
+            if (pool_hangs) {
+                boost::asio::steady_timer forever(co_await boost::asio::this_coro::executor,
+                                                  std::chrono::minutes{1});
+                co_await forever.async_wait(boost::asio::use_awaitable);
+            }
+            co_return response(200, R"({"data":[{"id":"a","accounts":1,"available":1}]})");
+        }
         if (url.contains("/models")) {
             if (hangs) {
                 boost::asio::steady_timer forever(co_await boost::asio::this_coro::executor,
@@ -97,8 +107,12 @@ public:
                 boost::asio::steady_timer late(co_await boost::asio::this_coro::executor, slow);
                 co_await late.async_wait(boost::asio::use_awaitable);
             }
-            co_return lists ? response(200, std::string{anthropic ? kAnthropicView : kList})
-                            : response(503, "busy");
+            std::string list{anthropic ? kAnthropicView : kList};
+            const std::string_view id = R"("id":"z-ai/glm-5.3",)";
+            if (const auto at = list.find(id); gateway && at != std::string::npos) {
+                list.insert(at + id.size(), R"("billing_class":"subscription",)");
+            }
+            co_return lists ? response(200, std::move(list)) : response(503, "busy");
         }
         co_return response(200, R"({"type":"message","content":[{"type":"text","text":"h"}]})");
     }
@@ -211,6 +225,22 @@ TEST_CASE("hub: a router that speaks both lists plain ids with prices", "[app][p
     const auto claude_at = run(hub.endpoint("openrouter", "anthropic/claude-test"));
     REQUIRE(claude_at.has_value());
     CHECK(claude_at->dialect == provider::Dialect::anthropic);
+}
+
+TEST_CASE("hub: a gateway's slow pool status does not hold up its model list",
+          "[app][provider][slow]") {
+    Rig r;
+    r.net.gateway = true;
+    r.net.pool_hangs = true;
+    auto hub = r.hub(false);
+    for (int warm = 0; warm < 2; ++warm) {
+        INFO(warm);
+        const auto start = std::chrono::steady_clock::now();
+        const auto models = run(hub.models("openrouter"));
+        REQUIRE(models.has_value());
+        CHECK_FALSE(models->empty());
+        CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds{10});
+    }
 }
 
 TEST_CASE("hub: an answer cached by a version that probed wrongly is not used", "[app][provider]") {

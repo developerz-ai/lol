@@ -118,6 +118,17 @@ TEST_CASE("auto staff: without a score, the dearest model plans and a cheap capa
     CHECK_FALSE(top.any());
 }
 
+TEST_CASE("auto staff: without a score, a cache-cheap model over the input ceiling hides no worker",
+          "[agent][staff]") {
+    auto cached = priced("p/cached-big", 1.5, 6); // cheapest at the mix, but over $1 input
+    cached.info.pricing = Pricing{.in = 1.5, .out = 6, .cache_read = 0.01};
+    const std::vector<ServedModel> profile{
+        priced("p/mid-coder", 2, 8), cached, priced("p/cheap-coder", 0.5, 2)};
+    const auto picks = pick_staff("p/mid-coder", profile, ScoreIndex{});
+    CHECK(picks.worker == "p/cheap-coder");
+    CHECK(picks.explore == "p/cheap-coder");
+}
+
 TEST_CASE("auto staff: a meh main on OpenRouter plans high, codes cheap, checks elsewhere",
           "[agent][staff]") {
     const auto picks = pick_staff("openrouter/z-ai/glm-5.4", openrouter(), index());

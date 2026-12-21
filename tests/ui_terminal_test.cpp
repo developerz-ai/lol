@@ -88,6 +88,20 @@ TEST_CASE("ui terminal: not a terminal is an error", "[ui]") {
     CHECK_FALSE(terminal_size(p.r).has_value());
 }
 
+TEST_CASE("ui terminal: descriptors made blocking get their O_NONBLOCK back", "[ui]") {
+    Pipe p;
+    REQUIRE(::fcntl(p.r, F_SETFL, ::fcntl(p.r, F_GETFL) | O_NONBLOCK) == 0);
+    const int w_flags = ::fcntl(p.w, F_GETFL);
+    {
+        const Blocking blocking({p.r, p.w});
+        CHECK((::fcntl(p.r, F_GETFL) & O_NONBLOCK) == 0);
+        CHECK(::fcntl(p.w, F_GETFL) == w_flags);
+    }
+    // The open file description is shared with whoever started lol: it is left as it was.
+    CHECK((::fcntl(p.r, F_GETFL) & O_NONBLOCK) != 0);
+    CHECK(::fcntl(p.w, F_GETFL) == w_flags);
+}
+
 TEST_CASE("ui terminal: a failed write is reported", "[ui]") {
     const int full = ::open("/dev/full", O_WRONLY | O_CLOEXEC);
     REQUIRE(full >= 0);
@@ -216,6 +230,37 @@ TEST_CASE("ui terminal: a fatal signal gives back the title lol pushed, and only
         CHECK(child.wait_exit() == 128 + SIGTERM);
         CHECK(child.output().contains("\x1b[23;2t") == pushed);
     }
+}
+
+TEST_CASE("ui terminal: with stdin read-only, a fatal signal still gives back the title on stdout",
+          "[ui][pty]") {
+    test::PtyChild child{24, 80, [] {
+                             // `lol </dev/tty`: the same terminal, opened for reading only.
+                             const int ro = ::open("/proc/self/fd/0", O_RDONLY | O_CLOEXEC);
+                             if (ro < 0 || ::dup2(ro, STDIN_FILENO) < 0) {
+                                 return 7;
+                             }
+                             ::close(ro);
+                             auto guard = TerminalGuard::install(STDIN_FILENO, STDOUT_FILENO);
+                             auto raw = RawMode::enter(STDIN_FILENO);
+                             if (!guard || !raw) {
+                                 return 3;
+                             }
+                             TerminalGuard::title_pushed(true);
+                             static constexpr std::string_view kReady = "raw\n";
+                             if (::write(STDOUT_FILENO, kReady.data(), kReady.size()) < 0) {
+                                 return 5;
+                             }
+                             if (::raise(SIGTERM) != 0) {
+                                 return 6;
+                             }
+                             return 4; // not reached
+                         }};
+    REQUIRE(child.ok());
+    REQUIRE(child.wait_for("raw"));
+    CHECK(child.wait_exit() == 128 + SIGTERM);
+    CHECK(child.output().contains("\x1b[23;2t"));
+    CHECK(child.output().contains("\x1b[?25h"));
 }
 
 TEST_CASE("ui terminal: a fatal signal while another writer holds the terminal still ends paste "

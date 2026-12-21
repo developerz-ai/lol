@@ -697,8 +697,9 @@ std::optional<Redirect> check_poll(const Parsed& parsed, bool background) {
 }
 
 // `gh pr create` runs when nothing in it is shell-expanded: a literal title, the body from a file
-// lol reads and checks first (or --fill: the commits, checked when they were made). Where the pr
-// tools are off (an Enterprise host, a remote not named origin), this is the way to open a PR.
+// lol reads and checks first. Never --fill: it publishes commit messages lol never read (the
+// user's own, made before the run). Where the pr tools are off (an Enterprise host, a remote not
+// named origin), this is the way to open a PR.
 std::optional<Redirect>
 pr_create(const Parsed& parsed, std::size_t at, const Where& where, bool text_expands) {
     static constexpr std::string_view kHow =
@@ -707,7 +708,6 @@ pr_create(const Parsed& parsed, std::size_t at, const Where& where, bool text_ex
         "--body-file <that file>`";
     const auto& w = parsed.commands[at];
     std::optional<std::string> body_file;
-    bool fill = false;
     bool inline_body = false;
     std::string title;
     for (std::size_t k = command_index(w) + 3; k < w.size(); ++k) {
@@ -732,16 +732,14 @@ pr_create(const Parsed& parsed, std::size_t at, const Where& where, bool text_ex
             title = *t;
         } else if (auto t2 = value("-t")) {
             title = *t2;
-        } else if (value("--body") || value("-b")) {
-            inline_body = true;
-        } else if (a.starts_with("--fill")) {
-            fill = true;
+        } else if (value("--body") || value("-b") || a.starts_with("--fill") || a == "-f") {
+            inline_body = true; // text lol does not see: the shell's, or the commits'
         }
     }
-    if (text_expands || inline_body || (!body_file && !fill) || body_file == "-") {
+    if (text_expands || inline_body || !body_file || body_file == "-" || title.empty()) {
         return Redirect{std::format(
-            "not run: `gh pr create` with inline or shell-expanded text puts what the shell makes "
-            "of it into a public PR. {}.",
+            "not run: `gh pr create` with inline, shell-expanded or --fill text puts what lol "
+            "never read into a public PR. {}.",
             kHow)};
     }
     std::string text = title + "\n";
@@ -1331,11 +1329,12 @@ private:
         if (mine.empty()) {
             return std::nullopt; // nothing of the user's to lose
         }
-        if (work_.asked_all) {
-            if (work_.incomplete.empty()) {
-                keep_.insert(keep_.end(), mine.begin(), mine.end());
-            }
+        if (work_.incomplete.empty() && asked_for(mine)) {
+            keep_.insert(keep_.end(), mine.begin(), mine.end());
             return std::nullopt; // all of it, as asked: a copy of each is kept first
+        }
+        if (work_.asked_all) {
+            return refuse(what, mine); // no list to copy from: refused, with the way that keeps it
         }
         return Redirect{std::format(
             "refused: lol cannot see which files this {} would hit, and {} held the user's "
@@ -1345,21 +1344,24 @@ private:
             mine.front())};
     }
 
-    // The user's words let it go when they ask for all of it, or name each file.
+    // The user's words let each file go: all of it asked for (or all untracked, and it is), or its
+    // name in the words that ask; never one the same words say to keep.
     [[nodiscard]] bool asked_for(const std::vector<std::string>& files) const {
-        return work_.asked_all || std::ranges::all_of(files, [this](const std::string& file) {
-                   return std::ranges::any_of(work_.asked, [&file](const std::string& words) {
-                       return names(words, file);
-                   });
-               });
+        return std::ranges::all_of(files, [this](const std::string& file) {
+            const auto named = [&file](const std::string& words) { return names(words, file); };
+            if (std::ranges::any_of(work_.spared, named)) {
+                return false;
+            }
+            const auto* entry = work_.find(file);
+            return work_.asked_all ||
+                   (work_.asked_untracked && entry != nullptr && entry->untracked) ||
+                   std::ranges::any_of(work_.asked, named);
+        });
     }
 
     Found refuse(std::string_view what, std::vector<std::string> files) {
         if (files.empty()) {
             return std::nullopt;
-        }
-        if (!work_.incomplete.empty() && work_.asked_all) {
-            return std::nullopt; // as asked, though no list says what there is to copy
         }
         if (work_.incomplete.empty() && !work_.asked.empty() && asked_for(files)) {
             keep_.insert(keep_.end(), files.begin(), files.end());
@@ -1370,14 +1372,24 @@ private:
         }
         const auto keep = shell_word((where_.scratch / kKeptDir).string());
         if (!work_.incomplete.empty()) {
+            // No list, so no copy to keep first: what the words ask for goes onto a branch.
+            const auto all =
+                work_.asked_all
+                    ? std::string(" The user asked for all of it to go, but lol cannot copy "
+                                  "what it cannot list: keep it on a branch of its own, each "
+                                  "a call of its own, `git switch -c <branch>`, `git add -A`, "
+                                  "`git commit -m '<what>'`, `git switch -`, and name the "
+                                  "branch in the report.")
+                    : std::string();
             return Redirect{std::format(
                 "refused: {} may lose the user's uncommitted work: lol could not record what was "
                 "there before this request ({}). Leave files this run did not make as they are. "
-                "To get one out of the way, move it: `mkdir -p {} && mv -n <file> {}/`.",
+                "To get one out of the way, move it: `mkdir -p {} && mv -n <file> {}/`.{}",
                 what,
                 work_.incomplete,
                 keep,
-                keep)};
+                keep,
+                all)};
         }
         std::string named;
         std::string moved; // as a call of its own, in the cwd, names them
@@ -1428,33 +1440,58 @@ private:
 Verdict inspect_one(std::string_view command, const Where& start, int depth) {
     const auto parsed = parse_commands(command);
     const auto& commands = parsed.commands;
-    auto where = start; // its cwd follows `cd <literal dir>`
+    // Where each command may run: `cd <literal dir>` moves there, but a subshell's cd ends with it
+    // and one that fails goes nowhere, so then both places count (as Keeper::change_dir).
+    std::vector<Where> wheres{start};
     for (std::size_t at = 0; at < commands.size(); ++at) {
         const auto& w = commands[at];
         const auto i = command_index(w);
         if (literal_cd(w)) {
             const std::filesystem::path to(w[1]);
-            where.cwd = (to.is_absolute() ? to : where.cwd / to).lexically_normal();
+            std::vector<Where> next;
+            const auto add = [&next](Where place) {
+                if (std::ranges::none_of(next,
+                                         [&place](const Where& p) { return p.cwd == place.cwd; })) {
+                    next.push_back(std::move(place));
+                }
+            };
+            for (const auto& where : wheres) {
+                auto moved = where;
+                moved.cwd = (to.is_absolute() ? to : where.cwd / to).lexically_normal();
+                std::error_code ec;
+                if (command.contains('(') || !std::filesystem::is_directory(moved.cwd, ec)) {
+                    add(where);
+                }
+                add(std::move(moved));
+            }
+            // A line of many relative cds in subshells doubles them each time: the newest count.
+            constexpr std::size_t kMostPlaces = 32;
+            if (next.size() > kMostPlaces) {
+                next.erase(next.begin(), next.end() - static_cast<std::ptrdiff_t>(kMostPlaces));
+            }
+            wheres = std::move(next);
             continue;
         }
-        if (depth < 3 && i + 2 < w.size()) {
-            const auto shell = basename(w[i]);
-            if ((shell == "bash" || shell == "sh" || shell == "zsh") && w[i + 1] == "-c") {
-                if (auto v = inspect_one(w[i + 2], where, depth + 1); !allowed(v)) {
-                    return v;
+        for (const auto& where : wheres) {
+            if (depth < 3 && i + 2 < w.size()) {
+                const auto shell = basename(w[i]);
+                if ((shell == "bash" || shell == "sh" || shell == "zsh") && w[i + 1] == "-c") {
+                    if (auto v = inspect_one(w[i + 2], where, depth + 1); !allowed(v)) {
+                        return v;
+                    }
                 }
             }
-        }
-        if (auto r = check_gh(parsed, at, where)) {
-            return *r;
-        }
-        const auto g = git_call(w, where.cwd);
-        if (!g) {
-            continue;
-        }
-        for (auto r : {check_worktree(*g, where), check_stash(*g), check_push(*g, where)}) {
-            if (r) {
+            if (auto r = check_gh(parsed, at, where)) {
                 return *r;
+            }
+            const auto g = git_call(w, where.cwd);
+            if (!g) {
+                continue;
+            }
+            for (auto r : {check_worktree(*g, where), check_stash(*g), check_push(*g, where)}) {
+                if (r) {
+                    return *r;
+                }
             }
         }
     }
@@ -1848,11 +1885,21 @@ std::expected<std::string, std::string> keep_copies(const Allow& allow, const Wh
     }
     namespace fs = std::filesystem;
     const auto kept = where.scratch / kKeptDir;
+    // Is anything at `p`? An entry that cannot be looked up (a directory not searchable) is an
+    // error, never a free name: asked again and again, it would loop for ever.
+    const auto there = [](const fs::path& p, std::error_code& ec) {
+        const auto type = fs::symlink_status(p, ec).type();
+        if (type == fs::file_type::not_found) {
+            ec.clear();
+            return false;
+        }
+        return !ec;
+    };
     std::string copied;
     for (const auto& file : allow.keep) {
         const auto from = where.user_work->root / fs::path(file).relative_path();
         std::error_code ec;
-        if (fs::symlink_status(from, ec).type() == fs::file_type::not_found) {
+        if (!there(from, ec) && !ec) {
             continue; // gone already: nothing to keep
         }
         auto to = (kept / fs::path(file).relative_path()).lexically_normal();
@@ -1861,11 +1908,13 @@ std::expected<std::string, std::string> keep_copies(const Allow& allow, const Wh
         }
         // An earlier copy stays: the newer one takes the first free `.N`.
         const auto base = to;
-        for (int n = 1; fs::symlink_status(to, ec).type() != fs::file_type::not_found; ++n) {
+        for (int n = 1; !ec && there(to, ec); ++n) {
             to = base;
             to += std::format(".{}", n);
         }
-        fs::create_directories(to.parent_path(), ec);
+        if (!ec) {
+            fs::create_directories(to.parent_path(), ec);
+        }
         if (!ec) {
             fs::copy(from, to, fs::copy_options::recursive | fs::copy_options::copy_symlinks, ec);
         }

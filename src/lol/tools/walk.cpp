@@ -417,6 +417,9 @@ public:
         for (const auto& s : lol_state_dirs()) {
             skip_.push_back(normal_path(s));
         }
+        for (const auto& f : lol_state_files()) {
+            skip_files_.push_back(normal_path(f));
+        }
     }
 
     Walker(const Walker&) = delete;
@@ -787,6 +790,13 @@ private:
                 (opt_.keep && !opt_.keep(rel))) {
                 continue;
             }
+            if (!skip_files_.empty()) {
+                abs.resize(abs_base);
+                abs += name;
+                if (std::ranges::find(skip_files_, abs) != skip_files_.end()) {
+                    continue;
+                }
+            }
             std::int64_t mtime = 0;
             if (opt_.mtime) {
                 struct stat st{};
@@ -870,6 +880,7 @@ private:
     const WalkOptions& opt_;
     const std::function<bool(const WalkEntry&)>& on_file_;
     std::vector<std::string> skip_;
+    std::vector<std::string> skip_files_; // lol_state_files(): never listed
     std::vector<Scope> ancestors_;
     Node root_;
     std::vector<std::unique_ptr<Lane>> lanes_;
@@ -1236,6 +1247,24 @@ std::vector<std::filesystem::path> lol_state_dirs() {
     return out;
 }
 
+std::vector<std::filesystem::path> lol_state_files() {
+    const auto home = config::lol_home(config::process_env());
+    if (!home) {
+        return {};
+    }
+    const auto config = *home / "config.toml";
+    std::error_code ec;
+    if (!std::filesystem::is_symlink(config, ec)) {
+        return {}; // a plain file (and its .bak) is inside the state dir already
+    }
+    auto target = std::filesystem::weakly_canonical(config, ec);
+    if (ec) {
+        return {};
+    }
+    auto backup = std::filesystem::path(target.string() + ".bak"); // config::save's name for it
+    return {std::move(target), std::move(backup)};
+}
+
 bool in_lol_state(const std::filesystem::path& path) {
     const auto dirs = lol_state_dirs();
     if (dirs.empty()) {
@@ -1247,8 +1276,13 @@ bool in_lol_state(const std::filesystem::path& path) {
         const auto rel = p.lexically_normal().lexically_relative(dir).generic_string();
         return !rel.empty() && !rel.starts_with("..");
     };
-    return std::ranges::any_of(dirs, [&](const std::filesystem::path& dir) {
-        return inside(path, dir) || (!ec && inside(real, dir));
+    if (std::ranges::any_of(dirs, [&](const std::filesystem::path& dir) {
+            return inside(path, dir) || (!ec && inside(real, dir));
+        })) {
+        return true;
+    }
+    return std::ranges::any_of(lol_state_files(), [&](const std::filesystem::path& file) {
+        return path.lexically_normal() == file || (!ec && real == file);
     });
 }
 

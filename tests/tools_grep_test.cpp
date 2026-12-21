@@ -578,6 +578,21 @@ TEST_CASE("grep: files over 5 MiB are named as not searched, by either engine", 
     });
 }
 
+TEST_CASE("grep: a search cut by max does not walk the rest of the tree, by either engine",
+          "[tools][grep]") {
+    // With rg, max:1 stopped the search at once, then a walk stat'ed every file of the tree for
+    // the omission notes of a result that is already partial.
+    ToolHarness h;
+    (void)put(h.dir, "a/x.txt", "needle\nneedle\n");
+    (void)put(h.dir, "z/big.log", std::string(6UZ * 1024 * 1024, 'a') + "\nneedle\n");
+    with_each_engine([&](bool with_rg) {
+        const auto r = h.call(grep_tool(), {{"pattern", "needle"}, {"max", 1}});
+        INFO(with_rg << ": " << r.content);
+        CHECK(r.content.starts_with("a/x.txt:1:needle\n1+ matches"));
+        CHECK(r.content.find("not searched") == std::string::npos);
+    });
+}
+
 TEST_CASE("grep: a bad regex says why and what to do, by either engine", "[tools][grep]") {
     // FT10: rg's reason was lost ("rg failed: regex parse error:"); the fallback gave none.
     ToolHarness h;
@@ -613,6 +628,23 @@ TEST_CASE("grep {refs}: names that end or start on punctuation, by either engine
         CHECK(r.content == "a.rb:3:record.save!");
         r = h.call(grep_tool(), {{"refs", "$x"}});
         CHECK(r.content == "b.php:1:$x = 1;");
+    });
+}
+
+TEST_CASE("grep {refs}: a name that starts or ends on a non-ASCII letter is a whole word, by "
+          "either engine",
+          "[tools][grep]") {
+    // `café` matched `caféteria`: the last byte of é is no ASCII word character, so no boundary
+    // was asked for.
+    ToolHarness h;
+    (void)put(h.dir, "a.py", "caf\u00e9 = 1\ncaf\u00e9teria = 2\nprint(caf\u00e9)\n");
+    (void)put(h.dir, "b.py", "\u00e9t\u00e9 = 1\nl\u00e9t\u00e9 = 2\n");
+    with_each_engine([&](bool with_rg) {
+        auto r = h.call(grep_tool(), {{"refs", "caf\u00e9"}});
+        INFO(with_rg << ": " << r.content);
+        CHECK(r.content == "a.py:1:caf\u00e9 = 1\na.py:3:print(caf\u00e9)");
+        r = h.call(grep_tool(), {{"refs", "\u00e9t\u00e9"}});
+        CHECK(r.content == "b.py:1:\u00e9t\u00e9 = 1");
     });
 }
 

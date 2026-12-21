@@ -332,3 +332,34 @@ TEST_CASE("hand-over: the plan counts as pushed on the branch's own remote, not 
     io.run();
     CHECK(answer.get().has_value());
 }
+
+TEST_CASE("hand-over: a branch that tracks a local one, in a repo with no remote, is local",
+          "[app][plan]") {
+    app::test::TempDir dir;
+    app::test::GitRunner git{dir.path()};
+    const auto root = app::test::make_repo(git, dir.path(), false);
+    git.git(root, {"branch", "base"});
+    git.git(root, {"branch", "--set-upstream-to=base", "main"}); // branch.main.remote = .
+    app::test::write_file(root / kPlan, "# plan\n");
+    git.git(root, {"add", "-A"});
+    git.git(root, {"commit", "-q", "-m", "plan"});
+
+    RealShell sh;
+    app::RunFacts facts{root.string()};
+    app::PlanHandover plan{facts, sh, root, [] { return std::string{}; }, [](std::string) {}};
+    int calls = 0;
+    const auto tool = [&](std::string_view name, boost::json::object args, std::string result) {
+        provider::ToolCall call;
+        call.id = std::to_string(++calls);
+        call.name = std::string{name};
+        call.args = std::move(args);
+        facts.on_tool("main", call);
+        facts.on_tool_result("main", {call.id, std::move(result), false});
+    };
+    tool("write", {{"path", kPlan}}, std::string{"wrote 1 lines to "} + kPlan);
+    tool("bash", {{"command", "git commit -m plan"}}, "exit=0 (3 ms)");
+    asio::io_context io;
+    auto answer = asio::co_spawn(io, plan.due(), asio::use_future);
+    io.run();
+    CHECK(answer.get().has_value());
+}

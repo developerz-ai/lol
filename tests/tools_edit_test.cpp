@@ -1,6 +1,7 @@
 #include "lol/tools/builtin.hpp"
 
 #include "support/tools_fakes.hpp"
+#include <sys/resource.h>
 #include <sys/stat.h>
 
 #include <boost/asio/co_spawn.hpp>
@@ -505,6 +506,62 @@ TEST_CASE("edit: CRLF file keeps CRLF, BOM kept, untouched lines byte-identical"
     CHECK_FALSE(r.is_error);
     CHECK(slurp(h.dir, "w.txt") == "\xEF\xBB\xBF"
                                    "one\r\n2\r\n3\r\n");
+}
+
+TEST_CASE("edit: a regex capture's CR and new's line break make one CRLF", "[tools][edit]") {
+    // `(x\r)\n` → `$1\n` wrote `x\r\r\n`: the capture's CR, then the file's CRLF for `\n`.
+    ToolHarness h;
+    const auto p = put(h.dir, "a.txt", "x\r\ny\r\n");
+    const json::object args{
+        {"path", p.string()},
+        {"edits", json::array{json::object{{"old", "(x\r)\n"}, {"new", "$1\n"}, {"regex", true}}}}};
+    const auto r = h.call(lol::tools::edit_tool(), args);
+    INFO(r.content);
+    CHECK(slurp(h.dir, "a.txt") == "x\r\ny\r\n");
+}
+
+TEST_CASE("edit: a dash that new changes is written as new spells it", "[tools][edit]") {
+    // The file's em dash, `-` in old and an en dash in new: all three fold to `-`, so the change
+    // was taken for none and the em dash kept, while the call reported success.
+    ToolHarness h;
+    const auto p = put(h.dir, "a.txt", "a \u2014 b\n");
+    read_it(h, p);
+    const auto r = h.call(lol::tools::edit_tool(), one_edit(p, "a - b", "a \u2013 b"));
+    INFO(r.content);
+    CHECK_FALSE(r.is_error);
+    CHECK(slurp(h.dir, "a.txt") == "a \u2013 b\n");
+    // A dash new leaves as old wrote it is still the file's own.
+    put(h.dir, "b.txt", "\u201chi\u201d \u2014 x\n");
+    read_it(h, h.dir / "b.txt");
+    const auto kept =
+        h.call(lol::tools::edit_tool(), one_edit(h.dir / "b.txt", "\"hi\" - x", "\"hi\" - y"));
+    CHECK_FALSE(kept.is_error);
+    CHECK(slurp(h.dir, "b.txt") == "\u201chi\u201d \u2014 y\n");
+}
+
+TEST_CASE("edit: all:true on the typographic rung holds one copy of an equal replacement",
+          "[tools][edit]") {
+    // 40,000 em dashes to a 4 KiB text: one copy per match held 160 MiB before a byte was written.
+    ToolHarness h;
+    std::string text;
+    for (int i = 0; i < 40'000; ++i) {
+        text += "\u2014\n";
+    }
+    const auto p = put(h.dir, "a.txt", text);
+    read_it(h, p);
+    const auto peak = [] {
+        rusage u{};
+        ::getrusage(RUSAGE_SELF, &u);
+        return static_cast<std::size_t>(u.ru_maxrss) * 1024;
+    };
+    const auto before = peak();
+    auto args = one_edit(p, "-\n", std::string(4096, 'z') + "\n", true);
+    args["dry_run"] = true;
+    const auto r = h.call(lol::tools::edit_tool(), args);
+    INFO(r.content);
+    CHECK_FALSE(r.is_error);
+    CHECK(peak() - before < 64UZ * 1024 * 1024);
+    CHECK(slurp(h.dir, "a.txt") == text);
 }
 
 TEST_CASE("edit: XML-escaped arguments are unescaped on a miss", "[tools][edit]") {

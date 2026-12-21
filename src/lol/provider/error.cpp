@@ -7,9 +7,121 @@
 #include <array>
 #include <cctype>
 #include <format>
+#include <span>
 #include <utility>
 
 namespace lol::provider {
+
+namespace {
+
+// The index at `at` in a location (`3`, `[3]`, `.3`, `.[3]`), and `at` moved past it.
+std::optional<std::size_t> location_index(std::string_view text, std::size_t& at) {
+    constexpr std::size_t kMaxDigits = 6;
+    if (at < text.size() && text[at] == '.') {
+        ++at;
+    }
+    const bool bracket = at < text.size() && text[at] == '[';
+    if (bracket) {
+        ++at;
+    }
+    std::size_t n = 0;
+    const auto from = at;
+    while (at < text.size() && std::isdigit(static_cast<unsigned char>(text[at])) != 0 &&
+           at - from < kMaxDigits) {
+        n = (n * 10) + static_cast<std::size_t>(text[at] - '0');
+        ++at;
+    }
+    if (at == from) {
+        return std::nullopt;
+    }
+    if (bracket) {
+        if (at >= text.size() || text[at] != ']') {
+            return std::nullopt;
+        }
+        ++at;
+    }
+    return n;
+}
+
+// The pictures in `v`, in document order: Anthropic `image`, Chat `image_url`, Responses
+// `input_image` blocks, also inside a tool result.
+std::size_t count_images(const boost::json::value& v) {
+    if (const auto* a = v.if_array()) {
+        std::size_t n = 0;
+        for (const auto& e : *a) {
+            n += count_images(e);
+        }
+        return n;
+    }
+    const auto* o = v.if_object();
+    if (o == nullptr) {
+        return 0;
+    }
+    if (const auto type = json::string_at(*o, "type");
+        type == "image" || type == "image_url" || type == "input_image") {
+        return 1;
+    }
+    std::size_t n = 0;
+    for (const auto& field : *o) {
+        n += count_images(field.value());
+    }
+    return n;
+}
+
+std::size_t count_images(std::span<const boost::json::value> values) {
+    std::size_t n = 0;
+    for (const auto& v : values) {
+        n += count_images(v);
+    }
+    return n;
+}
+
+} // namespace
+
+std::optional<std::size_t> named_image(std::string_view error_body, std::string_view sent) {
+    std::optional<boost::json::value> root;
+    for (const std::string_view key : {std::string_view{"messages"}, std::string_view{"input"}}) {
+        for (auto at = error_body.find(key); at != std::string_view::npos;
+             at = error_body.find(key, at + 1)) {
+            auto pos = at + key.size();
+            const auto item = location_index(error_body, pos);
+            if (!item) {
+                continue;
+            }
+            std::optional<std::size_t> part;
+            if (constexpr std::string_view kContent = ".content";
+                error_body.substr(pos).starts_with(kContent)) {
+                pos += kContent.size();
+                part = location_index(error_body, pos);
+            }
+            if (!root) {
+                boost::system::error_code ec;
+                root = boost::json::parse(sent, ec);
+                if (ec) {
+                    return std::nullopt;
+                }
+            }
+            const auto* body = root->if_object();
+            const auto* items = body != nullptr ? json::array_at(*body, key) : nullptr;
+            if (items == nullptr || *item >= items->size()) {
+                continue;
+            }
+            auto before = count_images(std::span(items->data(), *item));
+            const auto& named = (*items)[*item];
+            const auto* fields = named.if_object();
+            const auto* content = fields != nullptr ? json::array_at(*fields, "content") : nullptr;
+            if (part && content != nullptr && *part < content->size()) {
+                before += count_images(std::span(content->data(), *part));
+                if (count_images((*content)[*part]) > 0) {
+                    return before;
+                }
+            } else if (count_images(named) > 0) {
+                return before;
+            }
+        }
+    }
+    return std::nullopt;
+}
 
 std::string_view to_string(ErrorKind kind) {
     static constexpr std::array<std::string_view, 8> kNames{

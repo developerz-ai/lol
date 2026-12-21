@@ -684,17 +684,53 @@ TEST_CASE("stream: a body cut at any byte of its last event is truncated or whol
         trimmed.remove_suffix(1);
     }
     const auto last = trimmed.rfind("\n\n") + 2;
-    for (auto cut = last; cut < body.size(); ++cut) {
-        INFO(cut);
+    const auto reply_of = [&](std::string_view cut_body) {
         FakeTransport transport;
-        transport.push(response(200, body.substr(0, cut), {{"content-type", "text/event-stream"}}));
+        transport.push(
+            response(200, std::string{cut_body}, {{"content-type", "text/event-stream"}}));
         Provider p(endpoint_for(c.dialect), {.transport = transport});
         RecordingSink sink;
-        const auto r = run(p.stream(hello(), sink));
+        return run(p.stream(hello(), sink));
+    };
+    const auto whole = reply_of(body);
+    REQUIRE(whole.has_value());
+    // The terminal event's place: a cut that keeps its payload whole keeps the reply.
+    const auto terminal_end = trimmed.size();
+    for (auto cut = last; cut < body.size(); ++cut) {
+        INFO(cut);
+        const auto r = reply_of(std::string_view{body}.substr(0, cut));
         if (!r) {
             CHECK(r.error().kind == ErrorKind::truncated);
+            CHECK(cut < terminal_end);
+            continue;
         }
+        // Accepted only with the stop the provider sent and the whole reply, never a part.
+        CHECK(*r == *whole);
     }
+}
+
+TEST_CASE("stream: a body cut inside its first event is truncated, never a broken provider",
+          "[provider][stream]") {
+    // Failure first: no whole event meant "no event stream", a broken provider never retried.
+    struct Case {
+        Dialect dialect;
+        std::string body;
+    };
+
+    const auto c = GENERATE(
+        Case{Dialect::anthropic,
+             "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":"},
+        Case{Dialect::openai_chat, "data: {\"choices\":[{\"index\":0,\"delta\":{\"cont"},
+        Case{Dialect::openai_responses, "event: response.created\ndata: {\"type\":\"resp"});
+    INFO(c.body);
+    FakeTransport transport;
+    transport.push(response(200, c.body, {{"content-type", "text/event-stream"}}));
+    Provider p(endpoint_for(c.dialect), {.transport = transport});
+    RecordingSink sink;
+    const auto r = run(p.stream(hello(), sink));
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().kind == ErrorKind::truncated);
+    CHECK(is_retryable(r.error()));
 }
 
 TEST_CASE("chat decoder: two calls on index 0 with their own ids stay two calls",

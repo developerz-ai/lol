@@ -161,13 +161,25 @@ bool names_an_image(const provider::Error& error) {
     return names(error.body) || names(error.message);
 }
 
-// The pictures of the newest message that has any become a note with the provider's words.
-bool drop_newest_images(std::vector<provider::Message>& history, const provider::Error& error) {
+// The pictures the provider refused become a note with its words: those of the message holding
+// the picture it named by place (Error::image), else of the newest message that has any. Never
+// a valid newer picture for an older bad one.
+bool drop_refused_images(std::vector<provider::Message>& history, const provider::Error& error) {
+    const auto note = std::format("[image left out: the provider refused it ({}). Make it "
+                                  "smaller (crop, scale) and read it again.]",
+                                  provider::describe(error));
+    if (error.image) {
+        std::size_t seen = 0;
+        for (auto& m : history) {
+            seen += static_cast<std::size_t>(std::ranges::count_if(
+                m.parts, [](const auto& p) { return std::holds_alternative<provider::Image>(p); }));
+            if (seen > *error.image) {
+                return drop_images(m, note);
+            }
+        }
+    }
     for (auto& m : history | std::views::reverse) {
-        if (drop_images(m,
-                        std::format("[image left out: the provider refused it ({}). Make it "
-                                    "smaller (crop, scale) and read it again.]",
-                                    provider::describe(error)))) {
+        if (drop_images(m, note)) {
             return true;
         }
     }
@@ -473,8 +485,11 @@ asio::awaitable<std::expected<void, Failure>> Agent::maybe_compact(Why why) {
             // window): the summary is written by a model that has not seen it either.
             const auto keep = std::max(verbatim_budget(window),
                                        std::min(last_exchange_tokens(history_), window / 4));
-            auto done =
-                co_await services_.compactor->summarise(history_, request_shape(), pins, keep);
+            // The summary request replays the history behind today's tools: signed thinking
+            // made behind others goes first, as for any request.
+            auto shape = request_shape();
+            drop_thinking_on_new_prefix(shape);
+            auto done = co_await services_.compactor->summarise(history_, shape, pins, keep);
             if (!done) {
                 if (why == Why::user || cancelled_) {
                     co_return std::unexpected(std::move(done.error()));
@@ -575,9 +590,11 @@ asio::awaitable<void> Agent::hand_over() {
     }
     auto pins = co_await gather_pins();
     pins.brief = *brief;
+    auto shape = request_shape();
+    drop_thinking_on_new_prefix(shape); // the summary request replays the history behind it
     // Changes the history only once the whole summary is there.
     auto done = co_await services_.compactor->summarise(
-        history_, request_shape(), pins, last_exchange_tokens(history_));
+        history_, shape, pins, last_exchange_tokens(history_));
     const auto after = estimate_tokens(history_);
     if (done) {
         services_.observer.on_compact(spec_.name, before, after);
@@ -730,10 +747,12 @@ Agent::run_calls(const std::vector<const provider::ToolCall*>& calls,
         }
         return CallOutcome{error_result(c.id, "tool failed inside lol: " + describe(error)), false};
     };
-    auto same_tool = [&](std::size_t k) {
-        return static_cast<std::size_t>(std::ranges::count_if(
-            calls, [&](const provider::ToolCall* c) { return c->name == calls[k]->name; }));
-    };
+    // How many calls of each one's tool the reply holds: counted once, never per call.
+    std::map<std::string_view, std::size_t> per_tool;
+    for (const auto* c : calls) {
+        ++per_tool[c->name];
+    }
+    auto same_tool = [&](std::size_t k) { return per_tool.at(calls[k]->name); };
     const auto sig = signal();
     std::size_t i = 0;
     while (i < calls.size()) {
@@ -1032,11 +1051,11 @@ asio::awaitable<TurnEnd> Agent::run_on_strand(std::string user_text) {
         if (!reply) {
             // Neither is the end of the run the first time; asking again is not another turn.
             const bool overflow = overflowed(reply.error()); // the pictures are not to blame
-            // A picture the provider named is the one at fault: only the newest go. A refusal
+            // A picture the provider named is the one at fault: only its message's go. A refusal
             // that names none, from a model not known to see, is pictures as such.
             const bool again =
                 !overflow &&
-                ((names_an_image(reply.error()) && drop_newest_images(history_, reply.error())) ||
+                ((names_an_image(reply.error()) && drop_refused_images(history_, reply.error())) ||
                  (may_refuse_images(reply.error()) && limits_.images != true &&
                   drop_all_images(history_, kNoImages)));
             if (overflow && spec_.compact.mode == CompactPolicy::Mode::off) {

@@ -174,9 +174,15 @@ bool holds(std::string_view part, std::span<const std::string_view> words, bool 
     });
 }
 
-// Calls `asked(part)` for each part of `words` that asks for a removal, until it returns true.
-template <class Asked>
-bool removal_parts(std::string_view words, Asked asked) {
+enum class Part : std::uint8_t {
+    asks,    // for a removal
+    forbids, // one: "don't delete notes.txt"
+    other,
+};
+
+// Calls `visit(part, kind)` for each part of `words` (lower case), until it returns true.
+template <class Visit>
+bool each_part(std::string_view words, Visit visit) {
     static constexpr std::array<std::string_view, 37> kStems{
         "delet",   "remov",   "rm",      "clean",      "clear", "reset",   "revert", "restor",
         "discard", "undo",    "wipe",    "drop",       "purge", "erase",   "trash",  "prune",
@@ -230,9 +236,15 @@ bool removal_parts(std::string_view words, Asked asked) {
                                (forbidding && holds(part, kOr, false));
         forbidding = (forbidden || forbidding) && goes_on;
         if (forbidden) {
+            if (visit(part, Part::forbids)) {
+                return true;
+            }
             continue;
         }
         if (holds(part, kAsking, true)) {
+            if (visit(part, Part::other)) {
+                return true;
+            }
             continue;
         }
         const bool asks = std::ranges::any_of(kStems, [part](std::string_view stem) {
@@ -243,11 +255,51 @@ bool removal_parts(std::string_view words, Asked asked) {
             }
             return false;
         });
-        if (asks && asked(part)) {
+        if (visit(part, asks ? Part::asks : Part::other)) {
             return true;
         }
     }
     return false;
+}
+
+// Calls `asked(part)` for each part of `words` that asks for a removal, until it returns true.
+template <class Asked>
+bool removal_parts(std::string_view words, Asked asked) {
+    return each_part(words, [&asked](std::string_view part, Part kind) {
+        return kind == Part::asks && asked(part);
+    });
+}
+
+// Where a part that asks names what stays: "delete everything except notes.txt".
+std::size_t exception_at(std::string_view part) {
+    static constexpr std::array<std::string_view, 7> kExcept{
+        " except ", " excluding ", " apart from ", " außer ", " ausser ", " sauf ", " excepto "};
+    auto first = part.size();
+    for (const auto word : kExcept) {
+        first = std::min(first, part.find(word));
+    }
+    return first;
+}
+
+// A part that asks for nothing but to keep something: "but keep notes.txt", "not calc.py".
+bool spares(std::string_view part) {
+    static constexpr std::array<std::string_view, 16> kKeep{"keep",
+                                                            "leave",
+                                                            "preserve",
+                                                            "spare",
+                                                            "not",
+                                                            "except",
+                                                            "excluding",
+                                                            "behalte",
+                                                            "behalt",
+                                                            "lass",
+                                                            "außer",
+                                                            "garde",
+                                                            "gardez",
+                                                            "sauf",
+                                                            "conserva",
+                                                            "excepto"};
+    return holds(part, kKeep, false);
 }
 
 // A path or file name in the text: `calc.py`, `src/`, `out/old`.
@@ -271,15 +323,40 @@ bool asks_to_remove(std::string_view words) {
 }
 
 bool asks_to_remove_all(std::string_view words) {
-    // What names the uncommitted work, or the tree it is in, as a whole.
-    static constexpr std::array<std::string_view, 20> kWhole{
-        "changes",    "uncommitted", "working tree",  "work tree",  "worktree",
-        "the tree",   "repo",        "repository",    "checkout",   "everything",
-        "all files",  "edits",       "modifications", "untracked",  "start over",
-        "änderungen", "alles",       "cambios",       "local work", "my work"};
+    // What names the uncommitted work, or the tree it is in, as a whole. Not "untracked": that
+    // asks for those files alone.
+    static constexpr std::array<std::string_view, 19> kWhole{"changes",
+                                                             "uncommitted",
+                                                             "working tree",
+                                                             "work tree",
+                                                             "worktree",
+                                                             "the tree",
+                                                             "repo",
+                                                             "repository",
+                                                             "checkout",
+                                                             "everything",
+                                                             "all files",
+                                                             "edits",
+                                                             "modifications",
+                                                             "start over",
+                                                             "änderungen",
+                                                             "alles",
+                                                             "cambios",
+                                                             "local work",
+                                                             "my work"};
     return removal_parts(words, [](std::string_view part) {
         // "Throw away my changes to calc.py" names what goes: calc.py, not the tree.
+        part = part.substr(0, exception_at(part));
         return holds(part, kWhole, false) && !names_a_path(part);
+    });
+}
+
+bool asks_to_remove_untracked(std::string_view words) {
+    static constexpr std::array<std::string_view, 3> kUntracked{
+        "untracked", "unversioned", "nicht versioniert"};
+    return removal_parts(words, [](std::string_view part) {
+        part = part.substr(0, exception_at(part));
+        return holds(part, kUntracked, false) && !names_a_path(part);
     });
 }
 
@@ -330,7 +407,28 @@ RemovalAsked::Asked RemovalAsked::read(std::string_view words) {
     // Kept for the names in it, copied into every bash call's view: a pasted log of megabytes is
     // cut. A name past the cut is not seen, and its file is refused, never lost.
     constexpr std::size_t kKept = std::size_t{16} * 1024;
-    return Asked{.words = std::string(words.substr(0, kKept)), .all = asks_to_remove_all(words)};
+    Asked out{.words = {},
+              .spared = {},
+              .all = asks_to_remove_all(words),
+              .untracked = asks_to_remove_untracked(words)};
+    const auto add = [](std::string& to, std::string_view part) {
+        if (!part.empty() && to.size() < kKept) {
+            to.append(part.substr(0, kKept - to.size())).push_back('\n');
+        }
+    };
+    // Only the parts that may ask name what goes: "Remove temp.txt, but keep notes.txt" lets
+    // temp.txt go, and keeps notes.txt even when all of it is asked for.
+    each_part(words, [&](std::string_view part, Part kind) {
+        if (kind == Part::forbids || (kind == Part::other && spares(part))) {
+            add(out.spared, part);
+        } else {
+            const auto except = exception_at(part);
+            add(out.words, part.substr(0, except));
+            add(out.spared, part.substr(std::min(except, part.size())));
+        }
+        return false;
+    });
+    return out;
 }
 
 void RemovalAsked::begin(std::string_view goal, std::size_t unread) {
@@ -364,6 +462,10 @@ RemovalAsked::applied_to(std::shared_ptr<const UserWork> work) const {
         if (!a.words.empty()) {
             waived->asked.push_back(a.words);
             waived->asked_all = waived->asked_all || a.all;
+            waived->asked_untracked = waived->asked_untracked || a.untracked;
+            if (!a.spared.empty()) {
+                waived->spared.push_back(a.spared);
+            }
         }
     };
     add(goal_);

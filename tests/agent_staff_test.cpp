@@ -344,3 +344,13 @@ TEST_CASE(
                                             "z-ai/deepseek",
                                             "opus"});
 }
+
+TEST_CASE("staff: an unknown worker for this command falls back to the main that runs now",
+          "[agent][staff]") {
+    Board b;
+    REQUIRE(b.board.apply({{"role", "main"}, {"model", "kimi"}})); // until exit: not yet
+    const auto r = b.board.apply({{"role", "worker"}, {"model", "glm, nope hy4"}});
+    REQUIRE(r);
+    CHECK(r->contains("Not found, so main (opus) takes their seats"));
+    CHECK(b.board.current().worker == std::vector<std::string>{"z-ai/glm", "opus"});
+}

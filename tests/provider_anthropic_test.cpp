@@ -1,4 +1,5 @@
 #include "lol/provider/dialect.hpp"
+#include "lol/provider/error.hpp"
 
 #include "support/provider_fakes.hpp"
 
@@ -256,4 +257,34 @@ TEST_CASE("anthropic encoder: a token goes as Bearer, an API key as x-api-key",
     CHECK(lol::net::find_header(r.headers, "authorization") == "Bearer test-key");
     CHECK_FALSE(lol::net::find_header(r.headers, "x-api-key"));
     CHECK(lol::net::find_header(r.headers, "anthropic-version") == "2023-06-01");
+}
+
+TEST_CASE("anthropic: a refusal that names a picture's place gives its ordinal in the request",
+          "[provider][anthropic]") {
+    const auto shot = [](std::string id, std::string data) {
+        return Message{.role = Role::tool,
+                       .parts = {ToolResult{.call_id = std::move(id), .content = "read"},
+                                 Image{.media_type = "image/png", .base64 = std::move(data)}}};
+    };
+    const auto read = [](std::string id) {
+        return Message{.role = Role::assistant,
+                       .parts = {ToolCall{.id = std::move(id), .name = "read", .args = {}}}};
+    };
+    const Request request{.model = "claude-test",
+                          .messages = {Message{.role = Role::user, .parts = {Text{"look"}}},
+                                       read("t1"),
+                                       shot("t1", "QUFB"),
+                                       read("t2"),
+                                       shot("t2", "QkJC")}};
+    const auto sent = encode_anthropic(anthropic_endpoint(), request).body;
+    const auto at = [&](std::string_view body) { return named_image(body, sent); };
+    // Wire turns: 0 user, 1 assistant, 2 user (first picture, in its tool result), 3, 4 user.
+    CHECK(at(R"({"error":{"message":"messages.2.content.0.content.1: image exceeds 5 MB"}})") == 0);
+    CHECK(at(R"({"error":{"message":"messages.4.content.0: image exceeds 5 MB"}})") == 1);
+    CHECK(at(R"({"error":{"param":"messages.[4].content.[0]","message":"bad image"}})") == 1);
+    CHECK(at(R"({"error":{"message":"messages.4: image exceeds 5 MB"}})") == 1);
+    CHECK_FALSE(at(R"({"error":{"message":"messages.0.content.0: image is bad"}})"));
+    CHECK_FALSE(at(R"({"error":{"message":"messages.9.content.0: image is bad"}})"));
+    CHECK_FALSE(at(R"({"error":{"message":"image exceeds 5 MB"}})"));
+    CHECK_FALSE(named_image("messages.2", "not json"));
 }

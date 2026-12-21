@@ -6,6 +6,11 @@
 #include <boost/json/serialize.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
+#include <iterator>
+#include <string>
+#include <vector>
+
 using namespace lol::provider;
 using lol::provider::testing::decode_fixture;
 using lol::provider::testing::RecordingSink;
@@ -316,4 +321,38 @@ TEST_CASE("chat decoder: content as typed parts is text", "[provider][chat]") {
         R"({"choices":[{"index":0,"delta":{"content":[{"type":"text","text":"Hel"},{"type":"image_url"},{"type":"text","text":"lo"}]}}]})",
         sink);
     CHECK(sink.lines == std::vector<std::string>{"text:Hel", "text:lo"});
+}
+
+TEST_CASE("chat decoder: a named call after an id-less one with whole arguments is a new call",
+          "[provider][chat]") {
+    const auto starts = [](const std::vector<std::string>& chunks) {
+        auto decoder = make_decoder(Dialect::openai_chat);
+        RecordingSink sink;
+        for (const auto& c : chunks) {
+            decoder->on_event("", c, sink);
+        }
+        decoder->on_event(
+            "", R"({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]})", sink);
+        decoder->finish(sink);
+        std::vector<std::string> out;
+        std::ranges::copy_if(sink.lines, std::back_inserter(out), [](const std::string& l) {
+            return l.starts_with("tool_start:") || l.starts_with("tool_args:");
+        });
+        return out;
+    };
+    // Failure first: grep's arguments were appended to read's, one call with invalid arguments.
+    const auto two = starts(
+        {R"({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"read","arguments":{"path":"a"}}}]}}]})",
+         R"({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_2","function":{"name":"grep","arguments":{"pattern":"x"}}}]}}]})"});
+    REQUIRE(two.size() == 4);
+    CHECK(two[0].ends_with(":read"));
+    CHECK(two[1].ends_with(R"({"path":"a"})"));
+    CHECK(two[2] == "tool_start:call_2:grep");
+    CHECK(two[3] == R"(tool_args:call_2:{"pattern":"x"})");
+    // A late id for the same call, its name said again, arguments not yet whole: still one call.
+    const auto one = starts(
+        {R"({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"read","arguments":"{\"path\":"}}]}}]})",
+         R"({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_9","function":{"name":"read","arguments":"\"a\"}"}}]}}]})"});
+    REQUIRE(one.size() == 3);
+    CHECK(one[0].ends_with(":read"));
 }

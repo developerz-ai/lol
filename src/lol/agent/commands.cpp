@@ -180,10 +180,6 @@ Invocation parse_input(std::string_view line,
     auto args =
         space == std::string_view::npos ? std::string{} : std::string(trim(line.substr(space)));
     using K = Invocation::Kind;
-    if (name.find_first_of("/.") != std::string::npos) {
-        // `/src/main.cpp crashes`: a path, and no command name holds a slash or a dot.
-        return Invocation{K::goal, {}, std::string(line)};
-    }
     if (name == "goal") {
         return Invocation{K::goal, name, args};
     }
@@ -204,6 +200,11 @@ Invocation parse_input(std::string_view line,
     }
     if (skills != nullptr && std::ranges::contains(skills->names(), name)) {
         return Invocation{K::skill, name, args};
+    }
+    if (name.find_first_of("/.") != std::string::npos) {
+        // `/src/main.cpp crashes`: a path. Known names come first: a repo's `release.v2.md`
+        // is the command `/release.v2`.
+        return Invocation{K::goal, {}, std::string(line)};
     }
     return Invocation{K::unknown, name, args};
 }

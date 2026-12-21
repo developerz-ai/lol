@@ -1233,3 +1233,33 @@ TEST_CASE("agent: a 400 that says the prompt is too long, with no number, compac
     CHECK(end.text == "answered");
     CHECK(cheap.requests().size() == 1);
 }
+
+TEST_CASE("thinking: a summary request after the tools changed replays no signed thinking",
+          "[agent][compact]") {
+    FakeProvider model;
+    FakeTools tools;
+    RecordingObserver obs;
+    TempDir dir;
+    model.push(thought(say("first"), "sig"));
+    model.respond(
+        [](const lol::provider::Request&) { return FakeProvider::Reply(say("summary")); });
+    run_async([&](auto ex) {
+        return [](auto ex2, FakeProvider& m, FakeTools& t, RecordingObserver& o, TempDir& d)
+                   -> asio::awaitable<void> {
+            Compactor compactor(m, "main", "SUMMARISE", 0); // the agent's model: tools ride along
+            AgentSpec spec;
+            spec.models = {"main"};
+            Agent agent(
+                ex2,
+                spec,
+                Services{m, t, o, d.path(), d.path(), nullptr, nullptr, &compactor, nullptr});
+            (void)co_await agent.run("one");
+            t.add("mcp_new", [](const auto& c, const auto&) { return ok(c, "x"); });
+            (void)co_await agent.compact_now();
+        }(ex, model, tools, obs, dir);
+    });
+    const auto reqs = model.requests();
+    REQUIRE(reqs.size() == 2);
+    CHECK(reqs[1].tools.size() == reqs[0].tools.size() + 1);
+    CHECK(thinking_parts(reqs[1].messages) == 0); // signed behind the old tools
+}
