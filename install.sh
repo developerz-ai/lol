@@ -203,14 +203,21 @@ case ":$PATH:" in
     */fish) rc="$HOME/.config/fish/config.fish" line="fish_add_path \"$target\"" ;;
     *) rc="$HOME/.profile" line="export PATH=\"$target:\$PATH\"" ;;
     esac
-    if ! grep -qsF "$line" "$rc"; then
+    case $target in
+    *[\$\`\"\'\\]* | *"
+"*)
+        # A shell would expand or end the quotes on such a name when it reads the line.
+        say "add $target to your PATH yourself: its name has a character a shell would expand"
+        ;;
+    *) if ! grep -qsF "$line" "$rc"; then
         # A read-only rc file (managed by a dotfiles tool) costs a hint, not the rest.
         if mkdir -p "$(dirname "$rc")" 2>/dev/null && { printf '\n%s\n' "$line" >>"$rc"; } 2>/dev/null; then
             say "added $target to PATH in $rc (open a new shell, or: $line)"
         else
             say "cannot write $rc: add this line to your shell's startup file yourself: $line"
         fi
-    fi
+    fi ;;
+    esac
     ;;
 esac
 

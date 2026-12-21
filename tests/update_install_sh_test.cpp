@@ -424,6 +424,23 @@ TEST_CASE("install.sh puts the checked real dir on PATH, never the link it was g
     CHECK_FALSE(rc.contains(link.string()));
 }
 
+TEST_CASE("install.sh writes no PATH line for a dir whose name a shell would expand",
+          "[update][slow]") {
+    if (!have("curl")) {
+        SKIP("needs curl");
+    }
+    const Fixture f;
+    const auto odd = f.home / "bin-$USER";
+    std::filesystem::create_directories(odd);
+    std::filesystem::permissions(odd, std::filesystem::perms::owner_all);
+    REQUIRE(f.run("/usr/bin:/bin", {"LOL_SKIP_SIGNATURE=1", "LOL_INSTALL_DIR=" + odd.string()}) ==
+            0);
+    INFO(f.output());
+    CHECK(std::filesystem::exists(odd / "lol"));
+    CHECK_FALSE(std::filesystem::exists(f.home / ".bashrc"));
+    CHECK(f.output().contains("add " + odd.string() + " to your PATH yourself"));
+}
+
 TEST_CASE("install.sh works without awk, and a read-only rc file only costs a hint",
           "[update][slow]") {
     if (!have("curl")) {

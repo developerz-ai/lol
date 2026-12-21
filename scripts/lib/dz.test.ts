@@ -63,6 +63,12 @@ test("the reviewer's current form: two exact sentences, non-blocking findings co
   expect(parseDzReview(form('Needs changes before merge.', 'Hold the merge: …'))?.verdict).toBe(
     'Changes requested.',
   );
+  expect(parseDzReview(form('Not an approval. See the comments.'))?.verdict).toBe(
+    'Changes requested.',
+  );
+  // Both forms in one body conflict: unreadable, never an approval.
+  for (const older of ['**Verdict: Changes requested.**', 'Critical 0 · Major 1 · Minor 0 · Nit 0'])
+    expect(parseDzReview(form('No blocking problems found.', older))).toBeUndefined();
   // Anything else stays unreadable, never clean.
   for (const other of ['No problems found', 'Looks good.', 'No blocking problems found, but…'])
     expect(parseDzReview(form(other))).toBeUndefined();
