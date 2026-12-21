@@ -202,6 +202,16 @@ TEST_CASE("ui text: what a carriage return drew over is gone, as on a terminal",
     CHECK(drawn.size() == redraw.size() + wide.size() - (std::size_t{1} << 18U));
     CHECK(drawn.starts_with("\xc3\xa9\xc3\xa9"));
     CHECK(drawn.ends_with("aa"));
+    // Many short redraws over a long line: each touches its own cells, never the rest.
+    constexpr std::string_view kSpin = "|/-\\";
+    std::string spinner = wide;
+    for (std::size_t i = 0; i < 10'000; ++i) {
+        spinner += '\r';
+        spinner += kSpin.at(i % kSpin.size());
+    }
+    const auto spun = text::overprinted(spinner);
+    CHECK(spun.size() == wide.size());
+    CHECK(spun.starts_with("\\a"));
     CHECK(text::overprinted("50%\r100%\r") == "100%");
     CHECK(text::overprinted("plain\ntext") == "plain\ntext");
     CHECK(text::overprinted("") == "");

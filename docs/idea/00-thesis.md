@@ -27,7 +27,7 @@
 6. **Root cause, not symptom.** Diagnose before editing; a fix names the mechanism.
 7. **Few commands, deep behaviour.** Everything else is a flag on the binary or a skill.
 8. **Any provider, any mix.** OpenAI-compatible and Anthropic APIs; config is just `url` + `key` per provider; model names come live from each provider.
-9. **Hygiene is the only guard.** No root clutter, scratch in `./tmp/lol`, worktrees only under `.claude/worktrees/`, no secrets in git.
+9. **Hygiene is the only guard.** No root clutter, scratch in `./tmp/lol`, one-off scripts in a per-session scratchpad outside the repo, deleted on exit, worktrees only under `.claude/worktrees/`, no secrets in git.
 10. **Steal the best.** Claude Code, Codex, OpenCode, pi, Crush, Gemini CLI, Kimi CLI, Aider: take what works, cite it in [14-inspirations.md](14-inspirations.md).
 11. **Leaves nothing behind.** Every process, file, lock and slot is owned (RAII) and released on exit, Esc or crash; zombies reaped, orphans killed, the next start sweeps what a `kill -9` left.
 12. **One binary, one DB.** `~/.lol/lol.db` (SQLite) holds sessions, defaults, queues. Project state lives in the project.

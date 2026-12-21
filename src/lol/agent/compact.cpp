@@ -1,6 +1,7 @@
 #include "lol/agent/compact.hpp"
 
 #include "lol/agent/commands.hpp"
+#include "lol/agent/failover.hpp"
 #include "lol/agent/history.hpp"
 #include "lol/tools/todo_list.hpp"
 
@@ -631,10 +632,11 @@ std::size_t verbatim_tail_start(std::span<const provider::Message> history, std:
     return start;
 }
 
-boost::asio::awaitable<std::expected<std::string, Failure>> Compactor::ask(provider::Request req) {
+boost::asio::awaitable<std::expected<std::string, Failure>>
+Compactor::ask(provider::Request req, std::vector<std::string> models) {
     for (int attempt = 0;; ++attempt) {
         provider::NullSink sink; // the summary goes into the history: nobody watches it type
-        auto reply = co_await provider_.stream(req, sink);
+        auto reply = co_await stream_through(provider_, req, sink, models);
         if (!reply) {
             co_return std::unexpected(failure_of(reply.error(), "compaction failed: "));
         }
@@ -686,7 +688,8 @@ Compactor::summarise(std::vector<provider::Message>& history,
     // compact model's input, one request per part that fits, then one that merges their summaries.
     provider::Request req = like;
     req.messages.clear();
-    req.model = model_();
+    const auto models = model_();
+    req.model = models.empty() ? std::string{} : models.front();
     req.max_tokens = provider::Request{}.max_tokens;
     if (req.model != like.model) {
         // Another model reads nothing cached: its tools and thinking would only cost.
@@ -756,13 +759,14 @@ Compactor::summarise(std::vector<provider::Message>& history,
                      : std::vector<std::vector<provider::Message>>{};
     std::expected<std::string, Failure> summary;
     if (parts.size() <= 1) {
-        summary = co_await ask(request(history, prompt_));
+        summary = co_await ask(request(history, prompt_), models);
     } else {
         std::string merged;
         for (std::size_t i = 0; i < parts.size(); ++i) {
             auto part = std::move(parts[i]);
             lead_with(part, part_header(i + 1, parts.size()));
-            auto one = co_await ask(request(std::move(part), part_prompt(i + 1, parts.size())));
+            auto one =
+                co_await ask(request(std::move(part), part_prompt(i + 1, parts.size())), models);
             if (!one) {
                 co_return std::unexpected(std::move(one.error()));
             }
@@ -774,9 +778,11 @@ Compactor::summarise(std::vector<provider::Message>& history,
             "parts, oldest first; where they disagree, the later part is right.\n\n{}",
             parts.size(),
             merged)));
-        summary = co_await ask(request(
-            std::move(msgs),
-            std::format("{}\n\nMerge the parts' summaries into this one summary.", prompt_)));
+        summary = co_await ask(
+            request(
+                std::move(msgs),
+                std::format("{}\n\nMerge the parts' summaries into this one summary.", prompt_)),
+            models);
     }
     if (!summary) {
         co_return std::unexpected(std::move(summary.error()));

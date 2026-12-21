@@ -25,12 +25,15 @@ struct JobResult {
 // The daily jobs of docs/idea/07-storage.md § Auto maintenance. The app runs them in the
 // background, at idle priority, whenever kv.maintenance_at is over 24 h old: at start and every
 // 24 h while lol lives. Every job is idempotent, safe on an empty DB, and deletes only inside
-// ~/.lol, <repo>/tmp/lol/ and the lol cache dir. Merged worktrees are the app's to prune
-// (app::prune_merged_worktrees, after these jobs): the store knows no git.
+// ~/.lol, <repo>/tmp/lol/, the lol cache dir and $TMPDIR/lol-<uid>/scratchpad/. Merged worktrees
+// are the app's to prune (app::prune_merged_worktrees, after these jobs): the store knows no git.
 class Maintenance {
 public:
     static constexpr std::chrono::hours kEvery{24};
     static constexpr std::chrono::days kScratchAge{7};
+    // A scratchpad its lol did not delete (a kill -9, a crash) goes after this, unless its
+    // session is open again.
+    static constexpr std::chrono::days kScratchpadAge{1};
     // A session whose directory is gone (and whose parent is there) stays this long unused: the
     // repo may have moved and come back.
     static constexpr std::chrono::days kGoneKept{7};
@@ -62,6 +65,10 @@ public:
     // Deletes files older than 7 days in each known tmp/lol/ and the cache dir, except what a live
     // session (one a lol holds open) names in its messages: a spill its model may still read.
     [[nodiscard]] Result<std::string> scratch();
+    // Deletes this home's scratchpads (Paths::scratchpads) older than a day whose session no lol
+    // holds: what a lol killed or crashed left. Only when lol-<uid> and the root are real dirs of
+    // ours.
+    [[nodiscard]] Result<std::string> scratchpads();
     // Deletes heavy_slots/heavy_queue rows whose pid is dead.
     [[nodiscard]] Result<std::string> heavy();
     // wal_checkpoint(TRUNCATE), optimize; VACUUM when over 25 % free pages in a file of at least

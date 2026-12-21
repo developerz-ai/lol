@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <expected>
 #include <functional>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -17,22 +18,45 @@
 // Roles → models (docs/idea/04 § /model, contracts § 5).
 namespace lol::agent {
 
+// A role's models, as the user's words give them (docs/idea/04 § Dynamic): commas or "and" mix
+// them, and agents of the role started in parallel rotate across the mix; ` then ` names the ones
+// that only stand in, in order, when a call fails (decision 016).
+struct Lineup {
+    std::vector<std::string> mix;
+    std::vector<std::string> fallbacks{};
+
+    [[nodiscard]] static Lineup one(std::string model) { return {.mix = {std::move(model)}}; }
+
+    [[nodiscard]] bool empty() const { return mix.empty(); }
+
+    // The model the role's next agent starts on; empty when the role has none.
+    [[nodiscard]] const std::string& first() const;
+    // The mix, then the fallbacks.
+    [[nodiscard]] std::vector<std::string> all() const;
+
+    friend bool operator==(const Lineup&, const Lineup&) = default;
+};
+
+// "ds 4, hy4 flash then sonnet" → mix [ds 4, hy4 flash], fallbacks [sonnet]: split on ` then `
+// first, then the head on commas and " and ".
+[[nodiscard]] Lineup lineup_words(std::string_view text);
+
 struct Staff {
-    std::string main;
-    std::vector<std::string> worker; // several → round-robin across parallel workers
-    std::string explore;
-    std::string judge;
-    std::string compact;
-    std::string plan{};
+    std::string main; // one boss, for its prompt cache; its fallbacks are its ref's chain
+    Lineup worker;
+    Lineup explore;
+    Lineup judge;
+    Lineup compact;
+    Lineup plan{};
 
     // Every role on one model.
     [[nodiscard]] static Staff all(const std::string& model) {
         return {.main = model,
-                .worker = {model},
-                .explore = model,
-                .judge = model,
-                .compact = model,
-                .plan = model};
+                .worker = Lineup::one(model),
+                .explore = Lineup::one(model),
+                .judge = Lineup::one(model),
+                .compact = Lineup::one(model),
+                .plan = Lineup::one(model)};
     }
 
     // `opus + glm`: the status line's staff summary.
@@ -50,7 +74,7 @@ public:
     resolve(std::string_view ref) const = 0;
 };
 
-// The refs in a `model` argument: several workers come as one comma-separated string.
+// Every name in a `model` argument, the mix first, then the fallbacks.
 [[nodiscard]] std::vector<std::string> model_refs(std::string_view text);
 
 // Who runs on what, the one place that says so: the user's words first, then lol's own picks
@@ -60,6 +84,8 @@ class StaffBoard {
 public:
     // Saves the default: its main model, and whether the user wants every role on it ("just X").
     using Persist = std::function<std::expected<void, std::string>(const Staff&, bool just)>;
+    // Main's ` then ` fallbacks from words: the first ref and those that stand in for it.
+    using Chain = std::function<std::expected<void, std::string>(std::span<const std::string>)>;
 
     StaffBoard(Staff base, const ModelResolver& resolver, Persist persist);
 
@@ -71,15 +97,19 @@ public:
     // commands, with run_on(), so a set_models answer can say which changes have to wait.
     [[nodiscard]] Staff running() const;
     void run_on(Staff staff);
-    // The models for a role, the first one first. Workers the user named rotate on each call; a
-    // pick of lol's is followed by main, which takes over when it does not work.
+    // The models for a role, in the order a call tries them: one rule for every role but main.
+    // Each call starts on the next of the role's mix and falls back through the rest of it, then
+    // its fallbacks; a pick of lol's is followed by main, which takes over when it does not work.
+    // A role nobody names (a custom one) is the workers'; "review" is the judge's.
     [[nodiscard]] std::vector<std::string> models_for(std::string_view role);
     [[nodiscard]] std::string model_for(std::string_view role);
     // The judge of the running command: never of a family that did some of the work, when the
-    // profile serves another that is good enough.
-    [[nodiscard]] std::string judge_now() const;
-    // The compactor of the running command.
-    [[nodiscard]] std::string compact_now() const;
+    // profile serves another that is good enough, or the user's list names one.
+    [[nodiscard]] std::vector<std::string> judge_now() const;
+    // The compactor of the running command, its fallbacks after it.
+    [[nodiscard]] std::vector<std::string> compact_now() const;
+    // Where main's ` then ` fallbacks go; without it, words that name some are refused.
+    void chain_main(Chain chain);
     // The current command finished: a `command`-scoped override ends.
     void end_command();
 
@@ -120,20 +150,21 @@ private:
         Roles said; // the roles the user named a model for
     };
 
-    // Puts `refs` (one, or several for the workers) in `role`, "all" for every role.
-    static void put(Words& words, std::string_view role, const std::vector<std::string>& refs);
+    // Puts `lineup` in `role`, "all" for every role.
+    static void put(Words& words, std::string_view role, const Lineup& lineup);
 
     [[nodiscard]] bool usable(const std::string& ref) const { return !barred_.contains(ref); }
 
     [[nodiscard]] bool picks_hold(const Words& words) const;
     [[nodiscard]] Staff filled(const Words& words) const;
-    [[nodiscard]] std::string judge_for(const Words& words) const;
+    [[nodiscard]] Lineup judge_for(const Words& words) const;
     [[nodiscard]] Words in_force() const; // in the running command
     // The compactor in `words` is lol's pick, not the user's.
     [[nodiscard]] bool pick_compacts(const Words& words) const;
 
     const ModelResolver& resolver_;
     Persist persist_;
+    Chain chain_;
     mutable std::mutex mu_;
     Words base_;
     std::optional<Words> command_;
@@ -143,7 +174,7 @@ private:
     std::string picked_for_; // the main model picks_ were made for
     Roles barred_;
     std::vector<std::string> worked_;
-    std::size_t next_worker_ = 0;
+    std::map<std::string, std::size_t, std::less<>> next_; // per role: the mix's next seat
 };
 
 } // namespace lol::agent

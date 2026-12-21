@@ -18,7 +18,7 @@ C++23, one binary, low memory, fast everything. **Linux first** ([decision 005](
 | config | **toml++** | good errors with positions |
 | SIMD | **Google Highway** (runtime dispatch, own CPU detection) | one static musl binary runs SSE2…AVX-512 / NEON…SVE at the CPU's width; musl has no ifunc, so `target_clones` is out ([16 § SIMD](16-systems-tricks.md#simd-byte-scanning)) |
 | search | `rg --json` when on PATH, else Boost.Regex + fs walk | rg is unbeatable; Regex guards catastrophic patterns |
-| logging | own, `app/log`: one `write` per line to `~/.lol/logs/`, rotated | never stdout in the REPL; a kill loses nothing, and spdlog + fmt cost 0.32 MiB of the size budget |
+| logging | own, `app/log`: one `write` per line to `~/.lol/logs/`, rotated. What is logged: a failure, a decision lol made by itself (a failover, a park, a reload, a key fetched again), and one line per exit with where its time went; never routine steps, prompts or tool output (those are in lol.db and the tool's full-output file) | never stdout in the REPL; a kill loses nothing, and spdlog + fmt cost 0.32 MiB of the size budget |
 | allocator | **musl's own** | measured, not assumed: § Allocator |
 | tests | **Catch2 v3** | one ctest entry per case (so `ctest -R`/`-L` select), run as Catch2 shards in the gate |
 | format/lint | clang-format, clang-tidy (`.clang-format`, `.clang-tidy`), **LLVM 19** locally and in CI (pinned in `scripts/lib/llvm.ts`, asserted against `ci.yml`) | in `bin/check`; another major is refused, never used: 22 flags code 19 passes |

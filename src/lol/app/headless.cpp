@@ -463,16 +463,19 @@ int run_headless(const cli::Run& run, const std::filesystem::path& cwd) {
         const auto staff = (*session)->staff();
         events.session(std::to_string((*session)->id()),
                        JsonEvents::Staff{.main = staff.main,
-                                         .worker = staff.worker,
-                                         .explore = staff.explore,
-                                         .judge = staff.judge,
-                                         .plan = staff.plan});
+                                         .worker = staff.worker.all(),
+                                         .explore = staff.explore.first(),
+                                         .judge = staff.judge.first(),
+                                         .plan = staff.plan.first()});
     }
 
     auto& board = opened_board.emplace(
         (*session)->facts(),
         [&session = **session](std::string_view model_ref, const provider::Usage& usage) {
             return session.price(model_ref, usage);
+        },
+        [&session = **session](std::string_view model_ref) {
+            return session.context_window(model_ref);
         });
     (*session)->observers().add(board);
     const auto invocation = agent::parse_input(prompt, agent::imports::CommandCatalog{});

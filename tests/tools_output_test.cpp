@@ -15,7 +15,6 @@
 #include <utility>
 #include <vector>
 
-using lol::tools::LineEdges;
 using lol::tools::OutputCapture;
 
 TEST_CASE("an unwritable spill path is reported, not swallowed", "[tools][output]") {
@@ -255,47 +254,17 @@ TEST_CASE("a character-set escape leaves no letter behind", "[tools][output]") {
     CHECK(c.render() == "plain text");
 }
 
-TEST_CASE("a line over 64 KiB is seen by on_line in pieces, a marker on a seam included",
-          "[tools][output]") {
-    // Only the first 64 KiB reached the callback: a ready line printed after a long prefix never
-    // matched `until`.
-    lol::test::TempDir dir;
-    for (const std::size_t lead : {std::size_t{100'000}, std::size_t{64 * 1024 - 3}}) {
-        OutputCapture c(dir / std::format("{}.log", lead));
-        std::vector<std::string> seen;
-        c.on_line([&seen](std::string_view line, LineEdges) { seen.emplace_back(line); });
-        c.feed(std::string(lead, 'x'));
-        c.feed("READY\n");
-        c.finish();
-        INFO(lead);
-        CHECK(std::ranges::any_of(
-            seen, [](const std::string& l) { return l.find("READY") != std::string::npos; }));
-        for (const auto& l : seen) {
-            CHECK(l.size() <= 66UZ * 1024); // a piece, never the whole line held
-        }
-    }
-}
-
-TEST_CASE("a piece of an over-long line says where it sits in the line", "[tools][output]") {
-    // A 64 KiB piece ending in READY was handed over as a whole line: `READY$` woke the agent
-    // while the line went on.
+TEST_CASE("a line over 64 KiB never reaches on_line; the lines around it do", "[tools][output]") {
+    // A piece of it fakes a line start or end to `^`, `$`, `\A` and `\z` (`READY\z` matched a
+    // 64 KiB piece ending in READY while the line went on), and it is never held whole.
     lol::test::TempDir dir;
     OutputCapture c(dir / "x.log");
-    std::vector<std::pair<std::string, LineEdges>> seen;
-    c.on_line([&seen](std::string_view line, LineEdges edges) {
-        seen.emplace_back(std::string(line), edges);
-    });
+    std::vector<std::string> seen;
+    c.on_line([&seen](std::string_view line) { seen.emplace_back(line); });
+    c.feed("before\n");
     c.feed(std::string(64UZ * 1024 - 5, 'x') + "READY");
-    c.feed(std::string(10, 'y') + "\n");
-    c.feed("short\n");
+    c.feed(std::string(10, 'y') + "READY\n");
+    c.feed("after\n");
     c.finish();
-    REQUIRE(seen.size() == 3);
-    CHECK(seen[0].first.ends_with("READY"));
-    CHECK(seen[0].second.starts);
-    CHECK_FALSE(seen[0].second.ends);
-    CHECK(seen[1].first.ends_with("READY" + std::string(10, 'y')));
-    CHECK_FALSE(seen[1].second.starts);
-    CHECK(seen[1].second.ends);
-    CHECK(seen[2].first == "short");
-    CHECK((seen[2].second.starts && seen[2].second.ends));
+    CHECK(seen == std::vector<std::string>{"before", "after"});
 }

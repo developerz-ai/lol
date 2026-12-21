@@ -1,8 +1,13 @@
 #include "lol/store/paths.hpp"
 
+#include "lol/config/scratchpad.hpp"
+
 #include <cstdint>
 #include <cstdlib>
 #include <format>
+#include <optional>
+#include <string>
+#include <string_view>
 
 namespace lol::store {
 
@@ -18,11 +23,18 @@ Result<Paths> Paths::from_env() {
     if (xdg != nullptr && *xdg != '\0') {
         paths.cache = fs::path(xdg) / "lol";
     }
+    paths.scratchpads = config::scratchpads_root(config::process_env());
     return paths;
 }
 
 Paths Paths::under(const fs::path& home) {
-    return Paths{.home = home, .cache = home / ".cache" / "lol"};
+    const auto tmp = (home / "tmp").string();
+    return Paths{.home = home,
+                 .cache = home / ".cache" / "lol",
+                 .scratchpads = config::scratchpads_root(
+                     [&tmp](std::string_view name) -> std::optional<std::string> {
+                         return name == "TMPDIR" ? std::optional(tmp) : std::nullopt;
+                     })};
 }
 
 fs::path Paths::scratch(const fs::path& repo_root) const {

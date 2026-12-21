@@ -338,12 +338,12 @@ TEST_CASE("config: save writes through a symlink and keeps the old file as .bak"
     CHECK((st.st_mode & 0777) == 0600); // a key may be in it
 }
 
-TEST_CASE("config: save through a link whose target is not there yet writes the target",
-          "[config]") {
+TEST_CASE("config: save through a link whose file is not there yet writes the file", "[config]") {
     namespace fs = std::filesystem;
     const lol::test::TempDir home;
-    // A fresh dotfiles checkout: the link is made, the file it names is not.
+    // A fresh dotfiles checkout: the link and its directory are there, the file it names is not.
     const auto real = home.path() / "dotfiles" / "lol" / "config.toml";
+    fs::create_directories(real.parent_path());
     const auto link = home.path() / ".lol" / "config.toml";
     fs::create_directories(link.parent_path());
     fs::create_symlink(fs::path("../dotfiles/lol/config.toml"), link); // relative, dangling
@@ -354,22 +354,32 @@ TEST_CASE("config: save through a link whose target is not there yet writes the 
     CHECK(lol::config::load(real).value().providers == config.providers);
 }
 
-TEST_CASE("config: save through a link the kernel cannot follow is refused", "[config]") {
+TEST_CASE("config: save through a link whose directory does not resolve is refused", "[config]") {
     namespace fs = std::filesystem;
-    const lol::test::TempDir home;
-    // `missing/..` does not resolve: the link dangles, and settings.toml beside it is not its
-    // target.
-    const auto other = home.path() / "settings.toml";
-    const std::string theirs = "# not lol's\n";
-    std::ofstream{other} << theirs;
-    const auto link = home.path() / "config.toml";
-    fs::create_symlink(fs::path("missing/../settings.toml"), link);
-    Config config;
-    config.providers = {{.name = "b", .profile = "", .url = "https://b.example.com", .key = "$B"}};
-    const auto saved = lol::config::save(link, config);
-    REQUIRE_FALSE(saved.has_value());
-    CHECK(saved.error().message.contains("missing"));
-    CHECK(fs::is_symlink(link));
-    std::ifstream in{other};
-    CHECK(std::string(std::istreambuf_iterator<char>(in), {}) == theirs);
+    // Each target is what the kernel cannot reach, though it reads like a path to settings.toml
+    // or into a directory lol could make: realpath(3) of its directory fails, nothing is written.
+    for (const auto* to : {"missing/dir/config.toml",
+                           "missing/../settings.toml",
+                           "dangling/../settings.toml",
+                           "to_missing/../settings.toml"}) {
+        CAPTURE(to);
+        const lol::test::TempDir home;
+        const auto other = home.path() / "settings.toml";
+        const std::string theirs = "# not lol's\n";
+        std::ofstream{other} << theirs;
+        fs::create_symlink(home.path() / "nowhere", home.path() / "dangling");
+        fs::create_symlink(fs::path("missing/dir"), home.path() / "to_missing");
+        const auto link = home.path() / "config.toml";
+        fs::create_symlink(fs::path(to), link);
+        Config config;
+        config.providers = {
+            {.name = "b", .profile = "", .url = "https://b.example.com", .key = "$B"}};
+        const auto saved = lol::config::save(link, config);
+        CHECK_FALSE(saved.has_value());
+        CHECK((saved ? std::string() : saved.error().message).contains("cannot follow the link"));
+        CHECK(fs::is_symlink(link));
+        std::ifstream in{other};
+        CHECK(std::string(std::istreambuf_iterator<char>(in), {}) == theirs);
+        CHECK_FALSE(fs::exists(home.path() / "missing"));
+    }
 }

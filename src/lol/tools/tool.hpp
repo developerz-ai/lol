@@ -60,6 +60,7 @@ struct Ctx {
     std::filesystem::path cwd{};         // the session cwd; bash moves it when a command cd's
     std::filesystem::path repo_root{};   // git root, empty outside a repo
     std::filesystem::path scratch_dir{}; // tmp/lol (config::project decides where)
+    std::filesystem::path scratchpad{};  // the session's, deleted when lol exits (07 § Where)
     std::string session_id{};
     std::string call_id{};
     Services& services;         // process-wide: tasks, path locks, heavy, web, forge, skills

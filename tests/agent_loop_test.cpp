@@ -68,12 +68,49 @@ TEST_CASE("loop: a provider error ends the run with the reason", "[agent][loop]"
     rig.provider.push(FakeProvider::Reply(std::unexpected(fake_error(503, "upstream down"))));
     auto end = run_async([&](auto ex) {
         return [](auto ex2, Rig& r) -> asio::awaitable<TurnEnd> {
-            Agent agent(ex2, r.spec(), r.services());
+            auto spec = r.spec();
+            spec.models = {"model-a"}; // nobody to stand in
+            Agent agent(ex2, std::move(spec), r.services());
             co_return co_await agent.run("hi");
         }(ex, rig);
     });
     CHECK(end.status == TurnEnd::Status::failed);
     CHECK(end.text == "provider error: 503 http — upstream down");
+}
+
+TEST_CASE("loop: a 503 before output lets the next model of the list answer that call only",
+          "[agent][loop]") {
+    Rig rig;
+    rig.tools.add("read", [](const auto& c, const auto&) { return ok(c, "1: hello"); }, true);
+    rig.provider.push(FakeProvider::Reply(std::unexpected(fake_error(503, "upstream down"))));
+    rig.provider.push(calls({call("c1", "read", {{"path", "a.cpp"}})}));
+    rig.provider.push(say("done"));
+    auto end = run_async([&](auto ex) {
+        return [](auto ex2, Rig& r) -> asio::awaitable<TurnEnd> {
+            Agent agent(ex2, r.spec(), r.services());
+            co_return co_await agent.run("go");
+        }(ex, rig);
+    });
+    CHECK(end.status == TurnEnd::Status::end_turn);
+    const auto reqs = rig.provider.requests();
+    REQUIRE(reqs.size() == 3);
+    CHECK(reqs[0].model == "model-a");
+    CHECK(reqs[1].model == "model-b");
+    CHECK(reqs[2].model == "model-a"); // the next call starts on the agent's own model again
+    CHECK(std::ranges::contains(rig.observer.notices, "▶ failover: model-a → model-b (503)"));
+}
+
+TEST_CASE("loop: a 400 is no reason to try the next model", "[agent][loop]") {
+    Rig rig;
+    rig.provider.push(FakeProvider::Reply(std::unexpected(fake_error(400, "bad request"))));
+    auto end = run_async([&](auto ex) {
+        return [](auto ex2, Rig& r) -> asio::awaitable<TurnEnd> {
+            Agent agent(ex2, r.spec(), r.services());
+            co_return co_await agent.run("hi");
+        }(ex, rig);
+    });
+    CHECK(end.status == TurnEnd::Status::failed);
+    CHECK(rig.provider.requests().size() == 1);
 }
 
 TEST_CASE("loop: restore after a run is refused; before, the history leads the next request",

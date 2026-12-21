@@ -343,3 +343,22 @@ TEST_CASE("system prompt: the environment is the volatile tail, the rest a stabl
     CHECK(plain.stable == "just a prompt");
     CHECK(plain.tail.empty());
 }
+
+TEST_CASE("system prompt: the scratchpad and its rule are in the volatile environment block",
+          "[agent][context][prompt]") {
+    Environment env;
+    env.cwd = "/work/repo";
+    auto without = system_prompt(lol::prompt::Library::builtin(), env, ProjectContext{}, "tmp/lol");
+    REQUIRE(without);
+    CHECK_FALSE(without->contains("- scratchpad:")); // none could be made: no line, no dead path
+    CHECK(without->contains("one-off scripts, temp files: the scratchpad"));
+
+    env.scratchpad = "/tmp/lol-1000/scratchpad/7";
+    auto with = system_prompt(lol::prompt::Library::builtin(), env, ProjectContext{}, "tmp/lol");
+    REQUIRE(with);
+    const auto split = split_volatile(*with);
+    CHECK_FALSE(split.stable.contains("/tmp/lol-1000")); // the cached part is the same per session
+    CHECK(split.tail.contains("- cwd: /work/repo\n- scratchpad: /tmp/lol-1000/scratchpad/7 ("));
+    CHECK(split.tail.contains("`python3 /tmp/lol-1000/scratchpad/7/x.py`"));
+    CHECK(split.tail.contains("deleted when lol exits"));
+}

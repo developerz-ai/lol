@@ -1248,6 +1248,7 @@ Hive::spawn(const boost::json::object& args) {
     env.model = member->models.front();
     env.cwd = member->cwd.string();
     env.staff = role;
+    env.scratchpad = deps_.scratchpad.string();
     auto why = arg_string(args, "why");
     if (why.empty()) {
         why = "not stated by the coordinator: infer it from the task, and say so in your report";

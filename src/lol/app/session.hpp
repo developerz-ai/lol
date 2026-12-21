@@ -34,6 +34,7 @@
 #include "lol/config/config.hpp"
 #include "lol/config/keys.hpp"
 #include "lol/config/refs.hpp"
+#include "lol/config/scratchpad.hpp"
 #include "lol/config/scrub.hpp"
 #include "lol/guards/guards.hpp"
 #include "lol/net/https_client.hpp"
@@ -271,6 +272,8 @@ public:
     // The price of a usage on a model ref, when the catalog knows it (never a fake 0).
     [[nodiscard]] std::optional<double> price(std::string_view model_ref,
                                               const provider::Usage& usage) const;
+    // A model ref's context window in tokens, as far as the catalog knows; 0 = unknown.
+    [[nodiscard]] std::int64_t context_window(std::string_view model_ref) const;
 
     [[nodiscard]] Fanout& observers() { return fanout_; }
 
@@ -370,6 +373,10 @@ private:
 
     [[nodiscard]] std::expected<Crew, Error> crew_for(const agent::Staff& staff, std::string brief);
     // The system prompt for `project` with the environment of the one in use, keys scrubbed.
+    // The session's scratchpad, made fresh; none (logged) when neither place could hold it.
+    void open_scratchpad();
+    // Its path; empty when there is none.
+    [[nodiscard]] std::filesystem::path scratchpad() const;
     [[nodiscard]] std::expected<std::string, Error> system_for(const agent::ProjectContext& project,
                                                                const agent::Environment& env) const;
 
@@ -474,6 +481,9 @@ private:
     store::Paths paths_{};
     std::unique_ptr<store::Db> db_; // opened in open_store()
     std::optional<store::SessionLock> lock_;
+    // The session's scratchpad (07 § Where): after the lock and the guard, so it goes before
+    // either; deleted in the destructor, by the guard when lol dies before that.
+    std::optional<config::Scratchpad> scratchpad_;
     std::int64_t saved_last_id_ = 0; // saved_last_'s row
     std::int64_t session_id_ = 0;
     // The session's stored secret: every model call's session key is hashed from it and the

@@ -715,33 +715,6 @@ grep_rg(const search::GrepQuery& q, const std::filesystem::path& rg, const Ctx& 
         argv.emplace_back("--glob");
         argv.emplace_back("!*.min.js");
     }
-    // lol's scratch and its state dir (a dotfiles repo at $HOME holds ~/.lol), as walk() skips
-    // them.
-    // The paths are literal: a `[`, `*` or `{` in a directory name is escaped, never a glob.
-    const auto exclude = [&argv, &q](const std::filesystem::path& path, std::string_view tail) {
-        const auto rel =
-            path.empty() ? std::string() : path.lexically_relative(q.root).generic_string();
-        if (rel.empty() || rel == "." || rel.starts_with("..")) {
-            return;
-        }
-        std::string literal;
-        for (const char c : rel) {
-            if (std::string_view("\\*?[]{}!").contains(c)) {
-                literal += '\\';
-            }
-            literal += c;
-        }
-        argv.emplace_back("--glob");
-        argv.push_back(std::format("!/{}{}", literal, tail));
-    };
-    auto skipped = search::lol_state_dirs();
-    skipped.push_back(q.scratch);
-    for (const auto& dir : skipped) {
-        exclude(dir, "/");
-    }
-    for (const auto& file : search::lol_state_files()) {
-        exclude(file, "");
-    }
     if (q.case_insensitive) {
         argv.emplace_back("-i");
     }
@@ -821,13 +794,29 @@ grep_rg(const search::GrepQuery& q, const std::filesystem::path& rg, const Ctx& 
         }
         argv.push_back(std::move(target));
     }
+    // lol's scratch and its state (a dotfiles repo at $HOME holds ~/.lol, or the file a linked
+    // config.toml names) are dropped from rg's results by path, as walk() skips them: no glob
+    // syntax is involved, so no path spelling escapes it.
+    // Judged once per file: rg reports a file's lines together.
+    const auto keep = [&q, &filter, positive_glob, one_file](std::string_view path) {
+        const auto abs = (q.cwd / path).lexically_normal();
+        if (search::in_lol_state(abs) || search::within(abs, q.scratch)) {
+            return false;
+        }
+        if (!positive_glob || one_file) {
+            return true; // a named file is searched whatever the glob
+        }
+        return filter.keep(abs.lexically_relative(q.root).generic_string());
+    };
     search::RgCollector collector(
-        q.max, q.context, [&q, &filter, positive_glob, one_file](std::string_view path) {
-            if (!positive_glob || one_file) {
-                return true; // a named file is searched whatever the glob
+        q.max,
+        q.context,
+        [keep, last = std::string(), kept = false](std::string_view path) mutable {
+            if (path != last) {
+                last = path;
+                kept = keep(path);
             }
-            const auto rel = (q.cwd / path).lexically_normal().lexically_relative(q.root);
-            return filter.keep(rel.generic_string());
+            return kept;
         });
     SpawnSpec spec{.argv = std::move(argv),
                    .cwd = q.cwd,

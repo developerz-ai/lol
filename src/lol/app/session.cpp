@@ -418,7 +418,7 @@ Session::~Session() {
         main_tools_.toolbox->reminders("main")->on_push({});
     }
     tasks_.kill_all();
-    log::info("exit: tasks stopped after {} ms", ms());
+    const auto tasks_ms = ms();
     if (hive_) {
         hive_->cancel_all();
     }
@@ -445,7 +445,7 @@ Session::~Session() {
     } catch (const std::exception& e) {
         log::warn("agents/mcp shutdown: {}", e.what());
     }
-    log::info("exit: agents and mcp stopped after {} ms", ms());
+    const auto agents_ms = ms();
     if (refresher_) {
         refresher_->stop();
     }
@@ -459,6 +459,16 @@ Session::~Session() {
     // What is still suspended (a kill in its grace, a `pr` wait) is destroyed here and not with
     // io_: its destructors report to members that are gone by then.
     io_.drop_pending();
+    // Nothing that runs can write there now. Then the guard is told: a lol that starts next on the
+    // same session makes the same dir, which this guard must not delete when it ends.
+    if (scratchpad_) {
+        scratchpad_.reset();
+        if (guard_) {
+            if (auto told = guard_->remove_at_exit({}); !told) {
+                log::warn("guard: {}", told.error());
+            }
+        }
+    }
     // Only the instance that holds the session may close it: a refused second `lol -c` must not
     // mark the live window's session done.
     if (session_id_ != 0 && lock_) {
@@ -478,7 +488,8 @@ Session::~Session() {
             }
         }
     }
-    log::info("exit: done after {} ms", ms());
+    // One line per exit: where a slow one spent its time.
+    log::info("exit after {} ms (tasks {} ms, agents and mcp {} ms)", ms(), tasks_ms, agents_ms);
 }
 
 std::expected<std::unique_ptr<Session>, Error> Session::open(Launch launch, agent::Observer* ui) {
@@ -1231,6 +1242,14 @@ void Session::open_staff() {
         agent::Staff::all(main_model_),
         models_->resolver(),
         [this](const agent::Staff& s, bool just) { return save_default(s.main, just); });
+    // "X then Y orchestrates": main's fallbacks are its ref's chain, as `/model X then Y` sets.
+    staff_board_->chain_main(
+        [this](std::span<const std::string> refs) -> std::expected<void, std::string> {
+            if (auto used = models_->use_chain(refs); !used) {
+                return std::unexpected(used.error().message);
+            }
+            return {};
+        });
     // Picks saved by a run with auto staff on are not taken up while it is off.
     if (auto_staff_on_ && resumed_picks_ && resumed_picks_->main &&
         resumed_picks_->main->ref == main_model_ && picks_in_profile(*resumed_picks_, providers_)) {
@@ -1310,8 +1329,9 @@ std::expected<void, Error> Session::open_agent(agent::Observer* ui) {
     if (!cwd_moved_.empty()) {
         main_tools_.toolbox->reminders("main")->push(scrubber_->scrub(cwd_moved_));
     }
+    open_scratchpad();
     for (auto* tier : {&main_tools_, &read_only_tools_}) {
-        tier->toolbox->set_session(std::to_string(session_id_));
+        tier->toolbox->set_session(std::to_string(session_id_), scratchpad());
         if (const auto unmet = tools::unmet_needs(tier->registry, *tool_services_);
             !unmet.empty()) {
             return std::unexpected(setup_error("tools: " + unmet.front()));
@@ -1386,7 +1406,8 @@ std::expected<void, Error> Session::open_agent(agent::Observer* ui) {
                         .read_only_tools = read_only_tools_.toolbox.get(),
                         .worktrees = worktrees_.get(),
                         .ledger = &facts_->ledger(),
-                        .blocking = blocking_.get_executor()},
+                        .blocking = blocking_.get_executor(),
+                        .scratchpad = scratchpad()},
         agent::HiveSetup{
             .width = launch_.run.width ? static_cast<std::size_t>(*launch_.run.width)
                                        : agent::kDefaultWidth,
@@ -1428,6 +1449,7 @@ std::expected<Session::Crew, Error> Session::crew_for(const agent::Staff& staff,
                    : block_on(agent::probe_environment(*shell_, cwd_, {}, {}));
     env.model = staff.main;
     env.staff = std::move(brief);
+    env.scratchpad = scratchpad().string();
     auto system = system_for(*project(), env);
     if (!system) {
         return std::unexpected(std::move(system.error()));
@@ -1459,6 +1481,29 @@ std::expected<Session::Crew, Error> Session::crew_for(const agent::Staff& staff,
                 .env = std::move(env),
                 .judge = std::move(judge),
                 .compactor = std::move(compactor)};
+}
+
+void Session::open_scratchpad() {
+    auto pad = config::Scratchpad::open(
+        paths_.scratchpads, scratch_dir_, config::scratchpad_name(session_id_, paths_.lol_dir()));
+    if (!pad) {
+        log::warn("scratchpad: {}", pad.error().message);
+        return;
+    }
+    if (!pad->refused().empty()) {
+        log::warn("scratchpad: {}; using {}", pad->refused(), pad->path().string());
+    }
+    // A SIGTERM to the REPL or a kill -9 ends lol before its destructor: the guard deletes it then.
+    if (guard_) {
+        if (auto told = guard_->remove_at_exit(pad->path()); !told) {
+            log::warn("guard: {}", told.error());
+        }
+    }
+    scratchpad_.emplace(std::move(*pad));
+}
+
+std::filesystem::path Session::scratchpad() const {
+    return scratchpad_ ? scratchpad_->path() : std::filesystem::path{};
 }
 
 std::expected<std::string, Error> Session::system_for(const agent::ProjectContext& project,
@@ -2224,6 +2269,7 @@ Outcome Session::run_input(const std::string& line,
                                             *shell_,
                                             root,
                                             scratch_dir_.lexically_relative(root).string(),
+                                            scratchpad().string(),
                                             skills_.get()));
     if (!prepared) {
         return Outcome{.exit = Exit::stopped, .report = prepared.error()};
@@ -2567,8 +2613,8 @@ Outcome Session::run(Work work) {
                 // main's already has had its tries.
                 .strongest =
                     [&s] {
-                        const auto staff = s.staff_now();
-                        return staff.plan == staff.main ? std::string{} : staff.plan;
+                        const auto now = s.staff_now();
+                        return now.plan.first() == now.main ? std::string{} : now.plan.first();
                     },
                 .spent =
                     [&s, spent_before] {
@@ -2828,6 +2874,10 @@ std::optional<double> Session::price(std::string_view model_ref,
     }
     const auto price = catalog_->run_price(ref->provider, ref->model);
     return price ? provider::cost_of(usage, price->shown) : std::nullopt;
+}
+
+std::int64_t Session::context_window(std::string_view model_ref) const {
+    return hub_->known_limits(model_ref).window;
 }
 
 std::uint64_t Session::on_spawn(pid_t pgid, std::string_view cmd) noexcept {

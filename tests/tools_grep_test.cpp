@@ -530,15 +530,15 @@ TEST_CASE("grep: lol's own state dir is never searched, by either engine", "[too
     });
 }
 
-TEST_CASE("grep: a linked config under a name with glob characters is never searched, by "
-          "either engine",
+TEST_CASE("grep: a linked config under any directory name is never searched, by either engine",
           "[tools][grep]") {
-    // `profile[1]/lol.toml` went to rg as a glob: `[1]` is a class there, so the exclusion missed
-    // the literal directory and the keys came back.
+    // rg was told to skip it by glob: `[1]` is a class there, and a path starting `..profiles/`
+    // was taken for one outside the root; either way the keys came back. Results are now
+    // filtered by path, as the walk does.
     ToolHarness h;
     const lol::test::ScopedEnv home({{"HOME", h.dir.path().c_str()}});
-    const auto real = put(h.dir, "profile[1]/lol{a,b}.toml", "key = \"sk-test\"\n");
-    (void)put(h.dir, "profile[1]/lol{a,b}.toml.bak", "key = \"sk-old\"\n");
+    const auto real = put(h.dir, "..profile[1]/lol{a,b}.toml", "key = \"sk-test\"\n");
+    (void)put(h.dir, "..profile[1]/lol{a,b}.toml.bak", "key = \"sk-old\"\n");
     (void)put(h.dir, ".profile", "export K=sk-mine\n");
     std::filesystem::create_directories(h.dir / ".lol");
     std::filesystem::create_symlink(real, h.dir / ".lol/config.toml");

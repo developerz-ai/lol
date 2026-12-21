@@ -46,10 +46,10 @@ What it builds, its prompt tells it to use: run the program, call the API, and o
 ```
  build ━━━━━━░░░ ── ship ○   ETA ~1m · 77.3k tok · ~$0.21 → ~<$1
  add discount and ta… · claude-opus-5-5 · 9s · ETA ~1m · 2/3 done · 77.3k tok (subs 19k) · $0.21
- ● worker:discou…   write test_discount.py                                          7s   9.5k
- ● worker:tax.py    write test_tax.py                                               7s   9.5k
+ ● worker:discou…   router/gpt-6.2-sol[400k]   write test_discount.py            7s   9.5k · 84 t/s
+ ● worker:tax.py    router/gpt-6.2-sol[400k]   write test_tax.py                 7s   9.5k · 79 t/s
 ```
-From the top: the stage with the time left and the cost so far, the task with its checklist, and one row per agent. The time left is a rough estimate. Every 10 minutes lol also prints what is done, what it is doing and what comes next; `/status` prints that now. The window title shows the state too, and the terminal bell rings when the run is over.
+From the top: the stage with the time left and the cost so far, the task with its checklist, and one row per agent: its name, its model as `provider/model[context window]`, what it does, its time, its tokens and how fast its last reply streamed (yellow under 20 t/s). A narrow terminal drops the action first, then the speed, then time and tokens, then the model. The time left is a rough estimate. Every 10 minutes lol also prints what is done, what it is doing and what comes next; `/status` prints that now. The window title shows the state too, and the terminal bell rings when the run is over.
 
 You can leave it alone. If you want to step in:
 

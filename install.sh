@@ -127,43 +127,15 @@ done <"$tmp/SHA256SUMS"
 [ -n "$want" ] || die "SHA256SUMS does not list $asset"
 [ "$(sha256 "$tmp/$asset")" = "$want" ] || die "$asset checksum mismatch; nothing was installed"
 
-mkdir -p "$install_dir"
-# Another user who can rename entries in the install dir, or in a dir above it, could swap what
-# runs (the check below, `lol init`) for a binary of their own: every one of them must be this
-# user's or root's, and writable by nobody else unless sticky (as /tmp is). Group-writable is
-# fine for the user's own primary group (umask 002 with a group per user). Checked on the real
-# path, links resolved.
-real_dir=$(cd "$install_dir" && pwd -P) || die "cannot enter $install_dir"
-me=$(id -u)
-my_group=$(id -g)
-dir=$real_dir
-while :; do
-    # shellcheck disable=SC2012,SC2046 # ls -ldn is the portable way to read a mode and an owner
-    set -- $(ls -ldn "$dir") || die "cannot read $dir"
-    case $1 in
-    ?????????[tT]*) shared=no ;;
-    ????????w*) shared=yes ;;
-    ?????w*) if [ "$4" = "$my_group" ]; then shared=no; else shared=yes; fi ;;
-    *) shared=no ;;
-    esac
-    if [ "$3" != "$me" ] && [ "$3" != 0 ]; then
-        shared=yes
-    fi
-    [ "$shared" = no ] || die "$dir can be changed by another user, so what runs from $install_dir cannot be trusted; nothing was installed. Install where only you can write: LOL_INSTALL_DIR=\$HOME/.local/bin"
-    [ "$dir" = / ] && break
-    dir=$(dirname "$dir")
-done
-# Decompressed and run beside the target, never in TMPDIR: many machines mount /tmp noexec. In a
-# fresh 0700 directory of our own, never a guessable name: in an install dir another user can
-# write, they could otherwise swap the file between the check below and the rename. The trap
-# removes it on every way out.
-stage=$(umask 077 && mktemp -d "$install_dir/.lol.install.XXXXXX") || die "cannot write $install_dir"
-staged="$stage/lol"
-trap 'rm -rf "$tmp" "$stage"' EXIT
+# Decompressed, checked and run (the version, `lol init`) only in our own 0700 dir under TMPDIR:
+# nothing ever runs from the install dir, so what another user can do there cannot change what
+# this script executes.
+staged="$tmp/lol"
 gzip -dc "$tmp/$asset" >"$staged" || die "$asset does not decompress"
 chmod 0755 "$staged"
 # A binary that hangs must not hang the installer: TERM after 10 s, KILL 2 s later.
-installed=$(timeout -k 2 10 "$staged" --version) || die "the downloaded binary does not run on this machine"
+installed=$(timeout -k 2 10 "$staged" --version) ||
+    die "the downloaded binary does not run on this machine (a TMPDIR mounted noexec stops it: set TMPDIR to a directory of yours)"
 # A pinned tag must get exactly that version, not an older signed release replayed in its place.
 case $version in
 latest) want_version="lol *" ;;
@@ -175,8 +147,12 @@ $want_version) ;;
 *) die "the downloaded binary printed '$installed', want '$want_version'; nothing was installed" ;;
 esac
 
-# Renamed over the target: atomic, and a running lol keeps its old inode.
-mv -f "$staged" "$install_dir/lol" || die "cannot write $install_dir/lol"
+# Copied beside the target, then renamed over it: atomic, and a running lol keeps its old inode.
+mkdir -p "$install_dir"
+copy=$(mktemp "$install_dir/.lol.XXXXXX") || die "cannot write $install_dir"
+trap 'rm -rf "$tmp"; rm -f "$copy"' EXIT
+{ cp "$staged" "$copy" && chmod 0755 "$copy" && mv -f "$copy" "$install_dir/lol"; } ||
+    die "cannot write $install_dir/lol"
 say "installed $installed to $install_dir/lol"
 
 case ":$PATH:" in
@@ -201,7 +177,7 @@ esac
 
 # `curl | sh` keeps stdin on the pipe, so ask the terminal directly.
 if [ -t 1 ] && (: </dev/tty) 2>/dev/null; then
-    "$install_dir/lol" init </dev/tty || say "lol init did not finish; run it any time: lol init"
+    "$staged" init </dev/tty || say "lol init did not finish; run it any time: lol init"
 fi
 }
 

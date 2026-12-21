@@ -280,9 +280,10 @@ TEST_CASE("anthropic: a refusal that names a picture's place gives its ordinal i
     const auto at = [&](std::string_view body) { return named_image(body, sent); };
     // Wire turns: 0 user, 1 assistant, 2 user (first picture, in its tool result), 3, 4 user.
     CHECK(at(R"({"error":{"message":"messages.2.content.0.content.1: image exceeds 5 MB"}})") == 0);
-    CHECK(at(R"({"error":{"message":"messages.4.content.0: image exceeds 5 MB"}})") == 1);
-    CHECK(at(R"({"error":{"param":"messages.[4].content.[0]","message":"bad image"}})") == 1);
-    CHECK(at(R"({"error":{"message":"messages.4: image exceeds 5 MB"}})") == 1);
+    CHECK(at(R"({"error":{"param":"messages.[4].content.[0].content.[1]","message":"bad"}})") == 1);
+    // A place that is no picture (a message, a tool result) names none: never a guess.
+    CHECK_FALSE(at(R"({"error":{"message":"messages.4.content.0: image exceeds 5 MB"}})"));
+    CHECK_FALSE(at(R"({"error":{"message":"messages.4: image exceeds 5 MB"}})"));
     CHECK_FALSE(at(R"({"error":{"message":"messages.0.content.0: image is bad"}})"));
     CHECK_FALSE(at(R"({"error":{"message":"messages.9.content.0: image is bad"}})"));
     CHECK_FALSE(at(R"({"error":{"message":"image exceeds 5 MB"}})"));
@@ -310,4 +311,5 @@ TEST_CASE("anthropic: a picture's ordinal counts only pictures sent, down the wh
     CHECK(named_image("messages.2.content.0.content.2: image exceeds 5 MB", sent) == 1);
     CHECK(named_image("messages.2.content.0.content.2.source.data: image exceeds 5 MB", sent) == 1);
     CHECK_FALSE(named_image("messages.1.content.0.input.block: image is bad", sent));
+    CHECK_FALSE(named_image("messages.2.content.0.content.99: image exceeds 5 MB", sent));
 }

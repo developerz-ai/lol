@@ -262,16 +262,17 @@ StaffPicks pick_staff(std::string_view main_ref,
 
 std::string staff_brief(const Staff& staff, const StaffPicks& picks, bool judge_named) {
     const double main_price = picks.main ? picks.main->price : 0;
-    const bool plans_higher = staff.plan != staff.main;
-    const auto worker = staff.worker.empty() ? staff.main : staff.worker.front();
+    const auto& plan = staff.plan.empty() ? staff.main : staff.plan.first();
+    const bool plans_higher = plan != staff.main;
+    const auto& worker = staff.worker.empty() ? staff.main : staff.worker.first();
     std::string out =
         std::format("main {}; lol picked by capability and price: plan {}, worker {}, "
                     "explore {}, judge and review {}",
                     staff.main,
-                    staff.plan,
+                    plan,
                     worker,
-                    staff.explore,
-                    judge_named ? staff.judge : "of another family than the worker");
+                    staff.explore.first(),
+                    judge_named ? staff.judge.first() : "of another family than the worker");
     if (plans_higher) {
         out += "\n  - A goal you would plan first: `task {role: \"plan\"}` plans it, from the goal "
                "in the "

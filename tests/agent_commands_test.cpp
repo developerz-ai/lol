@@ -48,7 +48,7 @@ prep(const Invocation& inv, const imports::CommandCatalog& cat, Shell& sh, const
            const imports::CommandCatalog& c,
            Shell& shell,
            const fs::path& r) -> asio::awaitable<std::expected<Prepared, std::string>> {
-            co_return co_await prepare(i, l, c, shell, r, "tmp/lol");
+            co_return co_await prepare(i, l, c, shell, r, "tmp/lol", "/tmp/lol-1000/scratchpad/1");
         },
         inv,
         lib,
@@ -158,15 +158,18 @@ TEST_CASE("prepare: built-in commands render, /feature and goals are judged", "[
     CHECK(g->prompt == "why is it slow?");
 }
 
-TEST_CASE("prepare: a repo feature.md overrides the built-in and gets the footer",
+TEST_CASE("prepare: a repo feature.md is /lfeature, gets the footer, and /feature stays lol's",
           "[agent][commands]") {
     imports::CommandCatalog cat;
-    auto own = md("feature", "Repo feature: $ARGUMENTS. Gate: bun run verify.");
+    auto own = md("lfeature", "Repo feature: $ARGUMENTS. Gate: bun run verify.");
     own.model = "opus";
     cat.commands.push_back(own);
     FakeShell sh;
     TempDir d;
-    auto f = prep(parse_input("/feature add retries", cat), cat, sh, d.path());
+    auto builtin = prep(parse_input("/feature add retries", cat), cat, sh, d.path());
+    REQUIRE(builtin);
+    CHECK(builtin->prompt == "FEATURE add retries");
+    auto f = prep(parse_input("/lfeature add retries", cat), cat, sh, d.path());
     REQUIRE(f);
     CHECK(f->prompt.starts_with(
         "Repo feature: add retries. Gate: bun run verify.\n\n---\nlol: questions go through "

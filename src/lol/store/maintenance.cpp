@@ -1,7 +1,10 @@
 #include "lol/store/maintenance.hpp"
 
+#include "lol/config/project.hpp"
+#include "lol/config/scratchpad.hpp"
 #include "lol/store/heavy.hpp"
 #include "lol/store/kv.hpp"
+#include "lol/store/session_lock.hpp"
 #include "lol/store/sessions.hpp"
 #include "lol/store/sql.hpp"
 
@@ -213,9 +216,10 @@ Result<bool> Maintenance::unclaim() {
 std::vector<JobResult> Maintenance::run(const std::stop_token& stop) {
     using Job = Result<std::string> (Maintenance::*)();
     // The database last: it vacuums what the others freed.
-    constexpr std::array<std::pair<std::string_view, Job>, 4> kJobs{{
+    constexpr std::array<std::pair<std::string_view, Job>, 5> kJobs{{
         {"sessions", &Maintenance::sessions},
         {"scratch", &Maintenance::scratch},
+        {"scratchpads", &Maintenance::scratchpads},
         {"heavy", &Maintenance::heavy},
         {"database", &Maintenance::database},
     }};
@@ -346,6 +350,46 @@ Result<std::string> Maintenance::scratch() {
         removed += *swept;
     }
     return std::format("removed {} scratch files", removed);
+}
+
+Result<std::string> Maintenance::scratchpads() {
+    const fs::path& root = paths_.scratchpads;
+    // Never through a symlink nor into another user's directory.
+    if (!config::own_private_dir(root.parent_path()) || !config::own_private_dir(root)) {
+        return std::string("removed 0 scratchpads");
+    }
+    const TimePoint cutoff = now_() - kScratchpadAge;
+    // `<session>-<hash of ~/.lol>`: another home's (a test's, a HOME=… run) is not this one's.
+    const auto home = "-" + config::path_hash(paths_.lol_dir());
+    std::vector<fs::path> gone;
+    std::error_code ec;
+    for (fs::directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
+        if (stop_.stop_requested()) {
+            return fail(Code::interrupted, std::format("stopped walking {}", root.string()));
+        }
+        const auto name = it->path().filename().string();
+        std::int64_t id = 0;
+        const char* const stop = name.data() + name.size();
+        const auto [last, bad] = std::from_chars(name.data(), stop, id);
+        if (bad != std::errc{} || std::string_view(last, stop) != home) {
+            continue; // not one of this home's sessions
+        }
+        const auto at = modified(it->path());
+        // A session open in a lol keeps its scratchpad, however old.
+        if (real_dir(it->path()) && at && *at < cutoff && !SessionLock::held(paths_.locks(), id)) {
+            gone.push_back(it->path());
+        }
+    }
+    if (ec) {
+        return fail(Code::io, std::format("cannot walk {}: {}", root.string(), ec.message()));
+    }
+    for (const fs::path& dir : gone) {
+        fs::remove_all(dir, ec); // a symlink inside is unlinked, never followed
+        if (ec) {
+            return fail(Code::io, std::format("cannot remove {}: {}", dir.string(), ec.message()));
+        }
+    }
+    return std::format("removed {} scratchpads", gone.size());
 }
 
 Result<std::set<std::string, std::less<>>>

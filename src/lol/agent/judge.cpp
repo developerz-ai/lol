@@ -1,5 +1,6 @@
 #include "lol/agent/judge.hpp"
 
+#include "lol/agent/failover.hpp"
 #include "lol/agent/files.hpp"
 #include "lol/agent/history.hpp"
 #include "lol/agent/loop.hpp"
@@ -1295,7 +1296,8 @@ boost::asio::awaitable<std::expected<Verdict, Failure>> Judge::judge(
     }
     std::vector<provider::Message> messages{user_message(std::move(*text))};
     provider::Request req;
-    req.model = model_();
+    auto models = model_();
+    req.model = models.empty() ? std::string{} : models.front();
     req.agent = "judge"; // its effort and its identity to the staff
     req.session_secret = session_;
     req.cache = false; // one message, asked once: a cache written for it is never read
@@ -1304,7 +1306,7 @@ boost::asio::awaitable<std::expected<Verdict, Failure>> Judge::judge(
     // leaves, as for the compactor.
     req.max_tokens = reply_room(co_await provider_.limits(req.model), kJudgeReply);
     provider::NullSink sink;
-    auto reply = co_await provider_.stream(req, sink);
+    auto reply = co_await stream_through(provider_, req, sink, std::move(models));
     if (!reply) {
         co_return std::unexpected(failure_of(reply.error(), "judge call failed: "));
     }

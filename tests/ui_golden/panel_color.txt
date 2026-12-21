@@ -1,24 +1,24 @@
 width 200
- \e[36m●\e[39m \e[33mgraph-lite\e[39m   \e[2mopus\e[22m   checking huge page grants                                   \e[2m   27m   239k\e[22m
- \e[36m●\e[39m \e[35mengine    \e[39m   \e[2mglm \e[22m   generating goldens for engine_mcp_tools_test                \e[2m   26m   217k\e[22m
- \e[33m◐\e[39m \e[36mmcp       \e[39m   \e[2mglm \e[22m   waiting: build blocked on graph-lite/src/traversal.cpp      \e[2m   23m   188k\e[22m
- \e[36m●\e[39m \e[33manalysis  \e[39m   \e[2mglm \e[22m   running goldens and incremental-facts suite                 \e[2m   22m   187k\e[22m
- \e[32m✓\e[39m \e[34mci        \e[39m   \e[2mglm \e[22m   \e[2mdone: ASan 6 shards, macOS nightly                          \e[22m\e[2m   26m   201k\e[22m
+ \e[36m●\e[39m \e[33mgraph-lite\e[39m   \e[2mrouter/\e[22m\e[35mclaude-opus-5-5\e[39m\e[2m[1m]\e[22m   checking huge page grants                                   \e[2m   27m   239k\e[22m\e[2m · \e[22m\e[32m84 t/s\e[39m
+ \e[36m●\e[39m \e[35mengine    \e[39m   \e[35mglm\e[39m                          generating goldens for engine_mcp_tools_test                \e[2m   26m   217k\e[22m
+ \e[33m◐\e[39m \e[36mmcp       \e[39m   \e[35mglm\e[39m                          waiting: build blocked on graph-lite/src/traversal.cpp      \e[2m   23m   188k\e[22m
+ \e[36m●\e[39m \e[33manalysis  \e[39m   \e[35mglm\e[39m                          running goldens and incremental-facts suite                 \e[2m   22m   187k\e[22m
+ \e[32m✓\e[39m \e[34mci        \e[39m   \e[35mglm\e[39m                          \e[2mdone: ASan 6 shards, macOS nightly                          \e[22m\e[2m   26m   201k\e[22m
 width 100
- \e[36m●\e[39m \e[33mgraph-lite\e[39m   \e[2mopus\e[22m   checking huge page grants                                   \e[2m   27m   239k\e[22m
- \e[36m●\e[39m \e[35mengine    \e[39m   \e[2mglm \e[22m   generating goldens for engine_mcp_tools_test                \e[2m   26m   217k\e[22m
- \e[33m◐\e[39m \e[36mmcp       \e[39m   \e[2mglm \e[22m   waiting: build blocked on graph-lite/src/traversal.cpp      \e[2m   23m   188k\e[22m
- \e[36m●\e[39m \e[33manalysis  \e[39m   \e[2mglm \e[22m   running goldens and incremental-facts suite                 \e[2m   22m   187k\e[22m
- \e[32m✓\e[39m \e[34mci        \e[39m   \e[2mglm \e[22m   \e[2mdone: ASan 6 shards, macOS nightly                          \e[22m\e[2m   26m   201k\e[22m
+ \e[36m●\e[39m \e[33mgraph-lite\e[39m   \e[2mrouter/\e[22m\e[35mclaude-opus-5-5\e[39m\e[2m[1m]\e[22m   checking huge page grants        \e[2m   27m   239k\e[22m\e[2m · \e[22m\e[32m84 t/s\e[39m
+ \e[36m●\e[39m \e[35mengine    \e[39m   \e[35mglm\e[39m                          generating goldens for engine_mc…\e[2m   26m   217k\e[22m
+ \e[33m◐\e[39m \e[36mmcp       \e[39m   \e[35mglm\e[39m                          waiting: build blocked on graph-…\e[2m   23m   188k\e[22m
+ \e[36m●\e[39m \e[33manalysis  \e[39m   \e[35mglm\e[39m                          running goldens and incremental-…\e[2m   22m   187k\e[22m
+ \e[32m✓\e[39m \e[34mci        \e[39m   \e[35mglm\e[39m                          \e[2mdone: ASan 6 shards, macOS night…\e[22m\e[2m   26m   201k\e[22m
 width 60
- \e[36m●\e[39m \e[33mgraph-lite\e[39m   \e[2mopus\e[22m   checking huge page gran…\e[2m   27m   239k\e[22m
- \e[36m●\e[39m \e[35mengine    \e[39m   \e[2mglm \e[22m   generating goldens for… \e[2m   26m   217k\e[22m
- \e[33m◐\e[39m \e[36mmcp       \e[39m   \e[2mglm \e[22m   waiting: build blocked… \e[2m   23m   188k\e[22m
- \e[36m●\e[39m \e[33manalysis  \e[39m   \e[2mglm \e[22m   running goldens and inc…\e[2m   22m   187k\e[22m
- \e[32m✓\e[39m \e[34mci        \e[39m   \e[2mglm \e[22m   \e[2mdone: ASan 6 shards, ma…\e[22m\e[2m   26m   201k\e[22m
+ \e[36m●\e[39m \e[33mgraph-lite\e[39m   \e[2mrouter/\e[22m\e[35mclaude-opus-5-5\e[39m\e[2m[1m]\e[22m     \e[2m   27m   239k\e[22m
+ \e[36m●\e[39m \e[35mengine    \e[39m   \e[35mglm\e[39m                            \e[2m   26m   217k\e[22m
+ \e[33m◐\e[39m \e[36mmcp       \e[39m   \e[35mglm\e[39m                            \e[2m   23m   188k\e[22m
+ \e[36m●\e[39m \e[33manalysis  \e[39m   \e[35mglm\e[39m                            \e[2m   22m   187k\e[22m
+ \e[32m✓\e[39m \e[34mci        \e[39m   \e[35mglm\e[39m                            \e[2m   26m   201k\e[22m
 width 30
- \e[36m●\e[39m \e[33mgraph-lite\e[39m   \e[2mopus\e[22m
- \e[36m●\e[39m \e[35mengine    \e[39m   \e[2mglm \e[22m
- \e[33m◐\e[39m \e[36mmcp       \e[39m   \e[2mglm \e[22m
- \e[36m●\e[39m \e[33manalysis  \e[39m   \e[2mglm \e[22m
- \e[32m✓\e[39m \e[34mci        \e[39m   \e[2mglm \e[22m
+ \e[36m●\e[39m \e[33mgraph-lite\e[39m
+ \e[36m●\e[39m \e[35mengine\e[39m
+ \e[33m◐\e[39m \e[36mmcp\e[39m
+ \e[36m●\e[39m \e[33manalysis\e[39m
+ \e[32m✓\e[39m \e[34mci\e[39m

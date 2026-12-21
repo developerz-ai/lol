@@ -1,6 +1,7 @@
 #include "lol/app/guard.hpp"
 
 #include "support/process_state.hpp"
+#include "support/temp_dir.hpp"
 #include <fcntl.h>
 #include <linux/filter.h>
 #include <linux/seccomp.h>
@@ -12,6 +13,7 @@
 #include <unistd.h>
 
 #include <catch2/catch_test_macros.hpp>
+#include <climits>
 
 #include <array>
 #include <cerrno>
@@ -20,6 +22,8 @@
 #include <cstddef>
 #include <cstdlib>
 #include <expected>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <string>
 #include <thread>
@@ -69,6 +73,50 @@ TEST_CASE("guard: refuses to guard pid 0, 1 or a negative group", "[app]") {
     CHECK_FALSE(guard->watch(0).has_value());
     CHECK_FALSE(guard->watch(1).has_value());
     CHECK_FALSE(guard->watch(-5).has_value());
+}
+
+TEST_CASE("guard: a scratchpad path it could not take whole is refused", "[app]") {
+    auto guard = ProcessGuard::start(100ms);
+    REQUIRE(guard.has_value());
+    CHECK_FALSE(guard->remove_at_exit("/tmp/a\nb").has_value());
+    CHECK_FALSE(guard->remove_at_exit(std::string(PIPE_BUF, 'a')).has_value());
+}
+
+TEST_CASE("guard: at the EOF it deletes the scratchpad, never through a symlink", "[app]") {
+    namespace fs = std::filesystem;
+    const lol::test::TempDir dir;
+    const auto pad = dir / "pad";
+    const auto kept = dir / "kept";
+    fs::create_directories(pad / "a" / "b");
+    fs::create_directories(dir / "outside");
+    std::ofstream(pad / "x.py") << "print(1)";
+    std::ofstream(pad / "a" / "b" / "y.txt") << "y";
+    std::ofstream(dir / "outside" / "keep.txt") << "mine";
+    fs::create_directory_symlink(dir / "outside", pad / "a" / "link");
+    fs::create_symlink(dir / "outside" / "keep.txt", pad / "file-link");
+    fs::create_directories(kept);
+    fs::create_directory_symlink(dir / "outside", dir / "pad-link");
+    {
+        auto guard = ProcessGuard::start(100ms);
+        REQUIRE(guard.has_value());
+        REQUIRE(guard->remove_at_exit(pad).has_value());
+    }
+    CHECK_FALSE(fs::exists(pad));
+    CHECK(fs::exists(dir / "outside" / "keep.txt"));
+    {
+        auto guard = ProcessGuard::start(100ms);
+        REQUIRE(guard.has_value());
+        REQUIRE(guard->remove_at_exit(kept).has_value());
+        REQUIRE(guard->remove_at_exit({}).has_value()); // lol deleted it itself: none
+    }
+    CHECK(fs::exists(kept));
+    {
+        auto guard = ProcessGuard::start(100ms);
+        REQUIRE(guard.has_value());
+        REQUIRE(guard->remove_at_exit(dir / "pad-link").has_value());
+    }
+    CHECK(fs::is_symlink(dir / "pad-link"));
+    CHECK(fs::exists(dir / "outside" / "keep.txt"));
 }
 
 TEST_CASE("guard: closing it kills the groups still listed, not the unlisted ones", "[app]") {

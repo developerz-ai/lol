@@ -136,6 +136,7 @@ struct HiveDeps {
     // Where an evicted member's history is written and read back; empty = on the caller's
     // thread (tests). The app's blocking pool: never an agent's strand or the I/O thread.
     boost::asio::any_io_executor blocking{};
+    std::filesystem::path scratchpad{}; // the session's: its members share it
 };
 
 class Hive : public std::enable_shared_from_this<Hive> {

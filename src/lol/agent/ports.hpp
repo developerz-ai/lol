@@ -55,7 +55,8 @@ struct Failure {
 }
 
 // One role's model (main, judge, compact, subagent). The app adapts slice 05's provider::Router
-// (retry and failover inside) to it; tests script it. An error here is final for the turn.
+// (retry and failover inside) to it; tests script it. An error here is final for that model: an
+// agent's list may stand in (failover.hpp).
 class Model {
 public:
     virtual ~Model() = default;

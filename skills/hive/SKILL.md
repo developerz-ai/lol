@@ -3,7 +3,7 @@ name: hive
 description: Run many subagents on one checkout. Use for work of hours serially that splits into path-disjoint parts, a plan dir to execute, "use up to N subagents", "teams of", sweeps too broad for one context.
 ---
 The rules of command (width, the file set as lock, intent in briefs, force on the critical path) are the system prompt's § Subagents; this is the procedure.
-1. Start from the done-criteria for the whole ask (written before any edit). Every slice maps to items on it, and every item is covered by a slice: an item no slice owns never ships. A plan dir already holds them: its strategy files are the slices and its seat tables the briefs.
+1. Start from the done-criteria for the whole ask (written before any edit). Every slice maps to items on it, and every item is covered by a slice: an item no slice owns never ships. A plan dir already holds them: its strategy files are the slices and its seat tables the briefs, each seat on its `Model` cell (`cheap` → the worker, `strong` → the planner's model).
 2. Width capped at the N asked. Doesn't split → one agent.
 3. Wave 1 explore (read-only) → wave 2 build → wave 3 assemble. Don't plan wave 3 before wave 1 reports: its findings decide the cut. Each explorer owns its own findings file, one row per problem; you link the files, never copy them, so a row has one home and one writer.
 4. Brief: objective, why, done-when, file set, and the findings rows it starts from.

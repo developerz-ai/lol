@@ -1,3 +1,4 @@
+#include "lol/config/scratchpad.hpp"
 #include "lol/store/heavy.hpp"
 #include "lol/store/kv.hpp"
 #include "lol/store/maintenance.hpp"
@@ -175,6 +176,54 @@ TEST_CASE("maintenance: scratch deletes only old files, only inside tmp/lol and 
     CHECK(fs::is_symlink(scratch / "escape"));
     CHECK_FALSE(fs::exists(f.paths.cache / "abc" / "old.bin"));
     CHECK(f.maintenance.scratch().value() == "removed 0 scratch files");
+}
+
+TEST_CASE("maintenance: a scratchpad under a symlinked lol-<uid> is never swept", "[store]") {
+    Fixture f;
+    const fs::path root = f.paths.scratchpads;
+    write_file(f.dir.path() / "theirs" / "scratchpad" / "12" / "x.py", "print(1)");
+    fs::create_directories(root.parent_path().parent_path());
+    fs::create_directory_symlink(f.dir.path() / "theirs", root.parent_path());
+    set_mtime(f.dir.path() / "theirs" / "scratchpad" / "12", f.clock.at() - std::chrono::days(3));
+    CHECK(f.maintenance.scratchpads().value() == "removed 0 scratchpads");
+    CHECK(fs::exists(f.dir.path() / "theirs" / "scratchpad" / "12" / "x.py"));
+}
+
+TEST_CASE("maintenance: an orphaned scratchpad goes after a day, a live session's stays",
+          "[store]") {
+    Fixture f;
+    const fs::path root = f.paths.scratchpads;
+    fs::create_directories(root);
+    fs::permissions(root.parent_path(), fs::perms::owner_all);
+    fs::permissions(root, fs::perms::owner_all);
+    const auto old = f.clock.at() - std::chrono::days(2);
+    const auto pad = [&](std::int64_t id) {
+        return root / lol::config::scratchpad_name(id, f.paths.lol_dir());
+    };
+    // 1: killed -9 two days ago; 2: open in a lol right now; 3: an hour old; another home's
+    // session 1; a dir lol never makes.
+    const auto theirs = root / lol::config::scratchpad_name(1, f.dir.path() / "other" / ".lol");
+    write_file(f.dir.path() / "outside" / "keep.txt", "mine");
+    write_file(pad(1) / "x.py", "print(1)");
+    fs::create_directory_symlink(f.dir.path() / "outside", pad(1) / "link");
+    write_file(pad(2) / "y.py", "print(2)");
+    write_file(pad(3) / "z.py", "print(3)");
+    write_file(theirs / "t.py", "print(4)");
+    write_file(root / "notes" / "n.txt", "n");
+    for (const fs::path& dir : {pad(1), pad(2), theirs, root / "notes"}) {
+        set_mtime(dir, old);
+    }
+    set_mtime(pad(3), f.clock.at() - std::chrono::hours(1));
+    const auto live = SessionLock::acquire(f.paths.locks(), 2);
+    REQUIRE(live);
+
+    CHECK(f.maintenance.scratchpads().value() == "removed 1 scratchpads");
+    CHECK_FALSE(fs::exists(pad(1)));
+    CHECK(fs::exists(f.dir.path() / "outside" / "keep.txt")); // the link was not followed
+    CHECK(fs::exists(pad(2) / "y.py"));
+    CHECK(fs::exists(pad(3) / "z.py"));
+    CHECK(fs::exists(theirs / "t.py"));
+    CHECK(fs::exists(root / "notes" / "n.txt"));
 }
 
 TEST_CASE("maintenance: no job touches the logs directory, the logger keeps its own five files",
@@ -605,11 +654,12 @@ TEST_CASE("maintenance: runs cut short by quick lol -p exits still get through e
     // The next short run starts where the last one stopped: sessions is done for today.
     Maintenance next{f.db, f.paths, f.clock.now()};
     REQUIRE(next.claim().value());
-    CHECK(jobs_of(next.run()) == std::vector<std::string>{"scratch", "heavy", "database"});
+    CHECK(jobs_of(next.run()) ==
+          std::vector<std::string>{"scratch", "scratchpads", "heavy", "database"});
 
     // A day later every job is due again.
     f.clock.advance(std::chrono::hours(25));
     Maintenance tomorrow{f.db, f.paths, f.clock.now()};
     REQUIRE(tomorrow.claim().value());
-    CHECK(jobs_of(tomorrow.run()).size() == 4);
+    CHECK(jobs_of(tomorrow.run()).size() == 5);
 }

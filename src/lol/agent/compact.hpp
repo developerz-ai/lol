@@ -164,11 +164,15 @@ public:
     // tokens that model takes in, 0 = its window minus its output, when the model knows them.
     Compactor(Model& provider, std::string model, std::string prompt, std::int64_t input_budget = 0)
         : Compactor(
-              provider, [m = std::move(model)] { return m; }, std::move(prompt), input_budget) {}
+              provider,
+              [m = std::move(model)] { return std::vector<std::string>{m}; },
+              std::move(prompt),
+              input_budget) {}
 
-    // `model` is asked before each summary.
+    // `model` is asked before each summary: the first writes it, the rest stand in, in order,
+    // when it fails (stream_through).
     Compactor(Model& provider,
-              std::function<std::string()> model,
+              std::function<std::vector<std::string>()> model,
               std::string prompt,
               std::int64_t input_budget = 0)
         : provider_(provider)
@@ -198,10 +202,11 @@ public:
 
 private:
     // One summary request; asked again once, concise, when the reply was cut at its limit.
-    boost::asio::awaitable<std::expected<std::string, Failure>> ask(provider::Request req);
+    boost::asio::awaitable<std::expected<std::string, Failure>>
+    ask(provider::Request req, std::vector<std::string> models);
 
     Model& provider_;
-    std::function<std::string()> model_;
+    std::function<std::vector<std::string>()> model_;
     std::string prompt_;
     std::int64_t input_budget_;
 };

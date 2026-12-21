@@ -50,8 +50,8 @@ bool is_image(const boost::json::object& o) {
 }
 
 // The pictures in `v`, in document order: Anthropic `image`, Chat `image_url`, Responses
-// `input_image` blocks, also inside a tool result. Never in a call's arguments: an Anthropic
-// `tool_use` input is what the model wrote, and may hold `{"type":"image"}` as data.
+// `input_image` blocks, in arrays and under `content` (a tool result's too), where every dialect
+// keeps them. Nothing else is searched: a call's arguments may hold `{"type":"image"}` as data.
 std::size_t count_images(const boost::json::value& v) {
     if (const auto* a = v.if_array()) {
         std::size_t n = 0;
@@ -67,14 +67,8 @@ std::size_t count_images(const boost::json::value& v) {
     if (is_image(*o)) {
         return 1;
     }
-    const bool call = json::string_at(*o, "type") == "tool_use";
-    std::size_t n = 0;
-    for (const auto& field : *o) {
-        if (!(call && field.key() == "input")) {
-            n += count_images(field.value());
-        }
-    }
-    return n;
+    const auto* content = o->if_contains("content");
+    return content != nullptr ? count_images(*content) : 0;
 }
 
 // One step of a location after its first key: an index (`.3`, `[3]`, `.[3]`) or a key.
@@ -110,9 +104,10 @@ std::vector<Step> location_steps(std::string_view text, std::size_t at) {
     return steps;
 }
 
-// Walks `steps` down from `node`, counting the pictures before each step's target at every
-// level; stops at a picture (a place inside it, `.source.data`, is that picture) or where the
-// path leaves what was sent. The ordinal of the first picture at the place reached, if any.
+// Walks `steps` down from `root` through arrays and `content` (where every dialect keeps its
+// pictures), counting the pictures before each step's target. The ordinal only when the place is
+// a picture or inside one (`.source.data`); any other place, or one that is not in what was
+// sent, is no picture: never a guess.
 std::optional<std::size_t> image_at(const boost::json::value& root, std::span<const Step> steps) {
     const boost::json::value* node = &root;
     std::size_t before = 0;
@@ -120,34 +115,23 @@ std::optional<std::size_t> image_at(const boost::json::value& root, std::span<co
         if (const auto* o = node->if_object(); o != nullptr && is_image(*o)) {
             break;
         }
-        if (step.index) {
-            const auto* a = node->if_array();
-            if (a == nullptr || *step.index >= a->size()) {
-                break;
-            }
+        if (!step.index) {
+            const auto* o = node->if_object();
+            node = o != nullptr && step.key == "content" ? o->if_contains(step.key) : nullptr;
+        } else if (const auto* a = node->if_array(); a != nullptr && *step.index < a->size()) {
             for (std::size_t i = 0; i < *step.index; ++i) {
                 before += count_images((*a)[i]);
             }
             node = &(*a)[*step.index];
-            continue;
+        } else {
+            node = nullptr;
         }
-        const auto* o = node->if_object();
-        const auto* next = o != nullptr ? o->if_contains(step.key) : nullptr;
-        if (next == nullptr) {
-            break;
+        if (node == nullptr) {
+            return std::nullopt;
         }
-        if (step.key == "input" && json::string_at(*o, "type") == "tool_use") {
-            return std::nullopt; // a call's arguments: what the model wrote, never a picture sent
-        }
-        for (const auto& field : *o) {
-            if (field.key() == step.key) {
-                break;
-            }
-            before += count_images(field.value());
-        }
-        node = next;
     }
-    return count_images(*node) > 0 ? std::optional{before} : std::nullopt;
+    const auto* o = node->if_object();
+    return o != nullptr && is_image(*o) ? std::optional{before} : std::nullopt;
 }
 
 } // namespace
@@ -158,8 +142,7 @@ std::optional<std::size_t> named_image(std::string_view error_body, std::string_
         for (auto at = error_body.find(key); at != std::string_view::npos;
              at = error_body.find(key, at + 1)) {
             auto steps = location_steps(error_body, at + key.size());
-            const auto first = steps.empty() ? std::nullopt : steps.front().index;
-            if (!first) {
+            if (steps.empty() || !steps.front().index) {
                 continue; // a word, not a place: `input_tokens`, "messages must alternate"
             }
             if (!root) {
@@ -171,7 +154,7 @@ std::optional<std::size_t> named_image(std::string_view error_body, std::string_
             }
             const auto* body = root->if_object();
             const auto* items = body != nullptr ? body->if_contains(key) : nullptr;
-            if (items == nullptr || !items->is_array() || *first >= items->as_array().size()) {
+            if (items == nullptr) {
                 continue;
             }
             if (auto ordinal = image_at(*items, steps)) {

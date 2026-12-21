@@ -323,7 +323,7 @@ TEST_CASE("chat decoder: content as typed parts is text", "[provider][chat]") {
     CHECK(sink.lines == std::vector<std::string>{"text:Hel", "text:lo"});
 }
 
-TEST_CASE("chat decoder: a named call after an id-less one with whole arguments is a new call",
+TEST_CASE("chat decoder: calls are keyed by index; a late id and name are the call's own",
           "[provider][chat]") {
     const auto starts = [](const std::vector<std::string>& chunks) {
         auto decoder = make_decoder(Dialect::openai_chat);
@@ -340,34 +340,23 @@ TEST_CASE("chat decoder: a named call after an id-less one with whole arguments 
         });
         return out;
     };
-    // Failure first: grep's arguments were appended to read's, one call with invalid arguments.
-    const auto two = starts(
-        {R"({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"read","arguments":{"path":"a"}}}]}}]})",
-         R"({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_2","function":{"name":"grep","arguments":{"pattern":"x"}}}]}}]})"});
-    REQUIRE(two.size() == 4);
-    CHECK(two[0].ends_with(":read"));
-    CHECK(two[1].ends_with(R"({"path":"a"})"));
-    CHECK(two[2] == "tool_start:call_2:grep");
-    CHECK(two[3] == R"(tool_args:call_2:{"pattern":"x"})");
-    // A late id for the same call, its name said again, arguments not yet whole: still one call.
-    const auto one = starts(
+    // A late id and the name said again, before or after the arguments are whole: one call.
+    const auto mid = starts(
         {R"({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"read","arguments":"{\"path\":"}}]}}]})",
          R"({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_9","function":{"name":"read","arguments":"\"a\"}"}}]}}]})"});
-    REQUIRE(one.size() == 3);
-    CHECK(one[0].ends_with(":read"));
-    // Its late id and name said again after whole arguments, and nothing more: still one call.
-    const auto late = starts(
-        {R"({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"read","arguments":"{\"path\":\"a\"}"}}]}}]})",
-         R"({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_9","function":{"name":"read"}}]}}]})"});
-    REQUIRE(late.size() == 2);
-    CHECK(late[0].ends_with(":read"));
-    CHECK(late[1].ends_with(R"({"path":"a"})"));
-    // The same header followed by arguments: the next call, under the id it was given.
-    const auto next = starts(
+    REQUIRE(mid.size() == 3);
+    CHECK(mid[0].ends_with(":read"));
+    const auto after = starts(
         {R"({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"read","arguments":"{\"path\":\"a\"}"}}]}}]})",
          R"({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_9","function":{"name":"read"}}]}}]})",
-         R"({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"path\":\"b\"}"}}]}}]})"});
-    REQUIRE(next.size() == 4);
-    CHECK(next[2] == "tool_start:call_9:read");
-    CHECK(next[3] == R"(tool_args:call_9:{"path":"b"})");
+         R"({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_9","function":{"arguments":""}}]}}]})"});
+    REQUIRE(after.size() == 2);
+    CHECK(after[1].ends_with(R"({"path":"a"})"));
+    // A new index is a new call.
+    const auto two = starts(
+        {R"({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"read","arguments":{"path":"a"}}}]}}]})",
+         R"({"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"call_2","function":{"name":"grep","arguments":{"pattern":"x"}}}]}}]})"});
+    REQUIRE(two.size() == 4);
+    CHECK(two[2] == "tool_start:call_2:grep");
+    CHECK(two[3] == R"(tool_args:call_2:{"pattern":"x"})");
 }

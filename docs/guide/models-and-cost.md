@@ -25,13 +25,16 @@ Small tasks stay on your model. With one model in the profile, or a list without
 | You write | Effect |
 |---|---|
 | "… using glm 5.4" | the workers use it, the main agent stays |
-| "… workers on deepseek and gpt" | the workers take turns between the two |
+| "… workers on deepseek and gpt" | the workers take turns between the two, and each stands in when the other fails |
+| "… workers deepseek 4 then hy4 flash then sonnet" | every worker on deepseek 4; the others only stand in when it fails, in order |
+| "… workers ds 4, hy4 flash then sonnet" | workers take turns between ds 4 and hy4 flash, sonnet stands in after both |
+| "… opus, gpt 6.2 plans" | any role takes a list the same way (plan, explore, judge, compact); the judge starts with the first of another family than the work |
 | "… with just opus" | every role on opus, for this task |
 | "from now on just glm 5.4" | every role on it, also in later sessions, until you pick with `/model` |
 | "… from now on use haiku for explore" | until you leave lol |
 | "use planx", "with 4 agents" | the workflow and how many helpers; see [Big tasks](big-tasks.md#what-happens-then) |
 
-It holds for this task, unless you say "from now on". The main agent can't change in the middle of a task: use `/model` before you start. More wordings: [the commands](../idea/04-commands.md#dynamic-say-it-in-words-per-command).
+It holds for this task, unless you say "from now on". The main agent can't change in the middle of a task: use `/model` before you start. It is one model, never a mix: "kimi then glm orchestrates" gives it a fallback instead. `/model` shows a role with a list as its first model and how many more (`worker ds-4 +2`). More wordings: [the commands](../idea/04-commands.md#dynamic-say-it-in-words-per-command).
 
 ## A model that stands in when one goes down
 A model can have fallbacks, tried in order when it fails ([decision 016](../decisions/016-provider-failover-words.md)). Say it in words; the first model is the one used, the rest stand in:

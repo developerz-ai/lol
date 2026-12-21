@@ -557,14 +557,16 @@ TEST_CASE("until keeps an explicit silence_ms after the match", "[tools][bash][c
     CHECK(killed);
 }
 
-TEST_CASE("until anchored at the line end ignores a piece of a longer line", "[tools][bash]") {
-    // A 64 KiB piece ending in READY matched `READY$` though the line went on.
+TEST_CASE("until never matches a line over 64 KiB, at a piece's end or anywhere", "[tools][bash]") {
+    // A 64 KiB piece ending in READY matched `READY$`, then `READY\z`, though the line went on.
     lol::test::ToolHarness h;
-    auto args = cmd("printf '%065531d' 0; printf 'READY'; sleep 0.2; echo ' later'; echo done");
-    args["until"] = "READY$";
-    const auto r = h.call(bash_tool(), args);
-    INFO(r.content.substr(0, 200));
-    CHECK(r.content.ends_with("[until never matched]"));
+    for (const auto* until : {"READY$", "READY\\z", "READY"}) {
+        auto args = cmd("printf '%065531d' 0; printf 'READY'; sleep 0.2; echo ' later'");
+        args["until"] = until;
+        const auto r = h.call(bash_tool(), args);
+        INFO(until << ": " << r.content.substr(0, 200));
+        CHECK(r.content.ends_with("[until never matched]"));
+    }
 }
 
 TEST_CASE("until refuses a broken or runaway regex before running anything", "[tools][bash]") {

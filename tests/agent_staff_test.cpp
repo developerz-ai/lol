@@ -26,12 +26,25 @@ struct Board {
     FakeResolver resolver;
     std::vector<Staff> persisted;
     bool all_on_main = false;
-    StaffBoard board{
-        Staff{"opus", {"opus"}, "air", "glm", "air"}, resolver, [this](const Staff& s, bool just) {
-            persisted.push_back(s);
-            all_on_main = just;
+    std::vector<std::vector<std::string>> chains; // main's `then` words
+    StaffBoard board{Staff{.main = "opus",
+                           .worker = Lineup::one("opus"),
+                           .explore = Lineup::one("air"),
+                           .judge = Lineup::one("glm"),
+                           .compact = Lineup::one("air")},
+                     resolver,
+                     [this](const Staff& s, bool just) {
+                         persisted.push_back(s);
+                         all_on_main = just;
+                         return std::expected<void, std::string>{};
+                     }};
+
+    Board() {
+        board.chain_main([this](std::span<const std::string> refs) {
+            chains.emplace_back(refs.begin(), refs.end());
             return std::expected<void, std::string>{};
-        }};
+        });
+    }
 };
 
 } // namespace
@@ -44,12 +57,10 @@ TEST_CASE("staff: unknown refs, roles and durations are errors, nothing changes"
     CHECK(bad_ref.error() == "no model matches \"nope 1\"");
     CHECK_FALSE(b.board.apply({{"role", "pilot"}, {"model", "glm"}}));
     CHECK_FALSE(b.board.apply({{"role", "all"}, {"model", "glm"}, {"until", "forever"}}));
-    CHECK_FALSE(
-        b.board.apply({{"role", "judge"}, {"model", "glm, kimi"}})); // several: workers only
     CHECK_FALSE(b.board.apply({{"role", "worker"}, {"model", " , "}}));
     CHECK_FALSE(b.board.apply({{"role", "worker"}}));
     CHECK_FALSE(b.board.apply({{"model", "glm"}}));
-    CHECK(b.board.current().worker == std::vector<std::string>{"opus"});
+    CHECK(b.board.current().worker == Lineup::one("opus"));
 }
 
 TEST_CASE("staff: \"using X\" changes workers for this command only", "[agent][staff]") {
@@ -62,7 +73,7 @@ TEST_CASE("staff: \"using X\" changes workers for this command only", "[agent][s
     CHECK(b.board.current().main == "opus");
     CHECK(b.board.current().line() == "opus + glm-5.4");
     b.board.end_command();
-    CHECK(b.board.current().worker == std::vector<std::string>{"opus"});
+    CHECK(b.board.current().worker == Lineup::one("opus"));
 }
 
 TEST_CASE("staff: \"just X\" sets every role; persist writes it", "[agent][staff]") {
@@ -70,15 +81,15 @@ TEST_CASE("staff: \"just X\" sets every role; persist writes it", "[agent][staff
     REQUIRE(b.board.apply({{"role", "all"}, {"model", "kimi k3"}, {"until", "always"}}));
     auto s = b.board.current();
     CHECK(s.main == "z-ai/kimi-k3");
-    CHECK(s.judge == "z-ai/kimi-k3");
+    CHECK(s.judge == Lineup::one("z-ai/kimi-k3"));
     REQUIRE(b.persisted.size() == 1);
     b.board.end_command();
-    CHECK(b.board.current().explore == "z-ai/kimi-k3"); // persisted, not command-scoped
+    CHECK(b.board.current().explore.first() == "z-ai/kimi-k3"); // persisted, not command-scoped
 }
 
 TEST_CASE("staff: a failing persist is reported", "[agent][staff]") {
     FakeResolver resolver;
-    StaffBoard board(Staff{"m", {"m"}, "m", "m", "m"}, resolver, [](const Staff&, bool) {
+    StaffBoard board(Staff::all("m"), resolver, [](const Staff&, bool) {
         return std::expected<void, std::string>(std::unexpected("disk full"));
     });
     auto r = board.apply({{"role", "all"}, {"model", "x"}, {"until", "always"}});
@@ -123,11 +134,11 @@ TEST_CASE("staff: a persisted change never carries a command-scoped override wit
     REQUIRE(b.board.apply({{"role", "worker"}, {"model", "glm 5.4"}}));
     REQUIRE(b.board.apply({{"role", "judge"}, {"model", "kimi"}, {"until", "always"}}));
     REQUIRE(b.persisted.size() == 1);
-    CHECK(b.persisted[0].worker == std::vector<std::string>{"opus"});
-    CHECK(b.persisted[0].judge == "z-ai/kimi");
+    CHECK(b.persisted[0].worker == Lineup::one("opus"));
+    CHECK(b.persisted[0].judge == Lineup::one("z-ai/kimi"));
     b.board.end_command();
-    CHECK(b.board.current().worker == std::vector<std::string>{"opus"});
-    CHECK(b.board.current().judge == "z-ai/kimi");
+    CHECK(b.board.current().worker == Lineup::one("opus"));
+    CHECK(b.board.current().judge == Lineup::one("z-ai/kimi"));
 }
 
 TEST_CASE("staff: what one call changed for this command, the next one leaves alone",
@@ -135,8 +146,8 @@ TEST_CASE("staff: what one call changed for this command, the next one leaves al
     Board b; // "use kimi for this, and from now on glm judges": two calls
     REQUIRE(b.board.apply({{"role", "worker"}, {"model", "kimi"}}));
     REQUIRE(b.board.apply({{"role", "judge"}, {"model", "glm 5.4"}, {"until", "always"}}));
-    CHECK(b.board.current().worker == std::vector<std::string>{"z-ai/kimi"});
-    CHECK(b.board.current().judge == "z-ai/glm-5.4");
+    CHECK(b.board.current().worker == Lineup::one("z-ai/kimi"));
+    CHECK(b.board.current().judge == Lineup::one("z-ai/glm-5.4"));
     REQUIRE(b.board.apply({{"role", "all"}, {"model", "kimi"}, {"until", "exit"}}));
     CHECK(b.board.current() == Staff::all("z-ai/kimi"));
 }
@@ -164,7 +175,7 @@ TEST_CASE("staff: a command-scoped main change says the main agent did not switc
     auto only = b.board.apply({{"role", "all"}, {"model", "kimi"}});
     REQUIRE(only);
     CHECK(only->contains("this command's judge stays on glm, the compactor stays on air"));
-    CHECK(b.board.current().worker == std::vector<std::string>{"z-ai/kimi"});
+    CHECK(b.board.current().worker == Lineup::one("z-ai/kimi"));
     CHECK(b.board.base().main == "opus");
 }
 
@@ -224,7 +235,7 @@ TEST_CASE("auto staff: picks made for another main, or none, change nothing", "[
     b.board.offer({});
     CHECK_FALSE(b.board.wants_picks()); // asked once, not before every line
     b.board.run_on(b.board.base());
-    CHECK(b.board.judge_now() == "r/opus");
+    CHECK(b.board.judge_now() == std::vector<std::string>{"r/opus"});
     CHECK(b.board.brief() == "opus");
 }
 
@@ -245,19 +256,20 @@ TEST_CASE("auto staff: lol's picks fill the roles words leave open, main behind 
 
 TEST_CASE("auto staff: the judge is of no family that did the work", "[agent][staff]") {
     Auto a;
-    CHECK(a.board.judge_now() == "r/glm-main"); // nobody else worked: a small task stays on main
+    CHECK(a.board.judge_now().front() ==
+          "r/glm-main"); // nobody else worked: a small task stays on main
     a.board.worked("r/muse-small");
-    CHECK(a.board.judge_now() == "r/gpt-mid");
+    CHECK(a.board.judge_now().front() == "r/gpt-mid");
     CHECK(a.board.models_for("review").front() == "r/gpt-mid");
     a.board.worked("r/gpt-nano"); // an escalation, or `task {model}`
-    CHECK(a.board.judge_now() == "r/gemini-mid");
+    CHECK(a.board.judge_now().front() == "r/gemini-mid");
     a.board.worked("r/gemini-mini");
-    CHECK(a.board.judge_now() == "r/glm-main");
+    CHECK(a.board.judge_now().front() == "r/glm-main");
     a.board.begin_run();
     a.board.worked("r/muse-small");
     REQUIRE(a.board.apply({{"role", "judge"}, {"model", "kimi"}, {"until", "exit"}}));
     a.board.run_on(a.board.base());
-    CHECK(a.board.judge_now() == "z-ai/kimi"); // words win
+    CHECK(a.board.judge_now().front() == "z-ai/kimi"); // words win
 }
 
 TEST_CASE("auto staff: \"just X\" ends lol's picks at once, in the running command too",
@@ -268,15 +280,15 @@ TEST_CASE("auto staff: \"just X\" ends lol's picks at once, in the running comma
     REQUIRE(r);
     CHECK_FALSE(r->contains("muse-small"));
     CHECK(a.board.models_for("explore") == std::vector<std::string>{"z-ai/glm"});
-    CHECK(a.board.judge_now() == "r/glm-main");
-    CHECK(a.board.compact_now() == "r/glm-main");
+    CHECK(a.board.judge_now().front() == "r/glm-main");
+    CHECK(a.board.compact_now().front() == "r/glm-main");
     a.board.end_command();
-    CHECK(a.board.compact_now() == "r/muse-small");
+    CHECK(a.board.compact_now().front() == "r/muse-small");
 
     REQUIRE(a.board.apply({{"role", "all"}, {"model", "glm"}, {"until", "always"}}));
     CHECK(a.all_on_main);
     CHECK_FALSE(a.board.wants_picks());
-    CHECK(a.board.judge_now() == "r/glm-main"); // the running command as well
+    CHECK(a.board.judge_now().front() == "r/glm-main"); // the running command as well
     REQUIRE(a.board.apply({{"role", "judge"}, {"model", "kimi"}, {"until", "always"}}));
     CHECK(a.all_on_main);       // "from now on just glm, kimi judges": still no picks of lol's
     a.board.main_is("r/other"); // `/model` starts afresh
@@ -295,10 +307,10 @@ TEST_CASE("auto staff: a barred pick leaves its roles to main, for good", "[agen
     CHECK(a.board.bar("r/muse-small"));
     CHECK_FALSE(a.board.bar("r/muse-small"));
     CHECK(a.board.models_for("worker") == std::vector<std::string>{"r/glm-main"});
-    CHECK(a.board.compact_now() == "r/glm-main");
+    CHECK(a.board.compact_now().front() == "r/glm-main");
     a.board.worked("r/glm-main");
     CHECK(a.board.bar("r/gpt-mid"));
-    CHECK(a.board.judge_now() == "r/gemini-mid");
+    CHECK(a.board.judge_now().front() == "r/gemini-mid");
 }
 
 TEST_CASE("auto staff: the brief names who does what, a short list and its source",
@@ -328,7 +340,7 @@ TEST_CASE(
     REQUIRE(r);
     CHECK(r->contains("Resolved: deepseek → z-ai/deepseek; gpt → z-ai/gpt. Not found, so main "
                       "(opus) takes their seats: no model matches \"nope hy4\""));
-    CHECK(b.board.current().worker ==
+    CHECK(b.board.current().worker.mix ==
           std::vector<std::string>{"z-ai/deepseek", "opus", "z-ai/gpt"});
     // Eight seats, round-robin over the three.
     std::vector<std::string> seats;
@@ -352,5 +364,88 @@ TEST_CASE("staff: an unknown worker for this command falls back to the main that
     const auto r = b.board.apply({{"role", "worker"}, {"model", "glm, nope hy4"}});
     REQUIRE(r);
     CHECK(r->contains("Not found, so main (opus) takes their seats"));
-    CHECK(b.board.current().worker == std::vector<std::string>{"z-ai/glm", "opus"});
+    CHECK(b.board.current().worker.mix == std::vector<std::string>{"z-ai/glm", "opus"});
+}
+
+TEST_CASE("staff: a role's words: commas mix, then falls back, both in one phrase",
+          "[agent][staff]") {
+    // Failure first: only the workers took a list; a plan list was refused.
+    const auto mix = lineup_words("deepseek 4, hy4 flash and sonnet");
+    CHECK(mix.mix == std::vector<std::string>{"deepseek 4", "hy4 flash", "sonnet"});
+    CHECK(mix.fallbacks.empty());
+    const auto chain = lineup_words("deepseek 4 then hy4 flash, then sonnet");
+    CHECK(chain.mix == std::vector<std::string>{"deepseek 4"});
+    CHECK(chain.fallbacks == std::vector<std::string>{"hy4 flash", "sonnet"});
+    const auto both = lineup_words("ds 4, hy4 flash then sonnet");
+    CHECK(both.mix == std::vector<std::string>{"ds 4", "hy4 flash"});
+    CHECK(both.fallbacks == std::vector<std::string>{"sonnet"});
+    CHECK(model_refs("ds 4, hy4 flash then sonnet") ==
+          std::vector<std::string>{"ds 4", "hy4 flash", "sonnet"});
+}
+
+TEST_CASE("staff: any role takes a list; its agents rotate across the mix, each falls back",
+          "[agent][staff]") {
+    Board b;
+    REQUIRE(b.board.apply({{"role", "plan"}, {"model", "opus, gpt 6.2"}}));
+    CHECK(b.board.models_for("plan") == std::vector<std::string>{"z-ai/opus", "z-ai/gpt-6.2"});
+    CHECK(b.board.models_for("plan") == std::vector<std::string>{"z-ai/gpt-6.2", "z-ai/opus"});
+    // `then`: every agent starts on the first; the others stand in only, in order.
+    REQUIRE(
+        b.board.apply({{"role", "explore"}, {"model", "deepseek 4 then hy4 flash then sonnet"}}));
+    for (int i = 0; i < 2; ++i) {
+        CHECK(b.board.models_for("explore") ==
+              std::vector<std::string>{"z-ai/deepseek-4", "z-ai/hy4-flash", "z-ai/sonnet"});
+    }
+    // Both: the mix rotates, the shared fallback stays last.
+    const auto r = b.board.apply({{"role", "worker"}, {"model", "ds 4, hy4 flash then sonnet"}});
+    REQUIRE(r);
+    CHECK(r->contains("worker z-ai/ds-4, z-ai/hy4-flash then z-ai/sonnet"));
+    CHECK(b.board.models_for("worker") ==
+          std::vector<std::string>{"z-ai/ds-4", "z-ai/hy4-flash", "z-ai/sonnet"});
+    CHECK(b.board.models_for("a-custom-role") ==
+          std::vector<std::string>{"z-ai/hy4-flash", "z-ai/ds-4", "z-ai/sonnet"});
+    // The compactor of the command and its fallbacks.
+    REQUIRE(b.board.apply({{"role", "compact"}, {"model", "kimi then glm"}, {"until", "exit"}}));
+    b.board.run_on(b.board.base());
+    CHECK(b.board.compact_now() == std::vector<std::string>{"z-ai/kimi", "z-ai/glm"});
+}
+
+TEST_CASE("staff: a judge list prefers the first of a family that did none of the work",
+          "[agent][staff]") {
+    Board b;
+    REQUIRE(
+        b.board.apply({{"role", "judge"}, {"model", "gpt 6, glm 5, claude"}, {"until", "exit"}}));
+    b.board.run_on(b.board.base());
+    CHECK(b.board.judge_now() ==
+          std::vector<std::string>{"z-ai/gpt-6", "z-ai/glm-5", "z-ai/claude"});
+    b.board.worked("r/gpt-5-mini");
+    CHECK(b.board.judge_now() ==
+          std::vector<std::string>{"z-ai/glm-5", "z-ai/gpt-6", "z-ai/claude"});
+    b.board.worked("x/glm-4");
+    CHECK(b.board.judge_now().front() == "z-ai/claude");
+    CHECK(b.board.models_for("review").front() == "z-ai/claude");
+}
+
+TEST_CASE("staff: main is one model; several are refused with the `then` hint", "[agent][staff]") {
+    Board b;
+    const auto mixed = b.board.apply({{"role", "main"}, {"model", "kimi, glm"}});
+    REQUIRE_FALSE(mixed);
+    CHECK(mixed.error() == "main takes one model; for fallbacks say \"kimi then glm\"");
+    CHECK_FALSE(b.board.apply({{"role", "all"}, {"model", "kimi and glm"}}));
+    CHECK(b.chains.empty());
+    // Its fallbacks go to its ref's chain, as `/model kimi then glm` sets them.
+    REQUIRE(b.board.apply({{"role", "main"}, {"model", "kimi then glm"}}));
+    REQUIRE(b.chains.size() == 1);
+    CHECK(b.chains[0] == std::vector<std::string>{"z-ai/kimi", "z-ai/glm"});
+    CHECK(b.board.base().main == "z-ai/kimi");
+    // An unknown name for main is never filled in.
+    CHECK_FALSE(b.board.apply({{"role", "main"}, {"model", "kimi then nope"}}));
+}
+
+TEST_CASE("auto staff: a role's list replaces lol's pick for it, main behind none of it",
+          "[agent][staff]") {
+    Auto a;
+    REQUIRE(a.board.apply({{"role", "plan"}, {"model", "opus then gpt"}}));
+    CHECK(a.board.models_for("plan") == std::vector<std::string>{"z-ai/opus", "z-ai/gpt"});
+    CHECK(a.board.summary().contains("plan claude-big")); // the base: words for this command
 }

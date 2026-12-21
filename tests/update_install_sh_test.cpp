@@ -354,50 +354,28 @@ TEST_CASE("install.sh ships the same release key as the binary", "[update]") {
     CHECK(raw == kReleasePublicKey);
 }
 
-TEST_CASE("install.sh checks the binary where it installs it, so a noexec /tmp works",
+TEST_CASE("install.sh runs the binary only from a private dir of its own, never the install dir",
           "[update][slow]") {
     if (!have("curl") || !have("openssl")) {
         SKIP("needs curl and openssl");
     }
     const Fixture f;
-    // The binary says where it ran from: not TMPDIR (noexec on many hardened machines), but a
-    // fresh directory of the installer's own inside the install dir, so another user who can write
-    // that dir cannot swap the file between the check and the rename.
+    // The binary says where it ran from: a fresh 0700 dir under TMPDIR, so nobody else who can
+    // write the install dir can change what the installer runs.
+    const auto tmpdir = f.tmp.path() / "tmpdir";
+    std::filesystem::create_directories(tmpdir);
     const auto where = f.tmp.path() / "ran-from";
     const auto mode = f.tmp.path() / "ran-from-mode";
     f.publish(std::format("#!/bin/sh\ndir=$(dirname \"$0\")\nprintf '%s' \"$dir\" > '{}'\n"
                           "stat -c %a \"$dir\" > '{}'\necho 'lol 0.2.0'\n",
                           where.string(),
                           mode.string()));
-    REQUIRE(f.run() == 0);
+    REQUIRE(f.run("/usr/bin:/bin", {"TMPDIR=" + tmpdir.string()}) == 0);
     INFO(f.output());
-    CHECK(std::filesystem::path{test::read_file(where)}.parent_path() == f.bin);
+    CHECK(std::filesystem::path{test::read_file(where)}.parent_path() == tmpdir);
     CHECK(test::read_file(mode) == "700\n");
     CHECK(test::listing(f.bin) == std::vector<std::string>{"lol"});
-}
-
-TEST_CASE("install.sh refuses an install dir another user can change, and nothing runs there",
-          "[update][slow]") {
-    if (!have("curl") || !have("openssl")) {
-        SKIP("needs curl and openssl");
-    }
-    const Fixture f;
-    f.publish(std::format("#!/bin/sh\ntouch '{}'\necho 'lol 0.2.0'\n", f.payload_ran().string()));
-    namespace fs = std::filesystem;
-    // Writable by anyone, not sticky: another user could rename what is staged there.
-    const auto shared = f.tmp.path() / "shared";
-    fs::create_directories(shared / "bin");
-    fs::permissions(shared, fs::perms::all);
-    CHECK(f.run("/usr/bin:/bin", {"LOL_INSTALL_DIR=" + (shared / "bin").string()}) == 1);
-    INFO(f.output());
-    CHECK(f.output().contains("can be changed by another user"));
-    CHECK_FALSE(fs::exists(f.payload_ran()));
-    CHECK(test::listing(shared / "bin").empty());
-
-    // Sticky, as /tmp is: nobody else may rename what is not theirs.
-    fs::permissions(shared, fs::perms::all | fs::perms::sticky_bit);
-    REQUIRE(f.run("/usr/bin:/bin", {"LOL_INSTALL_DIR=" + (shared / "bin").string()}) == 0);
-    CHECK(fs::exists(shared / "bin" / "lol"));
+    CHECK(test::listing(tmpdir).empty());
 }
 
 TEST_CASE("install.sh leaves no partial file when the binary does not run", "[update][slow]") {

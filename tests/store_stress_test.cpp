@@ -46,10 +46,19 @@ public:
             if (!db) {
                 return 2;
             }
-            const auto made = sessions::create(
-                *db,
-                {.cwd = std::format("/w/{}", index), .repo_root = std::format("/w/{}", index)},
-                std::chrono::system_clock::now());
+            // Busy past the timeout is the load, not a loss: ask again, as for a message below.
+            const auto create = [&] {
+                return sessions::create(
+                    *db,
+                    {.cwd = std::format("/w/{}", index), .repo_root = std::format("/w/{}", index)},
+                    std::chrono::system_clock::now());
+            };
+            auto made = create();
+            for (int busy = 0; !made && made.error().code == Code::busy && busy < kBusyTries;
+                 ++busy) {
+                made.~expected();
+                std::construct_at(&made, create());
+            }
             if (!made) {
                 return 3;
             }
@@ -148,7 +157,10 @@ TEST_CASE("stress: 10 writers on one lol.db, 40 killed with -9: nothing reported
         for (int n = 0; n < before; ++n) {
             // One that stopped by itself (lol.db would not open, a write failed) fails the test:
             // only a kill may end a writer.
-            REQUIRE(victim->next(saved));
+            if (!victim->next(saved)) {
+                // 2: would not open, 3: no session, 4: the pipe, 5: busy or another error.
+                FAIL("a writer stopped by itself, exit " << victim->wait());
+            }
             note(saved);
         }
         ::kill(victim->pid(), SIGKILL);

@@ -20,7 +20,7 @@ Where it comes from: the owner's doctrine (75 rules mined from ~9k real prompts,
 Prompt rules:
 - Provider-neutral: never "you are <vendor model>". The model id goes in the Environment block (some models reason less when they don't know what they are).
 - Per-model add-ons, small: `prompts/models/<family>.md` appended when the family needs it (e.g. apply_patch for GPT-family, tool-call discipline for weaker open models). Strong models get less prompt, not more. None ships yet: no family has needed one.
-- `prompts/system.md` stays at most 16,000 bytes (`tests/embed_test.cpp`). It ends with `# Environment`, the volatile part (date, scratch dir, git counts, staff), which lol sends as a second system block after the cache mark on the stable one.
+- `prompts/system.md` stays at most 16,000 bytes (`tests/embed_test.cpp`). It ends with `# Environment`, the volatile part (date, scratch dir, the session's scratchpad with its rule, git counts, staff), which lol sends as a second system block after the cache mark on the stable one.
 - A tool's guidance lives in its tool description, and only loaded tools are described.
 - Each rule carries its reason in a few words; no pressure framing, no emojis.
 - Signal, not noise ([00](00-thesis.md) Principle 2), in every prompt that writes for a reader (the user, main, the next turn): lead with the result or decision, every line carries intent, no preamble, redundant restating of the ask in replies, narration, filler, hedging, praise or apology, "not verified" when it wasn't, exact paths and numbers. Complete over short: no required item is dropped to be brief. The prompts are written the same way: a cut that changes a rule's meaning is not made. compact.md keeps the original goal verbatim plus its one-line restatement on purpose: the summary replaces the history, so it is the next turn's only copy. `tests/embed_test.cpp` holds the anchors.
@@ -61,15 +61,16 @@ Per directory, from the git root down to the cwd, **all** of these that exist ar
 | `.opencode/command(s)/*.md`, `~/.config/opencode/command/` | same; frontmatter `agent`, `model` |
 | `.gemini/commands/**/*.toml`, `.qwen/commands/` | `prompt = """…"""`, `{{args}}`, `!{cmd}`, `@{path}` |
 | `~/.codex/prompts/*.md` | `$ARGUMENTS`, `$1…` |
-| `.cursor/commands/*.md` | body is the prompt |
+| `.cursor/commands/*.md`, `~/.cursor/commands/` | body is the prompt |
+| `.github/prompts/*.prompt.md` (Copilot prompt files) | frontmatter `description`, `model`; `x.prompt.md` is `/x` |
 | `~/.lol/commands/` | lol's own, Claude Code format |
-A repo's `planx` / `feature` / `init` overrides the built-in. A command's `model` is matched like any model name ([02](02-providers-and-profiles.md)); one nobody here serves (another tool's id) runs on the main model, and lol says so. `/<name>` also runs a skill, after the built-ins and the commands: its body is the prompt, `$ARGUMENTS` or the words after the name its input. Name clashes: project beats user; within a level, `.claude` > `.opencode` > others (first wins, `/commands` lists the shadowed ones).
+A repo command named like one of lol's (`feature`, `planx`, `goal`, `init`, a housekeeping word) never overrides it: it is `/l<name>` (`/lfeature`, l for local). A command's `model` is matched like any model name ([02](02-providers-and-profiles.md)); one nobody here serves (another tool's id) runs on the main model, and lol says so. `/<name>` also runs a skill, after the built-ins and the commands: its body is the prompt, `$ARGUMENTS` or the words after the name its input. Name clashes: project beats user; within a level, `.claude` > `.opencode` > others (first wins, `/commands` lists the shadowed ones).
 
 ### Subagents (roles for `task`)
-`.claude/agents/*.md`, `.opencode/agent(s)/*.md`, `.qwen/agents/*.md`, `.gemini/agents/*.md`, and user-level equivalents. Body = the role's prompt (wrapped by [`prompts/subagent.md`](../../prompts/subagent.md)); frontmatter `name`, `description`, `model` (mapped through lol aliases; unknown vendor ids fall back to the team's `worker`), `tools` (narrows the set; unknown tool names ignored).
+`.claude/agents/*.md`, `.opencode/agent(s)/*.md`, `.qwen/agents/*.md`, `.gemini/agents/*.md`, `.cursor/agents/*.md`, `.github/agents/*.md` (Copilot; `x.agent.md` is the role `x`), and user-level equivalents (`~/.copilot/agents/` for Copilot). Codex's `.codex/agents/*.toml` are config layers, not markdown roles: not read. Body = the role's prompt (wrapped by [`prompts/subagent.md`](../../prompts/subagent.md)); frontmatter `name`, `description`, `model` (mapped through lol aliases; unknown vendor ids fall back to the team's `worker`), `tools` (narrows the set; unknown tool names ignored).
 
 ### Skills
-`*/skills/*/SKILL.md` under `.claude`, `.agents`, `.opencode`, `.codex`, `.gemini`, `.qwen`, `.kimi`, `.lol`, project then user level (`~/.claude/skills`, `~/.agents/skills`, `~/.codex/skills`, `~/.config/opencode/skills`, `~/.lol/skills`), then lol's built-ins. Same name: project > user > built-in. Index = name + description; body loaded by the `skill` tool; relative paths inside resolve against the skill's dir.
+`*/skills/*/SKILL.md` under `.claude`, `.agents`, `.opencode`, `.codex`, `.gemini`, `.qwen`, `.kimi`, `.cursor`, `.github`, `.lol`, project then user level (`~/.claude/skills`, `~/.agents/skills`, `~/.codex/skills`, `~/.config/opencode/skills`, `~/.cursor/skills`, `~/.copilot/skills`, `~/.lol/skills`), then lol's built-ins. Same name: project > user > built-in. Index = name + description; body loaded by the `skill` tool; relative paths inside resolve against the skill's dir.
 
 ### MCP servers
 | Scope | Files (same `mcpServers` format as Claude Code) |

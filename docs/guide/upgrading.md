@@ -16,7 +16,7 @@ Your config, your repos' `.claude/` and your sessions are kept. `lol.db` gains c
 - **Routers**: every model call carries a session key, so a router keeps each agent on one account and its cache; lol shows the router's pool and ends at once on a refusal the router marks as final ([Providers](providers.md)).
 - **Current Claude models on an Anthropic key**: reasoning is asked for in the form each model takes.
 - **`lol -p`**: a closed stdout ends the run with exit 141; SIGTERM, SIGINT or SIGHUP stops it like Esc (exit 1, the report still written); provider errors go to stderr; text that is not UTF-8 is made so ([Scripts](scripts.md#exit-codes)).
-- **`/init` no longer writes `.claude/commands/planx.md` and `feature.md`**: a copy in the repo replaces lol's own command, and with it every later improvement. If 1.0's `/init` wrote them and you never changed them, delete them.
+- **`/feature`, `/planx` and `/goal` are always lol's own.** A repo's `.claude/commands/feature.md` or `planx.md` no longer replaces them: run it as `/lfeature` or `/lplanx` (`l` for local). `/init` no longer writes these files; if 1.0's `/init` wrote them and you never changed them, delete them.
 - **Screen**: each agent's name keeps one colour, and Ctrl-L redraws lol's screen.
 
 ### What the model can do now

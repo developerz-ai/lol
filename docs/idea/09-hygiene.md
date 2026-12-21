@@ -22,7 +22,7 @@ All guards are always on. There is no setting for them.
 **What the guards are for.** They catch the mistakes an honest model makes on a normal run: a key file staged with `git add -A`, a `.env` under a directory with a space in its name, a scratch log at the root, a stash in a shared checkout. They are not a security boundary against a model or a user trying to get past them: lol is not a sandbox ([decision 002](../decisions/002-yolo-only.md)). A bypass that needs a deliberately crafted command (shell tricks around `git commit`, rewriting git's diff config, splitting a secret across lines on purpose) is out of scope; a mistake a careful model plausibly makes is a guard bug and gets fixed.
 
 ## Cleanup duties (the agent does these, unprompted)
-- Scratch, logs, clones, downloads → `./tmp/lol/` (if the repo has `tmp/`), never the root, never `/tmp` of a shared box.
+- Scratch, logs, clones, downloads → `./tmp/lol/` (if the repo has `tmp/`), never the root, never `/tmp` of a shared box. One-off scripts and temp files → the session's scratchpad ([07](07-storage.md) § Where), deleted when lol exits.
 - Delete what the run created and no longer needs: debug prints, temp files, one-off scripts, merged worktrees, merged local branches it made.
 - Keep the root lean: tool caches go under `tmp/` (`tmp/.bundle`, `tmp/.cache`), not dotdirs at root.
 - Leave docs true: a doc the change falsified is fixed in the same PR.

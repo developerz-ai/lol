@@ -213,6 +213,7 @@ boost::asio::awaitable<agent::CallOutcome> RegistryToolbox::call(const provider:
     tools::Ctx tool_ctx{.cwd = dir,
                         .repo_root = project_root(where_.repo_root, ctx.cwd),
                         .scratch_dir = where_.scratch_dir,
+                        .scratchpad = where_.scratchpad,
                         .session_id = where_.session_id,
                         .call_id = call.id,
                         .services = services_,

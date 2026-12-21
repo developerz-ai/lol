@@ -523,14 +523,15 @@ TEST_CASE("edit: a regex capture's CR and new's line break make one CRLF", "[too
 }
 
 TEST_CASE("edit: one replacement budget holds across every edit of a file", "[tools][edit]") {
-    // Each edit's count started at zero: three 22 MiB replacements in one call held 66 MiB past
-    // the 64 MiB a file's plan may hold.
+    // Each loose edit's count started at zero: three 22 MiB replacements in one call, each under
+    // the cap, held 66 MiB past the 64 MiB a file's plan may hold. Two match on the typographic
+    // rung, one on the whitespace rung: no exact match among them.
     ToolHarness h;
-    const auto p = put(h.dir, "a.txt", "a\nb\nc\n");
+    const auto p = put(h.dir, "a.txt", "x = \u2018a\u2019\ny = \u2018b\u2019\n    if (c)  {\n");
     read_it(h, p);
     const std::string big(22UZ * 1024 * 1024, 'z');
     json::array edits;
-    for (const auto* old : {"a", "b", "c"}) {
+    for (const auto* old : {"x = 'a'", "y = 'b'", "if (c) {"}) {
         edits.push_back(json::object{{"old", old}, {"new", big}});
     }
     const auto r = h.call(lol::tools::edit_tool(),

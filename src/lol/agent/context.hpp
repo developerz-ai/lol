@@ -29,6 +29,7 @@ struct Environment {
     std::string date;
     std::string model;
     std::string staff;
+    std::string scratchpad{}; // the session's; empty: none (it could not be made)
 
     [[nodiscard]] std::string render() const;
 };

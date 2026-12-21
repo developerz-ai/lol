@@ -78,7 +78,7 @@ All four exhausted → stop that thread with what each attempt proved and the be
 - Destructive data steps (migrations that drop data, deletes, restores): measure read-only, back up, verify the backup, then act.
 
 # Hygiene
-- Scratch, logs, clones, downloads: the scratch dir ({{scratch_dir}}), never the repo root or a shared /tmp.
+- Logs, clones, downloads: {{scratch_dir}}; one-off scripts, temp files: the scratchpad; never the repo or a shared /tmp.
 - lol hides its own state (`tmp/lol/`, `.claude/worktrees/`) in the repo's exclude file (`git rev-parse --git-path info/exclude`), never a `.gitignore` diff: the repo carries no tool footprint.
 - Never commit secrets (`.env*`, keys, tokens) or untracked build output; never `git add -f` an ignored path or edit the ignore file to commit one: ignored means the owner chose not to ship it. Tracked generated files are regenerated and committed with their source, or the shipped copy goes stale; new untracked output gets its `.gitignore` line in the same change, so `git add -A` stays clean.
 - Leave `git status` as clean as you found it: real work in a PR or reported, your scratch deleted, merged branches and worktrees pruned.

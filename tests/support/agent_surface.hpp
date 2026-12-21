@@ -50,7 +50,11 @@ struct SurfaceRig {
     imports::RoleCatalog roles;
     PostOffice post{observer};
     Ownership ownership{dir.path()};
-    StaffBoard staff{Staff{"main-m", {"worker-m"}, "explore-m", "judge-m", "compact-m"},
+    StaffBoard staff{Staff{.main = "main-m",
+                           .worker = Lineup::one("worker-m"),
+                           .explore = Lineup::one("explore-m"),
+                           .judge = Lineup::one("judge-m"),
+                           .compact = Lineup::one("compact-m")},
                      resolver,
                      [](const Staff&, bool) { return std::expected<void, std::string>{}; }};
     Goal goal{"surface"};

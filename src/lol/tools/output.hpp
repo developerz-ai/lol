@@ -19,12 +19,6 @@
 
 namespace lol::tools {
 
-// Where a text handed to OutputCapture::on_line sits in its line.
-struct LineEdges {
-    bool starts = true; // the text begins at the line's start
-    bool ends = true;   // the text runs to the line's end
-};
-
 class OutputCapture {
 public:
     struct Limits {
@@ -53,13 +47,9 @@ public:
     void finish();
 
     // Called with each completed line as the model would see it (cleaned, before any cut). A line
-    // longer than 64 KiB is never held whole: it comes in pieces as it is read, each piece led by
-    // the last 1 KiB of the one before, so a short marker on a seam is still seen whole. `edges`
-    // says whether the text starts and ends the line (a piece's end is no line end: `READY$` must
-    // not match there).
-    void on_line(std::function<void(std::string_view, LineEdges edges)> fn) {
-        on_line_ = std::move(fn);
-    }
+    // longer than 64 KiB is never held whole, so it is never passed: a ready line is short, and a
+    // piece of a longer one would fake a line start or end to `^`, `$`, `\A` and `\z`.
+    void on_line(std::function<void(std::string_view)> fn) { on_line_ = std::move(fn); }
 
     // Opens the log now and writes every line held so far: a job moved to the background
     // announces its log path, which must then exist and hold the whole output.
@@ -93,7 +83,6 @@ private:
     void end_line();
     void push_line(std::string line, bool to_spill);
     void spill_partial();
-    void line_piece(bool ends);
     void overflow_to_disk();
     void flush_spill();
     void write_spill(std::string_view text);
@@ -106,12 +95,11 @@ private:
     // A line longer than kMaxPartialLine: its first chunk (kept in RAM, cut like any long line);
     // the whole line goes to the spill in pieces, with no newline invented between them.
     std::string partial_head_;
-    std::string seam_;      // on_line: the last bytes of the piece before, for the next one
     std::string last_line_; // the last completed line (its first kMaxLineInRam bytes)
     std::vector<std::string> head_;
     std::deque<std::string> tail_;
     std::deque<std::uint64_t> recent_; // hashes of recent lines (novelty)
-    std::function<void(std::string_view, LineEdges)> on_line_;
+    std::function<void(std::string_view)> on_line_;
     UniqueFd spill_;
     std::string spill_buf_; // written out by flush_spill() at the end of feed() and finish()
     std::string spill_error_;

@@ -63,6 +63,7 @@ prepare(const Invocation& inv,
         Shell& shell,
         std::filesystem::path root,
         std::string_view scratch_dir,
+        std::string_view scratchpad,
         const tools::SkillSource* skills = nullptr);
 
 // Shell-like split: whitespace separates, quotes group, backslash escapes.

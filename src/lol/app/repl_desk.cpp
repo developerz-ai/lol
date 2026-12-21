@@ -207,7 +207,6 @@ void ReplDesk::begin(const std::string& prompt) {
 // --- what was typed -----------------------------------------------------------------------------
 
 void ReplDesk::submit(ui::Input input) {
-    log::info("repl: submit kind={} name={}", static_cast<int>(input.kind), input.name);
     using K = ui::Input::Kind;
     switch (input.kind) {
     case K::shell:
@@ -500,7 +499,6 @@ void ReplDesk::run(const Job& job) {
         const std::scoped_lock lock(mutex_);
         pulses_ = !quiet_; // the board is this run's now; after an Esc there is nothing to tell
     }
-    log::info("repl: run starts");
     const auto run_typed = [&] {
         return job.command.empty() ? session_.run_text(job.line) : session_.run_line(job.line);
     };
@@ -766,11 +764,17 @@ std::string ReplDesk::staff_text() const {
     }
     const auto staff = session_.staff_now(); // the views below point into it
     const auto main = ui::show::model(staff.main);
-    const std::array<std::pair<std::string_view, std::string_view>, 4> roles{{
-        {"worker", ui::show::model(staff.worker.empty() ? staff.main : staff.worker.front())},
-        {"explore", ui::show::model(staff.explore)},
-        {"judge", ui::show::model(staff.judge)},
-        {"compact", ui::show::model(staff.compact)},
+    // A role's list, short: its first model and how many more (`worker ds-4 +3`).
+    const auto shown = [](const agent::Lineup& lineup) {
+        const auto more = lineup.mix.size() + lineup.fallbacks.size();
+        const auto first = std::string{ui::show::model(lineup.first())};
+        return more > 1 ? std::format("{} +{}", first, more - 1) : first;
+    };
+    const std::array<std::pair<std::string_view, std::string>, 4> roles{{
+        {"worker", shown(staff.worker)},
+        {"explore", shown(staff.explore)},
+        {"judge", shown(staff.judge)},
+        {"compact", shown(staff.compact)},
     }};
     std::string others;
     for (const auto& [role, model] : roles) {
@@ -920,10 +924,10 @@ void ReplDesk::bug(const std::string& text) {
          .owner = session_.command_owner(),
          .session = session_.id(),
          .models = {{"main", staff.main},
-                    {"worker", staff.worker.empty() ? staff.main : staff.worker.front()},
-                    {"explore", staff.explore},
-                    {"judge", staff.judge},
-                    {"compact", staff.compact}},
+                    {"worker", staff.worker.first()},
+                    {"explore", staff.explore.first()},
+                    {"judge", staff.judge.first()},
+                    {"compact", staff.compact.first()}},
          .scrubber = &session_.scrubber(),
          .narrow = true});
     std::ranges::transform(lines, lines.begin(), [this](const auto& l) { return clean(l); });
@@ -1203,7 +1207,7 @@ void ReplDesk::tick() {
         const auto staff = session_.staff_now();
         staff_models.emplace_back(
             ui::show::model(staff.main.empty() ? session_.model() : staff.main));
-        for (const auto& worker : staff.worker) {
+        for (const auto& worker : staff.worker.mix) {
             staff_models.emplace_back(ui::show::model(worker));
         }
     }

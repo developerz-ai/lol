@@ -170,9 +170,17 @@ std::string os_name() {
 } // namespace
 
 std::string Environment::render() const {
-    return std::format("- cwd: {}\n- OS: {}\n- date: {}\n- model: {}\n- staff: {}\n- git: {}\n"
+    // The rule beside the path: subagents read this block too.
+    const auto pad = scratchpad.empty()
+                         ? std::string{}
+                         : std::format("- scratchpad: {0} (one-off scripts and temp files, run by "
+                                       "path: `python3 {0}/x.py`; deleted when lol exits: what to "
+                                       "keep goes in the repo or the scratch dir)\n",
+                                       scratchpad);
+    return std::format("- cwd: {}\n{}- OS: {}\n- date: {}\n- model: {}\n- staff: {}\n- git: {}\n"
                        "- tree (2 levels):\n{}",
                        cwd,
+                       pad,
                        os,
                        date,
                        model,

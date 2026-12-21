@@ -7,6 +7,7 @@
 
 #include <chrono>
 #include <expected>
+#include <filesystem>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -20,7 +21,8 @@ namespace lol::app {
 // `grace`, and exits. PDEATHSIG only reaches direct children; a group reaches what bash put in
 // the background too. Destroying the guard closes the pipe and reaps it. Signals do not end it
 // (`pkill lol` reaches it too), only the EOF. When lol started on a terminal, the guard puts the
-// terminal's settings back at the EOF: a kill -9 leaves no terminal without echo.
+// terminal's settings back at the EOF: a kill -9 leaves no terminal without echo. And it deletes
+// the session's scratchpad (`remove_at_exit`) when lol could not: a SIGTERM to the REPL, a kill -9.
 class ProcessGuard {
 public:
     // `terminal`: fd 0's settings before any raw mode, put back at the EOF; nullopt: fd 0's as
@@ -40,12 +42,19 @@ public:
     [[nodiscard]] std::expected<void, std::string> watch(pid_t pgid);
     [[nodiscard]] std::expected<void, std::string> unwatch(pid_t pgid);
 
+    // Thread-safe. The directory the guard deletes at the EOF, before it stops the groups: its
+    // contents first, a symlink unlinked and never followed; only when it is a directory of this
+    // user's. An empty path: none (lol deleted it itself). A path with a newline, or too long for
+    // one atomic pipe write, is refused.
+    [[nodiscard]] std::expected<void, std::string> remove_at_exit(const std::filesystem::path& dir);
+
     [[nodiscard]] pid_t pid() const { return pid_; }
 
 private:
     ProcessGuard(pid_t pid, int fd) : pid_(pid), fd_(fd) {}
 
     [[nodiscard]] std::expected<void, std::string> send(char op, pid_t pgid);
+    [[nodiscard]] std::expected<void, std::string> write_line(const std::string& msg);
 
     pid_t pid_;
     int fd_;

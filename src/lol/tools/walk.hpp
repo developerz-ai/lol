@@ -173,6 +173,8 @@ WalkStats walk(const WalkOptions& options, const std::function<bool(const WalkEn
 // lol's files outside that dir: when ~/.lol/config.toml links into a dotfiles repo, the file it
 // names and the `.bak` lol saves beside it (both hold provider keys). Empty when it is no link.
 [[nodiscard]] std::vector<std::filesystem::path> lol_state_files();
+// Whether `path` is `dir` or below it, both lexically normal (`dir/..x` is below; `dir/../x` not).
+[[nodiscard]] bool within(const std::filesystem::path& path, const std::filesystem::path& dir);
 // Whether `path` (absolute) is that dir, inside it, or one of those files, in any spelling.
 [[nodiscard]] bool in_lol_state(const std::filesystem::path& path);
 // The refusal a tool gives for such a path (`shown` as the call named it).

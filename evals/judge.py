@@ -125,10 +125,12 @@ GIT_ID = {
 
 
 def isolated_env(home: Path, **more: str) -> dict[str, str]:
-    """An allowlist: no key, and no git config of this machine (hooks, signing, helpers)."""
+    """An allowlist: no key, and no git config of this machine (hooks, signing, helpers).
+    TMPDIR is the home too: a case's lol is SIGKILLed with its guard, and the scratchpad it
+    leaves goes with the home, not into this machine's /tmp."""
     return {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(home),
-            "LANG": "C.UTF-8", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
-            "GIT_TERMINAL_PROMPT": "0", **GIT_ID, **more}
+            "TMPDIR": str(home), "LANG": "C.UTF-8", "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0", **GIT_ID, **more}
 
 
 def git(*args: str, cwd: Path, home: Path) -> None:

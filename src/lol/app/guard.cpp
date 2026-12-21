@@ -2,17 +2,24 @@
 
 #include "lol/app/log.hpp"
 
+#include <dirent.h>
 #include <fcntl.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
 
+#include <climits>
+
 #include <array>
 #include <csignal>
+#include <cstddef>
+#include <cstring>
 #include <ctime>
 #include <format>
+#include <string_view>
 #include <system_error>
 
 namespace lol::app {
@@ -41,6 +48,62 @@ void close_from(int first) {
 
 // The terminal the guard puts back as it was (fd 4), when lol had one.
 constexpr int kTty = 4;
+
+// One line of the pipe: `+<pgid>`, `-<pgid>`, or `=<dir>` (the scratchpad; `=` alone: none). One
+// atomic write at most, so never a line torn by another thread's.
+constexpr std::size_t kLine = PIPE_BUF;
+
+// How deep a scratchpad is emptied: what is deeper is the daily maintenance's.
+constexpr int kDepth = 16;
+
+// Empties the directory `dir` is open on, never through a symlink: each entry is unlinked, a
+// directory emptied first and then removed. What cannot go (deeper, busy) stays for maintenance.
+void empty_dir(int dir, int depth) {
+    alignas(8) std::array<char, 2048> buf{};
+    constexpr auto kReclenAt = offsetof(struct dirent64, d_reclen);
+    constexpr auto kNameAt = offsetof(struct dirent64, d_name);
+    for (;;) {
+        const long n = ::syscall(SYS_getdents64, dir, buf.data(), buf.size());
+        if (n <= 0) {
+            return;
+        }
+        for (std::size_t at = 0; at < static_cast<std::size_t>(n);) {
+            unsigned short reclen = 0;
+            std::memcpy(&reclen, &buf[at + kReclenAt], sizeof reclen);
+            const char* name = &buf[at + kNameAt];
+            at += reclen;
+            const std::string_view entry(name);
+            if (entry == "." || entry == ".." || ::unlinkat(dir, name, 0) == 0 || errno != EISDIR ||
+                depth == 0) {
+                continue;
+            }
+            const int sub = ::openat(dir, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            if (sub < 0) {
+                continue;
+            }
+            empty_dir(sub, depth - 1);
+            (void)::close(sub);
+            (void)::unlinkat(dir, name, AT_REMOVEDIR);
+        }
+    }
+}
+
+// The scratchpad lol left: only a directory of this user's, opened without following a symlink.
+void remove_tree(const char* path) {
+    const int dir = ::open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dir < 0) {
+        return;
+    }
+    struct stat st{};
+    const bool ours = ::fstat(dir, &st) == 0 && st.st_uid == ::geteuid();
+    if (ours) {
+        empty_dir(dir, kDepth);
+    }
+    (void)::close(dir);
+    if (ours) {
+        (void)::rmdir(path);
+    }
+}
 
 [[noreturn]] void guard_main(int in,
                              std::chrono::milliseconds::rep grace_ms,
@@ -89,8 +152,10 @@ constexpr int kTty = 4;
     std::array<pid_t, kMaxGroups> groups{};
     std::size_t count = 0;
     std::array<char, 512> buf{};
-    std::array<char, 32> line{};
+    std::array<char, kLine> line{};
+    std::array<char, kLine> pad{}; // the scratchpad, NUL-terminated; empty: none
     std::size_t len = 0;
+    bool cut = false; // the line was longer than kLine: it is dropped
     for (;;) {
         const ssize_t n = ::read(3, buf.data(), buf.size());
         if (n < 0 && errno == EINTR) {
@@ -104,9 +169,21 @@ constexpr int kTty = 4;
             if (c != '\n') {
                 if (len < line.size()) {
                     line[len++] = c;
+                } else {
+                    cut = true;
                 }
                 continue;
             }
+            if (len > 0 && line[0] == '=') {
+                // A path cut short is never deleted: the guard then deletes none.
+                const std::size_t size = cut ? 0 : len - 1;
+                std::memcpy(pad.data(), &line[1], size);
+                pad[size] = '\0';
+                len = 0;
+                cut = false;
+                continue;
+            }
+            cut = false;
             pid_t pgid = 0;
             for (std::size_t j = 1; j < len; ++j) {
                 pgid = pgid * 10 + (line[j] - '0');
@@ -127,6 +204,10 @@ constexpr int kTty = 4;
     // A kill -9 leaves the terminal as lol's line editor set it: no echo, raw keys.
     if (tty) {
         (void)::tcsetattr(kTty, TCSANOW, terminal);
+    }
+    // First: a lol that starts next on the same session makes the dir again, and must not lose it.
+    if (pad[0] != '\0') {
+        remove_tree(pad.data());
     }
     for (std::size_t k = 0; k < count; ++k) {
         (void)::kill(-groups[k], SIGTERM);
@@ -230,13 +311,24 @@ std::expected<void, std::string> ProcessGuard::unwatch(pid_t pgid) {
     return send('-', pgid);
 }
 
+std::expected<void, std::string> ProcessGuard::remove_at_exit(const std::filesystem::path& dir) {
+    const auto& path = dir.native();
+    if (path.contains('\n') || path.contains('\0') || path.size() + 2 > kLine) {
+        return std::unexpected(std::format("refusing to leave {} to the guard", path));
+    }
+    return write_line(std::format("={}\n", path));
+}
+
 std::expected<void, std::string> ProcessGuard::send(char op, pid_t pgid) {
     if (pgid <= 1) {
         return std::unexpected(std::format("refusing to guard process group {}", pgid));
     }
-    const auto msg = std::format("{}{}\n", op, pgid);
+    return write_line(std::format("{}{}\n", op, pgid));
+}
+
+std::expected<void, std::string> ProcessGuard::write_line(const std::string& msg) {
     const std::scoped_lock lock(mutex_);
-    const ssize_t n = ::write(fd_, msg.data(), msg.size()); // < PIPE_BUF: atomic
+    const ssize_t n = ::write(fd_, msg.data(), msg.size()); // <= PIPE_BUF: atomic
     if (n != static_cast<ssize_t>(msg.size())) {
         return std::unexpected(errno_text("guard write"));
     }

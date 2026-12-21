@@ -1,5 +1,6 @@
 #include "lol/agent/imports.hpp"
 
+#include "lol/agent/commands.hpp"
 #include "lol/agent/files.hpp"
 #include "lol/agent/frontmatter.hpp"
 #include "lol/agent/glob.hpp"
@@ -100,6 +101,7 @@ constexpr std::array kProjectCommands = {
     CommandSource{".gemini/commands", CommandDef::Syntax::gemini_toml, true},
     CommandSource{".qwen/commands", CommandDef::Syntax::gemini_toml, true},
     CommandSource{".cursor/commands", CommandDef::Syntax::markdown, false},
+    CommandSource{".github/prompts", CommandDef::Syntax::markdown, false}, // Copilot `x.prompt.md`
 };
 
 constexpr std::array kUserCommands = {
@@ -110,6 +112,7 @@ constexpr std::array kUserCommands = {
     CommandSource{".gemini/commands", CommandDef::Syntax::gemini_toml, true},
     CommandSource{".qwen/commands", CommandDef::Syntax::gemini_toml, true},
     CommandSource{".codex/prompts", CommandDef::Syntax::markdown, false},
+    CommandSource{".cursor/commands", CommandDef::Syntax::markdown, false},
 };
 
 constexpr std::array kRoleDirs = {
@@ -118,6 +121,8 @@ constexpr std::array kRoleDirs = {
     std::string_view{".opencode/agents"},
     std::string_view{".qwen/agents"},
     std::string_view{".gemini/agents"},
+    std::string_view{".cursor/agents"},
+    std::string_view{".github/agents"}, // Copilot: `x.md` or `x.agent.md`
 };
 
 constexpr std::array kUserRoleDirs = {
@@ -127,6 +132,8 @@ constexpr std::array kUserRoleDirs = {
     std::string_view{".config/opencode/agents"},
     std::string_view{".qwen/agents"},
     std::string_view{".gemini/agents"},
+    std::string_view{".cursor/agents"},
+    std::string_view{".copilot/agents"},
 };
 
 constexpr std::array kSkillDirs = {
@@ -137,6 +144,8 @@ constexpr std::array kSkillDirs = {
     std::string_view{".gemini/skills"},
     std::string_view{".qwen/skills"},
     std::string_view{".kimi/skills"},
+    std::string_view{".cursor/skills"},
+    std::string_view{".github/skills"},
     std::string_view{".lol/skills"},
 };
 
@@ -145,6 +154,8 @@ constexpr std::array kUserSkillDirs = {
     std::string_view{".agents/skills"},
     std::string_view{".codex/skills"},
     std::string_view{".config/opencode/skills"},
+    std::string_view{".cursor/skills"},
+    std::string_view{".copilot/skills"},
     std::string_view{".lol/skills"},
 };
 
@@ -744,6 +755,9 @@ std::string command_name(const fs::path& base, const fs::path& file) {
     auto rel = file.lexically_relative(base);
     rel.replace_extension();
     auto name = rel.generic_string();
+    if (name.ends_with(".prompt")) { // Copilot's `review.prompt.md` is `/review`
+        name.resize(name.size() - std::string_view(".prompt").size());
+    }
     std::ranges::replace(name, '/', ':');
     return name;
 }
@@ -810,6 +824,11 @@ void collect_commands(const fs::path& root,
             if (!def) {
                 cat.problems.push_back(Listed{f.string(), def.error()});
                 continue;
+            }
+            // lol's own commands are never overridden: the repo's `feature.md` is `/lfeature`.
+            if (std::ranges::contains(kRunCommands, def->name) ||
+                std::ranges::contains(kHousekeeping, def->name)) {
+                def->name.insert(0, "l");
             }
             if (cat.find(def->name) != nullptr) {
                 cat.shadowed.push_back(std::move(*def));
@@ -1034,7 +1053,11 @@ RoleCatalog discover_roles(const Roots& roots) {
             }
             auto fm = parse_frontmatter(*text);
             RoleDef role;
-            role.name = fm.get("name").value_or(f.stem().string());
+            auto stem = f.stem().string();
+            if (stem.ends_with(".agent")) { // Copilot's `docs.agent.md` is the role `docs`
+                stem.resize(stem.size() - std::string_view(".agent").size());
+            }
+            role.name = fm.get("name").value_or(stem);
             if (std::ranges::find(roles, role.name, &RoleDef::name) != roles.end()) {
                 continue; // first wins: project before user, .claude before .opencode
             }

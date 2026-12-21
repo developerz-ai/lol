@@ -13,7 +13,9 @@
 #include <array>
 #include <cerrno>
 #include <cstdio>
+#include <cstdlib>
 #include <format>
+#include <memory>
 #include <sstream>
 #include <system_error>
 #include <utility>
@@ -556,49 +558,33 @@ std::expected<Config, Error> load(const fs::path& file) {
 }
 
 std::expected<void, Error> save(const fs::path& file, const Config& config) {
-    // A config.toml that links into a dotfiles repo stays a link: the file it names is written.
-    // Followed link by link: weakly_canonical stops at one whose target is not there yet, and the
-    // rename would then replace the link itself.
+    // A config.toml that links into a dotfiles repo stays a link: the file it names is written,
+    // in the directory realpath(3) gives for it: the kernel's own answer, `..` and dangling links
+    // included. A directory that does not resolve refuses the save; nothing is guessed.
     std::error_code ec; // a missing file is no link: written as is
     fs::path target = file;
+    const auto refuse = [&file](const fs::path& to, const std::string& why) {
+        return std::unexpected(Error{
+            .code = Code::io,
+            .message = std::format(
+                "not saved: cannot follow the link {} to {}: {}", file.string(), to.string(), why),
+            .fix = {}});
+    };
     for (int hops = 0; fs::is_symlink(target, ec); ++hops) {
-        const auto to = fs::read_symlink(target, ec);
-        if (ec || hops == 40) { // the kernel's own limit: a loop
-            return std::unexpected(
-                Error{.code = Code::io,
-                      .message = std::format("cannot follow the link {}: {}",
-                                             file.string(),
-                                             ec ? ec.message() : std::string("too many links")),
-                      .fix = {}});
+        auto to = fs::read_symlink(target, ec);
+        if (ec || hops == 40) { // 40: the kernel's own limit, a loop
+            return refuse(target, ec ? ec.message() : std::string("too many links"));
         }
-        target = to.is_absolute() ? to : target.parent_path() / to; // the kernel's `..`
-    }
-    if (target != file) {
-        // The kernel walks `..` only out of a directory that is there: `missing/../x` does not
-        // resolve, though it reads like `x`. Nothing to write through, then.
-        fs::path walked;
-        bool gone = false;
-        for (const auto& part : target) {
-            if (gone && part == "..") {
-                return std::unexpected(
-                    Error{.code = Code::io,
-                          .message = std::format("cannot follow the link {}: {} does not exist",
-                                                 file.string(),
-                                                 walked.string()),
-                          .fix = {}});
-            }
-            walked /= part;
-            gone = gone || fs::symlink_status(walked, ec).type() == fs::file_type::not_found;
+        if (!to.is_absolute()) {
+            to = target.parent_path() / to;
         }
-        // No link any more: its directories resolve now, as the kernel would.
-        target = fs::weakly_canonical(target, ec);
-        if (ec) {
-            return std::unexpected(
-                Error{.code = Code::io,
-                      .message =
-                          std::format("cannot follow the link {}: {}", file.string(), ec.message()),
-                      .fix = {}});
+        const auto parent = to.has_parent_path() ? to.parent_path() : fs::path{"."};
+        const std::unique_ptr<char, decltype(&std::free)> real(::realpath(parent.c_str(), nullptr),
+                                                               &std::free);
+        if (real == nullptr) {
+            return refuse(to, errno_text(errno));
         }
+        target = fs::path(real.get()) / to.filename();
     }
     const auto dir = target.has_parent_path() ? target.parent_path() : fs::path{"."};
     if (const auto made = create_private_dir(dir)) {

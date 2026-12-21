@@ -1140,47 +1140,33 @@ TEST_CASE("app: a repo whose git dir is elsewhere still opens worktrees in its m
     CHECK_FALSE(std::filesystem::exists(outer->path / ".claude/worktrees/b"));
 }
 
-TEST_CASE("app: opening a worktree drops only its own stale record, never another's",
-          "[app][worktree]") {
-    Pruning p;
-    const auto a = ensure_worktree(p.root, "a", p.git.runner(), p.git.runner());
-    const auto away = ensure_worktree(p.root, "away", p.git.runner(), p.git.runner());
-    REQUIRE(a.has_value());
-    REQUIRE(away.has_value());
-    // `a` removed by hand; `away` only out of sight (a drive not mounted now).
-    std::filesystem::remove_all(a->path);
-    std::filesystem::remove_all(away->path);
-    const auto again = ensure_worktree(p.root, "a", p.git.runner(), p.git.runner());
-    INFO((again ? std::string{} : again.error().message));
-    REQUIRE(again.has_value());
-    CHECK(std::filesystem::exists(again->path / "README.md"));
-    CHECK(p.git.git(p.root, {"worktree", "list", "--porcelain"})
-              .contains("/.claude/worktrees/away\n"));
-}
-
-TEST_CASE("app: a checkout that comes back while its stale record is dropped loses nothing",
+TEST_CASE("app: a worktree that is gone but still git's is refused, and git's record kept",
           "[app][worktree]") {
     Pruning p;
     const auto wt = ensure_worktree(p.root, "mnt", p.git.runner(), p.git.runner());
+    const auto other = ensure_worktree(p.root, "other", p.git.runner(), p.git.runner());
     REQUIRE(wt.has_value());
-    write_file(wt->path / ".env", "TOKEN=mine\n"); // ignored: git's removal would not keep it
+    REQUIRE(other.has_value());
+    // A staged edit that is in no file: only git's record (its index) holds it.
+    write_file(wt->path / "README.md", "staged\n");
+    p.git.git(wt->path, {"add", "README.md"});
+    write_file(wt->path / "README.md", "# fixture\n");
+    // Both out of sight: a drive not mounted now.
     const auto away = p.dir.path() / "unmounted";
+    const auto other_away = p.dir.path() / "other-unmounted";
     std::filesystem::rename(wt->path, away);
-    // Mounted again just after the open looked and found nothing there: at its second git call.
-    int calls = 0;
-    const RunCommand remounting = [&](std::span<const std::string> argv,
-                                      const std::filesystem::path& cwd) {
-        if (++calls == 2) {
-            std::filesystem::rename(away, wt->path);
-        }
-        return p.git.runner()(argv, cwd);
-    };
-    // The reopen fails (the path is there again) or succeeds; either way nothing is lost.
-    [[maybe_unused]] const auto reopened =
-        ensure_worktree(p.root, "mnt", remounting, p.git.runner());
-    REQUIRE(calls >= 2);
-    CHECK(slurp(wt->path / ".env") == "TOKEN=mine\n");
-    CHECK(std::filesystem::exists(wt->path / "README.md"));
+    std::filesystem::rename(other->path, other_away);
+
+    const auto reopened = ensure_worktree(p.root, "mnt", p.git.runner(), p.git.runner());
+    REQUIRE_FALSE(reopened.has_value());
+    CHECK(reopened.error().message.contains("still has it as a worktree"));
+    CHECK(reopened.error().fix.contains("worktree remove"));
+    // Mounted again: nothing of either was dropped, the staged edit included.
+    std::filesystem::rename(away, wt->path);
+    std::filesystem::rename(other_away, other->path);
+    CHECK(p.git.git(wt->path, {"diff", "--cached", "--name-only"}) == "README.md\n");
+    CHECK(p.git.git(p.root, {"worktree", "list"}).contains("/.claude/worktrees/other "));
+    REQUIRE(ensure_worktree(p.root, "mnt", p.git.runner(), p.git.runner()).has_value());
 }
 
 TEST_CASE("app: a pruned or removed name opens again on a fresh branch, never a merged one",
@@ -1197,11 +1183,13 @@ TEST_CASE("app: a pruned or removed name opens again on a fresh branch, never a 
     CHECK(p.head(again->path) == p.head(p.root));
     CHECK(p.git.git(p.root, {"branch", "--list", "lol/trash/*-done"}).contains("lol/trash/"));
 
-    // A merged branch whose worktree was deleted by hand: git's record is pruned, and the landed
-    // PR is not joined again.
+    // A merged branch whose worktree was deleted by hand: refused while git has its record; once
+    // the user drops it, the landed PR is not joined again.
     const auto gone = p.worktree("gone");
     p.land(gone);
     std::filesystem::remove_all(gone);
+    CHECK_FALSE(ensure_worktree(p.root, "gone", p.git.runner(), p.git.runner()).has_value());
+    p.git.git(p.root, {"worktree", "remove", gone.string()});
     const auto back = ensure_worktree(p.root, "gone", p.git.runner(), p.git.runner());
     INFO((back ? std::string{} : back.error().message));
     REQUIRE(back.has_value());
@@ -1334,40 +1322,6 @@ TEST_CASE("app: a worktree of a repo with a submodule holds the submodule's file
     const auto other = ensure_worktree(root, "other", git.runner(), git.runner());
     REQUIRE(other.has_value());
     CHECK(other->note.contains("submodules could not be checked out"));
-}
-
-TEST_CASE("app: a submodule a later revision adds is checked out when the worktree reopens",
-          "[app][worktree]") {
-    TempDir dir;
-    GitRunner git{dir.path()};
-    write_file(dir.path() / ".gitconfig", "[protocol \"file\"]\n\tallow = always\n");
-    const auto make_sub = [&](const std::string& name) {
-        const auto sub = dir.path() / name;
-        std::filesystem::create_directories(sub);
-        git.git(sub, {"init", "-q", "-b", "main"});
-        write_file(sub / "s.txt", "from " + name + "\n");
-        git.git(sub, {"add", "-A"});
-        git.git(sub, {"commit", "-q", "-m", "s"});
-        return sub;
-    };
-    const auto root = make_repo(git, dir.path(), false);
-    git.git(root, {"submodule", "add", "-q", make_sub("one").string(), "one"});
-    git.git(root, {"commit", "-q", "-m", "one"});
-    const auto first = ensure_worktree(root, "wt", git.runner(), git.runner());
-    REQUIRE(first.has_value());
-    REQUIRE(slurp(first->path / "one/s.txt") == "from one\n");
-
-    // main gains a second submodule; the worktree moves to it, and its directory is empty.
-    git.git(root, {"submodule", "add", "-q", make_sub("two").string(), "two"});
-    git.git(root, {"commit", "-q", "-m", "two"});
-    git.git(first->path, {"merge", "-q", "--ff-only", "main"});
-    REQUIRE_FALSE(std::filesystem::exists(first->path / "two/s.txt"));
-    const auto again = ensure_worktree(root, "wt", git.runner(), git.runner());
-    INFO((again ? std::string{} : again.error().message));
-    REQUIRE(again.has_value());
-    CHECK(again->note.empty());
-    CHECK(slurp(again->path / "two/s.txt") == "from two\n");
-    CHECK(slurp(again->path / "one/s.txt") == "from one\n");
 }
 
 TEST_CASE("app: a worktree with checked-out submodules is kept, untouched, with the reason",

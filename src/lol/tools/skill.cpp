@@ -1,5 +1,5 @@
-// skill (contracts § 3): loads a skill body by name, with {{scratch_dir}} filled; a built-in
-// command (planx, feature, init) loads the same way when no skill has its name.
+// skill (contracts § 3): loads a skill body by name, with {{scratch_dir}} and {{scratchpad}}
+// filled; a built-in command (planx, feature, init) loads the same way when no skill has its name.
 
 #include "lol/tools/skill.hpp"
 
@@ -19,6 +19,7 @@ namespace lol::tools {
 namespace {
 
 constexpr std::string_view kScratch = "{{scratch_dir}}";
+constexpr std::string_view kScratchpad = "{{scratchpad}}";
 constexpr std::string_view kArgs = "{{args}}";
 
 constexpr std::array<CommandSkill, 3> kCommands{{
@@ -78,6 +79,7 @@ boost::asio::awaitable<ToolResult> run_skill(const Args& args, Ctx& ctx) {
     }
     std::string text = std::move(body->text);
     fill(text, kScratch, ctx.scratch_dir.string());
+    fill(text, kScratchpad, ctx.scratchpad.string());
     if (command) {
         fill(text, kArgs, rest);
     }

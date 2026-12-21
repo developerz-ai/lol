@@ -145,7 +145,11 @@ struct Rig {
     imports::RoleCatalog roles;
     PostOffice post{observer};
     Ownership ownership{dir.path()};
-    StaffBoard staff{Staff{"main-m", {"worker-a"}, "cheap", "judge-m", "cheap"},
+    StaffBoard staff{Staff{.main = "main-m",
+                           .worker = Lineup::one("worker-a"),
+                           .explore = Lineup::one("cheap"),
+                           .judge = Lineup::one("judge-m"),
+                           .compact = Lineup::one("cheap")},
                      resolver,
                      [](const Staff&, bool) { return std::expected<void, std::string>{}; }};
     FakeWorktrees worktrees{dir.path()};

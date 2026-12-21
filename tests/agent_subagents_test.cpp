@@ -80,7 +80,11 @@ struct Hive_ {
     imports::RoleCatalog roles;
     PostOffice post{observer};
     Ownership ownership{dir.path()};
-    StaffBoard staff{Staff{"main-m", {"worker-a", "worker-b"}, "cheap", "judge-m", "cheap"},
+    StaffBoard staff{Staff{.main = "main-m",
+                           .worker = {.mix = {"worker-a", "worker-b"}},
+                           .explore = Lineup::one("cheap"),
+                           .judge = Lineup::one("judge-m"),
+                           .compact = Lineup::one("cheap")},
                      resolver,
                      [](const Staff&, bool) { return std::expected<void, std::string>{}; }};
     std::size_t width = kDefaultWidth;
@@ -1638,7 +1642,7 @@ TEST_CASE("task: a planner gets its brief, the plan files only, and the smart mo
     CHECK(std::ranges::contains(asked[0].tools, "edit")); // it writes; ownership bounds where
     // A planner is not a coder: its family may still judge.
     h.staff.worked("main-m");
-    CHECK(h.staff.judge_now() == "cheap-judge");
+    CHECK(h.staff.judge_now().front() == "cheap-judge");
 }
 
 TEST_CASE("task: a cheap worker that failed two checks hands its slice to the planner's model",
@@ -1668,7 +1672,7 @@ TEST_CASE("task: a cheap worker that failed two checks hands its slice to the pl
         CHECK(h.observer.notices[0] ==
               "worker:src failed its check 2 times on cheap-m: smart-m takes over");
         // Both families worked on it: neither judges.
-        CHECK(h.staff.judge_now() == "other-judge");
+        CHECK(h.staff.judge_now().front() == "other-judge");
     }
     SECTION("a worker the user named stays") {
         REQUIRE(h.staff.apply({{"role", "worker"}, {"model", "mine"}}));

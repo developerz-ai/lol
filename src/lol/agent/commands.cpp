@@ -19,7 +19,8 @@ namespace fs = std::filesystem;
 
 namespace {
 
-// Appended to a repo's own `feature`/`planx`/`init`: the doctrine a repo file cannot drop.
+// Appended to a repo's local `/lfeature`, `/lplanx`, `/linit`, `/lgoal`: the doctrine a repo file
+// cannot drop.
 constexpr std::string_view kFooter =
     "\n\n---\nlol: questions go through `ask`, before your first change; after it, decide, say "
     "why in the report, continue. End with the final report in the shape from the system prompt.";
@@ -567,6 +568,7 @@ prepare(const Invocation& inv,
         Shell& shell,
         fs::path root,
         std::string_view scratch_dir,
+        std::string_view scratchpad,
         const tools::SkillSource* skills) {
     using K = Invocation::Kind;
     Prepared p;
@@ -588,19 +590,6 @@ prepare(const Invocation& inv,
     case K::init: {
         p.goal = inv.args.empty() ? std::string("/") + inv.name : inv.args;
         p.judged = inv.kind == K::feature;
-        if (const auto* own = catalog.find(inv.name)) {
-            auto body = co_await expand_command(*own, inv.args, shell, root);
-            if (!body) {
-                co_return std::unexpected(body.error());
-            }
-            p.prompt = std::move(*body);
-            p.prompt += kFooter;
-            if (p.judged) {
-                p.prompt += kJudgedFooter;
-            }
-            p.model = own->model;
-            co_return p;
-        }
         auto tmpl = library.get(std::format("prompts/commands/{}.md", inv.name));
         if (!tmpl) {
             co_return std::unexpected(
@@ -610,7 +599,9 @@ prepare(const Invocation& inv,
         if (!args) {
             co_return std::unexpected(args.error());
         }
-        std::array vars{prompt::Var{"args", *args}, prompt::Var{"scratch_dir", scratch_dir}};
+        std::array vars{prompt::Var{"args", *args},
+                        prompt::Var{"scratch_dir", scratch_dir},
+                        prompt::Var{"scratchpad", scratchpad}};
         auto text = prompt::render(*tmpl, vars);
         if (!text) {
             co_return std::unexpected(text.error().message);
@@ -630,6 +621,15 @@ prepare(const Invocation& inv,
         p.prompt = std::move(*body);
         p.goal = std::format("/{} {}", inv.name, inv.args);
         p.model = def->model;
+        // `l` for local: the repo's own version of one of lol's run commands.
+        if (inv.name.starts_with('l') &&
+            std::ranges::contains(kRunCommands, std::string_view(inv.name).substr(1))) {
+            p.prompt += kFooter;
+            p.judged = inv.name == "lfeature" || inv.name == "lgoal";
+            if (p.judged) {
+                p.prompt += kJudgedFooter;
+            }
+        }
         co_return p;
     }
     case K::skill: {
@@ -640,6 +640,7 @@ prepare(const Invocation& inv,
         // Not expand_command(): a skill is prose, where `!x` and `@types/node` are just text.
         p.prompt = std::string(trim(parse_frontmatter(body->text).body));
         replace_each(p.prompt, "{{scratch_dir}}", scratch_dir);
+        replace_each(p.prompt, "{{scratchpad}}", scratchpad);
         if (p.prompt.contains("$ARGUMENTS")) {
             replace_each(p.prompt, "$ARGUMENTS", inv.args);
         } else if (!inv.args.empty()) {

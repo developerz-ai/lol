@@ -1265,6 +1265,14 @@ std::vector<std::filesystem::path> lol_state_files() {
     return {std::move(target), std::move(backup)};
 }
 
+bool within(const std::filesystem::path& path, const std::filesystem::path& dir) {
+    if (dir.empty()) {
+        return false;
+    }
+    const auto rel = path.lexically_normal().lexically_relative(dir);
+    return !rel.empty() && *rel.begin() != "..";
+}
+
 bool in_lol_state(const std::filesystem::path& path) {
     const auto dirs = lol_state_dirs();
     if (dirs.empty()) {
@@ -1272,12 +1280,8 @@ bool in_lol_state(const std::filesystem::path& path) {
     }
     std::error_code ec;
     const auto real = std::filesystem::weakly_canonical(path, ec);
-    const auto inside = [](const std::filesystem::path& p, const std::filesystem::path& dir) {
-        const auto rel = p.lexically_normal().lexically_relative(dir).generic_string();
-        return !rel.empty() && !rel.starts_with("..");
-    };
     if (std::ranges::any_of(dirs, [&](const std::filesystem::path& dir) {
-            return inside(path, dir) || (!ec && inside(real, dir));
+            return within(path, dir) || (!ec && within(real, dir));
         })) {
         return true;
     }

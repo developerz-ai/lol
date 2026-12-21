@@ -7,13 +7,10 @@
 #include "lol/provider/dialect_util.hpp"
 #include "lol/provider/json_util.hpp"
 
-#include <boost/json/parse.hpp>
-
 #include <algorithm>
 #include <iterator>
 #include <ranges>
 #include <string>
-#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -352,8 +349,6 @@ public:
     [[nodiscard]] bool done() const override { return done_; }
 
 private:
-    struct Call;
-
     void on_choice(const boost::json::object& choice, EventSink& out) {
         if (const auto* delta = json::object_at(choice, "delta")) {
             // vLLM / z.ai / DeepSeek / Moonshot say reasoning_content; OpenRouter says reasoning.
@@ -413,79 +408,31 @@ private:
         const auto index = json::int_at(call, "index").value_or(position);
         const auto* fn = json::object_at(call, "function");
         const auto said_id = json::string_at(call, "id");
-        const auto said_name = fn != nullptr ? json::string_at(*fn, "name") : std::string_view{};
-        const auto piece = fn != nullptr ? arguments_of(*fn) : std::string{};
-        // The latest call at this index. Some servers number every call 0: a new id there is a
-        // new call, not more of the old one.
+        // Calls are keyed by `index`, the wire's own key: an id or name on an index that has a
+        // call is that call's (a late id), and a new index starts one. Only two ids the server
+        // gave on one index are two calls: some servers number every call 0.
         auto it = std::ranges::find(calls_ | std::views::reverse, index, &Call::index).base();
-        Call* current = it == calls_.begin() ? nullptr : &*std::prev(it);
-        if (current == nullptr) {
-            current = &start_call(index, said_id, said_name, out);
-        } else if (!said_id.empty() && current->id != said_id) {
-            if (current->named) {
-                current = &start_call(index, said_id, said_name, out);
-            } else if (!said_name.empty() && whole_json(current->args)) {
-                // After an id-less call whose arguments are whole, a new id with a name is the
-                // next call or the old one's late id said with its name again. Arguments decide:
-                // with them it is the next call; without, it waits for the next fragment, and
-                // only arguments make it a call (more for the old one would break its JSON).
-                if (piece.empty()) {
-                    current->next_id = said_id;
-                    current->next_name = said_name;
-                    return;
-                }
-                current = &start_call(index, said_id, said_name, out);
+        if (it == calls_.begin() ||
+            (!said_id.empty() && std::prev(it)->named && std::prev(it)->id != said_id)) {
+            const bool named = !said_id.empty();
+            calls_.push_back(
+                {index, named ? std::string{said_id} : detail::synthetic_call_id(), false, named});
+            it = calls_.end();
+            out.on_event(
+                ToolCallStart{calls_.back().id, fn != nullptr ? json::string_at(*fn, "name") : ""});
+        }
+        const auto& id = std::prev(it)->id;
+        if (fn == nullptr) {
+            return;
+        }
+        if (const auto* args = fn->if_contains("arguments"); args != nullptr) {
+            // A string of JSON, as the API says; some servers send the object itself.
+            if (const auto* text = args->if_string(); text != nullptr && !text->empty()) {
+                out.on_event(ToolCallArgsDelta{id, *text});
+            } else if (args->is_object()) {
+                out.on_event(ToolCallArgsDelta{id, boost::json::serialize(*args)});
             }
-            // Else the old call's late id: its arguments go on.
-        } else if (!current->next_id.empty() && !piece.empty()) {
-            const auto id = std::exchange(current->next_id, {});
-            const auto name = std::exchange(current->next_name, {});
-            current = &start_call(index, id, name, out);
         }
-        if (!piece.empty()) {
-            if (!current->named) {
-                current->args += piece;
-            }
-            out.on_event(ToolCallArgsDelta{current->id, piece});
-        }
-    }
-
-    // A call's arguments in a delta: a string of JSON, as the API says; some servers send the
-    // object itself.
-    static std::string arguments_of(const boost::json::object& fn) {
-        const auto* args = fn.if_contains("arguments");
-        if (args == nullptr) {
-            return {};
-        }
-        if (const auto* text = args->if_string()) {
-            return std::string{*text};
-        }
-        return args->is_object() ? boost::json::serialize(*args) : std::string{};
-    }
-
-    Call& start_call(std::int64_t index,
-                     std::string_view said_id,
-                     std::string_view name,
-                     EventSink& out) {
-        const bool named = !said_id.empty();
-        calls_.push_back({.index = index,
-                          .id = named ? std::string{said_id} : detail::synthetic_call_id(),
-                          .closed = false,
-                          .named = named,
-                          .args = {},
-                          .next_id = {},
-                          .next_name = {}});
-        out.on_event(ToolCallStart{calls_.back().id, name});
-        return calls_.back();
-    }
-
-    static bool whole_json(std::string_view text) {
-        if (text.empty()) {
-            return false;
-        }
-        boost::system::error_code ec;
-        (void)boost::json::parse(text, ec);
-        return !ec;
     }
 
     void close_calls(EventSink& out) {
@@ -501,12 +448,7 @@ private:
         std::int64_t index{};
         std::string id{};
         bool closed{};
-        bool named{};       // the id is the server's, not made up here
-        std::string args{}; // an id-less call's arguments so far: is a new id its, or the next?
-        // A new id and name said without arguments after this id-less call's whole arguments:
-        // the next call's, once its arguments come; else this call's late id.
-        std::string next_id{};
-        std::string next_name{};
+        bool named{}; // the id is the server's, not made up here
     };
 
     bool refused_ = false;

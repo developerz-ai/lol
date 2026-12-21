@@ -267,13 +267,14 @@ public:
     Judge(Model& provider, std::string model, std::string prompt, Redact redact = {})
         : Judge(
               provider,
-              [m = std::move(model)] { return m; },
+              [m = std::move(model)] { return std::vector<std::string>{m}; },
               std::move(prompt),
               std::move(redact)) {}
 
-    // `model` is asked before each verdict: who judges depends on who did the work.
+    // `models` is asked before each verdict: who judges depends on who did the work. The first
+    // judges; the rest stand in, in order, when it fails (stream_through).
     Judge(Model& provider,
-          std::function<std::string()> model,
+          std::function<std::vector<std::string>()> model,
           std::string prompt,
           Redact redact = {})
         : provider_(provider)
@@ -289,7 +290,7 @@ public:
 
 private:
     Model& provider_;
-    std::function<std::string()> model_;
+    std::function<std::vector<std::string>()> model_;
     std::string prompt_;
     Redact redact_;
     std::string session_;

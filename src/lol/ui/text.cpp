@@ -4,7 +4,9 @@
 
 #include <algorithm>
 #include <array>
+#include <string>
 #include <utility>
+#include <vector>
 
 namespace lol::ui::text {
 
@@ -407,57 +409,47 @@ std::size_t char_len(std::string_view s, std::size_t i) noexcept {
     return len;
 }
 
-// `seg` written from the start of a line that shows `old`: its characters take the first columns,
-// escape sequences take none, ESC[K erases what is right of it. What it did not reach of `old`
-// follows, appended once: each segment costs its length plus the line's.
-std::string overprint(std::string_view old, std::string_view seg) {
-    std::string out;
-    out.reserve(std::max(old.size(), seg.size()));
-    std::size_t cols = 0;
-    bool erased = false;
-    for (std::size_t i = 0; i < seg.size();) {
-        if (seg[i] == '\x1b') {
-            const auto len = escape_len(seg, i);
-            const auto esc = seg.substr(i, len);
-            if (esc == "\x1b[K" || esc == "\x1b[0K") {
-                erased = true; // all of `old` from here on; what follows is drawn on blanks
-            } else {
-                out += esc;
-            }
-            i += len;
-            continue;
-        }
-        const auto len = char_len(seg, i);
-        out += seg.substr(i, len);
-        i += len;
-        ++cols;
-    }
-    if (erased) {
-        return out;
-    }
-    std::size_t at = 0; // past `cols` characters of `old`, its escapes not counted
-    for (std::size_t seen = 0; at < old.size() && seen < cols;) {
-        if (old[at] == '\x1b') {
-            at += escape_len(old, at);
-            continue;
-        }
-        at += char_len(old, at);
-        ++seen;
-    }
-    out += old.substr(at);
-    return out;
-}
-
-// One line of output as the terminal leaves it: each carriage return starts a segment drawn over
-// what the line shows.
+// One line of output as the terminal leaves it: a row of cells and a cursor. `\r` puts the cursor
+// at the start, a character overwrites the cell under it (or is appended), an escape sequence goes
+// with the next character and takes no cell, ESC[K drops the cells from the cursor on. Each byte
+// is handled once.
 std::string overprint_line(std::string_view line) {
-    std::string row;
-    for (std::size_t from = 0; from <= line.size();) {
-        const auto cr = std::min(line.find('\r', from), line.size());
-        row = overprint(row, line.substr(from, cr - from));
-        from = cr + 1;
+    if (!line.contains('\r')) {
+        return std::string{line};
     }
-    return row;
+    std::vector<std::string> cells;
+    std::string pending; // escapes waiting for the character they come before
+    std::size_t cursor = 0;
+    for (std::size_t i = 0; i < line.size();) {
+        if (line[i] == '\r') {
+            cursor = 0;
+            ++i;
+            continue;
+        }
+        const auto len = line[i] == '\x1b' ? escape_len(line, i) : char_len(line, i);
+        const auto piece = line.substr(i, len);
+        i += len;
+        if (piece == "\x1b[K" || piece == "\x1b[0K") {
+            cells.resize(std::min(cells.size(), cursor));
+        } else if (piece.starts_with('\x1b')) {
+            pending += piece;
+        } else if (cursor < cells.size()) {
+            cells[cursor++] = std::exchange(pending, {}) + std::string{piece};
+        } else {
+            cells.push_back(std::exchange(pending, {}) + std::string{piece});
+            ++cursor;
+        }
+    }
+    if (cursor < cells.size()) {
+        cells[cursor].insert(0, pending);
+    } else if (!pending.empty()) {
+        cells.push_back(std::move(pending));
+    }
+    std::string out;
+    for (const auto& cell : cells) {
+        out += cell;
+    }
+    return out;
 }
 
 } // namespace

@@ -1509,6 +1509,27 @@ TEST_CASE("judge: a one-shot request asks for no cache and carries the session a
     CHECK(reqs[0].session_secret == "5ec2e7");
 }
 
+TEST_CASE("judge: a judge list stands in, in order, when the first fails before any output",
+          "[agent][judge][staff]") {
+    FakeProvider model;
+    model.push(FakeProvider::Reply(std::unexpected(fake_error(429, "slow down"))));
+    model.push(say(verdict_json(true)));
+    auto verdict = run_async([&](auto) {
+        return [](FakeProvider& m) -> asio::awaitable<std::expected<Verdict, Failure>> {
+            Judge judge(
+                m,
+                [] { return std::vector<std::string>{"judge-a", "judge-b"}; },
+                std::string(kJudgePrompt));
+            co_return co_await judge.judge("goal", {}, Evidence{});
+        }(model);
+    });
+    REQUIRE(verdict);
+    const auto reqs = model.requests();
+    REQUIRE(reqs.size() == 2);
+    CHECK(reqs[0].model == "judge-a");
+    CHECK(reqs[1].model == "judge-b");
+}
+
 TEST_CASE("run: a line the user typed mid-run reaches the judge, above the goal",
           "[agent][judge]") {
     Rig rig;

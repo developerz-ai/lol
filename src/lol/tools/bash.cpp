@@ -551,7 +551,7 @@ asio::awaitable<std::string> tail_of(const std::shared_ptr<Job>& job) {
 }
 
 // `until` as a line matcher, or why the pattern cannot be one (a broken or runaway regex).
-std::expected<std::function<bool(std::string_view, LineEdges)>, std::string>
+std::expected<std::function<bool(std::string_view)>, std::string>
 until_matcher(std::string_view pattern) {
     if (pattern.empty()) {
         return std::unexpected(std::string("until is empty: give a regex for the ready line, as "
@@ -562,15 +562,8 @@ until_matcher(std::string_view pattern) {
     }
     try {
         auto re = std::make_shared<const boost::regex>(pattern.begin(), pattern.end());
-        return [re](std::string_view line, LineEdges edges) {
-            auto flags = boost::match_default;
-            if (!edges.starts) {
-                flags |= boost::match_not_bol;
-            }
-            if (!edges.ends) {
-                flags |= boost::match_not_eol;
-            }
-            return boost::regex_search(line.begin(), line.end(), *re, flags);
+        return [re](std::string_view line) {
+            return boost::regex_search(line.begin(), line.end(), *re);
         };
     } catch (const boost::regex_error& e) {
         return std::unexpected(std::format("until is not a valid regex: {}", e.what()));
@@ -598,7 +591,7 @@ asio::awaitable<ToolResult> run_bash(const Args& args, Ctx& ctx) {
     if (command.find_first_not_of(" \t\n") == std::string::npos) {
         co_return fail("command is empty");
     }
-    std::function<bool(std::string_view, LineEdges)> until;
+    std::function<bool(std::string_view)> until;
     if (args.contains("until")) {
         auto matcher = until_matcher(args.at("until").as_string());
         if (!matcher) {

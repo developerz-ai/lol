@@ -429,6 +429,9 @@ TEST_CASE("imports: commands from every ecosystem, project beats user, .claude f
                 "description = \"Commit\"\nprompt = \"\"\"Commit {{args}}\"\"\"\n");
     r.dir.write(".gemini/commands/bad.toml", "prompt = ");
     r.dir.write(".cursor/commands/review.md", "Review it.");
+    r.dir.write(".claude/commands/feature.md", "Repo feature.");
+    r.dir.write(".claude/commands/status.md", "Repo status.");
+    r.dir.write(".github/prompts/explain-code.prompt.md", "Explain ${input:file}.");
     r.home.write(".claude/commands/ship.md", "user ship");
     r.home.write(".codex/prompts/explain.md", "Explain $1");
     auto cat = imports::discover_commands(r.roots());
@@ -448,6 +451,14 @@ TEST_CASE("imports: commands from every ecosystem, project beats user, .claude f
     CHECK(commit->body == "Commit {{args}}");
     CHECK(commit->description == "Commit");
     CHECK(cat.find("review") != nullptr);
+    // lol's own command names stay lol's: the repo's are reached as `/l<name>`, l for local.
+    CHECK(cat.find("feature") == nullptr);
+    REQUIRE(cat.find("lfeature") != nullptr);
+    CHECK(cat.find("lfeature")->body == "Repo feature.");
+    CHECK(cat.find("status") == nullptr);
+    CHECK(cat.find("lstatus") != nullptr);
+    REQUIRE(cat.find("explain-code") != nullptr); // Copilot's `.prompt.md` suffix is not the name
+    CHECK(cat.find("explain-code")->body == "Explain ${input:file}.");
     CHECK(cat.find("explain") != nullptr);
     CHECK(cat.shadowed.size() == 2); // opencode ship, user ship
     REQUIRE(cat.problems.size() == 1);
@@ -461,8 +472,14 @@ TEST_CASE("imports: subagent roles with model and tools", "[agent][imports]") {
                 "grep\n---\nYou review.");
     r.dir.write(".opencode/agent/reviewer.md", "---\nname: reviewer\n---\nshadowed");
     r.dir.write(".gemini/agents/docs.md", "Docs writer.");
+    r.dir.write(".cursor/agents/tester.md", "---\ndescription: Writes tests\n---\nYou test.");
+    r.dir.write(".github/agents/triage.agent.md", "Triage issues.");
+    r.home.write(".copilot/agents/scribe.md", "Scribe.");
     auto cat = imports::discover_roles(r.roots());
-    REQUIRE(cat.roles.size() == 2);
+    REQUIRE(cat.roles.size() == 5);
+    CHECK(cat.find("tester") != nullptr);
+    CHECK(cat.find("triage") != nullptr); // Copilot's `.agent.md` suffix is not the name
+    CHECK(cat.find("scribe") != nullptr);
     const auto* rev = cat.find("reviewer");
     REQUIRE(rev != nullptr);
     CHECK(rev->model == "sonnet");
@@ -478,6 +495,8 @@ TEST_CASE("imports: skills, project > user > built-in", "[agent][imports]") {
     r.dir.write(".agents/skills/deploy/SKILL.md", "---\ndescription: deploy it\n---\nbody");
     r.home.write(".claude/skills/deploy/SKILL.md", "---\ndescription: user deploy\n---\nbody");
     r.home.write(".lol/skills/notes/SKILL.md", "---\ndescription: notes\n---\nbody");
+    r.dir.write(".cursor/skills/lint/SKILL.md", "---\ndescription: lint it\n---\nbody");
+    r.dir.write(".github/skills/triage/SKILL.md", "---\ndescription: triage\n---\nbody");
     std::array entries{
         lol::embedded::Entry{"skills/verify/SKILL.md",
                              "---\nname: verify\ndescription: builtin\n---\n"},
@@ -490,6 +509,8 @@ TEST_CASE("imports: skills, project > user > built-in", "[agent][imports]") {
     CHECK_FALSE(cat.find("verify")->builtin);
     CHECK(cat.find("deploy")->description == "deploy it");
     CHECK(cat.find("notes") != nullptr);
+    CHECK(cat.find("lint") != nullptr);
+    CHECK(cat.find("triage") != nullptr);
     CHECK(cat.find("review")->builtin);
     CHECK(imports::render_skill_index(cat.skills).find("- review: review a diff\n") !=
           std::string::npos);

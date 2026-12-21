@@ -1,5 +1,6 @@
 #include "lol/agent/loop.hpp"
 
+#include "lol/agent/failover.hpp"
 #include "lol/agent/files.hpp"
 #include "lol/agent/history.hpp"
 #include "lol/agent/judge.hpp"
@@ -1023,18 +1024,38 @@ asio::awaitable<TurnEnd> Agent::run_on_strand(std::string user_text) {
         auto req = request_shape();
         drop_thinking_on_new_prefix(req);
         sent_at_ = now();
-        sent_model_ = req.model;
-        const auto acting = services_.model.acting(req.model, spec_.name);
         req.messages = history_;
         ForwardSink sink(services_.observer, spec_.name);
         std::optional<std::expected<provider::Message, provider::Error>> streamed;
         std::string internal_error;
         const auto sig = signal();
         unsent_.clear();
+        // This call tries the agent's model, then the rest of its list, in order: the next one
+        // stands in for this call only (docs/idea/04 § Dynamic).
+        std::vector<std::string> models;
+        if (!spec_.models.empty()) {
+            const auto from = std::min(model_index_, spec_.models.size() - 1);
+            models.assign(spec_.models.begin() + static_cast<std::ptrdiff_t>(from),
+                          spec_.models.end());
+        }
+        std::string answered;
         try {
             streamed = co_await asio::co_spawn(
                 strand_,
-                services_.model.stream(req, sink),
+                stream_through(
+                    services_.model,
+                    req,
+                    sink,
+                    std::move(models),
+                    &answered,
+                    [this](std::string_view was, std::string_view to, const provider::Error& why) {
+                        services_.observer.on_notice(std::format(
+                            "▶ failover: {} → {} ({})",
+                            was,
+                            to,
+                            why.status != 0 ? std::to_string(why.status)
+                                            : std::string{provider::to_string(why.kind)}));
+                    }),
                 asio::bind_cancellation_slot(sig->slot(), asio::use_awaitable));
         } catch (const std::exception& e) {
             internal_error = e.what(); // Esc aborts the stream by throwing operation_aborted
@@ -1042,6 +1063,11 @@ asio::awaitable<TurnEnd> Agent::run_on_strand(std::string user_text) {
         if (cancelled_) {
             co_return TurnEnd{TurnEnd::Status::cancelled, {}};
         }
+        if (answered.empty()) {
+            answered = req.model;
+        }
+        sent_model_ = answered;
+        const auto acting = services_.model.acting(answered, spec_.name);
         if (!streamed) {
             co_return TurnEnd{TurnEnd::Status::failed,
                               "provider stream threw: " + internal_error,
@@ -1096,7 +1122,7 @@ asio::awaitable<TurnEnd> Agent::run_on_strand(std::string user_text) {
         }
         reply->role = provider::Role::assistant;
         if (reply->model.empty()) {
-            reply->model = std::string(model());
+            reply->model = answered;
         }
         usage_.in += reply->usage.in;
         usage_.out += reply->usage.out;
