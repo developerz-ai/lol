@@ -532,37 +532,48 @@ TEST_CASE("install.sh trusts a dir writable by the user's group only while nobod
     REQUIRE(::chown(grp.c_str(), static_cast<uid_t>(-1), ::getgid()) == 0);
     std::filesystem::permissions(
         grp, std::filesystem::perms::owner_all | std::filesystem::perms::group_all);
-    // getent as the system would answer: `members` of the user's primary group, and the user
-    // database with the user in it, then `more` (shell that prints more passwd lines).
-    const auto shim = [&](std::string_view members, std::string_view more) {
+    // getent as the system would answer: `members` of the user's primary group, and `passwd`, the
+    // shell that answers `getent passwd`.
+    const auto shim = [&](std::string_view members, std::string_view passwd) {
         const auto dir = f.tmp.path() / "shim";
         std::filesystem::create_directories(dir);
         test::write_file(dir / "getent",
                          std::format("#!/bin/sh\nme=$(id -un) gid=$(id -g)\ncase $1 in\n"
                                      "group) echo \"$me:x:$gid:{}\" ;;\n"
-                                     "passwd) echo \"$me:x:$(id -u):$gid::/h:/bin/sh\"; {} ;;\n"
+                                     "passwd) {} ;;\n"
                                      "esac\n",
                                      members,
-                                     more),
+                                     passwd),
                          0755);
         return dir.string() + ":/usr/bin:/bin";
     };
     const auto tmpdir = "TMPDIR=" + grp.string();
+    const std::string me = R"(echo "$me:x:$(id -u):$gid::/h:/bin/sh")";
     SECTION("nobody else in it: trusted") {
-        CHECK(f.run(shim("", ":"), {tmpdir}) == 0);
+        CHECK(f.run(shim("", me), {tmpdir}) == 0);
         CHECK(std::filesystem::exists(f.bin / "lol"));
     }
     SECTION("another member: refused") {
-        CHECK(f.run(shim("someone", ":"), {tmpdir}) == 1);
+        CHECK(f.run(shim("someone", me), {tmpdir}) == 1);
         CHECK(f.output().contains("TMPDIR=$HOME/.cache"));
     }
     SECTION("another user with it as primary group: refused") {
-        CHECK(f.run(shim("$me", R"(echo "someone:x:4242:$gid::/:/bin/sh")"), {tmpdir}) == 1);
+        CHECK(f.run(shim("$me", me + R"(; echo "someone:x:4242:$gid::/:/bin/sh")"), {tmpdir}) == 1);
         CHECK(f.output().contains("TMPDIR=$HOME/.cache"));
     }
     SECTION("no getent: refused") {
         CHECK(f.run(f.box("", "apk"), {tmpdir, "LOL_SKIP_SIGNATURE=1"}) == 1);
         CHECK(f.output().contains("TMPDIR=$HOME/.cache"));
+    }
+    SECTION("the user database cannot be listed: refused") {
+        CHECK(f.run(shim("", "exit 2"), {tmpdir}) == 1);
+        CHECK(f.output().contains("TMPDIR=$HOME/.cache"));
+        CHECK_FALSE(f.output().contains("downloading"));
+    }
+    SECTION("a user database without the user (a partial listing): refused") {
+        CHECK(f.run(shim("", R"(echo "root:x:0:0::/root:/bin/sh")"), {tmpdir}) == 1);
+        CHECK(f.output().contains("TMPDIR=$HOME/.cache"));
+        CHECK_FALSE(f.output().contains("downloading"));
     }
     INFO(f.output());
 }

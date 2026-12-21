@@ -56,10 +56,10 @@ constexpr std::size_t kLine = PIPE_BUF;
 
 // The guard's end, after the groups: a tool still writing in the scratchpad would leave it not
 // empty.
-[[noreturn]] void finish(const char* pad, int pad_fd) {
-    if (pad_fd >= 0) {
+[[noreturn]] void finish(int parent_fd, const char* name, int pad_fd) {
+    if (pad_fd >= 0 && parent_fd >= 0) {
         std::array<config::DirLevel, config::kExitDepth> walk{};
-        (void)config::remove_dir(AT_FDCWD, pad, pad_fd, walk);
+        (void)config::remove_dir(parent_fd, name, pad_fd, walk);
     }
     ::_exit(0);
 }
@@ -114,6 +114,8 @@ constexpr std::size_t kLine = PIPE_BUF;
     std::array<char, kLine> line{};
     std::array<char, kLine> pad{}; // the scratchpad's path, NUL-terminated
     int pad_fd = -1;               // and the directory itself, open since its line came: none, -1
+    int parent_fd = -1;            // the directory it is in, whose mount it must be on
+    const char* pad_name = "";     // its name there, in `pad`
     std::size_t len = 0;
     bool cut = false; // the line was longer than kLine: it is dropped
     for (;;) {
@@ -139,9 +141,11 @@ constexpr std::size_t kLine = PIPE_BUF;
                 // opened and kept only when it still is that directory, so one moved and replaced
                 // before this line was read is never touched. A line cut short is never opened:
                 // the guard then deletes none.
-                if (pad_fd >= 0) {
-                    (void)::close(pad_fd);
-                    pad_fd = -1;
+                for (int* fd : {&pad_fd, &parent_fd}) {
+                    if (*fd >= 0) {
+                        (void)::close(*fd);
+                        *fd = -1;
+                    }
                 }
                 pad[0] = '\0';
                 std::size_t j = 1;
@@ -165,6 +169,15 @@ constexpr std::size_t kLine = PIPE_BUF;
                         (::fstat(pad_fd, &st) != 0 || st.st_dev != dev || st.st_ino != ino)) {
                         (void)::close(pad_fd);
                         pad_fd = -1;
+                    }
+                    // The parent, by the path up to the last `/` (lol's paths are absolute).
+                    char* slash = std::strrchr(pad.data(), '/');
+                    if (pad_fd >= 0 && slash != nullptr) {
+                        *slash = '\0';
+                        parent_fd = ::open(slash == pad.data() ? "/" : pad.data(),
+                                           O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+                        *slash = '/';
+                        pad_name = slash + 1;
                     }
                 }
                 len = 0;
@@ -202,14 +215,15 @@ constexpr std::size_t kLine = PIPE_BUF;
             alive = alive || ::kill(-groups[k], 0) == 0;
         }
         if (!alive) {
-            finish(pad.data(), pad_fd); // no SIGKILL to a group id that may be another's now
+            finish(
+                parent_fd, pad_name, pad_fd); // no SIGKILL to a group id that may be another's now
         }
         sleep_ms(50);
     }
     for (std::size_t k = 0; k < count; ++k) {
         (void)::kill(-groups[k], SIGKILL);
     }
-    finish(pad.data(), pad_fd);
+    finish(parent_fd, pad_name, pad_fd);
 }
 
 std::string errno_text(std::string_view what) {

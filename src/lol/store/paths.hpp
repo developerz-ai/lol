@@ -13,7 +13,7 @@ namespace lol::store {
 struct Paths {
     std::filesystem::path home;  // $HOME
     std::filesystem::path cache; // $XDG_CACHE_HOME/lol, else $HOME/.cache/lol
-    // $TMPDIR/lol-<uid>/scratchpad: the sessions' scratchpads (config::scratchpads_root)
+    // /tmp/lol-<uid>/scratchpad: the sessions' scratchpads (config::scratchpads_root)
     std::filesystem::path scratchpads;
 
     [[nodiscard]] static Result<Paths> from_env();

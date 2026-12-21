@@ -102,15 +102,22 @@ esac
 # far as getent can tell; without getent it is refused.
 uid=$(id -u) gid=$(id -g) user=$(id -un)
 exclusive_group=no
-if command -v getent >/dev/null 2>&1 && group=$(getent group "$gid"); then
+# Both lookups must answer, and the user database must hold the user: no answer proves nothing.
+if command -v getent >/dev/null 2>&1 && group=$(getent group "$gid") && [ -n "$group" ] &&
+    users=$(getent passwd) && [ -n "$users" ]; then
     case ${group##*:} in
     "" | "$user")
-        # A subshell of its own: `exit` leaves the loop, never the installer.
-        getent passwd | (
-            while IFS=: read -r name _ _ primary _; do
-                [ "$primary" != "$gid" ] || [ "$name" = "$user" ] || exit 1
-            done
-        ) && exclusive_group=yes
+        seen=no others=no
+        while IFS=: read -r name _ _ primary _; do
+            if [ "$name" = "$user" ]; then
+                seen=yes
+            elif [ "$primary" = "$gid" ]; then
+                others=yes
+            fi
+        done <<EOF
+$users
+EOF
+        [ "$seen" = yes ] && [ "$others" = no ] && exclusive_group=yes
         ;;
     esac
 fi

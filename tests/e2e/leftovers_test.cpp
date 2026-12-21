@@ -2,6 +2,9 @@
 // two subagents and an MCP stdio server ends — by Esc + /exit, or by kill -9 of lol — and
 // within 3 s no process of the run is alive, nothing is a zombie, and no lock or heavy slot is
 // held. After a crash, the next lol start must also leave nothing stale.
+#include "lol/config/project.hpp"
+#include "lol/config/scratchpad.hpp"
+
 #include "support/fake_provider.hpp"
 #include "support/fixture_repo.hpp"
 #include "support/lol.hpp"
@@ -168,10 +171,15 @@ void check_nothing_left(const Child& lol, const LolWorld& world, const FixtureRe
     CHECK(zombies.empty());
     CHECK(lock_files(repo.root() / "tmp" / "lol").empty());
     CHECK(lock_files(world.home() / ".lol" / "locks").empty());
-    // TMPDIR is the world's home: every scratchpad went, by lol or by its guard after a kill -9.
-    const auto pads = world.home() / std::format("lol-{}", ::geteuid()) / "scratchpad";
+    // Every scratchpad of this world's home went, by lol or by its guard after a kill -9. They
+    // live in the real /tmp (never $TMPDIR), named by the home's hash: others' are not ours.
+    const auto home = lol::config::path_hash(world.home() / ".lol") + "-";
     std::error_code ec;
-    CHECK((!std::filesystem::exists(pads, ec) || std::filesystem::is_empty(pads, ec)));
+    for (std::filesystem::directory_iterator it(lol::config::scratchpads_root(), ec), end;
+         !ec && it != end;
+         it.increment(ec)) {
+        CHECK_FALSE(it->path().filename().string().starts_with(home));
+    }
 }
 
 } // namespace

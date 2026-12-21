@@ -4,7 +4,10 @@
 #include "support/process_state.hpp"
 #include "support/temp_dir.hpp"
 #include <fcntl.h>
+#include <sched.h>
+#include <sys/mount.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <catch2/catch_test_macros.hpp>
@@ -15,7 +18,6 @@
 #include <fstream>
 #include <optional>
 #include <string>
-#include <string_view>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -30,12 +32,6 @@ mode_t mode_of(const fs::path& p) {
     struct stat st{};
     REQUIRE(::lstat(p.c_str(), &st) == 0);
     return st.st_mode & 07777;
-}
-
-lol::config::EnvLookup env_with(const std::optional<std::string>& tmpdir) {
-    return [tmpdir](std::string_view name) -> std::optional<std::string> {
-        return name == "TMPDIR" ? tmpdir : std::nullopt;
-    };
 }
 
 std::string user_dir() {
@@ -72,17 +68,15 @@ TEST_CASE("scratchpad: a session's name holds its lol home, so two homes never s
     CHECK(mine != scratchpad_name(1, "/home/me/.lol"));
 }
 
-TEST_CASE("scratchpad: $TMPDIR/lol-<uid>/scratchpad/<name>-XXXXXX, 0700 whatever the umask",
+TEST_CASE("scratchpad: /tmp/lol-<uid>/scratchpad/<name>-XXXXXX, 0700 whatever the umask",
           "[config]") {
-    CHECK(scratchpads_root(env_with(std::nullopt)) == fs::path("/tmp") / user_dir() / "scratchpad");
-    CHECK(scratchpads_root(env_with("/var/tmp/me")) ==
-          fs::path("/var/tmp/me") / user_dir() / "scratchpad");
+    CHECK(scratchpads_root() == fs::path("/tmp") / user_dir() / "scratchpad");
 
     // 0777 masks the owner's bits too: a first run must still enter what it made.
     for (const mode_t umask : {mode_t{0077}, mode_t{0777}}) {
         INFO("umask " << umask);
         const lol::test::TempDir dir;
-        const auto root = scratchpads_root(env_with(dir.path().string()));
+        const auto root = scratchpads_root(dir.path());
         std::optional<lol::test::ScopedUmask> mask(std::in_place, umask);
         auto pad = Scratchpad::open(root, "42");
         mask.reset();
@@ -166,18 +160,21 @@ TEST_CASE("scratchpad: one moved away and replaced: its owner empties it, never 
     CHECK(fs::is_empty(dir / "moved"));
 }
 
-TEST_CASE("scratchpad: a $TMPDIR others can write that is not sticky means none", "[config]") {
+TEST_CASE("scratchpad: a tmp, or a directory above it, others can change means none", "[config]") {
     const lol::test::TempDir dir;
-    const auto tmp = dir / "shared";
-    fs::create_directory(tmp);
-    const auto root = tmp / user_dir() / "scratchpad";
+    const auto open_dir = dir / "open";
+    const auto tmp = open_dir / "tmp";
+    fs::create_directories(tmp);
+    const auto root = scratchpads_root(tmp);
+    REQUIRE(::chmod(open_dir.c_str(), 0700) == 0);
     REQUIRE(::chmod(tmp.c_str(), 0777) == 0);
     auto pad = Scratchpad::open(root, "4");
     REQUIRE_FALSE(pad);
-    CHECK(pad.error().message.contains("not sticky"));
     CHECK(fs::is_empty(tmp));                  // nothing made there
     REQUIRE(::chmod(tmp.c_str(), 01777) == 0); // like /tmp: nobody can rename our entry
     CHECK(Scratchpad::open(root, "4"));
+    REQUIRE(::chmod(open_dir.c_str(), 0777) == 0); // but one above could swap the whole tmp
+    CHECK_FALSE(Scratchpad::open(root, "4"));
 }
 
 TEST_CASE("scratchpad: emptied as deep as the walk has room, the rest counted", "[config]") {
@@ -203,16 +200,109 @@ TEST_CASE("scratchpad: emptied as deep as the walk has room, the rest counted", 
     CHECK_FALSE(fs::exists(dir / "pad"));
 }
 
-// A mount inside a pad needs root (or a user namespace) to make in a test: the predicate
-// remove_dir asks before it descends is checked on mounts every Linux box has.
-TEST_CASE("scratchpad: never descends into another mount", "[config]") {
+TEST_CASE("scratchpad: many siblings, files and dirs mixed, all go in passes from the start",
+          "[config]") {
+    const lol::test::TempDir dir;
+    for (int i = 0; i < 300; ++i) {
+        const auto at = dir / "pad" / std::format("e{}", i);
+        if (i % 3 == 0) {
+            fs::create_directories(at / "in");
+            std::ofstream(at / "in" / "f") << "f";
+        } else {
+            fs::create_directories(at.parent_path());
+            std::ofstream(at) << "f";
+        }
+    }
+    const lol::config::Fd top{::open(dir.path().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)};
+    const lol::config::Fd pad{::open((dir / "pad").c_str(), O_RDONLY | O_DIRECTORY)};
+    std::array<lol::config::DirLevel, lol::config::kExitDepth> walk{};
+    CHECK(lol::config::remove_dir(top.get(), "pad", pad.get(), walk) == 0);
+    CHECK_FALSE(fs::exists(dir / "pad"));
+}
+
+TEST_CASE("scratchpad: a directory is entered only on positive proof of the same mount",
+          "[config]") {
+    using lol::config::kStatxMntId;
+    using lol::config::MountId;
+    using lol::config::same_mount;
+    CHECK(same_mount(MountId{.mask = kStatxMntId, .id = 7}, MountId{.mask = kStatxMntId, .id = 7}));
+    CHECK_FALSE(same_mount(MountId{.mask = 0, .id = 7}, MountId{.mask = kStatxMntId, .id = 7}));
+    CHECK_FALSE(same_mount(MountId{.mask = kStatxMntId, .id = 7}, MountId{.mask = 0, .id = 7}));
+    CHECK_FALSE(
+        same_mount(MountId{.mask = kStatxMntId, .id = 8}, MountId{.mask = kStatxMntId, .id = 7}));
+
     const lol::test::TempDir dir;
     fs::create_directory(dir / "sub");
     const lol::config::Fd here{::open(dir.path().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)};
-    CHECK(lol::config::same_mount(here.get(), "sub"));
-    const lol::config::Fd root{::open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC)};
-    if (!fs::is_directory("/proc/self")) {
-        SKIP("no /proc mounted");
+    const auto above = lol::config::mount_id(here.get(), "");
+    if ((above.mask & kStatxMntId) == 0) {
+        SKIP("statx gives no mount id before Linux 5.8: nothing is entered there");
     }
-    CHECK_FALSE(lol::config::same_mount(root.get(), "proc")); // another device, a mount root
+    CHECK(same_mount(lol::config::mount_id(here.get(), "sub"), above));
+    const lol::config::Fd root{::open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC)};
+    if (fs::is_directory("/proc/self")) { // another mount, by its id
+        CHECK_FALSE(same_mount(lol::config::mount_id(root.get(), "proc"),
+                               lol::config::mount_id(root.get(), "")));
+    }
+}
+
+namespace {
+
+// In a forked child, in its own user and mount namespace (no root needed where the kernel allows
+// it): `mine` bind-mounted inside a pad and over a second pad, then both removed. 0: the mounts'
+// files are left, the pad's own went; 77: no namespace or mount here; else a failure.
+int bind_mounted_pads(const fs::path& dir) {
+    const uid_t uid = ::geteuid();
+    if (::unshare(CLONE_NEWUSER | CLONE_NEWNS) != 0) {
+        return 77;
+    }
+    const auto map = std::format("{} {} 1", uid, uid);
+    const int fd = ::open("/proc/self/uid_map", O_WRONLY | O_CLOEXEC);
+    const bool mapped =
+        fd >= 0 && ::write(fd, map.data(), map.size()) == static_cast<ssize_t>(map.size());
+    if (fd >= 0) {
+        ::close(fd);
+    }
+    if (!mapped ||
+        ::mount(
+            (dir / "mine").c_str(), (dir / "pads/pad/sub").c_str(), nullptr, MS_BIND, nullptr) !=
+            0 ||
+        ::mount((dir / "mine").c_str(), (dir / "pads/pad2").c_str(), nullptr, MS_BIND, nullptr) !=
+            0) {
+        return 77;
+    }
+    const lol::config::Fd pads{::open((dir / "pads").c_str(), O_RDONLY | O_DIRECTORY)};
+    const lol::config::Fd pad{::open((dir / "pads/pad").c_str(), O_RDONLY | O_DIRECTORY)};
+    const lol::config::Fd pad2{::open((dir / "pads/pad2").c_str(), O_RDONLY | O_DIRECTORY)};
+    std::array<lol::config::DirLevel, lol::config::kExitDepth> walk{};
+    const auto inside = lol::config::remove_dir(pads.get(), "pad", pad.get(), walk);
+    const auto over = lol::config::remove_dir(pads.get(), "pad2", pad2.get(), walk);
+    const bool kept = ::access((dir / "mine/keep.txt").c_str(), F_OK) == 0;
+    const bool own_gone = ::access((dir / "pads/pad/x.txt").c_str(), F_OK) != 0;
+    return inside > 0 && over == 1 && kept && own_gone ? 0 : 1;
+}
+
+} // namespace
+
+TEST_CASE("scratchpad: a bind mount inside a pad, or over one, keeps its files", "[config]") {
+    const lol::test::TempDir dir;
+    fs::create_directories(dir / "pads/pad/sub");
+    fs::create_directories(dir / "pads/pad2");
+    fs::create_directories(dir / "mine");
+    std::ofstream(dir / "mine/keep.txt") << "mine";
+    std::ofstream(dir / "pads/pad/x.txt") << "x";
+    const pid_t pid = ::fork();
+    REQUIRE(pid >= 0);
+    if (pid == 0) {
+        ::_exit(bind_mounted_pads(dir.path()));
+    }
+    int status = 0;
+    REQUIRE(::waitpid(pid, &status, 0) == pid);
+    REQUIRE(WIFEXITED(status));
+    if (WEXITSTATUS(status) == 77) {
+        SKIP("the kernel refuses an unprivileged user and mount namespace or a bind mount in it");
+    }
+    CHECK(WEXITSTATUS(status) == 0);
+    CHECK(fs::exists(dir / "mine/keep.txt"));
+    CHECK_FALSE(fs::exists(dir / "pads/pad/x.txt"));
 }

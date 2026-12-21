@@ -5,7 +5,6 @@
 #include <cstdint>
 #include <cstdlib>
 #include <format>
-#include <optional>
 #include <string>
 #include <string_view>
 
@@ -23,18 +22,14 @@ Result<Paths> Paths::from_env() {
     if (xdg != nullptr && *xdg != '\0') {
         paths.cache = fs::path(xdg) / "lol";
     }
-    paths.scratchpads = config::scratchpads_root(config::process_env());
+    paths.scratchpads = config::scratchpads_root(); // /tmp, never $TMPDIR
     return paths;
 }
 
 Paths Paths::under(const fs::path& home) {
-    const auto tmp = (home / "tmp").string();
     return Paths{.home = home,
                  .cache = home / ".cache" / "lol",
-                 .scratchpads = config::scratchpads_root(
-                     [&tmp](std::string_view name) -> std::optional<std::string> {
-                         return name == "TMPDIR" ? std::optional(tmp) : std::nullopt;
-                     })};
+                 .scratchpads = config::scratchpads_root(home / "tmp")};
 }
 
 fs::path Paths::scratch(const fs::path& repo_root) const {

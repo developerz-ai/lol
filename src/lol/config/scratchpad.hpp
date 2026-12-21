@@ -1,6 +1,5 @@
 #pragma once
 
-#include "lol/config/env.hpp"
 #include "lol/config/error.hpp"
 #include "lol/config/fd.hpp"
 
@@ -16,9 +15,10 @@
 namespace lol::config {
 
 // Where every session's scratchpad lives (docs/idea/07-storage.md § Where):
-// `$TMPDIR/lol-<uid>/scratchpad` (`/tmp` when TMPDIR is unset). The uid, because a shared
-// `/tmp/lol` could be made, or symlinked, by another user first. Pure: creates nothing.
-[[nodiscard]] std::filesystem::path scratchpads_root(const EnvLookup& env);
+// `<tmp>/lol-<uid>/scratchpad`, `/tmp` but in tests. Never $TMPDIR: whoever owns that directory
+// could swap our entry in it. The uid, because a shared `/tmp/lol` could be made, or symlinked,
+// by another user first. Pure: creates nothing.
+[[nodiscard]] std::filesystem::path scratchpads_root(const std::filesystem::path& tmp = "/tmp");
 
 // What every scratchpad of a session starts with: `<hash of lol_dir>-<session>`. The hash,
 // because session ids are per lol.db: a second home (a test's, a HOME=… run) must never empty
@@ -30,12 +30,14 @@ namespace lol::config {
 // user's closed to others; an empty Fd when not (a symlink, another user's, missing).
 [[nodiscard]] Fd open_scratchpads(const std::filesystem::path& root);
 
-// One level of remove_dir's walk: the directory open above, where to read on in it, and the
-// name of the one being emptied below. The caller gives the room, so the walk allocates nothing:
-// as many levels as it gives, that deep it empties.
+// One level of remove_dir's walk: the directory open above the one being emptied, the name of
+// that one in it, and what is known of the level above. The caller gives the room, so the walk
+// allocates nothing: as many levels as it gives, that deep it empties.
 struct DirLevel {
     int fd = -1;
-    long long resume = 0;
+    std::size_t skip = 0;    // its first subdirectories that would not go
+    std::size_t carried = 0; // what stayed inside them
+    std::size_t at = 0;      // the one below, counted among its subdirectories
     std::array<char, 256> name{};
 };
 
@@ -44,20 +46,36 @@ struct DirLevel {
 inline constexpr std::size_t kExitDepth = 16;
 inline constexpr std::size_t kSweepDepth = 512;
 
-// Removes the directory `dir` is open on: its contents through `dir` (each entry unlinked, a
-// symlink never followed, a subdirectory emptied the same way as deep as `walk` has levels, never
-// one on another mount: that one is the user's and stays), then the name `name` in `at`, only
-// while that name is still that directory (same device and inode): a directory moved there in its
-// place is never touched. Nothing when `dir` is not this user's. Returns how much stayed: the
-// entries it could not remove, and 1 for the directory itself when it stays.
+// What statx says of a directory's mount: `mask` has STATX_MNT_ID when `id` is known (Linux 5.8).
+struct MountId {
+    std::uint32_t mask = 0;
+    std::uint64_t id = 0;
+};
+
+inline constexpr std::uint32_t kStatxMntId = 0x1000; // STATX_MNT_ID
+
+// `name` in `at` (empty: `at` itself), not following a symlink; nothing known when statx fails.
+// The raw syscall: async-signal-safe, and there on musl.
+[[nodiscard]] MountId mount_id(int at, const char* name) noexcept;
+
+// The proof remove_dir asks before it empties a directory: statx gave its mount id, and it is the
+// mount of the one above. No proof (an older kernel, a failed call) is never the same mount.
+[[nodiscard]] constexpr bool same_mount(const MountId& below, const MountId& above) noexcept {
+    return (below.mask & kStatxMntId) != 0 && (above.mask & kStatxMntId) != 0 &&
+           below.id == above.id;
+}
+
+// Removes the directory `dir` is open on, when it is this user's and on the mount of `at` (a
+// directory bind-mounted there is the user's: left whole): its contents through `dir` (each entry
+// unlinked, a symlink never followed, a subdirectory on the same mount emptied the same way as deep
+// as `walk` has levels), then the name `name` in `at`, only while that name is still that
+// directory (same device and inode): a directory moved there in its place is never touched. A
+// directory is read again from its start after each pass that removed something, never resumed at
+// an offset a removal may have moved. Returns how much stayed: the entries it could not remove,
+// and 1 for the directory itself when it stays.
 // Async-signal-safe and allocation-free: the process guard runs it in a forked child.
 [[nodiscard]] std::size_t
 remove_dir(int at, const char* name, int dir, std::span<DirLevel> walk) noexcept;
-
-// Whether `name` in `dir` is on the same mount as `dir` itself: the same device and not a mount
-// root (a bind mount of the same filesystem is one). Not following a symlink. remove_dir's test
-// before it descends.
-[[nodiscard]] bool same_mount(int dir, const char* name) noexcept;
 
 // A session's scratchpad: the directory for its throwaway scripts and temp files, outside the
 // repo. A new one on every open, never reused (a resume too), so nothing that deletes an old one
@@ -65,8 +83,9 @@ remove_dir(int at, const char* name, int dir, std::span<DirLevel> walk) noexcept
 class Scratchpad {
 public:
     // `<root>/<name>-XXXXXX/` when `<root>`'s parent (`lol-<uid>`) and `<root>` are real
-    // directories of ours (made 0700 when missing, closed to others when open), in a $TMPDIR
-    // that is sticky or closed to group and others. Else no scratchpad: the error says why.
+    // directories of ours (made 0700 when missing, closed to others when open), in a tmp whose
+    // every directory up to `/` is root's or ours and is sticky or closed to group and others.
+    // Else no scratchpad: the error says why.
     [[nodiscard]] static std::expected<Scratchpad, Error> open(const std::filesystem::path& root,
                                                                const std::string& name);
 

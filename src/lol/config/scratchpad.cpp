@@ -7,7 +7,6 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
-#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <cstddef>
@@ -32,9 +31,8 @@ std::string errno_text(const fs::path& path) {
 
 // Makes `name` in `at` 0700 whatever the umask: mkdirat takes the umask's bits off, fchmodat
 // puts them back. fchmodat follows a symlink, so `at` must be a directory where nobody else can
-// rename or replace our new entry in between: ours and 0700, or (lol-<uid>) a $TMPDIR that
-// pads_dir checked is sticky or closed to group and others. errno is mkdirat's (EEXIST: it was
-// there).
+// rename or replace our new entry in between: ours and 0700, or (lol-<uid>) a tmp that
+// trusted_tmp proved. errno is mkdirat's (EEXIST: it was there).
 bool make_private_at(int at, const char* name) {
     return ::mkdirat(at, name, 0700) == 0 && ::fchmodat(at, name, 0700, 0) == 0;
 }
@@ -62,18 +60,35 @@ std::expected<Fd, std::string> own_dir_at(int at, const fs::path& name, bool clo
     return fd;
 }
 
-// Both levels of the root, made when missing, in a $TMPDIR where another user cannot swap our
-// entry between mkdirat and fchmodat: sticky (/tmp), or writable by its owner alone.
+// Whether nobody but root and this user can rename or replace an entry in `tmp`: it and every
+// directory above it up to `/` is a real directory, root's or ours, and sticky (as /tmp is) or
+// closed to group and others.
+std::expected<void, std::string> trusted_tmp(const fs::path& tmp) {
+    for (fs::path at = tmp;; at = at.parent_path()) {
+        struct stat st{};
+        if (::lstat(at.c_str(), &st) != 0) {
+            return std::unexpected(errno_text(at));
+        }
+        if (!S_ISDIR(st.st_mode) || (st.st_uid != 0 && st.st_uid != ::geteuid()) ||
+            ((st.st_mode & S_ISVTX) == 0 && (st.st_mode & 022) != 0)) {
+            return std::unexpected(std::format(
+                "{} is not a directory only root or you can change entries in", at.string()));
+        }
+        if (at == at.parent_path()) {
+            return {};
+        }
+    }
+}
+
+// Both levels of the root, made when missing, in a tmp trusted_tmp proved.
 std::expected<Fd, std::string> pads_dir(const fs::path& root) {
     const auto tmp = root.parent_path().parent_path();
-    const Fd top{::open(tmp.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)};
-    struct stat st{};
-    if (!top || ::fstat(top.get(), &st) != 0) {
-        return std::unexpected(errno_text(tmp));
+    if (auto trusted = trusted_tmp(tmp); !trusted) {
+        return std::unexpected(std::move(trusted.error()));
     }
-    if ((st.st_mode & S_ISVTX) == 0 && (st.st_mode & 022) != 0) {
-        return std::unexpected(
-            std::format("{} is writable by others and not sticky", tmp.string()));
+    const Fd top{::open(tmp.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)};
+    if (!top) {
+        return std::unexpected(errno_text(tmp));
     }
     const auto base_name = root.parent_path().filename();
     if (!make_private_at(top.get(), base_name.c_str()) && errno != EEXIST) {
@@ -105,17 +120,13 @@ std::string suffix() {
 // The kernel's `linux_dirent64` (u64 ino, s64 off, u16 reclen, u8 type, name) and `struct statx`
 // at their fixed ABI offsets: musl declares neither `struct dirent64` nor (before 1.2.5) statx,
 // and <linux/stat.h> clashes with libc's. Read through memcpy, never a cast.
-constexpr std::size_t kOffAt = 8;
 constexpr std::size_t kReclenAt = 16;
 constexpr std::size_t kNameAt = 19;
 constexpr std::size_t kStatxSize = 256;
-constexpr std::size_t kAttributesAt = 8;
-constexpr std::size_t kAttributesMaskAt = 56;
-constexpr std::size_t kDevMajorAt = 136;
-constexpr std::size_t kDevMinorAt = 140;
-constexpr std::uint64_t kMountRoot = 0x2000; // STATX_ATTR_MOUNT_ROOT
-constexpr unsigned kNoAutomount = 0x800;     // AT_NO_AUTOMOUNT
-constexpr unsigned kEmptyPath = 0x1000;      // AT_EMPTY_PATH
+constexpr std::size_t kMaskAt = 0;
+constexpr std::size_t kMntIdAt = 144;
+constexpr unsigned kNoAutomount = 0x800; // AT_NO_AUTOMOUNT
+constexpr unsigned kEmptyPath = 0x1000;  // AT_EMPTY_PATH
 
 template <typename T>
 T field(const char* at) {
@@ -124,85 +135,75 @@ T field(const char* at) {
     return value;
 }
 
-struct MountOf {
-    std::uint32_t major = 0;
-    std::uint32_t minor = 0;
-    bool root = false;
-};
-
-// The raw syscall: async-signal-safe, and there on musl.
-bool mount_of(int dir, const char* name, unsigned flags, MountOf& out) noexcept {
-    alignas(8) std::array<char, kStatxSize> buf{};
-    if (::syscall(
-            SYS_statx, dir, name, flags | AT_SYMLINK_NOFOLLOW | kNoAutomount, 0U, buf.data()) !=
-        0) {
-        return false;
-    }
-    const auto known = field<std::uint64_t>(&buf[kAttributesMaskAt]);
-    out = {.major = field<std::uint32_t>(&buf[kDevMajorAt]),
-           .minor = field<std::uint32_t>(&buf[kDevMinorAt]),
-           .root = (known & field<std::uint64_t>(&buf[kAttributesAt]) & kMountRoot) != 0};
-    return true;
-}
-
-// Empties the directory `top` is open on, never through a symlink nor into another mount: each
-// entry is unlinked, a directory emptied first and then removed. Iterative: `walk` holds the
-// directories above the one being emptied, so its depth is the caller's room, not the stack's.
-// What cannot go (deeper, another mount, busy) stays and is counted.
-std::size_t empty_dir(int top, std::span<DirLevel> walk) noexcept {
+// Empties the directory `top` (on mount `mount`) is open on, never through a symlink nor into
+// another mount: each entry is unlinked, a directory emptied first and then removed. Iterative:
+// `walk` holds the directories above the one being emptied, so its depth is the caller's room,
+// not the stack's. A directory is read in passes from its start, again after each pass that
+// removed something (a removal may move the offsets of what is left: tmpfs before 6.6), so each
+// pass removes something or is the last. Its first `skip` subdirectories would not go: they are
+// not entered again. What cannot go (deeper, another mount, busy) stays and is counted.
+std::size_t empty_dir(int top, const MountId& mount, std::span<DirLevel> walk) noexcept {
     alignas(8) std::array<char, 2048> buf{};
-    std::size_t left = 0;
     std::size_t depth = 0;
     int dir = top;
-    long long from = 0;
+    std::size_t skip = 0;
+    std::size_t carried = 0;
     for (;;) {
         bool down = false;
-        (void)::lseek(dir, from, SEEK_SET);
+        bool removed = false;
+        std::size_t left = 0;
+        std::size_t subdirs = 0;
+        (void)::lseek(dir, 0, SEEK_SET);
         for (long n = 0;
              !down && (n = ::syscall(SYS_getdents64, dir, buf.data(), buf.size())) > 0;) {
             for (std::size_t at = 0; !down && at < static_cast<std::size_t>(n);) {
-                const char* entry = buf.data() + at;
-                const auto next = field<long long>(entry + kOffAt);
-                at += field<unsigned short>(entry + kReclenAt);
-                const char* name = entry + kNameAt;
+                const char* name = buf.data() + at + kNameAt;
+                at += field<unsigned short>(buf.data() + at + kReclenAt);
                 const std::string_view view(name);
-                if (view == "." || view == ".." || ::unlinkat(dir, name, 0) == 0) {
+                if (view == "." || view == "..") {
                     continue;
                 }
-                const int sub = errno != EISDIR || depth == walk.size() || !same_mount(dir, name)
+                if (::unlinkat(dir, name, 0) == 0) {
+                    removed = true;
+                    continue;
+                }
+                const bool subdir = errno == EISDIR;
+                const int sub = !subdir || subdirs++ < skip || depth == walk.size() ||
+                                        !same_mount(mount_id(dir, name), mount)
                                     ? -1
                                     : ::openat(dir, name, kDirFlags);
                 if (sub < 0) {
                     ++left;
                     continue;
                 }
-                DirLevel& level = walk[depth++];
-                level.fd = dir;
-                level.resume = next;
-                std::memcpy(level.name.data(), name, std::min(view.size() + 1, level.name.size()));
+                walk[depth++] = {.fd = dir, .skip = skip, .carried = carried, .at = subdirs};
+                std::memcpy(walk[depth - 1].name.data(), name, view.size() + 1);
                 dir = sub;
-                from = 0;
+                skip = 0;
+                carried = 0;
                 down = true;
             }
         }
-        if (down) {
+        if (down || removed) {
             continue;
         }
+        const std::size_t stayed = carried + left;
         if (depth == 0) {
-            return left;
+            return stayed;
         }
         (void)::close(dir);
         const DirLevel& up = walk[--depth];
         dir = up.fd;
-        from = up.resume;
-        left += ::unlinkat(dir, up.name.data(), AT_REMOVEDIR) == 0 ? 0U : 1U;
+        // Gone: the subdirectories after it move up one. Stayed: it is not entered again.
+        const bool gone = ::unlinkat(dir, up.name.data(), AT_REMOVEDIR) == 0;
+        skip = gone ? up.at - 1 : up.at;
+        carried = up.carried + (gone ? 0 : stayed);
     }
 }
 
 } // namespace
 
-fs::path scratchpads_root(const EnvLookup& env) {
-    const fs::path tmp = env("TMPDIR").value_or("/tmp");
+fs::path scratchpads_root(const fs::path& tmp) {
     return tmp / std::format("lol-{}", ::geteuid()) / "scratchpad";
 }
 
@@ -219,19 +220,24 @@ Fd open_scratchpads(const fs::path& root) {
     return pads ? std::move(*pads) : Fd{};
 }
 
-bool same_mount(int dir, const char* name) noexcept {
-    MountOf here;
-    MountOf there;
-    return mount_of(dir, "", kEmptyPath, here) && mount_of(dir, name, 0, there) && !there.root &&
-           there.major == here.major && there.minor == here.minor;
+MountId mount_id(int at, const char* name) noexcept {
+    alignas(8) std::array<char, kStatxSize> buf{};
+    const unsigned flags = AT_SYMLINK_NOFOLLOW | kNoAutomount | (*name == '\0' ? kEmptyPath : 0U);
+    if (::syscall(SYS_statx, at, name, flags, kStatxMntId, buf.data()) != 0) {
+        return {};
+    }
+    return {.mask = field<std::uint32_t>(&buf[kMaskAt]),
+            .id = field<std::uint64_t>(&buf[kMntIdAt])};
 }
 
 std::size_t remove_dir(int at, const char* name, int dir, std::span<DirLevel> walk) noexcept {
     struct stat st{};
-    if (::fstat(dir, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != ::geteuid()) {
+    const MountId mount = mount_id(dir, "");
+    if (::fstat(dir, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != ::geteuid() ||
+        !same_mount(mount, mount_id(at, ""))) {
         return 1;
     }
-    const std::size_t left = empty_dir(dir, walk);
+    const std::size_t left = empty_dir(dir, mount, walk);
     struct stat named{};
     if (::fstatat(at, name, &named, AT_SYMLINK_NOFOLLOW) == 0 && named.st_dev == st.st_dev &&
         named.st_ino == st.st_ino && ::unlinkat(at, name, AT_REMOVEDIR) == 0) {
@@ -244,7 +250,7 @@ std::expected<Scratchpad, Error> Scratchpad::open(const fs::path& root, const st
     const auto fail = [](std::string why) {
         return std::unexpected(Error{.code = Code::io,
                                      .message = std::move(why),
-                                     .fix = "make $TMPDIR/lol-<uid> a directory of yours"});
+                                     .fix = "make /tmp/lol-<uid> a directory of yours"});
     };
     auto pads = pads_dir(root);
     if (!pads) {
