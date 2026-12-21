@@ -1,6 +1,6 @@
 ---
 name: review
-description: Review a diff or PR for real defects. Use for "review", "check this PR", before merging a large change.
+description: Review a diff or PR for real defects. Use for "review", "check this PR".
 ---
 1. Get the diff (`git diff <base>...`, `gh pr diff N`). Read the changed files in full, not just hunks, plus their callers.
 2. Look for: wrong behaviour, unhandled errors, races, data loss, security holes, broken contracts/callers, missing tests for changed behaviour, gate loosening.

@@ -36,8 +36,8 @@ using namespace lol::agent::test;
 namespace json = boost::json;
 
 std::filesystem::path snapshot_path() {
-    return std::filesystem::path(__FILE__).parent_path().parent_path() / "evals" /
-           "tool-selection" / "surface.json";
+    // Not __FILE__: the compiler cache makes that relative to the build directory.
+    return std::filesystem::path(LOL_SOURCE_DIR) / "evals" / "tool-selection" / "surface.json";
 }
 
 std::string build_surface() {

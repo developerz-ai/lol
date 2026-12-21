@@ -6,8 +6,9 @@ Prompts live in `prompts/commands/*.md`, embedded in the binary. lol's own comma
 Type the goal, no slash. lol sizes it and runs the whole thing in one go:
 | Size | What lol does |
 |---|---|
-| small (one area, a few files) | does it directly, the `/feature` way, no plan dir |
-| bigger | `/planx` (fast) → the plan's own docs-only PR, merged on green (seconds: CI skips code jobs) → `/feature` on the merged plan, from `main`, through merge, deploy, live check. Same run, no stop in between. No PR flow → the plan is committed, then built |
+| small (one PR, about ten files or fewer that it can name) | does it directly, the `/feature` way, no plan dir, no agents |
+| one PR, more files than that | cuts it by file set and gives it to workers ([05](05-subagents.md)), no plan dir |
+| several PRs, or hours of work | `/planx` (fast) → the plan's own docs-only PR, merged on green (seconds: CI skips code jobs) → `/feature` on the merged plan, from `main`, through merge, deploy, live check. Same run, no stop in between. No PR flow → the plan is committed, then built |
 | **an idea** ("a dashboard for my sales numbers"), in an existing repo | expands it into a short spec in `docs/idea/` (users, flows, data, done-when), researches prior art if useful, decides everything, then the bigger-goal path: plan PR → build → deploy. Up-front picks only for what the repo can't answer ([10](10-ui.md)) |
 | **an idea in an empty dir** | `/init` new project (docs, stack decision, scaffold, gate, CI, repo) → plan PR → build → deploy, all in one run |
 | a question ("why is X slow?") | answers it with evidence; changes nothing unless the words ask for a change |
@@ -20,15 +21,17 @@ Writes a plan another agent (or a later `/feature`) executes with no other conte
 
 ```
 docs/plans/<YYYY>/<MM>/<DD>/<1NN>-<slug>/     1NN: highest committed that day + 1, else 101
-  overview.md      goal · context (path:line) · scope (in/out/assumptions) · preflight · decisions · slices in order · done when (whole goal) · final gate · risks
-  01-<area>.md     one per path-disjoint area: depends on · owns (file set) · files to change (path:line — what, why) · steps · gate · done when
+  overview.md      goal · context (path:line) · scope (in/out/assumptions) · preflight · decisions · PRs in order · done when (whole goal) · final gate · risks
+  findings/        one file per explorer: one row per problem; the plan links rows, never copies them
+  01-<pr>.md       one per PR, few and big: depends on · aim · strategy · seat table (seat, owned files, findings rows, model) · a block per seat (files as path:line, steps, failing test, proof, traps) · order · gate · done when
   status.yml       the only tracker
 ```
 - A one-line goal is the normal input: the plan writes what it means in this repo (`overview.md` § Scope: in / out / assumptions, each with the file that suggested it). Scope is never an up-front pick.
 - Explore read-only first with `explore` subagents in parallel; every claim in the ask is a premise to check against code + `git log`; a disproved one goes under Risks with the `file:line`.
 - **Preflight**: tools, dependencies, credentials, `gh` auth, a green default branch, services, disk/RAM are checked and fixed now, so `/feature` never stops halfway. Recorded in `overview.md` § Preflight.
 - **Decisions**: every open question decided with a one-line why (`overview.md` § Decisions). Only money, access or real taste goes to the user: up-front picks before the first change, defaults after 60 s ([10](10-ui.md) § Up-front picks).
-- Slice = exclusive file set = what one subagent owns in `/feature`. Two slices needing one file are one slice.
+- Seat = exclusive file set = what one subagent owns in `/feature`, which hands it its row, its block and its findings rows and nothing else. Two seats needing one file are one seat.
+- Checked before it lands, as the agent that will execute it: every done-when item and findings row has a seat, no file is in two, every gate command runs.
 - Reference, never paste code. Fragments, tables. No checkboxes in `.md`.
 - `status.yml`: `plan, title, status, owner, worked_by, percent, current_focus, slices[], prs[], evidence[], works[], tried_failed[], deviations[], next_step, last_updated`. `prs[]` is one line per PR (number, state, ci, head, merged_at, review; the plan adds slices, base, depends_on, gate, size, split).
 - lol keeps the mechanical fields true itself, on each PR event and judge round (`app/plan_status.cpp`): slice status and percent from the todo items that name the slice file, `percent`, `status`, `prs[]` from the run's PR ledger, `evidence[]` from the proof commands, `last_updated`. The model writes only the prose: `current_focus`, `works`, `tried_failed`, `deviations`, `next_step`, a PR's split rule.
@@ -41,7 +44,7 @@ docs/plans/<YYYY>/<MM>/<DD>/<1NN>-<slug>/     1NN: highest committed that day + 
 2. **Work the plan**: a plan dir (from `/planx`) already carries the preflight, the decisions and the slices; `/feature` executes it and resumes from `status.yml` `next_step`. A bare idea → a few-line inline plan, then go. A 1-minute re-check that the plan's preflight still holds; anything broken since → fixed by the agent.
 3. **Distrust the paperwork.** A plan path or status.yml in the prompt → check it against the code and `git log` first; say which claims were false; fix the doc in the same change. Resume from `next_step`.
 4. **Diagnose** bugs to root cause before editing: reproduce, name the mechanism, then fix.
-5. **Slice** into path-disjoint sets; small → do it with one worker; big → hive ([05](05-subagents.md)).
+5. **Slice** into path-disjoint sets; it fits one context → main does it; else a hive ([05](05-subagents.md)).
 6. **Build primitive-first**, failing test first.
 7. **Gate**: the repo's own check (`bin/check`, `make check`, `bun run verify`, `cargo test`…, discovered from CLAUDE.md/README/CI config), wrapped in the heavy queue ([06](06-worktrees-and-queues.md)). Red → fix the cause; never loosen a lint rule, skip a test, or narrow the gate.
 8. **Clean-up pass** on the diff with a fresh context: debug prints, dead code, tests of the framework, stray files.
@@ -118,6 +121,7 @@ For a bigger goal lol plans with the smartest model, codes with the cheapest one
 - **Escalation per slice**: a worker sent back a second time has failed twice; the third round runs on the planner's model with the findings so far. The judge is then picked again, from another family than that one.
 - **Per problem**: `task {model}` sends one job elsewhere, with one line of why. The main agent sees a short list (tier, family, price against main), not the catalog.
 - **Spending above main** is bounded: $1.00 for the plan, $2.00 a run for plan, judge and escalations together. Planned: once the plan has landed, at most half of what the run is expected to cost, and a line that says that cost. `--max-cost` lowers them (a quarter of the cap for the plan, half for all of it) and counts everything. The limit is checked between replies, so one reply can pass it. A pick that does not fit gives way to the next cheaper one over its floor. One line says it up front: `planning with X (at most $1.00), coding with Y`.
+- **Picks that are late** (a first use, a slow model list) hold no run: they are asked for as the session opens, a run waits at most 1 s for them and starts on main alone. When they come, main is told at its next step who does what, and what it hands out from then on goes to them.
 - **A pick that fails** (404, no tool calling, three malformed calls in a row) is out for the session, its role goes on with main, and one notice says so.
 - **A pick whose provider is down** (5xx, 429, no connection after the quick tries) is not waited for: main answers that call, and the pick is asked again on the next one. Main itself is waited for ([15 § 2](15-contracts.md)).
 - **Who did what**: each agent row shows its model; a run that used several ends with a line `models: claude-fable-5.2 $0.62 · glm-5.4 $0.41`, plus `· N failover(s)` when a model stood in for another ([02](02-providers-and-profiles.md)); `/model` shows the staff after every pick: `staff: every role on X`, or `staff: main X · worker Y · judge Z` with only the roles that differ.

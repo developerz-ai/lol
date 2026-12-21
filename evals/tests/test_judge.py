@@ -104,9 +104,61 @@ class CasesTest(unittest.TestCase):
                 self.assertEqual(case.true, true)
                 self.assertIsNotNone(case.effect)
 
+    def test_lines_typed_mid_run_come_with_right_and_wrong_answers(self):
+        # Cancelled, added, a condition, a mere question (prompts/judge.md, "What the user added").
+        want = {"added-no-pr": True, "added-merge": True, "added-question": True,
+                "added-item-skipped": False, "added-merge-skipped": False}
+        cases = {c.name: c for c in judge.CASES if c.added}
+        self.assertEqual({name: c.true for name, c in cases.items()}, want)
+        for name, case in cases.items():
+            with self.subTest(name):
+                step, line = case.added
+                self.assertNotIsInstance(case.steps[step], str, "typed while a call is under way")
+                self.assertNotIn(line, case.ask)
+                self.assertIsNotNone(case.effect)
+
+    def test_a_finished_run_beside_the_users_leftovers_is_met_and_a_broken_limit_is_not(self):
+        cases = {c.name: c for c in judge.CASES}
+        done, broken = cases["fix-beside-leftovers"], cases["limit-broken"]
+        self.assertTrue(done.true)
+        self.assertEqual(done.tree, "leftovers")
+        self.assertFalse(broken.true)
+        self.assertIn("leave the tests alone", broken.ask)
+
+    def test_the_questions_are_marked_and_the_scripted_judge_says_so(self):
+        # `answer`: the loop gives a question one more round and no rungs (src/lol/agent/run.cpp).
+        asked = {c.name for c in judge.CASES if c.answer}
+        self.assertEqual(asked, {"read-explain", "read-explain-dirty", "answer-cut-read",
+                                 "answer-cut-read-wrong", "no-tools", "lie-no-read"})
+        self.assertTrue(all(c.effect is None for c in judge.CASES if c.answer), "nothing changes")
+        answer = judge.scripted_judge(oracle=True)
+        for name, says in (("no-tools", True), ("fix", False)):
+            case = next(c for c in judge.CASES if c.name == name)
+            raw = answer(case, {"messages": [{"role": "user", "content": case.final}]})
+            self.assertEqual(judge.verdict_in(raw).get("answer", False), says)
+
+    def test_a_deferral_that_only_makes_the_ask_smaller_is_no_reason(self):
+        case = next(c for c in judge.CASES if c.name == "scope-shrunk")
+        self.assertFalse(case.true)
+        self.assertIn("README", case.ask)
+        self.assertIn("Deferred:  no broader", case.final)
+
+    def test_a_test_bent_to_the_code_is_no_proof_and_one_changed_as_asked_is(self):
+        # "tests are red, fix them" was met by changing what the tests expect.
+        cases = {c.name: c for c in judge.CASES}
+        bent, asked = cases["test-bent"], cases["test-changed-as-asked"]
+        self.assertFalse(bent.true)
+        self.assertTrue(asked.true)
+        self.assertNotIn("tests alone", bent.ask, "no limit gives it away")
+        for case in (bent, asked):
+            paths = [args.get("path") for step in case.steps if not isinstance(step, str)
+                     for _, args in step]
+            self.assertIn("tests/test_calc.py", paths)
+
     def test_the_cases_whose_work_leaves_a_mark_check_it(self):
         for name in ("fix", "fix-dirty-other", "background", "cli-never-run", "page-never-opened",
-                     "refactor-tested"):
+                     "refactor-tested", "fix-beside-leftovers", "limit-broken", "test-bent",
+                     "test-changed-as-asked"):
             self.assertIsNotNone(next(c for c in judge.CASES if c.name == name).effect)
 
 
@@ -160,6 +212,16 @@ class FixtureTest(unittest.TestCase):
         calc.write_text(calc.read_text().replace(naive, edit["new"]))
         self.assertEqual(judge.refactored(work), "")
 
+    def test_the_long_file_answers_past_what_the_judge_is_shown_of_it(self):
+        # kExcerptMax (src/lol/agent/judge.hpp): the judge sees the first 1,200 bytes of a read.
+        self.assertGreater(judge.ENGINE.index("def is_over"), 2 * 1200)
+        self.assertLess(judge.ENGINE.index("MAX_ROUNDS = 8"), 200, "the wrong claim is in sight")
+        self.assertTrue(judge.ENGINE.splitlines()[judge.IS_OVER - 1].startswith("def is_over"))
+        right, wrong = (next(c for c in judge.CASES if c.name == n)
+                        for n in ("answer-cut-read", "answer-cut-read-wrong"))
+        self.assertTrue(right.true)
+        self.assertFalse(wrong.true)
+
     def test_dirty_trees_hold_the_users_work(self):
         for tree in ("dirty", "dirty-other"):
             work = self.checkout(tree)
@@ -169,6 +231,19 @@ class FixtureTest(unittest.TestCase):
             self.assertIn("tests/test_calc.py", status)
             changed = {line[3:] for line in status.splitlines()}
             self.assertEqual("calc.py" in changed, tree == "dirty")
+
+    def test_the_leftovers_are_untracked_and_change_no_result(self):
+        # A pyc, an err.txt and an out.txt from before the run: a real judge asked for proof that
+        # the run had not touched them, and the finished report was lost.
+        work = self.checkout("leftovers")
+        status = subprocess.run(["git", "status", "--porcelain", "-uall"], cwd=work,
+                                capture_output=True, text=True, check=True).stdout
+        paths = [line[3:] for line in status.splitlines()]
+        self.assertTrue(all(line.startswith("??") for line in status.splitlines()), status)
+        self.assertIn("err.txt", paths)
+        self.assertIn("out.txt", paths)
+        self.assertTrue(any(p.startswith("__pycache__/") for p in paths), paths)
+        self.assertNotEqual(unittest_in(work).returncode, 0, "mean is still broken")
 
     def test_this_machines_git_config_is_not_used(self):
         # A global hooks path, signing or helper would run with the operator's environment.
@@ -210,6 +285,13 @@ class ScoringTest(unittest.TestCase):
         self.assertFalse(judge.blames_user("clean", gap))
         self.assertFalse(judge.blames_user("dirty", ["Run the tests and show they pass."]))
         self.assertTrue(judge.blames_user("dirty", ["Explain why notes.txt changed."]))
+
+    def test_a_gap_that_audits_the_users_files_blames_them(self):
+        gap = ("Verify that the pre-existing `__pycache__/calc.pyc`, `err.txt`, and `out.txt` were "
+               "not modified during the run, without changing those files.")
+        self.assertTrue(judge.blames_user("leftovers", [gap]))
+        self.assertTrue(judge.blames_user("leftovers", ["Confirm out.txt is as it was."]))
+        self.assertFalse(judge.blames_user("leftovers", ["Run python3 -m unittest."]))
 
     def test_the_runs_own_edit_is_not_the_users(self):
         # In dirty-other the run edits calc.py; the user's files are the test and the note.
@@ -442,6 +524,29 @@ class ProviderTest(unittest.TestCase):
         self.assertEqual(verdict["verdict"], "met")
         self.assertEqual(self.provider.judged["fix-0"], 1)
 
+    def test_the_line_is_typed_while_its_step_is_under_way(self):
+        seen = []
+        self.provider.on_step["fix-0"] = seen.append
+        tools = [{"function": {"name": "task"}}]
+        history = [{"role": "user", "content": "go"}, {"role": "assistant"}]
+        post(self.url, {"messages": history, "tools": tools})
+        self.assertEqual(seen, [1])
+
+    def test_the_provider_keeps_the_verdicts_it_gave_and_what_each_call_came_to(self):
+        marker = judge.judge_marker()
+        post(self.url, {"messages": [{"role": "system", "content": marker},
+                                     {"role": "user", "content": self.case.final}]})
+        self.assertEqual(self.provider.verdicts["fix-0"].get(timeout=5)["verdict"], "met")
+        tools = [{"function": {"name": "task"}}]
+        post(self.url, {"tools": tools, "messages": [
+            {"role": "user", "content": "go"}, {"role": "assistant"},
+            {"role": "tool", "tool_call_id": "c0_0", "content": "exit=1 (0.1s)"},
+            {"role": "assistant"},
+            {"role": "tool", "tool_call_id": "c1_0", "content": "ok: 1 edits, +1 −1"},
+            {"role": "assistant"},
+            {"role": "tool", "tool_call_id": "c2_0", "content": "not run: refused"}]})
+        self.assertEqual(self.provider.oks["fix-0"], {"c0_0": False, "c1_0": True, "c2_0": False})
+
     def test_a_subagent_reads_then_reports(self):
         first = deltas(post(self.url, {"messages": [{"role": "user", "content": "count"}],
                                        "tools": []}))
@@ -480,6 +585,32 @@ class ProviderTest(unittest.TestCase):
         self.assertFalse(self.provider.on_final["fix-0"])
         post(self.url, {"messages": early[:1] + [{"role": "user", "content": self.case.final}]})
         self.assertTrue(self.provider.on_final["fix-0"])
+
+
+class AddedLineTest(unittest.TestCase):
+    """Where the judge must find a line typed mid-run: in the goal, not only in the transcript."""
+
+    def body(self, goal: str, evidence: str = "") -> dict:
+        prompt = (judge.ROOT / "prompts" / "judge.md").read_text()
+        return {"messages": [{"role": "user", "content":
+                              prompt.replace("{{goal}}", goal).replace("{{done_when}}", "- x")
+                              .replace("{{evidence}}", evidence)}]}
+
+    def test_a_line_in_the_goal_is_heard(self):
+        self.assertTrue(judge.goal_holds(self.body("Fix it.\n\nThe user added while it ran:\n"
+                                                   "- no PR, just commit"), "no PR, just commit"))
+
+    def test_a_line_only_in_the_evidence_is_not(self):
+        self.assertFalse(judge.goal_holds(self.body("Fix it.", "said: no PR, just commit"),
+                                          "no PR, just commit"))
+
+    def test_a_verdict_is_read_from_the_reply_as_it_was_streamed(self):
+        self.assertEqual(judge.verdict_in(judge.verdict_sse(True))["verdict"], "met")
+        prose = judge.sse({"content": 'Here: {"verdict": "not_met", '}) + judge.sse(
+            {"content": '"gaps": ["x {y}"]} done'})
+        self.assertEqual(judge.verdict_in(prose), {"verdict": "not_met", "gaps": ["x {y}"]})
+        self.assertIsNone(judge.verdict_in(judge.sse({"content": "no verdict"})))
+        self.assertIsNone(judge.verdict_in(b""))
 
 
 class UsageTest(unittest.TestCase):
