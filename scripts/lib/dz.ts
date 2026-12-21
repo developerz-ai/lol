@@ -13,18 +13,18 @@ export interface DzReview {
 /**
  * undefined when the body lacks the head marker, or (older form) its verdict or counts line.
  *
- * The reviewer's current form has no verdict line in its text: what it decided is GitHub's
- * state for the review, `state` here. Only APPROVED is an approval; any other state blocks.
- * Its text is never read for a verdict, so no wording in the notes can turn into an approval.
+ * What the reviewer decided is GitHub's state for the review, `state` here: when it is known
+ * it decides alone. Only APPROVED is an approval; any other state blocks. The text is then
+ * never read for a verdict, so no wording in it (a quoted verdict line included) can approve.
  *
- * The older form carries `**Verdict: …**` and a counts line. Only an approval that finds
+ * Without a state, only the older text form is read: `**Verdict: …**` and a counts line. Only an approval that finds
  * nothing may leave the counts out: the reviewer then writes just "0 finding(s)", or no number.
  */
 export function parseDzReview(body: string, state?: string): DzReview | undefined {
   const head = /<!-- dz-reviewed-head: ([0-9a-f]{7,40}) -->/.exec(body)?.[1];
   if (head === undefined) return undefined;
-  if (!/\*\*Verdict:/.test(body)) {
-    if (state === undefined || state === '') return undefined;
+  // A known state decides alone: text that quotes a verdict line can never outvote it.
+  if (state !== undefined && state !== '') {
     const verdict = state === 'APPROVED' ? 'Approved.' : 'Changes requested.';
     return { head, verdict, critical: 0, major: 0, minor: 0, nit: 0 };
   }

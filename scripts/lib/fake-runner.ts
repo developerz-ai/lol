@@ -57,7 +57,5 @@ export const reviewLines = (
   reviews: readonly { user: { login: string } | null; body: string; state?: string }[],
 ): string =>
   reviews
-    .map((r) =>
-      JSON.stringify({ login: r.user?.login ?? '', body: r.body, state: r.state ?? 'COMMENTED' }),
-    )
+    .map((r) => JSON.stringify({ login: r.user?.login ?? '', body: r.body, state: r.state ?? '' }))
     .join('\n');
