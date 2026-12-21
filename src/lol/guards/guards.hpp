@@ -72,13 +72,14 @@ enum class CommitScope : std::uint8_t {
 };
 [[nodiscard]] CommitScope commit_scope(std::string_view command);
 
-// The commit a bash call would make, decided before it runs. A commit must run alone in its call
-// (after `cd <dir>` at most): then nothing else in the call can change what it commits, and the
-// diff scanned before it runs is exactly the candidate. Anything else is refused with the calls to
-// run instead.
+// The commit a bash call would make, decided before it runs. What it takes is scanned first, so
+// nothing before it in the call may change that: only `cd <dir>`, commands that read, and
+// `git add`, which `stage` runs ahead of the scan (it may run twice). What follows the commit (a
+// push, a log, a pipe) is no matter of its. Anything else is refused with the calls to run instead.
 struct CommitPlan {
     CommitScope scope = CommitScope::none;
     std::filesystem::path dir{}; // where it commits: the cwd after `cd <dir>` and `git -C`
+    std::string stage{};         // shell to run in the cwd before the scan; empty = nothing
     std::string refusal{};       // non-empty: refused, saying exactly how to run it instead
 };
 
@@ -98,8 +99,8 @@ struct SecretHit {
 
 // scan_diff over a diff that arrives in pieces (a `git diff` read as it streams): it holds one line
 // at a time (at most kMaxLine bytes) and the hits, never the diff, so a commit of any size is
-// checked whole. An added line longer than kMaxLine cannot be checked: it is a hit of its own,
-// never a silent pass.
+// checked whole. A longer line (a minified bundle, a notebook's image) is checked in parts that
+// overlap by kOverlap, more than any key is long.
 class SecretScanner {
 public:
     explicit SecretScanner(const config::Scrubber* known = nullptr);
@@ -110,15 +111,19 @@ public:
     ~SecretScanner();
 
     static constexpr std::size_t kMaxLine = 1024UZ * 1024;
+    static constexpr std::size_t kOverlap = 4096;
 
     void feed(std::string_view chunk); // any slicing
     [[nodiscard]] std::vector<SecretHit> finish() &&;
 
 private:
+    void check_part();
+    void end_line();
+
     class Impl;
     std::unique_ptr<Impl> impl_;
-    std::string partial_;   // the line not ended yet
-    bool overlong_ = false; // inside a line past kMaxLine: skipped to its newline
+    std::string partial_;   // the line not ended yet; of a long one, what is not checked
+    bool overlong_ = false; // inside a line past kMaxLine
     char marker_ = ' ';     // that line's first character (+, -, space)
 };
 
@@ -133,6 +138,10 @@ private:
 [[nodiscard]] std::optional<std::string> scan_public_text(std::string_view text,
                                                           const config::Scrubber* known = nullptr);
 
+// The same for keys alone, not for local paths.
+[[nodiscard]] std::optional<std::string> scan_secrets(std::string_view text,
+                                                      const config::Scrubber* known = nullptr);
+
 // write: a scratch-looking file at the repo root goes to tmp/lol/ instead.
 struct WriteRedirect {
     std::filesystem::path path{}; // where it is written instead
@@ -143,7 +152,7 @@ struct WriteRedirect {
                                                           const Where& where);
 
 // Allowed, but reported as "gate loosened" in the final report: a diff that disables a lint rule,
-// adds skip/only/xfail, or lowers a coverage floor.
+// adds skip/only/xfail, lowers a coverage floor, or changes what an existing test expects.
 struct Loosening {
     std::string file{};
     std::uint64_t line = 0;
@@ -152,6 +161,26 @@ struct Loosening {
 };
 
 [[nodiscard]] std::vector<Loosening> loosened(std::string_view unified_diff);
+
+// loosened over a diff that comes in pieces, whole lines with their file's header before them (a
+// hunk at a time, say): an assertion one hunk takes out may stand in the next.
+class LooseningScanner {
+public:
+    LooseningScanner();
+    ~LooseningScanner();
+    LooseningScanner(LooseningScanner&&) noexcept;
+    LooseningScanner& operator=(LooseningScanner&&) noexcept;
+    LooseningScanner(const LooseningScanner&) = delete;
+    LooseningScanner& operator=(const LooseningScanner&) = delete;
+
+    void feed(std::string_view piece);
+    // What the pieces held; the next piece starts a new diff.
+    [[nodiscard]] std::vector<Loosening> finish();
+
+private:
+    class Impl;
+    std::unique_ptr<Impl> impl_;
+};
 
 // Changes whenever HEAD of the checkout around `dir` moves: a commit, a checkout, a pull. Cheap
 // (the size of its reflog, HEAD and its branch's loose ref; no process); empty outside a checkout.

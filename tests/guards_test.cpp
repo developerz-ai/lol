@@ -6,6 +6,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
+#include <array>
 #include <cstdlib>
 #include <format>
 #include <fstream>
@@ -111,7 +112,7 @@ TEST_CASE("guards: every git stash form is refused", "[guards]") {
                               std::string("git stash push -m wip"),
                               std::string("git -c core.pager=cat stash drop"),
                               std::string("make && git stash"),
-                              std::string("x=$(git stash create)"));
+                              std::string("x=$(git stash push)"));
     INFO(cmd);
     const auto v = inspect_command(cmd, repo_where());
     REQUIRE_FALSE(allowed(v));
@@ -186,12 +187,12 @@ TEST_CASE("guards: poll loops get the background advice", "[guards]") {
     const auto cmd =
         GENERATE(std::string("while true; do curl -s localhost:3000 && break; sleep 2; done"),
                  std::string("until gh pr checks 3; do sleep 30; done"),
-                 std::string("for i in $(seq 1 50); do make check && break; sleep 10; done"),
+                 std::string("for ((;;)); do make check && break; sleep 10; done"),
                  std::string("watch -n 5 kubectl get pods"),
                  std::string("while :\ndo\n  sleep 5\ndone"),
                  std::string("while sleep 5; do make check && break; done"),
                  std::string("if true; then while true; do sleep 1; done; fi"),
-                 std::string("for a in $(ls); do for b in 2; do echo; done; sleep 3; done"));
+                 std::string("while true; do for i in 1 2; do sleep 1; done; done"));
     INFO(cmd);
     const auto v = inspect_command(cmd, repo_where());
     REQUIRE_FALSE(allowed(v));
@@ -206,7 +207,16 @@ TEST_CASE("guards: loops without sleep, and a lone sleep, are fine", "[guards]")
                               std::string("echo for sleep done"),
                               std::string("printf '%s' while; echo sleep; echo done"),
                               std::string("for f in a; do echo $f; done; sleep 1; "
-                                          "for g in b; do echo $g; done"));
+                                          "for g in b; do echo $g; done"),
+                              // A loop with an end of its own.
+                              std::string("for i in $(seq 1 50); do make check && break; sleep "
+                                          "10; done"),
+                              std::string("for ((i=0;i<30;i++)); do curl -s x && break; sleep "
+                                          "1; done"),
+                              std::string("for a in $(ls); do for b in 2; do echo; done; sleep "
+                                          "3; done"),
+                              std::string("while IFS= read -r f; do echo \"$f\"; sleep 0.1; "
+                                          "done < list"));
     INFO(cmd);
     CHECK(allowed(inspect_command(cmd, repo_where())));
 }
@@ -237,11 +247,11 @@ TEST_CASE("guards: commands after a here-document are still checked", "[guards]"
 // ---- a commit runs alone
 // -------------------------------------------------------------------------
 
-TEST_CASE("guards: a commit with anything else in its call is refused with the split", "[guards]") {
-    const auto add = commit_plan("git add -A && git commit -m 'feat: x'", "/r");
-    CHECK(add.refusal.find("must run alone") != std::string::npos);
-    CHECK(add.refusal.find("1. git add -A") != std::string::npos);
-    CHECK(add.refusal.find("2. git commit -m 'feat: x'") != std::string::npos);
+TEST_CASE("guards: what may change a commit before it is refused with the split", "[guards]") {
+    const auto built = commit_plan("make fmt && git add -A && git commit -m 'feat: x'", "/r");
+    CHECK(built.refusal.find("1. make fmt && git add -A") != std::string::npos);
+    CHECK(built.refusal.find("2. git commit -m 'feat: x'") != std::string::npos);
+    CHECK(built.stage.empty()); // nothing is staged for a call that does not run
     const auto edit = commit_plan("touch new.txt; git commit -am x; git push", "/r");
     CHECK(edit.refusal.find("2. git commit -am x") != std::string::npos);
     CHECK(edit.refusal.find("3. git push") != std::string::npos);
@@ -253,7 +263,13 @@ TEST_CASE("guards: a commit with anything else in its call is refused with the s
                               std::string("bash -c 'git commit -m x'"),
                               std::string("eval git commit -m x"),
                               std::string("ls | xargs git commit -m x"),
-                              std::string("cd sub; git add a; git commit -m x"),
+                              std::string("echo K=1 > a && git add a && git commit -m x"),
+                              std::string("git add \"$f\" && git commit -m x"),
+                              std::string("git add -p && git commit -m x"),
+                              std::string("if git add a; then git commit -m x; fi"),
+                              std::string("git checkout main -- a && git commit -m x"),
+                              std::string("while true; do git commit -m x; git add a; done"),
+                              std::string("export GIT_DIR=/tmp/g; git commit -m x"),
                               std::string("cd $HOME && git commit -m x"),
                               std::string("GIT_INDEX_FILE=/tmp/i git commit -m x"),
                               std::string("git --git-dir=/tmp/g commit -m x"));
@@ -261,6 +277,60 @@ TEST_CASE("guards: a commit with anything else in its call is refused with the s
     const auto plan = commit_plan(cmd, "/r");
     CHECK(plan.scope != CommitScope::none);
     CHECK_FALSE(plan.refusal.empty());
+}
+
+TEST_CASE("guards: git add and a commit in one call: staged first, then scanned", "[guards]") {
+    // How every model commits: refusing it cost a turn in 8 of 25 recorded runs.
+    struct Row {
+        std::string_view command;
+        std::string_view stage;
+        std::string_view dir = "/r";
+    };
+
+    for (const auto& row :
+         {Row{.command = "git add -A && git commit -m 'feat(x): y'", .stage = "git add -A"},
+          Row{.command = "git add a.ts 'b c.ts' && git commit -m x && git push -u origin f",
+              .stage = "git add a.ts 'b c.ts'"},
+          Row{.command = "cd sub && git add src/*.ts && git commit -m x",
+              .stage = "cd sub && git add src/*.ts",
+              .dir = "/r/sub"},
+          Row{.command = "git diff --check && git status --short && git add a && git diff "
+                         "--cached --check && git commit -m x",
+              .stage = "git add a"},
+          Row{.command = "git switch -c feat/x && git add a b && git commit -m x",
+              .stage = "git add a b"},
+          Row{.command = "git reset -q; git add a; git add b; git commit -m x; git log -1",
+              .stage = "git reset -q; git add a; git add b"},
+          Row{.command = "git add -A && git reset -q .env && git commit -m x",
+              .stage = "git add -A; git reset -q .env"},
+          // Run twice, it would take back two commits.
+          Row{.command = "git reset --soft HEAD~1 && git add a && git commit -m x",
+              .stage = "git add a"},
+          Row{.command = "cd sub; git add a; git commit -m x",
+              .stage = "cd sub && git add a",
+              .dir = "/r/sub"},
+          Row{.command = "git -C sub add a && git -C sub commit -m x",
+              .stage = "git -C sub add a",
+              .dir = "/r/sub"},
+          // Nothing to stage: what follows a commit, and what only reads, changes nothing in it.
+          Row{.command = "git commit -m x && git push", .stage = ""},
+          Row{.command = "git commit --amend --no-edit && git push --force-with-lease",
+              .stage = ""},
+          Row{.command = "cd sub && git status --short && git commit -am x",
+              .stage = "",
+              .dir = "/r/sub"},
+          Row{.command = "if ! git diff --cached --quiet; then git commit -m x; fi", .stage = ""},
+          Row{.command = "git diff --cached --quiet || git commit -m x", .stage = ""},
+          Row{.command = "if ! git diff --quiet; then git status; git commit -m x; fi",
+              .stage = ""},
+          Row{.command = "set -e; export GIT_PAGER=cat; git commit -m x", .stage = ""}}) {
+        CAPTURE(row.command);
+        const auto plan = commit_plan(row.command, "/r");
+        CHECK(plan.refusal.empty());
+        CHECK(plan.stage == row.stage);
+        CHECK(plan.dir == row.dir);
+        CHECK(plan.scope != CommitScope::none);
+    }
 }
 
 TEST_CASE("guards: a commit alone, after cd or with -C, is planned in its directory", "[guards]") {
@@ -289,8 +359,8 @@ TEST_CASE("guards: a redirection is an operator, never a word of the commit", "[
         CHECK(plan.scope == CommitScope::staged);
         CHECK(plan.refusal.empty());
     }
-    const auto split = commit_plan("git add -A && git commit -m 'fix: x' 2>&1", "/r");
-    CHECK(split.refusal.contains("1. git add -A"));
+    const auto split = commit_plan("make && git commit -m 'fix: x' 2>&1", "/r");
+    CHECK(split.refusal.contains("1. make"));
     CHECK(split.refusal.contains("2. git commit -m 'fix: x' 2>&1"));
     CHECK_FALSE(split.refusal.contains("'2>'"));
     const auto kept = commit_plan("make >build.log 2>&1 && git commit -m x", "/r");
@@ -299,15 +369,12 @@ TEST_CASE("guards: a redirection is an operator, never a word of the commit", "[
     CHECK(said.refusal.contains("1. cd \"$HOME\"")); // still expands where it is run
 }
 
-TEST_CASE("guards: a piped commit is refused with advice that runs", "[guards]") {
+TEST_CASE("guards: a commit's own output may go through a pipe, its input may not", "[guards]") {
     const auto tail = commit_plan("git commit -m 'fix: x' 2>&1 | tail -5", "/r");
     CHECK(tail.scope == CommitScope::staged);
-    CHECK(tail.refusal.contains("Without the pipe"));
-    CHECK(tail.refusal.ends_with("\n  git commit -m 'fix: x' 2>&1"));
-    const auto more = commit_plan("git add a && git commit -m x | cat", "/r");
-    CHECK(more.refusal.contains("1. git add a"));
-    CHECK(more.refusal.contains("2. git commit -m x"));
-    CHECK_FALSE(more.refusal.contains("cat"));
+    CHECK(tail.refusal.empty());
+    const auto fed = commit_plan("ls a | git commit --pathspec-from-file=- -m x", "/r");
+    CHECK_FALSE(fed.refusal.empty());
     // Everyday output plumbing elsewhere is no business of the guards.
     for (const auto* runs : {"make 2>&1 | tail -20",
                              "npm test >/dev/null 2>&1 && echo ok",
@@ -501,7 +568,6 @@ TEST_CASE("guards: scratch files at the repo root go to tmp/lol", "[guards]") {
     const auto name = GENERATE(std::string("build.log"),
                                std::string("notes.md"),
                                std::string("NOTES-today.md"),
-                               std::string("test_quick.py"),
                                std::string("out.txt"),
                                std::string("output.json"),
                                std::string("scratch.cpp"),
@@ -572,6 +638,68 @@ TEST_CASE("guards: lowering a coverage floor is flagged, raising it is not", "[g
     CHECK(loosened(raise).empty());
 }
 
+TEST_CASE("guards: an assertion an existing test loses is told, one line per file", "[guards]") {
+    const std::string tests = "diff --git a/tests/test_rates.py b/tests/test_rates.py\n"
+                              "--- a/tests/test_rates.py\n+++ b/tests/test_rates.py\n"
+                              "@@ -13,4 +13,3 @@\n"
+                              " def test_fee(self):\n"
+                              "-    self.assertEqual(rates.fee(1000), 59)\n"
+                              "+    self.assertEqual(rates.fee(1000), 61)\n"
+                              " x = 1\n"
+                              "-    self.assertGreater(live(), 0)\n";
+    const auto hits = loosened(tests);
+    REQUIRE(hits.size() == 1);
+    CHECK(hits[0].file == "tests/test_rates.py");
+    CHECK(hits[0].line == 14);
+    CHECK(hits[0].what == "2 existing assertions changed or removed");
+    CHECK(hits[0].text == "self.assertEqual(rates.fee(1000), 59)");
+    // Moved or indented anew, up or down: it still checks the same.
+    const auto moved = [](std::string_view file, std::string_view lines) {
+        return loosened(std::format("diff --git a/{0} b/{0}\n--- a/{0}\n+++ b/{0}\n"
+                                    "@@ -1,2 +1,2 @@\n{1}",
+                                    file,
+                                    lines));
+    };
+    CHECK(moved("a.spec.ts", "-expect(x).toBe(1)\n+    expect(x).toBe(1)\n").empty());
+    CHECK(moved("a.spec.ts", "+    expect(x).toBe(1)\n-expect(x).toBe(1)\n").empty());
+    // Reached another way, it asks the same: an API made async, a renamed variable.
+    CHECK(moved("tests/test_store.py",
+                "-self.assertEqual(self.store.count(), 2)\n"
+                "+self.assertEqual(await self.store.count(), 2)\n")
+              .empty());
+    CHECK(moved("a.test.ts", "-expect(get(1)).toBe(2)\n+await expect(get(1)).resolves.toBe(2)\n")
+              .empty());
+    // Another expectation, a weaker word or a wider type is told.
+    for (const auto* weaker : {"-assert fee(1) == 59\n+assert fee(1) >= 59\n",
+                               "-self.assertEqual(f(), 2)\n+self.assertTrue(f())\n",
+                               "-expect(f()).toBe('a')\n+expect(f()).toBe('b')\n",
+                               "-assertRaises(KeyError)\n+assertRaises(Exception)\n",
+                               "-expect(f()).toBe(1)\n+expect(f()).not.toBe(1)\n"}) {
+        CAPTURE(weaker);
+        CHECK(moved("tests/test_x.py", weaker).size() == 1);
+    }
+    // Source code's own asserts, and new test files, are no tests that were there.
+    CHECK(moved("src/latest.c", "-assert(x)\n+assert(y)\n").empty());
+}
+
+TEST_CASE("guards: a diff read hunk by hunk tells the same as the whole", "[guards]") {
+    const std::string head = "diff --git a/tests/test_x.py b/tests/test_x.py\n"
+                             "--- a/tests/test_x.py\n+++ b/tests/test_x.py\n";
+    const std::array<std::string, 3> hunks{"@@ -8 +8 @@\n-assert a() == 1\n+assert a() == 2\n",
+                                           "@@ -13 +13 @@\n-assert b() == 5\n+b()\n",
+                                           "@@ -30,0 +31 @@\n+assert b() == 5\n"};
+    LooseningScanner scanner;
+    for (const auto& hunk : hunks) {
+        scanner.feed(head + hunk);
+    }
+    const auto hits = scanner.finish();
+    REQUIRE(hits.size() == 1); // one line for the file, and the moved check is none of it
+    CHECK(hits[0].line == 8);
+    CHECK(hits[0].what == "1 existing assertion changed or removed");
+    CHECK(loosened(head + hunks[0] + hunks[1] + hunks[2]).size() == 1);
+    CHECK(scanner.finish().empty());
+}
+
 TEST_CASE("guards: removing a skip or an ordinary change is not loosening", "[guards]") {
     const std::string diff = "diff --git a/t.py b/t.py\n--- a/t.py\n+++ b/t.py\n@@ -1,2 +1,2 @@\n"
                              "-"
@@ -606,36 +734,52 @@ TEST_CASE("guards: the secret scanner finds the same hits however the diff is sl
     CHECK_FALSE(allowed(secrets_verdict(whole)));
 }
 
-TEST_CASE("guards: an added line too long to hold is a hit, not a silent pass", "[guards]") {
-    // A minified bundle with a key in the middle: no newline for MiBs. The scanner keeps at most
-    // kMaxLine of it, reports the line it could not check, and the hunk count stays right.
-    const std::string huge(SecretScanner::kMaxLine + 4096, 'x');
+TEST_CASE("guards: a line too long to hold is checked in parts, never refused for it", "[guards]") {
+    // A minified bundle, a notebook with an image: no newline for MiBs. It is no secret by itself
+    // (it could never be committed), a key anywhere in it is found, also across two parts, and the
+    // hunk count stays right.
+    const auto key = std::string("sk-or-v1-") + "b94c6d82eaf35a7b9c1d3e5f7a91b2c4";
     const std::string head = "diff --git a/app.js b/app.js\n--- a/app.js\n+++ b/app.js\n"
                              "@@ -0,0 +1,3 @@\n+";
     const std::string tail =
         "\n+const ok = 1;\n+const k = \"sk-or-v1-a83b5c71d9e24f6a8b0c2d4e6f80a1b3\";\n";
-    for (const std::size_t step : {4096UZ, SecretScanner::kMaxLine * 2}) {
+    constexpr auto kPart = SecretScanner::kMaxLine;
+    const auto scan = [&](std::string_view line, std::string_view rest, std::size_t step) {
         SecretScanner scanner;
         scanner.feed(head);
-        for (std::size_t i = 0; i < huge.size(); i += step) {
-            scanner.feed(std::string_view(huge).substr(i, step));
+        for (std::size_t i = 0; i < line.size(); i += step) {
+            scanner.feed(line.substr(i, step));
         }
-        scanner.feed(tail);
-        const auto hits = std::move(scanner).finish();
-        INFO(step);
-        REQUIRE(hits.size() == 2);
-        CHECK(hits[0].file == "app.js");
-        CHECK(hits[0].line == 1);
-        CHECK(hits[0].kind.find("too long to check") != std::string::npos);
-        CHECK(hits[1].line == 3); // the count went on past the skipped line
-        CHECK_FALSE(allowed(secrets_verdict(hits)));
+        scanner.feed(rest);
+        return std::move(scanner).finish();
+    };
+    for (const std::size_t step : {4096UZ, kPart * 2}) {
+        CAPTURE(step);
+        const std::string clean(kPart * 2 + 4096, 'x');
+        const auto after = scan(clean, tail, step);
+        REQUIRE(after.size() == 1);
+        CHECK(after[0].line == 3);            // the count went on past the long line
+        CHECK(scan(clean, {}, step).empty()); // the diff ends inside it
+        // At the start of a part, over the edge of one, and in the last.
+        for (const std::size_t at : {100UZ, kPart - 10, kPart + 5000, kPart * 2 + 1000}) {
+            CAPTURE(at);
+            auto line = clean;
+            line.replace(at, key.size() + 2, " " + key + " ");
+            const auto hits = scan(line, tail, step);
+            REQUIRE(hits.size() == 2);
+            CHECK(hits[0].file == "app.js");
+            CHECK(hits[0].line == 1);
+            CHECK(hits[1].line == 3);
+        }
+        // Not added by this commit: none of its business.
+        auto old = head;
+        old.back() = ' ';
+        SecretScanner context;
+        context.feed(old);
+        context.feed(clean + " " + key + " ");
+        const auto none = std::move(context).finish();
+        CHECK(none.empty());
     }
-    SecretScanner unended; // the diff ends inside the long line
-    unended.feed(head);
-    unended.feed(huge);
-    const auto hits = std::move(unended).finish();
-    REQUIRE(hits.size() == 1);
-    CHECK(hits[0].kind.find("too long to check") != std::string::npos);
 }
 
 TEST_CASE("guards: command_words skips assignments and wrappers, splits simple commands",
@@ -674,21 +818,22 @@ std::string home_path() {
 
 TEST_CASE("guards: gh writes with shell-expanded text are redirected to pr_write", "[guards]") {
     const auto cmd = GENERATE(std::string(R"x(gh pr create --title t --body "out: $(bin/check)")x"),
-                              std::string(R"x(gh pr edit 3 --body "x")x"),
+                              std::string(R"x(gh pr edit 3 --body "`x`")x"),
                               std::string(R"x(gh pr edit 3 --title "at $(pwd)")x"),
                               std::string(R"x(gh pr edit 3 --title "at $HOME")x"),
                               std::string(R"x(gh pr edit 3 -t"at ${HOME}")x"),
-                              std::string(R"x(gh pr edit 3 -b"x")x"),
+                              std::string(R"x(gh pr edit 3 -b"$X")x"),
                               std::string(R"x(gh pr review 3 --comment -F - <<< "at $HOME")x"),
                               std::string("gh pr comment 3 --body-file - < notes.txt"),
                               std::string("gh pr comment 3 -F=- < notes.txt"),
                               std::string("gh issue create --title t -F - <<EOF\n$(pwd)\nEOF"),
-                              std::string(R"x(gh issue edit 3 --body "x")x"),
+                              std::string(R"x(gh issue edit 3 --body "$(x)")x"),
                               std::string(R"x(gh issue create --body-file b --title "$(pwd)")x"),
-                              std::string(R"x(gh pr comment 3 --body "x")x"),
-                              std::string(R"x(gh pr review 3 --comment -b "x")x"),
+                              std::string(R"x(gh pr comment 3 --body "at ${PWD}")x"),
+                              std::string(R"x(gh pr review 3 --comment -b "$x")x"),
+                              std::string(R"x(gh pr close 3 --comment "$(x)")x"),
                               std::string(R"x(gh issue create --title t --body "$(cat log)")x"),
-                              std::string(R"x(gh issue comment 4 --body "x")x"),
+                              std::string(R"x(gh issue comment 4 --body "$x")x"),
                               std::string(R"x(gh api graphql -f query=q -f body="$(pwd)")x"),
                               std::string(R"x(cd sub && gh pr create --fill --body "b")x"));
     CAPTURE(cmd);
@@ -700,9 +845,9 @@ TEST_CASE("guards: gh writes with shell-expanded text are redirected to pr_write
 TEST_CASE("guards: the gh refusal names the exact pr_write action", "[guards]") {
     CHECK(message(inspect_command(R"x(gh pr create --body "$(x)")x", repo_where()))
               .contains(R"x(pr_write {action: "create")x"));
-    CHECK(message(inspect_command(R"x(gh pr comment 1 --body "x")x", repo_where()))
+    CHECK(message(inspect_command(R"x(gh pr comment 1 --body "$x")x", repo_where()))
               .contains(R"x(pr_write {action: "reply")x"));
-    CHECK(message(inspect_command(R"x(gh issue create --body "x")x", repo_where()))
+    CHECK(message(inspect_command(R"x(gh issue create --body "$x")x", repo_where()))
               .contains("--body-file"));
 }
 
@@ -717,9 +862,49 @@ TEST_CASE("guards: gh reads and file-fed issue text are fine", "[guards]") {
                               std::string("gh pr list --state open"),
                               std::string("gh run view 7 --log-failed"),
                               std::string("gh issue create --title t --body-file tmp/lol/issue.md"),
-                              std::string("gh api repos/o/r/pulls/3"));
+                              std::string("gh api repos/o/r/pulls/3"),
+                              // Literal text: nothing in it is expanded, and it is read first.
+                              std::string("gh pr comment 3 --body 'Done in `abc1234`, see $X'"),
+                              std::string(R"x(gh pr comment 3 -b "@codex review")x"),
+                              std::string("gh pr edit 3 --body 'New text'"),
+                              std::string("gh pr review 3 --approve --body LGTM"),
+                              std::string("gh pr close 3 --comment 'Superseded by #4'"),
+                              std::string("gh issue create --title 'bug: x' --body 'steps'"),
+                              std::string("gh issue comment 4 --body 'Fixed in #5'"),
+                              std::string("gh api repos/o/r/issues/3/comments -f body='Done'"),
+                              std::string("gh pr comment --help"),
+                              std::string("gh pr create --help"),
+                              std::string("gh pr create --title x --body 'Fixes the parser'"),
+                              std::string("gh pr create --title \"fix: x\" --body \"$(cat <<'EOF'\n"
+                                          "## Why\nthe `parser` and \"$(x)\"\nEOF\n)\""),
+                              std::string("gh pr create --title x --body-file - <<'EOF'\nWhy\nEOF"),
+                              std::string("cat > /r/b.md <<'EOF'\nWhy\nEOF\n"
+                                          "gh pr create --title x --body-file /r/b.md"));
     CAPTURE(cmd);
     CHECK(allowed(inspect_command(cmd, repo_where())));
+}
+
+TEST_CASE("guards: literal GitHub text is read before it is published", "[guards]") {
+    const std::string key = std::string("gh") + "p_" + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8";
+    for (const auto& cmd :
+         {"gh pr comment 3 --body 'see " + home_path() + "'",
+          "gh issue create --title 'at " + home_path() + "' --body x",
+          "gh pr edit 3 -b'token " + key + "'",
+          "gh api repos/o/r/issues/3/comments -f body='" + key + "'",
+          "gh pr create --title x --body \"$(cat <<'EOF'\nsee " + home_path() + "\nEOF\n)\"",
+          "cat > /r/b.md <<'EOF'\nsee " + home_path() +
+              "\nEOF\ngh pr create --title x --body-file /r/b.md"}) {
+        CAPTURE(cmd);
+        const auto said = message(inspect_command(cmd, repo_where()));
+        CHECK(said.contains("is public; refused: line"));
+        CHECK_FALSE(said.contains(key));
+    }
+    // A key in the file a comment is made of; a file lol cannot read is gh's to tell.
+    const lol::test::TempDir dir;
+    put(dir, "c.md", "token " + key + "\n");
+    const Where where{.repo_root = dir.path(), .cwd = dir.path()};
+    CHECK(message(inspect_command("gh pr comment 3 --body-file c.md", where)).contains("a secret"));
+    CHECK(allowed(inspect_command("gh pr comment 3 --body-file none.md", where)));
 }
 
 TEST_CASE("guards: public text with a home path, scratch path or secret is refused", "[guards]") {
@@ -746,6 +931,10 @@ TEST_CASE("guards: ordinary public text passes the scan", "[guards]") {
     CHECK_FALSE(scan_public_text("fix: the parser\n\nruns in /home/runner/work on CI; see "
                                  "src/lol/cli.cpp and ~/.lol/logs")
                     .has_value());
+    // The accounts of container images and clouds are nobody's home.
+    const std::string home = std::string("/ho") + "me/"; // the public-tree scan refuses literals
+    CHECK_FALSE(
+        scan_public_text("WORKDIR " + home + "node/app, " + home + "ubuntu/run.sh").has_value());
 }
 
 TEST_CASE("guards: a commit message with a substitution or a home path is refused", "[guards]") {
@@ -757,6 +946,25 @@ TEST_CASE("guards: a commit message with a substitution or a home path is refuse
     CHECK(commit_plan("git commit -m 'fix: plain words'", dir.path()).refusal.empty());
     CHECK(commit_plan(R"x(git commit -am "${HOME}")x", dir.path()).refusal.contains("shell sub"));
     CHECK(commit_plan(R"x(git commit -m "in $HOME")x", dir.path()).refusal.contains("shell sub"));
+}
+
+TEST_CASE("guards: a message from cat and a quoted here-document is literal", "[guards]") {
+    // The usual way to give a message of many lines; the shell expands nothing in it.
+    const auto commit = [](std::string_view body, std::string_view open = "<<'EOF'") {
+        return commit_plan(std::format("git commit -m \"$(cat {}\n{}\nEOF\n)\"", open, body), "/r");
+    };
+    CHECK(commit("feat: x\n\nUses `foo`, \"quotes\" and $(bar); git stash").refusal.empty());
+    CHECK(commit("feat: plain words", "<<EOF").refusal.empty());
+    CHECK(commit("feat: tabs", "<<-'EOF'").refusal.empty());
+    CHECK(commit("see " + home_path()).refusal.contains("home directory"));
+    // A bare delimiter lets the shell in, and so does a command in between.
+    CHECK(commit("in $HOME", "<<EOF").refusal.contains("shell substitution"));
+    CHECK(commit("feat: x", "<<'EOF' | sed s/x/y/").refusal.contains("shell substitution"));
+    CHECK(commit_plan("git commit -m \"$(cat msg.txt)\"", "/r").refusal.contains("shell sub"));
+    // What stands in it is text, not a command.
+    CHECK(allowed(inspect_command(
+        "git commit -m \"$(cat <<'EOF'\nnever \"git stash\"\ngit push -f origin main\nEOF\n)\"",
+        repo_where())));
 }
 
 TEST_CASE("guards: a commit message file is scanned like an inline message", "[guards]") {
@@ -860,21 +1068,22 @@ TEST_CASE("guards: a wait loop runs in the background or over a list given in fu
         CHECK(allowed(inspect_command(runs, bg)));
         const auto said = message(inspect_command(runs, repo_where()));
         CHECK(said.contains("until:"));
-        CHECK(said.contains("curl --retry 30 --retry-connrefused"));
+        CHECK(said.contains("curl -sS --retry 20 --retry-delay 1 --retry-connrefused"));
     }
     for (const auto* runs : {"for i in 1 2 3; do curl -sf localhost:3000 && break; sleep 2; done",
                              "for f in a.txt b.txt\ndo\n  sleep 1\ndone"}) {
         CAPTURE(runs);
         CHECK(allowed(inspect_command(runs, repo_where())));
     }
-    CHECK_FALSE(allowed(inspect_command("for i in $(seq 100); do sleep 1; done", repo_where())));
-    CHECK_FALSE(allowed(inspect_command("for i in $N; do sleep 1; done", repo_where())));
+    CHECK(allowed(inspect_command("for i in $(seq 100); do sleep 1; done", repo_where())));
+    CHECK(allowed(inspect_command("for i in $N; do sleep 1; done", repo_where())));
 }
 
 TEST_CASE("guards: words that only look like the danger run", "[guards]") {
     // GF16-17
     CHECK(allowed(inspect_command("git stash list", repo_where())));
     CHECK(allowed(inspect_command("git stash show -p stash@{0}", repo_where())));
+    CHECK(allowed(inspect_command("git stash create", repo_where()))); // the stack stays
     CHECK(commit_plan("grep -rn git commit src", "/r").scope == CommitScope::none);
     CHECK(commit_plan("rg 'git commit' docs | head", "/r").scope == CommitScope::none);
     CHECK_FALSE(commit_plan("timeout 60 git commit -m x", "/r").refusal.empty());
@@ -908,6 +1117,14 @@ TEST_CASE("guards: a source file beside its kind at the root is the project's", 
     CHECK_FALSE(redirect_write(repo.path() / "test_app.py", where));
     CHECK(redirect_write(repo.path() / "debug_dump.txt", where)); // not source: scratch
     CHECK(redirect_write(repo.path() / "scratch.cpp", where));    // no .cpp sibling
+    // The first source file of its kind, too: a test the user asked for is no scratch.
+    const lol::test::TempDir fresh;
+    const Where empty{.repo_root = fresh.path(), .cwd = fresh.path()};
+    for (const auto* name : {"test_stats.py", "debug.go", "output.ts"}) {
+        CAPTURE(name);
+        CHECK_FALSE(redirect_write(fresh.path() / name, empty));
+    }
+    CHECK(redirect_write(fresh.path() / "tmp_try.py", empty));
 }
 
 TEST_CASE("guards: a configured key is a secret in a commit and in public text", "[guards]") {

@@ -2,6 +2,7 @@
 
 #include "lol/tools/forge/gh.hpp"
 #include "lol/tools/forge/review_text.hpp"
+#include "lol/tools/forge/threads.hpp"
 
 #include <algorithm>
 #include <array>
@@ -70,6 +71,14 @@ std::string join_names(const std::vector<const Check*>& checks, std::size_t max 
     }
     if (checks.size() > max) {
         out += std::format(" (+{} more)", checks.size() - max);
+    }
+    return out;
+}
+
+std::string join(const std::vector<std::string>& names) {
+    std::string out;
+    for (const auto& name : names) {
+        out += (out.empty() ? "" : ", ") + name;
     }
     return out;
 }
@@ -220,6 +229,18 @@ std::string round_note(const PrFacts& f) {
 
 using ReviewOf = std::pair<std::string, std::string>; // bot, commit
 
+// The first line of `body`, cut at a character: enough to know what it is about.
+std::string first_words(std::string_view body) {
+    constexpr std::size_t kMost = 160;
+    const auto line = body.substr(0, body.find('\n'));
+    auto end = std::min(line.size(), kMost);
+    while (end < line.size() && end > 0 &&
+           (static_cast<unsigned char>(line[end]) & 0xC0U) == 0x80U) {
+        --end;
+    }
+    return std::format("{}{}", line.substr(0, end), end < body.size() ? " …" : "");
+}
+
 // Reads what was written on this PR into `f`: which bots will not review this head, which were here
 // at all, and who said something outside threads. Returns the reviews that are nothing but a
 // refusal or a placeholder.
@@ -262,14 +283,30 @@ std::set<ReviewOf> read_words(const json::value& pr, PrFacts& f) {
         }
     }
     std::vector<std::string> commented;
-    for (const auto& c : nodes_of(pr, "comments")) {
+    const auto& comments = nodes_of(pr, "comments");
+    auto conversation = conversation_of(comments);
+    mark_answered(conversation);
+    const auto opener = str_at(pr, {"author", "login"});
+    for (std::size_t i = 0; i < comments.size(); ++i) {
+        const auto& c = comments[i];
+        const auto& comment = conversation[i];
+        if (comment.answered || comment.hidden) {
+            continue; // dealt with
+        }
         const auto login = bot_login(c);
         const auto body = str_at(c, {"body"});
         const auto written = parse_time(str_at(c, {"updatedAt"}));
         // What a bot said about an earlier head says nothing about this one.
         const bool current = !written || !f.head_committed || *written >= *f.head_committed;
         if (login.empty()) {
-            hear(c, body);
+            if (comment.insider && !comment.ours && !comment.body.empty() && !comment.id.empty() &&
+                comment.author != opener) {
+                f.unanswered.push_back({.id = comment.id,
+                                        .author = comment.author,
+                                        .said = first_words(comment.body)});
+            } else {
+                hear(c, body);
+            }
         } else if (auto why = refusal(body); !why.empty()) {
             const auto* own = own_check(f, login);
             const bool came_later = own != nullptr && own->run_id == 0 &&
@@ -302,6 +339,38 @@ std::set<ReviewOf> read_words(const json::value& pr, PrFacts& f) {
     return empty;
 }
 
+// Why the merge queue dropped this very head: "failed_checks: test (linux); pr {action: \"logs\",
+// run: 7}". Empty when the drop was of an earlier head.
+std::string dropped_for(const json::value& drop, const PrFacts& f) {
+    // The queue tests a commit of its own: the base and, unless it squashes, the head.
+    const auto& group = at_or_null(drop, "beforeCommit");
+    const auto& parents = nodes_of(group, "parents");
+    const auto when = parse_time(str_at(drop, {"createdAt"}));
+    const bool ours =
+        parents.size() > 1
+            ? std::ranges::any_of(
+                  parents, [&f](const json::value& p) { return str_at(p, {"oid"}) == f.head_sha; })
+            : when && f.head_committed && *when > *f.head_committed;
+    if (!ours) {
+        return {};
+    }
+    std::vector<std::string> failed;
+    std::int64_t run = 0;
+    for (const auto& check : nodes_of(at_or_null(group, "statusCheckRollup"), "contexts")) {
+        if (check_run_state("COMPLETED", str_at(check, {"conclusion"})) == CheckState::failure &&
+            !str_at(check, {"name"}).empty()) {
+            failed.push_back(str_at(check, {"name"}));
+            run = run != 0 ? run : int_at(check, {"checkSuite", "workflowRun", "databaseId"});
+        }
+    }
+    constexpr std::size_t kNamed = 4;
+    failed.resize(std::min(failed.size(), kNamed));
+    return std::format("{}{}{}",
+                       str_at(drop, {"reason"}),
+                       failed.empty() ? "" : ": " + join(failed),
+                       run == 0 ? "" : std::format("; pr {{action: \"logs\", run: {}}}", run));
+}
+
 } // namespace
 
 Check check_from_json(const json::value& node) {
@@ -313,11 +382,13 @@ Check check_from_json(const json::value& node) {
         c.started = parse_time(str_at(node, {"createdAt"}));
         c.app = bot_login(node, "creator");
         c.title = str_at(node, {"description"});
+        c.link = str_at(node, {"targetUrl"});
         return c;
     }
     c.name = str_at(node, {"name"});
     c.app = str_at(node, {"checkSuite", "app", "slug"});
     c.title = str_at(node, {"title"});
+    c.link = str_at(node, {"detailsUrl"});
     const auto status = str_at(node, {"status"});
     c.conclusion = str_at(node, {"conclusion"});
     c.state = check_run_state(status, c.conclusion);
@@ -410,7 +481,22 @@ Decision decide(const PrFacts& f, TimePoint now) {
         return {.verdict = Verdict::green, .reason = "already merged"};
     }
     if (f.state == "CLOSED") {
-        return {.verdict = Verdict::unmergeable, .reason = "the PR is closed"};
+        return {.verdict = Verdict::unmergeable,
+                .reason = std::format("the PR is closed: `gh pr reopen {}`, or open a new one with "
+                                      "pr_write {{action: \"create\"}}",
+                                      f.number)};
+    }
+    if (f.queued) {
+        if (f.queued_at && now - *f.queued_at > kPendingStall) {
+            return {.verdict = Verdict::stalled,
+                    .reason = std::format("in the merge queue for more than 2 h ({}): nothing to "
+                                          "do from here, report it",
+                                          f.queue_state)};
+        }
+        return {.verdict = Verdict::pending,
+                .reason = std::format("in the merge queue ({}): GitHub merges it when the queue's "
+                                      "own checks pass",
+                                      f.queue_state)};
     }
     for (const auto& c : f.checks) {
         for (const auto& a : c.annotations) {
@@ -454,6 +540,27 @@ Decision decide(const PrFacts& f, TimePoint now) {
                                       failed.size(),
                                       join_names(failed))};
     }
+    // Before what still runs: an answer or a fix does not need its result, and a fix restarts it.
+    if (f.unresolved_threads > 0) {
+        return {.verdict = Verdict::threads,
+                .reason = std::format("{} unresolved review thread(s){}{}",
+                                      f.unresolved_threads,
+                                      running.empty()
+                                          ? std::string()
+                                          : std::format("; {} check(s) still run", running.size()),
+                                      round_note(f))};
+    }
+    if (!f.unapproved.empty()) {
+        return {.verdict = Verdict::stalled,
+                .reason = std::format(
+                    "{} did not run: GitHub waits for a maintainer to allow workflows of a first "
+                    "contribution. Report it; asked to land this PR, read its diff first, then "
+                    "allow each run: `gh api -X POST "
+                    "repos/{{owner}}/{{repo}}/actions/runs/<id>/approve` (ids: `gh run list "
+                    "--commit {}`)",
+                    join(f.unapproved),
+                    f.head_sha)};
+    }
     // The stall clocks start when lol first saw this head, not when it was committed: an old
     // commit pushed (or a PR opened on it) just now has had no time to register checks.
     const auto head_since = f.head_seen ? f.head_seen : f.head_committed;
@@ -467,7 +574,11 @@ Decision decide(const PrFacts& f, TimePoint now) {
         }
         if (earliest && now - *earliest > kPendingStall) {
             return {.verdict = Verdict::stalled,
-                    .reason = std::format("pending for more than 2 h: {}", join_names(running))};
+                    .reason = std::format("pending for more than 2 h: {}. A runner may be missing: "
+                                          "see `gh run list --commit {}`, cancel and re-run what "
+                                          "hangs, or report it",
+                                          join_names(running),
+                                          f.head_sha)};
         }
         return {.verdict = Verdict::pending,
                 .reason = std::format("{} running: {}", running.size(), join_names(running))};
@@ -479,7 +590,13 @@ Decision decide(const PrFacts& f, TimePoint now) {
                               "wait for green on its head"};
         }
         if (head_since && now - *head_since > kNoChecksStall) {
-            return {.verdict = Verdict::stalled, .reason = "no checks registered for 15 min"};
+            return {.verdict = Verdict::stalled,
+                    .reason = std::format(
+                        "no checks registered for 15 min: no workflow runs for this change (a path "
+                        "or branch filter, or Actions is off). Start one that has "
+                        "workflow_dispatch, `gh workflow run <file> --ref {}`, or report that the "
+                        "PR has no verdict",
+                        f.head_ref.empty() ? "<branch>" : f.head_ref)};
         }
         return {.verdict = Verdict::pending, .reason = "waiting for checks to register"};
     }
@@ -489,18 +606,19 @@ Decision decide(const PrFacts& f, TimePoint now) {
     if (f.draft || f.merge_state == "DRAFT") {
         return {.verdict = Verdict::unmergeable, .reason = "draft PR: mark it ready (gh pr ready)"};
     }
-    if (f.merge_state == "BEHIND") {
-        return {.verdict = Verdict::unmergeable,
-                .reason = "behind the base branch: merge the base branch in (gh pr "
-                          "update-branch)"};
-    }
-    if (f.unresolved_threads > 0) {
+    if (f.review_decision == "CHANGES_REQUESTED") {
         return {.verdict = Verdict::threads,
                 .reason = std::format(
-                    "{} unresolved review thread(s){}", f.unresolved_threads, round_note(f))};
+                    "{} requested changes, and no thread is open: do what the review asks (pr "
+                    "{{action: \"threads\"}}), push, ask for another look (`gh pr edit {} "
+                    "--add-reviewer <login>`), and report whom it waits for",
+                    f.changes_by.empty() ? std::string("a reviewer") : join(f.changes_by),
+                    f.number)};
     }
-    if (f.review_decision == "CHANGES_REQUESTED") {
-        return {.verdict = Verdict::threads, .reason = "a reviewer requested changes"};
+    if (f.merge_state == "BEHIND") { // the last word before green: updating restarts every check
+        return {.verdict = Verdict::unmergeable,
+                .reason = "behind the base branch: pr_write {action: \"merge\"} will merge the "
+                          "base branch in and start the checks again"};
     }
     if (f.checks_incomplete) { // fetch_status pages every context; a rollup still cut short
         return {.verdict = Verdict::unmergeable,
@@ -540,12 +658,22 @@ Decision decide(const PrFacts& f, TimePoint now) {
             if (head_since && now - *head_since > kNoChecksStall) {
                 return {.verdict = Verdict::stalled,
                         .reason = std::format(
-                            "required check(s) never reported on this head for 15 min: {}", names)};
+                            "required check(s) never reported on this head for 15 min: {}. No "
+                            "workflow posts them for this change (a path filter, or a renamed "
+                            "job): report it, the merge never goes past them",
+                            names)};
             }
             return {.verdict = Verdict::pending,
                     .reason =
                         std::format("required check(s) not reported on this head yet: {}", names)};
         }
+    }
+    if (!f.dropped.empty()) {
+        reason += std::format(". But the merge queue dropped this head ({}): find out why first. "
+                              "Not the change's fault: pr_write merge queues it again; else merge "
+                              "{} into the branch, fix, push",
+                              f.dropped,
+                              f.base_ref);
     }
     if (!rule.empty()) {
         reason +=
@@ -574,6 +702,13 @@ std::expected<PrFacts, std::string> facts_from_json(const json::value& pr) {
     }
     if (const auto* q = at(pr, {"isMergeQueueEnabled"}); q != nullptr && q->is_bool()) {
         f.merge_queue = q->as_bool();
+    }
+    if (const auto* q = at(pr, {"isInMergeQueue"}); q != nullptr && q->is_bool() && q->as_bool()) {
+        f.queued = true;
+        f.queued_at = parse_time(str_at(pr, {"mergeQueueEntry", "enqueuedAt"}));
+        f.queue_state = std::format("position {}, {}",
+                                    int_at(pr, {"mergeQueueEntry", "position"}),
+                                    lower(str_at(pr, {"mergeQueueEntry", "state"})));
     }
     f.mergeable = str_at(pr, {"mergeable"});
     f.merge_state = str_at(pr, {"mergeStateStatus"});
@@ -607,6 +742,24 @@ std::expected<PrFacts, std::string> facts_from_json(const json::value& pr) {
             for (const auto& node : contexts->as_array()) {
                 f.checks.push_back(check_from_json(node));
             }
+        }
+    }
+    if (commits != nullptr && commits->is_array() && !commits->as_array().empty()) {
+        for (const auto& suite :
+             nodes_of(at_or_null(commits->as_array().back(), "commit"), "checkSuites")) {
+            const auto name = str_at(suite, {"workflowRun", "workflow", "name"});
+            if (str_at(suite, {"conclusion"}) == "ACTION_REQUIRED" && !name.empty() &&
+                !std::ranges::contains(f.unapproved, name)) {
+                f.unapproved.push_back(name);
+            }
+        }
+    }
+    if (const auto& drops = nodes_of(pr, "queueDrops"); !f.queued && !drops.empty()) {
+        f.dropped = dropped_for(drops.front(), f);
+    }
+    for (const auto& r : nodes_of(pr, "latestReviews")) {
+        if (str_at(r, {"state"}) == "CHANGES_REQUESTED") {
+            f.changes_by.push_back(str_at(r, {"author", "login"}));
         }
     }
     if (f.number == 0 || f.head_sha.empty()) {
@@ -665,6 +818,11 @@ std::string render_status(const PrFacts& f, const Decision& d) {
                 break;
             }
             out += std::format("  {} {} · {}", mark, c.name, lower(c.conclusion));
+            if (c.state == CheckState::failure &&
+                c.run_id == 0) { // no log on GitHub: its own words
+                out += (c.title.empty() ? "" : " · " + c.title) +
+                       (c.link.empty() ? "" : " · " + c.link);
+            }
             if (c.started && c.completed) {
                 out += " · " + human(duration_cast<seconds>(*c.completed - *c.started));
             }
@@ -684,6 +842,16 @@ std::string render_status(const PrFacts& f, const Decision& d) {
                        f.merge_state.empty() ? "UNKNOWN" : f.merge_state);
     out += std::format("review: {}\n", f.review_decision.empty() ? "none" : f.review_decision);
     out += std::format("unresolved threads: {}", f.unresolved_threads);
+    if (f.state == "OPEN" && !f.unanswered.empty()) {
+        out += std::format("\nwithout an answer: {} comment(s) on the PR. Do what they ask or say "
+                           "why not, with pr_write {{action: \"reply\", pr: {}, replies: "
+                           "[{{thread_id, body}}]}}:",
+                           f.unanswered.size(),
+                           f.number);
+        for (const auto& u : f.unanswered) {
+            out += std::format("\n- {} {}: {}", u.id, u.author, u.said);
+        }
+    }
     if (f.state == "OPEN" && !f.outside.empty()) {
         std::string who;
         for (const auto& login : f.outside) {

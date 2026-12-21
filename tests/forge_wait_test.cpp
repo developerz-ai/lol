@@ -41,6 +41,7 @@ TEST_CASE("pr wait gives up after repeated failed checks and says why",
     REQUIRE(got.size() == 1);
     CHECK(got[0].find("could not be checked 3 times") != std::string::npos);
     CHECK(got[0].find("502") != std::string::npos);
+    CHECK(got[0].find("pr {action: \"wait\", pr: 12} starts again") != std::string::npos);
 }
 
 TEST_CASE("pr wait returns a task id and wakes once when the verdict leaves pending",

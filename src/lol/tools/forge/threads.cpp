@@ -11,7 +11,9 @@
 #include <format>
 #include <iterator>
 #include <limits>
+#include <ranges>
 #include <set>
+#include <span>
 #include <utility>
 
 namespace lol::tools::forge {
@@ -31,15 +33,15 @@ constexpr std::string_view kQuery =
     "originalLine comments(first: 50) { totalCount nodes { author { __typename login } "
     "viewerDidAuthor body diffHunk } } last: comments(last: 1) { nodes { viewerDidAuthor } } } } "
     "reviews(last: 50) { nodes { author { __typename login } viewerDidAuthor state body "
-    "commit { oid } } } comments(first: 100) { pageInfo { hasNextPage endCursor } nodes { author "
-    "{ __typename login } viewerDidAuthor body } } } } }";
+    "commit { oid } } } comments(first: 100) { pageInfo { hasNextPage endCursor } nodes { id url "
+    "isMinimized authorAssociation author { __typename login } viewerDidAuthor body } } } } }";
 
 // The rest of the conversation, past its first 100 comments.
 constexpr std::string_view kCommentsQuery =
     "query($owner: String!, $name: String!, $number: Int!, $cursor: String) { repository(owner: "
     "$owner, name: $name) { pullRequest(number: $number) { comments(first: 100, after: $cursor) { "
-    "pageInfo { hasNextPage endCursor } nodes { author { __typename login } viewerDidAuthor body "
-    "} } } } }";
+    "pageInfo { hasNextPage endCursor } nodes { id url isMinimized authorAssociation author { "
+    "__typename login } viewerDidAuthor body } } } } }";
 
 // Follows the conversation's cursors from `cursor` to its end, appending to `out`.
 asio::awaitable<std::expected<void, std::string>>
@@ -54,18 +56,8 @@ page_conversation(GhRunner& gh,
             co_return std::unexpected(
                 std::format("PR #{}: more than {} pages of conversation; stopped", pr, kMaxPages));
         }
-        std::vector<std::string> argv{"api",
-                                      "graphql",
-                                      "-F",
-                                      "owner={owner}",
-                                      "-F",
-                                      "name={repo}",
-                                      "-F",
-                                      std::format("number={}", pr),
-                                      "-f",
-                                      "query=" + std::string(kCommentsQuery),
-                                      "-f",
-                                      "cursor=" + cursor};
+        auto argv = pr_query(kCommentsQuery, pr);
+        argv.insert(argv.end(), {"-f", "cursor=" + cursor});
         auto v = co_await run_json(gh, std::move(argv), cwd);
         if (!v) {
             co_return std::unexpected(v.error());
@@ -120,16 +112,7 @@ fetch_threads(GhRunner& gh,
             co_return std::unexpected(std::format(
                 "PR #{}: more than {} pages of review threads; stopped", pr, kMaxPages));
         }
-        std::vector<std::string> argv{"api",
-                                      "graphql",
-                                      "-F",
-                                      "owner={owner}",
-                                      "-F",
-                                      "name={repo}",
-                                      "-F",
-                                      std::format("number={}", pr),
-                                      "-f",
-                                      "query=" + std::string(kQuery)};
+        auto argv = pr_query(kQuery, pr);
         if (!cursor.empty()) {
             argv.insert(argv.end(), {"-f", "cursor=" + cursor});
         }
@@ -179,6 +162,9 @@ fetch_threads(GhRunner& gh,
             !rest) {
             co_return std::unexpected(rest.error());
         }
+    }
+    if (conversation != nullptr) {
+        mark_answered(*conversation);
     }
     co_return threads;
 }
@@ -311,17 +297,72 @@ std::expected<CommentPage, std::string> parse_comment_page(const json::value& re
         page.has_next = next->as_bool();
         page.end_cursor = str_at(*list, {"pageInfo", "endCursor"});
     }
-    page.comments.reserve(nodes->as_array().size());
-    for (const auto& n : nodes->as_array()) {
-        auto author = str_at(n, {"author", "login"});
-        const auto* own = at(n, {"viewerDidAuthor"});
-        page.comments.push_back(
-            ConversationComment{.author = author.empty() ? "ghost" : std::move(author),
-                                .body = visible_text(str_at(n, {"body"})),
-                                .bot = str_at(n, {"author", "__typename"}) == "Bot",
-                                .ours = own != nullptr && own->is_bool() && own->as_bool()});
-    }
+    page.comments = conversation_of(nodes->as_array());
     return page;
+}
+
+std::vector<ConversationComment> conversation_of(const json::array& nodes) {
+    std::vector<ConversationComment> out;
+    out.reserve(nodes.size());
+    const auto is = [](const json::value& n, std::string_view key) {
+        const auto* v = at(n, {key});
+        return v != nullptr && v->is_bool() && v->as_bool();
+    };
+    for (const auto& n : nodes) {
+        auto author = str_at(n, {"author", "login"});
+        const auto role = str_at(n, {"authorAssociation"});
+        out.push_back({.id = str_at(n, {"id"}),
+                       .url = str_at(n, {"url"}),
+                       .author = author.empty() ? "ghost" : std::move(author),
+                       .body = visible_text(str_at(n, {"body"})),
+                       .bot = str_at(n, {"author", "__typename"}) == "Bot",
+                       .ours = is(n, "viewerDidAuthor"),
+                       .insider = role == "OWNER" || role == "MEMBER" || role == "COLLABORATOR",
+                       .hidden = is(n, "isMinimized")});
+    }
+    return out;
+}
+
+void mark_answered(std::vector<ConversationComment>& comments) {
+    constexpr std::string_view kAnchor = "issuecomment-";
+    constexpr std::size_t kTelling = 8; // a shorter quote ("ok", "> 1") names no comment
+    const auto anchor = [&](std::string_view text) { // the digits after the first anchor
+        const auto from = text.find(kAnchor);
+        if (from == std::string_view::npos) {
+            return std::string_view();
+        }
+        const auto digits = text.substr(from + kAnchor.size());
+        return digits.substr(0, digits.find_first_not_of("0123456789"));
+    };
+    for (std::size_t i = 0; i < comments.size(); ++i) {
+        if (!comments[i].ours) {
+            continue;
+        }
+        std::vector<std::string_view> linked;
+        std::vector<std::string_view> quoted;
+        for (const auto part : std::views::split(std::string_view(comments[i].body), '\n')) {
+            std::string_view line(part.begin(), part.end());
+            for (auto at = line.find(kAnchor); at != std::string_view::npos;
+                 at = line.find(kAnchor, at + 1)) {
+                linked.push_back(anchor(line.substr(at)));
+            }
+            if (line.starts_with('>')) {
+                line.remove_prefix(std::min(line.size(), line.find_first_not_of("> \t")));
+                if (line.size() >= kTelling) {
+                    quoted.push_back(line);
+                }
+            }
+        }
+        for (auto& earlier : std::span(comments).first(i)) {
+            const auto number = anchor(earlier.url);
+            earlier.answered =
+                !earlier.ours &&
+                (earlier.answered || (!number.empty() && std::ranges::contains(linked, number)) ||
+                 std::ranges::any_of(quoted, [&earlier](std::string_view line) {
+                     return earlier.body.contains(line);
+                 }));
+        }
+    }
 }
 
 namespace {
@@ -341,46 +382,55 @@ std::string cut_said(std::string_view body, bool all) {
 
 } // namespace
 
-std::string
-render_conversation(const std::vector<ConversationComment>& comments, std::int64_t pr, bool all) {
+std::string render_conversation(const std::vector<ConversationComment>& comments, bool all) {
     if (comments.empty()) {
         return {};
     }
-    const auto bots = std::ranges::count_if(comments, &ConversationComment::bot);
-    const auto& last = comments.back();
-    // What came after our last word is what may still need an answer.
     const auto ours =
         std::ranges::find_if(comments.rbegin(), comments.rend(), &ConversationComment::ours);
-    const auto since = all || ours == comments.rend()
-                           ? comments.begin()
-                           : ours.base(); // the first comment after our last one
-    auto out = std::format("\n\nconversation: {} comments ({} by bots); last word: {}",
-                           comments.size(),
-                           bots,
-                           last.ours ? std::string("yours")
-                                     : std::format("{} ({}): answer it in the conversation "
-                                                   "(`gh pr comment {} --body-file <a file you "
-                                                   "wrote with the write tool>`) or "
-                                                   "list it in the report",
-                                                   last.author,
-                                                   last.bot ? "bot" : "human",
-                                                   pr));
-    if (!all && since != comments.begin()) {
-        out += std::format("; {} before your last word not shown (all: true)",
-                           std::distance(comments.begin(), since));
-    }
-    for (auto it = since; it != comments.end(); ++it) {
-        if (it->body.empty() || (it->ours && !all)) {
+    const auto since = ours.base(); // the first comment after our last one; the first with none
+    const auto open = [](const ConversationComment& c) {
+        return !c.ours && !c.answered && !c.hidden && !c.body.empty();
+    };
+    std::string list;
+    std::size_t left_out = 0;
+    std::size_t waiting = 0; // people without an answer
+    for (auto it = comments.begin(); it != comments.end(); ++it) {
+        waiting += !it->bot && open(*it) ? 1U : 0U;
+        if (!all && (!open(*it) || (it->bot && it < since))) {
+            left_out += it->ours ? 0U : 1U;
             continue;
         }
-        out += std::format("\n- {}{}: {}",
-                           it->author,
-                           it->bot    ? " [bot]"
-                           : it->ours ? " [you]"
-                                      : "",
-                           cut_said(it->body, all));
+        if (it->body.empty()) {
+            continue;
+        }
+        list += std::format("\n- {}{}{}{}: {}",
+                            it->author,
+                            it->bot    ? " [bot]"
+                            : it->ours ? " [you]"
+                                       : "",
+                            it->answered ? " [answered]" : "",
+                            it->ours || it->id.empty() ? std::string() : " " + it->id,
+                            cut_said(it->body, all));
     }
-    return out;
+    const auto& last = comments.back();
+    auto out =
+        std::format("\n\nconversation: {} comments ({} by bots); last word: {}",
+                    comments.size(),
+                    std::ranges::count_if(comments, &ConversationComment::bot),
+                    last.ours ? std::string("yours")
+                              : std::format("{} ({})", last.author, last.bot ? "bot" : "human"));
+    if (waiting > 0) {
+        out += std::format("; {} of people without an answer: do what they ask or say why not, "
+                           "with pr_write {{action: \"reply\", replies: [{{thread_id: \"IC_…\", "
+                           "body}}]}} (it links the comment, which marks it answered)",
+                           waiting);
+    }
+    if (left_out > 0) {
+        out +=
+            std::format("; {} answered or before your last word not shown (all: true)", left_out);
+    }
+    return out + list;
 }
 
 std::string render_said(const std::vector<Said>& said, bool all) {
@@ -598,11 +648,14 @@ asio::awaitable<ToolResult> pr_threads_action(const Args& args, Ctx& ctx) {
                           .path = opt_str(args, "path"),
                           .offset = page("offset", 0, std::numeric_limits<std::int32_t>::max()),
                           .limit = page("limit", kThreadPage, kMaxThreadPage)};
+    for (const auto& c : conversation) { // read whole here: pr_write merge need not show it again
+        gh->state().note_told(c.id);
+    }
     co_return ok(std::format("PR #{}\n{}{}{}",
                              *pr,
                              render_threads(*threads, view),
                              render_said(said, view.all),
-                             render_conversation(conversation, *pr, view.all)));
+                             render_conversation(conversation, view.all)));
 }
 
 } // namespace lol::tools::forge

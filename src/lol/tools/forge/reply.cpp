@@ -1,20 +1,24 @@
-// pr_write reply (contracts § 3b): answer many review threads at once and resolve them. Replies go
-// out kMutationBatch per aliased mutation, then the answered threads are resolved the same way: a
-// few calls for fifty threads, never two per thread. A thread is resolved without a reply only when
-// its last word is already ours; a thread someone wrote in after us stays open until answered.
+// pr_write reply (contracts § 3b): answer many review threads at once and resolve them. Only the
+// named threads are read, in one request. Replies go out kMutationBatch per aliased mutation, then
+// the answered threads are resolved the same way: a few calls for fifty threads, never two per
+// thread. A thread is resolved without a reply only when its last word is already ours; a thread
+// someone wrote in after us stays open until answered. A comment on the PR has no resolved state:
+// its answer links it, and that link is what tells it apart as answered (mark_answered).
 
 #include "lol/tools/forge/reply.hpp"
 
 #include "lol/guards/guards.hpp"
 #include "lol/tools/builtin.hpp"
 #include "lol/tools/forge/common.hpp"
+#include "lol/tools/forge/receipt.hpp"
 #include "lol/tools/services.hpp"
 
 #include <algorithm>
 #include <cstdint>
+#include <expected>
 #include <format>
+#include <initializer_list>
 #include <optional>
-#include <unordered_map>
 #include <utility>
 
 namespace lol::tools::forge {
@@ -50,10 +54,25 @@ std::string trim(std::string_view s) {
     return std::string(s.substr(b, s.find_last_not_of(" \t\r\n") - b + 1));
 }
 
+// What an id in `replies` names: a review thread, or a comment on the PR itself.
+struct Named {
+    std::string id;
+    std::int64_t pr = 0;
+    std::string where;      // "src/a.cpp:3", "ann's comment"
+    std::string last_own;   // the newest comment of the thread, when it is ours
+    bool last_ours = false; // nobody wrote after us
+    bool resolved = false;
+    bool bot = false; // opened by a bot, not a person
+    // A comment's: the PR to post on, the link that marks the answer, ours that hold it already.
+    std::string post_on;
+    std::string link;
+    std::vector<std::string> answers;
+};
+
 // What happened to one entry; rendered one line each.
 struct Outcome {
-    const Reply* reply = nullptr;
-    const ReviewThread* thread = nullptr;
+    Reply reply;
+    const Named* named = nullptr;
     enum class Said : std::uint8_t { none, replied, already } said = Said::none;
     bool want_resolve = false;
     bool resolved = false;
@@ -79,13 +98,14 @@ post(GhRunner& gh, std::vector<Outcome*> todo, const std::filesystem::path& cwd)
         std::vector<Reply> batch;
         batch.reserve(to - from);
         for (auto i = from; i < to; ++i) {
-            batch.push_back(*todo[i]->reply);
+            batch.push_back(todo[i]->reply);
         }
         auto resp = co_await run_json(gh, graphql_argv(reply_document(batch)), cwd);
         for (auto i = from; i < to; ++i) {
             auto& o = *todo[i];
             const auto alias = std::format("r{}", i - from);
-            if (resp && !str_at(*resp, {"data", alias, "comment", "url"}).empty()) {
+            if (resp && (!str_at(*resp, {"data", alias, "comment", "url"}).empty() ||
+                         !str_at(*resp, {"data", alias, "commentEdge", "node", "url"}).empty())) {
                 o.said = Outcome::Said::replied;
                 continue;
             }
@@ -105,7 +125,7 @@ resolve(GhRunner& gh, std::vector<Outcome*> todo, const std::filesystem::path& c
         std::vector<std::pair<std::size_t, std::string>> batch;
         batch.reserve(to - from);
         for (auto i = from; i < to; ++i) {
-            batch.emplace_back(i - from, todo[i]->thread->id);
+            batch.emplace_back(i - from, todo[i]->named->id);
         }
         auto resp = co_await run_json(gh, graphql_argv(resolve_document(batch)), cwd);
         for (auto i = from; i < to; ++i) {
@@ -137,16 +157,128 @@ std::string line_of(const Outcome& o) {
     }
     if (o.resolved) {
         state += state.empty() ? "resolved" : ", resolved";
-    } else if (o.thread->resolved && o.want_resolve && o.failed.empty()) {
+    } else if (o.named->resolved && o.want_resolve && o.failed.empty()) {
         state += state.empty() ? "already resolved" : ", already resolved";
     }
     if (!o.failed.empty()) {
         state += std::format("{}failed: {}", state.empty() ? "" : ", ", o.failed);
     }
-    return std::format("\n{} ({}:{}): {}", o.thread->id, o.thread->path, o.thread->line, state);
+    return std::format("\n{} ({}): {}", o.named->id, o.named->where, state);
+}
+
+bool flag_at(const json::value& v, std::initializer_list<std::string_view> path) {
+    const auto* p = at(v, path);
+    return p != nullptr && p->is_bool() && p->as_bool();
+}
+
+std::int64_t number_at(const json::value& v, std::initializer_list<std::string_view> path) {
+    const auto* p = at(v, path);
+    return p != nullptr && p->is_int64() ? p->as_int64() : 0;
+}
+
+const json::array& list_at(const json::value& v, std::initializer_list<std::string_view> path) {
+    static const json::array none;
+    const auto* p = at(v, path);
+    return p != nullptr && p->is_array() ? p->as_array() : none;
+}
+
+// One node of the named_document answer; nullopt when it is neither, or of another repository.
+std::optional<Named> named_from(const json::value& node, std::string_view repository) {
+    const auto kind = str_at(node, {"__typename"});
+    if (str_at(node, {"pullRequest", "repository", "nameWithOwner"}) != repository) {
+        return std::nullopt;
+    }
+    Named n{.id = str_at(node, {"id"}),
+            .pr = number_at(node, {"pullRequest", "number"}),
+            .where = {},
+            .last_own = {},
+            .post_on = {},
+            .link = {},
+            .answers = {}};
+    if (kind == "PullRequestReviewThread") {
+        const auto line = number_at(node, {"line"});
+        n.where = std::format(
+            "{}:{}", str_at(node, {"path"}), line != 0 ? line : number_at(node, {"originalLine"}));
+        n.resolved = flag_at(node, {"isResolved"});
+        if (const auto& first = list_at(node, {"first", "nodes"}); !first.empty()) {
+            n.bot = str_at(first.front(), {"author", "__typename"}) == "Bot";
+        }
+        if (const auto& last = list_at(node, {"last", "nodes"}); !last.empty()) {
+            n.last_ours = flag_at(last.front(), {"viewerDidAuthor"});
+            n.last_own = n.last_ours ? trim(str_at(last.front(), {"body"})) : std::string();
+        }
+        return n;
+    }
+    if (kind != "IssueComment") {
+        return std::nullopt;
+    }
+    const auto author = str_at(node, {"author", "login"});
+    n.where = (author.empty() ? "ghost" : author) + "'s comment";
+    n.post_on = str_at(node, {"pullRequest", "id"});
+    n.link = std::format("Re [{}]({}):", n.where, str_at(node, {"url"}));
+    for (const auto& c : list_at(node, {"pullRequest", "comments", "nodes"})) {
+        if (flag_at(c, {"viewerDidAuthor"})) {
+            n.answers.push_back(trim(str_at(c, {"body"})));
+        }
+    }
+    return n;
+}
+
+// The threads and comments `ids` name, one request whatever the PR holds. An id GitHub does not
+// know is left out; any other gap in the answer is an error, never "not there".
+asio::awaitable<std::expected<std::vector<Named>, std::string>>
+fetch_named(GhRunner& gh, const std::vector<std::string>& ids, const std::filesystem::path& cwd) {
+    auto argv = graphql_argv(named_document(ids));
+    argv.insert(argv.end(), {"-F", "owner={owner}", "-F", "name={repo}"});
+    auto resp = co_await run_json(gh, std::move(argv), cwd);
+    if (!resp) {
+        co_return std::unexpected(resp.error());
+    }
+    for (const auto& e : list_at(*resp, {"errors"})) {
+        if (str_at(e, {"type"}) != "NOT_FOUND") {
+            co_return std::unexpected(std::format("GitHub returned partial data ({}); nothing "
+                                                  "posted, try again",
+                                                  str_at(e, {"message"})));
+        }
+    }
+    const auto repository = str_at(*resp, {"data", "repository", "nameWithOwner"});
+    const auto* nodes = at(*resp, {"data", "nodes"});
+    if (repository.empty() || nodes == nullptr || !nodes->is_array()) {
+        co_return std::unexpected(std::string("GitHub's answer names no threads; nothing posted, "
+                                              "try again"));
+    }
+    std::vector<Named> out;
+    for (const auto& node : nodes->as_array()) {
+        if (auto n = node.is_object() ? named_from(node, repository) : std::nullopt) {
+            out.push_back(std::move(*n));
+        }
+    }
+    co_return out;
 }
 
 } // namespace
+
+ReplyDocument named_document(std::span<const std::string> ids) {
+    ReplyDocument doc;
+    std::string params;
+    std::string list;
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+        params += std::format(", $t{}: ID!", i);
+        list += std::format("{}$t{}", i == 0 ? "" : ", ", i);
+        doc.variables.emplace_back(std::format("t{}", i), ids[i]);
+    }
+    doc.query = std::format(
+        "query($owner: String!, $name: String!{}) {{ repository(owner: $owner, name: $name) {{ "
+        "nameWithOwner }} nodes(ids: [{}]) {{ __typename ... on PullRequestReviewThread {{ id "
+        "isResolved path line originalLine pullRequest {{ number repository {{ nameWithOwner }} }} "
+        "first: comments(first: 1) {{ nodes {{ author {{ __typename }} }} }} last: comments(last: "
+        "1) {{ nodes {{ viewerDidAuthor body }} }} }} ... on IssueComment {{ id url author {{ "
+        "login }} pullRequest {{ id number repository {{ nameWithOwner }} comments(last: 50) {{ "
+        "nodes {{ viewerDidAuthor body }} }} }} }} }} }}",
+        params,
+        list);
+    return doc;
+}
 
 ReplyDocument reply_document(std::span<const Reply> replies) {
     ReplyDocument doc;
@@ -155,10 +287,15 @@ ReplyDocument reply_document(std::span<const Reply> replies) {
     for (std::size_t i = 0; i < replies.size(); ++i) {
         const auto& r = replies[i];
         params += std::format("{}$t{}: ID!, $b{}: String!", i == 0 ? "" : ", ", i, i);
-        body += std::format(
-            " r{0}: addPullRequestReviewThreadReply(input: {{pullRequestReviewThreadId: "
-            "$t{0}, body: $b{0}}}) {{ comment {{ url }} }}",
-            i);
+        body += r.comment
+                    ? std::format(" r{0}: addComment(input: {{subjectId: $t{0}, body: $b{0}}}) {{ "
+                                  "commentEdge {{ node {{ url }} }} }}",
+                                  i)
+                    : std::format(
+                          " r{0}: addPullRequestReviewThreadReply(input: "
+                          "{{pullRequestReviewThreadId: $t{0}, body: $b{0}}}) {{ comment {{ url "
+                          "}} }}",
+                          i);
         doc.variables.emplace_back(std::format("t{}", i), r.thread_id);
         doc.variables.emplace_back(std::format("b{}", i), r.body);
     }
@@ -212,74 +349,75 @@ asio::awaitable<ToolResult> pr_reply_action(const Args& args, Ctx& ctx) {
                 std::format("not posted (reply to {}): nothing was sent: {}", r.thread_id, *bad));
         }
     }
-    auto pr = co_await resolve_pr(*gh, opt_int(args, "pr"), ctx.cwd);
-    if (!pr) {
-        co_return fail(pr.error());
+    std::vector<std::string> ids;
+    std::string twice;
+    for (const auto& r : replies) {
+        if (std::ranges::contains(ids, r.thread_id)) {
+            twice += std::format("{}{}", twice.empty() ? "" : ", ", r.thread_id);
+        } else {
+            ids.push_back(r.thread_id);
+        }
     }
-    auto threads = co_await fetch_threads(*gh, *pr, ctx.cwd);
-    if (!threads) {
-        co_return fail(threads.error());
+    const auto named = co_await fetch_named(*gh, ids, ctx.cwd);
+    if (!named) {
+        co_return fail(named.error());
     }
-    std::unordered_map<std::string_view, const ReviewThread*> by_id;
-    by_id.reserve(threads->size());
-    for (const auto& t : *threads) {
-        by_id.emplace(t.id, &t);
-    }
+    // The ids name the PR; `pr` says which one was meant.
+    const auto pr = opt_int(args, "pr").value_or(named->empty() ? 0 : named->front().pr);
     std::vector<Outcome> outcomes;
     outcomes.reserve(replies.size());
     std::string unknown;
-    std::string twice;
-    for (const auto& r : replies) {
-        const auto it = by_id.find(r.thread_id);
-        if (it == by_id.end()) {
-            unknown += std::format("{}{}", unknown.empty() ? "" : ", ", r.thread_id);
+    for (const auto& id : ids) {
+        const auto it =
+            std::ranges::find_if(*named, [&](const Named& n) { return n.id == id && n.pr == pr; });
+        if (it == named->end()) {
+            unknown += std::format("{}{}", unknown.empty() ? "" : ", ", id);
             continue;
         }
-        if (std::ranges::any_of(outcomes,
-                                [&](const Outcome& o) { return o.thread == it->second; })) {
-            twice += std::format("{}{}", twice.empty() ? "" : ", ", r.thread_id);
-            continue;
-        }
-        outcomes.push_back(Outcome{.reply = &r,
-                                   .thread = it->second,
+        outcomes.push_back(Outcome{.reply = *std::ranges::find(replies, id, &Reply::thread_id),
+                                   .named = &*it,
                                    .said = Outcome::Said::none,
                                    .want_resolve = false,
                                    .resolved = false,
                                    .failed = {}});
     }
+    const auto of_pr = pr == 0 ? std::string("this repository") : std::format("#{}", pr);
     if (!unknown.empty() || !twice.empty()) {
         co_return fail(std::format(
-            "nothing posted:{}{} fix the list (`pr {{action: \"threads\", pr: {}}}` lists the "
-            "threads with their ids)",
-            unknown.empty() ? "" : std::format(" not review threads of #{}: {};", *pr, unknown),
+            "nothing posted:{}{} fix the list (`pr {{action: \"threads\"{}}}` lists the "
+            "threads and comments with their ids)",
+            unknown.empty() ? "" : std::format(" not review threads of {}: {};", of_pr, unknown),
             twice.empty() ? "" : std::format(" named twice: {};", twice),
-            *pr));
+            pr == 0 ? "" : std::format(", pr: {}", pr)));
     }
     std::vector<Outcome*> to_post;
     for (auto& o : outcomes) {
-        const auto& t = *o.thread;
-        o.want_resolve = o.reply->resolve;
-        if (o.reply->body.empty()) {
-            if (!o.reply->resolve) {
+        const auto& n = *o.named;
+        auto& reply = o.reply;
+        reply.comment = !n.post_on.empty();
+        o.want_resolve = reply.resolve && !reply.comment;
+        if (reply.body.empty()) {
+            if (reply.comment) {
+                o.failed = "a comment has nothing to resolve: give a body";
+            } else if (!reply.resolve) {
                 o.failed = "nothing to do: no body and resolve: false";
-            } else if (!t.resolved && !t.last_ours) {
+            } else if (!n.resolved && !n.last_ours) {
                 o.failed = std::format(
                     "{} thread and the last word is not yours: reply first (give a body), "
                     "then it resolves",
-                    t.bot ? "a review bot's" : "a human reviewer's");
+                    n.bot ? "a review bot's" : "a human reviewer's");
             }
             continue;
         }
-        // A re-run after a failure never posts the same answer twice; but only an answer that is
-        // still the last word counts: after a reviewer's follow-up, the same words are a new
-        // answer. Past the first page of comments only the newest one's author is known.
-        const auto same = [&o](const ThreadComment& c) {
-            return c.ours && trim(c.body) == o.reply->body;
-        };
-        const bool whole = t.comments.size() >= t.comments_total;
-        const bool said = t.last_ours && (whole ? !t.comments.empty() && same(t.comments.back())
-                                                : std::ranges::any_of(t.comments, same));
-        if (said) {
+        if (reply.comment) { // the link is what marks the comment answered
+            reply.thread_id = n.post_on;
+            reply.body = std::format("{}\n\n{}", n.link, reply.body);
+        }
+        // A re-run after a failure never posts the same answer twice; but in a thread only an
+        // answer that is still the last word counts: after a reviewer's follow-up, the same words
+        // are a new answer.
+        if (reply.comment ? std::ranges::contains(n.answers, reply.body)
+                          : n.last_ours && n.last_own == reply.body) {
             o.said = Outcome::Said::already;
         } else {
             to_post.push_back(&o);
@@ -288,7 +426,7 @@ asio::awaitable<ToolResult> pr_reply_action(const Args& args, Ctx& ctx) {
     co_await post(*gh, to_post, ctx.cwd);
     std::vector<Outcome*> to_resolve;
     for (auto& o : outcomes) {
-        if (o.want_resolve && o.failed.empty() && !o.thread->resolved) {
+        if (o.want_resolve && o.failed.empty() && !o.named->resolved) {
             to_resolve.push_back(&o);
         }
     }
@@ -301,20 +439,21 @@ asio::awaitable<ToolResult> pr_reply_action(const Args& args, Ctx& ctx) {
     bool failed = false;
     std::string lines;
     for (const auto& o : outcomes) {
-        with_body += o.reply->body.empty() ? 0U : 1U;
+        with_body += o.reply.body.empty() ? 0U : 1U;
         replied += o.said == Outcome::Said::none ? 0 : 1;
         wanted += o.want_resolve ? 1 : 0;
-        resolved += o.want_resolve && (o.resolved || o.thread->resolved) ? 1 : 0;
+        resolved += o.want_resolve && (o.resolved || o.named->resolved) ? 1 : 0;
         failed = failed || !o.failed.empty();
         lines += line_of(o);
     }
-    auto text = std::format("replied {} of {}, resolved {} of {} on #{}{}",
+    auto text = std::format("replied {} of {}, resolved {} of {} on {}{}",
                             replied,
                             with_body,
                             resolved,
                             wanted,
-                            *pr,
+                            of_pr,
                             lines);
+    text += co_await refresh_receipt(*gh, pr, ctx);
     co_return failed ? fail(std::move(text)) : ok(std::move(text));
 }
 

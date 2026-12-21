@@ -398,6 +398,7 @@ asio::awaitable<ToolResult> pr_logs_action(const Args& args, Ctx& ctx) {
     const auto filter = opt_str(args, "job");
     std::vector<FailedJob> jobs;
     std::string header;
+    std::string elsewhere; // checks of other services: GitHub has no log of them
     if (const auto run = opt_int(args, "run")) {
         auto got = co_await jobs_of_run(*gh, *run, filter, ctx.cwd);
         if (!got) {
@@ -415,12 +416,17 @@ asio::awaitable<ToolResult> pr_logs_action(const Args& args, Ctx& ctx) {
         for (const auto& c : s->facts.checks) {
             const bool wanted =
                 filter.empty() ? c.state == CheckState::failure : name_matches(c.name, filter);
-            if (wanted && c.job_id != 0) {
+            if (wanted && c.run_id != 0) {
                 jobs.push_back(FailedJob{.run_id = c.run_id, .id = c.job_id, .name = c.name});
+            } else if (wanted) {
+                elsewhere += std::format("\n\n== {} (not GitHub Actions: no log here)\n{}{}",
+                                         c.name,
+                                         c.title.empty() ? "it says nothing more" : c.title,
+                                         c.link.empty() ? "" : "\ndetails: " + c.link);
             }
         }
     }
-    if (jobs.empty()) {
+    if (jobs.empty() && elsewhere.empty()) {
         co_return ok(std::format(
             "{}: no {} jobs with logs", header, filter.empty() ? "failed" : "matching"));
     }
@@ -448,7 +454,7 @@ asio::awaitable<ToolResult> pr_logs_action(const Args& args, Ctx& ctx) {
             out += "\nfull log: " + path.string();
         }
     }
-    co_return ok(std::move(out));
+    co_return ok(out + elsewhere);
 }
 
 } // namespace lol::tools::forge

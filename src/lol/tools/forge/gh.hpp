@@ -52,7 +52,8 @@ struct WaitHandle {
 struct RepoInfo {
     std::string name_with_owner;
     std::string default_branch;
-    std::string viewer_permission; // ADMIN, MAINTAIN, WRITE, TRIAGE, READ
+    std::string viewer_permission;    // ADMIN, MAINTAIN, WRITE, TRIAGE, READ
+    std::vector<std::string> methods; // the merge methods it allows, our favourite first
 };
 
 class ForgeState {
@@ -87,6 +88,14 @@ public:
     void note_judged(std::int64_t job, Blame blame);
     [[nodiscard]] std::optional<Blame> judged(std::int64_t job) const;
 
+    // A PR comment shown to an agent of this session: a merge is held for it once, never again.
+    // True the first time.
+    bool note_told(const std::string& comment);
+
+    // The receipt (receipt.hpp) this PR's body holds, as posted last; empty when unknown.
+    void note_receipt(std::int64_t pr, std::string text);
+    [[nodiscard]] std::string receipt(std::int64_t pr) const;
+
     // The repository facts read in this directory, if any call read them yet.
     void note_repo(const std::filesystem::path& cwd, RepoInfo info);
     [[nodiscard]] std::optional<RepoInfo> repo(const std::filesystem::path& cwd) const;
@@ -115,6 +124,8 @@ private:
     std::map<std::pair<std::int64_t, std::string>, std::chrono::system_clock::time_point> seen_;
     std::map<std::int64_t, Rerun> reran_; // claimed or done: never requested a second time
     std::map<std::int64_t, Blame> judged_;
+    std::set<std::string> told_; // comment ids
+    std::map<std::int64_t, std::string> receipts_;
     std::map<std::filesystem::path, RepoInfo> repos_; // by cwd: its remote names the repository
     std::vector<std::shared_ptr<WaitHandle>> waits_;
 };
@@ -199,6 +210,9 @@ run_raw(GhRunner& gh, std::string path, const std::filesystem::path& cwd);
 // call per session and directory).
 [[nodiscard]] boost::asio::awaitable<std::expected<RepoInfo, std::string>>
 repo_info(GhRunner& gh, const std::filesystem::path& cwd);
+
+// The arguments of one GraphQL call about pull request `pr` of the repository in the cwd.
+[[nodiscard]] std::vector<std::string> pr_query(std::string_view query, std::int64_t pr);
 
 // The PR the tool targets: `pr` when given, else the current branch's PR (`gh pr view`).
 [[nodiscard]] boost::asio::awaitable<std::expected<std::int64_t, std::string>>

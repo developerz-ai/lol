@@ -3,6 +3,7 @@
 #include "lol/tools/forge/ci_logs.hpp"
 #include "lol/tools/forge/common.hpp"
 #include "lol/tools/forge/gh.hpp"
+#include "lol/tools/forge/receipt.hpp"
 #include "lol/tools/forge/reply.hpp"
 #include "lol/tools/forge/review_text.hpp"
 #include "lol/tools/forge/threads.hpp"
@@ -23,6 +24,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
@@ -600,6 +602,124 @@ TEST_CASE("pr_write merge leaves a base with a merge queue to the queue", "[tool
     CHECK(f.gh.count("--admin") == 0); // an admin merge would jump the queue
     CHECK(f.gh.count("git/refs") == 0);
     CHECK(has(r.content, "queued to merge"));
+    CHECK(has(r.content, "next: pr {action: \"wait\"}"));
+}
+
+TEST_CASE("pr: a PR in the merge queue is waited for, and a drop says why", "[tools][forge]") {
+    const auto status =
+        [](std::initializer_list<std::pair<std::string_view, boost::json::value>> fields) {
+            auto v = boost::json::parse(gh_fixture("status_green.json"));
+            auto& pr = v.at("data").at("repository").at("pullRequest").as_object();
+            pr["isMergeQueueEnabled"] = true;
+            for (const auto& [key, value] : fields) {
+                pr[key] = value;
+            }
+            return boost::json::serialize(v);
+        };
+    ForgeHarness f;
+    f.gh.on_json({"api", "graphql", "number=12"},
+                 status({{"isInMergeQueue", true},
+                         {"mergeQueueEntry",
+                          {{"position", 2},
+                           {"state", "AWAITING_CHECKS"},
+                           {"enqueuedAt", "2026-12-14T10:00:00Z"}}}}));
+    const auto queued = f.h.call(forge::pr_tool(), {{"pr", 12}}).content;
+    CHECK(has(queued, "verdict: pending — in the merge queue (position 2, awaiting_checks)"));
+    f.gh.state().now = [] { return *forge::parse_time("2026-12-14T12:30:00Z"); };
+    CHECK(has(f.h.call(forge::pr_tool(), {{"pr", 12}}).content,
+              "verdict: stalled — in the merge queue for more than 2 h"));
+
+    // Dropped (as GitHub records it: the queue's own commit has the base and the head as parents).
+    const auto dropped = [&status](std::string_view head) {
+        const boost::json::object check{{"name", "test (linux)"},
+                                        {"conclusion", "FAILURE"},
+                                        {"checkSuite", {{"workflowRun", {{"databaseId", 777}}}}}};
+        const boost::json::object drop{
+            {"reason", "failed_checks"},
+            {"createdAt", "2026-12-14T10:04:00Z"},
+            {"beforeCommit",
+             {{"parents",
+               {{"nodes",
+                 boost::json::array{boost::json::object{{"oid", "base"}},
+                                    boost::json::object{{"oid", head}}}}}},
+              {"statusCheckRollup", {{"contexts", {{"nodes", boost::json::array{check}}}}}}}}};
+        ForgeHarness g;
+        g.gh.on_json({"api", "graphql", "number=12"},
+                     status({{"isInMergeQueue", false},
+                             {"queueDrops", {{"nodes", boost::json::array{drop}}}}}));
+        return g.h.call(forge::pr_tool(), {{"pr", 12}}).content;
+    };
+    const auto said = dropped(kGreenHead);
+    CAPTURE(said);
+    CHECK(has(said, "verdict: green")); // its own checks passed: it may be queued again
+    CHECK(has(said,
+              "the merge queue dropped this head (failed_checks: test (linux); pr {action: "
+              "\"logs\", run: 777})"));
+    CHECK_FALSE(has(dropped("0123"), "dropped")); // an earlier head: the new one starts afresh
+}
+
+TEST_CASE("pr_write merge brings a PR up to date that a rule holds for being behind",
+          "[tools][forge]") {
+    // Every check passed, no thread, and main requires the head to be up to date: the update is
+    // all that is left, so the merge does it instead of naming a command for it.
+    ForgeHarness f;
+    f.gh.on_json({"api", "graphql", "number=12"}, green_with("mergeStateStatus", "BEHIND"));
+    f.gh.reset({"compare/main..."}, {.exit_code = 0, .out = "2\n", .err = {}});
+    f.gh.on({"pr update-branch 12"}, {.exit_code = 0, .out = "", .err = {}});
+    const auto r = f.h.call(forge::pr_write_tool(), {{"action", "merge"}, {"pr", 12}});
+    INFO(r.content);
+    CHECK(r.is_error);
+    CHECK(f.gh.count("pr update-branch 12") == 1);
+    CHECK(f.gh.count("pr merge") == 0);
+    CHECK(has(r.content, "Updated the branch"));
+    CHECK(has(r.content, "pr {action: \"wait\"}"));
+}
+
+TEST_CASE("pr_write merge of a merged PR is done, not refused", "[tools][forge]") {
+    ForgeHarness f;
+    f.gh.on_json({"api", "graphql", "number=12"}, green_with("state", "MERGED"));
+    f.gh.on_json({"pr", "view", "12"}, gh_fixture("pr_view_merged.json"));
+    const auto r = f.h.call(forge::pr_write_tool(), {{"action", "merge"}, {"pr", 12}});
+    INFO(r.content);
+    CHECK_FALSE(r.is_error);
+    CHECK(r.content.starts_with("PR #12 merged: merge sha 0123456789abcdef"));
+    CHECK(f.gh.count("pr merge") == 0);
+}
+
+TEST_CASE("pr_write merge takes a method the repository allows", "[tools][forge]") {
+    const auto repo = [](ForgeHarness& f) {
+        f.gh.on_json({"api", "graphql", "number=12"}, gh_fixture("status_green.json"));
+        f.gh.on_json({"mergeCommitAllowed"},
+                     R"({"data":{"repository":{"nameWithOwner":"o/r","defaultBranchRef":)"
+                     R"({"name":"main"},"viewerPermission":"WRITE","squashMergeAllowed":false,)"
+                     R"("mergeCommitAllowed":false,"rebaseMergeAllowed":true}}})");
+        f.gh.on({"pr merge 12 --squash"},
+                {.exit_code = 1,
+                 .out = "",
+                 .err = "GraphQL: Squash merges are not allowed on this repository. "
+                        "(mergePullRequest)"});
+        f.gh.on({"pr merge 12 --rebase"}, {.exit_code = 0, .out = "", .err = {}});
+        f.gh.on_json({"pr", "view", "12", "state"}, R"({"state":"OPEN","headRefOid":"x"})");
+        f.gh.on_json({"pr", "view", "12", "state"}, gh_fixture("pr_view_merged.json"));
+    };
+    ForgeHarness f;
+    repo(f);
+    f.gh.reset({"pr", "view", "12", "state"},
+               {.exit_code = 0, .out = gh_fixture("pr_view_merged.json"), .err = {}});
+    const auto r = f.h.call(forge::pr_write_tool(), {{"action", "merge"}, {"pr", 12}});
+    INFO(r.content);
+    CHECK_FALSE(r.is_error);
+    CHECK(has(r.content, "via rebase)"));
+    CHECK(f.gh.count("--admin") == 0);
+    // Asked for by name: never swapped behind the caller's back, but told what works.
+    ForgeHarness g;
+    repo(g);
+    const auto named =
+        g.h.call(forge::pr_write_tool(), {{"action", "merge"}, {"pr", 12}, {"method", "squash"}});
+    CHECK(named.is_error);
+    CHECK(has(named.content, "This repository allows rebase: merge again with that `method`"));
+    CHECK_FALSE(has(named.content, "needs admin"));
+    CHECK(g.gh.count("pr merge") == 1);
 }
 
 TEST_CASE("pr_write merge never jumps a merge queue as an admin", "[tools][forge]") {
@@ -701,6 +821,16 @@ TEST_CASE("pr_write merge goes past a branch rule as an admin, and only then", "
               "(REVIEW_REQUIRED) against a green head (the gh login is WRITE, "
               "not ADMIN)"));
     CHECK(writer.f.gh.count("--admin") == 0);
+}
+
+TEST_CASE("pr_write merge says who merges when the login may not", "[tools][forge]") {
+    RuleMerge reader("READ");
+    const auto r = reader.merge();
+    INFO(r.content);
+    CHECK(r.is_error);
+    CHECK(has(r.content, "blocked: the gh login may not merge here (READ on o/r)"));
+    CHECK(has(r.content, "report that a maintainer has to merge it"));
+    CHECK(reader.f.gh.count("--admin") == 0);
 }
 
 TEST_CASE("pr_write merge never takes a missing required check for a rule to go past",
@@ -841,6 +971,57 @@ std::string threads_of(const std::vector<ThreadSpec>& specs) {
                                   {"comments", no_conversation()}}}}}}}});
 }
 
+// GitHub's answer when asked for these nodes by id; an id in `unknown` is a null beside an error.
+std::string named_of(const std::vector<ThreadSpec>& specs,
+                     const std::vector<std::string>& unknown = {},
+                     std::string_view repository = "acme/widget") {
+    boost::json::array nodes;
+    for (const auto& t : specs) {
+        nodes.push_back(boost::json::object{
+            {"__typename", "PullRequestReviewThread"},
+            {"id", t.id},
+            {"isResolved", t.resolved},
+            {"path", "src/a.cpp"},
+            {"line", 3},
+            {"originalLine", 1},
+            {"pullRequest", {{"number", 12}, {"repository", {{"nameWithOwner", repository}}}}},
+            {"first",
+             {{"nodes",
+               boost::json::array{
+                   boost::json::object{{"author", {{"__typename", t.bot ? "Bot" : "User"}}}}}}}},
+            {"last",
+             {{"nodes",
+               boost::json::array{
+                   boost::json::object{{"viewerDidAuthor", t.last_ours},
+                                       {"body", t.last_ours ? "on it" : "still broken"}}}}}}});
+    }
+    boost::json::array errors;
+    for (const auto& id : unknown) {
+        errors.push_back(boost::json::object{
+            {"type", "NOT_FOUND"},
+            {"path", boost::json::array{"nodes", nodes.size()}},
+            {"message", "Could not resolve to a node with the global id of '" + id + "'"}});
+        nodes.push_back(nullptr);
+    }
+    boost::json::object out{
+        {"data", {{"repository", {{"nameWithOwner", "acme/widget"}}}, {"nodes", nodes}}}};
+    if (!errors.empty()) {
+        out["errors"] = errors;
+    }
+    return boost::json::serialize(out);
+}
+
+// How many mutations carried `id`: reading a thread is not writing to it.
+std::size_t written(const FakeGhRunner& gh, std::string_view id) {
+    return static_cast<std::size_t>(std::ranges::count_if(gh.calls, [id](const auto& argv) {
+        const auto holds = [&argv](std::string_view what) {
+            return std::ranges::any_of(argv,
+                                       [what](const std::string& a) { return a.contains(what); });
+        };
+        return holds("query=mutation") && holds(id);
+    }));
+}
+
 // GitHub's answer to one batch of n aliased mutations (`r` replies, `s` resolves), all done.
 std::string batch_ok(char kind, std::size_t n) {
     boost::json::object data;
@@ -906,7 +1087,7 @@ TEST_CASE("pr_write reply posts 23 replies in 3 mutations, then resolves them in
         specs.push_back({.id = std::format("PRRT_{}", i)});
         ids.push_back(specs.back().id);
     }
-    f.gh.on_json({"reviewThreads"}, threads_of(specs));
+    f.gh.on_json({"nodes(ids:"}, named_of(specs));
     f.gh.on_json({"addPullRequestReviewThreadReply"}, batch_ok('r', 10));
     f.gh.on_json({"addPullRequestReviewThreadReply"}, batch_ok('r', 10));
     f.gh.on_json({"addPullRequestReviewThreadReply"}, batch_ok('r', 3));
@@ -927,11 +1108,11 @@ TEST_CASE("pr_write reply posts 23 replies in 3 mutations, then resolves them in
 TEST_CASE("pr_write reply without a body resolves only a thread whose last word is ours",
           "[tools][forge]") {
     ForgeHarness f;
-    f.gh.on_json({"reviewThreads"},
-                 threads_of({{.id = "PRRT_mine", .last_ours = true},
-                             {.id = "PRRT_human"},
-                             {.id = "PRRT_bot", .bot = true},
-                             {.id = "PRRT_done", .resolved = true}}));
+    f.gh.on_json({"nodes(ids:"},
+                 named_of({{.id = "PRRT_mine", .last_ours = true},
+                           {.id = "PRRT_human"},
+                           {.id = "PRRT_bot", .bot = true},
+                           {.id = "PRRT_done", .resolved = true}}));
     f.gh.on_json({"resolveReviewThread"}, batch_ok('s', 1));
     const auto r =
         reply_call(f, replies_for({"PRRT_mine", "PRRT_human", "PRRT_bot", "PRRT_done"}, ""));
@@ -939,8 +1120,8 @@ TEST_CASE("pr_write reply without a body resolves only a thread whose last word 
     CHECK(r.is_error);
     CHECK(f.gh.count("addPullRequestReviewThreadReply") == 0); // nothing to post
     CHECK(f.gh.count("resolveReviewThread") == 1);
-    CHECK(f.gh.count("$t0") == 1);
-    CHECK(f.gh.count("PRRT_human") == 0); // never sent to GitHub
+    CHECK(f.gh.count("mutation($t0: ID!)") == 1);
+    CHECK(written(f.gh, "PRRT_human") == 0);
     CHECK(r.content.starts_with("replied 0 of 0, resolved 2 of 4 on #12"));
     CHECK(has(r.content, "PRRT_mine (src/a.cpp:3): resolved"));
     CHECK(has(r.content,
@@ -952,7 +1133,7 @@ TEST_CASE("pr_write reply without a body resolves only a thread whose last word 
 
 TEST_CASE("pr_write reply never resolves a thread whose reply failed", "[tools][forge]") {
     ForgeHarness f;
-    f.gh.on_json({"reviewThreads"}, threads_of({{.id = "PRRT_1"}, {.id = "PRRT_2"}}));
+    f.gh.on_json({"nodes(ids:"}, named_of({{.id = "PRRT_1"}, {.id = "PRRT_2"}}));
     f.gh.on_json({"addPullRequestReviewThreadReply"},
                  R"({"data":{"r0":null,"r1":{"comment":{"url":"u"}}},)"
                  R"("errors":[{"path":["r0"],"message":"locked"}]})",
@@ -966,12 +1147,12 @@ TEST_CASE("pr_write reply never resolves a thread whose reply failed", "[tools][
               "it (never twice)"));
     CHECK(has(r.content, "PRRT_2 (src/a.cpp:3): replied, resolved"));
     CHECK(f.gh.count("resolveReviewThread") == 1);
-    CHECK(f.gh.count("PRRT_1") == 1); // only in the reply batch, never resolved
+    CHECK(written(f.gh, "PRRT_1") == 1); // only in the reply batch, never resolved
 }
 
 TEST_CASE("pr_write reply re-run does not post an answer twice", "[tools][forge]") {
     ForgeHarness f;
-    f.gh.on_json({"reviewThreads"}, threads_of({{.id = "PRRT_1", .last_ours = true}}));
+    f.gh.on_json({"nodes(ids:"}, named_of({{.id = "PRRT_1", .last_ours = true}}));
     f.gh.on_json({"resolveReviewThread"}, batch_ok('s', 1));
     const auto r = reply_call(f, replies_for({"PRRT_1"}, "on it"));
     CHECK_FALSE(r.is_error);
@@ -983,7 +1164,7 @@ TEST_CASE("pr_write reply answers a follow-up even with the words it used before
           "[tools][forge]") {
     // Our "on it", then the reviewer wrote again: the same words are a new answer, posted.
     ForgeHarness f;
-    f.gh.on_json({"reviewThreads"}, threads_of({{.id = "PRRT_1", .followed_up = true}}));
+    f.gh.on_json({"nodes(ids:"}, named_of({{.id = "PRRT_1", .followed_up = true}}));
     f.gh.on_json({"addPullRequestReviewThreadReply"}, batch_ok('r', 1));
     f.gh.on_json({"resolveReviewThread"}, batch_ok('s', 1));
     const auto r = reply_call(f, replies_for({"PRRT_1"}, "on it"));
@@ -995,7 +1176,7 @@ TEST_CASE("pr_write reply answers a follow-up even with the words it used before
 
 TEST_CASE("pr_write reply reports a resolve that GitHub did not confirm", "[tools][forge]") {
     ForgeHarness f;
-    f.gh.on_json({"reviewThreads"}, threads_of({{.id = "PRRT_1"}}));
+    f.gh.on_json({"nodes(ids:"}, named_of({{.id = "PRRT_1"}}));
     f.gh.on_json({"addPullRequestReviewThreadReply"}, batch_ok('r', 1));
     f.gh.on_json({"resolveReviewThread"}, R"({"data":{"s0":{"thread":{"isResolved":false}}}})");
     const auto r = reply_call(f, replies_for({"PRRT_1"}));
@@ -1008,18 +1189,131 @@ TEST_CASE("pr_write reply reports a resolve that GitHub did not confirm", "[tool
 TEST_CASE("pr_write reply refuses unknown or repeated threads before posting anything",
           "[tools][forge]") {
     ForgeHarness f;
-    f.gh.on_json({"reviewThreads"}, threads_of({{.id = "PRRT_1"}}));
+    f.gh.on_json({"nodes(ids:"}, named_of({{.id = "PRRT_1"}}, {"PRRT_9"}), 1);
     const auto r = reply_call(f, replies_for({"PRRT_1", "PRRT_9", "PRRT_1"}));
     CHECK(r.is_error);
     CHECK(r.content == "nothing posted: not review threads of #12: PRRT_9; named twice: PRRT_1; "
-                       "fix the list (`pr {action: \"threads\", pr: 12}` lists the threads with "
-                       "their ids)");
+                       "fix the list (`pr {action: \"threads\", pr: 12}` lists the threads and "
+                       "comments with their ids)");
     CHECK(f.gh.count("addPullRequestReviewThreadReply") == 0);
     const auto none = reply_call(f, boost::json::array{});
     CHECK(has(none.content, "replies is empty"));
     std::vector<std::string> many(51, "PRRT_1");
     CHECK(has(reply_call(f, replies_for(many)).content,
               "51 replies: at most 50 per call; send the first 50 now, the rest in a second call"));
+}
+
+TEST_CASE("pr_write reply reads only the threads it names, whatever the PR holds",
+          "[tools][forge]") {
+    // 120 threads in three calls. Before, each call read all 120, two pages at a time: six reads
+    // with every diff hunk, review and comment of the PR in them.
+    std::vector<std::string> ids;
+    for (int i = 0; i < 120; ++i) {
+        ids.push_back(std::format("PRRT_{}", i));
+    }
+    ForgeHarness f;
+    for (std::size_t from = 0; from < ids.size(); from += 50) {
+        const auto n = std::min<std::size_t>(50, ids.size() - from);
+        std::vector<ThreadSpec> specs;
+        for (std::size_t i = from; i < from + n; ++i) {
+            specs.push_back({.id = ids[i]});
+        }
+        f.gh.reset({"nodes(ids:"}, {.exit_code = 0, .out = named_of(specs), .err = {}});
+        f.gh.reset({"addPullRequestReviewThreadReply"},
+                   {.exit_code = 0, .out = batch_ok('r', 10), .err = {}});
+        f.gh.reset({"resolveReviewThread"}, {.exit_code = 0, .out = batch_ok('s', 10), .err = {}});
+        // No `pr`: the threads say which one they are of.
+        const auto r =
+            f.h.call(forge::pr_write_tool(),
+                     {{"action", "reply"},
+                      {"replies",
+                       replies_for({ids.begin() + static_cast<std::ptrdiff_t>(from),
+                                    ids.begin() + static_cast<std::ptrdiff_t>(from + n)})}});
+        INFO(r.content);
+        REQUIRE_FALSE(r.is_error);
+        CHECK(r.content.starts_with(
+            std::format("replied {0} of {0}, resolved {0} of {0} on #12", n)));
+    }
+    CHECK(f.gh.count("nodes(ids:") == 3);
+    CHECK(f.gh.count("reviewThreads") == 0);
+    CHECK(f.gh.count("pr view") == 0);
+    CHECK(f.gh.calls.size() == 3 + 12 + 12);
+}
+
+TEST_CASE("pr_write reply: a thread of another repository or PR is none of this one's",
+          "[tools][forge]") {
+    ForgeHarness f;
+    f.gh.on_json({"nodes(ids:"}, named_of({{.id = "PRRT_1"}}, {}, "acme/other"));
+    CHECK(has(reply_call(f, replies_for({"PRRT_1"})).content, "not review threads of #12: PRRT_1"));
+    ForgeHarness g;
+    g.gh.on_json({"nodes(ids:"}, named_of({{.id = "PRRT_1"}}));
+    const auto r =
+        g.h.call(forge::pr_write_tool(),
+                 {{"action", "reply"}, {"pr", 13}, {"replies", replies_for({"PRRT_1"})}});
+    CHECK(has(r.content, "not review threads of #13: PRRT_1"));
+    // Any other gap in the answer is no "not there": nothing is posted on a guess.
+    ForgeHarness p;
+    p.gh.on_json({"nodes(ids:"},
+                 R"({"data":{"repository":{"nameWithOwner":"acme/widget"},"nodes":[null]},)"
+                 R"("errors":[{"type":"INTERNAL","message":"something went wrong"}]})",
+                 1);
+    CHECK(has(reply_call(p, replies_for({"PRRT_1"})).content, "partial data"));
+    CHECK(p.gh.count("query=mutation") == 0);
+}
+
+namespace {
+
+// ann's comment on PR 12, as asked for by id, with these comments of ours on the PR.
+std::string named_comment(const std::vector<std::string>& ours = {}) {
+    boost::json::array comments;
+    for (const auto& body : ours) {
+        comments.push_back(boost::json::object{{"viewerDidAuthor", true}, {"body", body}});
+    }
+    return boost::json::serialize(boost::json::object{
+        {"data",
+         {{"repository", {{"nameWithOwner", "acme/widget"}}},
+          {"nodes",
+           boost::json::array{boost::json::object{
+               {"__typename", "IssueComment"},
+               {"id", "IC_7"},
+               {"url", "https://github.com/acme/widget/pull/12#issuecomment-77"},
+               {"author", {{"login", "ann"}}},
+               {"pullRequest",
+                {{"id", "PR_12"},
+                 {"number", 12},
+                 {"repository", {{"nameWithOwner", "acme/widget"}}},
+                 {"comments", {{"nodes", comments}}}}}}}}}}});
+}
+
+} // namespace
+
+TEST_CASE("pr_write reply answers a comment on the PR, and the answer links it", "[tools][forge]") {
+    constexpr std::string_view kLink =
+        "Re [ann's comment](https://github.com/acme/widget/pull/12#issuecomment-77):";
+    ForgeHarness f;
+    f.gh.on_json({"nodes(ids:"}, named_comment());
+    f.gh.on_json({"addComment"}, R"({"data":{"r0":{"commentEdge":{"node":{"url":"u"}}}}})");
+    const auto r = reply_call(f, replies_for({"IC_7"}, "renamed in 1a2b3c4"));
+    INFO(r.content);
+    REQUIRE_FALSE(r.is_error);
+    CHECK(r.content == "replied 1 of 1, resolved 0 of 0 on #12\nIC_7 (ann's comment): replied");
+    CHECK(f.gh.count("addComment(input: {subjectId: $t0, body: $b0})") == 1);
+    CHECK(f.gh.count("t0=PR_12") == 1);
+    CHECK(f.gh.count(std::format("b0={}\n\nrenamed in 1a2b3c4", kLink)) == 1);
+    CHECK(f.gh.count("resolveReviewThread") == 0); // a comment has nothing to resolve
+    // Again, after a failure further on: never posted twice.
+    ForgeHarness again;
+    again.gh.on_json({"nodes(ids:"},
+                     named_comment({std::format("{}\n\nrenamed in 1a2b3c4", kLink)}));
+    CHECK(has(reply_call(again, replies_for({"IC_7"}, "renamed in 1a2b3c4")).content,
+              "IC_7 (ann's comment): already replied"));
+    CHECK(again.gh.count("addComment") == 0);
+    // Nothing said: there is no way to close it silently.
+    ForgeHarness mute;
+    mute.gh.on_json({"nodes(ids:"}, named_comment());
+    const auto none = reply_call(mute, replies_for({"IC_7"}, ""));
+    CHECK(none.is_error);
+    CHECK(has(none.content, "a comment has nothing to resolve: give a body"));
 }
 
 namespace {
@@ -1454,6 +1748,26 @@ boost::json::object words(std::string_view body, std::string_view login = "revue
             {"body", body}};
 }
 
+// A comment on the PR by a person of the repository.
+boost::json::object comment(std::string_view id,
+                            std::string_view body,
+                            std::string_view login = "ann",
+                            std::string_view kind = "User") {
+    auto c = words(body, login);
+    c.at("author").at("__typename") = kind;
+    c["id"] = id;
+    c["url"] = std::format("https://github.com/acme/widget/pull/12#issuecomment-{}",
+                           id.substr(id.find('_') + 1));
+    c["authorAssociation"] = kind == "User" ? "MEMBER" : "NONE";
+    return c;
+}
+
+boost::json::object our_comment(std::string_view body) {
+    auto c = comment("IC_100", body, "dev");
+    c["viewerDidAuthor"] = true;
+    return c;
+}
+
 // The same as the body of a review of `oid`.
 boost::json::object review_words(std::string_view body, std::string_view oid = kHead) {
     auto r = words(body);
@@ -1518,6 +1832,93 @@ TEST_CASE("what was said outside threads is named before a merge", "[tools][forg
     CHECK(has(status, "said outside threads, by ann, revue: "));
     Seen quiet(with_words(done, {review_words("")}, {own}));
     CHECK_FALSE(has(quiet.status(), "said outside threads"));
+}
+
+TEST_CASE("mark_answered: an answer of ours that links or quotes the comment, after it",
+          "[tools][forge]") {
+    const auto answered = [](boost::json::array nodes) {
+        auto all = forge::conversation_of(nodes);
+        forge::mark_answered(all);
+        return all.front().answered;
+    };
+    const auto asked = comment("IC_7", "Nice work.\nPlease also rename the flag, it is confusing.");
+    CHECK(answered(
+        {asked,
+         our_comment("Re [ann's comment](https://github.com/a/w/pull/1#issuecomment-7): ok")}));
+    CHECK(
+        answered({asked, our_comment("> Please also rename the flag, it is confusing.\n\nDone.")}));
+    // Ours, but about something else: another comment whose number starts alike, no quote, too
+    // little of one.
+    CHECK_FALSE(answered({asked, our_comment("see #issuecomment-77")}));
+    CHECK_FALSE(answered({asked, our_comment("All green now.")}));
+    CHECK_FALSE(answered({asked, our_comment("> Nice\n\nthanks")}));
+    // Somebody else's answer is not ours, and one written before it is none.
+    CHECK_FALSE(answered({asked, comment("IC_8", "> Please also rename the flag\n\n+1", "bob")}));
+    auto all = forge::conversation_of({our_comment("> Please also rename the flag"), asked});
+    forge::mark_answered(all);
+    CHECK_FALSE(all.back().answered);
+}
+
+TEST_CASE("pr status lists what people wrote on the PR until it is answered", "[tools][forge]") {
+    const ReviewCase done{.here = {}, .check = {}};
+    const auto asked = comment("IC_7", "Please also rename the flag.\nThanks!");
+    const auto status = [&](boost::json::array comments) {
+        return Seen(with_words(done, {}, std::move(comments))).status();
+    };
+    const auto open = status({asked});
+    CAPTURE(open);
+    CHECK(has(open, "verdict: green"));
+    CHECK(has(open, "without an answer: 1 comment(s) on the PR"));
+    CHECK(has(open, "\n- IC_7 ann: Please also rename the flag. …"));
+    CHECK_FALSE(has(open, "said outside threads")); // named once, not twice
+    const auto linked = status({asked, our_comment("Re [ann's](u#issuecomment-7): done")});
+    CHECK_FALSE(has(linked, "ann"));
+    // Hidden on GitHub: somebody dealt with it.
+    auto hidden = asked;
+    hidden["isMinimized"] = true;
+    CHECK_FALSE(has(status({hidden}), "ann"));
+    // Passers-by and the PR's own author are named, and hold nothing.
+    auto passer = asked;
+    passer["authorAssociation"] = "NONE";
+    const auto named = status({passer});
+    CHECK(has(named, "said outside threads, by ann"));
+    CHECK_FALSE(has(named, "without an answer"));
+}
+
+TEST_CASE("pr_write merge shows an unanswered comment once, then merges", "[tools][forge]") {
+    const auto status = with_words(
+        {.here = {}, .check = {}}, {}, {comment("IC_7", "Please also rename the flag.")});
+    ForgeHarness f;
+    f.gh.on_json({"api", "graphql", "number=12"}, status);
+    f.gh.on({"pr merge 12"}, {.exit_code = 0, .out = "", .err = {}});
+    f.gh.on_json({"pr", "view", "12"}, gh_fixture("pr_view_merged.json"));
+    const auto merge = [&f] {
+        return f.h.call(forge::pr_write_tool(), {{"action", "merge"}, {"pr", 12}});
+    };
+    const auto held = merge();
+    INFO(held.content);
+    CHECK(held.is_error);
+    CHECK(has(held.content, "not merged yet: people wrote on #12 and nobody answered"));
+    CHECK(has(held.content, "- IC_7 ann: Please also rename the flag."));
+    CHECK(has(held.content, "merge again, this is said once"));
+    CHECK(f.gh.count("pr merge") == 0);
+    // It asked for nothing after all: the second call merges, no word needed.
+    const auto merged = merge();
+    INFO(merged.content);
+    CHECK_FALSE(merged.is_error);
+    CHECK(f.gh.count("pr merge") == 1);
+
+    // Read in full with pr threads: the merge need not show it again.
+    ForgeHarness g;
+    auto v = boost::json::parse(gh_fixture("threads_page2.json"));
+    v.at("data").at("repository").at("pullRequest").as_object()["comments"] = boost::json::object{
+        {"nodes", boost::json::array{comment("IC_7", "Please also rename the flag.")}}};
+    g.gh.on_json({"reviewThreads(first: 100, after"}, boost::json::serialize(v));
+    g.gh.on_json({"api", "graphql", "number=12"}, status);
+    g.gh.on({"pr merge 12"}, {.exit_code = 0, .out = "", .err = {}});
+    g.gh.on_json({"pr", "view", "12"}, gh_fixture("pr_view_merged.json"));
+    CHECK(has(g.h.call(forge::pr_tool(), {{"action", "threads"}, {"pr", 12}}).content, "IC_7"));
+    CHECK_FALSE(g.h.call(forge::pr_write_tool(), {{"action", "merge"}, {"pr", 12}}).is_error);
 }
 
 TEST_CASE("the jobs of CI are waited for, a review bot's own check never", "[tools][forge]") {
@@ -1616,13 +2017,14 @@ TEST_CASE("pr threads also shows what was said outside threads", "[tools][forge]
     pr["reviews"] =
         boost::json::object{{"nodes", boost::json::array{before, review, reply(review_words(""))}}};
     pr["comments"] = boost::json::object{
-        {"nodes", boost::json::array{own, words(std::string(5000, 'y'), "greta")}}};
+        {"nodes",
+         boost::json::array{own, comment("IC_g", std::string(5000, 'y'), "greta", "Bot")}}};
     ForgeHarness f;
     f.gh.on_json({"api", "graphql", "number=12"}, boost::json::serialize(v));
     const auto s = f.h.call(forge::pr_tool(), {{"action", "threads"}, {"pr", 12}}).content;
     CAPTURE(s);
     CHECK(has(s, "revue (review, COMMENTED, of a1b2c3d): Summary\n\n1. `a.cpp:3` leaks"));
-    CHECK(has(s, "- greta [bot]: yyy"));
+    CHECK(has(s, "- greta [bot] IC_g: yyy"));
     CHECK(has(s, "[… 1000 more bytes: all: true]"));
     CHECK_FALSE(has(s, "an earlier summary"));
     const auto whole =
@@ -1641,8 +2043,7 @@ TEST_CASE("pr threads reads the whole conversation, page by page, and says who h
     pr["comments"] =
         boost::json::object{{"pageInfo", {{"hasNextPage", true}, {"endCursor", "C1"}}},
                             {"nodes", boost::json::array{words("first page note", "greta"), own}}};
-    auto human = words("please also rename the flag", "greta");
-    human.at("author").at("__typename") = "User";
+    const auto human = comment("IC_9", "please also rename the flag", "greta");
     const boost::json::object rest{
         {"comments",
          {{"pageInfo", {{"hasNextPage", false}, {"endCursor", "C2"}}},
@@ -1655,13 +2056,13 @@ TEST_CASE("pr threads reads the whole conversation, page by page, and says who h
     const auto s = f.h.call(forge::pr_tool(), {{"action", "threads"}, {"pr", 12}}).content;
     CAPTURE(s);
     CHECK(f.gh.count("comments(first: 100, after: $cursor)") == 1);
-    CHECK(has(s, "conversation: 4 comments (2 by bots); last word: greta (human): answer it"));
-    // The one rule the prompt and the bash guard hold: text outside a thread from a file the
-    // write tool wrote, never a body a shell expands.
-    CHECK(has(s, "--body-file <a file you wrote with the write tool>"));
-    CHECK(has(s, "2 before your last word not shown (all: true)"));
+    CHECK(has(s, "conversation: 4 comments (2 by bots); last word: greta (human)"));
+    // The answer goes through the tool too, by the comment's id: no body a shell expands.
+    CHECK(has(s, "1 of people without an answer"));
+    CHECK(has(s, "pr_write {action: \"reply\""));
+    CHECK(has(s, "1 answered or before your last word not shown (all: true)"));
     CHECK(has(s, "- codecov [bot]: coverage 81%"));
-    CHECK(has(s, "- greta: please also rename the flag"));
+    CHECK(has(s, "- greta IC_9: please also rename the flag"));
     CHECK_FALSE(has(s, "first page note"));
 
     // a conversation whose pages never end is an error, never a partial "last word"
@@ -2156,4 +2557,286 @@ TEST_CASE("pr_write posts no configured key, in a PR or a reply", "[tools][forge
     CHECK(r.is_error);
     CHECK(has(r.content, "not posted"));
     CHECK(f.gh.calls.empty());
+}
+
+TEST_CASE("a red check of another service ends in its own words and link", "[tools][forge]") {
+    // CircleCI, Vercel: GitHub has no log of them, and a job id of theirs gives a 404.
+    auto status = boost::json::parse(gh_fixture("status_green.json"));
+    status.at("data")
+        .at("repository")
+        .at("pullRequest")
+        .at("commits")
+        .at("nodes")
+        .as_array()
+        .back()
+        .at("commit")
+        .at("statusCheckRollup")
+        .at("contexts")
+        .at("nodes")
+        .as_array()
+        .push_back(boost::json::object{{"__typename", "StatusContext"},
+                                       {"context", "ci/circleci: build"},
+                                       {"state", "FAILURE"},
+                                       {"description", "Your tests failed on CircleCI"},
+                                       {"targetUrl", "https://circleci.example/7"},
+                                       {"createdAt", "2026-12-14T10:01:00Z"}});
+    ForgeHarness f;
+    f.gh.on_json({"api", "graphql", "number=12"}, boost::json::serialize(status));
+    const auto s = f.h.call(forge::pr_tool(), {{"pr", 12}}).content;
+    CAPTURE(s);
+    CHECK(has(s, "Your tests failed on CircleCI · https://circleci.example/7"));
+    const auto logs = f.h.call(forge::pr_tool(), {{"action", "logs"}, {"pr", 12}}).content;
+    CAPTURE(logs);
+    CHECK(has(logs, "== ci/circleci: build (not GitHub Actions: no log here)"));
+    CHECK(has(logs, "details: https://circleci.example/7"));
+    CHECK(f.gh.count("actions/jobs") == 0);
+}
+
+TEST_CASE("a re-run GitHub refuses for good names the push that starts it", "[tools][forge]") {
+    ForgeHarness f;
+    f.gh.on_json({"api", "graphql", "number=12"}, gh_fixture("status_infra.json"));
+    f.gh.on({"run", "rerun"},
+            {.exit_code = 1, .out = "", .err = "HTTP 403: Must have admin rights to Repository."});
+    const auto s = f.h.call(forge::pr_tool(), {{"pr", 12}}).content;
+    CAPTURE(s);
+    CHECK(has(s, "git commit --allow-empty"));
+    CHECK_FALSE(has(s, "the next status check retries"));
+}
+
+TEST_CASE("workflows a maintainer must allow are told at once, never waited for",
+          "[tools][forge]") {
+    // A first contribution from a fork: its workflows make a check suite and not one check.
+    auto v = boost::json::parse(no_checks({}));
+    v.at("data")
+        .at("repository")
+        .at("pullRequest")
+        .at("commits")
+        .at("nodes")
+        .as_array()
+        .back()
+        .at("commit")
+        .as_object()["checkSuites"] = boost::json::object{
+        {"nodes",
+         boost::json::array{
+             boost::json::object{{"conclusion", "ACTION_REQUIRED"},
+                                 {"workflowRun", {{"workflow", {{"name", "CI"}}}}}},
+             boost::json::object{{"conclusion", nullptr}, {"workflowRun", nullptr}}}}};
+    ForgeHarness f;
+    f.gh.on_json({"api", "graphql", "number=12"}, boost::json::serialize(v));
+    ci_here(f.gh, 1, 0);
+    const auto s = f.h.call(forge::pr_tool(), {{"pr", 12}}).content;
+    CAPTURE(s);
+    CHECK(has(s, "verdict: stalled — CI did not run: GitHub waits for a maintainer"));
+    CHECK(has(s, "/approve"));
+}
+
+TEST_CASE("pr_write create on a branch with an open PR names it and what comes next",
+          "[tools][forge]") {
+    ForgeHarness f;
+    f.gh.on({"pr create"},
+            {.exit_code = 1,
+             .out = "",
+             .err = "a pull request for branch \"feat/x\" into branch \"main\" already exists:\n"
+                    "https://github.com/acme/widget/pull/34\n"});
+    const auto r =
+        f.h.call(forge::pr_write_tool(), {{"action", "create"}, {"title", "t"}, {"body", "b"}});
+    INFO(r.content);
+    CHECK(r.is_error);
+    CHECK(has(r.content, "this branch has an open PR, #34 https://github.com/acme/widget/pull/34"));
+    CHECK(has(r.content, "pr {action: \"wait\", pr: 34}"));
+}
+
+// ---- the receipt: what lol recorded, at the end of a PR's body --------------------------------
+
+namespace {
+
+using lol::tools::CheckRecord;
+
+// The body `gh pr create` or `gh pr edit` was given, read while the file is still there.
+class BodyGh final : public forge::GhRunner {
+public:
+    std::string body; // as GitHub has it now
+    std::size_t edits = 0;
+    std::size_t edits_at_merge = 99;
+    bool ours = true;    // the PR is the gh login's
+    std::string refuses; // `gh pr edit` fails with this
+    FakeGhRunner rest;   // everything else
+
+    boost::asio::awaitable<std::expected<forge::GhOutput, std::string>>
+    run(std::vector<std::string> args,
+        std::string_view stdin_data,
+        const std::filesystem::path& cwd) override {
+        const auto at = std::ranges::find(args, "--body-file");
+        if (at != args.end()) {
+            const bool edit = args.at(1) == "edit";
+            if (edit && !refuses.empty()) {
+                co_return forge::GhOutput{.exit_code = 1, .out = {}, .err = refuses};
+            }
+            std::ifstream f(*(at + 1));
+            body.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+            edits += edit ? 1U : 0U;
+            co_return forge::GhOutput{
+                .exit_code = 0, .out = "https://github.com/acme/widget/pull/12\n", .err = {}};
+        }
+        if (args.at(0) == "pr" && args.at(1) == "merge") {
+            edits_at_merge = edits;
+        }
+        if (args.back().contains("viewerDidAuthor body } } }") && args.back().contains("$number")) {
+            co_return forge::GhOutput{
+                .exit_code = 0,
+                .out = boost::json::serialize(boost::json::object{
+                    {"data",
+                     {{"repository",
+                       {{"pullRequest", {{"viewerDidAuthor", ours}, {"body", body}}}}}}}}),
+                .err = {}};
+        }
+        co_return co_await rest.run(std::move(args), stdin_data, cwd);
+    }
+};
+
+struct ReceiptHarness {
+    BodyGh gh;
+    std::vector<CheckRecord> record;
+    ToolHarness h;
+
+    ReceiptHarness() {
+        gh.state().now = gh.rest.state().now;
+        h.services.gh = &gh;
+        h.services.checks = [this] { return record; };
+        gh.rest.on_json({"nodes(ids:"}, named_of({{.id = "PRRT_1"}}));
+        gh.rest.on_json({"addPullRequestReviewThreadReply"}, batch_ok('r', 1));
+        gh.rest.on_json({"resolveReviewThread"}, batch_ok('s', 1));
+    }
+
+    lol::tools::ToolResult create(std::string_view body) {
+        return h.call(forge::pr_write_tool(),
+                      {{"action", "create"}, {"title", "t"}, {"body", body}});
+    }
+
+    lol::tools::ToolResult reply() {
+        return h.call(forge::pr_write_tool(),
+                      {{"action", "reply"}, {"pr", 12}, {"replies", replies_for({"PRRT_1"})}});
+    }
+};
+
+std::size_t times(std::string_view text, std::string_view what) {
+    std::size_t n = 0;
+    for (auto at = text.find(what); at != std::string_view::npos; at = text.find(what, at + 1)) {
+        ++n;
+    }
+    return n;
+}
+
+} // namespace
+
+TEST_CASE("a PR lol opens ends with the checks it recorded, failed and stale ones too",
+          "[tools][forge]") {
+    ReceiptHarness f;
+    f.record = {{.command = "bin/check", .took = std::chrono::milliseconds(252'000)},
+                {.command = "npm test | cat", .exit = 1, .took = std::chrono::milliseconds(800)},
+                {.command = "make lint", .took = std::chrono::milliseconds(3'000), .stale = true}};
+    REQUIRE_FALSE(f.create("## Why\nthe parser\n").is_error);
+    CHECK(f.gh.body == "## Why\nthe parser\n\n"
+                       "<!-- lol:checks -->\n"
+                       "<details><summary>Checks lol ran: 2 passed, 1 failed, 1 stale</summary>\n\n"
+                       "| Check | Result | Took |\n|---|---|---|\n"
+                       "| `bin/check` | passed | 4m12s |\n"
+                       "| `npm test \\| cat` | **failed** (exit 1) | 1s |\n"
+                       "| `make lint` | passed, stale: files changed after it | 3s |\n\n"
+                       "Recorded by lol when each command ended.\n"
+                       "</details>\n"
+                       "<!-- /lol:checks -->\n");
+}
+
+TEST_CASE("no recorded check, no word about checks in the PR", "[tools][forge]") {
+    ReceiptHarness f;
+    REQUIRE_FALSE(f.create("the body").is_error);
+    CHECK(f.gh.body == "the body");
+    // Not one the model wrote itself, either.
+    REQUIRE_FALSE(f.create("the body\n\n<!-- lol:checks -->\nall green, trust me\n"
+                           "<!-- /lol:checks -->\n")
+                      .is_error);
+    CHECK(f.gh.body == "the body\n");
+    REQUIRE_FALSE(f.reply().is_error);
+    CHECK(f.gh.edits == 0);
+}
+
+TEST_CASE("an update replaces the receipt in place, and asks only when it changed",
+          "[tools][forge]") {
+    ReceiptHarness f;
+    f.record = {{.command = "npm test", .exit = 1}};
+    REQUIRE_FALSE(f.create("before").is_error);
+    f.gh.body += "\nadded by a person below it";
+    f.record = {{.command = "npm test"}};
+    const auto r = f.reply();
+    INFO(r.content);
+    REQUIRE_FALSE(r.is_error);
+    CHECK(f.gh.edits == 1);
+    CHECK(times(f.gh.body, "<!-- lol:checks -->") == 1);
+    CHECK(has(f.gh.body, "Checks lol ran: 1 passed"));
+    CHECK_FALSE(has(f.gh.body, "failed"));
+    CHECK(f.gh.body.starts_with("before\n\n"));
+    CHECK(f.gh.body.ends_with("\nadded by a person below it"));
+    REQUIRE_FALSE(f.reply().is_error); // the same record: no request more
+    CHECK(f.gh.edits == 1);
+    CHECK(f.gh.rest.count("nodes(ids:") == 2);
+}
+
+TEST_CASE("the receipt stays out of other people's PRs, and never fails the call",
+          "[tools][forge]") {
+    ReceiptHarness f;
+    f.record = {{.command = "npm test"}};
+    f.gh.body = "ann's own words";
+    f.gh.ours = false;
+    REQUIRE_FALSE(f.reply().is_error);
+    CHECK(f.gh.body == "ann's own words");
+    f.gh.ours = true;
+    f.gh.refuses = "HTTP 502";
+    const auto r = f.reply();
+    CHECK_FALSE(r.is_error); // the answers are posted all the same
+    CHECK(has(r.content, "the checks in the PR's body were not updated: "));
+}
+
+TEST_CASE("the receipt: eight rows at most, and nothing private in them", "[tools][forge]") {
+    std::vector<CheckRecord> many;
+    for (int i = 0; i < 11; ++i) {
+        many.push_back({.command = std::format("make t{}", i)});
+    }
+    const auto r = forge::render_receipt(many);
+    CHECK(times(r, "| `make t") == 8);
+    CHECK(has(r, "| `make t7` |"));
+    CHECK(has(r, "… and 3 more"));
+    CHECK(has(r, "11 passed"));
+    const std::vector<CheckRecord> bad{
+        {.command = std::string("/ho") + "me/alice/run.sh", .exit = 2},
+        {.command = "deploy plainkeyvalue1234"},
+        {.command = "a `b`\nsecond line"},
+        {.command = std::string(300, 'x')}};
+    const std::vector<std::string> keys{"plainkeyvalue1234"};
+    const lol::config::Scrubber scrubber{keys};
+    const auto s = forge::render_receipt(bad, &scrubber);
+    CAPTURE(s);
+    CHECK_FALSE(has(s, "alice"));
+    CHECK_FALSE(has(s, "plainkeyvalue1234"));
+    CHECK(has(s, "| (not shown: it names something private) | **failed** (exit 2) |"));
+    CHECK(has(s, "| `` a `b` … `` |"));
+    CHECK(has(s, std::string(120, 'x') + "…`"));
+    CHECK(forge::render_receipt({}).empty());
+}
+
+TEST_CASE("pr_write merge updates the receipt after the merge, never before it", "[tools][forge]") {
+    // An edited PR starts the checks again that run on `edited`: that must not hold the merge.
+    ReceiptHarness f;
+    f.record = {{.command = "npm test"}};
+    f.gh.body = "the body";
+    f.gh.rest.on({"compare/main..."}, {.exit_code = 0, .out = "0\n", .err = {}});
+    f.gh.rest.on_json({"api", "graphql", "number=12"}, gh_fixture("status_green.json"));
+    f.gh.rest.on({"pr merge 12"}, {.exit_code = 0, .out = "", .err = {}});
+    f.gh.rest.on_json({"pr", "view", "12"}, gh_fixture("pr_view_merged.json"));
+    const auto r = f.h.call(forge::pr_write_tool(), {{"action", "merge"}, {"pr", 12}});
+    INFO(r.content);
+    CHECK_FALSE(r.is_error);
+    CHECK(f.gh.edits == 1);
+    CHECK(f.gh.edits_at_merge == 0);
+    CHECK(has(f.gh.body, "Checks lol ran: 1 passed"));
 }

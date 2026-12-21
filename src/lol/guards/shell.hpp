@@ -1,0 +1,59 @@
+#pragma once
+
+// How the guards read a command line: simple commands, their words and their redirections. Not a
+// shell parser: enough to see what a command runs, and where it writes. Internal to src/lol/guards.
+
+#include <cstddef>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace lol::guards {
+
+using Words = std::vector<std::string>;
+
+// A redirection of a simple command: `2>&1`, `>/dev/null`, `&>log`, `< in`, `<<EOF`, `<<<word`.
+// Operators, never words: `git commit -m x 2>&1` is a commit and nothing else.
+struct Redir {
+    int fd = -1;        // the number before the operator; -1: its default, -2: `&>` (out and err)
+    std::string op;     // > >> >| >& < <> <& << <<- <<<
+    std::string target; // the word after it (a here-document's delimiter)
+    bool expands = false;
+    std::string body{};   // a here-document's lines, its delimiter line included
+    bool literal = false; // a here-document with a quoted delimiter
+};
+
+struct Parsed {
+    std::vector<Words> commands;
+    std::vector<std::vector<bool>>
+        expands; // per word: the shell expands something in (or after) it
+    std::vector<std::vector<Redir>> redirects; // per command
+    std::vector<bool> pipes_on;   // per command: its output goes into the next one (`|`, `|&`)
+    std::string heredocs;         // every here-document body, one after the other
+    bool heredoc_expands = false; // one of them has an expansion and a bare delimiter
+    bool nested = false;          // a subshell or a substitution: a `cd` in it ends with it
+    std::vector<std::string_view> sources; // per command: as written, in the text parsed
+};
+
+// Splits a command line into simple commands (at ; & | && || newlines, $( ) and backticks), each
+// a list of words with quotes removed and its redirections apart. Here-document bodies are data,
+// never commands. `"$(cat <<'EOF' … EOF)"` is the text in it, as the shell reads it.
+[[nodiscard]] Parsed parse_commands(std::string_view text);
+
+[[nodiscard]] std::vector<Words> simple_commands(std::string_view text);
+
+[[nodiscard]] std::string_view basename(std::string_view w);
+
+// Index of the word that is the command being run (skips keywords, env assignments, wrappers).
+[[nodiscard]] std::size_t command_index(const Words& w);
+
+// `NAME=value`.
+[[nodiscard]] bool is_assignment(std::string_view w);
+
+// A word as the shell reads it back: bare when safe, else single-quoted.
+[[nodiscard]] std::string shell_word(std::string_view w);
+
+// `cd <dir>` with a directory known before it runs (no `-`, `~`, `$`, globs).
+[[nodiscard]] bool literal_cd(const Words& w);
+
+} // namespace lol::guards

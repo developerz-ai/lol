@@ -154,6 +154,54 @@ TEST_CASE("guards: the run's own files, and commands that lose nothing, run", "[
     CHECK(t.refusal(cmd).empty());
 }
 
+TEST_CASE("guards: a variable is read when the line or the environment says what it holds",
+          "[guards]") {
+    const Tree t;
+    const lol::test::ScopedEnv env({{"LOL_TEST_DIR", "build"}, {"LOL_TEST_FILE", "calc.py"}});
+    for (const auto* runs : {"d=build; rm -rf \"$d\"",
+                             "rm -rf \"$LOL_TEST_DIR\"/*.o",
+                             "for f in a.log b.log; do rm -f \"${f}\"; done",
+                             "export out=own.txt && rm $out",
+                             "rm -f \"$PWD/own.txt\""}) {
+        CAPTURE(runs);
+        CHECK(t.refusal(runs).empty());
+    }
+    for (const auto* refused : {"f=calc.py; rm \"$f\"",
+                                "rm \"$LOL_TEST_FILE\"",
+                                "rm \"$PWD/calc.py\"",
+                                "for f in own.txt calc.py; do rm $f; done",
+                                "f=own.txt; [ -n \"$x\" ] && f=calc.py; rm $f",
+                                // Nobody can say: set by a command, several words, a default.
+                                "f=$(ls | head -1); rm $f",
+                                "f='own.txt calc.py'; rm $f",
+                                "rm \"${LOL_TEST_DIR:-src}\"",
+                                "rm \"$LOL_TEST_UNSET\"",
+                                "while read -r LOL_TEST_DIR; do rm \"$LOL_TEST_DIR\"; done < l"}) {
+        CAPTURE(refused);
+        CHECK(t.refusal(refused).starts_with("refused: "));
+    }
+}
+
+TEST_CASE("guards: what find prints is known, also through xargs", "[guards]") {
+    const Tree t;
+    for (const auto* runs : {"find . -name '*.orig' -print0 | xargs -0 rm -f",
+                             "find . -name '*.orig' | grep -v keep | xargs rm",
+                             "find . \\( -name '*.o' -o -name '*.rej' \\) -delete",
+                             "find . -type d -empty -delete"}) {
+        CAPTURE(runs);
+        CHECK(t.refusal(runs).empty());
+    }
+    for (const auto* refused : {"find . -name '*.ts' | xargs rm -f",
+                                "find . -name '*.o' -o -name '*.py' | xargs rm",
+                                "find . -name '*.o' -o -newer x -delete",
+                                "find . -name '*.orig' | sed 's/.orig$//' | xargs rm",
+                                "find . -name '*.orig' | xargs -I{} rm {} calc.py",
+                                "find . -type d -exec rm -rf {} +"}) {
+        CAPTURE(refused);
+        CHECK(t.refusal(refused).starts_with("refused: "));
+    }
+}
+
 TEST_CASE("guards: the refusal names the files and the way that keeps them", "[guards]") {
     const Tree t;
     const auto said = t.refusal("rm -rf calc.py own.txt");

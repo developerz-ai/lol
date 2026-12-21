@@ -40,11 +40,24 @@ struct Said {
 // have nothing to resolve, but a "please also change X" there is work, and the last word tells
 // whether it is answered.
 struct ConversationComment {
-    std::string author;
-    std::string body;
+    std::string id;     // GitHub's node id: pr_write reply answers it by this
+    std::string url;    // …#issuecomment-<n>
+    std::string author; // its login
+    std::string body;   // as a reader sees it
     bool bot = false;
     bool ours = false;
+    bool insider = false;  // an owner, member or collaborator of the repository
+    bool hidden = false;   // minimized on GitHub: dealt with
+    bool answered = false; // see mark_answered
 };
+
+// The comments in `nodes` (GraphQL IssueComment objects), oldest first.
+[[nodiscard]] std::vector<ConversationComment> conversation_of(const boost::json::array& nodes);
+
+// GitHub keeps no resolved state for a comment, so the proof that one was answered is in the
+// answer: a later comment of ours that links it (…#issuecomment-<n>, as pr_write reply writes) or
+// quotes a line of it (GitHub's "Quote reply").
+void mark_answered(std::vector<ConversationComment>& comments);
 
 struct CommentPage {
     std::vector<ConversationComment> comments;
@@ -57,10 +70,11 @@ struct CommentPage {
 [[nodiscard]] std::expected<CommentPage, std::string>
 parse_comment_page(const boost::json::value& response);
 
-// The conversation section of pr threads: the count, who had the last word, and the comments since
-// our last one (all of them with `all`), each cut to kSaidMax unless `all`. Empty for none.
-[[nodiscard]] std::string
-render_conversation(const std::vector<ConversationComment>& comments, std::int64_t pr, bool all);
+// The conversation section of pr threads: the count, who had the last word, and what still wants
+// an answer: every comment of a person that has none, a bot's since our last word (all of them
+// with `all`), each cut to kSaidMax unless `all`. Empty for none.
+[[nodiscard]] std::string render_conversation(const std::vector<ConversationComment>& comments,
+                                              bool all);
 
 struct ThreadPage {
     std::vector<ReviewThread> threads;
