@@ -1,20 +1,32 @@
 # Using lol
 
-You give lol one task, big or small, and walk away. These pages say how to do that, and what to expect when you come back. The output in them was copied from real runs on a small demo project, with a scripted stand-in for the model, so your numbers and wording will differ.
+You give lol one task, big or small, and walk away. These pages say how, and what you find when you come back.
 
-| Page | Read it when you want to |
+## Short answers
+| You ask | Answer |
 |---|---|
-| [Start](start.md) | install lol, give it a key and run a first task |
-| [Big tasks](big-tasks.md) | ask for something large, follow it, and read the report |
-| [Runs that last for days](long-runs.md) | leave a run going through outages, cut replies, sleep and restarts |
+| Which provider and model? | Any provider you have a key for. lol starts on a strong coding model of it; `/model` changes that. [More](models-and-cost.md#which-model) |
+| What does it cost? | What your provider charges, and no limit unless you set one: `lol --max-cost 5`. Small fixes in one real test cost $0.08 to $0.73. [More](models-and-cost.md#what-a-task-costs) |
+| What happens when I walk away? | It works until a judge finds the task done, through outages and limits. It never asks once it has changed something. [More](long-runs.md) |
+| How do I steer it? | Type a line. It counts as part of the task. [More](big-tasks.md#step-in-or-stop-it) |
+| How do I stop it? | Esc pauses, your next line goes on. Ctrl-C twice leaves. [More](big-tasks.md#step-in-or-stop-it) |
+| How do I go on later? | `lol -c` in the same project, also after a crash or a reboot. [More](sessions.md) |
+| Can it break something? | It has your rights and never asks for permission, and there is [no undo](trouble.md#there-is-no-undo). Commit first. |
+
+## Pages
+| Page | Read it to |
+|---|---|
+| [Start](start.md) | install lol, give it a key, run a first task |
+| [Big tasks](big-tasks.md) | ask for something large, follow it, read the report |
+| [When you walk away](long-runs.md) | know what a run does about outages, limits, sleep and restarts |
+| [Models and cost](models-and-cost.md) | pick models, see what was spent, set a limit |
 | [Providers](providers.md) | connect a router, OpenRouter, z.ai, DeepSeek, Ollama or vLLM |
-| [Models and cost](models-and-cost.md) | pick a model, give roles their own, add fallbacks, see what was spent, set a limit |
-| [Reviews and CI](reviews-and-ci.md) | know how lol gets a pull request merged, and when it stops |
+| [Reviews and CI](reviews-and-ci.md) | know how a pull request gets merged, and when lol stops |
 | [Sessions](sessions.md) | go on later, or run several lols at once |
 | [Scripts](scripts.md) | run lol without a terminal |
 | [lol in CI](ci.md) | run lol as a GitHub Actions job |
 | [Project setup](project-setup.md) | give lol your rules, commands, skills and MCP servers |
-| [When something goes wrong](trouble.md) | fix an error, find the log, update, or know the limits |
-| [Upgrading](upgrading.md) | go from 1.0 to 1.1, or from 0.1 to 1.0 |
+| [When something goes wrong](trouble.md) | fix an error, find the log, report a bug, update, remove |
+| [Upgrading](upgrading.md) | see what a new version changes |
 
-Why lol works the way it does is in the [design docs](../idea/README.md).
+The output on these pages was copied from runs on a small demo project, with a script standing in for the model and for GitHub: your numbers and wording will differ. Why lol works the way it does is in the [design docs](../idea/README.md).

@@ -1,0 +1,111 @@
+// The recorded run on the landing page: samples of a terminal (site/record.ts) cut into frames,
+// and the frames as HTML. The page holds the whole last screen as text; the player only hides
+// what has not happened yet and shows the live rows of the moment over it.
+
+import { esc } from "./html";
+
+// One look at the terminal: every row of it, with its colours as SGR codes, `at` ms after the start.
+export type Sample = { at: number; rows: string[] };
+// `rows` holds each different row once, the rest are indexes into it. A frame is what the terminal
+// showed from `at` on: the first `shown` of `lines` (the last screen), then its live rows.
+export type Frame = [at: number, shown: number, ...live: number[]];
+export type Screen = { cols: number; rows: string[]; lines: number[]; frames: Frame[] };
+export type Recording = { version: string; date: string; wide: Screen; narrow: Screen };
+
+export const bare = (row: string) => row.replace(/\x1b\[[\d;]*m/g, "").trimEnd();
+
+// The rows a sample adds to the transcript and those lol redraws: its prompt stands between two
+// rules, the last two on the screen. Null while lol has not drawn it.
+function split(rows: string[], ask: string): { said: string[]; live: string[] } | null {
+  const rules = rows.flatMap((row, i) => (/^─+$/.test(bare(row)) ? [i] : []));
+  const top = rules.at(-2);
+  if (top === undefined) return null;
+  const from = rows.findIndex((row, i) => i < top && bare(row).startsWith(`❯ ${ask.slice(0, 12)}`));
+  const live = rows.slice(top);
+  while (live.length > 0 && bare(live.at(-1) as string) === "") live.pop();
+  return { said: from < 0 ? [] : rows.slice(from, top), live };
+}
+
+export function cut(samples: Sample[], ask: string, cols: number): Screen {
+  const table = new Map<string, number>();
+  const id = (row: string) => {
+    if (!table.has(row)) table.set(row, table.size);
+    return table.get(row) as number;
+  };
+  const seen = samples.flatMap((s) => {
+    const parts = split(s.rows, ask);
+    return parts ? [{ at: s.at, said: parts.said.map(id), live: parts.live.map(id) }] : [];
+  });
+  const last = seen.at(-1);
+  if (!last || last.said.length === 0) throw new Error("the recording never shows the task");
+  const lines = [...last.said, ...last.live];
+  const frames: Frame[] = [];
+  for (const { at, said, live } of seen) {
+    let shown = 0;
+    while (shown < said.length && said[shown] === lines[shown]) shown++;
+    const now = [shown, ...said.slice(shown), ...live]; // a line still being written is live
+    if (now.join() !== frames.at(-1)?.slice(1).join()) frames.push([at, ...now] as Frame);
+  }
+  return { cols, rows: [...table.keys()], lines, frames };
+}
+
+const COLOURS = ["", "red", "green", "yellow", "blue", "magenta", "cyan"];
+
+// A row with SGR codes as HTML: bold, dim and the terminal's own colours, as classes.
+export function rowHtml(row: string): string {
+  let bold = false;
+  let dim = false;
+  let colour = "";
+  let out = "";
+  for (const [, codes, text] of row.trimEnd().matchAll(/(?:\x1b\[([\d;]*)m)|([^\x1b]+)/g)) {
+    if (text !== undefined) {
+      const classes = [bold ? "b" : "", dim ? "d" : "", colour].filter(Boolean).join(" ");
+      out += classes ? `<span class="${classes}">${esc(text)}</span>` : esc(text);
+      continue;
+    }
+    for (const code of (codes || "0").split(";").map(Number)) {
+      if (code === 0) [bold, dim, colour] = [false, false, ""];
+      else if (code === 1) bold = true;
+      else if (code === 2) dim = true;
+      else if (code === 22) [bold, dim] = [false, false];
+      else if (code === 39) colour = "";
+      else if ((code >= 31 && code <= 36) || (code >= 91 && code <= 96)) colour = COLOURS[code % 10] as string;
+      else if (code === 90) dim = true;
+    }
+  }
+  return out;
+}
+
+// The last screen, with what the user types and what the guide says to read marked, to the end of
+// a line that wraps (its rows are indented under the first).
+function lastScreen({ rows, lines }: Screen): string {
+  let mark = false;
+  const out = lines.map((n, i) => {
+    const row = rows[n] as string;
+    const text = bare(row);
+    mark = i === 0 || /^ *(?:Assumed:|Deferred:|verified )/.test(text) || (mark && /^ {8}/.test(text));
+    const html = mark ? text.replace(/^( *)(.*)$/, (_, indent: string, rest: string) => `${indent}<mark>${esc(rest)}</mark>`) : rowHtml(row);
+    return `<span class="row">${html}\n</span>`;
+  });
+  return out.join("");
+}
+
+// How long each frame stays, in ms: as recorded, but at most `most`, so a minute of work plays in
+// a few seconds, and a frame where only numbers move (a clock, tokens) flies by at `least`.
+export function pace({ rows, frames }: Screen, most = 260, least = 30): number[] {
+  const words = (f: Frame | undefined) => f && `${f[1]} ${f.slice(2).map((i) => bare(rows[i] as string).replace(/[\d.]+/g, "0")).join("\n")}`;
+  return frames.map((f, i) => {
+    const next = frames[i + 1];
+    if (!next) return most;
+    return words(f) === words(next) ? least : Math.min(most, Math.max(least, next[0] - f[0]));
+  });
+}
+
+export function screenHtml(screen: Screen, name: string): string {
+  const delays = pace(screen);
+  const frames = screen.frames.map(([, ...rest], i) => [delays[i], ...rest]);
+  const live = new Set(screen.frames.flatMap((f) => f.slice(2)));
+  const rows = screen.rows.map((row, i) => (live.has(i) ? rowHtml(row) : ""));
+  const data = JSON.stringify({ rows, frames }).replaceAll("<", "\\u003c");
+  return `<pre class="term ${name}" tabindex="0"><code>${lastScreen(screen)}</code></pre><script type="application/json">${data}</script>`;
+}

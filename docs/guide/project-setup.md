@@ -40,7 +40,7 @@ description: Release the shop. Use for "release".
 An **agent** is a role for a helper: `.claude/agents/<name>.md`. Details and formats: [what lol loads](../idea/08-prompts-and-skills.md).
 
 ## MCP servers
-List them in `.mcp.json` in the project, or in `~/.lol/mcp.json` for all projects. The format is the one Claude Code uses:
+The servers you gave Claude Code, Codex, opencode, Cursor, Gemini CLI or VS Code are there already, with their environment and headers. One you switched off there stays off. For lol alone, list them in `.mcp.json` in the project, or in `~/.lol/mcp.json` for all projects. The format is the one Claude Code uses:
 ```json
 {
   "mcpServers": {
@@ -53,12 +53,24 @@ List them in `.mcp.json` in the project, or in `~/.lol/mcp.json` for all project
 ❯ /mcp
   docs: not connected
   stock: not connected
+  tickets: not connected
 ```
-That is normal: lol connects to a server when the model first needs it. A changed file takes effect at lol's next step, also in the middle of a task.
+Here `tickets` comes from `.cursor/mcp.json`. `not connected` is normal: lol connects to a server when the model first needs it. A changed file takes effect at lol's next step, also in the middle of a task.
 
-If `/mcp` says `no MCP server configured` although the file is there, the file is probably not valid JSON. The [log](trouble.md#the-log) names it:
+A file that is no JSON is named when lol starts, with the place:
 ```
-warn mcp: /home/me/shop/.mcp.json: not JSON: syntax error
+/home/me/shop/.mcp.json:1:28: not JSON: syntax error
+```
+A problem in another agent's file goes to the [log](trouble.md#the-log) only.
+
+## Web search
+Works without setup: lol asks DuckDuckGo, and when that refuses, another service. Those whose key is in your environment come first (`BRAVE_API_KEY`, `TAVILY_API_KEY`, `EXA_API_KEY`, `JINA_API_KEY`), then Parallel's free public one. The result names who answered.
+
+To choose, add one line to `~/.lol/config.toml`:
+```toml
+[search]
+url = "https://searx.example.com"   # your own SearXNG: then nobody else is asked
+# or: brave = "$BRAVE_KEY"          # Brave first, the others when it refuses
 ```
 
 ## Changing them while lol runs
@@ -67,7 +79,7 @@ No restart: lol notices what you edit.
 - A new or changed command works on your next line, and Tab shows it.
 - Your rules (`CLAUDE.md`, `AGENTS.md`, …), skills and `~/.lol/config.toml` count from your next message. If you edit a rules file while lol works, it is told at its next step, and keeps to the new text.
 - An agent file counts for the next helper lol starts.
-- MCP servers in `.mcp.json` count from lol's next step.
+- MCP servers count from lol's next step.
 
 A `config.toml` that does not parse changes nothing; lol says so once:
 ```
@@ -78,8 +90,8 @@ A `config.toml` that does not parse changes nothing; lol says so once:
 - `tmp/lol/`, only if the project has a `tmp/` directory: logs and downloads. Otherwise they go to `~/.cache/lol/`. Files older than 7 days are deleted.
 - `.claude/worktrees/`, only with `lol -w` or when a run needs a second branch.
 
-Outside it: one-off scripts and temp files go in the session's scratchpad, `/tmp/lol-<uid>/scratchpad/<hash>-<session>-XXXXXX/` (always the system temp dir, never `TMPDIR`), a new one each time lol opens the session, private to you and deleted when lol exits. When `lol-<uid>` is a symlink or another user's, or the system temp dir is not root's and sticky, there is none (lol logs why). A directory you mount inside it is never emptied. Anything worth keeping goes in the repo or `tmp/lol/`.
+- `docs/plans/`, for a big task: its plan, committed ([Big tasks](big-tasks.md#how-to-ask)).
 
-git does not see either: lol adds both to `.git/info/exclude`; `/init` also writes them into your `.gitignore`, for your teammates.
+git does not see the first two: lol adds them to `.git/info/exclude`, and `/init` also writes them into your `.gitignore`, for your teammates.
 
-A big task also commits its plan to `docs/plans/` ([Big tasks](big-tasks.md#what-happens-then)).
+One-off scripts and temp files stay outside the project, in a directory of the session under `/tmp/lol-<uid>/scratchpad/`, private to you and deleted when lol exits.

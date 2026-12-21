@@ -14,7 +14,20 @@ lol is a yolo agent ([decision 002](docs/decisions/002-yolo-only.md)): it runs t
 - **Your GitHub rights are its rights.** With admin rights on a repo, lol merges past a rule only a human could meet, such as a required approval, once CI is green and every review thread is resolved; never past a red check or an open thread ([decision 007](docs/decisions/007-admin-merge-opt-in.md)). Run it as a user without admin rights where that must not happen.
 - **The hygiene guards are not a security boundary** ([09](docs/idea/09-hygiene.md)). They catch the mistakes an honest model makes: a key staged with `git add -A`, deleting your uncommitted work, a secret in a PR body. A command crafted to get past them is out of scope; a guard missing a plausible honest mistake is a bug, and welcome as a report.
 - **Your keys.** `~/.lol/config.toml` is written with mode 0600. A configured key is scrubbed from logs, `lol.db`, the screen and `--json` ([02](docs/idea/02-providers-and-profiles.md)). Tool output goes to the model as it is: a command that prints a key shows it to the model's provider.
-- **What leaves your machine** goes to the providers you configured, GitHub through your own `gh` when you use PRs, the hosts the model fetches with the `web` tool (through the machine's own headless Chrome or Chromium when a page needs a browser or `look` asks for one), the models.dev catalog, GitHub's release API for the REPL's update check (`LOL_NO_UPDATE_CHECK=1` turns it off), and Epoch's open index for auto staff (on by default; `LOL_AUTO_STAFF=0` turns it off). Model calls carry an `x-session-id`: a hash of the provider's host and a random secret, different at each host, with no path, name or row id in it. lol sends no telemetry. `lol bug` writes a report from an allowlist and never sends it ([decision 011](docs/decisions/011-bug-report.md)).
+
+**What leaves your machine**, and where it goes:
+
+| What | To |
+|---|---|
+| the conversation: your task, the files and command output the model reads | the model providers you configured. Each call carries an `x-session-id`: a hash of the provider's host and a random secret, different at each host, with no path, name or row id in it |
+| pull requests, reviews, CI logs | GitHub, through your own `gh` |
+| pages the model opens with the `web` tool | the page's host, from lol or from your own headless Chrome or Chromium when a page needs a browser or `look` asks for one |
+| web searches | see [Web search](docs/guide/project-setup.md#web-search): DuckDuckGo first, others when it refuses, or only your own SearXNG |
+| what your MCP servers are asked | the servers in your MCP config |
+| a request for models and prices | [models.dev](https://models.dev), and Epoch's open index for auto staff (`LOL_AUTO_STAFF=0` turns that off) |
+| a request for the newest version, once a day | GitHub's release API (`LOL_NO_UPDATE_CHECK=1` turns it off) |
+
+lol sends no telemetry. `lol bug` writes a report from an allowlist and never sends it ([decision 011](docs/decisions/011-bug-report.md)).
 
 In scope for a report: a key that escapes the scrubbing, a release or update that installs a binary not signed by the release key, a file lol writes outside the repo, `~/.lol/` and the scratch dir without being asked, and memory-safety bugs in parsing provider, MCP or web input.
 

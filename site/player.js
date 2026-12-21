@@ -1,0 +1,43 @@
+// Plays the recorded run once when it comes into view; the button skips to the end or plays it
+// again. Without this script, or when the reader asked for less motion, the last screen stands.
+(() => {
+  const button = document.querySelector(".play");
+  let timer = 0;
+  let stop = () => {};
+  const play = () => {
+    const screen = [...document.querySelectorAll(".term")].find((s) => s.offsetParent);
+    if (!screen) return;
+    const { rows, frames } = JSON.parse(screen.nextElementSibling.textContent);
+    const lines = [...screen.querySelectorAll(".row")];
+    const live = document.createElement("span");
+    live.className = "live";
+    live.setAttribute("aria-hidden", "true");
+    screen.firstChild.append(live);
+    screen.scrollLeft = 0;
+    stop = () => {
+      clearTimeout(timer);
+      live.remove();
+      for (const line of lines) line.style.opacity = "";
+      button.textContent = "Play it again";
+      stop = () => {};
+    };
+    button.textContent = "Skip to the end";
+    const show = (i) => {
+      if (i === frames.length) return stop();
+      const [ms, shown, ...now] = frames[i];
+      lines.forEach((line, n) => (line.style.opacity = n < shown ? "" : 0));
+      live.style.top = lines[shown] ? `${lines[shown].offsetTop}px` : "auto";
+      live.innerHTML = now.map((n) => rows[n]).join("\n");
+      timer = setTimeout(show, ms, i + 1);
+    };
+    show(0);
+  };
+  button.hidden = false;
+  button.addEventListener("click", () => (button.textContent === "Skip to the end" ? stop() : play()));
+  if (matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+  new IntersectionObserver((seen, observer) => {
+    if (!seen[0].isIntersecting) return;
+    observer.disconnect();
+    play();
+  }, { threshold: 0.4 }).observe(button.closest("section"));
+})();

@@ -1,0 +1,231 @@
+// Records the run the landing page plays: one task, two workers, a pull request, the report.
+// Usage: bun site/record.ts [--lol <path>]     writes site/run.json; needs tmux, git, make, python3
+//
+// lol is the real binary in a real terminal (tmux), once wide and once as narrow as a phone. The
+// model and GitHub are scripted, below: nothing leaves this machine and nothing is spent. Record
+// again when lol's screen changes and for each release, look at the page, commit run.json.
+
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { bare, cut, type Recording, type Sample, type Screen } from "./run";
+
+const ASK = "add discount codes to the checkout";
+const ROOT = join(import.meta.dir, "..");
+
+type Call = [name: string, input: object];
+type Reply = { say?: string; calls?: Call[]; ms: number };
+
+const FILES: Record<string, string> = {
+  "checkout.py": "def total(prices):\n    return sum(prices)\n",
+  "test_checkout.py": "import unittest\n\nfrom checkout import total\n\n\nclass Total(unittest.TestCase):\n    def test_total(self):\n        self.assertEqual(total([1, 2]), 3)\n",
+  Makefile: "test:\n\tpython3 -m unittest -q\n",
+  ".gitignore": "__pycache__/\n",
+};
+
+const WORK: Record<string, { file: string; code: string; test: string }> = {
+  DISCOUNTS: {
+    file: "discounts",
+    code: 'CODES = {"TEN": 10, "HALF": 50}\n\n\ndef apply(total, code):\n    if code not in CODES:\n        raise ValueError(f"unknown code {code}")\n    return total * (100 - CODES[code]) / 100\n',
+    test: 'import unittest\n\nfrom discounts import apply\n\n\nclass Discounts(unittest.TestCase):\n    def test_ten(self):\n        self.assertEqual(apply(50, "TEN"), 45)\n\n    def test_unknown(self):\n        with self.assertRaises(ValueError):\n            apply(50, "NOPE")\n',
+  },
+  RECEIPT: {
+    file: "receipt",
+    code: 'def line(code, saved):\n    return f"{code:<12}-{saved:.2f}"\n',
+    test: 'import unittest\n\nfrom receipt import line\n\n\nclass Receipt(unittest.TestCase):\n    def test_line(self):\n        self.assertEqual(line("TEN", 5), "TEN         -5.00")\n',
+  },
+};
+
+const REPORT = `The checkout takes discount codes, on main.
+
+  Try it:    python3 -c 'import discounts; print(discounts.apply(50, "TEN"))'
+  Changed:   discounts.py applies a code, receipt.py prints it
+  Verified:  make test → 4 tests, OK
+  PRs:       #12 · discount codes · merged
+  Assumed:   a code takes a percentage off the whole order
+  Deferred:  none
+  Next:      nothing`;
+
+const todo = (codes: string, receipt: string, ship: string): Call => ["todo", { items: [
+  { text: "codes: percentage off, unknown ones refused", status: codes },
+  { text: "the code on the receipt", status: receipt },
+  { text: "one PR, merged", status: ship },
+] }];
+
+// The scripted model: it answers by what the request already holds, not by how many came before.
+function answer(body: string): Reply {
+  const has = (text: string) => body.includes(text);
+  const turns = body.split('"role":"assistant"').length - 1;
+  if (has("You are the judge of an autonomous engineering run")) return { say: has("#12 merged") ? '{"verdict":"met","gaps":[],"progress":true,"wait":false,"proved":[]}' : '{"verdict":"not_met","gaps":["merge #12 once its checks pass"],"progress":true,"wait":true,"proved":[]}', ms: 500 };
+  if (has("agent on a team run by a coordinator")) {
+    const work = WORK[has("DISCOUNTS") ? "DISCOUNTS" : "RECEIPT"] as (typeof WORK)[string];
+    const check: Call = ["bash", { command: `python3 -m unittest -q test_${work.file}` }];
+    const steps: Reply[] = [
+      { calls: [["read", { path: "checkout.py" }]], ms: 700 },
+      { calls: [["write", { path: `test_${work.file}.py`, content: work.test }]], ms: 1500 },
+      { calls: [check], ms: 500 },
+      { calls: [["write", { path: `${work.file}.py`, content: work.code }]], ms: 1700 },
+      { calls: [check], ms: 500 },
+      { say: `Status: done\n${work.file}.py is in, its tests pass.`, ms: 700 },
+    ];
+    return steps[Math.min(turns, steps.length - 1)] as Reply;
+  }
+  if (turns === 0) return { calls: [["done_when", { items: ["a code lowers the total", "make test exits 0", "the PR is merged"] }], ["read", { path: "checkout.py" }], todo("pending", "pending", "pending")], ms: 900 };
+  if (turns === 1) return { calls: Object.entries(WORK).map(([name, w]): Call => ["task", { role: "worker", prompt: `${name}: write ${w.file}.py, its test first`, files_owned: [`${w.file}.py`, `test_${w.file}.py`], why: "its slice", background: true }]), ms: 700 };
+  const [codes, receipt] = [has("discounts.py is in"), has("receipt.py is in")];
+  if (!codes || !receipt) return codes || receipt ? { calls: [todo(codes ? "done" : "in_progress", receipt ? "done" : "in_progress", "pending")], ms: 400 } : { say: "Two workers build it: the codes, and the receipt.", ms: 500 };
+  const ship: [string, Reply][] = [
+    ['"command":"make test"', { calls: [["bash", { command: "make test" }]], ms: 500 }],
+    ["git switch", { calls: [["bash", { command: "git switch -c discount-codes && git add -A" }]], ms: 400 }],
+    ["git commit", { calls: [["bash", { command: "git commit -m 'feat: discount codes'" }]], ms: 400 }],
+    ["git push", { calls: [["bash", { command: "git push -u origin discount-codes" }]], ms: 400 }],
+    ['"action":"create"', { calls: [["pr_write", { action: "create", title: "feat: discount codes", body: "A code takes a percentage off the order and shows on the receipt." }]], ms: 500 }],
+    ['"action":"wait"', { calls: [["pr", { action: "wait", pr: 12 }]], ms: 400 }],
+    ['"action":"merge"', has("verdict: green") ? { calls: [["pr_write", { action: "merge", pr: 12 }]], ms: 500 } : { say: "Waiting for CI on #12.", ms: 300 }],
+    ['"status":"done"},{"text":"one PR, merged","status":"done"', { calls: [todo("done", "done", "done")], ms: 300 }],
+  ];
+  const next = ship.find(([done]) => !body.replaceAll("\\\"", '"').slice(body.indexOf('"messages"')).includes(done));
+  return next ? next[1] : { say: REPORT, ms: 600 };
+}
+
+const MODELS = [
+  { id: "claude-opus-5-5", context_length: 1_000_000, supported_parameters: ["tools"], pricing: { prompt: "0.000005", completion: "0.000025", input_cache_read: "0.0000005" } },
+  { id: "glm-5.4", context_length: 200_000, supported_parameters: ["tools"], pricing: { prompt: "0.0000006", completion: "0.0000022", input_cache_read: "0.0000001" } },
+];
+
+// An Anthropic-compatible provider on this machine. Tokens are counted from the bytes sent.
+function provider() {
+  const before = new Map<string, number>(); // what an agent sent last time is its cache now
+  return Bun.serve({
+    hostname: "127.0.0.1", port: 0, idleTimeout: 60,
+    async fetch(request) {
+      if (request.method === "GET") return new URL(request.url).pathname.endsWith("/models") ? Response.json({ data: MODELS.map((m) => ({ type: "model", display_name: m.id, ...m })), has_more: false }) : new Response("{}", { status: 404 });
+      const body = await request.text();
+      const model = (JSON.parse(body) as { model: string }).model;
+      const reply = answer(body);
+      const agent = request.headers.get("x-session-id") ?? "";
+      const [input, cached] = [Math.round(body.length / 4), before.get(agent) ?? 0];
+      before.set(agent, input);
+      const blocks = [...(reply.say ? [{ type: "text", text: reply.say }] : []), ...(reply.calls ?? []).map(([name, args], i) => ({ type: "tool_use", id: `t${input}_${i}`, name, input: args }))];
+      const events = async function* () {
+        const event = (type: string, data: object) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`;
+        await Bun.sleep(reply.ms);
+        yield event("message_start", { message: { id: `m${input}`, type: "message", role: "assistant", model, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: Math.max(1, input - cached), cache_read_input_tokens: Math.min(input, cached), output_tokens: 1 } } });
+        for (const [index, block] of blocks.entries()) {
+          yield event("content_block_start", { index, content_block: "text" in block ? { type: "text", text: "" } : { ...block, input: {} } });
+          const pieces = "text" in block ? (block.text.match(/[\s\S]{1,16}/g) ?? []).map((text) => ({ type: "text_delta", text })) : [{ type: "input_json_delta", partial_json: JSON.stringify(block.input) }];
+          for (const delta of pieces) {
+            yield event("content_block_delta", { index, delta });
+            await Bun.sleep(25);
+          }
+          yield event("content_block_stop", { index });
+        }
+        yield event("message_delta", { delta: { stop_reason: reply.calls ? "tool_use" : "end_turn", stop_sequence: null }, usage: { output_tokens: Math.round(JSON.stringify(blocks).length / 3) } });
+        yield event("message_stop", {});
+      };
+      const encoder = new TextEncoder();
+      return new Response(new ReadableStream({ async start(out) { for await (const e of events()) out.enqueue(encoder.encode(e)); out.close(); } }), { headers: { "content-type": "text/event-stream" } });
+    },
+  });
+}
+
+// A `gh` that knows one pull request: its one check runs for three seconds, then it is green.
+const GH = (state: string, status: string) => `#!/bin/sh
+case "$*" in
+  "auth token"*) echo gho_demo ;;
+  "repo view"*) echo acme/shop ;;
+  "pr create"*) git rev-parse HEAD > '${state}'; date +%s > '${state}.at'; echo https://github.com/acme/shop/pull/12 ;;
+  "pr merge"*) echo MERGED > '${state}.merged' ;;
+  "pr view"*) echo '{"state":"MERGED","mergeCommit":{"oid":"0123456789abcdef0123456789abcdef01234567"},"url":"https://github.com/acme/shop/pull/12"}' ;;
+  *compare/*) echo 0 ;;
+  *graphql*)
+    check='"status": "COMPLETED", "conclusion": "SUCCESS"'
+    [ $(( $(date +%s) - $(cat '${state}.at') )) -ge 3 ] || check='"status": "IN_PROGRESS", "conclusion": null'
+    open=OPEN; [ ! -f '${state}.merged' ] || open=MERGED
+    sed -e "s/@HEAD@/$(cat '${state}')/" -e "s/@CHECK@/$check/" -e "s/@STATE@/$open/" '${status}' ;;
+  *) echo '[]' ;;
+esac
+`;
+
+function run(cmd: string[], cwd: string): string {
+  const done = Bun.spawnSync(cmd, { cwd, stderr: "pipe" });
+  if (!done.success) throw new Error(`${cmd.join(" ")}: ${done.stderr.toString().trim()}`);
+  return done.stdout.toString();
+}
+
+// The demo project with a remote that is a directory here, and the fake gh with its one status.
+function project(dir: string): { shop: string; bin: string } {
+  const [shop, bin, remote] = [join(dir, "shop"), join(dir, "bin"), join(dir, "shop.git")];
+  for (const d of [shop, bin, join(dir, "home", ".lol")]) mkdirSync(d, { recursive: true, mode: 0o700 });
+  for (const [name, text] of Object.entries(FILES)) writeFileSync(join(shop, name), text);
+  run(["git", "init", "-qb", "main"], shop);
+  for (const [key, value] of [["user.name", "me"], ["user.email", "me@example.com"], [`url.${remote}.insteadOf`, "https://github.com/acme/shop.git"]] as const) run(["git", "config", key, value], shop);
+  run(["git", "add", "-A"], shop);
+  run(["git", "commit", "-qm", "the shop"], shop);
+  run(["git", "clone", "-q", "--bare", shop, remote], dir);
+  run(["git", "remote", "add", "origin", "https://github.com/acme/shop.git"], shop);
+  run(["git", "fetch", "-q", "origin"], shop);
+  run(["git", "branch", "-q", "-u", "origin/main"], shop);
+  const status = JSON.parse(readFileSync(join(ROOT, "tests/fixtures/gh/status_green.json"), "utf8"));
+  const pr = status.data.repository.pullRequest;
+  Object.assign(pr, { url: "https://github.com/acme/shop/pull/12", state: "@STATE@", headRefOid: "@HEAD@", reviewDecision: null });
+  const contexts = pr.commits.nodes[0].commit.statusCheckRollup.contexts;
+  contexts.nodes = contexts.nodes.filter((n: { name?: string }) => n.name === "test");
+  // The fixture's dates are old: a check that has run for days would read as stalled.
+  const text = JSON.stringify(status, null, 1).replace(/"status": "COMPLETED",\s*"conclusion": "SUCCESS"/, "@CHECK@").replace(/"2026-[^"]*Z"/g, JSON.stringify(new Date().toISOString().replace(/\.\d+/, "")));
+  writeFileSync(join(dir, "status.json"), text);
+  writeFileSync(join(bin, "gh"), GH(join(dir, "pr"), join(dir, "status.json")));
+  chmodSync(join(bin, "gh"), 0o755);
+  return { shop, bin };
+}
+
+async function record(lol: string, cols: number): Promise<Screen> {
+  const dir = mkdtempSync(join(tmpdir(), "lol-record-"));
+  const server = provider();
+  const tmux = (...args: string[]) => run(["tmux", "-S", join(dir, "tmux"), "-f", "/dev/null", ...args], dir);
+  try {
+    const { shop, bin } = project(dir);
+    writeFileSync(join(dir, "home/.lol/config.toml"), `[work]\nurl = "http://127.0.0.1:${server.port}"\nkey = "demo"\n`, { mode: 0o600 });
+    // No https goes out: auto staff then goes by the scripted provider's prices.
+    const env = [`HOME=${join(dir, "home")}`, `PATH=${bin}:/usr/bin:/bin`, "TERM=tmux-256color", "LANG=C.UTF-8", "LOL_NO_UPDATE_CHECK=1", "HTTPS_PROXY=http://127.0.0.1:9"];
+    tmux("set", "-g", "remain-on-exit", "on", ";", "new-session", "-d", "-x", String(cols), "-y", "60", "-c", shop, "env", "-i", ...env, lol, "-m", "claude-opus-5-5");
+    const samples: Sample[] = [];
+    const start = performance.now();
+    const look = () => {
+      const rows = tmux("capture-pane", "-p", "-e", "-S", "-").split("\n");
+      samples.push({ at: Math.round(performance.now() - start), rows });
+      return rows.map(bare).join("\n");
+    };
+    const until = async (what: RegExp, seconds: number) => {
+      for (const end = performance.now() + seconds * 1000; !what.test(look()); await Bun.sleep(60)) {
+        if (performance.now() > end) throw new Error(`after ${seconds} s the terminal does not show ${what}:\n${look()}`);
+      }
+    };
+    await until(/─\n[^\n]*❯/, 10);
+    for (const key of ASK) {
+      tmux("send-keys", "-l", key);
+      await Bun.sleep(45);
+      look();
+    }
+    tmux("send-keys", "Enter");
+    await until(/^PRs +#12 merged/m, 60);
+    await Bun.sleep(1500); // the rows of the finished run go
+    look();
+    return cut(samples, ASK, cols);
+  } finally {
+    Bun.spawnSync(["tmux", "-S", join(dir, "tmux"), "kill-server"], { stderr: "ignore" });
+    await server.stop(true);
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+if (import.meta.main) {
+  const at = process.argv.indexOf("--lol");
+  const lol = at < 0 ? Bun.which("lol") : process.argv[at + 1];
+  if (!lol) throw new Error("no lol on PATH: pass --lol <path>");
+  const version = run([lol, "-v"], ROOT).trim().replace(/^lol /, "");
+  const recording: Recording = { version, date: new Date().toISOString().slice(0, 10), wide: await record(lol, 92), narrow: await record(lol, 42) };
+  const out = join(import.meta.dir, "run.json");
+  writeFileSync(out, `${JSON.stringify(recording)}\n`);
+  console.log(`site: lol ${version}, ${recording.wide.frames.length} + ${recording.narrow.frames.length} frames → ${out}`);
+}

@@ -1,30 +1,53 @@
 <section class="hero">
-<h1>Life's too short to guide AIs.</h1>
-<p class="lead">lol is a coding agent CLI for busy devs. Give it a goal: it plans, builds, verifies, ships, and tells you what it did. If it must ask, it asks once, at the start, then never again.</p>
+<h1>One line in. Merged pull requests out.</h1>
+<p class="lead">lol is a coding agent for the terminal that works without you. It plans, builds, tests, opens the pull requests, fixes what CI and reviewers find, merges, and tells you what it did. It never asks for permission. If only you can decide something, it asks before its first change, then never again.</p>
+<div class="install"><code id="cmd">curl -fsSL {{site}}install.sh | sh</code><button type="button" hidden onclick="navigator.clipboard.writeText(document.getElementById('cmd').textContent).then(()=>{this.textContent='Copied'},()=>{getSelection().selectAllChildren(document.getElementById('cmd'))})">Copy</button></div>
+<script>if(navigator.clipboard)document.currentScript.previousElementSibling.lastChild.hidden=false</script>
+<p class="muted">Linux, x86_64 and aarch64. One signed file, MIT. You bring the model: a key for Anthropic, OpenAI, OpenRouter or z.ai, or <a href="guide/providers.html">any URL that speaks their API</a>. Next: <a href="guide/start.html">your first task</a>.</p>
+</section>
+<section class="run" aria-labelledby="run">
+<div>{{wide}}
+{{narrow}}</div>
+<div>
+<h2 id="run">Marked: all you type, and all you have to read</h2>
+<p>A strong model plans and decides, a cheaper one writes the code in two workers. Each writes its failing test first. Then a separate check, the judge, compares the result with the task.</p>
+<p>The lines from <code>done</code> on are measured by lol, not written by a model.</p>
+<button type="button" class="play" hidden>Play the run</button>
+<p class="muted">Recorded from {{recorded}}, in a real terminal, with a script standing in for the models and for GitHub. It plays faster than it ran: the clock is the run's own.</p>
+</div>
+</section>
+<script>{{player}}</script>
+<section aria-labelledby="away">
+<h2 id="away">Life's too short to guide AIs</h2>
+<dl class="points">
+<div><dt>It ends when the work is done</dt><dd>Not when the model stops talking. The judge wants proof for every item: a command that ran and how it ended. Something is missing, the run goes on.</dd></div>
+<div><dt>It gets through the night</dt><dd>A provider that is down, a reply cut off, a usage limit: it waits and goes on by itself. After a reboot, <code>lol -c</code> goes on from the last finished step. <a href="guide/long-runs.html">Long runs</a></dd></div>
+<div><dt>It takes big asks</dt><dd>A small fix gets no ceremony. A big goal gets a plan in your repo, then workers side by side, each on its own files. <a href="guide/big-tasks.html">Big tasks</a></dd></div>
+<div><dt>You can still steer</dt><dd>Type a line while it works and it counts as part of the task. Esc pauses, your next line goes on.</dd></div>
+<div><dt>You see the bill</dt><dd>Tokens and cost are always on screen, and <code>--max-cost 5</code> stops a run at about 5 USD. A strong model plans, a cheaper one builds, if you have both. <a href="guide/models-and-cost.html">Models and cost</a></dd></div>
+<div><dt>It takes your repo as it is</dt><dd>It reads the rules, commands, skills and MCP servers you wrote for Claude Code, Codex, Cursor, Gemini and others. <a href="guide/project-setup.html">Project setup</a></dd></div>
+</dl>
+</section>
+<div class="pair">
+<section aria-labelledby="measured">
+<h2 id="measured">Measured</h2>
+<p><strong>5 of 5 tasks done, nobody helped, $2.34 in all.</strong> Small tasks on real Python projects, graded by hidden tests, one run each on GLM 5.1. <a href="https://github.com/developerz-ai/lol/blob/main/evals/results/2026-12-16-lol-live-glm-5.1.md">The record, 2026-12-16</a></p>
+<table>
+<thead><tr><th scope="col">{{version}}, {{date}}</th><th scope="col">measured</th><th scope="col">budget</th></tr></thead>
+<tbody>
+{{measured}}
+</tbody>
+</table>
+<p class="muted">The static binary on one developer machine. <a href="https://github.com/developerz-ai/lol/tree/main/bench">How it is measured</a></p>
+</section>
+<section aria-labelledby="before">
+<h2 id="before">Before you install</h2>
+<ul>
+<li><strong>It has your rights.</strong> It runs commands, pushes and merges as you, with no sandbox and no undo. Commit your work first, and use a container for code you don't trust. <a href="https://github.com/developerz-ai/lol/blob/main/SECURITY.md">Security</a></li>
+<li><strong>There is no spending limit</strong> unless you set one.</li>
+<li><strong>Linux only,</strong> and pull requests only on GitHub, through <code>gh</code>.</li>
+<li><strong>Not compared yet.</strong> The runs against Claude Code are built, not done. Until they are, nobody can say it is better.</li>
+</ul>
 <p class="status">{{status}}</p>
 </section>
-<section aria-labelledby="install">
-<h2 id="install">Install</h2>
-<pre><code>curl -fsSL {{site}}install.sh | sh</code></pre>
-<p class="muted">{{install_note}}</p>
-<p>Then: <a href="guide/start.html">your first task</a>, and <a href="guide/big-tasks.html">how to hand over a big one</a>.</p>
-</section>
-<section aria-labelledby="preview">
-<h2 id="preview">What you will see</h2>
-<p class="muted">An illustration of the live view from <a href="docs/10-ui.html">the UI doc</a>, not a recording.</p>
-<pre class="term"><code> spec ✓ ── plan ✓ ── merged ✓ ── build ━━━━━━░░░ ── ship ○   ETA ~40m · PRs 3 left
- /goal sales dashboard · opus + glm · 28m
- ● api   adding /metrics/sales endpoint   12m  180k
- ● web   building the chart page           9m  140k</code></pre>
-</section>
-<section aria-labelledby="design">
-<h2 id="design">The design</h2>
-<ul class="points">
-<li><strong>Yolo only.</strong> No permissions, no prompts, no settings.</li>
-<li><strong>Never stops early.</strong> A judge checks every done-when item with proof from the run.</li>
-<li><strong>Any provider, any mix.</strong> OpenAI- or Anthropic-compatible.</li>
-<li><strong>Works with your repo as-is.</strong> Reads the instructions, skills and MCP config your other agents use.</li>
-<li><strong>One C++23 binary.</strong> Linux, millisecond startup, <code>lol update</code>.</li>
-</ul>
-<p>These are the goals in <a href="docs/">the design docs</a>; the <a href="docs/13-roadmap.html">roadmap</a> says what exists today.</p>
-</section>
+</div>
