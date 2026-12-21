@@ -642,7 +642,7 @@ inline std::size_t cache_marks(const boost::json::value* v) {
     }
     for (const auto& x : v->get_array()) {
         if (x.is_object()) {
-            n += x.get_object().contains("cache_control") ? 1 : 0;
+            n += x.get_object().contains("cache_control") ? 1U : 0U;
             n += cache_marks(x.get_object().if_contains("content"));
         }
     }

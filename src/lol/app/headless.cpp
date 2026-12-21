@@ -340,7 +340,8 @@ private:
     static void note(int sig) {
         const auto saved = errno;
         const auto byte = static_cast<unsigned char>(sig);
-        static_cast<void>(::write(g_early_stop_fd, &byte, 1)); // a full pipe has one already
+        // A full pipe already holds a stop, so a failed write loses nothing.
+        [[maybe_unused]] const auto wrote = ::write(g_early_stop_fd, &byte, 1);
         errno = saved;
     }
 
