@@ -1,30 +1,47 @@
 // bin/doctor [--prune]: is this checkout and box fit to build lol? Run it after a reboot, a
 // toolchain upgrade, or when a build fails for no reason in the diff. Read-only unless --prune.
 
-import { existsSync, readdirSync, readFileSync, statfsSync, statSync } from 'node:fs';
+import {
+  existsSync,
+  lstatSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statfsSync,
+  statSync,
+} from 'node:fs';
 import { join, relative } from 'node:path';
 import { flagBool, onlyFlags, parseArgs } from './lib/args';
-import { DEPS_RECORD, dependencySet } from './lib/cmake';
+import { BUILD_LOCK, DEPS_RECORD, dependencySet } from './lib/cmake';
 import { type Runner, run } from './lib/exec';
 import { EXIT, main, ScriptExit, usage } from './lib/exit';
 import { Git } from './lib/git';
 import { LLVM_MAJOR, llvmTool } from './lib/llvm';
+import { tryLock } from './lib/lock';
 import { shq } from './lib/terminal';
+import { cacheDir, KEEP_MS, TidyCache } from './lib/tidy-cache';
 import { pickCxx, vcpkgRoot } from './lib/toolchain';
 
 export const HELP = `Usage: bin/doctor [--prune]
 
 Checks: the toolchain (a C++23 compiler, cmake, ninja, bun, clang-format and clang-tidy of CI's
 LLVM major; optional ccache, mold, gh, heavy); vcpkg (its root, the manifest's baseline, the
-binary cache, the shared vcpkg_installed trees); ccache; build dirs whose toolchain file or compiler is gone (a cleared
-/tmp, an upgrade); build dirs no preset makes; git locks left by a killed git; .claude/worktrees
-whose PR merged or closed, whose pushed branch is gone from origin, or that landed on origin/main;
-disk use under tmp/ and free space.
-  --prune   remove the stale worktrees it lists: a clean one only (a dirty one is named and
-            kept), and its branch only when the tip is kept elsewhere (origin/main, a remote
-            branch, or the exact head GitHub merged); otherwise the branch stays
+binary cache, the shared vcpkg_installed trees); ccache (a full one evicts what the next build
+needs) and bin/tidy's cache of clean results; build dirs whose toolchain file or compiler is gone
+(a cleared /tmp, an upgrade), that no preset makes, or that belong to a seat (LOL_SEAT:
+build/<preset>@<seat>; also build/ag-*) and were not built in for 2 days; git locks left by a
+killed git; .claude/worktrees whose PR merged or closed, whose pushed branch is gone from origin, or
+that landed on origin/main; disk use under tmp/ and free space.
+  --prune   remove what it lists as stale:
+            worktrees: a clean one only (a dirty one is named and kept), and its branch only when
+            the tip is kept elsewhere (origin/main, a remote branch, or the exact head GitHub
+            merged); otherwise the branch stays
+            a seat's idle build dir, with its logs, unless a run holds it
+            clang-tidy results unused for 14 days
 
 Exit codes: 0 healthy · 1 something to fix (each FIX line names it) · 75 git is missing`;
+
+const DAY_MS = 86_400_000;
 
 export interface Report {
   readonly lines: string[];
@@ -110,9 +127,15 @@ async function vcpkg(r: Report, run: Runner, root: string): Promise<void> {
   }
 }
 
-async function ccache(r: Report, run: Runner): Promise<void> {
+const GIB_IN_KIB = 1024 * 1024;
+
+export async function ccache(
+  r: Report,
+  run: Runner,
+  which: (name: string) => string | null = (name) => Bun.which(name),
+): Promise<void> {
   r.lines.push('ccache');
-  if (Bun.which('ccache') === null) {
+  if (which('ccache') === null) {
     note(r, 'ccache not installed: every build compiles from scratch');
     return;
   }
@@ -125,10 +148,38 @@ async function ccache(r: Report, run: Runner): Promise<void> {
     hits + misses > 0
       ? ` (${Math.round((100 * hits) / (hits + misses))}% hit since the last --zero-stats)`
       : '';
-  ok(
+  const size = get('cache_size_kibibyte');
+  ok(r, `${Math.round(size / 1024)} MiB, ${hits} hits / ${misses} misses${rate}`);
+  // Full and evicting: the presets, worktrees and seats push each other's objects out. How much
+  // disk it may take is the user's call, so this only says the line.
+  const max = get('max_cache_size_kibibyte'); // 0: no limit, or a ccache too old to say
+  const cleanups = get('cleanups_performed');
+  if (max === 0 || size < 0.95 * max || cleanups === 0) return;
+  const gib = (kib: number): string => (kib / GIB_IN_KIB).toFixed(1);
+  const want = Math.max(20, 2 * Math.ceil(max / GIB_IN_KIB));
+  note(
     r,
-    `${Math.round(get('cache_size_kibibyte') / 1024)} MiB, ${hits} hits / ${misses} misses${rate}`,
+    `full: ${gib(size)} of ${gib(max)} GiB, ${cleanups} cleanups so far: builds evict each other's objects and compile them again: ccache -M ${want}G`,
   );
+}
+
+/** bin/tidy's cache (scripts/lib/tidy-cache.ts). */
+export async function tidyCache(
+  r: Report,
+  run: Runner,
+  dir: string,
+  prune: boolean,
+): Promise<void> {
+  r.lines.push('clang-tidy cache');
+  if (!existsSync(dir)) {
+    note(r, `none yet (${dir}): bin/tidy makes it`);
+    return;
+  }
+  const { kept, stale } = new TidyCache(dir).prune(KEEP_MS, prune);
+  ok(r, `${dir}: ${prune ? kept : kept + stale} clean results, ${await du(run, dir)}`);
+  if (stale === 0) return;
+  const what = `${stale} unused for ${KEEP_MS / DAY_MS} days`;
+  note(r, prune ? `removed ${what}` : `${what}: bin/doctor --prune`);
 }
 
 /** Build artefacts that belong under build/<preset>/, never at the repo root. */
@@ -146,7 +197,48 @@ export const ROOT_ARTEFACTS = [
 /** Build dirs no preset names but a script makes: bench/run.sh and ci/build-musl.sh. */
 export const SCRIPT_BUILD_DIRS = ['bench', 'dist-linux'];
 
-export async function builds(r: Report, run: Runner, root: string): Promise<void> {
+/** A seat's build dir with nothing built in it for this long belongs to an agent that is gone. */
+const SEAT_IDLE_MS = 2 * DAY_MS;
+
+/** The seat of build/<preset>@<seat> (LOL_SEAT), or of an older build/ag-<seat>. */
+function seatOf(name: string, presets: ReadonlySet<string | undefined>): string | undefined {
+  const old = /^ag-(.+)$/.exec(name)?.[1];
+  if (old !== undefined) return old;
+  const [, preset, seat] = /^(.+)@([a-z0-9][a-z0-9-]*)$/.exec(name) ?? [];
+  return presets.has(preset) ? seat : undefined;
+}
+
+/** When a run last configured, built, tested or held this build dir. */
+function lastUse(dir: string): number {
+  const marks = ['CMakeCache.txt', '.ninja_log', 'Testing/Temporary/LastTest.log', BUILD_LOCK, ''];
+  return Math.max(
+    ...marks.map((m) => statSync(join(dir, m), { throwIfNoEntry: false })?.mtimeMs ?? 0),
+  );
+}
+
+/** A seat's build dir: gigabytes that only its agent uses. True when it was removed. */
+function seatDir(r: Report, dir: string, shown: string, prune: boolean): boolean {
+  const idle = Date.now() - lastUse(dir);
+  if (idle < SEAT_IDLE_MS) {
+    ok(r, `${shown}: a seat's, last used ${Math.floor(idle / 3_600_000)} h ago`);
+    return false;
+  }
+  const why = `a seat's, not used for ${Math.floor(idle / DAY_MS)} days`;
+  if (!prune) {
+    fix(r, `${shown}: ${why}: bin/doctor --prune`);
+    return false;
+  }
+  using lock = tryLock(join(dir, BUILD_LOCK));
+  if (lock === undefined) {
+    ok(r, `${shown}: ${why}, but a run holds it: in use`);
+    return false;
+  }
+  rmSync(dir, { recursive: true, force: true });
+  note(r, `removed ${shown}: ${why}`);
+  return true;
+}
+
+export async function builds(r: Report, run: Runner, root: string, prune = false): Promise<void> {
   r.lines.push('builds');
   const presets = new Set(
     [
@@ -166,6 +258,15 @@ export async function builds(r: Report, run: Runner, root: string): Promise<void
     if (name === 'vcpkg_installed') continue;
     const dir = join(buildDir, name);
     const size = await du(run, dir);
+    const seat = lstatSync(dir).isDirectory() ? seatOf(name, presets) : undefined;
+    if (seat !== undefined) {
+      const removed = seatDir(r, dir, `build/${name} (${size})`, prune);
+      const others = readdirSync(buildDir).some((n) => n.endsWith(`@${seat}`));
+      if (removed && !others)
+        for (const script of ['check', 'test'])
+          rmSync(join(root, 'tmp/lol', `${script}@${seat}`), { recursive: true, force: true });
+      continue;
+    }
     if (!presets.has(name) && !SCRIPT_BUILD_DIRS.includes(name)) {
       fix(r, `build/${name} (${size}) is not a preset's build dir: rm -rf build/${name}`);
       continue;
@@ -182,7 +283,7 @@ export async function builds(r: Report, run: Runner, root: string): Promise<void
         ? [`${key} (${value}) is gone`]
         : [];
     });
-    const days = Math.floor((Date.now() - statSync(cachePath).mtimeMs) / 86_400_000);
+    const days = Math.floor((Date.now() - statSync(cachePath).mtimeMs) / DAY_MS);
     const age = days > 0 ? `, configured ${days} day(s) ago` : '';
     const recordPath = join(dir, DEPS_RECORD);
     const recorded = existsSync(recordPath) ? readFileSync(recordPath, 'utf8').trim() : undefined;
@@ -433,7 +534,8 @@ export async function doctor(run: Runner, root: string, prune: boolean): Promise
   await linters(r, run);
   await vcpkg(r, run, root);
   await ccache(r, run);
-  await builds(r, run, root);
+  await tidyCache(r, run, cacheDir(), prune);
+  await builds(r, run, root, prune);
   await locks(r, run, git);
   await worktrees(r, run, git, prune);
   await disk(r, run, root);
