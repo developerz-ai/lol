@@ -48,33 +48,26 @@ test('head, verdict and counts', () => {
   });
 });
 
-test("the reviewer's current form: two exact sentences, non-blocking findings counted as minor", () => {
+test("the reviewer's current form: GitHub's review state decides, never the text", () => {
   const form = (first: string, rest = ''): string =>
     `<!-- dz-reviewed-head: ${head} -->\n\n${first}\n\n${rest}`;
-  const below = '<details><summary>2 non-blocking finding(s) below major</summary>';
-  expect(parseDzReview(form('No blocking problems found.', below))).toEqual({
-    head,
-    verdict: 'Approved.',
-    critical: 0,
-    major: 0,
-    minor: 2,
-    nit: 0,
-  });
-  expect(parseDzReview(form('Needs changes before merge.', 'Hold the merge: …'))?.verdict).toBe(
-    'Changes requested.',
-  );
-  expect(parseDzReview(form('Not an approval. See the comments.'))?.verdict).toBe(
-    'Changes requested.',
-  );
-  // Both forms in one body conflict: unreadable, never an approval.
-  for (const older of ['**Verdict: Changes requested.**', 'Critical 0 · Major 1 · Minor 0 · Nit 0'])
-    expect(parseDzReview(form('No blocking problems found.', older))).toBeUndefined();
-  // Text in the notes is not a metadata line: an approval that quotes "Major 1" stays one.
+  const approved = { head, verdict: 'Approved.', critical: 0, major: 0, minor: 0, nit: 0 };
+  expect(parseDzReview(form('No blocking problems found.'), 'APPROVED')).toEqual(approved);
+  // The notes can say anything: only the state is read.
   expect(
-    parseDzReview(form('No blocking problems found.', 'Note: the Major 1 from round 8 was fixed.'))
-      ?.verdict,
-  ).toBe('Approved.');
-  // Anything else stays unreadable, never clean.
-  for (const other of ['No problems found', 'Looks good.', 'No blocking problems found, but…'])
-    expect(parseDzReview(form(other))).toBeUndefined();
+    parseDzReview(
+      form('No blocking problems found.', 'the Major 1 from round 8 was fixed'),
+      'APPROVED',
+    ),
+  ).toEqual(approved);
+  for (const state of ['CHANGES_REQUESTED', 'COMMENTED', 'DISMISSED'])
+    for (const text of [
+      'No blocking problems found.',
+      'No blocking problems found.\n\nCritical 0 · Major 1',
+      '**Critical 0 · Major 1 · Minor 0 · Nit 0**',
+    ])
+      expect(parseDzReview(form(text), state)?.verdict).toBe('Changes requested.');
+  // Without a state the current form cannot be read: never an approval.
+  expect(parseDzReview(form('No blocking problems found.'))).toBeUndefined();
+  expect(parseDzReview(form('No blocking problems found.'), '')).toBeUndefined();
 });

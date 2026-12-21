@@ -54,6 +54,10 @@ export const line = (argv: readonly string[]): string => argv.join(' ');
 
 /** What `gh api --paginate .../reviews --jq '... | @json'` prints for these reviews. */
 export const reviewLines = (
-  reviews: readonly { user: { login: string } | null; body: string }[],
+  reviews: readonly { user: { login: string } | null; body: string; state?: string }[],
 ): string =>
-  reviews.map((r) => JSON.stringify({ login: r.user?.login ?? '', body: r.body })).join('\n');
+  reviews
+    .map((r) =>
+      JSON.stringify({ login: r.user?.login ?? '', body: r.body, state: r.state ?? 'COMMENTED' }),
+    )
+    .join('\n');

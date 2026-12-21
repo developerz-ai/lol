@@ -11,39 +11,22 @@ export interface DzReview {
 }
 
 /**
- * undefined when the body lacks the head marker, the verdict line or the counts line (or, in the
- * reviewer's current form, one of its two verdict sentences). Only an
- * approval that finds nothing may leave the counts out: the reviewer then writes just
- * "0 finding(s)", or no number at all.
+ * undefined when the body lacks the head marker, or (older form) its verdict or counts line.
+ *
+ * The reviewer's current form has no verdict line in its text: what it decided is GitHub's
+ * state for the review, `state` here. Only APPROVED is an approval; any other state blocks.
+ * Its text is never read for a verdict, so no wording in the notes can turn into an approval.
+ *
+ * The older form carries `**Verdict: …**` and a counts line. Only an approval that finds
+ * nothing may leave the counts out: the reviewer then writes just "0 finding(s)", or no number.
  */
-export function parseDzReview(body: string): DzReview | undefined {
+export function parseDzReview(body: string, state?: string): DzReview | undefined {
   const head = /<!-- dz-reviewed-head: ([0-9a-f]{7,40}) -->/.exec(body)?.[1];
   if (head === undefined) return undefined;
-  // The reviewer's current form (2026-12-21): its first line is one of a few exact sentences,
-  // findings below major only in a "N non-blocking finding(s)" summary. Blocking ones open threads.
-  // A body that also carries the older verdict or counts line is conflicting: unreadable.
-  const first = body
-    .split('\n')
-    .find((l) => l.trim() !== '' && !l.includes('dz-reviewed-head'))
-    ?.trim();
-  const sentences: Record<string, string> = {
-    'No blocking problems found.': 'Approved.',
-    'Needs changes before merge.': 'Changes requested.',
-    'Not an approval. See the comments.': 'Changes requested.',
-  };
-  // Only standalone metadata lines count: notes may quote "Major 1" in passing.
-  const older = body
-    .split('\n')
-    .map((l) => l.trim())
-    .some(
-      (l) =>
-        /^\*\*Verdict: [^*]+\*\*$/.test(l) ||
-        /^Critical \d+ · Major \d+ · Minor \d+ · Nit \d+$/.test(l),
-    );
-  if (first !== undefined && first in sentences) {
-    if (older) return undefined;
-    const below = Number(/(\d+) non-blocking finding\(s\)/.exec(body)?.[1] ?? '0');
-    return { head, verdict: sentences[first] ?? '', critical: 0, major: 0, minor: below, nit: 0 };
+  if (!/\*\*Verdict:/.test(body)) {
+    if (state === undefined || state === '') return undefined;
+    const verdict = state === 'APPROVED' ? 'Approved.' : 'Changes requested.';
+    return { head, verdict, critical: 0, major: 0, minor: 0, nit: 0 };
   }
   const verdict = /\*\*Verdict: ([^*]+)\*\*/.exec(body)?.[1]?.trim();
   const counts = /Critical (\d+) · Major (\d+) · Minor (\d+) · Nit (\d+)/.exec(body);

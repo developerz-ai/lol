@@ -167,7 +167,8 @@ async function facts(deps: Deps, pr: number, watched: Watched, tries = 3): Promi
   );
   const failedJobs: FailedJob[] = [];
   for (const id of runs) failedJobs.push(...(await deps.gh.failedJobs(id)));
-  const dzBody = await deps.gh.latestReviewBody(pr, DZ_LOGIN, isDzReview);
+  const dzReview = await deps.gh.latestReview(pr, DZ_LOGIN, isDzReview);
+  const dzBody = dzReview?.body;
   const threads = await deps.gh.threads(pr);
   // A push while reading would pair one head's checks with another's review: read again.
   const after = await deps.gh.prView(pr);
@@ -194,7 +195,7 @@ async function facts(deps: Deps, pr: number, watched: Watched, tries = 3): Promi
     required: deps.required,
     requireDz: deps.requireDz,
     dzBody,
-    dz: dzBody === undefined ? undefined : parseDzReview(dzBody),
+    dz: dzReview === undefined ? undefined : parseDzReview(dzReview.body, dzReview.state),
     unresolvedThreads: threads.filter((t) => !t.resolved).length,
     waitedMs,
   };
