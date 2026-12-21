@@ -182,7 +182,8 @@ Fix that removes the timing and keeps the proof:
   helpers are parked: the walk signals from the backpressure wait itself (an optional
   `std::atomic<std::size_t>* parked` in WalkOptions, a parameter, not an interface, incremented by
   a lister as it blocks on the ahead limit), and the callback waits (30 s cap) until `parked`
-  equals the listers run. A counter that merely stops rising is not proof: a descheduled lister
+  equals the helper listers run: the emitter is the thread inside that callback, so it never
+  parks and is not counted. A counter that merely stops rising is not proof: a descheduled lister
   stops it too, and the test would release the callback without exercising backpressure.
 - Assert the derived bound: `peak <= ahead + (listers) × (max dir entries) + root entries`, with
   listers = helpers actually run + 1 (report it in WalkStats), instead of a magic 10.
@@ -215,9 +216,11 @@ Fix (no weaker proof):
   slow ssh line that cuts a paste mark no longer turns a paste into keys. The test's margin becomes
   2000 ms vs ~70 ms.
 - Test: drop the `sleep_for(60ms)`; instead write a piece, then wait for a reader-side
-  acknowledgment that `lol` consumed it before writing the next: the paste reader reports the
-  bytes it has read through a test seam: an fd the e2e hands lol in a test-only variable, on which
-  the reader writes one byte per read (never the log: it keeps failures and decisions only).
+  acknowledgment that `lol` consumed it before writing the next. The acknowledgment comes from
+  the lowest layer that reads the terminal, one per `read()` of its input, whichever reader made
+  it (the escape-sequence reader takes the first `ESC[20` fragment, the paste reader the rest), so
+  every piece is acknowledged. The seam is the seat's choice (e.g. a test-only fd the e2e hands
+  lol); never the log, which keeps failures and decisions only.
   Not the slave's `FIONREAD`: right after a master write it can still read 0
   before the bytes reach the input queue, so both pieces could go out before lol read either.
 - Second half: if the 2 s silence becomes a parameter of the paste reader (it is a `#define`
