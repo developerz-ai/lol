@@ -1,5 +1,6 @@
 #pragma once
 
+#include "lol/agent/failover.hpp"
 #include "lol/agent/ports.hpp"
 #include "lol/agent/pr_ledger.hpp"
 #include "lol/guards/user_work.hpp"
@@ -282,8 +283,12 @@ public:
         , prompt_(std::move(prompt))
         , redact_(std::move(redact)) {}
 
-    [[nodiscard]] boost::asio::awaitable<std::expected<Verdict, Failure>> judge(
-        std::string_view goal, const std::vector<std::string>& done_when, const Evidence& evidence);
+    // `on_switch`: told when another model of the list stands in (failover_notice).
+    [[nodiscard]] boost::asio::awaitable<std::expected<Verdict, Failure>>
+    judge(std::string_view goal,
+          const std::vector<std::string>& done_when,
+          const Evidence& evidence,
+          OnSwitch on_switch = {});
 
     // The session's secret (Sessions::secret): the judge's requests carry it as agent `judge`.
     void set_session(std::string secret) { session_ = std::move(secret); }

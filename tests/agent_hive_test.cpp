@@ -56,7 +56,7 @@ public:
         fs::create_directories(path);
         auto hold = std::make_shared<std::string>(name);
         holds[name] = hold;
-        co_return Lease{.path = path, .hold = std::move(hold), .note = note};
+        co_return Lease{.path = path, .hold = std::move(hold)};
     }
 
     // Gone unless it holds work (`keep`), or its hold is still taken.
@@ -102,7 +102,6 @@ public:
     std::vector<std::string> discarded;
     std::set<std::string> keep;
     std::map<std::string, std::weak_ptr<void>> holds;
-    std::string note; // what each open says (submodules left empty)
     std::chrono::milliseconds open_delay{0};
     bool restack_throws = false;
     std::shared_ptr<std::promise<void>> restack_gate;
@@ -582,15 +581,13 @@ TEST_CASE("hive: a worktree its worker left unused goes at the end of the run; o
           "[agent][hive]") {
     Rig rig;
     rig.worktrees.keep.insert("worked");
-    rig.worktrees.note = "its submodules could not be checked out (offline)";
     rig.provider.respond([](const auto&) { return FakeProvider::Reply(say("Status: done")); });
-    const auto out = with_hive(rig, [](std::shared_ptr<Hive> hive) -> asio::awaitable<std::string> {
-        auto first = co_await task(hive, {{"prompt", "x"}, {"worktree", "idle"}});
+    (void)with_hive(rig, [](std::shared_ptr<Hive> hive) -> asio::awaitable<std::string> {
+        (void)co_await task(hive, {{"prompt", "x"}, {"worktree", "idle"}});
         (void)co_await task(hive, {{"prompt", "y"}, {"worktree", "worked"}}, "t2");
-        co_return first.result.content;
+        co_return std::string{};
     });
     CHECK(rig.worktrees.discarded == std::vector<std::string>{"idle"});
-    CHECK(out.contains("lol: worktree idle: its submodules could not be checked out (offline)"));
 }
 
 TEST_CASE("hive: an advisor gets main's brief and nothing else: no tools, no repo, a follow-up "

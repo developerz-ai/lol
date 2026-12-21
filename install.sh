@@ -96,7 +96,36 @@ case $openssl_version in
     ;;
 esac
 
-tmp=$(mktemp -d "${TMPDIR:-/tmp}/lol-install.XXXXXX")
+# Another user who can rename entries in a dir on the way (it is theirs, or group/others-writable
+# without the sticky bit) could swap the verified bytes before they run or land. Group-writable
+# is fine when the group is the user's own private one (umask 002 distros).
+uid=$(id -u) gid=$(id -g)
+private_group=no
+[ "$(id -gn)" = "$(id -un)" ] && private_group=yes
+trusted_dir() {
+    dir=$(cd -P "$1" 2>/dev/null && pwd -P) || return 1
+    while :; do
+        # shellcheck disable=SC2046 # split on purpose: mode, links, uid, gid, ...
+        set -- $(ls -ldn "$dir")
+        case $3 in 0 | "$uid") ;; *) return 1 ;; esac
+        case $1 in
+        ?????????[tT]*) ;;
+        ????????w*) return 1 ;;
+        ?????w*) [ "$4" = "$gid" ] && [ "$private_group" = yes ] || return 1 ;;
+        esac
+        [ "$dir" = / ] && return 0
+        dir=${dir%/*}
+        dir=${dir:-/}
+    done
+}
+staging=${TMPDIR:-/tmp}
+trusted_dir "$staging" ||
+    die "another user can replace files in $staging (or a dir above it); use one only you can write: TMPDIR=\$HOME/.cache"
+mkdir -p "$install_dir" || die "cannot create $install_dir"
+trusted_dir "$install_dir" ||
+    die "another user can replace files in $install_dir (or a dir above it); use one only you can write: LOL_INSTALL_DIR=\$HOME/.local/bin"
+
+tmp=$(mktemp -d "$staging/lol-install.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 130' INT TERM
 
@@ -127,7 +156,7 @@ done <"$tmp/SHA256SUMS"
 [ -n "$want" ] || die "SHA256SUMS does not list $asset"
 [ "$(sha256 "$tmp/$asset")" = "$want" ] || die "$asset checksum mismatch; nothing was installed"
 
-# Decompressed, checked and run (the version, `lol init`) only in our own 0700 dir under TMPDIR:
+# Decompressed, checked and run (the version, `lol init`) only in our own 0700 dir under a trusted TMPDIR:
 # nothing ever runs from the install dir, so what another user can do there cannot change what
 # this script executes.
 staged="$tmp/lol"
@@ -148,7 +177,6 @@ $want_version) ;;
 esac
 
 # Copied beside the target, then renamed over it: atomic, and a running lol keeps its old inode.
-mkdir -p "$install_dir"
 copy=$(mktemp "$install_dir/.lol.XXXXXX") || die "cannot write $install_dir"
 trap 'rm -rf "$tmp"; rm -f "$copy"' EXIT
 { cp "$staged" "$copy" && chmod 0755 "$copy" && mv -f "$copy" "$install_dir/lol"; } ||

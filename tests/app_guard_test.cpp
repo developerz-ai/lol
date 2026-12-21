@@ -26,6 +26,7 @@
 #include <fstream>
 #include <memory>
 #include <string>
+#include <system_error>
 #include <thread>
 
 extern char**
@@ -59,6 +60,25 @@ bool dies_within(pid_t pid, std::chrono::milliseconds limit) {
         int status = 0;
         if (::waitpid(pid, &status, WNOHANG) == pid) {
             return true;
+        }
+        std::this_thread::sleep_for(20ms);
+    }
+    return false;
+}
+
+// Whether `pid` has `dir` open within `limit`: the guard opens a scratchpad when it reads its line.
+bool holds_open(pid_t pid, const std::filesystem::path& dir, std::chrono::milliseconds limit) {
+    const auto fds = std::filesystem::path("/proc") / std::to_string(pid) / "fd";
+    const auto real = std::filesystem::canonical(dir); // what the kernel names it by
+    const auto end = std::chrono::steady_clock::now() + limit;
+    while (std::chrono::steady_clock::now() < end) {
+        std::error_code ec;
+        for (std::filesystem::directory_iterator it(fds, ec), stop; !ec && it != stop;
+             it.increment(ec)) {
+            std::error_code gone;
+            if (std::filesystem::read_symlink(it->path(), gone) == real) {
+                return true;
+            }
         }
         std::this_thread::sleep_for(20ms);
     }
@@ -117,6 +137,26 @@ TEST_CASE("guard: at the EOF it deletes the scratchpad, never through a symlink"
     }
     CHECK(fs::is_symlink(dir / "pad-link"));
     CHECK(fs::exists(dir / "outside" / "keep.txt"));
+}
+
+TEST_CASE("guard: a scratchpad moved and replaced: it empties the one it opened, not the new",
+          "[app]") {
+    namespace fs = std::filesystem;
+    const lol::test::TempDir dir;
+    const auto pad = dir / "pad";
+    fs::create_directories(pad);
+    std::ofstream(pad / "x.py") << "print(1)";
+    {
+        auto guard = ProcessGuard::start(100ms);
+        REQUIRE(guard.has_value());
+        REQUIRE(guard->remove_at_exit(pad).has_value());
+        REQUIRE(holds_open(guard->pid(), pad, 5s));
+        fs::rename(pad, dir / "moved");
+        fs::create_directories(pad);
+        std::ofstream(pad / "theirs.txt") << "keep";
+    }
+    CHECK(fs::exists(pad / "theirs.txt"));
+    CHECK(fs::is_empty(dir / "moved"));
 }
 
 TEST_CASE("guard: closing it kills the groups still listed, not the unlisted ones", "[app]") {

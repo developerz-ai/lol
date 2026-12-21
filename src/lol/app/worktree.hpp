@@ -29,7 +29,6 @@ struct Worktree {
     bool created = false;                          // false: an existing worktree was reused
     std::vector<std::filesystem::path> copied_env; // gitignored .env* files copied in
     std::optional<std::string> setup;              // the setup command run, if CLAUDE.md names one
-    std::string note; // what the caller must say: its submodules could not be checked out
 };
 
 // A name is a single path segment of [A-Za-z0-9._-], not starting with '.' or '-', ≤ 64 chars.

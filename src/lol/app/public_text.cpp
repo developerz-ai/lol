@@ -81,7 +81,6 @@ constexpr std::array kShapes{
     "saving messages: {e}"sv,
     "saving the run: {e}"sv,
     "scratchpad: {e}"sv,
-    "scratchpad: {e}; using {}"sv,
     "screen close: {e}"sv,
     "screen: {e}"sv,
     "session model: {e}"sv,

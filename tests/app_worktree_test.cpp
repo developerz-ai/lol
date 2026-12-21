@@ -1315,13 +1315,6 @@ TEST_CASE("app: a worktree of a repo with a submodule holds the submodule's file
     INFO((wt ? std::string{} : wt.error().message));
     REQUIRE(wt.has_value());
     CHECK(slurp(wt->path / "sub/s.txt") == "from the submodule\n");
-    CHECK(wt->note.empty());
-
-    // One that cannot be fetched: the worktree still opens, and the note says why sub/ is empty.
-    std::filesystem::remove_all(sub);
-    const auto other = ensure_worktree(root, "other", git.runner(), git.runner());
-    REQUIRE(other.has_value());
-    CHECK(other->note.contains("submodules could not be checked out"));
 }
 
 TEST_CASE("app: a worktree with checked-out submodules is kept, untouched, with the reason",
@@ -1356,7 +1349,7 @@ TEST_CASE("app: a worktree with checked-out submodules is kept, untouched, with 
     CHECK(std::filesystem::exists(done / "sub/s.txt"));
 }
 
-TEST_CASE("app: a submodule that failed once is tried again on reopen, setup done or not",
+TEST_CASE("app: a failed submodule checkout removes the fresh worktree; the next open starts clean",
           "[app][worktree]") {
     TempDir dir;
     GitRunner git{dir.path()};
@@ -1369,24 +1362,59 @@ TEST_CASE("app: a submodule that failed once is tried again on reopen, setup don
     git.git(sub, {"commit", "-q", "-m", "s"});
     const auto root = make_repo(git, dir.path(), false);
     git.git(root, {"submodule", "add", "-q", sub.string(), "sub"});
-    write_file(root / "CLAUDE.md", "## Commands\n```\n./scripts/bootstrap.sh\n```\n");
-    write_file(root / "scripts" / "bootstrap.sh", "#!/bin/sh\nexit 0\n");
-    std::filesystem::permissions(root / "scripts" / "bootstrap.sh",
-                                 std::filesystem::perms::owner_all);
-    git.git(root, {"add", "-A"});
     git.git(root, {"commit", "-q", "-m", "sub"});
 
-    // The submodule's remote is out of reach; the project's setup succeeds.
+    // The submodule's remote is out of reach: the open fails and leaves no worktree behind.
     const auto away = dir.path() / "subrepo-away";
     std::filesystem::rename(sub, away);
     const auto first = ensure_worktree(root, "wt", git.runner(), git.runner());
-    REQUIRE(first.has_value());
-    CHECK(first->note.contains("submodules could not be checked out"));
+    REQUIRE_FALSE(first.has_value());
+    CHECK(first.error().message.contains("could not be checked out"));
+    CHECK(first.error().message.contains("the worktree was removed"));
+    const auto path = root / ".claude" / "worktrees" / "wt";
+    CHECK_FALSE(std::filesystem::exists(path));
+    CHECK_FALSE(git.git(root, {"worktree", "list"}).contains(path.string()));
 
     std::filesystem::rename(away, sub);
     const auto again = ensure_worktree(root, "wt", git.runner(), git.runner());
     INFO((again ? std::string{} : again.error().message));
     REQUIRE(again.has_value());
-    CHECK(again->note.empty());
+    CHECK(again->created);
+    CHECK(slurp(again->path / "sub/s.txt") == "from the submodule\n");
+}
+
+TEST_CASE("app: reopening a worktree never runs a submodule command in it", "[app][worktree]") {
+    TempDir dir;
+    GitRunner git{dir.path()};
+    write_file(dir.path() / ".gitconfig", "[protocol \"file\"]\n\tallow = always\n");
+    const auto sub = dir.path() / "subrepo";
+    std::filesystem::create_directories(sub);
+    git.git(sub, {"init", "-q", "-b", "main"});
+    write_file(sub / "s.txt", "from the submodule\n");
+    git.git(sub, {"add", "-A"});
+    git.git(sub, {"commit", "-q", "-m", "s"});
+    const auto root = make_repo(git, dir.path(), false);
+    git.git(root, {"submodule", "add", "-q", sub.string(), "sub"});
+    git.git(root, {"commit", "-q", "-m", "sub"});
+    // Made and filled before (by hand here): a populated worktree with ignored files in it,
+    // which an update to another recorded commit could overwrite.
+    const auto path = root / ".claude" / "worktrees" / "wt";
+    git.git(root, {"worktree", "add", "-q", "-b", "lol/wt", path.string()});
+    git.git(path, {"submodule", "update", "-q", "--init", "--recursive"});
+
+    // So a reopen runs nothing that touches submodules, through either runner.
+    std::vector<std::string> ran;
+    const auto runner = git.runner();
+    const RunCommand recording = [&ran, &runner](std::span<const std::string> argv,
+                                                 const std::filesystem::path& cwd) {
+        for (const auto& word : argv) {
+            ran.push_back(word);
+        }
+        return runner(argv, cwd);
+    };
+    const auto again = ensure_worktree(root, "wt", recording, recording);
+    REQUIRE(again.has_value());
+    CHECK_FALSE(again->created);
+    CHECK_FALSE(std::ranges::contains(ran, std::string{"submodule"}));
     CHECK(slurp(again->path / "sub/s.txt") == "from the submodule\n");
 }

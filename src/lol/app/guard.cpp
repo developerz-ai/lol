@@ -1,10 +1,10 @@
 #include "lol/app/guard.hpp"
 
 #include "lol/app/log.hpp"
+#include "lol/config/scratchpad.hpp"
 
 #include <fcntl.h>
 #include <sys/resource.h>
-#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <termios.h>
@@ -48,62 +48,17 @@ void close_from(int first) {
 // The terminal the guard puts back as it was (fd 4), when lol had one.
 constexpr int kTty = 4;
 
-// One line of the pipe: `+<pgid>`, `-<pgid>`, or `=<dir>` (the scratchpad; `=` alone: none). One
-// atomic write at most, so never a line torn by another thread's.
+// One line of the pipe: `+<pgid>`, `-<pgid>`, or `=<dir>` (the scratchpad, opened as it is read;
+// `=` alone: none). One atomic write at most, so never a line torn by another thread's.
 constexpr std::size_t kLine = PIPE_BUF;
 
-// How deep a scratchpad is emptied: what is deeper is the daily maintenance's.
-constexpr int kDepth = 16;
-
-// Empties the directory `dir` is open on, never through a symlink: each entry is unlinked, a
-// directory emptied first and then removed. What cannot go (deeper, busy) stays for maintenance.
-void empty_dir(int dir, int depth) {
-    alignas(8) std::array<char, 2048> buf{};
-    // The kernel's `linux_dirent64` (u64 ino, s64 off, u16 reclen, u8 type, name): a fixed ABI.
-    // Not `struct dirent64`, which musl does not declare.
-    constexpr std::size_t kReclenAt = 16;
-    constexpr std::size_t kNameAt = 19;
-    for (;;) {
-        const long n = ::syscall(SYS_getdents64, dir, buf.data(), buf.size());
-        if (n <= 0) {
-            return;
-        }
-        for (std::size_t at = 0; at < static_cast<std::size_t>(n);) {
-            unsigned short reclen = 0;
-            std::memcpy(&reclen, &buf[at + kReclenAt], sizeof reclen);
-            const char* name = &buf[at + kNameAt];
-            at += reclen;
-            const std::string_view entry(name);
-            if (entry == "." || entry == ".." || ::unlinkat(dir, name, 0) == 0 || errno != EISDIR ||
-                depth == 0) {
-                continue;
-            }
-            const int sub = ::openat(dir, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-            if (sub < 0) {
-                continue;
-            }
-            empty_dir(sub, depth - 1);
-            (void)::close(sub);
-            (void)::unlinkat(dir, name, AT_REMOVEDIR);
-        }
+// The guard's end, after the groups: a tool still writing in the scratchpad would leave it not
+// empty.
+[[noreturn]] void finish(const char* pad, int pad_fd) {
+    if (pad_fd >= 0) {
+        config::remove_dir(AT_FDCWD, pad, pad_fd);
     }
-}
-
-// The scratchpad lol left: only a directory of this user's, opened without following a symlink.
-void remove_tree(const char* path) {
-    const int dir = ::open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-    if (dir < 0) {
-        return;
-    }
-    struct stat st{};
-    const bool ours = ::fstat(dir, &st) == 0 && st.st_uid == ::geteuid();
-    if (ours) {
-        empty_dir(dir, kDepth);
-    }
-    (void)::close(dir);
-    if (ours) {
-        (void)::rmdir(path);
-    }
+    ::_exit(0);
 }
 
 [[noreturn]] void guard_main(int in,
@@ -154,7 +109,8 @@ void remove_tree(const char* path) {
     std::size_t count = 0;
     std::array<char, 512> buf{};
     std::array<char, kLine> line{};
-    std::array<char, kLine> pad{}; // the scratchpad, NUL-terminated; empty: none
+    std::array<char, kLine> pad{}; // the scratchpad's path, NUL-terminated
+    int pad_fd = -1;               // and the directory itself, open since its line came: none, -1
     std::size_t len = 0;
     bool cut = false; // the line was longer than kLine: it is dropped
     for (;;) {
@@ -176,10 +132,18 @@ void remove_tree(const char* path) {
                 continue;
             }
             if (len > 0 && line[0] == '=') {
-                // A path cut short is never deleted: the guard then deletes none.
+                // Bound to the directory now: a path moved or replaced later is never touched.
+                // A path cut short is never opened: the guard then deletes none.
+                if (pad_fd >= 0) {
+                    (void)::close(pad_fd);
+                    pad_fd = -1;
+                }
                 const std::size_t size = cut ? 0 : len - 1;
                 std::memcpy(pad.data(), &line[1], size);
                 pad[size] = '\0';
+                if (size > 0) {
+                    pad_fd = ::open(pad.data(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+                }
                 len = 0;
                 cut = false;
                 continue;
@@ -206,10 +170,6 @@ void remove_tree(const char* path) {
     if (tty) {
         (void)::tcsetattr(kTty, TCSANOW, terminal);
     }
-    // First: a lol that starts next on the same session makes the dir again, and must not lose it.
-    if (pad[0] != '\0') {
-        remove_tree(pad.data());
-    }
     for (std::size_t k = 0; k < count; ++k) {
         (void)::kill(-groups[k], SIGTERM);
     }
@@ -219,14 +179,14 @@ void remove_tree(const char* path) {
             alive = alive || ::kill(-groups[k], 0) == 0;
         }
         if (!alive) {
-            ::_exit(0);
+            finish(pad.data(), pad_fd); // no SIGKILL to a group id that may be another's now
         }
         sleep_ms(50);
     }
     for (std::size_t k = 0; k < count; ++k) {
         (void)::kill(-groups[k], SIGKILL);
     }
-    ::_exit(0);
+    finish(pad.data(), pad_fd);
 }
 
 std::string errno_text(std::string_view what) {

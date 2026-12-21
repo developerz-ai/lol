@@ -90,7 +90,8 @@ constexpr std::array kUserInstructions = {
 struct CommandSource {
     std::string_view dir;
     CommandDef::Syntax syntax = CommandDef::Syntax::markdown;
-    bool recursive = true; // subdirs → `dir:name`
+    bool recursive = true;    // subdirs → `dir:name`
+    std::string_view strip{}; // a suffix this dir's names drop: Copilot's `x.prompt.md` is `/x`
 };
 
 // Within a level: lol's own first, then `.claude`, then `.opencode`, then the rest.
@@ -101,7 +102,7 @@ constexpr std::array kProjectCommands = {
     CommandSource{".gemini/commands", CommandDef::Syntax::gemini_toml, true},
     CommandSource{".qwen/commands", CommandDef::Syntax::gemini_toml, true},
     CommandSource{".cursor/commands", CommandDef::Syntax::markdown, false},
-    CommandSource{".github/prompts", CommandDef::Syntax::markdown, false}, // Copilot `x.prompt.md`
+    CommandSource{".github/prompts", CommandDef::Syntax::markdown, false, ".prompt"},
 };
 
 constexpr std::array kUserCommands = {
@@ -115,25 +116,30 @@ constexpr std::array kUserCommands = {
     CommandSource{".cursor/commands", CommandDef::Syntax::markdown, false},
 };
 
+struct RoleSource {
+    std::string_view dir;
+    std::string_view strip{}; // a suffix this dir's names drop: Copilot's `x.agent.md` is `x`
+};
+
 constexpr std::array kRoleDirs = {
-    std::string_view{".claude/agents"},
-    std::string_view{".opencode/agent"},
-    std::string_view{".opencode/agents"},
-    std::string_view{".qwen/agents"},
-    std::string_view{".gemini/agents"},
-    std::string_view{".cursor/agents"},
-    std::string_view{".github/agents"}, // Copilot: `x.md` or `x.agent.md`
+    RoleSource{".claude/agents"},
+    RoleSource{".opencode/agent"},
+    RoleSource{".opencode/agents"},
+    RoleSource{".qwen/agents"},
+    RoleSource{".gemini/agents"},
+    RoleSource{".cursor/agents"},
+    RoleSource{".github/agents", ".agent"},
 };
 
 constexpr std::array kUserRoleDirs = {
-    std::string_view{".lol/agents"},
-    std::string_view{".claude/agents"},
-    std::string_view{".config/opencode/agent"},
-    std::string_view{".config/opencode/agents"},
-    std::string_view{".qwen/agents"},
-    std::string_view{".gemini/agents"},
-    std::string_view{".cursor/agents"},
-    std::string_view{".copilot/agents"},
+    RoleSource{".lol/agents"},
+    RoleSource{".claude/agents"},
+    RoleSource{".config/opencode/agent"},
+    RoleSource{".config/opencode/agents"},
+    RoleSource{".qwen/agents"},
+    RoleSource{".gemini/agents"},
+    RoleSource{".cursor/agents"},
+    RoleSource{".copilot/agents", ".agent"},
 };
 
 constexpr std::array kSkillDirs = {
@@ -751,13 +757,18 @@ const CommandDef* CommandCatalog::find(std::string_view name) const {
 
 namespace {
 
-std::string command_name(const fs::path& base, const fs::path& file) {
+// `name` without `suffix` (none: unchanged).
+std::string without(std::string name, std::string_view suffix) {
+    if (!suffix.empty() && name.ends_with(suffix)) {
+        name.resize(name.size() - suffix.size());
+    }
+    return name;
+}
+
+std::string command_name(const fs::path& base, const fs::path& file, std::string_view strip) {
     auto rel = file.lexically_relative(base);
     rel.replace_extension();
-    auto name = rel.generic_string();
-    if (name.ends_with(".prompt")) { // Copilot's `review.prompt.md` is `/review`
-        name.resize(name.size() - std::string_view(".prompt").size());
-    }
+    auto name = without(rel.generic_string(), strip);
     std::ranges::replace(name, '/', ':');
     return name;
 }
@@ -765,18 +776,18 @@ std::string command_name(const fs::path& base, const fs::path& file) {
 std::expected<CommandDef, std::string> load_command(const fs::path& base,
                                                     const fs::path& file,
                                                     const fs::path& trust,
-                                                    CommandDef::Syntax syntax,
+                                                    const CommandSource& src,
                                                     bool project) {
     auto text = load_inside(file, trust, kMaxInlineFile);
     if (!text) {
         return std::unexpected(std::move(text.error().why));
     }
     CommandDef def;
-    def.name = command_name(base, file);
+    def.name = command_name(base, file, src.strip);
     def.path = file.string();
-    def.syntax = syntax;
+    def.syntax = src.syntax;
     def.project = project;
-    if (syntax == CommandDef::Syntax::markdown) {
+    if (src.syntax == CommandDef::Syntax::markdown) {
         auto fm = parse_frontmatter(*text);
         def.description = fm.get("description").value_or("");
         def.argument_hint = fm.get("argument-hint").value_or("");
@@ -820,15 +831,10 @@ void collect_commands(const fs::path& root,
         auto base = root / src.dir;
         auto suffix = src.syntax == CommandDef::Syntax::gemini_toml ? ".toml" : ".md";
         for (const auto& f : files_in(base, suffix, src.recursive)) {
-            auto def = load_command(base, f, trust, src.syntax, project);
+            auto def = load_command(base, f, trust, src, project);
             if (!def) {
                 cat.problems.push_back(Listed{f.string(), def.error()});
                 continue;
-            }
-            // lol's own commands are never overridden: the repo's `feature.md` is `/lfeature`.
-            if (std::ranges::contains(kRunCommands, def->name) ||
-                std::ranges::contains(kHousekeeping, def->name)) {
-                def->name.insert(0, "l");
             }
             if (cat.find(def->name) != nullptr) {
                 cat.shadowed.push_back(std::move(*def));
@@ -856,6 +862,25 @@ CommandCatalog discover_commands(const Roots& roots) {
     if (!roots.home.empty()) {
         collect_commands(roots.home, roots.home, kUserCommands, false, cat);
     }
+    // lol's own commands are never overridden: the repo's `feature.md` is `/lfeature`, unless a
+    // file of that name is there: a real name beats a renamed one, which is then shadowed.
+    std::vector<std::string> real;
+    for (const auto& c : cat.commands) {
+        real.push_back(c.name);
+    }
+    std::vector<CommandDef> kept;
+    for (auto& c : cat.commands) {
+        if (std::ranges::contains(kRunCommands, c.name) ||
+            std::ranges::contains(kHousekeeping, c.name)) {
+            if (std::ranges::contains(real, "l" + c.name)) {
+                cat.shadowed.push_back(std::move(c));
+                continue;
+            }
+            c.name.insert(0, "l");
+        }
+        kept.push_back(std::move(c));
+    }
+    cat.commands = std::move(kept);
     return cat;
 }
 
@@ -961,13 +986,13 @@ std::vector<tools::Watched> command_paths(const Roots& roots) {
 std::vector<tools::Watched> role_paths(const Roots& roots) {
     WatchList out;
     for (const auto& dir : project_dirs(roots)) {
-        for (const auto d : kRoleDirs) {
-            out.add(dir / d, 1, roots.git_root);
+        for (const auto& src : kRoleDirs) {
+            out.add(dir / src.dir, 1, roots.git_root);
         }
     }
     if (!roots.home.empty()) {
-        for (const auto d : kUserRoleDirs) {
-            out.add(roots.home / d, 1, roots.home);
+        for (const auto& src : kUserRoleDirs) {
+            out.add(roots.home / src.dir, 1, roots.home);
         }
     }
     return out.take();
@@ -1044,7 +1069,7 @@ const RoleDef* RoleCatalog::find(std::string_view name) const {
 RoleCatalog discover_roles(const Roots& roots) {
     RoleCatalog cat;
     auto& roles = cat.roles;
-    auto collect = [&](const fs::path& base, const fs::path& trust) {
+    auto collect = [&](const fs::path& base, const fs::path& trust, std::string_view strip) {
         for (const auto& f : files_in(base, ".md", false)) {
             auto text = load_inside(f, trust, kMaxInlineFile);
             if (!text) {
@@ -1053,11 +1078,7 @@ RoleCatalog discover_roles(const Roots& roots) {
             }
             auto fm = parse_frontmatter(*text);
             RoleDef role;
-            auto stem = f.stem().string();
-            if (stem.ends_with(".agent")) { // Copilot's `docs.agent.md` is the role `docs`
-                stem.resize(stem.size() - std::string_view(".agent").size());
-            }
-            role.name = fm.get("name").value_or(stem);
+            role.name = fm.get("name").value_or(without(f.stem().string(), strip));
             if (std::ranges::find(roles, role.name, &RoleDef::name) != roles.end()) {
                 continue; // first wins: project before user, .claude before .opencode
             }
@@ -1070,13 +1091,13 @@ RoleCatalog discover_roles(const Roots& roots) {
         }
     };
     for (const auto& dir : project_dirs(roots)) {
-        for (auto d : kRoleDirs) {
-            collect(dir / d, roots.git_root);
+        for (const auto& src : kRoleDirs) {
+            collect(dir / src.dir, roots.git_root, src.strip);
         }
     }
     if (!roots.home.empty()) {
-        for (auto d : kUserRoleDirs) {
-            collect(roots.home / d, roots.home);
+        for (const auto& src : kUserRoleDirs) {
+            collect(roots.home / src.dir, roots.home, src.strip);
         }
     }
     return cat;

@@ -465,6 +465,36 @@ TEST_CASE("imports: commands from every ecosystem, project beats user, .claude f
     CHECK(cat.problems[0].path.ends_with("bad.toml"));
 }
 
+TEST_CASE("imports: only Copilot's dirs drop `.prompt` and `.agent` from a name",
+          "[agent][imports]") {
+    Repo r;
+    r.dir.write(".claude/commands/release.prompt.md", "Release.");
+    r.dir.write(".claude/agents/docs.agent.md", "Docs.");
+    r.home.write(".copilot/agents/scribe.agent.md", "Scribe.");
+    auto commands = imports::discover_commands(r.roots());
+    CHECK(commands.find("release.prompt") != nullptr);
+    CHECK(commands.find("release") == nullptr);
+    auto roles = imports::discover_roles(r.roots());
+    CHECK(roles.find("docs.agent") != nullptr);
+    CHECK(roles.find("scribe") != nullptr);
+}
+
+TEST_CASE("imports: a real lfeature.md keeps /lfeature; feature.md is then shadowed",
+          "[agent][imports]") {
+    Repo r;
+    r.dir.write(".claude/commands/feature.md", "Repo feature.");
+    r.dir.write(".claude/commands/lfeature.md", "The repo's own lfeature.");
+    r.dir.write(".claude/commands/planx.md", "Repo planx.");
+    auto cat = imports::discover_commands(r.roots());
+    REQUIRE(cat.find("lfeature") != nullptr);
+    CHECK(cat.find("lfeature")->body == "The repo's own lfeature.");
+    CHECK(cat.find("feature") == nullptr);
+    REQUIRE(cat.find("lplanx") != nullptr);
+    CHECK(cat.find("lplanx")->body == "Repo planx.");
+    REQUIRE(cat.shadowed.size() == 1);
+    CHECK(cat.shadowed[0].body == "Repo feature.");
+}
+
 TEST_CASE("imports: subagent roles with model and tools", "[agent][imports]") {
     Repo r;
     r.dir.write(".claude/agents/reviewer.md",

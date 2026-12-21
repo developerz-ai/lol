@@ -460,6 +460,38 @@ TEST_CASE("run: the judge says not_met, its gaps become the next turn, then met"
     CHECK(rig.observer.saw("judge met"));
 }
 
+TEST_CASE("run: a judge that fails over is reported like the agent's own; the fallback only then",
+          "[agent][judge]") {
+    Rig rig;
+    rig.model.push(say(std::string(kReport)));
+    rig.judge_model.respond([](const auto& req) {
+        return req.model == "judge-a"
+                   ? FakeProvider::Reply(std::unexpected(fake_error(429, "slow down")))
+                   : FakeProvider::Reply(say(verdict_json(true)));
+    });
+    auto result = run_async([&](auto ex) {
+        return [](auto ex2, Rig& r) -> asio::awaitable<RunResult> {
+            AgentSpec spec;
+            spec.models = {"main-model"};
+            spec.waits_for_commands = false;
+            Agent agent(ex2, spec, r.services());
+            Judge judge(
+                r.judge_model,
+                [] { return std::vector<std::string>{"judge-a", "judge-b"}; },
+                std::string(kJudgePrompt));
+            EvidenceCollector ev(r.shell, r.dir.path(), "abc123");
+            Judging judging{judge, ev, r.commands};
+            co_return co_await drive(agent, r.goal, "go", &judging, r.observer);
+        }(ex, rig);
+    });
+    CHECK(result.status == RunResult::Status::met);
+    const auto jreqs = rig.judge_model.requests();
+    REQUIRE(jreqs.size() == 2);
+    CHECK(jreqs[0].model == "judge-a");
+    CHECK(jreqs[1].model == "judge-b");
+    CHECK(std::ranges::contains(rig.observer.notices, "▶ failover: judge-a → judge-b (429)"));
+}
+
 TEST_CASE("run: a false claim of passing tests is caught by the evidence", "[agent][judge][e2e]") {
     Rig rig;
     rig.dir.write("test.sh", "exit 1\n");

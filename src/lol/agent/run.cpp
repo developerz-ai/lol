@@ -1,5 +1,7 @@
 #include "lol/agent/run.hpp"
 
+#include "lol/agent/failover.hpp"
+
 #include <boost/asio/bind_cancellation_slot.hpp>
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/steady_timer.hpp>
@@ -225,7 +227,11 @@ private:
 // The judge's verdict, asked again after a cut or failed reply with a growing pause: never a
 // failed run. Unset: Esc. An error: it never answered.
 boost::asio::awaitable<std::optional<std::expected<Verdict, Failure>>>
-verdict_of(Agent& agent, Judging& judging, const Pins& pins, const Evidence& evidence) {
+verdict_of(Agent& agent,
+           Judging& judging,
+           const Pins& pins,
+           const Evidence& evidence,
+           Observer& observer) {
     std::expected<Verdict, Failure> verdict = std::unexpected(Failure{});
     auto pause = judging.judge_backoff;
     for (int attempt = 0; attempt < kJudgeTries && !agent.cancelled(); ++attempt) {
@@ -237,7 +243,9 @@ verdict_of(Agent& agent, Judging& judging, const Pins& pins, const Evidence& evi
             }
         }
         auto judged = co_await on_behalf(
-            agent, judging.judge.judge(pins.goal_with_user_lines(), pins.done_when, evidence));
+            agent,
+            judging.judge.judge(
+                pins.goal_with_user_lines(), pins.done_when, evidence, failover_notice(observer)));
         if (judged && *judged) {
             co_return std::move(*judged);
         }
@@ -375,7 +383,7 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
         }
         collected->conversation = conversation;
         const auto& evidence = *collected;
-        auto judged = co_await verdict_of(agent, *judging, pins, evidence);
+        auto judged = co_await verdict_of(agent, *judging, pins, evidence, observer);
         if (!judged) {
             result.status = RunResult::Status::cancelled;
             co_return result;

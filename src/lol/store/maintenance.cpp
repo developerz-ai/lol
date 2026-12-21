@@ -8,6 +8,7 @@
 #include "lol/store/sessions.hpp"
 #include "lol/store/sql.hpp"
 
+#include <fcntl.h>
 #include <sqlite3.h>
 #include <sys/stat.h>
 
@@ -31,6 +32,8 @@ namespace fs = std::filesystem;
 namespace {
 
 constexpr std::string_view kStampKey = "maintenance_at";
+
+constexpr int kDirFlags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
 
 // mtime without following a symlink: a link in scratch is judged (and removed) itself.
 std::optional<TimePoint> modified(const fs::path& path) {
@@ -354,42 +357,50 @@ Result<std::string> Maintenance::scratch() {
 
 Result<std::string> Maintenance::scratchpads() {
     const fs::path& root = paths_.scratchpads;
-    // Never through a symlink nor into another user's directory.
-    if (!config::own_private_dir(root.parent_path()) || !config::own_private_dir(root)) {
+    // Never through a symlink nor into another user's directory: every step below is through it.
+    const config::Fd pads = config::open_scratchpads(root);
+    if (!pads) {
         return std::string("removed 0 scratchpads");
     }
     const TimePoint cutoff = now_() - kScratchpadAge;
-    // `<session>-<hash of ~/.lol>`: another home's (a test's, a HOME=… run) is not this one's.
-    const auto home = "-" + config::path_hash(paths_.lol_dir());
-    std::vector<fs::path> gone;
+    // `<hash of ~/.lol>-<session>-XXXXXX`: another home's (a test's, a HOME=… run) is not this
+    // one's. Every open makes a new one, so a pad is only ever used by the lol that made it: a
+    // resume of its session never shares it.
+    const auto home = config::path_hash(paths_.lol_dir()) + "-";
+    int removed = 0;
     std::error_code ec;
+    // The names come by path; what is done with one, through `pads`.
     for (fs::directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
         if (stop_.stop_requested()) {
             return fail(Code::interrupted, std::format("stopped walking {}", root.string()));
         }
         const auto name = it->path().filename().string();
+        if (!name.starts_with(home)) {
+            continue; // not one of this home's
+        }
         std::int64_t id = 0;
         const char* const stop = name.data() + name.size();
-        const auto [last, bad] = std::from_chars(name.data(), stop, id);
-        if (bad != std::errc{} || std::string_view(last, stop) != home) {
-            continue; // not one of this home's sessions
+        const auto [last, bad] = std::from_chars(name.data() + home.size(), stop, id);
+        if (bad != std::errc{} || last == stop || *last != '-') {
+            continue;
         }
-        const auto at = modified(it->path());
+        struct stat st{};
         // A session open in a lol keeps its scratchpad, however old.
-        if (real_dir(it->path()) && at && *at < cutoff && !SessionLock::held(paths_.locks(), id)) {
-            gone.push_back(it->path());
+        if (::fstatat(pads.get(), name.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0 ||
+            !S_ISDIR(st.st_mode) || TimePoint{std::chrono::seconds{st.st_mtim.tv_sec}} >= cutoff ||
+            SessionLock::held(paths_.locks(), id)) {
+            continue;
+        }
+        const config::Fd dir{::openat(pads.get(), name.c_str(), kDirFlags)};
+        if (dir) {
+            config::remove_dir(pads.get(), name.c_str(), dir.get());
+            removed += ::fstatat(pads.get(), name.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0 ? 1 : 0;
         }
     }
     if (ec) {
         return fail(Code::io, std::format("cannot walk {}: {}", root.string(), ec.message()));
     }
-    for (const fs::path& dir : gone) {
-        fs::remove_all(dir, ec); // a symlink inside is unlinked, never followed
-        if (ec) {
-            return fail(Code::io, std::format("cannot remove {}: {}", dir.string(), ec.message()));
-        }
-    }
-    return std::format("removed {} scratchpads", gone.size());
+    return std::format("removed {} scratchpads", removed);
 }
 
 Result<std::set<std::string, std::less<>>>

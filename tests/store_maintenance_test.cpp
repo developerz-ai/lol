@@ -17,6 +17,7 @@
 #include <atomic>
 #include <chrono>
 #include <format>
+#include <optional>
 #include <stop_token>
 #include <string>
 #include <string_view>
@@ -178,31 +179,49 @@ TEST_CASE("maintenance: scratch deletes only old files, only inside tmp/lol and 
     CHECK(f.maintenance.scratch().value() == "removed 0 scratch files");
 }
 
+namespace {
+
+// A pad as Scratchpad::open names one: `<home hash>-<session>-XXXXXX`.
+fs::path pad_of(const Fixture& f, std::int64_t id, const fs::path& lol_dir = {}) {
+    return f.paths.scratchpads /
+           (lol::config::scratchpad_name(id, lol_dir.empty() ? f.paths.lol_dir() : lol_dir) +
+            "-abc123");
+}
+
+void make_root(const Fixture& f) {
+    fs::create_directories(f.paths.scratchpads);
+    fs::permissions(f.paths.scratchpads.parent_path(), fs::perms::owner_all);
+    fs::permissions(f.paths.scratchpads, fs::perms::owner_all);
+}
+
+} // namespace
+
 TEST_CASE("maintenance: a scratchpad under a symlinked lol-<uid> is never swept", "[store]") {
     Fixture f;
     const fs::path root = f.paths.scratchpads;
-    write_file(f.dir.path() / "theirs" / "scratchpad" / "12" / "x.py", "print(1)");
+    const auto theirs = f.dir.path() / "theirs";
+    // Named as this home's: only the symlink check keeps it.
+    const auto pad = theirs / "scratchpad" / pad_of(f, 12).filename();
+    write_file(pad / "x.py", "print(1)");
+    fs::permissions(theirs, fs::perms::owner_all);
+    fs::permissions(theirs / "scratchpad", fs::perms::owner_all);
     fs::create_directories(root.parent_path().parent_path());
-    fs::create_directory_symlink(f.dir.path() / "theirs", root.parent_path());
-    set_mtime(f.dir.path() / "theirs" / "scratchpad" / "12", f.clock.at() - std::chrono::days(3));
+    fs::create_directory_symlink(theirs, root.parent_path());
+    set_mtime(pad, f.clock.at() - std::chrono::days(3));
     CHECK(f.maintenance.scratchpads().value() == "removed 0 scratchpads");
-    CHECK(fs::exists(f.dir.path() / "theirs" / "scratchpad" / "12" / "x.py"));
+    CHECK(fs::exists(pad / "x.py"));
 }
 
 TEST_CASE("maintenance: an orphaned scratchpad goes after a day, a live session's stays",
           "[store]") {
     Fixture f;
+    make_root(f);
     const fs::path root = f.paths.scratchpads;
-    fs::create_directories(root);
-    fs::permissions(root.parent_path(), fs::perms::owner_all);
-    fs::permissions(root, fs::perms::owner_all);
     const auto old = f.clock.at() - std::chrono::days(2);
-    const auto pad = [&](std::int64_t id) {
-        return root / lol::config::scratchpad_name(id, f.paths.lol_dir());
-    };
+    const auto pad = [&](std::int64_t id) { return pad_of(f, id); };
     // 1: killed -9 two days ago; 2: open in a lol right now; 3: an hour old; another home's
     // session 1; a dir lol never makes.
-    const auto theirs = root / lol::config::scratchpad_name(1, f.dir.path() / "other" / ".lol");
+    const auto theirs = pad_of(f, 1, f.dir.path() / "other" / ".lol");
     write_file(f.dir.path() / "outside" / "keep.txt", "mine");
     write_file(pad(1) / "x.py", "print(1)");
     fs::create_directory_symlink(f.dir.path() / "outside", pad(1) / "link");
@@ -224,6 +243,33 @@ TEST_CASE("maintenance: an orphaned scratchpad goes after a day, a live session'
     CHECK(fs::exists(pad(3) / "z.py"));
     CHECK(fs::exists(theirs / "t.py"));
     CHECK(fs::exists(root / "notes" / "n.txt"));
+}
+
+TEST_CASE("maintenance: a resume while the sweep runs gets its own pad, which survives it",
+          "[store]") {
+    Fixture f;
+    make_root(f);
+    write_file(pad_of(f, 12) / "old.py", "print(1)");
+    set_mtime(pad_of(f, 12), f.clock.at() - std::chrono::days(2));
+    // The sweep reads the clock once it holds the root, before it picks: the resume lands there.
+    std::optional<lol::config::Scratchpad> resumed;
+    fs::path resumed_at;
+    Maintenance sweep(f.db, f.paths, [&] {
+        if (!resumed) {
+            auto pad = lol::config::Scratchpad::open(
+                f.paths.scratchpads, lol::config::scratchpad_name(12, f.paths.lol_dir()));
+            REQUIRE(pad);
+            resumed_at = pad->path();
+            write_file(resumed_at / "new.py", "print(2)");
+            resumed.emplace(std::move(*pad));
+        }
+        return f.clock.at();
+    });
+    CHECK(sweep.scratchpads().value() == "removed 1 scratchpads");
+    CHECK_FALSE(fs::exists(pad_of(f, 12)));
+    REQUIRE_FALSE(resumed_at.empty());
+    CHECK(resumed_at != pad_of(f, 12));
+    CHECK(fs::exists(resumed_at / "new.py"));
 }
 
 TEST_CASE("maintenance: no job touches the logs directory, the logger keeps its own five files",

@@ -397,6 +397,41 @@ TEST_CASE("agent: compacts before the request that would not fit, and /compact n
     CHECK(obs.saw("compact main"));
 }
 
+TEST_CASE("agent: a compact model that fails over is reported like the agent's own",
+          "[agent][compact]") {
+    FakeProvider model;
+    FakeProvider cheap;
+    FakeTools tools;
+    RecordingObserver obs;
+    TempDir dir;
+    cheap.respond([](const auto& req) {
+        return req.model == "cheap-a"
+                   ? FakeProvider::Reply(std::unexpected(fake_error(429, "slow down")))
+                   : FakeProvider::Reply(say("summary"));
+    });
+    auto r = run_async([&](auto ex) {
+        return [](auto ex2,
+                  FakeProvider& m,
+                  FakeProvider& c,
+                  FakeTools& t,
+                  RecordingObserver& o,
+                  TempDir& d) -> asio::awaitable<std::expected<void, Failure>> {
+            Compactor compactor(
+                c, [] { return std::vector<std::string>{"cheap-a", "cheap-b"}; }, "SUMMARISE", 0);
+            AgentSpec spec;
+            spec.models = {"main"};
+            Agent agent(
+                ex2,
+                spec,
+                Services{m, t, o, d.path(), d.path(), nullptr, nullptr, &compactor, nullptr});
+            REQUIRE(agent.restore(rounds(12, "old tool output")));
+            co_return co_await agent.compact_now();
+        }(ex, model, cheap, tools, obs, dir);
+    });
+    REQUIRE(r);
+    CHECK(std::ranges::contains(obs.notices, "▶ failover: cheap-a → cheap-b (429)"));
+}
+
 TEST_CASE("agent: /compact without a compact model says so and changes nothing",
           "[agent][compact]") {
     FakeProvider model;

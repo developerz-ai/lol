@@ -1,5 +1,6 @@
 #pragma once
 
+#include "lol/agent/failover.hpp"
 #include "lol/agent/ports.hpp"
 #include "lol/agent/pr_ledger.hpp"
 #include "lol/provider/message.hpp"
@@ -187,11 +188,13 @@ public:
     // `like` = the agent's own request without its messages (Agent::request_shape): on the same
     // model the summary sends the same system, tools and thinking, so the history before it is a
     // cache read; on another model nothing of it is cached, so no cache mark is sent.
+    // `on_switch`: told when another model of the list stands in (failover_notice).
     [[nodiscard]] boost::asio::awaitable<std::expected<void, Failure>>
     summarise(std::vector<provider::Message>& history,
               const provider::Request& like,
               const Pins& pins,
-              std::int64_t keep = kKeepVerbatimTokens);
+              std::int64_t keep = kKeepVerbatimTokens,
+              OnSwitch on_switch = {});
 
     // Between runs, with no agent: only the system prompt is known.
     [[nodiscard]] boost::asio::awaitable<std::expected<void, Failure>>
@@ -203,7 +206,7 @@ public:
 private:
     // One summary request; asked again once, concise, when the reply was cut at its limit.
     boost::asio::awaitable<std::expected<std::string, Failure>>
-    ask(provider::Request req, std::vector<std::string> models);
+    ask(provider::Request req, const std::vector<std::string>& models, const OnSwitch& on_switch);
 
     Model& provider_;
     std::function<std::vector<std::string>()> model_;

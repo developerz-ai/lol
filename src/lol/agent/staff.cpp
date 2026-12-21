@@ -100,8 +100,9 @@ void names_in(std::string_view text, std::vector<std::string>& out) {
 
 constexpr std::string_view kThen = " then ";
 
-// Who judges first: the first model of the list of a family that did none of the work.
-void prefer_other_family(std::vector<std::string>& order, std::span<const std::string> worked) {
+// Who judges first: the first model of the mix of a family that did none of the work. Only the
+// mix: a `then` fallback stands in after a failure, never before.
+void prefer_other_family(std::span<std::string> order, std::span<const std::string> worked) {
     const auto other = std::ranges::find_if(order, [&](const std::string& ref) {
         return std::ranges::none_of(
             worked, [&](const auto& w) { return model_family(w) == model_family(ref); });
@@ -284,8 +285,9 @@ StaffBoard::Words StaffBoard::in_force() const {
 
 std::vector<std::string> StaffBoard::judge_now() const {
     const std::scoped_lock lock(mu_);
-    auto order = judge_for(in_force()).all();
-    prefer_other_family(order, worked_);
+    const auto lineup = judge_for(in_force());
+    auto order = lineup.all();
+    prefer_other_family(std::span(order).first(lineup.mix.size()), worked_);
     return order;
 }
 
@@ -333,7 +335,7 @@ std::vector<std::string> StaffBoard::models_for(std::string_view role) {
                     order.begin() + static_cast<std::ptrdiff_t>(lineup.mix.size()));
     }
     if (key == "judge") {
-        prefer_other_family(order, worked_);
+        prefer_other_family(std::span(order).first(lineup.mix.size()), worked_);
     }
     if (!words.said.contains(key) && order.front() != s.main && picks_hold(words)) {
         order.push_back(s.main);

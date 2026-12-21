@@ -1270,8 +1270,11 @@ EvidenceCollector::collect(std::string final_text, const CommandLog& log, std::s
 
 // ---- judge -----------------------------------------------------------------------------------
 
-boost::asio::awaitable<std::expected<Verdict, Failure>> Judge::judge(
-    std::string_view goal, const std::vector<std::string>& done_when, const Evidence& evidence) {
+boost::asio::awaitable<std::expected<Verdict, Failure>>
+Judge::judge(std::string_view goal,
+             const std::vector<std::string>& done_when,
+             const Evidence& evidence,
+             OnSwitch on_switch) {
     const auto shown = [this](std::string_view text) {
         return redact_ ? redact_(text) : std::string(text);
     };
@@ -1294,19 +1297,19 @@ boost::asio::awaitable<std::expected<Verdict, Failure>> Judge::judge(
     if (!text) {
         co_return std::unexpected(Failure{.message = "judge prompt: " + text.error().message});
     }
-    std::vector<provider::Message> messages{user_message(std::move(*text))};
     provider::Request req;
     auto models = model_();
     req.model = models.empty() ? std::string{} : models.front();
     req.agent = "judge"; // its effort and its identity to the staff
     req.session_secret = session_;
     req.cache = false; // one message, asked once: a cache written for it is never read
-    req.messages = messages;
+    req.messages.push_back(user_message(std::move(*text)));
     // A reasoning model thinks in them first; never more than the model gives or its window
     // leaves, as for the compactor.
     req.max_tokens = reply_room(co_await provider_.limits(req.model), kJudgeReply);
     provider::NullSink sink;
-    auto reply = co_await stream_through(provider_, req, sink, std::move(models));
+    auto reply = co_await stream_through(
+        provider_, req, sink, std::move(models), nullptr, std::move(on_switch));
     if (!reply) {
         co_return std::unexpected(failure_of(reply.error(), "judge call failed: "));
     }

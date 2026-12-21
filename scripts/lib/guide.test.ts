@@ -27,7 +27,7 @@ const slash = new Set([
   ...quoted(commandsHpp, 'kRunCommands{'),
   ...quoted(commandsHpp, 'kHousekeeping{'),
   // A repo's own command named like one of lol's is `/l<name>`, l for local (agent/imports.cpp).
-  ...(read('src/lol/agent/imports.cpp').includes('def->name.insert(0, "l")')
+  ...(read('src/lol/agent/imports.cpp').includes('.name.insert(0, "l")')
     ? quoted(commandsHpp, 'kRunCommands{').map((n) => `l${n}`)
     : []),
   // The REPL answers /help itself, from the lists above.

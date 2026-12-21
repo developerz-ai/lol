@@ -373,7 +373,7 @@ private:
 
     [[nodiscard]] std::expected<Crew, Error> crew_for(const agent::Staff& staff, std::string brief);
     // The system prompt for `project` with the environment of the one in use, keys scrubbed.
-    // The session's scratchpad, made fresh; none (logged) when neither place could hold it.
+    // The session's scratchpad, a new directory; none (logged) when lol-<uid> is not ours.
     void open_scratchpad();
     // Its path; empty when there is none.
     [[nodiscard]] std::filesystem::path scratchpad() const;

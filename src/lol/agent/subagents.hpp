@@ -43,7 +43,6 @@ public:
     struct Lease {
         std::filesystem::path path;
         std::shared_ptr<void> hold{};
-        std::string note{}; // what the worker's result must say (submodules left empty)
     };
 
     // Creates or joins `<repo>/.claude/worktrees/<name>` on `lol/<name>`.

@@ -42,10 +42,10 @@ public:
     [[nodiscard]] std::expected<void, std::string> watch(pid_t pgid);
     [[nodiscard]] std::expected<void, std::string> unwatch(pid_t pgid);
 
-    // Thread-safe. The directory the guard deletes at the EOF, before it stops the groups: its
-    // contents first, a symlink unlinked and never followed; only when it is a directory of this
-    // user's. An empty path: none (lol deleted it itself). A path with a newline, or too long for
-    // one atomic pipe write, is refused.
+    // Thread-safe. The directory the guard deletes at the EOF, after it stops the groups
+    // (config::remove_dir): the guard opens it when the line comes, so a directory moved or put
+    // in its place later is never touched. An empty path: none (lol deleted it itself). A path
+    // with a newline, or too long for one atomic pipe write, is refused.
     [[nodiscard]] std::expected<void, std::string> remove_at_exit(const std::filesystem::path& dir);
 
     [[nodiscard]] pid_t pid() const { return pid_; }

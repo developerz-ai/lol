@@ -12,6 +12,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
+#include <algorithm>
 #include <cerrno>
 #include <format>
 #include <stdexcept>
@@ -423,4 +424,69 @@ TEST_CASE("install.sh runs nothing until the whole script has arrived", "[update
     const auto script = test::read_file(install_sh());
     CHECK(script.contains("\nmain() {\n"));
     CHECK(script.ends_with("\nmain \"$@\"\n"));
+}
+
+TEST_CASE("install.sh refuses a TMPDIR or install dir another user can write, and installs nothing",
+          "[update][slow]") {
+    if (!have("curl") || !have("openssl")) {
+        SKIP("needs curl and openssl");
+    }
+    const Fixture f;
+    const auto open = f.tmp.path() / "open";
+    std::filesystem::create_directories(open / "mine");
+    std::filesystem::permissions(open, std::filesystem::perms::all);
+    std::filesystem::permissions(open / "mine", std::filesystem::perms::owner_all);
+    SECTION("an others-writable TMPDIR") {
+        CHECK(f.run("/usr/bin:/bin", {"TMPDIR=" + open.string()}) == 1);
+        CHECK(f.output().contains("TMPDIR=$HOME/.cache"));
+    }
+    SECTION("a private TMPDIR under an others-writable dir") {
+        CHECK(f.run("/usr/bin:/bin", {"TMPDIR=" + (open / "mine").string()}) == 1);
+        CHECK(f.output().contains("TMPDIR=$HOME/.cache"));
+    }
+    SECTION("a TMPDIR symlink to an others-writable dir") {
+        std::filesystem::create_directory_symlink(open, f.tmp.path() / "link");
+        CHECK(f.run("/usr/bin:/bin", {"TMPDIR=" + (f.tmp.path() / "link").string()}) == 1);
+        CHECK(f.output().contains("TMPDIR=$HOME/.cache"));
+    }
+    SECTION("a TMPDIR writable by a group the user shares with others") {
+        std::vector<gid_t> groups(static_cast<std::size_t>(::getgroups(0, nullptr)));
+        groups.resize(
+            static_cast<std::size_t>(::getgroups(static_cast<int>(groups.size()), groups.data())));
+        const auto other = std::ranges::find_if(groups, [](gid_t g) { return g != ::getgid(); });
+        if (other == groups.end()) {
+            SKIP("needs a supplementary group");
+        }
+        const auto shared = f.tmp.path() / "shared";
+        std::filesystem::create_directory(shared);
+        REQUIRE(::chown(shared.c_str(), static_cast<uid_t>(-1), *other) == 0);
+        std::filesystem::permissions(
+            shared, std::filesystem::perms::owner_all | std::filesystem::perms::group_all);
+        CHECK(f.run("/usr/bin:/bin", {"TMPDIR=" + shared.string()}) == 1);
+        CHECK(f.output().contains("TMPDIR=$HOME/.cache"));
+    }
+    SECTION("an others-writable install dir") {
+        CHECK(f.run("/usr/bin:/bin", {"LOL_INSTALL_DIR=" + open.string()}) == 1);
+        CHECK(f.output().contains("LOL_INSTALL_DIR=$HOME/.local/bin"));
+        CHECK(test::listing(open) == std::vector<std::string>{"mine"});
+    }
+    INFO(f.output());
+    CHECK_FALSE(f.output().contains("downloading"));
+    CHECK(!std::filesystem::exists(f.bin / "lol"));
+    CHECK(!std::filesystem::exists(f.home / ".bashrc"));
+}
+
+TEST_CASE("install.sh stages in a sticky shared dir like /tmp", "[update][slow]") {
+    if (!have("curl") || !have("openssl")) {
+        SKIP("needs curl and openssl");
+    }
+    const Fixture f;
+    const auto sticky = f.tmp.path() / "sticky";
+    std::filesystem::create_directory(sticky);
+    std::filesystem::permissions(sticky,
+                                 std::filesystem::perms::all | std::filesystem::perms::sticky_bit);
+    REQUIRE(f.run("/usr/bin:/bin", {"TMPDIR=" + sticky.string()}) == 0);
+    INFO(f.output());
+    CHECK(test::read_file(f.bin / "lol") == test::fake_binary("0.2.0"));
+    CHECK(test::listing(sticky).empty());
 }

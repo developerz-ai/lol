@@ -396,7 +396,6 @@ struct Hive::Member {
     std::string worktree;       // its PR's worktree; empty = it runs in the checkout
     bool beside = false;        // another worktree member ran while it did: its worktree was needed
     std::shared_ptr<void> hold; // its worktree's live marker, for as long as the member exists
-    std::string note;           // what opening its worktree left to say: in its next report
     bool read_only = false;
     bool plans = false;
     bool advises = false; // `advisor`: no tools, no repo, no audit; its brief is all it has
@@ -1126,7 +1125,6 @@ Hive::spawn(const boost::json::object& args) {
     auto worktree = arg_string(args, "worktree");
     fs::path cwd = deps_.cwd;
     std::shared_ptr<void> hold;          // tells pruning a live agent works in the worktree
-    std::string note;                    // what opening it left to say
     std::optional<Reservation> reserved; // the worktree's place under the cap, until spawned
     if (!worktree.empty()) {
         if (read_only) {
@@ -1156,7 +1154,6 @@ Hive::spawn(const boost::json::object& args) {
         }
         cwd = opened->path;
         hold = std::move(opened->hold);
-        note = std::move(opened->note);
     }
     // Claims are kept relative to the repo root: one in a worktree is under its directory, so it
     // never meets a claim in the checkout or in another worktree.
@@ -1178,7 +1175,6 @@ Hive::spawn(const boost::json::object& args) {
     member->cwd = cwd;
     member->worktree = worktree;
     member->hold = std::move(hold);
-    member->note = std::move(note);
     member->read_only = read_only;
     member->plans = plans;
     member->advises = advises;
@@ -1531,10 +1527,6 @@ asio::awaitable<Hive::Report> Hive::run_member(std::shared_ptr<Member> member, s
                             member->name,
                             join(named, ", "),
                             more);
-    }
-    if (!member->note.empty()) {
-        body += std::format("\n\nlol: worktree {}: {}", member->worktree, member->note);
-        member->note.clear();
     }
     if (ended && !member->worktree.empty()) {
         body = co_await pr_report(*member, std::move(body));

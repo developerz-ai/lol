@@ -422,9 +422,6 @@ namespace {
 
 // In the worktree's own git dir (.git/worktrees/<name>/): git never shows it in a status.
 constexpr std::string_view kSetupDone = "lol-setup-done";
-// Beside it: `git submodule update --init --recursive` exited 0 here once. Until then each open
-// runs it again; what a revision the user switches to later adds is theirs to check out.
-constexpr std::string_view kSubmodulesDone = "lol-submodules-done";
 
 // Waits for, then holds, the flock of `dir` until destroyed: two `lol -w` starts for one name take
 // turns. The directory itself is locked, so no lock file is left behind. A filesystem that cannot
@@ -537,25 +534,38 @@ bool merged_branch(const fs::path& root, const std::string& branch, const RunCom
 // A worktree that exists, before its setup: the setup the project asks for, while it has not
 // succeeded once (its marker is in the worktree's git dir).
 struct Prepared {
+    fs::path root; // the main checkout
     Worktree wt;
     fs::path marker;
     std::optional<SetupCommand> setup;
-    // .gitmodules, and `git submodule update --init --recursive` has not exited 0 in it yet:
-    // checked out before the setup, again on each open until it has.
+    // Just made, with .gitmodules: its submodules are checked out before the setup.
     bool submodules = false;
-    fs::path submodules_marker;
 };
 
 // `git worktree add` leaves a submodule's directory empty: reads, greps and builds there would
-// miss its code with no hint. Checked out like a clone would be, in the setup's time budget.
+// miss its code with no hint. Checked out like a clone would be, in the setup's time budget, and
+// only in a worktree lol has just made: nothing ignored is there yet for the update to overwrite.
+// A reused worktree is never updated; what a revision the user switched to needs is theirs.
 std::array<std::string, 7> submodule_argv(const fs::path& tree) {
     return {"git", "-C", tree.string(), "submodule", "update", "--init", "--recursive"};
 }
 
-std::string submodules_failed(std::string_view why) {
-    return std::format("its submodules could not be checked out ({}): their directories are empty "
-                       "there; run `git submodule update --init --recursive` in it",
-                       why);
+// The update failed: the worktree lol has just made goes again (its branch stays), so the next
+// open starts from a fresh checkout rather than half-filled submodules.
+Error submodules_failed(const Prepared& p, const RunCommand& run, std::string_view why) {
+    Error e{.exit = Exit::stopped,
+            .message = std::format("the submodules of {} could not be checked out ({}): the "
+                                   "worktree was removed",
+                                   p.wt.path.string(),
+                                   why),
+            .fix = std::format("check that git can fetch them: git -C {} submodule update "
+                               "--init --recursive",
+                               shell_word(p.root.string()))};
+    if (auto gone = git_ok(run, p.root, {"worktree", "remove", "--force", p.wt.path.string()});
+        !gone) {
+        e.message += std::format("; removing it failed too: {}", gone.error().message);
+    }
+    return e;
 }
 
 std::expected<Prepared, Error>
@@ -568,8 +578,7 @@ prepare_worktree(const fs::path& start, std::string_view name, const RunCommand&
                 .branch = std::format("lol/{}", name),
                 .created = false,
                 .copied_env = {},
-                .setup = std::nullopt,
-                .note = {}};
+                .setup = std::nullopt};
     if (auto ok = exclude_lol_state(repo_root, run); !ok) {
         return std::unexpected(ok.error());
     }
@@ -647,12 +656,12 @@ prepare_worktree(const fs::path& start, std::string_view name, const RunCommand&
                   .message = std::format("cannot find the git dir of {}", wt.path.string()),
                   .fix = {}});
     }
-    Prepared out{.wt = std::move(wt),
+    Prepared out{.root = repo_root,
+                 .wt = std::move(wt),
                  .marker = *git_dir / kSetupDone,
                  .setup = std::nullopt,
-                 .submodules = false,
-                 .submodules_marker = *git_dir / kSubmodulesDone};
-    out.submodules = fs::exists(out.wt.path / ".gitmodules") && !fs::exists(out.submodules_marker);
+                 .submodules = false};
+    out.submodules = out.wt.created && fs::exists(out.wt.path / ".gitmodules");
     if (fs::exists(out.marker)) {
         return out;
     }
@@ -692,11 +701,10 @@ std::expected<Worktree, Error> ensure_worktree(const fs::path& repo_root,
     if (prepared->submodules) {
         auto r = setup_run(submodule_argv(prepared->wt.path), prepared->wt.path);
         if (!r || r->exit != 0) {
-            prepared->wt.note = submodules_failed(
-                r ? std::string{trim(tail(r->err.empty() ? r->out : r->err, 300))} : r.error());
-            log::warn("worktree {}: {}", prepared->wt.path.string(), prepared->wt.note);
-        } else if (auto ok = append_lines(prepared->submodules_marker, {}, {"ok"}); !ok) {
-            return std::unexpected(ok.error());
+            return std::unexpected(submodules_failed(
+                *prepared,
+                run,
+                r ? std::string{trim(tail(r->err.empty() ? r->out : r->err, 300))} : r.error()));
         }
     }
     const auto& wanted = prepared->setup;
@@ -1678,7 +1686,6 @@ GitWorktrees::open(std::string name) {
         co_return std::unexpected(std::move(opened.error()));
     }
     auto& p = opened->prepared;
-    std::string note;
     if (p.submodules) {
         tools::SpawnSpec spec;
         const auto argv = submodule_argv(p.wt.path);
@@ -1688,10 +1695,13 @@ GitWorktrees::open(std::string name) {
         spec.separate_stderr = true;
         auto r = co_await tools::run_command(std::move(spec), kSetupOutput, kSetupTimeout);
         if (!r || r->exit_code != 0) {
-            note = submodules_failed(
-                r ? std::string{trim(tail(r->err.empty() ? r->out : r->err, 300))} : r.error());
-        } else if (auto ok = append_lines(p.submodules_marker, {}, {"ok"}); !ok) {
-            co_return std::unexpected(flat(ok.error()));
+            auto why =
+                r ? std::string{trim(tail(r->err.empty() ? r->out : r->err, 300))} : r.error();
+            opened->live.reset(); // let go before it is removed
+            co_return std::unexpected(
+                flat(co_await on_pool(blocking_, [&p, run = run_, w = std::move(why)] {
+                    return submodules_failed(p, run, w);
+                })));
         }
     }
     if (p.setup) {
@@ -1734,8 +1744,8 @@ GitWorktrees::open(std::string name) {
             }
         }
     }
-    co_return agent::Worktrees::Lease{
-        .path = std::move(p.wt.path), .hold = std::move(opened->live), .note = std::move(note)};
+    co_return agent::Worktrees::Lease{.path = std::move(p.wt.path),
+                                      .hold = std::move(opened->live)};
 }
 
 boost::asio::awaitable<std::expected<void, std::string>> GitWorktrees::discard(fs::path tree) {

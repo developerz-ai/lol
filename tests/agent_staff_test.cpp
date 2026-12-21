@@ -426,6 +426,17 @@ TEST_CASE("staff: a judge list prefers the first of a family that did none of th
     CHECK(b.board.models_for("review").front() == "z-ai/claude");
 }
 
+TEST_CASE("staff: a judge's family preference reorders its mix only, never its `then` fallbacks",
+          "[agent][staff]") {
+    Board b;
+    REQUIRE(b.board.apply({{"role", "judge"}, {"model", "gpt then glm"}, {"until", "exit"}}));
+    b.board.run_on(b.board.base());
+    b.board.worked("r/gpt-5-mini");
+    // GLM is of another family, but only a stand-in: GPT judges until it fails.
+    CHECK(b.board.judge_now() == std::vector<std::string>{"z-ai/gpt", "z-ai/glm"});
+    CHECK(b.board.models_for("review") == std::vector<std::string>{"z-ai/gpt", "z-ai/glm"});
+}
+
 TEST_CASE("staff: main is one model; several are refused with the `then` hint", "[agent][staff]") {
     Board b;
     const auto mixed = b.board.apply({{"role", "main"}, {"model", "kimi, glm"}});

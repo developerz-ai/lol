@@ -67,7 +67,7 @@ public:
     [[nodiscard]] Result<std::string> scratch();
     // Deletes this home's scratchpads (Paths::scratchpads) older than a day whose session no lol
     // holds: what a lol killed or crashed left. Only when lol-<uid> and the root are real dirs of
-    // ours.
+    // ours, each through an opened fd (config::remove_dir).
     [[nodiscard]] Result<std::string> scratchpads();
     // Deletes heavy_slots/heavy_queue rows whose pid is dead.
     [[nodiscard]] Result<std::string> heavy();

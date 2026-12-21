@@ -490,7 +490,8 @@ asio::awaitable<std::expected<void, Failure>> Agent::maybe_compact(Why why) {
             // made behind others goes first, as for any request.
             auto shape = request_shape();
             drop_thinking_on_new_prefix(shape);
-            auto done = co_await services_.compactor->summarise(history_, shape, pins, keep);
+            auto done = co_await services_.compactor->summarise(
+                history_, shape, pins, keep, failover_notice(services_.observer));
             if (!done) {
                 if (why == Why::user || cancelled_) {
                     co_return std::unexpected(std::move(done.error()));
@@ -595,7 +596,7 @@ asio::awaitable<void> Agent::hand_over() {
     drop_thinking_on_new_prefix(shape); // the summary request replays the history behind it
     // Changes the history only once the whole summary is there.
     auto done = co_await services_.compactor->summarise(
-        history_, shape, pins, last_exchange_tokens(history_));
+        history_, shape, pins, last_exchange_tokens(history_), failover_notice(services_.observer));
     const auto after = estimate_tokens(history_);
     if (done) {
         services_.observer.on_compact(spec_.name, before, after);
@@ -1042,20 +1043,12 @@ asio::awaitable<TurnEnd> Agent::run_on_strand(std::string user_text) {
         try {
             streamed = co_await asio::co_spawn(
                 strand_,
-                stream_through(
-                    services_.model,
-                    req,
-                    sink,
-                    std::move(models),
-                    &answered,
-                    [this](std::string_view was, std::string_view to, const provider::Error& why) {
-                        services_.observer.on_notice(std::format(
-                            "▶ failover: {} → {} ({})",
-                            was,
-                            to,
-                            why.status != 0 ? std::to_string(why.status)
-                                            : std::string{provider::to_string(why.kind)}));
-                    }),
+                stream_through(services_.model,
+                               req,
+                               sink,
+                               std::move(models),
+                               &answered,
+                               failover_notice(services_.observer)),
                 asio::bind_cancellation_slot(sig->slot(), asio::use_awaitable));
         } catch (const std::exception& e) {
             internal_error = e.what(); // Esc aborts the stream by throwing operation_aborted
@@ -1063,6 +1056,7 @@ asio::awaitable<TurnEnd> Agent::run_on_strand(std::string user_text) {
         if (cancelled_) {
             co_return TurnEnd{TurnEnd::Status::cancelled, {}};
         }
+        req.messages.clear(); // the history it carried is sent: one copy of it during the step
         if (answered.empty()) {
             answered = req.model;
         }

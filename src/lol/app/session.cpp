@@ -459,8 +459,7 @@ Session::~Session() {
     // What is still suspended (a kill in its grace, a `pr` wait) is destroyed here and not with
     // io_: its destructors report to members that are gone by then.
     io_.drop_pending();
-    // Nothing that runs can write there now. Then the guard is told: a lol that starts next on the
-    // same session makes the same dir, which this guard must not delete when it ends.
+    // Nothing that runs can write there now. Then the guard lets go of it too.
     if (scratchpad_) {
         scratchpad_.reset();
         if (guard_) {
@@ -1484,14 +1483,11 @@ std::expected<Session::Crew, Error> Session::crew_for(const agent::Staff& staff,
 }
 
 void Session::open_scratchpad() {
-    auto pad = config::Scratchpad::open(
-        paths_.scratchpads, scratch_dir_, config::scratchpad_name(session_id_, paths_.lol_dir()));
+    auto pad = config::Scratchpad::open(paths_.scratchpads,
+                                        config::scratchpad_name(session_id_, paths_.lol_dir()));
     if (!pad) {
-        log::warn("scratchpad: {}", pad.error().message);
+        log::warn("scratchpad: {}", pad.error().message); // none: the prompt names none
         return;
-    }
-    if (!pad->refused().empty()) {
-        log::warn("scratchpad: {}; using {}", pad->refused(), pad->path().string());
     }
     // A SIGTERM to the REPL or a kill -9 ends lol before its destructor: the guard deletes it then.
     if (guard_) {

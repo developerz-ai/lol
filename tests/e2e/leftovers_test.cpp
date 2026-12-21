@@ -21,6 +21,7 @@
 #include <ranges>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
 
 #ifndef LOL_E2E_FAKE_MCP
@@ -167,6 +168,10 @@ void check_nothing_left(const Child& lol, const LolWorld& world, const FixtureRe
     CHECK(zombies.empty());
     CHECK(lock_files(repo.root() / "tmp" / "lol").empty());
     CHECK(lock_files(world.home() / ".lol" / "locks").empty());
+    // TMPDIR is the world's home: every scratchpad went, by lol or by its guard after a kill -9.
+    const auto pads = world.home() / std::format("lol-{}", ::geteuid()) / "scratchpad";
+    std::error_code ec;
+    CHECK((!std::filesystem::exists(pads, ec) || std::filesystem::is_empty(pads, ec)));
 }
 
 } // namespace
