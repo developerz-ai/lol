@@ -2,10 +2,10 @@
 // two subagents and an MCP stdio server ends — by Esc + /exit, or by kill -9 of lol — and
 // within 3 s no process of the run is alive, nothing is a zombie, and no lock or heavy slot is
 // held. After a crash, the next lol start must also leave nothing stale.
-#include "lol/config/fd.hpp"
 #include "lol/config/project.hpp"
 #include "lol/config/scratchpad.hpp"
 
+#include "../support/mount_ids.hpp" // shared with the unit tests
 #include "support/fake_provider.hpp"
 #include "support/fixture_repo.hpp"
 #include "support/lol.hpp"
@@ -192,10 +192,6 @@ std::filesystem::path marked_pad(const LolWorld& world) {
 
 // Without a mount id from statx (Linux < 5.8) lol cannot prove a pad is on its root's mount and
 // keeps it whole by design (07-storage § The scratchpad): then it must still be there.
-bool kernel_gives_mount_ids() {
-    const lol::config::Fd root{::open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC)};
-    return (lol::config::mount_id(root.get()).mask & lol::config::kStatxMntId) != 0;
-}
 
 void check_nothing_left(const Child& lol,
                         const LolWorld& world,
@@ -211,7 +207,7 @@ void check_nothing_left(const Child& lol,
     CHECK(lock_files(world.home() / ".lol" / "locks").empty());
     // The run's own pad went, marker and all, by lol or by its guard after a kill -9; and so did
     // every other of this home's (the next start's).
-    if (!kernel_gives_mount_ids()) {
+    if (!lol::test::kernel_gives_mount_ids()) {
         CHECK(std::filesystem::exists(pad / "marker.txt"));
         for (const auto& kept : pads_of(world)) {
             std::error_code ignored;

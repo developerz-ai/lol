@@ -192,19 +192,21 @@ trap 'rm -rf "$tmp"; rm -f "$copy"' EXIT
     die "cannot write $install_dir/lol"
 say "installed $installed to $install_dir/lol"
 
+# PATH gets the checked real dir, never the name it was given: a link to it in a dir others can
+# write could be pointed elsewhere later.
 case ":$PATH:" in
-*":$install_dir:"*) ;;
+*":$target:"*) ;;
 *)
     case ${SHELL:-} in
-    */zsh) rc="$HOME/.zshrc" line="export PATH=\"$install_dir:\$PATH\"" ;;
-    */bash) rc="$HOME/.bashrc" line="export PATH=\"$install_dir:\$PATH\"" ;;
-    */fish) rc="$HOME/.config/fish/config.fish" line="fish_add_path \"$install_dir\"" ;;
-    *) rc="$HOME/.profile" line="export PATH=\"$install_dir:\$PATH\"" ;;
+    */zsh) rc="$HOME/.zshrc" line="export PATH=\"$target:\$PATH\"" ;;
+    */bash) rc="$HOME/.bashrc" line="export PATH=\"$target:\$PATH\"" ;;
+    */fish) rc="$HOME/.config/fish/config.fish" line="fish_add_path \"$target\"" ;;
+    *) rc="$HOME/.profile" line="export PATH=\"$target:\$PATH\"" ;;
     esac
     if ! grep -qsF "$line" "$rc"; then
         # A read-only rc file (managed by a dotfiles tool) costs a hint, not the rest.
         if mkdir -p "$(dirname "$rc")" 2>/dev/null && { printf '\n%s\n' "$line" >>"$rc"; } 2>/dev/null; then
-            say "added $install_dir to PATH in $rc (open a new shell, or: $line)"
+            say "added $target to PATH in $rc (open a new shell, or: $line)"
         else
             say "cannot write $rc: add this line to your shell's startup file yourself: $line"
         fi

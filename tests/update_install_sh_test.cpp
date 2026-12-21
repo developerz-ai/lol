@@ -404,6 +404,26 @@ TEST_CASE("install.sh takes a version without its v", "[update][slow]") {
     CHECK(test::read_file(f.bin / "lol") == test::fake_binary("0.2.0"));
 }
 
+TEST_CASE("install.sh puts the checked real dir on PATH, never the link it was given",
+          "[update][slow]") {
+    if (!have("curl")) {
+        SKIP("needs curl");
+    }
+    const Fixture f;
+    const auto real = f.home / "real-bin";
+    std::filesystem::create_directories(real);
+    std::filesystem::permissions(real, std::filesystem::perms::owner_all);
+    const auto link = f.home / "bin-link";
+    std::filesystem::create_directory_symlink(real, link);
+    REQUIRE(f.run("/usr/bin:/bin", {"LOL_SKIP_SIGNATURE=1", "LOL_INSTALL_DIR=" + link.string()}) ==
+            0);
+    INFO(f.output());
+    CHECK(std::filesystem::exists(real / "lol"));
+    const auto rc = test::read_file(f.home / ".bashrc");
+    CHECK(rc.contains(std::format("export PATH=\"{}:$PATH\"", real.string())));
+    CHECK_FALSE(rc.contains(link.string()));
+}
+
 TEST_CASE("install.sh works without awk, and a read-only rc file only costs a hint",
           "[update][slow]") {
     if (!have("curl")) {
