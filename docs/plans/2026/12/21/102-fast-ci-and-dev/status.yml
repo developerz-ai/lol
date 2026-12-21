@@ -1,0 +1,22 @@
+plan: 102-fast-ci-and-dev
+title: "fast CI and dev loop: fakes instead of waits, ASan e2e once, a tidy cache"
+status: planned
+created_by: "claude (opus 5.5), coordinator + one test hunter"
+worked_by: ""
+owner: developerz-ai
+percent: 0
+current_focus: "the baseline runs (overview § Preflight): a small PR and a nightly on main after v1.1.0"
+slices:
+  - { file: 01-fast-ci-and-dev.md, status: planned, percent: 0 }
+prs:
+  - { id: 1, slices: [01-fast-ci-and-dev.md], base: main, depends_on: ["#140"], gate: "heavy bin/check", number: null, state: planned }
+evidence:
+  - "baseline (#140 head 435997d, run 50816175140): wall 19.5 min; tidy legs 909-1150 s; gcc-14 989 s (build 593, unit 122, other 219); clang-19 643 s; tsan 382 s; bench 244 s"
+  - "baseline (pre-#140 green code PRs): wall 399-511 s, median 444 s"
+  - "baseline (local, 8 cores): bin/test 62-66 s; bin/check <kv.cpp> 54 s (tidy 34 s); one .cpp edit 16.8 s (archive 8.3 s); tidy kv.cpp 48.9 s vs compile 5.4 s"
+  - "measured: tmpfs TMPDIR, ten disk-bound cases 137 -> 88 s summed; e2e no change"
+works: []
+tried_failed: []
+deviations: []
+next_step: "/feature on 01-fast-ci-and-dev.md; first a baseline run of a small PR and a nightly (the after numbers are not measured yet)"
+last_updated: 2026-12-21

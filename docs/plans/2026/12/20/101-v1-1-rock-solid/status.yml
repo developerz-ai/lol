@@ -1,19 +1,21 @@
 plan: 101-v1-1-rock-solid
 title: "lol v1.1: rock solid, and great at shipping products"
-status: in_progress
+status: done
 created_by: "claude (opus 5.5), with fable and opus hunters"
 worked_by: "claude (opus 5.5), coordinator + 12 seats"
 owner: developerz-ai
-percent: 90
-current_focus: "one PR for the whole plan (owner, 2026-12-20): 01+02+03 seats in parallel, then 04"
+percent: 100
+current_focus: "shipped as v1.1.0"
 slices:
-  - { file: 01-hotfix.md, status: in_review, percent: 95 }
-  - { file: 02-core.md, status: in_review, percent: 95 }
-  - { file: 03-devex-ci.md, status: in_review, percent: 95 }
-  - { file: 04-prompts-docs-release.md, status: in_review, percent: 95 }
+  - { file: 01-hotfix.md, status: done, percent: 100 }
+  - { file: 02-core.md, status: done, percent: 100 }
+  - { file: 03-devex-ci.md, status: done, percent: 100 }
+  - { file: 04-prompts-docs-release.md, status: done, percent: 100 }
 prs:
-  - { id: all, slices: [01-hotfix.md, 02-core.md, 03-devex-ci.md, 04-prompts-docs-release.md], base: main, depends_on: [], gate: "heavy bin/check", number: 140, state: open }
+  - { id: all, slices: [01-hotfix.md, 02-core.md, 03-devex-ci.md, 04-prompts-docs-release.md], base: main, depends_on: [], gate: "heavy bin/check", number: 140, state: merged }
 evidence:
+  - "PR #140 merged (c91f847) after every review thread was answered and resolved; ctest 2677 green; CI green on main"
+  - "v1.1.0 tag on c91f84704b8b0fd83c42775d784c2b9dada2f673; ci.yml run 50888229455 green on that commit; release.yml run 50888598647 green (build both arches, sign, old-update from 1.0.1, publish, verify on 8 distro/arch pairs); SHA256SUMS.sig verified by hand against install.sh's public key"
   - "bin/test: 2198 unit; ctest -L e2e|slow|fuzz: 351; all green (2026-12-21)"
   - "bin/ci clang-19 (format + ASan/UBSan/LSan, every test): green"
   - "11 replays and the long e2e red on v1.0.0, green on the branch"
@@ -21,5 +23,5 @@ works: []
 tried_failed: []
 deviations:
   - "one PR for the whole plan instead of four (owner, 2026-12-20: \"do 1 big pr\"): 01 rows folded into the 02 seat owning their files, 03 seats beside them, 04 prompts and skills started early; v1.0.1 is not cut separately, v1.1.0 carries the hotfix"
-next_step: "PR #140 to green and merged (bin/pr-wait 140, bin/pr-merge 140), then the release skill: v1.1.0"
+next_step: "none: released as v1.1.0 on 2026-12-21; follow-ups in 2026/12/21/102 and 1.1.x"
 last_updated: 2026-12-21
