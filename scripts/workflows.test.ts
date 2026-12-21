@@ -167,7 +167,7 @@ describe('ci.yml: the legs come from the scope (CI5, CI24-CI27)', () => {
   });
 
   test('the lint leg grades prose and scripts on every change, without vcpkg (CI5)', () => {
-    expect(ci).toMatch(/- \{ name: lint, .*args: "--only public-tree,scripts" \}/);
+    expect(ci).toMatch(/- \{ name: lint, .*args: "--only public-tree,format,scripts" \}/);
     expect(jobIds(ci)).not.toContain('public-tree');
     const build = jobBody(ci, 'build');
     expect(build).toContain(`VCPKG_LEG: ${expr("matrix.name != 'lint'")}`);

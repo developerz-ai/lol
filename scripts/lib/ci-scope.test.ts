@@ -133,7 +133,7 @@ test("the matrix JSON is CI's include list: args one string, shard always set", 
     name: 'lint',
     cc: 'clang-19',
     cxx: 'clang++-19',
-    args: '--only public-tree,scripts',
+    args: '--only public-tree,format,scripts',
     shard: '1/1',
   });
   expect(json.at(-1)?.['shard']).toBe('1/1');

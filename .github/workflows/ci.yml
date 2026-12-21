@@ -42,13 +42,14 @@ jobs:
       # exactly (scripts/lib/workflow.ts reads the lines). Together they run every bin/check stage
       # once; asan, whose verdict depends on the compiler, on both. The end-to-end suite runs under
       # ASan on Clang alone (GCC's is 1.75x slower on it, and tsan runs the suite too); the release
-      # compiler grades it every night. lint needs no compiler and no vcpkg: it grades prose and
-      # scripts on every change, docs-only ones too.
+      # compiler grades it every night. lint needs no compiler and no vcpkg: it grades prose,
+      # scripts and formatting on every change, docs-only ones too; format is here and not before
+      # asan, where one unformatted line once cost the leg its whole verdict.
       LEGS: |
-        - { name: lint, cc: clang-19, cxx: clang++-19, args: "--only public-tree,scripts" }
+        - { name: lint, cc: clang-19, cxx: clang++-19, args: "--only public-tree,format,scripts" }
         - { name: gcc-14, cc: gcc-14, cxx: g++-14, args: "--only asan" }
         - { name: gcc-14-e2e, cc: gcc-14, cxx: g++-14, args: "--only e2e", nightly: true }
-        - { name: clang-19, cc: clang-19, cxx: clang++-19, args: "--only format,asan,e2e" }
+        - { name: clang-19, cc: clang-19, cxx: clang++-19, args: "--only asan,e2e" }
         - { name: bench, cc: clang-19, cxx: clang++-19, args: "--only bench" }
         - { name: tsan, cc: clang-19, cxx: clang++-19, args: "--only tsan" }
         - { name: tidy-1, cc: clang-19, cxx: clang++-19, args: "--only tidy", shard: 1/4 }
@@ -141,12 +142,12 @@ jobs:
         run: |
           build="ninja-build ccache mold"
           case "$LEG" in
-            lint) command -v shellcheck >/dev/null && exit 0; packages="shellcheck" ;;
+            lint) packages="clang-format-19 shellcheck" ;;
             gcc-14*) packages="$build" ;;
             tidy-*) packages="$build clang-19 clang-tidy-19" ;;
             tsan) packages="$build clang-19 libclang-rt-19-dev llvm-19" ;;
-            # clang-19: format and asan; bench: the kernel bench's LTO link needs llvm-19.
-            *) packages="$build clang-19 libclang-rt-19-dev clang-format-19 llvm-19" ;;
+            # clang-19: asan and e2e; bench: the kernel bench's LTO link needs llvm-19.
+            *) packages="$build clang-19 libclang-rt-19-dev llvm-19" ;;
           esac
           # shellcheck disable=SC2086 # a word list
           ci/apt-tools.sh $packages

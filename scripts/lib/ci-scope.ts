@@ -7,7 +7,7 @@ import { isTooling } from './includes';
 import { tidyScope } from './scope';
 import type { Leg } from './workflow';
 
-/** The leg that grades prose and the scripts (public-tree, scripts stages): it runs on every change. */
+/** The leg of the public-tree, format and scripts stages: it runs on every change. */
 export const LINT_LEG = 'lint';
 /** The leg of bench/selftest, the eval harness and the kernel bench. */
 export const BENCH_LEG = 'bench';

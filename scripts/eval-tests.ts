@@ -1,7 +1,7 @@
 // bun scripts/eval-tests.ts: the eval harness's own unit tests (evals/tests/, Python, no network,
 // no model), as slices of its test cases side by side. By case and not by file: two of the five
-// files hold 331 of the 347 s they took in turn on a busy box, so files side by side would still
-// wait for one of them; the slices took 119 s, 4 at a time, on the same box.
+// files hold 95 % of the time, so files side by side would still wait for one of them. On a CI
+// runner: 86 s in turn, 21 s as slices, 4 at a time.
 
 import { availableParallelism } from 'node:os';
 import { join } from 'node:path';

@@ -20,7 +20,7 @@ import { type Lock, tryLock } from './lock';
 /** The tmpfs every Linux has; a container's may be 64 MiB, a hardened box's mounted noexec. */
 export const TMPFS = '/dev/shm';
 
-/** Free space the tmpfs must have, in MiB. */
+/** Free space the tmpfs must have, in MiB: the fast tests, 8 at a time, held 600 at their peak. */
 export const NEED_MIB = 2048;
 
 const PREFIX = 'lol-run-';

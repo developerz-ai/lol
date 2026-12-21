@@ -12,7 +12,7 @@ const leg = (name: string, args: string, shard = '1/1', nightly = false): Leg =>
   nightly,
 });
 const legs = [
-  leg('lint', '--only public-tree,scripts'),
+  leg('lint', '--only public-tree,format,scripts'),
   leg('gcc-14', '--only asan'),
   leg('gcc-14-e2e', '--only e2e', '1/1', true),
   leg('bench', '--only bench'),
@@ -44,7 +44,7 @@ test('bin/ci --list marks the legs CI runs for this change, and why', () => {
 });
 
 test('the lint leg needs no compiler; a leg that builds does', () => {
-  expect(needsCompiler(leg('lint', '--only public-tree,scripts'))).toBe(false);
+  expect(needsCompiler(leg('lint', '--only public-tree,format,scripts'))).toBe(false);
   expect(needsCompiler(leg('gcc-14', '--only asan'))).toBe(true);
   expect(needsCompiler(leg('x', '--skip tidy'))).toBe(true);
 });

@@ -59,7 +59,7 @@ Boost.Asio C++20 coroutines on a small pool (the cores, 2 to 4). One strand per 
 | **mmap reads** | `read` maps files over 1 MiB, paged by a cached line index; never a whole-file `std::string` |
 | **No third-party source in git** | vcpkg downloads everything, pinned by baseline or SHA512; only port recipes (`vcpkg-ports/`) are tracked |
 | **No exceptions on hot paths** | `std::expected<T, Error>` for every fallible operation; exceptions only at the boundary (config parse, startup) |
-| **Static, stripped, LTO** | release: `-O2 -flto`, `--gc-sections`, stripped; binary < 18 MiB (`bench/budgets.json`). On x86_64 musl the start-up walk over `.eh_frame` is linked out (`src/musl_start.cpp`): the unwinder uses the linker's sorted table instead |
+| **Static, stripped, LTO** | release: `-O2 -flto`, `--gc-sections`, stripped; binary < 18 MiB (`bench/budgets.json`). |
 | **Budgets, measured** | idle REPL RSS < 25 MB; RSS with 6 subagents streaming < 80 MB; `lol -v` < 5 ms; first token overhead (lol's own) < 10 ms, **not met** ([00 § Limits](00-thesis.md#limits)). `bench/run.sh` grades the musl binary that ships (the glibc build's size is reported, not graded), by hand on a quiet box; `release.yml`'s `bench` job grades the budgets on the musl binary before signing; CI checks the SIMD kernels, for a clear regression |
 
 **First token**, two numbers, both from launch to the first text event of `lol -p --json`, against a provider that answers at once, with the model lists cached as on every start but the first:
@@ -67,7 +67,7 @@ Boost.Asio C++20 coroutines on a small pool (the cores, 2 to 4). One strand per 
   - Without git it is easier than what a user gets in a repo, and than what this metric measured before #52: do not compare it with older numbers.
 - `first_token_repo_ms`, what a user waits: the same with git on `PATH`. Reported without a budget, so a regression in it fails nothing, until a quiet box gives a number to set one from. On the busy box its median was usually 10 to 30 ms higher, although the git calls run beside lol's own start.
 
-No single large wait in lol's own part: the process and its threads, opening `lol.db` and writing the session row (two fsyncs), TLS setup, then the request. Counted on the v1.1.0 musl binary (callgrind and strace, so the box's load does not matter), a one-answer run is 48.0 M instructions, 19 M of them the unwinder's: a walk over all of `.eh_frame` before `main()`, and a sort of it at the first throw. The x86_64 build now leaves both out (`src/musl_start.cpp`): 29.0 M, measured on that binary with the two calls patched out.
+No single large wait in lol's own part: the process and its threads, opening `lol.db` and writing the session row (two fsyncs), TLS setup, then the request. Counted on the v1.1.0 musl binary (callgrind and strace, so the box's load does not matter), a one-answer run is 48.0 M instructions, 19 M of them the unwinder's: a walk over all of `.eh_frame` before `main()`, and a sort of it at the first throw.
 
 ## Allocator
 musl's malloc, no replacement. mimalloc 3.6 was the plan because musl's is known to be slow under string/JSON churn; measured on the static x86_64 binary (`bench/`, busy 8-core box), it bought no speed and broke the memory budgets:
@@ -122,7 +122,7 @@ Measured on an 8-core box, GCC 16, unless it says otherwise. The files: `cmake/s
 | mold, else lld; split DWARF | `LOL_USE_MOLD`, `LOL_SPLIT_DWARF`, on in the debug preset | the linker no longer copies debug info, so relinking `lol_tests` takes 1.5 s |
 | Thin archive | `liblol_core.a` lists its objects instead of holding a copy of each, and has no symbol index when mold or lld links (both ignore it); every build but a release one | a full archive is rewritten whole on every edit, and GNU ar takes seconds to index one: the archive step went from 6.7 to 0.1 s (medians of 3, busy box); one `.cpp` edit → `lol_tests` relinked took 11.3 s before and 5.3 s with the index still made (idle box) |
 | Asio/Beast compiled once | `src/boost_impl.cpp` (`BOOST_ASIO_SEPARATE_COMPILATION`) | every other file reads their headers only |
-| The kernel bench links only its kernels | `lol_kernels`, an object library that `lol_core` and `lol_bench_kernels` share | the bench needs a release LTO build of a dozen files, not of all of `lol_core` |
+| The kernel bench links only its kernels | `lol_kernels`, an object library that `lol_core` and `lol_bench_kernels` share | the bench needs a release LTO build of about 25 files, not of all 200 of `lol_core`: CI's kernel bench step went from 96 to 43 s |
 | Long test cases start first | `cmake/discover_tests.cmake` gives a `[slow]` case a ctest `COST` of 100 and `[soak]` 1000, from the tag alone | a long case that starts last runs alone at the end |
 | `.clangd` | tracked, points clangd at `build/debug` | an editor finds the compile database with no setup |
 
@@ -140,19 +140,20 @@ The paths of the checkout and the build dir are left out, so worktrees and seats
 
 ## CI (efficient)
 - One `ci.yml`, triggers `pull_request`, push to `main`, a nightly run and `workflow_dispatch`. A red or missing nightly opens an issue (`ci/nightly-watch.sh`); the nightly also fuzzes every target for 5 min (`ci/fuzz.sh`). A PR's newer push cancels its older run; runs on `main` never cancel each other.
-- Which legs run is decided by `scripts/ci-scope.ts`, the same module `bin/test --changed` uses; it fails closed. Prose, `ci/`, other `.github/` files and non-gate scripts run the `lint` leg only (`--only public-tree,scripts`: the public tree, the scripts, the docs tests, on every PR). A push to main whose tree is the very tree its PR's green run graded (one commit on main's previous tip, the PR's head up to date with it, no other PR on that head) takes that verdict for the build legs: `bin/check` reads the tree, never the commit id, so a second grading of the same tree buys nothing but runner time. The `lint` leg still runs on main: its public-tree scan has the private-word list a fork PR's run is never given.
+- Which legs run is decided by `scripts/ci-scope.ts`, the same module `bin/test --changed` uses; it fails closed. Prose, `ci/`, other `.github/` files and non-gate scripts run the `lint` leg only (`--only public-tree,format,scripts`: the public tree, clang-format, the scripts, the docs tests, on every PR). A push to main whose tree is the very tree its PR's green run graded (one commit on main's previous tip, the PR's head up to date with it, no other PR on that head) takes that verdict for the build legs: `bin/check` reads the tree, never the commit id, so a second grading of the same tree buys nothing but runner time. The `lint` leg still runs on main: its public-tree scan has the private-word list a fork PR's run is never given.
 - Matrix: Ubuntu 24.04, Bun 1.5.0 for the scripts, `LOL_TEST_SHARDS=12`. Together the legs run every `bin/check` stage; only `asan`, the one stage whose verdict depends on the compiler (warnings, `-Werror`, UBSan), runs on both:
 
 | Leg | `bin/check --only` | Runs on |
 |---|---|---|
-| `lint` | `public-tree,scripts` (no compiler) | every change |
-| `clang-19` | `format,asan,e2e` | a change that can break it |
+| `lint` | `public-tree,format,scripts` (no compiler, no vcpkg) | every change |
+| `clang-19` | `asan,e2e` | a change that can break it |
 | `gcc-14` | `asan` | the same |
 | `tsan` (Clang) | `tsan`: the `[concurrency]` unit tests and the end-to-end suite | the same |
 | `tidy-1` … `tidy-4` | `tidy` with `LOL_TIDY_SHARD=k/4` | the same |
 | `bench` | `bench`, then the kernel bench | the same |
 | `gcc-14-e2e` | `e2e` (the ASan build of `lol`, `lol_e2e_tests` and the fake MCP server) | the nightly, a run by hand, and a change to the gate itself; it reads `gcc-14`'s ccache and saves none |
 
+- `format` is in `lint`, not in a leg that compiles: a badly wrapped comment is red in half a minute and stops no test from running.
 - **End-to-end once under ASan per PR.** Its cases are the same on both compilers and GCC's ASan runs them 1.75 times slower (815 s against 464 s, summed), so a PR runs them with Clang (and again under TSan); GCC, the release compiler, runs them every night. The risk taken: a memory bug only GCC's code shows, on a path only an end-to-end case reaches, is found at night and not on the PR.
 - clang-tidy's scope: on a push to `main` the merge's change against `HEAD^1`, every file in the nightly run; on a PR the changed `.cpp` files and every `.cpp` including a changed header (all of them when `.clang-tidy`, CMake, the presets or a port changed). A file's shard is a stable hash of its path, so adding a file moves no other file to another leg's cache. Each tidy leg restores the results of all four of `main`'s legs and of its own branch into one `~/.cache/lol-tidy` (§ clang-tidy cache), and saves when it has a new clean result, red leg or green (the nightly always, which keeps the results in use from ageing out): an all-files run checks only what changed since `main`'s last one.
 - The aggregate `check` job is the one required check.

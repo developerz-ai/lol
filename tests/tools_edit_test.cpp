@@ -326,7 +326,7 @@ TEST_CASE("edit: a mistyped path names the near one", "[tools][edit]") {
 
 TEST_CASE("edit: a match plan too big to hold is refused, nothing written", "[tools][edit]") {
     ToolHarness h;
-    const std::string xs(1'000'001, 'x'); // one one-byte match past the limit
+    const std::string xs(2UZ * 1024 * 1024, 'x'); // 2 M one-byte matches
     put(h.dir, "x.txt", xs);
     auto r = h.call(lol::tools::edit_tool(),
                     json::object{{"paths", "x.txt"},

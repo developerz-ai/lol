@@ -124,13 +124,15 @@ file(GLOB_RECURSE LOL_CORE_SOURCES CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/src/lol
 
 # The byte-crunching code bench/kernels.cpp times and what that code calls: an object library that
 # lol_core and the bench share, so a release bench compiles these files and not all of lol_core.
-# `undefined symbol` when lol_bench_kernels links: add the file that defines it here.
-set(LOL_KERNEL_SOURCES
-  simd/kernels.cpp simd/simd.cpp simd/utf8.cpp
-  config/config.cpp config/env.cpp config/private_dir.cpp config/scrub.cpp
-  guards/guards.cpp guards/user_work.cpp net/sse.cpp
-  tools/fs.cpp tools/output.cpp tools/state.cpp tools/walk.cpp tools/workers.cpp ui/text.cpp)
-list(TRANSFORM LOL_KERNEL_SOURCES PREPEND ${CMAKE_SOURCE_DIR}/src/lol/)
+# Whole modules where the dependency rule (docs/idea/12-architecture.md § Modules) keeps them this
+# low, so a file added or split there needs no edit; single files of the bigger ones.
+# `undefined symbol` when lol_bench_kernels links: add the file that defines it.
+file(GLOB LOL_KERNEL_SOURCES CONFIGURE_DEPENDS
+  ${CMAKE_SOURCE_DIR}/src/lol/simd/*.cpp ${CMAKE_SOURCE_DIR}/src/lol/proc/*.cpp
+  ${CMAKE_SOURCE_DIR}/src/lol/config/*.cpp ${CMAKE_SOURCE_DIR}/src/lol/guards/*.cpp)
+foreach(name IN ITEMS net/sse tools/fs tools/output tools/state tools/walk tools/workers ui/text)
+  list(APPEND LOL_KERNEL_SOURCES ${CMAKE_SOURCE_DIR}/src/lol/${name}.cpp)
+endforeach()
 list(REMOVE_ITEM LOL_CORE_SOURCES ${LOL_KERNEL_SOURCES})
 add_library(lol_kernels OBJECT src/boost_impl.cpp ${LOL_KERNEL_SOURCES})
 target_include_directories(lol_kernels PUBLIC src ${CMAKE_BINARY_DIR}/generated)
@@ -144,27 +146,20 @@ target_link_libraries(lol_kernels
 
 add_library(lol_core STATIC ${LOL_CORE_SOURCES} ${lol_embedded_sources})
 target_link_libraries(lol_core PUBLIC lol_kernels) # its objects go into the archive, its usage to all
+# The generated headers with no compile (bin/check's tidy stage builds embedded.hpp alone). Ninja
+# makes a custom command wait for what every target that uses it depends on: with lol_core as the
+# only one, that is each lol_kernels object.
+add_custom_target(lol_embedded DEPENDS ${lol_embedded_sources})
 
 # ---- executable ---------------------------------------------------------------------
 add_executable(lol src/main.cpp)
 target_link_libraries(lol PRIVATE lol_core)
-# Linked into the static release alone; declared in every build so that clang-tidy checks it.
-add_library(lol_musl_start OBJECT EXCLUDE_FROM_ALL src/musl_start.cpp)
-target_link_libraries(lol_musl_start PRIVATE lol_options)
 if(LOL_FULLY_STATIC)
   if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
     message(FATAL_ERROR "LOL_FULLY_STATIC is Linux/musl only")
   endif()
   # A static PIE carries ~1 MB of relative relocations; RELR packs them (musl >= 1.2.4 applies it).
   target_link_options(lol PRIVATE -static -Wl,-z,pack-relative-relocs)
-  # No walk over .eh_frame at start-up (src/musl_start.cpp says why). Proven on x86_64 only.
-  if(CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64")
-    target_link_libraries(lol PRIVATE lol_musl_start)
-    target_link_options(lol PRIVATE
-      -Wl,--wrap=__register_frame_info -Wl,--wrap=__deregister_frame_info
-      -Wl,--defsym=__wrap___register_frame_info=lol_no_frame_table
-      -Wl,--defsym=__wrap___deregister_frame_info=lol_no_frame_table)
-  endif()
 elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   target_link_options(lol PRIVATE -static-libstdc++ -static-libgcc)
 endif()

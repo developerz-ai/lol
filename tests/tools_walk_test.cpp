@@ -442,7 +442,9 @@ TEST_CASE("walk: a 100k-file tree, many workers and one agree", "[tools][walk][s
             for (int c = 0; c < 100; ++c) {
                 // empty and one syscall each: a walk lists names, it reads no file
                 const auto file = dir / std::format("f{}.{}", c, c % 10 == 0 ? "log" : "cpp");
-                made += ::mknod(file.c_str(), S_IFREG | 0644, 0) == 0 ? 1 : 0;
+                if (::mknod(file.c_str(), S_IFREG | 0644, 0) == 0) {
+                    ++made;
+                }
             }
         }
     }
