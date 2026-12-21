@@ -216,10 +216,11 @@ Fix (no weaker proof):
   slow ssh line that cuts a paste mark no longer turns a paste into keys. The test's margin becomes
   2000 ms vs ~70 ms.
 - Test: drop the `sleep_for(60ms)`; instead write a piece, then wait for a reader-side
-  acknowledgment that `lol` consumed it before writing the next. The acknowledgment comes from
-  the lowest layer that reads the terminal, one per `read()` of its input, whichever reader made
-  it (the escape-sequence reader takes the first `ESC[20` fragment, the paste reader the rest), so
-  every piece is acknowledged. The seam is the seat's choice (e.g. a test-only fd the e2e hands
+  acknowledgment that `lol` consumed every byte of it before writing the next. The lowest layer
+  that reads the terminal reports the running count of bytes it has read, whichever reader asked
+  (the escape-sequence reader takes `ESC[20`, the paste reader the rest), and the test writes the
+  next fragment only once that count covers the whole previous one: a read that returns part of a
+  fragment (only `ESC`) releases nothing. The seam is the seat's choice (e.g. a test-only fd the e2e hands
   lol); never the log, which keeps failures and decisions only.
   Not the slave's `FIONREAD`: right after a master write it can still read 0
   before the bytes reach the input queue, so both pieces could go out before lol read either.
