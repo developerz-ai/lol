@@ -51,3 +51,12 @@ endif()
 if(LOL_SPLIT_DWARF)
   target_compile_options(lol_options INTERFACE $<$<CONFIG:Debug>:-gsplit-dwarf>)
 endif()
+
+# ---- thin archive --------------------------------------------------------------------------
+# Debug only: liblol_core.a lists its objects instead of holding a copy of each. A full archive is
+# rewritten whole after every one-file edit, half of the edit loop; nothing ships from a Debug build.
+if(CMAKE_BUILD_TYPE STREQUAL "Debug")
+  set(CMAKE_CXX_ARCHIVE_CREATE "<CMAKE_AR> qcs --thin <TARGET> <LINK_FLAGS> <OBJECTS>")
+  set(CMAKE_CXX_ARCHIVE_APPEND "<CMAKE_AR> qs --thin <TARGET> <LINK_FLAGS> <OBJECTS>")
+  set(CMAKE_CXX_ARCHIVE_FINISH "")
+endif()
