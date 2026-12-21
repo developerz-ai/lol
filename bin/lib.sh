@@ -22,6 +22,63 @@ need_vcpkg() {
     fi
 }
 
+# vcpkg_bootstrap <root> <baseline> [url]: provision a vcpkg checkout whose pinned baseline's
+# version files are local, never promisor-only. A --filter=blob:none clone leaves
+# versions/baseline.json (and every port version) on the promisor remote, so vcpkg re-fetches them
+# from github.com at configure and a timeout reddens an otherwise clean tidy leg (issue #127).
+# A shallow, unfiltered clone of the tip plus a shallow, unfiltered fetch of the pinned baseline
+# commit materializes every blob configure reads, so configure needs no network.
+vcpkg_bootstrap() {
+    local root=$1 baseline=$2 url=${3:-https://github.com/microsoft/vcpkg} attempt
+
+    # A checkout left by an older setup is a partial clone: drop every promisor marker so a missing
+    # blob is reported locally instead of silently re-fetched from the network, and so our fetch
+    # below is complete. Git marks a partial clone with extensions.partialClone; clearing only
+    # remote.origin.promisor leaves lazy fetching on. Unset only keys that are present: a failed
+    # unset on a real checkout must be red, not swallowed.
+    if [[ -d $root/.git ]]; then
+        local key
+        for key in extensions.partialClone remote.origin.promisor remote.origin.partialclonefilter; do
+            if git -C "$root" config --get "$key" >/dev/null 2>&1; then
+                git -C "$root" config --unset "$key"
+            fi
+        done
+    fi
+
+    if [[ ! -d $root/.git ]]; then
+        echo "bin/setup: cloning vcpkg into $root" >&2
+        # No --filter: blobs must be local. --depth 1 keeps the clone small; the pinned baseline
+        # commit is fetched below with its whole tree (versions/baseline.json, port versions).
+        git clone --quiet --depth 1 "$url" "$root"
+    fi
+
+    # Check the blob, not just the commit: a partial clone passes <commit>^{commit} while
+    # `git show <commit>:versions/baseline.json` still reaches out to the promisor remote.
+    if ! git -C "$root" cat-file -e "$baseline:versions/baseline.json" 2>/dev/null; then
+        echo "bin/setup: fetching vcpkg baseline ${baseline:0:9} into $root" >&2
+        # Three tries: one flaky github.com moment during setup need not cost a whole CI leg.
+        for attempt in 1 2 3; do
+            # A fetch can exit 0 without materializing the blob (an empty/missing ref). Verify
+            # after each try; otherwise configure is again the first to find the blob absent.
+            if git -C "$root" fetch --quiet --depth 1 origin "$baseline" &&
+                git -C "$root" cat-file -e "$baseline:versions/baseline.json" 2>/dev/null; then
+                break
+            fi
+            if [[ $attempt -eq 3 ]]; then
+                echo "bin/setup: could not fetch vcpkg baseline $baseline after 3 tries" >&2
+                return 1
+            fi
+            sleep $((attempt * 5))
+        done
+    fi
+
+    # Configure must never be the first to discover a missing blob: that is the 302 s timeout.
+    if ! git -C "$root" cat-file -e "$baseline:versions/baseline.json" 2>/dev/null; then
+        echo "bin/setup: vcpkg baseline $baseline has no local versions/baseline.json: cannot grade" >&2
+        return 1
+    fi
+}
+
 # cxx_ok <compiler>: true when it compiles the C++23 library lol needs. A version check is not
 # enough: Clang 19 on top of GCC 13's libstdc++ has no <print>.
 cxx_ok() {

@@ -112,9 +112,10 @@ describe('release.yml jobs bin/ci reproduces', () => {
 });
 
 describe('tool versions', () => {
+  // The whole Install tools step: the packages are chosen per leg there.
+  const install = workflow.split('- name: Install tools')[1]?.split(/\n\s+- /)[0] ?? '';
+
   test('CI installs the LLVM major the local gate pins, for every LLVM tool and Clang leg', () => {
-    // The whole Install tools step: the packages are chosen per leg there.
-    const install = workflow.split('- name: Install tools')[1]?.split(/\n\s+- /)[0] ?? '';
     for (const tool of ['clang-format', 'clang-tidy', 'clang'])
       expect(install).toContain(`${tool}-${LLVM_MAJOR}`);
     const majors = [...install.matchAll(/clang(?:-format|-tidy|-rt)?-(\d+)/g)].map((m) =>
@@ -123,6 +124,64 @@ describe('tool versions', () => {
     expect(new Set(majors)).toEqual(new Set([LLVM_MAJOR]));
     for (const leg of legs.filter((l) => l.cxx.startsWith('clang')))
       expect(leg.cxx).toBe(`clang++-${LLVM_MAJOR}`);
+  });
+
+  /**
+   * Pure so the guard is proven against both the workflow and a step with the loop taken out.
+   * The bare sources.list.d glob covers .list and .sources; a narrower glob misses a format.
+   */
+  const microsoftAptSourceRemovedBeforeUpdate = (step: string): boolean => {
+    const lines = step.split('\n').filter((line) => !line.trimStart().startsWith('#'));
+    const loop = lines.findIndex((line) =>
+      /^\s*for\s+src\s+in\s+\/etc\/apt\/sources\.list\.d\/\*\s*;\s*do\s*$/.test(line),
+    );
+    const guard = lines.findIndex((line) => /\[\[\s+-f\s+"\$src"\s*\]\]/.test(line));
+    const host = lines.findIndex(
+      (line) =>
+        /\bgrep\s+-qs\b/.test(line) &&
+        line.replace(/\\/g, '').includes('packages.microsoft.com') &&
+        line.includes('"$src"'),
+    );
+    const end = lines.findIndex((line) => /^\s*done\s*$/.test(line));
+    const removal = lines.findIndex((line) => /^\s*sudo\s+rm\s+-f\s+"\$src"\s*$/.test(line));
+    const update = lines.findIndex((line) => /^\s*sudo\s+apt-get\s+update\b/.test(line));
+    const at = [loop, guard, host, removal, end, update];
+    if (at.some((index) => index < 0)) return false;
+    // Everything that touches a source is inside the loop; nothing that removes one runs after apt.
+    for (let i = 1; i < at.length; ++i) if ((at[i - 1] ?? -1) >= (at[i] ?? -1)) return false;
+    // The update must still fail if the removal fails: no error is swallowed in this step.
+    return !/\|\|\s*true/.test(step);
+  };
+
+  test('the unusable Microsoft apt source is removed before apt-get update', () => {
+    // Run 49769593563 died at this step on a 403 from packages.microsoft.com: no package
+    // lol installs needs it, so the source must be gone before apt resolves anything.
+    expect(workflow).toContain('- name: Install tools'); // fail closed if the step is absent
+    expect(microsoftAptSourceRemovedBeforeUpdate(install)).toBe(true);
+  });
+
+  test('the guard rejects no loop, a .list-only glob and a swallowed apt error', () => {
+    // The same predicate, with the old step's loop deleted: it must go red on the old behavior.
+    const withoutLoop = install
+      .split('\n')
+      .filter(
+        (line) =>
+          !line.includes('/etc/apt/sources.list.d/') &&
+          !line.includes('$src') &&
+          !line.replace(/\\/g, '').includes('packages.microsoft.com'),
+      )
+      .join('\n');
+    expect(microsoftAptSourceRemovedBeforeUpdate(withoutLoop)).toBe(false);
+    expect(
+      microsoftAptSourceRemovedBeforeUpdate(
+        install.replace('/etc/apt/sources.list.d/*', '/etc/apt/sources.list.d/*.list'),
+      ),
+    ).toBe(false);
+    expect(
+      microsoftAptSourceRemovedBeforeUpdate(
+        install.replace('sudo apt-get update -qq', 'sudo apt-get update -qq || true'),
+      ),
+    ).toBe(false);
   });
 });
 

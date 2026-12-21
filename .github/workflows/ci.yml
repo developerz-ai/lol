@@ -111,6 +111,16 @@ jobs:
             tsan) extra="clang-19 libclang-rt-19-dev llvm-19 $lint" ;;
             *) extra="shellcheck $llvm" ;;
           esac
+          # Ubuntu's azure-cli package pulls in packages.microsoft.com, whose repo answer 403s
+          # here and aborts apt-get update for every leg. lol installs nothing from it; drop the
+          # source before resolving packages (both .list and .sources are used by apt).
+          for src in /etc/apt/sources.list.d/*; do
+            [[ -f "$src" ]] || continue
+            if grep -qs 'packages\.microsoft\.com' "$src"; then
+              echo "Removing unusable apt source: $src"
+              sudo rm -f "$src"
+            fi
+          done
           sudo apt-get update -qq
           # shellcheck disable=SC2086 # a word list
           sudo apt-get install -y -qq --no-install-recommends ninja-build ccache mold $extra

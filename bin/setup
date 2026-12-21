@@ -44,14 +44,9 @@ if [[ ${#missing[@]} -gt 0 ]]; then
   exit 75
 fi
 
-if [[ ! -d $vcpkg_root/.git ]]; then
-  echo "bin/setup: cloning vcpkg into $vcpkg_root" >&2
-  git clone --quiet --filter=blob:none https://github.com/microsoft/vcpkg "$vcpkg_root"
-fi
-# The manifest's builtin-baseline must be reachable in the vcpkg clone.
-if ! git -C "$vcpkg_root" cat-file -e "$baseline^{commit}" 2>/dev/null; then
-  git -C "$vcpkg_root" fetch --quiet origin
-fi
+# Provision vcpkg with the pinned baseline's blobs local. A blobless clone defers the fetch of
+# versions/baseline.json to configure, where a github.com timeout reddens the tidy leg (#127).
+vcpkg_bootstrap "$vcpkg_root" "$baseline"
 if [[ ! -x $vcpkg_root/vcpkg ]]; then
   "$vcpkg_root/bootstrap-vcpkg.sh" -disableMetrics >&2
 fi
