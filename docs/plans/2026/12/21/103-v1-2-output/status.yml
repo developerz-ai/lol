@@ -1,0 +1,19 @@
+plan: 103-v1-2-output
+title: "v1.2: more shipped per run, less to look at"
+status: in_progress
+created_by: "claude (opus 5.6), coordinator"
+worked_by: "claude (opus 5.6), coordinator + 20 seats (14 here, 6 on plan 102)"
+owner: developerz-ai
+percent: 0
+current_focus: "wave 1: all seats building"
+slices:
+  - { file: 01-product.md, status: in_progress, percent: 0 }
+prs:
+  - { id: 1, slices: [01-product.md], base: main, depends_on: ["102"], gate: "heavy bin/check", number: null, state: in_progress }
+evidence:
+  - "one-file edit loop (touch a .cpp, relink lol_tests, 8 cores): 11.3 s -> 5.3 s with a thin Debug archive (b9f4e1a)"
+works: []
+tried_failed: []
+deviations: []
+next_step: "integrate the seats' reports, one commit each"
+last_updated: 2026-12-21
