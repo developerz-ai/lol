@@ -62,6 +62,36 @@ std::string yaml_quoted(std::string_view v) {
     return out + '"';
 }
 
+// Walks YAML text and tells what is quoted. A quote opens only where a value starts: the one in
+// `title: don't merge` is a letter.
+class Quotes {
+public:
+    // Is the character at `i` in a quoted value, its quotes included? `i` moves past an escape.
+    bool hold(std::string_view text, std::size_t& i) {
+        const char c = text[i];
+        if (open_ != 0) {
+            if (c == '\\' && open_ == '"') {
+                ++i; // an escaped character, never the closing quote
+            } else if (c == open_) {
+                open_ = 0;
+            }
+            last_ = c;
+            return true;
+        }
+        if ((c == '"' || c == '\'') && std::string_view{",:[{"}.contains(last_)) {
+            open_ = c;
+        }
+        if (c != ' ' && c != '\t' && c != '\n') {
+            last_ = c;
+        }
+        return open_ != 0;
+    }
+
+private:
+    char open_ = 0;
+    char last_ = ':'; // the last character that is no space; the text begins a value
+};
+
 // A key line at the top level: `key: value`.
 std::optional<std::string_view> top_key(std::string_view line) {
     if (line.empty() || line[0] == ' ' || line[0] == '-' || line[0] == '#') {
@@ -141,13 +171,10 @@ private:
     static std::pair<std::string_view, std::string_view> value_part(std::string_view line) {
         auto rest = line.substr(line.find(':') + 1);
         auto hash = std::string_view::npos;
-        char quote = 0;
+        Quotes quotes;
         for (std::size_t i = 0; i < rest.size(); ++i) {
-            if (quote != 0) {
-                quote = rest[i] == quote ? '\0' : quote;
-            } else if (rest[i] == '"' || rest[i] == '\'') {
-                quote = rest[i];
-            } else if (rest[i] == '#' && i > 0 && (rest[i - 1] == ' ' || rest[i - 1] == '\t')) {
+            if (!quotes.hold(rest, i) && rest[i] == '#' && i > 0 &&
+                (rest[i - 1] == ' ' || rest[i - 1] == '\t')) {
                 hash = i;
                 break;
             }
@@ -176,17 +203,14 @@ public:
         text = text.substr(1, text.size() - 2);
         FlowMap map;
         int depth = 0;
-        char quote = 0;
+        Quotes quotes;
         std::size_t from = 0;
         for (std::size_t i = 0; i <= text.size(); ++i) {
-            const char c = i < text.size() ? text[i] : ',';
-            if (quote != 0) {
-                quote = c == quote ? '\0' : quote;
+            if (i < text.size() && quotes.hold(text, i)) {
                 continue;
             }
-            if (c == '"' || c == '\'') {
-                quote = c;
-            } else if (c == '[' || c == '{') {
+            const char c = i < text.size() ? text[i] : ',';
+            if (c == '[' || c == '{') {
                 ++depth;
             } else if (c == ']' || c == '}') {
                 --depth;
@@ -258,18 +282,13 @@ int number_of(std::string_view text) {
 // Where the bracket or brace opened at `open` closes, quotes and nesting minded; npos if never.
 std::size_t closing(std::string_view text, std::size_t open) {
     int depth = 0;
-    char quote = 0;
+    Quotes quotes;
     for (auto i = open; i < text.size(); ++i) {
+        if (quotes.hold(text, i)) {
+            continue;
+        }
         const char c = text[i];
-        if (quote != 0) {
-            if (c == '\\' && quote == '"') {
-                ++i; // an escaped character, never the closing quote
-            } else if (c == quote) {
-                quote = 0;
-            }
-        } else if (c == '"' || c == '\'') {
-            quote = c;
-        } else if (c == '[' || c == '{') {
+        if (c == '[' || c == '{') {
             ++depth;
         } else if ((c == ']' || c == '}') && --depth == 0) {
             return i;
@@ -597,21 +616,17 @@ constexpr std::size_t kCommented = std::string::npos - 1;
 
 std::size_t list_end(std::string_view text, std::size_t from) {
     int depth = 0;
-    char quote = 0;
+    Quotes quotes;
     for (auto i = from; i < text.size(); ++i) {
+        if (quotes.hold(text, i)) {
+            continue;
+        }
         const char c = text[i];
-        if (quote != 0) {
-            if (c == '\\' && quote == '"') {
-                ++i; // an escaped character, never the closing quote
-            } else if (c == quote) {
-                quote = 0;
-            }
-        } else if (c == '#' && i > 0 &&
-                   (text[i - 1] == ' ' || text[i - 1] == '\t' || text[i - 1] == '\n')) {
+        if (c == '#' && i > 0 &&
+            (text[i - 1] == ' ' || text[i - 1] == '\t' || text[i - 1] == '\n')) {
             return kCommented;
-        } else if (c == '"' || c == '\'') {
-            quote = c;
-        } else if (c == '[' || c == '{') {
+        }
+        if (c == '[' || c == '{') {
             ++depth;
         } else if ((c == ']' || c == '}') && --depth == 0) {
             return i;
@@ -651,19 +666,13 @@ bool block_form(Doc& doc, std::string_view key) {
     std::string flat = text.substr(open + 1, close - open - 1);
     std::ranges::replace(flat, '\n', ' '); // a line break in a flow list is a space
     const std::string_view body = flat;
-    char quote = 0;
+    Quotes quotes;
     std::size_t from = 0;
     for (std::size_t i = 0; i <= body.size(); ++i) {
-        const char c = i < body.size() ? body[i] : ',';
-        if (quote != 0) {
-            if (c == '\\' && quote == '"') {
-                ++i; // an escaped character, never the closing quote
-            } else if (c == quote) {
-                quote = 0;
-            }
-        } else if (c == '"' || c == '\'') {
-            quote = c;
-        } else if (c == ',') {
+        if (i < body.size() && quotes.hold(body, i)) {
+            continue;
+        }
+        if (i == body.size() || body[i] == ',') {
             if (const auto item = trim(body.substr(from, i - from)); !item.empty()) {
                 items.push_back("  - " + yaml_quoted(unquoted(item)));
             }

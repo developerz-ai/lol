@@ -16,9 +16,11 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <atomic>
+#include <condition_variable>
 #include <fstream>
 #include <future>
 #include <map>
+#include <mutex>
 #include <set>
 #include <stdexcept>
 #include <thread>
@@ -74,7 +76,7 @@ public:
     }
 
     asio::awaitable<std::expected<std::string, std::string>>
-    restack(fs::path tree, std::string base, std::string merged_head) override {
+    restack(fs::path tree, std::string base, MergedPr merged) override {
         if (restack_throws) {
             throw std::runtime_error("git vanished");
         }
@@ -89,7 +91,7 @@ public:
         }
         std::scoped_lock lock(mu_);
         restacked.push_back(
-            std::format("{} onto {} after {}", tree.filename().string(), base, merged_head));
+            std::format("{} onto {} after {}", tree.filename().string(), base, merged.head));
         if (tree.filename() == "top") {
             co_return std::format("{} merged in", base);
         }
@@ -117,6 +119,13 @@ public:
     std::map<fs::path, std::string> heads;
     std::atomic<int> asked{0};
 
+    // Another path of `git status --porcelain -z`, from any thread.
+    void dirty(std::string_view record) {
+        const std::scoped_lock lock(mu_);
+        status_ += record;
+        status_ += '\0';
+    }
+
     asio::awaitable<std::expected<ShellResult, std::string>> run(std::string command,
                                                                  fs::path cwd) override {
         ++asked;
@@ -128,10 +137,15 @@ public:
             co_return it == heads.end() ? ShellResult{1, ""} : ShellResult{0, it->second + "\n"};
         }
         if (command.starts_with("git status")) {
-            co_return ShellResult{0, ""};
+            const std::scoped_lock lock(mu_);
+            co_return ShellResult{0, status_};
         }
         co_return ShellResult{127, "not scripted"};
     }
+
+private:
+    std::mutex mu_;
+    std::string status_;
 };
 
 struct Rig {
@@ -159,6 +173,8 @@ struct Rig {
     std::string session;
     std::string id;
     std::vector<imports::SkillDef> skills;
+    std::function<std::string(std::string_view)> scrub;
+    std::chrono::milliseconds long_step{std::chrono::minutes{15}};
     asio::any_io_executor blocking{}; // none: spills and reloads run inline
     std::atomic<int> arrived{0};      // members in `hold`
     std::atomic<bool> release{false}; // lets every `hold` go
@@ -207,6 +223,8 @@ struct Rig {
         setup.session = session;
         setup.id = id;
         setup.skills = skills;
+        setup.scrub = scrub;
+        setup.long_step = long_step;
         setup.brief_template = std::string(kSystem);
         setup.plan_brief = "PLAN WELL";
         setup.advisor_brief = "ADVISE: ideas, a recommendation, trade-offs";
@@ -626,23 +644,33 @@ TEST_CASE("hive: an advisor gets main's brief and nothing else: no tools, no rep
     CHECK(rig.shell.asked == 0);
 }
 
-TEST_CASE("hive: a member's brief lists the skills it can load, as main's does", "[agent][hive]") {
+TEST_CASE("hive: a member's brief lists the skills it can use, not main's own workflows",
+          "[agent][hive]") {
     Rig rig;
-    rig.skills = {imports::SkillDef{
-        .name = "verify", .description = "prove a change", .path = {}, .builtin = true}};
+    const auto skill = [](std::string name, bool builtin) {
+        return imports::SkillDef{
+            .name = std::move(name), .description = "a skill", .path = {}, .builtin = builtin};
+    };
+    rig.skills = {skill("verify", true), skill("hive", true), skill("status-report", false)};
     rig.provider.respond([](const auto&) { return FakeProvider::Reply(say("Status: done")); });
     (void)with_hive(rig, [](std::shared_ptr<Hive> hive) -> asio::awaitable<int> {
         (void)co_await task(hive, {{"prompt", "fix it"}, {"files_owned", {"a/**"}}});
+        (void)co_await task(hive, {{"prompt", "plan it"}, {"role", "plan"}});
         hive->use(std::vector<imports::SkillDef>{});
         (void)co_await task(hive, {{"prompt", "fix more"}, {"files_owned", {"b/**"}}});
         co_return 0;
     });
     const auto reqs = rig.provider.requests();
-    REQUIRE(reqs.size() == 2);
-    CHECK(reqs[0].system.contains("SKILLS=- verify: prove a change"));
-    // A reload that dropped it: the next spawn's index has the built-in commands only.
-    CHECK_FALSE(reqs[1].system.contains("verify"));
-    CHECK(reqs[1].system.contains("- planx: "));
+    REQUIRE(reqs.size() == 3);
+    // lol's own that spawn agents, own git or talk to the user are main's; a repo's stays.
+    CHECK(reqs[0].system.contains("SKILLS=- verify: a skill\n- status-report: a skill\n"));
+    for (const auto* mains : {"- hive: ", "- planx: ", "- feature: ", "- init: "}) {
+        CHECK_FALSE(reqs[0].system.contains(mains));
+    }
+    CHECK(reqs[1].system.contains("- planx: ")); // a planner's brief loads it
+    CHECK_FALSE(reqs[1].system.contains("- feature: "));
+    // A reload that dropped them: the next spawn's index is empty.
+    CHECK(reqs[2].system.contains("SKILLS=(none)"));
 }
 
 TEST_CASE("hive: read-only agents are named by their topic; a planner never opens a PR",
@@ -1012,8 +1040,9 @@ TEST_CASE("hive: a busy worker is told to merge the base, never merged under",
         told =
             told ||
             all_text(r.messages)
-                .contains("#8 merged into main: if your branch is built on it, merge origin/main "
-                          "into it at a clean point (all committed), then push");
+                .contains("#8 merged into main: if your branch is built on it, merge first its "
+                          "last head abc1234 (yours may have an earlier one), then origin/main, at "
+                          "a clean point (all committed), then push");
     }
     CHECK(told);
 }
@@ -1210,4 +1239,327 @@ TEST_CASE("hive: an Esc while an evicted member's history is read back stops its
     INFO(out.result.content);
     CHECK(out.result.is_error);
     CHECK(out.result.content.contains("cancelled"));
+}
+
+// ---- one big ask -------------------------------------------------------------------------------
+
+namespace {
+
+// Opened once; a tool that waits for it gives up after 10 s, so a miss fails and never hangs.
+class Latch {
+public:
+    void open() {
+        {
+            const std::scoped_lock lock(mu_);
+            open_ = true;
+        }
+        cv_.notify_all();
+    }
+
+    bool wait() {
+        std::unique_lock lock(mu_);
+        return cv_.wait_for(lock, 10s, [this] { return open_; });
+    }
+
+private:
+    std::mutex mu_;
+    std::condition_variable cv_;
+    bool open_ = false;
+};
+
+lol::provider::ToolCall order(std::string id, std::string_view task, std::string_view files) {
+    return call(
+        std::move(id),
+        "task",
+        {{"prompt", std::format("TASK={}", task)}, {"files_owned", boost::json::array{files}}});
+}
+
+// Four workers: `early` ends at once, `dying` loses its model after an edit, `greedy` runs a
+// command that changes a file of `long`'s, which works on until main has all three reports. Main
+// answers each report with the next order, as its scripted model plays it.
+struct BigAsk {
+    Rig rig;
+    FakeProvider main_model;
+    Latch orders_given; // main gave the next slice, and the dead one's to another
+    Latch greedy_in;    // main has its report
+    std::set<std::string> handled;
+
+    BigAsk() {
+        rig.width = 8;
+        rig.tools.add("edit", [this](const auto& c, const auto& ctx) {
+            const std::string rel(c.args.at("path").as_string());
+            const auto path = ctx.cwd / rel;
+            if (auto allowed = rig.ownership.authorize(ctx.agent, path); !allowed) {
+                return lol::provider::ToolResult{c.id, allowed.error(), true};
+            }
+            fs::create_directories(path.parent_path());
+            std::ofstream(path) << "half\n";
+            rig.ownership.landed(ctx.agent, path, entry_fingerprint(path));
+            rig.shell.dirty("?? " + rel);
+            return ok(c, "ok: 1 edits");
+        });
+        rig.tools.add("bash", [this](const auto& c, const auto&) {
+            const bool in_time = orders_given.wait();
+            rig.shell.dirty(" M long/x.cpp");
+            return ok(c, in_time ? "exit=0 (1 ms)" : "exit=1 (1 ms)\nmain gave no order");
+        });
+        rig.tools.add("hold", [this](const auto& c, const auto&) {
+            return ok(c, greedy_in.wait() ? "held" : "main never had greedy's report");
+        });
+        rig.provider.respond([](const auto& req) -> FakeProvider::Reply {
+            const auto what = first_text(req);
+            const bool begins = req.messages.size() == 1;
+            if (what.contains("TASK=dying")) {
+                if (begins) {
+                    return calls({call("e", "edit", {{"path", "dying/half.cpp"}})});
+                }
+                return std::unexpected(fake_error(400, "the model is gone"));
+            }
+            if (begins && what.contains("TASK=greedy")) {
+                return calls({call("b", "bash", {{"command", "make fmt"}})});
+            }
+            if (begins && what.contains("TASK=long")) {
+                return calls({call("h", "hold", {})});
+            }
+            return say("Status: done");
+        });
+        main_model.respond([this](const auto& req) { return orders(all_text(req.messages)); });
+    }
+
+    // Main's next reply to all it has read so far.
+    FakeProvider::Reply orders(const std::string& read) {
+        if (handled.insert("ask").second) {
+            return calls({order("1", "early", "early/**"),
+                          order("2", "dying", "dying/**"),
+                          order("3", "greedy", "greedy/**"),
+                          order("4", "long", "long/**")});
+        }
+        std::vector<lol::provider::ToolCall> next;
+        if (read.contains("agent worker:early · ") && handled.insert("early").second) {
+            next.push_back(order("5", "next", "early/**"));
+        }
+        if (read.contains("agent worker:dying · ") && handled.insert("dying").second) {
+            next.push_back(order("6", "again", "dying/**"));
+        }
+        if (handled.contains("early") && handled.contains("dying")) {
+            orders_given.open();
+        }
+        if (read.contains("agent worker:greedy · ")) {
+            greedy_in.open();
+        }
+        return next.empty() ? FakeProvider::Reply(say("waiting")) : calls(std::move(next));
+    }
+
+    // What main read by the end of its run.
+    std::string run() {
+        return run_async(
+            [this](auto ex) {
+                return [](auto ex2, BigAsk& ask) -> asio::awaitable<std::string> {
+                    auto& field = ask.rig;
+                    auto hive = field.make(ex2);
+                    ToolSet tools(field.tools, {hive->task_tool()});
+                    AgentSpec spec;
+                    spec.name = "main";
+                    spec.models = {"main-m"};
+                    spec.system = "system";
+                    Agent main_agent(ex2,
+                                     spec,
+                                     Services{ask.main_model,
+                                              tools,
+                                              field.observer,
+                                              field.dir.path(),
+                                              field.dir.path() / "tmp/lol",
+                                              field.post.join("main"),
+                                              nullptr,
+                                              nullptr,
+                                              nullptr});
+                    const auto end = co_await main_agent.run("one big ask");
+                    CHECK(end.status == TurnEnd::Status::end_turn);
+                    co_await hive->shutdown();
+                    co_return all_text(ask.main_model.requests().back().messages);
+                }(ex, *this);
+            },
+            8);
+    }
+};
+
+} // namespace
+
+TEST_CASE("hive: main uses each report as it lands: one early, one dead, one over its files",
+          "[agent][hive][concurrency]") {
+    BigAsk ask;
+    const auto read = ask.run();
+    INFO(read);
+    // The early one's report came with the others still out, and the next slice went out on its
+    // files at once: beside them, not in front of main.
+    CHECK(read.contains("started agent worker:early:1 in the background"));
+    // The dead one: what it left, and its files free for another, though it held them.
+    CHECK(read.contains("stopped early (still at work: "));
+    CHECK(read.contains("failed: "));
+    CHECK(read.contains("lol: it left changes, maybe half done, in dying/half.cpp; its files are "
+                        "free again. task {id: \"worker:dying\", prompt} goes on with all it "
+                        "knows, or give the slice to another"));
+    CHECK(read.contains("started agent worker:dying:1 in the background"));
+    // The one over its files: named to main, and to the agent whose file it was, while that one
+    // was still at work. Only the one that ran a command is blamed.
+    const std::string blamed = "long/x.cpp (in worker:long's set)";
+    REQUIRE(read.contains("files changed outside worker:greedy's set"));
+    CHECK(read.contains(blamed));
+    CHECK(read.find(blamed) == read.rfind(blamed));
+    CHECK_FALSE(read.contains("main gave no order"));
+    bool told = false;
+    for (const auto& r : ask.rig.provider.requests()) {
+        told = told || (first_text(r).contains("TASK=long") &&
+                        all_text(r.messages)
+                            .contains("a command changed files in your set while worker:greedy "
+                                      "ran: long/x.cpp. If it was none of yours, read them again"));
+    }
+    CHECK(told);
+    CHECK_FALSE(read.contains("main never had greedy's report"));
+}
+
+namespace {
+
+// Main asks a worker at work for its report, over and over: how many unread mails it had when each
+// answer came. The worker's command goes on until the third message is with it.
+asio::awaitable<std::vector<std::size_t>> nag(std::shared_ptr<Hive> hive, Rig& rig, Latch& go_on) {
+    const auto box = rig.post.join("main");
+    (void)co_await task(hive, {{"prompt", "x"}, {"background", true}});
+    std::vector<std::size_t> had;
+    for (int i = 0; i < 3; ++i) {
+        if (i == 2) {
+            go_on.open(); // it may end now, and its report is the news
+        }
+        const auto told =
+            co_await task(hive, {{"id", "worker:1"}, {"prompt", "report now"}}, "again");
+        CHECK(told.result.content.starts_with("delivered at worker:1's next tool boundary"));
+        had.push_back(box->count());
+    }
+    co_return had;
+}
+
+} // namespace
+
+TEST_CASE("hive: main's third message to a silent worker is answered when there is news",
+          "[agent][hive][concurrency]") {
+    Rig rig;
+    Latch go_on;
+    rig.tools.add("work", [&go_on](const auto& c, const auto&) {
+        return ok(c, go_on.wait() ? "worked" : "nobody let it go on");
+    });
+    rig.provider.respond([](const auto& req) -> FakeProvider::Reply {
+        if (req.messages.size() == 1) {
+            return calls({call("w", "work", {})});
+        }
+        return say("Status: done");
+    });
+    const auto had = with_hive(
+        rig, [&](std::shared_ptr<Hive> hive) { return nag(std::move(hive), rig, go_on); });
+    // Failure first: each answer came at once, and main asked again: eight times in one run.
+    CHECK(had == std::vector<std::size_t>{0, 0, 1});
+}
+
+namespace {
+
+asio::awaitable<std::string> next_mail(std::shared_ptr<Mailbox> box) {
+    asio::steady_timer timer(co_await asio::this_coro::executor);
+    for (int i = 0; i < 2000; ++i) {
+        if (auto mail = box->drain(); !mail.empty()) {
+            co_return mail.front().text;
+        }
+        timer.expires_after(5ms);
+        co_await timer.async_wait(asio::use_awaitable);
+    }
+    co_return "nothing came";
+}
+
+// A worker whose reply never ends: main hears of it, stops it, and has its report.
+asio::awaitable<std::vector<std::string>> stop_the_stuck(std::shared_ptr<Hive> hive, Rig& rig) {
+    const auto box = rig.post.join("main");
+    (void)co_await task(hive, {{"prompt", "x"}, {"files_owned", {"a/**"}}, {"background", true}});
+    std::vector<std::string> out;
+    out.push_back(co_await next_mail(box));
+    const auto stopped = co_await task(hive, {{"id", "worker:a"}, {"stop", true}}, "s");
+    out.push_back(stopped.result.content);
+    asio::steady_timer timer(co_await asio::this_coro::executor);
+    for (int i = 0; i < 2000 && box->expected() > 0; ++i) { // it may be told of once more first
+        timer.expires_after(5ms);
+        co_await timer.async_wait(asio::use_awaitable);
+    }
+    std::string last;
+    for (const auto& mail : box->drain()) {
+        last = mail.text;
+    }
+    out.push_back(std::move(last));
+    const auto again = co_await task(hive, {{"id", "worker:a"}, {"stop", true}}, "s2");
+    out.push_back(again.result.content);
+    co_return out;
+}
+
+} // namespace
+
+TEST_CASE("hive: main hears of an agent stuck at one step, and can stop it",
+          "[agent][hive][concurrency]") {
+    Rig rig;
+    rig.long_step = 30ms;
+    rig.provider.push_hang();
+    // Failure first: main could only write to it, and a run waited for it without end.
+    const auto out = with_hive(
+        rig, [&rig](std::shared_ptr<Hive> hive) { return stop_the_stuck(std::move(hive), rig); });
+    REQUIRE(out.size() == 4);
+    CHECK(out[0].starts_with("worker:a is at one step (a reply or a command) for "));
+    CHECK(out[0].contains("task {id: \"worker:a\", stop: true} ends it"));
+    CHECK(out[1].starts_with("stopping worker:a; its report says what it left"));
+    CHECK(out[2].starts_with("stopped early (nobody else at work):\nagent worker:a · "));
+    CHECK(out[2].contains("cancelled before it finished"));
+    CHECK(out[3] == "worker:a is not running: nothing to stop");
+    CHECK(rig.ownership.claim("another", {"a/**"}).has_value()); // its files are free
+}
+
+namespace {
+
+// A worktree worker lands its PR, then gets a follow-up.
+asio::awaitable<std::pair<bool, std::string>> land_then_follow(std::shared_ptr<Hive> hive,
+                                                               Rig& rig) {
+    (void)co_await task(hive, {{"prompt", "TASK=land"}, {"worktree", "one"}});
+    const bool let_go = rig.worktrees.holds.at("one").expired();
+    auto more = co_await task(hive, {{"id", "worker:one"}, {"prompt", "one more thing"}}, "t2");
+    co_return std::pair{let_go, more.result.content};
+}
+
+} // namespace
+
+TEST_CASE("hive: a worktree is let go once its PR landed, and opened again for a follow-up",
+          "[agent][hive]") {
+    Rig rig;
+    const auto tree = rig.dir.path() / ".claude/worktrees/one";
+    rig.shell.heads[tree] = std::string(40, 'c');
+    rig.provider.respond([](const auto& req) -> FakeProvider::Reply {
+        return req.messages.size() == 1
+                   ? FakeProvider::Reply(calls({call("p", "pr_write", {{"number", 12}})}))
+                   : FakeProvider::Reply(say("Status: done"));
+    });
+    // Failure first: a run of many PRs kept every one's build dir from being pruned to its end.
+    const auto [let_go, more] = with_hive(
+        rig, [&rig](std::shared_ptr<Hive> hive) { return land_then_follow(std::move(hive), rig); });
+    CHECK(let_go);
+    INFO(more);
+    CHECK(rig.worktrees.opened == std::vector<std::string>{"one", "one"});
+    CHECK(all_text(rig.provider.requests().back().messages)
+              .contains("lol: your PR landed, so your worktree was let go; it is open again on "
+                        "lol/one, maybe a fresh branch: look at it first.\n\none more thing"));
+}
+
+TEST_CASE("hive: a key in a worktree's name is refused before the branch exists", "[agent][hive]") {
+    Rig rig;
+    rig.scrub = [](std::string_view text) {
+        return text.contains("k3y-of-mine") ? std::string("«redacted»") : std::string(text);
+    };
+    const auto out = with_hive(rig, [](std::shared_ptr<Hive> hive) -> asio::awaitable<CallOutcome> {
+        co_return co_await task(hive, {{"prompt", "x"}, {"worktree", "try-k3y-of-mine"}});
+    });
+    CHECK(out.result.is_error);
+    CHECK(out.result.content.contains("the worktree name holds a key"));
+    CHECK_FALSE(out.result.content.contains("k3y-of-mine"));
+    CHECK(rig.worktrees.opened.empty());
 }

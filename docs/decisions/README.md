@@ -24,3 +24,4 @@ One record per one-way door. Format: context · decision · consequences · date
 | [018](018-look-on-web.md) | `look` is a param of `web`, with the machine's browser: the outline first, then the picture |
 | [019](019-until-on-bash.md) | `until` on `bash`: a command that says it is ready wakes the agent |
 | [020](020-session-retention.md) | Sessions kept: every one used in the last 7 days, then the latest 4 per repo |
+| [021](021-stop-an-agent.md) | `task {id, stop: true}`: main can end one agent; its files are free and it can be followed up |

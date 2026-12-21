@@ -362,4 +362,21 @@ std::uint64_t entry_fingerprint(const std::filesystem::path& path) {
     }
 }
 
+std::string_view trim_chars(std::string_view s, std::string_view chars) {
+    while (!s.empty() && chars.contains(s.front())) {
+        s.remove_prefix(1);
+    }
+    while (!s.empty() && chars.contains(s.back())) {
+        s.remove_suffix(1);
+    }
+    return s;
+}
+
+std::string_view next_piece(std::string_view& rest, char sep) {
+    const auto end = rest.find(sep);
+    const auto piece = rest.substr(0, end);
+    rest.remove_prefix(end == std::string_view::npos ? rest.size() : end + 1);
+    return piece;
+}
+
 } // namespace lol::agent

@@ -3,6 +3,7 @@
 #include "lol/agent/subagents.hpp"
 #include "lol/app/command.hpp"
 #include "lol/app/error.hpp"
+#include "lol/app/secret_env.hpp"
 #include "lol/tools/fs.hpp"
 #include "lol/tools/heavy.hpp"
 #include "lol/tools/process.hpp"
@@ -20,6 +21,10 @@
 #include <string_view>
 #include <vector>
 
+namespace lol::config {
+class Scrubber;
+}
+
 namespace lol::app {
 
 // `lol -w <name>` (06-worktrees-and-queues.md): one place for a second branch in flight.
@@ -31,8 +36,12 @@ struct Worktree {
     std::optional<std::string> setup;              // the setup command run, if CLAUDE.md names one
 };
 
-// A name is a single path segment of [A-Za-z0-9._-], not starting with '.' or '-', ≤ 64 chars.
+// A name is a single path segment of [A-Za-z0-9._-], not starting with '.' or '-', ≤ 64 chars, and
+// holds no key: it becomes the branch `lol/<name>`, published when it is pushed. The refusal never
+// quotes one. `keys` knows the configured keys; without it, only the shapes keys come in.
 [[nodiscard]] std::expected<void, Error> check_worktree_name(std::string_view name);
+[[nodiscard]] std::expected<void, Error> check_worktree_name(std::string_view name,
+                                                             const config::Scrubber& keys);
 
 // What lol keeps in a repo and git must never see (09-hygiene.md § Invisible to git).
 inline constexpr std::array<std::string_view, 2> kLolState{"tmp/lol/", ".claude/worktrees/"};
@@ -73,6 +82,12 @@ struct SetupCommand {
 // took, or is gone: make it again (ensure_worktree) and hold that. Held until the fd closes.
 [[nodiscard]] std::optional<tools::UniqueFd> hold_live(const std::filesystem::path& dir);
 
+// What a `lol -w` run leaves behind, for its last line: the checkout the user looks at shows none
+// of it. `.claude/worktrees/tags on lol/tags: 3 files not committed, 2 commits not in origin/main`;
+// nullopt when all of it is merged. Asks git: never on an I/O thread.
+[[nodiscard]] std::optional<std::string> work_left(const std::filesystem::path& tree,
+                                                   const RunCommand& run);
+
 // ---- pruning (07-storage.md § worktrees) -------------------------------------------------------
 
 // What a pruned worktree may hold, ignored. Let go only on evidence that a build or a run makes it
@@ -96,9 +111,6 @@ struct PruneOptions {
     // A live session lock holds this worktree (a `lol -w` window): it is kept.
     std::function<bool(const std::filesystem::path&)> in_use{};
     std::chrono::system_clock::time_point now = std::chrono::system_clock::now();
-    // Where processes are looked into before a removal (their fds, working dirs and mappings): a
-    // test points it at a fake one.
-    std::filesystem::path proc{"/proc"};
 };
 
 struct PruneReport {
@@ -110,10 +122,13 @@ struct PruneReport {
 // Moves every worktree under `<repo_root>/.claude/worktrees/` that is safe to lose to the trash,
 // and removes what has been in the trash for kTrashFor, after the same checks pass again. Safe =
 // all of: on a branch whose head is merged (reachable from the base, so every commit is on the
-// remote, or the head of a PR the forge merged), no live session lock and no process inside it,
-// and `git status --porcelain --ignored` showing nothing ignored but build products. A `.env`
-// that is byte for byte the main checkout's (the copy `lol -w` made) may go too. A dirty,
-// unmerged or unpushed worktree is never touched: it is reported and left.
+// remote, or the head of a PR the forge merged), no commit made on no branch, no live session lock
+// and no process seen working inside it, and `git status --porcelain --ignored` showing nothing
+// ignored but build products. A `.env` that is byte for byte the main checkout's (the copy
+// `lol -w` made) may go too. A dirty, unmerged or unpushed worktree is never touched: it is
+// reported and left. The removal deletes only files proven, each as it goes, to be git's or a
+// build's with nobody writing to them (worktree_remove.hpp); one that stops leaves the worktree
+// whole in the trash, and one a kill cut short is taken up by the next prune.
 [[nodiscard]] std::expected<PruneReport, Error> prune_worktrees(
     const std::filesystem::path& repo_root, const PruneOptions& options, const RunCommand& run);
 
@@ -128,47 +143,52 @@ struct PruneReport {
 
 enum class Restacked { not_stacked, merged };
 
-// The PR whose head was `merged_head` merged into `base`: when `tree`'s branch is stacked on that
-// head, the base (the remote's `origin/<base>` after a fetch, else the local branch) is merged into
-// it, so its PR shows only its own change. A merge, never a rebase: the branch is pushed, and a
-// rewrite would need a force-push. A conflict leaves the tree as it was, and the error says so; a
-// tree with uncommitted changes is left alone.
+using MergedPr = agent::Worktrees::MergedPr;
+
+// `merged` landed on `base`: when `tree`'s branch is stacked on its head, or on an earlier one, the
+// base (the remote's `origin/<base>` after a fetch, else the local branch) is merged into it, so
+// its PR shows only its own change; on an earlier head, what the PR got since is merged first. A
+// merge, never a rebase: the branch is pushed, and a rewrite would need a force-push. A conflict
+// leaves the tree as it was, and the error names the files; a tree with uncommitted changes is left
+// alone.
 [[nodiscard]] std::expected<Restacked, Error> restack_worktree(const std::filesystem::path& tree,
                                                                std::string_view base,
-                                                               std::string_view merged_head,
+                                                               const MergedPr& merged,
                                                                const RunCommand& run);
 
 // agent::Worktrees over git: the hive's `task {worktree}` and its restacks. The blocking git work
 // runs on `blocking`, never on an agent's strand.
 class GitWorktrees final : public agent::Worktrees {
 public:
-    // `heavy`: the queue a worktree's setup waits in (none: it runs at once). `env`: the setup's
-    // environment, as for a tool's child.
+    // `heavy`: the queue a worktree's setup waits in (none: it runs at once). `secrets`: the env
+    // names a setup never gets, as they are when it starts; it outlives this.
     GitWorktrees(std::filesystem::path repo_root,
                  RunCommand run,
                  boost::asio::any_io_executor blocking,
                  tools::HeavyGate* heavy = nullptr,
-                 tools::ChildEnv env = {})
+                 const SecretEnv* secrets = nullptr)
         : repo_root_(std::move(repo_root))
         , run_(std::move(run))
         , blocking_(std::move(blocking))
         , heavy_(heavy)
-        , env_(std::move(env)) {}
+        , secrets_(secrets) {}
 
     // Git work runs on the blocking pool; the setup as an async child behind the heavy queue.
     // The lease's hold is a shared flock on the worktree's directory: pruning keeps it while held.
     boost::asio::awaitable<std::expected<Lease, std::string>> open(std::string name) override;
     boost::asio::awaitable<std::expected<std::string, std::string>>
-    restack(std::filesystem::path tree, std::string base, std::string merged_head) override;
+    restack(std::filesystem::path tree, std::string base, MergedPr merged) override;
     boost::asio::awaitable<std::expected<void, std::string>>
     discard(std::filesystem::path tree) override;
 
 private:
+    [[nodiscard]] tools::ChildEnv setup_env() const;
+
     std::filesystem::path repo_root_;
     RunCommand run_;
     boost::asio::any_io_executor blocking_;
     tools::HeavyGate* heavy_;
-    tools::ChildEnv env_;
+    const SecretEnv* secrets_;
 };
 
 // A worktree's setup: an install or a first build may take long, and is killed only past this.

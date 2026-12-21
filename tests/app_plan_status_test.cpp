@@ -232,6 +232,22 @@ TEST_CASE("plan status: block PR rows, deeper indentation, `}, ]` and closed PRs
               .contains("status: complete"));
 }
 
+TEST_CASE("plan status: a row whose title has an escaped quote or an apostrophe is read",
+          "[app][plan_status]") {
+    // Failure first: neither row was read, so each merged PR got a second one beside it.
+    const std::string yml =
+        "prs:\n"
+        "  - { number: 7, title: \"say \\\"hi, you\\\" #1\", state: open }  # first\n"
+        "  - { number: 8, title: don't merge, state: open }\n";
+    const PlanStatusFacts facts{
+        .prs = {{.number = 7, .state = "merged"}, {.number = 8, .state = "merged"}}};
+    const auto out = with_mechanics(yml, facts);
+    CHECK(out == "prs:\n"
+                 "  - { number: 7, title: \"say \\\"hi, you\\\" #1\", state: merged }  # first\n"
+                 "  - { number: 8, title: don't merge, state: merged }\n");
+    CHECK(with_mechanics(out, facts) == out);
+}
+
 TEST_CASE("plan status: a proof is written once, whatever its lines, escapes or list form",
           "[app][plan_status]") {
     // Failure first: a multi-line proof was appended again every round.
