@@ -1,0 +1,6 @@
+#!/bin/sh
+# A gh that nobody logged in, first on every end-to-end test's PATH: the real one costs 160 ms of
+# CPU to say the same, may not be installed, and may be the developer's. A test that needs a forge
+# puts its own before it.
+echo 'To get started with GitHub CLI, please run:  gh auth login' >&2
+exit 4

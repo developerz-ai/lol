@@ -166,6 +166,8 @@ struct Rig {
     std::string key = "not-a-key";
     std::string printed = "token-1"; // by a `!command` key
     int renewed = 0;
+    std::chrono::milliseconds list_wait = std::chrono::minutes{1}; // a wait by accident shows
+    std::chrono::milliseconds pool_wait = std::chrono::minutes{1};
     config::KeyResolver keys{
         [](std::string_view) -> std::optional<std::string> { return {}; },
         [this](std::string_view) -> std::expected<std::string, config::Error> { return printed; }};
@@ -184,7 +186,9 @@ struct Rig {
                          .priced_only = priced_only,
                          .observer = &seen,
                          .on_new_key = [this] { ++renewed; },
-                         .roll = [] { return 0.0; }}};
+                         .roll = [] { return 0.0; },
+                         .list_wait = list_wait,
+                         .pool_wait = pool_wait}};
     }
 };
 
@@ -227,9 +231,10 @@ TEST_CASE("hub: a router that speaks both lists plain ids with prices", "[app][p
     CHECK(claude_at->dialect == provider::Dialect::anthropic);
 }
 
-TEST_CASE("hub: a gateway's slow pool status does not hold up its model list",
-          "[app][provider][slow]") {
+TEST_CASE("hub: a gateway's slow pool status does not hold up its model list", "[app][provider]") {
+    // Proves: the status is asked for, given up after the hub's pool wait, and the list comes.
     Rig r;
+    r.pool_wait = std::chrono::milliseconds{50};
     r.net.gateway = true;
     r.net.pool_hangs = true;
     auto hub = r.hub(false);
@@ -324,8 +329,11 @@ TEST_CASE("hub: a list that fails leaves the cost unknown and the turn running",
     CHECK_FALSE(r.usage.records[0].cost_usd.has_value());
 }
 
-TEST_CASE("hub: a list that never comes does not fail the turn", "[app][provider][slow]") {
+TEST_CASE("hub: a list that never comes does not fail the turn", "[app][provider]") {
+    // Proves: a turn asks for the list, gives it up after the hub's list wait, and goes on with
+    // the cost unknown.
     Rig r;
+    r.list_wait = std::chrono::milliseconds{50};
     r.kv.put(provider::probe_cache_key("openrouter", kBase),
              R"({"anthropic":true,"openai_chat":true,"openai_responses":false})");
     r.net.hangs = true;

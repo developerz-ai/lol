@@ -82,11 +82,13 @@ private:
     std::optional<store::heavy::Slot> slot_;
 };
 
-HeavyQueue::HeavyQueue(store::Db db, std::string repo, int slots, int small_slots)
+HeavyQueue::HeavyQueue(
+    store::Db db, std::string repo, int slots, int small_slots, std::chrono::milliseconds retry)
     : ledger_(std::make_shared<Ledger>(std::move(db)))
     , repo_(std::move(repo))
     , slots_(slots)
-    , small_slots_(small_slots) {
+    , small_slots_(small_slots)
+    , retry_(retry) {
 }
 
 asio::awaitable<std::expected<std::unique_ptr<tools::HeavyLease>, std::string>>
@@ -101,8 +103,6 @@ HeavyQueue::acquire_small(std::string label) {
 
 asio::awaitable<std::expected<std::unique_ptr<tools::HeavyLease>, std::string>>
 HeavyQueue::wait_in(std::string_view pool, int slots, std::string label) {
-    constexpr auto kRetry = std::chrono::seconds{2};
-
     // The place in the queue, left under the lock however the wait ends (Esc included).
     struct Place {
         std::shared_ptr<Ledger> ledger;
@@ -153,7 +153,7 @@ HeavyQueue::wait_in(std::string_view pool, int slots, std::string label) {
                 }
             }
         }
-        timer.expires_after(kRetry);
+        timer.expires_after(retry_);
         co_await timer.async_wait(asio::use_awaitable);
     }
 }

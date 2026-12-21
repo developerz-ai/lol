@@ -16,7 +16,6 @@
 #include <charconv>
 #include <chrono>
 #include <csignal>
-#include <cstdlib>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -172,8 +171,7 @@ void add_gh(Rig& r, std::string_view status) {
                                              "'Logged in to github.com as e2e' ;;\nesac\n",
                                              status);
     std::filesystem::permissions(bin / "gh", std::filesystem::perms::owner_all);
-    const char* path = std::getenv("PATH"); // NOLINT(concurrency-mt-unsafe): tests never setenv
-    r.world.set(std::format("PATH={}:{}", bin.string(), path ? path : "/usr/bin:/bin"));
+    r.world.path_first(bin);
 }
 
 } // namespace
@@ -222,8 +220,7 @@ TEST_CASE("e2e: a heavy command goes through the box's own `heavy` when there is
     std::filesystem::create_directories(bin);
     std::ofstream(bin / "heavy") << "#!/bin/sh\necho \"QUEUED-AS $2\"\nshift 2\nexec \"$@\"\n";
     std::filesystem::permissions(bin / "heavy", std::filesystem::perms::owner_all);
-    const char* path = std::getenv("PATH"); // NOLINT(concurrency-mt-unsafe): tests never setenv
-    r.world.set(std::format("PATH={}:{}", bin.string(), path ? path : "/usr/bin:/bin"));
+    r.world.path_first(bin);
     const auto result = r.run({"-p", "build"});
     INFO(show(result));
     CHECK(r.result_of("h").text.contains("QUEUED-AS lol"));
@@ -544,8 +541,7 @@ TEST_CASE("e2e: a run parked on a rate limit says until when", "[e2e]") {
     const bool parked = lol->wait_for_output(R"({"t":"park","until":")", 30s);
     INFO(lol->out() << "\n" << lol->err());
     REQUIRE(parked);
-    (void)lol->wait_for_output("nothing more", 500ms); // reads stderr too
-    CHECK(lol->err().contains("rate limited; resumes "));
+    CHECK(lol->read_until(30s, [&] { return lol->err().contains("rate limited; resumes "); }));
 }
 
 TEST_CASE("e2e: read shows a picture to a model that sees, and says so to one that does not",
@@ -799,8 +795,6 @@ TEST_CASE("e2e: a finished run is not done again when lol dies in its last git c
     auto r = rig({{report("ALL-DONE")}, {report("hello to you")}});
     const auto bin = r.world.home() / "bin";
     std::filesystem::create_directories(bin);
-    const char* path = std::getenv("PATH"); // NOLINT(concurrency-mt-unsafe): tests never setenv
-    const std::string real = path ? path : "/usr/bin:/bin";
     const auto asked = bin / "asked"; // the gate scan's `git diff -U0`: the baseline, then the last
     std::ofstream(bin / "git") << std::format("#!/bin/sh\n"
                                               "if [ \"$1 $2\" = 'diff -U0' ] && "
@@ -813,9 +807,9 @@ TEST_CASE("e2e: a finished run is not done again when lol dies in its last git c
                                               "fi\n"
                                               "PATH='{1}' exec git \"$@\"\n",
                                               asked.string(),
-                                              real);
+                                              hermetic_path());
     std::filesystem::permissions(bin / "git", std::filesystem::perms::owner_all);
-    r.world.set(std::format("PATH={}:{}", bin.string(), real));
+    r.world.path_first(bin);
     auto lol = r.world.start(r.repo.root(), {"-p", "THE-GOAL"}, /*pty=*/false);
     REQUIRE(lol.has_value());
     const auto until = std::chrono::steady_clock::now() + 60s;
@@ -848,13 +842,11 @@ TEST_CASE("e2e: a gate loosened by the first edit is reported however slow git i
     });
     const auto bin = r.world.home() / "bin";
     std::filesystem::create_directories(bin);
-    const char* path = std::getenv("PATH"); // NOLINT(concurrency-mt-unsafe): tests never setenv
-    const std::string real = path ? path : "/usr/bin:/bin";
     std::ofstream(bin / "git") << std::format("#!/bin/sh\n[ \"$1 $2\" = 'diff -U0' ] && sleep 2\n"
                                               "PATH='{}' exec git \"$@\"\n",
-                                              real);
+                                              hermetic_path());
     std::filesystem::permissions(bin / "git", std::filesystem::perms::owner_all);
-    r.world.set(std::format("PATH={}:{}", bin.string(), real));
+    r.world.path_first(bin);
     const auto result = r.run({"-p", "go"});
     INFO(show(result));
     CHECK(result.out.contains("Gate loosened by this run:"));

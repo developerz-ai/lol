@@ -53,10 +53,16 @@ if(LOL_SPLIT_DWARF)
 endif()
 
 # ---- thin archive --------------------------------------------------------------------------
-# Debug only: liblol_core.a lists its objects instead of holding a copy of each. A full archive is
-# rewritten whole after every one-file edit, half of the edit loop; nothing ships from a Debug build.
-if(CMAKE_BUILD_TYPE STREQUAL "Debug")
-  set(CMAKE_CXX_ARCHIVE_CREATE "<CMAKE_AR> qcs --thin <TARGET> <LINK_FLAGS> <OBJECTS>")
-  set(CMAKE_CXX_ARCHIVE_APPEND "<CMAKE_AR> qs --thin <TARGET> <LINK_FLAGS> <OBJECTS>")
+# Every build but a release one: liblol_core.a lists its objects instead of holding a copy of each
+# (230 to 310 MB in the sanitizer builds). A full archive is rewritten whole after every one-file
+# edit. mold and lld ignore an archive's symbol index, and GNU ar takes seconds to make it, so they
+# get none; the default linker needs it. Release keeps CMake's own rules: it links with LTO.
+if(NOT CMAKE_BUILD_TYPE STREQUAL "Release")
+  set(lol_ar_index s)
+  if(LOL_USE_MOLD AND (LOL_MOLD OR LOL_LLD))
+    set(lol_ar_index S)
+  endif()
+  set(CMAKE_CXX_ARCHIVE_CREATE "<CMAKE_AR> qc${lol_ar_index} --thin <TARGET> <LINK_FLAGS> <OBJECTS>")
+  set(CMAKE_CXX_ARCHIVE_APPEND "<CMAKE_AR> q${lol_ar_index} --thin <TARGET> <LINK_FLAGS> <OBJECTS>")
   set(CMAKE_CXX_ARCHIVE_FINISH "")
 endif()

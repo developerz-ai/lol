@@ -8,6 +8,7 @@
 
 #include <boost/asio/any_io_executor.hpp>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -110,6 +111,11 @@ private:
     std::vector<std::string> prefixes_;
 };
 
+// Helpers stop listing ahead of the callback once this many entries wait to be emitted (each
+// listing in flight may still add one directory's entries): memory stays bounded however slow
+// the callback is.
+inline constexpr std::size_t kWalkAhead = std::size_t{1} << 16U;
+
 struct WalkOptions {
     std::filesystem::path root;                // a directory
     std::vector<std::filesystem::path> skip{}; // absolute dirs never entered (lol's scratch dir)
@@ -133,6 +139,9 @@ struct WalkOptions {
     boost::asio::any_io_executor pool{};
     std::size_t threads = 0;
     std::stop_token stop{};
+    std::size_t ahead = kWalkAhead; // see there
+    // Counts the times a helper was held back by `ahead`: how a test knows the limit was reached.
+    std::atomic<std::size_t>* held_back = nullptr;
 };
 
 struct WalkEntry {
@@ -140,11 +149,6 @@ struct WalkEntry {
     std::string rel;            // relative to the walk root, '/'-separated
     std::int64_t mtime_ns = 0;  // with WalkOptions::mtime
 };
-
-// Helpers stop listing ahead of the callback once this many entries wait to be emitted (each
-// listing in flight may still add one directory's entries): memory stays bounded however slow
-// the callback is.
-inline constexpr std::size_t kWalkAhead = std::size_t{1} << 16U;
 
 struct WalkStats {
     std::size_t files = 0;

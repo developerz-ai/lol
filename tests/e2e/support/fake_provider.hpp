@@ -9,6 +9,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -63,6 +64,9 @@ public:
 
     // A copy of every request so far, in arrival order.
     [[nodiscard]] std::vector<HttpRequest> requests() const;
+
+    // The model calls so far whose body holds `text`; asked often, so nothing is copied.
+    [[nodiscard]] std::size_t posts_with(std::string_view text) const;
 
     // The vendor's error body of each model call the strict checker refused, in order.
     [[nodiscard]] std::vector<std::string> refusals() const;

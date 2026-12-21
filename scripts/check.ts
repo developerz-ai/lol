@@ -5,14 +5,30 @@ import { existsSync } from 'node:fs';
 import { availableParallelism } from 'node:os';
 import { join, relative, resolve } from 'node:path';
 import { flagString, onlyFlags, parseArgs } from './lib/args';
-import { build, compiledFiles, configure, testPresetEnv } from './lib/cmake';
-import { ctestArgs, ctestStep, e2eSelection, needTestedLabels } from './lib/ctest';
+import {
+  build,
+  buildDir,
+  buildName,
+  compiledFiles,
+  configure,
+  testPresetEnv,
+  useSeat,
+} from './lib/cmake';
+import {
+  ctestArgs,
+  ctestStep,
+  E2E_CASES,
+  E2E_TARGETS,
+  e2eSelection,
+  needTestedLabels,
+} from './lib/ctest';
 import { type Runner, run } from './lib/exec';
 import { EXIT, main, red, refuse, usage } from './lib/exit';
 import { Git } from './lib/git';
+import { Holds } from './lib/holds';
 import { includers, isTooling, moduleOf } from './lib/includes';
 import { LLVM_MAJOR, llvmTool } from './lib/llvm';
-import { Steps } from './lib/log';
+import { eachLine, Steps } from './lib/log';
 import {
   e2eScope,
   FAST,
@@ -31,6 +47,7 @@ export const STAGES = [
   'format',
   'scripts',
   'asan',
+  'e2e',
   'tidy',
   'tsan',
   'bench',
@@ -45,11 +62,16 @@ The full gate's stages, in order (<stages> is a comma list):
   format       clang-format 19 (CI's major, refused otherwise) --dry-run --Werror on every C++ file
   scripts      the bin/ tooling: bun install --frozen-lockfile, tsc --noEmit, biome, bun test
                scripts, shellcheck bin/; and the module dependency rule (bun scripts/deps.ts)
-  asan         configure + build with ASan+UBSan (LSan on), -Werror, no PCH; run every test
+  asan         configure + build with ASan+UBSan (LSan on), -Werror, no PCH; run every test but
+               the end-to-end suite
+  e2e          the end-to-end suite (ctest e2e/...) on the asan build; alone, it builds only what
+               the suite runs
   tidy         clang-tidy 19 (CI's major, refused otherwise) via bin/tidy over the asan compile
                database, scoped below
-  tsan         build the TSan test binaries, run the tests labelled concurrency or e2e
-  bench        bench/selftest and the eval harness unit tests (no network, no model)
+  tsan         build the TSan test binaries, run the tests labelled concurrency or e2e, but the
+               long soak
+  bench        bench/selftest and the eval harness unit tests, in slices side by side (no
+               network, no model)
 
 Tidy scope: on a branch (and a PR) the .cpp files changed against the base plus every .cpp
 including a changed header, directly or through another header of ours; the same for a push to
@@ -59,8 +81,17 @@ changed or was deleted.
   LOL_TIDY=all|changed      override the scope
   LOL_TIDY_SHARD=<k>/<n>    check only the k-th of n slices of it (CI runs n legs)
 
-Test shards: LOL_TEST_SHARDS=<n> runs the asan stage's unit tests as n Catch2 shards of lol_tests
-side by side, the rest (e2e, canaries) through ctest; unset, every case is its own ctest process.
+Test shards: LOL_TEST_SHARDS=<n> runs the asan stage's unit tests as Catch2 shards of lol_tests side
+by side, the [slow] cases first (n shards) and the others after (n more), and the rest (canaries,
+corpora) through ctest; unset, every case is its own ctest process.
+
+The tests' TMPDIR is a directory of this run's own, on /dev/shm when it is writable, runs programs
+and has 2 GiB free, else in the system temp dir; the summary line says which. It is removed when
+the run ends, red or green.
+
+Several agents in one checkout: LOL_SEAT=<name> builds in build/<preset>@<name> and logs under
+tmp/lol/check@<name>/, so no two of them share a build dir. Without it, a second run in the same
+build dir waits for the first.
 
 The scoped gate, for the files you touched: the public-tree scan, clang-format on those files, the
 scripts stage when bin/ or scripts/ changed, and for C++: the debug build, clang-tidy on the touched
@@ -79,9 +110,12 @@ any other: red`;
 
 const SCRIPT = 'bin/check';
 
-/** What the tsan stage runs, one ctest process per case (never sharded): every test tagged
- * [concurrency] and the whole end-to-end suite. */
-export const TSAN_LABELS = 'concurrency|e2e';
+/**
+ * What the tsan stage runs, one ctest process per case (never sharded): every test tagged
+ * [concurrency] and the end-to-end suite, but the [soak] case: one long run of steps the suite's
+ * other cases take too (the short four-worker soak stays).
+ */
+export const TSAN_LABELS = ['-L', 'concurrency|e2e', '-LE', '^soak$'] as const;
 
 export function stagesFrom(only: string | undefined, skip: string | undefined): Stage[] {
   const parse = (text: string | undefined): Stage[] => {
@@ -102,7 +136,7 @@ export interface Ctx {
   readonly run: Runner;
   readonly steps: Steps;
   readonly git: Git;
-  readonly env: Readonly<Record<string, string | undefined>>;
+  readonly env: Record<string, string | undefined>;
 }
 
 async function scriptsStage(c: Ctx): Promise<void> {
@@ -114,7 +148,9 @@ async function scriptsStage(c: Ctx): Promise<void> {
   await c.steps.step('lint', ['bun', 'x', 'biome', 'ci', '--error-on-warnings', 'scripts'], {
     cwd: c.root,
   });
-  await c.steps.step('scripts tests', ['bun', 'test', 'scripts'], { cwd: c.root });
+  // The tests make build dirs of their own: this run's seat is not theirs.
+  const env = { LOL_BUILD_SUFFIX: undefined };
+  await c.steps.step('scripts tests', ['bun', 'test', 'scripts'], { cwd: c.root, env });
   await depsStep(c);
   if (Bun.which('shellcheck') === null) {
     if (c.env['GITHUB_ACTIONS'] !== undefined) throw refuse(`${SCRIPT}: shellcheck missing in CI`);
@@ -144,9 +180,10 @@ export function clangNote(c: Ctx, cxx: string): void {
 
 const ctestJobs = (c: Ctx): string[] => ['-j', String(jobs(c.env, availableParallelism()))];
 
-/** The asan tests: one ctest entry per case, or with LOL_TEST_SHARDS=<n> the unit cases as n
- * Catch2 shards and the rest through ctest (scripts/lib/shards.ts). */
-async function asanTests(c: Ctx): Promise<void> {
+/** The asan stage's tests, all but the end-to-end suite: one ctest entry per case, or with
+ * LOL_TEST_SHARDS=<n> the unit cases as Catch2 shards and the rest through ctest
+ * (scripts/lib/shards.ts). */
+async function asanTests(c: Ctx, env: Readonly<Record<string, string>>): Promise<void> {
   const n = shardCount(c.env['LOL_TEST_SHARDS']);
   if (n === undefined) {
     await ctestStep(
@@ -155,11 +192,8 @@ async function asanTests(c: Ctx): Promise<void> {
       c.root,
       'asan',
       'asan tests',
-      ['ctest', '--preset', 'asan', ...ctestJobs(c)],
-      {
-        cwd: c.root,
-        heavy: true,
-      },
+      ['ctest', '--preset', 'asan', ...ctestJobs(c), '-E', E2E_CASES, '--no-tests=error'],
+      { cwd: c.root, env, heavy: true },
     );
     return;
   }
@@ -169,19 +203,23 @@ async function asanTests(c: Ctx): Promise<void> {
   if (shown.code !== 0) throw red(`${SCRIPT}: ctest --show-only failed: ${shown.stderr.trim()}`);
   const split = splitCtest(shown.stdout);
   if (split.binary === undefined) throw red(`${SCRIPT}: ctest lists no ${UNIT_BINARY} case`);
-  const env = testPresetEnv(c.root, 'asan');
-  const shards = Math.min(n, split.unitCases);
   await c.steps.step(
     'asan unit tests',
     [
       'bun',
       join(c.root, 'scripts/shard-run.ts'),
-      String(shards),
+      String(n),
       split.binary,
       String(split.unitCases),
+      String(split.slowCases),
     ],
     // No per-case ctest timeout here: a hung case ends the step instead.
-    { cwd: join(c.root, 'build', 'asan'), env, heavy: true, timeoutMs: 30 * 60_000 },
+    {
+      cwd: buildDir(c.root, 'asan'),
+      env: { ...testPresetEnv(c.root, 'asan'), ...env },
+      heavy: true,
+      timeoutMs: 30 * 60_000,
+    },
   );
   if (split.others.length > 0)
     await ctestStep(
@@ -191,15 +229,21 @@ async function asanTests(c: Ctx): Promise<void> {
       'asan',
       'asan other tests',
       ['ctest', '--preset', 'asan', ...ctestJobs(c), '-I', `0,0,0,${split.others.join(',')}`],
-      { cwd: c.root, heavy: true },
+      { cwd: c.root, env, heavy: true },
     );
 }
 
-async function runTidy(c: Ctx, preset: string, files: readonly string[]): Promise<void> {
-  await c.steps.step(`clang-tidy ${LLVM_MAJOR}`, ['bin/tidy', '--preset', preset, ...files], {
-    cwd: c.root,
-    heavy: true,
+/** `buildDirName`: bin/tidy's --preset is a directory under build/, a seat's included. */
+async function runTidy(c: Ctx, buildDirName: string, files: readonly string[]): Promise<void> {
+  const argv = ['bin/tidy', '--preset', buildDirName, ...files];
+  const name = `clang-tidy ${LLVM_MAJOR}`;
+  await c.steps.step(name, argv, { cwd: c.root, heavy: true });
+  // How much of it came from the cache of clean results.
+  let tally: string | undefined;
+  await eachLine(c.steps.logFor(name) ?? '', (line) => {
+    tally = /\b\d+ cached, \d+ tidied/.exec(line)?.[0] ?? tally;
   });
+  if (tally !== undefined) c.steps.note(tally);
 }
 
 async function tidyFiles(c: Ctx, preset: string): Promise<string[]> {
@@ -218,12 +262,14 @@ async function tidyFiles(c: Ctx, preset: string): Promise<string[]> {
 }
 
 export async function full(c: Ctx, stages: readonly Stage[]): Promise<number> {
+  using holds = new Holds({ ...c, script: SCRIPT });
   const shardText = c.env['LOL_TIDY_SHARD'] ?? '1/1';
   const shard = parseShard(shardText);
   if (shard === undefined)
     throw usage(`${SCRIPT}: bad LOL_TIDY_SHARD=${shardText} (want k/n with 1 <= k <= n)`);
   const has = (s: Stage): boolean => stages.includes(s);
-  const cxxStages = has('asan') || has('tidy') || has('tsan');
+  const asanBuild = has('asan') || has('e2e') || has('tidy');
+  const cxxStages = asanBuild || has('tsan');
   let cxx = { cxx: '', cc: '' };
   if (has('tidy')) await llvmTool(c.run, SCRIPT, 'clang-tidy'); // refuse before any build
   if (cxxStages) {
@@ -255,10 +301,25 @@ export async function full(c: Ctx, stages: readonly Stage[]): Promise<number> {
     });
   }
   if (has('scripts')) await scriptsStage(c);
-  if (has('asan') || has('tidy')) await configure(c.steps, c.root, 'asan', cxx, true);
+  if (cxxStages)
+    await holds.build(...(asanBuild ? ['asan'] : []), ...(has('tsan') ? ['tsan'] : []));
+  if (asanBuild) await configure(c.steps, c.root, 'asan', cxx, true);
   if (has('asan')) {
     await build(c.steps, c.root, 'asan');
-    await asanTests(c);
+    await asanTests(c, await holds.testEnv());
+  }
+  if (has('e2e')) {
+    if (!has('asan')) await build(c.steps, c.root, 'asan', E2E_TARGETS);
+    const select = ctestArgs(['-R', E2E_CASES], E2E_TARGETS);
+    await ctestStep(
+      c.steps,
+      c.run,
+      c.root,
+      'asan',
+      'e2e tests',
+      ['ctest', '--preset', 'asan', ...ctestJobs(c), ...select],
+      { cwd: c.root, env: await holds.testEnv(), heavy: true },
+    );
   }
   if (has('tidy')) {
     // Alone (a CI tidy leg), only the generated headers are needed, not the whole build.
@@ -266,7 +327,7 @@ export async function full(c: Ctx, stages: readonly Stage[]): Promise<number> {
       await build(c.steps, c.root, 'asan', ['generated/lol/embedded.hpp'], 'generated headers');
     const files = shardOf(await tidyFiles(c, 'asan'), shard[0], shard[1]);
     if (files.length === 0) c.steps.note('clang-tidy: no C++ in scope');
-    else await runTidy(c, 'asan', files);
+    else await runTidy(c, buildName('asan'), files);
   }
   if (has('tsan')) {
     await configure(c.steps, c.root, 'tsan', cxx, true);
@@ -278,21 +339,17 @@ export async function full(c: Ctx, stages: readonly Stage[]): Promise<number> {
       c.root,
       'tsan',
       'tsan tests',
-      ['ctest', '--preset', 'tsan', ...ctestJobs(c), '-L', TSAN_LABELS, '--no-tests=error'],
-      {
-        cwd: c.root,
-        heavy: true,
-      },
+      ['ctest', '--preset', 'tsan', ...ctestJobs(c), ...TSAN_LABELS, '--no-tests=error'],
+      { cwd: c.root, env: await holds.testEnv(), heavy: true },
     );
   }
   if (has('bench')) {
     needTools(SCRIPT, ['python3']);
     await c.steps.step('bench selftest', ['bench/selftest'], { cwd: c.root, heavy: true });
-    await c.steps.step(
-      'eval harness',
-      ['python3', '-m', 'unittest', 'discover', '-s', 'evals/tests'],
-      { cwd: c.root },
-    );
+    await c.steps.step('eval harness', ['bun', 'scripts/eval-tests.ts'], {
+      cwd: c.root,
+      env: await holds.testEnv(),
+    });
   }
   const all = stages.length === STAGES.length;
   await c.steps.summary('green', all ? undefined : `stages: ${stages.join(' ')}`);
@@ -319,6 +376,7 @@ async function needPaths(c: Ctx, rel: readonly string[]): Promise<void> {
 }
 
 export async function scoped(c: Ctx, paths: readonly string[]): Promise<number> {
+  using holds = new Holds({ ...c, script: SCRIPT });
   const rel = paths.map((p) => relative(c.root, resolve(p)));
   await needPaths(c, rel);
   const cpp = rel.filter((p) => /\.[ch]pp$/.test(p) && existsSync(join(c.root, p)));
@@ -347,6 +405,7 @@ export async function scoped(c: Ctx, paths: readonly string[]): Promise<number> 
     const cxx = await needCxx(c.run, SCRIPT, c.env);
     clangNote(c, cxx.cxx);
     await c.steps.markCcache();
+    await holds.build('debug');
     await configure(c.steps, c.root, 'debug', cxx);
     const reached = includers(cpp, await c.git.sources()).filter(
       (f) => f !== 'src/boost_impl.cpp' && f.endsWith('.cpp'),
@@ -363,18 +422,18 @@ export async function scoped(c: Ctx, paths: readonly string[]): Promise<number> 
     const built = compiledFiles(c.root, 'debug');
     if (built.size === 0)
       throw refuse(
-        `${SCRIPT}: no build/debug/compile_commands.json, so nothing can be linted: reconfigure the debug preset`,
+        `${SCRIPT}: no build/${buildName('debug')}/compile_commands.json, so nothing can be linted: reconfigure the debug preset`,
       );
     // A translation unit the debug build should compile but does not list is a broken compile
     // database, not "nothing to lint". Only the sanitizer canaries are absent by design.
     const absent = reached.filter((f) => !built.has(f) && !f.startsWith('tests/canary/'));
     if (absent.length > 0)
       throw refuse(
-        `${SCRIPT}: build/debug/compile_commands.json lacks ${absent.join(' ')}: reconfigure (cmake --preset debug --fresh)`,
+        `${SCRIPT}: build/${buildName('debug')}/compile_commands.json lacks ${absent.join(' ')}: reconfigure (cmake --preset debug --fresh)`,
       );
     const lint = reached.filter((f) => built.has(f));
     linted = lint.length;
-    if (lint.length > 0) await runTidy(c, 'debug', lint);
+    if (lint.length > 0) await runTidy(c, buildName('debug'), lint);
     // Test every module a linted translation unit belongs to, not only the touched files' own.
     for (const m of lint.flatMap((f) => moduleOf(f) ?? []))
       if (!modules.includes(m)) modules.push(m);
@@ -386,7 +445,7 @@ export async function scoped(c: Ctx, paths: readonly string[]): Promise<number> 
       ...ctestJobs(c),
       ...ctestArgs(select, targets),
     ];
-    const heavyHere = { cwd: c.root, heavy: true };
+    const heavyHere = { cwd: c.root, env: await holds.testEnv(), heavy: true };
     if (embedded) {
       await ctestStep(c.steps, c.run, c.root, 'debug', 'tests', ctest(FAST), heavyHere);
     } else if (modules.length > 0) {
@@ -415,10 +474,11 @@ if (import.meta.main) {
     }
     const root = join(import.meta.dir, '..');
     needTools(SCRIPT, ['git']);
+    const seat = useSeat(SCRIPT);
     const c: Ctx = {
       root,
       run,
-      steps: new Steps({ script: SCRIPT, root, run }),
+      steps: new Steps({ script: `${SCRIPT}${seat}`, root, run }),
       git: new Git(run, root),
       env: process.env,
     };

@@ -3,7 +3,19 @@ import { join } from 'node:path';
 import { testPresetEnv } from './cmake';
 import type { Runner } from './exec';
 import { fakeRunner } from './fake-runner';
-import { casesRun, runShards, shardArgv, shardCount, shortfall, splitCtest } from './shards';
+import {
+  casesRun,
+  runShards,
+  type Shard,
+  shardArgv,
+  shardCount,
+  shardsOf,
+  shortfall,
+  splitCtest,
+} from './shards';
+
+const plain = (n: number): Shard[] =>
+  Array.from({ length: n }, (_, k) => ({ spec: '~[slow]', k, n }));
 
 describe('shardCount', () => {
   test('a bad count is NaN, so the gate refuses it instead of running unsharded', () => {
@@ -20,26 +32,49 @@ describe('shardCount', () => {
 });
 
 describe('splitCtest', () => {
-  test('the unit cases go to the shards, everything else keeps its ctest number', () => {
+  test('the unit cases go to the shards, the e2e suite to its stage, the rest keeps its number', () => {
+    const labels = (...value: string[]) => [{ name: 'LABELS', value }];
     const json = JSON.stringify({
       tests: [
-        { command: ['/b/lol_tests', 'case a', '--order decl'] },
-        { command: ['/b/tests/e2e/lol_e2e_tests', 'e2e case'] },
-        { command: ['/b/lol_tests', 'case b'] },
-        { command: ['/b/lol', '-v'] },
+        { name: 'a', command: ['/b/lol_tests', 'case a'], properties: labels('net', 'slow') },
+        { name: 'e2e/x', command: ['/b/tests/e2e/lol_e2e_tests', 'x'], properties: labels('e2e') },
+        // A unit case may carry the e2e tag: its binary decides.
+        { name: 'b', command: ['/b/lol_tests', 'case b'], properties: labels('agent', 'e2e') },
+        { name: 'version_flag', command: ['/b/lol', '-v'] },
         { name: 'no command (a DISABLED test)' },
       ],
     });
-    expect(splitCtest(json)).toEqual({ binary: '/b/lol_tests', unitCases: 2, others: [2, 4, 5] });
+    expect(splitCtest(json)).toEqual({
+      binary: '/b/lol_tests',
+      unitCases: 2,
+      slowCases: 1,
+      others: [4, 5],
+    });
   });
   test('no unit case at all is reported as such', () => {
     expect(splitCtest('{"tests":[]}').binary).toBeUndefined();
   });
 });
 
+test('the [slow] cases are sliced apart and start first; every case is in one slice', () => {
+  const shards = shardsOf(3, 10, 2);
+  expect(shards.map((s) => `${s.spec} ${s.k}/${s.n}`)).toEqual([
+    '[slow] 0/2',
+    '[slow] 1/2',
+    '~[slow] 0/3',
+    '~[slow] 1/3',
+    '~[slow] 2/3',
+  ]);
+  expect(shardsOf(4, 2, 0).map((s) => `${s.spec} ${s.k}/${s.n}`)).toEqual([
+    '~[slow] 0/2',
+    '~[slow] 1/2',
+  ]);
+});
+
 test('a shard runs the cases in declaration order, as ctest does', () => {
-  expect(shardArgv('/b/lol_tests', 2, 8)).toEqual([
+  expect(shardArgv('/b/lol_tests', { spec: '~[slow]', k: 2, n: 8 })).toEqual([
     '/b/lol_tests',
+    '~[slow]',
     '--order',
     'decl',
     '--shard-count',
@@ -70,16 +105,16 @@ describe('runShards', () => {
         ? { code: 124, timedOut: true, stdout: 'in case X\n' }
         : { stdout: 'All tests passed (3 assertions in 2 test cases)\n' };
     });
-    const v = await runShards(run, '/b/lol_tests', 2, 5000);
+    const v = await runShards(run, '/b/lol_tests', plain(2), 5000);
     expect(seen).toEqual([5000, 5000]);
     expect(v.failed).toEqual([2]);
-    expect(v.report).toContain('shard 2/2: timed out after 5s');
+    expect(v.report).toContain('shard 2/2 (~[slow]): timed out after 5s');
     expect(v.report).toContain('in case X');
   });
 
   test('a shard whose cases all skipped passes; cases add up', async () => {
     const { run } = fakeRunner(() => ({ code: 4, stdout: 'test cases: 3 | 3 skipped\n' }));
-    const v = await runShards(run, '/b/lol_tests', 2);
+    const v = await runShards(run, '/b/lol_tests', plain(2));
     expect(v.failed).toEqual([]);
     expect(v.cases).toBe(6);
   });
@@ -92,7 +127,7 @@ test('shards that ran fewer cases than ctest lists are red: a case was lost, not
       ? { stdout: 'All tests passed (5 assertions in 3 test cases)\n' }
       : { stdout: 'All tests passed (0 assertions in 0 test cases)\n' },
   );
-  const v = await runShards(run, '/b/lol_tests', 2);
+  const v = await runShards(run, '/b/lol_tests', plain(2));
   expect(shortfall(v.cases, 4)).toBe('the shards ran 3 test cases, ctest lists 4: 1 never ran');
   expect(shortfall(4, 4)).toBeUndefined();
   expect(shortfall(5, 4)).toBeUndefined();
@@ -116,7 +151,7 @@ test('more shards than slots: at most `slots` run at once, every shard runs once
       ms: 0,
     };
   };
-  const v = await runShards(run, '/b/lol_tests', 12, 5000, 4);
+  const v = await runShards(run, '/b/lol_tests', plain(12), 5000, 4);
   expect(peak).toBe(4);
   expect(seen.sort((a, b) => Number(a) - Number(b))).toEqual(
     Array.from({ length: 12 }, (_, k) => String(k)),

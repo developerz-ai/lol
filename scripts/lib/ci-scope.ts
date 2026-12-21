@@ -45,8 +45,10 @@ export const GATE_ENTRY_POINTS = [
   'scripts/check-public-tree.ts',
   'scripts/ci-scope.ts',
   'scripts/deps.ts',
+  'scripts/eval-tests.ts',
   'scripts/lib/llvm.ts',
   'scripts/shard-run.ts',
+  'scripts/tidy.ts',
 ] as const;
 
 /** Every .ts the entry points import, transitively (relative imports), entry points included. */
@@ -151,6 +153,7 @@ export function ciScope(legs: readonly Leg[], i: ScopeInputs): CiScope {
         why: `${tidyFiles} file(s) to lint in ${shards} leg(s)`,
       };
     }
+    if (leg.nightly) return { leg, runs: false, why: 'the nightly and a run by hand only' };
     if (build === undefined)
       return {
         leg,

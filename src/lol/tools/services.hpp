@@ -41,6 +41,8 @@ class GhRunner;
 
 struct BashOptions {
     std::chrono::milliseconds default_silence{120'000};
+    // What silence is measured with (JobSpec::clock).
+    std::function<std::chrono::steady_clock::time_point()> clock = std::chrono::steady_clock::now;
     std::chrono::milliseconds foreground_window{
         600'000};                                      // then moved to the background, not killed
     std::chrono::milliseconds fast_fail_window{1'000}; // background: checked this long for a crash

@@ -78,11 +78,29 @@ step() {
     fi
 }
 
-# configure <preset>: configure build/<preset> when it has no build files, and from scratch
+# take_build <preset>: sets build_dir, build/<preset> or with LOL_SEAT=<name> build/<preset>@<name>
+# (CMakePresets.json's binaryDir reads LOL_BUILD_SUFFIX), and locks it on descriptor 9 against
+# bin/test and bin/check. (useSeat and lockBuild in scripts/lib/cmake.ts are the same rules.)
+take_build() {
+    if [[ -n ${LOL_SEAT:-} && ! $LOL_SEAT =~ ^[a-z0-9][a-z0-9-]{0,31}$ ]]; then
+        echo "$lol_script: bad LOL_SEAT=$LOL_SEAT (want 1-32 of a-z 0-9 -, starting with a letter or digit)" >&2
+        exit 64
+    fi
+    export LOL_BUILD_SUFFIX=${LOL_SEAT:+@$LOL_SEAT}
+    build_dir=build/$1$LOL_BUILD_SUFFIX
+    mkdir -p "$build_dir"
+    exec 9>>"$build_dir/.lol-lock"
+    if ! flock -n 9; then
+        echo "$lol_script: waiting for another run to leave $build_dir (LOL_SEAT=<name> builds apart)" >&2
+        flock 9
+    fi
+}
+
+# configure <preset>: configure $build_dir (take_build) when it has no build files, and from scratch
 # (--fresh) when it was configured with another compiler than $CXX (CMake would otherwise keep the
 # old one silently) or another dependency set than now. (scripts/lib/cmake.ts is the same rule for the TypeScript scripts.)
 configure() {
-    local preset=$1 cache=build/$1/CMakeCache.txt record=build/$1/lol-deps.sha256 have want deps fresh=()
+    local preset=$1 cache=$build_dir/CMakeCache.txt record=$build_dir/lol-deps.sha256 have want deps fresh=()
     deps=$(deps_hash)
     if [[ -f $cache ]]; then
         have=$(sed -n 's/^CMAKE_CXX_COMPILER:[A-Z]*=//p' "$cache")
@@ -90,8 +108,8 @@ configure() {
         if [[ -n $have && -n $want && $(realpath -- "$have") != $(realpath -- "$want") ]]; then fresh=(--fresh); fi
     fi
     # Another dependency set: CMake's cached package paths point into the old vcpkg tree.
-    if [[ (-f build/$preset/build.ninja || -f $cache) && $(cat "$record" 2>/dev/null) != "$deps" ]]; then fresh=(--fresh); fi
-    if [[ ! -f build/$preset/build.ninja || ${#fresh[@]} -gt 0 ]]; then
+    if [[ (-f $build_dir/build.ninja || -f $cache) && $(cat "$record" 2>/dev/null) != "$deps" ]]; then fresh=(--fresh); fi
+    if [[ ! -f $build_dir/build.ninja || ${#fresh[@]} -gt 0 ]]; then
         step "$preset configure" cmake --preset "$preset" --log-level=WARNING "${fresh[@]}"
         echo "$deps" >"$record"
     fi

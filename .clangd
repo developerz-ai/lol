@@ -1,0 +1,3 @@
+# clangd finds the compile database of the debug build: run `bin/dev -v` or `bin/test` once.
+CompileFlags:
+  CompilationDatabase: build/debug

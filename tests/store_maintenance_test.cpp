@@ -15,7 +15,6 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <chrono>
 #include <format>
 #include <optional>
@@ -446,11 +445,11 @@ TEST_CASE("maintenance: a checkout whose path has a space keeps its named spills
     CHECK_FALSE(fs::exists(out / "other.txt"));
 }
 
-TEST_CASE("maintenance: a stop as the VACUUM starts keeps it from running", "[store][slow]") {
+TEST_CASE("maintenance: a stop as the VACUUM starts keeps it from running", "[store]") {
     Fixture f;
     REQUIRE(f.db.exec("CREATE TABLE junk (b BLOB)"));
     REQUIRE(
-        f.db.exec("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2000)"
+        f.db.exec("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 500)"
                   " INSERT INTO junk SELECT randomblob(4096) FROM n"));
     REQUIRE(f.db.exec("DROP TABLE junk"));
     std::stop_source stop;
@@ -465,7 +464,7 @@ TEST_CASE("maintenance: a stop as the VACUUM starts keeps it from running", "[st
             return 0;
         },
         &stop);
-    Maintenance small{f.db, f.paths, f.clock.now(), 0}; // the file here is 8 MiB
+    Maintenance small{f.db, f.paths, f.clock.now(), 0}; // the file here is 2 MiB
     const auto report = small.run(stop.get_token());
     sqlite3_trace_v2(f.db.raw().getHandle(), 0, nullptr, nullptr);
     REQUIRE_FALSE(report.empty());
@@ -473,7 +472,7 @@ TEST_CASE("maintenance: a stop as the VACUUM starts keeps it from running", "[st
     CHECK(last.job == "database");
     const auto code = last.error.transform([](const Error& e) { return e.code; });
     CHECK(code == std::optional{Code::interrupted});
-    CHECK(f.db.raw().execAndGet("PRAGMA freelist_count").getInt64() > 1000); // not vacuumed
+    CHECK(f.db.raw().execAndGet("PRAGMA freelist_count").getInt64() > 450); // not vacuumed
 }
 
 TEST_CASE("maintenance: retention keeps an unfinished judged run of the last 14 days", "[store]") {
@@ -526,63 +525,59 @@ TEST_CASE("maintenance: a stop before a job ends the run there", "[store]") {
 }
 
 TEST_CASE("maintenance: a stop interrupts a running VACUUM at once, and lol.db is whole",
-          "[store][slow]") {
+          "[store]") {
+    // Proves: a stop from another thread while the VACUUM copies its tables ends it at that copy,
+    // and lol.db is what it was. Placed by a step of the VACUUM, not by a clock, so the file can be
+    // small.
     Fixture f;
-    // ~48 MiB kept and as much freed: a VACUUM that rewrites 48 MiB takes far longer than the
-    // stop below waits.
     REQUIRE(f.db.exec("CREATE TABLE kept (b BLOB); CREATE TABLE junk (b BLOB)"));
     for (const auto* table : {"kept", "junk"}) {
         REQUIRE(f.db.exec(std::format(
-            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 12000)"
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000)"
             " INSERT INTO {} SELECT randomblob(4096) FROM n",
             table)));
     }
     REQUIRE(f.db.exec("DROP TABLE junk"));
 
-    std::stop_source stop;
-    std::atomic<std::chrono::steady_clock::time_point::rep> asked{0};
-    std::jthread stopper;
-
-    // The trace hook sees the VACUUM start; a thread asks to stop 20 ms into it.
+    // A VACUUM copies each table with SQL of its own (`INSERT INTO vacuum_….'kept' SELECT …`),
+    // which SQLite does not trace but asks the authorizer about.
     struct Hook {
-        std::stop_source* stop;
-        std::atomic<std::chrono::steady_clock::time_point::rep>* asked;
-        std::jthread* stopper;
-    } hook{&stop, &asked, &stopper};
+        std::stop_source stop;
+        bool asked = false;
+        int went_on = 0; // copies the VACUUM still began after the stop
+    } hook;
 
-    sqlite3_trace_v2(
+    sqlite3_set_authorizer(
         f.db.raw().getHandle(),
-        SQLITE_TRACE_STMT,
-        [](unsigned, void* context, void* statement, void*) -> int {
+        [](void* context, int action, const char* table, const char*, const char* db, const char*) {
             auto* h = static_cast<Hook*>(context);
-            const char* sql = sqlite3_sql(static_cast<sqlite3_stmt*>(statement));
-            if (sql != nullptr && std::string_view{sql} == "VACUUM" && !h->stopper->joinable()) {
-                *h->stopper = std::jthread([h] {
-                    std::this_thread::sleep_for(std::chrono::milliseconds{20});
-                    h->asked->store(std::chrono::steady_clock::now().time_since_epoch().count());
-                    h->stop->request_stop();
-                });
+            if (action != SQLITE_INSERT || !std::string_view{db}.starts_with("vacuum_")) {
+                return SQLITE_OK;
             }
-            return 0;
+            if (h->asked) {
+                ++h->went_on;
+            } else if (std::string_view{table} == "kept") {
+                std::jthread([h] { h->stop.request_stop(); }).join();
+                h->asked = true;
+            }
+            return SQLITE_OK;
         },
         &hook);
-    const auto report = f.maintenance.run(stop.get_token());
-    const auto returned = std::chrono::steady_clock::now();
-    stopper.join();
-    sqlite3_trace_v2(f.db.raw().getHandle(), 0, nullptr, nullptr);
+    Maintenance small{f.db, f.paths, f.clock.now(), 0}; // the file here is 8 MiB
+    const auto report = small.run(hook.stop.get_token());
+    sqlite3_set_authorizer(f.db.raw().getHandle(), nullptr, nullptr);
 
-    REQUIRE(asked.load() != 0);
-    const auto took = returned - std::chrono::steady_clock::time_point{
-                                     std::chrono::steady_clock::duration{asked.load()}};
-    CHECK(took < std::chrono::seconds{1}); // generous: a shared box, sanitizers
+    REQUIRE(hook.asked);
+    CHECK(hook.went_on == 0);
     REQUIRE_FALSE(report.empty());
     const auto& last = report.back();
     CHECK(last.job == "database");
     const auto* error = last.error ? &*last.error : nullptr;
     REQUIRE(error != nullptr);
     CHECK(error->code == Code::interrupted);
+    CHECK(f.db.raw().execAndGet("PRAGMA freelist_count").getInt64() > 900); // not vacuumed
     CHECK(f.db.raw().execAndGet("PRAGMA integrity_check").getString() == "ok");
-    CHECK(f.db.raw().execAndGet("SELECT COUNT(*) FROM kept").getInt() == 12000);
+    CHECK(f.db.raw().execAndGet("SELECT COUNT(*) FROM kept").getInt() == 1000);
 }
 
 TEST_CASE("maintenance: VACUUM waits for a lol.db over 64 MiB and no other live session",

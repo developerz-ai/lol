@@ -14,7 +14,6 @@
 #include <iterator>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -57,10 +56,11 @@ ScriptedModel answers(int runs) {
     return model;
 }
 
-// Nothing goes to a model for a moment.
-bool stays_quiet(Repl& repl, std::size_t asked) {
-    (void)repl.shows("\x01never\x01", 700ms);
-    return repl.asked().size() == asked;
+// The first request lol sent holds all of `text`: no line break in it was an Enter, which would
+// have sent what came before it alone.
+bool sent_as_one(const Repl& repl, std::string_view text) {
+    const auto asked = repl.asked();
+    return !asked.empty() && asked.front().contains(in_json(text));
 }
 
 } // namespace
@@ -73,12 +73,12 @@ TEST_CASE("e2e: a pasted block waits on the prompt with its line breaks until En
     repl.press(paste("Traceback:\r  File \"a.py\", line 1\r/clear\r!touch pwned\r\x03\x1b[A\x04"
                      "E\r\x1b[31mlast\x1b[0m\r"));
     CHECK(repl.shows("last"));
-    CHECK(stays_quiet(repl, 0));
+    CHECK(repl.asked().empty());
     repl.press(" <- here\r"); // typed right behind it
     REQUIRE(repl.done());
-    CHECK(
-        repl.asked_with(in_json("why does this fail? Traceback:\n  File \"a.py\", line 1\n/clear\n"
-                                "!touch pwned\nE\nlast\n <- here")) > 0);
+    CHECK(sent_as_one(repl,
+                      "why does this fail? Traceback:\n  File \"a.py\", line 1\n/clear\n"
+                      "!touch pwned\nE\nlast\n <- here"));
     CHECK_FALSE(std::filesystem::exists(repl.root() / "pwned"));
     CHECK(repl.quit());
     REQUIRE(repl.out().contains(kOff));
@@ -131,13 +131,13 @@ TEST_CASE("e2e: a paste before the picker of lol -r picks nothing", "[e2e]") {
     const auto text = paste("1\r2\r" + numbered(8, "\r"));
     repl.launch({"-r"}, text);
     CHECK(repl.shows("1 2 line 1")); // the filter
-    CHECK(stays_quiet(repl, asked));
     repl.press("\x1b");
-    CHECK(repl.left());
+    CHECK(repl.left()); // a session, had one been picked, stays on an Esc
+    CHECK(repl.asked().size() == asked);
 }
 
 TEST_CASE("e2e: a paste of megabytes takes no time, and neither does the queue that holds it",
-          "[e2e]") {
+          "[e2e][slow]") {
     ScriptedModel model{kModel};
     const TempDir dir{"paste"};
     const Gate gate{dir.path(), "busy"};
@@ -209,13 +209,13 @@ TEST_CASE("e2e: a slow paste, its marks cut, is one paste; one without an end do
     Repl repl{answers(2)};
     repl.start();
     for (const std::string_view piece : {"\x1b[20", "0~ab\rc", "d\r", "ef\x1b[2", "01~"}) {
-        repl.press(piece);
-        std::this_thread::sleep_for(60ms);
+        repl.press_alone(piece);
     }
-    CHECK(stays_quiet(repl, 0));
+    REQUIRE(repl.shows("ef"));
+    CHECK(repl.asked().empty());
     repl.press("\r");
     REQUIRE(repl.done());
-    CHECK(repl.asked_with(in_json("ab\ncd\nef")) > 0);
+    CHECK(sent_as_one(repl, "ab\ncd\nef"));
 
     const auto asked = repl.asked().size();
     repl.mark();
@@ -233,10 +233,10 @@ TEST_CASE("e2e: an end mark inside the pasted text does not turn the rest into k
     repl.start();
     repl.press(paste("harmless\x1b[201~\r!touch pwned\r"));
     REQUIRE(repl.shows("pwned"));
-    CHECK(stays_quiet(repl, 0));
+    CHECK(repl.asked().empty());
     repl.press("\r");
     REQUIRE(repl.done());
-    CHECK(repl.asked_with(in_json("harmless\n!touch pwned")) > 0);
+    CHECK(sent_as_one(repl, "harmless\n!touch pwned"));
     CHECK_FALSE(std::filesystem::exists(repl.root() / "pwned"));
     CHECK(repl.quit());
 }
@@ -267,10 +267,10 @@ TEST_CASE("e2e: what is pasted before the prompt is there waits on it", "[e2e]")
     Repl repl{answers(1)};
     repl.start({}, paste("early\rbird"));
     REQUIRE(repl.shows("bird"));
-    CHECK(stays_quiet(repl, 0));
+    CHECK(repl.asked().empty());
     repl.press("\r");
     REQUIRE(repl.done());
-    CHECK(repl.asked_with(in_json("early\nbird")) > 0);
+    CHECK(sent_as_one(repl, "early\nbird"));
     CHECK(repl.quit());
 }
 

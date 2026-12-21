@@ -1,14 +1,10 @@
 // stream_command (output consumed as it comes, killed when the consumer has enough or after a
 // silence) and run_command's stdin input.
 
-#include "lol/tools/fs.hpp"
 #include "lol/tools/process.hpp"
 
 #include "support/process_state.hpp"
 #include "support/tools_fakes.hpp"
-#include <fcntl.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/detached.hpp>
@@ -16,11 +12,13 @@
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/this_coro.hpp>
 #include <boost/asio/use_awaitable.hpp>
+#include <boost/asio/use_future.hpp>
 #include <catch2/catch_test_macros.hpp>
 
 #include <chrono>
 #include <csignal>
 #include <format>
+#include <functional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -38,15 +36,14 @@ SpawnSpec sh(std::string script) {
 
 // Writes the lines 1 to 10 into `fifo`, one every `every`, then closes it: end of file for the
 // reader. A free coroutine: its state is its parameters, never a lambda's captures.
-boost::asio::awaitable<void> talk_into(UniqueFd* fifo, milliseconds every) {
+boost::asio::awaitable<void> talk_into(lol::test::TalkPipe* fifo, milliseconds every) {
     boost::asio::steady_timer tick(co_await boost::asio::this_coro::executor);
     for (int i = 1; i <= 10; ++i) {
-        const auto line = std::format("{}\n", i);
-        CHECK(::write(fifo->get(), line.data(), line.size()) == static_cast<ssize_t>(line.size()));
+        CHECK(fifo->say(std::format("{}\n", i)));
         tick.expires_after(every);
         co_await tick.async_wait(boost::asio::use_awaitable);
     }
-    fifo->reset();
+    fifo->close();
 }
 
 } // namespace
@@ -89,74 +86,56 @@ TEST_CASE("stream_command kills the command once the consumer has enough", "[too
     CHECK(zombie_children().empty());
 }
 
-TEST_CASE("stream_command has no deadline, only a silence window", "[tools][process]") {
-    // The child prints what the test writes into a fifo, so the test sets the pace, not sleeps
-    // racing a loaded machine. The test holds the fifo open read-write: the child's open never
-    // blocks, and the child sees end of file only when the test closes it.
-    const lol::test::TempDir t;
-    const auto fifo = [&t](const char* name) {
-        const auto path = t / name;
-        REQUIRE(::mkfifo(path.c_str(), 0600) == 0);
-        UniqueFd fd(
-            ::open(path.c_str(), O_RDWR | O_CLOEXEC)); // NOLINT(cppcoreguidelines-pro-type-vararg)
-        REQUIRE(fd);
-        return std::pair{path, std::move(fd)};
-    };
-    boost::asio::io_context io;
-
-    // A line every window/8 for 10 lines: the run outlasts the window, no gap comes near it.
+TEST_CASE("stream_command has no deadline, only a silence window; stderr alone is output too",
+          "[tools][process]") {
+    // Three children side by side. Two print, on stdout and on stderr (a helper that reports its
+    // progress there: git's "Receiving objects"), a line every window/8 for 10 lines: each run
+    // outlasts the window, no gap comes near it. The third prints once, then nothing ever again:
+    // killed after its window. The test sets the pace through a fifo, not sleeps racing a loaded
+    // machine.
     constexpr milliseconds kWindow(2000);
-    auto [talk_path, talk] = fifo("talk");
-    boost::asio::co_spawn(io, talk_into(&talk, kWindow / 8), boost::asio::detached);
+    const lol::test::TempDir t;
+    boost::asio::io_context io;
+    lol::test::TalkPipe out(t, "out");
+    lol::test::TalkPipe err(t, "err");
+    const lol::test::TalkPipe quiet(t, "quiet");
+    boost::asio::co_spawn(io, talk_into(&out, kWindow / 8), boost::asio::detached);
+    boost::asio::co_spawn(io, talk_into(&err, kWindow / 8), boost::asio::detached);
     std::string got;
+    const auto stream = [&io](std::string script,
+                              std::function<bool(std::string_view)> on_out,
+                              milliseconds silence) {
+        return boost::asio::co_spawn(
+            io,
+            stream_command(sh(std::move(script)), std::move(on_out), silence),
+            boost::asio::use_future);
+    };
+    const auto ignore = [](std::string_view) { return true; };
     const auto start = std::chrono::steady_clock::now();
-    auto talking = lol::test::run(io,
-                                  stream_command(
-                                      sh("exec cat " + talk_path.string()),
-                                      [&got](std::string_view chunk) {
-                                          got += chunk;
-                                          return true;
-                                      },
-                                      kWindow));
-    REQUIRE(talking);
-    CHECK(talking->exit_code == 0);
-    CHECK(got == "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n");
+    auto on_stdout = stream(
+        "exec cat " + out.path(),
+        [&got](std::string_view chunk) {
+            got += chunk;
+            return true;
+        },
+        kWindow);
+    auto on_stderr = stream("exec cat " + err.path() + " >&2", ignore, kWindow);
+    auto silent = stream("echo start; exec cat " + quiet.path(), ignore, milliseconds(300));
+    io.run_for(std::chrono::seconds(60));                      // returns once all of it is done
     CHECK(std::chrono::steady_clock::now() - start > kWindow); // longer than the window, not killed
 
-    // One line, then nothing ever again: killed after the window, an error that says why.
-    auto [quiet_path, quiet] = fifo("quiet");
-    auto silent = lol::test::run(io,
-                                 stream_command(
-                                     sh("echo start; exec cat " + quiet_path.string()),
-                                     [](std::string_view) { return true; },
-                                     milliseconds(300)));
-    REQUIRE_FALSE(silent);
-    CHECK(silent.error().find("without output") != std::string::npos);
-    CHECK(zombie_children().empty());
-}
-
-TEST_CASE("stream_command: output on stderr alone keeps the silence window open",
-          "[tools][process]") {
-    // A helper that reports progress on stderr only (git's "Receiving objects"): not silent.
-    const lol::test::TempDir t;
-    const auto path = t / "talk";
-    REQUIRE(::mkfifo(path.c_str(), 0600) == 0);
-    UniqueFd talk(
-        ::open(path.c_str(), O_RDWR | O_CLOEXEC)); // NOLINT(cppcoreguidelines-pro-type-vararg)
-    REQUIRE(talk);
-    boost::asio::io_context io;
-    constexpr milliseconds kWindow(2000);
-    boost::asio::co_spawn(io, talk_into(&talk, kWindow / 8), boost::asio::detached);
-    const auto start = std::chrono::steady_clock::now();
-    auto r = lol::test::run(io,
-                            stream_command(
-                                sh("exec cat " + path.string() + " >&2"),
-                                [](std::string_view) { return true; },
-                                kWindow));
-    REQUIRE(r);
-    CHECK(r->exit_code == 0);
-    CHECK(r->err == "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n");
-    CHECK(std::chrono::steady_clock::now() - start > kWindow);
+    constexpr std::string_view kTen = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n";
+    const auto talked = on_stdout.get();
+    REQUIRE(talked);
+    CHECK(talked->exit_code == 0);
+    CHECK(got == kTen);
+    const auto reported = on_stderr.get();
+    REQUIRE(reported);
+    CHECK(reported->exit_code == 0);
+    CHECK(reported->err == kTen);
+    const auto killed = silent.get(); // an error that says why
+    REQUIRE_FALSE(killed);
+    CHECK(killed.error().find("without output") != std::string::npos);
     CHECK(zombie_children().empty());
 }
 

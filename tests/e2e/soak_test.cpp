@@ -1,7 +1,7 @@
 // A run of days in minutes: the real binary, a clock that goes 2000 times faster, hundreds of
 // steps, dozens of compactions, subagents (task calls), ten PRs opened and merged, outages, cut
-// replies, a usage limit, and one kill -9 in the middle. `bin/soak` runs the long version
-// (LOL_SOAK_STEPS).
+// replies, a usage limit, and one kill -9 in the middle. The gate runs 90 steps, enough for each of
+// these to happen; `bin/soak` runs the long version (LOL_SOAK_STEPS).
 #include "../support/sanitized.hpp" // shared with the unit tests
 #include "support/anthropic_sse.hpp"
 #include "support/fake_provider.hpp"
@@ -55,7 +55,7 @@ int steps_from_env() {
     const std::string_view text{set != nullptr ? set : ""};
     int steps = 0;
     (void)std::from_chars(text.data(), text.data() + text.size(), steps);
-    return steps > 0 ? steps : 300;
+    return steps > 0 ? steps : 90;
 }
 
 // The highest step whose result the request carries: the model's only memory, so a request that
@@ -150,24 +150,19 @@ public:
     }
 
 private:
+    // One fault every so many calls; closer together in a run too short to reach them all.
+    [[nodiscard]] int every(int calls) const {
+        constexpr int kEnough = 300; // steps
+        return std::max(2, calls * std::min(steps_, kEnough) / kEnough);
+    }
+
     std::optional<HttpResponse> fault(const HttpRequest& q) {
         if (down_ > 0) {
             --down_;
             return error(503, "api_error", "busy");
         }
         ++calls_;
-        if (calls_ % 67 == 0) { // past the quick tries, so it is an outage
-            ++outages_;
-            down_ = 11;
-            return error(529, "overloaded_error", "overloaded");
-        }
-        if (calls_ % 31 == 0 && !q.body.contains("You are the judge")) {
-            ++cuts_;
-            auto reply = sse({Say{"A reply that is cut off in the middle"}});
-            reply.reset_after = reply.body.find("content_block_stop");
-            return reply;
-        }
-        if (calls_ % 211 == 0) {
+        if (calls_ % every(211) == 0) {
             ++limits_;
             const auto real = std::chrono::system_clock::now();
             const auto lol_now = lol_started_ + ((real - lol_started_) * kSpeed);
@@ -175,6 +170,17 @@ private:
                          "rate_limit_error",
                          std::format("session limit reached, resets at {:%FT%TZ}",
                                      std::chrono::floor<std::chrono::seconds>(lol_now + 1h)));
+        }
+        if (calls_ % every(67) == 0) { // past the quick tries, so it is an outage
+            ++outages_;
+            down_ = 11;
+            return error(529, "overloaded_error", "overloaded");
+        }
+        if (calls_ % every(31) == 0 && !q.body.contains("You are the judge")) {
+            ++cuts_;
+            auto reply = sse({Say{"A reply that is cut off in the middle"}});
+            reply.reset_after = reply.body.find("content_block_stop");
+            return reply;
         }
         return std::nullopt;
     }
@@ -387,8 +393,8 @@ TEST_CASE("e2e: a run of days survives outages, cuts, limits and a kill", "[e2e]
     CHECK(seen.judged_goal);
     CHECK(seen.forgotten == 0);
     CHECK(seen.compactions >= steps / 30);
-    CHECK(seen.outages >= steps / 100);
-    CHECK(seen.cuts >= steps / 50);
+    CHECK(seen.outages >= std::max(1, steps / 100));
+    CHECK(seen.cuts >= std::max(1, steps / 50));
     CHECK(seen.limits >= 1);
     CHECK(lol->out().contains(R"({"t":"wait","provider":)"));
     CHECK(lol->out().contains(R"({"t":"restart","agent":"main"})"));

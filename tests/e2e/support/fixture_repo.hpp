@@ -11,8 +11,9 @@
 
 namespace lol::e2e {
 
-// A throwaway git repo built from tests/e2e/fixtures/<name>/, committed on `main`, with an
-// optional bare `origin` next to it (pushed), all inside one TempDir removed on destruction.
+// A throwaway git repo: a copy of the one the build made from tests/e2e/fixtures/<name>/, committed
+// on `main`, with an optional bare `origin` next to it (pushed), all inside one TempDir removed on
+// destruction.
 class FixtureRepo {
 public:
     struct Options {
@@ -41,9 +42,12 @@ private:
     std::filesystem::path root_;
 };
 
-// The environment for git and fixture commands: PATH and a fixed identity, nothing else
-// from the developer's box (no global git config, no hooks).
+// The environment for git and fixture commands: PATH (fixtures/bin first) and a fixed identity,
+// nothing else from the developer's box (no global git config, no hooks).
 [[nodiscard]] std::vector<std::string> git_env(const std::filesystem::path& home);
+
+// The PATH in git_env().
+[[nodiscard]] std::string hermetic_path();
 
 // tests/e2e/fixtures, from the LOL_E2E_FIXTURES compile definition.
 [[nodiscard]] std::filesystem::path fixtures_dir();

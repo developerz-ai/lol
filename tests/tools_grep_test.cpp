@@ -492,9 +492,9 @@ TEST_CASE("grep: an rg record past the cap says the result is incomplete", "[too
         SKIP("rg is not installed");
     }
     ToolHarness h;
-    // one 1 MiB line of x: as rg JSON, one submatch record per byte, far past 32 MiB
+    // one line of 720,000 x: as rg JSON, one submatch record of ~50 bytes each, past 32 MiB
     (void)put(h.dir, "a.txt", "x\n");
-    (void)put(h.dir, "z.txt", std::string(1024UZ * 1024, 'x') + "\n");
+    (void)put(h.dir, "z.txt", std::string(720'000, 'x') + "\n");
     const auto r = h.call(grep_tool(), {{"pattern", "x"}});
     INFO(r.content.substr(0, 300));
     CHECK(r.content.find("the search stopped early") != std::string::npos);

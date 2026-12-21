@@ -11,6 +11,7 @@
 #include "lol/tools/skill.hpp"
 #include "lol/tools/web/summarizer.hpp"
 
+#include <chrono>
 #include <expected>
 #include <filesystem>
 #include <functional>
@@ -50,8 +51,13 @@ private:
 class HeavyQueue final : public tools::HeavyGate {
 public:
     // `db`: a connection of its own. `slots`: how many heavy commands this machine runs at once;
-    // `small_slots`: how many single-file test runs, in a pool of their own.
-    HeavyQueue(store::Db db, std::string repo, int slots, int small_slots);
+    // `small_slots`: how many single-file test runs, in a pool of their own. `retry`: between two
+    // looks at the queue (tests pass less).
+    HeavyQueue(store::Db db,
+               std::string repo,
+               int slots,
+               int small_slots,
+               std::chrono::milliseconds retry = std::chrono::seconds{2});
 
     [[nodiscard]] boost::asio::awaitable<
         std::expected<std::unique_ptr<tools::HeavyLease>, std::string>>
@@ -79,6 +85,7 @@ private:
     std::string repo_;
     int slots_;
     int small_slots_;
+    std::chrono::milliseconds retry_;
 };
 
 // The commands a CLAUDE.md `## Commands` block calls the gate (`bin/check   # THE gate`): heavy

@@ -103,8 +103,14 @@ export function casesIn(
 /** Every Catch2 macro that declares a case. */
 const CASE_MACRO = /\b(?:TEST_CASE\w*|SCENARIO\w*|TEMPLATE_\w*TEST_CASE\w*)\s*\(/g;
 
-/** catch_discover_tests' TEST_PREFIX for lol_e2e_tests (tests/e2e/CMakeLists.txt). */
+/** The name prefix of the end-to-end suite's ctest cases (tests/e2e/CMakeLists.txt). */
 const E2E_PREFIX = 'e2e/';
+
+/** ctest's -R or -E for that suite: by name, because a few lol_tests cases carry the e2e tag too. */
+export const E2E_CASES = `^${E2E_PREFIX}`;
+
+/** What the suite runs: the fake MCP server is built with its test binary. */
+export const E2E_TARGETS = ['lol', 'lol_e2e_tests'] as const;
 
 /**
  * The ctest selection for e2eScope's answer: every e2e case but the slow ones for 'all'; else the

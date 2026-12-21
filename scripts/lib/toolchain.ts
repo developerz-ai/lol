@@ -71,7 +71,9 @@ export async function needCxx(
 
 /** Refuse (exit 75) naming every missing tool. */
 export function needTools(script: string, tools: readonly string[]): void {
-  const missing = tools.filter((t) => Bun.which(t) === null);
+  // The PATH a child would get: Bun.which alone reads the one this process started with.
+  const PATH = process.env['PATH'] ?? '';
+  const missing = tools.filter((t) => Bun.which(t, { PATH }) === null);
   if (missing.length > 0) throw refuse(`${script}: missing ${missing.join(' ')}: run bin/setup`);
 }
 

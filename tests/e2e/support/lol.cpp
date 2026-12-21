@@ -41,6 +41,10 @@ std::vector<std::string> LolWorld::env(bool terminal) const {
     return env;
 }
 
+void LolWorld::path_first(const std::filesystem::path& bin) {
+    set(std::format("PATH={}:{}", bin.string(), hermetic_path()));
+}
+
 std::expected<Captured, std::string> LolWorld::run(const std::filesystem::path& cwd,
                                                    std::vector<std::string> args,
                                                    std::string stdin_data,

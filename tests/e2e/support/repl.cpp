@@ -6,7 +6,6 @@
 
 #include <catch2/catch_test_macros.hpp>
 
-#include <algorithm>
 #include <csignal>
 #include <format>
 #include <stdexcept>
@@ -102,17 +101,18 @@ void Repl::launch(std::vector<std::string> args, std::string_view typed_ahead) {
     }
 }
 
-bool Repl::pump_until(std::chrono::milliseconds limit, const std::function<bool()>& done) {
-    return within(limit, [&] {
-        // Reads what came; the needle never does, so it only bounds the wait.
-        (void)child().wait_for_output("\x01never\x01", 10ms);
-        return done();
-    });
+bool Repl::reads_until(std::chrono::milliseconds limit, const std::function<bool()>& done) {
+    return child().read_until(limit, done);
 }
 
 void Repl::press(std::string_view keys) {
-    REQUIRE(pump_until(60s, [this] { return child().raw_terminal(); }));
+    REQUIRE(reads_until(60s, [this] { return child().raw_terminal(); }));
     REQUIRE(child().write(keys));
+}
+
+void Repl::press_alone(std::string_view keys) {
+    press(keys);
+    REQUIRE(reads_until(60s, [this] { return child().input_read(); }));
 }
 
 void Repl::type(std::string_view line) {
@@ -121,16 +121,15 @@ void Repl::type(std::string_view line) {
 
 void Repl::esc() {
     press("\x1b");
-    const auto end = std::chrono::steady_clock::now() + 400ms;
-    (void)pump_until(1s, [end] { return std::chrono::steady_clock::now() >= end; });
+    (void)reads_until(400ms, [] { return false; });
 }
 
 bool Repl::reaches(const Gate& gate) {
-    return pump_until(60s, [&gate] { return std::filesystem::exists(gate.reached()); });
+    return reads_until(60s, [&gate] { return std::filesystem::exists(gate.reached()); });
 }
 
 bool Repl::shows(std::string_view text, std::chrono::milliseconds limit) {
-    const bool shown = pump_until(
+    const bool shown = reads_until(
         limit, [&] { return std::string_view{child().out()}.substr(mark_).contains(text); });
     if (!shown) {
         UNSCOPED_INFO("never shown: " << text << "\nafter the mark:\n" << since());
@@ -139,7 +138,7 @@ bool Repl::shows(std::string_view text, std::chrono::milliseconds limit) {
 }
 
 bool Repl::sends(std::string_view text, std::chrono::milliseconds limit) {
-    const bool sent = pump_until(limit, [&] { return asked_with(text) > 0; });
+    const bool sent = reads_until(limit, [&] { return asked_with(text) > 0; });
     if (!sent) {
         UNSCOPED_INFO("never sent: " << text);
     }
@@ -171,8 +170,7 @@ std::vector<std::string> Repl::asked() const {
 }
 
 std::size_t Repl::asked_with(std::string_view text) const {
-    return static_cast<std::size_t>(std::ranges::count_if(
-        asked(), [text](const std::string& body) { return body.contains(text); }));
+    return provider_->posts_with(text);
 }
 
 } // namespace lol::e2e

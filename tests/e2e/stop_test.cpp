@@ -37,7 +37,7 @@ Call background(const char* id, std::string_view marker) {
 
 // Nothing goes to a model any more, after the `asked` requests it got so far.
 bool stays_quiet(Repl& repl, std::size_t asked) {
-    (void)repl.shows("\x01never\x01", kQuiet);
+    (void)repl.reads_until(kQuiet, [] { return false; });
     return repl.asked().size() == asked;
 }
 
@@ -61,16 +61,13 @@ public:
                            "exec /usr/bin/git \"$@\"\n",
                            dir_.string());
         std::filesystem::permissions(dir_ / "git", std::filesystem::perms::owner_all);
-        repl.world().set("PATH=" + dir_.string() + ":/usr/bin:/bin");
+        repl.world().path_first(dir_);
     }
 
     void hold_next() const { std::ofstream(dir_ / "hold") << ""; }
 
     [[nodiscard]] bool held(Repl& repl) const {
-        return within(60s, [&] {
-            (void)repl.shows("\x01never\x01", 20ms);
-            return std::filesystem::exists(dir_ / "held");
-        });
+        return repl.reads_until(60s, [&] { return std::filesystem::exists(dir_ / "held"); });
     }
 
     // Opens the pipe only once the script reads it: a plain open would wait for ever if it died.
@@ -248,16 +245,16 @@ TEST_CASE("e2e: a file name never drives the terminal through Tab", "[e2e]") {
     std::ofstream(repl.root() / "evil-twin") << "";
     std::ofstream(repl.root() / "evil[id].tsx") << "";
     repl.start();
+    REQUIRE(repl.shows("0 tok")); // the status line's first paint: Tab has its names by then
     repl.press("look at @evi\t");
     CHECK(repl.shows("evil[id].tsx")); // brackets are no markup
     CHECK(repl.shows("evil-twin"));
     repl.press("\t\t\t");
-    (void)repl.shows("\x01never\x01", 500ms);
-    CHECK_FALSE(repl.out().contains("\x1b]52"));
-    CHECK_FALSE(repl.out().contains("U0VDUkVU"));
     repl.esc(); // the menu
     repl.esc(); // the text
     CHECK(repl.quit());
+    CHECK_FALSE(repl.out().contains("\x1b]52")); // in all it ever wrote
+    CHECK_FALSE(repl.out().contains("U0VDUkVU"));
 }
 
 TEST_CASE("e2e: a run whose end could not be saved is closed by the next save", "[e2e]") {
@@ -279,8 +276,7 @@ TEST_CASE("e2e: a run whose end could not be saved is closed by the next save", 
     REQUIRE(db.exec("DROP TRIGGER full"));
     repl.type("!echo hi"); // saves the messages, and with them that the run is over
     REQUIRE(repl.shows("(exit 0, "));
-    CHECK(within(20s, [&] {
-        (void)repl.shows("\x01never\x01", 20ms);
+    CHECK(repl.reads_until(20s, [&] {
         const auto stored = lol::store::sessions::get(db, 1);
         return stored && stored->status == "done" && !stored->run_json.contains("THE-GOAL");
     }));
@@ -492,14 +488,10 @@ TEST_CASE("e2e: Esc while lol compacts keeps the line it had just taken", "[e2e]
     repl.type("KEPT-LINE");
     REQUIRE(repl.shows("⧗ queued  KEPT-LINE"));
     here.open();
-    REQUIRE(within(60s, [&] {
-        (void)repl.shows("\x01never\x01", 20ms);
-        return repl.asked_with("Summarise this session") == 1;
-    }));
+    REQUIRE(repl.reads_until(60s, [&] { return repl.asked_with("Summarise this session") == 1; }));
     repl.esc();
     // In a request of main's: a summary's has the whole conversation in it.
-    CHECK(within(30s, [&] {
-        (void)repl.shows("\x01never\x01", 20ms);
+    CHECK(repl.reads_until(30s, [&] {
         return std::ranges::any_of(repl.asked(), [](const std::string& body) {
             return body.contains("KEPT-LINE") && !body.contains("Summarise this session");
         });
@@ -621,9 +613,6 @@ TEST_CASE("e2e: the REPL writes a pulse by itself, and rings the bell when a run
     repl.mark();
     here.open();
     REQUIRE(repl.shows("done · "));
-    CHECK(within(20s, [&] {
-        (void)repl.shows("\x01never\x01", 50ms);
-        return bells() == 1;
-    }));
+    CHECK(repl.reads_until(20s, [&] { return bells() == 1; }));
     CHECK(repl.quit());
 }

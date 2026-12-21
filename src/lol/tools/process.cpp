@@ -850,7 +850,7 @@ constexpr std::array<std::string_view, 10> kAlwaysStripped{
 };
 
 // Applied last, so neither the user's env nor lol's turns prompts, pagers or colour back on.
-constexpr std::array<std::string_view, 19> kForced{
+constexpr std::array<std::string_view, 20> kForced{
     "CI=1",
     "GIT_TERMINAL_PROMPT=0",
     "GIT_PAGER=cat",
@@ -867,6 +867,9 @@ constexpr std::array<std::string_view, 19> kForced{
     "NO_COLOR=1",
     "TERM=dumb",
     "PIP_NO_INPUT=1",
+    // Into a pipe Python holds its lines back until 8 KiB: a server's ready line never came, and
+    // the silence window killed it.
+    "PYTHONUNBUFFERED=1",
     "npm_config_yes=true",
     "HOMEBREW_NO_AUTO_UPDATE=1",
     "LOL_AGENT=1",

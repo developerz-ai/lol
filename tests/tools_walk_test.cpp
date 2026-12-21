@@ -1,13 +1,18 @@
 #include "lol/tools/walk.hpp"
+#include "lol/tools/workers.hpp"
 
 #include "support/tools_fakes.hpp"
 #include <sys/stat.h>
 
+#include <boost/asio/io_context.hpp>
 #include <boost/asio/post.hpp>
 #include <boost/asio/thread_pool.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <format>
 #include <fstream>
 #include <future>
@@ -435,8 +440,9 @@ TEST_CASE("walk: a 100k-file tree, many workers and one agree", "[tools][walk][s
             const auto dir = t / std::format("src/m{}/s{}", a, b);
             std::filesystem::create_directories(dir);
             for (int c = 0; c < 100; ++c) {
-                std::ofstream(dir / std::format("f{}.{}", c, c % 10 == 0 ? "log" : "cpp")) << "x";
-                ++made;
+                // empty and one syscall each: a walk lists names, it reads no file
+                const auto file = dir / std::format("f{}.{}", c, c % 10 == 0 ? "log" : "cpp");
+                made += ::mknod(file.c_str(), S_IFREG | 0644, 0) == 0 ? 1 : 0;
             }
         }
     }
@@ -481,31 +487,51 @@ TEST_CASE("walk: a root with a trailing slash still skips lol's scratch dir", "[
 }
 
 TEST_CASE("walk: a slow callback does not let the helpers list the whole tree ahead of it",
-          "[tools][walk][concurrency][slow]") {
-    boost::asio::thread_pool pool(4);
+          "[tools][walk][concurrency]") {
+    // Proves the bound on the entries held while the callback is busy (without it the helpers held
+    // the whole tree). The first file is "scanned" until every helper is stopped by the limit, so
+    // the case cannot pass without reaching it, and no clock decides when that is.
+    const auto helpers = std::min<std::size_t>(lol::tools::crew_helpers(), 3);
+    if (helpers == 0) {
+        SKIP("one core: a walk has no helper");
+    }
     const TempDir t;
-    constexpr int kDirs = 300;
-    constexpr int kPerDir = 400; // 120k entries: past kWalkAhead
-    for (int a = 0; a < kDirs; ++a) {
+    constexpr std::size_t kDirs = 40;
+    constexpr std::size_t kPerDir = 100;
+    constexpr std::size_t kAhead = 2000; // half of the tree
+    for (std::size_t a = 0; a < kDirs; ++a) {
         const auto dir = t / std::format("d{:03}", a);
         std::filesystem::create_directories(dir);
-        for (int b = 0; b < kPerDir; ++b) {
+        for (std::size_t b = 0; b < kPerDir; ++b) {
             std::ofstream(dir / std::format("f{}", b)) << "x";
         }
     }
-    bool first = true;
+    // The pool gets its threads with the first file: by then the walk itself has listed the root
+    // and the first directory, so the helpers steal from the far end and the walk lists only the
+    // directory it needs next, one at a time.
+    boost::asio::io_context pool;
+    std::vector<std::jthread> threads;
+    std::atomic<std::size_t> held_back{0};
     const auto stats =
-        walk(WalkOptions{.root = t.path(), .pool = pool.get_executor()}, [&](const WalkEntry&) {
-            if (std::exchange(first, false)) {
-                // the first file is a big one to scan: helpers run ahead
-                std::this_thread::sleep_for(std::chrono::milliseconds{300});
-            }
-            return true;
-        });
-    CHECK(stats.files == std::size_t{kDirs} * kPerDir);
-    // Before: every directory listed while the first file was scanned (120k entries held).
-    // Each lister (the 4 helpers and the emitting thread, which also lists) may finish the
-    // directory it started past the bound, and the count is read between listings: two
-    // directories each is the margin. Without the bound, all 120k entries are held.
-    CHECK(stats.peak_ahead <= kWalkAhead + (std::size_t{10} * (kPerDir + 1)) + kDirs);
+        walk(WalkOptions{.root = t.path(),
+                         .pool = pool.get_executor(),
+                         .threads = helpers + 1,
+                         .ahead = kAhead,
+                         .held_back = &held_back},
+             [&](const WalkEntry&) {
+                 if (!threads.empty()) {
+                     return true;
+                 }
+                 for (std::size_t i = 0; i < helpers; ++i) {
+                     threads.emplace_back([&pool] { pool.run(); });
+                 }
+                 // Nothing is freed before this returns: each stops once, for good.
+                 return lol::test::poll_until([&] { return held_back.load() == helpers; });
+             });
+    INFO("helpers held back: " << held_back.load() << " of " << helpers);
+    REQUIRE(stats.files == kDirs * kPerDir); // else the callback gave up waiting and ended the walk
+    CHECK(stats.peak_ahead > kAhead);
+    // A lister checks the limit, then lists one directory: each may land one past it.
+    CHECK(stats.peak_ahead <= kAhead + ((helpers + 1) * kPerDir));
+    CHECK(WalkOptions{}.ahead == kWalkAhead);
 }

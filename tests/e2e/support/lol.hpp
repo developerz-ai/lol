@@ -30,6 +30,9 @@ public:
     // A KEY=value for every later run in this world; replaces an earlier value of KEY.
     void set(std::string key_value) { extra_.push_back(std::move(key_value)); }
 
+    // `bin` before the rest of the PATH for every later run: the test's own gh, git or heavy.
+    void path_first(const std::filesystem::path& bin);
+
     // `lol args...` in `cwd`, stdin fed from `stdin_data`, to completion or `timeout`.
     [[nodiscard]] std::expected<Captured, std::string>
     run(const std::filesystem::path& cwd,

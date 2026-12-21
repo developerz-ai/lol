@@ -145,19 +145,26 @@ bool exits_soon(pid_t pid) {
 TEST_CASE("keys: a command that hangs times out and its whole group is killed", "[config][keys]") {
     const lol::test::TempDir dir;
     const auto pid_file = (dir.path() / "helper.pid").string();
-    // No wall-clock assertion: each command succeeds after 8 s, so a deadline that never fires,
-    // or a longer one than asked for (the 30 s default), gives the wrong result, not a slow
-    // test. The 3 s deadline is generous so even a stalled shell has written the helper's pid.
-    const auto run = lol::config::shell_runner({}, std::chrono::seconds{3});
-    // Keeps stdout open and writes nothing in time; a helper in the background keeps it open.
-    const auto hung = run(std::format("sleep 60 & echo $! > '{}'; sleep 8; echo late", pid_file));
-    REQUIRE_FALSE(hung.has_value());
-    CHECK_THAT(hung.error().message, ContainsSubstring("did not finish"));
-    const auto helper = read_pid(pid_file);
+    // Proves: past its deadline a command is an error that says so, and the kill reaches its whole
+    // group (the helper's pid). No wall-clock assertion: each command succeeds after 8 s, so a
+    // deadline that never fires, or a longer one than asked for (the 30 s default), gives the
+    // wrong result, not a slow test.
+    using namespace std::chrono_literals;
+    // On a stalled box the short deadline may end the shell before it has a helper: that says
+    // nothing about the group, so only then the command gets more time.
+    pid_t helper = 0;
+    for (auto deadline = 200ms; helper <= 0 && deadline <= 5s; deadline *= 5) {
+        // Keeps stdout open and writes nothing in time; the helper keeps it open too.
+        const auto hung = lol::config::shell_runner({}, deadline)(
+            std::format("sleep 60 & echo $! > '{}'; sleep 8; echo late", pid_file));
+        REQUIRE_FALSE(hung.has_value());
+        CHECK_THAT(hung.error().message, ContainsSubstring("did not finish"));
+        helper = read_pid(pid_file);
+    }
     REQUIRE(helper > 0);
     CHECK(exits_soon(helper));
     // Closes stdout, then outlives the deadline.
-    const auto silent = run("exec >/dev/null; sleep 8");
+    const auto silent = lol::config::shell_runner({}, 200ms)("exec >/dev/null; sleep 8");
     REQUIRE_FALSE(silent.has_value());
     CHECK_THAT(silent.error().message, ContainsSubstring("did not finish"));
 }

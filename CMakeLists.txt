@@ -91,7 +91,9 @@ if(LOL_SANITIZE)
     target_compile_options(lol_options INTERFACE -Wno-null-dereference)
   endif()
   if(LOL_SANITIZE MATCHES "thread")
-    target_sources(lol_options INTERFACE ${CMAKE_SOURCE_DIR}/tests/canary/tsan_suppressions.cpp)
+    # Once per executable: in an object library too, its symbol would be there twice.
+    target_sources(lol_options INTERFACE
+      $<$<STREQUAL:$<TARGET_PROPERTY:TYPE>,EXECUTABLE>:${CMAKE_SOURCE_DIR}/tests/canary/tsan_suppressions.cpp>)
   endif()
 endif()
 # GCC only, every build: GCC bug 109224 (still in 14 and 16) inlines Asio's awaitable-frame
@@ -119,9 +121,20 @@ lol_embed(lol_embedded_sources
 
 # ---- core library (everything testable lives here) ----------------------------------
 file(GLOB_RECURSE LOL_CORE_SOURCES CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/src/lol/*.cpp)
-add_library(lol_core STATIC src/boost_impl.cpp ${LOL_CORE_SOURCES} ${lol_embedded_sources})
-target_include_directories(lol_core PUBLIC src ${CMAKE_BINARY_DIR}/generated)
-target_link_libraries(lol_core
+
+# The byte-crunching code bench/kernels.cpp times and what that code calls: an object library that
+# lol_core and the bench share, so a release bench compiles these files and not all of lol_core.
+# `undefined symbol` when lol_bench_kernels links: add the file that defines it here.
+set(LOL_KERNEL_SOURCES
+  simd/kernels.cpp simd/simd.cpp simd/utf8.cpp
+  config/config.cpp config/env.cpp config/private_dir.cpp config/scrub.cpp
+  guards/guards.cpp guards/user_work.cpp net/sse.cpp
+  tools/fs.cpp tools/output.cpp tools/state.cpp tools/walk.cpp tools/workers.cpp ui/text.cpp)
+list(TRANSFORM LOL_KERNEL_SOURCES PREPEND ${CMAKE_SOURCE_DIR}/src/lol/)
+list(REMOVE_ITEM LOL_CORE_SOURCES ${LOL_KERNEL_SOURCES})
+add_library(lol_kernels OBJECT src/boost_impl.cpp ${LOL_KERNEL_SOURCES})
+target_include_directories(lol_kernels PUBLIC src ${CMAKE_BINARY_DIR}/generated)
+target_link_libraries(lol_kernels
   PUBLIC lol_options
          Boost::asio Boost::beast Boost::json Boost::regex
          Boost::container Boost::describe Boost::url
@@ -129,15 +142,29 @@ target_link_libraries(lol_core
          SQLiteCpp tomlplusplus::tomlplusplus md4c::md4c hwy::hwy
          isocline::isocline)
 
+add_library(lol_core STATIC ${LOL_CORE_SOURCES} ${lol_embedded_sources})
+target_link_libraries(lol_core PUBLIC lol_kernels) # its objects go into the archive, its usage to all
+
 # ---- executable ---------------------------------------------------------------------
 add_executable(lol src/main.cpp)
 target_link_libraries(lol PRIVATE lol_core)
+# Linked into the static release alone; declared in every build so that clang-tidy checks it.
+add_library(lol_musl_start OBJECT EXCLUDE_FROM_ALL src/musl_start.cpp)
+target_link_libraries(lol_musl_start PRIVATE lol_options)
 if(LOL_FULLY_STATIC)
   if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
     message(FATAL_ERROR "LOL_FULLY_STATIC is Linux/musl only")
   endif()
   # A static PIE carries ~1 MB of relative relocations; RELR packs them (musl >= 1.2.4 applies it).
   target_link_options(lol PRIVATE -static -Wl,-z,pack-relative-relocs)
+  # No walk over .eh_frame at start-up (src/musl_start.cpp says why). Proven on x86_64 only.
+  if(CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64")
+    target_link_libraries(lol PRIVATE lol_musl_start)
+    target_link_options(lol PRIVATE
+      -Wl,--wrap=__register_frame_info -Wl,--wrap=__deregister_frame_info
+      -Wl,--defsym=__wrap___register_frame_info=lol_no_frame_table
+      -Wl,--defsym=__wrap___deregister_frame_info=lol_no_frame_table)
+  endif()
 elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   target_link_options(lol PRIVATE -static-libstdc++ -static-libgcc)
 endif()
@@ -149,7 +176,7 @@ endif()
 # Kernel throughput bench (bench/kernels.cpp): run by bench/run.sh and CI (release); built in every
 # preset so its own self-test runs under the sanitizers too.
 add_executable(lol_bench_kernels bench/kernels.cpp)
-target_link_libraries(lol_bench_kernels PRIVATE lol_core)
+target_link_libraries(lol_bench_kernels PRIVATE lol_kernels)
 
 # Here only for its compile database entry, so clang-tidy checks it: no build makes this target.
 # bench/lib.sh compiles the harness on its own, in seconds and without vcpkg.
@@ -160,19 +187,18 @@ install(TARGETS lol RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
 # ---- tests --------------------------------------------------------------------------
 # Every tests/*_test.cpp goes into one Catch2 binary; each TEST_CASE is its own ctest entry.
-# Catch2 tags become ctest labels: tag a test [slow], [concurrency] or [e2e] and the inner loop
-# skips it with `ctest -LE "slow|e2e"`.
+# Catch2 tags become ctest labels: tag a test [slow] or [e2e] and the inner loop skips it with
+# `ctest -LE "slow|e2e"`; the slow ones start first (cmake/discover_tests.cmake).
 if(LOL_BUILD_TESTS)
   enable_testing()
   find_package(Catch2 3 CONFIG REQUIRED)
-  include(Catch)
+  include(cmake/discover_tests.cmake)
   file(GLOB LOL_TEST_SOURCES CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/tests/*_test.cpp)
   add_executable(lol_tests ${LOL_TEST_SOURCES})
   target_include_directories(lol_tests PRIVATE tests)
   target_link_libraries(lol_tests PRIVATE lol_core Catch2::Catch2WithMain)
   target_compile_definitions(lol_tests PRIVATE LOL_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
-  catch_discover_tests(lol_tests DISCOVERY_MODE PRE_TEST ADD_TAGS_AS_LABELS
-    PROPERTIES TIMEOUT 120)
+  lol_discover_tests(lol_tests TIMEOUT 120)
 
   include(cmake/fuzz.cmake) # tests/fuzz: each target's seed corpus replayed, label fuzz
 
@@ -250,7 +276,8 @@ if(LOL_BUILD_TESTS)
   add_test(NAME bench_kernels_summary
     COMMAND ${CMAKE_SOURCE_DIR}/bench/kernels_selftest $<TARGET_FILE:lol_bench_kernels>
             ${CMAKE_SOURCE_DIR}/bench/kernels.json ${CMAKE_BINARY_DIR}/tmp)
-  set_tests_properties(bench_kernels_summary PROPERTIES LABELS bench)
+  # Slow: 20 s in a debug build, where every kernel runs unoptimised.
+  set_tests_properties(bench_kernels_summary PROPERTIES LABELS "bench;slow" COST 100)
 
   # The binary itself, end to end.
   add_test(NAME version_flag COMMAND lol -v)

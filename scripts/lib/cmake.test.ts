@@ -2,8 +2,19 @@ import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { configure, DEPS_RECORD, dependencySet } from './cmake';
+import {
+  BUILD_LOCK,
+  buildDir,
+  buildName,
+  configure,
+  DEPS_RECORD,
+  dependencySet,
+  lockBuild,
+  useSeat,
+} from './cmake';
+import type { ScriptExit } from './exit';
 import { fakeRunner, line } from './fake-runner';
+import { tryLock } from './lock';
 import { Steps } from './log';
 
 describe('configure', () => {
@@ -157,5 +168,143 @@ describe('dependencySet', () => {
     const before = dependencySet(root);
     writeFileSync(join(root, 'vcpkg-ports', 'p', 'a.patch'), 'two');
     expect(dependencySet(root)).not.toBe(before);
+  });
+});
+
+describe('LOL_SEAT', () => {
+  test('a name that would not be one directory name is bad usage', () => {
+    for (const bad of ['a/b', '../x', 'a b', 'A', '-x', '@x', '.', 'x'.repeat(33)]) {
+      let code = 0;
+      try {
+        useSeat('bin/test', { LOL_SEAT: bad });
+      } catch (error) {
+        code = (error as ScriptExit).code;
+      }
+      expect({ bad, code }).toEqual({ bad, code: 64 });
+    }
+  });
+
+  test('a seat builds in build/<preset>@<name>, and its children are told', () => {
+    const env: Record<string, string | undefined> = { LOL_SEAT: 'ui-2' };
+    expect(useSeat('bin/test', env)).toBe('@ui-2');
+    expect(env['LOL_BUILD_SUFFIX']).toBe('@ui-2');
+    expect(buildName('debug', env)).toBe('debug@ui-2');
+    expect(buildDir('/r', 'asan', env)).toBe('/r/build/asan@ui-2');
+  });
+
+  test('without one nothing changes, whatever a parent run left in the environment', () => {
+    for (const seat of [undefined, '']) {
+      const env: Record<string, string | undefined> = {
+        LOL_SEAT: seat,
+        LOL_BUILD_SUFFIX: '@old',
+      };
+      expect(useSeat('bin/test', env)).toBe('');
+      expect('LOL_BUILD_SUFFIX' in env).toBe(false);
+      expect(buildDir('/r', 'debug', env)).toBe('/r/build/debug');
+    }
+  });
+
+  test('the presets build where buildDir says: binaryDir reads the exported suffix', () => {
+    const presets = readFileSync(join(import.meta.dir, '..', '..', 'CMakePresets.json'), 'utf8');
+    const suffix = ['$env{', 'LOL_BUILD_SUFFIX}'].join('');
+    const preset = ['$', '{presetName}'].join('');
+    expect(presets).toContain(`/build/${preset}${suffix}"`);
+  });
+});
+
+describe('lockBuild', () => {
+  let root: string;
+  let said: string[];
+  let steps: Steps;
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'lol-build-lock-'));
+    said = [];
+    const { run } = fakeRunner(() => ({}));
+    steps = new Steps({ script: 'bin/t', root, run, env: {}, write: (t) => said.push(t) });
+  });
+  afterEach(() => rmSync(root, { recursive: true, force: true }));
+
+  /** A box with the queue, no slot held: each step queues. */
+  const queueing = { env: {}, which: () => '/usr/bin/heavy', pollMs: 1 };
+  /** The same box, this run inside a slot (`heavy bin/check`). */
+  const inSlot = { ...queueing, env: { ULTIMATE_HEAVY_HOLD: '/x' } };
+
+  test('a second run waits for the first, says for whom, then has the dir', async () => {
+    const first = await lockBuild(steps, root, 'debug', 'bin/test', queueing);
+    let got = false;
+    const second = lockBuild(steps, root, 'debug', 'bin/check', queueing).then((lock) => {
+      got = true;
+      return lock;
+    });
+    while (said.length === 0) await Bun.sleep(1);
+    expect(got).toBe(false);
+    first[Symbol.dispose]();
+    (await second)[Symbol.dispose]();
+    expect(said).toEqual([
+      `  waiting for bin/test (pid ${process.pid}) to leave build/debug (LOL_SEAT=<name> builds apart)\n`,
+    ]);
+  });
+
+  test('another preset, or another seat, does not wait', async () => {
+    using _a = await lockBuild(steps, root, 'debug', 'bin/test', queueing);
+    using _b = await lockBuild(steps, root, 'asan', 'bin/check', queueing);
+    const env = { LOL_BUILD_SUFFIX: '@ui' };
+    using _c = await lockBuild(steps, root, 'debug', 'bin/test', { ...queueing, env });
+    expect(said).toEqual([]);
+  });
+
+  test('inside a heavy slot, a holder that still queues is refused: waiting could deadlock', async () => {
+    using _held = await lockBuild(steps, root, 'debug', 'bin/test', queueing);
+    const error = (await lockBuild(steps, root, 'debug', 'bin/check', inSlot).catch(
+      (e: unknown) => e,
+    )) as ScriptExit;
+    expect(error.code).toBe(75);
+    expect(error.message).toContain('LOL_SEAT=<name>');
+  });
+
+  test('a dead holder is no reason to refuse: its note outlives it', async () => {
+    const path = join(root, 'build', 'debug', BUILD_LOCK);
+    // Held by someone who has not written its note yet, over a dead run's.
+    const held = tryLock(path, JSON.stringify({ pid: 2 ** 30, script: 'bin/test', queues: true }));
+    const mine = lockBuild(steps, root, 'debug', 'bin/check', inSlot);
+    while (said.length === 0) await Bun.sleep(1);
+    expect(said[0]).toContain('waiting for another run to leave build/debug');
+    held?.[Symbol.dispose]();
+    (await mine)[Symbol.dispose]();
+  });
+
+  test("bin/lib.sh's take_build means the same directory and the same lock (bin/dev, bin/mem)", async () => {
+    const lib = join(import.meta.dir, '..', '..', 'bin', 'lib.sh');
+    const take = (seat: string) =>
+      Bun.spawn(
+        ['bash', '-c', 'source "$1" && take_build debug && echo "$build_dir"', 'bin/dev', lib],
+        {
+          cwd: root,
+          env: { ...process.env, LOL_SEAT: seat },
+          stdout: 'pipe',
+          stderr: 'pipe',
+        },
+      );
+    const env = { LOL_BUILD_SUFFIX: '@ui' };
+    const held = await lockBuild(steps, root, 'debug', 'bin/test', { ...queueing, env });
+    const waiting = take('ui');
+    const first = await waiting.stderr.getReader().read();
+    expect(new TextDecoder().decode(first.value)).toContain('waiting for another run to leave');
+    held[Symbol.dispose]();
+    expect(await new Response(waiting.stdout).text()).toBe('build/debug@ui\n');
+    const bad = take('a/b');
+    expect(await bad.exited).toBe(64);
+  });
+
+  test('Ctrl-C ends the wait', async () => {
+    using _held = await lockBuild(steps, root, 'debug', 'bin/test', queueing);
+    const stop = new AbortController();
+    const waiting = lockBuild(steps, root, 'debug', 'bin/check', {
+      ...queueing,
+      signal: stop.signal,
+    }).catch((e: unknown) => e);
+    while (said.length === 0) await Bun.sleep(1);
+    stop.abort();
+    expect(((await waiting) as ScriptExit).code).toBe(130);
   });
 });

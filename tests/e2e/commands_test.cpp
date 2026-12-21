@@ -316,6 +316,7 @@ TEST_CASE("e2e: Tab completes commands and paths", "[e2e]") {
     std::filesystem::create_directories(repl.root() / ".claude" / "commands");
     std::ofstream(repl.root() / ".claude" / "commands" / "held.md") << "Say hello.\n";
     repl.start();
+    REQUIRE(repl.shows("0 tok")); // the status line's first paint: Tab has its names by then
     repl.press("/usa\t");
     REQUIRE(repl.shows("/usage"));
     repl.press("\r");
