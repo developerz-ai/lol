@@ -30,5 +30,16 @@ Files of branch `ci/fast-ci-dev` are off limits here: `src/lol/tools/{walk,fs,ta
 | docs-site | `site/**`, `README.md`, `docs/guide/**`, `docs/README.md` | the landing page and guide a newcomer reads first |
 | dogfood | `findings/dogfood.md` | lol on real asks, through a router; defects mailed to their owner |
 
+## Ideas (after a seat's rows; kept only if it measures better, else named in the report and dropped)
+No new command, flag, config key or tool. Source of the first: two recorded v1.x runs of small fixes, where 6 of 15 and 5 of 11 tool turns held nothing but `todo`, `done_when` or `skill`: a third to a half of the round trips.
+
+| Idea | What the user gets | Seat | Measure |
+|---|---|---|---|
+| No turn for bookkeeping | the same work in fewer round trips, on any model: a reply that only ticks a list is told once, in its result, to send that along with real work | loop, with prompts and dogfood | bookkeeping-only turns per run, before and after |
+| Receipts | a PR body that ends with what lol itself recorded: each check, its exit code, whether anything changed after it; not what the model says it ran | forge, with desk (the recorded facts) | the table equals the record in an e2e; nothing when there is no record |
+| It has been here before | time and cost from the first second, from this repo's own finished runs in `lol.db`, instead of `?` until an item is done | desk, with session (the store) | error of the first estimate on recorded runs; `?` when there are too few |
+| Back at the desk | the first key after a long absence shows what happened meanwhile in at most three lines, once | desk | a golden; silent when nothing happened |
+| The product shows itself | the landing page plays a real recorded run, text in the page, no video, no third party | docs-site | page weight; readable without motion |
+
 ## Gate
 Per seat: its tests, then `bin/check <its paths>` (79). Then, on the combined tree: `heavy bin/check`, two fresh reviewers, the PR.
