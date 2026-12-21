@@ -47,3 +47,23 @@ test('head, verdict and counts', () => {
     nit: 0,
   });
 });
+
+test("the reviewer's current form: two exact sentences, non-blocking findings counted as minor", () => {
+  const form = (first: string, rest = ''): string =>
+    `<!-- dz-reviewed-head: ${head} -->\n\n${first}\n\n${rest}`;
+  const below = '<details><summary>2 non-blocking finding(s) below major</summary>';
+  expect(parseDzReview(form('No blocking problems found.', below))).toEqual({
+    head,
+    verdict: 'Approved.',
+    critical: 0,
+    major: 0,
+    minor: 2,
+    nit: 0,
+  });
+  expect(parseDzReview(form('Needs changes before merge.', 'Hold the merge: …'))?.verdict).toBe(
+    'Changes requested.',
+  );
+  // Anything else stays unreadable, never clean.
+  for (const other of ['No problems found', 'Looks good.', 'No blocking problems found, but…'])
+    expect(parseDzReview(form(other))).toBeUndefined();
+});

@@ -11,15 +11,39 @@ export interface DzReview {
 }
 
 /**
- * undefined when the body lacks the head marker, the verdict line or the counts line. Only an
+ * undefined when the body lacks the head marker, the verdict line or the counts line (or, in the
+ * reviewer's current form, one of its two verdict sentences). Only an
  * approval that finds nothing may leave the counts out: the reviewer then writes just
  * "0 finding(s)", or no number at all.
  */
 export function parseDzReview(body: string): DzReview | undefined {
   const head = /<!-- dz-reviewed-head: ([0-9a-f]{7,40}) -->/.exec(body)?.[1];
+  if (head === undefined) return undefined;
+  // The reviewer's current form (2026-12-21): its first line is one of two exact sentences,
+  // findings below major only in a "N non-blocking finding(s)" summary. Blocking ones open threads.
+  const first = body.split('\n').find((l) => l.trim() !== '' && !l.includes('dz-reviewed-head'));
+  const below = Number(/(\d+) non-blocking finding\(s\)/.exec(body)?.[1] ?? '0');
+  if (first?.trim() === 'No blocking problems found.')
+    return {
+      head,
+      verdict: 'Approved.',
+      critical: 0,
+      major: 0,
+      minor: below,
+      nit: 0,
+    };
+  if (first?.trim() === 'Needs changes before merge.')
+    return {
+      head,
+      verdict: 'Changes requested.',
+      critical: 0,
+      major: 0,
+      minor: below,
+      nit: 0,
+    };
   const verdict = /\*\*Verdict: ([^*]+)\*\*/.exec(body)?.[1]?.trim();
   const counts = /Critical (\d+) · Major (\d+) · Minor (\d+) · Nit (\d+)/.exec(body);
-  if (head === undefined || verdict === undefined) return undefined;
+  if (verdict === undefined) return undefined;
   if (counts === null) {
     const found = /(\d+) finding\(s\)/.exec(body)?.[1] ?? '0';
     const broken = /\b(Critical|Major|Minor|Nit) \d/.test(body); // a counts line, cut or reworded
