@@ -911,7 +911,8 @@ def no_json(word: str) -> None:
 def verdict_in(reply: bytes) -> dict | None:
     """The verdict lol acts on in a streamed judge reply, or None, read as parse_verdict in
     src/lol/agent/judge.cpp does: the last top-level object whose `verdict` is a string that says
-    met or not, but a `not_met` stands beside any `met`. An array is one value, and no verdict."""
+    met or not, but a `not_met` stands beside any `met`. A bracket that opens no whole value is
+    passed over, and what follows it is read."""
     text = ""
     for line in reply.splitlines():
         if line.startswith(b"data: {"):

@@ -766,6 +766,8 @@ class AddedLineTest(unittest.TestCase):
                      '{"verdict": "partially met"}', '{"verdict": "met", "cost": NaN}'):
             with self.subTest(said):
                 self.assertIsNone(judge.verdict_in(judge.sse({"content": said})))
+        cut = judge.sse({"content": '[{"verdict": "met"}'})  # no array, so its object is read
+        self.assertEqual(judge.verdict_in(cut), {"verdict": "met"})
         after = judge.sse({"content": '[{"verdict": "met"}] {"verdict": "unmet", "gaps": "none"}'})
         self.assertEqual(judge.verdict_in(after), {"verdict": "not_met", "gaps": []})
         some = judge.sse({"content": '{"verdict": "not_met", "gaps": ["x", "", 3]}'})

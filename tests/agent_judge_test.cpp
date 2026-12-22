@@ -1154,8 +1154,10 @@ TEST_CASE("evidence: a repo with no commit yet diffs against the empty tree", "[
     CHECK(starts.second.empty());
 }
 
-TEST_CASE("verdict: an object inside a top-level array is never the verdict", "[agent][judge]") {
+TEST_CASE("verdict: an array is no verdict, an unclosed one is read past", "[agent][judge]") {
     CHECK_FALSE(parse_verdict("[{\"verdict\": \"met\"}]"));
+    // No value, so the scan goes on behind its bracket, as it does after `Checked {config}`.
+    CHECK(parse_verdict("[{\"verdict\": \"met\"}").value_or(Verdict{}).met);
 }
 
 TEST_CASE("evidence: the report is quoted, so it cannot fake the command ledger",
