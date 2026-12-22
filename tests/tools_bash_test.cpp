@@ -1279,6 +1279,17 @@ TEST_CASE("what a call commits unread does not get beside a push that still runs
     REQUIRE(gate.say("\n"));
     REQUIRE(lol::test::run_until(h.io, [&] { return pushes->done(); }));
     CHECK_FALSE(h.call(bash, unread).is_error);
+    // Where a push goes from may be known to the shell alone: then it may be any repository.
+    const auto somewhere = h.start(
+        bash,
+        cmd(std::format("d=.; cd \"$d\"; echo > up2; read -r _ < '{}'; git push -q . main:out",
+                        gate.path())));
+    REQUIRE(lol::test::run_until(h.io, [&] { return std::filesystem::exists(h.dir / "up2"); }));
+    const auto other = h.call(bash, cmd("cd other && printf d > b; " + id + " commit -qam made"));
+    INFO(other.content);
+    CHECK(other.content.contains("still runs with a `git push` in it"));
+    REQUIRE(gate.say("\n"));
+    REQUIRE(lol::test::run_until(h.io, [&] { return somewhere->done(); }));
 }
 
 TEST_CASE("a commit of a call that was cancelled is scanned at the next one",

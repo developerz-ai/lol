@@ -178,12 +178,6 @@ bool contains_commit(std::string_view text, int depth) {
     });
 }
 
-// `GIT_DIR=…` and the like: git then reads another repository or index than the one lol scans.
-bool points_git_elsewhere(const std::string& word) {
-    return word.starts_with("GIT_DIR=") || word.starts_with("GIT_WORK_TREE=") ||
-           word.starts_with("GIT_INDEX_FILE=");
-}
-
 // Does this step leave what the commit takes as it is? `git add` does not, and says so apart.
 // `reads` can run twice with the same answer; what is only harmless (a branch made, a sleep) not.
 enum class Step : std::uint8_t { reads, harmless, stages, unknown };

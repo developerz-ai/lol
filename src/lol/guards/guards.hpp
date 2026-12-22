@@ -65,12 +65,13 @@ inline constexpr std::string_view kKeptDir = "kept";
 // here-document bodies are data, not commands. What a classifier of commands looks at.
 [[nodiscard]] std::vector<std::vector<std::string>> command_words(std::string_view command);
 
-// The repository `dir` is in, by the git directory all its worktrees share, links resolved: they
-// share the branches too. `dir` itself where there is none.
+// The repository git finds from `dir`, a bare one too, by the git directory all its worktrees
+// share, links resolved: they share the branches as well. `dir` itself where there is none.
 [[nodiscard]] std::filesystem::path repo_of(const std::filesystem::path& dir);
 
 // The repositories (repo_of) that a `git push` in the command may push from, `cwd`'s always among
-// them: a `cd` may not last. Empty: there is none.
+// them: a `cd` may not last. An empty path: it may be any (`cd "$d"`, `--git-dir`). No path: the
+// command has no push.
 [[nodiscard]] std::vector<std::filesystem::path> pushed_from(std::string_view command,
                                                              const std::filesystem::path& cwd);
 

@@ -4,6 +4,7 @@
 #include "lol/tools/fs.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <filesystem>
 #include <fstream>
@@ -11,6 +12,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <vector>
 
 namespace lol::guards {
 
@@ -39,7 +41,7 @@ std::optional<GitCall> git_call(const Words& w, const std::filesystem::path& cwd
     for (++i; i < w.size(); ++i) {
         const auto& a = w[i];
         if (a == "-C" && i + 1 < w.size()) {
-            g.dir = kernel_path(g.dir / w[++i]);
+            g.dir = kernel_path(g.dir / home_path(w[++i]));
         } else if ((a == "-c" || a == "--git-dir" || a == "--work-tree" || a == "--namespace") &&
                    i + 1 < w.size()) {
             ++i;
@@ -52,6 +54,11 @@ std::optional<GitCall> git_call(const Words& w, const std::filesystem::path& cwd
         }
     }
     return std::nullopt;
+}
+
+bool points_git_elsewhere(const std::string& word) {
+    return word.starts_with("GIT_DIR=") || word.starts_with("GIT_WORK_TREE=") ||
+           word.starts_with("GIT_INDEX_FILE=");
 }
 
 bool under(const std::filesystem::path& p, const std::filesystem::path& dir) {
@@ -100,6 +107,13 @@ std::filesystem::path common_dir(const std::filesystem::path& git) {
     return common.empty() ? git : git / common;
 }
 
+// As git tells one, a bare repository or a worktree's own as well.
+bool is_git_dir(const std::filesystem::path& dir) {
+    std::error_code ec;
+    const auto has = [&](const char* name) { return std::filesystem::exists(dir / name, ec); };
+    return has("HEAD") && (has("commondir") || (has("objects") && has("refs")));
+}
+
 } // namespace
 
 std::string read_head_branch(const std::filesystem::path& repo_root) {
@@ -143,24 +157,48 @@ std::filesystem::path checkout_of(std::filesystem::path dir) {
 std::filesystem::path repo_of(const std::filesystem::path& dir) {
     std::error_code ec;
     auto real = std::filesystem::weakly_canonical(dir, ec);
-    const auto top = checkout_of(real);
-    const auto git = top.empty() ? top : git_dir(top);
-    return git.empty() ? real : std::filesystem::weakly_canonical(common_dir(git), ec);
+    for (auto at = real; !at.empty(); at = at.parent_path()) {
+        for (const auto& git : {git_dir(at), at}) {
+            if (!git.empty() && is_git_dir(git)) {
+                return std::filesystem::weakly_canonical(common_dir(git), ec);
+            }
+        }
+        if (!at.has_relative_path()) {
+            break;
+        }
+    }
+    return real;
 }
 
 std::vector<std::filesystem::path> pushed_from(std::string_view command,
                                                const std::filesystem::path& cwd) {
+    static constexpr std::array<std::string_view, 6> kMoves{
+        "cd", "pushd", "popd", "source", ".", "eval"};
+    std::vector<std::filesystem::path> dirs{cwd};
     std::vector<std::filesystem::path> out;
-    auto dir = cwd;
-    for (const auto& w : command_words(command)) {
-        if (const auto to = cd_to(w, dir)) {
-            dir = *to;
-        } else if (const auto g = git_call(w, dir); g && g->sub == "push") {
+    bool known = true;
+    for (const auto& w : simple_commands(command)) {
+        known = known && std::ranges::none_of(w, points_git_elsewhere);
+        if (const auto to = cd_to(w, cwd)) {
+            known = known && dirs.size() == 1; // a second one starts who knows where
+            dirs.push_back(*to);
+            continue;
+        }
+        const auto i = command_index(w);
+        known = known && (i >= w.size() || !std::ranges::contains(kMoves, basename(w[i])));
+        for (const auto& dir : dirs) {
+            const auto g = git_call(w, dir);
+            if (!g || g->sub != "push") {
+                break;
+            }
+            known = known && !g->dir.native().contains('$') && !g->dir.native().contains('`') &&
+                    std::ranges::none_of(
+                        w, [](const std::string& a) { return a.starts_with("--git-dir"); });
             out.push_back(repo_of(g->dir));
         }
     }
-    if (!out.empty()) {
-        out.push_back(repo_of(cwd));
+    if (!out.empty() && !known) {
+        out.assign(1, {});
     }
     return out;
 }

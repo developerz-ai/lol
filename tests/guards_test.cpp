@@ -1795,17 +1795,60 @@ TEST_CASE("guards: literal code in a commit message and a path argument are fine
     CHECK(commit_plan(cmd, "/r").refusal.empty());
 }
 
+namespace {
+
+void git_in(const lol::test::TempDir& dir, const std::string& args) {
+    const auto command =
+        std::format("GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git -C '{}' -c user.name=t "
+                    "-c user.email=t@example.com -c core.logAllRefUpdates=false {} >/dev/null 2>&1",
+                    dir.path().string(),
+                    args);
+    REQUIRE(std::system(command.c_str()) == 0); // NOLINT(concurrency-mt-unsafe)
+}
+
+} // namespace
+
+TEST_CASE("guards: a push is from the repository git finds, or from any", "[guards]") {
+    using lol::guards::pushed_from;
+    using lol::guards::repo_of;
+    const lol::test::TempDir dir;
+    git_in(dir, "init -q -b main");
+    git_in(dir, "commit -q --allow-empty -m one");
+    git_in(dir, "clone -q --bare . inner.git"); // it has no `.git`, and lies in one that has
+    git_in(dir, "-C inner.git worktree add -q ../wt -b side");
+    put(dir, "sub/.git/config", ""); // git takes it for no repository, and looks further up
+    const auto& root = dir.path();
+    const auto outer = repo_of(root);
+    const auto inner = repo_of(root / "wt");
+    CHECK(inner != outer);
+    CHECK(repo_of(root / "inner.git") == inner);
+    CHECK(repo_of(root / "inner.git/refs") == inner);
+    CHECK(repo_of(root / ".git/refs") == outer);
+    CHECK(repo_of(root / "sub") == outer);
+
+    using Dirs = std::vector<std::filesystem::path>;
+    CHECK(pushed_from("echo git push && git log", root).empty());
+    CHECK(pushed_from("git push", root) == Dirs{outer});
+    CHECK(pushed_from("git -C wt push", root) == Dirs{inner});
+    CHECK(pushed_from("cd inner.git && git push --all", root) == Dirs{outer, inner});
+    for (const std::string& moved : {std::string("cd \"$d\" && git push"),
+                                     std::string("cd sub && cd ../wt && git push"),
+                                     std::string("cd - && git push"),
+                                     std::string("popd; git push"),
+                                     std::string("eval \"cd wt\"; git push"),
+                                     std::string("git -C \"$d\" push"),
+                                     std::string("git --git-dir=inner.git push"),
+                                     std::string("git --git-dir inner.git push"),
+                                     std::string("GIT_DIR=inner.git git push"),
+                                     std::string("export GIT_DIR=inner.git; git push")}) {
+        INFO(moved);
+        CHECK(pushed_from(moved, root) == Dirs{{}});
+    }
+}
+
 TEST_CASE("guards: a commit moves the HEAD stamp, without a reflog too", "[guards]") {
     const lol::test::TempDir repo;
-    const auto git = [&](const std::string& args) {
-        const auto command =
-            std::format("GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git -C '{}' -c "
-                        "user.name=t -c user.email=t@example.com -c core.logAllRefUpdates=false "
-                        "{} >/dev/null 2>&1",
-                        repo.path().string(),
-                        args);
-        REQUIRE(std::system(command.c_str()) == 0); // NOLINT(concurrency-mt-unsafe)
-    };
+    const auto git = [&](const std::string& args) { git_in(repo, args); };
     CHECK(lol::guards::head_stamp(repo.path()).empty());
     git("init -q -b main");
     git("commit -q --allow-empty -m one");

@@ -821,11 +821,12 @@ struct OwedList {
     // Empty: it may.
     std::string in_the_way(const std::vector<std::filesystem::path>& pushes_from,
                            const std::vector<std::filesystem::path>& commits_in) {
-        const auto meets = [](const auto& some, const auto& others) {
-            return std::ranges::find_first_of(some, others) != some.end();
+        const auto meets = [](const auto& from, const auto& in) {
+            return !in.empty() && (std::ranges::contains(from, std::filesystem::path()) ||
+                                   std::ranges::find_first_of(from, in) != from.end());
         };
         for (const auto& call : calls) {
-            if (meets(call.in, pushes_from)) {
+            if (meets(pushes_from, call.in)) {
                 return std::format(
                     "not run: {} commits in this repository meanwhile, and lol reads "
                     "that first. Push again.",

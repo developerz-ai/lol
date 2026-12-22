@@ -20,6 +20,9 @@ struct GitCall {
 
 [[nodiscard]] std::optional<GitCall> git_call(const Words& w, const std::filesystem::path& cwd);
 
+// `GIT_DIR=…` and the like: git then reads another repository or index than the one lol looks at.
+[[nodiscard]] bool points_git_elsewhere(const std::string& word);
+
 // Is `p` in `dir`, or `dir` itself? By their parts alone.
 [[nodiscard]] bool under(const std::filesystem::path& p, const std::filesystem::path& dir);
 
