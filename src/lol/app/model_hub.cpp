@@ -781,17 +781,20 @@ ModelHub::ask(const ModelRef& ref, const provider::Request& request, provider::E
         }
     }
     if (!reply) {
-        co_await learn(failed(reply.error()), reply.error());
+        co_await learn(failed(reply.error()), reply.error(), *route);
     }
     co_return reply;
 }
 
-asio::awaitable<void> ModelHub::learn(const ModelRef& ref, const provider::Error& error) {
+asio::awaitable<void>
+ModelHub::learn(const ModelRef& ref, const provider::Error& error, const Route& route) {
     if (const auto rate = provider::rate_size_from_error(error)) {
         // The key's limit bounds this run, and no other: another tier lifts it.
         const auto window = known_limits(ref.str()).window;
         const std::scoped_lock lock(mutex_);
-        learned_.insert_or_assign(ref.str(), window > 0 ? std::min(window, *rate) : *rate);
+        if (route.generation == config_->generation) {
+            learned_.insert_or_assign(ref.str(), window > 0 ? std::min(window, *rate) : *rate);
+        }
         co_return;
     }
     if (error.status != 400 && error.status != 413) {
@@ -803,6 +806,9 @@ asio::awaitable<void> ModelHub::learn(const ModelRef& ref, const provider::Error
     }
     {
         const std::scoped_lock lock(mutex_);
+        if (route.generation != config_->generation) {
+            co_return;
+        }
         learned_.insert_or_assign(ref.str(), *window);
     }
     if (auto ep = co_await endpoint(ref.provider, ref.model)) {

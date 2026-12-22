@@ -288,16 +288,37 @@ TEST_CASE("usage limits: z.ai's reset is Beijing time, though it does not say so
     CHECK(usage_limit_reset(error, at("2026-12-14T12:00:00Z")) == at("2026-12-14T13:00:00Z"));
 }
 
-TEST_CASE("usage limits: a reset that names its zone is read in it", "[provider][fuel]") {
-    for (const auto* reset : {"2026-12-14 13:00:00Z.",
-                              "2026-12-14 13:00:00 UTC",
-                              "2026-12-14 15:00:00+02:00",
-                              "2026-12-14 21:00:00."}) { // z.ai says none and means Beijing
-        CAPTURE(reset);
+TEST_CASE("usage limits: a reset is read as it is written, and one lol cannot read is none",
+          "[provider][fuel]") {
+    const auto noon = at("2026-12-14T12:00:00Z");
+    const auto reset = [&](std::string_view when) {
         const Error error{.kind = ErrorKind::http,
                           .status = 429,
-                          .body = std::format("Usage limit reached, resets at {}", reset)};
-        CHECK(usage_limit_reset(error, at("2026-12-14T12:00:00Z")) == at("2026-12-14T13:00:00Z"));
+                          .body = std::format("Usage limit reached, resets at {}", when)};
+        return usage_limit_reset(error, noon);
+    };
+    const auto one = noon + std::chrono::hours{1};
+    for (const auto* when : {"2026-12-14T13:00:00Z.",
+                             "2026-12-14 13:00:00Z.",
+                             "2026-12-14 13:00:00 UTC",
+                             "2026-12-14 15:00:00+02:00",
+                             "2026-12-14 21:00:00.", // z.ai says no zone and means Beijing
+                             "2026-12-14 21:00:00;"}) {
+        CAPTURE(when);
+        CHECK(reset(when) == one);
+    }
+    for (const auto* when : {"2026-12-14 13:00:00.250Z",
+                             "2026-12-14 13:00:00.25 UTC",
+                             "2026-12-14 15:00:00.250+02:00",
+                             "2026-12-14 21:00:00.250"}) {
+        CAPTURE(when);
+        CHECK(reset(when) == one + milliseconds{250});
+    }
+    // A zone this does not know is no reason to guess one: the retries go on as without a time.
+    for (const auto* when :
+         {"2026-12-14 21:00:00 PST", "2026-12-14 21:00:00 +0800", "2026-12-14 21:00:00+0800"}) {
+        CAPTURE(when);
+        CHECK_FALSE(reset(when).has_value());
     }
 }
 

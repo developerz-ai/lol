@@ -134,39 +134,37 @@ std::optional<SystemTime> reset_in_json(const boost::json::value& v) {
     return std::nullopt;
 }
 
-// Plain-text notices: "… session limit · resets at 2026-12-14T13:00:00Z".
+// Plain-text notices: "… session limit · resets at 2026-12-14T13:00:00Z", with a "T" or a space, a
+// fraction, an offset or "UTC" after it. z.ai says no zone ("Your limit will reset at 2026-08-01
+// 10:03:40") and means its own, UTC+8; words lol cannot read behind a time are no such notice.
 std::optional<SystemTime> reset_in_text(std::string_view body) {
-    // "resets at 2026-12-14T19:00:00Z", or with a space and any zone; z.ai: "Your limit will reset
-    // at 2026-08-01 10:03:40", in its own time (UTC+8) without saying so.
     constexpr std::string_view kWord = "eset"; // of "reset", "Resets"
-    constexpr std::size_t kStamp = 19;         // "2026-08-01 10:03:40"
+    constexpr std::string_view kDay = "2026-08-01 ";
+    constexpr std::string_view kStamp = "2026-08-01 10:03:40";
     constexpr std::size_t kNear = 40;
     for (auto pos = body.find(kWord); pos != std::string_view::npos;
          pos = body.find(kWord, pos + 1)) {
         const auto rest = body.substr(pos);
-        for (std::size_t i = 0; i + kStamp <= rest.size() && i < kNear; ++i) {
+        for (std::size_t i = 0; i + kStamp.size() <= rest.size() && i < kNear; ++i) {
             if (std::isdigit(static_cast<unsigned char>(rest[i])) == 0) {
                 continue;
             }
-            const auto end = rest.find_first_of(" \"',)\n", i);
-            if (auto t = parse_rfc3339(rest.substr(i, end - i))) {
-                return t;
+            // Everything a time is written with, whatever comes after it, less a full stop.
+            const auto end = rest.find_first_not_of("0123456789:.+-Zz", i + kDay.size());
+            auto stamp = rest.substr(i, end - i);
+            stamp = stamp.substr(0, stamp.find_last_of("0123456789Zz") + 1);
+            const auto after = rest.substr(i + stamp.size());
+            const bool zoned = stamp.find_first_of("Zz+-", kStamp.size()) != stamp.npos ||
+                               after.starts_with(" UTC") || after.starts_with(" GMT");
+            std::string time{stamp};
+            if (!zoned && rest[i + kDay.size() - 1] == ' ') {
+                if (after.starts_with(' ')) {
+                    continue;
+                }
+                time += "+08:00";
             }
-            std::string stamp{rest.substr(i, kStamp)};
-            if (stamp[10] == ' ') {
-                stamp[10] = 'T';
-                const auto after = rest.substr(i + kStamp);
-                if (after.starts_with('Z') || after.starts_with(" UTC") ||
-                    after.starts_with(" GMT")) {
-                    stamp += 'Z';
-                } else if (after.starts_with('+') || after.starts_with('-')) {
-                    stamp += after.substr(0, std::string_view{"+08:00"}.size());
-                } else {
-                    stamp += "+08:00";
-                }
-                if (auto t = parse_rfc3339(stamp)) {
-                    return t;
-                }
+            if (auto t = parse_rfc3339(time)) {
+                return t;
             }
         }
     }

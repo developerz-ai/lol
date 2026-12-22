@@ -79,7 +79,8 @@ public:
     bool pool_hangs = false; // that status never comes
     std::chrono::milliseconds slow{0};
     std::deque<std::variant<net::Response, net::Error>> script; // replies before the good one
-    std::string before_error; // what arrives before an error of the script
+    std::string before_error;        // what arrives before an error of the script
+    std::function<void()> on_stream; // runs once, while the next reply is under way
 
     boost::asio::awaitable<std::expected<net::Response, net::Error>>
     request(net::Request request) override {
@@ -121,6 +122,9 @@ public:
     stream(net::Request request, std::function<bool(std::span<const char>)> on_chunk) override {
         const bool anthropic = has(request, "anthropic-version");
         requests.push_back(std::move(request));
+        if (auto hook = std::exchange(on_stream, nullptr)) {
+            hook();
+        }
         auto reply = fixture(anthropic ? "anthropic/text.sse" : "openrouter/text.sse");
         if (!script.empty()) {
             auto next = std::move(script.front());
@@ -541,11 +545,20 @@ TEST_CASE("hub: what a key may send in a minute bounds this run, and is no model
         CHECK(r.kv.values == kept); // the next lol starts from the model's own window
 
         // Another key under the same name is another tier.
-        hub.reconfigure({config::Provider{.name = "openrouter",
-                                          .profile = "",
-                                          .url = std::string{kBase},
-                                          .key = "a-paid-key"}},
-                        {});
+        const auto use_key = [&hub](std::string key) {
+            hub.reconfigure({config::Provider{.name = "openrouter",
+                                              .profile = "",
+                                              .url = std::string{kBase},
+                                              .key = std::move(key)}},
+                            {});
+        };
+        use_key("a-paid-key");
+        CHECK(run(hub.limits(kModel)).window == listed);
+
+        // An answer to the old key that comes after the change says nothing about the new one.
+        r.net.script.emplace_back(provider::testing::fixture(name));
+        r.net.on_stream = [&] { use_key("a-dearer-key"); };
+        REQUIRE_FALSE(ask(hub, kModel).has_value());
         CHECK(run(hub.limits(kModel)).window == listed);
     }
 
