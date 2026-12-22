@@ -961,7 +961,7 @@ TEST_CASE("task: background agents report by mail; agents mail each other",
     CHECK(mail[1].text.starts_with("finished (nobody else at work):\nagent explore:auth · "));
     CHECK(mail[1].text.ends_with("auth mapped"));
     // Taken apart for the screen; what it wrote to main on its way is no report.
-    const auto shown = report_mail(mail[1].text).value();
+    const auto shown = report_mail(mail[1].text).value_or(ReportMail{});
     CHECK(shown.finished);
     CHECK(shown.cost.contains(" tok · "));
     CHECK(shown.gist == "auth mapped");
@@ -969,12 +969,12 @@ TEST_CASE("task: background agents report by mail; agents mail each other",
     const auto died =
         report_mail("stopped early (nobody else at work):\nagent worker:a · 9 tok · 1s"
                     "\nfailed: the model is gone\n\nlol: it changed nothing")
-            .value();
+            .value_or(ReportMail{});
     CHECK_FALSE(died.finished);
     CHECK(died.gist == "failed: the model is gone");
     const auto done = report_mail("finished (nobody else at work):\nagent review:1 · 9 tok · 1s\n"
                                   "Status: done\n\nChanged: a.cpp — x")
-                          .value();
+                          .value_or(ReportMail{});
     CHECK(done.gist == "Changed: a.cpp — x");
     CHECK(h.observer.saw("✉ explore:auth → main: bug is in retry.cpp:88"));
 }
