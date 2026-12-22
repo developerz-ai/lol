@@ -332,6 +332,11 @@ private:
                          .message = std::format("{}: no answer before the deadline", label_)});
         }
         auto resp = std::get<0>(std::move(raced));
+        // The client answers a cancelled request with an error: no failure of the server's.
+        if (!resp && (co_await asio::this_coro::cancellation_state).cancelled() !=
+                         asio::cancellation_type::none) {
+            throw boost::system::system_error(asio::error::operation_aborted);
+        }
         if (!resp) {
             last_error_ = std::format("{}: {}", label_, redact(resp.error()));
             co_return std::unexpected(

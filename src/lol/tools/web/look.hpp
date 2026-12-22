@@ -60,6 +60,7 @@ public:
         std::filesystem::path exe;
         std::filesystem::path profile_dir; // created here, removed when the Browser goes
         SpawnHooks hooks{};
+        std::vector<std::string> secret_env{};             // env variables the browser does not get
         std::chrono::milliseconds page_limit = kPageLimit; // one page: load, read, picture
     };
 

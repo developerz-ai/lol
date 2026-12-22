@@ -316,6 +316,11 @@ public:
                 r->passed_over = std::move(failures);
                 co_return r;
             }
+            // The client answers a cancelled request with an error: it says nothing of the backend.
+            if ((co_await asio::this_coro::cancellation_state).cancelled() !=
+                asio::cancellation_type::none) {
+                co_return r;
+            }
             failed_at_[i] = Clock::now().time_since_epoch().count();
             if (r.error() == kRateLimited) {
                 limited = backends_[i].get();

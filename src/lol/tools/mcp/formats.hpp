@@ -20,11 +20,12 @@ namespace lol::tools::mcp {
 enum class Format : std::uint8_t {
     mcp_servers,  // {"mcpServers": {name: {command, args, env} | {type: "http", url, headers}}}
     claude_state, // the same, plus {"projects": {<root>: {"mcpServers": …}}}: Claude's local scope
-    cursor,       // the same, with comments and ${env:X}
-    gemini,       // the same, with comments, httpUrl and $X
-    vscode,       // {"servers": …}, with comments, ${env:X} and ${input:x}
-    opencode,     // {"mcp": {name: {type: "local", command: […], environment} | {type: "remote"}}}
-    codex,        // TOML: [mcp_servers.name]
+    claude_settings, // no servers, only answers: {"disabledMcpjsonServers": [name]}
+    cursor,          // the same, with comments and ${env:X}
+    gemini,          // the same, with comments, httpUrl and $X
+    vscode,          // {"servers": …}, with comments, ${env:X} and ${input:x}
+    opencode, // {"mcp": {name: {type: "local", command: […], environment} | {type: "remote"}}}
+    codex,    // TOML: [mcp_servers.name]
 };
 
 struct Place {
@@ -44,6 +45,9 @@ struct Entry {
     boost::json::value server; // as `.mcp.json` would hold it
     bool off = false;          // switched off in its agent (`enabled: false`, `disabled: true`)
     bool local = false;        // Claude Code's local scope: the user's own for this project
+    // No server: the name of one in the project's .mcp.json that the user turned down when Claude
+    // Code asked.
+    bool turned_down = false;
 };
 
 // The entries of one file. The error starts with a place: `<source>:3:31: not JSON: …`.

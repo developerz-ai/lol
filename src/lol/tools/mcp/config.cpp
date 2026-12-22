@@ -172,6 +172,9 @@ std::expected<ServerConfig, std::string> parse_server(std::string_view name,
     } else {
         return std::unexpected(std::format("unknown type \"{}\"", type));
     }
+    if (missing.starts_with("env:")) { // ${env:TOKEN}
+        missing.erase(0, std::string_view("env:").size());
+    }
     if (missing.contains(':')) { // ${input:token}, ${command:x}, {file:p}
         c.skip_reason = std::format("only its own editor or agent can fill in {} (fix: put the "
                                     "server in .mcp.json, with an env variable there)",
@@ -221,7 +224,8 @@ struct Read {
 
 struct FileContent {
     std::vector<Read> servers;
-    std::vector<std::string> off; // names switched off
+    std::vector<std::string> off;         // names switched off
+    std::vector<std::string> turned_down; // names of .mcp.json servers, in Claude Code
     std::vector<std::string> problems;
     bool broken = false; // the file as a whole
 };
@@ -239,6 +243,10 @@ FileContent read_config(std::string_view text,
     }
     const auto names = with_editor_names(env, root);
     for (auto& entry : *entries) {
+        if (entry.turned_down) {
+            out.turned_down.push_back(std::move(entry.name));
+            continue;
+        }
         if (entry.off) {
             out.off.push_back(std::move(entry.name));
             continue;
@@ -343,6 +351,17 @@ ParseResult load(std::span<const std::filesystem::path> files,
         }
         for (auto& name : content.off) {
             off.emplace(format, std::move(name));
+        }
+        for (const auto& name : content.turned_down) {
+            const auto theirs = [&](const Read& read) {
+                return read.server.name == name && read.server.source.filename() == ".mcp.json";
+            };
+            if (std::erase_if(found, theirs) > 0) {
+                out.notes.push_back(std::format("{}: server {}: turned down in Claude Code ({})",
+                                                (root / ".mcp.json").string(),
+                                                name,
+                                                file.string()));
+            }
         }
     }
     std::ranges::stable_partition(found, &Read::local);

@@ -1630,6 +1630,27 @@ TEST_CASE("gh output past the capture cap is an error, never a prefix passed off
     CHECK(has(r.error(), "was cut"));
 }
 
+TEST_CASE("gh gets its own token, and no provider's key", "[tools][forge]") {
+    lol::test::TempDir dir;
+    const auto bin = dir.path() / "bin";
+    std::filesystem::create_directories(bin);
+    {
+        std::ofstream gh(bin / "gh");
+        gh << "#!/bin/sh\nprintf '%s' \"$TEST_PROVIDER_KEY|$GITHUB_TOKEN\"\n";
+    }
+    std::filesystem::permissions(bin / "gh", std::filesystem::perms::owner_all);
+    const lol::test::ScopedEnv env(
+        {{"PATH", bin.c_str()}, {"TEST_PROVIDER_KEY", "k-1"}, {"GITHUB_TOKEN", "gh-1"}});
+    boost::asio::io_context io;
+    // A provider may use gh's token too (`key = "$GITHUB_TOKEN"`): gh still needs it.
+    forge::ProcessGhRunner gh(dir.path() / "scratch", [] {
+        return std::vector<std::string>{"TEST_PROVIDER_KEY", "GITHUB_TOKEN"};
+    });
+    const auto r = lol::test::run(io, gh.run({"api", "x"}, {}, dir.path()));
+    REQUIRE(r);
+    CHECK(r->out == "|gh-1");
+}
+
 namespace {
 
 // Reads the --body-file only after a while, as a real gh does once it has started.

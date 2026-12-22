@@ -695,13 +695,14 @@ asio::awaitable<std::expected<std::unique_ptr<Browser>, std::string>> Browser::l
         argv.emplace_back("--no-sandbox"); // Chrome refuses root (a container) otherwise
     }
     argv.emplace_back("about:blank");
-    auto child = Child::spawn(ex,
-                              SpawnSpec{.argv = std::move(argv),
-                                        .cwd = s.profile_dir,
-                                        .env = child_environment({}),
-                                        .stdin_pipe = true,
-                                        .separate_stderr = true,
-                                        .hooks = s.hooks});
+    auto child =
+        Child::spawn(ex,
+                     SpawnSpec{.argv = std::move(argv),
+                               .cwd = s.profile_dir,
+                               .env = child_environment({.strip = s.secret_env, .set = {}}),
+                               .stdin_pipe = true,
+                               .separate_stderr = true,
+                               .hooks = s.hooks});
     if (!child) {
         co_return std::unexpected(std::format("chrome: {}", child.error()));
     }
@@ -918,7 +919,8 @@ asio::awaitable<ToolResult> run_look(std::string url, Viewport viewport, Ctx& ct
     auto browser = co_await Browser::launch(
         {.exe = std::move(exe),
          .profile_dir = dir / ("chrome-" + id),
-         .hooks = {.on_spawn = ctx.services.on_spawn, .on_exit = ctx.services.on_exit}});
+         .hooks = {.on_spawn = ctx.services.on_spawn, .on_exit = ctx.services.on_exit},
+         .secret_env = ctx.services.secret_env});
     if (!browser) {
         co_return fail(std::format("## {}\nerror: {}", url, browser.error()));
     }

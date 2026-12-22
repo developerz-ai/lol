@@ -8,9 +8,14 @@
 #include "lol/tools/process.hpp"
 #include "lol/tools/web/http.hpp"
 
+#include <boost/asio/as_tuple.hpp>
+#include <boost/asio/steady_timer.hpp>
+#include <boost/asio/this_coro.hpp>
+#include <boost/asio/use_awaitable.hpp>
 #include <boost/json/parse.hpp>
 #include <boost/json/serialize.hpp>
 
+#include <chrono>
 #include <csignal>
 #include <deque>
 #include <filesystem>
@@ -82,6 +87,14 @@ public:
         }
         auto reply = std::move(replies.front());
         replies.pop_front();
+        if (const auto wait = std::exchange(delay, {}); wait.count() > 0) {
+            boost::asio::steady_timer t(co_await boost::asio::this_coro::executor, wait);
+            const auto [ec] =
+                co_await t.async_wait(boost::asio::as_tuple(boost::asio::use_awaitable));
+            if (ec) {
+                co_return std::unexpected("request cancelled"); // as net's client: no throw
+            }
+        }
         co_return reply(requests.back());
     }
 
@@ -119,6 +132,7 @@ public:
     }
 
     std::deque<Reply> replies;
+    std::chrono::milliseconds delay{0}; // the next reply takes this long
     std::vector<tools::web::HttpRequest> requests;
 };
 

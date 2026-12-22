@@ -21,6 +21,8 @@ namespace {
 
 constexpr std::array kProject{
     Place{".mcp.json", Format::mcp_servers},
+    Place{".claude/settings.local.json", Format::claude_settings},
+    Place{".claude/settings.json", Format::claude_settings},
     Place{".codex/config.toml", Format::codex},
     Place{"opencode.json", Format::opencode},
     Place{"opencode.jsonc", Format::opencode},
@@ -32,6 +34,7 @@ constexpr std::array kProject{
 constexpr std::array kHome{
     Place{".lol/mcp.json", Format::mcp_servers},
     Place{".claude.json", Format::claude_state},
+    Place{".claude/settings.json", Format::claude_settings},
     Place{".codex/config.toml", Format::codex},
     Place{".config/opencode/opencode.json", Format::opencode},
     Place{".config/opencode/opencode.jsonc", Format::opencode},
@@ -127,6 +130,18 @@ json::value translated(json::value server, Format format) {
         }
     }
     return server;
+}
+
+// The servers of the project's .mcp.json the user said no to when Claude Code asked about them.
+void add_turned_down(const json::object& from, std::vector<Entry>& out) {
+    const auto* names = from.if_contains("disabledMcpjsonServers");
+    if (const auto* list = names != nullptr ? names->if_array() : nullptr) {
+        for (const auto& name : *list) {
+            if (const auto* text = name.if_string()) {
+                out.push_back(Entry{.name = std::string(*text), .server = {}, .turned_down = true});
+            }
+        }
+    }
 }
 
 bool switched_off(const json::value& server) {
@@ -308,6 +323,10 @@ std::expected<std::vector<Entry>, std::string> entries_of(std::string_view text,
         if (!doc) {
             return std::unexpected(std::move(doc.error()));
         }
+        if (format == Format::claude_settings) {
+            add_turned_down(*doc, out);
+            return out;
+        }
         const std::string_view key = format == Format::opencode ? "mcp"
                                      : format == Format::vscode ? "servers"
                                                                 : "mcpServers";
@@ -335,6 +354,7 @@ std::expected<std::vector<Entry>, std::string> entries_of(std::string_view text,
                 if (auto ok = take(here->get_object(), true); !ok) {
                     return std::unexpected(std::move(ok.error()));
                 }
+                add_turned_down(here->get_object(), out);
             }
         }
         if (auto ok = take(*doc, false); !ok) {

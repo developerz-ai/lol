@@ -285,6 +285,57 @@ TEST_CASE("mcp config: a server switched off in one agent's project hides its gl
     CHECK(named(r, "web") != nullptr);
 }
 
+TEST_CASE("mcp config: a .mcp.json server the user turned down in Claude Code stays off",
+          "[tools][mcp]") {
+    Homes h;
+    h.project(".mcp.json",
+              R"({"mcpServers": {"db": {"command": "team-db"}, "web": {"command": "web"},
+                                 "far": {"command": "far"}}})");
+    const std::string mine = R"("mcpServers": {"db": {"command": "my-db"}})";
+    const std::string no_db = R"({"disabledMcpjsonServers": ["db", 7]})";
+    SECTION("as it kept the answer once") {
+        h.home(".claude.json",
+               R"({"projects": {")" + (h.dir / "repo").string() + "\": " + no_db +
+                   R"(, "/elsewhere": {"disabledMcpjsonServers": ["far"]}}, )" + mine + "}");
+    }
+    SECTION("as it keeps it now") {
+        h.home(".claude.json", "{" + mine + "}");
+        SECTION("for this project") {
+            h.project(".claude/settings.local.json", no_db);
+        }
+        SECTION("for everybody in it") {
+            h.project(".claude/settings.json", no_db);
+        }
+        SECTION("for the user") {
+            h.home(".claude/settings.json", no_db);
+        }
+    }
+    const auto r = h.load();
+    CHECK(named(r, "web") != nullptr);
+    CHECK(named(r, "far") != nullptr); // turned down in another project
+    // Only the repo's: the user's own server of that name is not what was turned down.
+    REQUIRE(named(r, "db") != nullptr);
+    CHECK(named(r, "db")->command == "my-db");
+    CHECK(r.errors.empty());
+    REQUIRE(r.notes.size() == 1); // the log says where it went
+    CHECK(r.notes[0].contains(".mcp.json: server db: turned down in Claude Code ("));
+}
+
+TEST_CASE("mcp config: an unset editor-style variable names what to export", "[tools][mcp]") {
+    Homes h;
+    h.project(
+        ".cursor/mcp.json",
+        R"({"mcpServers": {"gh": {"command": "gh-mcp", "env": {"T": "${env:GITHUB_TOKEN}"}}}})");
+    h.project("opencode.json",
+              R"({"mcp": {"o": {"type": "remote", "url": "https://o.example.com/mcp",
+                                "headers": {"A": "{env:O_TOKEN}"}}}})");
+    const auto r = h.load();
+    REQUIRE(named(r, "gh") != nullptr);
+    CHECK(named(r, "gh")->skip_reason == "missing env GITHUB_TOKEN (fix: export GITHUB_TOKEN=…)");
+    REQUIRE(named(r, "o") != nullptr);
+    CHECK(named(r, "o")->skip_reason == "missing env O_TOKEN (fix: export O_TOKEN=…)");
+}
+
 TEST_CASE("mcp config: Cursor, Gemini and VS Code servers, each with its own variables",
           "[tools][mcp]") {
     Homes h;

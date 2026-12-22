@@ -286,8 +286,12 @@ class Chrome {
 public:
     Chrome(std::function<std::filesystem::path()> find,
            std::filesystem::path profile,
-           SpawnHooks hooks)
-        : find_(std::move(find)), profile_(std::move(profile)), hooks_(std::move(hooks)) {}
+           SpawnHooks hooks,
+           std::vector<std::string> secret_env)
+        : find_(std::move(find))
+        , profile_(std::move(profile))
+        , hooks_(std::move(hooks))
+        , secret_env_(std::move(secret_env)) {}
 
     asio::awaitable<std::expected<Browser*, std::string>> get() {
         const auto permit = co_await gate_.take();
@@ -297,8 +301,10 @@ public:
             if (exe.empty()) {
                 browser_ = std::unexpected(std::string(kNoBrowser));
             } else {
-                browser_ = co_await Browser::launch(
-                    {.exe = std::move(exe), .profile_dir = profile_, .hooks = hooks_});
+                browser_ = co_await Browser::launch({.exe = std::move(exe),
+                                                     .profile_dir = profile_,
+                                                     .hooks = hooks_,
+                                                     .secret_env = secret_env_});
             }
         }
         if (!browser_) {
@@ -317,6 +323,7 @@ private:
     std::function<std::filesystem::path()> find_;
     std::filesystem::path profile_;
     SpawnHooks hooks_;
+    std::vector<std::string> secret_env_;
     Semaphore gate_{1};
     bool tried_ = false;
     std::expected<std::unique_ptr<Browser>, std::string> browser_ =
@@ -329,6 +336,7 @@ struct Request {
     Http* http = nullptr;
     Summarizer* summarizer = nullptr;
     SpawnHooks hooks;
+    std::vector<std::string> secret_env; // kept from every program that opens a page
     std::shared_ptr<FirstPicture> picture;
     boost::asio::any_io_executor pool; // the blocking pool: page extraction runs there
     std::filesystem::path dir;         // <scratch>/web
@@ -336,14 +344,16 @@ struct Request {
     std::string question;
 };
 
-asio::awaitable<std::string> pdf_text(const std::filesystem::path& pdf, SpawnHooks hooks) {
+asio::awaitable<std::string> pdf_text(const std::filesystem::path& pdf,
+                                      SpawnHooks hooks,
+                                      const std::vector<std::string>& secret_env) {
     if (find_program("pdftotext").empty()) {
         co_return std::format(
             "PDF saved: {} (install pdftotext to read it as text, or read the file)", pdf.string());
     }
     SpawnSpec spec{.argv = {"pdftotext", "-layout", pdf.string(), "-"},
                    .cwd = pdf.parent_path(),
-                   .env = child_environment({}),
+                   .env = child_environment({.strip = secret_env, .set = {}}),
                    .hooks = std::move(hooks)};
     auto out = co_await run_command(std::move(spec), 16UZ * 1024 * 1024, kPdfDeadline);
     if (!out) {
@@ -554,7 +564,7 @@ asio::awaitable<Item> fetch_one(Request req, std::string url, std::size_t index)
                 .text = std::format("## {}\nerror: saving the PDF: {}", f.final_url, pdf.error()),
                 .ok = false};
         }
-        content = co_await pdf_text(*pdf, req.hooks);
+        content = co_await pdf_text(*pdf, req.hooks, req.secret_env);
         ext = "txt";
     } else if (!req.raw && type.find("json") != std::string::npos) {
         content = pretty_json(f.body).value_or(f.body);
@@ -660,12 +670,14 @@ run_fetch(std::shared_ptr<FetchState> state, const Args& args, Ctx& ctx) {
         limits.browser,
         ctx.scratch_dir / "web" /
             std::format("chrome-{:016x}", hash_bytes(ctx.call_id + ctx.session_id)),
-        SpawnHooks{.on_spawn = ctx.services.on_spawn, .on_exit = ctx.services.on_exit});
+        SpawnHooks{.on_spawn = ctx.services.on_spawn, .on_exit = ctx.services.on_exit},
+        ctx.services.secret_env);
     const Request req{.state = std::move(state),
                       .chrome = chrome,
                       .http = ctx.services.http,
                       .summarizer = ctx.services.summarizer,
                       .hooks = {.on_spawn = ctx.services.on_spawn, .on_exit = ctx.services.on_exit},
+                      .secret_env = ctx.services.secret_env,
                       .picture = std::make_shared<FirstPicture>(),
                       .pool = ctx.services.blocking,
                       .dir = ctx.scratch_dir / "web",
@@ -935,6 +947,11 @@ FetchState::get(Http& http, std::string url, bool raw) {
     } settle{*this, key, flight};
 
     auto result = co_await fetch(http, std::move(url), raw);
+    // The client answers a cancelled request with an error, which is this caller's alone.
+    if (!result && (co_await asio::this_coro::cancellation_state).cancelled() !=
+                       asio::cancellation_type::none) {
+        co_return result;
+    }
     settle.settled = true;
     finish(key, flight, result);
     co_return result;

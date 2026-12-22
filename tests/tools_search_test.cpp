@@ -4,10 +4,15 @@
 #include "support/tools_fakes.hpp"
 #include "support/tools_web_fakes.hpp"
 
+#include <boost/asio/bind_cancellation_slot.hpp>
+#include <boost/asio/cancellation_signal.hpp>
+#include <boost/asio/co_spawn.hpp>
+#include <boost/asio/io_context.hpp>
 #include <boost/json/parse.hpp>
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
+#include <exception>
 #include <map>
 #include <optional>
 
@@ -218,6 +223,31 @@ TEST_CASE("a search on the user's own server that fails is asked of nobody else"
         CHECK(http.count(own) == 2);
         CHECK(http.requests.size() == 2);
     }
+}
+
+TEST_CASE("a search the user stops says nothing about its backend", "[tools][web][search]") {
+    boost::asio::io_context io;
+    test::ScriptedHttp http;
+    http.on(kDdg, test::response(200, test::web_fixture("ddg.html")), 20ms);
+    http.on(kParallel, test::response(200, test::web_fixture("parallel.sse")));
+    auto search = make_search({}, http);
+    REQUIRE(search);
+    boost::asio::cancellation_signal esc;
+    boost::asio::co_spawn(io,
+                          (*search)->search("ring buffer", 3),
+                          boost::asio::bind_cancellation_slot(
+                              esc.slot(), [](const std::exception_ptr&, const auto&) {}));
+    while (http.requests.empty()) {
+        io.run_one();
+    }
+    esc.emit(boost::asio::cancellation_type::terminal);
+    io.run();
+    // The next one asks the user's own choice first, as if nothing had happened.
+    const auto r = test::run(io, (*search)->search("ring buffer", 3));
+    REQUIRE(r);
+    CHECK(r->by == "duckduckgo");
+    CHECK(r->passed_over.empty());
+    CHECK(http.count(kParallel) == 0);
 }
 
 TEST_CASE("when no backend answers, DuckDuckGo gets time to recover", "[tools][web][search]") {

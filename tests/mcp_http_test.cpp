@@ -6,11 +6,16 @@
 #include "support/tools_fakes.hpp"
 #include "support/tools_mcp_fakes.hpp"
 
+#include <boost/asio/bind_cancellation_slot.hpp>
+#include <boost/asio/cancellation_signal.hpp>
+#include <boost/asio/co_spawn.hpp>
 #include <boost/json/parse.hpp>
 #include <boost/json/serialize.hpp>
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
+#include <chrono>
+#include <exception>
 #include <expected>
 #include <filesystem>
 #include <string>
@@ -67,6 +72,32 @@ TEST_CASE("mcp http: a server that wants a login says how to give it a token", "
               .ends_with("HTTP 401: it wants a login (fix: give it a token, headers: "
                          "{\"Authorization\": \"Bearer "
                          "${TOKEN}\"} in .mcp.json)"));
+}
+
+TEST_CASE("mcp http: a call the user stops is told to the server, which stays up", "[tools][mcp]") {
+    boost::asio::io_context io;
+    FakeHttp http;
+    http.replies.push_back(FakeHttp::json_result(init_result()));
+    http.replies.push_back(FakeHttp::status(202));
+    http.replies.push_back(FakeHttp::json_result(tools_page("t")));
+    http.replies.push_back(FakeHttp::json_result(json::object{}));
+    http.replies.push_back(FakeHttp::status(202));
+    Client client(start_http(http, http_config()));
+    const auto soon = [] { return Clock::now() + std::chrono::seconds(5); };
+    REQUIRE(lol::test::run(io, client.handshake(soon())));
+    http.delay = std::chrono::milliseconds(50);
+    boost::asio::cancellation_signal esc;
+    const auto before = http.requests.size();
+    boost::asio::co_spawn(io,
+                          client.call("t", {}, soon()),
+                          boost::asio::bind_cancellation_slot(
+                              esc.slot(), [](const std::exception_ptr&, const auto&) {}));
+    REQUIRE(lol::test::run_until(io, [&] { return http.requests.size() > before; }));
+    esc.emit(boost::asio::cancellation_type::terminal);
+    io.restart();
+    io.run();
+    CHECK(client.transport().alive());
+    CHECK(method_of(http.requests.back()) == "notifications/cancelled");
 }
 
 TEST_CASE("mcp http: a credential echoed by the server never reaches a diagnostic",

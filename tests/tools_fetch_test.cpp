@@ -8,6 +8,7 @@
 #include "lol/tools/web/limiter.hpp"
 
 #include "support/cdp_fakes.hpp"
+#include "support/process_state.hpp"
 #include "support/tools_fakes.hpp"
 #include "support/tools_web_fakes.hpp"
 
@@ -780,6 +781,39 @@ TEST_CASE("a challenge page of any size is blocked, not the page", "[tools][web]
     CHECK(r.is_error);
     CHECK(r.content.contains("blocked (still a challenge page in headless Chrome)"));
     f.check_nothing_left();
+}
+
+TEST_CASE("neither the browser nor pdftotext gets a provider's key",
+          "[tools][web][fetch][chrome]") {
+    const test::ScopedEnv key({{"TEST_PROVIDER_KEY", "k-1"}, {"TEST_PLAIN", "p-1"}});
+    SECTION("the browser") {
+        ChromeFixture f;
+        f.h.services.secret_env = {"TEST_PROVIDER_KEY"};
+        f.http.on("https://cf.example/", test::response(403, test::web_fixture("blocked_cf.html")));
+        SECTION("that reads a page") {
+            REQUIRE_FALSE(f.fetch(urls({"https://cf.example/"})).is_error);
+        }
+        SECTION("that looks at one") {
+            const test::ScopedEnv path({{"PATH", f.bin.path().c_str()}});
+            auto look = urls({"https://cf.example/"});
+            look["look"] = true;
+            REQUIRE_FALSE(f.fetch(look).is_error);
+        }
+        const auto env = test::slurp(f.bin, "env");
+        CHECK(env.contains("TEST_PLAIN"));
+        CHECK_FALSE(env.contains("TEST_PROVIDER_KEY"));
+    }
+    SECTION("pdftotext") {
+        Fixture f;
+        f.h.services.secret_env = {"TEST_PROVIDER_KEY"};
+        const auto tool = test::put(
+            f.h.dir, "bin/pdftotext", "#!/bin/sh\necho \"[$TEST_PLAIN$TEST_PROVIDER_KEY]\"\n");
+        std::filesystem::permissions(tool, std::filesystem::perms::owner_all);
+        const test::ScopedEnv path({{"PATH", tool.parent_path().c_str()}});
+        f.http.on("https://a.example/doc.pdf",
+                  test::response(200, "%PDF-1.7 body", {{"Content-Type", "application/pdf"}}));
+        CHECK(f.fetch(urls({"https://a.example/doc.pdf"})).content.contains("\n[p-1]"));
+    }
 }
 
 TEST_CASE("a page still blocked in headless Chrome names a browser MCP",

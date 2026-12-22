@@ -160,12 +160,19 @@ struct RateLimit {
 
 [[nodiscard]] std::optional<RateLimit> rate_limited(const GhOutput& out);
 
+// What lol keeps from a gh it starts: `secret_names` without gh's own tokens (GH_TOKEN,
+// GITHUB_TOKEN), which it gets even where a provider's key is the same variable.
+[[nodiscard]] std::vector<std::string> kept_from_gh(std::vector<std::string> secret_names);
+
 // The real runner: `gh` on PATH via run_command (own process group, stdin /dev/null, killed on
 // cancel or after the deadline). stdin_data goes through a temp file and `--input`.
 class ProcessGhRunner final : public GhRunner {
 public:
+    // `secret_env`: the env variables that hold a provider's key, asked before each run; gh gets
+    // none of kept_from_gh().
     explicit ProcessGhRunner(
         std::filesystem::path scratch_dir,
+        std::function<std::vector<std::string>()> secret_env = {},
         std::chrono::milliseconds deadline = std::chrono::milliseconds(120'000),
         SpawnHooks hooks = {});
     ProcessGhRunner(const ProcessGhRunner&) = delete;
@@ -181,6 +188,7 @@ public:
 
 private:
     std::filesystem::path scratch_dir_;
+    std::function<std::vector<std::string>()> secret_env_;
     std::chrono::milliseconds deadline_;
     SpawnHooks hooks_;
 };

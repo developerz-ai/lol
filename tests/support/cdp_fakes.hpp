@@ -99,7 +99,8 @@ public:
         return calls_;
     }
 
-    // A browser executable in `dir` that writes its argv to dir/argv, then passes DevTools through;
+    // A browser executable in `dir` that writes its argv to dir/argv and its environment to
+    // dir/env, then passes DevTools through;
     // `exit_now` prints a complaint and exits instead.
     [[nodiscard]] std::filesystem::path browser(const std::filesystem::path& dir,
                                                 const std::string& name = "chromium",
@@ -109,6 +110,7 @@ public:
         f << "#!/bin/sh\n";
         f << "for a in \"$@\"; do printf '%s\\n' \"$a\"; done > '" << (dir / "argv").string()
           << "'\n";
+        f << "export -p > '" << (dir / "env").string() << "'\n";
         if (exit_now) {
             f << "echo 'cannot open display' >&2\nexit 1\n";
         } else {

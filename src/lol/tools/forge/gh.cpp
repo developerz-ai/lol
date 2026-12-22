@@ -131,10 +131,21 @@ void ForgeState::stop_waits() noexcept {
     }
 }
 
+std::vector<std::string> kept_from_gh(std::vector<std::string> secret_names) {
+    std::erase_if(secret_names, [](const std::string& name) {
+        return name == "GH_TOKEN" || name == "GITHUB_TOKEN";
+    });
+    return secret_names;
+}
+
 ProcessGhRunner::ProcessGhRunner(std::filesystem::path scratch_dir,
+                                 std::function<std::vector<std::string>()> secret_env,
                                  std::chrono::milliseconds deadline,
                                  SpawnHooks hooks)
-    : scratch_dir_(std::move(scratch_dir)), deadline_(deadline), hooks_(std::move(hooks)) {
+    : scratch_dir_(std::move(scratch_dir))
+    , secret_env_(std::move(secret_env))
+    , deadline_(deadline)
+    , hooks_(std::move(hooks)) {
 }
 
 ProcessGhRunner::~ProcessGhRunner() {
@@ -154,7 +165,11 @@ asio::awaitable<std::expected<GhOutput, std::string>> ProcessGhRunner::run(
         args.push_back(body->path().string());
     }
     const auto label = describe(args);
-    SpawnSpec spec{.argv = {"gh"}, .cwd = cwd, .env = child_environment({}), .hooks = hooks_};
+    ChildEnv env;
+    if (secret_env_) {
+        env.strip = kept_from_gh(secret_env_());
+    }
+    SpawnSpec spec{.argv = {"gh"}, .cwd = cwd, .env = child_environment(env), .hooks = hooks_};
     spec.argv.insert(spec.argv.end(), args.begin(), args.end());
     auto r = co_await run_command(std::move(spec), kMaxOut, deadline_);
     if (!r) {
