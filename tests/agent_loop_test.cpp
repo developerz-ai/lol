@@ -1995,8 +1995,20 @@ TEST_CASE("loop: a line put back by an Esc is in the next request once", "[agent
             running->cancel();
         }
     };
-    rig.provider.push(calls({call("b", "bash", {{"command", "x"}})}));
-    rig.provider.push(say("done"));
+    // Beside a tool's result; or as the turn ends, with a worker's mail between two lines.
+    const bool twice = GENERATE(false, true);
+    rig.provider.respond([&, asked = 0](const auto&) mutable {
+        if (++asked > 1) {
+            return FakeProvider::Reply(say("done"));
+        }
+        if (!twice) {
+            return FakeProvider::Reply(calls({call("b", "bash", {{"command", "x"}})}));
+        }
+        inbox->post(Mail{"user", "use the pool"});
+        inbox->post(Mail{"worker:1", "the pool is in"});
+        inbox->post(Mail{"user", "and a timeout"});
+        return FakeProvider::Reply(say("working on it"));
+    });
     const auto lines = run_async([&](auto ex) {
         return [](auto ex2,
                   Rig& r,
@@ -2010,7 +2022,7 @@ TEST_CASE("loop: a line put back by an Esc is in the next request once", "[agent
             agent.clear_cancel();
             std::string typed;
             for (const auto& mail : box->drain()) {
-                typed += mail.text;
+                typed += mail.text + "\n";
             }
             (void)co_await agent.run(typed);
             co_return agent.user_lines();
@@ -2021,6 +2033,10 @@ TEST_CASE("loop: a line put back by an Esc is in the next request once", "[agent
     const auto first = sent.find("use the pool");
     REQUIRE(first != std::string::npos);
     CHECK(sent.find("use the pool", first + 1) == std::string::npos);
+    const auto second = sent.find("and a timeout");
+    CHECK((second != std::string::npos) == twice);
+    CHECK((!twice || sent.find("and a timeout", second + 1) == std::string::npos));
+    CHECK(sent.contains("the pool is in") == twice); // the worker's stays
 }
 
 TEST_CASE("loop: what it only waited is told apart from what it worked", "[agent][loop]") {
@@ -2170,6 +2186,12 @@ TEST_CASE("loop: a call written as text is asked for once, and never delivered",
         rig.provider.push(say(std::format("{}\n\n{}", kCall, kDone)));
         rig.provider.push(say(std::format("{}\n\n{}", kCall, kDone)));
         CHECK(run().text == kDone);
+    }
+    SECTION("asked once only, and with nothing beside it, it says what happened") {
+        constexpr std::string_view kNamed = R"({"name":"bash","arguments":{"command":"ls"}})";
+        rig.provider.push(say(std::string(kNamed)));
+        rig.provider.push(say(std::string(kNamed)));
+        CHECK(run().text == "A tool call was written as text, twice, so it did not run.");
     }
     SECTION("with its name it needs no text behind it") {
         rig.provider.push(say(R"({"name":"bash","arguments":{"command":"ls"}})"));

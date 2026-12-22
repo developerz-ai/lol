@@ -490,7 +490,13 @@ void CommandLog::record(CommandRecord record) {
 void CommandLog::begin_request() {
     std::scoped_lock lock(mu_);
     earlier_ = dropped_ + records_.size();
+    began_ = epoch_;
     facts_.clear();
+}
+
+std::uint64_t CommandLog::began() const {
+    std::scoped_lock lock(mu_);
+    return began_;
 }
 
 std::size_t CommandLog::earlier() const {
@@ -1084,8 +1090,11 @@ boost::asio::awaitable<std::string> EvidenceCollector::pr_states(const std::vect
         auto list = co_await shell_.run(
             "command -v gh >/dev/null 2>&1 || exit 127; "
             "gh pr list --author @me --state all --limit 10 "
-            "--json number,state,mergedAt,headRefName --jq "
-            R"jq('.[] | "#\(.number) \(.state) \(.headRefName) \(.mergedAt // "")"')jq",
+            "--json number,state,mergedAt,headRefName,headRefOid,statusCheckRollup --jq "
+            R"jq('.[] | "#\(.number) \(.state) \(.headRefName) \(.mergedAt // "")")jq"
+            R"jq( + " head=\(.headRefOid[:12]) checks: " + ([.statusCheckRollup[]? | )jq"
+            R"jq([.conclusion, .state, .status] | map(select((. // "") != ""))[0]] | )jq"
+            R"jq(group_by(.) | map("\(length) \(.[0])") | join(", "))')jq",
             cwd_);
         if (list && list->exit_code == 127) {
             co_return "unavailable: gh is not installed";
@@ -1201,6 +1210,7 @@ EvidenceCollector::collect(std::string final_text, const CommandLog& log, std::s
         std::format("git diff --raw -z --no-renames --no-abbrev --no-relative {}", start_commit_),
         cwd_);
     ev.epoch = log.epoch();
+    ev.began = log.began();
     // Paths git reports are relative to the checkout's top, wherever lol runs.
     std::optional<fs::path> top;
     if (diff && diff->exit_code == 0) {

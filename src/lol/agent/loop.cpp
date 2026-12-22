@@ -212,7 +212,6 @@ std::string in_one(const std::vector<std::string>& lines) {
     return text;
 }
 
-// Text on the message a request ends with: the next tool result, or the user turn.
 // A user's turn. After an Esc mid-stream the last message is an unanswered one: extended.
 void add_user_text(provider::Messages& history, std::string text) {
     if (!history.empty() && history.back().role == provider::Role::user) {
@@ -222,6 +221,7 @@ void add_user_text(provider::Messages& history, std::string text) {
     }
 }
 
+// Text on the message a request ends with: the next tool result, or the user turn.
 void tell(provider::Messages& history, const std::string& text) {
     if (history.empty() || history.back().role == provider::Role::assistant) {
         history.push_back(user_message(text));
@@ -1018,8 +1018,10 @@ void Agent::point_back(std::span<const provider::ToolCall> calls,
             continue;
         }
         const auto first = repeatable(tool, outcomes[k].result.content);
-        if (is_repeat_line(first)) {
-            content = outcomes[k].result.content;
+        if (is_repeat_line(first)) { // an older result: this one may differ from it
+            if (const auto steps = steps_to_same(history_, calls[i], body)) {
+                say(*steps);
+            }
             return;
         }
         if (first.starts_with(body)) {
@@ -1040,23 +1042,23 @@ void Agent::put_back_unsent() {
     if (unsent_.empty()) {
         return;
     }
-    std::vector<std::string> lines;
-    for (const auto& mail : unsent_) {
-        lines.push_back(render_mail(mail));
-    }
-    if (const auto text = in_one(lines); !history_.empty()) {
+    if (!history_.empty()) {
         auto& parts = history_.edit(history_.size() - 1).parts;
-        for (auto& part : parts | std::views::reverse) {
-            auto* said = std::get_if<provider::Text>(&part);
-            auto* result = std::get_if<provider::ToolResult>(&part);
-            auto* where = said != nullptr     ? &said->text
-                          : result != nullptr ? &result->content
-                                              : nullptr;
-            const auto at = where != nullptr ? where->rfind(text) : std::string::npos;
-            if (at != std::string::npos) {
-                const std::size_t join = at > 0 && (*where)[at - 1] == '\n' ? 1 : 0;
-                where->erase(at - join, text.size() + join);
-                break;
+        for (const auto& mail : unsent_ | std::views::reverse) { // other mail may stand between
+            const auto text = render_mail(mail);
+            for (auto& part : parts | std::views::reverse) {
+                auto* said = std::get_if<provider::Text>(&part);
+                auto* result = std::get_if<provider::ToolResult>(&part);
+                auto* where = said != nullptr     ? &said->text
+                              : result != nullptr ? &result->content
+                                                  : nullptr;
+                const auto at = where != nullptr ? where->rfind(text) : std::string::npos;
+                if (at != std::string::npos) { // with the line end that joined it
+                    const std::size_t before = at > 0 && (*where)[at - 1] == '\n' ? 1 : 0;
+                    const std::size_t after = before == 0 && where->size() > text.size() ? 1 : 0;
+                    where->erase(at - before, text.size() + before + after);
+                    break;
+                }
             }
         }
         // An end of turn that only these lines went on from.
@@ -1215,6 +1217,9 @@ asio::awaitable<std::optional<TurnEnd>> Agent::end_turn(std::string said, Report
                              "call, or finish without it."));
             co_return std::nullopt;
         }
+        if (rest->empty()) {
+            said = "A tool call was written as text, twice, so it did not run.";
+        }
     }
     const auto hold = spec_.reported(said)       ? Hold::agents
                       : spec_.waits_for_commands ? Hold::all
@@ -1358,7 +1363,8 @@ asio::awaitable<TurnEnd> Agent::run_on_strand(std::string user_text) {
     if (!user_text.empty()) {
         services_.tools.begin_turn(spec_.name);
         truncated_streak_ = 0; // a new request gets its own retries
-        cut_text_.clear();     // and a report of its own
+        overflows_ = 0;
+        cut_text_.clear(); // and a report of its own
         asked_written_ = false;
         add_user_text(history_, std::move(user_text));
         heard_ = true;

@@ -155,6 +155,37 @@ TEST_CASE("repeat: a command's exit code is always its own", "[agent][loop]") {
                                     "brought 2 steps above"));
 }
 
+TEST_CASE("repeat: the second of two calls is compared itself, not taken for the first",
+          "[agent][loop]") {
+    Rig rig;
+    int runs = 0;
+    rig.tools.add("bash", [&](const auto& c, const auto&) {
+        const bool fails = ++runs == 3;
+        return ok(c, fails ? "exit=1 (1 ms)\n" + page('f') : "exit=0 (1 ms)\n" + page('t'));
+    });
+    const auto test = [](std::string id) { // the same call each time
+        return call(std::move(id), "bash", {{"command", "make test"}});
+    };
+    rig.model.push(calls({test("t1")}));
+    rig.model.push(calls({test("t2"), test("t3")}));
+    const auto h = rig.run();
+    CHECK(content(h, 4).contains("[unchanged: "));
+    CHECK(content(h, 4, 1).starts_with("exit=1 (1 ms)\n" + page('f')));
+}
+
+TEST_CASE("repeat: output that stood further down in the older one is shown whole",
+          "[agent][loop]") {
+    Rig rig;
+    int runs = 0;
+    rig.tools.add("bash", [&](const auto& c, const auto&) {
+        return ok(c,
+                  "exit=0 (1 ms)\n" + std::string(++runs == 1 ? "installing\n" : "") + page('t'));
+    });
+    rig.model.push(calls({call("t1", "bash", {{"command", "make test"}})}));
+    rig.model.push(calls({call("t2", "bash", {{"command", "make test"}})}));
+    CHECK(content(rig.run(), 4).starts_with("exit=0 (1 ms)\n" + page('t')));
+}
+
 namespace {
 
 // user, then `between` + 1 exchanges: the read, others, and the line that points at it.

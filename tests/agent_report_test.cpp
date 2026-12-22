@@ -92,6 +92,23 @@ TEST_CASE("report: an answer given again is delivered once", "[agent][run]") {
           std::format("{}\n\nSince then:\nRows older than 90 days are pruned.", kAgain));
 }
 
+TEST_CASE("report: the same words about other numbers are news", "[agent][run]") {
+    constexpr std::string_view kSwapped = "PR #12 is merged. PR #13 is open.";
+    Report answer;
+    answer.add("PR #12 is open. PR #13 is merged.");
+    answer.stands();
+    answer.add(std::string(kSwapped));
+    CHECK(answer.text() == kSwapped);
+
+    Report report;
+    report.add("PR #12 is open. PR #13 is merged.\nChanged: a.cpp\nVerified: make test → 0");
+    report.stands();
+    report.add(std::string(kSwapped));
+    CHECK(report.text().ends_with(std::format("Since then:\n{}", kSwapped)));
+    report.add("PR #13 is merged."); // said, word for word
+    CHECK(report.text().ends_with(std::format("Since then:\n{}", kSwapped)));
+}
+
 TEST_CASE("report: until there is one, the last reply counts, byte for byte", "[agent][run]") {
     CHECK(joined({"I look first.", "The port is 8080.\n"}) == "The port is 8080.\n");
     CHECK(joined({"I look first.", kWhole}) == kWhole);

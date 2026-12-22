@@ -355,6 +355,9 @@ TEST_CASE("evidence: diff stat, untracked files, PR states, plan status.yml", "[
         log);
     CHECK(ev.diff_stat == "a.cpp | +1 -1\nnew file new.cpp");
     CHECK(ev.pr_states == "(this run opened no PR; your newest 10)\n#3 OPEN feat/x");
+    CHECK(std::ranges::any_of(shell.commands(), [](const auto& c) { // did its head pass?
+        return c.contains("gh pr list") && c.contains("headRefOid,statusCheckRollup");
+    }));
     CHECK(ev.status_yml == "percent: 40\n");
 }
 

@@ -8,6 +8,7 @@
 
 #include <boost/json/parse.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <chrono>
 #include <format>
@@ -225,6 +226,30 @@ TEST_CASE("run: when the work changed after the report, the user gets one new re
         CHECK(result.report.contains("Since then:\nRejects NaN"));
         CHECK(rig.model.requests().size() == 2);
     }
+}
+
+TEST_CASE("run: a report from before a wait is written anew when the work changed since",
+          "[agent][run]") {
+    Rig rig;
+    rig.model.push(say(std::string(kReport)));
+    rig.model.push(say("The suite failed; fixed and pushed."));
+    const std::string whole = "All of it.\nChanged: a.cpp, b.cpp\nVerified: make test → 0\n"
+                              "Deferred: none";
+    rig.model.push(say(std::string(whole)));
+    int judged = 0;
+    rig.judge_model.respond([&](const auto&) {
+        if (++judged == 1) { // waits for the suite; the work goes on meanwhile
+            rig.ledger.upsert({.number = 12, .state = "open"});
+            rig.inbox->post({"worker", "the suite ended: exit 1"});
+            return FakeProvider::Reply(
+                say(R"({"verdict":"not_met","gaps":["the suite runs"],"wait":true})"));
+        }
+        return FakeProvider::Reply(say(verdict(true)));
+    });
+    const auto result = drive_rig(rig, "go");
+    CHECK(result.status == RunResult::Status::met);
+    CHECK(judged == 2);
+    CHECK(result.report.starts_with(whole));
 }
 
 TEST_CASE("run: the closing report runs no tool and takes no new work", "[agent][run]") {
@@ -721,6 +746,18 @@ TEST_CASE("run: a question is sent back once, without a rung, and its answer sta
         CHECK(result.report ==
               std::format("{}\n\nSince then:\njudging == nullptr skips it.", kAnswer));
         CHECK_FALSE(last_text(rig.model.requests()[1]).contains("rung"));
+    }
+    SECTION("a look it did not take, or something the answer lacks, goes back") {
+        const std::string gap = GENERATE(std::string("read src/config.cpp"),
+                                         std::string("show the value the user asked for"));
+        rig.judge_model.respond([&asked, gap](const auto&) {
+            ++asked;
+            return FakeProvider::Reply(
+                say(std::format(R"({{"verdict":"not_met","gaps":["{}"],"answer":true}})", gap)));
+        });
+        rig.commands.record({.agent = "main", .command = "README.md", .tool = "read"});
+        (void)drive_rig(rig, "how does lol decide a run is done?");
+        CHECK(asked == 2);
     }
     SECTION("another look at what it looked at is no gap") {
         rig.commands.record({.agent = "main", .command = "run.cpp", .tool = "read"});

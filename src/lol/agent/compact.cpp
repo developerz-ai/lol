@@ -524,14 +524,17 @@ std::int64_t elide_superseded_reads(provider::Messages& history,
     }
     auto first = history.size();
     const auto reading = last_reading(history);
-    std::size_t counted = 0; // of `saved`, what the reading counted
+    std::size_t counted = 0;              // of `saved`, what the reading counted
+    provider::Message* message = nullptr; // our copy of the one at `copied`
+    auto copied = history.size();
     for (const auto& [k, dropped] : changes) {
         first = std::min(first, reads[k].at);
         const auto& path = reads[k].call->path;
-        // Its own copy of the message, one for each stub in it: a batch is rare, and the messages
-        // are shared with whoever sent them.
-        auto& content =
-            std::get<provider::ToolResult>(history.edit(reads[k].at).parts[reads[k].part]).content;
+        if (reads[k].at != copied) { // the reads are in order, so a message is copied once
+            copied = reads[k].at;
+            message = &history.edit(copied);
+        }
+        auto& content = std::get<provider::ToolResult>(message->parts[reads[k].part]).content;
         auto stub =
             with_user_lines(dropped ? std::format("{}{}{}", kDroppedHead, path, kDroppedTail)
                                     : std::format("{}{}{}", kSupersededHead, path, kSupersededTail),

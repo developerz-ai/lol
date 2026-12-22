@@ -142,11 +142,15 @@ void Report::add(std::string said) {
     if (kept()) {
         const auto told = words_of(text_);
         const auto tells = words_of(said);
-        if (said_in(tells, told) == 100) {
-            return; // nothing new
-        }
         if (!whole_ && !report && said_in(told, tells) >= 60) { // the answer again, as a whole
             text_ = std::move(said);
+            return;
+        }
+        // Nothing new, unless it says something else of the same numbers: "#12 is merged now".
+        const bool numbers = std::ranges::any_of(tells, [](const std::string& word) {
+            return word.find_first_of("0123456789") != word.npos;
+        });
+        if (said_in(tells, told) == 100 && (!numbers || folded(text_).contains(folded(said)))) {
             return;
         }
     }

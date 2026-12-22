@@ -179,8 +179,7 @@ bool alike(const std::vector<std::string>& gaps, const std::vector<std::string>&
 
 // "Read lines 319-513", "verify that ...": another look, not something the answer lacks.
 bool asks_to_look(std::string_view gap) {
-    static constexpr std::array<std::string_view, 12> kLook{"check",
-                                                            "cite",
+    static constexpr std::array<std::string_view, 10> kLook{"check",
                                                             "confirm",
                                                             "inspect",
                                                             "look",
@@ -189,7 +188,6 @@ bool asks_to_look(std::string_view gap) {
                                                             "reread",
                                                             "review",
                                                             "search",
-                                                            "show",
                                                             "verify"};
     if (const auto owner = gap.find("\": "); gap.starts_with('"') && owner != gap.npos) {
         gap.remove_prefix(owner + 3); // the words that owe it
@@ -198,6 +196,24 @@ bool asks_to_look(std::string_view gap) {
     }
     const auto text = folded(gap);
     return std::ranges::contains(kLook, std::string_view(text).substr(0, text.find(' ')));
+}
+
+// Did a call name each file the gap does? `read src/config.cpp` after a look at the README alone
+// is a look not taken yet.
+bool looked_there(std::string_view gap, const Evidence& evidence) {
+    return std::ranges::all_of(std::views::split(gap, ' '), [&evidence](auto part) {
+        std::string_view word(part);
+        const auto named = word.find_first_not_of("\"'`(");
+        word.remove_prefix(std::min(named, word.size()));
+        word = word.substr(0, word.find_last_not_of("\"'`),.:;") + 1);
+        word.remove_prefix(word.rfind('/') + 1);
+        const auto dot = word.rfind('.'); // `config.cpp`, not `2.9`
+        const bool file = dot != word.npos && dot + 1 < word.size() &&
+                          std::isalpha(static_cast<unsigned char>(word[dot + 1])) != 0;
+        return !file || std::ranges::any_of(evidence.commands, [word](const auto& c) {
+            return c.command.contains(word);
+        });
+    });
 }
 
 // Does the gap open with what owes it (prompts/judge.md): `item 2: …`, or words of the goal in
@@ -577,6 +593,9 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
             result.status = RunResult::Status::met;
             co_return result;
         }
+        if (!end.stopped) {
+            told_of = told_of.value_or(what_stands(evidence)); // before a wait, too
+        }
         const auto fp = evidence.fingerprint();
         // Only the work counts the waits again: a server's new output, or a check run once more,
         // is no step towards the goal.
@@ -609,7 +628,6 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
         }
         if (!end.stopped) {
             report.stands(); // the judge sends it back for more: what comes now adds to it
-            told_of = told_of.value_or(what_stands(evidence));
         }
         keep_owed(verdict.gaps, pins);
         ++round;
@@ -619,8 +637,10 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
         goal.set_gaps(verdict.gaps);
         if (verdict.answer && !changed_something(evidence)) {
             // A look it already took, taken again, answers nothing more.
-            const bool looked =
-                !evidence.commands.empty() && std::ranges::all_of(verdict.gaps, asks_to_look);
+            const bool looked = !evidence.commands.empty() &&
+                                std::ranges::all_of(verdict.gaps, [&](const std::string& gap) {
+                                    return asks_to_look(gap) && looked_there(gap, evidence);
+                                });
             if (looked || ++answer_rounds > kAnswerRounds) {
                 result.report = report.text();
                 result.status = RunResult::Status::done;

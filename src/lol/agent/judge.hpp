@@ -103,6 +103,9 @@ public:
     [[nodiscard]] std::uint64_t facts() const;
     // What was recorded so far belongs to earlier requests of the session.
     void begin_request();
+    // The change epoch when the current request began: a read of it with a later one came after a
+    // change.
+    [[nodiscard]] std::uint64_t began() const;
     // How many of the records are from before the current request.
     [[nodiscard]] std::size_t earlier() const;
     // The call `#seq` proved `item`: kept until another call proves it. `not_kept` when that call
@@ -121,6 +124,7 @@ private:
     std::set<std::uint64_t> facts_;     // of this request's records
     std::size_t earlier_ = 0;           // absolute: records before the current request
     std::uint64_t epoch_ = 0;
+    std::uint64_t began_ = 0; // epoch_ at begin_request()
     bool forge_ = false;
     std::vector<ProofRecord> proofs_;
 };
@@ -147,6 +151,7 @@ struct Evidence {
     std::vector<std::string> running;  // background commands and agents, at work or ended; what one
                                        // printed from its second line on
     std::uint64_t epoch = 0;           // the log's change epoch at collection
+    std::uint64_t began = 0;           // and when the request began (CommandLog::began)
     std::uint64_t diff_hash = 0;       // of the full diff: a new attempt the stat cannot show
     std::vector<ProofRecord> proofs{}; // CommandLog::proofs()
     std::vector<std::string> sent_back{}; // the gaps of the rounds before, for the judge alone

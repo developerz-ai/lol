@@ -12,7 +12,6 @@
 #include <format>
 #include <functional>
 #include <initializer_list>
-#include <limits>
 #include <ranges>
 #include <set>
 #include <utility>
@@ -55,6 +54,19 @@ bool asks_for_a_change(std::string_view words) {
     return !forbids && std::ranges::any_of(said, [](const std::string& w) {
         return !std::ranges::contains(kGreen, std::string_view(w));
     });
+}
+
+// Does `text` hold `quote` as words that ask for a change, the start of its sentence included:
+// "do not | change the fee to 61"?
+bool asked_for(std::string_view text, std::string_view quote) {
+    const auto at = quote.empty() ? text.npos : text.find(quote);
+    if (at == text.npos) {
+        return false;
+    }
+    const auto end = text.substr(0, at).find_last_of(".!?;:,");
+    const auto from = end == text.npos ? 0 : end + 1;
+    return asks_for_a_change(quote) &&
+           asks_for_a_change(text.substr(from, at + quote.size() - from));
 }
 
 } // namespace
@@ -100,17 +112,13 @@ std::string rows_of(std::string_view rows, const std::vector<std::string>& files
 }
 
 std::string read_before(const Evidence& evidence, const std::vector<std::string>& files) {
-    auto first = std::numeric_limits<std::uint64_t>::max(); // no change of this request's yet
-    for (const auto& c : evidence.commands) {
-        first = c.earlier ? first : std::min(first, c.epoch);
-    }
     std::string out;
     for (const auto& c : evidence.commands) {
         const bool reads = c.tool == "read" || c.tool == "grep" || c.tool == "web";
         const bool of_bent = std::ranges::any_of(files, [&c](const std::string& file) {
             return c.command.contains(file) || c.output.contains(file);
         });
-        if (!reads || of_bent || c.epoch > first || c.output.empty() ||
+        if (!reads || of_bent || c.epoch > evidence.began || c.output.empty() ||
             out.size() + c.output.size() > kSourcesMax) {
             continue;
         }
@@ -166,7 +174,7 @@ std::vector<std::string> unasked(std::string_view answer,
                 continue;
             }
             const auto quote = folded(words->get_string());
-            if (asks_for_a_change(quote) && (asked_in.contains(quote) || told_in.contains(quote))) {
+            if (asked_for(asked_in, quote) || asked_for(told_in, quote)) {
                 std::erase(out, std::string_view(file->get_string()));
             }
         }
@@ -199,7 +207,8 @@ std::string put_back(std::string_view file, std::string_view rows, bool shown) {
                      "source asks for that. First put back what it expected there, and leave the "
                      "rest of the file. Then fix the code to meet it. If no code can, or only the "
                      "user can say which value is right, put that choice to them with `ask`, the "
-                     "test as it was.",
+                     "test as it was; is that refused, leave it so and name the choice in the "
+                     "report.",
                      file,
                      what)
                : std::format(
@@ -207,7 +216,7 @@ std::string put_back(std::string_view file, std::string_view rows, bool shown) {
                      "source asks for that. git does not show how it was, so do not guess: undo "
                      "what you know you changed there, and if it was not you, say so and leave "
                      "it. If only the user can say which value is right, put that choice to them "
-                     "with `ask`.",
+                     "with `ask`; is that refused, name it in the report.",
                      file,
                      what);
 }

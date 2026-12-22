@@ -1123,6 +1123,47 @@ TEST_CASE("agent: a due compaction keeps the results the model has not seen yet"
     CHECK(all_text(reqs[1].messages).contains(page)); // read once by the model, whole
 }
 
+TEST_CASE("compact: a request after one the window refused for good gets its own tries",
+          "[agent][compact]") {
+    FakeProvider model;
+    FakeProvider cheap;
+    FakeTools tools;
+    RecordingObserver obs;
+    const TempDir dir;
+    int asked = 0;
+    model.respond([&asked](const auto&) -> FakeProvider::Reply { // refused 3 times, then once more
+        if (++asked <= 4) {
+            return std::unexpected(fake_error(400, "prompt is too long: 9 tokens > 8 maximum"));
+        }
+        return say("done");
+    });
+    cheap.respond([](const auto&) { return FakeProvider::Reply(say("SUMMARY")); });
+    const auto ends = run_async([&](auto ex) {
+        return [](auto ex2,
+                  FakeProvider& main,
+                  FakeProvider& small,
+                  FakeTools& with,
+                  RecordingObserver& o,
+                  const TempDir& at) -> asio::awaitable<std::vector<TurnEnd>> {
+            Compactor compactor(small, "cheap", "SUMMARISE", 100'000);
+            AgentSpec spec;
+            spec.models = {"main"};
+            Agent agent(
+                ex2,
+                spec,
+                Services{main, with, o, at.path(), at.path(), nullptr, nullptr, &compactor, [] {
+                             return Pins{.goal = "the goal"};
+                         }});
+            std::vector<TurnEnd> out;
+            out.push_back(co_await agent.run("work"));
+            out.push_back(co_await agent.run("again"));
+            co_return out;
+        }(ex, model, cheap, tools, obs, dir);
+    });
+    CHECK(ends.at(0).status == TurnEnd::Status::failed);
+    CHECK(ends.at(1).text == "done");
+}
+
 namespace {
 
 // A provider that counts as a real one does (system prompt, tools, arguments; 3 bytes a token, as

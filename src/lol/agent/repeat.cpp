@@ -131,11 +131,17 @@ std::optional<std::size_t> steps_to_same(const provider::Messages& history,
         }
         for (const auto& part : history[i].parts) {
             const auto* r = std::get_if<provider::ToolResult>(&part);
-            if (r == nullptr || r->content.size() < body.size() || !r->content.contains(body)) {
+            const auto* answered = r == nullptr || r->content.size() < body.size()
+                                       ? nullptr
+                                       : call_answered(history, i, r->call_id);
+            if (answered == nullptr || !answers(*answered, call)) {
                 continue;
             }
-            if (const auto* answered = call_answered(history, i, r->call_id);
-                answered != nullptr && answers(*answered, call)) {
+            // Where bring_repeats_along() takes it from: a match further in would be cut there.
+            const std::string_view content = r->content;
+            if (is_batch(answered->name)
+                    ? content.contains(body)
+                    : content.starts_with(body) || repeatable("bash", content).starts_with(body)) {
                 return steps;
             }
         }
