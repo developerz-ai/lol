@@ -182,6 +182,46 @@ TEST_CASE("verdict table", "[tools][forge][verdict]") {
          Verdict::pending,
          "computing"},
         {"draft", [](PrFacts& f) { f.draft = true; }, Verdict::unmergeable, "draft"},
+        {"open threads are worked on while the checks still run",
+         [](PrFacts& f) {
+             f.checks[1].state = CheckState::pending;
+             f.unresolved_threads = 2;
+         },
+         Verdict::threads,
+         "2 unresolved review thread(s); 1 check(s) still run"},
+        {"a closed PR says how it goes on",
+         [](PrFacts& f) { f.state = "CLOSED"; },
+         Verdict::unmergeable,
+         "gh pr reopen"},
+        {"no checks for 20 min names what may start them",
+         [](PrFacts& f) {
+             f.checks.clear();
+             f.head_ref = "feat/x";
+             f.head_committed = test_now() - 20min;
+         },
+         Verdict::stalled,
+         "gh workflow run <file> --ref feat/x"},
+        {"a check that hangs names where to look",
+         [](PrFacts& f) {
+             f.checks[1].state = CheckState::pending;
+             f.checks[1].started = test_now() - 3h;
+         },
+         Verdict::stalled,
+         "gh run list --commit"},
+        {"changes requested, no thread left: who, and how to ask again",
+         [](PrFacts& f) {
+             f.review_decision = "CHANGES_REQUESTED";
+             f.changes_by = {"ann"};
+         },
+         Verdict::threads,
+         "ann requested changes, and no thread is open"},
+        {"open threads before being behind: an update restarts every check",
+         [](PrFacts& f) {
+             f.merge_state = "BEHIND";
+             f.unresolved_threads = 1;
+         },
+         Verdict::threads,
+         "1 unresolved"},
         {"behind", [](PrFacts& f) { f.merge_state = "BEHIND"; }, Verdict::unmergeable, "behind"},
         {"open threads",
          [](PrFacts& f) { f.unresolved_threads = 2; },

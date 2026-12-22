@@ -1,7 +1,8 @@
 // Anthropic Messages: POST {base}/v1/messages, x-api-key + anthropic-version: 2023-06-01.
-// Prompt caching: cache_control {type: ephemeral} on the system block, the last tool definition
-// and the last user turn (3 of the 4 allowed breakpoints), unless Request::cache is off; an hour
-// long when Request::cache_hour says so (Claude models only).
+// Prompt caching: cache_control {type: ephemeral} on the system block, the last tool definition,
+// the last user turn and the one before it, where the previous request wrote its entry (the 4
+// allowed breakpoints), unless Request::cache is off; an hour long when Request::cache_hour says
+// so (Claude models only).
 // Thinking: a budget or adaptive + effort, per model (thinking_form).
 
 #include "lol/provider/dialect.hpp"
@@ -37,7 +38,26 @@ struct WireTurn {
     boost::json::array content{};
 };
 
-void append_message(std::vector<WireTurn>& turns, const Message& m, const Endpoint& endpoint) {
+// Whether this wire can take the thinking back. What another format's model behind the same
+// provider signed is no Anthropic signature, and Claude signs all of its own: a refused block
+// costs a round trip and every other block with it (refuses_thinking).
+bool goes_back(const Thinking& thinking, std::string_view model) {
+    switch (detail::signature_of(thinking)) {
+    case detail::Signature::anthropic:
+        return true;
+    case detail::Signature::none:
+        return !detail::is_claude(model);
+    case detail::Signature::details:
+    case detail::Signature::item:
+        break;
+    }
+    return false;
+}
+
+void append_message(std::vector<WireTurn>& turns,
+                    const Message& m,
+                    const Endpoint& endpoint,
+                    std::string_view model) {
     const std::string_view role = m.role == Role::assistant ? "assistant" : "user";
     if (turns.empty() || turns.back().role != role) {
         turns.push_back({role, {}});
@@ -51,7 +71,7 @@ void append_message(std::vector<WireTurn>& turns, const Message& m, const Endpoi
                 content.push_back({{"type", "text"}, {"text", t->text}});
             }
         } else if (const auto* th = std::get_if<Thinking>(&part)) {
-            if (!keep_thinking) {
+            if (!keep_thinking || !goes_back(*th, model)) {
                 continue;
             }
             if (th->redacted) {
@@ -148,11 +168,17 @@ net::Request encode_anthropic(const Endpoint& endpoint, const Request& request) 
 
     std::vector<WireTurn> turns{};
     for (const auto& m : request.messages) {
-        append_message(turns, m, endpoint);
+        append_message(turns, m, endpoint, request.model);
     }
-    const auto last_user = std::ranges::find(turns | std::views::reverse, "user", &WireTurn::role);
-    if (request.cache && last_user != turns.rend() && !last_user->content.empty()) {
-        last_user->content.back().as_object()["cache_control"] = ephemeral(hour);
+    if (request.cache) {
+        // The newest user turn, and the one the request before this one ended with: its entry is
+        // found there even when this step added more than the 20 blocks looked back from a mark
+        // (only Anthropic's own API counts a run of tool calls or results as one).
+        for (auto& turn : turns | std::views::reverse | std::views::filter([](const WireTurn& t) {
+                              return t.role == "user" && !t.content.empty();
+                          }) | std::views::take(2)) {
+            turn.content.back().as_object()["cache_control"] = ephemeral(hour);
+        }
     }
     boost::json::array messages{};
     messages.reserve(turns.size());
@@ -215,7 +241,8 @@ Usage usage_of(const boost::json::object& u) {
                  .cache_write_hour =
                      creation != nullptr
                          ? json::int_at(*creation, "ephemeral_1h_input_tokens").value_or(0)
-                         : 0};
+                         : 0,
+                 .cost_usd = detail::billed_usd(u)};
 }
 
 class AnthropicDecoder final : public Decoder {
@@ -231,7 +258,9 @@ public:
         if (type == "message_start") {
             if (const auto* msg = json::object_at(*o, "message")) {
                 if (const auto* u = json::object_at(*msg, "usage")) {
-                    out.on_event(UsageEvent{usage_of(*u)});
+                    auto usage = usage_of(*u);
+                    usage.cost_usd.reset(); // nothing is billed yet
+                    out.on_event(UsageEvent{usage});
                 }
             }
         } else if (type == "content_block_start") {

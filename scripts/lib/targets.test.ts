@@ -5,9 +5,9 @@ test("the caller's ctest args may pick any test: everything is built", () => {
   expect(targetsFor(['-R', 'embed'], true)).toBeUndefined();
 });
 
-test('module labels need only the unit binary; the fast tests also lol and the kernel bench', () => {
+test('module labels need only the unit binary; the fast tests also lol', () => {
   expect(targetsFor(['-LE', 'slow|e2e', '-L', '^(net|store)$'], false)).toEqual(['lol_tests']);
-  expect(targetsFor(['-LE', 'slow|e2e'], false)).toEqual(['lol_tests', 'lol', 'lol_bench_kernels']);
+  expect(targetsFor(['-LE', 'slow|e2e'], false)).toEqual(['lol_tests', 'lol']);
 });
 
 test('a scoped change that reaches an entry point builds its executable, so it links', () => {

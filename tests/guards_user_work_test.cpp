@@ -154,6 +154,312 @@ TEST_CASE("guards: the run's own files, and commands that lose nothing, run", "[
     CHECK(t.refusal(cmd).empty());
 }
 
+TEST_CASE("guards: a variable is read when the line or the environment says what it holds",
+          "[guards]") {
+    const Tree t;
+    const lol::test::ScopedEnv env({{"LOL_TEST_DIR", "build"}, {"LOL_TEST_FILE", "calc.py"}});
+    for (const auto* runs : {"d=build; rm -rf \"$d\"",
+                             "rm -rf \"$LOL_TEST_DIR\"/*.o",
+                             "for f in a.log b.log; do rm -f \"${f}\"; done",
+                             "export out=own.txt && rm $out",
+                             "rm -f \"$PWD/own.txt\""}) {
+        CAPTURE(runs);
+        CHECK(t.refusal(runs).empty());
+    }
+    for (const auto* refused : {"f=calc.py; rm \"$f\"",
+                                "rm \"$LOL_TEST_FILE\"",
+                                "rm \"$PWD/calc.py\"",
+                                "for f in own.txt calc.py; do rm $f; done",
+                                "f=own.txt; [ -n \"$x\" ] && f=calc.py; rm $f",
+                                // Nobody can say: set by a command, several words, a default.
+                                "f=$(ls | head -1); rm $f",
+                                "f='own.txt calc.py'; rm $f",
+                                "rm \"${LOL_TEST_DIR:-src}\"",
+                                "rm \"$LOL_TEST_UNSET\"",
+                                "while read -r LOL_TEST_DIR; do rm \"$LOL_TEST_DIR\"; done < l"}) {
+        CAPTURE(refused);
+        CHECK(t.refusal(refused).starts_with("refused: "));
+    }
+}
+
+TEST_CASE("guards: what find prints is known, also through xargs", "[guards]") {
+    const Tree t;
+    for (const auto* runs : {"find . -name '*.orig' -print0 | xargs -0 rm -f",
+                             "find . -name '*.orig' | grep -v keep | xargs rm",
+                             "find . \\( -name '*.o' -o -name '*.rej' \\) -delete",
+                             "find . -type d -empty -delete"}) {
+        CAPTURE(runs);
+        CHECK(t.refusal(runs).empty());
+    }
+    for (const auto* refused : {"find . -name '*.ts' | xargs rm -f",
+                                "find . -name '*.o' -o -name '*.py' | xargs rm",
+                                "find . -name '*.py' , -name '*.o' | xargs rm",
+                                "find . -name '*.o' -o -newer x -delete",
+                                "find . -name '*.orig' | sed 's/.orig$//' | xargs rm",
+                                "find . -name '*.orig' | xargs -I{} rm {} calc.py",
+                                "find . -type d -exec rm -rf {} +"}) {
+        CAPTURE(refused);
+        CHECK(t.refusal(refused).starts_with("refused: "));
+    }
+}
+
+TEST_CASE("guards: a name with a blank is two files to a plain xargs", "[guards]") {
+    const Tree t; // calc.py is the user's
+    const std::string plain = "find . -name '*.orig' | xargs rm -f";
+    put(t.dir, "sub/old notes.orig", "x");
+    CHECK(t.refusal(plain).empty()); // `./sub/old` and `notes.orig` are nobody's
+    put(t.dir, "calc.py old.txt", "x");
+    CHECK(t.refusal(plain).empty()); // find does not print it
+    const auto* const name = GENERATE("calc.py old.orig",
+                                      "sub/draft calc.py old.orig",
+                                      "sub/draft 'calc.py' old.orig",
+                                      "sub/draft c\\alc.py old.orig",
+                                      "sub/draft \"calc.py\" old.orig");
+    CAPTURE(name);
+    put(t.dir, name, "x");
+    CHECK(t.refusal(plain).contains("calc.py"));
+    const bool below = std::string_view(name).starts_with("sub/");
+    CHECK(t.refusal("find sub -name '*.orig' | xargs rm -f").empty() == !below);
+    CHECK(t.refusal("find . -maxdepth 1 -name '*.orig' | xargs rm -f").empty() == below);
+    CHECK(t.refusal("find . -name '*.orig' -print0 | xargs -0 rm -f").empty());
+}
+
+TEST_CASE("guards: what find prints is spelled as its start is", "[guards]") {
+    const Tree t; // calc.py is the user's
+    const auto root = t.work.root.string();
+    const auto name = t.work.root.filename().string();
+    const auto told = [&](std::string_view start, std::string_view path, std::string_view then) {
+        return t.refusal(std::format("find {} -path '{}' {}", start, path, then));
+    };
+    CHECK(told(root, root + "/calc*", "-delete").contains("calc.py"));
+    CHECK(told(root, "*/" + name + "/calc*", "-delete").contains("calc.py"));
+    CHECK(told(root, "/elsewhere/calc*", "-delete").empty());
+    CHECK(told("../" + name, "../" + name + "/calc*", "-delete").contains("calc.py"));
+    CHECK(told(".", "*alc*", "-delete").contains("calc.py")); // no slash, and still the path
+    // Through a link the path is the link's.
+    const lol::test::TempDir other;
+    fs::create_directory_symlink(t.work.root, other / "current");
+    const auto current = (other / "current").string();
+    CHECK(told(current + "/src", "*/current/src/*.ts", "-delete").contains("src/new.ts"));
+    CHECK(told(current + "/src", current + "/src/*.o", "-delete").empty());
+    CHECK(told("-L " + other.path().string(), "*/current/calc*", "-delete").contains("calc.py"));
+    CHECK(told("-H " + current, "*/calc*", "-exec rm {} +").contains("calc.py"));
+    CHECK(told(current, "*/calc*", "-exec rm {} +").empty()); // the link alone
+    // Where the checkout itself lies is no part of what `find .` prints.
+    CHECK(told(".", "./tmp/*", "-delete").empty());
+    CHECK(told(root, root + "/drafts/*.orig", "| xargs rm -f").empty());
+    put(t.dir, "drafts/old calc.py copy.orig", "x");
+    CHECK(told(root, root + "/drafts/*.orig", "| xargs rm -f").contains("calc.py"));
+    CHECK(told("dr*", "drafts/*.orig", "| xargs rm -f").contains("calc.py"));
+    CHECK(told(root, root + "/sub/*.orig", "| xargs rm -f").empty());
+}
+
+TEST_CASE("guards: a path counts as the shell and the kernel read it", "[guards]") {
+    const Tree t;
+    const lol::test::TempDir other;
+    fs::create_directory_symlink(t.work.root, other / "repo");
+    fs::create_directory_symlink("src", t.dir / "link");
+    fs::create_directories(t.dir / "out");
+    fs::create_directory_symlink("../src", t.dir / "out/in");
+    put(t.dir, "tmp/lol/kept/notes.orig", "x");
+    put(t.dir, "sub/draft calc.py", "x"); // two words to `rm $f`
+    const auto through = (other / "repo").string();
+    for (const auto& refused : {std::string("rm -rf link/"), // empties what it leads to
+                                std::string("rm -rf */"),
+                                std::string("rm out/*/new.ts"),
+                                std::string("cd out && rm */*.ts"),
+                                std::string("rm tmp/*/kept/*"),
+                                std::string("rm d*/a/deep.csv"),
+                                std::string("d=link/; rm -rf \"$d\""),
+                                std::string("for f in {calc,x}.py; do rm $f; done"),
+                                std::string("for f in sub/*; do rm $f; done"),
+                                std::string("git clean -f {src,x}/new.ts"),
+                                std::string("git clean -fd \"$PWD\"/src"),
+                                std::string("git clean -fde '*.txt'"), // `-e` with its value
+                                std::string("git clean -d -f -e x src"),
+                                // A `cd` with options, or one that may be skipped.
+                                std::string("cd -- src && rm new.ts"),
+                                std::string("cd -P src; rm new.ts"),
+                                std::string("test -f gone && cd src; rm calc.py"),
+                                std::string("test -f gone && cd src; rm new.ts"),
+                                std::string("false || cd src; cd out; rm ../calc.py"),
+                                std::string("test -f a && cd build && cd ..; rm calc.py"),
+                                std::string("test -f a && cd src && cd ../out; rm calc.py"),
+                                std::string("pushd build; popd; rm calc.py"),
+                                // One in a subshell ends with it.
+                                std::string("cd src & rm calc.py"),
+                                std::string("cd src && ls & rm calc.py"),
+                                std::string("cd src | true; rm calc.py"),
+                                std::string("true | cd src; rm calc.py"),
+                                std::string("true | cd src && rm calc.py"),
+                                std::string("test -f a || cd src && rm calc.py"),
+                                std::string("test -f a || cd src && rm new.ts"),
+                                // An option's value is no option, and git takes them cut short.
+                                std::string("git restore -sbasis calc.py"),
+                                std::string("git restore -srelease-s calc.py"),
+                                std::string("git restore -s basis -- calc.py"),
+                                std::string("git restore --source=basis calc.py"),
+                                std::string("git restore --staged --workt calc.py"),
+                                std::string("git reset --har"),
+                                // Behind another program, or a keyword.
+                                std::string("nice -n 5 rm calc.py"),
+                                std::string("timeout -s KILL 5 rm calc.py"),
+                                std::string("sudo -n -u root rm calc.py"),
+                                std::string("if rm calc.py; then echo gone; fi"),
+                                std::string("env A=1 nice git clean -fd"),
+                                std::string("find . -name '*.py' | xargs nice rm"),
+                                std::string("cd \"$PWD\"/src && rm new.ts"),
+                                std::string("git -C \"$PWD\" clean -fd"),
+                                std::string("git -C \"$nowhere\" clean -fd"),
+                                std::string("git checkout -- {calc,x}.py"),
+                                std::format("cd {} && git clean -fd", through),
+                                std::format("cd {}/src && git clean -fd .", through),
+                                std::format("find {} -exec git checkout -- {{}} +", through)}) {
+        CAPTURE(refused);
+        CHECK(t.refusal(refused).starts_with("refused: "));
+    }
+    for (const auto* runs : {"rm link",
+                             "rm out/*.o",
+                             "rm -rf bui*/",
+                             "git clean -f {build,x}/a.o",
+                             "rm sub/*",
+                             "timeout 5 rm own.txt",
+                             "nice rm -rf build",
+                             "git -C .claude/worktrees/x clean -fd",
+                             "test -d src && cd src && rm calc.py",
+                             "cd src && ls | wc -l; rm calc.py",
+                             "git restore --stag calc.py",
+                             "git rm --cach calc.py"}) {
+        CAPTURE(runs);
+        CHECK(t.refusal(runs).empty());
+    }
+}
+
+TEST_CASE("guards: a physical cd goes through a link, any other drops it with its `..`",
+          "[guards]") {
+    const Tree t;
+    fs::create_directory_symlink(t.work.root / "src/__pycache__", t.work.root / "build/link");
+    CHECK(t.refusal("cd -P build/link/.. && rm new.ts").contains("src/new.ts"));
+    CHECK(t.refusal("cd -LP -- build/link/.. && rm new.ts").contains("src/new.ts"));
+    CHECK(t.refusal("cd build/link/.. && rm new.ts").empty());
+    CHECK(t.refusal("cd -P -L build/link/.. && rm new.ts").empty());
+}
+
+TEST_CASE("guards: git clean -x is refused where an ignored .env lies", "[guards]") {
+    const Tree t;
+    CHECK(t.refusal("cd build && git clean -fdx").empty());
+    CHECK(t.refusal("git clean -fdx build").empty());
+    put(t.dir, "build/.env.example", "x");
+    CHECK(t.refusal("git clean -fdx build").empty());
+    put(t.dir, "build/app/.env", "x");
+    CHECK(t.refusal("cd build && git clean -fdx").contains(".env"));
+    CHECK(t.refusal("git clean -fdX build").contains(".env"));
+    CHECK(t.refusal("git clean -fx -- build/app/.env").contains(".env"));
+    CHECK(t.refusal("cd build && git clean -fx 'app/.e*'").contains(".env"));
+    CHECK(t.refusal("git clean -fx -- ':(glob)build/**'").contains(".env"));
+    CHECK(t.refusal("git clean -fx -- build/app/.env.example").empty());
+    CHECK(t.refusal("git clean -fd build").empty());
+}
+
+TEST_CASE("guards: a file the user deleted is their work too, and maybe staged", "[guards]") {
+    Tree t;
+    t.work.files = {{.path = "gone.py", .hash = 0, .untracked = false}};
+    CHECK(t.refusal("git reset --hard").contains("gone.py"));
+    CHECK(t.refusal("git clean -fd").empty());
+    t.work.asked_all = true;
+    t.work.asked = {"discard all my changes"};
+    const auto v = inspect_command("git reset --hard",
+                                   {.repo_root = t.work.root, .cwd = t.cwd, .user_work = &t.work});
+    REQUIRE(std::holds_alternative<Allow>(v));
+    CHECK(std::get<Allow>(v).keep == std::vector<std::string>{"gone.py"}); // the index is kept
+}
+
+TEST_CASE("guards: targets nobody can see may be the only copy of the user's", "[guards]") {
+    Tree t;
+    t.work.files.clear();
+    CHECK(t.refusal("xargs rm < cleanup.txt").empty());
+    fs::create_directories(t.dir / "tmp/lol/kept");
+    CHECK(t.refusal("xargs rm < cleanup.txt").empty());
+    put(t.dir, "tmp/lol/kept/notes.txt", "x");
+    CHECK(t.refusal("xargs rm < cleanup.txt").contains("only copy"));
+    CHECK(t.refusal("rm own.txt").empty());
+}
+
+TEST_CASE("guards: find looks into a directory whose files nobody listed", "[guards]") {
+    const Tree t; // all of data/ is the user's
+    CHECK(t.refusal("find data -name '*.csv' -delete").contains("data/"));
+    CHECK(t.refusal("find data/a -name '*.csv' -delete").contains("data/"));
+    CHECK(t.refusal("find . -name '*.csv' | xargs rm").contains("data/"));
+    CHECK(t.refusal("find data -name '*.orig' -delete").empty());
+    put(t.dir, "tmp/lol/kept/notes.orig", "x"); // the only copy
+    CHECK(t.refusal("find tmp/lol -name '*.orig' -delete").contains("nothing else has a copy"));
+    CHECK(t.refusal("find . -name '*.orig' | xargs rm").contains("nothing else has a copy"));
+    CHECK(t.refusal("find tmp/lol -name '*.log' -delete").empty());
+}
+
+TEST_CASE("guards: after `--` every word is a file, whatever it looks like", "[guards]") {
+    Tree t;
+    const auto theirs = [&t](std::string name, bool untracked) {
+        put(t.dir, name, "x");
+        t.work.files = {{.path = std::move(name), .hash = 1, .untracked = untracked}};
+    };
+    theirs("--staged", false);
+    CHECK(t.refusal("git restore -- --staged").contains("--staged"));
+    CHECK(t.refusal("git restore --staged -- calc.py").empty());
+    theirs("--cached", false);
+    CHECK(t.refusal("git rm -f -- --cached").contains("--cached"));
+    theirs("-n", true);
+    CHECK(t.refusal("git clean -f -- -n").contains("-n"));
+}
+
+TEST_CASE("guards: xargs runs what stands past its options and their values", "[guards]") {
+    const Tree t;
+    put(t.dir, "draft calc.py", "x");
+    for (const auto* refused : {"xargs -a cleanup.txt rm",
+                                "xargs --arg-file cleanup.txt rm -f",
+                                "xargs -0a cleanup.txt -P 4 rm",
+                                "xargs -d '\\n' -n 10 rm < cleanup.txt",
+                                "xargs -E END -- rm < cleanup.txt",
+                                "xargs -I file rm file < cleanup.txt",
+                                "find . -name '*.py' | xargs -d '\\n' rm -f",
+                                // Its input is the file, not what find prints.
+                                "find . -name '*.orig' | xargs -a cleanup.txt rm",
+                                // Handed over by the word: `draft` and `calc.py`.
+                                "find . -name 'draft calc.py' | xargs rm",
+                                "find . -name 'draft calc.py' | xargs -n10 rm", // no `-0`
+                                "find . -name 'draft calc.py' | xargs -I0 -d ' ' rm 0",
+                                // What rm gets is not what find found.
+                                "find src -name '*.orig' -printf '%f\\n' | xargs rm",
+                                "find src -name '*.orig' -exec basename {} \\; | xargs rm",
+                                "find . -name '*.orig' | grep -o 'c.*' | xargs rm",
+                                "find . -name '*.orig' | sort names.txt | xargs rm",
+                                "find . -name '*.orig' -exec rm {} calc.py \\;",
+                                // The program behind others, or in a script.
+                                "find . -name '*.py' -exec sudo rm {} +",
+                                "find . -name '*.py' -exec sh -c 'rm \"$1\"' _ {} \\;",
+                                "find . -name '*.orig' -exec sh -c 'rm \"${1%.orig}\"' _ {} \\;",
+                                "find . -name '*.py' | xargs env rm",
+                                "find . -name '*.orig' | xargs -I{} sh -c 'rm {}'"}) {
+        CAPTURE(refused);
+        CHECK(t.refusal(refused).starts_with("refused: "));
+    }
+    for (const auto* runs :
+         {"xargs -a cleanup.txt wc -l",
+          "find . -name '*.orig' | xargs -d '\\n' -r rm -f",
+          "find . -name '*.orig' -print0 | xargs -0 -r -n 50 -P 4 rm -f",
+          "find . -name 'draft calc.py' -print0 | xargs -0 rm",
+          "find . -name 'draft calc.py' | xargs -I{} rm {}",
+          "find . -name '*.orig' | grep -v -e keep | sort -u | head -n 5 | xargs rm",
+          "find . -name '*.orig' -printf '%p\\n' | tail -3 | xargs rm",
+          "find . -name '*.orig' -exec rm -f {} +",
+          "find . -name '*.orig' -exec sh -c 'rm -f \"$@\"' _ {} +",
+          "find . -name '*.py' -exec sh -c 'wc -l \"$1\"' _ {} \\;",
+          "find . -name '*.py' | xargs sh -c 'echo \"$@\"' _"}) {
+        CAPTURE(runs);
+        CHECK(t.refusal(runs).empty());
+    }
+}
+
 TEST_CASE("guards: the refusal names the files and the way that keeps them", "[guards]") {
     const Tree t;
     const auto said = t.refusal("rm -rf calc.py own.txt");

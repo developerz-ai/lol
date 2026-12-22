@@ -67,3 +67,9 @@ describe('jobs', () => {
     expect(jobs({ LOL_JOBS: '3' }, 8)).toBe(3);
   });
 });
+
+test('the C twin of a compiler given as a path is in the same directory, not the C++ one again', () => {
+  expect(ccFor('/usr/bin/g++-16')).toBe('/usr/bin/gcc-16');
+  expect(ccFor('/usr/lib/llvm-19/bin/clang++')).toBe('/usr/lib/llvm-19/bin/clang');
+  expect(ccFor('/opt/g++/bin/clang++-19')).toBe('/opt/g++/bin/clang-19');
+});

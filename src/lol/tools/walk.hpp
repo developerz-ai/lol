@@ -8,6 +8,7 @@
 
 #include <boost/asio/any_io_executor.hpp>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -110,6 +111,11 @@ private:
     std::vector<std::string> prefixes_;
 };
 
+// Helpers stop listing ahead of the callback once this many entries wait to be emitted (each
+// listing in flight may still add one directory's entries): memory stays bounded however slow
+// the callback is.
+inline constexpr std::size_t kWalkAhead = std::size_t{1} << 16U;
+
 struct WalkOptions {
     std::filesystem::path root;                // a directory
     std::vector<std::filesystem::path> skip{}; // absolute dirs never entered (lol's scratch dir)
@@ -133,6 +139,9 @@ struct WalkOptions {
     boost::asio::any_io_executor pool{};
     std::size_t threads = 0;
     std::stop_token stop{};
+    std::size_t ahead = kWalkAhead; // see there
+    // Counts the times a helper was held back by `ahead`: how a test knows the limit was reached.
+    std::atomic<std::size_t>* held_back = nullptr;
 };
 
 struct WalkEntry {
@@ -140,11 +149,6 @@ struct WalkEntry {
     std::string rel;            // relative to the walk root, '/'-separated
     std::int64_t mtime_ns = 0;  // with WalkOptions::mtime
 };
-
-// Helpers stop listing ahead of the callback once this many entries wait to be emitted (each
-// listing in flight may still add one directory's entries): memory stays bounded however slow
-// the callback is.
-inline constexpr std::size_t kWalkAhead = std::size_t{1} << 16U;
 
 struct WalkStats {
     std::size_t files = 0;
@@ -256,7 +260,8 @@ class RgCollector {
 public:
     RgCollector(std::size_t max, int context, std::function<bool(std::string_view path)> keep);
 
-    // Any slicing of the output; false once nothing more is wanted.
+    // Any slicing of the output; false once nothing more is wanted. A record too long to hold is
+    // left out, and its file named in the findings.
     bool feed(std::string_view chunk);
     [[nodiscard]] GrepFindings finish() &&;
 
@@ -267,6 +272,9 @@ private:
     int context_;
     std::function<bool(std::string_view)> keep_;
     std::string partial_;
+    bool too_long_ = false; // inside a record that is left out
+    std::string current_;   // the file rg is at
+    std::vector<std::string> notes_;
     std::vector<FileHits> files_; // rg prints each file's lines together: the last one grows
     std::size_t kept_ = 0;
     bool more_ = false;
@@ -288,9 +296,9 @@ struct Site {
 };
 
 [[nodiscard]] GrepFindings findings_at(std::span<const Site> sites, const GrepQuery& query);
-// `path:line:text` for matches, `path-line-text` for context, `--` between context groups; at most
-// `max` match lines, then "N+ matches, the first N shown; …" and `next_call`, the call that gets
-// more.
+// By file, in path order: the path, then `line:text` for a match and `line-text` for context, `--`
+// between context groups, an empty line before the next file; at most `max` match lines, then "N+
+// matches: the first N in path order are shown …" and `next_call`, the call that gets more.
 [[nodiscard]] std::string
 render_grep(GrepFindings findings, std::size_t max, std::string_view next_call = {});
 

@@ -1,6 +1,7 @@
 #include "lol/ui/panel.hpp"
 
 #include "lol/ui/format.hpp"
+#include "lol/ui/highlight.hpp"
 #include "lol/ui/text.hpp"
 
 #include <algorithm>
@@ -146,7 +147,8 @@ std::string row_line(const AgentRow& row, const Columns& cols, std::size_t width
                        s.agent(row.name, text::fit(one_line(row.name), cols.name));
     const std::size_t fixed = named + 3 + times_w + rate_w;
     if (fixed + kActionMin <= width) {
-        const auto action = text::fit(one_line(row.action), std::min(width - fixed, kActionMax));
+        const auto room = std::min(width - fixed, kActionMax);
+        const auto action = text::fit(text::truncate_path(one_line(row.action), room), room);
         line += model;
         line += "   " + (row.state == AgentState::done ? s.paint(Tone::dim, action) : action);
         return line + times + rate;
@@ -363,11 +365,41 @@ std::string tool_line(const ToolLine& tool, std::size_t width, const Style& styl
     const auto room = width > 4 + who_w ? width - 4 - who_w : 0;
     const auto note = tool.note.empty() ? std::string{} : " " + text::sanitize(tool.note);
     const auto note_w = text::width(note);
-    const auto body = note_w < room ? text::truncate(plain, room - note_w) + note
+    const auto body = note_w < room ? text::truncate_path(plain, room - note_w) + note
                                     : text::truncate(plain + note, room);
     const auto mark = tool.ok ? style.paint(Tone::green, "✓") : style.paint(Tone::red, "✗");
     const auto by = who.empty() ? std::string{} : style.agent(tool.agent, who) + " ";
     return "  " + mark + " " + by + (tool.ok ? style.paint(Tone::dim, body) : body);
+}
+
+std::string change_lines(std::string_view before, std::string_view after) {
+    const auto was = text::lines(before);
+    const auto is = text::lines(after);
+    const auto shorter = std::min(was.size(), is.size());
+    std::size_t head = 0;
+    while (head < shorter && was[head] == is[head]) {
+        ++head;
+    }
+    std::size_t tail = 0;
+    while (tail < shorter - head && was[was.size() - 1 - tail] == is[is.size() - 1 - tail]) {
+        ++tail;
+    }
+    std::string out;
+    const auto add = [&out](char sign, std::string_view line) {
+        out += sign;
+        out += line;
+        out += '\n';
+    };
+    if (head > 0) {
+        add(' ', was[head - 1]);
+    }
+    for (auto i = head; i < was.size() - tail; ++i) {
+        add('-', was[i]);
+    }
+    for (auto i = head; i < is.size() - tail; ++i) {
+        add('+', is[i]);
+    }
+    return out;
 }
 
 std::vector<std::string>
@@ -375,10 +407,14 @@ tool_detail(const ToolLine& tool, std::size_t width, std::size_t max_lines, cons
     std::vector<std::string> out{tool_line(tool, width, style)};
     const auto indent = std::string(4, ' ');
     const auto cols = width > 4 ? width - 4 : 0;
+    const std::string_view all = tool.diff.empty() ? tool.output : tool.diff;
+    const bool diff = !tool.diff.empty() || all.starts_with("@@ -") || all.contains("\n@@ -");
+    Highlighter highlighter{diff ? "diff" : "text", style};
     const auto emit = [&](std::string_view l) {
-        out.push_back(indent + style.paint(Tone::dim, text::truncate(text::sanitize(l), cols)));
+        const auto row = text::truncate(text::sanitize(l), cols);
+        auto shown = highlighter.line(row);
+        out.push_back(indent + (shown == row ? style.paint(Tone::dim, row) : std::move(shown)));
     };
-    const std::string_view all = tool.output;
     const auto body = all.ends_with('\n') ? all.substr(0, all.size() - 1) : all;
     const auto count =
         body.empty() ? 0 : static_cast<std::size_t>(std::ranges::count(body, '\n')) + 1;

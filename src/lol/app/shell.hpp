@@ -9,6 +9,9 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <expected>
+#include <filesystem>
+#include <functional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -32,11 +35,19 @@ public:
     boost::asio::awaitable<std::expected<agent::ShellResult, std::string>>
     run(std::string command, std::filesystem::path cwd) override;
 
-    // The checks `git diff -U0 <commit>` loosens (09 § No gate loosening), file by file, streamed
-    // through tools::stream_command: no output cap, constant memory, no pool thread held, killed
-    // by the caller's cancellation. Files git does not track are not in it.
+    // The checks `git diff -U0 <commit>` loosens (09 § No gate loosening) in the working tree, or
+    // in the commit `to`; file by file, streamed through tools::stream_command: no output cap,
+    // constant memory, no pool thread held, killed by the caller's cancellation. Files git does
+    // not track are not in it.
     boost::asio::awaitable<std::expected<std::vector<guards::Loosening>, std::string>>
-    loosened(std::string commit, std::filesystem::path cwd);
+    loosened(std::string commit, std::filesystem::path cwd, std::string to = {});
+
+    // A command of git's whose output is read as it comes, however long, the same way. Any exit but
+    // 0 is an error.
+    boost::asio::awaitable<std::expected<void, std::string>>
+    stream(std::vector<std::string> argv,
+           std::filesystem::path cwd,
+           std::function<void(std::string_view)> on_out);
 
 private:
     boost::asio::any_io_executor blocking_;
@@ -44,9 +55,9 @@ private:
     CommandOwner owner_;
 };
 
-// Feeds a unified diff through guards::loosened() as it streams: one file at a time, and a file
-// in pieces of at most kScanPiece bytes (each with its file header and a hunk header that keeps
-// the line numbers). Memory stays bounded however large the diff or one file of it is.
+// Feeds a unified diff through a guards::LooseningScanner as it streams: one file at a time, and a
+// file in pieces of at most kScanPiece bytes (each with its file header and a hunk header that
+// keeps the line numbers). Memory stays bounded however large the diff or one file of it is.
 class DiffScanner {
 public:
     static constexpr std::size_t kScanPiece = std::size_t{1} << 20U;
@@ -77,7 +88,8 @@ private:
     std::uint64_t olds_ = 0; // lines of the old and new side in body_
     std::uint64_t news_ = 0;
     std::size_t pieces_ = 0;
-    std::vector<guards::Loosening> out_;
+    guards::LooseningScanner scan_;
+    std::vector<guards::Loosening> out_; // the lines not scanned whole
 };
 
 } // namespace lol::app

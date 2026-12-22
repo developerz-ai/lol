@@ -18,11 +18,18 @@
         "input": {
           "path": "big.log"
         }
+      },
+      {
+        "call": "bash",
+        "id": "b1",
+        "input": {
+          "command": "sed -i '1s/line/Line/' big.log"
+        }
       }
     ],
     [
       {
-        "think": "read it again, it may have changed"
+        "think": "read it again, it has changed"
       },
       {
         "call": "read",

@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <vector>
 
 namespace lol::agent {
 
@@ -28,6 +29,24 @@ record_user_work(Shell& shell, std::filesystem::path cwd, UserWorkLimits limits 
 void add_later(guards::UserWork& record,
                const guards::UserWork& now,
                std::size_t limit = UserWorkLimits{}.files);
+
+// The files lol's own stdout and stderr go to (`lol -p … > out.txt 2> err.txt` in a checkout).
+// They grow as lol prints: neither the user's work nor the run's, and never a new fact.
+class OwnOutput {
+public:
+    OwnOutput();
+
+    [[nodiscard]] bool holds(const std::filesystem::path& file) const;
+
+private:
+    struct Id {
+        std::uint64_t device = 0;
+        std::uint64_t inode = 0;
+        bool operator==(const Id&) const = default;
+    };
+
+    std::vector<Id> files_{}; // of those that are regular files
+};
 
 // Now, as guards::UserWork::as_of counts.
 [[nodiscard]] std::int64_t wall_clock_ns();

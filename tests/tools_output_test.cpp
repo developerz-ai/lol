@@ -1,3 +1,4 @@
+#include "lol/config/scrub.hpp"
 #include "lol/simd/utf8.hpp"
 #include "lol/tools/output.hpp"
 
@@ -11,6 +12,7 @@
 #include <format>
 #include <fstream>
 #include <optional>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -37,6 +39,31 @@ TEST_CASE("small output is returned whole and never touches disk", "[tools][outp
     CHECK(c.render() == "hello\nworld");
     CHECK_FALSE(c.truncated());
     CHECK_FALSE(std::filesystem::exists(dir / "x.log"));
+}
+
+TEST_CASE("the scrubber finds a signed URL in a command's output, however it was cut",
+          "[tools][output]") {
+    // Whoever has the URL has what it opens: `gh run download`, `aws s3 presign`, a curl trace.
+    // (The full log on disk stays as the command wrote it, for the user alone: mode 0600.)
+    std::string signature;
+    for (int i = 0; i < 32; ++i) {
+        signature += "0a";
+    }
+    const auto line = std::format(
+        "GET https://b.example/log.zip?X-Amz-Expires=60&X-Amz-Signature={}&x-id=GetObject 200",
+        signature);
+    const lol::config::Scrubber scrubber{std::span<const std::string>{}};
+    lol::test::TempDir dir;
+    OutputCapture c(dir / "x.log");
+    // Colours inside the value and a chunk that ends in it: what is scrubbed is the cleaned text.
+    c.feed(line.substr(0, 90) + "\x1b[1m");
+    c.feed(line.substr(90) + "\n");
+    c.finish();
+    REQUIRE(c.render() == line);
+    CHECK(scrubber.scrub(c.render()) ==
+          "GET https://b.example/log.zip?X-Amz-Expires=60&X-Amz-Signature=\u00abredacted\u00bb"
+          "&x-id=GetObject 200");
+    CHECK(scrubber.scrub(c.tail_text(5, 4096)).find(signature) == std::string::npos);
 }
 
 TEST_CASE("overflow keeps head and tail and spills everything to the log", "[tools][output]") {

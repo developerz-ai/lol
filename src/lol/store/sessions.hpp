@@ -92,8 +92,9 @@ struct StoredMessage {
     Tokens tokens;
     bool complete = true;
     TimePoint created_at;
-    // list() found bytes that are not UTF-8 (a row of a lol before v1.1), replaced them with
-    // U+FFFD and rewrote the row: the caller says so once.
+    // list() found bytes that are not UTF-8 (a row of a lol before v1.1) and replaced them with
+    // U+FFFD, here only: the row stays as it is, and is found again, until the caller replaces the
+    // history (clear, append), as what was signed after other bytes has to go with it.
     bool repaired = false;
 };
 

@@ -126,13 +126,32 @@ TEST_CASE("a corrected call keeps the valid optional fields that were sent", "[t
     CHECK(bad.error().find("Try:") == std::string::npos);
 }
 
+TEST_CASE("a corrected call keeps what was sent when the schema requires nothing",
+          "[tools][repair]") {
+    // web, pr, mcp and task: `Try: web {}`, and the good field was said to be invalid.
+    Registry r;
+    REQUIRE(r.add(echo("web", R"({"type":"object","properties":{"queries":{"type":"array",
+        "items":{"type":"string"}},"question":{"type":"string"},"max":{"type":"integer"}}})")));
+    const auto bad = repair(r, "web", json::parse(R"({"queries":["asio"],"max":"many"})"));
+    REQUIRE_FALSE(bad);
+    INFO(bad.error());
+    CHECK(bad.error().contains(R"(Try: web {"queries":["asio"]})"));
+    CHECK_FALSE(bad.error().contains("queries left out"));
+    CHECK_FALSE(bad.error().contains("queries, max left out"));
+    // Nothing of the call is any good: `{}` is valid, and says nothing.
+    const auto none = repair(r, "web", json::parse(R"({"max":"many"})"));
+    REQUIRE_FALSE(none);
+    INFO(none.error());
+    CHECK_FALSE(none.error().contains("Try:"));
+}
+
 TEST_CASE("every Try: is a call that validates and differs from the one sent", "[tools][repair]") {
     // `Try: grep {}` failed again: a suggestion that does not validate is not shown
     const auto r = registry();
     const std::vector<std::pair<std::string_view, std::string_view>> calls{
         {"read", R"({"path": 12})"},
         {"read", R"({})"},
-        {"bash", R"({"cmd": "ls"})"},
+        {"bash", R"({"script": "ls"})"},
         {"edit", R"({"path": "a", "edits": [{"old": "x"}]})"},
         {"edit", R"({"path": "a", "edits": [{"old": "x", "new": 1}]})"},
         {"todo", R"({"items": [{"text": "x"}]})"},
@@ -174,7 +193,8 @@ TEST_CASE("every Try: is a call that validates and differs from the one sent", "
 TEST_CASE("call shapes from other harnesses are taken as lol's", "[tools][repair]") {
     Registry r;
     REQUIRE(r.add(echo("bash", R"({"type":"object","properties":{"command":{"type":"string"},
-        "silence_ms":{"type":"integer"},"background":{"type":"boolean"}},"required":["command"]})")));
+        "silence_ms":{"type":"integer"},"background":{"type":"boolean"},
+        "description":{"type":"string"}},"required":["command"]})")));
     REQUIRE(r.add(echo("read", R"({"type":"object","properties":{"path":{"type":"string"},
         "offset":{"type":"integer"}},"required":["path"]})")));
     REQUIRE(r.add(echo("edit", R"({"type":"object","properties":{"path":{"type":"string"},
@@ -183,7 +203,7 @@ TEST_CASE("call shapes from other harnesses are taken as lol's", "[tools][repair
         "required":["path","edits"]})")));
     REQUIRE(r.add(echo("grep", R"({"type":"object","properties":{"pattern":{"type":"string"},
         "context":{"type":"integer"},"case_insensitive":{"type":"boolean"},
-        "max":{"type":"integer"}}})")));
+        "path":{"type":"string"},"glob":{"type":"string"},"max":{"type":"integer"}}})")));
     REQUIRE(r.add(echo("web", R"({"type":"object","properties":{"urls":{"type":"array",
         "items":{"type":"string"}},"queries":{"type":"array","items":{"type":"string"}},
         "question":{"type":"string"}}})")));
@@ -229,6 +249,35 @@ TEST_CASE("call shapes from other harnesses are taken as lol's", "[tools][repair
           "bash",
           R"({"command":"make","background":true})");
     check("Skill", R"({"skill":"release"})", "skill", R"({"name":"release"})");
+    check("grep_search",
+          R"({"pattern":"x","include":"*.ts","dir_path":"src","-A":1,"-B":3,"max_results":9})",
+          "grep",
+          R"({"pattern":"x","glob":"*.ts","path":"src","context":3,"max":9})");
+    check("run_terminal_cmd",
+          R"({"command":"make","is_background":true,"explanation":"build it"})",
+          "bash",
+          R"({"command":"make","background":true,"description":"build it"})");
+    check("read_file", R"({"target_file":"a"})", "read", R"({"path":"a"})");
+    check("web",
+          R"({"queries":[{"text":"boost asio","status":"pending"},"beast"]})",
+          "web",
+          R"({"queries":["boost asio","beast"]})"); // a list of texts in the todo list's shape
+    check("create_file",
+          R"({"file_path":"a","content":"x"})",
+          "write",
+          R"({"path":"a","content":"x"})");
+    check("list_directory", R"({"path":"src"})", "read", R"({"path":"src"})");
+    check("update_plan",
+          R"({"plan":[{"step":"ship","status":"in_progress"}]})",
+          "todo",
+          R"({"items":[{"text":"ship","status":"in_progress"}]})");
+    // What grep does anyway, or cannot: dropped, and said.
+    auto shown =
+        repair(r, "Grep", json::parse(R"({"pattern":"x","output_mode":"content","-n":true})"));
+    REQUIRE(shown);
+    CHECK(json::serialize(shown->args) == R"({"pattern":"x"})");
+    CHECK(shown->note == "[output_mode ignored: the matching lines are always given, by file]\n"
+                         "[-n ignored: lines are always numbered]");
     check("Write", R"({"file_path":"a","content":"x"})", "write", R"({"path":"a","content":"x"})");
     // `timeout` means nothing to a command with no wall clock: dropped, and said
     auto timed = repair(r, "bash", json::parse(R"({"command":"make","timeout":600000})"));

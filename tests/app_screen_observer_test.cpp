@@ -1,3 +1,4 @@
+#include "lol/agent/judge.hpp"
 #include "lol/app/screen_observer.hpp"
 
 #include "support/ui_fakes.hpp"
@@ -119,4 +120,123 @@ TEST_CASE("app screen: replies wrap at the width the window has now", "[app]") {
     for (int i = 0; i < 12; ++i) {
         CHECK(s.shows(std::format("w{:05}", i))); // wrapped between words, none cut
     }
+}
+
+TEST_CASE("app screen: the run's report shows whole when main's last words are not it", "[app]") {
+    const std::string report = "Added auth.\nChanged: src/auth.cpp\nVerified: make test, exit 0";
+    const std::string later = "The three files are from before the run.";
+    const auto count = [](const Scrollback& s, std::string_view text) {
+        return std::ranges::count_if(s.sink.vt().transcript(),
+                                     [&](const auto& row) { return row.contains(text); });
+    };
+    agent::Verdict met;
+    met.met = true;
+    {
+        Scrollback s; // the usual end: nothing is said twice
+        s.out.on_text("main", report);
+        s.out.on_judge(met);
+        s.out.on_text("main", "\n\nChanged, not committed: a.txt.");
+        s.out.end_run(report + "\nNext: not stated\n\nChanged, not committed: a.txt.");
+        CHECK(count(s, "src/auth.cpp") == 1);
+        CHECK(count(s, "not committed: a.txt") == 1);
+        CHECK(count(s, "Next: not stated") == 1); // what the screen did not have
+    }
+    {
+        Scrollback s; // the last reply said nothing: the report is of an earlier one
+        s.out.on_text("main", report);
+        s.out.on_judge({});
+        s.out.on_judge(met);
+        s.out.end_run(report);
+        CHECK(count(s, "src/auth.cpp") == 2);
+    }
+    {
+        Scrollback s; // it ended before main's first word
+        s.out.end_run("The provider refused the key.\nNext: set another one, then `lol -c`");
+        CHECK(count(s, "refused the key") == 1);
+        CHECK(count(s, "Next: set another one") == 1);
+        s.out.end_run(); // and one that has no report
+        CHECK(count(s, "refused the key") == 1);
+    }
+    {
+        Scrollback s; // what was said only starts the report's first word
+        s.out.on_text("main", "Added auth");
+        s.out.on_judge(met);
+        s.out.end_run("Added authentication.\nVerified: make test, exit 0");
+        CHECK(count(s, "Added authentication.") == 1);
+    }
+    Scrollback s;
+    s.out.on_text("main", report);
+    s.out.on_judge({}); // a gap
+    s.starts("main", "stat a b c");
+    s.ends("main");
+    s.out.on_text("main", later);
+    s.out.on_judge(met);
+    s.out.end_run(report + "\n\nSince that report:\n\n" + later);
+    CHECK(count(s, "src/auth.cpp") == 2);
+    const auto rows = s.sink.vt().transcript();
+    const auto last =
+        std::ranges::find_last_if(rows, [](const auto& row) { return row.contains("judge: met"); });
+    CHECK(std::ranges::any_of(
+        last, [](const auto& row) { return row.contains("src/auth.cpp"); })); // below the verdict
+}
+
+TEST_CASE("app screen: an agent's end is one row, and says what it did", "[app]") {
+    Scrollback s;
+    s.out.on_mail(
+        "worker:a",
+        "main",
+        "finished (worker:b still at work):\nagent worker:a · 23608 tok · 6s\nStatus: done\n\n"
+        "Auth is in.\nMore.");
+    s.out.on_mail("worker:b",
+                  "main",
+                  "stopped early (nobody else at work):\nagent worker:b · 9 tok · 1s\nfailed: no "
+                  "model");
+    s.out.on_mail("main", "worker:a", "use the pool\nand say so");
+    CHECK(s.shows("✓ worker:a · Auth is in. · 23.6k tok · 6s"));
+    CHECK(s.shows("✗ worker:b stopped early · failed: no model · 9 tok"));
+    CHECK(s.shows("✉ main → worker:a: use the pool"));
+    CHECK_FALSE(s.shows("More."));
+    CHECK_FALSE(s.shows("still at work"));
+}
+
+TEST_CASE("app screen: a judge's gaps are read one by one, and break between words", "[app]") {
+    Scrollback s;
+    agent::Verdict no;
+    no.gaps = {"the server is still the synchronous HTTPServer, the goal asked for an async one",
+               "no test covers /tags"};
+    s.out.on_judge(no);
+    CHECK(s.shows("✗ judge: not met"));
+    CHECK(s.shows("  · the server is still"));
+    CHECK(s.shows("HTTPServer")); // whole, on whichever row
+    CHECK(s.shows("  · no test covers /tags"));
+    agent::Verdict one;
+    one.gaps = {"no test"};
+    s.out.on_judge(one);
+    CHECK(s.shows("✗ judge: not met · no test"));
+}
+
+TEST_CASE("app screen: a report that came with a call shows once", "[app]") {
+    Scrollback s;
+    s.out.on_text("main", "Let me look.");
+    s.starts("main", "ls");
+    s.ends("main");
+    s.out.on_text("main", "Added auth.");
+    s.starts("main", "true"); // the todo list, ticked off in the same reply
+    s.ends("main");
+    s.out.end_run("Added auth.");
+    CHECK(std::ranges::count_if(s.sink.vt().transcript(),
+                                [](const auto& row) { return row.contains("Added auth."); }) == 1);
+}
+
+TEST_CASE("app screen: a finished reply stands above what comes after it", "[app]") {
+    Scrollback s;
+    s.out.on_text("main", "Two workers build it"); // no newline: it may go on
+    s.out.on_usage("main", "m", {});               // the reply is over
+    s.out.on_mail("worker:a", "main", "finished");
+    const auto rows = s.sink.vt().transcript();
+    const auto at = [&](std::string_view text) {
+        return std::ranges::find_if(rows, [&](const auto& row) { return row.contains(text); }) -
+               rows.begin();
+    };
+    CHECK(at("Two workers") < at("finished"));
 }

@@ -1,6 +1,6 @@
 ---
 name: deep-dive
-description: Sweep a codebase for bugs, risks and rot in three sweeps (hunt, disprove, gaps). Use for "deep dive", "find bugs", "audit", "sweeps", "top to bottom".
+description: Sweep a codebase for bugs, risks and rot. Use for "deep dive", "find bugs", "audit", "top to bottom".
 ---
 1. Map the repo (tree, entry points, recent `git log`, open issues) and cut it into disjoint areas. Each area gets its own findings file: `<plan dir>/findings/<area>.md` when a plan follows (the usual case), else under the scratch dir. Why: a finding is written once, by the agent that found it, and the plan links it instead of copying it.
 2. **Hunt**: one `worker` per area, `background: true`, owning only its findings file. The strongest model where bugs are subtle (concurrency, parsers, protocols, money), a cheaper one for bulk. Builds and small repros are allowed, in the scratch dir: a row the hunter made fail outranks one it reasoned out. Each row: ID · severity (P0 data loss or crash in normal use … P3 polish) · `file:line` · defect · failure scenario (inputs → wrong outcome) · fix hint. Its report is a few lines: counts by severity and the worst row. Why: the rows live in the file, so your context stays on the whole map.

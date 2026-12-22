@@ -1,6 +1,7 @@
 #include "lol/app/tool_services.hpp"
 
 #include "lol/agent/history.hpp"
+#include "lol/app/log.hpp"
 #include "lol/prompt/render.hpp"
 #include "lol/provider/events.hpp"
 #include "lol/store/clock.hpp"
@@ -64,7 +65,8 @@ std::vector<std::string> SkillIndex::names() const {
 
 class HeavyQueue::Lease final : public tools::HeavyLease {
 public:
-    Lease(std::shared_ptr<Ledger> ledger, store::heavy::Slot slot)
+    // Without a slot: the command runs, and counts for nobody.
+    Lease(std::shared_ptr<Ledger> ledger, std::optional<store::heavy::Slot> slot)
         : ledger_(std::move(ledger)), slot_(std::move(slot)) {}
 
     Lease(const Lease&) = delete;
@@ -82,11 +84,28 @@ private:
     std::optional<store::heavy::Slot> slot_;
 };
 
-HeavyQueue::HeavyQueue(store::Db db, std::string repo, int slots, int small_slots)
-    : ledger_(std::make_shared<Ledger>(std::move(db)))
+std::expected<store::Db*, store::Error> HeavyQueue::Ledger::open() {
+    if (!db) {
+        auto opened = store::Db::open(path, busy_wait);
+        if (!opened) {
+            return std::unexpected(std::move(opened.error()));
+        }
+        db.emplace(std::move(*opened));
+    }
+    return &*db;
+}
+
+HeavyQueue::HeavyQueue(std::filesystem::path db,
+                       std::string repo,
+                       int slots,
+                       int small_slots,
+                       std::chrono::milliseconds retry,
+                       std::chrono::milliseconds busy_wait)
+    : ledger_(std::make_shared<Ledger>(std::move(db), busy_wait))
     , repo_(std::move(repo))
     , slots_(slots)
-    , small_slots_(small_slots) {
+    , small_slots_(small_slots)
+    , retry_(retry) {
 }
 
 asio::awaitable<std::expected<std::unique_ptr<tools::HeavyLease>, std::string>>
@@ -101,8 +120,6 @@ HeavyQueue::acquire_small(std::string label) {
 
 asio::awaitable<std::expected<std::unique_ptr<tools::HeavyLease>, std::string>>
 HeavyQueue::wait_in(std::string_view pool, int slots, std::string label) {
-    constexpr auto kRetry = std::chrono::seconds{2};
-
     // The place in the queue, left under the lock however the wait ends (Esc included).
     struct Place {
         std::shared_ptr<Ledger> ledger;
@@ -128,9 +145,21 @@ HeavyQueue::wait_in(std::string_view pool, int slots, std::string label) {
     for (;;) {
         {
             const std::scoped_lock lock(ledger_->mutex);
-            if (!place.ticket) {
+            auto db = ledger_->open();
+            if (!db && db.error().code == store::Code::newer_schema) {
+                // lol was updated while this one works. Its queue is not ours to read any more,
+                // and no reason to build nothing until a restart.
+                if (!std::exchange(ledger_->told, true)) {
+                    log::warn("heavy commands run without a slot: {}", db.error().message);
+                }
+                co_return std::make_unique<Lease>(ledger_, std::nullopt);
+            }
+            if (!db && !busy(db.error())) {
+                co_return std::unexpected(db.error().message);
+            }
+            if (db && !place.ticket) {
                 auto queued = store::heavy::Ticket::enqueue(
-                    ledger_->db,
+                    **db,
                     {.repo = repo_, .cmd = label, .pool = std::string{pool}},
                     slots,
                     std::chrono::system_clock::now());
@@ -153,7 +182,7 @@ HeavyQueue::wait_in(std::string_view pool, int slots, std::string label) {
                 }
             }
         }
-        timer.expires_after(kRetry);
+        timer.expires_after(retry_);
         co_await timer.async_wait(asio::use_awaitable);
     }
 }

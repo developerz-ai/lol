@@ -1,4 +1,6 @@
+#include "lol/simd/utf8.hpp"
 #include "lol/tools/builtin.hpp"
+#include "lol/tools/executor.hpp"
 #include "lol/tools/fs.hpp"
 #include "lol/tools/process.hpp"
 #include "lol/tools/web/chrome.hpp"
@@ -6,6 +8,7 @@
 #include "lol/tools/web/limiter.hpp"
 
 #include "support/cdp_fakes.hpp"
+#include "support/process_state.hpp"
 #include "support/tools_fakes.hpp"
 #include "support/tools_web_fakes.hpp"
 
@@ -26,8 +29,10 @@
 #include <exception>
 #include <expected>
 #include <format>
+#include <fstream>
 #include <memory>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -134,6 +139,32 @@ TEST_CASE("requests carry a desktop Chrome's headers in Chrome's order", "[tools
         CHECK(headers[i].first == expected[i].first);
     }
     CHECK(headers.front().first == "Connection"); // then sec-ch-ua: net puts Host first
+}
+
+TEST_CASE(
+    "a page's own Markdown is asked for first, and raw asks for the page as a browser gets it",
+    "[tools][web][fetch]") {
+    Fixture f;
+    f.http.on("https://docs.example/x",
+              test::response(200, "# X\n\nSee [y](/y).\n", {{"Content-Type", "text/markdown"}}));
+    f.http.on("https://docs.example/x", test::response(200, "<h1>X</h1>"));
+    const auto accept = [&f] {
+        for (const auto& [name, value] : f.http.requests.back().headers) {
+            if (name == "Accept") {
+                return value;
+            }
+        }
+        return std::string();
+    };
+    const auto r = f.fetch(urls({"docs.example/x"})); // typed without a scheme, as in a browser
+    CHECK(accept().starts_with("text/markdown,text/html,"));
+    CHECK(r.content.starts_with("## https://docs.example/x\nstatus: 200\nsaved: "));
+    CHECK(r.content.find(".md\n\n# X\n\nSee [y](/y).\n") != std::string::npos);
+    auto raw = urls({"https://docs.example/x"});
+    raw["raw"] = true;
+    const auto html = f.fetch(raw); // its own request: the cached Markdown is no HTML
+    CHECK(accept().starts_with("text/html,"));
+    CHECK(html.content.ends_with("<h1>X</h1>"));
 }
 
 TEST_CASE("a meta refresh is followed once, never twice", "[tools][web][fetch]") {
@@ -384,17 +415,99 @@ TEST_CASE("raw keeps JSON byte for byte and never extracts a PDF", "[tools][web]
     CHECK(pdf.content.ends_with(".pdf")); // saved as it came, not run through pdftotext
 }
 
-TEST_CASE("the full text is saved and the shown part is capped at 100 KB", "[tools][web][fetch]") {
+TEST_CASE("a long page shows its beginning, then names the sections left out by line",
+          "[tools][web][fetch]") {
     Fixture f;
+    std::string html = "<html><body><main>";
+    for (int i = 1; i <= 12; ++i) {
+        html += std::format("<h2>Part {}</h2>", i);
+        for (int k = 0; k < 80; ++k) {
+            html += std::format("<p>Paragraph {} of part {} says something of its own.</p>", k, i);
+        }
+        html += "<pre># no heading</pre>";
+    }
+    f.http.on("https://a.example/long", test::response(200, html + "</main></body></html>"));
+    const auto r = f.fetch(urls({"https://a.example/long"}));
+    CHECK(r.content.size() < 36UZ * 1024);
+    CHECK(r.content.find("\n## Part 1\n") != std::string::npos);
+    const auto left = r.content.find("\n\n[left out: ");
+    REQUIRE(left != std::string::npos);
+    INFO(r.content.substr(left));
+    const auto note = r.content.substr(left);
+    CHECK(note.find("read {\"path\": \"") != std::string::npos);
+    CHECK(note.find("no heading") == std::string::npos);
+    // The line it names is the line of the saved text.
+    const auto at = note.find("line ");
+    REQUIRE(at != std::string::npos);
+    std::size_t line = 0;
+    std::istringstream(note.substr(at + 5)) >> line;
+    const auto name = note.substr(note.find("## ", at), std::string_view("## Part 12").size());
+    const auto saved = r.content.find("saved: ") + 7;
+    std::ifstream file(r.content.substr(saved, r.content.find('\n', saved) - saved));
+    std::string text;
+    for (std::size_t i = 0; i < line; ++i) {
+        std::getline(file, text);
+    }
+    CHECK(name.starts_with(text));
+    CHECK(text.starts_with("## Part "));
+}
+
+TEST_CASE("several long pages share what one result may show, so none is lost to the cap",
+          "[tools][web][fetch]") {
+    Fixture f;
+    boost::json::array list;
+    for (int i = 0; i < 20; ++i) {
+        const auto url = std::format("https://h{}.example/", i);
+        // 19 long ones and a short one; two-byte characters, so a cut can fall inside one.
+        std::string text = std::format("page {} ", i);
+        for (int k = 0; i > 0 && k < 30'000; ++k) {
+            text += "é";
+        }
+        f.http.on(url, test::response(200, text, {{"Content-Type", "text/plain"}}));
+        list.emplace_back(url);
+    }
+    const auto r = f.fetch(boost::json::object{{"urls", list}});
+    CHECK(r.content.size() <= tools::result_cap_bytes(0));
+    CHECK(r.content.find("\n\npage 0 \n") != std::string::npos);
+    for (int i = 1; i < 20; ++i) {
+        CHECK(r.content.find(std::format("\n\npage {} éééé", i)) != std::string::npos);
+    }
+    CHECK(simd::valid_utf8(r.content) == r.content);
+}
+
+TEST_CASE("a file's page on GitHub or GitLab gives the file", "[tools][web][fetch]") {
+    Fixture f;
+    const tools::web::Headers text{{"Content-Type", "text/plain; charset=utf-8"}};
+    f.http.on("https://github.com/o/r/raw/main/src/blob/a.py",
+              test::response(200, "a = 1\n", text));
+    f.http.on("https://gitlab.com/g/p/-/raw/main/c.rb", test::response(200, "c = 3\n", text));
+    // Another host is one when its page says so.
     f.http.on(
-        "https://a.example/big",
-        test::response(200, std::string(150UZ * 1024, 'x'), {{"Content-Type", "text/plain"}}));
-    const auto r = f.fetch(urls({"https://a.example/big"}));
-    CHECK(r.content.find("[cut at 100 KB; full text: ") != std::string::npos);
-    const auto at = r.content.find("saved: ") + 7;
-    const auto path = r.content.substr(at, r.content.find('\n', at) - at);
-    CHECK(path.starts_with(f.h.dir.path().string()));
-    CHECK(std::filesystem::file_size(path) == 150 * 1024);
+        "https://lab.example/g/p/-/blob/main/b.rb?ref_type=heads",
+        test::response(200, R"(<meta content="GitLab" property="og:site_name"><p>an app</p>)"));
+    f.http.on("https://lab.example/g/p/-/raw/main/b.rb", test::response(200, "b = 2\n", text));
+    f.http.on("https://github.com/o/r/raw/main/x/-/blob/y", test::response(200, "a dir called -"));
+    f.http.on("https://site.example/docs/-/blob/a/start", test::response(200, "<p>no GitLab</p>"));
+    f.http.on("https://github.com/o/blob/issues/3", test::response(200, "<p>an issue</p>"));
+    f.http.on("https://github.com/o/r/blob/main/gone.py",
+              test::response(404, "<p>no such file</p>"));
+    const auto r = f.fetch(urls({"https://github.com/o/r/blob/main/src/blob/a.py#L1-L2",
+                                 "https://lab.example/g/p/-/blob/main/b.rb?ref_type=heads",
+                                 "https://github.com/o/blob/issues/3",
+                                 "https://github.com/o/r/blob/main/gone.py",
+                                 "https://github.com/o/r/blob/main/x/-/blob/y",
+                                 "https://site.example/docs/-/blob/a/start",
+                                 "https://gitlab.com/g/p/-/blob/main/c.rb"}));
+    CHECK(r.content.contains("a dir called -"));
+    CHECK(r.content.contains("no GitLab"));
+    CHECK(f.http.count("https://site.example/docs/-/raw/a/start") == 0);
+    CHECK(r.content.contains("\n\nc = 3\n"));
+    CHECK(f.http.count("https://gitlab.com/g/p/-/blob/main/c.rb") == 0); // known: not asked for
+    INFO(r.content);
+    CHECK(r.content.find("\n\na = 1\n") != std::string::npos);
+    CHECK(r.content.find("\n\nb = 2\n") != std::string::npos);
+    CHECK(r.content.find("\n\nan issue") != std::string::npos);
+    CHECK(r.content.find("\n\nno such file") != std::string::npos);
 }
 
 TEST_CASE("binary bodies are saved, not shown", "[tools][web][fetch]") {
@@ -654,6 +767,123 @@ TEST_CASE("a page that builds itself with JavaScript is read through headless Ch
           std::string::npos);
     CHECK(r.content.ends_with("the page as the browser rendered it"));
     f.check_nothing_left();
+}
+
+TEST_CASE("a page read through Chrome is named and judged as Chrome found it",
+          "[tools][web][fetch][chrome]") {
+    ChromeFixture f({.status = 404});
+    f.http.on("https://cf.example/", test::response(403, test::web_fixture("blocked_cf.html")));
+    f.http.on("https://app.example/",
+              test::response(200, "<html><body><script src=\"/app.js\"></script></body></html>"));
+    for (const std::string url : {"https://cf.example/", "https://app.example/"}) {
+        const auto r = f.fetch(urls({url}));
+        INFO(r.content);
+        CHECK(r.is_error); // the page behind the challenge does not exist
+        CHECK(r.content.starts_with("## " + url + "cart\nstatus: 404\nread by: headless Chrome"));
+    }
+}
+
+TEST_CASE("a page Chrome finds missing is no success, also when it shows nothing",
+          "[tools][web][fetch][chrome]") {
+    ChromeFixture f({.status = 404, .html = "<html><body></body></html>"});
+    f.http.on("https://app.example/",
+              test::response(200, "<html><body><script src=\"/app.js\"></script></body></html>"));
+    const auto r = f.fetch(urls({"https://app.example/"}));
+    INFO(r.content);
+    CHECK(r.is_error);
+    CHECK(r.content.starts_with("## https://app.example/\nstatus: 404\n"));
+}
+
+TEST_CASE("a page and the same page raw are saved apart", "[tools][web][fetch]") {
+    Fixture f;
+    const tools::web::Headers text{{"Content-Type", "text/plain"}};
+    f.http.on("https://a.example/x", test::response(200, "for an agent", text));
+    f.http.on("https://a.example/x", test::response(200, "for a browser", text));
+    const auto saved = [&f](bool raw) {
+        auto args = urls({"https://a.example/x"});
+        args["raw"] = raw;
+        const auto r = f.fetch(args);
+        const auto at = r.content.find("saved: ") + 7;
+        return std::filesystem::path(r.content.substr(at, r.content.find('\n', at) - at));
+    };
+    const auto page = saved(false);
+    CHECK(page != saved(true));
+    CHECK(test::slurp(f.h.dir, page.string()) == "for an agent");
+}
+
+TEST_CASE("a section left out is named in whole characters", "[tools][web][fetch]") {
+    Fixture f;
+    std::string page;
+    while (page.size() < 40'000) {
+        page += "a line of the page\n";
+    }
+    page += "\n# " + std::string(97, 'a') + "é and more\n";
+    f.http.on("https://a.example/", test::response(200, page, {{"Content-Type", "text/markdown"}}));
+    const auto r = f.fetch(urls({"https://a.example/"}));
+    CHECK(r.content.contains("; its sections:\n"));
+    CHECK(simd::valid_utf8(r.content) == r.content);
+}
+
+TEST_CASE("a page that asks for its data after it loaded is read once the data is there",
+          "[tools][web][fetch][chrome]") {
+    // The first as an app does it, longer than the half second after the last request; the second
+    // as a challenge that lets the browser through: nothing for a while, then the real page.
+    for (const bool silent : {false, true}) {
+        ChromeFixture f({.data_after = 900ms, .silent = silent});
+        f.http.on(
+            "https://app.example/",
+            test::response(200, "<html><body><script src=\"/app.js\"></script></body></html>"));
+        const auto r = f.fetch(urls({"https://app.example/"}));
+        INFO(r.content);
+        REQUIRE_FALSE(r.is_error);
+        CHECK(r.content.ends_with("the page as the browser rendered it"));
+        f.check_nothing_left();
+    }
+}
+
+TEST_CASE("a challenge page of any size is blocked, not the page", "[tools][web][fetch][chrome]") {
+    ChromeFixture f({.html = "<html><head><title>Just a moment...</title><script>" +
+                             std::string(4000, 'x') +
+                             "</script></head><body><h1>shop.example</h1><p>Performing security "
+                             "verification</p></body></html>"});
+    f.http.on("https://cf.example/", test::response(403, test::web_fixture("blocked_cf.html")));
+    const auto r = f.fetch(urls({"https://cf.example/"}));
+    CHECK(r.is_error);
+    CHECK(r.content.contains("blocked (still a challenge page in headless Chrome)"));
+    f.check_nothing_left();
+}
+
+TEST_CASE("neither the browser nor pdftotext gets a provider's key",
+          "[tools][web][fetch][chrome]") {
+    const test::ScopedEnv key({{"TEST_PROVIDER_KEY", "k-1"}, {"TEST_PLAIN", "p-1"}});
+    SECTION("the browser") {
+        ChromeFixture f;
+        f.h.services.secret_env = {"TEST_PROVIDER_KEY"};
+        f.http.on("https://cf.example/", test::response(403, test::web_fixture("blocked_cf.html")));
+        SECTION("that reads a page") {
+            REQUIRE_FALSE(f.fetch(urls({"https://cf.example/"})).is_error);
+        }
+        SECTION("that looks at one") {
+            const test::ScopedEnv path({{"PATH", f.bin.path().c_str()}});
+            auto look = urls({"https://cf.example/"});
+            look["look"] = true;
+            REQUIRE_FALSE(f.fetch(look).is_error);
+        }
+        const auto env = test::slurp(f.bin, "env");
+        CHECK(env.contains("TEST_PLAIN"));
+        CHECK_FALSE(env.contains("TEST_PROVIDER_KEY"));
+    }
+    SECTION("pdftotext") {
+        Fixture f;
+        f.h.services.secret_env = {"TEST_PROVIDER_KEY"};
+        const auto tool = test::put(
+            f.h.dir, "bin/pdftotext", "#!/bin/sh\necho \"[$TEST_PLAIN$TEST_PROVIDER_KEY]\"\n");
+        std::filesystem::permissions(tool, std::filesystem::perms::owner_all);
+        const test::ScopedEnv path({{"PATH", tool.parent_path().c_str()}});
+        f.http.on("https://a.example/doc.pdf",
+                  test::response(200, "%PDF-1.7 body", {{"Content-Type", "application/pdf"}}));
+        CHECK(f.fetch(urls({"https://a.example/doc.pdf"})).content.contains("\n[p-1]"));
+    }
 }
 
 TEST_CASE("a page still blocked in headless Chrome names a browser MCP",

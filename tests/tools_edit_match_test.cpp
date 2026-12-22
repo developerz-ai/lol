@@ -126,6 +126,104 @@ TEST_CASE("miss_hint: lines that occur everywhere do not vote", "[tools][edit_ma
     CHECK(miss_hint(text, old, "z").find("too common") != std::string::npos);
 }
 
+TEST_CASE("miss_hint: a line with one typo is shown, not `read the file again`",
+          "[tools][edit_match]") {
+    // No line of `old` was in the file byte for byte, so the model read all of it again.
+    std::string text;
+    for (int i = 1; i <= 400; ++i) {
+        text += "  row_" + std::to_string(i) + " = load(table, " + std::to_string(i) + ");\n";
+    }
+    text += "  const auto total = compute_total(rows, currency);\n  return total;\n";
+    auto hint = miss_hint(text, "const auto total = compute_total(rows, curency);", "x");
+    CHECK(hint.find("401:   const auto total = compute_total(rows, currency);") !=
+          std::string::npos);
+    CHECK(hint.size() < 400);
+    // Only a part of the line quoted.
+    hint = miss_hint(text, "compute_totals(rows, currency)", "x");
+    CHECK(hint.find("401: ") != std::string::npos);
+}
+
+TEST_CASE("miss_hint: shows what differs, not the middle of a long old", "[tools][edit_match]") {
+    // 12 lines around the middle of `old` were shown, all of them right: the wrong one was not.
+    std::string text;
+    std::string old;
+    for (int i = 1; i <= 60; ++i) {
+        const auto line = "step_" + std::to_string(i) + "();\n";
+        text += line;
+        if (i >= 11 && i <= 50) {
+            old += i == 48 ? "step_48(now);\n" : line;
+        }
+    }
+    const auto hint = miss_hint(text, old, "x");
+    INFO(hint);
+    CHECK(hint.find("lines 11-50, different from line 48 on") != std::string::npos);
+    CHECK(hint.find("48: step_48();") != std::string::npos);
+    CHECK(hint.find("30: ") == std::string::npos);
+}
+
+TEST_CASE("miss_hint: a brace says nothing about where old goes", "[tools][edit_match]") {
+    const std::string text =
+        "void a() {\n}\nvoid b() {\n}\nvoid c() {\n    run(first, second);\n}\n";
+    const auto hint = miss_hint(text, "    run(first, third);\n}\n", "x");
+    INFO(hint);
+    CHECK(hint.find("6:     run(first, second);") != std::string::npos);
+}
+
+TEST_CASE("miss_hint: `new` elsewhere in the file does not make an edit applied",
+          "[tools][edit_match]") {
+    // The model was told "nothing to do" and moved on; the edit it wanted was never made.
+    std::string text = "[web]\ntimeout = 60\nretries = 3\n";
+    for (int i = 0; i < 20; ++i) {
+        text += "key_" + std::to_string(i) + " = 1\n";
+    }
+    text += "[database]\npool_size = 5\ntimeout = 45\n";
+    const auto hint =
+        miss_hint(text, "[database]\npool_size = 5\ntimeout = 30\n", "timeout = 60\n");
+    INFO(hint);
+    CHECK(hint.find("already applied") == std::string::npos);
+    CHECK(hint.find("26: timeout = 45") != std::string::npos);
+    CHECK(hint.find("at line 2, another place") != std::string::npos);
+    // Where `old` was meant to go, it is.
+    CHECK(miss_hint(text, "pool_size = 4\ntimeout = 45\n", "pool_size = 5\ntimeout = 45\n")
+              .find("already applied: `new` is in the file at line 25") != std::string::npos);
+}
+
+TEST_CASE("miss_hint: a very long line is cut", "[tools][edit_match]") {
+    const std::string text = "function start() {}" + std::string(100'000, 'x') + "\nlet a = 1;\n";
+    CHECK(miss_hint(text, "let a = 1;\nlet b = 2;\n", "y").size() < 1000);
+}
+
+TEST_CASE("find_unnumbered", "[tools][edit_match]") {
+    const auto old_of = [](std::string_view text, std::string_view old) {
+        const auto found = find_unnumbered(text, old, "new").value();
+        return found ? found->old : std::string("<none>");
+    };
+    CHECK(old_of("a\n  b\n\n\nc\n", "9: a\n10:   b\n11:\n12: ") == "a\n  b\n\n");
+    CHECK(old_of("a\n\tb\n", "7:a\n8:\tb\n") == "a\n\tb\n");
+    CHECK(old_of("OK\nNot found\n", "200: OK\n404: Not found\n") == "<none>"); // not in order
+    CHECK(old_of("a\nb\n", "1: a\nb\n") == "<none>");
+    CHECK(old_of("a\n", "a: 1") == "<none>");
+    CHECK(old_of("a\n", "") == "<none>");
+    CHECK(old_of("a\n", "0: a") == "<none>");  // no line has that number
+    CHECK(old_of("ba\n", "1: a") == "<none>"); // a line is shown from its start
+    const auto whole_line = find_unnumbered("run()\nrerun()\n", "1: run()", "go()");
+    REQUIRE(whole_line);
+    CHECK(must(*whole_line).match.spans.size() == 1); // so `all` does not reach into `rerun()`
+    // Both ways to read the number fit a line: the one the number names is meant, else neither.
+    CHECK(old_of("    run();\n   run();\n", "1:    run();") == "    run();");
+    CHECK(old_of("    run();\n   run();\n", "2:    run();") == "   run();");
+    CHECK(old_of("    run();\n   run();\n", "9:    run();") == "<none>");
+    // A file with numbers of its own: only on the line the number names.
+    CHECK(old_of("a\n7: b\n", "7: a") == "<none>");
+    CHECK(old_of("a\n7: b\n", "2: 7: b") == "7: b");
+
+    // Lines moved, added and left out: each loses the number it had.
+    const auto moved = find_unnumbered("a\nb\nc\n", "1: a\n2: b\n3: c\n", "3: c\nx: 1\n1: a\n");
+    REQUIRE(moved);
+    CHECK(must(*moved).replacement == "c\nx: 1\na\n");
+    CHECK_FALSE(find_unnumbered("a\nb\n", "1: a\n2: b", "1: a\n2: b\n3: c"));
+}
+
 TEST_CASE("miss_hint: nothing in common says to re-read", "[tools][edit_match]") {
     CHECK(miss_hint("a\nb\n", "zzz", "y").find("read the file again") != std::string::npos);
 }
@@ -214,6 +312,14 @@ TEST_CASE("keep_typography: the file's curly quotes stay around the change",
     // A change that touches a quote takes the model's spelling for that part only.
     CHECK(keep_typography(file, "const s = \"hello\" + 'x';", "const s = 'hi' + 'x';") ==
           "const s = 'hi' + \u2018x\u2019;");
+}
+
+TEST_CASE("pasted_line_of", "[tools][edit_match]") {
+    CHECK(pasted_line_of("x\n2: b\n", "a\r\nb\r\n") == 2);
+    CHECK(pasted_line_of("1: b\n2: a\n9: c\n", "a\nb\n") == 0);
+    CHECK(pasted_line_of("2:\n", "a\n\n") == 0); // an empty line proves nothing
+    // The file's own line, kept: it only looks like line 1.
+    CHECK(pasted_line_of("OK\nx\n1: OK\n", "OK\n1: OK\n") == 0);
 }
 
 TEST_CASE("pasted_read_prefix", "[tools][edit_match]") {

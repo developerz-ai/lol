@@ -1,5 +1,6 @@
 // The first request waits for no git, and nothing the user has not committed is lost for it: what
 // they save while the model thinks is theirs too (contracts § 4).
+#include "support/held_git.hpp"
 #include "support/repl.hpp"
 #include "support/requests.hpp"
 #include "support/scripted_model.hpp"
@@ -29,38 +30,6 @@ Call bash(std::string id, std::string_view command) {
 void put(const std::filesystem::path& path) {
     std::ofstream(path, std::ios::binary) << kMine;
 }
-
-// A `git`, first on PATH. While hold() is on, a call whose arguments hold `what` waits.
-class HeldGit {
-public:
-    HeldGit(LolWorld& world, std::string_view what, std::string_view then = "exec /usr/bin/git")
-        : dir_(world.home() / "held-git") {
-        std::filesystem::create_directories(dir_);
-        std::ofstream(dir_ / "git")
-            << std::format("#!/bin/sh\n"
-                           "case \" $* \" in *' {1} '*)\n"
-                           "  if [ -e '{0}/hold' ]; then touch '{0}/held'; fi\n"
-                           "  while [ -e '{0}/hold' ]; do sleep 0.02; done\n"
-                           "  {2} \"$@\" ;;\n"
-                           "esac\n"
-                           "exec /usr/bin/git \"$@\"\n",
-                           dir_.string(),
-                           what,
-                           then);
-        std::filesystem::permissions(dir_ / "git", std::filesystem::perms::owner_all);
-        world.set("PATH=" + dir_.string() + ":/usr/bin:/bin");
-        hold();
-    }
-
-    void hold() const { std::ofstream(dir_ / "hold") << ""; }
-
-    void release() const { std::filesystem::remove(dir_ / "hold"); }
-
-    [[nodiscard]] bool held() const { return std::filesystem::exists(dir_ / "held"); }
-
-private:
-    std::filesystem::path dir_;
-};
 
 constexpr std::string_view kGateDiff = "--no-ext-diff";
 constexpr std::string_view kUserStatus = "--no-optional-locks";
@@ -212,11 +181,9 @@ TEST_CASE("e2e: a second request in the REPL records again, and a line typed mea
     repl.mark();
     const auto before = repl.asked().size();
     repl.type("look again");
-    REQUIRE(within(20s, [&] {
-        (void)repl.shows("\x01never\x01", 20ms);
-        return repl.asked().size() > before;
-    }));
+    REQUIRE(repl.reads_until(20s, [&] { return repl.asked().size() > before; }));
     repl.type("TYPED-MEANWHILE");
+    REQUIRE(repl.shows("⧗ queued  TYPED-MEANWHILE"));
     git.release();
     REQUIRE(repl.done());
     CHECK(std::filesystem::exists(repl.root() / "later.txt"));
@@ -252,12 +219,9 @@ TEST_CASE("e2e: a line typed while lol records that asks for a deletion is heard
     git.hold();
     const auto before = repl.asked().size();
     repl.type("look around");
-    REQUIRE(within(20s, [&] {
-        (void)repl.shows("\x01never\x01", 20ms);
-        return repl.asked().size() > before;
-    }));
+    REQUIRE(repl.reads_until(20s, [&] { return repl.asked().size() > before; }));
     repl.type("delete later.txt too"); // the `rm` waits for the record meanwhile
-    REQUIRE(repl.shows("delete later.txt too"));
+    REQUIRE(repl.shows("⧗ queued  delete later.txt too")); // on the prompt it is not sent yet
     git.release();
     REQUIRE(repl.done());
     CHECK_FALSE(std::filesystem::exists(repl.root() / "later.txt"));
@@ -283,10 +247,7 @@ TEST_CASE("e2e: with a background command running, the run records before it ask
     repl.type("next");
     REQUIRE(within(20s, [&] { return git.held(); }));
     // What the command writes from now on is the run's: nothing may go out before the record.
-    CHECK_FALSE(within(1s, [&] {
-        (void)repl.shows("\x01never\x01", 20ms);
-        return repl.asked().size() > before;
-    }));
+    CHECK_FALSE(repl.reads_until(1s, [&] { return repl.asked().size() > before; }));
     git.release();
     REQUIRE(repl.done());
     CHECK(repl.asked().size() > before);

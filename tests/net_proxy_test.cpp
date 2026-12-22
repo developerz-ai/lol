@@ -1,8 +1,12 @@
 #include "lol/net/ca.hpp"
 #include "lol/net/proxy.hpp"
 
+#include "support/temp_dir.hpp"
+
 #include <catch2/catch_test_macros.hpp>
 
+#include <filesystem>
+#include <fstream>
 #include <map>
 #include <set>
 #include <string>
@@ -185,4 +189,33 @@ TEST_CASE("proxy: NO_PROXY networks in CIDR form", "[net][proxy]") {
     CHECK(no_proxy_matches("0.0.0.0/0", "8.8.8.8", 443));
     CHECK_FALSE(no_proxy_matches("10.0.0.0/33", "10.0.0.1", 443));   // not a network
     CHECK_FALSE(no_proxy_matches("10.0.0.0/8", "ten.example", 443)); // names never match a range
+}
+
+TEST_CASE("ca: the certificate directory is the first that holds hash-named files", "[net][ca]") {
+    std::set<std::string> hashed;
+    const auto probe = [&](const std::string& dir) { return hashed.contains(dir); };
+    CHECK_FALSE(lol::net::find_ca_dir(probe).has_value());
+    hashed = {"/etc/pki/ca-trust/extracted/pem/directory-hash"};
+    CHECK(lol::net::find_ca_dir(probe) == "/etc/pki/ca-trust/extracted/pem/directory-hash");
+    hashed.insert("/etc/ssl/certs");
+    CHECK(lol::net::find_ca_dir(probe) == "/etc/ssl/certs");
+}
+
+TEST_CASE("ca: a directory holds hashed certificates only when a file is named by hash",
+          "[net][ca]") {
+    const lol::test::TempDir dir;
+    CHECK_FALSE(lol::net::holds_hashed_certificates(dir.path() / "missing"));
+    for (const char* other : {"ca-certificates.crt", "0a1b2c3d.r0", "0a1b2c3.0", "0a1b2c3x.0"}) {
+        std::ofstream(dir.path() / other) << "x";
+    }
+    CHECK_FALSE(lol::net::holds_hashed_certificates(dir.path()));
+    std::ofstream(dir.path() / "0a1b2c3d.0") << "x";
+    CHECK(lol::net::holds_hashed_certificates(dir.path()));
+}
+
+TEST_CASE("ca: the environment names what to trust only with a value", "[net][ca]") {
+    CHECK_FALSE(lol::net::names_ca(env_of({})));
+    CHECK_FALSE(lol::net::names_ca(env_of({{"SSL_CERT_FILE", ""}})));
+    CHECK(lol::net::names_ca(env_of({{"SSL_CERT_FILE", "/ca.pem"}})));
+    CHECK(lol::net::names_ca(env_of({{"SSL_CERT_DIR", "/ca.d"}})));
 }

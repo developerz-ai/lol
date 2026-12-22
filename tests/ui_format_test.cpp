@@ -41,6 +41,13 @@ TEST_CASE("ui format: durations, estimates, money, ago", "[ui]") {
     CHECK(show::eta(40min) == "~40m");
     CHECK(show::eta(10s) == "~1m");
     CHECK(show::eta(70min) == "~1h10m");
+    CHECK(show::eta(40min, 10min) == "~40m"); // about that: one number says it
+    CHECK(show::eta(40min, 20min) == "20m–1h");
+    CHECK(show::eta(39min, 20min) == "19m–1h");
+    CHECK(show::eta(5h, 3h) == "2h–8h");
+    CHECK(show::eta(20min, 20min) == "<40m"); // it may land any minute
+    CHECK(show::eta(0s, 20min) == "<20m");
+    CHECK(show::eta(std::nullopt, 20min) == "?");
     CHECK(show::money(0.84) == "$0.84");
     CHECK(show::money(3.1) == "$3.10");
     CHECK(show::money(123.4) == "$123");

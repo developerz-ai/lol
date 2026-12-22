@@ -2,12 +2,18 @@
 
 #include "lol/agent/ports.hpp"
 #include "lol/agent/pr_ledger.hpp"
+#include "lol/app/check_list.hpp"
+#include "lol/app/tool_facts.hpp"
 
+#include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -33,7 +39,11 @@ struct PlanProgress {
 class RunFacts final : public agent::Observer {
 public:
     // `root`: the repo, which the agents' relative paths start from.
-    explicit RunFacts(std::filesystem::path root) : root_(std::move(root)) {}
+    using Clock = std::function<std::chrono::steady_clock::time_point()>;
+
+    explicit RunFacts(
+        std::filesystem::path root, Clock clock = [] { return std::chrono::steady_clock::now(); })
+        : root_(std::move(root)), clock_(std::move(clock)) {}
 
     // A new run, or one that goes on from `from` and the PRs it had.
     void begin(PlanProgress from, std::vector<agent::PrEntry> prs = {});
@@ -43,6 +53,16 @@ public:
     [[nodiscard]] agent::PrLedger& ledger() { return ledger_; }
 
     [[nodiscard]] const agent::PrLedger& ledger() const { return ledger_; }
+
+    // A note of the agent's own (tmp/ in the repo, its scratchpad in /tmp), not part of the work.
+    [[nodiscard]] bool is_scratch(const std::string& path) const;
+
+    // The checks all its agents ran since begin(), in order, the newest result of each.
+    [[nodiscard]] std::vector<CheckList::Check> checks() const;
+
+    // Worktrees it works in beside its own: the ones an agent opened with git, as the command
+    // wrote their paths, and the ones main edits in.
+    [[nodiscard]] std::set<std::string> trees() const;
 
     [[nodiscard]] PlanProgress plan() const;
     // The directory of this run's plan, once it landed.
@@ -75,31 +95,49 @@ private:
         std::string model{};
     };
 
-    // The latest check (a test, a build, a gate) an agent ran.
-    struct Gate {
-        std::string cmd{};
-        int exit = 0;
-        bool fresh = false; // not yet given to a PR
+    // A call whose result has not come.
+    struct Pending {
+        provider::ToolCall call;
+        std::uint64_t changes = 0; // of checks_, when it started
+        std::chrono::steady_clock::time_point at{};
     };
+
+    void note_trees_locked(std::string_view agent,
+                           const provider::ToolCall& call,
+                           const provider::ToolResult& result);
+    void note_checks_locked(std::string_view agent,
+                            const Pending& pending,
+                            const provider::ToolResult& result);
 
     // What the ledger learns from one finished call; outside the lock, since a merge calls out.
     std::vector<agent::PrEntry> ledger_facts_locked(std::string_view agent,
                                                     const provider::ToolCall& call,
-                                                    const provider::ToolResult& result);
+                                                    const provider::ToolResult& result,
+                                                    const std::vector<PrEvent>& prs);
+    std::vector<PrEvent> prs_of(std::string_view agent,
+                                const provider::ToolCall& call,
+                                const provider::ToolResult& result) const;
+    [[nodiscard]] std::string home_locked(std::string_view agent) const;
     std::optional<agent::PrEntry> reviewed(const Review& review, std::string_view report) const;
     void note_result_locked(std::string_view agent,
                             const provider::ToolCall& call,
-                            const provider::ToolResult& result);
+                            const provider::ToolResult& result,
+                            const std::vector<PrEvent>& prs);
     void note_file_locked(const std::string& path, bool written);
     void note_pr_locked(int number, bool merged);
 
     std::filesystem::path root_;
+    Clock clock_;
     mutable std::mutex mutex_;
     PlanProgress plan_;
     std::size_t commands_ = 0;
-    bool begun_ = false;                                                      // work_begun()
-    std::map<std::pair<std::string, std::string>, provider::ToolCall> calls_; // by agent, call id
-    std::map<std::string, Gate, std::less<>> gates_;                          // by agent
+    bool begun_ = false;                                           // work_begun()
+    std::map<std::pair<std::string, std::string>, Pending> calls_; // by agent, call id
+    CheckList checks_;
+    std::set<std::string> trees_;
+    // The latest check (a test, a build, a gate) an agent ran and gave to no PR yet, by agent.
+    std::map<std::string, std::string, std::less<>> gates_;
+    std::map<std::string, std::string, std::less<>> homes_;  // home_locked()
     std::map<std::string, Review, std::less<>> reviews_;     // background reviewers, by name
     std::map<std::string, std::string, std::less<>> models_; // review agents' models, by name
     // A review task's PR head when it started, by agent and call id (its brief named no sha).

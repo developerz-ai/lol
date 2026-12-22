@@ -8,6 +8,7 @@ FAKE_MCP_DELAY      seconds to sleep before answering initialize
 FAKE_MCP_BAD_TOOL   "1": also list a tool with a non-object inputSchema (dropped by the client)
 FAKE_MCP_CYCLE      "1": always answer tools/list with the same nextCursor (pagination cycle)
 FAKE_MCP_IGNORE_EOF "1": keep running after stdin closes (forces the kill ladder)
+FAKE_MCP_IGNORE_TERM "1": ignore SIGTERM (only SIGKILL ends it)
 FAKE_MCP_EXIT_DELAY seconds to keep running after stdin closes (default 0)
 FAKE_MCP_NOTES      a path: every notification received is appended to it, one JSON line each
 FAKE_MCP_LISTS      a path: every tools/list appends the monotonic clock in seconds, one line each
@@ -20,6 +21,7 @@ FAKE_MCP_PROTOCOL   the protocolVersion initialize answers (default 2025-06-18)
 import fcntl
 import json
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -38,6 +40,9 @@ rows = os.environ.get("FAKE_MCP_ROWS") == "1"
 extra_tool = os.environ.get("FAKE_MCP_TOOL")
 changed = False
 children = []
+
+if os.environ.get("FAKE_MCP_IGNORE_TERM") == "1":
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
 
 
 def send(msg):

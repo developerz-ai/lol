@@ -52,7 +52,7 @@ else
 fi
 
 if command -v curl >/dev/null 2>&1; then
-    fetch() { curl -fsSL --proto '=https,file' --retry 3 -o "$2" "$1"; }
+    fetch() { curl -fSL "${3:--s}" --proto '=https,file' --retry 3 -o "$2" "$1"; }
 elif command -v wget >/dev/null 2>&1; then
     fetch() { wget -q -O "$2" "$1"; }
 else
@@ -96,50 +96,99 @@ case $openssl_version in
     ;;
 esac
 
+# $1 as one word of a command we print: quoted when sh would take it apart.
+word() {
+    case $1 in
+    *[!A-Za-z0-9/._+@%:,=-]*) ;;
+    *)
+        printf %s "$1"
+        return
+        ;;
+    esac
+    q="'" rest=$1 quoted=''
+    while part=${rest%%"$q"*} && [ "$part" != "$rest" ]; do
+        quoted="$quoted$part'\\''"
+        rest=${rest#*"$q"}
+    done
+    printf "'%s'" "$quoted$rest"
+}
+
 # Another user who can rename entries in a dir on the way (it is theirs, or group/others-writable
 # without the sticky bit) could swap the verified bytes before they run or land. A group's members
-# cannot be known for sure (NSS may list only some accounts), so group-writable is refused too.
+# cannot be known for sure (NSS may list only some accounts), so group-writable counts too.
 uid=$(id -u)
+home=$(cd -P "${HOME:-/nonexistent}" 2>/dev/null && pwd -P) || home=/nonexistent
+in_home() { case $1/ in "$home"/*) ;; *) return 1 ;; esac }
 # Prints the dir's real path (symlinks resolved) when every dir from it up to / is trusted: the
-# caller uses only that path from then on, never the one it was given. Else prints the dir that
-# is not, and fails.
+# caller uses only that path from then on, never the one it was given. Else it prints what is not:
+# exit 1, the outermost of the user's own dirs that others can write (what is below it can still be
+# swapped, so only the next run can tell what it is); exit 2, a dir that is not theirs.
+# It changes no permission: a dir may be shared on purpose, and that is the user's to end.
 trusted_dir() {
-    dir=$(cd -P "$1" 2>/dev/null && pwd -P) || {
+    real=$(cd -P "$1" 2>/dev/null && pwd -P) || {
         printf '%s\n' "$1"
-        return 1
+        return 2
     }
-    real=$dir
+    dir=$real open=''
     while :; do
         # shellcheck disable=SC2046 # split on purpose: mode, links, uid, ...
         set -- $(ls -ldn "$dir")
-        case $3 in 0 | "$uid") ;; *) break ;; esac
+        writable=no
         case $1 in
         ?????????[tT]*) ;;
-        ?????w* | ????????w*) break ;;
+        ?????w* | ????????w*) writable=yes ;;
         esac
-        if [ "$dir" = / ]; then
-            printf '%s\n' "$real"
-            return 0
+        if [ "$3" = "$uid" ]; then
+            [ "$writable" = no ] || open=$dir
+        elif [ "$3" != 0 ] || [ "$writable" = yes ]; then
+            printf '%s\n' "$dir"
+            return 2
         fi
+        [ "$dir" != / ] || break
         dir=${dir%/*}
         dir=${dir:-/}
     done
-    printf '%s\n' "$dir"
-    return 1
+    [ -z "$open" ] || {
+        printf '%s\n' "$open"
+        return 1
+    }
+    printf '%s\n' "$real"
 }
-staging=$(trusted_dir "${TMPDIR:-/tmp}") ||
-    die "another user can replace files in $staging: chmod go-w $staging if it is yours, or use a dir only you can write: TMPDIR=\$HOME/.cache"
-# Made by us, made ours alone: a umask of 002 would leave it group-writable, and refused.
+# Refuses what trusted_dir printed ($2, its exit code is $1). $3 is the variable that picks another
+# dir, $4 a value below $HOME that would do.
+refuse() {
+    fix="chmod go-w $(word "$2") and run this again, or "
+    if [ "$1" -eq 2 ]; then
+        [ -d "$2" ] || die "$2 is not a directory you can enter; nothing was installed"
+        fix=''
+    fi
+    example=$4
+    near=$home${4#\$HOME} # the dir it is made in, where it is not there yet
+    while [ ! -d "$near" ]; do near=${near%/*}; near=${near:-/}; done
+    trusted_dir "$near" >/dev/null || example='' # it would be refused as well
+    say "another user can replace files in $2; nothing was installed"
+    die "fix: ${fix}set $3 to a directory only you can write${example:+: $3=$example}"
+}
+staging=$(trusted_dir "${TMPDIR:-/tmp}") || refuse $? "$staging" TMPDIR "\$HOME"
+# Made by us, made ours alone: a umask of 002 would leave it group-writable.
 [ -d "$install_dir" ] || (umask 022 && mkdir -p "$install_dir") || die "cannot create $install_dir"
 target=$(trusted_dir "$install_dir") ||
-    die "another user can replace files in $target: chmod go-w $target if it is yours, or use a dir only you can write: LOL_INSTALL_DIR=\$HOME/.local/bin"
+    refuse $? "$target" LOL_INSTALL_DIR "\$HOME/.local/bin"
+# Before the download, not after it: sudo leaves a ~/.local/bin of root's behind.
+[ -w "$target" ] || {
+    fix="run this as root"
+    ! in_home "$target" || fix="sudo chown $uid $(word "$target") && chmod u+w $(word "$target")"
+    die "cannot write $target; fix: $fix, or set LOL_INSTALL_DIR to a directory of yours"
+}
 
 tmp=$(mktemp -d "$staging/lol-install.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 130' INT TERM
 
 say "downloading $asset ($version)"
-fetch "$base/$asset" "$tmp/$asset" || die "download failed: $base/$asset"
+bar=-s
+[ ! -t 2 ] || bar=-# # 8 MB on a slow line: show that it moves
+fetch "$base/$asset" "$tmp/$asset" "$bar" || die "download failed: $base/$asset"
 fetch "$base/SHA256SUMS" "$tmp/SHA256SUMS" || die "download failed: $base/SHA256SUMS"
 
 # Signature first: a checksum from the same release only proves the bytes arrived intact.
@@ -187,7 +236,8 @@ esac
 
 # Copied beside the target, then renamed over it: atomic, and a running lol keeps its old inode.
 copy=$(mktemp "$target/.lol.XXXXXX") || die "cannot write $install_dir"
-trap 'rm -rf "$tmp"; rm -f "$copy"' EXIT
+todo='' # what is left for the user to do: said last, also after a Ctrl-C in lol init
+trap 'rm -rf "$tmp"; rm -f "$copy"; [ -z "$todo" ] || say "$todo"' EXIT
 { cp "$staged" "$copy" && chmod 0755 "$copy" && mv -f "$copy" "$target/lol"; } ||
     die "cannot write $install_dir/lol"
 say "installed $installed to $install_dir/lol"
@@ -208,16 +258,17 @@ case ":$PATH:" in
 "*)
         # A shell would expand or end the quotes on such a name, and a `:` splits it into two
         # PATH entries, the second one relative.
-        say "add $target to your PATH yourself: its name has a character a shell would expand"
+        todo="add $target to your PATH yourself: its name has a character a shell would expand"
         ;;
-    *) if ! grep -qsF "$line" "$rc"; then
+    *)
         # A read-only rc file (managed by a dotfiles tool) costs a hint, not the rest.
-        if mkdir -p "$(dirname "$rc")" 2>/dev/null && { printf '\n%s\n' "$line" >>"$rc"; } 2>/dev/null; then
-            say "added $target to PATH in $rc (open a new shell, or: $line)"
+        if grep -qsF "$line" "$rc" ||
+            { mkdir -p "$(dirname "$rc")" && printf '\n%s\n' "$line" >>"$rc"; } 2>/dev/null; then
+            todo="new shells find lol ($rc); for this one, run: $line"
         else
-            say "cannot write $rc: add this line to your shell's startup file yourself: $line"
+            todo="cannot write $rc: add this line to your shell's startup file yourself: $line"
         fi
-    fi ;;
+        ;;
     esac
     ;;
 esac

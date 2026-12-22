@@ -8,10 +8,14 @@
 #include "lol/tools/process.hpp"
 #include "lol/tools/web/http.hpp"
 
+#include <boost/asio/as_tuple.hpp>
+#include <boost/asio/steady_timer.hpp>
+#include <boost/asio/this_coro.hpp>
+#include <boost/asio/use_awaitable.hpp>
 #include <boost/json/parse.hpp>
 #include <boost/json/serialize.hpp>
 
-#include <csignal>
+#include <chrono>
 #include <deque>
 #include <filesystem>
 #include <functional>
@@ -32,14 +36,7 @@ inline std::filesystem::path python3() {
     return tools::find_program("python3");
 }
 
-// lol ignores SIGPIPE process-wide at startup (16 § Sockets); the tests that write to a server
-// they killed need the same, or the write kills the test binary.
-inline void ignore_sigpipe() {
-    (void)std::signal(SIGPIPE, SIG_IGN);
-}
-
 inline tools::mcp::ServerConfig fake_stdio(std::string name, tools::mcp::KeyValues env = {}) {
-    ignore_sigpipe();
     tools::mcp::ServerConfig c;
     c.name = std::move(name);
     c.kind = tools::mcp::Kind::stdio;
@@ -82,7 +79,15 @@ public:
         }
         auto reply = std::move(replies.front());
         replies.pop_front();
-        co_return reply(requests.back());
+        if (const auto wait = std::exchange(delay, {}); wait.count() > 0) {
+            boost::asio::steady_timer t(co_await boost::asio::this_coro::executor, wait);
+            const auto [ec] =
+                co_await t.async_wait(boost::asio::as_tuple(boost::asio::use_awaitable));
+            if (ec) {
+                co_return std::unexpected("request cancelled"); // as net's client: no throw
+            }
+        }
+        co_return reply(req);
     }
 
     // A reply that answers a JSON-RPC request with `result` for the id it was sent.
@@ -119,6 +124,7 @@ public:
     }
 
     std::deque<Reply> replies;
+    std::chrono::milliseconds delay{0}; // the next reply takes this long
     std::vector<tools::web::HttpRequest> requests;
 };
 

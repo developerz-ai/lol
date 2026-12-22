@@ -1,8 +1,8 @@
 #pragma once
 
 // One endpoint, one streaming call: encode → POST → SSE → decode → events + the assembled
-// Message. No retry here except one re-send after a 400 taught a quirk; retry, failover and
-// parking live in the router.
+// Message. No retry here except a re-send after a 400 taught a quirk (two at most); retry, failover
+// and parking live in the router.
 
 #include "lol/provider/dialect.hpp"
 #include "lol/provider/endpoint.hpp"
@@ -46,7 +46,8 @@ public:
     // A copy, with the host's quirks (a model's learned ones: quirks_for).
     [[nodiscard]] Endpoint endpoint() const;
 
-    // The quirks `model` is sent with: the host's, with what 400s taught for it.
+    // The quirks `model` is sent with: the host's, behind a gateway those of the model's vendor,
+    // with what 400s taught for it.
     [[nodiscard]] Quirks quirks_for(std::string_view model);
 
     // From the next request on.
@@ -58,7 +59,7 @@ public:
     stream(const Request& request, EventSink& sink);
 
 private:
-    // What 400s taught about one model on this host (quirks:v2:<host>:<model>, kLearnedLife).
+    // What 400s taught about one model on this host (quirks:v3:<host>:<model>, kLearnedLife).
     struct Learned {
         Quirks quirks{};
         std::optional<ThinkingForm> thinking{};

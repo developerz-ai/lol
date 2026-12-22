@@ -7,7 +7,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { run } from './lib/exec';
-import { jobBody, jobIds } from './lib/workflow';
+import { jobBody, jobIds, parseLegs } from './lib/workflow';
 
 const root = join(import.meta.dir, '..');
 const read = (path: string): string => readFileSync(join(root, path), 'utf8');
@@ -167,7 +167,7 @@ describe('ci.yml: the legs come from the scope (CI5, CI24-CI27)', () => {
   });
 
   test('the lint leg grades prose and scripts on every change, without vcpkg (CI5)', () => {
-    expect(ci).toMatch(/- \{ name: lint, .*args: "--only public-tree,scripts" \}/);
+    expect(ci).toMatch(/- \{ name: lint, .*args: "--only public-tree,format,scripts" \}/);
     expect(jobIds(ci)).not.toContain('public-tree');
     const build = jobBody(ci, 'build');
     expect(build).toContain(`VCPKG_LEG: ${expr("matrix.name != 'lint'")}`);
@@ -199,6 +199,80 @@ describe('the vcpkg clone is cached by baseline (CI10, issue #127)', () => {
   });
 });
 
+describe("clang-tidy's results are cached per leg (CI4)", () => {
+  const build = jobBody(ci, 'build');
+  const shards = parseLegs(ci).filter((l) => l.name.startsWith('tidy-'));
+
+  test('the nightly and a run by hand read no stored result: a wrong one is gone in a day', () => {
+    expect(build).toContain(
+      `TIDY_READS: ${expr("startsWith(matrix.name, 'tidy') && github.event_name != 'schedule' && github.event_name != 'workflow_dispatch'")}`,
+    );
+    // Every restore into the cache, whatever its name; and what such a run finds is saved.
+    const restores = build
+      .split(/\n\s+- (?=name:|uses:)/)
+      .filter((s) => s.includes('actions/cache/restore') && s.includes('lol-tidy'));
+    expect(restores.length).toBe(shards.length + 1);
+    for (const s of restores) expect(s).toContain("if: env.TIDY_READS == 'true'");
+    for (const name of ['Count new clang-tidy results', 'Save clang-tidy results'])
+      expect(step(build, name)).toContain("if: always() && env.TIDY_LEG == 'true'");
+  });
+
+  test("each tidy leg restores every shard's results of main, then its own branch's", () => {
+    for (const { name } of shards) {
+      const k = name.replace('tidy-', '');
+      const restore = step(build, `Restore main's clang-tidy results (${k})`);
+      expect(restore).toContain(`restore-keys: ${name}-main- `);
+    }
+    expect(build.match(/Restore main's clang-tidy results/g)?.length).toBe(shards.length);
+    expect(step(build, "Restore this branch's clang-tidy results")).toContain(
+      `restore-keys: ${expr('env.TIDY_KEY')}-`,
+    );
+  });
+
+  test('a red leg saves its clean files; the key is new in every run', () => {
+    const save = step(build, 'Save clang-tidy results');
+    expect(save).toContain('if: always() && ');
+    // cache-prune.yml's lineage: the key without a trailing run of 40 or more hex digits.
+    const key = /key: (.*)$/m.exec(save)?.[1] ?? '';
+    const filled = key
+      .replace(expr('env.TIDY_KEY'), 'tidy-1-pr12')
+      .replace(expr('github.sha'), 'a'.repeat(40))
+      .replace(expr('github.run_id'), '50898140719')
+      .replace(expr('github.run_attempt'), '1');
+    expect(filled).toMatch(/^tidy-1-pr12-[0-9a-f]{40,}$/);
+  });
+
+  /** The step's `new=<n>`, with `added` results made since the restore. */
+  async function counted(added: readonly string[]): Promise<string> {
+    const body = step(build, 'Count new clang-tidy results').split('run: |')[1] ?? '';
+    const home = mkdtempSync(join(scratch, 'tidy-'));
+    const cache = join(home, '.cache', 'lol-tidy');
+    mkdirSync(cache, { recursive: true });
+    writeFileSync(join(cache, 'old'), '');
+    writeFileSync(join(home, 'tidy-restored'), `${join(cache, 'old')}\n`);
+    for (const name of added) writeFileSync(join(cache, name), '');
+    const out = join(home, 'out');
+    const env = { HOME: home, RUNNER_TEMP: home, GITHUB_OUTPUT: out };
+    const r = await run(['bash', '-e', '-c', body], { env });
+    expect(r.stderr).toBe('');
+    return readFileSync(out, 'utf8').trim();
+  }
+
+  test('nothing new, nothing saved', async () => {
+    expect(await counted([])).toBe('new=0');
+    expect(await counted(['a', 'b'])).toBe('new=2');
+  });
+});
+
+test("the nightly gcc e2e leg reads gcc-14's ccache and never saves a part of it as the whole", () => {
+  const build = jobBody(ci, 'build');
+  expect(build).toContain(
+    `CCACHE_LEG: ${expr("matrix.name == 'gcc-14-e2e' && 'gcc-14' || matrix.name")}`,
+  );
+  expect(step(build, 'Restore ccache')).toContain(`ccache-${expr('env.CCACHE_LEG')}-`);
+  expect(step(build, 'Save ccache')).toContain('env.CCACHE_LEG == matrix.name');
+});
+
 describe('ci/release-preflight.sh grades the tag before anything is built (CI15)', () => {
   const script = join(root, 'ci', 'release-preflight.sh');
   const repo = join(scratch, 'preflight');
@@ -219,12 +293,32 @@ describe('ci/release-preflight.sh grades the tag before anything is built (CI15)
     if (r.code !== 0) throw new Error(`git ${args.join(' ')}: ${r.stderr}`);
   };
 
-  /** ci: the conclusion gh reports for the commit's push run; published: gh api's answer. */
-  async function preflight(tag: string, ci: string, published: 'no' | 'yes' | 'error') {
+  /** A run as gh lists it: "<id> <status> <conclusion>", or none at all. */
+  const runs = (text: string): string => {
+    const [id, status, conclusion = ''] = text.split(' ');
+    const other = { event: 'push', headBranch: 'main' };
+    return JSON.stringify(text ? [{ databaseId: Number(id), status, conclusion, ...other }] : []);
+  };
+
+  /**
+   * ci: main's ci.yml run of the commit; published: gh api's answer; musl: its release.yml run.
+   * The fake gh answers as the real one does: the --json fields only, through the --jq filter.
+   */
+  async function preflight(
+    tag: string,
+    ci: string,
+    published: 'no' | 'yes' | 'error',
+    musl = '7 completed success',
+  ) {
     const api = { no: 'echo "HTTP 404: Not Found" >&2; exit 1', yes: 'echo "{}"', error: 'exit 1' };
     const f = fakes({
       gh: `case "$1 $2" in
-  "run list") echo '${ci}' ;;
+  "run list") case "$*" in *release.yml*) runs='${runs(musl)}' ;; *) runs='${runs(ci)}' ;; esac
+    while [ $# -gt 0 ]; do
+      case "$1" in --json) fields=$2 ;; --jq) filter=$2 ;; esac
+      shift
+    done
+    printf '%s' "$runs" | jq -r "map({$fields}) | $filter" ;;
   api*) ${api[published]} ;;
 esac`,
     });
@@ -250,7 +344,7 @@ esac`,
   });
 
   test('a green, annotated, unpublished tag on main passes', async () => {
-    const r = await preflight('v1.2.0', 'success', 'no');
+    const r = await preflight('v1.2.0', '6 completed success', 'no');
     expect(r.stderr).toBe('');
     expect(r.code).toBe(0);
     expect(r.stdout).toContain('release-preflight: v1.2.0 ok');
@@ -258,13 +352,14 @@ esac`,
 
   test('each precondition stops the run with its reason', async () => {
     const cases: [string, string, 'no' | 'yes' | 'error', string][] = [
-      ['v1.2', 'success', 'no', 'not a version'],
-      ['v1.2.1', 'success', 'no', 'not an annotated tag'],
-      ['v1.3.0', 'success', 'no', 'is not on main'],
-      ['v1.2.0', 'failure', 'no', 'ci.yml on'],
-      ['v1.2.0', '', 'no', 'ci.yml on'],
-      ['v1.2.0', 'success', 'yes', 'already published'],
-      ['v1.2.0', 'success', 'error', 'cannot tell whether'],
+      ['v1.2', '6 completed success', 'no', 'not a version'],
+      ['v1.2.1', '6 completed success', 'no', 'not an annotated tag'],
+      ['v1.3.0', '6 completed success', 'no', 'is not on main'],
+      ['v1.2.0', '6 completed failure', 'no', "is 'failure'"],
+      ['v1.2.0', '6 in_progress ', 'no', "is 'in_progress'"],
+      ['v1.2.0', '', 'no', "is 'not run'"],
+      ['v1.2.0', '6 completed success', 'yes', 'already published'],
+      ['v1.2.0', '6 completed success', 'error', 'cannot tell whether'],
     ];
     for (const [tag, conclusion, published, reason] of cases) {
       const r = await preflight(tag, conclusion, published);
@@ -275,6 +370,49 @@ esac`,
         code: 1,
       });
       expect(r.stderr).toContain(reason);
+    }
+  });
+
+  test("main's own release build of the commit comes first: its objects make the tag's build short", async () => {
+    for (const musl of ['', '7 completed success', '7 completed cancelled'])
+      expect({
+        musl,
+        code: (await preflight('v1.2.0', '6 completed success', 'no', musl)).code,
+      }).toEqual({ musl, code: 0 });
+    const running = await preflight('v1.2.0', '6 completed success', 'no', '7 in_progress ');
+    expect(running.code).toBe(1);
+    expect(running.stderr).toContain('gh run watch 7 --exit-status');
+    const red = await preflight('v1.2.0', '6 completed success', 'no', '7 completed failure');
+    expect(red.code).toBe(1);
+    expect(red.stderr).toContain('is red: gh run view 7');
+  });
+
+  test('release.yml: publish ships the set the previous lol took, and only as it was signed', async () => {
+    const publish = jobBody(release, 'publish');
+    expect(publish).toContain('needs: old-update');
+    const pick = step(publish, "The first candidate every arch's old lol takes")
+      .replace(/^\s*run: \|\n/, '')
+      .replace(/^ {10}/gm, '');
+    for (const [now, code] of [
+      ['tar', 0],
+      ['changed since', 1],
+    ] as const) {
+      const cwd = mkdtempSync(join(scratch, 'publish-'));
+      mkdirSync(join(cwd, 'passed'));
+      for (const arch of ['x86_64', 'aarch64'])
+        writeFileSync(join(cwd, 'passed', `passed-linux-${arch}`), 'candidates/8\n');
+      mkdirSync(join(cwd, 'candidates', '8'), { recursive: true });
+      writeFileSync(join(cwd, 'candidates', '8', 'lol.gz'), 'gz');
+      writeFileSync(join(cwd, 'candidates', 'lol.tar.gz'), now);
+      const sum = (text: string): string =>
+        new Bun.CryptoHasher('sha256').update(text).digest('hex');
+      writeFileSync(
+        join(cwd, 'candidates', '8', 'SHA256SUMS'),
+        `${sum('gz')}  lol.gz\n${sum('tar')}  lol.tar.gz\n`,
+      );
+      // As GitHub runs a step without a `shell:`.
+      const r = await run(['bash', '-e', '-c', pick], { cwd });
+      expect({ now, code: r.code }).toEqual({ now, code });
     }
   });
 
@@ -345,7 +483,8 @@ describe('caches (CI16)', () => {
         ref: 'refs/tags/v1.0.0',
         createdAt: at(1),
       },
-      { id: 2, key: `bun-${hash('b')}`, ref: 'refs/tags/v1.0.0', createdAt: at(1) },
+      // As GitHub's API really names it (gh cache list, 2026-12-21).
+      { id: 2, key: `bun-${hash('b')}`, ref: 'refs/heads/refs/tags/v1.0.0', createdAt: at(1) },
       { id: 3, key: `vcpkg-clang-19-${hash('c')}`, ref: main, createdAt: at(1) },
       { id: 4, key: `vcpkg-clang-19-${hash('d')}`, ref: main, createdAt: at(2) },
       { id: 5, key: `vcpkg-gcc-14-${hash('c')}`, ref: main, createdAt: at(1) },
@@ -362,8 +501,23 @@ describe('caches (CI16)', () => {
       { id: 11, key: `ccache-gcc-14-${hash('c')}-main-${sha('4')}`, ref: main, createdAt: at(2) },
       { id: 12, key: `vcpkg-clang-19-${hash('c')}`, ref: 'refs/pull/5/merge', createdAt: at(1) },
       { id: 13, key: `vcpkg-clang-19-${hash('c')}`, ref: 'refs/pull/6/merge', createdAt: at(1) },
+      { id: 14, key: `tidy-1-main-${sha('5')}`, ref: main, createdAt: at(1) },
+      { id: 15, key: `tidy-1-main-${sha('6')}`, ref: main, createdAt: at(2) },
+      { id: 16, key: `tidy-2-main-${sha('5')}`, ref: main, createdAt: at(1) },
     ];
-    expect(await pruned(caches, [6])).toEqual([1, 2, 3, 6, 8, 10, 12]);
+    expect(await pruned(caches, [6])).toEqual([1, 2, 3, 6, 8, 10, 12, 14]);
+  });
+
+  test('of the clang-tidy results the newest entry of each leg and branch stays', async () => {
+    const key = (lineage: string, c: string, run: string): string => `${lineage}-${sha(c)}${run}`;
+    const caches = [
+      { id: 1, key: key('tidy-1-main', 'a', '508981407191'), ref: main, createdAt: at(1) },
+      { id: 2, key: key('tidy-1-main', 'b', '509182013661'), ref: main, createdAt: at(2) },
+      { id: 3, key: key('tidy-2-main', 'a', '508981407191'), ref: main, createdAt: at(1) },
+      { id: 4, key: key('tidy-1-pr6', 'c', '1'), ref: 'refs/pull/6/merge', createdAt: at(1) },
+      { id: 5, key: key('tidy-1-pr6', 'c', '2'), ref: 'refs/pull/6/merge', createdAt: at(2) },
+    ];
+    expect(await pruned(caches, [6])).toEqual([1, 4]);
   });
 
   test('a tag run saves no cache nothing else can restore', () => {

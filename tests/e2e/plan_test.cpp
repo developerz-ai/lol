@@ -13,7 +13,6 @@
 #include <algorithm>
 #include <chrono>
 #include <cstddef>
-#include <cstdlib>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -171,8 +170,7 @@ struct Rig {
                "*) echo 'Logged in to github.com as e2e' ;;\n"
                "esac\n";
         std::filesystem::permissions(bin / "gh", std::filesystem::perms::owner_all);
-        const char* path = std::getenv("PATH"); // NOLINT(concurrency-mt-unsafe): no session yet
-        world.set(std::format("PATH={}:{}", bin.string(), path ? path : "/usr/bin:/bin"));
+        world.path_first(bin);
         return world;
     }
 
@@ -316,6 +314,7 @@ TEST_CASE("e2e: an Esc during the summary after a plan leaves the history as it 
     const auto session = r.open();
     r.script->on_compact = [&] { session->cancel(); };
     CHECK(session->run_line("build THE-GOAL").paused);
+    CAPTURE(r.watch.notices);
     CHECK(r.watch.notices.empty());
     CHECK(session->run_line("go on").exit == app::Exit::done);
     CHECK(r.compactions() == 1);

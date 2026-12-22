@@ -228,9 +228,9 @@ TEST_CASE("grep {def}: an unstaged rename is found at once, the old name is gone
     REQUIRE_FALSE(h.call(bash_tool(), cmd("git init -q && git add src")).is_error);
     REQUIRE_FALSE(h.call(bash_tool(), cmd("git " + id + " commit -qm base")).is_error);
     auto r = h.call(grep_tool(), {{"def", "area_of"}});
-    CHECK(r.content == "src/shapes.cpp:1:int area_of(int w) {");
+    CHECK(r.content == "src/shapes.cpp\n1:int area_of(int w) {");
     r = h.call(grep_tool(), {{"refs", "area_of"}});
-    CHECK(r.content == "src/use.cpp:1:int x = area_of(3);");
+    CHECK(r.content == "src/use.cpp\n1:int x = area_of(3);");
 
     // rename the function and move the file on disk alone: git sees nothing staged
     REQUIRE_FALSE(h.call(bash_tool(),
@@ -241,7 +241,7 @@ TEST_CASE("grep {def}: an unstaged rename is found at once, the old name is gone
     CHECK(status.content.find(" D src/shapes.cpp") != std::string::npos);
     CHECK(status.content.find("?? src/geo.cpp") != std::string::npos);
     r = h.call(grep_tool(), {{"def", "surface_of"}});
-    CHECK(r.content == "src/geo.cpp:1:int surface_of(int w) {");
+    CHECK(r.content == "src/geo.cpp\n1:int surface_of(int w) {");
     r = h.call(grep_tool(), {{"def", "area_of"}});
     CHECK(r.content.starts_with("no definition of `area_of` found"));
 }
@@ -261,9 +261,9 @@ TEST_CASE("grep {def}: a worktree worker searches its own checkout, not the main
     h.repo_root = main; // the session's repo: the worker's cwd is its own worktree
     h.cwd = wt;
     auto r = h.call(grep_tool(), {{"def", "only_in_worker"}});
-    CHECK(r.content == "src/b.py:1:def only_in_worker():");
+    CHECK(r.content == "src/b.py\n1:def only_in_worker():");
     r = h.call(grep_tool(), {{"def", "shared"}});
-    CHECK(r.content == "src/a.py:1:def shared():");
+    CHECK(r.content == "src/a.py\n1:def shared():");
     h.cwd = main; // and the main checkout, its own index, still without the worker's file
     r = h.call(grep_tool(), {{"def", "only_in_worker"}});
     CHECK(r.content.starts_with("no definition of `only_in_worker` found"));
@@ -275,9 +275,9 @@ TEST_CASE("grep {def}: trees outside a repo each keep their own index", "[tools]
     (void)put(h.dir, "two/b.py", "def second():\n    pass\n");
     for (int round = 0; round < 2; ++round) { // the second round reads each tree's cache
         auto r = h.call(grep_tool(), {{"def", "first"}, {"path", "one"}});
-        CHECK(r.content == "one/a.py:1:def first():");
+        CHECK(r.content == "one/a.py\n1:def first():");
         r = h.call(grep_tool(), {{"def", "second"}, {"path", "two"}});
-        CHECK(r.content == "two/b.py:1:def second():");
+        CHECK(r.content == "two/b.py\n1:def second():");
     }
 }
 
@@ -314,10 +314,10 @@ TEST_CASE("grep {def}/{refs} on this repository", "[tools][index][grep][slow]") 
     h.repo_root = root;
     auto r = h.call(grep_tool(), {{"def", "Walker::run"}});
     INFO(r.content);
-    CHECK(r.content.find("src/lol/tools/walk.cpp:") != std::string::npos);
+    CHECK(r.content.find("src/lol/tools/walk.cpp\n") != std::string::npos);
     r = h.call(grep_tool(), {{"refs", "expand_braces"}, {"path", "src"}});
     INFO(r.content);
-    CHECK(r.content.find("src/lol/tools/glob.cpp:") != std::string::npos);
+    CHECK(r.content.find("src/lol/tools/glob.cpp\n") != std::string::npos);
     // the definition itself is no use of it
     CHECK(r.content.find("expand_braces(std::string_view pattern) {") == std::string::npos);
 }
@@ -445,7 +445,7 @@ TEST_CASE("grep {def}: an edit staged while git is asked never pairs new bytes w
     (void)put(h.dir, "a.py", "def stale():\n    pass\n");
     REQUIRE_FALSE(h.call(bash_tool(), cmd("git init -q && git add a.py")).is_error);
     REQUIRE_FALSE(h.call(bash_tool(), cmd("git " + id + " commit -qm base")).is_error);
-    CHECK(h.call(grep_tool(), {{"def", "stale"}}).content == "a.py:1:def stale():"); // cached
+    CHECK(h.call(grep_tool(), {{"def", "stale"}}).content == "a.py\n1:def stale():"); // cached
 
     // A git whose `status` first rewrites and stages a.py, once: the edit lands between lol's two
     // queries. The real git is found on PATH before PATH is replaced.
@@ -479,5 +479,5 @@ TEST_CASE("grep {def}: an edit staged while git is asked never pairs new bytes w
     const lol::test::ScopedEnv path({{"PATH", path_value.c_str()}});
     // Before: ls-files gave the old blob, status saw nothing unstaged, and the cached old blob
     // put `stale` on line 1 of a file that now holds it on line 3.
-    CHECK(h.call(grep_tool(), {{"def", "stale"}}).content == "a.py:3:def stale():");
+    CHECK(h.call(grep_tool(), {{"def", "stale"}}).content == "a.py\n3:def stale():");
 }

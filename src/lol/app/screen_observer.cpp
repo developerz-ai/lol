@@ -1,17 +1,37 @@
 #include "lol/app/screen_observer.hpp"
 
+#include "lol/agent/claims.hpp"
 #include "lol/agent/history.hpp"
 #include "lol/agent/judge.hpp"
 #include "lol/app/log.hpp"
+#include "lol/app/observers.hpp"
 #include "lol/app/tool_facts.hpp"
 #include "lol/ui/format.hpp"
 #include "lol/ui/panel.hpp"
 #include "lol/ui/text.hpp"
 
+#include <algorithm>
+#include <charconv>
+#include <chrono>
+#include <cstdint>
 #include <format>
+#include <iterator>
+#include <string>
+#include <string_view>
+#include <system_error>
 #include <utility>
 
 namespace lol::app {
+
+namespace {
+
+// Without the blanks and empty lines around it.
+std::string_view trimmed(std::string_view text) {
+    text = text.substr(0, text.find_last_not_of("\n ") + 1);
+    return text.substr(std::min(text.find_first_not_of("\n "), text.size()));
+}
+
+} // namespace
 
 void ScreenObserver::on_text(std::string_view agent, std::string_view delta) {
     if (agent != "main") {
@@ -19,17 +39,32 @@ void ScreenObserver::on_text(std::string_view agent, std::string_view delta) {
     }
     const std::scoped_lock lock(mutex_);
     markdown_.set_width(screen_.size().cols); // the window may have changed since the last one
-    print(markdown_.feed(delta));
+    if (std::exchange(called_, false)) {
+        said_.clear();
+    }
+    said_ += delta;
+    const auto lines = markdown_.feed(delta);
     // Only what can fill the preview's rows: the whole open block, at each delta, is O(n²).
     const std::vector<std::string> preview{std::string{
         ui::text::tail_rows(markdown_.pending(), ui::kPreviewMaxRows, screen_.size().cols)}};
-    screen_.set_preview(preview);
+    screen_.set_preview(preview); // first: a finished line never shows beside its raw copy
+    print(lines);
+}
+
+void ScreenObserver::on_usage(std::string_view agent,
+                              std::string_view /*model*/,
+                              const provider::Usage& /*usage*/) {
+    if (agent == "main") { // its reply is whole: what others say now stands below it
+        const std::scoped_lock lock(mutex_);
+        flush_text();
+    }
 }
 
 void ScreenObserver::on_tool(std::string_view agent, const provider::ToolCall& call) {
     const std::scoped_lock lock(mutex_);
     if (agent == "main") {
         flush_text();
+        called_ = true; // a report can come with the call that ticks the last item off
     } else if (final_commands(call).empty()) {
         return;
     }
@@ -83,36 +118,73 @@ void ScreenObserver::on_agent(std::string_view name,
 void ScreenObserver::on_judge(const agent::Verdict& verdict) {
     const std::scoped_lock lock(mutex_);
     flush_text();
-    std::string line = verdict.met                    ? "✓ judge: met"
-                       : verdict.wait.value_or(false) ? "… judge: waits for what still runs"
-                                                      : "✗ judge: not met";
-    for (const auto& gap : verdict.gaps) {
-        line += " · " + ui::text::sanitize(gap);
+    judged_ = std::exchange(said_, {});
+    const std::string line = verdict.met                    ? "✓ judge: met"
+                             : verdict.wait.value_or(false) ? "… judge: waits for what still runs"
+                                                            : "✗ judge: not met";
+    if (verdict.gaps.size() < 2) {
+        say_line(line +
+                 (verdict.gaps.empty() ? "" : " · " + ui::text::sanitize(verdict.gaps.front())));
+        return;
     }
     print({line});
+    for (const auto& gap : verdict.gaps) { // each can be read alone
+        say_line("  · " + ui::text::sanitize(gap));
+    }
 }
+
+namespace {
+
+// `23608 tok · 6s`, as the model reads it → `23.6k tok · 6s`.
+std::string short_tokens(std::string_view cost) {
+    std::uint64_t tokens = 0;
+    const auto [end, ec] = std::from_chars(cost.data(), cost.data() + cost.size(), tokens);
+    if (ec != std::errc{}) {
+        return std::string{cost};
+    }
+    return ui::show::tokens(tokens) + std::string{end, cost.data() + cost.size()};
+}
+
+} // namespace
 
 void ScreenObserver::on_mail(std::string_view from, std::string_view to, std::string_view text) {
     const std::scoped_lock lock(mutex_);
-    print({std::format("✉ {} → {}: {}",
-                       style_.agent(from, ui::text::sanitize(from)),
-                       style_.agent(to, ui::text::sanitize(to)),
-                       ui::text::sanitize(agent::first_line(text)))});
+    if (const auto report =
+            agent::report_mail(text)) { // its end, on one row: what it did before what it cost
+        std::string row = std::format("{} {}{}",
+                                      report->finished ? "✓" : "✗",
+                                      style_.agent(from, ui::text::sanitize(from)),
+                                      report->finished ? "" : " stopped early");
+        for (const auto& part : {std::string{report->gist}, short_tokens(report->cost)}) {
+            row += part.empty() ? "" : " · " + ui::text::sanitize(part);
+        }
+        print({ui::text::truncate(row, screen_.size().cols)});
+        return;
+    }
+    say_line(std::format("✉ {} → {}: {}",
+                         style_.agent(from, ui::text::sanitize(from)),
+                         style_.agent(to, ui::text::sanitize(to)),
+                         ui::text::sanitize(agent::first_line(text))));
 }
 
 void ScreenObserver::on_park(std::chrono::system_clock::time_point until) {
     const std::scoped_lock lock(mutex_);
-    print({std::format("⏸ out of fuel: goes on by itself at {}", ui::show::clock_hm(until))});
+    const auto now = std::chrono::system_clock::now();
+    say_line(std::format("⏸ out of fuel until {}: goes on by itself{}",
+                         until_text(until, now),
+                         until - now < std::chrono::hours{1}
+                             ? ""
+                             : "; now with another model: Esc, /model, then type on"));
 }
 
 void ScreenObserver::on_wait(std::string_view provider,
                              std::chrono::system_clock::time_point since,
                              std::string_view why) {
     const std::scoped_lock lock(mutex_);
-    print({std::format("⏸ waiting for {} since {} ({}): goes on by itself",
-                       provider,
-                       ui::show::clock_hm(since),
-                       ui::text::sanitize(agent::first_line(why)))});
+    say_line(std::format("⏸ waiting for {} since {} ({}): goes on by itself",
+                         provider,
+                         ui::show::clock_hm(since),
+                         ui::text::sanitize(agent::first_line(why))));
 }
 
 void ScreenObserver::on_wait_over(std::string_view provider, bool answered) {
@@ -128,18 +200,40 @@ void ScreenObserver::on_restart(std::string_view agent) {
     }
     const std::scoped_lock lock(mutex_);
     flush_text();
+    said_.clear();
     print({"↻ the reply was cut off; asking again"});
 }
 
 void ScreenObserver::on_notice(std::string_view text) {
     const std::scoped_lock lock(mutex_);
-    print({"  " + ui::text::sanitize(agent::first_line(text))});
+    say_line("  " + ui::text::sanitize(agent::first_line(text)));
 }
 
-void ScreenObserver::end_run() {
+void ScreenObserver::end_run(std::string_view report) {
     const std::scoped_lock lock(mutex_);
     flush_text();
     show_stopped("main");
+    const auto words = [](std::string& of) {
+        return std::string{trimmed(ui::text::sanitize(std::exchange(of, {})))};
+    };
+    const auto judged = words(judged_);
+    const auto said = words(said_);
+    // The last reply is on the screen already, and is the report, or how it starts, most of the
+    // time; what lol adds at the report's end came after the verdict. After a judge round the last
+    // reply can be the answer to a gap: then the report shows whole.
+    // Whole lines only: "Added auth" is not how "Added authentication" starts.
+    auto rest = trimmed(report);
+    if (const auto& start = judged.empty() ? said : judged;
+        !start.empty() && (std::string{rest} + "\n").starts_with(start + "\n")) {
+        rest.remove_prefix(start.size());
+        if (!judged.empty() && rest.ends_with("\n" + said)) {
+            rest.remove_suffix(said.size());
+        }
+        rest = trimmed(rest);
+    }
+    auto lines = markdown_.feed(rest);
+    std::ranges::move(markdown_.finish(), std::back_inserter(lines));
+    print(lines);
 }
 
 void ScreenObserver::say_all(const std::vector<std::string>& lines) {
@@ -148,8 +242,13 @@ void ScreenObserver::say_all(const std::vector<std::string>& lines) {
 }
 
 void ScreenObserver::flush_text() {
-    print(markdown_.finish());
-    screen_.set_preview({});
+    const auto rest = markdown_.finish();
+    screen_.set_preview({}); // first, as in on_text
+    print(rest);
+}
+
+void ScreenObserver::say_line(std::string_view line) {
+    print(ui::text::wrap_line(line, screen_.size().cols, 4));
 }
 
 void ScreenObserver::print(const std::vector<std::string>& lines) {

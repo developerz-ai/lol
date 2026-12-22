@@ -229,3 +229,16 @@ TEST_CASE("glob: a linked worktree honours the repository's info/exclude", "[too
     CHECK(h.call(glob_tool(), {{"pattern", "*.txt"}, {"path", (h.dir / "wt").string()}}).content ==
           "wt/a.txt");
 }
+
+TEST_CASE("glob: an absolute pattern is not looked up under the root", "[tools][glob]") {
+    // With a directory of the same path below the root, the file it names became `<file>/**`.
+    ToolHarness h;
+    (void)put(h.dir, "out", "x");
+    const auto file = (h.dir / "out").string();
+    (void)put(h.dir, file.substr(1) + "/inner.txt", "x");
+    const auto r = h.call(lol::tools::glob_tool(), {{"pattern", file}});
+    INFO(r.content);
+    CHECK_FALSE(r.is_error);
+    CHECK(r.content.starts_with("out"));
+    CHECK_FALSE(r.content.contains("inner.txt"));
+}

@@ -44,6 +44,7 @@ struct Where {
     std::filesystem::path scratch{};     // tmp/lol, wherever it is
     const UserWork* user_work = nullptr; // null: nobody recorded it, so nothing is refused for it
     bool background = false;             // the command runs as a background task
+    const config::Scrubber* known = nullptr; // configured keys: secrets in public text too
 };
 
 // Where a refused command is told to move what must not be lost: the weekly sweep of the scratch
@@ -64,6 +65,16 @@ inline constexpr std::string_view kKeptDir = "kept";
 // here-document bodies are data, not commands. What a classifier of commands looks at.
 [[nodiscard]] std::vector<std::vector<std::string>> command_words(std::string_view command);
 
+// The repository git finds from `dir`, a bare one too, by the git directory all its worktrees
+// share, links resolved: they share the branches as well. `dir` itself where there is none.
+[[nodiscard]] std::filesystem::path repo_of(const std::filesystem::path& dir);
+
+// The repositories (repo_of) that a `git push` in the command may push from, `cwd`'s always among
+// them: a `cd` may not last. An empty path: it may be any (`cd "$d"`, `--git-dir`). No path: the
+// command has no push.
+[[nodiscard]] std::vector<std::filesystem::path> pushed_from(std::string_view command,
+                                                             const std::filesystem::path& cwd);
+
 // Does the command create a commit, and from what? The bash tool then scans that diff first.
 enum class CommitScope : std::uint8_t {
     none,   // no `git commit`
@@ -72,17 +83,23 @@ enum class CommitScope : std::uint8_t {
 };
 [[nodiscard]] CommitScope commit_scope(std::string_view command);
 
-// The commit a bash call would make, decided before it runs. A commit must run alone in its call
-// (after `cd <dir>` at most): then nothing else in the call can change what it commits, and the
-// diff scanned before it runs is exactly the candidate. Anything else is refused with the calls to
-// run instead.
+// The commit a bash call would make, decided before it runs. No key is committed unseen: what the
+// commit takes is scanned first where nothing before it in the call can change that (`cd <dir>`,
+// commands that read, and `git add`, which `stage` runs ahead of the scan; it may run twice, and a
+// failure of it means the scan has not seen everything). After an edit, a build, or a `git add`
+// that may or may not run, what it takes is known too late: then the commit is scanned `after` it
+// is made. Refused is only what neither can check, such as one the same call may push.
 struct CommitPlan {
     CommitScope scope = CommitScope::none;
     std::filesystem::path dir{}; // where it commits: the cwd after `cd <dir>` and `git -C`
+    std::string stage{};         // shell to run in the cwd before the scan; empty = nothing
+    bool after = false;          // scan what the call committed, once it ran
     std::string refusal{};       // non-empty: refused, saying exactly how to run it instead
 };
 
-[[nodiscard]] CommitPlan commit_plan(std::string_view command, const std::filesystem::path& cwd);
+[[nodiscard]] CommitPlan commit_plan(std::string_view command,
+                                     const std::filesystem::path& cwd,
+                                     const config::Scrubber* known = nullptr);
 
 struct SecretHit {
     std::string file{};
@@ -98,8 +115,8 @@ struct SecretHit {
 
 // scan_diff over a diff that arrives in pieces (a `git diff` read as it streams): it holds one line
 // at a time (at most kMaxLine bytes) and the hits, never the diff, so a commit of any size is
-// checked whole. An added line longer than kMaxLine cannot be checked: it is a hit of its own,
-// never a silent pass.
+// checked whole. A longer line (a minified bundle, a notebook's image) is checked in parts that
+// overlap by kOverlap, more than any key is long.
 class SecretScanner {
 public:
     explicit SecretScanner(const config::Scrubber* known = nullptr);
@@ -110,20 +127,28 @@ public:
     ~SecretScanner();
 
     static constexpr std::size_t kMaxLine = 1024UZ * 1024;
+    static constexpr std::size_t kOverlap = 4096;
 
     void feed(std::string_view chunk); // any slicing
     [[nodiscard]] std::vector<SecretHit> finish() &&;
 
 private:
+    void check_part();
+    void end_line();
+
     class Impl;
     std::unique_ptr<Impl> impl_;
-    std::string partial_;   // the line not ended yet
-    bool overlong_ = false; // inside a line past kMaxLine: skipped to its newline
+    std::string partial_;   // the line not ended yet; of a long one, what is not checked
+    bool overlong_ = false; // inside a line past kMaxLine
     char marker_ = ' ';     // that line's first character (+, -, space)
 };
 
 // Refuses a commit whose diff has hits, naming file:line and the .gitignore fix.
 [[nodiscard]] Verdict secrets_verdict(const std::vector<SecretHit>& hits);
+
+// The same for commits that are made already. `way_back`: how to get at them, up to the advice.
+[[nodiscard]] std::string secrets_committed(const std::vector<SecretHit>& hits,
+                                            std::string_view way_back);
 [[nodiscard]] Verdict check_commit_diff(std::string_view unified_diff);
 
 // Text about to leave the machine (a PR body, a thread reply, a commit message): a secret shape,
@@ -132,6 +157,10 @@ private:
 // value). Public repos keep what they get forever.
 [[nodiscard]] std::optional<std::string> scan_public_text(std::string_view text,
                                                           const config::Scrubber* known = nullptr);
+
+// The same for keys alone, not for local paths.
+[[nodiscard]] std::optional<std::string> scan_secrets(std::string_view text,
+                                                      const config::Scrubber* known = nullptr);
 
 // write: a scratch-looking file at the repo root goes to tmp/lol/ instead.
 struct WriteRedirect {
@@ -143,7 +172,7 @@ struct WriteRedirect {
                                                           const Where& where);
 
 // Allowed, but reported as "gate loosened" in the final report: a diff that disables a lint rule,
-// adds skip/only/xfail, or lowers a coverage floor.
+// adds skip/only/xfail, lowers a coverage floor, or changes what an existing test expects.
 struct Loosening {
     std::string file{};
     std::uint64_t line = 0;
@@ -152,6 +181,26 @@ struct Loosening {
 };
 
 [[nodiscard]] std::vector<Loosening> loosened(std::string_view unified_diff);
+
+// loosened over a diff that comes in pieces, whole lines with their file's header before them (a
+// hunk at a time, say): an assertion one hunk takes out may stand in the next.
+class LooseningScanner {
+public:
+    LooseningScanner();
+    ~LooseningScanner();
+    LooseningScanner(LooseningScanner&&) noexcept;
+    LooseningScanner& operator=(LooseningScanner&&) noexcept;
+    LooseningScanner(const LooseningScanner&) = delete;
+    LooseningScanner& operator=(const LooseningScanner&) = delete;
+
+    void feed(std::string_view piece);
+    // What the pieces held; the next piece starts a new diff.
+    [[nodiscard]] std::vector<Loosening> finish();
+
+private:
+    class Impl;
+    std::unique_ptr<Impl> impl_;
+};
 
 // Changes whenever HEAD of the checkout around `dir` moves: a commit, a checkout, a pull. Cheap
 // (the size of its reflog, HEAD and its branch's loose ref; no process); empty outside a checkout.

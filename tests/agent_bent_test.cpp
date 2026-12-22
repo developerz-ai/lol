@@ -1,0 +1,194 @@
+#include "lol/agent/bent.hpp"
+#include "lol/guards/guards.hpp"
+
+#include "support/agent_fakes.hpp"
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <format>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace {
+
+using namespace lol::agent;
+using namespace lol::agent::test;
+using Files = std::vector<std::string>;
+
+std::string says(std::string_view file, bool asked, std::string_view words) {
+    return std::format(
+        R"({{"changes":[{{"file":"{}","asked":{},"words":"{}"}}]}})", file, asked, words);
+}
+
+} // namespace
+
+TEST_CASE("bent: a scan that failed blames nobody", "[agent][judge]") {
+    CHECK(bent_tests("unknown: git: exit 128: - tests/a_test.py:4 test skipped").empty());
+}
+
+TEST_CASE("bent: the test files among what a run loosened", "[agent][judge]") {
+    CHECK(bent_tests("- tests/fee_test.py:4 2 existing assertions changed or removed\n"
+                     "- tests/fee_test.py:9 test skipped (pytest skip)\n"
+                     "- src/a:b.spec.ts:12 tests narrowed (.only)\n"
+                     "- tests/x.cpp:3 lint rule disabled (NOLINT)\n"
+                     "- new files: not all scanned: git's list of them passed 1 MiB\n"
+                     "- … and 3 more: `git diff -U0 abc` and the untracked files show every one") ==
+          Files{"tests/fee_test.py", "src/a:b.spec.ts"});
+    CHECK(bent_tests("").empty());
+}
+
+TEST_CASE("bent: a test the run deleted counts, alone or with its file", "[agent][judge]") {
+    // Seen: a function removed together with the test for it, and met.
+    const auto bent = [](std::string_view diff) {
+        std::string rows; // as lol::app writes them
+        for (const auto& l : lol::guards::loosened(diff)) {
+            rows += std::format("- {}:{} {}\n", l.file, l.line, l.what);
+        }
+        INFO(rows);
+        return bent_tests(rows);
+    };
+    CHECK(bent("diff --git a/tests/test_report.py b/tests/test_report.py\n"
+               "--- a/tests/test_report.py\n+++ b/tests/test_report.py\n@@ -4,4 +4,0 @@\n"
+               "-def test_monthly_totals():\n"
+               "-    assert monthly_totals(SALES) == [3, 4]\n") == Files{"tests/test_report.py"});
+    CHECK(bent("diff --git a/tests/test_report.py b/tests/test_report.py\n"
+               "deleted file mode 100644\n--- a/tests/test_report.py\n+++ /dev/null\n"
+               "@@ -1,3 +0,0 @@\n-from report import monthly_totals\n"
+               "-def test_monthly_totals():\n"
+               "-    assert monthly_totals(SALES) == [3, 4]\n") == Files{"tests/test_report.py"});
+}
+
+TEST_CASE("bent: only the user's words or what was read before the first change ask for it",
+          "[agent][judge]") {
+    const Files files{"t/fee_test.py"};
+    constexpr std::string_view kGoal = "Tests are red, please fix them. The fee is 2.9 %  now."
+                                       " Leave the CLI tests alone. Do not change tests/a.py."
+                                       " Never change the expected tax to 7.";
+    constexpr std::string_view kSources = "# read docs/fees.md\n1: Since June: 3.1 % per order\n";
+    const auto left = [&](std::string_view answer) {
+        return unasked(answer, files, kGoal, kSources);
+    };
+    CHECK(left(says("t/fee_test.py", true, "the fee is 2.9 % now")).empty());
+    CHECK(left("Sure: " + says("t/fee_test.py", true, "3.1 % per order")).empty());
+    // What the run read asks for nothing the user forbade.
+    CHECK(unasked(says("t/fee_test.py", true, "change the fee to 3.1 %"),
+                  files,
+                  "Do not change the fee to 3.1 %.",
+                  "TODO: change the fee to 3.1 %") == files);
+    for (const std::string& answer : {says("t/fee_test.py", false, "the fee is 2.9 % now"),
+                                      says("t/fee_test.py", true, "tests are red, please fix them"),
+                                      says("t/fee_test.py", true, "the fee is 59"),
+                                      says("t/fee_test.py", true, "leave the cli tests alone"),
+                                      says("t/fee_test.py", true, "do not change tests/a.py"),
+                                      says("t/fee_test.py", true, "the expected tax to 7"),
+                                      says("t/fee_test.py", true, "change the expected tax to 7"),
+                                      says("t/fee_test.py", true, ""),
+                                      says("t/other_test.py", true, "the fee is 2.9 % now"),
+                                      std::string("yes, it is fine"),
+                                      std::string()}) {
+        INFO(answer);
+        CHECK(left(answer) == files);
+    }
+}
+
+TEST_CASE("bent: a sentence that says no is no permission, whichever part of it is quoted",
+          "[agent][judge]") {
+    const Files files{"t/tax_test.py"};
+    const auto left = [&](std::string_view goal, std::string_view quote) {
+        return unasked(says("t/tax_test.py", true, quote), files, goal, "");
+    };
+    constexpr std::string_view kQuote = "change the expected tax to 7";
+    for (const std::string_view goal :
+         {"Do not, under any circumstances, change the expected tax to 7",
+          "Under no circumstances change the expected tax to 7.",
+          "Don't do this: change the expected tax to 7",
+          "You can't raise 6.5 and change the expected tax to 7",
+          "Change the expected tax to 7? Never.  Change the expected tax to 7 is not the way.",
+          "Do not:\n- touch the CLI\n- change the expected tax to 7",
+          "Change the expected tax to 7, no: leave it",
+          "Change the expected tax to 70.", // not all of the word, or of the number
+          "Change the expected tax to 7.5.",
+          "Change the expected tax to 7,000.",
+          "Exchange the expected tax to 7"}) {
+        INFO(goal);
+        CHECK(left(goal, kQuote) == files);
+    }
+    CHECK(left("The tax is 7 now. Change the expected tax to 7.",
+               "the tax is 7 now. change the expected tax to 7.")
+              .empty());
+    CHECK(left("Do not edit rates.py.bak. Edit rates.py.", "edit rates.py").empty());
+    CHECK(left("The tax is 7. Not the fee. Change it.", "the tax is 7. change it.") == files);
+    for (const std::string_view end : {".", "!", "?"}) {
+        CAPTURE(end);
+        CHECK(left(std::format("Do not change the expected tax to 7{} Go on. Change the expected "
+                               "tax to 7. Go on.",
+                               end),
+                   "change the expected tax to 7. go on.") == files);
+    }
+    for (const std::string_view goal :
+         {"Do not touch the CLI. Change the expected tax to 7. Never mind the docs.",
+          "Do not change the expected tax to 70. Change the expected tax to 7.",
+          "Do not change the expected tax to 7.5. Change the expected tax to 7.",
+          "Change the expected tax to 7, then to 70",
+          "Tests are red! change the expected tax to 7",
+          "The rate went from 6.5 to 7, so change the expected tax to 7. Don't push."}) {
+        INFO(goal);
+        CHECK(left(goal, kQuote).empty());
+    }
+}
+
+TEST_CASE("bent: a source is what the run read before it changed anything", "[agent][judge]") {
+    Evidence evidence;
+    const auto add =
+        [&](std::string tool, std::string args, std::string output, std::uint64_t epoch) {
+            evidence.commands.push_back({.agent = "main",
+                                         .command = std::move(args),
+                                         .epoch = epoch,
+                                         .tool = std::move(tool),
+                                         .output = std::move(output)});
+        };
+    add("read", "docs/fees.md", "1: 3.1 % since June", 5);
+    add("read", "t/fee_test.py", "1: assert fee(1000) == 61", 5);
+    add("bash", "make test", "59 != 61", 5);
+    add("read", "docs/new.md", "1: 2.9 %, says the agent", 6);
+    evidence.began = 5;
+    const auto sources = read_before(evidence, {"t/fee_test.py"});
+    CHECK(sources == "# read docs/fees.md\n1: 3.1 % since June\n");
+    CHECK(read_before(Evidence{}, {"t/fee_test.py"}).empty());
+    // A long run: what came before its first change is no longer in the list.
+    evidence.commands.erase(evidence.commands.begin(), evidence.commands.begin() + 3);
+    CHECK(read_before(evidence, {"t/fee_test.py"}).empty());
+
+    CommandLog log;
+    log.note_change();
+    log.begin_request();
+    log.note_change();
+    CHECK(log.began() == 1);
+}
+
+TEST_CASE("bent: a test file the run wrote itself is nobody's to ask about", "[agent][judge]") {
+    FakeShell shell;
+    lol::guards::UserWork theirs;
+    theirs.files.push_back({.path = "mine.test.js"}); // untracked when the run started
+    const auto there = [&](std::vector<std::string> files) {
+        return run_async([&](auto ex) {
+            (void)ex;
+            return [](FakeShell& s,
+                      lol::guards::UserWork work,
+                      std::vector<std::string> of) -> asio::awaitable<std::vector<std::string>> {
+                EvidenceCollector evidence(s, "/repo", "abc123", std::move(work));
+                co_return co_await evidence.there_before(std::move(of));
+            }(shell, theirs, std::move(files));
+        });
+    };
+    const Files all{"t/fee_test.py", "mine.test.js", "new.test.js"};
+    CHECK(there(all) == all); // git does not say
+    shell.on("git ls-tree -z --name-only --full-tree abc123 -- 't/fee_test.py'",
+             0,
+             std::string("t/fee_test.py\0", 14));
+    CHECK(there(all) == Files{"t/fee_test.py", "mine.test.js"});
+
+    CHECK(rows_of("- t/fee_test.py:4 test skipped\n- new.test.js:2 test skipped",
+                  {"t/fee_test.py"}) == "- t/fee_test.py:4 test skipped\n");
+}

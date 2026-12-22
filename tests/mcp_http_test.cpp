@@ -6,11 +6,16 @@
 #include "support/tools_fakes.hpp"
 #include "support/tools_mcp_fakes.hpp"
 
+#include <boost/asio/bind_cancellation_slot.hpp>
+#include <boost/asio/cancellation_signal.hpp>
+#include <boost/asio/co_spawn.hpp>
 #include <boost/json/parse.hpp>
 #include <boost/json/serialize.hpp>
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
+#include <chrono>
+#include <exception>
 #include <expected>
 #include <filesystem>
 #include <string>
@@ -53,6 +58,74 @@ std::string method_of(const lol::tools::web::HttpRequest& r) {
 }
 
 } // namespace
+
+TEST_CASE("mcp http: a server that wants a login says how to give it a token", "[tools][mcp]") {
+    boost::asio::io_context io;
+    FakeHttp http;
+    http.replies.push_back(FakeHttp::status(401, "unauthorized"));
+    auto config = http_config();
+    config.headers.clear();
+    Client client(start_http(http, config));
+    const auto hs = lol::test::run(io, client.handshake(Clock::now() + std::chrono::seconds(5)));
+    REQUIRE_FALSE(hs);
+    CHECK(describe(hs.error())
+              .ends_with("HTTP 401: it wants a login (fix: give it a token, headers: "
+                         "{\"Authorization\": \"Bearer "
+                         "${TOKEN}\"} in .mcp.json)"));
+}
+
+TEST_CASE("mcp http: a call the user stops is told to the server, which stays up", "[tools][mcp]") {
+    boost::asio::io_context io;
+    FakeHttp http;
+    http.replies.push_back(FakeHttp::json_result(init_result()));
+    http.replies.push_back(FakeHttp::status(202));
+    http.replies.push_back(FakeHttp::json_result(tools_page("t")));
+    http.replies.push_back(FakeHttp::json_result(json::object{}));
+    http.replies.push_back(FakeHttp::status(202));
+    Client client(start_http(http, http_config()));
+    const auto soon = [] { return Clock::now() + std::chrono::seconds(5); };
+    REQUIRE(lol::test::run(io, client.handshake(soon())));
+    http.delay = std::chrono::milliseconds(50);
+    boost::asio::cancellation_signal esc;
+    const auto before = http.requests.size();
+    boost::asio::co_spawn(io,
+                          client.call("t", {}, soon()),
+                          boost::asio::bind_cancellation_slot(
+                              esc.slot(), [](const std::exception_ptr&, const auto&) {}));
+    REQUIRE(lol::test::run_until(io, [&] { return http.requests.size() > before; }));
+    esc.emit(boost::asio::cancellation_type::terminal);
+    io.restart();
+    io.run();
+    CHECK(client.transport().alive());
+    CHECK(method_of(http.requests.back()) == "notifications/cancelled");
+}
+
+TEST_CASE("mcp http: closing waits for no server past its deadline", "[tools][mcp]") {
+    boost::asio::io_context io;
+    FakeHttp http;
+    http.replies.push_back(FakeHttp::json_result(init_result(), {{"Mcp-Session-Id", "s"}}));
+    http.replies.push_back(FakeHttp::status(202));
+    http.replies.push_back(FakeHttp::json_result(tools_page("t")));
+    http.replies.push_back(FakeHttp::status(200));
+    Client client(start_http(http, http_config()));
+    REQUIRE(lol::test::run(io, client.handshake(Clock::now() + std::chrono::seconds(5))));
+    http.delay = std::chrono::seconds(4); // it says something now and then: never silent
+    const auto start = Clock::now();
+    SECTION("its own") {
+        lol::test::run(io, client.transport().close(start + std::chrono::milliseconds(50)));
+    }
+    SECTION("that of a second close, while the first still waits") {
+        bool closed = false;
+        boost::asio::co_spawn(io, client.transport().close(), [&closed](const std::exception_ptr&) {
+            closed = true;
+        });
+        REQUIRE(lol::test::run_until(io, [&] { return http.requests.back().method == "DELETE"; }));
+        lol::test::run(io, client.transport().close(Clock::now()));
+        REQUIRE(lol::test::run_until(io, [&] { return closed; }));
+    }
+    CHECK(http.requests.back().method == "DELETE");
+    CHECK(Clock::now() - start < std::chrono::seconds(3));
+}
 
 TEST_CASE("mcp http: a credential echoed by the server never reaches a diagnostic",
           "[tools][mcp]") {
@@ -268,7 +341,7 @@ TEST_CASE("mcp http: after a session expiry the next call opens a new session; n
     o.connect_deadline = std::chrono::seconds(5);
     o.call_timeout = std::chrono::seconds(5);
     Manager m(h.io.get_executor(), o, nullptr, &http);
-    m.start({http_config()});
+    m.reconcile({http_config()});
     REQUIRE(lol::test::run_until(h.io, [&m] { return m.settled(); }));
     const auto tool = gateway_tool(m, lol::tools::Tier::main);
     const auto args = calling({{"server", "remote"}, {"tool", "a"}});
@@ -382,7 +455,7 @@ TEST_CASE("mcp list: a one-line description never splits a UTF-8 character", "[t
     ManagerOptions o;
     o.connect_deadline = std::chrono::seconds(5);
     Manager m(h.io.get_executor(), o, nullptr, &http);
-    m.start({http_config()});
+    m.reconcile({http_config()});
     const auto r =
         h.call(gateway_tool(m, lol::tools::Tier::main), json::object{{"server", "remote"}});
     REQUIRE_FALSE(r.is_error);
@@ -418,7 +491,7 @@ TEST_CASE("mcp manager: a reconfigured server is dialled at its new address; aft
     ManagerOptions o;
     o.connect_deadline = std::chrono::seconds(5);
     Manager m(h.io.get_executor(), o, nullptr, &http);
-    m.start({http_config()});
+    m.reconcile({http_config()});
     REQUIRE(lol::test::run_until(h.io, [&m] { return m.settled(); }));
     CHECK(http.requests.empty()); // lazy: nothing sent before the first use
     REQUIRE(lol::test::run(h.io, m.list({})).at(0).state == "ready");
@@ -460,7 +533,7 @@ lol::tools::ToolResult shot_with(lol::test::ToolHarness& h,
     o.result_cap = result_cap;
     o.image_cap = image_cap;
     Manager m(h.io.get_executor(), o, nullptr, &http);
-    m.start({http_config()});
+    m.reconcile({http_config()});
     REQUIRE(lol::test::run_until(h.io, [&m] { return m.settled(); }));
     auto r = h.call(gateway_tool(m, lol::tools::Tier::main),
                     calling({{"server", "remote"}, {"tool", "shot"}}));
@@ -557,7 +630,7 @@ TEST_CASE("mcp call: text and notices share one result budget", "[tools][mcp]") 
         o.call_timeout = std::chrono::seconds(5);
         o.result_cap = 1024;
         Manager m(h.io.get_executor(), o, nullptr, &http);
-        m.start({http_config()});
+        m.reconcile({http_config()});
         REQUIRE(lol::test::run_until(h.io, [&m] { return m.settled(); }));
         auto r = h.call(gateway_tool(m, lol::tools::Tier::main),
                         calling({{"server", "remote"}, {"tool", "shot"}}));

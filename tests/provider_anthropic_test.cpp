@@ -78,7 +78,8 @@ TEST_CASE("anthropic encoder golden request", "[provider][anthropic]") {
       "model": "claude-test", "max_tokens": 32000, "stream": true,
       "system": [{"type": "text", "text": "You are lol.", "cache_control": {"type": "ephemeral"}}],
       "messages": [
-        {"role": "user", "content": [{"type": "text", "text": "read main"}]},
+        {"role": "user", "content": [{"type": "text", "text": "read main",
+                                      "cache_control": {"type": "ephemeral"}}]},
         {"role": "assistant", "content": [
           {"type": "thinking", "thinking": "look first", "signature": "sig-a"},
           {"type": "tool_use", "id": "toolu_1", "name": "read", "input": {"path": "main.cpp"}}]},
@@ -102,7 +103,7 @@ TEST_CASE("anthropic encoder golden request", "[provider][anthropic]") {
 
 TEST_CASE("anthropic encoder drops another provider's thinking", "[provider][anthropic]") {
     auto req = conversation();
-    req.messages[1].provider = "openrouter";
+    req.messages.edit(1).provider = "openrouter";
     req.messages.push_back(Message{.role = Role::assistant,
                                    .parts = {Thinking{.text = "only thought", .signature = "s"}},
                                    .provider = "zai"});

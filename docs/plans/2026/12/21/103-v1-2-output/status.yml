@@ -1,0 +1,21 @@
+plan: 103-v1-2-output
+title: "v1.2: more shipped per run, less to look at"
+status: in_progress
+created_by: "claude (opus 5.6), coordinator"
+worked_by: "claude (opus 5.6), coordinator + 20 seats (14 here, 6 on plan 102)"
+owner: developerz-ai
+percent: 95
+current_focus: "the review rounds of PR 145, then the release"
+slices:
+  - { file: 01-product.md, status: in_progress, percent: 95 }
+prs:
+  - { id: 1, slices: [01-product.md], base: main, depends_on: ["102"], gate: "heavy bin/check", number: 145, state: open }
+evidence:
+  - "one-file edit loop (touch a .cpp, relink lol_tests, 8 cores): 11.3 s -> 5.3 s with a thin Debug archive (b9f4e1a)"
+works: []
+tried_failed:
+  - "ETA from this repo's past runs: 3 of 8 predictions held for time, 1 of 8 for cost, median off by 1.8x on 13 recorded runs; length follows the ask, not the repo"
+  - "'Back at the desk' summary: the pulse is at most 10 min old and the report is the last thing on screen"
+deviations: []
+next_step: "merge PR 145, publish v1.2.0, then the status lines of README, CLAUDE.md, docs/README and the roadmap"
+last_updated: 2026-12-22

@@ -10,6 +10,9 @@
 #include "lol/store/usage.hpp"
 
 #include "support/store_fakes.hpp"
+#include <signal.h> // NOLINT(modernize-deprecated-headers): kill(2)
+#include <sqlite3.h>
+#include <unistd.h>
 
 #include <SQLiteCpp/Database.h>
 #include <catch2/catch_test_macros.hpp>
@@ -19,10 +22,12 @@
 #include <format>
 #include <map>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
 using namespace lol::store;
+using lol::store::test::Child;
 using lol::store::test::FakeClock;
 using lol::store::test::read_file;
 using lol::store::test::TempDir;
@@ -67,6 +72,29 @@ bool session_secret_empty(Db& db, std::int64_t id) {
     return q.executeStep() && q.getColumn(0).getInt() == 1;
 }
 
+// For a forked child, on every connection it opens from here on.
+
+std::string kill_before; // NOLINT(cppcoreguidelines-avoid-non-const-global-variables): a C hook's
+
+// kill -9 as the first statement that starts with `kill_before` begins.
+int watch_statements(sqlite3* db, const char** /*error*/, const void* /*api*/) {
+    return sqlite3_trace_v2(
+        db,
+        SQLITE_TRACE_STMT,
+        [](unsigned /*event*/, void* /*context*/, void* /*statement*/, void* sql) {
+            if (std::string_view{static_cast<const char*>(sql)}.starts_with(kill_before)) {
+                ::kill(::getpid(), SIGKILL);
+            }
+            return 0;
+        },
+        nullptr);
+}
+
+// The database may not take one page more, as on a full disk.
+int no_room_to_grow(sqlite3* db, const char** /*error*/, const void* /*api*/) {
+    return sqlite3_exec(db, "PRAGMA max_page_count = 1", nullptr, nullptr, nullptr);
+}
+
 } // namespace
 
 TEST_CASE("upgrade: a newer lol.db than this lol is refused, not changed", "[store][upgrade]") {
@@ -84,9 +112,10 @@ TEST_CASE("upgrade: a newer lol.db than this lol is refused, not changed", "[sto
 
 TEST_CASE("upgrade: lol.db of an earlier release opens, migrated, with nothing lost",
           "[store][upgrade]") {
-    const auto release = GENERATE(as<std::string>{}, "v0.1.0", "v0.1.3", "v1.0.0");
-    // v1.0.0 carried v0.1.3's rows up and archived one message in a compaction.
-    const int archived_before = release == "v1.0.0" ? 1 : 0;
+    const auto release = GENERATE(as<std::string>{}, "v0.1.0", "v0.1.3", "v1.0.0", "v1.1.0");
+    // v1.0.0 carried v0.1.3's rows up and archived one message in a compaction; v1.1.0 carried
+    // those up and gave the session a secret.
+    const int archived_before = release >= "v1.0.0" ? 1 : 0;
     INFO(release);
     const TempDir dir;
     const auto path = restore(dir, release);
@@ -146,9 +175,11 @@ TEST_CASE("upgrade: lol.db of an earlier release opens, migrated, with nothing l
     CHECK(messages::archived(*db, session.id).value().size() ==
           5 + static_cast<std::size_t>(archived_before));
     // RT1: a session of an older lol gets its secret when it is resumed, and keeps it.
-    CHECK(session_secret_empty(*db, session.id));
+    const bool had_secret = release == "v1.1.0";
+    CHECK(session_secret_empty(*db, session.id) != had_secret);
     const auto secret = sessions::secret(*db, session.id).value();
     CHECK(secret.size() == 32);
+    CHECK((secret == "00112233445566778899aabbccddeeff") == had_secret);
     CHECK(sessions::secret(*db, session.id).value() == secret);
     REQUIRE(sessions::create(
         *db, {.cwd = std::string{kRepo}, .repo_root = std::string{kRepo}}, clock.at()));
@@ -162,6 +193,72 @@ TEST_CASE("upgrade: lol.db of an earlier release opens, migrated, with nothing l
     REQUIRE(again.has_value());
     CHECK(again->user_version().value() == schema_version());
     CHECK(count(*again, "sessions") == 4);
+}
+
+TEST_CASE("upgrade: a lol killed in the middle of the migration loses nothing",
+          "[store][upgrade]") {
+    // Each step of v6, and what makes it final.
+    const auto killed_at = GENERATE(as<std::string>{},
+                                    "INSERT INTO kv_by_rowid",
+                                    "DROP TABLE kv",
+                                    "ALTER TABLE kv_by_rowid",
+                                    "PRAGMA user_version = 6",
+                                    "COMMIT");
+    INFO(killed_at);
+    const TempDir dir;
+    const auto path = restore(dir, "v1.1.0");
+    Child upgrade([&] {
+        kill_before = killed_at;
+        sqlite3_auto_extension(reinterpret_cast<void (*)()>(&watch_statements)); // NOLINT
+        return Db::open(path) ? 0 : 1;
+    });
+    REQUIRE(upgrade.wait() == 128 + SIGKILL);
+
+    {
+        SQLite::Database raw(path.string(), SQLite::OPEN_READWRITE);
+        CHECK(raw.execAndGet("PRAGMA user_version").getInt() == 5);
+    }
+    auto db = Db::open(path);
+    REQUIRE(db.has_value());
+    CHECK(db->user_version().value() == schema_version());
+    CHECK(count(*db, "kv") == 3);
+    CHECK(count(*db, "sessions") == 3);
+    CHECK(count(*db, "messages") == 7);
+    CHECK(kv::get(*db, "default_model").value() == "work/claude-x");
+    CHECK(db->raw().execAndGet("PRAGMA integrity_check").getString() == "ok");
+}
+
+TEST_CASE("upgrade: a disk without room for the faster kv keeps the one it has",
+          "[store][upgrade]") {
+    const TempDir dir;
+    const auto path = restore(dir, "v1.1.0");
+    Child upgrade([&] {
+        sqlite3_auto_extension(reinterpret_cast<void (*)()>(&no_room_to_grow)); // NOLINT
+        auto db = Db::open(path);
+        const bool usable = db && db->user_version().value() == 5 &&
+                            kv::get(*db, "default_model").value() == "work/claude-x" &&
+                            kv::set(*db, "autocompact", "70%") &&
+                            sessions::set_title(*db, 1, "goes on") &&
+                            messages::list(*db, 1).value().size() == 4;
+        return usable ? 0 : 1;
+    });
+    CHECK(upgrade.wait() == 0);
+    auto db = Db::open(path); // there is room again
+    REQUIRE(db.has_value());
+    CHECK(db->user_version().value() == schema_version());
+    CHECK(count(*db, "kv") == 3);
+    CHECK(kv::get(*db, "autocompact").value() == "70%");
+}
+
+TEST_CASE("upgrade: a schema the code needs is still an error on a full disk", "[store][upgrade]") {
+    const TempDir dir;
+    const auto path = restore(dir, "v0.1.0");
+    Child upgrade([&] {
+        sqlite3_auto_extension(reinterpret_cast<void (*)()>(&no_room_to_grow)); // NOLINT
+        const auto db = Db::open(path);
+        return !db && db.error().message.contains("full") ? 0 : 1;
+    });
+    CHECK(upgrade.wait() == 0);
 }
 
 TEST_CASE("upgrade: heavy rows of an earlier release count as the heavy pool", "[store][upgrade]") {

@@ -3,6 +3,7 @@
 
 #include "support/store_fakes.hpp"
 #include <spawn.h>
+#include <sqlite3.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -20,6 +21,30 @@
 using namespace lol::store;
 using lol::store::test::Child;
 using lol::store::test::TempDir;
+
+TEST_CASE("a small value is read without the big ones beside it", "[store]") {
+    const TempDir dir;
+    const auto path = dir.path() / "lol.db";
+    {
+        auto db = Db::open(path).value();
+        for (const auto* big : {"a", "c", "e"}) { // as the kept model catalogs are
+            REQUIRE(kv::set(db, big, std::string(2'000'000, 'x')).has_value());
+        }
+        REQUIRE(kv::set(db, "d", "small").has_value());
+    }
+    auto db = Db::open(path).value();
+    db.raw().exec("PRAGMA mmap_size = 0"); // a page read from the map is not counted
+    const auto pages_read = [&db] {
+        int now = 0;
+        int peak = 0;
+        REQUIRE(sqlite3_db_status(
+                    db.raw().getHandle(), SQLITE_DBSTATUS_CACHE_MISS, &now, &peak, 0) == SQLITE_OK);
+        return now;
+    };
+    const int before = pages_read();
+    REQUIRE(kv::get(db, "d").value() == "small");
+    CHECK(pages_read() - before < 20); // a big value is 488 pages
+}
 
 TEST_CASE("a DB from a newer lol is refused, not migrated down", "[store]") {
     const TempDir dir;
@@ -219,15 +244,20 @@ TEST_CASE("a damaged lol.db is named, and the fix moves its WAL with it", "[stor
     CHECK(Db::open(path));
 }
 
-TEST_CASE("a lol.db that stays busy is named, and says to wait", "[store][concurrency][slow]") {
+TEST_CASE("a lol.db that stays busy is named, and says to wait", "[store][concurrency]") {
+    // Proves: a lock held past the busy wait is waited for that long, then a busy error that names
+    // the file and says what to do. The wait is an option of open(): 100 ms here, not 5 s.
+    constexpr std::chrono::milliseconds kWait{100};
     const TempDir dir;
     const auto path = dir.path() / "lol.db";
     REQUIRE(Db::open(path));
-    // Another process holds an exclusive lock past busy_timeout: even reading the version waits.
+    // Another process holds an exclusive lock past the busy wait: even reading the version waits.
     SQLite::Database holder(path.string(), SQLite::OPEN_READWRITE);
     holder.exec("PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE");
     holder.exec("CREATE TABLE hold (x)"); // takes the lock now
-    auto db = Db::open(path);
+    const auto started = std::chrono::steady_clock::now();
+    auto db = Db::open(path, kWait);
+    CHECK(std::chrono::steady_clock::now() - started >= kWait); // not refused at once
     REQUIRE_FALSE(db);
     CHECK(db.error().code == Code::busy);
     CHECK(db.error().message.contains(path.string()));

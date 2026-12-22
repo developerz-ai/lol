@@ -141,7 +141,7 @@ TEST_CASE("e2e: /feature fixes a failing test and the judge says met", "[agent][
     }
     auto jreq = judge_model.requests().at(0);
     auto judge_text = text_of(jreq.messages.back());
-    CHECK(judge_text.find("- sh test.sh exits 0") != std::string::npos);
+    CHECK(judge_text.find("1. sh test.sh exits 0") != std::string::npos);
     CHECK(judge_text.find("- #2 [main] sh test.sh → exit 1") != std::string::npos);
     CHECK(judge_text.find("- #5 [main] sh test.sh → exit 0") != std::string::npos);
     CHECK(model.pending() == 0);

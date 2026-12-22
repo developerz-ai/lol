@@ -81,11 +81,13 @@ asio::awaitable<void> wait_loop(GhRunner* gh,
                 if (++errors >= limit) {
                     notify->push(
                         std::format("pr wait {}: PR #{} could not be checked {} times in a "
-                                    "row; last error: {}",
+                                    "row; last error: {}. Nothing waits for it now: pr {{action: "
+                                    "\"wait\", pr: {}}} starts again",
                                     handle->id,
                                     pr,
                                     errors,
-                                    s.error()));
+                                    s.error(),
+                                    pr));
                     co_return;
                 }
                 continue;

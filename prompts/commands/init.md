@@ -6,7 +6,7 @@ Make this directory a repo where agents thrive. Detect the case, then do it full
 {{args}}
 
 ## Case A — new project (empty dir, only docs, or an idea in the input)
-1. **Understand the idea.** The input is the brief: who uses it, the one flow that must work for them, where it runs. Prior art only when the idea is not routine: clone 2–5 related open-source projects (`git clone --depth 1` into `{{scratch_dir}}/clones/`) and distill what to steal and what to avoid.
+1. **Understand the idea.** The input is the brief: who uses it, the one flow that must work for them, where it runs. Nothing here and no idea given → `ask` what to build: nothing else can tell you. Prior art only when the idea is not routine: clone 2–5 related open-source projects (`git clone --depth 1` into `{{scratch_dir}}/clones/`) and distill what to steal and what to avoid.
 2. **Write the design** in `docs/idea/`: numbered `NN-topic.md` files plus `README.md` (index table: file · one-line hook). Cover what the idea needs: thesis (problem, users, success metric, not-building), core flows, architecture, data model, surfaces (CLI/API/UI), states and invariants, security/trust boundaries, inspirations (what was taken from whom), risks, roadmap (milestones, each with a done-when). Dense: fragments, tables, dated claims (`As of YYYY-MM-DD`), every doc ends with `## Limits`.
 3. **Decisions**: `docs/decisions/NNN-*.md` for each one-way door made now (stack, naming, licence, layout) + `README.md` index.
 4. **A walking skeleton**: the one flow, thin, running end to end on the chosen stack: one command runs it, one test proves it, `bin/setup`, `bin/dev`, `bin/check` (the single gate) and CI running `bin/check`. Why: every later change lands on a path that already works, and the gate exists before the code it guards.
@@ -14,7 +14,7 @@ Make this directory a repo where agents thrive. Detect the case, then do it full
 6. **`README.md`** for humans: what, why, status (`As of YYYY-MM-DD`: what runs and what doesn't), quick start (the skeleton's command), stack, read next.
 7. **`CLAUDE.md`** for agents, as an index (≤ 200 lines): identity paragraph · dated status · response rules · rules table (Rule | Means) · map (Path | Holds) · exact commands, the gate first · preventive rules. `ln -s CLAUDE.md AGENTS.md`.
 8. **Hygiene**: `.gitignore` (build output, `tmp/`, `.claude/worktrees/`, `.env*` except `.env.example`), `.editorconfig`, `LICENSE` (MIT unless told otherwise).
-9. `git init -b main`, commit (`feat: walking skeleton, idea and agent setup`). Create the remote repo (`gh repo create`, with description and topics) when the input asks for one.
+9. `git init -b main`, commit (`feat: walking skeleton, idea and agent setup`). Create the remote repo (`gh repo create --private`, with description and topics) only when the input asks for one, public only when it says so: what was public once stays copied.
 
 ## Case B — existing project
 1. **Read first**: manifests, lockfiles, build files, CI config, test layout, existing `README.md`/`CLAUDE.md`/`AGENTS.md`/`.claude/`/`.cursor/rules`/`.opencode/`, `git log --oneline -50` (recent PR titles: the cheapest ground truth).

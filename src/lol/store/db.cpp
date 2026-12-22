@@ -108,8 +108,6 @@ constexpr std::string_view kPragmas = "PRAGMA journal_mode = WAL;"
                                       // never holds an exit.
                                       "PRAGMA analysis_limit = 400;";
 
-constexpr int kBusyTimeoutMs = 5000;
-
 Result<void> migrate(SQLite::Database& db, const fs::path& path) {
     const auto steps = detail::migrations();
     const auto latest = static_cast<int>(steps.size());
@@ -134,18 +132,28 @@ Result<void> migrate(SQLite::Database& db, const fs::path& path) {
             txn.commit();
             return {};
         }
-        steps[static_cast<std::size_t>(version)](db);
-        db.exec(std::format("PRAGMA user_version = {}", version + 1));
-        txn.commit();
+        try {
+            steps[static_cast<std::size_t>(version)](db);
+            db.exec(std::format("PRAGMA user_version = {}", version + 1));
+            txn.commit();
+        } catch (const SQLite::Exception& e) {
+            // A disk without room for the copy keeps the table it has; a later start tries again.
+            if (e.getErrorCode() == SQLITE_FULL && version >= detail::kEnough) {
+                return {};
+            }
+            throw;
+        }
     }
 }
 
 } // namespace
 
 struct Db::Impl {
-    explicit Impl(const fs::path& file)
+    Impl(const fs::path& file, std::chrono::milliseconds wait)
         : path(file)
-        , db(file.string(), SQLite::OPEN_READWRITE | SQLite::OPEN_CREATE, kBusyTimeoutMs) {}
+        , db(file.string(),
+             SQLite::OPEN_READWRITE | SQLite::OPEN_CREATE,
+             static_cast<int>(wait.count())) {}
 
     Impl(const fs::path& file, const std::string& uri, std::chrono::milliseconds wait)
         : path(file)
@@ -174,14 +182,14 @@ Db::~Db() {
     }
 }
 
-Result<Db> Db::open(const fs::path& path) {
+Result<Db> Db::open(const fs::path& path, std::chrono::milliseconds busy_wait) {
     const auto dir = path.parent_path();
     if (const auto ec = config::create_private_dir(dir)) {
         return fail(Code::io, std::format("cannot create {}: {}", dir.string(), ec.message()));
     }
     auto attempt = [&] {
         return detail::guard([&]() -> Result<Db> {
-            auto impl = std::make_unique<Impl>(path);
+            auto impl = std::make_unique<Impl>(path, busy_wait);
             impl->db.exec(std::string(kPragmas));
             if (auto migrated = migrate(impl->db, path); !migrated) {
                 return std::unexpected(migrated.error());
@@ -192,8 +200,7 @@ Result<Db> Db::open(const fs::path& path) {
     // Two connections switching a fresh file to WAL both hold SHARED and want EXCLUSIVE: SQLite
     // breaks that deadlock with an immediate SQLITE_BUSY that skips the busy handler. Retrying
     // the whole open, for as long as busy_timeout would have waited, settles it.
-    const auto deadline =
-        std::chrono::steady_clock::now() + std::chrono::milliseconds(kBusyTimeoutMs);
+    const auto deadline = std::chrono::steady_clock::now() + busy_wait;
     auto pause = std::chrono::milliseconds(1);
     for (;;) {
         auto db = attempt();

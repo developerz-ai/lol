@@ -1,6 +1,6 @@
 #include "lol/app/web_http.hpp"
 
-#include "lol/tools/web/decode.hpp"
+#include "lol/net/decode.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -86,6 +86,9 @@ NetWebHttp::request(tools::web::HttpRequest request) {
     for (const auto& h : stream->headers()) {
         in.headers.emplace_back(h.name, h.value);
     }
+    if (!stream->has_body()) {
+        co_return in; // a HEAD, a 304: its length and coding are those of what a GET would bring
+    }
     if (!request.follow_redirects && is_redirect(in.status) && !in.header("location").empty()) {
         co_return in; // the caller follows it: its body is never read (closing drops it)
     }
@@ -94,14 +97,18 @@ NetWebHttp::request(tools::web::HttpRequest request) {
     if (length && *length > request.max_body) {
         co_return std::unexpected(too_large); // closing the stream drops the connection
     }
-    const auto coding = tools::web::coding_of(in.header("content-encoding"));
-    if (!coding) {
-        co_return std::unexpected(coding.error());
+    std::string codings; // of every such line: a second one names one more layer
+    for (const auto& value : in.headers_named("content-encoding")) {
+        codings.append(codings.empty() ? "" : ", ").append(value);
     }
-    if (*coding == tools::web::Coding::identity && length) {
+    const auto coding = net::coding_of(codings);
+    if (!coding) {
+        co_return std::unexpected(describe(coding.error()));
+    }
+    if (*coding == net::Coding::identity && length) {
         in.body.reserve(static_cast<std::size_t>(*length));
     }
-    tools::web::BodyDecoder decoder(*coding);
+    net::BodyDecoder decoder(*coding);
     std::size_t wire = 0; // encoded bytes: the decoder caps only what they decode to
     for (;;) {
         auto chunk = co_await stream->read();
@@ -116,13 +123,13 @@ NetWebHttp::request(tools::web::HttpRequest request) {
             co_return std::unexpected(too_large);
         }
         if (auto r = decoder.write({chunk->data(), chunk->size()}, in.body, request.max_body); !r) {
-            co_return std::unexpected(r.error());
+            co_return std::unexpected(describe(r.error()));
         }
     }
     if (auto r = decoder.finish(in.body, request.max_body); !r) {
-        co_return std::unexpected(r.error());
+        co_return std::unexpected(describe(r.error()));
     }
-    if (*coding != tools::web::Coding::identity) {
+    if (*coding != net::Coding::identity) {
         // The body is decoded: its encoding and wire length no longer describe it.
         std::erase_if(in.headers, [](const auto& h) {
             return iequals(h.first, "content-encoding") || iequals(h.first, "content-length");

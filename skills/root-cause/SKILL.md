@@ -1,8 +1,8 @@
 ---
 name: root-cause
-description: Find and fix the real cause of a failure. Use for "why is X failing", "still not working", a failure that came back, a flaky test, a failing run, log or PR URL whose cause the first read does not show.
+description: Find and fix the real cause of a failure. Use for "why is X failing", "still not working", one that came back, a flaky test, a log whose cause the first read does not show.
 ---
-1. Reproduce from the real artifact: the log line, the failing CI job log, the DB row, the actual request. Never hypothesise from names alone.
+1. Reproduce from the real artifact: the log line, the failing CI job log, the DB row, the actual request. Never hypothesise from names or a fixture alone.
 2. Bisect along the path (input → transform → store → output) to the first wrong value. `git log -S` or `git bisect` when it used to work.
 3. Write the chain (system prompt, § Root cause). Can't write it: you haven't found it yet.
 4. A failing test that captures the cause, seen failing for the right reason; then the fix of the cause.

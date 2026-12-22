@@ -59,7 +59,7 @@ TEST_CASE("heavy queue: one command at a time per slot; Esc leaves the queue", "
         REQUIRE(db.has_value());
         return std::move(*db);
     };
-    HeavyQueue queue(open(), "/repo", 1, 1);
+    HeavyQueue queue(dir.path() / "lol.db", "/repo", 1, 1);
     auto ledger = open();
     boost::asio::io_context io;
     auto first = test::run(io, queue.acquire("a"));
@@ -86,27 +86,50 @@ TEST_CASE("heavy queue: one command at a time per slot; Esc leaves the queue", "
 }
 
 TEST_CASE("heavy queue: another lol holding lol.db's write lock is a wait, not a failure",
-          "[app][slow]") {
+          "[app]") {
+    // Proves: a queue whose lol.db stays busy past the busy wait (short here) looks again instead
+    // of failing the command, and has its slot once the lock is gone.
+    constexpr std::chrono::milliseconds kBusyWait{50};
     const test::TempDir dir;
     const auto open = [&] {
-        auto db = store::Db::open(dir.path() / "lol.db");
+        auto db = store::Db::open(dir.path() / "lol.db", kBusyWait);
         REQUIRE(db.has_value());
         return std::move(*db);
     };
-    HeavyQueue queue(open(), "/repo", 1, 1);
+    HeavyQueue queue(
+        dir.path() / "lol.db", "/repo", 1, 1, std::chrono::milliseconds{10}, kBusyWait);
     auto other = open();
-    other.raw().exec("BEGIN IMMEDIATE"); // past the 5 s busy timeout
+    other.raw().exec("BEGIN IMMEDIATE"); // past several busy waits
     boost::asio::io_context io;
     auto waiting = boost::asio::co_spawn(io, queue.acquire("build"), boost::asio::use_future);
-    (void)test::run_until(io, [] { return false; }, std::chrono::milliseconds{6000});
+    (void)test::run_until(io, [] { return false; }, 4 * kBusyWait);
     REQUIRE(waiting.wait_for(std::chrono::seconds{0}) == std::future_status::timeout);
     other.raw().exec("COMMIT");
-    REQUIRE(test::run_until(
-        io,
-        [&] { return waiting.wait_for(std::chrono::seconds{0}) == std::future_status::ready; },
-        std::chrono::seconds{30}));
+    REQUIRE(test::run_until(io, [&] {
+        return waiting.wait_for(std::chrono::seconds{0}) == std::future_status::ready;
+    }));
     auto lease = waiting.get();
     CHECK(lease.has_value());
+}
+
+TEST_CASE("heavy queue: once a newer lol migrated lol.db, a command runs without a slot", "[app]") {
+    // It was updated while this one works, and this one opens lol.db for its first build only now.
+    const test::TempDir dir;
+    const auto path = dir.path() / "lol.db";
+    const int newer = store::schema_version() + 1;
+    REQUIRE(store::Db::open(path).has_value());
+    SQLite::Database raw(path.string(), SQLite::OPEN_READWRITE);
+    raw.exec(std::format("PRAGMA user_version = {}", newer));
+
+    HeavyQueue queue(path, "/repo", 1, 1);
+    boost::asio::io_context io;
+    const auto first = test::run(io, queue.acquire("make test"));
+    INFO((first.has_value() ? std::string{} : first.error()));
+    REQUIRE(first.has_value());
+    CHECK(test::run(io, queue.acquire("make test")).has_value());
+    CHECK(test::run(io, queue.acquire_small("pytest tests/test_a.py")).has_value());
+    CHECK(raw.execAndGet("PRAGMA user_version").getInt() == newer);
+    CHECK(raw.execAndGet("SELECT COUNT(*) FROM heavy_slots").getInt() == 0);
 }
 
 TEST_CASE("heavy queue: a single test file waits in the small pool, never behind a gate", "[app]") {
@@ -116,7 +139,7 @@ TEST_CASE("heavy queue: a single test file waits in the small pool, never behind
         REQUIRE(db.has_value());
         return std::move(*db);
     };
-    HeavyQueue queue(open(), "/repo", 1, 1);
+    HeavyQueue queue(dir.path() / "lol.db", "/repo", 1, 1, std::chrono::milliseconds{10});
     auto ledger = open();
     boost::asio::io_context io;
     auto gate = test::run(io, queue.acquire("bin/check"));
@@ -185,6 +208,7 @@ TEST_CASE("unfinished run: its stored form comes back; broken text is an empty s
                                   .incomplete = "why",
                                   .as_of = 1'797'400'000'123'456'789},
                           .start_commit = "abc123",
+                          .started_at = 1'797'400'000'000'000'001,
                           .stop_commit = "def456",
                           .decided = {{.question = "q?", .answer = "yes", .by_user = true},
                                       {.question = "r", .answer = "no"}},

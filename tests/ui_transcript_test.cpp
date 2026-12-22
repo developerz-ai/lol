@@ -29,8 +29,7 @@ struct Run {
     int painted = 0;
 
     void frame() {
-        std::vector<std::string> rows{flight_map(view, 100, Style{}),
-                                      status_line(view, 100, Style{})};
+        auto rows = run_rows(view, 100, Style{});
         for (auto& r : panel(agents, clock.now, 100, Style{})) {
             rows.push_back(std::move(r));
         }

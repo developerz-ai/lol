@@ -116,6 +116,12 @@ TEST_CASE("ui pulse: rendered block", "[ui]") {
     std::string out = test::joined(render_pulse(p, sample(), totals, "21:40", 100, Style{}));
     out += test::joined(render_pulse(p, sample(), totals, "21:40", 60, Style{.color = true}));
     test::check_golden("pulse", out);
+    PulseSnapshot asked = sample(); // GitHub may only have queued it, so it is not merged yet
+    asked.prs.push_back({.number = 14, .state = "asked to merge"});
+    asked.prs.push_back({.number = 15, .state = "closed"});
+    CHECK(test::joined(render_pulse(p, asked, totals, "21:40", 100, Style{}))
+              .contains("PRs 1 merged / 3 opened · 2 open"));
+
     PulseSnapshot none; // no PR opened: no count of them
     CHECK_FALSE(test::joined(render_pulse(p, none, totals, "21:40", 100, Style{})).contains("PR"));
 }

@@ -8,8 +8,6 @@
 
 #include <algorithm>
 #include <cstdint>
-#include <cstdio>
-#include <memory>
 #include <string>
 #include <vector>
 
@@ -101,23 +99,6 @@ TEST_CASE("app: a --json line that cannot be written marks the stream failed", "
     CHECK(events.failed());
 }
 
-TEST_CASE("app: --json to /dev/full reports the failed write", "[app]") {
-    struct Close {
-        void operator()(std::FILE* f) const noexcept {
-            std::fclose(f);
-        } // NOLINT(cert-err33-c,bugprone-unused-return-value): the stream already failed
-    };
-
-    const std::unique_ptr<std::FILE, Close> full(std::fopen("/dev/full", "w"));
-    if (!full) {
-        SKIP("no /dev/full");
-    }
-    JsonEvents events{JsonEvents::to(full.get()),
-                      [](std::string_view s) { return std::string{s}; }};
-    events.done(0, "ok");
-    CHECK(events.failed());
-}
-
 TEST_CASE("app: --json events have the contract shapes", "[app]") {
     Sink s;
     s.events.session(
@@ -157,6 +138,12 @@ TEST_CASE("app: --json events have the contract shapes", "[app]") {
     CHECK(e.at("prs").as_array()[1].as_int64() == 3);
     CHECK(e.at("progress").as_array()[0].as_int64() == 2);
     CHECK(e.at("eta_s").is_null());
+    CHECK(e.at("eta_range_s").is_null());
+    CHECK_FALSE(e.contains("cost_estimated"));
+    s.events.status({.cost_usd = 0.5, .cost_estimated = true, .eta_s = 600, .eta_range_s = 300});
+    e = s.last();
+    CHECK(e.at("cost_estimated").as_bool());
+    CHECK(e.at("eta_range_s").as_int64() == 300);
 
     s.events.pulse({.done = {"net merged (#12)", "config green"},
                     .now = {"provider"},
@@ -185,6 +172,9 @@ TEST_CASE("app: --json events have the contract shapes", "[app]") {
     e = s.last();
     CHECK(e.at("t").as_string() == "done");
     CHECK(e.at("exit").as_int64() == 0);
+    CHECK_FALSE(e.contains("continue")); // there is nothing to go on with
+    s.events.done(1, "stopped by SIGTERM", "lol -p --resume=id:8 --json");
+    CHECK(s.last().at("continue").as_string() == "lol -p --resume=id:8 --json");
 }
 
 TEST_CASE("app: a --json line is UTF-8 whatever bytes come in", "[app]") {
@@ -256,10 +246,10 @@ TEST_CASE("app: a run that stopped to ask sends its questions and how to answer 
     Sink s;
     s.events.ask({{.q = "Which host?", .options = {"Pages", "Netlify"}, .why = "the deploy job"},
                   {.q = "Key sk-secret?", .options = {"a", "b"}}},
-                 "lol -c -p '<answers>'");
+                 "lol -p --resume=id:8 -- '<answers>'");
     const auto e = s.last();
     CHECK(e.at("t").as_string() == "ask");
-    CHECK(e.at("continue").as_string() == "lol -c -p '<answers>'");
+    CHECK(e.at("continue").as_string() == "lol -p --resume=id:8 -- '<answers>'");
     const auto& questions = e.at("questions").as_array();
     REQUIRE(questions.size() == 2);
     CHECK(questions[0].at("q").as_string() == "Which host?");

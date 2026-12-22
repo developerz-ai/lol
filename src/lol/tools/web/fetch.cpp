@@ -4,6 +4,7 @@
 #include "lol/tools/web/fetch.hpp"
 
 #include "lol/simd/utf8.hpp"
+#include "lol/tools/executor.hpp"
 #include "lol/tools/fs.hpp"
 #include "lol/tools/process.hpp"
 #include "lol/tools/services.hpp"
@@ -32,6 +33,8 @@
 #include <limits>
 #include <mutex>
 #include <optional>
+#include <ranges>
+#include <string_view>
 #include <system_error>
 #include <utility>
 
@@ -43,7 +46,10 @@ namespace json = boost::json;
 namespace {
 
 constexpr std::size_t kMaxHosts = 256;
-constexpr std::size_t kShownBytes = 100UZ * 1024;
+// One page, as much as is shown of it: what most pages are, and 8k tokens. The rest is named by its
+// sections, each one `read` away.
+constexpr std::size_t kShownBytes = 32UZ * 1024;
+constexpr std::size_t kSectionName = 100;
 constexpr std::size_t kTinyBody = 2048;
 constexpr std::chrono::milliseconds kPdfDeadline{60'000};
 constexpr std::size_t kMaxPicture = 5UZ * 1024 * 1024; // as read: what a provider takes
@@ -166,9 +172,81 @@ std::string base64(std::string_view bytes) {
 }
 
 struct Item {
-    std::string text;
+    std::string text; // the head, when there is a page
     bool ok = false;
+    std::string page{};           // its text, all of it
+    std::filesystem::path file{}; // where that text is saved; empty when it is not
 };
+
+// `page` cut to `limit` bytes at the end of a block or a line, then the sections left out (at most
+// `names` bytes of them), each by its line in `file`, which holds the page whole.
+std::string shown_part(std::string_view page,
+                       std::size_t limit,
+                       std::size_t names,
+                       const std::filesystem::path& file) {
+    if (page.size() <= limit) {
+        return std::string(page);
+    }
+    auto cut = page.rfind("\n\n", limit);
+    if (cut == std::string_view::npos || cut < limit / 2) {
+        cut = page.rfind('\n', limit);
+    }
+    if (cut == std::string_view::npos || cut < limit / 2) {
+        cut = utf8_prefix(page, limit).size(); // never inside a character
+    }
+    std::string sections;
+    std::size_t more = 0;
+    std::size_t next = 0; // the first line left out, or cut short
+    std::size_t line = 0;
+    std::size_t at = 0;
+    bool code = false;
+    for (const auto part : std::views::split(page, '\n')) {
+        const std::string_view text(part);
+        ++line;
+        if (at <= cut) {
+            next = page[cut] == '\n' ? line + 1 : line;
+        }
+        code = text.starts_with("```") ? !code : code;
+        if (at > cut && !code && text.starts_with('#')) {
+            const auto name = std::format("\n  line {}: {}", line, utf8_prefix(text, kSectionName));
+            if (more == 0 && sections.size() + name.size() <= names) {
+                sections += name;
+            } else {
+                ++more;
+            }
+        }
+        at += text.size() + 1;
+    }
+    auto out = std::format("{}\n\n[left out: {} of {} KB",
+                           page.substr(0, cut),
+                           (page.size() - cut) / 1024,
+                           page.size() / 1024);
+    if (!file.empty()) {
+        out += "; next: " + page_call(file, next);
+    }
+    if (!sections.empty()) {
+        out += "; its sections:" + sections;
+        out += more == 0 ? "" : std::format("\n  … {} more", more);
+    }
+    return out + "]";
+}
+
+// What each page may show of `room` bytes: the small ones whole, the others an equal share of what
+// is left, never over kShownBytes.
+std::vector<std::size_t> shares(const std::vector<Item>& items, std::size_t room) {
+    std::vector<std::size_t> order(items.size());
+    for (std::size_t i = 0; i < order.size(); ++i) {
+        order[i] = i;
+    }
+    std::ranges::sort(order, {}, [&items](std::size_t i) { return items[i].page.size(); });
+    std::vector<std::size_t> out(items.size());
+    for (std::size_t k = 0; k < order.size(); ++k) {
+        const auto fair = std::min(room / (order.size() - k), kShownBytes);
+        out[order[k]] = fair;
+        room -= std::min(items[order[k]].page.size(), fair);
+    }
+    return out;
+}
 
 // The one picture a result carries: the first URL's that has one. Only the best so far is
 // encoded and held, so a call of many large pictures keeps one, not all of them.
@@ -206,8 +284,12 @@ class Chrome {
 public:
     Chrome(std::function<std::filesystem::path()> find,
            std::filesystem::path profile,
-           SpawnHooks hooks)
-        : find_(std::move(find)), profile_(std::move(profile)), hooks_(std::move(hooks)) {}
+           SpawnHooks hooks,
+           std::vector<std::string> secret_env)
+        : find_(std::move(find))
+        , profile_(std::move(profile))
+        , hooks_(std::move(hooks))
+        , secret_env_(std::move(secret_env)) {}
 
     asio::awaitable<std::expected<Browser*, std::string>> get() {
         const auto permit = co_await gate_.take();
@@ -217,8 +299,10 @@ public:
             if (exe.empty()) {
                 browser_ = std::unexpected(std::string(kNoBrowser));
             } else {
-                browser_ = co_await Browser::launch(
-                    {.exe = std::move(exe), .profile_dir = profile_, .hooks = hooks_});
+                browser_ = co_await Browser::launch({.exe = std::move(exe),
+                                                     .profile_dir = profile_,
+                                                     .hooks = hooks_,
+                                                     .secret_env = secret_env_});
             }
         }
         if (!browser_) {
@@ -237,6 +321,7 @@ private:
     std::function<std::filesystem::path()> find_;
     std::filesystem::path profile_;
     SpawnHooks hooks_;
+    std::vector<std::string> secret_env_;
     Semaphore gate_{1};
     bool tried_ = false;
     std::expected<std::unique_ptr<Browser>, std::string> browser_ =
@@ -249,6 +334,7 @@ struct Request {
     Http* http = nullptr;
     Summarizer* summarizer = nullptr;
     SpawnHooks hooks;
+    std::vector<std::string> secret_env; // kept from every program that opens a page
     std::shared_ptr<FirstPicture> picture;
     boost::asio::any_io_executor pool; // the blocking pool: page extraction runs there
     std::filesystem::path dir;         // <scratch>/web
@@ -256,14 +342,16 @@ struct Request {
     std::string question;
 };
 
-asio::awaitable<std::string> pdf_text(const std::filesystem::path& pdf, SpawnHooks hooks) {
+asio::awaitable<std::string> pdf_text(const std::filesystem::path& pdf,
+                                      SpawnHooks hooks,
+                                      const std::vector<std::string>& secret_env) {
     if (find_program("pdftotext").empty()) {
         co_return std::format(
             "PDF saved: {} (install pdftotext to read it as text, or read the file)", pdf.string());
     }
     SpawnSpec spec{.argv = {"pdftotext", "-layout", pdf.string(), "-"},
                    .cwd = pdf.parent_path(),
-                   .env = child_environment({}),
+                   .env = child_environment({.strip = secret_env, .set = {}}),
                    .hooks = std::move(hooks)};
     auto out = co_await run_command(std::move(spec), 16UZ * 1024 * 1024, kPdfDeadline);
     if (!out) {
@@ -353,10 +441,51 @@ Item picture(const Request& req,
     return Item{.text = std::move(text), .ok = f.status < 400 && (saved.has_value() || shown)};
 }
 
+// GitLab on a host of its own: its pages name it.
+bool is_gitlab(std::string_view page) {
+    return page.contains(R"(<meta content="GitLab" property="og:site_name">)");
+}
+
+// A file's page on GitHub or GitLab is an app around the text it shows: the URL of the text itself.
+// Empty for any other page; `gitlab`: its host is known to be one.
+std::string file_url(std::string_view url, bool gitlab = false) {
+    const auto end = std::min(url.find_first_of("?#"), url.size());
+    const auto page = url.substr(0, end);
+    constexpr std::string_view kGitHub = "https://github.com/";
+    constexpr std::string_view kBlob = "/blob/";
+    constexpr std::string_view kGitLabBlob = "/-/blob/";
+    auto at = std::string_view::npos;
+    if (page.starts_with(kGitHub)) {
+        // github.com/<owner>/<repo>/blob/<ref>/<path>: the third part, not a dir called blob.
+        const auto repo = page.find('/', kGitHub.size());
+        at = repo == std::string_view::npos ? repo : page.find('/', repo + 1);
+        if (at == std::string_view::npos || !page.substr(at).starts_with(kBlob)) {
+            return {};
+        }
+    } else {
+        at = gitlab || page.starts_with("https://gitlab.com/") ? page.find(kGitLabBlob)
+                                                               : std::string_view::npos;
+        if (at == std::string_view::npos) {
+            return {};
+        }
+        at += 2;
+    }
+    const auto file = page.substr(at + kBlob.size()); // <ref>/<path>, or it is no file's page
+    return file.contains('/') ? std::format("{}/raw/{}", page.substr(0, at), file) : std::string();
+}
+
+// A challenge the browser did not pass, whatever its size: its title, and hardly any text.
+bool challenge_shown(const Page& page) {
+    const auto title = lower(page.title);
+    return page.markdown.size() < kTinyBody &&
+           (title.starts_with("just a moment") || title.starts_with("attention required"));
+}
+
 // The page as headless Chrome renders it, extracted; why not when it cannot be.
 struct Shown {
     Page page;
     std::string final_url;
+    int status = 0;
 };
 
 asio::awaitable<std::expected<Shown, std::string>> through_chrome(const Request& req,
@@ -369,24 +498,42 @@ asio::awaitable<std::expected<Shown, std::string>> through_chrome(const Request&
     if (!r) {
         co_return std::unexpected(r.error());
     }
-    if (looks_blocked(200, "text/html", r->html)) {
-        co_return std::unexpected(std::string("still a challenge page in headless Chrome"));
-    }
     auto page = co_await offload(req.pool, [&r](std::stop_token stop) {
         return extract(r->html, r->final_url, true, std::move(stop));
     });
-    co_return Shown{.page = std::move(page), .final_url = std::move(r->final_url)};
+    if (looks_blocked(200, "text/html", r->html) || challenge_shown(page)) {
+        co_return std::unexpected(std::string("still a challenge page in headless Chrome"));
+    }
+    co_return Shown{.page = std::move(page),
+                    .final_url = std::move(r->final_url),
+                    .status = r->status != 0 ? r->status : 200};
 }
 
 asio::awaitable<Item> fetch_one(Request req, std::string url, std::size_t index) {
-    auto got = co_await req.state->get(*req.http, url);
+    if (!url.contains("://")) { // `docs.example.com/x`, `localhost:3000`, as typed in a browser
+        const auto host = url.substr(0, url.find_first_of("/:?#"));
+        url.insert(0, private_host(host) ? "http://" : "https://");
+    }
+    const auto file = req.raw ? std::string() : file_url(url);
+    auto got = co_await req.state->get(*req.http, file.empty() ? url : file, req.raw);
+    if (!file.empty() && (!got || got->status >= 400)) { // the page may say more: a login, a 404
+        got = co_await req.state->get(*req.http, url);
+    } else if (file.empty() && !req.raw && got && is_gitlab(got->body)) {
+        if (const auto text = file_url(got->final_url, true); !text.empty()) {
+            if (auto shown = co_await req.state->get(*req.http, text);
+                shown && shown->status < 400) {
+                got = std::move(shown);
+            }
+        }
+    }
     if (!got) {
         co_return Item{.text = std::format("## {}\nerror: {}", url, got.error()), .ok = false};
     }
     const auto& f = *got;
     const auto type = lower(f.content_type);
-    // Two URLs can land on one final URL with different bodies: each keeps its own file.
-    const auto id = hex_id(std::format("{}\n{}", f.url, f.final_url));
+    // Two URLs can land on one final URL with different bodies, and a URL answers `raw` with
+    // another: each keeps its own file.
+    const auto id = hex_id(std::format("{}{}\n{}", req.raw ? "raw " : "", f.url, f.final_url));
     std::optional<Shown> shown;
     std::string via;  // how the page was read, when not by a plain request
     std::string note; // what the reader should know about the text below
@@ -411,12 +558,16 @@ asio::awaitable<Item> fetch_one(Request req, std::string url, std::size_t index)
     }
     std::string title;
     std::string content;
+    auto where = f.final_url; // of what is shown: Chrome may land elsewhere
+    auto status = f.status;
     std::string ext = "md";
     const bool pdf_body =
         type.find("application/pdf") != std::string::npos || f.body.starts_with("%PDF-");
     if (shown) {
         title = std::move(shown->page.title);
         content = std::move(shown->page.markdown);
+        where = std::move(shown->final_url);
+        status = shown->status;
     } else if (req.raw && (pdf_body || looks_binary(f.body))) {
         // raw: no extraction. A body that is not text is saved and pointed at, never decoded.
         auto bin = save(req.dir, id + (pdf_body ? ".pdf" : ".bin"), f.body);
@@ -435,7 +586,7 @@ asio::awaitable<Item> fetch_one(Request req, std::string url, std::size_t index)
                 .text = std::format("## {}\nerror: saving the PDF: {}", f.final_url, pdf.error()),
                 .ok = false};
         }
-        content = co_await pdf_text(*pdf, req.hooks);
+        content = co_await pdf_text(*pdf, req.hooks, req.secret_env);
         ext = "txt";
     } else if (!req.raw && type.find("json") != std::string::npos) {
         content = pretty_json(f.body).value_or(f.body);
@@ -457,12 +608,15 @@ asio::awaitable<Item> fetch_one(Request req, std::string url, std::size_t index)
                 r && !r->page.markdown.empty()) {
                 title = r->page.title.empty() ? title : std::move(r->page.title);
                 content = std::move(r->page.markdown);
+                where = std::move(r->final_url);
+                status = r->status;
                 via = "headless Chrome: the page builds itself with JavaScript";
             } else {
                 const auto failed = std::format("headless Chrome could not read it: {}; see it "
                                                 "with web {{urls: [\"{}\"], look: \"desktop\"}}",
                                                 r ? std::string("it rendered no text") : r.error(),
                                                 f.url);
+                status = r && r->status >= 400 ? r->status : status;
                 if (visible == 0) {
                     content = std::format(
                         "(no text: the page builds itself with JavaScript, and {})", failed);
@@ -487,7 +641,7 @@ asio::awaitable<Item> fetch_one(Request req, std::string url, std::size_t index)
         if (type.starts_with("text/")) {
             to_utf8(content, declared_charset(type, {}));
         }
-        ext = "txt";
+        ext = type.starts_with("text/markdown") ? "md" : "txt";
     }
     auto saved = save(req.dir, std::format("{}.{}", id, ext), content);
     const auto saved_note = saved ? saved->string() : std::format("not saved: {}", saved.error());
@@ -507,11 +661,7 @@ asio::awaitable<Item> fetch_one(Request req, std::string url, std::size_t index)
                 "(question not answered: {}; the page is at {})", answer.error(), saved_note);
         }
     }
-    if (content.size() > kShownBytes) {
-        content.resize(kShownBytes);
-        content += std::format("\n[cut at 100 KB; full text: {}]", saved_note);
-    }
-    std::string head = std::format("## {}\nstatus: {}", f.final_url, f.status);
+    std::string head = std::format("## {}\nstatus: {}", where, status);
     if (!via.empty()) {
         head += std::format("\nread by: {}", via);
     }
@@ -527,8 +677,10 @@ asio::awaitable<Item> fetch_one(Request req, std::string url, std::size_t index)
     }
     head += std::format("\nsaved: {}", saved_note);
     // Neither an answer nor a file: the page reached no one.
-    co_return Item{.text = std::format("{}\n\n{}", head, content),
-                   .ok = (shown || f.status < 400) && delivered};
+    co_return Item{.text = std::move(head),
+                   .ok = status < 400 && delivered,
+                   .page = std::move(content),
+                   .file = saved && req.question.empty() ? *saved : std::filesystem::path{}};
 }
 
 } // namespace
@@ -543,12 +695,14 @@ run_fetch(std::shared_ptr<FetchState> state, const Args& args, Ctx& ctx) {
         limits.browser,
         ctx.scratch_dir / "web" /
             std::format("chrome-{:016x}", hash_bytes(ctx.call_id + ctx.session_id)),
-        SpawnHooks{.on_spawn = ctx.services.on_spawn, .on_exit = ctx.services.on_exit});
+        SpawnHooks{.on_spawn = ctx.services.on_spawn, .on_exit = ctx.services.on_exit},
+        ctx.services.secret_env);
     const Request req{.state = std::move(state),
                       .chrome = chrome,
                       .http = ctx.services.http,
                       .summarizer = ctx.services.summarizer,
                       .hooks = {.on_spawn = ctx.services.on_spawn, .on_exit = ctx.services.on_exit},
+                      .secret_env = ctx.services.secret_env,
                       .picture = std::make_shared<FirstPicture>(),
                       .pool = ctx.services.blocking,
                       .dir = ctx.scratch_dir / "web",
@@ -572,11 +726,21 @@ run_fetch(std::shared_ptr<FetchState> state, const Args& args, Ctx& ctx) {
             std::rethrow_exception(e); // cancellation (or a bug) surfaces to the executor
         }
     }
+    // All of it within what one result may show: past that the executor keeps only its two ends.
+    constexpr std::size_t kHead = 1024; // a page's head, and the note of what it leaves out
+    const auto cap = result_cap_bytes(ctx.context_window);
+    const auto names = std::min(3UZ * kHead, cap / 4 / items.size());
+    const auto room = (kHead + names) * items.size();
+    const auto part = shares(items, cap - std::min(cap / 2 + kHead * items.size(), room));
     std::string out;
     bool any_ok = false;
-    for (auto& item : items) {
+    for (std::size_t i = 0; i < items.size(); ++i) {
+        const auto& item = items[i];
         out += out.empty() ? "" : "\n\n";
         out += item.text;
+        if (!item.page.empty()) {
+            out += "\n\n" + shown_part(item.page, part[i], names, item.file);
+        }
         any_ok = any_ok || item.ok;
     }
     auto result = any_ok ? ok(std::move(out)) : fail(std::move(out));
@@ -685,7 +849,7 @@ std::size_t FetchState::cached() const {
         std::ranges::count_if(flights_, [](const auto& kv) { return kv.second->done; }));
 }
 
-void FetchState::finish(const std::string& url,
+void FetchState::finish(const std::string& key,
                         const std::shared_ptr<Flight>& flight,
                         std::expected<Fetched, std::string> result) {
     {
@@ -702,8 +866,8 @@ void FetchState::finish(const std::string& url,
             return parts && private_host(parts->host);
         };
         if (!r || r->status >= 400 || looks_blocked(r->status, lower(r->content_type), r->body) ||
-            local(url) || local(r->final_url)) {
-            if (auto it = flights_.find(url); it != flights_.end() && it->second == flight) {
+            local(r->url) || local(r->final_url)) {
+            if (auto it = flights_.find(key); it != flights_.end() && it->second == flight) {
                 flights_.erase(it);
             }
         }
@@ -735,10 +899,10 @@ void FetchState::finish(const std::string& url,
     flight->gate.release();
 }
 
-void FetchState::abandon(const std::string& url, const std::shared_ptr<Flight>& flight) {
+void FetchState::abandon(const std::string& key, const std::shared_ptr<Flight>& flight) {
     {
         const std::scoped_lock lock(mutex_);
-        if (auto it = flights_.find(url); it != flights_.end() && it->second == flight) {
+        if (auto it = flights_.find(key); it != flights_.end() && it->second == flight) {
             flights_.erase(it);
         }
         flight->abandoned = true;
@@ -747,7 +911,9 @@ void FetchState::abandon(const std::string& url, const std::shared_ptr<Flight>& 
     flight->gate.release();
 }
 
-asio::awaitable<std::expected<Fetched, std::string>> FetchState::get(Http& http, std::string url) {
+asio::awaitable<std::expected<Fetched, std::string>>
+FetchState::get(Http& http, std::string url, bool raw) {
+    const auto key = (raw ? "raw " : "") + url; // the two may differ: a page and its Markdown
     std::shared_ptr<Flight> flight;
     for (;;) {
         bool leader = false;
@@ -755,14 +921,14 @@ asio::awaitable<std::expected<Fetched, std::string>> FetchState::get(Http& http,
         {
             const std::scoped_lock lock(mutex_);
             const auto now = std::chrono::steady_clock::now();
-            if (auto it = flights_.find(url);
+            if (auto it = flights_.find(key);
                 it != flights_.end() &&
                 (!it->second->done || now - it->second->at <= limits_.ttl)) {
                 flight = it->second;
                 cached = flight->done;
             } else {
                 flight = std::make_shared<Flight>();
-                flights_[url] = flight;
+                flights_[key] = flight;
                 leader = true;
             }
         }
@@ -786,12 +952,12 @@ asio::awaitable<std::expected<Fetched, std::string>> FetchState::get(Http& http,
     // inherit its cancellation, the next one fetches.
     struct Settle {
         FetchState& self;
-        const std::string& url;
+        const std::string& key;
         std::shared_ptr<Flight> flight;
         bool settled = false;
 
-        Settle(FetchState& s, const std::string& u, std::shared_ptr<Flight> f)
-            : self(s), url(u), flight(std::move(f)) {}
+        Settle(FetchState& s, const std::string& k, std::shared_ptr<Flight> f)
+            : self(s), key(k), flight(std::move(f)) {}
 
         Settle(const Settle&) = delete;
         Settle& operator=(const Settle&) = delete;
@@ -800,21 +966,35 @@ asio::awaitable<std::expected<Fetched, std::string>> FetchState::get(Http& http,
 
         ~Settle() {
             if (!settled) {
-                self.abandon(url, flight);
+                self.abandon(key, flight);
             }
         }
-    } settle{*this, url, flight};
+    } settle{*this, key, flight};
 
-    auto result = co_await fetch(http, url);
+    auto result = co_await fetch(http, std::move(url), raw);
+    // The client answers a cancelled request with an error, which is this caller's alone.
+    if (!result && (co_await asio::this_coro::cancellation_state).cancelled() !=
+                       asio::cancellation_type::none) {
+        co_return result;
+    }
     settle.settled = true;
-    finish(url, flight, result);
+    finish(key, flight, result);
     co_return result;
 }
 
-asio::awaitable<std::expected<Fetched, std::string>> FetchState::fetch(Http& http,
-                                                                       std::string url) {
+asio::awaitable<std::expected<Fetched, std::string>>
+FetchState::fetch(Http& http, std::string url, bool raw) {
     Fetched out{.url = url, .final_url = encode_url(url)};
     bool refreshed = false;
+    auto headers = chrome_headers();
+    if (!raw) {
+        // Many documentation sites answer an agent with the page's own Markdown: a fraction of its
+        // HTML, and nothing lost in extraction. First in the list: some look only there.
+        const auto accept = std::ranges::find(headers, "Accept", &Headers::value_type::first);
+        if (accept != headers.end()) {
+            accept->second.insert(0, "text/markdown,");
+        }
+    }
     for (;;) {
         const auto parts = split_url(out.final_url);
         if (!parts || (parts->scheme != "http" && parts->scheme != "https") ||
@@ -822,10 +1002,8 @@ asio::awaitable<std::expected<Fetched, std::string>> FetchState::fetch(Http& htt
             co_return std::unexpected(std::format("not an http(s) URL: {}", out.final_url));
         }
         // The transport never follows: each hop comes back here, through the cookie jar.
-        HttpRequest req{.method = "GET",
-                        .url = out.final_url,
-                        .headers = chrome_headers(),
-                        .follow_redirects = false};
+        HttpRequest req{
+            .method = "GET", .url = out.final_url, .headers = headers, .follow_redirects = false};
         if (auto cookie = jar_.header_for(out.final_url); !cookie.empty()) {
             req.headers.emplace_back("Cookie", std::move(cookie));
         }

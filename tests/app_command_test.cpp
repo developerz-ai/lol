@@ -1,5 +1,6 @@
 #include "lol/app/command.hpp"
 #include "lol/app/guard.hpp"
+#include "lol/app/secret_env.hpp"
 #include "lol/config/keys.hpp"
 
 #include "support/app_fakes.hpp"
@@ -11,6 +12,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -20,6 +22,7 @@
 #include <format>
 #include <fstream>
 #include <optional>
+#include <span>
 #include <stop_token>
 #include <string>
 #include <thread>
@@ -89,13 +92,15 @@ std::vector<pid_t> children_of(pid_t pid) {
     return out;
 }
 
-// The children of every thread of this process.
-std::vector<pid_t> my_children() {
+// The children of every thread of this process, but for those that are not the test's.
+std::vector<pid_t> my_children(std::span<const pid_t> others = {}) {
     std::vector<pid_t> out;
     for (const auto& task : std::filesystem::directory_iterator("/proc/self/task")) {
         std::ifstream in(task.path() / "children");
         for (pid_t child = 0; in >> child;) {
-            out.push_back(child);
+            if (!std::ranges::contains(others, child)) {
+                out.push_back(child);
+            }
         }
     }
     return out;
@@ -167,6 +172,7 @@ TEST_CASE("run_command: the program starts only once the guard knows its group",
     auto guard = ProcessGuard::start(100ms);
     REQUIRE(guard.has_value());
     DeafGuard deaf{*guard};
+    const auto others = my_children(); // the guard
     std::atomic<int> exit = -1;
     std::jthread command([&] {
         const std::vector<std::string> argv{"sh", "-c", "echo > started"};
@@ -178,8 +184,8 @@ TEST_CASE("run_command: the program starts only once the guard knows its group",
     for (const auto end = std::chrono::steady_clock::now() + 20s;
          child < 0 && std::chrono::steady_clock::now() < end;
          std::this_thread::sleep_for(1ms)) {
-        for (const pid_t pid : my_children()) {
-            child = pid == guard->pid() ? child : pid;
+        for (const pid_t pid : my_children(others)) {
+            child = pid;
         }
     }
     REQUIRE(child > 0);
@@ -255,6 +261,7 @@ TEST_CASE("key command: a kill -9 while it waits for input leaves nothing of it 
     REQUIRE(leftovers.subreaper());
     const lol::app::test::TempDir dir;
     const auto waiting = dir.path() / "waiting";
+    const auto others = my_children();
     const pid_t owner = ::fork();
     REQUIRE(owner >= 0);
     if (owner == 0) {
@@ -293,9 +300,25 @@ TEST_CASE("key command: a kill -9 while it waits for input leaves nothing of it 
     }
     CHECK(gone);
     // The owner's guard ends by itself once the owner is gone; it came to us as an orphan.
-    for (const pid_t orphan : my_children()) {
+    for (const pid_t orphan : my_children(others)) {
         CHECK(reaped_within(orphan, 5s));
     }
+}
+
+TEST_CASE("run_command: a provider key's env var stays out, also one added later", "[app]") {
+    const ScopedEnv env{{"LOL_TEST_KEY_A", "key-a"}, {"LOL_TEST_KEY_B", "key-b"}};
+    const std::vector<std::string> argv{
+        "sh", "-c", "echo \"${LOL_TEST_KEY_A-none} ${LOL_TEST_KEY_B-none}\""};
+    lol::app::SecretEnv secrets;
+    secrets.add(std::vector<std::string>{"LOL_TEST_KEY_A"});
+    const lol::app::CommandOwner owner{.secrets = &secrets};
+    const auto one = run_command(argv, {}, 30s, owner);
+    REQUIRE(one.has_value());
+    CHECK(one->out == "none key-b\n");
+    secrets.add(std::vector<std::string>{"LOL_TEST_KEY_B"}); // a config read again
+    const auto both = run_command(argv, {}, 30s, owner);
+    REQUIRE(both.has_value());
+    CHECK(both->out == "none none\n");
 }
 
 TEST_CASE("run_command: a missing program or directory is a spawn error", "[app]") {

@@ -31,12 +31,12 @@ constexpr std::string_view kContextFields = R"(
       __typename
       ... on CheckRun {
         name status conclusion startedAt completedAt databaseId
-        title checkSuite { app { slug }
+        title detailsUrl checkSuite { app { slug }
           workflowRun { databaseId event workflow { name databaseId } } }
         steps(first: 1) { totalCount }
         annotations(first: 5) { nodes { message } }
       }
-      ... on StatusContext { context state createdAt description creator { __typename login } })";
+      ... on StatusContext { context state createdAt description targetUrl creator { __typename login } })";
 
 // The latest review of each reviewer: which bots took part, and how many heads they reviewed.
 constexpr std::string_view kReviewsFragment = R"(
@@ -44,7 +44,7 @@ fragment reviews on PullRequest {
   latestReviews(first: 50) { nodes { ...reviewed } }
 }
 fragment reviewed on PullRequestReview {
-  author { __typename login }
+  state author { __typename login }
   comments(first: 1) { nodes { replyTo { id } } }
   commit { oid }
 })";
@@ -55,17 +55,30 @@ constexpr int kBranchCandidates = 5; // PRs of one branch name: ours, and forks'
 std::string status_fragment() {
     return std::format(R"(
 fragment pr on PullRequest {{
-  number url state createdAt headRefOid headRefName baseRefName isCrossRepository headRepositoryOwner {{ login }} isMergeQueueEnabled mergeable mergeStateStatus reviewDecision isDraft ...reviews
+  number url state createdAt headRefOid headRefName baseRefName isCrossRepository headRepositoryOwner {{ login }} isMergeQueueEnabled
+  isInMergeQueue mergeQueueEntry {{ position state enqueuedAt }} author {{ login }}
+  queueDrops: timelineItems(last: 1, itemTypes: [REMOVED_FROM_MERGE_QUEUE_EVENT]) {{ nodes {{
+    ... on RemovedFromMergeQueueEvent {{ reason createdAt beforeCommit {{
+      parents(first: 3) {{ nodes {{ oid }} }}
+      statusCheckRollup {{ contexts(first: 50) {{ nodes {{
+        ... on CheckRun {{ name conclusion checkSuite {{ workflowRun {{ databaseId }} }} }}
+      }} }} }}
+    }} }}
+  }} }}
+  mergeable mergeStateStatus reviewDecision isDraft ...reviews
   reviews(last: 50) {{ nodes {{ ...reviewed }} }}
   files(first: 100) {{ pageInfo {{ hasNextPage endCursor }} nodes {{ path }} }}
   said: reviews(last: 50) {{ nodes {{
     author {{ __typename login }} viewerDidAuthor body commit {{ oid }}
     comments(first: 1) {{ nodes {{ replyTo {{ id }} }} }}
   }} }}
-  comments(last: 30) {{ nodes {{ author {{ __typename login }} viewerDidAuthor updatedAt body }} }}
+  comments(last: 30) {{ pageInfo {{ hasPreviousPage }} nodes {{
+    id url isMinimized authorAssociation author {{ __typename login }} viewerDidAuthor createdAt updatedAt body
+  }} }}
   reviewThreads(first: 100) {{ pageInfo {{ hasNextPage }} nodes {{ isResolved }} }}
   commits(last: 1) {{ nodes {{ commit {{
     committedDate
+    checkSuites(first: 50) {{ nodes {{ conclusion workflowRun {{ workflow {{ name }} }} }} }}
     statusCheckRollup {{ contexts(first: 100) {{ pageInfo {{ hasNextPage endCursor }} nodes {{{}
     }} }} }}
   }} }} }}
@@ -94,18 +107,8 @@ page_contexts(GhRunner& gh, PrFacts& facts, const std::filesystem::path& cwd) {
                 "PR #{}: the check list did not page to its end; no verdict from part of it",
                 facts.number));
         }
-        std::vector<std::string> argv{"api",
-                                      "graphql",
-                                      "-F",
-                                      "owner={owner}",
-                                      "-F",
-                                      "name={repo}",
-                                      "-F",
-                                      std::format("number={}", facts.number),
-                                      "-f",
-                                      "cursor=" + facts.checks_cursor,
-                                      "-f",
-                                      "query=" + contexts_query()};
+        auto argv = pr_query(contexts_query(), facts.number);
+        argv.insert(argv.end(), {"-f", "cursor=" + facts.checks_cursor});
         auto v = co_await run_json(gh, std::move(argv), cwd);
         if (!v) {
             co_return std::unexpected(v.error());
@@ -149,18 +152,8 @@ asio::awaitable<void> page_files(GhRunner& gh, PrFacts& facts, const std::filesy
     std::set<std::string> cursors;
     bool whole = false;
     for (int page = 0; page < kMaxFilePages && cursors.insert(facts.files_cursor).second; ++page) {
-        std::vector<std::string> argv{"api",
-                                      "graphql",
-                                      "-F",
-                                      "owner={owner}",
-                                      "-F",
-                                      "name={repo}",
-                                      "-F",
-                                      std::format("number={}", facts.number),
-                                      "-f",
-                                      "cursor=" + facts.files_cursor,
-                                      "-f",
-                                      "query=" + std::string(kFilesQuery)};
+        auto argv = pr_query(kFilesQuery, facts.number);
+        argv.insert(argv.end(), {"-f", "cursor=" + facts.files_cursor});
         auto v = co_await run_json(gh, std::move(argv), cwd);
         const auto* files = v ? at(*v, {"data", "repository", "pullRequest", "files"}) : nullptr;
         const auto* nodes = files != nullptr ? at(*files, {"nodes"}) : nullptr;
@@ -181,18 +174,6 @@ asio::awaitable<void> page_files(GhRunner& gh, PrFacts& facts, const std::filesy
         facts.changed.clear();
     }
     facts.files_cursor.clear();
-}
-
-// A partial answer (GraphQL errors beside data, or a list GitHub nulled) never becomes a verdict: a
-// missing thread list would read as "no open threads".
-std::expected<void, std::string> refuse_partial(const json::value& response) {
-    if (const auto* errors = at(response, {"errors"});
-        errors != nullptr && errors->is_array() && !errors->as_array().empty()) {
-        return std::unexpected(
-            std::format("GitHub returned partial data ({}); no verdict from it, try again",
-                        str_at(errors->as_array().front(), {"message"})));
-    }
-    return {};
 }
 
 // Every check name `base` requires: its rulesets' required status checks and its classic branch
@@ -389,6 +370,16 @@ fetch_status(GhRunner& gh, std::optional<std::int64_t> pr, const std::filesystem
         }
         facts->unresolved_threads = unresolved_count(*threads);
     }
+    // Over 30 comments: a request further up has no answer all the same, and one read before can
+    // have been edited.
+    if (const auto* more = at(*node, {"comments", "pageInfo", "hasPreviousPage"});
+        facts->state == "OPEN" && more != nullptr && more->is_bool() && more->as_bool()) {
+        const auto whole = co_await fetch_conversation(gh, facts->number, facts->url, cwd);
+        if (!whole) {
+            co_return std::unexpected(whole.error());
+        }
+        facts->unanswered = unanswered_of(*whole, str_at(*node, {"author", "login"}));
+    }
     Status s{.facts = std::move(*facts), .decision = {}};
     s.decision = decide(s.facts, gh.state().now());
     if (s.decision.verdict == Verdict::green && !s.decision.rule.empty()) {
@@ -559,8 +550,16 @@ settle_status(GhRunner& gh, const Status& s, const std::filesystem::path& cwd) {
             out.rerunning = true;
         } else {
             gh.state().release_rerun(run); // only an accepted restart uses up the one re-run
-            note += std::format(
-                " run {}: {} (not counted; the next status check retries);", run, r.error());
+            // Refused for good, not for now: a push is what starts it again.
+            const bool may_not =
+                r.error().contains("HTTP 403") || r.error().contains("Must have admin rights");
+            note += std::format(" run {}: {} ({});",
+                                run,
+                                r.error(),
+                                may_not ? "the gh login may not re-run it: `git commit "
+                                          "--allow-empty -m 'ci: run again'` and a push start it "
+                                          "again"
+                                        : "not counted; the next status check retries");
         }
     }
     out.text += std::format("\nre-ran the failed jobs once ({}):{} wait with pr {{action: "

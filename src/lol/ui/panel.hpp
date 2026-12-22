@@ -8,6 +8,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 // The agent rows under the status line, the full agent table, and tool lines (10-ui § Layout).
@@ -77,6 +78,7 @@ struct ToolLine {
     std::string summary{}; // `src/x.cpp`, `make test`, `#12 merged`: cut when the row is short
     std::string note{};    // `+12 −3`, `(exit 2)`: how it went, kept whole
     std::string output{};  // full output, shown only expanded (Ctrl-O)
+    std::string diff{};    // what it changed (change_lines): shown in place of `output`
     std::string agent{};   // whose call, in its colour before the name; empty = main's
 };
 
@@ -85,8 +87,13 @@ struct ToolLine {
 // `  ✓ edit src/x.cpp +12 −3` / `  ✗ bash make test (exit 2)`.
 [[nodiscard]] std::string tool_line(const ToolLine& tool, std::size_t width, const Style& style);
 
-// The tool line, then its output indented: the first and last `max_lines / 2` lines with a
-// `… N more lines` marker between when longer (Ctrl-O).
+// One replacement as the lines of a diff, each ending in a newline: what only one side has, under
+// the last line before it that both have. Several are joined with a `@@` line between them.
+[[nodiscard]] std::string change_lines(std::string_view before, std::string_view after);
+
+// The tool line, then its diff or its output indented: the first and last `max_lines / 2` lines
+// with a `… N more lines` marker between when longer (Ctrl-O). A diff has its colours, also one in
+// the output of a command.
 [[nodiscard]] std::vector<std::string>
 tool_detail(const ToolLine& tool, std::size_t width, std::size_t max_lines, const Style& style);
 

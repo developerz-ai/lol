@@ -1,7 +1,6 @@
 #include "lol/app/run_board.hpp"
 
 #include "lol/agent/judge.hpp"
-#include "lol/app/tool_facts.hpp"
 #include "lol/tools/todo_list.hpp"
 #include "lol/ui/format.hpp"
 
@@ -17,7 +16,7 @@ namespace {
 constexpr std::size_t kRecentMax = 10;           // tool lines kept for Ctrl-O and the pulse
 constexpr std::size_t kOutputKept = 64UZ * 1024; // of one tool's output, for Ctrl-O
 constexpr std::size_t kFilesNamed = 5;           // in the done report; the rest are counted
-constexpr std::size_t kChecksKept = 5;
+constexpr std::size_t kChecksShown = 5;
 constexpr std::string_view kMain = "main";
 
 std::uint64_t unsigned_of(std::int64_t n) {
@@ -157,8 +156,9 @@ std::vector<ui::Stage> RunBoard::stages_locked() const {
     const auto plan = facts_->plan();
     // /feature is given its plan: what it writes there is not planning.
     const bool planned = !plan.dir.empty() && run_.command != "feature";
+    const auto known = prs();
     if (!planx && run_.command != "feature" && !run_.spec && !planned && !plan.built &&
-        run_.prs.empty()) {
+        known.empty()) {
         return {};
     }
     std::vector<ui::Stage> out;
@@ -167,7 +167,7 @@ std::vector<ui::Stage> RunBoard::stages_locked() const {
     }
     std::vector<ui::PrState> plan_prs;
     std::vector<ui::PrState> build_prs;
-    for (const auto& pr : run_.prs) {
+    for (const auto& pr : known) {
         const bool of_plan = planned && (std::ranges::contains(plan.open_prs, pr.number) ||
                                          std::ranges::contains(plan.merged_prs, pr.number));
         (of_plan ? plan_prs : build_prs).push_back(pr);
@@ -214,22 +214,17 @@ ui::RunView RunBoard::view(const Ledger::Totals& spent, std::optional<std::int64
     const auto [done, total] = progress_locked();
     v.done = done;
     v.total = total;
-    // A pulse's estimate counts down; once it ran out, the pace of the items says more, or
-    // nothing does (`?`), never a stale `~1m`.
-    const auto left = run_.eta.transform([this](const auto& said_eta) {
-        const auto [said, eta] = said_eta;
-        return eta - std::chrono::duration_cast<std::chrono::seconds>(clock_() - said);
-    });
-    if (left && *left > std::chrono::seconds{0}) {
-        v.eta = std::max(*left, std::chrono::seconds{60});
-    } else if (total > done) {
-        v.eta = run_.pace.eta(total - done);
+    if (const auto eta = run_.eta.left(total - done, v.elapsed)) {
+        v.eta = eta->left;
+        v.eta_range = eta->range;
     }
-    v.prs_merged = merged_of(run_.prs);
-    v.prs_opened = static_cast<int>(run_.prs.size());
+    const auto known = prs();
+    v.prs_merged = merged_of(known);
+    v.prs_opened = static_cast<int>(known.size());
     v.tokens = unsigned_of(spent.tokens);
     v.tokens_subs = subs_tokens_locked();
     v.cost.usd = spent.cost_usd;
+    v.cost.estimated = spent.estimated;
     if (spent.cost_usd && total > 0) {
         // This run's own money: what the session spent before it is not part of its pace.
         const auto before = run_.before.cost_usd.value_or(0.0);
@@ -241,7 +236,7 @@ ui::RunView RunBoard::view(const Ledger::Totals& spent, std::optional<std::int64
     v.stages = stages_locked();
     v.compacting = compact_at && run_.main_context * 10 >= *compact_at * 9;
     if (const auto until = parked_locked()) {
-        v.resumes_at = ui::show::clock_hm(*until);
+        v.resumes_at = until_text(*until, std::chrono::system_clock::now());
     }
     for (const auto& [provider, since] : down_) {
         v.waits_for += (v.waits_for.empty() ? "" : ", ") + since;
@@ -265,7 +260,8 @@ std::vector<ui::AgentRow> RunBoard::rows(bool main) const {
         }
         if (until && row.state == ui::AgentState::working) {
             row.state = ui::AgentState::waiting;
-            row.action = "waiting: out of fuel until " + ui::show::clock_hm(*until);
+            row.action = "waiting: out of fuel until " +
+                         until_text(*until, std::chrono::system_clock::now());
         }
         if (const auto down = down_.find(row.model.substr(0, row.model.find('/')));
             down != down_.end() && row.state == ui::AgentState::working) {
@@ -294,7 +290,7 @@ ui::PulseSnapshot RunBoard::pulse_state() const {
     for (const auto& t : run_.todo) {
         s.todo.emplace_back(t.text, std::string{tools::name_of(t.status)});
     }
-    s.prs = run_.prs;
+    s.prs = prs();
     for (const auto& a : run_.agents) {
         if (a.row.state == ui::AgentState::working) {
             s.agents.emplace_back(a.row.name, a.row.action);
@@ -311,14 +307,13 @@ ui::PulseSnapshot RunBoard::pulse_state() const {
 std::optional<std::chrono::seconds> RunBoard::pace() const {
     const std::scoped_lock lock(mutex_);
     const auto [done, total] = progress_locked();
-    return total > done ? run_.pace.eta(total - done) : std::nullopt;
+    const auto pace = run_.eta.pace(total - done, elapsed_locked());
+    return pace ? std::optional{pace->left} : std::nullopt;
 }
 
-void RunBoard::set_eta(std::optional<std::chrono::seconds> eta) {
+void RunBoard::set_eta(std::chrono::seconds eta, std::optional<std::chrono::seconds> range) {
     const std::scoped_lock lock(mutex_);
-    if (eta) {
-        run_.eta = {clock_(), *eta};
-    }
+    run_.eta.said({.left = eta, .range = range.value_or(eta / 4)}, elapsed_locked());
 }
 
 ui::Report RunBoard::report(std::string outcome, const Ledger::Totals& spent) const {
@@ -330,6 +325,7 @@ ui::Report RunBoard::report(std::string outcome, const Ledger::Totals& spent) co
     r.tokens_subs = subs_tokens_locked();
     if (spent.cost_usd) {
         r.cost.usd = *spent.cost_usd - run_.before.cost_usd.value_or(0.0);
+        r.cost.estimated = spent.estimated;
     }
     if (!run_.files.empty()) {
         std::string changed;
@@ -351,8 +347,21 @@ ui::Report RunBoard::report(std::string outcome, const Ledger::Totals& spent) co
                                         run_.files.size() == 1 ? "" : "s"));
     }
     r.decided = run_.decided;
-    r.verified = run_.checks;
-    for (const auto& pr : run_.prs) {
+    const auto checks = facts_->checks();
+    for (const auto& check : checks) {
+        if (!check.stale) {
+            r.verified.push_back(std::format("{} (exit {})", check.command, check.exit));
+        }
+    }
+    if (r.verified.empty() && !checks.empty()) { // silence would read as "nothing was checked"
+        r.verified.push_back(std::format(
+            "{} (exit {}), before the last change", checks.back().command, checks.back().exit));
+    }
+    if (r.verified.size() > kChecksShown) { // the latest say how it stands
+        r.verified.erase(r.verified.begin(),
+                         r.verified.end() - static_cast<std::ptrdiff_t>(kChecksShown));
+    }
+    for (const auto& pr : prs()) {
         r.prs.push_back({.number = pr.number, .state = pr.state});
     }
     if (!run_.met) {
@@ -360,7 +369,15 @@ ui::Report RunBoard::report(std::string outcome, const Ledger::Totals& spent) co
     }
     if (!run_.todo.empty()) {
         const auto [done, of] = progress_locked();
-        r.plan.push_back(std::format("{} of {} done", done, of));
+        const auto open = [](const tools::TodoItem& t) {
+            return t.status == tools::TodoStatus::pending ||
+                   t.status == tools::TodoStatus::in_progress;
+        };
+        // The judge saw the goal met: an item nobody ticked off is no work that is left.
+        const bool all_met = run_.met && std::ranges::any_of(run_.todo, open);
+        if (!all_met) {
+            r.plan.push_back(std::format("{} of {} done", done, of));
+        }
         // Cut nothing: every item that was dropped, then every one still open.
         for (const auto& t : run_.todo) {
             if (t.status == tools::TodoStatus::dropped) {
@@ -369,8 +386,7 @@ ui::Report RunBoard::report(std::string outcome, const Ledger::Totals& spent) co
             }
         }
         for (const auto& t : run_.todo) {
-            if (t.status == tools::TodoStatus::pending ||
-                t.status == tools::TodoStatus::in_progress) {
+            if (!all_met && open(t)) {
                 r.plan.push_back("○ " + t.text);
             }
         }
@@ -435,27 +451,25 @@ void RunBoard::set_todo_locked(const provider::ToolCall& call) {
                                         [](auto sum, auto& f) { return sum + f.second; });
     const auto each = std::max(elapsed_locked() - before, std::chrono::seconds{0}) /
                       static_cast<std::int64_t>(newly_done.size());
+    run_.eta.finished(newly_done.size(), elapsed_locked());
     for (auto& text : newly_done) {
-        run_.pace.finished(each);
         run_.finished.emplace_back(std::move(text), each);
     }
 }
 
-void RunBoard::set_pr_locked(int number, bool merged) {
-    if (number == 0) { // `gh pr merge` of the current branch names none: which one is a guess
-        return;
+// The run's PRs are the ledger's, which hears of a result before the board does: opened or merged
+// by one of its agents, with the state last seen. One that was only reviewed is not the run's.
+std::vector<ui::PrState> RunBoard::prs() const {
+    std::vector<ui::PrState> out;
+    for (const auto& pr : facts_->ledger().entries()) {
+        if (!pr.state.empty()) {
+            out.push_back({.number = pr.number, .state = pr.state});
+        }
     }
-    auto it = std::ranges::find(run_.prs, number, &ui::PrState::number);
-    if (it == run_.prs.end()) {
-        it = run_.prs.insert(run_.prs.end(), ui::PrState{.number = number});
-    }
-    if (it->state != "merged") {
-        it->state = merged ? "merged" : "open";
-    }
+    return out;
 }
 
 void RunBoard::note_file_locked(std::string path, int added, int removed) {
-    run_.checks.clear(); // they checked an older tree
     run_.spec = run_.spec ||
                 (path.contains("docs/idea/") && !facts_->plan().built && run_.command != "feature");
     auto it = std::ranges::find(run_.files, path, &std::pair<std::string, File>::first);
@@ -490,27 +504,17 @@ void RunBoard::on_tool_result(std::string_view agent, const provider::ToolResult
     const auto call = std::move(it->second);
     calls_.erase(it);
     auto line = tool_line_of(call, result);
-    if (line.output.size() > kOutputKept) {
-        line.output.resize(kOutputKept);
+    line.diff = diff_of(call, result);
+    for (auto* const text : {&line.output, &line.diff}) {
+        text->resize(std::min(text->size(), kOutputKept));
     }
     recent_.push_back(std::move(line));
     if (recent_.size() > kRecentMax) {
         recent_.pop_front();
     }
-    if (auto edit = edit_fact(call, result)) {
+    // A script the agent writes for itself is no change of the user's files.
+    if (auto edit = edit_fact(call, result); edit && !facts_->is_scratch(edit->path)) {
         note_file_locked(std::move(edit->path), edit->added, edit->removed);
-    }
-    if (const auto pr = pr_event(call, result)) {
-        set_pr_locked(pr->number, pr->merged);
-    }
-    if (auto check = check_fact(call, result)) {
-        const auto command = [](std::string_view c) { return c.substr(0, c.rfind(" (exit ")); };
-        std::erase_if(run_.checks, // only a command's latest result counts
-                      [&](const std::string& c) { return command(c) == command(*check); });
-        run_.checks.push_back(std::move(*check));
-        if (run_.checks.size() > kChecksKept) {
-            run_.checks.erase(run_.checks.begin());
-        }
     }
     if (agent != kMain || result.is_error) {
         return;

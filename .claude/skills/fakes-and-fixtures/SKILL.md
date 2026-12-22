@@ -10,9 +10,24 @@ description: "Use when writing a test that needs a provider, network, process, c
 | a model | the scripted fake provider (`tests/support/provider_fakes.hpp`) or the local SSE server replaying `tests/fixtures/sse/<dialect>/*.sse` | a live API, a key |
 | HTTP | a Beast server on `127.0.0.1:0` | a public URL |
 | processes | the fake executor / process runner | the real shell, except in `tools_*` tests that prove process hygiene |
-| time | the fake clock | `sleep` in a test |
-| files | a temp dir owned by the test (removed in its destructor) | the repo tree or the real `$HOME` |
+| time | the fake clock (`provider_fakes.hpp`), `FakeSteadyClock` for silence (below) | `sleep` in a test |
+| files | a temp dir owned by the test (removed in its destructor), under `TMPDIR`: on tmpfs in `bin/test`, `bin/check` and CI, on the disk when you run `lol_tests` by hand | the repo tree or the real `$HOME`, a path under `/tmp` written out |
 | terminal | the fake terminal sink | stdout |
+
+## A test never waits out a limit
+A timeout, a silence window, a busy wait, a flush: production passes the real value as a default, the test passes a small one or a fake, and proves the same branch was taken. The seams that exist:
+
+| Wait | Seam | In a test |
+|---|---|---|
+| a silent command or job | `BashOptions::clock`, `JobSpec::clock` | `FakeSteadyClock` (`tools_small_fakes.hpp`): stands still until `advance()` |
+| the flush of a whole file system | last parameter of `tools::write_atomic` | `std::ref` of a `FakeSyncFs` (same header): records what was flushed; `error` makes it fail |
+| a lock another process holds on `lol.db` | `busy_wait` of `store::Db::open` | 100 ms; the case still proves a wait, not a failure |
+| a model list or pool status that never comes | the model hub's `list_wait`, `pool_wait` | a few ms |
+| walk helpers listing far ahead of a slow callback | `WalkOptions::ahead`, counted by `held_back` | a small `ahead` and a small tree |
+| a command that must go on only when the test says so | none needed: it reads a fifo | `TalkPipe` (`tools_fakes.hpp`): `read -r _ < '<path>'` in the script, `say("\n")` in the test |
+| another thread's work | none needed | `poll_until()` (same header) on the state itself, never a fixed sleep |
+
+A case that stays long because its input is big is tagged `[slow]`: the inner loop leaves it out, and the gate starts it first.
 
 ## Rules
 1. A double goes behind the smallest interface the code already has. Do not add an interface only for a test when a function parameter would do.

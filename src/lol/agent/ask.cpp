@@ -119,8 +119,10 @@ std::string questions_text(const std::vector<Question>& questions) {
         const auto& q = questions[i];
         out += std::format("{}. {}\n   options: ", i + 1, q.text);
         for (std::size_t k = 0; k < q.options.size(); ++k) {
+            const bool mark =
+                k == 0 && !q.options[k].contains("ecommended"); // it may say so itself
             out += std::format(
-                "{}{}{}", k == 0 ? "" : " · ", q.options[k], k == 0 ? " (recommended)" : "");
+                "{}{}{}", k == 0 ? "" : " · ", q.options[k], mark ? " (recommended)" : "");
         }
         out += '\n';
         if (!q.why.empty()) {
@@ -213,8 +215,9 @@ LocalTool Asking::tool() {
     LocalTool tool;
     tool.def.name = "ask";
     tool.def.description =
-        "Ask the user what the repo cannot answer and would change the result (money, access, a "
-        "real taste choice); never approval. In the REPL only before your first change, and a "
+        "Ask the user for what you cannot do without them (a key, an account, where to deploy), "
+        "cannot undo (money, data) or cannot recommend an answer to (pure taste); never scope, "
+        "design or approval. In the REPL only before your first change, and a "
         "screen takes the first options after 60 s; with nobody there (-p), at any time, and the "
         "run stops for the answers.";
     tool.def.schema = ask_schema();

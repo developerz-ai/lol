@@ -26,7 +26,8 @@ inline constexpr std::size_t kNoBatch = static_cast<std::size_t>(-1);
 // Whether a call ran, or was skipped because an earlier edit or write of its batch failed.
 enum class Ran : std::uint8_t { ran, skipped };
 
-// The name, as a model may spell it (`Batch`).
+// The name, as a model may spell it (`Batch`), or the one GPT models are trained on
+// (`multi_tool_use.parallel`).
 [[nodiscard]] bool is_batch(std::string_view name);
 
 // The calls `batch` carries, in order, with ids `<batch id>#<n>`; or why none of them may run

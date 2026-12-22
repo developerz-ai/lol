@@ -4,6 +4,8 @@
 #include "lol/agent/user_work.hpp"
 
 #include "support/agent_fakes.hpp"
+#include <fcntl.h>
+#include <unistd.h>
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -66,6 +68,31 @@ std::string bytes_of(const std::filesystem::path& path) {
     std::ifstream in(path, std::ios::binary);
     return {std::istreambuf_iterator<char>(in), {}};
 }
+
+// stderr into a file, as `lol … 2> err.txt` has it, for as long as this lives.
+class StderrInto {
+public:
+    explicit StderrInto(const std::filesystem::path& file) : before_(::dup(STDERR_FILENO)) {
+        const int fd = ::open(file.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
+        REQUIRE(before_ >= 0);
+        REQUIRE(fd >= 0);
+        ::dup2(fd, STDERR_FILENO);
+        ::close(fd);
+    }
+
+    StderrInto(const StderrInto&) = delete;
+    StderrInto& operator=(const StderrInto&) = delete;
+    StderrInto(StderrInto&&) = delete;
+    StderrInto& operator=(StderrInto&&) = delete;
+
+    ~StderrInto() {
+        ::dup2(before_, STDERR_FILENO);
+        ::close(before_);
+    }
+
+private:
+    int before_;
+};
 
 } // namespace
 
@@ -163,7 +190,8 @@ TEST_CASE("evidence: the user's uncommitted work is set apart from the run's cha
     const auto work = record(shell, dir.path());
     const auto untouched = collect(shell, dir.path(), work);
     CHECK(untouched.diff_stat.empty());
-    CHECK(untouched.user_work == "- both.txt\n- restored.txt\n- user-new.txt\n- user.txt");
+    CHECK(untouched.user_work == "- both.txt (unchanged since)\n- restored.txt (unchanged since)\n"
+                                 "- user-new.txt (unchanged since)\n- user.txt (unchanged since)");
     CHECK(untouched.render().contains("(no changes)"));
 
     dir.write("both.txt", "one\nuser\nrun\n");
@@ -173,9 +201,30 @@ TEST_CASE("evidence: the user's uncommitted work is set apart from the run's cha
     const auto ev = collect(shell, dir.path(), work);
     CHECK(ev.diff_stat == "both.txt | +2 -0 (the user's uncommitted work was in it before the "
                           "request; changed further since)\nrun.txt | +1 -0\nnew file run-new.txt");
-    CHECK(ev.user_work == "- both.txt (changed further since)\n- restored.txt (no longer there as "
-                          "it was)\n- user-new.txt\n- user.txt");
+    CHECK(ev.user_work ==
+          "- both.txt (changed further since)\n- restored.txt (no longer there as "
+          "it was)\n- user-new.txt (unchanged since)\n- user.txt (unchanged since)");
     CHECK(ev.fingerprint() != untouched.fingerprint());
+}
+
+TEST_CASE("evidence: the file lol prints its own stderr into is nobody's change, and no new fact",
+          "[agent][judge][slow]") {
+    const TempDir dir;
+    RealShell shell;
+    dir.write("a.txt", "one\n");
+    commit_all(dir);
+    const auto err = dir.path() / "err.txt";
+    const StderrInto redirected(err);
+    const auto work = record(shell, dir.path());
+    REQUIRE(work.files.size() == 1);
+    const auto first = collect(shell, dir.path(), work);
+    CHECK(first.user_work == "- err.txt (lol's own output)");
+    dir.write("err.txt", "lol: waiting for the provider\n"); // the same file, grown
+    const auto second = collect(shell, dir.path(), work);
+    CHECK(second.user_work == first.user_work);
+    CHECK(second.diff_stat.empty());
+    CHECK(second.work() == first.work()); // else no round is ever the same as the last
+    CHECK(second.fingerprint() == first.fingerprint());
 }
 
 TEST_CASE("evidence: without a record nothing is said about who changed what",
@@ -304,7 +353,7 @@ TEST_CASE("evidence: a start known at the first collect is asked again after a f
         asked,
         log);
     CHECK(stopped == "stopped");
-    CHECK(first == "- user.txt");
+    CHECK(first == "- user.txt (unchanged since)");
     CHECK(second == first);
     CHECK(asked == 2);
 }

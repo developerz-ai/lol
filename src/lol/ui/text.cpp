@@ -133,6 +133,12 @@ Decoded decode(std::string_view s, std::size_t i) noexcept {
     return {.cp = cp, .len = len};
 }
 
+// Embeddings, overrides and isolates: invisible, and a terminal that obeys them shows the text
+// around them in another order than it has.
+bool reorders(char32_t cp) noexcept {
+    return (cp >= 0x202A && cp <= 0x202E) || (cp >= 0x2066 && cp <= 0x2069);
+}
+
 // `(` in `ESC ( B`: more of the sequence follows.
 bool intermediate(char c) noexcept {
     return c >= 0x20 && c <= 0x2F;
@@ -252,6 +258,11 @@ std::size_t width(std::string_view s) noexcept {
     return cols;
 }
 
+std::string_view first_row(std::string_view s, std::size_t cols) noexcept {
+    const auto bytes = prefix_fitting(s, cols).first;
+    return s.substr(0, bytes == 0 && !s.empty() ? decode(s, 0).len : bytes);
+}
+
 std::string truncate(std::string_view s, std::size_t max) {
     if (width(s) <= max) {
         return std::string{s};
@@ -266,6 +277,23 @@ std::string truncate(std::string_view s, std::size_t max) {
     }
     out += "…";
     return out;
+}
+
+std::string truncate_path(std::string_view s, std::size_t max) {
+    const auto path = s.rfind(' ') + 1; // 0 without a space
+    const auto name = s.rfind('/');
+    if (width(s) <= max || name == std::string_view::npos || name < path || name + 1 == s.size()) {
+        return truncate(s, max);
+    }
+    const auto lead = std::string{s.substr(0, path)} + "…";
+    for (auto at = s.find('/', path); at < name; at = s.find('/', at + 1)) {
+        if (width(lead) + width(s.substr(at)) <= max) {
+            return lead + std::string{s.substr(at)};
+        }
+    }
+    // Its name does not fit either: its start does, unless that is only a few letters.
+    return width(lead) + 8 <= max ? truncate(lead + std::string{s.substr(name)}, max)
+                                  : truncate(s, max);
 }
 
 std::string fit(std::string_view s, std::size_t cols) {
@@ -325,14 +353,10 @@ std::vector<std::string> wrap(std::string_view s, std::size_t cols) {
                 flush();
             }
             while (word_cols > cols) {
-                auto [bytes, taken] = prefix_fitting(word, cols);
-                if (bytes == 0) { // a wide glyph in a one-column line: it overflows, alone
-                    bytes = decode(word, 0).len;
-                    taken = width(word.substr(0, bytes));
-                }
-                out.emplace_back(word.substr(0, bytes));
-                word.remove_prefix(bytes);
-                word_cols -= std::min(taken, word_cols);
+                const auto row = first_row(word, cols);
+                out.emplace_back(row);
+                word.remove_prefix(row.size());
+                word_cols -= std::min(width(row), word_cols);
             }
         }
         if (word.empty()) {
@@ -347,6 +371,31 @@ std::vector<std::string> wrap(std::string_view s, std::size_t cols) {
     }
     if (!line.empty() || out.empty()) {
         flush();
+    }
+    return out;
+}
+
+std::vector<std::string> wrap_line(std::string_view s, std::size_t cols, std::size_t indent) {
+    std::vector<std::string> out(1);
+    std::size_t used = 0; // columns of the open row
+    for (std::size_t from = 0; from < s.size();) {
+        // The spaces before a word go with it, unless it opens a row.
+        const auto word = std::min(s.find_first_not_of(' ', from), s.size());
+        if (word == s.size()) {
+            break;
+        }
+        const auto end = std::min(s.find(' ', word), s.size());
+        const auto gap = word - from;
+        const auto wide = width(s.substr(word, end - word));
+        if (from > 0 && used + gap + wide > cols) {
+            out.emplace_back(indent, ' ');
+            used = indent + wide;
+        } else {
+            out.back().append(gap, ' ');
+            used += gap + wide;
+        }
+        out.back() += s.substr(word, end - word);
+        from = end;
     }
     return out;
 }
@@ -540,7 +589,7 @@ std::string cleaned(std::string_view s, bool keep_sgr) {
         const bool control = (cp < 0x20 && cp != '\n') || (cp >= 0x7F && cp < 0xA0);
         if (cp == '\t') {
             out += "    ";
-        } else if (control || (cp == 0xFFFD && len == 1)) {
+        } else if (control || reorders(cp) || (cp == 0xFFFD && len == 1)) {
             out += "\uFFFD";
         } else {
             out += s.substr(i, len);
@@ -568,6 +617,14 @@ std::size_t open_escape(std::string_view s) noexcept {
         return ended || seq.size() > kLongest ? s.size() : i;
     }
     return s.size();
+}
+
+std::size_t find_reordering(std::string_view s) noexcept {
+    auto at = s.find('\xE2'); // the first byte of each
+    while (at != std::string_view::npos && !reorders(decode(s, at).cp)) {
+        at = s.find('\xE2', at + 1);
+    }
+    return at;
 }
 
 std::string sanitize(std::string_view s) {

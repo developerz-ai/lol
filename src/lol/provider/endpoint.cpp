@@ -2,8 +2,6 @@
 
 #include "lol/net/digest.hpp"
 
-#include <openssl/evp.h>
-
 #include <boost/asio/ip/address.hpp>
 #include <boost/json/parse.hpp>
 #include <boost/json/serialize.hpp>
@@ -140,8 +138,10 @@ bool scoping_name(std::string_view name) {
     return std::ranges::any_of(kScoping, [&](std::string_view s) { return iequals(name, s); });
 }
 
-// The response headers fuel.cpp reads (retry_after, rate-limit windows), by exact name.
-constexpr std::array<std::string_view, 20> kDecisionHeaders{
+// The response headers fuel.cpp reads (retry_after, rate-limit windows, the server's clock), by
+// exact name.
+constexpr std::array<std::string_view, 21> kDecisionHeaders{
+    "date",
     "retry-after",
     "retry-after-ms",
     "anthropic-ratelimit-requests-limit",
@@ -177,7 +177,7 @@ constexpr std::size_t kTokenLike = 8;
 constexpr std::size_t kRedactFrom = 4;
 
 // The value of a decision header in its own format: a number; a duration ("1s", "6m0s",
-// "120ms"); an RFC 3339 date for a reset; an HTTP date for Retry-After.
+// "120ms"); an RFC 3339 date for a reset; an HTTP date for Retry-After and Date.
 bool well_formed_decision_value(std::string_view name, std::string_view value) {
     constexpr std::size_t kMaxValue = 40;
     if (value.empty() || value.size() > kMaxValue) {
@@ -190,7 +190,7 @@ bool well_formed_decision_value(std::string_view name, std::string_view value) {
     if (only(kNumber)) {
         return true;
     }
-    if (iequals(name, "retry-after")) { // "Wed, 21 Oct 2015 07:28:00 GMT"
+    if (iequals(name, "retry-after") || iequals(name, "date")) { // "Wed, 21 Oct 2015 07:28:00 GMT"
         return value.ends_with(" GMT") && only("0123456789 :,ADFJMNOSTWabcdeghilnoprstuvyGM");
     }
     std::string lowered(name);
@@ -272,15 +272,10 @@ std::string endpoint_identity(std::string_view base_url) {
         hashed += '&';
     });
     if (!hashed.empty()) {
-        std::array<unsigned char, EVP_MAX_MD_SIZE> digest{};
-        unsigned size = 0;
-        if (EVP_Digest(
-                hashed.data(), hashed.size(), digest.data(), &size, net::sha256(), nullptr) != 1) {
-            return out + "?#unhashable"; // never the raw query
-        }
+        const auto digest = net::sha256_of(hashed);
         constexpr std::size_t kKept = 8; // 64 bits: enough to tell one user's endpoints apart
         out += "?#";
-        for (std::size_t i = 0; i < std::min<std::size_t>(kKept, size); ++i) {
+        for (std::size_t i = 0; i < kKept; ++i) {
             out += std::format("{:02x}", digest.at(i));
         }
     }

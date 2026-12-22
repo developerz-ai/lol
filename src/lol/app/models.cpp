@@ -51,6 +51,16 @@ std::expected<std::string, std::string> CatalogResolver::resolve(std::string_vie
     return found->ref();
 }
 
+asio::awaitable<std::expected<std::string, std::string>>
+CatalogResolver::find(std::string ref) const {
+    auto known = resolve(ref);
+    if (known || !refresh_) {
+        co_return known;
+    }
+    co_await refresh_(ref);
+    co_return resolve(ref);
+}
+
 std::string Models::provider_of(std::string_view text) const {
     if (split_chain(text).size() > 1) {
         return {}; // a model and its fallbacks: no one provider
@@ -193,12 +203,16 @@ agent::LocalTool Models::with_catalog(agent::LocalTool tool) {
 asio::awaitable<agent::CallOutcome>
 Models::run_with_catalog(Models& m, ToolRun run, provider::ToolCall call, agent::CallContext ctx) {
     if (auto names = m.fuzzy_names(call.args); !names.empty()) {
-        // On a strand for the same reason as ProcessShell::run: an Esc reaches it there.
-        auto listing = co_await asio::co_spawn(
-            asio::make_strand(m.blocking_), list_on_pool(m, std::move(names)), asio::use_awaitable);
-        m.resolver_.use(std::move(listing.providers), m.profile_in_use());
+        co_await read_catalogs(m, std::move(names));
     }
     co_return co_await run(call, ctx);
+}
+
+asio::awaitable<void> Models::read_catalogs(Models& m, std::vector<std::string> names) {
+    // On a strand for the same reason as ProcessShell::run: an Esc reaches it there.
+    auto listing = co_await asio::co_spawn(
+        asio::make_strand(m.blocking_), list_on_pool(m, std::move(names)), asio::use_awaitable);
+    m.resolver_.use(std::move(listing.providers), m.profile_in_use());
 }
 
 asio::awaitable<ModelListing> Models::list_on_pool(Models& m, std::vector<std::string> wanted) {
@@ -255,7 +269,14 @@ std::expected<std::string, Error> Models::match(std::string_view text,
     }
     auto found = config::resolve(text, listing.providers, profile_in_use());
     if (!found) {
-        return std::unexpected(config_error(found.error().message, found.error().fix));
+        auto message = found.error().message;
+        auto fix = found.error().fix;
+        if (found.error().code == config::Code::no_match && !listing.failed.empty()) {
+            // It may be on the one that did not answer.
+            message += std::format(" in the lists that loaded; {}", listing.failed.front());
+            fix = "try again, or name it in full: lol -m <provider>/<model>";
+        }
+        return std::unexpected(config_error(std::move(message), std::move(fix)));
     }
     return found->ref();
 }

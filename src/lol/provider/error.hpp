@@ -35,8 +35,11 @@ struct Error {
     bool output_started = false; // a byte of model output already reached the caller
     std::string provider{};
     std::string model{};
-    Usage usage{};   // what the provider had reported before the call failed
-    Usage at_most{}; // what a reply that was cut off may have used: for a spending cap only
+    Usage usage{}; // what the provider had reported before the call failed
+    // Of a reply that was cut off, or stopped with Esc once the request was out, which is billed
+    // all the same: what it likely used, and the most it can have used (estimate.hpp). Else empty.
+    Usage likely{};
+    Usage at_most{};
     // The picture a refusal names by its place in the request: its ordinal among the request's
     // pictures, in order (named_image).
     std::optional<std::size_t> image{};
@@ -54,9 +57,20 @@ struct Error {
 // connect, TLS, timeout, a closed connection, the proxy), broken when asking again gets the same.
 [[nodiscard]] ErrorKind kind_of(net::Code code);
 
-// Waiting can cure it: 408, 429, every 5xx but 501 and 505, connect-level failures and a stream
-// cut before any output. Not a quota that is used up: only the user can fill that. Not what a
-// gateway says no wait cures (GatewayVerdict::retryable false: an account needs a login).
+// Only the user can put it right: the balance is empty, the plan has expired or does not cover the
+// model. A 402, or a vendor's own words for it: few send a 402, and a 429 read as a rate limit
+// would be waited for without end.
+[[nodiscard]] bool out_of_credit(const Error& error);
+
+// One request larger than the key may send in a minute: OpenAI (429) and Groq (413), "Request too
+// large for … on tokens per min (TPM): Limit 30000, Requested 45123". No wait makes it fit, a
+// shorter one does (is_context_overflow).
+[[nodiscard]] bool over_rate_size(const Error& error);
+
+// Waiting can cure it: 408, 429, every 5xx but 501 and 505, a plan's window that is used up,
+// connect-level failures and a stream cut before any output. Not out_of_credit() or
+// over_rate_size(). Not what a gateway says no wait cures (GatewayVerdict::retryable false: an
+// account needs a login).
 [[nodiscard]] bool is_retryable(const Error& error);
 
 // The same, after output had started: the reply is lost, and asking again can bring it whole.

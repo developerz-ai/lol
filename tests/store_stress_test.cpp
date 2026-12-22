@@ -12,6 +12,7 @@
 
 #include <array>
 #include <cerrno>
+#include <chrono>
 #include <csignal>
 #include <cstdint>
 #include <format>
@@ -26,8 +27,12 @@ using lol::store::test::TempDir;
 
 namespace {
 
-// How often a writer asks again while lol.db stays busy past its timeout, before it gives up.
-constexpr int kBusyTries = 100;
+// How long a writer waits for the lock before it asks again. SQLite sleeps up to 100 ms between two
+// looks inside one long wait, so the next victim got its turn only after thousands of commits of
+// the others; with a short wait it is killed as often, under the same ten writers, but sooner.
+constexpr std::chrono::milliseconds kBusyWait{10};
+// How often it asks again before it gives up: over 100 s.
+constexpr int kBusyTries = 10'000;
 
 // What a writer reports after each commit: its session and the seq it got.
 struct Saved {
@@ -46,6 +51,7 @@ public:
             if (!db) {
                 return 2;
             }
+            db->raw().setBusyTimeout(static_cast<int>(kBusyWait.count()));
             // Busy past the timeout is the load, not a loss: ask again, as for a message below.
             const auto create = [&] {
                 return sessions::create(

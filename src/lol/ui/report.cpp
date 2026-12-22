@@ -50,7 +50,7 @@ std::vector<std::string> render_report(const Report& r, std::size_t width, const
         head += " (subs " + show::tokens(r.tokens_subs) + ")";
     }
     if (r.cost.usd) {
-        head += " · " + show::money(*r.cost.usd);
+        head += (r.cost.estimated ? " · ~" : " · ") + show::money(*r.cost.usd);
     }
     if (merged > 0) {
         head += std::format(" · {} PR{} merged", merged, merged == 1 ? "" : "s");

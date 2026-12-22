@@ -3,6 +3,9 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <format>
+#include <optional>
+#include <ranges>
 #include <system_error>
 #include <tuple>
 
@@ -146,6 +149,64 @@ std::optional<std::filesystem::path> nearest_path(const std::filesystem::path& m
         out /= hit.front();
     }
     return out;
+}
+
+namespace {
+
+// `*.ts, src/a.cpp` as `{*.ts,src/a.cpp}`: a comma separates where a glob or a file stands on
+// each side of it, and is part of the name in `report, final.txt`.
+std::optional<std::string> comma_list(std::string_view body) {
+    std::string out;
+    for (const auto each : std::views::split(body, ',')) {
+        std::string_view part(each);
+        part.remove_prefix(std::min(part.find_first_not_of(' '), part.size()));
+        part = part.substr(0, part.find_last_not_of(' ') + 1);
+        if (part.find_first_of("*?[/.") == std::string_view::npos) {
+            return std::nullopt;
+        }
+        out += std::format("{}{}", out.empty() ? "" : ",", part);
+    }
+    return std::format("{{{}}}", out);
+}
+
+} // namespace
+
+std::string meant_glob(std::string_view glob,
+                       const std::filesystem::path& root,
+                       const std::filesystem::path& cwd,
+                       LeadingSlash slash) {
+    const std::string_view sign = glob.substr(0, glob.starts_with('!') ? 1 : 0);
+    std::string body(glob.substr(sign.size()));
+    std::error_code ec;
+    if (body.find('{') == std::string::npos && body.find(',') != std::string::npos &&
+        !std::filesystem::exists(root / body, ec)) {
+        if (const auto list = comma_list(body)) {
+            return std::format("{}{}", sign, *list);
+        }
+    }
+    const bool from_root = slash == LeadingSlash::search_root;
+    if (from_root && body.starts_with(root.generic_string() + "/")) {
+        body.erase(0, root.generic_string().size()); // absolute, and below the root: from there
+    }
+    const auto under = root.lexically_relative(cwd).generic_string();
+    if (!under.empty() && under != "." && !under.starts_with("..") &&
+        body.starts_with(under + "/") && !std::filesystem::exists(root / under, ec)) {
+        body.erase(0, under.size() + 1);
+    }
+    if (body.find_first_of("*?[{\\") == std::string::npos) {
+        while (body.ends_with('/')) {
+            body.pop_back();
+        }
+        if (body == ".") {
+            return std::format("{}**", sign);
+        }
+        // `root / body` is `body` itself where that is absolute.
+        const auto named = root / body.substr(from_root && body.starts_with('/') ? 1 : 0);
+        if (!body.empty() && std::filesystem::is_directory(named, ec)) {
+            body += "/**";
+        }
+    }
+    return std::format("{}{}", sign, body);
 }
 
 } // namespace lol::tools

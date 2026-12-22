@@ -7,6 +7,7 @@
 #include "lol/tools/web/http.hpp"
 #include "lol/tools/web/summarizer.hpp"
 
+#include <boost/asio/as_tuple.hpp>
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/this_coro.hpp>
 #include <boost/asio/use_awaitable.hpp>
@@ -18,6 +19,7 @@
 #include <map>
 #include <sstream>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace lol::test {
@@ -73,13 +75,17 @@ public:
         max_in_flight = std::max(max_in_flight, ++in_flight);
         host_max[host] = std::max(host_max[host], ++host_in_flight[host]);
         auto it = routes.find(req.url);
+        boost::system::error_code ec;
         if (it != routes.end() && it->second.delay.count() > 0) {
             boost::asio::steady_timer t(co_await boost::asio::this_coro::executor,
                                         it->second.delay);
-            co_await t.async_wait(boost::asio::use_awaitable);
+            std::tie(ec) = co_await t.async_wait(boost::asio::as_tuple(boost::asio::use_awaitable));
         }
         --in_flight;
         --host_in_flight[host];
+        if (ec) {
+            co_return std::unexpected("request cancelled"); // as net's client: an error, no throw
+        }
         if (it == routes.end()) {
             co_return response(404, "not found");
         }

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <filesystem>
 #include <optional>
 #include <string>
@@ -24,6 +25,8 @@ struct ToolResult {
     // The paths this result recorded as read: whoever spills it instead of showing it (the
     // executor's cap, the loop's step budget) un-reads them, so an edit still asks for a read.
     std::vector<std::filesystem::path> forget_on_spill{};
+    // How long the call stood in the heavy queue: a wait, not work of its own (the run's watchdog).
+    std::chrono::steady_clock::duration waited{};
 };
 
 // The longest prefix of `text` of at most `max` bytes that ends on a character boundary: a cut
@@ -43,12 +46,16 @@ struct ToolResult {
     return ToolResult{.content = std::move(text),
                       .is_error = false,
                       .image = std::nullopt,
-                      .forget_on_spill = {}};
+                      .forget_on_spill = {},
+                      .waited = {}};
 }
 
 [[nodiscard]] inline ToolResult fail(std::string text) {
-    return ToolResult{
-        .content = std::move(text), .is_error = true, .image = std::nullopt, .forget_on_spill = {}};
+    return ToolResult{.content = std::move(text),
+                      .is_error = true,
+                      .image = std::nullopt,
+                      .forget_on_spill = {},
+                      .waited = {}};
 }
 
 } // namespace lol::tools

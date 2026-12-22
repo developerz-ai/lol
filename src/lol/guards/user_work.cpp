@@ -4,9 +4,9 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cctype>
 #include <memory>
-#include <span>
 #include <system_error>
 #include <utility>
 
@@ -37,6 +37,7 @@ Target resolve(const fs::path& dir, const fs::path& word, bool globs) {
     bool last_is_name = false;
     for (const auto& part : word.relative_path()) {
         if (part.empty() || part == ".") {
+            last_is_name = false; // `link/` and `link/.` are what it leads to
             continue;
         }
         if (!out.pattern.empty() || (globs && has_glob(part.string()))) {
@@ -94,19 +95,71 @@ std::string lower(std::string_view text) {
     return out;
 }
 
-// Is it a word that asks, at text[at]? Not `delete_user`, `clean.ts` or `src/reset`: those are
-// names.
-bool a_word_at(std::string_view text, std::size_t at, std::string_view stem) {
-    const auto part_of_name = [](char c) {
-        return std::isalnum(static_cast<unsigned char>(c)) != 0 ||
-               std::string_view("_./-").contains(c);
-    };
-    if (at > 0 && part_of_name(text[at - 1]) && (at != 1 || text[0] != '/')) { // "/cleanup" is one
+// A list of words, looked up by first letter: a pasted log of megabytes is asked once per word in
+// it, not once per word of every list.
+template <std::size_t N>
+class WordList {
+    static_assert(N <= 64); // a bit each
+
+public:
+    template <class... Word>
+    consteval explicit WordList(Word... words) : words_{std::string_view(words)...} {
+        for (std::size_t i = 0; i < N; ++i) {
+            by_first_.at(slot(words_.at(i).front())) |= std::uint64_t{1} << i;
+        }
+    }
+
+    // Does `accept(word)` say yes to one of the words that `text` starts with?
+    template <class Accept>
+    [[nodiscard]] bool starts(std::string_view text, Accept accept) const {
+        if (text.empty()) {
+            return false;
+        }
+        for (auto left = by_first_.at(slot(text.front())); left != 0; left &= left - 1) {
+            const auto word = words_.at(static_cast<std::size_t>(std::countr_zero(left)));
+            if (text.starts_with(word) && accept(word)) {
+                return true;
+            }
+        }
         return false;
     }
+
+private:
+    // a to z apart; what shares a slot with them fails starts_with.
+    static constexpr std::size_t slot(char c) { return static_cast<unsigned char>(c) & 0x1FU; }
+
+    std::array<std::string_view, N> words_;
+    std::array<std::uint64_t, 32> by_first_{};
+};
+
+template <class... Word>
+WordList(Word...) -> WordList<sizeof...(Word)>;
+
+bool ascii_letter(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+}
+
+// A letter, also one of a word in another alphabet (any byte past ASCII).
+bool letter(char c) {
+    return ascii_letter(c) || static_cast<unsigned char>(c) >= 0x80;
+}
+
+// What a name may hold: `delete_user`, `clean.ts`, `src/reset`.
+bool part_of_name(char c) {
+    return ascii_letter(c) || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '/' ||
+           c == '-';
+}
+
+// May a word that asks start at text[at]? Not inside a name; "/cleanup" is one.
+bool may_start(std::string_view text, std::size_t at) {
+    return at == 0 || !part_of_name(text[at - 1]) || (at == 1 && text[0] == '/');
+}
+
+// Is `stem`, at text[at] where a word may start, a word that asks? Not `delete_user`, `clean.ts`:
+// those are names.
+bool a_word_at(std::string_view text, std::size_t at, std::string_view stem) {
     auto end = at + stem.size();
-    while (end < text.size() && (std::isalpha(static_cast<unsigned char>(text[end])) != 0 ||
-                                 static_cast<unsigned char>(text[end]) >= 0x80)) {
+    while (end < text.size() && letter(text[end])) {
         ++end;
     }
     if ((stem == "rm" || stem == "undo" || stem == "drop") && end != at + stem.size()) {
@@ -134,8 +187,17 @@ std::string_view next_part(std::string_view& text) {
                                                             " then ",
                                                             " und ",
                                                             " but "};
-    for (auto end = text.find_first_of(".?!;,:\n \xe2"); end != std::string_view::npos;
-         end = text.find_first_of(".?!;,:\n \xe2", end + 1)) {
+    static constexpr auto kMayEnd = [] {
+        std::array<bool, 256> out{};
+        for (const auto end : kEnds) {
+            out.at(static_cast<unsigned char>(end.front())) = true;
+        }
+        return out;
+    }();
+    for (std::size_t end = 0; end < text.size(); ++end) {
+        if (!kMayEnd.at(static_cast<unsigned char>(text[end]))) {
+            continue;
+        }
         const auto rest = text.substr(end);
         const auto* const stop =
             std::ranges::find_if(kEnds, [rest](std::string_view s) { return rest.starts_with(s); });
@@ -158,20 +220,23 @@ std::string_view words_before(std::string_view text, std::size_t at) {
     return text.substr(from, at - from);
 }
 
-// Does `part` hold one of `words`, whole?
-bool holds(std::string_view part, std::span<const std::string_view> words, bool first) {
-    return std::ranges::any_of(words, [part, first](std::string_view word) {
-        for (auto at = part.find(word); at != part.npos; at = part.find(word, at + 1)) {
-            const auto letter = [part](std::size_t i) {
-                return i < part.size() && (std::isalpha(static_cast<unsigned char>(part[i])) != 0 ||
-                                           static_cast<unsigned char>(part[i]) >= 0x80);
-            };
-            if ((at == 0 || (!first && !letter(at - 1))) && !letter(at + word.size())) {
-                return true;
-            }
-        }
-        return false;
+// Does `part` start with one of `words`, whole?
+template <std::size_t N>
+bool opens_with(std::string_view part, const WordList<N>& words) {
+    return words.starts(part, [part](std::string_view word) {
+        return word.size() == part.size() || !letter(part[word.size()]);
     });
+}
+
+// Does `part` hold one of `words`, whole?
+template <std::size_t N>
+bool holds(std::string_view part, const WordList<N>& words) {
+    for (std::size_t at = 0; at < part.size(); ++at) {
+        if ((at == 0 || !letter(part[at - 1])) && opens_with(part.substr(at), words)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 enum class Part : std::uint8_t {
@@ -183,47 +248,47 @@ enum class Part : std::uint8_t {
 // Calls `visit(part, kind)` for each part of `words` (lower case), until it returns true.
 template <class Visit>
 bool each_part(std::string_view words, Visit visit) {
-    static constexpr std::array<std::string_view, 37> kStems{
+    static constexpr WordList kStems{
         "delet",   "remov",   "rm",      "clean",      "clear", "reset",   "revert", "restor",
         "discard", "undo",    "wipe",    "drop",       "purge", "erase",   "trash",  "prune",
         "get rid", "throw",   "nuke",    "start over", "lösch", "entfern", "räum",   "aufräum",
         "verwirf", "zurücks", "wegwerf", "rückgängig", "borra", "elimin",  "limpi",  "descart",
         "supprim", "efface",  "nettoi",  "annul",      "réinit"};
     // "What does reset do?" asks for an answer, "don't delete anything" for care.
-    static constexpr std::array<std::string_view, 10> kAsking{"explain",
-                                                              "describe",
-                                                              "what does",
-                                                              "what is",
-                                                              "what do",
-                                                              "how do",
-                                                              "how does",
-                                                              "why",
-                                                              "who",
-                                                              "does"};
-    static constexpr std::array<std::string_view, 12> kNot{"don't",
-                                                           "dont",
-                                                           "don’t",
-                                                           "do not",
-                                                           "never",
-                                                           "without",
-                                                           "not",
-                                                           "nicht",
-                                                           "ohne",
-                                                           "no",
-                                                           "sans",
-                                                           "sin"};
+    static constexpr WordList kAsking{"explain",
+                                      "describe",
+                                      "what does",
+                                      "what is",
+                                      "what do",
+                                      "how do",
+                                      "how does",
+                                      "why",
+                                      "who",
+                                      "does"};
+    static constexpr WordList kNot{"don't",
+                                   "dont",
+                                   "don’t",
+                                   "do not",
+                                   "never",
+                                   "without",
+                                   "not",
+                                   "nicht",
+                                   "ohne",
+                                   "no",
+                                   "sans",
+                                   "sin"};
     // "Don't move, rename or delete them" forbids all three.
-    static constexpr std::array<std::string_view, 8> kForbid{"don't",
-                                                             "dont",
-                                                             "don’t",
-                                                             "do not",
-                                                             "never",
-                                                             "please don't",
-                                                             "please do not",
-                                                             "please never"};
-    static constexpr std::array<std::string_view, 2> kOr{"or", "oder"};
+    static constexpr WordList kForbid{"don't",
+                                      "dont",
+                                      "don’t",
+                                      "do not",
+                                      "never",
+                                      "please don't",
+                                      "please do not",
+                                      "please never"};
+    static constexpr WordList kOr{"or", "oder"};
     // "Don't forget to delete it" asks for it.
-    static constexpr std::array<std::string_view, 7> kGoAhead{
+    static constexpr WordList kGoAhead{
         "forget", "hesitate", "stop", "ask", "wait", "worry", "mind"};
     const auto text = lower(words);
     bool forbidding = false; // the part before was, and its list goes on
@@ -232,8 +297,8 @@ bool each_part(std::string_view words, Visit visit) {
         auto part = next_part(rest);
         const bool goes_on = from_here.substr(part.size()).starts_with(", ");
         part.remove_prefix(std::min(part.size(), part.find_first_not_of(" \t")));
-        const bool forbidden = (holds(part, kForbid, true) && !holds(part, kGoAhead, false)) ||
-                               (forbidding && holds(part, kOr, false));
+        const bool forbidden = (opens_with(part, kForbid) && !holds(part, kGoAhead)) ||
+                               (forbidding && holds(part, kOr));
         forbidding = (forbidden || forbidding) && goes_on;
         if (forbidden) {
             if (visit(part, Part::forbids)) {
@@ -241,20 +306,19 @@ bool each_part(std::string_view words, Visit visit) {
             }
             continue;
         }
-        if (holds(part, kAsking, true)) {
+        if (opens_with(part, kAsking)) {
             if (visit(part, Part::other)) {
                 return true;
             }
             continue;
         }
-        const bool asks = std::ranges::any_of(kStems, [part](std::string_view stem) {
-            for (auto at = part.find(stem); at != part.npos; at = part.find(stem, at + 1)) {
-                if (a_word_at(part, at, stem) && !holds(words_before(part, at), kNot, false)) {
-                    return true;
-                }
-            }
-            return false;
-        });
+        bool asks = false;
+        for (std::size_t at = 0; at < part.size() && !asks; ++at) {
+            asks = may_start(part, at) &&
+                   kStems.starts(part.substr(at), [part, at](std::string_view stem) {
+                       return a_word_at(part, at, stem) && !holds(words_before(part, at), kNot);
+                   });
+        }
         if (visit(part, asks ? Part::asks : Part::other)) {
             return true;
         }
@@ -272,34 +336,35 @@ bool removal_parts(std::string_view words, Asked asked) {
 
 // Where a part that asks names what stays: "delete everything except notes.txt".
 std::size_t exception_at(std::string_view part) {
-    static constexpr std::array<std::string_view, 7> kExcept{
+    static constexpr WordList kExcept{
         " except ", " excluding ", " apart from ", " außer ", " ausser ", " sauf ", " excepto "};
-    auto first = part.size();
-    for (const auto word : kExcept) {
-        first = std::min(first, part.find(word));
+    for (auto at = part.find(' '); at != part.npos; at = part.find(' ', at + 1)) {
+        if (kExcept.starts(part.substr(at), [](std::string_view) { return true; })) {
+            return at;
+        }
     }
-    return first;
+    return part.size();
 }
 
 // A part that asks for nothing but to keep something: "but keep notes.txt", "not calc.py".
 bool spares(std::string_view part) {
-    static constexpr std::array<std::string_view, 16> kKeep{"keep",
-                                                            "leave",
-                                                            "preserve",
-                                                            "spare",
-                                                            "not",
-                                                            "except",
-                                                            "excluding",
-                                                            "behalte",
-                                                            "behalt",
-                                                            "lass",
-                                                            "außer",
-                                                            "garde",
-                                                            "gardez",
-                                                            "sauf",
-                                                            "conserva",
-                                                            "excepto"};
-    return holds(part, kKeep, false);
+    static constexpr WordList kKeep{"keep",
+                                    "leave",
+                                    "preserve",
+                                    "spare",
+                                    "not",
+                                    "except",
+                                    "excluding",
+                                    "behalte",
+                                    "behalt",
+                                    "lass",
+                                    "außer",
+                                    "garde",
+                                    "gardez",
+                                    "sauf",
+                                    "conserva",
+                                    "excepto"};
+    return holds(part, kKeep);
 }
 
 // A path or file name in the text: `calc.py`, `src/`, `out/old`.
@@ -316,51 +381,54 @@ bool names_a_path(std::string_view part) {
     return false;
 }
 
+// What names the untracked files as a whole: "remove untracked files".
+constexpr WordList kUntracked{"untracked", "unversioned", "nicht versioniert"};
+
+// Does a part that asks name the uncommitted work, or the tree it is in, as a whole? One that
+// names the untracked files asks for those alone, whatever else it says ("untracked files in this
+// repo").
+bool names_the_whole(std::string_view part) {
+    static constexpr WordList kWhole{"changes",
+                                     "uncommitted",
+                                     "working tree",
+                                     "work tree",
+                                     "worktree",
+                                     "the tree",
+                                     "repo",
+                                     "repository",
+                                     "checkout",
+                                     "everything",
+                                     "all files",
+                                     "edits",
+                                     "modifications",
+                                     "start over",
+                                     "änderungen",
+                                     "alles",
+                                     "cambios",
+                                     "local work",
+                                     "my work"};
+    // "Throw away my changes to calc.py" names what goes: calc.py, not the tree.
+    part = part.substr(0, exception_at(part));
+    return holds(part, kWhole) && !holds(part, kUntracked) && !names_a_path(part);
+}
+
+bool names_the_untracked(std::string_view part) {
+    part = part.substr(0, exception_at(part));
+    return holds(part, kUntracked) && !names_a_path(part);
+}
+
 } // namespace
 
 bool asks_to_remove(std::string_view words) {
     return removal_parts(words, [](std::string_view) { return true; });
 }
 
-// What names the untracked files as a whole: "remove untracked files".
-constexpr std::array<std::string_view, 3> kUntracked{
-    "untracked", "unversioned", "nicht versioniert"};
-
 bool asks_to_remove_all(std::string_view words) {
-    // What names the uncommitted work, or the tree it is in, as a whole. A part that names the
-    // untracked files asks for those alone, whatever else it says ("untracked files in this
-    // repo").
-    static constexpr std::array<std::string_view, 19> kWhole{"changes",
-                                                             "uncommitted",
-                                                             "working tree",
-                                                             "work tree",
-                                                             "worktree",
-                                                             "the tree",
-                                                             "repo",
-                                                             "repository",
-                                                             "checkout",
-                                                             "everything",
-                                                             "all files",
-                                                             "edits",
-                                                             "modifications",
-                                                             "start over",
-                                                             "änderungen",
-                                                             "alles",
-                                                             "cambios",
-                                                             "local work",
-                                                             "my work"};
-    return removal_parts(words, [](std::string_view part) {
-        // "Throw away my changes to calc.py" names what goes: calc.py, not the tree.
-        part = part.substr(0, exception_at(part));
-        return holds(part, kWhole, false) && !holds(part, kUntracked, false) && !names_a_path(part);
-    });
+    return removal_parts(words, names_the_whole);
 }
 
 bool asks_to_remove_untracked(std::string_view words) {
-    return removal_parts(words, [](std::string_view part) {
-        part = part.substr(0, exception_at(part));
-        return holds(part, kUntracked, false) && !names_a_path(part);
-    });
+    return removal_parts(words, names_the_untracked);
 }
 
 bool names(std::string_view words, std::string_view file) {
@@ -408,10 +476,7 @@ RemovalAsked::Asked RemovalAsked::read(std::string_view words) {
     // cut. A name past the cut is not seen, and its file is refused, never lost.
     constexpr std::size_t kKept = std::size_t{16} * 1024;
     const bool asks = asks_to_remove(words);
-    Asked out{.words = {},
-              .spared = {},
-              .all = asks && asks_to_remove_all(words),
-              .untracked = asks && asks_to_remove_untracked(words)};
+    Asked out{};
     const auto add = [](std::string& to, std::string_view part) {
         if (!part.empty() && to.size() < kKept) {
             to.append(part.substr(0, kKept - to.size())).push_back('\n');
@@ -427,6 +492,8 @@ RemovalAsked::Asked RemovalAsked::read(std::string_view words) {
             const auto except = exception_at(part);
             add(out.words, part.substr(0, except));
             add(out.spared, part.substr(std::min(except, part.size())));
+            out.all = out.all || (kind == Part::asks && names_the_whole(part));
+            out.untracked = out.untracked || (kind == Part::asks && names_the_untracked(part));
         }
         return false;
     });
@@ -522,20 +589,6 @@ std::vector<std::string> lost_with(const UserWork& work,
         }
     }
     return out;
-}
-
-bool named_by(const UserFile& file, std::string_view pattern) {
-    const auto wanted = lower(pattern); // -iname too: one match too many refuses, never loses
-    const auto path = bare(file);
-    if (pattern.contains('/')) {
-        // `find .` prints ./a/b, `find src` src/a/b: the pattern is held against any tail of it.
-        const auto slashed = "/" + lower(path.string());
-        const auto tail = wanted.substr(wanted.starts_with('.') ? 1 : 0);
-        return ::fnmatch(("*" + tail + "*").c_str(), slashed.c_str(), 0) == 0;
-    }
-    return std::ranges::any_of(path, [&wanted](const fs::path& part) {
-        return ::fnmatch(wanted.c_str(), lower(part.string()).c_str(), 0) == 0;
-    });
 }
 
 } // namespace lol::guards

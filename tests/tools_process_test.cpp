@@ -154,6 +154,7 @@ TEST_CASE("the environment is non-interactive and free of provider keys", "[tool
     CHECK(has("GIT_TERMINAL_PROMPT=0"));
     CHECK(has("PAGER=cat"));
     CHECK(has("NO_COLOR=1"));
+    CHECK(has("PYTHONUNBUFFERED=1"));
     CHECK(has("LOL_AGENT=1"));
     CHECK(has("LOL_TOOL_CALL_ID=c1"));
 }
@@ -165,13 +166,14 @@ TEST_CASE("the user's git config from the environment is kept, lol's added after
                                     {"GIT_CONFIG_VALUE_0", "*"}};
     const auto env = child_environment({});
     auto has = [&](std::string_view kv) { return std::ranges::find(env, kv) != env.end(); };
-    CHECK(has("GIT_CONFIG_COUNT=3"));
+    CHECK(has("GIT_CONFIG_COUNT=4"));
     CHECK(has("GIT_CONFIG_KEY_0=safe.directory"));
     CHECK(has("GIT_CONFIG_VALUE_0=*"));
     CHECK(has("GIT_CONFIG_KEY_1=core.pager"));
     CHECK(has("GIT_CONFIG_VALUE_1=cat"));
     CHECK(has("GIT_CONFIG_KEY_2=core.editor"));
     CHECK(has("GIT_CONFIG_VALUE_2=true"));
+    CHECK(has("GIT_CONFIG_KEY_3=push.autoSetupRemote")); // the first push of a new branch
 }
 
 TEST_CASE("the user's choice of git config files reaches the command", "[tools][process]") {
@@ -191,7 +193,7 @@ TEST_CASE("a broken GIT_CONFIG_COUNT in the environment is replaced by lol's own
           "[tools][process]") {
     const lol::test::ScopedEnv vars{{"GIT_CONFIG_COUNT", "many"}};
     const auto env = child_environment({});
-    CHECK(std::ranges::find(env, std::string("GIT_CONFIG_COUNT=2")) != env.end());
+    CHECK(std::ranges::find(env, std::string("GIT_CONFIG_COUNT=3")) != env.end());
 }
 
 TEST_CASE("a GIT_CONFIG_COUNT whose entries are missing is replaced by lol's own",
@@ -205,7 +207,7 @@ TEST_CASE("a GIT_CONFIG_COUNT whose entries are missing is replaced by lol's own
     ::unsetenv("GIT_CONFIG_VALUE_1"); // NOLINT(concurrency-mt-unsafe): one thread here
     const auto env = child_environment({});
     auto has = [&](std::string_view kv) { return std::ranges::find(env, kv) != env.end(); };
-    CHECK(has("GIT_CONFIG_COUNT=2"));
+    CHECK(has("GIT_CONFIG_COUNT=3"));
     CHECK(has("GIT_CONFIG_KEY_0=core.pager"));
     CHECK(has("GIT_CONFIG_KEY_1=core.editor"));
     CHECK(has("GIT_CONFIG_VALUE_1=true"));
@@ -226,8 +228,8 @@ TEST_CASE("kill_tree takes down grandchildren and leaves no zombie", "[tools][pr
     auto c = Child::spawn(io.get_executor(), sh("trap '' TERM; sleep 30 & sleep 30 & wait"));
     REQUIRE(c);
     const pid_t pgid = (*c)->pid();
-    std::this_thread::sleep_for(milliseconds(100));
-    CHECK(group_members(pgid).size() >= 2);
+    // the shell and both sleeps: they started after the trap was set
+    REQUIRE(lol::test::poll_until([&] { return group_members(pgid).size() == 3; }));
     const auto outcome = lol::test::run(io, (*c)->kill_tree(milliseconds(200)));
     CHECK(outcome == KillOutcome::killed);
     CHECK(gone(pgid));
@@ -243,8 +245,7 @@ TEST_CASE("the destructor kills an unreaped child's whole group", "[tools][proce
         REQUIRE(c);
         pgid = (*c)->pid();
         (*c)->set_grace(milliseconds(200));
-        std::this_thread::sleep_for(milliseconds(100));
-        REQUIRE_FALSE(group_members(pgid).empty());
+        REQUIRE(lol::test::poll_until([&] { return group_members(pgid).size() == 3; }));
     }
     CHECK(gone(pgid));
     CHECK(zombie_children().empty());

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <cstddef>
 #include <deque>
 #include <expected>
@@ -26,6 +27,8 @@ class Mailbox {
 public:
     void post(Mail mail);
     [[nodiscard]] std::vector<Mail> drain();
+    // When its owner last looked, which it does at every tool boundary; the epoch: never yet.
+    [[nodiscard]] std::chrono::steady_clock::time_point looked_at() const;
     // Unread again, before what came since.
     void put_back(std::vector<Mail> mail);
     [[nodiscard]] bool empty() const;
@@ -46,6 +49,7 @@ private:
     mutable std::mutex mu_;
     std::deque<Mail> queue_;
     std::size_t expected_ = 0;
+    std::chrono::steady_clock::time_point looked_at_{};
     std::function<void()> waker_;
 };
 

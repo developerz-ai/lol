@@ -249,7 +249,8 @@ boost::asio::awaitable<agent::CallOutcome> RegistryToolbox::call(const provider:
                                  .malformed = malformed,
                                  .image = std::move(image),
                                  .tool = std::move(ran.tool),
-                                 .forget_paths = std::move(result.forget_on_spill)};
+                                 .forget_paths = std::move(result.forget_on_spill),
+                                 .waited = result.waited};
 }
 
 } // namespace lol::app

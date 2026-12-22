@@ -408,17 +408,13 @@ asio::awaitable<int> Child::wait() {
         if (ec) {
             throw boost::system::system_error(ec); // cancelled: the owner's destructor kills
         }
-    } else {
-        asio::steady_timer t(executor_);
-        while (!try_reap()) {
-            t.expires_after(kPoll);
-            co_await t.async_wait(asio::use_awaitable);
-        }
-        (void)group_gone();
-        co_return exit_code_.value_or(128); // try_reap() set it (128: status lost)
     }
+    // Polled without a pidfd, and when the wait above ended before the child did: on a busy machine
+    // the reactor can hand a new descriptor an event of the one that had its slot before.
+    asio::steady_timer t(executor_);
     while (!try_reap()) {
-        std::this_thread::yield();
+        t.expires_after(kPoll);
+        co_await t.async_wait(asio::use_awaitable);
     }
     (void)group_gone();
     co_return exit_code_.value_or(128); // try_reap() set it (128: status lost)
@@ -850,7 +846,7 @@ constexpr std::array<std::string_view, 10> kAlwaysStripped{
 };
 
 // Applied last, so neither the user's env nor lol's turns prompts, pagers or colour back on.
-constexpr std::array<std::string_view, 19> kForced{
+constexpr std::array<std::string_view, 20> kForced{
     "CI=1",
     "GIT_TERMINAL_PROMPT=0",
     "GIT_PAGER=cat",
@@ -867,15 +863,20 @@ constexpr std::array<std::string_view, 19> kForced{
     "NO_COLOR=1",
     "TERM=dumb",
     "PIP_NO_INPUT=1",
+    // Into a pipe Python holds its lines back until 8 KiB: a server's ready line never came, and
+    // the silence window killed it.
+    "PYTHONUNBUFFERED=1",
     "npm_config_yes=true",
     "HOMEBREW_NO_AUTO_UPDATE=1",
     "LOL_AGENT=1",
 };
 
 // Added after the user's own GIT_CONFIG_* entries (git reads them in order: lol's win).
-constexpr std::array<std::pair<std::string_view, std::string_view>, 2> kGitConfig{{
+constexpr std::array<std::pair<std::string_view, std::string_view>, 3> kGitConfig{{
     {"core.pager", "cat"},
     {"core.editor", "true"},
+    // The first `git push` of a new branch sets its upstream instead of failing for want of one.
+    {"push.autoSetupRemote", "true"},
 }};
 
 std::string_view key_of(std::string_view kv) {

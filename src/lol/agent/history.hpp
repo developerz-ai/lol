@@ -1,8 +1,10 @@
 #pragma once
 
 #include "lol/provider/message.hpp"
+#include "lol/provider/messages.hpp"
 
 #include <cstddef>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -32,11 +34,24 @@ inline constexpr std::size_t kImageTokens = 4784;
 // The longest prefix of `text` of at most `max` bytes that does not end inside a UTF-8 character.
 [[nodiscard]] std::string_view utf8_prefix(std::string_view text, std::size_t max);
 
-// Images become a line that says so: for a model that cannot see them, and for lol.db.
+// Images become a line that says so: for a model that cannot see them, and for lol.db. False: the
+// message (or no message) had any, and nothing changed.
 bool drop_images(provider::Message& message, std::string_view note);
+bool drop_images(provider::Messages& messages, std::size_t at, std::string_view note);
+bool drop_images(provider::Messages& messages, std::string_view note);
 
 // First line of `text`, at most `max` bytes, cut on a character boundary.
 [[nodiscard]] std::string_view first_line(std::string_view text, std::size_t max = 160);
+
+// Lower case, each run of whitespace one space: to find a quote again that somebody typed anew.
+[[nodiscard]] std::string folded(std::string_view text);
+
+// Its words, folded and without what is around them; short ones (`a`, `to`) only with a digit: to
+// see whether a text says again, in other words, what another said.
+[[nodiscard]] std::set<std::string> words_of(std::string_view text);
+// How much of `part` stands in `whole`, in percent of its words; 100 for no words.
+[[nodiscard]] std::size_t said_in(const std::set<std::string>& part,
+                                  const std::set<std::string>& whole);
 
 // Appends `<lol-reminder>` text to the last tool result of the message (contracts § 3
 // reminders channel). Returns false when the message has no tool result.
@@ -46,6 +61,6 @@ bool append_to_last_result(provider::Message& message, std::string_view text);
 // behind the exact bytes it was produced after: once lol rewrites message i (an elision, a
 // summary) or the system prompt or tools (from = 0), replaying it is refused with a 400.
 // Returns how many parts were dropped.
-std::size_t strip_thinking_from(std::vector<provider::Message>& history, std::size_t from);
+std::size_t strip_thinking_from(provider::Messages& history, std::size_t from);
 
 } // namespace lol::agent

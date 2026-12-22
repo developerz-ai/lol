@@ -4,6 +4,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <atomic>
 #include <fstream>
 #include <latch>
 #include <span>
@@ -185,22 +186,26 @@ TEST_CASE("plan status: an edit of the model's that holds the file is never lost
     lol::tools::PathLocks locks;
     std::latch held{1};
     std::latch go{1};
+    std::atomic<int> written = 0; // Catch2 assertions are for the test's own thread
     std::jthread model([&] {
         const auto lock = locks.lock(path);
         held.count_down();
         go.wait();
         std::string text{kStatus};
         text.replace(text.find("\"the model's words\""), 19, "\"new focus\"");
-        REQUIRE(lol::tools::write_atomic(path, text));
+        written += lol::tools::write_atomic(path, text) ? 1 : 0;
     });
     held.wait();
     std::jthread lol_side([&] {
-        REQUIRE(lol::app::update_plan_status(
-            path, {.evidence = {"make → exit 0"}, .today = "2026-12-18"}, &locks));
+        written += lol::app::update_plan_status(
+                       path, {.evidence = {"make → exit 0"}, .today = "2026-12-18"}, &locks)
+                       ? 1
+                       : 0;
     });
     go.count_down();
     model.join();
     lol_side.join();
+    REQUIRE(written == 2);
     std::stringstream text;
     text << std::ifstream(path).rdbuf();
     CHECK(text.str().contains("current_focus: \"new focus\""));
@@ -232,6 +237,22 @@ TEST_CASE("plan status: block PR rows, deeper indentation, `}, ]` and closed PRs
               .contains("status: complete"));
 }
 
+TEST_CASE("plan status: a row whose title has an escaped quote or an apostrophe is read",
+          "[app][plan_status]") {
+    // Failure first: neither row was read, so each merged PR got a second one beside it.
+    const std::string yml =
+        "prs:\n"
+        "  - { number: 7, title: \"say \\\"hi, you\\\" #1\", state: open }  # first\n"
+        "  - { number: 8, title: don't merge, state: open }\n";
+    const PlanStatusFacts facts{
+        .prs = {{.number = 7, .state = "merged"}, {.number = 8, .state = "merged"}}};
+    const auto out = with_mechanics(yml, facts);
+    CHECK(out == "prs:\n"
+                 "  - { number: 7, title: \"say \\\"hi, you\\\" #1\", state: merged }  # first\n"
+                 "  - { number: 8, title: don't merge, state: merged }\n");
+    CHECK(with_mechanics(out, facts) == out);
+}
+
 TEST_CASE("plan status: a proof is written once, whatever its lines, escapes or list form",
           "[app][plan_status]") {
     // Failure first: a multi-line proof was appended again every round.
@@ -257,12 +278,24 @@ TEST_CASE("plan status: a proof is written once, whatever its lines, escapes or 
           "evidence:  # proofs\n  - \"a → exit 0\"\n  - \"it's → exit 0\"\n  - \"b → exit 0\"\n"
           "works: []\n");
 
+    // A doubled apostrophe closes no quote: the comma after it splits nothing.
+    CHECK(with_mechanics("evidence: ['it''s a,b → exit 0', 'a → exit 0']\nworks: []\n", facts) ==
+          "evidence:\n  - \"it's a,b → exit 0\"\n  - \"a → exit 0\"\n  - \"b → exit 0\"\n"
+          "works: []\n");
+
     // Over several lines, an escaped quote and a bracket in an item: the same block list.
     CHECK(with_mechanics("evidence: [\n  \"a \\\"]\\\" → exit 0\",\n  'c → exit 0'\n]  # proofs\n"
                          "works: []\n",
                          facts) ==
           "evidence:  # proofs\n  - \"a \\\"]\\\" → exit 0\"\n  - \"c → exit 0\"\n"
           "  - \"b → exit 0\"\n  - \"a → exit 0\"\nworks: []\n");
+
+    // CRLF line ends are no value either: a comma in the quotes after one splits nothing.
+    const auto crlf =
+        with_mechanics("evidence: [\r\n  \"make a,b → exit 0\"\r\n]\r\nworks: []\r\n", facts);
+    INFO(crlf);
+    CHECK(crlf.contains("  - \"make a,b → exit 0\"\n"));
+    CHECK(with_mechanics(crlf, facts) == crlf);
 
     // A comment inside a flow list over several lines: left as written, never read as a proof
     // or as the list's end.

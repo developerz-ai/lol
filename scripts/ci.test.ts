@@ -3,16 +3,18 @@ import { listLines, needsCompiler } from './ci';
 import { ciScope } from './lib/ci-scope';
 import type { Leg } from './lib/workflow';
 
-const leg = (name: string, args: string, shard = '1/1'): Leg => ({
+const leg = (name: string, args: string, shard = '1/1', nightly = false): Leg => ({
   name,
   cc: 'clang-19',
   cxx: 'clang++-19',
   args: args.split(' '),
   shard,
+  nightly,
 });
 const legs = [
-  leg('lint', '--only public-tree,scripts'),
+  leg('lint', '--only public-tree,format,scripts'),
   leg('gcc-14', '--only asan'),
+  leg('gcc-14-e2e', '--only e2e', '1/1', true),
   leg('bench', '--only bench'),
   leg('tidy-1', '--only tidy', '1/2'),
   leg('tidy-2', '--only tidy', '2/2'),
@@ -29,6 +31,7 @@ test('bin/ci --list marks the legs CI runs for this change, and why', () => {
   expect(listLines(scope)).toEqual([
     'lint             runs   every change: public tree and scripts',
     'gcc-14           runs   tests/net_test.cpp can break it',
+    'gcc-14-e2e       skips  the nightly and a run by hand only',
     'bench            skips  only tests changed (tests/net_test.cpp)',
     'tidy-1           runs   shard 1/1: 1 file(s) to lint in 1 leg(s)',
     'tidy-2           skips  1 file(s) need 1 leg(s)',
@@ -41,7 +44,7 @@ test('bin/ci --list marks the legs CI runs for this change, and why', () => {
 });
 
 test('the lint leg needs no compiler; a leg that builds does', () => {
-  expect(needsCompiler(leg('lint', '--only public-tree,scripts'))).toBe(false);
+  expect(needsCompiler(leg('lint', '--only public-tree,format,scripts'))).toBe(false);
   expect(needsCompiler(leg('gcc-14', '--only asan'))).toBe(true);
   expect(needsCompiler(leg('x', '--skip tidy'))).toBe(true);
 });

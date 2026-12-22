@@ -182,7 +182,7 @@ TEST_CASE("session: Esc pauses the run; the next plain line goes on with the sam
     for (const auto& q : r.provider->requests()) {
         if (q.body.contains("You are the judge")) {
             CHECK(q.body.contains("THE-GOAL"));
-            CHECK(q.body.contains("- DONE-WHEN-ONE"));
+            CHECK(q.body.contains("1. DONE-WHEN-ONE"));
             CHECK(q.body.contains("The user added: use the pool instead"));
         }
     }
@@ -643,4 +643,33 @@ TEST_CASE("session: news after a run that stopped does not mark that run done", 
         CHECK(stored->run_json.contains("THE-GOAL"));
         CHECK(stored->status.starts_with("stopped: "));
     }
+}
+
+TEST_CASE("session: a stored message that cannot be read costs a resume that message, once",
+          "[app][e2e]") {
+    const Rig r({{Call{"a", "bash", R"({"command":"echo READ-ME"})"}},
+                 {report("FIRST-ANSWER")},
+                 {report("SECOND-ANSWER")}});
+    REQUIRE(open_session(r.repo.root())->run_line("THE-GOAL").exit == app::Exit::done);
+    auto db = store::Db::open(r.world.home() / ".lol" / "lol.db");
+    REQUIRE(db.has_value());
+    REQUIRE(db->exec("UPDATE messages SET content_json = '{\"ro' WHERE seq = 2")); // the call
+
+    cli::Run again;
+    again.resume = "last";
+    {
+        const auto session = open_session(r.repo.root(), nullptr, again);
+        REQUIRE(session->warnings().size() == 1);
+        CHECK(session->warnings()[0].contains("1 stored message could not be read back"));
+        CHECK(session->run_line("AND-NOW").exit == app::Exit::done);
+    }
+    const auto requests = r.provider->requests();
+    const auto last = std::ranges::find_if(requests, [](const HttpRequest& q) {
+        return q.body.contains("AND-NOW") && !q.body.contains("You are the judge");
+    });
+    REQUIRE(last != requests.end());
+    CHECK(last->body.contains("THE-GOAL"));
+    CHECK(last->body.contains("READ-ME"));
+    CHECK(last->body.contains("FIRST-ANSWER"));
+    CHECK(open_session(r.repo.root(), nullptr, again)->warnings().empty()); // mended for good
 }

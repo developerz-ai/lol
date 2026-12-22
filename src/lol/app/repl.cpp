@@ -12,9 +12,12 @@
 #include "lol/ui/terminal.hpp"
 #include "lol/update/self_update.hpp"
 
+#include <poll.h>
 #include <termios.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdlib>
 #include <expected>
@@ -22,6 +25,7 @@
 #include <optional>
 #include <print>
 #include <span>
+#include <string>
 #include <thread>
 #include <utility>
 
@@ -44,6 +48,23 @@ struct Window {
     ui::Pastes pastes{};
     std::string typed; // before the first prompt was there
 };
+
+// What was typed before lol took the terminal over. The terminal sent Enter as a newline then,
+// which on the prompt is one more line of the same message, not its end.
+std::string typed_before(int terminal) {
+    std::string out;
+    std::array<char, 4096> buf{};
+    pollfd in{.fd = terminal, .events = POLLIN, .revents = 0};
+    while (::poll(&in, 1, 0) > 0) {
+        const auto n = ::read(terminal, buf.data(), buf.size());
+        if (n <= 0) {
+            break; // a Ctrl-D, or no terminal any more: the editor finds out
+        }
+        out.append(buf.data(), static_cast<std::size_t>(n));
+    }
+    std::ranges::replace(out, '\n', '\r');
+    return out;
+}
 
 // What stands above the first prompt of a session: which one this is, and, the first time in a
 // repo without instructions, how to give it some.
@@ -87,16 +108,17 @@ run_session(Window& w, Session& session, RunBoard& board, const std::string& pro
                                     .terminal = w.terminal},
                              &w.out);
     };
-    ReplDesk desk({.session = session,
-                   .board = board,
-                   .out = w.out,
-                   .screen = w.screen,
-                   .style = w.style,
-                   .flags = w.flags,
-                   .open = open,
-                   .completions = [&editor](ui::CompletionSource source) {
-                       editor->set_completions(std::move(source));
-                   }});
+    ReplDesk desk(
+        {.session = session,
+         .board = board,
+         .out = w.out,
+         .screen = w.screen,
+         .style = w.style,
+         .flags = w.flags,
+         .open = open,
+         .completions =
+             [&editor](ui::CompletionSource source) { editor->set_completions(std::move(source)); },
+         .launched_in = w.cwd});
     auto repl = ui::Repl::create(w.screen,
                                  desk,
                                  w.pastes,
@@ -169,6 +191,7 @@ int run_repl(const cli::Run& run, const std::filesystem::path& cwd) {
             return code(Exit::config);
         }
     }
+    const auto early = edits ? typed_before(STDIN_FILENO) : std::string{};
     ui::FdSink sink(STDOUT_FILENO);
     const bool asked = edits && ui::mark_pastes(sink) && ui::ask_cursor(sink);
     const auto answer_by = std::chrono::steady_clock::now() + kCursorAnswer;
@@ -193,7 +216,7 @@ int run_repl(const cli::Run& run, const std::filesystem::path& cwd) {
         if (!opened) {
             auto answer = asked ? ui::cursor_row(STDIN_FILENO, answer_by) : ui::CursorAnswer{};
             opened = screen.open(answer ? answer->row.value_or(size.rows) : size.rows);
-            typed = answer ? std::move(answer->typed) : "";
+            typed = early + (answer ? answer->typed : "");
         }
         return *opened;
     };

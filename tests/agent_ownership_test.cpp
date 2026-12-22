@@ -107,6 +107,8 @@ TEST_CASE("ownership: an allowed write is remembered, a refused one is not", "[a
 }
 
 TEST_CASE("ownership: a roster of thousands of paths is one short line", "[agent][ownership]") {
+    // Proves: an agent's thousands of paths, and hundreds of agents, both stay under the roster's
+    // size. Two boards: each claim is compared with every path another agent holds.
     TempDir dir;
     Ownership own{dir.path()};
     std::vector<std::string> many;
@@ -119,10 +121,12 @@ TEST_CASE("ownership: a roster of thousands of paths is one short line", "[agent
     const auto line = own.roster("main");
     CHECK(line == "worker:net: docs/net.md, src/net/ (3000 paths); worker:ui: src/ui/**");
 
+    Ownership crowd{dir.path()};
     for (int i = 0; i < 400; ++i) {
-        REQUIRE(own.claim(std::format("worker:{}", i), {std::format("pkg{}/very/long/dir/**", i)}));
+        REQUIRE(
+            crowd.claim(std::format("worker:{}", i), {std::format("pkg{}/very/long/dir/**", i)}));
     }
-    const auto capped = own.roster("main");
+    const auto capped = crowd.roster("main");
     CHECK(capped.size() < kRosterBytes + 64);
     CHECK(capped.ends_with("more agents"));
 }

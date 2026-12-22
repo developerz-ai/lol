@@ -1,0 +1,96 @@
+width 200
+Area               │ Finding                                           │ Fix
+───────────────────┼───────────────────────────────────────────────────┼────────────────────────
+src/net/client.cpp │ A POST is sent twice when the server closes early │ Send an idempotency key
+store              │ One lock                                          │ WAL mode
+
+模型 │                       说明
+─────┼───────────────────────────
+ 快  │ 每秒处理的数量比以前多三倍
+
+n
+─
+1
+
+only │ a header
+─────┼─────────
+
+width 100
+Area               │ Finding                                           │ Fix
+───────────────────┼───────────────────────────────────────────────────┼────────────────────────
+src/net/client.cpp │ A POST is sent twice when the server closes early │ Send an idempotency key
+store              │ One lock                                          │ WAL mode
+
+模型 │                       说明
+─────┼───────────────────────────
+ 快  │ 每秒处理的数量比以前多三倍
+
+n
+─
+1
+
+only │ a header
+─────┼─────────
+
+width 60
+Area               │ Finding            │ Fix
+───────────────────┼────────────────────┼───────────────────
+src/net/client.cpp │ A POST is sent     │ Send an
+                   │ twice when the     │ idempotency key
+                   │ server closes      │
+                   │ early              │
+store              │ One lock           │ WAL mode
+
+模型 │                       说明
+─────┼───────────────────────────
+ 快  │ 每秒处理的数量比以前多三倍
+
+n
+─
+1
+
+only │ a header
+─────┼─────────
+
+width 40
+src/net/client.cpp
+  Finding: A POST is sent twice when the
+  server closes early
+  Fix: Send an idempotency key
+store
+  Finding: One lock · Fix: WAL mode
+
+模型 │                       说明
+─────┼───────────────────────────
+ 快  │ 每秒处理的数量比以前多三倍
+
+n
+─
+1
+
+only │ a header
+─────┼─────────
+
+width 24
+src/net/client.cpp
+  Finding: A POST is
+  sent twice when the
+  server closes early
+  Fix: Send an
+  idempotency key
+store
+  Finding: One lock
+  Fix: WAL mode
+
+模型 │              说明
+─────┼──────────────────
+ 快  │  每秒处理的数量比
+     │        以前多三倍
+
+n
+─
+1
+
+only │ a header
+─────┼─────────
+

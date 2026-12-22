@@ -37,6 +37,7 @@ struct Stage {
 struct Cost {
     std::optional<double> usd{};           // so far; unset = unpriced: shown blank, never `$0`
     std::optional<double> projected_usd{}; // at landing; set once the run is ≥ 20 % done
+    bool estimated = false; // part of it is lol's own count (a reply cut off or stopped): `~$3.10`
 };
 
 // NOLINTEND(readability-redundant-member-init)
@@ -47,6 +48,7 @@ struct RunView {
     std::vector<std::string> models{}; // orchestrator first, then worker models
     std::chrono::seconds elapsed{};
     std::optional<std::chrono::seconds> eta{};
+    std::optional<std::chrono::seconds> eta_range{}; // ±; a wide one shows from when to when
     int prs_merged = 0;
     int prs_opened = 0;
     int done = 0; // the run's todo items
@@ -75,24 +77,17 @@ struct RunView {
 // Empty when the run has no stages.
 [[nodiscard]] std::string flight_map(const RunView& run, std::size_t width, const Style& style);
 
+// The rows of a run: the flight map when it has one, and the status line, which then leaves out
+// what the map says (ETA, PRs, tokens, cost, fuel): each fact once, and more room for the goal.
+[[nodiscard]] std::vector<std::string>
+run_rows(const RunView& run, std::size_t width, const Style& style);
+
 // ` ⏸ paused · <goal> · your next line continues it, /clear drops it`: Esc stopped the run and
 // nothing is sent until the user types.
 [[nodiscard]] std::string paused_line(std::string_view goal, std::size_t width, const Style& style);
 
 // A progress bar of `cells` cells: `━━━━━━░░░`.
 [[nodiscard]] std::string bar(int done, int total, std::size_t cells);
-
-// Pace ETA: items left × EWMA of the time per finished item; nothing until one item finishes.
-class PaceEta {
-public:
-    void finished(std::chrono::seconds took);
-
-    [[nodiscard]] std::optional<std::chrono::seconds> per_item() const;
-    [[nodiscard]] std::optional<std::chrono::seconds> eta(int items_left) const;
-
-private:
-    std::optional<double> ewma_seconds_;
-};
 
 // Projected cost at landing: cost so far ÷ progress, smoothed; nothing below 20 % progress.
 class CostProjection {

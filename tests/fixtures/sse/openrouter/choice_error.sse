@@ -1,0 +1,6 @@
+data: {"id":"gen-1","object":"chat.completion.chunk","created":1765713600,"model":"openai/gpt-test","choices":[{"index":0,"delta":{"role":"assistant","content":"Half a "},"finish_reason":null}],"provider":"OpenAI"}
+
+data: {"id":"gen-1","object":"chat.completion.chunk","created":1765713600,"model":"openai/gpt-test","provider":"OpenAI","choices":[{"index":0,"delta":{"content":""},"finish_reason":"error","error":{"code":502,"message":"Upstream provider error"}}]}
+
+data: [DONE]
+

@@ -175,6 +175,26 @@ TEST_CASE("web http: a decoded body past max_body is refused while it inflates",
     CHECK(res.error() == "response body over 65536 bytes");
 }
 
+TEST_CASE("web http: an answer that never has a body is not judged by what a GET would bring",
+          "[app][web]") {
+    const bool head = GENERATE(true, false);
+    const FakeServer server([head](const Received&) {
+        return Script{Send{std::format("HTTP/1.1 {}\r\nContent-Encoding: br\r\n"
+                                       "Content-Length: 99999999\r\nETag: \"v1\"\r\n\r\n",
+                                       head ? "200 OK" : "304 Not Modified")}};
+    });
+    boost::asio::io_context ioc;
+    HttpsClient client;
+    NetWebHttp http(client);
+    auto request = get(server);
+    request.method = head ? "HEAD" : "GET";
+    const auto res = run(ioc, http.request(std::move(request)));
+    REQUIRE(res.has_value());
+    CHECK(res->status == (head ? 200 : 304));
+    CHECK(res->body.empty());
+    CHECK(res->header("etag") == "\"v1\"");
+}
+
 TEST_CASE("web http: an encoding lol did not ask for is an error that names it", "[app][web]") {
     const FakeServer server([](const Received&) { return encoded("\x0b\x02\x80", "br", 64); });
     boost::asio::io_context ioc;
@@ -183,6 +203,30 @@ TEST_CASE("web http: an encoding lol did not ask for is an error that names it",
     auto res = run(ioc, http.request(get(server)));
     REQUIRE_FALSE(res.has_value());
     CHECK(res.error() == "unsupported Content-Encoding \"br\" (lol decodes gzip and deflate)");
+}
+
+TEST_CASE("web http: codings on lines of their own are one list", "[app][web]") {
+    const auto html = page(5'000);
+    const bool layered = GENERATE(true, false);
+    const FakeServer server([&](const Received&) {
+        const auto once = lol::test::gzip(html);
+        return encoded(layered ? lol::test::gzip(once) : once,
+                       layered ? "gzip\r\nContent-Encoding: gzip"
+                               : "identity\r\nContent-Encoding: gzip",
+                       1000);
+    });
+    boost::asio::io_context ioc;
+    HttpsClient client;
+    NetWebHttp http(client);
+    auto res = run(ioc, http.request(get(server)));
+    if (layered) { // never the page still compressed
+        REQUIRE_FALSE(res.has_value());
+        CHECK(res.error() ==
+              "unsupported Content-Encoding \"gzip, gzip\" (lol decodes gzip and deflate)");
+    } else {
+        REQUIRE(res.has_value());
+        CHECK(res->body == html);
+    }
 }
 
 TEST_CASE("web http: a gzip body cut short is an error, not half a page", "[app][web]") {

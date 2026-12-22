@@ -1,9 +1,43 @@
 # Upgrading
 
-## From 1.0 to 1.1
 ```bash
 lol update
 ```
+It checks the release signature, replaces the binary in place and keeps your config, your repos and your sessions. `lol.db` only moves forward: once a newer lol has opened it, keep using that one or a newer one.
+
+## What stays the same
+These only break in a major version (2.0), never in a 1.x update ([decision 014](../decisions/014-v1-stability.md)):
+
+- every flag and exit code of `lol` (`0` done and verified, `1` stopped with a reason, `2` config or provider error, `3` budget exhausted, `4` needs input);
+- the `--json` events and their fields; new events and fields may appear, so a script should skip what it does not know;
+- the keys of `~/.lol/config.toml`;
+- `lol.db`: every 1.x opens what an earlier one wrote;
+- the paths under `.claude/` that lol reads.
+
+Free to change in any release: the prompts, the tools the model is given, the screen (status line, panel, messages), and which model a role picks by default. A script that wants a stable surface reads `--json` and the exit code, not the transcript.
+
+## From 1.1 to 1.2
+Your config, your sessions and your repos' `.claude/` are kept. Three things can touch what you have set up:
+
+- **1.1 cannot open `lol.db` any more** once 1.2 has: it stops with `… has schema v6, this lol knows up to v5`. Update every copy of lol that shares your `~/.lol`. A 1.1 that is open at that moment can go on.
+- **Your project's commands no longer see your provider keys.** That is new for the `!` lines of your command files and for the setup command that `lol -w` runs; the commands of the agent never saw them. If one of them calls a provider itself, give it the key under another name, or in a file it reads.
+- **A second lol in the same checkout** is told to make a worktree of its own before its first change, so its work is on a branch under `.claude/worktrees/`, not in your checkout. Both runs say that the other is there. `lol -w <name>` lets you name the worktree yourself.
+
+What is new:
+
+- **The report is the last word.** On the screen, in `lol -p` and in the `done` event stands the same report, whole. What the agent says after it goes below, under `Since then:`. Line breaks stay line breaks, code and diffs have colours.
+- **A run that stops tells you how to go on**: `next: lol -p --resume=id:83 …` on stderr, `continue` in the `done` event. One that was cut short reports what lol measured until then ([Scripts](scripts.md#when-it-needs-you)).
+- **`verified` says when it is old**: a check that ran before the last edit is marked `before the last change`. A check behind a pipe (`make test | tail`) counts now, with its own exit code. A changed or removed assertion in a test stands under `Gate loosened by this run`.
+- **What is not committed is said**: the files a run changed and left uncommitted stand under its report, and so does every server your code talks to now and did not before.
+- **Pull requests carry their proof**: a folded table of the checks lol ran, their results and times, as lol recorded them ([Reviews and CI](reviews-and-ci.md)). Comments outside review threads are answered too.
+- **The cost is never blank because of one reply**: what no provider counted is estimated, and shown as `~$1.23`.
+- **The MCP servers of your other agents** work here too: Codex, opencode, Cursor, Gemini CLI and VS Code, beside Claude Code's ([Project setup](project-setup.md#mcp-servers)).
+- **Web search goes on** when DuckDuckGo refuses: other services stand in, those whose key you have first ([Project setup](project-setup.md#web-search)).
+- **`lol init`** takes a key that is already in your shell and asks only for the model. Without a choice, lol starts on the newest strong model, never on a mini one.
+- **`lol -w <name>`** refuses a name that holds a key, since the branch is named after it. Merged worktrees are moved to `.claude/worktrees/.trash/` and stay there until you remove them.
+- **An answer to a question** goes back to the model once at most, so a plain question is not judged round after round.
+
+## From 1.0 to 1.1
 Your config, your repos' `.claude/` and your sessions are kept. `lol.db` gains columns the first time 1.1 opens it; a 1.0 still running in another window keeps working beside it.
 
 ### What you will notice
@@ -30,50 +64,21 @@ New parameters on the tools it had, no new tools ([decision 009](../decisions/00
 | `skill` | `planx`, `feature`, `init` | load lol's own workflow by name, as "use planx" does |
 
 ## From 0.1 to 1.0
-```bash
-lol update
-```
-That is all. `lol update` checks the release signature, replaces the binary in place, and keeps everything else. You do not need to change your config, your repos or your sessions:
+You do not need to change your config, your repos or your sessions:
 
 - `~/.lol/config.toml` is read as before. A provider named `fallback` still works, but rename it to use [fallbacks](models-and-cost.md#a-model-that-stands-in-when-one-goes-down): 1.0 uses that name for their table (`search` was already taken the same way).
 - `~/.lol/lol.db` is upgraded the first time 1.0 opens it. Sessions, usage and the cached model lists stay, and `lol -c` goes on with a 0.1 session.
 - Your repos' `.claude/` is read as before.
 
-Once 1.0 has opened `lol.db`, keep using 1.0 or newer: the database only moves forward, and an older lol is not promised to read a newer one.
-
-### What 1.0 promises
-From 1.0, these only break in a major version (2.0), never in a 1.x update ([decision 014](../decisions/014-v1-stability.md)):
-
-- every flag and exit code of `lol` (`0` done and verified, `1` stopped with a reason, `2` config or provider error, `3` budget exhausted, `4` needs input);
-- the `--json` events and their fields; new events and fields may appear, so a script should skip what it does not know;
-- the keys of `~/.lol/config.toml`;
-- `lol.db`: every 1.x opens what an earlier one wrote;
-- the paths under `.claude/` that lol reads.
-
-Free to change in any release: the prompts, the tools the model is given, the screen (status line, panel, messages), and which model a role picks by default. A script that wants a stable surface reads `--json` and the exit code, not the transcript.
-
 ### A model that stands in when one goes down
 In 0.1 a provider that went down stopped the run until it came back. From 1.0 a model can have fallbacks, tried in order when it fails: [Models and cost](models-and-cost.md#a-model-that-stands-in-when-one-goes-down).
 
-### What the model can do now
-You do not call tools yourself, but you will see them in transcripts (Ctrl-O) and may name them in your own skills. Each is a new parameter on a tool that was there, not a new tool ([decision 009](../decisions/009-few-parameterized-tools.md)):
-
-| Tool | New in 1.0 | Use |
-|---|---|---|
-| `grep` | `def`, `refs` | where a symbol is defined, and where it is used; `pattern` is no longer required with them |
-| `edit` | `paths`, `dry_run`, `regex` | the same edits over every file a glob matches, in one call, all or nothing ([decision 013](../decisions/013-multi-file-edit.md)); `dry_run` counts the matches and writes nothing; `regex` makes `old` a pattern, with `$1` in `new` |
-| `read` | `diff` | a range of commits, `base..head`: the files it changed, most churn first; with `path`, that file's hunks |
-| `task` | `worktree`, `topic` | run a worker on its own branch `lol/<name>` in `.claude/worktrees/<name>`, where it owns one pull request and lands it ([decision 015](../decisions/015-worktree-workers.md)); `topic` names what a read-only agent looks into |
-
-With worktree workers, a big goal can keep several pull requests in flight at once, one per worktree, instead of landing them one after another. How many agents run at once is set by the machine (its cores and heavy slots, 6 to 32) instead of a fixed 6.
-
-### Smaller things
+### What else is new
+- **More pull requests at once**: a big goal can keep several in flight, one per worktree, each with its own worker ([decision 015](../decisions/015-worktree-workers.md)). How many agents run at once is set by the machine (6 to 32) instead of a fixed 6.
+- **The model's tools**, without new ones ([decision 009](../decisions/009-few-parameterized-tools.md)): `grep` finds where a symbol is defined and used, `edit` changes every file a glob matches in one call, all or nothing ([decision 013](../decisions/013-multi-file-edit.md)), `read` takes a range of commits.
+- Models that can reason are asked to, a cheap one a level more than a strong one: expect somewhat more output tokens per step.
+- `ANTHROPIC_AUTH_TOKEN` is sent as `Authorization: Bearer`, as the gateways that hand out such tokens expect.
 - Each subcommand has its own help: `lol update -h`, likewise for `init`, `models` and `bug`.
-- Models that can reason are asked to, by the model's tier: a strong model low effort for most work and medium for judging, planning and review; a cheaper one a level more. Expect somewhat more output tokens per step on those models.
-- `ANTHROPIC_AUTH_TOKEN` (or a config `key = "$ANTHROPIC_AUTH_TOKEN"`) is sent as `Authorization: Bearer`, as the gateways that hand out such tokens expect, instead of `x-api-key`.
-- A model name may start with its profile: `personal/zai/glm-5.1`.
-- A tool call with a wrong argument gets the fix in its error: it ends with `Try:` and a call that works.
-- `grep` and `glob` say which directories they skipped (untracked build output or vendored code) and search one when you name it as the path; a `build/` or `vendor/` that git tracks is searched like any other.
 
 ## Something wrong after the update
 [When something goes wrong](trouble.md) covers errors and logs. A problem the update caused is a bug: `/bug` writes the report.

@@ -3,6 +3,8 @@
 #include "lol/agent/staffing.hpp"
 #include "lol/agent/toolset.hpp"
 
+#include <boost/asio/awaitable.hpp>
+
 #include <cstdint>
 #include <expected>
 #include <functional>
@@ -70,8 +72,15 @@ struct Staff {
 class ModelResolver {
 public:
     virtual ~ModelResolver() = default;
+    // Against the lists as last read: none yet, and only a full ref is known.
     [[nodiscard]] virtual std::expected<std::string, std::string>
     resolve(std::string_view ref) const = 0;
+
+    // The same, with the lists read first when `ref` matches nothing in them.
+    [[nodiscard]] virtual boost::asio::awaitable<std::expected<std::string, std::string>>
+    find(std::string ref) const {
+        co_return resolve(ref);
+    }
 };
 
 // Every name in a `model` argument, the mix first, then the fallbacks.

@@ -36,19 +36,23 @@ Into a pipe or a file, stderr gets only the pulses. `--json` sends both as `stat
 | 4 | needs input: it stopped to ask, the questions are on stdout |
 | 141 | whoever read stdout went away (`lol -p … \| head -1`): the run ends quietly |
 
-An empty task without `-c` is exit 2. SIGTERM, SIGINT or SIGHUP stops a run like Esc: the report (or the `done` event) is still written, the exit is 1, and `lol -c` goes on with it; a second signal ends lol at once.
+An empty task without `-c` or `-r` is exit 2. SIGTERM, SIGINT or SIGHUP stops a run like Esc: the report (or the `done` event) is still written, the exit is 1, and `lol -c` goes on with it; a second signal ends lol at once. If nobody reads what lol prints, it gives up on that two seconds after the signal.
 
-A provider that goes down after it has answered makes `lol -p` wait until it is back (it says so on stderr, and `--json` sends `wait`). Wrap lol in `timeout` when a script needs a bound.
+A provider that goes down after it has answered makes `lol -p` wait until it is back ([why](long-runs.md#the-provider-is-down)). It says so on stderr, and with `--json` in `wait`, `wait_over` and `restart` events. Wrap lol in `timeout` when a script needs a bound.
 
-A script that runs unattended should set a limit:
+A script that runs unattended should also set a limit on what it spends:
 ```
 $ lol -p --max-turns 2 "average of an empty list crashes" </dev/null
 stopped: --max-turns 2 reached
+
+so far · 1s · 14.5k tok · $0.04
+changed   test_calc.py (+4 −1, 1 file)
 lol: stopped at a budget cap (--max-turns / --max-cost)
+next: lol -p --resume=id:12 --max-turns 2
 $ echo $?
 3
 ```
-`lol -p -c "go on" </dev/null` continues the last session of the project, also one that stopped this way.
+The `next:` line, on stderr, is the command that goes on with this run, with the same caps, also when other runs have finished in the project since. With `--json` it is `continue` in the `done` event.
 
 ## When it needs you
 When the task needs something only you have (a key, a service, a decision the repo cannot settle), `lol -p` does not guess. It stops with exit 4 and prints what it needs:
@@ -58,25 +62,35 @@ Needs input: lol stopped to ask.
 1. Which host serves the docs?
    options: GitHub Pages (recommended) · Netlify
    why: the deploy job differs
-Answer and go on: lol -c -p '<answers>'
+Answer and go on: lol -p --resume=id:13 -- '<answers>'
+lol: stopped to ask: the questions are on stdout
+next: lol -p --resume=id:13 -- '<answers>'
 $ echo $?
 4
-$ lol -c -p 'GitHub Pages' </dev/null
+$ lol -p --resume=id:13 -- 'GitHub Pages' </dev/null
 ```
-The second command goes on with the same run, your answers in its context. Keep the answers in single quotes: inside double quotes your shell would run a `$(…)` or a backtick in them. With `--json` the questions come as an `ask` event before `done`.
+The last command goes on with the same run, your answers in its context. Take the one lol printed: `lol -c` goes on with the newest session, which can be another one by then. Keep the answers in single quotes: inside double quotes your shell would run a `$(…)` or a backtick in them. With `--json` the questions come as an `ask` event before `done`.
+
+What the run had already done stands under the questions, in the report of the `done` event too: its commits, and the files it changed without committing them. Files that only you changed are not named.
+```
+Committed before the question, not accepted by anyone yet: 308d3a9.
+Look at it before you merge.
+Changed, not committed: rates.py, tests/fee_test.py.
+```
+The last line stands under every report, also when the run is done.
 
 ## JSON
 `lol -p --json` prints one JSON object per line while it works, and ends with `done`:
 ```
 $ lol -p --json "average of an empty list crashes" </dev/null | jq -c 'select(.t=="status" or .t=="judge")'
 {"t":"judge","verdict":"met","gaps":[]}
-{"t":"status","tokens":90700,"tokens_subs":0,"cost_usd":0.14529999999999998,"eta_s":null,"prs":[0,0],"progress":[0,0]}
+{"t":"status","tokens":56575,"tokens_subs":0,"cost_usd":0.0877635,"eta_s":null,"eta_range_s":null,"prs":[0,0],"progress":[0,0]}
 ```
 ```bash
 set -o pipefail   # else the exit code is jq's, not lol's
 lol -p --json "…" </dev/null | jq -r 'select(.t=="done") | .report'
 ```
-For the total cost, take the last `status` line. The `usage` lines leave out the judge, summaries and progress notes. All event types: [contracts § 6](../idea/15-contracts.md#6---json-events-one-json-object-per-line-stdout).
+For the total cost, take the last `status` line. The `usage` lines leave out the judge, summaries and progress notes. After a `restart`, drop the agent's text since its previous `usage`: that reply was cut off and is asked for again. All event types: [contracts § 6](../idea/15-contracts.md#6---json-events-one-json-object-per-line-stdout).
 
 ## In CI
 A whole GitHub Actions job, with what to do on exits 3 and 4: [lol in CI](ci.md).

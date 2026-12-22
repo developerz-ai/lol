@@ -4,8 +4,6 @@
 #include "lol/provider/fuel.hpp"
 #include "lol/provider/json_util.hpp"
 
-#include <openssl/evp.h>
-
 #include <boost/json/parse.hpp>
 #include <boost/json/serialize.hpp>
 
@@ -104,6 +102,80 @@ void read_thinking(const boost::json::object& caps, ModelInfo& info) {
     }
 }
 
+// What a list calls each price, and how many of its units make USD per million tokens.
+struct PriceNames {
+    std::string_view in;
+    std::string_view out;
+    std::string_view cache_read;
+    std::string_view cache_write;
+    double scale = 1;
+};
+
+constexpr PriceNames kOpenRouterPrices{.in = "prompt",
+                                       .out = "completion",
+                                       .cache_read = "input_cache_read",
+                                       .cache_write = "input_cache_write",
+                                       .scale = kPerMillion}; // USD per token, as strings
+constexpr PriceNames kModelsDevPrices{
+    .in = "input", .out = "output", .cache_read = "cache_read", .cache_write = "cache_write"};
+constexpr PriceNames kGatewayPrices{.in = "input_per_mtok",
+                                    .out = "output_per_mtok",
+                                    .cache_read = "cache_read_per_mtok",
+                                    .cache_write = "cache_write_per_mtok"};
+constexpr PriceNames kStoredPrices{
+    .in = "in", .out = "out", .cache_read = "cache_read", .cache_write = "cache_write"};
+
+// nullopt without an input and an output price.
+std::optional<Pricing> read_prices(const boost::json::object& o, const PriceNames& names) {
+    // Below zero is no price: OpenRouter lists "-1" for its routers, whose cost depends on who
+    // answers. Taken as one, a single reply would lower the total by thousands of dollars.
+    const auto price = [&](std::string_view name) -> std::optional<double> {
+        const auto listed = json::number_at(o, name);
+        return listed && std::isfinite(*listed) && *listed >= 0
+                   ? std::optional{*listed * names.scale}
+                   : std::nullopt;
+    };
+    const auto in = price(names.in);
+    const auto out = price(names.out);
+    if (!in || !out) {
+        return std::nullopt;
+    }
+    return Pricing{.in = *in,
+                   .out = *out,
+                   .cache_read = price(names.cache_read),
+                   .cache_write = price(names.cache_write)};
+}
+
+// One step of a price that grows with the prompt; a list that names no threshold, or a price in it
+// that is not one, adds none.
+void add_step(Pricing& pricing,
+              std::optional<std::int64_t> from,
+              const boost::json::object& prices,
+              const PriceNames& names) {
+    const auto p = read_prices(prices, names);
+    if (!p || !from || *from <= 0) {
+        return;
+    }
+    pricing.steps.push_back({.from = *from,
+                             .in = p->in,
+                             .out = p->out,
+                             .cache_read = p->cache_read,
+                             .cache_write = p->cache_write});
+    std::ranges::sort(pricing.steps, {}, &Pricing::Step::from);
+}
+
+// The entries of the array `key`, those that are objects.
+template <class Each>
+void each_object(const boost::json::object& o, std::string_view key, Each each) {
+    if (const auto* list = json::array_at(o, key)) {
+        for (const auto& entry : *list) {
+            if (const auto* object = entry.if_object()) {
+                each(*object);
+            }
+        }
+    }
+}
+
 std::optional<ModelInfo> model_from_list_entry(const boost::json::object& m) {
     ModelInfo info{.id = std::string{json::string_at(m, "id")}};
     if (info.id.empty()) {
@@ -143,16 +215,17 @@ std::optional<ModelInfo> model_from_list_entry(const boost::json::object& m) {
         }
     }
     info.billing = json::string_at(m, "billing_class");
-    if (const auto* p = json::object_at(m, "pricing")) { // OpenRouter: USD per token, as strings
-        const auto in = json::number_at(*p, "prompt");
-        const auto out = json::number_at(*p, "completion");
-        if (in && out) {
-            const auto per_million = [](double per_token) { return per_token * kPerMillion; };
-            info.pricing = Pricing{
-                .in = per_million(*in),
-                .out = per_million(*out),
-                .cache_read = json::number_at(*p, "input_cache_read").transform(per_million),
-                .cache_write = json::number_at(*p, "input_cache_write").transform(per_million)};
+    if (const auto* p = json::object_at(m, "pricing")) { // OpenRouter
+        info.pricing = read_prices(*p, kOpenRouterPrices);
+        info.price_varies = std::min(json::number_at(*p, kOpenRouterPrices.in).value_or(0),
+                                     json::number_at(*p, kOpenRouterPrices.out).value_or(0)) < 0;
+        if (info.pricing) {
+            each_object(*p, "overrides", [&](const auto& step) {
+                add_step(*info.pricing,
+                         json::int_at(step, "min_prompt_tokens"),
+                         step,
+                         kOpenRouterPrices);
+            });
         }
     }
     if (const auto* params = json::array_at(m, "supported_parameters")) {
@@ -205,8 +278,9 @@ std::optional<std::int64_t> number_before(std::string_view text, std::string_vie
     return ec == std::errc{} && begin < end && value > 0 ? std::optional{value} : std::nullopt;
 }
 
+// v3: a v2 list does not say which prices vary, so it is simply not read and is fetched again.
 std::string list_key(const Endpoint& endpoint) {
-    return std::format("catalog:{}:{}:{}",
+    return std::format("catalog:v3:{}:{}:{}",
                        endpoint.name,
                        endpoint_identity(endpoint.base_url),
                        to_string(endpoint.dialect));
@@ -225,16 +299,7 @@ std::string relisted_key(const Endpoint& endpoint) {
 // Tells a list fetched with another API key apart (another account can serve other models)
 // without storing the key: 64 bits of its SHA-256.
 std::string key_digest(const Endpoint& endpoint) {
-    std::array<unsigned char, EVP_MAX_MD_SIZE> digest{};
-    unsigned size = 0;
-    if (EVP_Digest(endpoint.key.data(),
-                   endpoint.key.size(),
-                   digest.data(),
-                   &size,
-                   net::sha256(),
-                   nullptr) != 1) {
-        return "unhashable"; // never the key
-    }
+    const auto digest = net::sha256_of(endpoint.key);
     std::string out{};
     for (std::size_t i = 0; i < 8; ++i) {
         out += std::format("{:02x}", digest.at(i));
@@ -273,12 +338,14 @@ bool awaits_price(const std::vector<ModelInfo>& models,
         return false;
     }
     const auto* match = lookup(models, model).match;
-    return match != nullptr && !match->pricing;
+    return match != nullptr && !match->pricing && !match->price_varies;
 }
 
 // One record per endpoint ({model: limit}): a cached list costs one lookup, not one per model.
+// v2: a v1 record may hold a key's tokens per minute for a model's window; one refusal teaches a
+// real window again.
 std::string context_key(const Endpoint& endpoint) {
-    return std::format("context:{}:{}", endpoint.name, endpoint_identity(endpoint.base_url));
+    return std::format("context:v2:{}:{}", endpoint.name, endpoint_identity(endpoint.base_url));
 }
 
 Error fetch_error(const net::Error& e, std::string_view provider) {
@@ -286,6 +353,19 @@ Error fetch_error(const net::Error& e, std::string_view provider) {
 }
 
 } // namespace
+
+Pricing Pricing::at(std::int64_t prompt) const {
+    Pricing now{.in = in, .out = out, .cache_read = cache_read, .cache_write = cache_write};
+    for (const auto& step : steps) {
+        if (prompt >= step.from) {
+            now = {.in = step.in,
+                   .out = step.out,
+                   .cache_read = step.cache_read,
+                   .cache_write = step.cache_write};
+        }
+    }
+    return now;
+}
 
 std::string normalize_id(std::string_view id) {
     if (const auto slash = id.rfind('/'); slash != std::string_view::npos) {
@@ -362,13 +442,15 @@ std::expected<ModelsDev, std::string> parse_models_dev(std::string_view body) {
                 info.max_output = json::int_at(*limit, "output").value_or(0);
             }
             if (const auto* cost = json::object_at(*m, "cost")) {
-                const auto in = json::number_at(*cost, "input");
-                const auto out_cost = json::number_at(*cost, "output");
-                if (in && out_cost) {
-                    info.pricing = Pricing{.in = *in,
-                                           .out = *out_cost,
-                                           .cache_read = json::number_at(*cost, "cache_read"),
-                                           .cache_write = json::number_at(*cost, "cache_write")};
+                info.pricing = read_prices(*cost, kModelsDevPrices);
+                if (info.pricing) {
+                    each_object(*cost, "tiers", [&](const auto& step) {
+                        const auto* tier = json::object_at(step, "tier");
+                        if (tier != nullptr && json::string_at(*tier, "type") == "context") {
+                            add_step(
+                                *info.pricing, json::int_at(*tier, "size"), step, kModelsDevPrices);
+                        }
+                    });
                 }
             }
             if (const auto* t = m->if_contains("tool_call"); t != nullptr && t->is_bool()) {
@@ -436,8 +518,8 @@ std::expected<std::string, std::string> models_dev_digest(std::string_view body)
     return boost::json::serialize(models);
 }
 
-// v3: only what needed_of() keeps.
-constexpr PublicDoc kModelsDev{.key = "models.dev:v3",
+// v4: what needed_of() keeps, with the prices of a long prompt.
+constexpr PublicDoc kModelsDev{.key = "models.dev:v4",
                                .url = Catalog::kModelsDevUrl,
                                .name = "models.dev",
                                .digest = models_dev_digest};
@@ -447,10 +529,42 @@ Pricing dearer(const Pricing& a, const Pricing& b) {
     const auto both = [](std::optional<double> x, std::optional<double> y) {
         return x && y ? std::optional{std::max(*x, *y)} : std::nullopt;
     };
-    return {.in = std::max(a.in, b.in),
-            .out = std::max(a.out, b.out),
-            .cache_read = both(a.cache_read, b.cache_read),
-            .cache_write = both(a.cache_write, b.cache_write)};
+    const auto prices = [&](const Pricing& x, const Pricing& y) {
+        return Pricing{.in = std::max(x.in, y.in),
+                       .out = std::max(x.out, y.out),
+                       .cache_read = both(x.cache_read, y.cache_read),
+                       .cache_write = both(x.cache_write, y.cache_write)};
+    };
+    auto out = prices(a, b);
+    std::set<std::int64_t> thresholds{};
+    for (const auto* p : {&a, &b}) {
+        for (const auto& step : p->steps) {
+            thresholds.insert(step.from);
+        }
+    }
+    for (const auto from : thresholds) {
+        const auto p = prices(a.at(from), b.at(from));
+        out.steps.push_back({.from = from,
+                             .in = p.in,
+                             .out = p.out,
+                             .cache_read = p.cache_read,
+                             .cache_write = p.cache_write});
+    }
+    return out;
+}
+
+boost::json::object stored_prices(double in,
+                                  double out,
+                                  std::optional<double> cache_read,
+                                  std::optional<double> cache_write) {
+    boost::json::object o{{kStoredPrices.in, in}, {kStoredPrices.out, out}};
+    if (cache_read) {
+        o[kStoredPrices.cache_read] = *cache_read;
+    }
+    if (cache_write) {
+        o[kStoredPrices.cache_write] = *cache_write;
+    }
+    return o;
 }
 
 } // namespace
@@ -512,7 +626,7 @@ void enrich(std::vector<ModelInfo>& models, const ModelsDev& dev, std::string_vi
         if (m.max_output == 0) {
             m.max_output = d.max_output;
         }
-        if (!m.pricing && own != nullptr) {
+        if (!m.pricing && !m.price_varies && own != nullptr) {
             m.pricing = own->pricing ? own->pricing : own_price;
         }
         if (!m.tools) {
@@ -558,13 +672,12 @@ void apply_gateway_catalog(std::string_view body, std::vector<ModelInfo>& models
             it->max_output = *output;
         }
         if (const auto* p = json::object_at(*entry, "pricing")) {
-            const auto in = json::number_at(*p, "input_per_mtok");
-            const auto out = json::number_at(*p, "output_per_mtok");
-            if (in && out) {
-                it->pricing = Pricing{.in = *in,
-                                      .out = *out,
-                                      .cache_read = json::number_at(*p, "cache_read_per_mtok"),
-                                      .cache_write = json::number_at(*p, "cache_write_per_mtok")};
+            if (auto pricing = read_prices(*p, kGatewayPrices)) {
+                if (const auto* dear = json::object_at(*p, "long_context")) {
+                    add_step(
+                        *pricing, json::int_at(*dear, "from_prompt_tokens"), *dear, kGatewayPrices);
+                }
+                it->pricing = std::move(pricing);
             }
         }
     }
@@ -583,6 +696,9 @@ std::optional<std::int64_t> context_limit_from_error(std::string_view body) {
     if (auto n = number_after(body, "context length of")) {
         return n;
     }
+    if (auto n = number_after(body, "exceeded model token limit")) { // Kimi: "…: 262144"
+        return n;
+    }
     // Anthropic: "input length and `max_tokens` exceed context limit: 188240 + 21333 > 200000".
     if (const auto at = body.find("exceed context limit"); at != std::string_view::npos) {
         if (auto n = number_after(body.substr(at), ">")) {
@@ -592,7 +708,14 @@ std::optional<std::int64_t> context_limit_from_error(std::string_view body) {
     return std::nullopt;
 }
 
+std::optional<std::int64_t> rate_size_from_error(const Error& error) {
+    return over_rate_size(error) ? number_after(error.body, "): Limit") : std::nullopt;
+}
+
 bool is_context_overflow(const Error& error) {
+    if (over_rate_size(error)) {
+        return !error.output_started;
+    }
     if (error.output_started || (error.status != 400 && error.status != 413) ||
         (error.kind != ErrorKind::http && error.kind != ErrorKind::stream)) {
         return false;
@@ -601,9 +724,12 @@ bool is_context_overflow(const Error& error) {
         return true;
     }
     // Without a number: OpenAI's and Codex's code, Anthropic's words (a Claude subscription
-    // behind a gateway: "the prompt exceeds the model's context window"), a gateway's signal.
-    static constexpr std::array<std::string_view, 7> kSaid{"context_length_exceeded",
+    // behind a gateway: "the prompt exceeds the model's context window"), a gateway's signal,
+    // z.ai (1261) and Kimi.
+    static constexpr std::array<std::string_view, 9> kSaid{"context_length_exceeded",
                                                            "prompt is too long",
+                                                           "Prompt too long",
+                                                           "token length too long",
                                                            "prompt-too-long",
                                                            "exceeds the model's context window",
                                                            "exceeds the context window",
@@ -621,14 +747,19 @@ boost::json::value to_json(const ModelInfo& m) {
                           {"max_output", m.max_output},
                           {"created", m.created}};
     if (const auto& p = m.pricing) {
-        boost::json::object price{{"in", p->in}, {"out", p->out}};
-        if (p->cache_read) {
-            price["cache_read"] = *p->cache_read;
-        }
-        if (p->cache_write) {
-            price["cache_write"] = *p->cache_write;
+        auto price = stored_prices(p->in, p->out, p->cache_read, p->cache_write);
+        if (!p->steps.empty()) {
+            auto& steps = price["steps"].emplace_array();
+            for (const auto& s : p->steps) {
+                auto step = stored_prices(s.in, s.out, s.cache_read, s.cache_write);
+                step["from"] = s.from;
+                steps.push_back(std::move(step));
+            }
         }
         o["pricing"] = std::move(price);
+    }
+    if (m.price_varies) {
+        o["price_varies"] = true;
     }
     if (m.tools) {
         o["tools"] = *m.tools;
@@ -664,11 +795,14 @@ std::optional<ModelInfo> model_from_json(const boost::json::value& v) {
                 .unfit = std::string{json::string_at(*o, "unfit")},
                 .billing = std::string{json::string_at(*o, "billing")}};
     if (const auto* p = json::object_at(*o, "pricing")) {
-        m.pricing = Pricing{.in = json::number_at(*p, "in").value_or(0),
-                            .out = json::number_at(*p, "out").value_or(0),
-                            .cache_read = json::number_at(*p, "cache_read"),
-                            .cache_write = json::number_at(*p, "cache_write")};
+        m.pricing = read_prices(*p, kStoredPrices);
+        if (m.pricing) {
+            each_object(*p, "steps", [&](const auto& step) {
+                add_step(*m.pricing, json::int_at(step, "from"), step, kStoredPrices);
+            });
+        }
     }
+    m.price_varies = json::bool_at(*o, "price_varies");
     if (const auto* t = o->if_contains("tools"); t != nullptr && t->is_bool()) {
         m.tools = t->get_bool();
     }
@@ -814,6 +948,12 @@ Catalog::latest_models_dev() {
         }
     }
     co_return co_await models_dev(false);
+}
+
+boost::asio::awaitable<void> Catalog::warm() {
+    if (!cached_doc(cache_, kModelsDev)) {
+        (void)co_await fetch_doc(transport_, cache_, clock_, kModelsDev);
+    }
 }
 
 boost::asio::awaitable<std::expected<void, Error>> Catalog::refresh(const Endpoint& endpoint) {

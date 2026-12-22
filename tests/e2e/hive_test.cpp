@@ -114,7 +114,7 @@ private:
     static int reported(std::string_view body) {
         int n = 0;
         for (int w = 1; w <= kPrs; ++w) {
-            n += body.contains(std::format("from worker:w{}: finished:", w)) ? 1 : 0;
+            n += body.contains(std::format("from worker:w{}: finished (", w)) ? 1 : 0;
         }
         return n;
     }

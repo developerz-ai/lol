@@ -9,10 +9,15 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <charconv>
 #include <csignal>
+#include <cstdint>
 #include <cstdio>
 #include <format>
 #include <map>
+#include <string_view>
+#include <utility>
+#include <vector>
 
 namespace lol::app {
 
@@ -104,12 +109,12 @@ struct KeyDefault {
 
     [[nodiscard]] std::string prompt() const {
         if (!keep.empty()) {
-            return "  key [keep current] > ";
+            return "  key (hidden) [keep current] > ";
         }
         if (!hint.empty()) {
-            return std::format("  key [${}] > ", hint);
+            return std::format("  key (hidden) [${}] > ", hint);
         }
-        return "  key ['-' none] > ";
+        return "  key (hidden) ['-' none] > ";
     }
 
     // What Enter stands for.
@@ -129,6 +134,22 @@ bool same_origin(std::string_view before, std::string_view after) {
     return a && b && a->origin() == b->origin();
 }
 
+// `provider` with the models it lists now, said in one line; or why not.
+std::expected<Checked, std::string> check(const InitIo& io,
+                                          const ListModels& list_models,
+                                          config::Provider provider,
+                                          std::string_view called) {
+    auto models = list_models(provider);
+    if (models && models->empty()) {
+        models = std::unexpected(std::string{"the provider lists no models"});
+    }
+    if (!models) {
+        return std::unexpected(std::format("  ✗ {}: {}", called, models.error()));
+    }
+    io.say(std::format("  ✓ {}: {} models ({})", called, models->size(), listing(*models)));
+    return Checked{.provider = std::move(provider), .models = std::move(*models)};
+}
+
 // Asks for the key until the live check passes. `url` and `name` are fixed by then. `-` is keyless
 // whatever the default.
 std::expected<Checked, Error> ask_key(const InitIo& io,
@@ -146,18 +167,11 @@ std::expected<Checked, Error> ask_key(const InitIo& io,
         } else if (provider.key.empty()) {
             provider.key = fallback.key();
         }
-        auto models = list_models(provider);
-        if (!models) {
-            io.say(std::format("  ✗ {}: {} — try again", provider.name, models.error()));
-            continue;
+        auto checked = check(io, list_models, provider, provider.name);
+        if (checked) {
+            return std::move(*checked);
         }
-        if (models->empty()) {
-            io.say(std::format("  ✗ {}: the provider lists no models — try again", provider.name));
-            continue;
-        }
-        io.say(
-            std::format("  ✓ {}: {} models ({})", provider.name, models->size(), listing(*models)));
-        return Checked{.provider = std::move(provider), .models = std::move(*models)};
+        io.say(checked.error() + " — try again");
     }
 }
 
@@ -290,28 +304,98 @@ std::span<const Preset> presets() {
     return kPresets;
 }
 
+namespace {
+
+// A model's version as its id spells it: "claude-opus-4-8" is {4, 8}, "gpt-6.3-astra" {6, 3}. A
+// number of three digits and more is a date, with the month and day behind its year
+// ("gpt-5-2025-08-07" is {5}); one before b, k or m is a size ("120b", "32k").
+std::vector<int> version_of(std::string_view id) {
+    std::vector<int> out;
+    bool date = false;
+    for (std::size_t at = 0; at < id.size();) {
+        const auto from = id.find_first_of("0123456789", at);
+        if (from == std::string_view::npos) {
+            break;
+        }
+        const auto to = std::min(id.find_first_not_of("0123456789", from), id.size());
+        const bool size = to < id.size() && std::string_view{"bkm"}.contains(id[to]);
+        date = to - from == 4 || (date && to - from == 2 && from == at + 1);
+        int n = 0;
+        if (to - from < 3 && !size && !date) {
+            std::from_chars(id.data() + from, id.data() + to, n); // at most two digits: it parses
+            out.push_back(n);
+        }
+        at = to;
+    }
+    return out;
+}
+
+// What a model is for, as its id says it: general work, or a small one (or a rate variant of
+// one, `:free`), or another trade.
+enum class Trade : std::uint8_t { work, small, other };
+
+Trade trade_of(std::string_view id) {
+    constexpr std::array<std::string_view, 13> kOther{"embed",
+                                                      "audio",
+                                                      "realtime",
+                                                      "speech",
+                                                      "image",
+                                                      "transcribe",
+                                                      "tts",
+                                                      "moderation",
+                                                      "search",
+                                                      "whisper",
+                                                      "dall-e",
+                                                      "rerank",
+                                                      "video"};
+    constexpr std::array<std::string_view, 7> kSmall{
+        "-mini", "-nano", "-lite", "-flash", "-small", "-tiny", "-air"}; // not gemini
+    const auto named = [id](std::string_view word) { return id.contains(word); };
+    return std::ranges::any_of(kOther, named)                       ? Trade::other
+           : id.contains(':') || std::ranges::any_of(kSmall, named) ? Trade::small
+                                                                    : Trade::work;
+}
+
+} // namespace
+
 std::string suggest_default(std::span<const std::string> models) {
-    // Families in order of coding strength as of the spec; the newest id within a family wins
-    // (ids sort by version within a family).
-    for (const auto* family : {"opus", "gpt-5", "sonnet", "glm", "kimi", "deepseek", "qwen"}) {
-        std::string best;
-        for (const auto& m : models) {
-            if (m.find(family) != std::string::npos && m > best) {
-                best = m;
+    // The newest, then the plain id: "opus-4-8" before the dated "opus-4-8-20261101", which is the
+    // same one pinned.
+    const auto better = [](const std::string& a, const std::string& b) {
+        const auto left = version_of(a);
+        const auto right = version_of(b);
+        return left != right ? left > right : std::pair{a.size(), a} < std::pair{b.size(), b};
+    };
+    // Families in order of coding strength as of the spec, then a model of none of them. A small
+    // one only where no model for work is listed, and one of another trade last.
+    constexpr std::array<std::string_view, 7> kFamilies{
+        "opus", "gpt-", "sonnet", "glm", "kimi", "deepseek", "qwen"};
+    for (const auto trade : {Trade::work, Trade::small, Trade::other}) {
+        for (const auto family : kFamilies) {
+            const std::string* best = nullptr;
+            for (const auto& m : models) {
+                if (m.contains(family) && trade_of(m) == trade &&
+                    (best == nullptr || better(m, *best))) {
+                    best = &m;
+                }
+            }
+            if (best != nullptr) {
+                return *best;
             }
         }
-        if (!best.empty()) {
-            return best;
+        if (const auto any = std::ranges::find(models, trade, trade_of); any != models.end()) {
+            return *any;
         }
     }
-    return models.empty() ? std::string{} : models.front();
+    return {};
 }
 
 std::expected<void, Error> run_init(const std::filesystem::path& config_file,
                                     const InitIo& io,
                                     const ListModels& list_models,
                                     const SaveDefault& save_default,
-                                    std::string_view current_default) {
+                                    std::string_view current_default,
+                                    std::span<const config::Provider> from_env) {
     auto loaded = config::load(config_file);
     if (!loaded) {
         return std::unexpected(
@@ -327,14 +411,26 @@ std::expected<void, Error> run_init(const std::filesystem::path& config_file,
     const bool default_was_here = std::ranges::any_of(cfg.providers, serves_default);
     std::vector<Checked> checked;
 
-    if (cfg.providers.empty()) {
-        while (true) {
-            auto added = add_provider(io, list_models, cfg);
-            if (!added) {
-                return std::unexpected(added.error());
+    const bool fresh = cfg.providers.empty();
+    if (fresh) {
+        for (const auto& p : from_env) { // a key that is set in the shell is no question
+            // Called by its variable, as the user knows it.
+            auto works = check(io, list_models, p, p.key.starts_with('$') ? p.key : p.name);
+            if (works) {
+                checked.push_back(std::move(*works));
+            } else {
+                io.say(works.error());
             }
-            cfg.providers.push_back(added->provider);
-            checked.push_back(std::move(*added));
+        }
+        for (bool wanted = checked.empty();; wanted = true) {
+            if (wanted) {
+                auto added = add_provider(io, list_models, cfg);
+                if (!added) {
+                    return std::unexpected(added.error());
+                }
+                cfg.providers.push_back(added->provider);
+                checked.push_back(std::move(*added));
+            }
             auto more = ask(io, "  add another provider? [y/N] > ");
             if (!more) {
                 return std::unexpected(more.error());
@@ -415,7 +511,10 @@ std::expected<void, Error> run_init(const std::filesystem::path& config_file,
         }
     }
 
-    if (auto saved = config::save(config_file, cfg); !saved) {
+    const bool all_in_env = fresh && cfg.providers.empty(); // no config to write
+    if (auto saved =
+            all_in_env ? std::expected<void, config::Error>{} : config::save(config_file, cfg);
+        !saved) {
         return std::unexpected(
             Error{.exit = Exit::config, .message = saved.error().message, .fix = {}});
     }
@@ -429,7 +528,9 @@ std::expected<void, Error> run_init(const std::filesystem::path& config_file,
                       .fix = "/model in the REPL"});
         }
     }
-    if (cfg.providers.empty()) {
+    if (all_in_env) {
+        io.say("  ✓ ready — run `lol` in any repo");
+    } else if (cfg.providers.empty()) {
         io.say(std::format("  ✓ saved {} (0600) — no providers left: lol needs one, or a key in "
                            "the env (ANTHROPIC_API_KEY, OPENROUTER_API_KEY, …)",
                            config_file.string()));

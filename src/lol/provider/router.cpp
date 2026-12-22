@@ -30,9 +30,26 @@ Usage capped(Usage usage, const Request& request) {
     return usage;
 }
 
+// Whose call it is, across the calls of a session.
+std::string agent_key(const Request& request) {
+    return request.session_secret + '\n' + request.agent;
+}
+
+UsageRecord record_of(const Target& target, const Request& request, const Usage& usage) {
+    return UsageRecord{.agent = request.agent,
+                       .profile = target.provider->profile(),
+                       .provider = target.provider->name(),
+                       .model = target.model,
+                       .usage = usage};
+}
+
 } // namespace
 
-double cost_ceiling(const Usage& usage, const Pricing& pricing) {
+double cost_ceiling(const Usage& usage, const Pricing& list) {
+    if (usage.cost_usd) {
+        return *usage.cost_usd;
+    }
+    const auto pricing = list.at(usage.in + usage.cache_read + usage.cache_write);
     // An hour-long write costs twice the input price, whatever the five-minute price is.
     const auto hour = std::clamp(usage.cache_write_hour, std::int64_t{0}, usage.cache_write);
     return (static_cast<double>(usage.in) * pricing.in +
@@ -44,14 +61,18 @@ double cost_ceiling(const Usage& usage, const Pricing& pricing) {
            kPerMillion;
 }
 
-std::optional<double> cost_of(const Usage& usage, const Pricing& pricing) {
+std::optional<double> cost_of(const Usage& usage, const Pricing& list) {
+    if (usage.cost_usd) {
+        return usage.cost_usd;
+    }
+    const auto pricing = list.at(usage.in + usage.cache_read + usage.cache_write);
     // Hour-long writes are priced from the input price alone (cost_ceiling).
     const auto hour = std::clamp(usage.cache_write_hour, std::int64_t{0}, usage.cache_write);
     if ((usage.cache_read > 0 && !pricing.cache_read) ||
         (usage.cache_write - hour > 0 && !pricing.cache_write)) {
         return std::nullopt;
     }
-    return cost_ceiling(usage, pricing); // every price that counts is known
+    return cost_ceiling(usage, list); // every price that counts is known
 }
 
 std::expected<Router, Error> Router::create(std::vector<Target> targets, RouterDeps deps) {
@@ -91,38 +112,61 @@ void Router::report_usage(const Target& target, const Request& request, const Us
     if (deps_.listener == nullptr) {
         return;
     }
-    UsageRecord record{.agent = request.agent,
-                       .profile = target.provider->profile(),
-                       .provider = target.provider->name(),
-                       .model = target.model,
-                       .usage = usage};
-    const bool reported = usage != Usage{};
-    // No usage event: the turn's size is unknown, so its cost is too (never a made-up $0).
-    if (deps_.catalog != nullptr && reported) {
+    auto record = record_of(target, request, usage);
+    if (usage.cost_usd) { // the bill itself, for the cap too; no list needed
+        record.cost_usd = usage.cost_usd;
+        record.ceiling_usd = usage.cost_usd;
+    } else if (deps_.catalog != nullptr) {
         if (const auto price = deps_.catalog->run_price(target.provider->name(), target.model)) {
             record.cost_usd = cost_of(usage, price->shown);
+            if (!record.cost_usd) { // a cache price the list leaves out, at its upper bound
+                record.cost_usd = cost_ceiling(usage, price->shown);
+                record.estimated = true;
+            }
             record.ceiling_usd = cost_ceiling(capped(usage, request), price->cap);
         }
     }
     deps_.listener->on_usage(record);
 }
 
-// Its cost is unknown; what it can be at most still counts for --max-cost.
-void Router::report_cut(const Target& target, const Request& request, const Error& error) const {
+void Router::report_estimate(const Target& target,
+                             const Request& request,
+                             Estimate estimate) const {
     if (deps_.listener == nullptr) {
         return;
     }
-    UsageRecord record{.agent = request.agent,
-                       .profile = target.provider->profile(),
-                       .provider = target.provider->name(),
-                       .model = target.model,
-                       .usage = error.usage};
+    auto& likely = estimate.likely;
+    if (likely.cost_usd) { // cut after its last event: nothing is left to estimate
+        report_usage(target, request, likely);
+        return;
+    }
+    if (likely.cache_read + likely.cache_write == 0) {
+        likely.cache_read = std::min(likely.in, likely_cached(target, request));
+        likely.in -= likely.cache_read;
+    }
+    auto record = record_of(target, request, likely);
+    record.estimated = true;
     if (deps_.catalog != nullptr) {
         if (const auto price = deps_.catalog->run_price(target.provider->name(), target.model)) {
-            record.ceiling_usd = cost_ceiling(capped(error.at_most, request), price->cap);
+            record.cost_usd = cost_ceiling(likely, price->shown);
+            // Written to the cache or not: the dearer of the two, whatever a list asks for a write.
+            auto plain = estimate.most;
+            plain.in += std::exchange(plain.cache_write, 0);
+            record.ceiling_usd = std::max(cost_ceiling(capped(estimate.most, request), price->cap),
+                                          cost_ceiling(plain, price->cap));
         }
     }
     deps_.listener->on_usage(record);
+}
+
+std::int64_t Router::likely_cached(const Target& target, const Request& request) const {
+    const std::scoped_lock lock(gaps_->mutex);
+    const auto it = gaps_->by_agent.find(agent_key(request));
+    if (it == gaps_->by_agent.end() || it->second.provider != target.provider->name() ||
+        it->second.model != target.model) {
+        return 0;
+    }
+    return it->second.cached;
 }
 
 bool Router::waits_long(std::string_view agent) {
@@ -131,9 +175,9 @@ bool Router::waits_long(std::string_view agent) {
     if (it == gaps_->by_agent.end()) {
         return false;
     }
-    auto& [ended, long_waits] = it->second;
-    long_waits = long_waits || deps_.clock.now() - ended > kLongGap;
-    return long_waits;
+    auto& known = it->second;
+    known.long_waits = known.long_waits || deps_.clock.now() - known.ended > kLongGap;
+    return known.long_waits;
 }
 
 std::size_t Router::remembered_agents() const {
@@ -141,30 +185,35 @@ std::size_t Router::remembered_agents() const {
     return gaps_->by_agent.size();
 }
 
-void Router::call_ended(std::string_view agent) {
+void Router::call_ended(std::string_view agent, const Message* reply) {
     const std::scoped_lock lock(gaps_->mutex);
-    const auto it = gaps_->by_agent.find(agent);
-    if (it != gaps_->by_agent.end()) {
-        it->second.first = deps_.clock.now();
-    } else {
+    const auto now = deps_.clock.now();
+    auto it = gaps_->by_agent.find(agent);
+    if (it == gaps_->by_agent.end()) {
         // An agent idle past an hour-long mark's life has nothing cached left to keep: forgotten,
         // so a run that spawns worker after worker keeps only the recent ones.
-        const auto now = deps_.clock.now();
         std::erase_if(gaps_->by_agent,
-                      [&](const auto& entry) { return now - entry.second.first > kForgetAfter; });
-        gaps_->by_agent.emplace(std::string{agent}, std::pair{now, false});
+                      [&](const auto& entry) { return now - entry.second.ended > kForgetAfter; });
+        it = gaps_->by_agent.try_emplace(std::string{agent}).first;
+    }
+    auto& known = it->second;
+    known.ended = now;
+    if (reply != nullptr) {
+        const auto& u = reply->usage;
+        known.provider = reply->provider;
+        known.model = reply->model;
+        known.cached = u.cache_read + u.cache_write > 0 ? u.in + u.cache_read + u.cache_write : 0;
     }
 }
 
 boost::asio::awaitable<std::expected<Message, Error>> Router::stream(Request request,
                                                                      EventSink& sink) {
     // One-shot requests (cache off) have no next call to keep a cache for.
-    const auto agent =
-        request.cache ? request.session_secret + '\n' + request.agent : std::string{};
+    const auto agent = request.cache ? agent_key(request) : std::string{};
     request.cache_hour = request.cache_hour || (!agent.empty() && waits_long(agent));
     auto result = co_await stream_targets(std::move(request), sink);
     if (!agent.empty()) {
-        call_ended(agent);
+        call_ended(agent, result ? &*result : nullptr);
     }
     co_return result;
 }
@@ -172,20 +221,27 @@ boost::asio::awaitable<std::expected<Message, Error>> Router::stream(Request req
 boost::asio::awaitable<std::expected<Message, Error>> Router::stream_targets(Request request,
                                                                              EventSink& sink) {
     const auto wanted = request.reasoning;
+    std::vector<Target> fallbacks{}; // RouterDeps::fallbacks, once this call needed them
+    bool looked_up = !deps_.fallbacks;
     while (true) {
         std::optional<Error> last{};
         std::optional<Error> failed{}; // the last target that failed for a reason other than fuel
         std::optional<SystemTime> earliest_reset{};
         std::vector<const Target*> pass{};
-        for (const auto& target : targets_) {
-            pass.push_back(&target);
-        }
+        const auto add = [&pass](const std::vector<Target>& targets) {
+            for (const auto& target : targets) {
+                pass.push_back(&target);
+            }
+        };
+        add(targets_);
+        add(fallbacks);
 
+        std::vector<const Target*> skipped{};
         while (!pass.empty()) {
-            std::vector<const Target*> skipped{};
             for (const auto* target : pass) {
                 const auto& name = target->provider->name();
-                if (const auto until = deps_.gauge.exhausted_until(name, deps_.clock.now())) {
+                if (const auto until =
+                        deps_.gauge.exhausted_until(name, target->model, deps_.clock.now())) {
                     keep_earliest(earliest_reset, *until);
                     skipped.push_back(target);
                     continue;
@@ -201,12 +257,24 @@ boost::asio::awaitable<std::expected<Message, Error>> Router::stream_targets(Req
                 for (std::size_t attempt = 0;; ++attempt) {
                     auto result = co_await target->provider->stream(request, sink);
                     if (result) {
-                        report_usage(*target, request, result->usage);
+                        auto& usage = result->usage;
+                        const auto bytes = text_bytes(*result);
+                        if (usage == Usage{} || (usage.out == 0 && bytes > 0 && !usage.cost_usd)) {
+                            // The server never says, or lol stopped reading before it did.
+                            const auto counted = estimate_usage(request, bytes, usage);
+                            if (usage != Usage{}) {
+                                usage.out = counted.likely.out;
+                            }
+                            report_estimate(*target, request, counted);
+                        } else {
+                            report_usage(*target, request, usage);
+                        }
                         co_return std::move(*result);
                     }
                     Error error = std::move(result.error());
-                    if (error.output_started && error.kind != ErrorKind::cancelled) {
-                        report_cut(*target, request, error);
+                    if (error.at_most != Usage{}) { // cut off or stopped: billed all the same
+                        report_estimate(
+                            *target, request, {.likely = error.likely, .most = error.at_most});
                     }
                     const auto now = deps_.clock.now();
                     const auto reset = error.kind == ErrorKind::cancelled
@@ -214,8 +282,8 @@ boost::asio::awaitable<std::expected<Message, Error>> Router::stream_targets(Req
                                            : usage_limit_reset(error, now);
                     if (reset) {
                         // Recorded even when output already went out: the next turn must not
-                        // call a provider that is out of fuel.
-                        deps_.gauge.mark_exhausted(name, *reset);
+                        // call a model that is out of fuel.
+                        deps_.gauge.mark_exhausted(name, target->model, *reset);
                     }
                     if (error.output_started || error.kind == ErrorKind::cancelled) {
                         co_return std::unexpected(std::move(error)); // never retry after output
@@ -246,12 +314,24 @@ boost::asio::awaitable<std::expected<Message, Error>> Router::stream_targets(Req
                     failed = last;
                 }
             }
+            pass.clear();
+            if (!std::exchange(looked_up, true)) {
+                fallbacks = co_await deps_.fallbacks();
+                std::erase_if(fallbacks, [&](const Target& t) {
+                    return t.provider == nullptr ||
+                           t.provider->profile() != targets_.front().provider->profile();
+                });
+                add(fallbacks);
+                if (!pass.empty()) {
+                    continue;
+                }
+            }
             // The backoffs took time: a target skipped for fuel may have its quota back. Give
             // those one more try before giving up.
-            pass.clear();
             if (failed) {
-                for (const auto* target : skipped) {
-                    if (!deps_.gauge.exhausted_until(target->provider->name(), deps_.clock.now())) {
+                for (const auto* target : std::exchange(skipped, {})) {
+                    if (!deps_.gauge.exhausted_until(
+                            target->provider->name(), target->model, deps_.clock.now())) {
                         pass.push_back(target);
                     }
                 }

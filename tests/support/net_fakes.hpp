@@ -203,6 +203,20 @@ struct TestCa {
                 .leaf_key_pem = detail::to_pem(leaf_key.get())};
     }
 
+    // Writes the CA into `dir` under its subject hash, as a distro's certificate directory has it,
+    // and returns the directory, for ClientOptions::ca_dir.
+    [[nodiscard]] std::string write_hashed(const std::filesystem::path& dir) const {
+        const detail::Bio bio(BIO_new_mem_buf(ca_pem.data(), static_cast<int>(ca_pem.size())));
+        const detail::Cert cert(PEM_read_bio_X509(bio.get(), nullptr, nullptr, nullptr));
+        detail::check(cert != nullptr, "PEM_read_bio_X509");
+        int ok = 0;
+        const auto hash =
+            X509_NAME_hash_ex(X509_get_subject_name(cert.get()), nullptr, nullptr, &ok);
+        detail::check(ok == 1, "subject hash");
+        std::ofstream(dir / std::format("{:08x}.0", hash)) << ca_pem;
+        return dir.string();
+    }
+
     // Writes the CA to `dir/<name>` and returns the path, for ClientOptions::ca_file.
     [[nodiscard]] std::string write_ca(const std::filesystem::path& dir,
                                        std::string_view name = "ca.pem") const {

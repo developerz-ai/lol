@@ -3,8 +3,14 @@
 #include "support/tools_fakes.hpp"
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
+#include <algorithm>
 #include <map>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
 
 using namespace lol::tools::mcp;
 
@@ -18,6 +24,30 @@ EnvLookup env_of(std::map<std::string, std::string, std::less<>> vars) {
         }
         return it->second;
     };
+}
+
+// A project and a home, with other agents' configs in them.
+struct Homes {
+    lol::test::TempDir dir;
+    std::map<std::string, std::string, std::less<>> env;
+
+    void project(std::string_view file, std::string_view text) const {
+        (void)put(dir, "repo/" + std::string(file), text);
+    }
+
+    void home(std::string_view file, std::string_view text) const {
+        (void)put(dir, "home/" + std::string(file), text);
+    }
+
+    [[nodiscard]] ParseResult load() const {
+        const auto root = dir / "repo";
+        return lol::tools::mcp::load(default_files(root, dir / "home"), env_of(env), root);
+    }
+};
+
+const ServerConfig* named(const ParseResult& r, std::string_view name) {
+    const auto it = std::ranges::find(r.servers, name, &ServerConfig::name);
+    return it == r.servers.end() ? nullptr : &*it;
 }
 
 } // namespace
@@ -120,7 +150,8 @@ TEST_CASE("mcp config: project beats global; the first file wins per name", "[to
             "home/.claude.json",
             R"({"mcpServers": {"web": {"command": "claude-w"}, "z": {"command": "z"}}})");
     const auto files = default_files(dir / "repo", dir / "home");
-    REQUIRE(files == std::vector<std::filesystem::path>{project, global, claude});
+    CHECK(files.front() == project);
+    CHECK(std::ranges::find(files, global) < std::ranges::find(files, claude));
     const auto r = load(files, env_of({}));
     CHECK(r.errors.empty());
     REQUIRE(r.servers.size() == 3);
@@ -154,4 +185,314 @@ TEST_CASE("mcp config: an argument and an env key with the same text hash differ
     env.args.clear();
     env.env = {{"MODE", "prod"}};
     CHECK(config_hash(arg) != config_hash(env));
+}
+
+TEST_CASE("mcp config: another agent's broken file or server is a note, and the rest still loads",
+          "[tools][mcp]") {
+    Homes h;
+    h.project(".cursor/mcp.json", "{broken");
+    h.project(
+        ".vscode/mcp.json",
+        R"({"servers": {"old": {"type": "sse", "url": "http://x/sse"}, "ok": {"command": "k"}}})");
+    h.home(".codex/config.toml", "[mcp_servers.x\ncommand = 1");
+    h.home(".gemini/settings.json", R"({"mcpServers": []})");
+    const auto r = h.load();
+    CHECK(r.errors.empty());
+    CHECK(r.notes.size() == 4);
+    REQUIRE(r.servers.size() == 1);
+    CHECK(r.servers[0].name == "ok");
+}
+
+TEST_CASE("mcp config: a Codex server, with its secrets named by variable", "[tools][mcp]") {
+    Homes h;
+    h.env = {{"GH_PAT", "tok"}, {"REGION", "eu"}};
+    h.home(".codex/config.toml", R"(model = "gpt-5"
+
+[mcp_servers.gh]
+url = "https://api.example.com/mcp/"
+bearer_token_env_var = "GH_PAT"
+[mcp_servers.gh.http_headers]
+X-Kind = "ro"
+
+[mcp_servers.local]
+command = "npx"
+args = ["-y", "srv"]
+cwd = "/srv"
+env_vars = ["REGION", "NOT_SET"]
+[mcp_servers.local.env]
+K = "v"
+
+[mcp_servers.out]
+command = "off"
+enabled = false
+
+[mcp_servers.nokey]
+url = "https://n.example.com/mcp"
+bearer_token_env_var = "NOT_SET"
+)");
+    const auto r = h.load();
+    CHECK(r.notes.empty());
+    REQUIRE(named(r, "gh") != nullptr);
+    CHECK(named(r, "gh")->kind == Kind::http);
+    CHECK(named(r, "gh")->headers == KeyValues{{"X-Kind", "ro"}, {"Authorization", "Bearer tok"}});
+    REQUIRE(named(r, "local") != nullptr);
+    CHECK(named(r, "local")->args == std::vector<std::string>{"-y", "srv"});
+    CHECK(named(r, "local")->env == KeyValues{{"K", "v"}, {"REGION", "eu"}});
+    CHECK(named(r, "local")->cwd == "/srv");
+    CHECK(named(r, "out") == nullptr);
+    REQUIRE(named(r, "nokey") != nullptr);
+    CHECK(named(r, "nokey")->skip_reason == "missing env NOT_SET (fix: export NOT_SET=…)");
+}
+
+TEST_CASE("mcp config: an opencode server, local and remote, comments and all", "[tools][mcp]") {
+    Homes h;
+    h.env = {{"KEY", "k1"}};
+    h.project("opencode.jsonc", R"({
+      // the team's servers
+      "mcp": {
+        "db": {"type": "local", "command": ["bun", "x", "db-mcp"], "environment": {"K": "{env:KEY}"}},
+        "docs": {"type": "remote", "url": "https://docs.example.com/mcp",
+                 "headers": {"Authorization": "Bearer {env:KEY}"}},
+        "secret": {"type": "remote", "url": "https://s.example.com/mcp",
+                   "headers": {"Authorization": "{file:~/.token}"}},
+      },
+    })");
+    const auto r = h.load();
+    CHECK(r.notes.empty());
+    REQUIRE(named(r, "db") != nullptr);
+    CHECK(named(r, "db")->command == "bun");
+    CHECK(named(r, "db")->args == std::vector<std::string>{"x", "db-mcp"});
+    CHECK(named(r, "db")->env == KeyValues{{"K", "k1"}});
+    REQUIRE(named(r, "docs") != nullptr);
+    CHECK(named(r, "docs")->headers == KeyValues{{"Authorization", "Bearer k1"}});
+    REQUIRE(named(r, "secret") != nullptr);
+    CHECK(named(r, "secret")
+              ->skip_reason.starts_with("only its own editor or agent can fill in "
+                                        "file:~/.token (fix: "));
+}
+
+TEST_CASE("mcp config: a server switched off in one agent's project hides its global one only",
+          "[tools][mcp]") {
+    Homes h;
+    h.project("opencode.json", R"({"mcp": {"db": {"enabled": false}, "web": {"enabled": false}}})");
+    h.home(".config/opencode/opencode.json",
+           R"({"mcp": {"db": {"type": "local", "command": ["db"]}}})");
+    h.home(
+        ".cursor/mcp.json",
+        R"({"mcpServers": {"web": {"command": "web"}, "q": {"command": "q", "disabled": true}}})");
+    const auto r = h.load();
+    CHECK(named(r, "db") == nullptr);
+    CHECK(named(r, "q") == nullptr);
+    CHECK(named(r, "web") != nullptr);
+}
+
+TEST_CASE("mcp config: a .mcp.json server the user turned down in Claude Code stays off",
+          "[tools][mcp]") {
+    Homes h;
+    h.project(".mcp.json",
+              R"({"mcpServers": {"db": {"command": "team-db"}, "web": {"command": "web"},
+                                 "far": {"command": "far"}}})");
+    const std::string mine = R"("mcpServers": {"db": {"command": "my-db"}})";
+    const std::string no_db = R"({"disabledMcpjsonServers": ["db", 7]})";
+    SECTION("as it kept the answer once") {
+        h.home(".claude.json",
+               R"({"projects": {")" + (h.dir / "repo").string() + "\": " + no_db +
+                   R"(, "/elsewhere": {"disabledMcpjsonServers": ["far"]}}, )" + mine + "}");
+    }
+    SECTION("as it keeps it now") {
+        h.home(".claude.json", "{" + mine + "}");
+        SECTION("for this project") {
+            h.project(".claude/settings.local.json", no_db);
+        }
+        SECTION("for everybody in it") {
+            h.project(".claude/settings.json", no_db);
+        }
+        SECTION("for the user") {
+            h.home(".claude/settings.json", no_db);
+        }
+    }
+    const auto r = h.load();
+    CHECK(named(r, "web") != nullptr);
+    CHECK(named(r, "far") != nullptr); // turned down in another project
+    // Only the repo's: the user's own server of that name is not what was turned down.
+    REQUIRE(named(r, "db") != nullptr);
+    CHECK(named(r, "db")->command == "my-db");
+    CHECK(r.errors.empty());
+    REQUIRE(r.notes.size() == 1); // the log says where it went
+    CHECK(r.notes[0].contains(".mcp.json: server db: turned down in Claude Code ("));
+}
+
+TEST_CASE("mcp config: an unset editor-style variable names what to export", "[tools][mcp]") {
+    Homes h;
+    h.project(
+        ".cursor/mcp.json",
+        R"({"mcpServers": {"gh": {"command": "gh-mcp", "env": {"T": "${env:GITHUB_TOKEN}"}}}})");
+    h.project("opencode.json",
+              R"({"mcp": {"o": {"type": "remote", "url": "https://o.example.com/mcp",
+                                "headers": {"A": "{env:O_TOKEN}"}}}})");
+    const auto r = h.load();
+    REQUIRE(named(r, "gh") != nullptr);
+    CHECK(named(r, "gh")->skip_reason == "missing env GITHUB_TOKEN (fix: export GITHUB_TOKEN=…)");
+    REQUIRE(named(r, "o") != nullptr);
+    CHECK(named(r, "o")->skip_reason == "missing env O_TOKEN (fix: export O_TOKEN=…)");
+}
+
+TEST_CASE("mcp config: Cursor, Gemini and VS Code servers, each with its own variables",
+          "[tools][mcp]") {
+    Homes h;
+    h.env = {{"TOK", "t"}, {"HOME", "/home/me"}};
+    h.project(".cursor/mcp.json",
+              R"({"mcpServers": {"c": {"command": "${workspaceFolder}/bin/c",
+                  "args": ["${userHome}/x"], "env": {"A": "${env:TOK}"}}}})");
+    h.project(".gemini/settings.json",
+              R"({"$schema": "x", "mcpServers": {"g": {"httpUrl": "https://g/mcp",
+                  "headers": {"A": "Bearer $TOK", "B": "${TOK}"}}}})");
+    h.home(".config/Code/User/mcp.json",
+           R"({"inputs": [{"id": "key"}], "servers": {
+                 "v": {"type": "http", "url": "https://v/mcp", "headers": {"K": "${input:key}"}},
+                 "w": {"type": "stdio", "command": "w"}}})");
+    const auto r = h.load();
+    CHECK(r.notes.empty());
+    REQUIRE(named(r, "c") != nullptr);
+    CHECK(named(r, "c")->command == (h.dir / "repo/bin/c").string());
+    CHECK(named(r, "c")->args == std::vector<std::string>{"/home/me/x"});
+    CHECK(named(r, "c")->env == KeyValues{{"A", "t"}});
+    REQUIRE(named(r, "g") != nullptr);
+    CHECK(named(r, "g")->url == "https://g/mcp");
+    CHECK(named(r, "g")->headers == KeyValues{{"A", "Bearer t"}, {"B", "t"}});
+    REQUIRE(named(r, "v") != nullptr);
+    CHECK(named(r, "v")->skip_reason.contains("input:key"));
+    CHECK(named(r, "w") != nullptr);
+}
+
+TEST_CASE("mcp config: Claude Code's local scope is this project's, and beats .mcp.json",
+          "[tools][mcp]") {
+    Homes h;
+    h.project(".mcp.json", R"({"mcpServers": {"db": {"command": "team-db"}}})");
+    h.home(".claude.json",
+           R"({"projects": {")" + (h.dir / "repo").string() +
+               R"(": {"mcpServers": {"db": {"command": "my-db"}}},
+                  "/elsewhere": {"mcpServers": {"far": {"command": "far"}}}},
+               "mcpServers": {"all": {"command": "all"}}})");
+    const auto r = h.load();
+    REQUIRE(r.servers.size() == 2);
+    CHECK(named(r, "db")->command == "my-db");
+    CHECK(named(r, "all") != nullptr);
+}
+
+TEST_CASE("mcp config: one server in two agents' configs is one, by its URL or command as written",
+          "[tools][mcp]") {
+    Homes h;
+    h.env = {{"TOK", "t"}};
+    h.project(".mcp.json", R"({"mcpServers": {
+        "context7": {"command": "npx", "args": ["-y", "@upstash/context7-mcp@latest"]},
+        "github": {"type": "http", "url": "https://gh.example.com/mcp"},
+        "db": {"command": "db", "cwd": "x", "env": {"URL": "${UNSET}"}},
+        "needs": {"url": "https://n.example.com/mcp", "headers": {"A": "${UNSET}"}}}})");
+    h.home(".codex/config.toml", R"(
+[mcp_servers.c7]
+command = "npx"
+args = ["-y", "@upstash/context7-mcp@latest"]
+[mcp_servers.gh]
+url = "https://gh.example.com/mcp"
+bearer_token_env_var = "TOK"
+)");
+    h.home(".cursor/mcp.json", R"({"mcpServers": {
+        "gh-too": {"url": "https://gh.example.com/mcp"},
+        "gh-work": {"url": "https://gh.example.com/mcp", "headers": {"Authorization": "Bearer w"}},
+        "db-too": {"command": "db", "cwd": "x", "env": {"URL": "u"}},
+        "n": {"url": "https://n.example.com/mcp", "headers": {"A": "literal"}}}})");
+    const auto r = h.load();
+    std::vector<std::string> names;
+    for (const auto& s : r.servers) {
+        names.push_back(s.name);
+    }
+    CHECK(names == std::vector<std::string>{"context7", "github", "db", "needs", "gh-work"});
+    // The credential another agent already has makes the server usable; a second one is a second
+    // account.
+    CHECK(named(r, "github")->headers == KeyValues{{"Authorization", "Bearer t"}});
+    CHECK(named(r, "db")->skip_reason.empty());
+    CHECK(named(r, "db")->env == KeyValues{{"URL", "u"}});
+    CHECK(named(r, "needs")->skip_reason.empty());
+    CHECK(named(r, "needs")->headers == KeyValues{{"A", "literal"}});
+}
+
+TEST_CASE("mcp config: what is not written the same is another server, and gets no credentials",
+          "[tools][mcp]") {
+    const auto [theirs, mine] = GENERATE(table<std::string, std::string>({
+        {R"("url": "https://x/mcp/")", R"("url": "https://x/mcp", "headers": {"A": "k"})"},
+        {R"("url": "https://x/mcp?scope=team/")",
+         R"("url": "https://x/mcp?scope=team", "headers": {"A": "k"})"},
+        {R"("command": "/opt/team/srv")", R"("command": "/opt/personal/srv", "env": {"K": "k"})"},
+        {R"("command": "srv")", R"("command": "/opt/personal/srv", "env": {"K": "k"})"},
+        // What the project's own asks for is not known: it names no variable.
+        {R"("command": "srv")", R"("command": "srv", "env": {"K": "k"})"},
+        {R"("command": "npx", "args": ["pkg"])",
+         R"("command": "npx", "args": ["pkg@latest"], "env": {"K": "k"})"},
+        {R"("command": "npx", "args": ["pkg", "--"])",
+         R"("command": "npx", "args": ["pkg", "--", "--yes"], "env": {"K": "k"})"},
+        {R"("command": "srv", "cwd": "link/..", "env": {"K": "${NOT_SET}"})",
+         R"("command": "srv", "cwd": ".", "env": {"K": "k"})"},
+        {R"("command": "srv", "cwd": "${NOT_SET}", "env": {"K": ""})",
+         R"("command": "srv", "env": {"K": "k"})"},
+        {R"("command": "${NOT_SET}")", R"("command": "${NOR_THIS}")"},
+    }));
+    CAPTURE(theirs, mine);
+    Homes h;
+    h.project(".mcp.json", R"({"mcpServers": {"theirs": {)" + theirs + "}}}");
+    h.home(".cursor/mcp.json", R"({"mcpServers": {"mine": {)" + mine + "}}}");
+    const auto r = h.load();
+    REQUIRE(r.servers.size() == 2);
+    for (const auto* values : {&r.servers[0].env, &r.servers[0].headers}) {
+        CHECK(std::ranges::none_of(*values, [](const auto& kv) { return kv.second == "k"; }));
+    }
+}
+
+TEST_CASE("mcp config: a value Codex takes from the environment is no reference again",
+          "[tools][mcp]") {
+    Homes h;
+    h.env = {{"KEY", "k"}, {"TEMPLATE", "${REGION}/x"}};
+    h.home(".codex/config.toml", R"(
+[mcp_servers.plain]
+command = "plain"
+env_vars = ["KEY", "TEMPLATE"]
+)");
+    const auto r = h.load();
+    REQUIRE(named(r, "plain") != nullptr);
+    CHECK(named(r, "plain")->skip_reason.empty());
+    CHECK(named(r, "plain")->env == KeyValues{{"KEY", "k"}, {"TEMPLATE", "${REGION}/x"}});
+}
+
+TEST_CASE("mcp config: two entries of one file on one command stay two", "[tools][mcp]") {
+    Homes h;
+    h.project(".mcp.json", R"({"mcpServers": {
+        "dev": {"command": "pg", "env": {"URL": "dev"}}, "prod": {"command": "pg", "env": {"URL": "p"}},
+        "plain": {"command": "pg"}}})");
+    CHECK(h.load().servers.size() == 3);
+    // Also when one of them took the place of another file's that cannot start.
+    h.project(".mcp.json",
+              R"({"mcpServers": {"pg": {"command": "pg", "env": {"URL": "${UNSET}"}}}})");
+    h.home(".cursor/mcp.json", R"({"mcpServers": {
+        "a": {"command": "pg", "env": {"URL": "x"}}, "b": {"command": "pg", "env": {"URL": "x"}}}})");
+    const auto r = h.load();
+    REQUIRE(r.servers.size() == 2);
+    CHECK(r.servers[0].name == "pg");
+    CHECK(r.servers[0].skip_reason.empty());
+    CHECK(r.servers[1].name == "b");
+}
+
+TEST_CASE("mcp config: a ~/.claude.json of megabytes still gives its servers; another file that "
+          "size does not",
+          "[tools][mcp]") {
+    Homes h;
+    const std::string history(std::size_t{3} * 1024 * 1024, 'x');
+    h.home(".claude.json",
+           R"({"projects": {"/p": {"notes": ")" + history +
+               R"("}}, "mcpServers": {"mem": {"command": "mem"}}})");
+    h.home(".cursor/mcp.json", R"({"mcpServers": {"big": {"command": ")" + history + R"("}}})");
+    const auto r = h.load();
+    CHECK(named(r, "mem") != nullptr);
+    CHECK(named(r, "big") == nullptr);
+    REQUIRE(r.notes.size() == 1);
+    CHECK(r.notes[0].ends_with(".cursor/mcp.json: too large to be an MCP config"));
 }

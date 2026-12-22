@@ -98,6 +98,30 @@ TEST_CASE("ui text: sanitize keeps untrusted text from driving the terminal", "[
     CHECK(text::sanitize("日本") == "日本");
 }
 
+TEST_CASE("ui text: a character that reorders the text around it shows as a mark", "[ui]") {
+    // U+202A..202E and U+2066..2069: invisible, and a line then reads other than it is.
+    for (const std::string_view c : {"\u202a",
+                                     "\u202b",
+                                     "\u202c",
+                                     "\u202d",
+                                     "\u202e",
+                                     "\u2066",
+                                     "\u2067",
+                                     "\u2068",
+                                     "\u2069"}) {
+        const auto line = "rm " + std::string{c} + "gpj.exe";
+        CHECK(text::sanitize(line) == "rm \ufffdgpj.exe");
+        CHECK(text::printable("\x1b[31m" + line + "\x1b[0m") == "\x1b[31mrm \ufffdgpj.exe\x1b[0m");
+    }
+    // Their neighbours stay, and so does right-to-left text with the marks it is written with.
+    for (const std::string_view s : {"a\u2029b\u202f\u2065c\u206ad",
+                                     "\u200fשלום, עולם\u200e (abc)",
+                                     "\u061cمرحبا بالعالم 123"}) {
+        CHECK(text::sanitize(s) == s);
+        CHECK(text::printable(s) == s);
+    }
+}
+
 TEST_CASE("ui text: every SIMD implementation sanitizes and measures like the scalar reference",
           "[ui]") {
     std::mt19937 rng(20261215);
@@ -226,4 +250,30 @@ TEST_CASE("ui text: the tail that fills the last rows, never more", "[ui]") {
     const auto cut = text::tail_rows("\xe2\x82\xac\xe2\x82\xac\xe2\x82\xac", 1, 1);
     CHECK(cut == "\xe2\x82\xac");
     CHECK(text::tail_rows("", 6, 80).empty());
+}
+
+TEST_CASE("ui text: a line of prose breaks between words, its later rows indented", "[ui]") {
+    using V = std::vector<std::string>;
+    CHECK(text::wrap_line("", 10, 2) == V{""});
+    CHECK(text::wrap_line("  a bc", 10, 2) == V{"  a bc"});
+    CHECK(text::wrap_line("run `make test` now", 10, 2) == V{"run `make", "  test`", "  now"});
+    CHECK(text::wrap_line("see https://example.com/x ok", 10, 0) ==
+          V{"see", "https://example.com/x", "ok"}); // whole: the terminal wraps it
+    // Escapes take no room and stay with their word.
+    CHECK(text::wrap_line("\x1b[32mab\x1b[39m cd ef", 5, 1) == V{"\x1b[32mab\x1b[39m cd", " ef"});
+    CHECK(text::wrap_line("a  b", 3, 0) == V{"a", "b"});
+    CHECK(text::wrap_line("a b", 0, 4) == V{"a", "    b"}); // no room at all still says everything
+}
+
+TEST_CASE("ui text: a path too long for its place loses its front, not its name", "[ui]") {
+    constexpr std::string_view kEdit = "edit src/lol/provider/openai_chat.cpp";
+    CHECK(text::truncate_path(kEdit, 40) == kEdit);
+    CHECK(text::truncate_path(kEdit, 32) == "edit …/provider/openai_chat.cpp");
+    CHECK(text::truncate_path(kEdit, 25) == "edit …/openai_chat.cpp");
+    CHECK(text::truncate_path(kEdit, 15) == "edit …/openai_…");
+    CHECK(text::truncate_path("src/模型/文件.cpp", 11) == "…/文件.cpp");
+    CHECK(text::truncate_path("ctest -R engine_mcp_tools", 10) == "ctest -R…"); // no path
+    CHECK(text::truncate_path("rm -rf a/b && make all", 12) == "rm -rf a/b…");  // not at the end
+    CHECK(text::truncate_path("ls a/very/long/dir/", 8) == "ls a/ve…");
+    CHECK(text::truncate_path(kEdit, 0).empty());
 }

@@ -1,0 +1,75 @@
+import { describe, expect, test } from "bun:test";
+import { cut, pace, type Recording, rowHtml, type Sample, screenHtml } from "./run";
+import recording from "./run.json";
+
+const rule = "\x1b[2m──────────\x1b[0m";
+const screen = (at: number, said: string[], ...live: string[]): Sample => ({ at, rows: ["lol · banner", ...said, rule, "❯ ", rule, ...live, "", ""] });
+
+describe("cut", () => {
+  const samples = [
+    { at: 0, rows: ["", ""] }, // before lol drew its prompt
+    screen(10, []),
+    screen(500, ["❯ fix the tests"], " 1s · 0 tok"),
+    screen(600, ["❯ fix the tests"], " 1s · 0 tok"),
+    screen(900, ["❯ fix the tests", "Two wor"], " 2s · 9 tok"),
+    screen(1500, ["❯ fix the tests", "Two workers", "done · 3s"], " 9 tok"),
+  ];
+  test("fails when the task never shows", () => {
+    expect(() => cut(samples.slice(0, 2), "fix the tests", 10)).toThrow(/never shows the task/);
+  });
+  test("keeps the last screen from the task on, and one frame per change", () => {
+    const { rows, lines, frames } = cut(samples, "fix the tests", 10);
+    expect(lines.map((i) => rows[i])).toEqual(["❯ fix the tests", "Two workers", "done · 3s", rule, "❯ ", rule, " 9 tok"]);
+    expect(frames.map(([at, shown]) => [at, shown])).toEqual([[10, 0], [500, 1], [900, 1], [1500, 3]]);
+    // A line that is still being written is not in the last screen: it is a live row until then.
+    expect(frames[2]?.slice(2).map((i) => rows[i])).toEqual(["Two wor", rule, "❯ ", rule, " 2s · 9 tok"]);
+  });
+});
+
+describe("rowHtml", () => {
+  test("keeps bold, dim and colours, and escapes the text", () => {
+    expect(rowHtml("  \x1b[32m✓\x1b[39m \x1b[2mbash a <b\x1b[0m & c  ")).toBe('  <span class="green">✓</span> <span class="d">bash a &lt;b</span> &amp; c');
+    expect(rowHtml("\x1b[1;91mx\x1b[22my\x1b[0m")).toBe('<span class="b red">x</span><span class="red">y</span>');
+  });
+});
+
+test("a clock that ticks flies by, a pause is cut short, a change is shown", () => {
+  const s = cut([
+    screen(0, ["❯ fix"], " 1s"),
+    screen(1000, ["❯ fix"], " 2s"),
+    screen(2000, ["❯ fix"], " 3s working"),
+    screen(9000, ["❯ fix", "done"], " 9s"),
+  ], "fix", 10);
+  expect(pace(s, 260, 30)).toEqual([30, 260, 260, 260]);
+});
+
+describe("the recording on the landing page", () => {
+  const { wide, narrow } = recording as Recording;
+  for (const [name, s] of Object.entries({ wide, narrow })) {
+    const text = s.lines.map((i) => s.rows[i]?.replace(/\x1b\[[\d;]*m/g, "") ?? "").join("\n");
+    test(`${name}: from one line to a merged pull request, with proof lol saw itself`, () => {
+      expect(text).toStartWith("❯ add discount codes to the checkout\n");
+      expect(text).toMatch(/^done · /m);
+      expect(text).toMatch(/^verified +make test \(exit 0\)/m);
+      expect(text).toMatch(/^PRs +#12 merged/m);
+      expect(text).not.toMatch(/✗|\/tmp\/|\/home\//);
+    });
+    test(`${name}: no row is wider than its terminal, and it plays in under 15 s`, () => {
+      for (const line of text.split("\n")) expect(Bun.stringWidth(line)).toBeLessThanOrEqual(s.cols);
+      expect(pace(s).reduce((a, b) => a + b, 0)).toBeLessThan(15_000);
+    });
+  }
+  test("the page holds the last screen as text, and marks the task and what to read", () => {
+    const html = screenHtml(wide, "wide").split("<script")[0] ?? "";
+    expect(html).toContain("<mark>❯ add discount codes to the checkout</mark>");
+    expect(html).toContain("<mark>verified  make test (exit 0)</mark>");
+    expect(html).toMatch(/<mark>Assumed:/);
+  });
+  test("a marked line that wraps is marked to its end, and what follows is not", () => {
+    const rows = ["❯ fix", "Assumed:   a code takes a", "           percentage off", "Next:      nothing"];
+    const html = screenHtml({ cols: 30, rows, lines: [0, 1, 2, 3], frames: [[0, 4]] }, "narrow");
+    expect(html).toContain("<mark>Assumed:   a code takes a</mark>");
+    expect(html).toContain("           <mark>percentage off</mark>");
+    expect(html).toContain("Next:      nothing\n");
+  });
+});

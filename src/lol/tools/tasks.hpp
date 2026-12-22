@@ -39,6 +39,8 @@ struct JobSpec {
     // An explicit silence_ms: an `until` match keeps it (else a ready, quiet server is fine).
     bool silence_after_match = false;
     std::chrono::milliseconds silence{120'000}; // zero: never killed for silence (a quiet server)
+    // What the silence and the run's length are measured with (a test's own moves when told).
+    std::function<std::chrono::steady_clock::time_point()> clock = std::chrono::steady_clock::now;
     // `until`: the first cleaned output line it accepts wakes whoever waits (bash `until`).
     std::function<bool(std::string_view line)> until{};
     std::chrono::milliseconds grace{2'000};
@@ -86,6 +88,8 @@ public:
     // Starts the full log (on the job's strand) when the job was not logging yet: a job adopted
     // as a background task promises its log path.
     void keep_log();
+    // From here on the job may stay quiet as long as it likes: it turned out to be a server.
+    void allow_silence();
 
     // Callbacks run on the job's strand once it settles (registered before or after).
     void on_settled(std::function<void(const Job&)> fn);
@@ -171,6 +175,7 @@ public:
     // What a task that has ended printed; empty for one that runs or is not known.
     [[nodiscard]] std::string output_of(const std::string& id) const;
     [[nodiscard]] std::size_t running() const;
+    // Every task still running, side by side; returns once all of them are gone.
     void kill_all() noexcept;
 
 private:

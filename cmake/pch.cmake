@@ -6,8 +6,11 @@
 # .gch embeds absolute paths, so a sibling worktree's ccache hits stop. Re-measure once most of
 # lol includes Asio (agent, provider, net) before turning it on.
 #
-# lol_core and lol_tests each precompile one header of the heavy, stable headers their sources
-# include most: the standard library, Boost.Asio/Beast/JSON and (tests) Catch2.
+# A PCH of the standard library alone does save, 1.0 to 1.3 s of CPU a file (kv.cpp 3.3 s against
+# 2.1 s, router.cpp 6.7 s against 5.8 s, medians of 3), but it ends the same shared hits: off too.
+#
+# lol_core, lol_kernels (part of it) and lol_tests each precompile one header of the heavy, stable
+# headers their sources include most: the standard library, Boost.Asio/Beast/JSON and (tests) Catch2.
 # Those headers change only when vcpkg.json does, so the PCH is built once per configure and every
 # translation unit skips re-parsing them.
 #
@@ -32,6 +35,7 @@ function(lol_pch target header)
 endfunction()
 
 lol_pch(lol_core core.hpp)
+lol_pch(lol_kernels core.hpp)
 # boost_impl.cpp compiles Asio's and Beast's implementation; it must not see them pre-included.
 set_source_files_properties(${CMAKE_SOURCE_DIR}/src/boost_impl.cpp PROPERTIES
   SKIP_PRECOMPILE_HEADERS ON)

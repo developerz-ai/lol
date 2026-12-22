@@ -61,8 +61,14 @@ std::size_t Mailbox::count(std::string_view sender) const {
     return static_cast<std::size_t>(std::ranges::count(queue_, sender, &Mail::from));
 }
 
+std::chrono::steady_clock::time_point Mailbox::looked_at() const {
+    std::scoped_lock lock(mu_);
+    return looked_at_;
+}
+
 std::vector<Mail> Mailbox::drain() {
     std::scoped_lock lock(mu_);
+    looked_at_ = std::chrono::steady_clock::now();
     std::vector<Mail> out(std::make_move_iterator(queue_.begin()),
                           std::make_move_iterator(queue_.end()));
     queue_.clear();

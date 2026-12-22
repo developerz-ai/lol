@@ -4,8 +4,8 @@
 // majors, so a local run with another version would be red where CI is green, or the reverse.
 // Never a silent fallback: the wrong major is refused (75) with the install line.
 
-import { type Runner, run } from './exec';
-import { EXIT, main, refuse, usage } from './exit';
+import type { Runner } from './exec';
+import { refuse } from './exit';
 
 export const LLVM_MAJOR = 19;
 
@@ -34,15 +34,4 @@ export async function llvmTool(
   throw refuse(
     `${script}: ${tool} ${LLVM_MAJOR} is what CI grades with (${found}): sudo apt-get install -y ${tool}-${LLVM_MAJOR}`,
   );
-}
-
-// bun scripts/lib/llvm.ts <script> <tool>: print the pinned tool's path, for the shell scripts.
-if (import.meta.main) {
-  await main(async () => {
-    const [script, tool] = process.argv.slice(2);
-    if (script === undefined || (tool !== 'clang-format' && tool !== 'clang-tidy'))
-      throw usage('Usage: bun scripts/lib/llvm.ts <script> <clang-format|clang-tidy>');
-    process.stdout.write(`${await llvmTool(run, script, tool)}\n`);
-    return EXIT.ok;
-  });
 }

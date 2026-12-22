@@ -63,6 +63,8 @@ public:
     // A line, then Enter; both wait until the editor reads the keyboard.
     void type(std::string_view line);
     void press(std::string_view keys);
+    // Keys, and the wait until lol has read them: the next ones come to it in another read.
+    void press_alone(std::string_view keys);
     // Esc, and the pause that tells it from the start of an escape sequence.
     void esc();
     // A command waits at `gate`. Reads the terminal meanwhile: lol blocks once it is full.
@@ -70,6 +72,10 @@ public:
     // The text showed up on the terminal after the last mark().
     [[nodiscard]] bool shows(std::string_view text,
                              std::chrono::milliseconds limit = std::chrono::seconds{60});
+
+    // Reads the terminal until `done` holds or `limit` passed; its last answer.
+    [[nodiscard]] bool reads_until(std::chrono::milliseconds limit,
+                                   const std::function<bool()>& done);
 
     // The run is over, so the REPL takes what runs between two: "judge: met" and the report come
     // a moment before that.
@@ -104,10 +110,6 @@ public:
 
 private:
     [[nodiscard]] Child& child() { return *child_; }
-
-    // Reads the terminal until `done` holds or `limit` passed; its last answer.
-    [[nodiscard]] bool pump_until(std::chrono::milliseconds limit,
-                                  const std::function<bool()>& done);
 
     std::unique_ptr<FakeProvider> provider_;
     FixtureRepo repo_;

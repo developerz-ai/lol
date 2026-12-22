@@ -5,6 +5,7 @@
 #include "lol/app/bug_report.hpp"
 #include "lol/app/command.hpp"
 #include "lol/app/log.hpp"
+#include "lol/app/work_elsewhere.hpp"
 #include "lol/tools/state.hpp"
 #include "lol/ui/checklist.hpp"
 #include "lol/ui/format.hpp"
@@ -69,10 +70,13 @@ std::string spent_text(const Ledger::Totals& t) {
     auto out =
         ui::show::tokens(static_cast<std::uint64_t>(std::max<std::int64_t>(t.tokens, 0))) + " tok";
     if (t.cost_usd) {
-        out += " · " + ui::show::money(*t.cost_usd);
+        out += (t.estimated ? " · ~" : " · ") + ui::show::money(*t.cost_usd);
     }
     return out;
 }
+
+// A run the judge never called met, and that ends for good all the same.
+constexpr std::string_view kNotProven = "not proven";
 
 std::string with_fix(const Error& e) {
     return e.message + (e.fix.empty() ? "" : " (fix: " + e.fix + ")");
@@ -89,6 +93,7 @@ ReplDesk::ReplDesk(Deps deps)
     , flags_(std::move(deps.flags))
     , open_(std::move(deps.open))
     , completions_(std::move(deps.completions))
+    , launched_in_(std::move(deps.launched_in))
     , line_(std::make_shared<Line>(this))
     , picks_({.clean = [this](std::string_view text) { return clean(text); },
               .changed =
@@ -190,6 +195,9 @@ std::string ReplDesk::brief(std::string_view text) const {
 }
 
 void ReplDesk::begin(const std::string& prompt) {
+    // Before the first key: a Tab pressed at once completes. The project's own commands, which
+    // take a look at its files, come with the first tick.
+    completions_({.commands = own_commands(), .agents = {}, .root = attach_root()});
     const auto unfinished = session_.unfinished();
     if (!prompt.empty()) {
         // `lol "fix the test"`: the prompt from argv is the first line, as if typed.
@@ -514,7 +522,11 @@ void ReplDesk::run(const Job& job) {
     }
     board_.stop();
     pulser_.cancel(); // one of a run that is over says nothing
-    out_.end_run();
+    // A run that ends for good has a report: main's own, which the screen shows if it does not yet.
+    const bool over = !outcome.paused && !session_.unfinished();
+    out_.end_run(over && (outcome.exit == Exit::done || outcome.exit == Exit::stopped)
+                     ? std::string_view{outcome.report}
+                     : std::string_view{});
     say_end(job, outcome);
 
     const auto waiting = session_.unfinished();
@@ -533,7 +545,7 @@ void ReplDesk::run(const Job& job) {
         state_ = RunState::done;
     } else {
         state_ = RunState::stopped;
-        state_reason_ = agent::first_line(outcome.report, 60);
+        state_reason_ = over ? kNotProven : agent::first_line(outcome.report, 60);
     }
 }
 
@@ -567,8 +579,12 @@ void ReplDesk::say_end(const Job& job, const Outcome& outcome) {
         return; // there was nothing to hear
     }
     if (outcome.exit != Exit::done && report.tokens == 0 && report.changed.empty()) {
-        // Nothing ran, so there is nothing to report but why.
-        say(why.empty() ? "stopped before it started" : why);
+        // Nothing ran, so there is nothing to report but why. A run that is over has said it.
+        if (why.empty()) {
+            say("stopped before it started");
+        } else if (outcome.exit != Exit::stopped || session_.unfinished()) {
+            say(why);
+        }
         return;
     }
     auto full = report;
@@ -576,11 +592,16 @@ void ReplDesk::say_end(const Job& job, const Outcome& outcome) {
                    : outcome.exit == Exit::budget ? "stopped: budget"
                                                   : "stopped";
     std::vector<std::string> lines;
-    if (outcome.exit != Exit::done && !why.empty()) {
+    if (outcome.exit == Exit::stopped && !session_.unfinished()) {
+        full.outcome += std::format(": {}", kNotProven); // the open gaps are its `deferred`
+    } else if (outcome.exit != Exit::done && !why.empty()) {
         lines.push_back("✗ " + why);
     }
     for (auto& l : ui::render_report(full, width(), style_)) {
         lines.push_back(std::move(l));
+    }
+    if (auto where = work_elsewhere(session_, launched_in_); !where.empty()) {
+        lines.push_back(clean(where));
     }
     if (outcome.exit != Exit::done && !session_.over_budget() && session_.unfinished()) {
         lines.emplace_back("your next line continues it");
@@ -995,17 +1016,19 @@ void ReplDesk::pulse_written(std::expected<Pulser::Written, std::string> written
     }
     const auto& [pulse, state] = *written;
     if (pulse.eta) {
-        board_.set_eta(*pulse.eta);
+        board_.set_eta(*pulse.eta, pulse.range);
     }
     const auto spent = session_.ledger().totals();
     const auto view = board_.view(spent, std::nullopt);
-    auto lines = ui::render_pulse(
-        pulse,
-        state,
-        {.tokens = view.tokens, .tokens_subs = view.tokens_subs, .cost_usd = view.cost.usd},
-        ui::show::clock_hm(std::chrono::system_clock::now()),
-        width(),
-        style_);
+    auto lines = ui::render_pulse(pulse,
+                                  state,
+                                  {.tokens = view.tokens,
+                                   .tokens_subs = view.tokens_subs,
+                                   .cost_usd = view.cost.usd,
+                                   .cost_estimated = view.cost.estimated},
+                                  ui::show::clock_hm(std::chrono::system_clock::now()),
+                                  width(),
+                                  style_);
     for (auto& l : lines) {
         l = session_.scrubber().scrub(l);
     }
@@ -1107,10 +1130,9 @@ std::vector<std::string> ReplDesk::frame_locked(const ui::RunView& view) const {
     if (compacting_) {
         frame.emplace_back(" ● compacting the conversation · Esc stops it");
     } else if (running) {
-        if (auto map = ui::flight_map(view, width(), style_); !map.empty()) {
-            frame.push_back(std::move(map));
+        for (auto& row : ui::run_rows(view, width(), style_)) {
+            frame.push_back(std::move(row));
         }
-        frame.push_back(ui::status_line(view, width(), style_));
     } else if (paused_) {
         frame.push_back(ui::paused_line(brief(*paused_), width(), style_));
     } else {
@@ -1168,9 +1190,8 @@ TitleState ReplDesk::title_locked(const ui::RunView& view) const {
             t.percent = at->done * 100 / at->total;
         }
     }
-    if (view.eta) {
-        t.eta_s = view.eta->count();
-    }
+    t.eta = view.eta;
+    t.eta_range = view.eta_range;
     t.prs_open = view.prs_opened - view.prs_merged;
     t.cost_usd = view.cost.usd;
     return t;
@@ -1188,10 +1209,15 @@ void ReplDesk::show_title_locked(const TitleState& state) {
     rung_ = state.state;
 }
 
+std::vector<std::string> ReplDesk::own_commands() {
+    std::vector<std::string> names(agent::kRunCommands.begin(), agent::kRunCommands.end());
+    names.insert(names.end(), agent::kHousekeeping.begin(), agent::kHousekeeping.end());
+    return names;
+}
+
 std::vector<std::string> ReplDesk::commands() const {
     auto names = session_.command_names();
-    names.insert(names.end(), agent::kRunCommands.begin(), agent::kRunCommands.end());
-    names.insert(names.end(), agent::kHousekeeping.begin(), agent::kHousekeeping.end());
+    std::ranges::move(own_commands(), std::back_inserter(names));
     std::ranges::sort(names);
     const auto [first, last] = std::ranges::unique(names);
     names.erase(first, last);
@@ -1211,7 +1237,6 @@ void ReplDesk::tick() {
             staff_models.emplace_back(ui::show::model(worker));
         }
     }
-    auto agents = session_.agents();
     // A command file added since shows at the next Tab after the next look.
     const auto now = std::chrono::steady_clock::now();
     const bool look = !completions_given_ || now - names_looked_ >= kNamesEvery;
@@ -1219,7 +1244,7 @@ void ReplDesk::tick() {
     if (look) {
         names_looked_ = now;
     }
-    bool changed = false;
+    std::vector<std::string> frame;
     {
         const std::scoped_lock lock(mutex_);
         sync_locked();
@@ -1228,17 +1253,22 @@ void ReplDesk::tick() {
         if (!has_run_locked() || view.models.empty()) {
             view.models = std::move(staff_models);
         }
-        if (!picking_) { // a picker owns the rows while it is open
-            screen_.set_frame(frame_locked(view));
-        }
+        frame = frame_locked(view);
         show_title_locked(title_locked(view));
-        if (running_ && !compacting_ &&
+        if (running_ && !compacting_ && !pulser_.hopeless() &&
             schedule_.due(view.elapsed, ui::fingerprint(board_.pulse_state()))) {
             (void)start_pulse_locked(); // one being written already is as good
         }
         if (woken_) {
             wake_.notify_all();
         }
+    }
+    // What is on the screen can be completed: Tab learns the names before the frame shows. They are
+    // read after it was made, and an agent has its mailbox before its row, so none is missing.
+    auto agents = session_.agents();
+    bool changed = false;
+    {
+        const std::scoped_lock lock(mutex_);
         changed = !completions_given_ || agents != agents_ || (look && names != commands_);
         completions_given_ = true;
         agents_ = agents;
@@ -1251,6 +1281,12 @@ void ReplDesk::tick() {
     if (changed) {
         completions_(
             {.commands = std::move(names), .agents = std::move(agents), .root = attach_root()});
+    }
+    {
+        const std::scoped_lock lock(mutex_);
+        if (!picking_) { // a picker owns the rows while it is open
+            screen_.set_frame(std::move(frame));
+        }
     }
     say_checklist_news();
 }

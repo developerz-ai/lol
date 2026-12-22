@@ -17,7 +17,7 @@
 **Changed 2026-12-16.** Replaces "admin merge is opt-in": `admin` and `waiver` are gone.
 
 **Changed 2026-12-18.** Replaces "never `--admin`" and the wait for a review bot, above.
-- **Merge = CI green and every existing review thread and comment answered and resolved.** No review or approval is required to merge, and lol no longer waits 15 minutes for a bot nor reviews the diff itself in its place. A review that did come (a bot's or a person's) is answered and resolved like any thread.
+- **Merge = CI green and every existing review thread answered and resolved.** A comment outside a thread that nobody answered is shown once instead of merging. No review or approval is required to merge, and lol no longer waits 15 minutes for a bot nor reviews the diff itself in its place. A review that did come (a bot's or a person's) is answered and resolved like any thread.
 - When those gates pass and a protection rule still blocks the merge (a required approval, say), lol merges with `gh pr merge --admin` if the user has admin permission on the repo; without it, the run reports "blocked" with the rule.
 - Admin never gets past a red or pending check, an open thread or requested changes. The merge pins the head sha, so a push after the checks needs them again. The report names the rule that was bypassed.
 - Why: a dev hands the work over and leaves. Once lol's own gates have passed, a rule only a human can satisfy would end the run with finished work unmerged. A repo that must not be merged that way keeps the user without admin rights, or makes it a required check.

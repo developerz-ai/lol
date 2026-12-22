@@ -1,11 +1,121 @@
-// The CMake and ninja plumbing every build script shares: configure (from scratch when the
-// compiler or toolchain file changed), build that keeps going past a failing file, and which files
-// a preset builds.
+// The CMake and ninja plumbing every build script shares: which directory a run builds in and who
+// has it, configure (from scratch when the compiler or toolchain file changed), build that keeps
+// going past a failing file, and which files a preset builds.
 
 import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { refuse, ScriptExit, shutdown, usage } from './exit';
+import { heavyWrap } from './heavy';
+import { holderOf, type Lock, tryLock } from './lock';
 import type { Steps } from './log';
+
+type Env = Readonly<Record<string, string | undefined>>;
+
+/** What LOL_SEAT may be: it becomes part of a directory name. */
+const SEAT = /^[a-z0-9][a-z0-9-]{0,31}$/;
+
+/**
+ * LOL_SEAT=<name>: one of several agents in this checkout, with build and log directories of its
+ * own (build/<preset>@<name>), so no two of them ever run ninja in one directory. Exports
+ * LOL_BUILD_SUFFIX for every child: CMakePresets.json's binaryDir reads it, so the configure, build
+ * and test presets all mean the seat's directory. Returns the suffix ('' without a seat); a name
+ * that is not one is exit 64.
+ */
+export function useSeat(
+  script: string,
+  env: Record<string, string | undefined> = process.env,
+): string {
+  const seat = env['LOL_SEAT'] ?? '';
+  if (seat !== '' && !SEAT.test(seat))
+    throw usage(
+      `${script}: bad LOL_SEAT=${seat} (want 1-32 of a-z 0-9 -, starting with a letter or digit)`,
+    );
+  const suffix = seat === '' ? '' : `@${seat}`;
+  if (suffix === '') delete env['LOL_BUILD_SUFFIX'];
+  else env['LOL_BUILD_SUFFIX'] = suffix;
+  return suffix;
+}
+
+/** A preset's directory under build/, this run's seat included: debug, or debug@<seat>. */
+export const buildName = (preset: string, env: Env = process.env): string =>
+  `${preset}${env['LOL_BUILD_SUFFIX'] ?? ''}`;
+
+/** Where a preset builds, as CMakePresets.json's binaryDir says. */
+export const buildDir = (root: string, preset: string, env: Env = process.env): string =>
+  join(root, 'build', buildName(preset, env));
+
+/** The lock file of a build dir: held by the run that builds and tests in it. */
+export const BUILD_LOCK = '.lol-lock';
+
+/** How often a waiting run looks whether the build dir is free. */
+const LOCK_POLL_MS = 500;
+
+interface Holder {
+  readonly pid: number;
+  readonly script: string;
+  /** It has no `heavy` slot yet, and needs one. */
+  readonly queues: boolean;
+}
+
+/** What a build dir's lock file says of the run that has it. */
+export const holderNote = (script: string, queues: boolean): string =>
+  JSON.stringify({ pid: process.pid, script, queues } satisfies Holder);
+
+/** The run a lock file names, or undefined between its lock and its note (the last one's is dead). */
+function parseHolder(text: string): Holder | undefined {
+  try {
+    const holder = JSON.parse(text) as Holder;
+    process.kill(holder.pid, 0);
+    return holder;
+  } catch {
+    return undefined;
+  }
+}
+
+export interface LockWait {
+  readonly env?: Env;
+  readonly pollMs?: number;
+  readonly signal?: AbortSignal;
+  /** Whether this box queues heavy work (heavy.ts); a test says. */
+  readonly which?: (tool: string) => string | null;
+}
+
+/**
+ * Takes a build dir for this run, from its configure to its last test: a second run in the same
+ * directory would rebuild the binary the first one is testing. It waits its turn and says for
+ * whom. The one case that is refused (75): this run already holds a `heavy` slot and the holder
+ * still waits for one, so waiting could block the machine's queue for ever.
+ */
+export async function lockBuild(
+  steps: Steps,
+  root: string,
+  preset: string,
+  script: string,
+  wait: LockWait = {},
+): Promise<Lock> {
+  const env = wait.env ?? process.env;
+  const signal = wait.signal ?? shutdown.signal;
+  const queues = heavyWrap(['x'], env, wait.which).length > 1;
+  const note = holderNote(script, queues);
+  const path = join(buildDir(root, preset, env), BUILD_LOCK);
+  const name = `build/${buildName(preset, env)}`;
+  let said = false;
+  for (;;) {
+    const lock = tryLock(path, note);
+    if (lock !== undefined) return lock;
+    const holder = parseHolder(holderOf(path));
+    const who = holder === undefined ? 'another run' : `${holder.script} (pid ${holder.pid})`;
+    if (holder?.queues === true && env['ULTIMATE_HEAVY_HOLD'] !== undefined)
+      throw refuse(
+        `${script}: ${name} is in use by ${who}, which still waits for a heavy slot, and this run already holds one: run it without \`heavy\` (it queues itself), or with LOL_SEAT=<name> for a build dir of its own`,
+      );
+    if (!said) steps.say(`waiting for ${who} to leave ${name} (LOL_SEAT=<name> builds apart)`);
+    said = true;
+    if (signal.aborted) throw new ScriptExit(130, '');
+    await Bun.sleep(wait.pollMs ?? LOCK_POLL_MS);
+  }
+}
 
 /** The C++ (or C) compiler a build dir was configured with, or undefined. */
 export function cachedCompiler(
@@ -13,7 +123,7 @@ export function cachedCompiler(
   preset: string,
   lang: 'CXX' | 'C' = 'CXX',
 ): string | undefined {
-  const cache = join(root, 'build', preset, 'CMakeCache.txt');
+  const cache = join(buildDir(root, preset), 'CMakeCache.txt');
   if (!existsSync(cache)) return undefined;
   return new RegExp(`^CMAKE_${lang}_COMPILER:[A-Z]*=(.+)$`, 'm').exec(
     readFileSync(cache, 'utf8'),
@@ -22,7 +132,7 @@ export function cachedCompiler(
 
 /** The vcpkg toolchain file a build dir was configured with, or undefined. */
 export function cachedToolchain(root: string, preset: string): string | undefined {
-  const cache = join(root, 'build', preset, 'CMakeCache.txt');
+  const cache = join(buildDir(root, preset), 'CMakeCache.txt');
   if (!existsSync(cache)) return undefined;
   return /^CMAKE_TOOLCHAIN_FILE:[A-Z]*=(.*)$/m.exec(readFileSync(cache, 'utf8'))?.[1];
 }
@@ -68,7 +178,7 @@ export const CONFIGURE_LIMIT_MS = 45 * 60_000;
 export const BUILD_LIMIT_MS = 60 * 60_000;
 
 /**
- * Configure build/<preset> when it has no build files (or always), and from scratch (--fresh)
+ * Configure a preset's build dir when it has no build files (or always), and from scratch (--fresh)
  * when it was configured with another compiler than `cxx`, or when its cached toolchain file has
  * vanished: CMake would otherwise keep the old compiler silently (bin/ci gcc-14 grading with
  * whatever came first), or re-include a toolchain file from another box's deleted temp HOME and
@@ -94,7 +204,7 @@ export async function configure(
   };
   const toolchain = cachedToolchain(root, preset);
   const toolchainGone = toolchain !== undefined && toolchain !== '' && !existsSync(toolchain);
-  const dir = join(root, 'build', preset);
+  const dir = buildDir(root, preset);
   const deps = dependencySet(root);
   const record = join(dir, DEPS_RECORD);
   const recorded = existsSync(record) ? readFileSync(record, 'utf8').trim() : undefined;
@@ -108,7 +218,12 @@ export async function configure(
     `${preset} configure`,
     ['cmake', '--preset', preset, '--log-level=WARNING', ...(fresh ? ['--fresh'] : [])],
     // The probed pair, exported: with CXX unset CMake would pick the system default instead.
-    { cwd: root, env: { CXX: cxx, CC: cc }, heavy: true, limitMs: CONFIGURE_LIMIT_MS },
+    {
+      cwd: root,
+      env: { CXX: cxx, CC: cc },
+      heavy: true,
+      limitMs: CONFIGURE_LIMIT_MS,
+    },
   );
   writeFileSync(record, `${deps}\n`);
 }
@@ -131,7 +246,7 @@ export async function build(
 
 /** The repo-relative files a preset's compile database builds. */
 export function compiledFiles(root: string, preset: string): Set<string> {
-  const db = join(root, 'build', preset, 'compile_commands.json');
+  const db = join(buildDir(root, preset), 'compile_commands.json');
   if (!existsSync(db)) return new Set();
   const entries = JSON.parse(readFileSync(db, 'utf8')) as { file: string }[];
   const prefix = `${real(root)}/`;

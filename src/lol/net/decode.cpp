@@ -1,12 +1,14 @@
-#include "lol/tools/web/decode.hpp"
+#include "lol/net/decode.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cctype>
 #include <cstdint>
 #include <format>
+#include <optional>
+#include <utility>
 
-namespace lol::tools::web {
+namespace lol::net {
 
 namespace {
 
@@ -101,16 +103,20 @@ std::string trim_lower(std::string_view s) {
     return out;
 }
 
-std::string over(std::size_t max) {
-    return std::format("response body over {} bytes", max);
+Error over(std::size_t max) {
+    return make_error(Code::too_large, std::format("response body over {} bytes", max));
+}
+
+std::unexpected<Error> bad(std::string what) {
+    return std::unexpected(make_error(Code::protocol, std::move(what)));
 }
 
 // Where the deflate stream starts after a gzip header (RFC 1952 § 2.3), or kNeedMore.
-std::expected<std::size_t, std::string> gzip_header(std::string_view h) {
+std::expected<std::size_t, Error> gzip_header(std::string_view h) {
     constexpr std::string_view kMagic{"\x1f\x8b\x08", 3};
     const auto seen = std::min(h.size(), kMagic.size());
     if (h.substr(0, seen) != kMagic.substr(0, seen)) {
-        return std::unexpected(std::string("gzip body: not gzip data"));
+        return bad("gzip body: not gzip data");
     }
     constexpr std::size_t kFixed = 10;
     if (h.size() < kFixed) {
@@ -118,7 +124,7 @@ std::expected<std::size_t, std::string> gzip_header(std::string_view h) {
     }
     const unsigned char flags = byte_at(h, 3);
     if ((flags & kFlagReserved) != 0) {
-        return std::unexpected(std::string("gzip body: reserved header flags set"));
+        return bad("gzip body: reserved header flags set");
     }
     std::size_t pos = kFixed;
     if ((flags & kFlagExtra) != 0) {
@@ -156,7 +162,7 @@ bool zlib_header(unsigned char cmf, unsigned char flg) {
 
 } // namespace
 
-std::expected<Coding, std::string> coding_of(std::string_view content_encoding) {
+std::expected<Coding, Error> coding_of(std::string_view content_encoding) {
     auto coding = Coding::identity;
     std::size_t start = 0;
     while (start <= content_encoding.size()) {
@@ -176,7 +182,7 @@ std::expected<Coding, std::string> coding_of(std::string_view content_encoding) 
             next = Coding::deflate;
         }
         if (!next || coding != Coding::identity) {
-            return std::unexpected(
+            return bad(
                 std::format("unsupported Content-Encoding \"{}\" (lol decodes gzip and deflate)",
                             trim_lower(content_encoding)));
         }
@@ -189,7 +195,7 @@ std::string_view BodyDecoder::name() const noexcept {
     return coding_ == Coding::gzip ? "gzip" : "deflate";
 }
 
-std::expected<void, std::string>
+std::expected<void, Error>
 BodyDecoder::write(std::string_view in, std::string& out, std::size_t max) {
     if (coding_ == Coding::identity) {
         if (in.size() > max - std::min(max, out.size())) {
@@ -227,7 +233,7 @@ BodyDecoder::write(std::string_view in, std::string& out, std::size_t max) {
             }
             if (*start == kNeedMore) {
                 if (in.size() > kMaxHeader) {
-                    return std::unexpected(std::string("gzip body: header too long"));
+                    return bad("gzip body: header too long");
                 }
                 head_.assign(in);
                 return {};
@@ -263,7 +269,7 @@ BodyDecoder::write(std::string_view in, std::string& out, std::size_t max) {
     }
 }
 
-std::expected<std::size_t, std::string> BodyDecoder::header_end(std::string_view h) {
+std::expected<std::size_t, Error> BodyDecoder::header_end(std::string_view h) {
     if (h.empty()) {
         return kNeedMore;
     }
@@ -277,7 +283,7 @@ std::expected<std::size_t, std::string> BodyDecoder::header_end(std::string_view
     if (zlib_header(byte_at(h, 0), byte_at(h, 1))) {
         constexpr unsigned char kFlagDict = 0x20;
         if ((byte_at(h, 1) & kFlagDict) != 0) {
-            return std::unexpected(std::string("deflate body: needs a preset dictionary"));
+            return bad("deflate body: needs a preset dictionary");
         }
         trailer_ = kZlibTrailer;
         return 2;
@@ -296,7 +302,7 @@ void BodyDecoder::begin_member() {
     zs_ = {};
 }
 
-std::expected<std::size_t, std::string>
+std::expected<std::size_t, Error>
 BodyDecoder::inflate(std::string_view in, std::string& out, std::size_t max, zlib::Flush flush) {
     constexpr std::size_t kBuffer = 16UZ * 1024;
     std::array<char, kBuffer> buf{};
@@ -329,7 +335,7 @@ BodyDecoder::inflate(std::string_view in, std::string& out, std::size_t max, zli
             const auto ahead = held / 8;
             const auto earlier = ahead > took ? ahead - took : 0; // read ahead in earlier writes
             if (held % 8 != 0 || earlier > recent_.size() || (!real && took > ahead)) {
-                return std::unexpected(std::format("{} body: corrupt end of stream", name()));
+                return bad(std::format("{} body: corrupt end of stream", name()));
             }
             tail_ = recent_.substr(recent_.size() - earlier);
             stage_ = Stage::trailer;
@@ -339,7 +345,7 @@ BodyDecoder::inflate(std::string_view in, std::string& out, std::size_t max, zli
             return earlier > 0 ? 0 : took - ahead;
         }
         if (ec && ec != zlib::error::need_buffers) {
-            return std::unexpected(std::format("{} body: {}", name(), ec.message()));
+            return bad(std::format("{} body: {}", name(), ec.message()));
         }
         if (ec == zlib::error::need_buffers || (zs_.avail_in == 0 && zs_.avail_out != 0)) {
             if (real) { // all input taken: its last bytes may be the trailer's, read ahead
@@ -351,17 +357,17 @@ BodyDecoder::inflate(std::string_view in, std::string& out, std::size_t max, zli
     }
 }
 
-std::expected<void, std::string> BodyDecoder::check_trailer() {
+std::expected<void, Error> BodyDecoder::check_trailer() {
     const std::string_view t(tail_);
     if (trailer_ == kGzipTrailer) {
         if (le32(t, 0) != (check_ ^ kCrcInit)) {
-            return std::unexpected(std::string("gzip body: CRC-32 mismatch"));
+            return bad("gzip body: CRC-32 mismatch");
         }
         if (le32(t, 4) != size_) {
-            return std::unexpected(std::string("gzip body: size mismatch"));
+            return bad("gzip body: size mismatch");
         }
     } else if (trailer_ == kZlibTrailer && be32(t, 0) != check_) {
-        return std::unexpected(std::string("deflate body: Adler-32 mismatch"));
+        return bad("deflate body: Adler-32 mismatch");
     }
     // Only gzip has members after members; bytes past another format's trailer are dropped.
     stage_ = trailer_ == kGzipTrailer && tail_.size() == trailer_ ? Stage::done : Stage::rest;
@@ -369,11 +375,11 @@ std::expected<void, std::string> BodyDecoder::check_trailer() {
     return {};
 }
 
-std::expected<void, std::string> BodyDecoder::finish(std::string& out, std::size_t max) {
+std::expected<void, Error> BodyDecoder::finish(std::string& out, std::size_t max) {
     if (coding_ == Coding::identity) {
         return {};
     }
-    const auto cut = [this] { return std::unexpected(std::format("{} body cut short", name())); };
+    const auto cut = [this] { return bad(std::format("{} body cut short", name())); };
     switch (stage_) {
     case Stage::done:
     case Stage::rest:
@@ -387,8 +393,9 @@ std::expected<void, std::string> BodyDecoder::finish(std::string& out, std::size
         // A stream whose last byte has 0 or 1 spare bits ends only with input after it.
         constexpr std::array<char, kPadding> kAfter{};
         if (auto r = inflate({kAfter.data(), kAfter.size()}, out, max, zlib::Flush::finish); !r) {
-            return r.error() == over(max) ? std::unexpected(r.error())
-                                          : cut(); // the padding is not data: any error is a cut
+            return r.error().code == Code::too_large
+                       ? std::unexpected(r.error())
+                       : cut(); // the padding is not data: any error is a cut
         }
         if (stage_ != Stage::trailer) {
             return cut();
@@ -404,4 +411,4 @@ std::expected<void, std::string> BodyDecoder::finish(std::string& out, std::size
     return check_trailer();
 }
 
-} // namespace lol::tools::web
+} // namespace lol::net

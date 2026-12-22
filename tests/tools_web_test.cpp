@@ -31,11 +31,12 @@ public:
 
     [[nodiscard]] std::string_view name() const noexcept override { return "echo"; }
 
-    boost::asio::awaitable<std::expected<std::vector<tools::web::SearchHit>, std::string>>
+    boost::asio::awaitable<std::expected<tools::web::SearchAnswer, std::string>>
     search(std::string query, int /*max*/) override {
         asked.push_back(query);
-        co_return std::vector<tools::web::SearchHit>{
-            {.title = "hit " + query, .url = "https://r.example/" + query, .snippet = {}}};
+        co_return tools::web::SearchAnswer{
+            .hits = {{.title = "hit " + query, .url = "https://r.example/" + query, .snippet = {}}},
+            .by = "echo"};
     }
 };
 

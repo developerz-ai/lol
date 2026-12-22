@@ -69,11 +69,11 @@ Plan plan_of(const std::vector<std::string>& alternatives, const std::filesystem
 }
 
 asio::awaitable<ToolResult> run_glob(const Args& args, Ctx& ctx) {
-    const std::string pattern(args.at("pattern").as_string());
-    if (pattern.empty()) {
+    if (args.at("pattern").as_string().empty()) {
         co_return fail("pattern is empty");
     }
     const auto base = args.contains("path") ? ctx.resolve(args.at("path").as_string()) : ctx.cwd;
+    const auto pattern = meant_glob(args.at("pattern").as_string(), base, ctx.cwd);
     if (search::in_lol_state(base)) {
         co_return fail(search::lol_state_refused(search::display_path(base, ctx.cwd)));
     }

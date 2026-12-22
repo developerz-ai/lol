@@ -11,6 +11,9 @@
 #ifndef LOL_E2E_FIXTURES
 #error "LOL_E2E_FIXTURES must name tests/e2e/fixtures (set by CMake)"
 #endif
+#ifndef LOL_E2E_REPOS
+#error "LOL_E2E_REPOS must name the repos made by fixture_repos.cmake (set by CMake)"
+#endif
 
 namespace lol::e2e {
 
@@ -18,26 +21,22 @@ std::filesystem::path fixtures_dir() {
     return LOL_E2E_FIXTURES;
 }
 
-namespace {
-
-// The developer's PATH less the directories with a `heavy`: lol would queue the tests' commands
-// in the real machine's ledger.
+// The fixtures' own programs (a `gh` that is not logged in), then the developer's PATH less the
+// directories with a `heavy`: lol would queue the tests' commands in the real machine's ledger.
 std::string hermetic_path() {
     const char* path = std::getenv("PATH"); // NOLINT(concurrency-mt-unsafe): no Session is open
-    std::string out;
+    std::string out = (fixtures_dir() / "bin").string();
     for (const auto part :
          std::views::split(std::string_view{path ? path : "/usr/bin:/bin"}, ':')) {
         const std::string_view dir{part};
         std::error_code ec;
         if (!std::filesystem::exists(std::filesystem::path{dir} / "heavy", ec)) {
-            out += out.empty() ? "" : ":";
+            out += ':';
             out += dir;
         }
     }
     return out;
 }
-
-} // namespace
 
 std::vector<std::string> git_env(const std::filesystem::path& home) {
     return {
@@ -59,9 +58,9 @@ FixtureRepo::FixtureRepo(TempDir dir) : dir_(std::move(dir)), root_(dir_.path() 
 
 std::expected<FixtureRepo, std::string> FixtureRepo::create(std::string_view name,
                                                             Options options) {
-    const auto source = fixtures_dir() / name;
+    const auto source = std::filesystem::path{LOL_E2E_REPOS} / name;
     if (!std::filesystem::is_directory(source)) {
-        return std::unexpected(std::format("no fixture {}", source.string()));
+        return std::unexpected(std::format("no fixture repo {}", source.string()));
     }
     FixtureRepo repo{TempDir{name}};
     std::error_code ec;
@@ -69,14 +68,9 @@ std::expected<FixtureRepo, std::string> FixtureRepo::create(std::string_view nam
     if (ec) {
         return std::unexpected(std::format("copy {}: {}", source.string(), ec.message()));
     }
-    for (auto args : std::vector<std::vector<std::string>>{
-             {"init", "-q", "-b", "main"},
-             {"add", "-A"},
-             {"commit", "-q", "-m", "fixture"},
-         }) {
-        if (auto r = repo.git(std::move(args)); !r) {
-            return std::unexpected(r.error());
-        }
+    // The index knows the files of the build's copy: told of these, no git run compares contents.
+    if (auto r = repo.git({"update-index", "-q", "--refresh"}); !r) {
+        return std::unexpected(r.error());
     }
     if (options.with_origin) {
         const auto origin = repo.origin().string();

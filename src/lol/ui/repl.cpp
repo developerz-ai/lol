@@ -260,9 +260,10 @@ Repl::create(Screen& screen, ReplHandler& handler, Pastes& pastes, ReplOptions o
     ic_enable_brace_insertion(false); // a prompt is prose: `(` must not grow a `)`
     ic_enable_beep(false);
     ic_enable_multiline(true);
-    // Once it has begun, a key or a paste mark may come in pieces, over a slow line; only a lone
-    // Esc is told by the short wait.
-    ic_set_tty_esc_delay(100, 300);
+    // Once it has begun, a key or a paste mark may come in pieces, over a slow line: a paste whose
+    // mark is given up on is keys, and its first line break sends it. isocline takes no wait over
+    // 1 s. Only a lone Esc is told by the short wait.
+    ic_set_tty_esc_delay(100, 1000);
     if (!repl->options_.history.empty()) {
         ic_set_history(repl->options_.history.c_str(), repl->options_.history_max);
     }

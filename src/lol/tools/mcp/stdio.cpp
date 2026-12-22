@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <array>
+#include <csignal>
 #include <deque>
 #include <format>
 #include <map>
@@ -159,7 +160,13 @@ public:
 
     void on_notification(NotificationFn fn) override { on_notification_ = std::move(fn); }
 
-    asio::awaitable<void> close() override {
+    asio::awaitable<void> close(Clock::time_point by) override {
+        if (by < close_by_) {
+            close_by_ = by;
+            if (exit_timer_) { // closing already: no more waiting for a voluntary exit
+                exit_timer_->cancel();
+            }
+        }
         if (closed_) {
             co_return;
         }
@@ -185,11 +192,20 @@ public:
         }
     }
 
-    void kill_now() noexcept override {
+    void ask_to_stop() noexcept override {
+        closed_ = true;
+        alive_ = false;
+        // Not reaped yet: its pid is still its own.
+        if (!child_->reaped()) {
+            (void)::kill(-child_->pid(), SIGTERM); // ESRCH: gone, which is the goal
+        }
+    }
+
+    void kill_now(Clock::time_point by) noexcept override {
         closed_ = true;
         alive_ = false;
         fail_all("closed");
-        (void)child_->kill_tree_sync(options_.kill_grace);
+        (void)child_->kill_tree_sync(until(by, options_.kill_grace));
     }
 
     bool alive() const override { return alive_; }
@@ -242,15 +258,27 @@ private:
         return Withdrawn::unsent;
     }
 
-    // Waits up to exit_wait for the server to exit by itself, then runs the kill ladder on what is
-    // left of its group. Bounded either way.
+    // What is left until `by`, at most `most`.
+    static std::chrono::milliseconds until(Clock::time_point by, std::chrono::milliseconds most) {
+        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(by - Clock::now());
+        return std::clamp(left, std::chrono::milliseconds(0), most);
+    }
+
+    // Waits up to exit_wait for the server to exit by itself, a third of the time there is when
+    // close_by_ is nearer, then runs the kill ladder on what is left of its group. Bounded either
+    // way.
     static asio::awaitable<void> reap(std::shared_ptr<StdioTransport> self) {
         auto exited = std::make_shared<bool>(false);
-        auto timer = std::make_shared<asio::steady_timer>(self->ex_, self->options_.exit_wait);
+        const auto wait =
+            std::min(self->options_.exit_wait, until(self->close_by_, std::chrono::hours(1)) / 3);
+        auto timer = std::make_shared<asio::steady_timer>(self->ex_, wait);
+        self->exit_timer_ = timer;
         asio::co_spawn(self->ex_, await_exit(self, exited, timer), asio::detached);
         (void)co_await timer->async_wait(asio::as_tuple(asio::use_awaitable));
+        self->exit_timer_.reset();
         if (!*exited || !group_members(self->child_->pid()).empty()) {
-            (void)co_await self->child_->kill_tree(self->options_.kill_grace);
+            (void)co_await self->child_->kill_tree(
+                until(self->close_by_, self->options_.kill_grace));
         }
     }
 
@@ -434,6 +462,8 @@ private:
     bool writing_ = false;
     bool alive_ = true;
     bool closed_ = false;
+    Clock::time_point close_by_ = Clock::time_point::max();
+    std::shared_ptr<asio::steady_timer> exit_timer_; // while a voluntary exit is waited for
     std::string dead_reason_;
     std::string stderr_tail_;
     std::deque<std::string> log_;
@@ -452,7 +482,7 @@ public:
     StdioHandle(StdioHandle&&) = delete;
     StdioHandle& operator=(StdioHandle&&) = delete;
 
-    ~StdioHandle() override { inner_->kill_now(); }
+    ~StdioHandle() override { inner_->kill_now(Clock::time_point::max()); }
 
     asio::awaitable<std::expected<json::value, RpcError>>
     request(std::string method, json::value params, Clock::time_point deadline) override {
@@ -466,9 +496,11 @@ public:
 
     void on_notification(NotificationFn fn) override { inner_->on_notification(std::move(fn)); }
 
-    asio::awaitable<void> close() override { co_await inner_->close(); }
+    asio::awaitable<void> close(Clock::time_point by) override { co_await inner_->close(by); }
 
-    void kill_now() noexcept override { inner_->kill_now(); }
+    void ask_to_stop() noexcept override { inner_->ask_to_stop(); }
+
+    void kill_now(Clock::time_point by) noexcept override { inner_->kill_now(by); }
 
     bool alive() const override { return inner_->alive(); }
 
@@ -502,7 +534,7 @@ start_stdio(const asio::any_io_executor& executor,
     SpawnSpec spec;
     spec.argv.push_back(config.command);
     spec.argv.insert(spec.argv.end(), config.args.begin(), config.args.end());
-    spec.cwd = cwd;
+    spec.cwd = config.cwd.empty() ? cwd : cwd / config.cwd;
     spec.env = server_environment(config, process_env());
     spec.stdin_pipe = true;
     spec.separate_stderr = true;

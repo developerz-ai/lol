@@ -1,6 +1,9 @@
 #include "lol/agent/run.hpp"
 
+#include "lol/agent/bent.hpp"
 #include "lol/agent/failover.hpp"
+#include "lol/agent/files.hpp"
+#include "lol/agent/history.hpp"
 
 #include <boost/asio/bind_cancellation_slot.hpp>
 #include <boost/asio/co_spawn.hpp>
@@ -11,8 +14,10 @@
 
 #include <algorithm>
 #include <array>
-#include <cctype>
+#include <charconv>
 #include <format>
+#include <functional>
+#include <set>
 
 namespace lol::agent {
 
@@ -91,63 +96,6 @@ LocalTool done_when_tool(Goal& goal) {
 
 namespace {
 
-constexpr std::array<std::string_view, 4> kRequired{"Changed", "Verified", "Deferred", "Next"};
-
-// "Changed: …" anywhere, "1. **Changed**: …", or the word alone on its line ("## Changed").
-// Generous: a report that is missed makes `-p` wait for a server it left running. Not
-// `Last-Changed:`.
-bool has_section(std::string_view report, std::string_view name) {
-    constexpr std::string_view kMarks = " \t\r*_";
-    for (auto at = report.find(name); at != report.npos; at = report.find(name, at + 1)) {
-        const char before = at == 0 ? '\n' : report[at - 1];
-        if (before == '-' || std::isalpha(static_cast<unsigned char>(before)) != 0) {
-            continue;
-        }
-        const auto next = report.find_first_not_of(kMarks, at + name.size());
-        if (next != report.npos && report[next] == ':') {
-            return true;
-        }
-        const auto line = report.rfind('\n', at) + 1; // npos + 1 = 0: the first line
-        const bool first =
-            report.substr(line, at - line).find_first_not_of(" \t#*_-") == report.npos;
-        if (first && (next == report.npos || report[next] == '\n')) {
-            return true;
-        }
-    }
-    return false;
-}
-
-} // namespace
-
-bool is_final_report(std::string_view text) {
-    return has_section(text, "Changed") && has_section(text, "Verified");
-}
-
-std::vector<std::string_view> missing_report_sections(std::string_view report) {
-    std::vector<std::string_view> missing;
-    for (auto s : kRequired) {
-        if (!has_section(report, s)) {
-            missing.push_back(s);
-        }
-    }
-    return missing;
-}
-
-std::string with_all_sections(std::string report) {
-    if (report.find_first_not_of(" \t\r\n") == std::string::npos) {
-        return "Done; the model wrote no report.";
-    }
-    if (!is_final_report(report)) {
-        return report;
-    }
-    for (const auto section : missing_report_sections(report)) {
-        report += std::format("\n{}: not stated", section);
-    }
-    return report;
-}
-
-namespace {
-
 // Work done on the agent's behalf (evidence, the judge), bound to its Esc. It starts on the
 // agent's strand, where cancel() emits, so the check, the slot and the emit never race. An
 // exception is Esc when the agent says so; otherwise a failure, returned with its message.
@@ -174,6 +122,92 @@ boost::asio::awaitable<std::expected<T, std::string>> on_behalf(Agent& agent,
     co_return co_await boost::asio::co_spawn(
         agent.strand(), bound_on_strand(agent, std::move(op)), boost::asio::use_awaitable);
 }
+
+// Ends each gap turn. The judge does not always see what the user meant. A whole report again is
+// paid for only when the work changed (Report joins anything else to the one it gave).
+constexpr std::string_view kUserWins =
+    "\n\nA gap that goes against the user's own words is wrong: leave it and say so. ";
+// For a gap that comes back: some have no way out but the user.
+constexpr std::string_view kCannotBeMet =
+    "If it cannot be met at all (two things the user wants rule each other out), show that once "
+    "and "
+    "put the choice to them with `ask`, with every test as it was; is it refused, decide and say "
+    "so. ";
+// Seen: rounds for more and more access rules, until the page answered its owner with 403.
+constexpr std::string_view kMainWayIn =
+    "After the fix, use the main way in again as the user would: a round that breaks it is worse "
+    "than the gap. ";
+constexpr std::string_view kReportKept =
+    "Your last report is kept: end with what is new since, in a few lines. If the work changed, "
+    "lol asks for the whole report once, at the end.";
+constexpr std::string_view kAnswerKept = "Your answer is kept: add only what was missing.";
+
+constexpr std::string_view kOneReport =
+    "The work is accepted. Write the final report for the whole request now, from the first change "
+    "to the last, as things stand at the end: the user sees only this. No tool calls, no new work.";
+
+// A question is sent back this often: another look rarely makes a good answer better, and the
+// ladder's rungs are about work.
+constexpr int kAnswerRounds = 1;
+
+// Did this request change a file? Not its PRs: they are the session's, so a question after a run
+// that opened one has some.
+bool changed_something(const Evidence& evidence) {
+    return !evidence.diff_stat.empty() && !evidence.diff_stat.starts_with("unavailable: ");
+}
+
+// The change and the run's PRs: what a report tells of.
+std::uint64_t what_stands(const Evidence& evidence) {
+    return fnv1a(std::to_string(evidence.diff_hash), fnv1a(evidence.diff_stat + evidence.ledger));
+}
+
+// Are these the gaps of the round before? A judge words one gap anew each time.
+bool alike(const std::vector<std::string>& gaps, const std::vector<std::string>& before) {
+    const auto words = [](const std::vector<std::string>& from) {
+        std::set<std::string> out;
+        for (const auto& gap : from) {
+            out.merge(words_of(gap));
+        }
+        return out;
+    };
+    const auto now = words(gaps);
+    const auto then = words(before);
+    return gaps == before || std::min(said_in(now, then), said_in(then, now)) >= 60;
+}
+
+// Does the gap open with what owes it (prompts/judge.md): `item 2: …`, or words of the goal in
+// quotes?
+bool is_owed(std::string_view gap, std::size_t items, std::string_view goal) {
+    constexpr std::string_view kItem = "item ";
+    if (gap.starts_with(kItem)) {
+        std::size_t n = 0;
+        const auto rest = gap.substr(kItem.size());
+        const auto [end, ec] = std::from_chars(rest.data(), rest.data() + rest.size(), n);
+        return ec == std::errc{} && n > 0 && n <= items &&
+               rest.substr(static_cast<std::size_t>(end - rest.data())).starts_with(':');
+    }
+    const auto close = gap.find("\":", 1);
+    return gap.starts_with('"') && close != gap.npos && close > 1 &&
+           goal.contains(folded(gap.substr(1, close - 1)));
+}
+
+// A judge that finds one more thing each round buries a finished run: beside gaps that say what
+// owes them, those that do not go. Alone they stay, since the judge may be right and only miss the
+// form.
+void keep_owed(std::vector<std::string>& gaps, const Pins& pins) {
+    const auto goal = folded(pins.goal_with_user_lines());
+    const auto owed = [&](const std::string& gap) {
+        return is_owed(gap, pins.done_when.size(), goal);
+    };
+    if (std::ranges::any_of(gaps, owed)) {
+        std::erase_if(gaps, std::not_fn(owed));
+    }
+}
+
+// What the goal needs did not end in time, and still runs: one look, then a longer wait.
+constexpr std::string_view kStillAtWork =
+    "What you wait for is still at work. Look at its output once: if it hangs or goes round, stop "
+    "it and fix the cause; if it gets on, end your turn again and lol waits longer.";
 
 constexpr int kIdleWaits = 3;
 // In all, whatever progress the judge sees: a server restarted again and again, each time called
@@ -235,7 +269,7 @@ verdict_of(Agent& agent,
     std::expected<Verdict, Failure> verdict = std::unexpected(Failure{});
     auto pause = judging.judge_backoff;
     for (int attempt = 0; attempt < kJudgeTries && !agent.cancelled(); ++attempt) {
-        if (attempt > 0) {
+        if (attempt > 0 && judging.judge.cuts() == 0) { // a cut reply is no outage: no pause
             (void)co_await on_behalf(agent, sleep_for(pause));
             pause *= 2;
             if (agent.cancelled()) {
@@ -250,14 +284,93 @@ verdict_of(Agent& agent,
             co_return std::move(*judged);
         }
         verdict = std::unexpected(judged ? judged->error() : Failure{.message = judged.error()});
-        if (verdict.error().cause == Failure::Cause::human) {
-            break; // a key or a payment: asking again changes nothing until a person acts
+        if (verdict.error().cause == Failure::Cause::human || judging.judge.cuts() >= kJudgeCuts) {
+            break; // a key or a payment, or no room is enough: asking again changes nothing
         }
     }
     if (agent.cancelled()) {
         co_return std::nullopt;
     }
     co_return verdict;
+}
+
+// What `diff` shows of `file`, from git's own header on; empty when it names no such file.
+std::string_view part_about(std::string_view diff, std::string_view file) {
+    const auto header = std::format(" b/{}", file);
+    while (!diff.empty()) {
+        const auto next = diff.find("\ndiff --git ");
+        const auto part = diff.substr(0, next == diff.npos ? diff.size() : next + 1);
+        if (part.substr(0, part.find('\n')).ends_with(header)) {
+            return part;
+        }
+        diff.remove_prefix(part.size());
+    }
+    return {};
+}
+
+// The change a yes is given for: the diff without the lines that say where it stands and what the
+// file hashes to, or, where git shows none, what the scan says (`rows`).
+std::uint64_t change_key(std::string_view file, std::string_view diff, std::string_view rows) {
+    auto key = fnv1a(file);
+    if (diff.empty()) {
+        return fnv1a(rows, key);
+    }
+    while (!diff.empty()) {
+        const auto line = diff.substr(0, std::min(diff.find('\n'), diff.size() - 1) + 1);
+        if (!line.starts_with("@@ ") && !line.starts_with("index ")) {
+            key = fnv1a(line, key);
+        }
+        diff.remove_prefix(line.size());
+    }
+    return key;
+}
+
+// Beside a `met`: the gaps for tests the run bent to get there. Each file is asked about once while
+// its change_key() stays the same, so a judge or an agent that insists costs one round.
+boost::asio::awaitable<std::vector<std::string>> bent_gaps(Agent& agent,
+                                                           Judging& judging,
+                                                           const Pins& pins,
+                                                           const Evidence& evidence,
+                                                           std::set<std::uint64_t>& asked_about,
+                                                           Observer& observer) {
+    auto files = bent_tests(evidence.loosened);
+    if (!files.empty()) {
+        files = (co_await on_behalf(agent, judging.evidence.there_before(files)))
+                    .value_or(std::vector<std::string>{});
+    }
+    if (files.empty()) {
+        co_return std::vector<std::string>{};
+    }
+    const auto diff = (co_await on_behalf(agent, judging.evidence.diff_of(files)))
+                          .value_or("(git does not show it)"); // empty for one git has never had
+    std::erase_if(files, [&](const std::string& f) {
+        const auto rows = rows_of(evidence.loosened, {f});
+        return !asked_about.insert(change_key(f, part_about(diff, f), rows)).second;
+    });
+    if (files.empty()) {
+        co_return std::vector<std::string>{};
+    }
+    std::string shown;
+    for (const auto& file : files) {
+        shown += part_about(diff, file);
+    }
+    const auto change = rows_of(evidence.loosened, files) + (shown.empty() ? diff : shown);
+    const auto goal = pins.goal_with_user_lines();
+    const auto sources = read_before(evidence, files);
+    const auto answer = co_await on_behalf(
+        agent, judging.judge.ask(bent_question(goal, sources, change), failover_notice(observer)));
+    if (!answer || !*answer) {
+        // The judge that said `met` a moment ago is gone: its verdict stands, and the report says
+        // which checks the run loosened.
+        co_return std::vector<std::string>{};
+    }
+    std::vector<std::string> gaps;
+    for (const auto& file : unasked(**answer, files, goal, sources)) {
+        // Without its diff nobody sees what the test was before.
+        gaps.push_back(
+            put_back(file, rows_of(evidence.loosened, {file}), !part_about(diff, file).empty()));
+    }
+    co_return gaps;
 }
 
 // The proofs the judge named, kept beyond the evidence window. Returns how many items are newly
@@ -332,8 +445,16 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
     std::vector<std::string> last_gaps;
     int same_gaps = 0; // rounds in a row whose gaps were those of the round before
     bool talked = false;
-    const auto sample = [judging] {
-        return Watchdog::Sample{.at = judging->now(),
+    int answer_rounds = 0; // a question sent back
+    int round = 0;         // of gaps sent back
+    std::vector<std::string> sent_back;
+    std::set<std::uint64_t> asked_about;  // change_key() of each test the run bent
+    std::optional<std::uint64_t> told_of; // what_stands() when the kept report was written
+    int still = 0; // rounds in a row in which nothing landed: no change, proof, PR or plan step
+    std::optional<std::uint64_t> last_landed;
+    const auto sample = [judging, &agent] {
+        // What it waited (CI, a review, a heavy slot) is no work on the item.
+        return Watchdog::Sample{.at = judging->now() - agent.held(),
                                 .spent = judging->spent ? judging->spent() : 0.0};
     };
     std::optional<Watchdog> watchdog;
@@ -342,11 +463,26 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
     }
 
     const auto conversation = judging == nullptr ? std::string{} : said_before(agent.history());
+    // What the run delivers: a round that only answers a gap adds to the report, never replaces it.
+    auto report =
+        judging == nullptr ? Report{} : report_before_stop(agent.history(), goal.pins().goal);
+    if (report.kept()) {
+        told_of = 0; // before this run: nobody knows of what
+    }
+    // Esc, or a signal that ends lol like one: a report that was written is still delivered.
+    const auto cancelled = [&] {
+        result.status = RunResult::Status::cancelled;
+        result.report = report.kept() ? report.text() : std::string{};
+        return std::move(result);
+    };
+    const auto reported = [&report](std::string_view why) {
+        return std::format("{}\n\n{}", report.text(), why);
+    };
     for (;;) {
         auto end = co_await agent.run(std::move(prompt));
         if (end.status == TurnEnd::Status::cancelled) {
-            result.status = RunResult::Status::cancelled;
-            co_return result;
+            report.add(std::move(end.text));
+            co_return cancelled();
         }
         if (end.status == TurnEnd::Status::asked) {
             result.status = RunResult::Status::asked; // never judged: the answers come first
@@ -355,10 +491,19 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
         if (end.status == TurnEnd::Status::failed) {
             result.status = RunResult::Status::failed;
             result.report = std::move(end.text);
+            if (!report.kept()) { // written in this very turn, with more to do after it
+                report = report_before_stop(agent.history(), goal.pins().goal);
+            }
+            if (report.kept()) {
+                result.report += "\n\nReported before that:\n" + report.text();
+            }
             result.cause = end.cause;
             co_return result;
         }
-        result.report = end.text;
+        if (!end.stopped || !report.kept()) {
+            report.add(end.text);
+        }
+        result.report = report.text();
         if (judging == nullptr) {
             result.status = RunResult::Status::done;
             co_return result;
@@ -368,47 +513,92 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
         pins.user_lines = agent.user_lines();
         // Esc during evidence or judging aborts them and ends the drive; a late verdict is dropped.
         auto collected = co_await on_behalf(
-            agent, judging->evidence.collect(end.text, judging->commands, pins.goal));
+            agent, judging->evidence.collect(report.text(), judging->commands, pins.goal));
         if (agent.cancelled()) {
-            result.status = RunResult::Status::cancelled;
-            co_return result;
+            co_return cancelled();
         }
         if (!collected) {
             result.status = RunResult::Status::failed;
-            result.report = end.text + "\n\nlol: collecting evidence failed: " + collected.error();
+            result.report = reported("lol: collecting evidence failed: " + collected.error());
             co_return result;
         }
         if (judging->running) {
             collected->running = judging->running();
         }
         collected->conversation = conversation;
+        collected->sent_back = sent_back;
+        if (judging->loosened && changed_something(*collected)) {
+            auto rows = co_await on_behalf(agent, judging->loosened());
+            if (agent.cancelled()) {
+                co_return cancelled();
+            }
+            collected->loosened = rows ? std::move(*rows) : "unknown: " + rows.error();
+        }
+        if (judging->hosts && changed_something(*collected)) {
+            auto line = co_await on_behalf(agent, judging->hosts());
+            if (agent.cancelled()) {
+                co_return cancelled();
+            }
+            collected->hosts = std::move(line).value_or(""); // the callback logs why
+        }
         const auto& evidence = *collected;
         auto judged = co_await verdict_of(agent, *judging, pins, evidence, observer);
         if (!judged) {
-            result.status = RunResult::Status::cancelled;
-            co_return result;
+            co_return cancelled();
         }
         if (!*judged) {
             // The work stands; only its proof is missing. A failed run would throw it away.
             result.status = RunResult::Status::deferred;
-            result.report = std::format(
-                "{}\n\nDeferred: the judge gave no verdict after {} tries ({}); the work above is "
-                "not proven. Run the goal again to have it judged.",
-                end.text,
-                kJudgeTries,
-                judged->error().message);
+            result.report = reported(std::format(
+                "Deferred: the judge gave no verdict ({}); the work above stands, but is not "
+                "proven. Ask for the proof in this session, and nothing is done again.",
+                judged->error().message));
             co_return result;
         }
         auto verdict = std::move(**judged);
+        if (verdict.met) {
+            auto gaps = co_await bent_gaps(agent, *judging, pins, evidence, asked_about, observer);
+            if (agent.cancelled()) {
+                co_return cancelled();
+            }
+            if (!gaps.empty()) {
+                verdict.met = false;
+                verdict.gaps = std::move(gaps);
+                verdict.progress = verdict.progress_said = true;
+            }
+        }
+        if (verdict.met && end.stopped && !report.kept()) {
+            // Met or not, the user is owed a report, and all there is is why lol ended the turn.
+            verdict = Verdict{.met = false, .gaps = {"there is no final report: " + end.text}};
+        }
         if (const auto fresh = keep_proofs(judging->commands, pins, verdict); fresh > 0) {
             watchdog->close(sample(), fresh);
         }
         observer.on_judge(verdict);
         result.verdicts.push_back(verdict);
         if (verdict.met) {
-            result.report = with_all_sections(std::move(result.report));
+            if (told_of && *told_of != what_stands(evidence)) {
+                // What it reported first no longer holds, and what came after tells of parts: only
+                // the model can write the one text the user needs.
+                // Nobody judges what comes now, so nothing may be done now.
+                auto whole = co_await agent.closing_report(std::string(kOneReport));
+                if (agent.cancelled()) {
+                    co_return cancelled();
+                }
+                if (whole) {
+                    report.rewrite(std::move(*whole));
+                } else {
+                    observer.on_notice(std::format("lol: no closing report ({}); the reports of "
+                                                   "the run stand as they came",
+                                                   whole.error()));
+                }
+            }
+            result.report = with_all_sections(report.text());
             result.status = RunResult::Status::met;
             co_return result;
+        }
+        if (!end.stopped) {
+            told_of = told_of.value_or(what_stands(evidence)); // before a wait, too
         }
         const auto fp = evidence.fingerprint();
         // Only the work counts the waits again: a server's new output, or a check run once more,
@@ -424,21 +614,43 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
             all_waits < kWaitsInAll) {
             ++waits;
             ++all_waits;
-            // For a while: a judge that took a server for a suite would wait for ever.
-            prompt = co_await agent.news(Agent::Since::session, judging->end_wait);
+            // For a while, longer each time it is still at work: a judge that took a server for a
+            // suite would wait for ever.
+            const auto longest = judging->end_wait * (1 << std::clamp(idle_waits - 1, 0, 3));
+            prompt = co_await agent.news(Agent::Since::session, longest);
             if (agent.cancelled()) {
                 agent.keep_unread(std::move(prompt));
-                result.status = RunResult::Status::cancelled;
-                co_return result;
+                co_return cancelled();
+            }
+            if (prompt.empty() && agent.awaits(Agent::Since::session)) {
+                // No reason to change approach, which is what a gap turn would ask for.
+                prompt = kStillAtWork;
             }
             if (!prompt.empty()) {
                 continue;
             }
         }
+        if (!end.stopped) {
+            report.stands(); // the judge sends it back for more: what comes now adds to it
+        }
+        keep_owed(verdict.gaps, pins);
+        ++round;
+        for (const auto& gap : verdict.gaps) {
+            sent_back.push_back(std::format("round {}: {}", round, gap));
+        }
         goal.set_gaps(verdict.gaps);
+        if (verdict.answer && !changed_something(evidence)) {
+            if (++answer_rounds > kAnswerRounds) {
+                result.report = report.text();
+                result.status = RunResult::Status::done;
+                co_return result;
+            }
+            prompt = std::format("{}{}{}", gaps_turn(verdict.gaps), kUserWins, kAnswerKept);
+            continue;
+        }
         // No new fact, and the same words or the same gaps again: another round would bring the
         // same.
-        const bool same = verdict.gaps == last_gaps;
+        const bool same = alike(verdict.gaps, last_gaps);
         same_gaps = same ? same_gaps + 1 : 0;
         const bool repeats = end.text == last_text || same;
         const bool stuck = last_fingerprint == fp && (repeats || talked);
@@ -446,16 +658,42 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
         last_text = end.text;
         last_gaps = verdict.gaps;
         last_fingerprint = fp;
+        const auto landed =
+            fnv1a(evidence.pr_states + evidence.ledger + evidence.status_yml, evidence.work());
+        still = last_landed == landed ? still + 1 : 0;
+        last_landed = landed;
+        const auto strongest = judging->strongest ? judging->strongest() : std::string{};
+        const bool one_more = !models.moved() && !strongest.empty() && strongest != agent.model();
+        // Rung 3's promise: one strong try before a human hears of it. What runs beside this piece
+        // goes on. `tried`: what came before, for the model and for the report if it fails too.
+        // Returns the turn it starts with.
+        const auto hand_over = [&](std::string tried) {
+            models.move_to(strongest);
+            ladder = Ladder{};
+            strong_try = std::move(tried);
+            observer.on_notice(std::format("lol: no progress; one more try on {}", strongest));
+            return std::format("{}\n\nThe run got no further, so this piece now runs once more on "
+                               "{}, the strongest model of the staff. What came before:\n{}",
+                               gaps_turn(verdict.gaps),
+                               strongest,
+                               strong_try);
+        };
         std::string why; // the run ends here
         // An item far slower than the run's others climbs as if nothing moved.
         const auto overdue = stuck ? std::optional<std::string>{} : watchdog->overdue(sample());
         // Progress is what changed, not what the judge says: a verdict without the field counts
-        // only when its gaps moved, and the third round on the same gaps climbs whatever it says.
+        // only when its gaps moved, and the third round on the same gaps, or the third in which
+        // nothing landed (a judge may word one gap anew each time), climbs whatever it says.
         const bool moved = (verdict.progress_said ? verdict.progress : !same) &&
-                           same_gaps < kSameGapsClimb && !overdue;
-        if (stuck) {
+                           same_gaps < kSameGapsClimb && still < kSameGapsClimb &&
+                           !(same && still > 0) && !overdue;
+        if (stuck && strong_try.empty()) {
+            if (one_more) { // it only says that it is done: another model may do it
+                prompt = hand_over(not_proven(verdict.gaps));
+                continue;
+            }
             why = not_proven(verdict.gaps);
-        } else if (!strong_try.empty() && !moved) {
+        } else if (!strong_try.empty() && (stuck || !moved)) {
             // The strongest model had its one try (rung 3) and got no further either.
             why = std::format("{}\n- once more on {}: still open: {}",
                               strong_try,
@@ -468,26 +706,16 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
             if (overdue && !climb.turn.empty()) {
                 climb.turn += "\n" + *overdue;
             }
-            const auto strongest = judging->strongest ? judging->strongest() : std::string{};
-            if (climb.exhausted && !models.moved() && !strongest.empty() &&
-                strongest != agent.model()) {
-                // Rung 3's promise: one strong try before a human hears of it. What runs beside
-                // this piece goes on.
-                models.move_to(strongest);
-                ladder = Ladder{};
-                strong_try = climb.deferred;
-                observer.on_notice(std::format(
-                    "lol: no progress after every rung; one more try on {}", strongest));
-                prompt = std::format("{}\n\nEvery escalation rung ran out without progress, so "
-                                     "this piece now runs once more on {}, the strongest model of "
-                                     "the staff. What was tried:\n{}",
-                                     gaps_turn(verdict.gaps),
-                                     strongest,
-                                     climb.deferred);
+            if (climb.exhausted && one_more) {
+                prompt = hand_over(std::move(climb.deferred));
                 continue;
             }
             if (!climb.exhausted || climb.deferred.empty()) {
                 prompt = std::move(climb.turn);
+                prompt += kUserWins;
+                prompt += same ? kCannotBeMet : std::string_view{};
+                prompt += kMainWayIn;
+                prompt += kReportKept;
                 continue;
             }
             why = std::move(climb.deferred);
@@ -499,15 +727,14 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
             prompt = co_await agent.news(Agent::Since::run, judging->end_wait);
             if (agent.cancelled()) {
                 agent.keep_unread(std::move(prompt));
-                result.status = RunResult::Status::cancelled;
-                co_return result;
+                co_return cancelled();
             }
             if (!prompt.empty()) {
                 continue;
             }
         }
         result.status = RunResult::Status::deferred;
-        result.report = end.text + "\n\n" + why;
+        result.report = reported(why);
         co_return result;
     }
 }

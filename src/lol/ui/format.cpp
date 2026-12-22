@@ -28,6 +28,17 @@ std::tm local_tm(std::chrono::system_clock::time_point t) {
     return tm;
 }
 
+// One end of a range, no finer than such a guess is: `35m`, `1h`, `2h30m`, `1d04h`.
+std::string rough(std::int64_t minutes, bool up) {
+    const std::int64_t step = minutes < 20 ? 1 : minutes < 120 ? 5 : minutes < 600 ? 30 : 60;
+    const auto whole = std::chrono::minutes{(minutes + (up ? step - 1 : 0)) / step * step};
+    auto out = duration(whole);
+    if (whole < std::chrono::days{1} && out.ends_with("h00m")) {
+        out.resize(out.size() - 3);
+    }
+    return out;
+}
+
 } // namespace
 
 std::string tokens(std::uint64_t n) {
@@ -73,9 +84,17 @@ std::string duration(std::chrono::seconds d) {
     return std::format("{}d{:02}h", dd.count(), h.count());
 }
 
-std::string eta(std::optional<std::chrono::seconds> d) {
+std::string eta(std::optional<std::chrono::seconds> d, std::optional<std::chrono::seconds> range) {
     if (!d) {
         return "?";
+    }
+    if (range && *range * 4 > *d) {
+        const auto high = rough(((*d + *range).count() + 59) / 60, true);
+        const auto low = (*d - *range).count() / 60;
+        if (low < 1) {
+            return "<" + high;
+        }
+        return rough(low, false) + "–" + high;
     }
     // An estimate never claims seconds of precision: round up to whole minutes.
     const auto minutes = (d->count() + 59) / 60;

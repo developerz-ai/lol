@@ -24,11 +24,14 @@ struct Node {
 
     // What extract() measured in its one pass over the tree (parse_html leaves these zero).
     struct Facts {
-        bool chrome = false;     // page chrome, or never shown: not content
-        bool pruned = false;     // chrome, or inside chrome
-        bool holds_main = false; // an ancestor of the page's main content: never chrome by markup
-        std::size_t text = 0;    // visible text bytes, whitespace collapsed, chrome left out
-        std::size_t links = 0;   // the part of `text` inside links
+        bool chrome = false;      // page chrome, or never shown: not content
+        bool pruned = false;      // chrome, or inside chrome
+        bool holds_main = false;  // an ancestor of the page's main content: never chrome by markup
+        bool holds_block = false; // a block below it: a container, whatever its tag is
+        bool holds_code = false;  // a table or a code block below it: as a table, it is layout
+        bool sample = false;   // a <code> of several lines on its own: a code block without <pre>
+        std::size_t text = 0;  // visible text bytes, whitespace collapsed, chrome left out
+        std::size_t links = 0; // the part of `text` inside links
     } facts{};
 
     [[nodiscard]] bool is_text() const noexcept { return tag.empty(); }
@@ -58,6 +61,7 @@ struct Page {
 };
 
 // main_only: the article / main / densest block with page chrome dropped; else the whole body.
+// Links are written once: to the page's own host as a path, a repeated or in-page one as its text.
 // Linear in the page; a stop request returns an empty page early (it runs on the blocking pool).
 [[nodiscard]] Page extract(std::string_view html,
                            std::string_view base_url,

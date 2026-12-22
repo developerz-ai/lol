@@ -26,6 +26,10 @@ namespace {
 constexpr std::string_view kPemBegin = "-----BEGIN PUBLIC KEY-----";
 constexpr std::string_view kPemEnd = "-----END PUBLIC KEY-----";
 
+constexpr auto k0755 = std::filesystem::perms::owner_all | std::filesystem::perms::group_read |
+                       std::filesystem::perms::group_exec | std::filesystem::perms::others_read |
+                       std::filesystem::perms::others_exec;
+
 // The [begin, end) span of the PEM public key block in install.sh's text.
 std::pair<std::size_t, std::size_t> pem_span(std::string_view script) {
     const auto begin = script.find(kPemBegin);
@@ -188,6 +192,10 @@ struct Fixture {
 
     [[nodiscard]] std::string output() const { return test::read_file(log); }
 };
+
+std::filesystem::perms mode_of(const std::filesystem::path& p) {
+    return std::filesystem::status(p).permissions() & std::filesystem::perms::mask;
+}
 
 // install.sh runs with PATH=/usr/bin:/bin.
 bool have(std::string_view tool) {
@@ -480,16 +488,16 @@ TEST_CASE("install.sh refuses a TMPDIR or install dir another user can write, an
     std::filesystem::permissions(open / "mine", std::filesystem::perms::owner_all);
     SECTION("an others-writable TMPDIR") {
         CHECK(f.run("/usr/bin:/bin", {"TMPDIR=" + open.string()}) == 1);
-        CHECK(f.output().contains("TMPDIR=$HOME/.cache"));
+        CHECK(f.output().contains("TMPDIR=$HOME"));
     }
     SECTION("a private TMPDIR under an others-writable dir") {
         CHECK(f.run("/usr/bin:/bin", {"TMPDIR=" + (open / "mine").string()}) == 1);
-        CHECK(f.output().contains("TMPDIR=$HOME/.cache"));
+        CHECK(f.output().contains("TMPDIR=$HOME"));
     }
     SECTION("a TMPDIR symlink to an others-writable dir") {
         std::filesystem::create_directory_symlink(open, f.tmp.path() / "link");
         CHECK(f.run("/usr/bin:/bin", {"TMPDIR=" + (f.tmp.path() / "link").string()}) == 1);
-        CHECK(f.output().contains("TMPDIR=$HOME/.cache"));
+        CHECK(f.output().contains("TMPDIR=$HOME"));
     }
     SECTION("a group-writable TMPDIR, even the user's own group") {
         const auto shared = f.tmp.path() / "shared";
@@ -499,14 +507,23 @@ TEST_CASE("install.sh refuses a TMPDIR or install dir another user can write, an
         CHECK(f.run("/usr/bin:/bin", {"TMPDIR=" + shared.string()}) == 1);
         CHECK(f.output().contains(std::format("chmod go-w {}", shared.string())));
     }
-    SECTION("a group-writable install dir (~/.local/bin made under umask 002)") {
-        std::filesystem::create_directories(f.bin);
-        std::filesystem::permissions(f.bin.parent_path(), std::filesystem::perms::owner_all);
-        std::filesystem::permissions(
-            f.bin, std::filesystem::perms::owner_all | std::filesystem::perms::group_all);
-        CHECK(f.run() == 1);
-        CHECK(f.output().contains(std::format("chmod go-w {}", f.bin.string())));
-        CHECK(test::listing(f.bin).empty());
+    SECTION("a group-writable install dir outside $HOME: a team may share it, so it stays so") {
+        const auto shared = f.tmp.path() / "shared";
+        std::filesystem::create_directory(shared);
+        const auto team = std::filesystem::perms::owner_all | std::filesystem::perms::group_all;
+        std::filesystem::permissions(shared, team);
+        CHECK(f.run("/usr/bin:/bin", {"LOL_INSTALL_DIR=" + shared.string()}) == 1);
+        CHECK(f.output().contains(std::format("chmod go-w {}", shared.string())));
+        CHECK(mode_of(shared) == team);
+        CHECK(test::listing(shared).empty());
+    }
+    SECTION("a home below an others-writable dir: the fix never names a dir refused as well") {
+        const auto home = open / "mine";
+        CHECK(f.run("/usr/bin:/bin", {"HOME=" + home.string()}) == 1);
+        CHECK(f.output().contains(std::format("replace files in {};", open.string())));
+        CHECK(f.output().contains("set LOL_INSTALL_DIR to a directory only you can write"));
+        CHECK_FALSE(f.output().contains("$HOME"));
+        CHECK(!std::filesystem::exists(home / ".local" / "bin" / "lol"));
     }
     SECTION("an others-writable install dir") {
         CHECK(f.run("/usr/bin:/bin", {"LOL_INSTALL_DIR=" + open.string()}) == 1);
@@ -565,12 +582,102 @@ TEST_CASE("install.sh makes a missing install dir the user's alone, whatever the
     const Fixture f; // runs install.sh under umask 002
     REQUIRE(f.run() == 0);
     INFO(f.output());
-    using std::filesystem::perms;
-    const auto mode = [](const std::filesystem::path& p) {
-        return std::filesystem::status(p).permissions() & perms::mask;
-    };
-    CHECK(mode(f.bin) == (perms::owner_all | perms::group_read | perms::group_exec |
-                          perms::others_read | perms::others_exec));
-    CHECK(mode(f.bin.parent_path()) == mode(f.bin));
+    CHECK(mode_of(f.bin) == k0755);
+    CHECK(mode_of(f.bin.parent_path()) == k0755);
     CHECK(std::filesystem::exists(f.bin / "lol"));
+}
+
+TEST_CASE("install.sh names the outermost open dir of the user's own, and changes none itself",
+          "[update][slow]") {
+    if (!have("curl")) {
+        SKIP("needs curl");
+    }
+    using std::filesystem::perms;
+    const Fixture f;
+    // As umask 002 leaves them: 0775.
+    constexpr auto k0775 = k0755 | perms::group_write;
+    const auto open_dir = [&](const std::filesystem::path& dir) {
+        std::filesystem::create_directories(dir);
+        std::filesystem::permissions(dir, k0775);
+    };
+    // The command it printed, run as it stands by the user's shell.
+    const auto do_the_fix = [&] {
+        const auto said = f.output();
+        const auto from = said.find("fix: chmod ");
+        const auto to = said.find(" and run this again", from);
+        REQUIRE(from != said.npos);
+        REQUIRE(to != said.npos);
+        return spawn({"/bin/sh", "-c", said.substr(from + 5, to - from - 5)},
+                     {"PATH=/usr/bin:/bin"},
+                     f.tmp.path() / "chmod.log");
+    };
+    const auto local = f.bin.parent_path();
+    open_dir(local);
+    open_dir(f.bin);
+    SECTION("a child only once its parent is closed: until then others can swap it") {
+        for (const auto& dir : {local, f.bin}) {
+            CHECK(f.run("/usr/bin:/bin", {"LOL_SKIP_SIGNATURE=1"}) == 1);
+            INFO(f.output());
+            CHECK(f.output().contains(
+                std::format("fix: chmod go-w {} and run this again", dir.string())));
+            CHECK_FALSE(f.output().contains("$HOME")); // refused as well
+            CHECK_FALSE(f.output().contains("downloading"));
+            CHECK(mode_of(dir) == k0775);
+            CHECK(mode_of(f.bin) == k0775);
+            CHECK(do_the_fix() == 0);
+            CHECK(mode_of(dir) == k0755);
+        }
+        REQUIRE(f.run("/usr/bin:/bin", {"LOL_SKIP_SIGNATURE=1"}) == 0);
+        CHECK(test::read_file(f.bin / "lol") == test::fake_binary("0.2.0"));
+    }
+    SECTION("names with a space, a quote or a $ too") {
+        const auto tools = f.home / "my tools";
+        const auto bin = tools / "it's a $(bin)";
+        open_dir(tools);
+        open_dir(bin);
+        const std::vector<std::string> env{"LOL_SKIP_SIGNATURE=1",
+                                           "LOL_INSTALL_DIR=" + bin.string()};
+        for (int open_dirs = 2; open_dirs > 0; --open_dirs) {
+            CHECK(f.run("/usr/bin:/bin", env) == 1);
+            INFO(f.output());
+            CHECK(do_the_fix() == 0);
+        }
+        REQUIRE(f.run("/usr/bin:/bin", env) == 0);
+        CHECK(test::read_file(bin / "lol") == test::fake_binary("0.2.0"));
+    }
+}
+
+TEST_CASE("install.sh finds out before the download that it cannot write", "[update][slow]") {
+    if (!have("curl")) {
+        SKIP("needs curl");
+    }
+    if (::geteuid() == 0) {
+        SKIP("root writes through mode 0500");
+    }
+    const Fixture f;
+    std::filesystem::create_directories(f.bin);
+    std::filesystem::permissions(f.bin.parent_path(), std::filesystem::perms::owner_all);
+    const test::ReadOnlyDir locked{f.bin};
+    CHECK(f.run("/usr/bin:/bin", {"LOL_SKIP_SIGNATURE=1"}) == 1);
+    INFO(f.output());
+    CHECK(f.output().contains(std::format("cannot write {}; fix: sudo chown", f.bin.string())));
+    CHECK_FALSE(f.output().contains("downloading"));
+}
+
+TEST_CASE("install.sh ends on the line that makes lol run in this shell", "[update][slow]") {
+    if (!have("curl")) {
+        SKIP("needs curl");
+    }
+    const Fixture f;
+    const auto last_line =
+        std::format("for this one, run: export PATH=\"{}:$PATH\"\n", f.bin.string());
+    // The second time ~/.bashrc has the line already; the shell it runs in still does not.
+    for (int i = 0; i < 2; ++i) {
+        REQUIRE(f.run("/usr/bin:/bin", {"LOL_SKIP_SIGNATURE=1"}) == 0);
+        INFO(f.output());
+        CHECK(f.output().ends_with(last_line));
+    }
+    // On PATH already: nothing to say.
+    REQUIRE(f.run("/usr/bin:/bin:" + f.bin.string(), {"LOL_SKIP_SIGNATURE=1"}) == 0);
+    CHECK_FALSE(f.output().contains("export PATH"));
 }

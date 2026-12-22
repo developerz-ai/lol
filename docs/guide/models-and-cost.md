@@ -1,12 +1,34 @@
 # Models and cost
 
-## Pick a model
+## Which model
+You need not choose: without a choice lol starts on the newest model of the strongest coding family your provider lists (Claude Opus, then GPT, Sonnet, GLM, Kimi, DeepSeek, Qwen), and names it in the first line. Change it when you have a reason:
+
+| You want | Do |
+|---|---|
+| the best result | the strongest model your key reaches. It decides, cuts the work and reads every report |
+| a smaller bill | a cheaper main model. For big tasks lol still lets a strong one plan and check, within [limits](../idea/04-commands.md#auto-staff-a-smart-plan-cheap-code-a-strong-check) |
+| a flat bill | a coding plan (z.ai) or a [router](providers.md#a-router-in-front-of-many-accounts-multi-ai-router) over your subscriptions |
+| the conversation to stay on your machine | a local server, with a model that can call tools and a context window of 128k or more |
+
 ```
 ❯ /model glm
 model: glm → work/glm-5.4 · saved as the default
 staff: every role on glm-5.4
 ```
 Part of a name is enough. `/model` alone opens a list, and `lol models` prints it. The choice stays until you change it. `lol -m "glm 5.4"` uses another model for one run only.
+
+## What a task costs
+What your provider charges for the tokens. Five small tasks on real Python projects, one run each, all on GLM 5.1 (2026-12-16, an early lol):
+
+| Task | Minutes | Cost |
+|---|---|---|
+| add missing tests | 3.9 | $0.08 |
+| fix a bug | 4.8 | $0.28 |
+| "add a proper CLI for this lib" | 10.8 | $0.60 |
+| add a function | 10.7 | $0.65 |
+| "drop python 2 support" | 11.7 | $0.73 |
+
+All five passed their hidden checks without a message from a person ([the record](../../evals/results/2026-12-16-lol-live-glm-5.1.md)). A stronger model costs more per token, and a big goal takes many times more of them. So for the first big one, [set a limit](#set-a-limit).
 
 ## Who runs on what
 The model you pick runs the main agent, always: it talks to you, decides and hands out the work. For the other roles lol picks from the same profile by itself (auto staff, on by default):
@@ -19,7 +41,7 @@ The model you pick runs the main agent, always: it talks to you, decides and han
 | judge, review | a strong one of another family than the one that did the work |
 | advisor | the planner's model; called rarely, for a hard question or a second opinion: it gets a brief and gives advice, with no tools |
 
-Small tasks stay on your model. With one model in the profile, or a list without prices, every role runs on yours, and `/model` says so (`staff: every role on glm-5.4`, above). To keep every role on your model for good, start lol with `LOL_AUTO_STAFF=0`. When it has picked, the status shows it as `staff: plan … · worker … · explore … · judge …`, each agent row names its model, and a run that used several ends with a `models:` line and what each cost. How it picks, and what it never picks: [auto staff](../idea/04-commands.md#auto-staff-a-smart-plan-cheap-code-a-strong-check).
+Small tasks stay on your model. With one model in the profile, or a list without prices, every role runs on yours, and `/model` says so (`staff: every role on glm-5.4`, above). To keep every role on your model for good, start lol with `LOL_AUTO_STAFF=0`. Each agent row names its model, and a run that used several ends with a `models:` line and what each cost. How it picks, and what it never picks: [auto staff](../idea/04-commands.md#auto-staff-a-smart-plan-cheap-code-a-strong-check).
 
 ## Say it in the task
 | You write | Effect |
@@ -32,7 +54,7 @@ Small tasks stay on your model. With one model in the profile, or a list without
 | "… with just opus" | every role on opus, for this task |
 | "from now on just glm 5.4" | every role on it, also in later sessions, until you pick with `/model` |
 | "… from now on use haiku for explore" | until you leave lol |
-| "use planx", "with 4 agents" | the workflow and how many helpers; see [Big tasks](big-tasks.md#what-happens-then) |
+| "with 4 agents" | how many helpers ([Big tasks](big-tasks.md#while-it-works)) |
 
 It holds for this task, unless you say "from now on". The main agent can't change in the middle of a task: use `/model` before you start. It is one model, never a mix: "kimi then glm orchestrates" gives it a fallback instead. `/model` shows a role with a list as its first model and how many more (`worker ds-4 +2`). More wordings: [the commands](../idea/04-commands.md#dynamic-say-it-in-words-per-command).
 
@@ -51,17 +73,17 @@ A fallback in another profile is refused, so a work key never pays for a persona
 ## See what was spent
 The status line under the prompt is always there. While a task runs it shows that task's time, ETA, tokens and cost; between tasks it shows the model and what the session spent so far:
 ```
- claude-opus-5-5 · 90.7k tok · $0.15
+ claude-opus-5-5 · 104k tok · $0.12
 ```
 Each agent row names the model that agent runs on. `/usage` shows the session and today:
 ```
 ❯ /usage
    agent  model                    in    out cached    cost   time
- ● main   work/claude-opus-5-5  12.3k   1.5k  75.6k   $0.14     0s
- session  90.7k tok · $0.15  (judge, compaction and pulses included)
- today    90.7k tok · $0.15  work/claude-opus-5-5
+ ● main   work/claude-opus-5-5   9.1k    530  90.9k   $0.10    26s
+ session  104k tok · $0.12  (judge, compaction and pulses included)
+ today    104k tok · $0.12  work/claude-opus-5-5
 ```
-A cost is calculated from the provider's price list, or from [models.dev](https://models.dev) when the provider has none. Your invoice decides. If a price is unknown, the cost stays empty; it is never shown as $0. On a flat-rate plan, go by the tokens.
+A cost is what the provider says it charged, when it says so (OpenRouter does); else it is calculated from its price list, or from [models.dev](https://models.dev) when it has none. Your invoice decides. A model without a price leaves the cost empty; it is never shown as $0. `~$1.23` means that a part is lol's own estimate: a reply that was cut off, that you stopped, that came without token usage, or that used a cache whose price is not listed. On a flat-rate plan, go by the tokens.
 
 ## Set a limit
 There is none unless you set one. A big task can cost a lot.
@@ -76,7 +98,7 @@ lol --max-turns 40      # stop after 40 replies of the main agent
 lol: --max-cost needs a priced model, and the price of work/claude-opus-5-5 is unknown, so the cap could not be enforced
 fix: pick a model with a known price (lol models), or cap with --max-turns
 ```
-- It can't count a reply for which the provider reports no token usage.
+- A reply without token usage, or one that was cut off, counts by an estimate on the high side.
 
 ## Long conversations
 When a conversation gets too long for the model, lol replaces the older part with a summary and goes on. `/compact` does it now. `/autocompact 60%` does it earlier, for every session from now on; `/autocompact auto` goes back to the default.

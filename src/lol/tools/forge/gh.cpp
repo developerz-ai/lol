@@ -1,9 +1,7 @@
 #include "lol/tools/forge/gh.hpp"
 
-#include "lol/tools/fs.hpp"
+#include "lol/tools/forge/body_file.hpp"
 #include "lol/tools/process.hpp"
-
-#include <unistd.h>
 
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/this_coro.hpp>
@@ -41,27 +39,6 @@ std::string trimmed(std::string_view s) {
     }
     return std::string(s);
 }
-
-// The request body file for `gh api --input`; removed on every exit path.
-class BodyFile {
-public:
-    explicit BodyFile(std::filesystem::path p) : path_(std::move(p)) {}
-
-    BodyFile(const BodyFile&) = delete;
-    BodyFile& operator=(const BodyFile&) = delete;
-    BodyFile(BodyFile&&) = delete;
-    BodyFile& operator=(BodyFile&&) = delete;
-
-    ~BodyFile() {
-        std::error_code ec; // nothing to do about a failed unlink of our own temp file
-        std::filesystem::remove(path_, ec);
-    }
-
-    [[nodiscard]] const std::filesystem::path& path() const noexcept { return path_; }
-
-private:
-    std::filesystem::path path_;
-};
 
 } // namespace
 
@@ -105,6 +82,33 @@ std::optional<Blame> ForgeState::judged(std::int64_t job) const {
     return it == judged_.end() ? std::nullopt : std::optional{it->second};
 }
 
+bool ForgeState::note_told(const std::string& comment, const std::string& updated) {
+    const std::scoped_lock lock(mutex_);
+    return told_.emplace(comment, updated).second;
+}
+
+void ForgeState::note_conversation(const std::string& pr_url, Conversation comments) {
+    const std::scoped_lock lock(mutex_);
+    conversations_.insert_or_assign(pr_url, std::move(comments));
+}
+
+Conversation ForgeState::conversation(const std::string& pr_url) const {
+    const std::scoped_lock lock(mutex_);
+    const auto it = conversations_.find(pr_url);
+    return it == conversations_.end() ? Conversation{} : it->second;
+}
+
+void ForgeState::note_receipt(std::int64_t pr, std::string text) {
+    const std::scoped_lock lock(mutex_);
+    receipts_.insert_or_assign(pr, std::move(text));
+}
+
+std::optional<std::string> ForgeState::receipt(std::int64_t pr) const {
+    const std::scoped_lock lock(mutex_);
+    const auto it = receipts_.find(pr);
+    return it == receipts_.end() ? std::nullopt : std::optional{it->second};
+}
+
 void ForgeState::note_repo(const std::filesystem::path& cwd, RepoInfo info) {
     const std::scoped_lock lock(mutex_);
     repos_.insert_or_assign(cwd, std::move(info));
@@ -138,10 +142,21 @@ void ForgeState::stop_waits() noexcept {
     }
 }
 
+std::vector<std::string> kept_from_gh(std::vector<std::string> secret_names) {
+    std::erase_if(secret_names, [](const std::string& name) {
+        return name == "GH_TOKEN" || name == "GITHUB_TOKEN";
+    });
+    return secret_names;
+}
+
 ProcessGhRunner::ProcessGhRunner(std::filesystem::path scratch_dir,
+                                 std::function<std::vector<std::string>()> secret_env,
                                  std::chrono::milliseconds deadline,
                                  SpawnHooks hooks)
-    : scratch_dir_(std::move(scratch_dir)), deadline_(deadline), hooks_(std::move(hooks)) {
+    : scratch_dir_(std::move(scratch_dir))
+    , secret_env_(std::move(secret_env))
+    , deadline_(deadline)
+    , hooks_(std::move(hooks)) {
 }
 
 ProcessGhRunner::~ProcessGhRunner() {
@@ -150,24 +165,22 @@ ProcessGhRunner::~ProcessGhRunner() {
 
 asio::awaitable<std::expected<GhOutput, std::string>> ProcessGhRunner::run(
     std::vector<std::string> args, std::string_view stdin_data, const std::filesystem::path& cwd) {
-    static std::atomic<unsigned> seq{0};
     std::optional<BodyFile> body;
     if (!stdin_data.empty()) {
-        const auto dir = scratch_dir_ / "gh";
-        std::error_code ec;
-        std::filesystem::create_directories(dir, ec);
-        if (ec) {
-            co_return std::unexpected(std::format("{}: {}", dir.string(), ec.message()));
+        auto file = BodyFile::write(scratch_dir_, stdin_data);
+        if (!file) {
+            co_return std::unexpected(file.error());
         }
-        body.emplace(dir / std::format("body-{}-{}.json", ::getpid(), ++seq));
-        if (auto w = write_private(body->path(), stdin_data); !w) {
-            co_return std::unexpected(w.error());
-        }
+        body.emplace(std::move(*file));
         args.emplace_back("--input");
         args.push_back(body->path().string());
     }
     const auto label = describe(args);
-    SpawnSpec spec{.argv = {"gh"}, .cwd = cwd, .env = child_environment({}), .hooks = hooks_};
+    ChildEnv env;
+    if (secret_env_) {
+        env.strip = kept_from_gh(secret_env_());
+    }
+    SpawnSpec spec{.argv = {"gh"}, .cwd = cwd, .env = child_environment(env), .hooks = hooks_};
     spec.argv.insert(spec.argv.end(), args.begin(), args.end());
     auto r = co_await run_command(std::move(spec), kMaxOut, deadline_);
     if (!r) {
@@ -382,6 +395,16 @@ run_paced(GhRunner& gh, const std::vector<std::string>& args, const std::filesys
 
 } // namespace
 
+std::expected<void, std::string> refuse_partial(const json::value& response) {
+    if (const auto* errors = at(response, {"errors"});
+        errors != nullptr && errors->is_array() && !errors->as_array().empty()) {
+        return std::unexpected(
+            std::format("GitHub returned partial data ({}): nothing follows from it, try again",
+                        str_at(errors->as_array().front(), {"message"})));
+    }
+    return {};
+}
+
 asio::awaitable<std::expected<std::string, std::string>>
 run_text(GhRunner& gh, std::vector<std::string> args, const std::filesystem::path& cwd) {
     const auto label = describe(args);
@@ -430,6 +453,19 @@ run_json(GhRunner& gh, std::vector<std::string> args, const std::filesystem::pat
                         trimmed(std::string_view(r->out).substr(0, kExcerpt))));
     }
     co_return v;
+}
+
+std::vector<std::string> pr_query(std::string_view query, std::int64_t pr) {
+    return {"api",
+            "graphql",
+            "-F",
+            "owner={owner}",
+            "-F",
+            "name={repo}",
+            "-F",
+            std::format("number={}", pr),
+            "-f",
+            std::format("query={}", query)};
 }
 
 asio::awaitable<std::expected<std::int64_t, std::string>>
@@ -489,7 +525,8 @@ asio::awaitable<std::expected<RepoInfo, std::string>> repo_info(GhRunner& gh,
     }
     constexpr std::string_view kRepoQuery =
         "query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { "
-        "nameWithOwner defaultBranchRef { name } viewerPermission } }";
+        "nameWithOwner defaultBranchRef { name } viewerPermission squashMergeAllowed "
+        "mergeCommitAllowed rebaseMergeAllowed } }";
     std::vector<std::string> argv{"api",
                                   "graphql",
                                   "-F",
@@ -504,7 +541,16 @@ asio::awaitable<std::expected<RepoInfo, std::string>> repo_info(GhRunner& gh,
     }
     RepoInfo info{.name_with_owner = str_at(*v, {"data", "repository", "nameWithOwner"}),
                   .default_branch = str_at(*v, {"data", "repository", "defaultBranchRef", "name"}),
-                  .viewer_permission = str_at(*v, {"data", "repository", "viewerPermission"})};
+                  .viewer_permission = str_at(*v, {"data", "repository", "viewerPermission"}),
+                  .methods = {}};
+    for (const auto& [key, method] : {std::pair{"squashMergeAllowed", "squash"},
+                                      std::pair{"mergeCommitAllowed", "merge"},
+                                      std::pair{"rebaseMergeAllowed", "rebase"}}) {
+        const auto* allowed = at(*v, {"data", "repository", key});
+        if (allowed != nullptr && allowed->is_bool() && allowed->as_bool()) {
+            info.methods.emplace_back(method);
+        }
+    }
     if (info.name_with_owner.empty()) {
         co_return std::unexpected(std::string("the repository could not be read: no repository "
                                               "in GitHub's answer"));

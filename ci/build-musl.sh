@@ -49,7 +49,9 @@ fi
 
 cmake --preset dist-linux -DVCPKG_OVERLAY_TRIPLETS="$PWD/ci/triplets" -DLOL_VERSION_STRING="$LOL_VERSION"
 # lol only: the kernel bench in this preset is graded elsewhere (bench/run.sh, CI's kernel bench).
+ccache --zero-stats >/dev/null
 cmake --build --preset dist-linux --target lol
+ccache --show-stats # few hits on a small change: the cache did not come back
 
 bin=build/dist-linux/lol
 file "$bin" | grep -Eq 'statically linked|static-pie linked' || {
@@ -64,6 +66,13 @@ strip "$bin"
 got=$("$bin" --version)
 [ "$got" = "lol $LOL_VERSION" ] || {
     echo "build-musl: $bin --version printed '$got', want 'lol $LOL_VERSION'" >&2
+    exit 1
+}
+# An exception thrown and caught in the static binary: printing to a full device throws in main().
+rc=0
+"$bin" -h >/dev/full 2>/dev/null || rc=$?
+[ "$rc" -eq 1 ] || {
+    echo "build-musl: $bin -h >/dev/full exited $rc, want 1 (the unwinder is broken)" >&2
     exit 1
 }
 ls -l "$bin"

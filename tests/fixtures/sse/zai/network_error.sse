@@ -1,0 +1,6 @@
+data: {"id":"gen-1","object":"chat.completion.chunk","created":1765713600,"model":"glm-test","choices":[{"index":0,"delta":{"role":"assistant","content":"Half a "},"finish_reason":null}]}
+
+data: {"id":"gen-1","object":"chat.completion.chunk","created":1765713600,"model":"glm-test","choices":[{"index":0,"delta":{},"finish_reason":"network_error"}]}
+
+data: [DONE]
+

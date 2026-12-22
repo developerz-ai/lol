@@ -37,6 +37,27 @@ export const red = (message: string): ScriptExit => new ScriptExit(EXIT.red, mes
 export const shutdown = new AbortController();
 
 /**
+ * Ends `stream`; resolves when all that was written to it is read, or its reader is gone. Bun calls
+ * back at once for an empty write and reports nothing pending, so only end() can be waited for.
+ */
+const drained = (stream: NodeJS.WriteStream): Promise<void> =>
+  new Promise((resolve) => {
+    stream.once('error', () => resolve());
+    stream.end(() => resolve());
+  });
+
+/** How long a cancelled script still waits for a reader that may have stopped reading. */
+const CANCELLED_DRAIN_MS = 500;
+
+/** Resolves CANCELLED_DRAIN_MS after a Ctrl-C, one that came before the call included. */
+const cancelled = (): Promise<void> =>
+  new Promise((resolve) => {
+    const soon = (): void => void setTimeout(resolve, CANCELLED_DRAIN_MS);
+    if (shutdown.signal.aborted) soon();
+    else shutdown.signal.addEventListener('abort', soon);
+  });
+
+/**
  * Run a script body and exit with its code. A ScriptExit prints its message; anything else is a
  * bug in the script: its stack goes to stderr and the exit is 1, never a silent 0.
  */
@@ -58,9 +79,9 @@ export async function main(body: () => Promise<number>): Promise<never> {
       code = EXIT.red;
     }
   }
-  if (shutdown.signal.aborted) {
-    process.stderr.write('interrupted\n');
-    code = 130;
-  }
-  process.exit(code);
+  if (shutdown.signal.aborted) process.stderr.write('interrupted\n');
+  // process.exit drops what a slow reader has not taken yet: a CI log lost its verdict that way.
+  const read = Promise.all([drained(process.stdout), drained(process.stderr)]);
+  await Promise.race([read, cancelled()]);
+  process.exit(shutdown.signal.aborted ? 130 : code);
 }

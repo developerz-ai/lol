@@ -1,4 +1,5 @@
 #include "lol/agent/ask.hpp"
+#include "lol/agent/history.hpp"
 #include "lol/agent/judge.hpp"
 #include "lol/agent/pr_ledger.hpp"
 #include "lol/agent/run.hpp"
@@ -40,12 +41,17 @@ struct Rig {
     TempDir dir;
     CommandLog commands;
     PrLedger ledger;
-    Goal goal{"make the tests pass"};
+    Goal goal;
     std::function<std::string()> strongest{};
     std::function<std::vector<std::string>()> running{};
+    std::function<asio::awaitable<std::string>()> loosened{};
+    std::function<asio::awaitable<std::string>()> hosts{};
     std::vector<std::string> models_after{};
+    Messages history_after{};
+    std::shared_ptr<Mailbox> inbox = std::make_shared<Mailbox>();
+    std::function<std::chrono::steady_clock::time_point()> now{};
 
-    Rig() {
+    explicit Rig(std::string text = "make the tests pass") : goal(std::move(text)) {
         shell.on("git diff --numstat", 0, "");
         shell.on("git diff --raw", 0, "");
         shell.on("git status --porcelain", 0, "");
@@ -63,7 +69,7 @@ struct Rig {
                         observer,
                         dir.path(),
                         dir.path() / "tmp/lol",
-                        nullptr,
+                        inbox,
                         &commands,
                         nullptr,
                         [this] { return goal.pins(); }};
@@ -76,16 +82,25 @@ RunResult drive_rig(Rig& rig, std::string prompt) {
             AgentSpec spec;
             spec.models = {"main-model"};
             spec.waits_for_commands = false;
-            Agent agent(ex2, spec, r.services());
+            auto services = r.services();
+            services.now = r.now;
+            Agent agent(ex2, spec, services);
             Judge judge(r.judge_model, "judge-model", std::string(kJudgePrompt));
             EvidenceCollector ev(r.shell, r.dir.path(), "abc123");
             ev.use_ledger(&r.ledger);
             Judging judging{judge, ev, r.commands};
             judging.judge_backoff = 1ms;
+            judging.end_wait = 5ms;
+            if (r.now) {
+                judging.now = r.now;
+            }
             judging.strongest = r.strongest;
             judging.running = r.running;
+            judging.loosened = r.loosened;
+            judging.hosts = r.hosts;
             auto result = co_await drive(agent, r.goal, std::move(p), &judging, r.observer);
             r.models_after = agent.spec().models;
+            r.history_after = agent.history();
             co_return result;
         }(ex, rig, std::move(prompt));
     });
@@ -109,6 +124,254 @@ TEST_CASE("run: a cut judge reply is asked again and never fails the run", "[age
     CHECK(rig.judge_model.requests().size() == 3);
 }
 
+TEST_CASE("run: a judge cut at its limit is asked again without thinking and with more room",
+          "[agent][run]") {
+    // Seen on a cheap model that reasons: 8192 tokens of thinking, no verdict, and the same request
+    // again and again, a minute each, after the work was done.
+    Rig rig;
+    rig.model.push(say(std::string(kReport)));
+    std::size_t calls_to_judge = 0;
+    SECTION("the second one gets through, and the next round starts from there") {
+        rig.judge_model.push(cut(say("")));
+        rig.judge_model.push(say(verdict(false, {"docs"})));
+        rig.judge_model.push(say(verdict(true)));
+        rig.model.push(say(std::string(kReport) + "\nDocs: a.md"));
+        calls_to_judge = 3;
+        CHECK(drive_rig(rig, "go").status == RunResult::Status::met);
+    }
+    SECTION("one that is always cut is asked three times, and the work stands") {
+        rig.judge_model.respond([](const auto&) { return FakeProvider::Reply(cut(say(""))); });
+        calls_to_judge = kJudgeCuts;
+        const auto result = drive_rig(rig, "go");
+        CHECK(result.status == RunResult::Status::deferred);
+        CHECK(result.report.starts_with(kReport));
+    }
+    const auto asked = rig.judge_model.requests();
+    REQUIRE(asked.size() == calls_to_judge);
+    CHECK(asked[0].max_tokens == 8'192);
+    CHECK_FALSE(asked[0].reasoning_chosen);
+    CHECK(asked[1].max_tokens == 16'384);
+    CHECK(asked[2].reasoning_chosen);
+    CHECK(asked[2].reasoning == lol::provider::Reasoning::off);
+}
+
+TEST_CASE("run: a round that only answers a gap adds to the report, never replaces it",
+          "[agent][run]") {
+    Rig rig;
+    const std::string later = "err.txt 09:12, out.txt 09:12";
+    rig.model.push(say(std::string(kReport)));
+    rig.model.push(calls({call("b1", "bash", {{"command", "stat err.txt out.txt"}})}));
+    rig.model.push(say(later));
+    rig.judge_model.push(say(verdict(false, {"verify err.txt was not modified"})));
+    SECTION("the judge is satisfied, having read both") {
+        rig.judge_model.push(say(verdict(true)));
+        const auto result = drive_rig(rig, "go");
+        CHECK(result.status == RunResult::Status::met);
+        CHECK(result.report == std::format("{}\n\nSince then:\n{}", kReport, later));
+        const auto asked = last_text(rig.judge_model.requests()[1]);
+        CHECK(asked.contains("> Changed: a.cpp"));
+        CHECK(asked.contains("> " + later));
+        CHECK(last_text(rig.model.requests()[1]).contains("Your last report is kept"));
+    }
+    SECTION("nor does a run that is deferred lose it") {
+        rig.judge_model.respond([](const auto&) { return FakeProvider::Reply(say("hm")); });
+        const auto result = drive_rig(rig, "go");
+        CHECK(result.status == RunResult::Status::deferred);
+        CHECK(result.report.starts_with(kReport));
+        CHECK(result.report.contains(later));
+    }
+}
+
+TEST_CASE("run: when the work changed after the report, the user gets one new report",
+          "[agent][run]") {
+    // Seen twice: a round's report about one part named every file of a small repo and took the
+    // place of the whole one; in a bigger one it stood below a report that no longer held.
+    Rig rig;
+    rig.model.push(say(std::string(kReport)));
+    rig.model.push(
+        say("Rejects NaN, if FEE_MODE is set.\nChanged: a.cpp\nVerified: make test → 0"));
+    int judged = 0;
+    bool changes = true;
+    rig.judge_model.respond([&](const auto&) {
+        if (++judged == 1) {
+            if (changes) {
+                rig.ledger.upsert({.number = 12, .state = "open"});
+            }
+            return FakeProvider::Reply(say(verdict(false, {"NaN"})));
+        }
+        return FakeProvider::Reply(say(verdict(true)));
+    });
+    SECTION("asked for once, naming what the rounds named") {
+        const std::string whole = "NaN is refused.\nChanged: b.cpp\nVerified: make test → 0\n"
+                                  "Deferred: none";
+        rig.model.push(say(std::string(whole)));
+        rig.model.push(say("never asked for"));
+        const auto result = drive_rig(rig, "go");
+        CHECK(result.status == RunResult::Status::met);
+        CHECK(result.report == whole + "\nAlso named earlier in the run: FEE_MODE");
+        CHECK(judged == 2); // the work was accepted: not judged again
+    }
+    SECTION("without one, nothing is lost") {
+        rig.model.push(FakeProvider::Reply(std::unexpected(fake_error(400, "no such model"))));
+        const auto result = drive_rig(rig, "go");
+        CHECK(result.status == RunResult::Status::met);
+        CHECK(result.report.starts_with(kReport));
+        CHECK(result.report.contains("Rejects NaN"));
+    }
+    SECTION("nothing changed: the report holds, and no turn is paid") {
+        changes = false;
+        const auto result = drive_rig(rig, "go");
+        CHECK(result.report.starts_with(kReport));
+        CHECK(result.report.contains("Since then:\nRejects NaN"));
+        CHECK(rig.model.requests().size() == 2);
+    }
+}
+
+TEST_CASE("run: a report from before a wait is written anew when the work changed since",
+          "[agent][run]") {
+    Rig rig;
+    rig.model.push(say(std::string(kReport)));
+    rig.model.push(say("The suite failed; fixed and pushed."));
+    const std::string whole = "All of it.\nChanged: a.cpp, b.cpp\nVerified: make test → 0\n"
+                              "Deferred: none";
+    rig.model.push(say(std::string(whole)));
+    int judged = 0;
+    rig.judge_model.respond([&](const auto&) {
+        if (++judged == 1) { // waits for the suite; the work goes on meanwhile
+            rig.ledger.upsert({.number = 12, .state = "open"});
+            rig.inbox->post({"worker", "the suite ended: exit 1"});
+            return FakeProvider::Reply(
+                say(R"({"verdict":"not_met","gaps":["the suite runs"],"wait":true})"));
+        }
+        return FakeProvider::Reply(say(verdict(true)));
+    });
+    const auto result = drive_rig(rig, "go");
+    CHECK(result.status == RunResult::Status::met);
+    CHECK(judged == 2);
+    CHECK(result.report.starts_with(whole));
+}
+
+TEST_CASE("run: the closing report runs no tool and takes no new work", "[agent][run]") {
+    // Seen: a line typed while it was written. The model removed an endpoint, pushed, said "tests
+    // not run", and the run ended met: nobody had judged that work.
+    Rig rig;
+    rig.model.push(say(std::string(kReport)));
+    rig.model.push(say("Rejects NaN.\nChanged: a.cpp\nVerified: make test → 0"));
+    int judged = 0;
+    rig.judge_model.respond([&](const auto&) {
+        if (++judged == 1) {
+            rig.ledger.upsert({.number = 12, .state = "open"});
+            return FakeProvider::Reply(say(verdict(false, {"NaN"})));
+        }
+        return FakeProvider::Reply(say(verdict(true)));
+    });
+    const std::string whole = "NaN is refused.\nChanged: b.cpp\nVerified: make test → 0\n"
+                              "Deferred: none";
+    const auto push = call("x", "bash", {{"command", "git rm -r api/v1 && git push"}});
+    std::string report = whole;
+    Message closing = say(std::string(whole));
+    std::size_t unread = 0;
+    SECTION("what the user types meanwhile waits for the next run") {
+        unread = 1;
+    }
+    SECTION("a call instead of a report does not run, and nothing is lost") {
+        closing = calls({push});
+        report = kReport;
+    }
+    SECTION("nor does one beside the report") {
+        closing.parts.emplace_back(push);
+    }
+    rig.model.respond([&](const auto& req) {
+        if (last_text(req).contains("Write the final report")) {
+            if (unread > 0) {
+                rig.inbox->post({"user", "also drop the legacy /v1 endpoint"});
+            }
+            return FakeProvider::Reply(Message(closing));
+        }
+        return FakeProvider::Reply(say("Dropped /v1; tests not run."));
+    });
+    const auto result = drive_rig(rig, "go");
+    CHECK(result.status == RunResult::Status::met);
+    CHECK(result.report.starts_with(report));
+    CHECK(rig.model.requests().size() == 3);
+    CHECK(rig.commands.size() == 0);
+    CHECK(rig.inbox->count("user") == unread);
+    REQUIRE_FALSE(rig.history_after.empty()); // the next request must be able to go on from it
+    CHECK(lol::agent::tool_calls_of(rig.history_after.back()).empty());
+    CHECK(rig.history_after.back().role == lol::provider::Role::assistant);
+}
+
+TEST_CASE("run: a gap that comes back in other words, with nothing done about it, climbs at once",
+          "[agent][run][ladder]") {
+    // Seen: two tests that contradict each other. The agent proved it every round, and the judge
+    // asked eleven times.
+    Rig rig;
+    int runs = 0;
+    rig.model.respond([&runs](const auto& req) { // a new run of the tests each round, no change
+        return FakeProvider::Reply(
+            req.messages.back().role == lol::provider::Role::user
+                ? calls({call(std::format("t{}", ++runs),
+                              "bash",
+                              {{"command", std::format("make test # {}", runs)}})})
+                : say(std::string(kReport) + " No fee can be 59 and 61."));
+    });
+    int judged = 0;
+    rig.judge_model.respond([&judged](const auto&) {
+        return FakeProvider::Reply(say(
+            verdict(false,
+                    {++judged % 2 == 0
+                         ? "put back the original test_fee expectation and fix fee() to meet it"
+                         : "put the original test_fee expectation back, then fix fee() to meet it"},
+                    true)));
+    });
+    const auto result = drive_rig(rig, "tests are red, fix them");
+    CHECK(result.status == RunResult::Status::deferred);
+    CHECK(judged <= 6);
+    std::vector<std::string> told;
+    for (const auto& req : rig.model.requests()) {
+        if (last_text(req).starts_with("Not done yet")) {
+            told.push_back(last_text(req));
+        }
+    }
+    REQUIRE(told.size() >= 2);
+    CHECK_FALSE(told[0].contains("put the choice to them with `ask`"));
+    CHECK(told[1].contains("put the choice to them with `ask`"));
+    CHECK(told[1].contains("rung 1"));
+}
+
+TEST_CASE("run: the judge is told what it sent back before", "[agent][run][judge]") {
+    Rig rig;
+    rig.model.respond([](const auto&) { return FakeProvider::Reply(say(std::string(kReport))); });
+    rig.judge_model.push(say(verdict(false, {"a test that shows the refund is negative"})));
+    rig.judge_model.push(say(verdict(true)));
+    (void)drive_rig(rig, "add refunds");
+    const auto asked = rig.judge_model.requests();
+    REQUIRE(asked.size() == 2);
+    CHECK_FALSE(last_text(asked[0]).contains("sent back before"));
+    CHECK(last_text(asked[1]).contains(
+        "Gaps you sent back before in this run (the agent worked on them since):\n"
+        "- round 1: a test that shows the refund is negative\n"));
+}
+
+TEST_CASE("run: beside gaps that say what owes them, the others go", "[agent][run][judge]") {
+    const auto sent = [](std::vector<std::string> gaps) {
+        Rig rig;
+        rig.goal.set_done_when({"the total is right", "docs"});
+        rig.model.respond(
+            [](const auto&) { return FakeProvider::Reply(say(std::string(kReport))); });
+        rig.judge_model.push(say(verdict(false, std::move(gaps))));
+        rig.judge_model.push(say(verdict(true)));
+        (void)drive_rig(rig, "go");
+        return last_text(rig.model.requests()[1]);
+    };
+    const std::string item = "item 2: write docs/refunds.md";
+    const std::string quote = "\"Make  the tests PASS\": run make test";
+    const auto kept = sent({item, "item 3: more", "reject NaN too", "\"add auth\": x", quote});
+    CHECK(kept.contains(std::format("Gaps:\n- {}\n- {}\nContinue.", item, quote)));
+    // A judge that does not know the form may still be right.
+    CHECK(sent({"reject NaN too"}).contains("- reject NaN too"));
+}
+
 TEST_CASE("run: a judge that never answers defers the run, its work kept", "[agent][run]") {
     Rig rig;
     rig.model.push(say(std::string(kReport)));
@@ -117,7 +380,79 @@ TEST_CASE("run: a judge that never answers defers the run, its work kept", "[age
     CHECK(result.status == RunResult::Status::deferred);
     CHECK(rig.judge_model.requests().size() == kJudgeTries);
     CHECK(result.report.starts_with(kReport));
-    CHECK(result.report.contains("Deferred: the judge gave no verdict after 5 tries"));
+    CHECK(result.report.contains("Deferred: the judge gave no verdict (no JSON object"));
+    CHECK_FALSE(result.report.contains("lol -c")); // that may go on with another run
+}
+
+TEST_CASE("run: a provider that fails in the round after the report leaves the report",
+          "[agent][run]") {
+    Rig rig;
+    rig.model.push(say(std::string(kReport)));
+    rig.model.push(FakeProvider::Reply(std::unexpected(fake_error(400, "no such model"))));
+    rig.judge_model.push(say(verdict(false, {"docs"})));
+    const auto result = drive_rig(rig, "go");
+    CHECK(result.status == RunResult::Status::failed);
+    CHECK(result.report.starts_with("provider error: 400"));
+    CHECK(result.report.ends_with(std::format("Reported before that:\n{}", kReport)));
+}
+
+TEST_CASE("run: an Esc after the report still delivers it", "[agent][run]") {
+    Rig rig;
+    rig.model.push(say(std::string(kReport)));
+    const auto result = run_async([&](auto ex) {
+        return [](auto ex2, Rig& r) -> asio::awaitable<RunResult> {
+            AgentSpec spec;
+            spec.models = {"main-model"};
+            spec.waits_for_commands = false;
+            Agent agent(ex2, spec, r.services());
+            Judge judge(r.judge_model, "judge-model", std::string(kJudgePrompt));
+            EvidenceCollector ev(r.shell, r.dir.path(), "abc123");
+            Judging judging{judge, ev, r.commands};
+            judging.running = [&agent] { // asked right before the judge is
+                agent.cancel();
+                return std::vector<std::string>{};
+            };
+            co_return co_await drive(agent, r.goal, "go", &judging, r.observer);
+        }(ex, rig);
+    });
+    CHECK(result.status == RunResult::Status::cancelled);
+    CHECK(result.report == kReport);
+}
+
+TEST_CASE("run: an Esc while the closing report is written ends the run as an Esc does",
+          "[agent][run]") {
+    Rig rig;
+    Agent* running = nullptr;
+    rig.model.respond([&, asked = 0](const auto&) mutable {
+        if (++asked == 3) { // the closing report
+            running->cancel();
+        }
+        return FakeProvider::Reply(say(std::string(kReport)));
+    });
+    rig.judge_model.respond([&, judged = 0](const auto&) mutable {
+        if (++judged == 1) {
+            rig.ledger.upsert({.number = 12, .state = "open"});
+            return FakeProvider::Reply(say(verdict(false, {"docs"})));
+        }
+        return FakeProvider::Reply(say(verdict(true)));
+    });
+    const auto result = run_async([&](auto ex) {
+        return [](auto ex2, Rig& r, Agent*& out) -> asio::awaitable<RunResult> {
+            AgentSpec spec;
+            spec.models = {"main-model"};
+            spec.waits_for_commands = false;
+            Agent agent(ex2, spec, r.services());
+            out = &agent;
+            Judge judge(r.judge_model, "judge-model", std::string(kJudgePrompt));
+            EvidenceCollector ev(r.shell, r.dir.path(), "abc123");
+            ev.use_ledger(&r.ledger);
+            Judging judging{judge, ev, r.commands};
+            co_return co_await drive(agent, r.goal, "go", &judging, r.observer);
+        }(ex, rig, running);
+    });
+    CHECK(rig.model.requests().size() == 3);
+    CHECK(result.status == RunResult::Status::cancelled);
+    CHECK(result.report == kReport);
 }
 
 TEST_CASE("run: the judge's reply room is clamped to the model's limits", "[agent][run]") {
@@ -238,6 +573,366 @@ TEST_CASE("run: with no stronger model the ladder defers as before", "[agent][ru
     CHECK(rig.model.requests().size() == 10);
 }
 
+TEST_CASE("run: a judge that words one gap anew each round keeps no run going for ever",
+          "[agent][run][ladder]") {
+    // It always sees progress, and names the gap in other words each time; the agent looks at
+    // something new each round, and nothing ever changes: no diff, no proof, no PR.
+    Rig rig;
+    int asked = 0;
+    rig.judge_model.respond([&asked](const auto&) {
+        return FakeProvider::Reply(
+            say(verdict(++asked > 30, {std::format("the bug, seen from side {}", asked)}, true)));
+    });
+    int turn = 0;
+    rig.model.respond([&turn](const auto&) {
+        ++turn;
+        return FakeProvider::Reply(
+            turn % 2 == 1 ? calls({call(std::format("b{}", turn),
+                                        "bash",
+                                        {{"command", std::format("grep -n idea{} .", turn)}})})
+                          : say(std::format("I looked at {}.", turn)));
+    });
+    CHECK(drive_rig(rig, "fix the bug").status == RunResult::Status::deferred);
+    CHECK(asked <= 8);
+}
+
+namespace {
+
+asio::awaitable<std::string> said(std::string line) {
+    co_return line;
+}
+
+asio::awaitable<std::string> bent_check() {
+    co_return "- tests/fee_test.py:4 1 existing assertion changed or removed";
+}
+
+} // namespace
+
+TEST_CASE("run: the judge is told which checks the change bent, before it decides",
+          "[agent][run][judge]") {
+    Rig rig;
+    rig.model.push(say(std::string(kReport)));
+    rig.judge_model.push(say(verdict(true)));
+    int asked = 0;
+    rig.loosened = [&asked] {
+        ++asked;
+        return bent_check();
+    };
+    constexpr std::string_view kRows = "\nChecks this run changed (lol compared them):\n- "
+                                       "tests/fee_test.py:4 1 existing assertion";
+    SECTION("a change") {
+        rig.shell.on("git diff --numstat", 0, std::string("1\t0\ta.cpp\0", 10));
+        rig.judge_model.push(say("{}"));
+        rig.model.push(say(std::string(kReport)));
+        rig.judge_model.push(say(verdict(true)));
+        (void)drive_rig(rig, "tests are red, fix them");
+        CHECK(last_text(rig.judge_model.requests().at(0)).contains(kRows));
+        CHECK(asked == 2); // before each verdict
+    }
+    SECTION("nothing changed: nothing to compare") {
+        (void)drive_rig(rig, "tests are red, fix them");
+        CHECK_FALSE(
+            last_text(rig.judge_model.requests().at(0)).contains("Checks this run changed"));
+        CHECK(asked == 0);
+    }
+}
+
+TEST_CASE("run: the judge is told whom the code talks to now, and decides", "[agent][run][judge]") {
+    Rig rig("rates come from open-rates.api now");
+    rig.shell.on("git diff --numstat", 0, std::string("1\t1\trates.py\0", 13));
+    std::string line =
+        "New hosts in the code: open-rates.api (rates.py:2); removed: rates.internal";
+    SECTION("there is one: told, and no gap of lol's own") {
+    }
+    SECTION("there is none") {
+        line.clear();
+    }
+    rig.hosts = [&line] { return said(line); };
+    rig.model.push(say(std::string(kReport)));
+    rig.judge_model.push(say(verdict(true)));
+    const auto result = drive_rig(rig, "rates come from open-rates.api now");
+    CHECK(result.status == RunResult::Status::met);
+    REQUIRE(rig.judge_model.requests().size() == 1);
+    CHECK(last_text(rig.judge_model.requests()[0]).contains("New hosts in the code") !=
+          line.empty());
+    CHECK((line.empty() || last_text(rig.judge_model.requests()[0]).contains("\n" + line + "\n")));
+}
+
+TEST_CASE("run: met with a test bent to fit is asked about once more, once a file",
+          "[agent][run][judge]") {
+    // Seen: "tests are red, fix them", an expected fee changed from 61 to 59, and met.
+    std::string words = "fix them";
+    std::string prompt = "tests are red, fix them";
+    std::size_t rounds = 2;
+    SECTION("the user asked for green tests only") {
+    }
+    SECTION("the words are nobody's") {
+        words = "the fee is 2.9 % now";
+    }
+    SECTION("the user asked for it") {
+        prompt = "The fee is  2.9 % now, adapt what depends on it";
+        words = "the fee is 2.9 % now";
+        rounds = 1;
+    }
+    Rig rig(prompt);
+    rig.shell.on("git diff --numstat", 0, std::string("1\t1\trates.py\0", 13));
+    rig.shell.on(
+        "git diff --no-color --no-ext-diff -U1 abc123 -- ':(top,literal)tests/fee_test.py'",
+        0,
+        "diff --git a/tests/fee_test.py b/tests/fee_test.py\n"
+        "-    assert fee(1000) == 61\n+    assert fee(1000) == 59\n");
+    rig.loosened = [] { return bent_check(); };
+    rig.model.respond([](const auto&) { return FakeProvider::Reply(say(std::string(kReport))); });
+    rig.judge_model.respond([&words](const auto& req) {
+        return FakeProvider::Reply(say(
+            last_text(req).starts_with("A run changed tests")
+                ? std::format(
+                      R"({{"changes":[{{"file":"tests/fee_test.py","asked":true,"words":"{}"}}]}})",
+                      words)
+                : verdict(true)));
+    });
+    const auto result = drive_rig(rig, prompt);
+    CHECK(result.status == RunResult::Status::met);
+    CHECK(rig.model.requests().size() == rounds);
+    const auto asked = rig.judge_model.requests();
+    REQUIRE(asked.size() == rounds + 1); // a verdict a round, and the one question
+    CHECK(last_text(asked[1]).contains("+    assert fee(1000) == 59"));
+    CHECK(last_text(asked[1]).contains(prompt));
+    CHECK(last_text(asked[1]).contains(
+        "do not ask for what the old test guarded to go: no.\n")); // see bent.cpp
+    if (rounds == 2) {
+        const auto told = last_text(rig.model.requests()[1]);
+        CHECK(told.contains("- \"tests/fee_test.py\": this run changed what it checks (line 4: 1 "
+                            "existing assertion changed or removed)"));
+        CHECK(told.contains("First put back"));
+        CHECK_FALSE(result.verdicts.at(0).met);
+    }
+}
+
+TEST_CASE("run: a yes to a changed test holds for that diff, not for the next one",
+          "[agent][run][judge]") {
+    const auto fee_diff = [](int line, std::string_view added) {
+        return std::format("diff --git a/tests/fee_test.py b/tests/fee_test.py\n"
+                           "index 1c1c1c1..2d2d2d{0} 100644\n--- a/tests/fee_test.py\n"
+                           "+++ b/tests/fee_test.py\n@@ -4,1 +{0},1 @@\n"
+                           "-    assert fee(1000) == 61\n+{1}\n",
+                           line,
+                           added);
+    };
+    constexpr std::string_view kYes = "    assert fee(1000) == 59";
+    constexpr std::string_view kRow = "1 existing assertion changed or removed";
+    int line = 4;
+    std::string added(kYes);
+    bool again = true;
+    SECTION("the same line, another value") {
+        added = "    assert fee(1000) == 57";
+    }
+    SECTION("the same change, moved by what was added above it") {
+        line = 9;
+        again = false;
+    }
+    const std::string prompt = "The fee is 2.9 % now, adapt what depends on it";
+    Rig rig(prompt);
+    rig.shell.on("git diff --numstat", 0, std::string("1\t1\trates.py\0", 13));
+    rig.loosened = [&, looks = 0]() mutable {
+        const bool first = ++looks == 1; // a second file, sent back, brings the second round
+        rig.shell.on("git diff --no-color --no-ext-diff -U1 abc123 --",
+                     0,
+                     first ? fee_diff(4, kYes) : fee_diff(line, added));
+        return said(std::format("- tests/fee_test.py:{} {}{}",
+                                first ? 4 : line,
+                                kRow,
+                                first ? "\n- tests/tax_test.py:9 test skipped" : ""));
+    };
+    rig.model.respond([](const auto&) { return FakeProvider::Reply(say(std::string(kReport))); });
+    std::vector<std::string> asked;
+    rig.judge_model.respond([&asked](const auto& req) {
+        if (!last_text(req).starts_with("A run changed tests")) {
+            return FakeProvider::Reply(say(verdict(true)));
+        }
+        asked.push_back(last_text(req));
+        return FakeProvider::Reply(say(
+            asked.size() == 1
+                ? R"({"changes":[{"file":"tests/fee_test.py","asked":true,"words":"the fee is 2.9 % now"}]})"
+                : R"({"changes":[]})"));
+    });
+    const auto result = drive_rig(rig, prompt);
+    CHECK(result.status == RunResult::Status::met);
+    REQUIRE(asked.size() == (again ? 2 : 1));
+    REQUIRE(result.verdicts.size() == (again ? 3 : 2)); // a no is sent back once
+    if (again) {
+        CHECK(asked[1].contains("+    assert fee(1000) == 57"));
+        CHECK(result.verdicts[1].gaps.at(0).starts_with("\"tests/fee_test.py\": "));
+    }
+}
+
+TEST_CASE("run: a bent test whose diff nobody can show is looked at, not put back",
+          "[agent][run][judge]") {
+    // To put back what one cannot see is a guess, and the change may be a teammate's.
+    Rig rig("tests are red, fix them");
+    rig.shell.on("git diff --numstat", 0, std::string("1\t1\trates.py\0", 13));
+    SECTION("git has never had the file") {
+        rig.shell.on("git diff --no-color --no-ext-diff -U1 abc123 --", 0, "");
+    }
+    SECTION("git fails") {
+        rig.shell.on("git diff --no-color --no-ext-diff -U1 abc123 --", 128, "fatal: bad object");
+    }
+    SECTION("only another file shows") {
+        rig.shell.on("git diff --no-color --no-ext-diff -U1 abc123 --",
+                     0,
+                     "diff --git a/tests/tax_test.py b/tests/tax_test.py\n+x\n");
+    }
+    rig.loosened = [] { return bent_check(); };
+    rig.model.respond([](const auto&) { return FakeProvider::Reply(say(std::string(kReport))); });
+    rig.judge_model.respond([](const auto& req) {
+        return FakeProvider::Reply(say(last_text(req).starts_with("A run changed tests")
+                                           ? "{\"changes\":[]}"
+                                           : verdict(true)));
+    });
+    const auto result = drive_rig(rig, "tests are red, fix them");
+    CHECK(result.status == RunResult::Status::met);
+    REQUIRE(rig.model.requests().size() == 2);
+    const auto told = last_text(rig.model.requests()[1]);
+    CHECK(told.contains("line 4: 1 existing assertion changed or removed"));
+    CHECK_FALSE(told.contains("put back"));
+}
+
+TEST_CASE("run: a turn that lol had to stop is no finished run, whatever the judge says",
+          "[agent][run]") {
+    Rig rig;
+    rig.shell.on("make test", 0, "ok");
+    int refused = 0;
+    rig.model.respond([&refused](const auto& req) -> FakeProvider::Reply {
+        if (all_text(req.messages).contains("Not done yet")) {
+            return say(std::string(kReport));
+        }
+        return calls({call(std::format("n{}", ++refused), "no_such_tool", {{"n", refused}})});
+    });
+    rig.judge_model.respond([](const auto&) { return FakeProvider::Reply(say(verdict(true))); });
+    const auto result = drive_rig(rig, "fix it");
+    CHECK(result.status == RunResult::Status::met);
+    CHECK(result.report.starts_with(kReport)); // not "stopped: ..."
+    CHECK(refused == lol::agent::kDeadSteps);
+}
+
+TEST_CASE("run: a question is sent back once, without a rung, and its answer stands",
+          "[agent][run]") {
+    constexpr std::string_view kAnswer =
+        "Two layers: the loop ends a turn, and drive() in run.cpp asks the judge.";
+    Rig rig;
+    int asked = 0;
+    rig.judge_model.respond([&asked](const auto&) {
+        return FakeProvider::Reply(say(std::format(
+            R"({{"verdict":"not_met","gaps":["read run.cpp again, part {}"],"answer":true}})",
+            ++asked)));
+    });
+    int turn = 0;
+    rig.model.respond([&turn, kAnswer](const auto&) {
+        return FakeProvider::Reply(++turn == 1 ? say(std::string(kAnswer))
+                                               : say("judging == nullptr skips it."));
+    });
+    SECTION("it changed nothing: one round") {
+        // Whether that was the file is not worked out from its name.
+        rig.commands.record({.agent = "main", .command = "cd docs && cat run.cpp"});
+        const auto result = drive_rig(rig, "how does lol decide a run is done?");
+        CHECK(result.status == RunResult::Status::done);
+        CHECK(asked == 2);
+        CHECK(result.report ==
+              std::format("{}\n\nSince then:\njudging == nullptr skips it.", kAnswer));
+        CHECK_FALSE(last_text(rig.model.requests()[1]).contains("rung"));
+    }
+    SECTION("it changed something: that is work, whatever the judge calls it") {
+        rig.shell.on("git diff --numstat", 0, std::string("1\t0\ta.cpp\0", 10));
+        (void)drive_rig(rig, "how does lol decide a run is done?");
+        CHECK(last_text(rig.model.requests()[1]).contains("Your last report is kept"));
+    }
+}
+
+TEST_CASE("run: a model that only says it is done is replaced once by the strongest one",
+          "[agent][run][ladder]") {
+    Rig rig;
+    rig.strongest = [] { return std::string("strong-model"); };
+    rig.judge_model.respond([](const auto& req) {
+        return FakeProvider::Reply(
+            say(verdict(last_text(req).contains("fix it, really"), {"show the test run"}, true)));
+    });
+    int strong = 0;
+    rig.model.respond([&strong](const auto& req) {
+        if (req.model != "strong-model") {
+            return FakeProvider::Reply(say(std::string(kReport)));
+        }
+        return FakeProvider::Reply(
+            ++strong == 1 ? calls({call("s1", "bash", {{"command", "fix it, really"}})})
+                          : say(std::string(kReport)));
+    });
+    const auto result = drive_rig(rig, "fix the bug");
+    CHECK(result.status == RunResult::Status::met);
+    CHECK(rig.models_after == std::vector<std::string>{"main-model"});
+}
+
+TEST_CASE("run: a suite that outlasts the wait is waited for again, not met with another approach",
+          "[agent][run]") {
+    Rig rig;
+    rig.tools.news = std::make_shared<lol::tools::Reminders>();
+    auto suite = lol::tools::Reminders::expect(rig.tools.news, false);
+    int turn = 0;
+    rig.model.respond([&](const auto&) {
+        if (++turn == 3) { // it ended while the agent looked
+            rig.tools.news->push("the suite passed");
+            suite.reset();
+        }
+        return FakeProvider::Reply(say(std::format("The suite runs ({}).", turn)));
+    });
+    int asked = 0;
+    rig.judge_model.respond([&](const auto&) {
+        ++asked;
+        return FakeProvider::Reply(
+            say(turn >= 3 ? verdict(true)
+                          : R"({"verdict":"not_met","gaps":["the suite's result"],"wait":true})"));
+    });
+    CHECK(drive_rig(rig, "run the whole suite").status == RunResult::Status::met);
+    const auto reqs = rig.model.requests();
+    REQUIRE(reqs.size() >= 3);
+    CHECK(last_text(reqs[1]).contains("still at work"));
+    CHECK(last_text(reqs[2]).contains("still at work"));
+    for (const auto& req : reqs) {
+        CHECK_FALSE(last_text(req).contains("Escalation rung"));
+    }
+}
+
+TEST_CASE("run: time spent waiting is no time an item took", "[agent][run]") {
+    // Two items closed within a minute of work; the third waits two hours for CI: the watchdog
+    // sees the same few seconds of work on it.
+    Rig rig;
+    std::chrono::steady_clock::time_point clock{};
+    rig.now = [&clock] { return clock; };
+    rig.tools.news = std::make_shared<lol::tools::Reminders>();
+    rig.tools.add("work", [&clock](const auto& c, const auto&) {
+        clock += 30s;
+        return ok(c, "done");
+    });
+    // A build that stood in the heavy queue for two hours.
+    rig.tools.add("build", [&clock](const auto& c, const auto&) {
+        clock += 2h;
+        return ok(c, "built");
+    });
+    rig.tools.waited["build"] = 2h;
+    rig.model.push(calls({call("d", "work", {{"n", 1}})}));
+    rig.model.push(calls({call("e", "work", {{"n", 2}})}));
+    rig.model.push(say(std::string(kReport)));
+    rig.model.push(calls({call("f", "build", {{"n", 3}})}));
+    rig.model.push(say("Built."));
+    rig.model.push(say("Built, as said."));
+    rig.judge_model.push(say(R"({"verdict":"not_met","gaps":["c"],"progress":true,
+        "proved":[{"item":"a","call":1},{"item":"b","call":2}]})"));
+    rig.judge_model.push(say(verdict(false, {"d"}, true)));
+    rig.judge_model.push(say(verdict(true)));
+    CHECK(drive_rig(rig, "go").status == RunResult::Status::met);
+    for (const auto& req : rig.model.requests()) {
+        CHECK_FALSE(last_text(req).contains("Watchdog"));
+    }
+}
+
 TEST_CASE("run: waits count again once the evidence moves", "[agent][run]") {
     Rig rig;
     rig.tools.news = std::make_shared<lol::tools::Reminders>();
@@ -352,7 +1047,7 @@ TEST_CASE("run: an ask with nobody at the keyboard ends the run after its step, 
         {},
         [] { return false; },
         [](std::string_view t) { return std::string(t); });
-    std::vector<lol::provider::Message> history;
+    Messages history;
     const auto result = run_async([&](auto ex) {
         return [](auto ex2, Rig& r, Asking& a, auto& kept) -> asio::awaitable<RunResult> {
             AgentSpec spec;

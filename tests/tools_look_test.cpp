@@ -65,17 +65,13 @@ look_once(tools::web::Browser::Spec spec, std::string url, tools::web::Viewport 
     co_return got;
 }
 
-// A browser script in `dir` that does `before` (shell), then prints where `devtools` listens and
-// runs `after` in its place.
+// A browser script in `dir` that does `before` (shell), then speaks for `devtools`.
 std::filesystem::path browser_script(const std::filesystem::path& dir,
                                      const FakeDevTools& devtools,
-                                     std::string_view before,
-                                     std::string_view after) {
+                                     std::string_view before) {
     const auto path = dir / "chromium";
     std::ofstream f(path);
-    f << "#!/bin/sh\n"
-      << before << "\necho 'DevTools listening on " << devtools.ws_url() << "' >&2\nexec " << after
-      << "\n";
+    f << "#!/bin/sh\n" << before << "\n" << devtools.pass_through() << "\n";
     f.close();
     std::filesystem::permissions(path, std::filesystem::perms::owner_all);
     return path;
@@ -117,7 +113,7 @@ TEST_CASE("look: the page as text first, then the picture, and nothing left behi
     CHECK(got->png_base64 == "iVBORw0KGgo=");
     const auto argv = slurp(dir.path() / "argv");
     CHECK(argv.find("--user-data-dir=" + profile.string() + "\n") != std::string::npos);
-    CHECK(argv.find("--remote-debugging-port=0\n") != std::string::npos);
+    CHECK(argv.find("--remote-debugging-pipe\n") != std::string::npos);
     CHECK(argv.find("--headless=new\n") != std::string::npos);
     bool sized = false;
     for (const auto& call : devtools.calls()) {
@@ -178,11 +174,11 @@ TEST_CASE("look: a page that never loads stops at the limit and kills the browse
                                    look_once({.exe = devtools.browser(dir.path()),
                                               .profile_dir = profile,
                                               .hooks = traces.hooks(),
-                                              .page_limit = 300ms},
+                                              .page_limit = 1s},
                                              "http://127.0.0.1:1/",
                                              tools::web::kDesktop));
     REQUIRE_FALSE(got.has_value());
-    CHECK(got.error() == "chrome: http://127.0.0.1:1/ did not finish loading within 0 s");
+    CHECK(got.error() == "chrome: http://127.0.0.1:1/ did not finish loading within 1 s");
     check_nothing_left(traces, profile);
 }
 
@@ -293,14 +289,14 @@ TEST_CASE("look: the browser's start counts against the one limit of the look",
     boost::asio::io_context ioc;
     const auto profile = dir.path() / "profile";
     // Each part alone is under the limit; together they are not.
-    auto got = lol::test::net::run(
-        ioc,
-        look_once({.exe = browser_script(dir.path(), devtools, "sleep 0.4", "/bin/sleep 600"),
-                   .profile_dir = profile,
-                   .hooks = traces.hooks(),
-                   .page_limit = 600ms},
-                  "http://127.0.0.1:1/",
-                  tools::web::kDesktop));
+    auto got =
+        lol::test::net::run(ioc,
+                            look_once({.exe = browser_script(dir.path(), devtools, "sleep 0.4"),
+                                       .profile_dir = profile,
+                                       .hooks = traces.hooks(),
+                                       .page_limit = 600ms},
+                                      "http://127.0.0.1:1/",
+                                      tools::web::kDesktop));
     REQUIRE_FALSE(got.has_value());
     CHECK(got.error().find("did not finish loading") != std::string::npos);
     check_nothing_left(traces, profile);
@@ -341,7 +337,7 @@ TEST_CASE("look: a cancelled look of a browser that never stops printing leaves 
     bool finished = false;
     boost::asio::co_spawn(
         ioc,
-        look_once({.exe = browser_script(dir.path(), devtools, "", "yes noise >&2"),
+        look_once({.exe = browser_script(dir.path(), devtools, "yes noise >&2 &"),
                    .profile_dir = profile,
                    .hooks = traces.hooks()},
                   "http://127.0.0.1:1/",
@@ -365,11 +361,11 @@ TEST_CASE("look: a browser that never closes its tab still ends the look, at the
                                    look_once({.exe = devtools.browser(dir.path()),
                                               .profile_dir = profile,
                                               .hooks = traces.hooks(),
-                                              .page_limit = 300ms},
+                                              .page_limit = 1s},
                                              "http://127.0.0.1:1/",
                                              tools::web::kDesktop));
     REQUIRE_FALSE(got.has_value());
-    CHECK(got.error() == "chrome: http://127.0.0.1:1/ did not finish loading within 0 s");
+    CHECK(got.error() == "chrome: http://127.0.0.1:1/ did not finish loading within 1 s");
     CHECK(std::chrono::steady_clock::now() - start < 5s);
     check_nothing_left(traces, profile);
 }

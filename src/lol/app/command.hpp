@@ -17,15 +17,18 @@ inline constexpr std::size_t kOutputCap = 4UZ * 1024 * 1024;
 inline constexpr std::size_t kErrorTail = 64UZ * 1024;
 
 class ProcessGuard;
+class SecretEnv;
 
 // Who a command belongs to. `guard`, when there is one, kills its process group should lol die
 // before it: the program starts only once the guard knows that group. A stop request ends it. With
 // a `grace` the stop asks the group to end first (TERM), and what it printed until then is the
-// result; without one it is killed at once.
+// result; without one it is killed at once. `secrets`: the env vars the command does not get, as of
+// its start: a project's setup script, a git hook or a command file's `!cmd` is not lol's code.
 struct CommandOwner {
     std::stop_token stop{};
     ProcessGuard* guard = nullptr;
     std::chrono::milliseconds grace{};
+    const SecretEnv* secrets = nullptr;
 };
 
 struct CommandResult {

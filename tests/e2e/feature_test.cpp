@@ -24,6 +24,9 @@ TEST_CASE("e2e: /feature on a failing test loops until the judge says met", "[e2
         {Call{"t3", "bash", R"({"command":"./test.sh"})"}},
         {Say{"Changed: calc.sh adds.\nVerified: ./test.sh exit 0.\nDeferred: nothing.\nNext: "
              "nothing."}},
+        // The work changed after the first report: once met, lol asks for one that holds.
+        {Say{
+            "The adder adds.\nChanged: calc.sh.\nVerified: ./test.sh exit 0.\nDeferred: nothing."}},
     });
     model.judge({ScriptedModel::not_met("./test.sh was never run and calc.sh is unchanged"),
                  ScriptedModel::met()});
@@ -40,6 +43,8 @@ TEST_CASE("e2e: /feature on a failing test loops until the judge says met", "[e2
     CHECK(model.misses().empty());
     CHECK(result->exit.code == 0);
     CHECK(model.judge_calls() == 2);
+    CHECK(result->out.starts_with("The adder adds.\nChanged: calc.sh."));
+    CHECK_FALSE(result->out.contains("Since then:"));
 
     // The judge's gap came back to the model as the next user turn (contracts § 4).
     bool gap_injected = false;

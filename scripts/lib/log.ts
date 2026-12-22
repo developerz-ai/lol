@@ -18,6 +18,7 @@ import { join, relative } from 'node:path';
 import type { Runner, RunOptions, RunResult } from './exec';
 import { EXIT, ScriptExit, shutdown } from './exit';
 import { heavyWrap } from './heavy';
+import type { Lock } from './lock';
 
 const MAX_FILES = 200;
 const MAX_HITS = 60;
@@ -25,7 +26,9 @@ const TAIL = 15;
 
 const DIAGNOSTIC =
   /: (fatal )?error:|: warning:|FAILED:|\*\*\*(Failed|Timeout|Exception|Not Run)|undefined reference|Sanitizer|runtime error:|CMake Error|^ninja: error:/;
-const CTEST_FAILED = /^\s+\d+ - .* \((Failed|Timeout|SEGFAULT|Subprocess aborted|Not Run)\)$/;
+/** An entry of ctest's closing list; a ctest newer than 3.28 appends the case's labels. */
+const CTEST_FAILED =
+  /^\s+\d+ - .* \((Failed|Timeout|SEGFAULT|Subprocess aborted|Not Run)\)( [^()]*)?$/;
 const SCRIPT_REFUSAL = /^[a-z/_.-]+: .*(is red|refused|missing|no [a-z_/.]+ at )/;
 // biome-ignore lint/suspicious/noControlCharactersInRegex: ANSI colour codes are what it strips
 const ANSI = /\x1b\[[0-9;]*m/g;
@@ -116,9 +119,13 @@ export async function ctestResult(path: string): Promise<{ passed: string; faile
 /** Run logs older than this are pruned when a new run of the same script starts. */
 const KEEP_RUNS_MS = 24 * 3600 * 1000;
 
+/** A run's own directory: <stamp>-<pid>-<hex> (Steps), <pid>-<hex> (bin/integrate). */
+const RUN_DIR = /^(\d{8}T\d{6}-)?\d+-[0-9a-f]{4,8}$/;
+
 /**
  * Deletes the run dirs under `base` untouched for a day (a live run writes its logs, so its dir is
- * fresh). Another run pruning the same dir at once is fine: a vanished entry is skipped.
+ * fresh), and nothing with another name. Another run pruning the same dir at once is fine: a
+ * vanished entry is skipped.
  */
 export function pruneRuns(base: string, now = Date.now()): void {
   let entries: Dirent[];
@@ -128,11 +135,11 @@ export function pruneRuns(base: string, now = Date.now()): void {
     return;
   }
   for (const entry of entries) {
+    if (!entry.isDirectory() || !RUN_DIR.test(entry.name)) continue;
     const path = join(base, entry.name);
     try {
-      if (entry.isDirectory() && now - statSync(path).mtimeMs > KEEP_RUNS_MS)
+      if (now - statSync(path).mtimeMs > KEEP_RUNS_MS)
         rmSync(path, { recursive: true, force: true });
-      else if (entry.isFile() && entry.name.endsWith('.log')) rmSync(path, { force: true }); // pre-run-dir layout
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     }
@@ -181,6 +188,9 @@ const TIMED_OUT = 124;
 
 export class Steps {
   readonly logs: string;
+  /** What this run holds (Holds): its build dirs, its TMPDIR. Every step holds them too, so one
+   * that outlives a killed run keeps its directories from the next run until it ends. */
+  readonly locks: Lock[] = [];
   private readonly name: string;
   private readonly env: Readonly<Record<string, string | undefined>>;
   private readonly write: (text: string) => void;
@@ -247,6 +257,7 @@ export class Steps {
       ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
       ...(options.env === undefined ? {} : { env: options.env }),
       ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
+      fds: this.locks.map((l) => l.fd),
       logFile: log,
       tee: this.verbose,
     });

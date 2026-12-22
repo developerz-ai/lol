@@ -20,7 +20,7 @@ struct BoolField {
     bool Quirks::* member;
 };
 
-constexpr std::array<BoolField, 12> kBoolFields{{
+constexpr std::array<BoolField, 16> kBoolFields{{
     {"developer_role", &Quirks::developer_role},
     {"usage_in_streaming", &Quirks::usage_in_streaming},
     {"non_null_assistant_content", &Quirks::non_null_assistant_content},
@@ -29,15 +29,49 @@ constexpr std::array<BoolField, 12> kBoolFields{{
     {"assistant_after_tool_result", &Quirks::assistant_after_tool_result},
     {"mid_convo_system", &Quirks::mid_convo_system},
     {"replay_reasoning", &Quirks::replay_reasoning},
+    {"reasoning_on_every_turn", &Quirks::reasoning_on_every_turn},
+    {"reasoning_details", &Quirks::reasoning_details},
+    {"keep_thinking", &Quirks::keep_thinking},
     {"prompt_cache_key", &Quirks::prompt_cache_key},
-    {"claude_cache_control", &Quirks::claude_cache_control},
+    {"cache_marks", &Quirks::cache_marks},
     {"require_parameters", &Quirks::require_parameters},
+    {"billed_cost", &Quirks::billed_cost},
     {"cache_ttl", &Quirks::cache_ttl},
 }};
 
 constexpr std::array<std::string_view, 5> kThinking{
     "none", "openai", "openrouter", "thinking_object", "qwen"};
+constexpr std::array<std::string_view, 3> kEfforts{"low_medium_high", "low_high", "none"};
 constexpr std::array<std::string_view, 2> kMaxTokens{"max_tokens", "max_completion_tokens"};
+
+// What the vendor of a model needs, whoever relays the call to it: found by a word in the model's
+// id, first match wins. Sources: docs.z.ai (thinking mode, chat completion), api-docs.deepseek.com
+// (thinking mode), platform.kimi.ai (thinking models), platform.minimax.io (OpenAI API).
+struct Vendor {
+    std::string_view word{};
+    Efforts efforts = Efforts::low_medium_high;
+    bool replay_reasoning = false;
+    bool reasoning_on_every_turn = false;
+    bool cache_marks = false;
+};
+
+constexpr std::array<Vendor, 7> kVendors{{
+    {.word = "claude", .cache_marks = true},
+    // Reasoning is part of the cached prefix: left out, the cache misses from that turn on.
+    {.word = "glm", .efforts = Efforts::low_high, .replay_reasoning = true},
+    // "reasoning_content must be fully passed back in all subsequent requests", else a 400.
+    {.word = "deepseek",
+     .efforts = Efforts::low_high,
+     .replay_reasoning = true,
+     .reasoning_on_every_turn = true},
+    {.word = "kimi",
+     .efforts = Efforts::low_high,
+     .replay_reasoning = true,
+     .reasoning_on_every_turn = true},
+    {.word = "minimax", .replay_reasoning = true},
+    {.word = "mimo", .replay_reasoning = true},
+    {.word = "qwen", .cache_marks = true},
+}};
 
 bool host_is(std::string_view host, std::string_view domain) {
     return host == domain || (host.size() > domain.size() && host.ends_with(domain) &&
@@ -49,6 +83,13 @@ std::string lower(std::string_view s) {
     std::ranges::transform(
         out, out.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     return out;
+}
+
+const Vendor* vendor_of(std::string_view model) {
+    const auto name = lower(model);
+    const auto* it = std::ranges::find_if(
+        kVendors, [&](const Vendor& v) { return name.find(v.word) != std::string::npos; });
+    return it != kVendors.end() ? it : nullptr;
 }
 
 // A 400 we learn from complains about a parameter, not about the prompt.
@@ -100,6 +141,23 @@ bool wants_tool_result_name(std::string_view body) {
     return mentions(body, "function_response.name");
 }
 
+// A content that must be a string, in the words of pydantic (vLLM, LiteLLM), zod and serde.
+bool wants_a_string(std::string_view body) {
+    return mentions(body, "valid string") || mentions(body, "expected string") ||
+           mentions(body, "expected a string") || mentions(body, "must be a string");
+}
+
+// The effort a request body asks for: Chat's `reasoning_effort`, Responses' `reasoning.effort`.
+std::string_view sent_effort(const boost::json::value& request) {
+    const auto* o = request.if_object();
+    if (o == nullptr) {
+        return {};
+    }
+    const auto* reasoning = json::object_at(*o, "reasoning");
+    return reasoning != nullptr ? json::string_at(*reasoning, "effort")
+                                : json::string_at(*o, "reasoning_effort");
+}
+
 // A bridge assistant turn between tool results and the next user turn: Mistral ("Unexpected role
 // 'user' after role 'tool'").
 bool wants_assistant_after_tool(std::string_view body) {
@@ -139,6 +197,11 @@ bool sent_param(const boost::json::value& v, std::string_view param) {
 }
 
 } // namespace
+
+bool cached_by_mark(std::string_view model) {
+    const auto* vendor = vendor_of(model);
+    return vendor != nullptr && vendor->cache_marks;
+}
 
 ThinkingForm thinking_form_for(std::string_view model) {
     const auto name = lower(model);
@@ -224,18 +287,29 @@ Quirks quirks_for_host(std::string_view host) {
         q.prompt_cache_key = true;
     } else if (host_is(host, "openrouter.ai")) {
         q.thinking = ThinkingFormat::openrouter;
-        q.claude_cache_control = true;
+        q.replay_reasoning = true;
+        q.reasoning_details = true;
+        q.cache_marks = true;
         q.require_parameters = true;
-    } else if (host_is(host, "z.ai") || host_is(host, "bigmodel.cn") ||
-               host_is(host, "deepseek.com")) {
+        q.billed_cost = true;
+    } else if (host_is(host, "z.ai") || host_is(host, "bigmodel.cn")) {
         q.thinking = ThinkingFormat::thinking_object;
+        q.efforts = Efforts::low_high;
         q.replay_reasoning = true;
+        q.keep_thinking = true;
+    } else if (host_is(host, "deepseek.com")) {
+        q.thinking = ThinkingFormat::thinking_object;
+        q.efforts = Efforts::low_high;
+        q.replay_reasoning = true;
+        q.reasoning_on_every_turn = true;
     } else if (host_is(host, "moonshot.ai") || host_is(host, "moonshot.cn")) {
-        q.thinking = ThinkingFormat::none;
+        q.efforts = Efforts::low_high;
         q.replay_reasoning = true;
+        q.reasoning_on_every_turn = true;
         q.non_null_assistant_content = true;
-    } else if (host.find("dashscope") != std::string_view::npos) {
+    } else if (host_is(host, "aliyuncs.com")) { // dashscope(-intl), a workspace's own host
         q.thinking = ThinkingFormat::qwen;
+        q.cache_marks = true;
     } else if (host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "[::1]") {
         // vLLM / Ollama / llama.cpp: chat templates often reject a system turn that is not first
         // and differ in how reasoning is switched on.
@@ -244,6 +318,22 @@ Quirks quirks_for_host(std::string_view host) {
         q.non_null_assistant_content = true;
     }
     return q;
+}
+
+Quirks quirks_for_model(Quirks quirks, std::string_view host, std::string_view model) {
+    const bool gateway = quirks_for_host(host) == Quirks{};
+    const auto* vendor = gateway ? vendor_of(model) : nullptr;
+    if (vendor == nullptr) {
+        return quirks;
+    }
+    // The effort goes as `reasoning_effort`, which every one of them takes: the vendors' own
+    // thinking objects are for their own hosts, where nobody in between has to know them.
+    quirks.efforts = vendor->efforts;
+    quirks.replay_reasoning = quirks.replay_reasoning || vendor->replay_reasoning;
+    quirks.reasoning_on_every_turn =
+        quirks.reasoning_on_every_turn || vendor->reasoning_on_every_turn;
+    quirks.cache_marks = quirks.cache_marks || vendor->cache_marks;
+    return quirks;
 }
 
 bool learn_from_400(std::string_view raw_body, std::string_view sent, Quirks& quirks) {
@@ -257,7 +347,9 @@ bool learn_from_400(std::string_view raw_body, std::string_view sent, Quirks& qu
     };
     const Quirks before = quirks;
     if (wants_reasoning_back(body)) {
-        // Behind a gateway the host does not say which vendor answers; its 400 does.
+        // Behind a gateway the host does not say which vendor answers; its 400 does. Sent back
+        // already: then a turn without any is what it misses (another model's, a compacted one).
+        quirks.reasoning_on_every_turn = quirks.reasoning_on_every_turn || quirks.replay_reasoning;
         quirks.replay_reasoning = true;
         return quirks != before;
     }
@@ -272,6 +364,12 @@ bool learn_from_400(std::string_view raw_body, std::string_view sent, Quirks& qu
     }
     if (wants_assistant_after_tool(body)) {
         quirks.assistant_after_tool_result = true;
+        return quirks != before;
+    }
+    // A mark makes a string content an array of parts: a server that takes only strings there says
+    // so, and never names the mark ("messages.3.content: Input should be a valid string").
+    if (was_sent("cache_control") && mentions(body, "content") && wants_a_string(body)) {
+        quirks.cache_marks = false;
         return quirks != before;
     }
     if (!names_a_bad_parameter(body)) {
@@ -307,30 +405,64 @@ bool learn_from_400(std::string_view raw_body, std::string_view sent, Quirks& qu
     if (refused("prompt_cache_key")) {
         quirks.prompt_cache_key = false;
     }
-    // ThinkingFormat::openai is reasoning_effort in Chat and a reasoning object in Responses: a
-    // refusal naming either turns it off.
-    if (refused("reasoning_content")) {
+    if (refused("reasoning_details")) {
+        quirks.reasoning_details = false;
+    } else if (refused("reasoning_content")) {
         quirks.replay_reasoning = false;
+        quirks.reasoning_on_every_turn = false;
+    } else if (refused("clear_thinking")) {
+        quirks.keep_thinking = false;
+    } else if (!ec && quirks.efforts == Efforts::low_medium_high && mentions(body, "medium") &&
+               mentions(body, "effort") && sent_effort(request) == "medium") {
+        quirks.efforts = Efforts::low_high; // the level is refused, not the parameter
+    } else if (quirks.thinking == ThinkingFormat::thinking_object && refused("reasoning_effort")) {
+        quirks.efforts = Efforts::none;
     } else if (((quirks.thinking == ThinkingFormat::openai ||
                  quirks.thinking == ThinkingFormat::openrouter) &&
                 mentions(body, "reasoning") &&
                 (was_sent("reasoning") || was_sent("reasoning_effort"))) ||
                (quirks.thinking == ThinkingFormat::thinking_object && refused("thinking")) ||
                (quirks.thinking == ThinkingFormat::qwen && refused("enable_thinking"))) {
+        // ThinkingFormat::openai is reasoning_effort in Chat and a reasoning object in Responses:
+        // a refusal naming either turns it off.
         quirks.thinking = ThinkingFormat::none;
     }
     if (refused("cache_control")) {
-        quirks.claude_cache_control = false;
+        quirks.cache_marks = false;
     }
     // require_parameters is never learned away: it is what keeps OpenRouter from routing to a
     // backend that silently drops a parameter (contracts § 2). A refusal surfaces as the 400.
     return quirks != before;
 }
 
+namespace {
+
+// `field`'s value as the enumerator of that place in `words`; absent keeps `out`. False: a word
+// this build does not know.
+template <class Enum, std::size_t N>
+bool read_word(const boost::json::object& o,
+               std::string_view field,
+               const std::array<std::string_view, N>& words,
+               Enum& out) {
+    const auto word = json::string_at(o, field);
+    if (word.empty()) {
+        return true;
+    }
+    const auto it = std::ranges::find(words, word);
+    if (it == words.end()) {
+        return false;
+    }
+    out = static_cast<Enum>(it - words.begin());
+    return true;
+}
+
+} // namespace
+
 boost::json::value to_json(const Quirks& quirks) {
     boost::json::object o{};
     o["max_tokens_field"] = kMaxTokens.at(std::to_underlying(quirks.max_tokens_field));
     o["thinking"] = kThinking.at(std::to_underlying(quirks.thinking));
+    o["efforts"] = kEfforts.at(std::to_underlying(quirks.efforts));
     for (const auto& f : kBoolFields) {
         o[f.name] = quirks.*(f.member);
     }
@@ -343,19 +475,10 @@ std::optional<Quirks> quirks_from_json(const boost::json::value& json, const Qui
         return std::nullopt;
     }
     Quirks q = base;
-    if (const auto field = json::string_at(*o, "max_tokens_field"); !field.empty()) {
-        const auto* it = std::ranges::find(kMaxTokens, field);
-        if (it == kMaxTokens.end()) {
-            return std::nullopt;
-        }
-        q.max_tokens_field = static_cast<MaxTokensField>(it - kMaxTokens.begin());
-    }
-    if (const auto thinking = json::string_at(*o, "thinking"); !thinking.empty()) {
-        const auto* it = std::ranges::find(kThinking, thinking);
-        if (it == kThinking.end()) {
-            return std::nullopt;
-        }
-        q.thinking = static_cast<ThinkingFormat>(it - kThinking.begin());
+    if (!read_word(*o, "max_tokens_field", kMaxTokens, q.max_tokens_field) ||
+        !read_word(*o, "thinking", kThinking, q.thinking) ||
+        !read_word(*o, "efforts", kEfforts, q.efforts)) {
+        return std::nullopt;
     }
     for (const auto& f : kBoolFields) {
         if (const auto* v = o->if_contains(f.name); v != nullptr && v->is_bool()) {

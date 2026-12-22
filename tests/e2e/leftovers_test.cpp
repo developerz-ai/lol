@@ -122,7 +122,7 @@ bool wait_until_busy(const std::filesystem::path& ready_dir, std::chrono::second
         if (busy_from_markers(ready_markers(ready_dir))) {
             return true;
         }
-        std::this_thread::sleep_for(100ms);
+        std::this_thread::sleep_for(20ms);
     }
     return false;
 }
@@ -135,7 +135,7 @@ bool wait_for_procs(pid_t lol, std::chrono::seconds timeout, Pred done) {
         if (done(alive_in(lol))) {
             return true;
         }
-        std::this_thread::sleep_for(100ms);
+        std::this_thread::sleep_for(20ms);
     }
     return false;
 }
@@ -159,10 +159,13 @@ std::string read_log(const LolWorld& world) {
     return {std::istreambuf_iterator<char>(in), {}};
 }
 
+// The server is a child of what lol starts, as npx starts node: a signal to the first alone, or its
+// death with lol, leaves the second.
 void write_mcp_json(const FixtureRepo& repo) {
     std::ofstream out(repo.root() / ".mcp.json");
-    out << std::format(R"({{"mcpServers":{{"fake":{{"command":"{}","args":["--linger"]}}}}}})",
-                       LOL_E2E_FAKE_MCP);
+    out << std::format(
+        R"({{"mcpServers":{{"fake":{{"command":"sh","args":["-c","\"$0\" --linger; :","{}"]}}}}}})",
+        LOL_E2E_FAKE_MCP);
 }
 
 // This world's scratchpads, in the real /tmp (never $TMPDIR), named by its home's hash: another
@@ -287,8 +290,13 @@ TEST_CASE("e2e: Esc then /exit leaves no process, zombie or lock behind", "[e2e]
     REQUIRE(exit.has_value());
     CHECK(exit.value_or(Exit{}).code == 0); // Exit{} is -1: fails when missing
 
-    std::this_thread::sleep_until(deadline);
-    reaper.reap_orphans(lol->pid());
+    while (std::chrono::steady_clock::now() < deadline) { // what is gone does not come back
+        reaper.reap_orphans(lol->pid());
+        if (run_members(lol->pid()).empty()) {
+            break;
+        }
+        std::this_thread::sleep_for(20ms);
+    }
     check_nothing_left(*lol, world, *repo, pad);
 }
 

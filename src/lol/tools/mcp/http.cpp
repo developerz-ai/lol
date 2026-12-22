@@ -244,7 +244,10 @@ public:
 
     void on_notification(NotificationFn fn) override { on_notification_ = std::move(fn); }
 
-    boost::asio::awaitable<void> close() override {
+    boost::asio::awaitable<void> close(Clock::time_point by) override {
+        if (closing_ && by < closing_->expiry()) {
+            closing_->expires_at(by); // closing already: over sooner
+        }
         if (closed_ || session_.empty()) {
             closed_ = true;
             co_return;
@@ -254,13 +257,18 @@ public:
         req.method = "DELETE";
         req.url = config_.url;
         req.headers = base_headers();
-        req.idle_timeout = milliseconds(5'000);
+        const auto limit = std::make_shared<asio::steady_timer>(
+            co_await asio::this_coro::executor, std::min(by, Clock::now() + milliseconds(5'000)));
+        closing_ = limit;
         // Best effort: the server expires the session itself if this does not arrive.
-        (void)co_await http_.request(std::move(req));
+        (void)co_await (http_.request(std::move(req)) || expired(limit));
+        closing_.reset();
         session_.clear();
     }
 
-    void kill_now() noexcept override { closed_ = true; }
+    void ask_to_stop() noexcept override { closed_ = true; }
+
+    void kill_now(Clock::time_point /*by*/) noexcept override { closed_ = true; }
 
     // An expired session is dead for calls: the manager opens a new one on the next call.
     [[nodiscard]] bool alive() const override {
@@ -282,6 +290,12 @@ public:
     [[nodiscard]] bool speaks_first_protocol() const override { return false; }
 
 private:
+    static asio::awaitable<void> expired(std::shared_ptr<asio::steady_timer> limit) {
+        while (Clock::now() < limit->expiry()) { // moving it ends a wait
+            (void)co_await limit->async_wait(asio::as_tuple(asio::use_awaitable));
+        }
+    }
+
     // Diagnostics never carry a response body; text that may (an underlying HTTP error, a
     // server's error message) has every configured credential replaced.
     [[nodiscard]] std::string redact(std::string text) const {
@@ -329,6 +343,11 @@ private:
                          .message = std::format("{}: no answer before the deadline", label_)});
         }
         auto resp = std::get<0>(std::move(raced));
+        // The client answers a cancelled request with an error: no failure of the server's.
+        if (!resp && (co_await asio::this_coro::cancellation_state).cancelled() !=
+                         asio::cancellation_type::none) {
+            throw boost::system::system_error(asio::error::operation_aborted);
+        }
         if (!resp) {
             last_error_ = std::format("{}: {}", label_, redact(resp.error()));
             co_return std::unexpected(
@@ -340,10 +359,16 @@ private:
                 RpcError{.kind = RpcError::Kind::session_expired, .message = label_});
         }
         if (resp->status >= 400) {
-            last_error_ = std::format("{}: HTTP {} ({} bytes of body, not shown)",
-                                      label_,
-                                      resp->status,
-                                      resp->body.size());
+            // Another agent may have logged in to it with OAuth, which lol does not do.
+            last_error_ =
+                resp->status == 401
+                    ? std::format("{}: HTTP 401: it wants a login (fix: give it a token, headers: "
+                                  "{{\"Authorization\": \"Bearer ${{TOKEN}}\"}} in .mcp.json)",
+                                  label_)
+                    : std::format("{}: HTTP {} ({} bytes of body, not shown)",
+                                  label_,
+                                  resp->status,
+                                  resp->body.size());
             co_return std::unexpected(
                 RpcError{.kind = RpcError::Kind::transport, .message = last_error_});
         }
@@ -356,6 +381,7 @@ private:
     std::vector<std::string> secrets_;
     std::string protocol_{kProtocol};
     std::string session_;
+    std::shared_ptr<asio::steady_timer> closing_; // while the DELETE is waited for
     bool expired_ = false;
     std::int64_t next_id_ = 1;
     bool closed_ = false;

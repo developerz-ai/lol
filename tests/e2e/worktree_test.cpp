@@ -88,7 +88,9 @@ TEST_CASE("e2e: a key in a directory's name is not in the prompt sent to a provi
     REQUIRE(repo.has_value());
     const LolWorld world{(*provider)->base_url()};
     const std::string key = "e2e-not-a-real-key"; // LolWorld's ANTHROPIC_API_KEY
-    const auto ran = world.run(repo->root(), {"-w", key + "-2", "-p", "say hello"});
+    const auto dir = repo->root() / (key + "-2");
+    std::filesystem::create_directories(dir);
+    const auto ran = world.run(dir, {"-p", "say hello"});
     REQUIRE(ran.has_value());
     INFO(show(*ran));
     REQUIRE(ran->exit.code == 0);
@@ -96,6 +98,42 @@ TEST_CASE("e2e: a key in a directory's name is not in the prompt sent to a provi
     for (const auto& r : (*provider)->requests()) {
         CHECK_FALSE(r.body.contains(key));
     }
+}
+
+TEST_CASE("e2e: lol -w refuses a name that holds a key, without quoting it", "[e2e]") {
+    const ScriptedModel model{"claude-e2e-1"};
+    auto provider = FakeProvider::start(model.responder());
+    REQUIRE(provider.has_value());
+    auto repo = FixtureRepo::create("calc", {.with_origin = false});
+    REQUIRE(repo.has_value());
+    const LolWorld world{(*provider)->base_url()};
+    const std::string key = "e2e-not-a-real-key"; // LolWorld's ANTHROPIC_API_KEY
+    const auto ran = world.run(repo->root(), {"-w", key + "-2", "-p", "say hello"});
+    REQUIRE(ran.has_value());
+    CHECK(ran->exit.code == 2);
+    CHECK_FALSE((ran->out + ran->err).contains(key));
+    CHECK_FALSE(repo->git({"rev-parse", "--verify", "-q", "refs/heads/lol/" + key + "-2"}));
+    CHECK_FALSE(std::filesystem::exists(repo->root() / ".claude" / "worktrees" / (key + "-2")));
+}
+
+TEST_CASE("e2e: the project's worktree setup gets no provider key", "[e2e]") {
+    auto model = pwd_script();
+    auto provider = FakeProvider::start(model.responder());
+    REQUIRE(provider.has_value());
+    auto repo = FixtureRepo::create("calc", {.with_origin = false});
+    REQUIRE(repo.has_value());
+    std::ofstream(repo->root() / "CLAUDE.md") << "## Commands\n```\n./setup.sh   # setup\n```\n";
+    std::ofstream(repo->root() / "setup.sh")
+        << "echo \"key=${ANTHROPIC_API_KEY-none}\" > setup-saw\n";
+    std::filesystem::permissions(repo->root() / "setup.sh", std::filesystem::perms::owner_all);
+    REQUIRE(repo->git({"add", "CLAUDE.md", "setup.sh"}).has_value());
+    REQUIRE(repo->git({"commit", "-q", "-m", "setup"}).has_value());
+    const LolWorld world{(*provider)->base_url()};
+    const auto ran = world.run(repo->root(), {"-w", "wt1", "-p", "where am I"});
+    REQUIRE(ran.has_value());
+    INFO(show(*ran));
+    CHECK(ran->exit.code == 0);
+    CHECK(repo->read(".claude/worktrees/wt1/setup-saw") == "key=none\n");
 }
 
 namespace {

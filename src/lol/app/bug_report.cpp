@@ -502,30 +502,6 @@ std::string log_section(const fs::path& logs) {
 // --- the user's words and the link
 // ----------------------------------------------------------------
 
-// `/home/<name>` → `~`, wherever it is: the name is the user's.
-std::string without_homes(std::string text, const std::string& home) {
-    static constexpr auto kEnd = "/ \t\n\"'`:;,)"sv; // where a user name ends
-    static constexpr auto kAfter = "/ \t\n\"'`:;,)."
-                                   "!?]}>"sv; // what may follow a home: `in /srv/me.`
-    const auto cut = [&text](std::string_view start, bool name_follows) {
-        for (auto at = text.find(start); at != std::string::npos; at = text.find(start, at + 1)) {
-            auto end = at + start.size();
-            if (name_follows) {
-                end = std::min(text.find_first_of(kEnd, end), text.size());
-            }
-            if (end == text.size() || kAfter.contains(text[end])) {
-                text.replace(at, end - at, "~");
-            }
-        }
-    };
-    if (home.size() > 1) {
-        cut(home, false);
-    }
-    cut("/home/", true);
-    cut("/Users/", true);
-    return text;
-}
-
 std::string url_encoded(std::string_view text) {
     std::string out;
     for (const char c : text) {
@@ -606,6 +582,29 @@ std::optional<store::Paths> lol_paths() {
 }
 
 } // namespace
+
+std::string without_homes(std::string text, std::string_view home) {
+    static constexpr auto kEnd = "/ \t\n\"'`:;,)"sv; // where a user name ends
+    static constexpr auto kAfter = "/ \t\n\"'`:;,)."
+                                   "!?]}>"sv; // what may follow a home: `in /srv/me.`
+    const auto cut = [&text](std::string_view start, bool name_follows) {
+        for (auto at = text.find(start); at != std::string::npos; at = text.find(start, at + 1)) {
+            auto end = at + start.size();
+            if (name_follows) {
+                end = std::min(text.find_first_of(kEnd, end), text.size());
+            }
+            if (end == text.size() || kAfter.contains(text[end])) {
+                text.replace(at, end - at, "~");
+            }
+        }
+    };
+    if (home.size() > 1) {
+        cut(home, false);
+    }
+    cut("/home/", true);
+    cut("/Users/", true);
+    return text;
+}
 
 bool stopped_unexpectedly(const store::Session& session, const fs::path& locks_dir) {
     return session.status == "active" && !session.run_json.empty() &&

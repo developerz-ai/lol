@@ -182,6 +182,23 @@ TEST_CASE("router: a usage limit parks until the reset, then resumes", "[provide
     CHECK(w.transport.requests.size() == 2); // no retries burned on the limit
 }
 
+TEST_CASE("router: an empty balance is no quota window, whatever its headers say",
+          "[provider][router]") {
+    // Failure first: the run waited for an hour, again and again, for money nobody was asked for.
+    World w;
+    auto spent = fixture("zai/429-balance.http");
+    spent.headers.push_back({"retry-after", "3600"});
+    w.transport.push(std::move(spent));
+    auto router = w.router({{&w.first, "glm"}});
+    RecordingSink sink;
+    const auto r = run(router.stream(hello(), sink));
+    REQUIRE_FALSE(r.has_value());
+    CHECK(describe(r.error()).contains("Please recharge"));
+    CHECK(w.listener.parks.empty());
+    CHECK(w.clock.sleeps.empty());
+    CHECK_FALSE(w.gauge.exhausted_until("zai", "glm", w.clock.now()).has_value());
+}
+
 TEST_CASE("router: a pause the machine slept through is over when it wakes", "[provider][router]") {
     // The timer stood still for the hour, the wall clock did not.
     class Sleeper final : public Clock {
@@ -224,13 +241,14 @@ TEST_CASE("router: what a cut reply had used counts toward the cost", "[provider
     CHECK(is_cut_off(r.error()));
     REQUIRE(w.listener.usage.size() == 1);
     CHECK(w.listener.usage[0].usage.in == 9000);
-    CHECK(r.error().at_most.in == 9000); // reported: no estimate
-    CHECK_FALSE(w.listener.usage[0].cost_usd.has_value());
+    CHECK(r.error().at_most.in == 9000); // reported: only the output is estimated
+    CHECK(w.listener.usage[0].estimated);
+    CHECK_FALSE(w.listener.usage[0].cost_usd.has_value()); // no price known
 }
 
 TEST_CASE("router: an exhausted provider is skipped while another has fuel", "[provider][router]") {
     World w;
-    w.gauge.mark_exhausted("zai", w.clock.now() + std::chrono::hours{2});
+    w.gauge.mark_exhausted("zai", "glm", w.clock.now() + std::chrono::hours{2});
     w.transport.push_fixture("openrouter/text.sse");
     auto router = w.router({{&w.first, "glm"}, {&w.second, "glm"}});
     RecordingSink sink;
@@ -281,6 +299,16 @@ TEST_CASE("router: cost from catalog prices", "[provider][router]") {
         cost_ceiling(Usage{.in = 0, .out = 0, .cache_read = 1'000'000, .cache_write = 1'000'000},
                      Pricing{.in = 3, .out = 15}),
         Catch::Matchers::WithinAbs(6.75, 1e-9));
+
+    // A long prompt is billed whole at its step's prices, cached tokens counted towards it.
+    const Pricing stepped{.in = 1,
+                          .out = 2,
+                          .cache_read = 0.1,
+                          .steps = {{.from = 1000, .in = 5, .out = 10, .cache_read = 0.5}}};
+    CHECK_THAT(must(cost_of(Usage{.in = 99, .out = 10, .cache_read = 900}, stepped)),
+               Catch::Matchers::WithinAbs((99 + 20 + 90) / 1e6, 1e-12));
+    CHECK_THAT(must(cost_of(Usage{.in = 100, .out = 10, .cache_read = 900}, stepped)),
+               Catch::Matchers::WithinAbs((500 + 100 + 450) / 1e6, 1e-12));
 
     World w;
     MemoryKv kv;
@@ -387,7 +415,7 @@ TEST_CASE("router: cancelling a backoff wait returns cancelled, not an exception
 TEST_CASE("router: a target skipped for fuel is tried again once its quota is back",
           "[provider][router]") {
     World w;
-    w.gauge.mark_exhausted("zai", w.clock.now() + seconds{5});
+    w.gauge.mark_exhausted("zai", "glm", w.clock.now() + seconds{5});
     for (int i = 0; i < 5; ++i) {
         w.transport.push(status(503)); // openrouter: 1+2+4+8 s of backoff, then gives up
     }
@@ -415,11 +443,199 @@ TEST_CASE("router: a quota error after output still marks the provider exhausted
     REQUIRE_FALSE(r.has_value());
     CHECK(r.error().output_started);
     CHECK(w.transport.requests.size() == 1); // never retried after output
-    CHECK(w.gauge.exhausted_until("zai", w.clock.now()) ==
+    CHECK(w.gauge.exhausted_until("zai", "glm", w.clock.now()) ==
           std::optional{must(parse_rfc3339("2026-12-14T13:00:00Z"))});
 }
 
-TEST_CASE("router: a turn without a usage event has no cost", "[provider][router]") {
+namespace {
+
+// A catalog that prices "glm" at zai: 1, 2 and (cached) 0.1 USD per million tokens.
+struct Priced : World {
+    MemoryKv kv;
+    Catalog catalog{transport, kv, clock};
+
+    Priced() {
+        transport.push(response(
+            200,
+            R"({"data":[{"id":"glm","pricing":{"prompt":"0.000001","completion":"0.000002",)"
+            R"("input_cache_read":"0.0000001"}}]})"));
+        transport.push(response(200, "{}")); // models.dev
+        REQUIRE(run(catalog.models(endpoint("zai"))).has_value());
+        transport.requests.clear();
+    }
+};
+
+// 4 000 bytes: 1 000 tokens, as lol counts them.
+Request long_request() {
+    return Request{.model = "ignored",
+                   .messages = {Message{.parts = {Text{std::string(4000, 'a')}}}},
+                   .agent = "main",
+                   .session_secret = "s"};
+}
+
+} // namespace
+
+TEST_CASE("router: a reply without usage is estimated from its bytes, and says so",
+          "[provider][router]") {
+    // Failure first: its cost was unknown, so the run's total went blank and --max-cost missed it.
+    Priced w;
+    w.transport.push(response(200,
+                              "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"" +
+                                  std::string(400, 'b') +
+                                  "\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"));
+    auto router = w.router({{&w.first, "glm"}}, &w.catalog);
+    RecordingSink sink;
+    REQUIRE(run(router.stream(long_request(), sink)).has_value());
+    REQUIRE(w.listener.usage.size() == 1);
+    const auto& record = w.listener.usage[0];
+    CHECK(record.estimated);
+    CHECK(record.usage == Usage{.in = 1001, .out = 101});
+    CHECK_THAT(must(record.cost_usd),
+               Catch::Matchers::WithinAbs((1001 * 1.0 + 101 * 2.0) / 1e6, 1e-12));
+    // The cap counts three bytes a token: never less than it was.
+    CHECK_THAT(must(record.ceiling_usd),
+               Catch::Matchers::WithinAbs((1334 * 1.0 + 134 * 2.0) / 1e6, 1e-12));
+}
+
+TEST_CASE("router: a reply lol stopped reading costs what was counted, and the rest estimated",
+          "[provider][router]") {
+    // Failure first: the 10 000 tokens the server had counted were guessed from the bytes.
+    Priced w;
+    std::string body = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ha\"}}],"
+                       "\"usage\":{\"prompt_tokens\":10000,\"completion_tokens\":1,"
+                       "\"prompt_tokens_details\":{\"cached_tokens\":9000}}}\n\n";
+    for (int i = 0; i < 3000; ++i) {
+        body += "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ha\"}}]}\n\n";
+    }
+    w.transport.push(response(200, std::move(body)));
+    auto router = w.router({{&w.first, "glm"}}, &w.catalog);
+    RecordingSink sink;
+    const auto r = run(router.stream(long_request(), sink));
+    REQUIRE(r.has_value());
+    REQUIRE(w.listener.usage.size() == 1);
+    const auto& record = w.listener.usage[0];
+    CHECK(record.estimated);
+    CHECK(record.usage.in == 1000);
+    CHECK(record.usage.cache_read == 9000);
+    CHECK(record.usage.out == 1001); // 2 001 pieces of two bytes
+    CHECK(r->usage == record.usage); // the history's size goes by the same count
+    CHECK(must(record.ceiling_usd) > must(record.cost_usd));
+}
+
+TEST_CASE("router: the cap counts a prompt that may not have been cached, too",
+          "[provider][router]") {
+    // Failure first: a list that asks nothing for a cache write made the whole prompt free.
+    World w;
+    MemoryKv kv;
+    Catalog catalog{w.transport, kv, w.clock};
+    w.transport.push(
+        response(200,
+                 R"({"data":[{"id":"qwen","pricing":{"prompt":"0.000003","completion":"0.000015",)"
+                 R"("input_cache_write":"0"}}]})"));
+    w.transport.push(response(200, "{}")); // models.dev
+    REQUIRE(run(catalog.models(endpoint("zai"))).has_value());
+    w.transport.push(response(200,
+                              "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"b\"},"
+                              "\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"));
+    auto router = w.router({{&w.first, "qwen"}}, &catalog);
+    RecordingSink sink;
+    REQUIRE(run(router.stream(long_request(), sink)).has_value());
+    REQUIRE(w.listener.usage.size() == 1);
+    // 4 000 bytes at three a token, one token of output.
+    CHECK_THAT(must(w.listener.usage[0].ceiling_usd),
+               Catch::Matchers::WithinAbs((1334 * 3.0 + 1 * 15.0) / 1e6, 1e-12));
+}
+
+TEST_CASE("router: a reply stopped with Esc is counted, one stopped before it was sent is not",
+          "[provider][router]") {
+    for (const bool sent : {true, false}) {
+        CAPTURE(sent);
+        Priced w;
+        auto esc = net_error(lol::net::Code::cancelled, "request cancelled");
+        esc.sent = sent;
+        w.transport.push(std::move(esc));
+        auto router = w.router({{&w.first, "glm"}}, &w.catalog);
+        RecordingSink sink;
+        const auto r = run(router.stream(long_request(), sink));
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error().kind == ErrorKind::cancelled);
+        REQUIRE(w.listener.usage.size() == (sent ? 1 : 0));
+        if (sent) {
+            CHECK(w.listener.usage[0].estimated);
+            CHECK(w.listener.usage[0].usage.in == 1001);
+            CHECK(must(w.listener.usage[0].ceiling_usd) > must(w.listener.usage[0].cost_usd));
+        }
+    }
+}
+
+TEST_CASE(
+    "router: a request that timed out after it was sent is counted, one the server dropped not",
+    "[provider][router]") {
+    // The server held the first for the whole idle limit and may have thought all along; a reset
+    // before any byte is one that took nothing, and an outage is full of them.
+    for (const auto& [code, counted] :
+         {std::pair{lol::net::Code::timeout, true}, std::pair{lol::net::Code::closed, false}}) {
+        CAPTURE(lol::net::to_string(code));
+        Priced w;
+        auto lost = net_error(code, "no reply");
+        lost.sent = true;
+        w.transport.push(std::move(lost));
+        w.transport.push_fixture("zai/text.sse");
+        auto router = w.router({{&w.first, "glm"}}, &w.catalog);
+        RecordingSink sink;
+        REQUIRE(run(router.stream(long_request(), sink)).has_value());
+        REQUIRE(w.listener.usage.size() == (counted ? 2 : 1));
+        CHECK(w.listener.usage.front().estimated == counted);
+        CHECK(must(w.listener.usage.front().ceiling_usd) > 0);
+    }
+}
+
+TEST_CASE("router: a stopped reply of a model without a price has tokens, no cost",
+          "[provider][router]") {
+    World w; // no catalog: nothing is priced
+    auto esc = net_error(lol::net::Code::cancelled, "request cancelled");
+    esc.sent = true;
+    w.transport.push(std::move(esc));
+    auto router = w.router({{&w.first, "glm"}});
+    RecordingSink sink;
+    REQUIRE_FALSE(run(router.stream(long_request(), sink)).has_value());
+    REQUIRE(w.listener.usage.size() == 1);
+    CHECK(w.listener.usage[0].estimated);
+    CHECK(w.listener.usage[0].usage.in == 1001);
+    CHECK_FALSE(w.listener.usage[0].cost_usd.has_value()); // unknown, never a guess of $0
+    CHECK_FALSE(w.listener.usage[0].ceiling_usd.has_value());
+}
+
+TEST_CASE("router: an estimate takes for cached what the agent's last request had in the cache",
+          "[provider][router]") {
+    Priced w;
+    w.transport.push(response(
+        200,
+        R"(data: {"choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":"stop"}],)"
+        R"("usage":{"prompt_tokens":900,"completion_tokens":5,)"
+        R"("prompt_tokens_details":{"cached_tokens":800}}})"
+        "\n\ndata: [DONE]\n\n"));
+    auto esc = net_error(lol::net::Code::cancelled, "request cancelled");
+    esc.sent = true;
+    w.transport.push(esc);
+    w.transport.push(esc);
+    auto router = w.router({{&w.first, "glm"}}, &w.catalog);
+    RecordingSink sink;
+    REQUIRE(run(router.stream(long_request(), sink)).has_value());
+    REQUIRE_FALSE(run(router.stream(long_request(), sink)).has_value());
+    auto other = long_request();
+    other.agent = "worker"; // its first request: nothing of it is cached
+    REQUIRE_FALSE(run(router.stream(other, sink)).has_value());
+    REQUIRE(w.listener.usage.size() == 3);
+    CHECK_FALSE(w.listener.usage[0].estimated);
+    CHECK(w.listener.usage[1].usage == Usage{.in = 101, .out = 1, .cache_read = 900});
+    CHECK(w.listener.usage[2].usage == Usage{.in = 1001, .out = 1});
+    // The cap takes nothing for granted.
+    CHECK(must(w.listener.usage[1].ceiling_usd) == must(w.listener.usage[2].ceiling_usd));
+}
+
+TEST_CASE("router: a cache price the list leaves out makes the cost an estimate",
+          "[provider][router]") {
     World w;
     MemoryKv kv;
     Catalog catalog(w.transport, kv, w.clock);
@@ -427,14 +643,78 @@ TEST_CASE("router: a turn without a usage event has no cost", "[provider][router
         200, R"({"data":[{"id":"glm","pricing":{"prompt":"0.000001","completion":"0.000002"}}]})"));
     w.transport.push(response(200, "{}")); // models.dev
     REQUIRE(run(catalog.models(endpoint("zai"))).has_value());
-    w.transport.push(response(200,
-                              "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},"
-                              "\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"));
+    w.transport.push_fixture("zai/text.sse"); // 12 in, 5 out, 100 cached
     auto router = w.router({{&w.first, "glm"}}, &catalog);
     RecordingSink sink;
     REQUIRE(run(router.stream(hello(), sink)).has_value());
     REQUIRE(w.listener.usage.size() == 1);
-    CHECK_FALSE(w.listener.usage[0].cost_usd.has_value());
+    CHECK(w.listener.usage[0].estimated);
+    CHECK_THAT(must(w.listener.usage[0].cost_usd),
+               Catch::Matchers::WithinAbs((12 + 100 + 5 * 2.0) / 1e6, 1e-12));
+}
+
+TEST_CASE("router: a model out of quota behind a gateway leaves the gateway's other models alone",
+          "[provider][router]") {
+    // Failure first: one worker's spent GLM plan parked main's Claude until the plan's reset.
+    World w;
+    Provider mar(endpoint("mar"), {.transport = w.transport});
+    w.transport.push_fixture("router/429-usage-limit.http"); // glm: back at 13:00
+    w.transport.push_fixture("openrouter/text.sse");
+    w.transport.push_fixture("openrouter/text.sse");
+    auto worker = w.router({{&mar, "glm"}, {&w.second, "glm"}});
+    auto main = w.router({{&mar, "claude"}});
+    RecordingSink sink;
+    REQUIRE(run(worker.stream(hello(), sink)).has_value());
+    const auto r = run(main.stream(hello(), sink));
+    REQUIRE(r.has_value());
+    CHECK(r->provider == "mar");
+    CHECK(w.listener.parks.empty());
+}
+
+namespace {
+
+boost::asio::awaitable<std::vector<Target>> look_up(int& lookups, Target found) {
+    ++lookups;
+    co_return std::vector<Target>{std::move(found)};
+}
+
+} // namespace
+
+TEST_CASE("router: fallbacks are looked up by the first call that needs one, not before",
+          "[provider][router]") {
+    World w;
+    int lookups = 0;
+    auto made = Router::create(
+        {{&w.first, "glm"}},
+        {.clock = w.clock, .gauge = w.gauge, .listener = &w.listener, .fallbacks = [&] {
+             return look_up(lookups, {&w.second, "glm-b"});
+         }});
+    REQUIRE(made.has_value());
+    auto& router = *made;
+    RecordingSink sink;
+    w.transport.push_fixture("zai/text.sse");
+    REQUIRE(run(router.stream(hello(), sink)).has_value());
+    CHECK(lookups == 0); // the first ref answered
+
+    w.transport.push(status(401));
+    w.transport.push_fixture("openrouter/text.sse");
+    const auto r = run(router.stream(hello(), sink));
+    REQUIRE(r.has_value());
+    CHECK(r->model == "glm-b");
+    CHECK(lookups == 1);
+    CHECK(w.listener.failovers == std::vector<std::string>{"401 → openrouter"});
+
+    // Out of fuel at the first: the same way, and no pause while another can answer.
+    w.gauge.mark_exhausted("zai", "glm", w.clock.now() + std::chrono::hours{2});
+    w.transport.push_fixture("openrouter/text.sse");
+    CHECK(run(router.stream(hello(), sink)).has_value());
+    CHECK(w.listener.parks.empty());
+
+    // A 400 fails anywhere: nobody is looked up for it.
+    w.gauge.mark_exhausted("zai", "glm", w.clock.now());
+    w.transport.push_fixture("router/400-context.http");
+    CHECK_FALSE(run(router.stream(hello(), sink)).has_value());
+    CHECK(lookups == 2);
 }
 
 TEST_CASE("router: a target that hit its quota this turn is tried again once it is back",

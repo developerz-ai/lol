@@ -76,7 +76,7 @@ describe('the legs', () => {
     });
   });
 
-  test('together: every stage, asan on both compilers, every tidy shard once', () => {
+  test('together: every stage, asan on both compilers, e2e under ASan once a PR, every tidy shard once', () => {
     // The stages each leg runs, from its bin/check arguments.
     const runs = (args: readonly string[]): string[] => {
       const list = (args[1] ?? '').split(',');
@@ -88,9 +88,20 @@ describe('the legs', () => {
     // asan is the stage whose verdict depends on the compiler; the rest are the same code.
     const asan = legs.filter((l) => runs(l.args).includes('asan')).map((l) => l.cxx);
     expect(asan.sort()).toEqual(['clang++-19', 'g++-14']);
-    // Every other stage runs exactly once, except tidy, which runs once per shard.
+    // Every other stage runs exactly once on a PR, except tidy, which runs once per shard.
+    const pr = legs.filter((l) => !l.nightly);
     for (const stage of STAGES.filter((s) => s !== 'asan' && s !== 'tidy'))
-      expect(legs.filter((l) => runs(l.args).includes(stage)).length).toBe(1);
+      expect({ stage, legs: pr.filter((l) => runs(l.args).includes(stage)).length }).toEqual({
+        stage,
+        legs: 1,
+      });
+    // The nightly adds one thing: the end-to-end suite on the release compiler.
+    const e2e = legs.filter((l) => runs(l.args).includes('e2e'));
+    expect(e2e.map((l) => `${l.cxx} ${l.nightly ? 'nightly' : 'PR'}`).sort()).toEqual([
+      'clang++-19 PR',
+      'g++-14 nightly',
+    ]);
+    expect(legs.filter((l) => l.nightly).map((l) => l.args.join(' '))).toEqual(['--only e2e']);
     // k/n on every tidy leg, n = the number of tidy legs, each k once: no TU is left unlinted.
     const tidy = legs.filter((l) => l.args.join(' ') === '--only tidy');
     expect(tidy.length).toBeGreaterThan(0);

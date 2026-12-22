@@ -2,9 +2,11 @@
 
 #include "../../support/strict_wire.hpp"
 #include <arpa/inet.h>
+#include <linux/sockios.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/eventfd.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -15,9 +17,9 @@
 #include <charconv>
 #include <cstring>
 #include <format>
+#include <fstream>
 #include <string_view>
 #include <system_error>
-#include <thread>
 
 namespace lol::e2e {
 
@@ -72,6 +74,38 @@ bool wait_readable(int fd, int wake_fd) {
         }
         return r > 0 && fds[1].revents == 0;
     }
+}
+
+// Has the client read everything sent on `fd`? A reset throws away what still waits on its side.
+bool client_read_all(int fd) {
+    int unacknowledged = 0;
+    sockaddr_in here{};
+    sockaddr_in client{};
+    socklen_t here_len = sizeof here;
+    socklen_t client_len = sizeof client;
+    // sockaddr_in → sockaddr: see FakeProvider::start.
+    if (::ioctl(fd, SIOCOUTQ, &unacknowledged) != 0 ||
+        ::getsockname(fd, reinterpret_cast<sockaddr*>(&here), &here_len) != 0 ||
+        ::getpeername(fd, reinterpret_cast<sockaddr*>(&client), &client_len) != 0) {
+        return true; // the connection is gone
+    }
+    if (unacknowledged > 0) {
+        return false;
+    }
+    // The client's end of the connection: `<local> <remote> <state> <tx_queue>:<rx_queue> …`, hex.
+    const auto ends = std::format(" {:08X}:{:04X} {:08X}:{:04X} ",
+                                  client.sin_addr.s_addr,
+                                  ntohs(client.sin_port),
+                                  here.sin_addr.s_addr,
+                                  ntohs(here.sin_port));
+    constexpr std::size_t kToRxQueue = 3 + 9; // past the state and tx_queue
+    std::ifstream sockets("/proc/net/tcp");
+    for (std::string line; std::getline(sockets, line);) {
+        if (const auto at = line.find(ends); at != std::string::npos) {
+            return line.compare(at + ends.size() + kToRxQueue, 8, "00000000") == 0;
+        }
+    }
+    return true;
 }
 
 bool send_all(int fd, std::string_view bytes) {
@@ -194,6 +228,13 @@ std::vector<HttpRequest> FakeProvider::requests() const {
     return requests_;
 }
 
+std::size_t FakeProvider::posts_with(std::string_view text) const {
+    const std::scoped_lock lock(mutex_);
+    return static_cast<std::size_t>(std::ranges::count_if(requests_, [text](const HttpRequest& r) {
+        return r.method == "POST" && r.body.contains(text);
+    }));
+}
+
 std::vector<std::string> FakeProvider::refusals() const {
     const std::scoped_lock lock(mutex_);
     return refusals_;
@@ -305,7 +346,11 @@ void FakeProvider::serve_requests(int fd) {
         }
         if (res.reset_after > 0) {
             if (send_all(fd, std::string_view{res.body}.substr(0, res.reset_after))) {
-                std::this_thread::sleep_for(std::chrono::milliseconds{100}); // it is read by then
+                const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+                pollfd wake{.fd = wake_fd_, .events = POLLIN, .revents = 0};
+                while (!client_read_all(fd) && std::chrono::steady_clock::now() < give_up &&
+                       ::poll(&wake, 1, 1) == 0) {
+                }
                 const linger at_once{.l_onoff = 1, .l_linger = 0};
                 (void)::setsockopt(fd, SOL_SOCKET, SO_LINGER, &at_once, sizeof at_once);
             }

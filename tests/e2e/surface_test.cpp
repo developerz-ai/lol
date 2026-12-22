@@ -126,31 +126,18 @@ TEST_CASE("e2e: --width 1 runs one subagent at a time; the default runs them sid
         auto lol = world.world().start(world.root(), args, /*pty=*/false);
         REQUIRE(lol.has_value());
         const auto reached = [](const Gate& g) { return std::filesystem::exists(g.reached()); };
-        const auto pump = [&] { (void)lol->wait_for_output("\x01never\x01", 50ms); };
-        REQUIRE(within(60s, [&] {
-            pump();
-            return reached(here_a) || reached(here_b);
-        }));
+        REQUIRE(lol->read_until(60s, [&] { return reached(here_a) || reached(here_b); }));
         if (narrow) {
             // The other one waits for a slot, however long the first takes.
-            (void)within(2s, [&] {
-                pump();
-                return false;
-            });
+            (void)lol->read_until(2s, [] { return false; });
             CHECK(reached(here_a) != reached(here_b));
             const auto& first = reached(here_a) ? here_a : here_b;
             const auto& second = reached(here_a) ? here_b : here_a;
             first.open();
-            CHECK(within(60s, [&] {
-                pump();
-                return reached(second);
-            }));
+            CHECK(lol->read_until(60s, [&] { return reached(second); }));
             second.open();
         } else {
-            CHECK(within(60s, [&] {
-                pump();
-                return reached(here_a) && reached(here_b);
-            }));
+            CHECK(lol->read_until(60s, [&] { return reached(here_a) && reached(here_b); }));
             here_a.open();
             here_b.open();
         }
