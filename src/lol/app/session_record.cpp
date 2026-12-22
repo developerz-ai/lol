@@ -60,16 +60,15 @@ std::expected<store::Session, Error> Session::choose_resumed() {
                 setup_error(named.error().message, "the sessions kept here: lol -r"));
         }
         // Typed or printed, not picked from this project's list: it may be any session there is.
-        if (named->parent_id ||
-            named->scope != store::scope_of(cwd_.string(), repo_root_.string())) {
-            return std::unexpected(
-                named->parent_id
-                    ? setup_error(std::format("session {} is a subagent's", id),
-                                  std::format("resume the one it worked for: lol --resume={}{}",
-                                              cli::kSessionId,
-                                              *named->parent_id))
-                    : setup_error(std::format("session {} is of another project", id),
-                                  "run it there: cd " + named->scope));
+        if (const auto parent = named->parent_id) {
+            return std::unexpected(setup_error(
+                std::format("session {} is a subagent's", id),
+                std::format(
+                    "resume the one it worked for: lol --resume={}{}", cli::kSessionId, *parent)));
+        }
+        if (named->scope != store::scope_of(cwd_.string(), repo_root_.string())) {
+            return std::unexpected(setup_error(std::format("session {} is of another project", id),
+                                               "run it there: cd " + named->scope));
         }
         return std::move(*named);
     }

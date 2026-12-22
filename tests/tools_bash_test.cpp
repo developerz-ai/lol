@@ -17,6 +17,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
+#include <array>
 #include <charconv>
 #include <chrono>
 #include <cstdint>
@@ -1026,19 +1027,21 @@ TEST_CASE("commits a call pulls in are not told as its own", "[tools][bash]") {
     const std::string key = std::string("sk-or-v1-") + "a83b5c71d9e24f6a8b0c2d4e6f80a1b3";
     const std::string id = "git -c user.name=t -c user.email=t@example.com";
     const auto run = [&h](const std::string& line) { return h.call(bash_tool(), cmd(line)); };
-    for (const auto& step :
-         {std::string("mkdir theirs && cd theirs && git init -q && echo a > a"),
-          "git add a && " + id + " commit -qm base",
-          std::string("git clone -q . ../mine && echo 'K=" + key + "' > old.txt"),
-          std::string("git add old.txt")}) {
+    const std::array<std::string, 4> steps{"mkdir theirs && cd theirs && git init -q && echo a > a",
+                                           "git add a && " + id + " commit -qm base",
+                                           "git clone -q . ../mine && echo 'K=" + key +
+                                               "' > old.txt",
+                                           "git add old.txt"};
+    for (const auto& step : steps) {
         const auto made = run(step);
         INFO(made.content);
         REQUIRE_FALSE(made.is_error);
     }
     // Theirs, made last week with another tool.
-    REQUIRE(std::system(("cd '" + (h.dir / "theirs").string() +
-                         "' && GIT_COMMITTER_DATE='2026-01-02T03:04:05Z' " + id + " commit -qm old")
-                            .c_str()) == 0);
+    const std::string old = "cd '" + (h.dir / "theirs").string() +
+                            "' && GIT_COMMITTER_DATE='2026-01-02T03:04:05Z' " + id +
+                            " commit -qm old";
+    REQUIRE(std::system(old.c_str()) == 0); // NOLINT(concurrency-mt-unsafe)
     const auto r =
         run("cd ../mine && git pull -q --ff-only && echo b >> a && " + id + " commit -qam mine");
     INFO(r.content);

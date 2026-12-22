@@ -426,7 +426,7 @@ TEST_CASE("extraction grows with the page, not with its square", "[tools][web][h
     const auto small = time_extract(threads_page(4, 50));
     const auto large = time_extract(threads_page(4, 200));
     INFO("small " << small.count() << " ns, large " << large.count() << " ns");
-    CHECK(large < small * 8);
+    CHECK(large < small * 12); // linear is 4 times (8 seen on a busy runner), the square 16
 }
 
 TEST_CASE("a stopped extraction returns at once with nothing", "[tools][web][html]") {
