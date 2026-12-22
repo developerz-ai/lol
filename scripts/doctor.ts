@@ -32,7 +32,7 @@ LLVM major; optional ccache, mold, gh, heavy); vcpkg (its root, the manifest's b
 binary cache, the shared vcpkg_installed trees); ccache (a full one evicts what the next build
 needs) and bin/tidy's cache of clean results; build dirs whose toolchain file or compiler is gone
 (a cleared /tmp, an upgrade), that no preset makes, or that belong to a seat (LOL_SEAT:
-build/<preset>@<seat>; also build/ag-*) and were not built in for 2 days; git locks left by a
+build/<preset>@<seat>, with our runs' lock file in it) and were not built in for 2 days; git locks left by a
 killed git; .claude/worktrees whose PR merged or closed, whose pushed branch is gone from origin, or
 that landed on origin/main; disk use under tmp/ and free space.
   --prune   remove what it lists as stale:
@@ -203,10 +203,8 @@ export const SCRIPT_BUILD_DIRS = ['bench', 'dist-linux'];
 /** A seat's build dir with nothing built in it for this long belongs to an agent that is gone. */
 const SEAT_IDLE_MS = 2 * DAY_MS;
 
-/** The seat of build/<preset>@<seat> (LOL_SEAT), or of an older build/ag-<seat>. */
+/** The seat of build/<preset>@<seat> (LOL_SEAT). */
 function seatOf(name: string, presets: ReadonlySet<string | undefined>): string | undefined {
-  const old = /^ag-(.+)$/.exec(name)?.[1];
-  if (old !== undefined) return old;
   const [, preset, seat] = /^(.+)@([a-z0-9][a-z0-9-]*)$/.exec(name) ?? [];
   return presets.has(preset) ? seat : undefined;
 }
@@ -280,9 +278,9 @@ export async function builds(
     if (name === 'vcpkg_installed') continue;
     const dir = join(buildDir, name);
     const size = await du(run, dir);
-    // By its name and by what every build dir has: a run's lock, or in an older one CMake's cache.
-    const built = [BUILD_LOCK, 'CMakeCache.txt'].some((file) => existsSync(join(dir, file)));
-    const seat = built && lstatSync(dir).isDirectory() ? seatOf(name, presets) : undefined;
+    // By its name and by the lock file only our runs leave in one: any other directory is named.
+    const ours = lstatSync(dir).isDirectory() && existsSync(join(dir, BUILD_LOCK));
+    const seat = ours ? seatOf(name, presets) : undefined;
     if (seat !== undefined) {
       const removed = seatDir(r, dir, `build/${name} (${size})`, prune, remove);
       const others = readdirSync(buildDir).some((n) => n.endsWith(`@${seat}`));

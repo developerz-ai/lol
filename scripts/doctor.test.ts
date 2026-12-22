@@ -267,9 +267,9 @@ describe("a seat's build dir", () => {
       const dir = join(root, 'build', name);
       mkdirSync(dir, { recursive: true });
       const at = new Date(Date.now() - days * DAY);
-      for (const file of ['CMakeCache.txt', '.ninja_log']) writeFileSync(join(dir, file), '');
-      for (const path of [join(dir, 'CMakeCache.txt'), join(dir, '.ninja_log'), dir])
-        utimesSync(path, at, at);
+      const files = ['CMakeCache.txt', '.ninja_log', BUILD_LOCK];
+      for (const file of files) writeFileSync(join(dir, file), '');
+      for (const path of [...files.map((file) => join(dir, file)), dir]) utimesSync(path, at, at);
     }
     return root;
   };
@@ -280,21 +280,18 @@ describe("a seat's build dir", () => {
   };
 
   test('one in use is ok; one idle for two days is a FIX that --prune does', async () => {
-    const root = checkout({ 'debug@busy': 0, 'debug@gone': 3, 'ag-old': 5, 'ag-new': 1 });
+    const root = checkout({ 'debug@busy': 0, 'debug@gone': 3 });
     try {
       const seen = await check(root, false);
-      expect(seen.fixes).toBe(2);
+      expect(seen.fixes).toBe(1);
       expect(seen.text).toMatch(/ok {4}build\/debug@busy .*a seat's/);
-      expect(seen.text).toMatch(/ok {4}build\/ag-new /);
       expect(seen.text).toMatch(/FIX {3}build\/debug@gone .*3 days: bin\/doctor --prune/);
       expect(existsSync(join(root, 'build/debug@gone'))).toBe(true);
 
       const pruned = await check(root, true);
       expect(pruned.fixes).toBe(0);
-      for (const gone of ['build/debug@gone', 'build/ag-old'])
-        expect(existsSync(join(root, gone))).toBe(false);
-      for (const kept of ['build/debug@busy', 'build/ag-new'])
-        expect(existsSync(join(root, kept))).toBe(true);
+      expect(existsSync(join(root, 'build/debug@gone'))).toBe(false);
+      expect(existsSync(join(root, 'build/debug@busy'))).toBe(true);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -353,15 +350,21 @@ describe("a seat's build dir", () => {
     }
   });
 
-  test("a directory with a seat's name that was never a build dir is named, never removed", async () => {
-    const root = checkout({ 'ag-notes': 9 });
+  test("a directory without our runs' lock is named, never removed, a CMake tree too", async () => {
+    const root = checkout({ 'ag-notes': 9, 'debug@notes': 9 });
     try {
-      const dir = join(root, 'build/ag-notes');
-      const at = statSync(dir).mtime;
-      for (const file of ['CMakeCache.txt', '.ninja_log']) rmSync(join(dir, file));
-      utimesSync(dir, at, at);
-      expect((await check(root, true)).text).toContain('rm -rf build/ag-notes');
-      expect(existsSync(dir)).toBe(true);
+      for (const name of ['ag-notes', 'debug@notes']) {
+        const dir = join(root, 'build', name);
+        const at = statSync(dir).mtime;
+        rmSync(join(dir, BUILD_LOCK));
+        writeFileSync(join(dir, 'notes.txt'), 'the only copy');
+        for (const path of [join(dir, 'notes.txt'), dir]) utimesSync(path, at, at);
+      }
+      const { text } = await check(root, true);
+      for (const name of ['ag-notes', 'debug@notes']) {
+        expect(text).toContain(`rm -rf build/${name}`);
+        expect(existsSync(join(root, 'build', name, 'notes.txt'))).toBe(true);
+      }
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
