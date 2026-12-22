@@ -325,12 +325,12 @@ std::string_view help_text(std::string_view topic) {
     return R"(lol — the coding agent CLI for busy devs
 
   lol [prompt]            REPL in this dir (prompt sent first if given)
-  lol -p "…"              headless: run to done, print the report, exit
-  lol -c                  continue the last session here
-  lol -r [n]              resume a session kept here (the week's, then the latest 4)
+  lol -p | --print "…"    headless: run to done, print the report, exit
+  lol -c | --continue     continue the last session here
+  lol -r | --resume [n]   resume a session kept here (the week's, then the latest 4)
   lol --resume=id:<n>     resume exactly session <n>, as a stopped run prints it
-  lol -m <ref>            model: alias | profile/provider/model
-  lol -w <name>           run in worktree .claude/worktrees/<name>
+  lol -m | --model <ref>  model: alias | profile/provider/model
+  lol -w | --worktree <n> run in worktree .claude/worktrees/<n>
   lol --json              with -p: JSON event stream
   lol --max-cost <usd>    stop at this spend (off unless passed)
   lol --max-turns <n>     stop after n model turns (off unless passed)
@@ -339,7 +339,9 @@ std::string_view help_text(std::string_view topic) {
   lol models [profile]    list models each provider serves
   lol update [--pre]      self-update from GitHub Releases (--pre: include pre-releases)
   lol bug [text]          write a bug report for a GitHub issue (sends nothing)
-  lol -v                  version
+  lol -- <prompt…>        everything after -- is the prompt, including flags
+  lol -v | --version      version
+  lol -h | --help         this help
   lol <subcommand> -h     help for init, models, update or bug
 
 Exit codes of -p: 0 done · 1 stopped · 2 config or provider · 3 budget ·

@@ -35,6 +35,8 @@ The key is not shown while you type. Three things can stand in for it: `$MY_KEY`
 
 Run `lol init` again to add, replace or delete a provider. The file it replaces stays as `config.toml.bak`.
 
+`lol -h` lists every command and flag; `init`, `models`, `update` and `bug` have their own `-h`. Each short flag has a long form: `lol --help`, `lol --version`, `lol --print` (`-p`), `lol --continue`, `lol --resume`, `lol --model`, `lol --worktree`.
+
 You need not pick a model now: lol starts on a strong one of your provider's and names it in its first line ([which model](models-and-cost.md#which-model)).
 
 ## Run a first task

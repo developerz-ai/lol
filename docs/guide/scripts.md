@@ -36,7 +36,7 @@ Into a pipe or a file, stderr gets only the pulses. `--json` sends both as `stat
 | 4 | needs input: it stopped to ask, the questions are on stdout |
 | 141 | whoever read stdout went away (`lol -p … \| head -1`): the run ends quietly |
 
-An empty task without `-c` is exit 2. SIGTERM, SIGINT or SIGHUP stops a run like Esc: the report (or the `done` event) is still written, the exit is 1, and `lol -c` goes on with it; a second signal ends lol at once.
+An empty task without `-c` or `-r` is exit 2. SIGTERM, SIGINT or SIGHUP stops a run like Esc: the report (or the `done` event) is still written, the exit is 1, and `lol -c` goes on with it; a second signal ends lol at once.
 
 A provider that goes down after it has answered makes `lol -p` wait until it is back ([why](long-runs.md#the-provider-is-down)). It says so on stderr, and with `--json` in `wait`, `wait_over` and `restart` events. Wrap lol in `timeout` when a script needs a bound.
 
