@@ -96,7 +96,7 @@ case $openssl_version in
     ;;
 esac
 
-# $1 as one word of a command we print: quoted when the shell would take it apart.
+# $1 as one word of a command we print: quoted when sh would take it apart.
 word() {
     case $1 in
     *[!A-Za-z0-9/._+@%:,=-]*) ;;
@@ -121,8 +121,8 @@ home=$(cd -P "${HOME:-/nonexistent}" 2>/dev/null && pwd -P) || home=/nonexistent
 in_home() { case $1/ in "$home"/*) ;; *) return 1 ;; esac }
 # Prints the dir's real path (symlinks resolved) when every dir from it up to / is trusted: the
 # caller uses only that path from then on, never the one it was given. Else it prints what is not:
-# exit 1, the user's own dirs that others can write, all of them, as words of a command; exit 2, a
-# dir that is not theirs.
+# exit 1, the user's own dirs that others can write, as words of a command, a parent before its
+# child; exit 2, a dir that is not theirs.
 # It changes no permission: a dir may be shared on purpose, and that is the user's to end.
 trusted_dir() {
     real=$(cd -P "$1" 2>/dev/null && pwd -P) || {
@@ -139,7 +139,7 @@ trusted_dir() {
         ?????w* | ????????w*) writable=yes ;;
         esac
         if [ "$3" = "$uid" ]; then
-            [ "$writable" = no ] || open="$open $(word "$dir")"
+            [ "$writable" = no ] || open="$(word "$dir") $open"
         elif [ "$3" != 0 ] || [ "$writable" = yes ]; then
             printf '%s\n' "$dir"
             return 2
@@ -149,7 +149,7 @@ trusted_dir() {
         dir=${dir:-/}
     done
     [ -z "$open" ] || {
-        printf '%s\n' "${open# }"
+        printf '%s\n' "${open% }"
         return 1
     }
     printf '%s\n' "$real"

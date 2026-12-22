@@ -614,11 +614,11 @@ TEST_CASE("install.sh names the one chmod for the user's own open dirs, and chan
     const auto local = f.bin.parent_path();
     open_dir(local);
     open_dir(f.bin);
-    SECTION("all of them in one command; done as it says, the next run installs") {
+    SECTION("all of them in one command, a parent before its child; then the next run installs") {
         CHECK(f.run("/usr/bin:/bin", {"LOL_SKIP_SIGNATURE=1"}) == 1);
         INFO(f.output());
         CHECK(f.output().contains(std::format(
-            "fix: chmod go-w {} {} and run this again", f.bin.string(), local.string())));
+            "fix: chmod go-w {} {} and run this again", local.string(), f.bin.string())));
         CHECK_FALSE(f.output().contains("$HOME")); // refused as well
         CHECK_FALSE(f.output().contains("downloading"));
         CHECK(mode_of(f.bin) == k0775);
