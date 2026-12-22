@@ -338,8 +338,8 @@ Lead lead_of(const Parsed& parsed, std::size_t at, const std::filesystem::path& 
         const bool moves = literal_cd(w);
         const auto g = git_call(w, out.dir);
         auto step = moves ? Step::harmless : step_of(parsed, k);
-        if (step == Step::stages && g && moves_head(*g)) {
-            step = Step::harmless; // ahead of the call it would move the branch for good
+        if (g && moves_head(*g)) {
+            step = Step::unknown; // the commit is measured against another one than HEAD
         }
         const std::string source(parsed.sources[k]);
         out.known = out.known && step != Step::unknown;

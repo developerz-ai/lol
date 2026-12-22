@@ -552,13 +552,15 @@ struct Unscanned {
     std::int64_t since = 0;
 };
 
-asio::awaitable<std::string>
-head_of(const Ctx& ctx, const std::filesystem::path& dir, const std::vector<std::string>& env) {
+asio::awaitable<std::string> commit_at(const Ctx& ctx,
+                                       const std::filesystem::path& dir,
+                                       const std::vector<std::string>& env,
+                                       std::string ref) {
     std::error_code ec;
     if (!std::filesystem::is_directory(dir, ec)) {
         co_return std::string(); // made by the call itself, maybe
     }
-    std::vector<std::string> argv{"git", "rev-parse", "-q", "--verify", "HEAD"};
+    std::vector<std::string> argv{"git", "rev-parse", "-q", "--verify", std::move(ref)};
     const auto head = co_await git_out(ctx, dir, env, std::move(argv));
     co_return head ? first_word(*head) : std::string();
 }
@@ -577,7 +579,7 @@ before_commit(const guards::CommitPlan& plan, const Ctx& ctx, std::vector<std::s
     }
     std::vector<Unscanned> out;
     for (auto& dir : dirs) {
-        auto head = co_await head_of(ctx, dir, env);
+        auto head = co_await commit_at(ctx, dir, env, "HEAD");
         out.push_back(
             {.dir = std::move(dir),
              .env = env,
@@ -588,22 +590,16 @@ before_commit(const guards::CommitPlan& plan, const Ctx& ctx, std::vector<std::s
     co_return out;
 }
 
-// What the call committed, read for secrets before the model gets to push it. Empty: nothing
-// committed, or nothing found.
-asio::awaitable<std::string> scan_made(const Unscanned& before, const Ctx& ctx) {
-    const auto head = co_await head_of(ctx, before.dir, before.env);
+// What the call committed up to `tip`, read for secrets before the model gets to push it. Empty:
+// nothing committed, or nothing found.
+asio::awaitable<std::string> scan_made(const Unscanned& before, const Ctx& ctx, std::string tip) {
+    const auto head = co_await commit_at(ctx, before.dir, before.env, tip);
     if (head.empty() || head == before.head) {
         co_return std::string();
     }
     // Each commit against its first parent: a key that a later one takes out again is in the
-    // history all the same. By date too: a pull or a switch in the call brings older ones along. A
-    // pull that rebases and stops at a conflict leaves the commit on ORIG_HEAD alone.
-    std::vector<std::string> rebasing{"git", "rev-parse", "-q", "--verify", "REBASE_HEAD"};
-    std::vector<std::string> tips{"HEAD"};
-    if (co_await git_out(ctx, before.dir, before.env, std::move(rebasing))) {
-        tips.emplace_back("ORIG_HEAD");
-    }
-    std::vector<std::string> range;
+    // history all the same. By date too: a pull or a switch in the call brings older ones along.
+    std::vector<std::string> range{tip};
     if (!before.head.empty()) {
         range.push_back("^" + before.head);
     }
@@ -623,7 +619,6 @@ asio::awaitable<std::string> scan_made(const Unscanned& before, const Ctx& ctx) 
                                   "--no-ext-diff",
                                   "--no-textconv",
                                   "--format="};
-    argv.insert(argv.end(), tips.begin(), tips.end());
     argv.insert(argv.end(), range.begin(), range.end());
     const auto hits = co_await scan_diff_of(std::move(argv), before.dir, ctx, before.env);
     if (!hits) {
@@ -636,11 +631,18 @@ asio::awaitable<std::string> scan_made(const Unscanned& before, const Ctx& ctx) 
     const auto git = std::filesystem::equivalent(before.dir, ctx.cwd, ec)
                          ? std::string("git")
                          : std::format("git -C '{}'", before.dir.string());
+    const bool aside = tip != "HEAD";
+    const auto where =
+        (aside ? std::format("A rebase stopped over the commit: it is on {}, and `{} rebase "
+                             "--abort` brings the branch back to it. ",
+                             tip,
+                             git)
+               : std::string()) +
+        "Before any push, ";
     if (hits->empty()) {
         // The message as it was recorded: the call may have written the file `-F` names.
         constexpr std::size_t kLongest = 1UZ << 20U;
         std::vector<std::string> said{"git", "log", "--first-parent", "--format=%B"};
-        said.insert(said.end(), tips.begin(), tips.end());
         said.insert(said.end(), range.begin(), range.end());
         auto message = co_await git_out(ctx, before.dir, before.env, std::move(said), kLongest);
         if (message && message->size() >= kLongest) { // the rest was dropped
@@ -653,29 +655,28 @@ asio::awaitable<std::string> scan_made(const Unscanned& before, const Ctx& ctx) 
         }
         const auto bad = guards::scan_public_text(
             *message, ctx.services.scrubber ? ctx.services.scrubber() : nullptr);
+        const auto anew = aside ? " there" : std::format(" with `{} commit --amend -m '…'`", git);
         co_return bad ? std::format("the message of a commit this call made is public text; {}. "
-                                    "Nothing was pushed: write it anew first with `{} commit "
-                                    "--amend -m '…'`",
+                                    "{}write it anew{}",
                                     *bad,
-                                    git)
+                                    where,
+                                    anew)
                       : std::string();
     }
-    std::string tip;
-    std::string made = "0";
-    for (std::size_t k = 0; k < tips.size() && made == "0"; ++k) {
-        tip = tips[k];
-        std::vector<std::string> count{"git", "rev-list", "--count", "--first-parent", tip};
-        count.insert(count.end(), range.begin(), range.end());
-        made = first_word(
-            (co_await git_out(ctx, before.dir, before.env, std::move(count))).value_or("1"));
+    if (aside) {
+        co_return guards::secrets_committed(*hits, where + "take that commit back, then ");
     }
-    std::vector<std::string> parent{
-        "git", "rev-parse", "-q", "--verify", std::format("{}~{}", tip, made)};
-    const bool first = !co_await git_out(ctx, before.dir, before.env, std::move(parent));
+    std::vector<std::string> count{"git", "rev-list", "--count", "--first-parent"};
+    count.insert(count.end(), range.begin(), range.end());
+    const auto made = co_await git_out(ctx, before.dir, before.env, std::move(count));
+    const auto parent = std::format("HEAD~{}", made ? first_word(*made) : std::string("1"));
+    const bool first = (co_await commit_at(ctx, before.dir, before.env, parent)).empty();
     co_return guards::secrets_committed(
         *hits,
-        (tip == "HEAD" ? "" : git + " rebase --abort && ") + git +
-            (first ? std::string(" update-ref -d HEAD") : " reset --soft HEAD~" + made));
+        std::format("{}take it back with `{} {}`, then ",
+                    where,
+                    git,
+                    first ? std::string("update-ref -d HEAD") : "reset --soft " + parent));
 }
 
 // The tracked files' staged and unstaged state as one commit (`git stash create`: the stash stack
@@ -1039,7 +1040,14 @@ asio::awaitable<ToolResult> run_bash(const Args& args, Ctx& ctx) {
             r.content += "\n[until never matched]";
         }
         for (const auto& commit : unscanned) {
-            if (const auto found = co_await scan_made(commit, ctx); !found.empty()) {
+            // A pull that rebases and stops at a conflict leaves the commit on ORIG_HEAD alone.
+            const auto stopped = co_await commit_at(ctx, commit.dir, commit.env, "REBASE_HEAD");
+            auto found =
+                stopped.empty() ? std::string() : co_await scan_made(commit, ctx, "ORIG_HEAD");
+            if (found.empty()) {
+                found = co_await scan_made(commit, ctx, "HEAD");
+            }
+            if (!found.empty()) {
                 r.content += "\n" + found;
                 r.is_error = true;
             }

@@ -17,6 +17,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
+#include <algorithm>
 #include <array>
 #include <charconv>
 #include <chrono>
@@ -1026,6 +1027,22 @@ TEST_CASE("a commit after a `git add` that may not run takes what the shell stag
     CHECK_FALSE(took.contains("notes.txt"));
 }
 
+namespace {
+
+// What a git command printed, without the first line: it holds the time it took.
+std::string revs(lol::test::ToolHarness& h, std::string_view names) {
+    const auto r = h.call(bash_tool(), cmd(std::format("git rev-parse {}", names)));
+    return r.content.substr(std::min(r.content.find('\n'), r.content.size()));
+}
+
+// The command a refusal gives in backticks after `before`, which ends with the first of them.
+std::string quoted(std::string_view text, std::string_view before) {
+    const auto from = std::min(text.find(before), text.size() - before.size()) + before.size();
+    return std::string(text.substr(from, text.find('`', from) - from));
+}
+
+} // namespace
+
 TEST_CASE("an edit and its commit in one call run, and a key it committed is told at once",
           "[tools][bash]") {
     lol::test::ToolHarness h;
@@ -1044,14 +1061,15 @@ TEST_CASE("an edit and its commit in one call run, and a key it committed is tol
     const auto base = run("echo more >> c.txt && git add c.txt && " + id + " commit -qm base");
     INFO(base.content);
     CHECK_FALSE(base.is_error); // no extra round trip
+    const auto tip = revs(h, "HEAD");
     const auto keyed = run("echo 'K=" + key + "' >> c.txt; " + id + " commit -qam keyed | cat");
     INFO(keyed.content);
     CHECK(keyed.is_error);
     CHECK(keyed.content.contains("c.txt:3"));
     CHECK_FALSE(keyed.content.contains(key));
-    CHECK(keyed.content.contains("take it back with `git reset --soft HEAD~1`"));
-    REQUIRE_FALSE(
-        run("git reset -q --soft HEAD~1 && git restore --staged --worktree c.txt").is_error);
+    REQUIRE_FALSE(run(quoted(keyed.content, "take it back with `")).is_error);
+    CHECK(revs(h, "HEAD") == tip);
+    REQUIRE_FALSE(run("git restore --staged --worktree c.txt").is_error);
     CHECK_FALSE(log().contains("keyed"));
     // What could have pushed it by then does not run at all.
     const auto pushed =
@@ -1090,13 +1108,25 @@ TEST_CASE("a commit that a stopped rebase set aside is scanned all the same", "[
     INFO(r.content);
     CHECK(r.is_error);
     CHECK(r.content.contains("this call committed secrets:\n- a:1: "));
-    CHECK(r.content.contains("git rebase --abort"));
-    // As told, it is taken back.
-    REQUIRE_FALSE(run("git rebase --abort && git reset -q --soft HEAD~1").is_error);
-    CHECK_FALSE(run("git log --format=%s").content.contains("mine"));
+    CHECK(r.content.contains("it is on ORIG_HEAD"));
+    CHECK_FALSE(r.content.contains("reset --soft"));
+    const auto aside = revs(h, "ORIG_HEAD");
+    // What it says brings the branch back to that commit does.
+    const auto way = quoted(r.content, "and `");
+    CHECK(way == "git rebase --abort");
+    REQUIRE_FALSE(run(way).is_error);
+    CHECK(revs(h, "HEAD") == aside);
+    // The same for a message nobody should read; `--amend` would hit another commit.
+    const auto said = run("git reset -q --hard HEAD~1; echo c > a; echo 'use " + key +
+                          "' | tr -s ' ' > ../m; " + id + " commit -qa -F ../m; git pull -q");
+    INFO(said.content);
+    CHECK(said.is_error);
+    CHECK(said.content.contains("the message of a commit this call made"));
+    CHECK(said.content.contains("it is on ORIG_HEAD"));
+    CHECK_FALSE(said.content.contains("--amend"));
 }
 
-TEST_CASE("a refused commit leaves the branch where it was", "[tools][bash]") {
+TEST_CASE("a commit after a reset is read against where the reset went", "[tools][bash]") {
     lol::test::ToolHarness h;
     const std::string id = "git -c user.name=t -c user.email=t@example.com";
     const auto run = [&h](const std::string& line) { return h.call(bash_tool(), cmd(line)); };
@@ -1108,11 +1138,23 @@ TEST_CASE("a refused commit leaves the branch where it was", "[tools][bash]") {
           std::string("echo 'K=sk-or-v1-") + "a83b5c71d9e24f6a8b0c2d4e6f80a1b3' > k.txt"}) {
         REQUIRE_FALSE(run(step).is_error);
     }
-    const auto r = run("git reset --soft main && git add k.txt && " + id + " commit -qm squashed");
+    const auto before = revs(h, "HEAD main");
+    const std::string squash = "git reset -q --soft main && " + id + " commit -qm squashed";
+    const auto r = run(squash + " && git push");
     INFO(r.content);
     CHECK(r.is_error);
-    CHECK(r.content.contains("k.txt:1"));
-    CHECK(run("git log -1 --format=%s").content.contains("ahead"));
+    CHECK(r.content.contains("\n  2. git push"));
+    CHECK(revs(h, "HEAD main") == before);
+    // Without the push it runs, and the commit is read against main: a key of an earlier commit
+    // of the branch is in it.
+    REQUIRE_FALSE(
+        run("echo 'git add k.txt && " + id + " commit -qm keyed' > ../c.sh; sh ../c.sh").is_error);
+    const auto made = run(squash);
+    INFO(made.content);
+    CHECK(made.is_error);
+    CHECK(made.content.contains("k.txt:1"));
+    REQUIRE_FALSE(run(quoted(made.content, "take it back with `")).is_error);
+    CHECK(revs(h, "HEAD main") == revs(h, "main main"));
 }
 
 TEST_CASE("a message too long to read whole is said to be unread", "[tools][bash]") {

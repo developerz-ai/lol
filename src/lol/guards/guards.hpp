@@ -133,9 +133,9 @@ private:
 // Refuses a commit whose diff has hits, naming file:line and the .gitignore fix.
 [[nodiscard]] Verdict secrets_verdict(const std::vector<SecretHit>& hits);
 
-// The same for commits that are made already: `take_back` is the command that undoes them.
+// The same for commits that are made already. `way_back`: how to get at them, up to the advice.
 [[nodiscard]] std::string secrets_committed(const std::vector<SecretHit>& hits,
-                                            std::string_view take_back);
+                                            std::string_view way_back);
 [[nodiscard]] Verdict check_commit_diff(std::string_view unified_diff);
 
 // Text about to leave the machine (a PR body, a thread reply, a commit message): a secret shape,

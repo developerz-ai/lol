@@ -427,8 +427,36 @@ const Redir* here_document(const Parsed& parsed, std::size_t at) {
 
 namespace {
 
-// What command `k` prints when the line itself says it: a here-document through `cat`, or the words
-// of `echo` and `printf`.
+// What `printf` prints with this format; nullopt for all but `%s`, `\n` and `\t`.
+std::optional<std::string> formatted(std::string_view format, std::span<const std::string> words) {
+    std::string said;
+    do { // the format again while words are left
+        auto rest = format;
+        for (auto at = rest.find('%'); at != rest.npos; at = rest.find('%')) {
+            if (rest.substr(at, 2) != "%s") {
+                return std::nullopt;
+            }
+            said += rest.substr(0, at);
+            if (!words.empty()) {
+                said += words.front();
+                words = words.subspan(1);
+            }
+            rest.remove_prefix(at + 2);
+        }
+        said += rest;
+    } while (!words.empty() && format.contains('%'));
+    for (auto at = said.find('\\'); at != said.npos; at = said.find('\\', at)) {
+        const char escape = at + 1 < said.size() ? said[at + 1] : '\0';
+        if (escape != 'n' && escape != 't') {
+            return std::nullopt;
+        }
+        said.replace(at, 2, 1, escape == 'n' ? '\n' : '\t');
+    }
+    return said;
+}
+
+// What command `k` prints when the line itself says it: a here-document through `cat`, or `echo`
+// and `printf`.
 std::optional<std::string> printed(const Parsed& parsed, std::size_t k) {
     const auto& w = parsed.commands[k];
     const auto i = command_index(w);
@@ -436,17 +464,19 @@ std::optional<std::string> printed(const Parsed& parsed, std::size_t k) {
         return std::string(); // `> notes.md`
     }
     if ((w[i] == "echo" || w[i] == "printf") && !std::ranges::contains(parsed.expands[k], true)) {
-        std::string said;
-        for (const auto& word : std::span(w).subspan(i + 1)) {
-            said += word + " ";
+        const auto words = std::span(w).subspan(i + 1);
+        if (w[i] == "echo") {
+            return formatted("%s ", words);
         }
-        return said + "\n";
+        return words.empty() || words[0].starts_with('-') ? std::nullopt
+                                                          : formatted(words[0], words.subspan(1));
     }
     const auto* const here = is_cat(w) ? here_document(parsed, k) : nullptr;
     return here == nullptr || here->expands ? std::nullopt : std::optional(here->body);
 }
 
-// Has command `k` run whenever `at` does? Not behind a condition: `test -f x && cat > x`.
+// Has command `k` run whenever `at` does? Not behind a condition, and what stands before `&&` is
+// one: a `cd` or a `mkdir` can fail, too.
 bool runs_before(const Parsed& parsed, std::size_t k, std::size_t at) {
     if (parsed.links[k] == Link::background ||
         std::ranges::any_of(std::span(parsed.commands).first(k + 1), opens_block)) {
@@ -456,13 +486,10 @@ bool runs_before(const Parsed& parsed, std::size_t k, std::size_t at) {
     for (auto j = k;
          j > 0 && parsed.links[j - 1] != Link::next && parsed.links[j - 1] != Link::background;
          --j) {
-        const auto& w = parsed.commands[j - 1];
-        const auto i = command_index(w);
         if (parsed.links[j - 1] == Link::or_else) {
             return false;
         }
-        conditional = conditional || (parsed.links[j - 1] == Link::and_then && !literal_cd(w) &&
-                                      (i >= w.size() || w[i] != "mkdir"));
+        conditional = conditional || parsed.links[j - 1] == Link::and_then;
     }
     return !conditional ||
            std::all_of(parsed.links.begin() + static_cast<std::ptrdiff_t>(k),
@@ -474,16 +501,18 @@ bool runs_before(const Parsed& parsed, std::size_t k, std::size_t at) {
 
 Written written_before(const Parsed& parsed, std::size_t at, std::string_view file) {
     const auto wanted = std::filesystem::path(file).lexically_normal();
-    const auto moves = [](const Words& w) {
+    std::size_t last_move = 0; // past the last command before `at` that changes the directory
+    for (std::size_t k = 0; k < at; ++k) {
+        const auto& w = parsed.commands[k];
         const auto i = command_index(w);
-        return i < w.size() && (w[i] == "cd" || w[i] == "pushd" || w[i] == "popd");
-    };
+        if (i < w.size() && (w[i] == "cd" || w[i] == "pushd" || w[i] == "popd")) {
+            last_move = k + 1;
+        }
+    }
     Written out;
     for (std::size_t k = 0; k < at; ++k) {
         // By then the same name may be another file: past a `cd`, or out of a subshell with one.
-        const auto from = parsed.nested ? 0 : k;
-        const bool moved =
-            std::ranges::any_of(std::span(parsed.commands).subspan(from, at - from), moves);
+        const bool moved = last_move > (parsed.nested ? 0 : k);
         for (const auto& r : parsed.redirects[k]) {
             if (!r.op.contains('>')) {
                 continue;

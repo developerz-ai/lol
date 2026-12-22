@@ -363,9 +363,6 @@ TEST_CASE("guards: git add and a commit in one call: staged first, then scanned"
               .stage = "git add a b"},
           Row{.command = "git reset -q; git add a; git add b; git commit -m x; git log -1",
               .stage = "git reset -q && git add a && git add b"},
-          // Run twice, it would take back two commits.
-          Row{.command = "git reset --soft HEAD~1 && git add a && git commit -m x",
-              .stage = "git add a"},
           Row{.command = "cd sub; git add a; git commit -m x",
               .stage = "cd sub && git add a",
               .dir = "/r/sub"},
@@ -424,14 +421,18 @@ TEST_CASE("guards: only a reset of the index runs ahead of the scan", "[guards]"
         CAPTURE(index);
         CHECK(stage(index) == std::format("git add -A && {}", index));
     }
-    // These move the branch: once is enough, when the call itself runs.
+    // These move the branch, and the commit is measured against another one: read once it is made.
     for (const auto* branch : {"git reset --soft main",
                                "git reset main",
                                "git reset -q origin/main",
                                "git reset --soft HEAD~1",
                                "git reset @{u}"}) {
         CAPTURE(branch);
-        CHECK(stage(branch) == "git add -A");
+        const auto line = std::format("{} && git add -A && git commit -m x", branch);
+        CHECK(commit_plan(line, dir.path()).after);
+        CHECK(
+            commit_plan(line + " && git push -f origin feat/x", dir.path())
+                .refusal.ends_with(std::format("\n  1. {}\n  2. git push -f origin feat/x", line)));
     }
 }
 
@@ -883,12 +884,17 @@ TEST_CASE("guards: many assertions that ask the same are the same ones in any or
     CHECK(told("-assert f_{}() == 0\n", "+assert f_{}() == 0\n").empty());
     CHECK(told("-assert f_{}() == 0\n", "+assert asyncio.run(f_{}()) == 0\n").empty());
     // Which one is gone is told by what it calls, not by a call that others share.
-    const auto one =
-        loosened("diff --git a/test_a.py b/test_a.py\n--- a/test_a.py\n"
-                 "+++ b/test_a.py\n@@ -1,2 +1 @@\n-assert count(closed()) == 0\n"
-                 "-assert count(open_ones()) == 0\n+  assert count(open_ones()) == 0\n");
-    REQUIRE(one.size() == 1);
-    CHECK(one[0].text == "assert count(closed()) == 0");
+    for (const auto* kept :
+         {"  assert count(open_ones()) == 0", "assert asyncio.run(count(open_ones())) == 0"}) {
+        CAPTURE(kept);
+        const auto one =
+            loosened(std::format("diff --git a/test_a.py b/test_a.py\n--- a/test_a.py\n"
+                                 "+++ b/test_a.py\n@@ -1,2 +1 @@\n-assert count(closed()) == 0\n"
+                                 "-assert count(open_ones()) == 0\n+{}\n",
+                                 kept));
+        REQUIRE(one.size() == 1);
+        CHECK(one[0].text == "assert count(closed()) == 0");
+    }
 }
 
 TEST_CASE("guards: thousands of assertions rewritten at once are read in no time", "[guards]") {
@@ -1462,7 +1468,11 @@ TEST_CASE("guards: every text a body file may hold by then is read", "[guards]")
     CHECK(told("true || cat > b.md <<'EOF' && " + pr + "b.md\nWhy\nEOF").contains("a secret"));
     // Written for sure, it is gone.
     CHECK(told("cat > b.md" + draft("Why") + pr + "b.md").empty());
-    CHECK(told("mkdir -p x && cat > b.md" + draft("Why") + pr + "b.md").empty());
+    // Behind `&&` it may not have run: a `mkdir` or a `cd` can fail, too.
+    CHECK(told("cd sub && cat > b.md" + draft("Why") + pr + "b.md").contains("a secret"));
+    CHECK(told("mkdir x && cat > b.md" + draft("Why") + pr + "b.md").contains("a secret"));
+    CHECK(told("mkdir -p x && cat > x/b.md" + draft("Why") + pr + "x/b.md").empty());
+    CHECK(told("mkdir x && cat > b.md <<'EOF' && " + pr + "b.md\nWhy\nEOF").empty());
     // The same name in another directory is another file.
     CHECK(told("cat > b.md" + draft("Why") + "cd sub && " + pr + "b.md").contains("a secret"));
     CHECK(
@@ -1475,6 +1485,24 @@ TEST_CASE("guards: every text a body file may hold by then is read", "[guards]")
     CHECK(told("echo done >> b.md; " + pr + "b.md").contains("a secret"));
     CHECK(
         told("printf 'token " + key + "' > clean/b.md; " + pr + "clean/b.md").contains("a secret"));
+    // `printf` and `echo` are read as they print; what is not read exactly is not seen.
+    for (const auto& prints : {"printf 'x\\n" + key + "\\n'",
+                               "printf '%s\\n' a " + key,
+                               "printf '" + key.substr(0, 20) + "%s' " + key.substr(20),
+                               "echo -e 'x\\t" + key + "'"}) {
+        CAPTURE(prints);
+        CHECK(told(prints + " > clean/b.md; " + pr + "clean/b.md").contains("a secret"));
+    }
+    for (const auto* prints : {"printf '%b' 'a\\n'",
+                               "printf '%d' 1",
+                               "printf -- '%b' a",
+                               "printf 'a\\x41'",
+                               "echo -e 'a\\u0041'"}) {
+        CAPTURE(prints);
+        CHECK(told(std::string(prints) + " > clean/b.md; " + pr + "clean/b.md")
+                  .contains("written earlier in this call"));
+    }
+    CHECK(told("echo '50% faster' > clean/b.md; " + pr + "clean/b.md").empty());
     // A here-document on another descriptor is not what `-` reads.
     CHECK(told("gh pr comment 3 --body-file - 3<<'EOF' < b.md\nx\nEOF").contains("standard input"));
     CHECK(told("gh pr comment 3 --body-file - < b.md 3<<'EOF'\nx\nEOF").contains("standard input"));

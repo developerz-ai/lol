@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <format>
 #include <functional>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <optional>
@@ -441,9 +442,10 @@ private:
 
     struct Floor {
         double value = 0;
-        std::uint64_t line = 0;
         std::string text;
     };
+
+    using Floors = std::map<std::string, std::multimap<std::uint64_t, Floor>>; // by key and line
 
     struct Gone { // a line the file lost
         std::uint64_t line = 0;
@@ -467,8 +469,8 @@ private:
         names(dl, text);
         const bool gone = dl.kind == '-';
         if (const auto c = has_floors_ ? coverage_floor(file_, dl.text) : std::nullopt) {
-            (gone ? floors_ : floors_come_)[c->first].push_back(
-                {.value = c->second, .line = dl.line, .text = std::string(text)});
+            (gone ? floors_ : floors_come_)[c->first].emplace(
+                dl.line, Floor{.value = c->second, .text = std::string(text)});
         }
         if (auto off = off_by(dl.text); off && gone) {
             off_.insert(std::move(off->second));
@@ -566,7 +568,7 @@ private:
 
     // In a file that is gone, git counts from 0; a row with no line is no test's
     // (agent::bent_tests).
-    static std::uint64_t line_of(const auto& gone) { return std::max<std::uint64_t>(gone.line, 1); }
+    static std::uint64_t line_of(std::uint64_t gone) { return std::max<std::uint64_t>(gone, 1); }
 
     // `existing test test_fee removed or renamed`: which of the two, the diff does not say.
     void tell_gone_tests() {
@@ -592,7 +594,7 @@ private:
         if (gone.size() > kNamed) {
             named += std::format(" and {} more", gone.size() - kNamed);
         }
-        add(line_of(*gone.front().second),
+        add(line_of(gone.front().second->line),
             gone.size() == 1
                 ? std::format("existing test {} removed or renamed", named)
                 : std::format("{} existing tests removed or renamed: {}", gone.size(), named),
@@ -600,37 +602,37 @@ private:
     }
 
     // The same check moved, indented anew or reached another way is not lost. First comes the one
-    // that calls the same, then one that calls any of it: one literal is a coincidence in a file
-    // with many checks. With two or more, a function was renamed.
+    // that calls the same, then one that shares a call, the one fewest share first: one literal is
+    // a coincidence in a file with many checks. With two or more, a function was renamed.
     void tell_gone_checks() {
-        std::multimap<std::string, Gone*> by;
-        for (auto& gone : gone_) {
+        std::map<std::string, std::vector<Gone*>> by; // taken from the back, the first line first
+        for (auto& gone : gone_ | std::views::reverse) {
             const auto& was = gone.expects;
-            by.emplace(was.asks, &gone);
-            by.emplace(was.key_of_all(), &gone);
+            by[was.asks].push_back(&gone);
+            by[was.key_of_all()].push_back(&gone);
             for (const auto& call : was.calls) {
-                by.emplace(was.key(call), &gone);
+                by[was.key(call)].push_back(&gone);
             }
             if (was.calls.empty()) {
-                by.emplace(was.key(""), &gone);
+                by[was.key("")].push_back(&gone);
             }
         }
         const auto take = [&by](const std::string& key) {
-            for (auto [at, end] = by.equal_range(key); at != end; at = by.erase(at)) {
-                if (!std::exchange(at->second->back, true)) {
-                    return true;
-                }
+            auto& found = by[key];
+            while (!found.empty() && std::exchange(found.back()->back, true)) {
+                found.pop_back();
             }
-            return false;
+            return !found.empty();
         };
         std::erase_if(come_, [&take](const Expectation& now) { return take(now.key_of_all()); });
         for (const auto& now : come_) {
-            if (now.literals > 1 || now.calls.empty()) {
-                take(now.asks);
-            } else if (std::ranges::none_of(
-                           now.calls, [&](const auto& call) { return take(now.key(call)); })) {
-                take(now.key(""));
+            std::vector<std::string> keys;
+            for (const auto& call : now.calls) {
+                keys.push_back(now.key(call));
             }
+            std::ranges::sort(keys, {}, [&by](const auto& key) { return by[key].size(); });
+            keys.push_back(now.literals > 1 || now.calls.empty() ? now.asks : now.key(""));
+            (void)std::ranges::any_of(keys, take);
         }
         std::erase_if(gone_, [](const Gone& gone) { return gone.back; });
         if (gone_.empty()) {
@@ -640,34 +642,34 @@ private:
         for (const auto& gone : gone_) {
             all += (all.empty() ? "" : "\n") + gone.text;
         }
-        add(line_of(gone_.front()),
+        add(line_of(gone_.front().line),
             std::format("{} existing assertion{} changed or removed",
                         gone_.size(),
                         gone_.size() == 1 ? "" : "s"),
             all);
     }
 
-    // A file may hold several floors under one key: each became the one nearest to where it stood.
+    // A file may hold several floors under one key: each is held against the first one from where
+    // it stood on, or, with none there, against the last one before.
     void tell_floors() {
         for (const auto& [key, gone] : floors_) {
             auto& come = floors_come_[key];
-            for (const auto& was : gone) {
-                const auto now = std::ranges::min_element(come, {}, [&was](const Floor& f) {
-                    return std::max(f.line, was.line) - std::min(f.line, was.line);
-                });
-                if (now == come.end()) {
-                    add(line_of(was),
+            for (const auto& [line, was] : gone) {
+                if (come.empty()) {
+                    add(line_of(line),
                         std::format("coverage floor removed ({} {})", key, was.value),
                         was.text);
                     continue;
                 }
-                if (now->value < was.value) {
-                    add(now->line,
+                const auto next = come.lower_bound(line);
+                const auto at = next == come.end() ? std::prev(next) : next;
+                if (const auto& now = at->second; now.value < was.value) {
+                    add(at->first,
                         std::format(
-                            "coverage floor lowered ({} {} → {})", key, was.value, now->value),
-                        now->text);
+                            "coverage floor lowered ({} {} → {})", key, was.value, now.value),
+                        now.text);
                 }
-                come.erase(now);
+                come.erase(at);
             }
         }
     }
@@ -712,11 +714,11 @@ private:
     std::vector<Loosening> out_;
     std::string file_; // the file being read, and what it had so far
     bool added_ = false;
-    bool in_tests_ = false;                            // it is a test file
-    int conflicts_ = 0;                                // removed `<<<<<<<` not closed yet
-    bool has_floors_ = false;                          // a number there can be a coverage floor
-    std::map<std::string, std::vector<Floor>> floors_; // coverage floors it lost, by key
-    std::map<std::string, std::vector<Floor>> floors_come_;    // the ones it gained
+    bool in_tests_ = false;   // it is a test file
+    int conflicts_ = 0;       // removed `<<<<<<<` not closed yet
+    bool has_floors_ = false; // a number there can be a coverage floor
+    Floors floors_;           // coverage floors it lost
+    Floors floors_come_;
     std::multiset<std::string> off_;                           // directives it lost
     std::vector<std::pair<std::string, Loosening>> off_come_;  // what to tell of those it gained
     std::vector<Gone> gone_;                                   // assertions it lost
