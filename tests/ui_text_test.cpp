@@ -98,6 +98,30 @@ TEST_CASE("ui text: sanitize keeps untrusted text from driving the terminal", "[
     CHECK(text::sanitize("日本") == "日本");
 }
 
+TEST_CASE("ui text: a character that reorders the text around it shows as a mark", "[ui]") {
+    // U+202A..202E and U+2066..2069: invisible, and a line then reads other than it is.
+    for (const std::string_view c : {"\u202a",
+                                     "\u202b",
+                                     "\u202c",
+                                     "\u202d",
+                                     "\u202e",
+                                     "\u2066",
+                                     "\u2067",
+                                     "\u2068",
+                                     "\u2069"}) {
+        const auto line = "rm " + std::string{c} + "gpj.exe";
+        CHECK(text::sanitize(line) == "rm \ufffdgpj.exe");
+        CHECK(text::printable("\x1b[31m" + line + "\x1b[0m") == "\x1b[31mrm \ufffdgpj.exe\x1b[0m");
+    }
+    // Their neighbours stay, and so does right-to-left text with the marks it is written with.
+    for (const std::string_view s : {"a\u2029b\u202f\u2065c\u206ad",
+                                     "\u200fשלום, עולם\u200e (abc)",
+                                     "\u061cمرحبا بالعالم 123"}) {
+        CHECK(text::sanitize(s) == s);
+        CHECK(text::printable(s) == s);
+    }
+}
+
 TEST_CASE("ui text: every SIMD implementation sanitizes and measures like the scalar reference",
           "[ui]") {
     std::mt19937 rng(20261215);

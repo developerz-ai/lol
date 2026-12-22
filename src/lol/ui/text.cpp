@@ -133,6 +133,12 @@ Decoded decode(std::string_view s, std::size_t i) noexcept {
     return {.cp = cp, .len = len};
 }
 
+// Embeddings, overrides and isolates: invisible, and a terminal that obeys them shows the text
+// around them in another order than it has.
+bool reorders(char32_t cp) noexcept {
+    return (cp >= 0x202A && cp <= 0x202E) || (cp >= 0x2066 && cp <= 0x2069);
+}
+
 // `(` in `ESC ( B`: more of the sequence follows.
 bool intermediate(char c) noexcept {
     return c >= 0x20 && c <= 0x2F;
@@ -252,6 +258,11 @@ std::size_t width(std::string_view s) noexcept {
     return cols;
 }
 
+std::string_view first_row(std::string_view s, std::size_t cols) noexcept {
+    const auto bytes = prefix_fitting(s, cols).first;
+    return s.substr(0, bytes == 0 && !s.empty() ? decode(s, 0).len : bytes);
+}
+
 std::string truncate(std::string_view s, std::size_t max) {
     if (width(s) <= max) {
         return std::string{s};
@@ -342,14 +353,10 @@ std::vector<std::string> wrap(std::string_view s, std::size_t cols) {
                 flush();
             }
             while (word_cols > cols) {
-                auto [bytes, taken] = prefix_fitting(word, cols);
-                if (bytes == 0) { // a wide glyph in a one-column line: it overflows, alone
-                    bytes = decode(word, 0).len;
-                    taken = width(word.substr(0, bytes));
-                }
-                out.emplace_back(word.substr(0, bytes));
-                word.remove_prefix(bytes);
-                word_cols -= std::min(taken, word_cols);
+                const auto row = first_row(word, cols);
+                out.emplace_back(row);
+                word.remove_prefix(row.size());
+                word_cols -= std::min(width(row), word_cols);
             }
         }
         if (word.empty()) {
@@ -582,7 +589,7 @@ std::string cleaned(std::string_view s, bool keep_sgr) {
         const bool control = (cp < 0x20 && cp != '\n') || (cp >= 0x7F && cp < 0xA0);
         if (cp == '\t') {
             out += "    ";
-        } else if (control || (cp == 0xFFFD && len == 1)) {
+        } else if (control || reorders(cp) || (cp == 0xFFFD && len == 1)) {
             out += "\uFFFD";
         } else {
             out += s.substr(i, len);

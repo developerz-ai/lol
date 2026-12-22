@@ -245,15 +245,15 @@ private:
                 if (line_.cols() >= cols_) {
                     end_row(0);
                 }
-                const auto first = text::split_cols(rest, cols_ - line_.cols()).front();
+                const auto first = text::first_row(rest, cols_ - line_.cols());
                 if (line_.cols() > 0 && text::width(first) > cols_ - line_.cols()) {
                     end_row(0); // a wide character that does not fit the row's last column
                     continue;
                 }
-                auto n = first.empty() ? rest.size() : first.size();
+                auto n = first.size();
                 const bool goes_on = n < rest.size();
                 if (const auto at = first.find_last_of("/-");
-                    goes_on && at != std::string::npos && 2 * at >= n) {
+                    goes_on && at != std::string_view::npos && 2 * at >= n) {
                     n = at + 1; // a path breaks between its parts
                 }
                 line_.add(part.sgr, rest.substr(0, n));

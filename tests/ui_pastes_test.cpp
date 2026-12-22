@@ -20,6 +20,7 @@ TEST_CASE("ui pastes: nothing pasted can drive the terminal, and no text goes wi
     CHECK(clean_paste("\xc2\x9b"
                       "2J") == "�2J"); // an 8-bit CSI
     CHECK(clean_paste("caf\xe9 x") == "caf� x");
+    CHECK(clean_paste("rm \u202egpj") == "rm \ufffdgpj"); // would read `rm jpg`
 }
 
 TEST_CASE("ui pastes: every line break is one, and tabs and umlauts stay", "[ui]") {

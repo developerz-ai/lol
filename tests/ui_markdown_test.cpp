@@ -6,7 +6,10 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
+#include <chrono>
+#include <ctime>
 #include <format>
+#include <span>
 
 using namespace lol::ui;
 
@@ -41,6 +44,12 @@ Last line with a hard
 break and &amp; an entity and ~~struck~~ text.
 )";
 
+std::chrono::nanoseconds cpu_time() {
+    timespec t{};
+    ::clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
+    return std::chrono::seconds{t.tv_sec} + std::chrono::nanoseconds{t.tv_nsec};
+}
+
 std::vector<std::string>
 stream_all(std::string_view doc, std::size_t chunk, std::size_t width, Style style = {}) {
     MarkdownStream stream{width, style};
@@ -74,6 +83,12 @@ TEST_CASE("ui markdown: entities and links cannot smuggle control bytes", "[ui]"
         CHECK(l.find("\x1b[2J") == std::string::npos);
         CHECK(l.find("\xc2\x9b") == std::string::npos); // C1 CSI
     }
+}
+
+TEST_CASE("ui markdown: no text can hide the order it is in", "[ui]") {
+    CHECK(render_markdown("run `a\u202eb` &#8238;c [x](http://e.com/\u2066y)\n", 80, Style{}) ==
+          V{"run a\ufffdb \ufffdc x (http://e.com/\ufffdy)"});
+    CHECK(render_markdown("```\nif (a\u2067) {\n```\n", 80, Style{}) == V{"  if (a\ufffd) {"});
 }
 
 TEST_CASE("ui markdown: a word wider than the row stays whole, for the terminal to wrap", "[ui]") {
@@ -185,6 +200,46 @@ TEST_CASE("ui markdown: a table too wide for the row wraps its cells in their co
         }
     }
     test::check_golden("markdown_tables", golden);
+}
+
+TEST_CASE("ui markdown: a word cut over many rows of a cell is whole, and costs its length",
+          "[ui]") {
+    const auto table = [](std::string_view word) {
+        return render_markdown(
+            std::format("| a | b |\n|---|---|\n| {} | words that take their room |\n", word),
+            40,
+            Style{});
+    };
+    std::string word;
+    for (int i = 0; i < 40; ++i) {
+        word += "日本e\u0301x🚀/src-";
+    }
+    std::string shown;
+    const auto rows = table(word);
+    for (const auto& row : std::span{rows}.subspan(2)) {
+        CHECK(text::width(row) <= 40);
+        const auto cell = std::string_view{row}.substr(0, row.find("│"));
+        shown += cell.substr(0, cell.find_last_not_of(' ') + 1);
+    }
+    CHECK(shown == word);
+
+    // Four times the word is four times the work, not sixteen: 100 KB held the screen for 2 s.
+    // Counted in this thread's CPU time, so what else the machine does is not in it.
+    const auto work = [&table](std::size_t bytes) {
+        const std::string long_word(bytes, 'x');
+        auto best = std::chrono::nanoseconds::max();
+        for (int i = 0; i < 5; ++i) {
+            const auto start = cpu_time();
+            const auto height = table(long_word).size();
+            best = std::min(best, cpu_time() - start);
+            REQUIRE(height > bytes / 40);
+        }
+        return best;
+    };
+    const auto small = work(8'000);
+    const auto large = work(32'000);
+    INFO("8 KB " << small.count() << " ns, 32 KB " << large.count() << " ns");
+    CHECK(large < 8 * small);
 }
 
 TEST_CASE("ui markdown: a code block shows line by line, not when it closes", "[ui]") {

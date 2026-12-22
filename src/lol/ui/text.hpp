@@ -31,6 +31,10 @@ namespace lol::ui::text {
 // `n` copies of `s` (for rules and bars made of multi-byte glyphs).
 [[nodiscard]] std::string repeat(std::string_view s, std::size_t n);
 
+// What of `s`, plain text, fills one row of `cols` columns: at least one character, however wide.
+// Reads no further than that row, so cutting a long word into rows costs its length once.
+[[nodiscard]] std::string_view first_row(std::string_view s, std::size_t cols) noexcept;
+
 // Greedy word wrap of plain text to `cols` columns; a word longer than a line is split.
 [[nodiscard]] std::vector<std::string> wrap(std::string_view s, std::size_t cols);
 
@@ -61,7 +65,8 @@ wrap_line(std::string_view s, std::size_t cols, std::size_t indent);
 // Text from a model, a tool or a file made safe to print: escape sequences dropped, a tab expanded
 // to four spaces (so measured width is drawn width), other control characters (except newline) and
 // C1 controls replaced with U+FFFD, so nothing it says can move the cursor, retitle the window or
-// rewrite the screen.
+// rewrite the screen. The same for the invisible characters that reorder text (U+202A..202E,
+// U+2066..2069), so a command or a diff reads as it is; right-to-left letters and marks stay.
 [[nodiscard]] std::string sanitize(std::string_view s);
 
 // `s` with colours and other text attributes (SGR) kept and everything else sanitize() stops
