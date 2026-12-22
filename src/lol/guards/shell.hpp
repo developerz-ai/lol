@@ -69,9 +69,17 @@ struct Written {
 // A `cd` before it that is followed anyway does not count.
 [[nodiscard]] bool cd_may_not_last(const Parsed& parsed, std::size_t at);
 
+// And already for what `&&` joins to it: `x || cd y && z`, `x | cd y && z`.
+[[nodiscard]] bool cd_may_be_left_out(const Parsed& parsed, std::size_t at);
+
 // Where a `cd` goes, past its options (`cd -- x`, `cd -P x`); "~" for a bare one. nullopt: no `cd`,
 // or one that the shell refuses.
 [[nodiscard]] std::optional<std::string> cd_target(const Words& w);
+
+// `to` seen from `from` as the `cd` `w` reads it: the shell drops `link/..`, with `-P` it goes
+// through the link.
+[[nodiscard]] std::filesystem::path
+cd_path(const Words& w, const std::filesystem::path& from, const std::filesystem::path& to);
 
 // The directory a `cd` run in `from` leads to; nullopt when only the shell knows it (`cd $X`,
 // `cd -`).

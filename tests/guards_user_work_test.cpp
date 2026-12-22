@@ -291,6 +291,9 @@ TEST_CASE("guards: a path counts as the shell and the kernel read it", "[guards]
                                 std::string("cd src && ls & rm calc.py"),
                                 std::string("cd src | true; rm calc.py"),
                                 std::string("true | cd src; rm calc.py"),
+                                std::string("true | cd src && rm calc.py"),
+                                std::string("test -f a || cd src && rm calc.py"),
+                                std::string("test -f a || cd src && rm new.ts"),
                                 // An option's value is no option, and git takes them cut short.
                                 std::string("git restore -sbasis calc.py"),
                                 std::string("git restore -srelease-s calc.py"),
@@ -332,6 +335,16 @@ TEST_CASE("guards: a path counts as the shell and the kernel read it", "[guards]
     }
 }
 
+TEST_CASE("guards: a physical cd goes through a link, any other drops it with its `..`",
+          "[guards]") {
+    const Tree t;
+    fs::create_directory_symlink(t.work.root / "src/__pycache__", t.work.root / "build/link");
+    CHECK(t.refusal("cd -P build/link/.. && rm new.ts").contains("src/new.ts"));
+    CHECK(t.refusal("cd -LP -- build/link/.. && rm new.ts").contains("src/new.ts"));
+    CHECK(t.refusal("cd build/link/.. && rm new.ts").empty());
+    CHECK(t.refusal("cd -P -L build/link/.. && rm new.ts").empty());
+}
+
 TEST_CASE("guards: git clean -x is refused where an ignored .env lies", "[guards]") {
     const Tree t;
     CHECK(t.refusal("cd build && git clean -fdx").empty());
@@ -341,6 +354,10 @@ TEST_CASE("guards: git clean -x is refused where an ignored .env lies", "[guards
     put(t.dir, "build/app/.env", "x");
     CHECK(t.refusal("cd build && git clean -fdx").contains(".env"));
     CHECK(t.refusal("git clean -fdX build").contains(".env"));
+    CHECK(t.refusal("git clean -fx -- build/app/.env").contains(".env"));
+    CHECK(t.refusal("cd build && git clean -fx 'app/.e*'").contains(".env"));
+    CHECK(t.refusal("git clean -fx -- ':(glob)build/**'").contains(".env"));
+    CHECK(t.refusal("git clean -fx -- build/app/.env.example").empty());
     CHECK(t.refusal("git clean -fd build").empty());
 }
 

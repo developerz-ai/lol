@@ -27,7 +27,8 @@ enum class Then : std::uint8_t {
 struct Command {
     std::string_view text; // as written
     Then then = Then::next;
-    int shell = 0; // which `( … )` of the line it stands in; 0: none
+    std::size_t opens = 0;  // the `(` before it: each starts a shell of its own
+    std::size_t closes = 0; // the `)` behind it, before `then`
 };
 
 // The simple commands of `line`, in order; the views point into it.
@@ -48,6 +49,10 @@ using Words = std::vector<std::string>;
 // Where `cd to` leads from `from`, empty for where it all began: `app`, `lib` → `app/lib`. What
 // only the shell knows (`~/x`, `$DIR`) stays as written.
 [[nodiscard]] std::string after_cd(std::string_view from, std::string_view to);
+
+// The directory each of `commands` runs in, seen from the one the line begins in (empty); of a
+// `cd`, where it leads. One in a `( … )` ends with it.
+[[nodiscard]] std::vector<std::string> dirs_of(std::span<const Command> commands);
 
 // How the commands of one line ended.
 class LineExits {
@@ -70,7 +75,6 @@ private:
         std::optional<int> exit{};   // its own, as `$?` has it
         std::optional<int> before{}; // of what stands before its last pipe
         std::vector<int> pipe{};     // of the commands of its last pipe, from the first one on
-        bool pipefail = false;       // a pipe's code is that of the command that failed in it
         bool after_other = false;    // behind `||`: its first pipe may not have run
         std::size_t skipped = 0;     // up to here a 0 says nothing: `set -e; a && b; c` goes on
                                      // when `a` fails
@@ -86,6 +90,7 @@ private:
 
     std::span<const Command> commands_;
     std::vector<List> lists_;
+    std::vector<bool> pipefail_; // by command: a `|` behind it hands its failure on
 };
 
 } // namespace lol::app

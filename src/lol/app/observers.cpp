@@ -20,6 +20,7 @@
 #include <ctime>
 #include <format>
 #include <functional>
+#include <mutex>
 #include <utility>
 #include <vector>
 
@@ -378,8 +379,11 @@ void give_up_after(int stop_fd) noexcept {
 
 bool write_all(int fd, std::string_view text) noexcept {
     constexpr int kStallMs = 2000;
-    static std::array<std::atomic<bool>, 2> given_up{}; // stdout, stderr
-    std::atomic<bool> of_this_call = false;
+    // One at a time: with `2>&1` both are one pipe, and room that two threads saw one can take.
+    static std::mutex mutex;
+    const std::scoped_lock lock(mutex);
+    static std::array<bool, 2> given_up{}; // stdout, stderr
+    bool of_this_call = false;
     auto& gone = fd == STDOUT_FILENO   ? given_up[0]
                  : fd == STDERR_FILENO ? given_up[1]
                                        : of_this_call;

@@ -75,7 +75,7 @@ private:
                 if (cd_may_not_last(parsed, at) || name == "pushd") { // which a popd takes back
                     stayed.insert(stayed.end(), dirs.begin(), dirs.end());
                 }
-                change_dir(parsed, w, dirs);
+                change_dir(w, parsed.nested || cd_may_be_left_out(parsed, at), dirs);
                 continue;
             }
             const Words args(w.begin() + 1, w.end());
@@ -211,8 +211,8 @@ private:
         return splits ? std::nullopt : std::optional(std::move(out));
     }
 
-    void
-    change_dir(const Parsed& parsed, const Words& w, std::vector<std::filesystem::path>& dirs) {
+    // `both`: what follows may run where it was as well.
+    void change_dir(const Words& w, bool both, std::vector<std::filesystem::path>& dirs) {
         constexpr std::size_t kMost = 16;
         const auto word = cd_target(w);
         std::vector<std::filesystem::path> next;
@@ -223,10 +223,9 @@ private:
                 next.push_back(from); // unknown: what follows is checked against where it was
                 continue;
             }
-            auto dir = (from / to->front()).lexically_normal();
+            auto dir = cd_path(w, from, to->front());
             std::error_code ec;
-            // A subshell's cd ends with it, and one that fails goes nowhere: then both count.
-            if (parsed.nested || !std::filesystem::is_directory(dir, ec)) {
+            if (both || !std::filesystem::is_directory(dir, ec)) { // one that fails goes nowhere
                 next.push_back(from);
             }
             next.push_back(std::move(dir));
@@ -680,7 +679,7 @@ private:
         for (const auto& spec : specs) {
             const auto path = (dir_ / spec).lexically_normal();
             if (ignored && !other_checkout(g) &&
-                (under(work_.root, path) || holds_env_file(path))) {
+                (spec.starts_with(':') || under(work_.root, path) || holds_env_file(path))) {
                 return Redirect{
                     "refused: `git clean -x` also deletes the ignored files git has no copy of, "
                     "like the user's .env. Delete the build directories by name instead."};
@@ -698,20 +697,31 @@ private:
         return std::nullopt;
     }
 
-    // Is there an `.env` or `.env.local` in this directory? In one too big to look through: yes.
-    [[nodiscard]] bool holds_env_file(const std::filesystem::path& dir) const {
+    static bool is_env_file(const std::filesystem::path& path) {
+        const auto name = path.filename().string();
+        return name == ".env" || (name.starts_with(".env.") && !name.ends_with("example") &&
+                                  !name.ends_with("sample") && !name.ends_with("template"));
+    }
+
+    // Is this an `.env` or `.env.local`, or is there one in it? In a directory too big to look
+    // through: yes. A pattern stands for all of the directory it begins in.
+    [[nodiscard]] bool holds_env_file(const std::filesystem::path& path) const {
         namespace fs = std::filesystem;
-        int walked = 0;
+        auto dir = path;
+        while (dir.native().find_first_of("*?[") != std::string::npos) {
+            dir = dir.parent_path();
+        }
         std::error_code ec;
+        if (is_env_file(dir) && fs::exists(fs::symlink_status(dir, ec))) {
+            return true;
+        }
+        int walked = 0;
         for (fs::recursive_directory_iterator
                  at(dir, fs::directory_options::skip_permission_denied, ec),
              end;
              !ec && at != end;
              at.increment(ec)) {
-            const auto name = at->path().filename().string();
-            if (++walked > kWalked || name == ".env" ||
-                (name.starts_with(".env.") && !name.ends_with("example") &&
-                 !name.ends_with("sample") && !name.ends_with("template"))) {
+            if (++walked > kWalked || is_env_file(at->path())) {
                 return true;
             }
         }

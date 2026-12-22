@@ -126,6 +126,8 @@ beforeAll(async () => {
   await release('v1.2.1', 'fix: after it');
   await commit('feat: never closed', `${FOR_USER}\n- run\n  ~~~~sh\n  lol\n  ~~~`);
   await release('v1.2.2', 'fix: after that');
+  await commit('feat: shown as code', `Type this:\n\n    ~~~\n\n${FOR_USER}\n- Upgrade first`);
+  await release('v1.2.3', 'fix: the last one');
 });
 afterAll(() => rmSync(scratch, { recursive: true, force: true }));
 
@@ -258,6 +260,10 @@ Run it.
 
 * after it
 `);
+});
+
+test('a fence four spaces in is code itself and opens nothing', async () => {
+  expect(await notes('v1.2.3')).toContain('- Upgrade first');
 });
 
 test('a code block the PR never closed does not swallow the rest of the notes', async () => {

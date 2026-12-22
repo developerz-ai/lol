@@ -596,26 +596,61 @@ TEST_CASE("app: a merge the user has open in a stacked worktree is left to the u
     CHECK(git.git(s.top, {"rev-parse", "MERGE_HEAD"}) == s.p.head(side) + "\n");
 }
 
-TEST_CASE("app: a commit made while a restack runs outlives its rollback", "[app][worktree]") {
-    Stack s("base.txt"); // both changed the same line: the merge conflicts
+TEST_CASE("app: a restack's merge that stops is left open, with what is resolved in it",
+          "[app][worktree]") {
+    // Nothing said beforehand that it would: git is too old to, or a commit was made just now.
+    const bool old_git = GENERATE(true, false);
+    CAPTURE(old_git);
+    Stack s(old_git ? "base.txt" : "top.txt");
     auto& git = s.p.git;
-    std::string mine;
     const RunCommand racing = [&](std::span<const std::string> argv,
                                   const std::filesystem::path& cwd) {
-        if (mine.empty() && std::ranges::contains(argv, "merge") &&
-            std::ranges::contains(argv, "--no-edit")) {
-            write_file(s.top / "mine.txt", "mine\n");
-            git.git(s.top, {"add", "-A"});
-            git.git(s.top, {"commit", "-q", "-m", "mine"});
-            mine = s.p.head(s.top);
+        if (old_git && std::ranges::contains(argv, "merge-tree")) {
+            return git.runner()(std::vector<std::string>{"git", "merge-tree", "--unknown"}, cwd);
+        }
+        const bool merges = std::ranges::contains(argv, "--no-edit");
+        if (merges && !old_git) {
+            s.commit(s.top, "base.txt", "mine\n");
+        }
+        auto r = git.runner()(argv, cwd);
+        if (merges) { // the user is quick
+            write_file(s.top / "base.txt", "resolved by hand\n");
+            git.git(s.top, {"add", "base.txt"});
+        }
+        return r;
+    };
+    const auto stopped = restack_worktree(s.top, "main", {.head = s.head}, racing);
+    REQUIRE_FALSE(stopped.has_value());
+    CHECK(slurp(s.top / "base.txt") == "resolved by hand\n"); // failure first: aborted, and gone
+    CHECK(git.git(s.top, {"rev-parse", "MERGE_HEAD"}) == s.head + "\n");
+    CHECK(stopped.error().message.ends_with("did not finish and is open there"));
+}
+
+TEST_CASE("app: a base that moves on while a restack looks is merged as it was looked at",
+          "[app][worktree]") {
+    Stack s("top.txt");
+    auto& git = s.p.git;
+    write_file(s.top / ".env", "the only copy\n");
+    const auto seen = s.p.head(s.p.root);
+    write_file(s.p.root / ".env", "main's\n");
+    git.git(s.p.root, {"add", "-f", ".env"});
+    git.git(s.p.root, {"commit", "-q", "-m", "env"});
+    const auto later = s.p.head(s.p.root); // not pushed: another fetch brings it, below
+    int merges = 0;
+    const RunCommand racing = [&](std::span<const std::string> argv,
+                                  const std::filesystem::path& cwd) {
+        // The PR's head is merged first, then the base, whose checks are done by now.
+        if (std::ranges::contains(argv, "--no-edit") && ++merges == 2) {
+            git.git(s.top, {"update-ref", "refs/remotes/origin/main", later});
         }
         return git.runner()(argv, cwd);
     };
-    REQUIRE_FALSE(restack_worktree(s.top, "main", {.head = s.head}, racing).has_value());
-    REQUIRE_FALSE(mine.empty());
-    CHECK(s.p.head(s.top) == mine);
-    CHECK(slurp(s.top / "mine.txt") == "mine\n");
-    CHECK(git.git(s.top, {"status", "--porcelain"}).empty());
+    const auto done = restack_worktree(s.top, "main", {.head = s.head}, racing);
+    INFO((done ? std::string{} : done.error().message));
+    CHECK(done == Restacked::merged);
+    CHECK(slurp(s.top / ".env") == "the only copy\n"); // failure first: main's
+    CHECK(git.git(s.top, {"merge-base", "HEAD", later}) == seen + "\n");
+    CHECK(git.git(s.top, {"log", "-1", "--format=%s"}) == "Merge branch 'origin/main'\n");
 }
 
 TEST_CASE("app: a base that starts a directory where the stack has an ignored file is not merged "

@@ -43,9 +43,13 @@ fetch_threads(GhRunner& gh,
               std::vector<Said>* said = nullptr,
               std::vector<ConversationComment>* conversation = nullptr);
 
-// The PR's whole conversation, oldest first, with what is answered marked.
+// The PR's whole conversation, oldest first, with what is answered marked. Read once per session
+// (`url` is the PR's), then only what changed since: one call when nothing did.
 [[nodiscard]] boost::asio::awaitable<std::expected<std::vector<ConversationComment>, std::string>>
-fetch_conversation(GhRunner& gh, std::int64_t pr, const std::filesystem::path& cwd);
+fetch_conversation(GhRunner& gh,
+                   std::int64_t pr,
+                   const std::string& url,
+                   const std::filesystem::path& cwd);
 
 [[nodiscard]] int unresolved_count(const std::vector<ReviewThread>& threads);
 

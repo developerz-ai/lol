@@ -1189,7 +1189,7 @@ TEST_CASE("audit: a patch to the index alone is a change, in a checkout of any n
     const auto seen = [&] { return run_async([&](auto) { return tree_state(shell, repo); }); };
     git("git init -q && echo one > a.txt && echo one > b.txt && git add . && git -c user.name=a "
         "-c user.email=a commit -qm a && echo two > a.txt && git add a.txt && echo mine > b.txt");
-    const auto before = seen();
+    auto before = seen();
     CHECK(before.top == fs::canonical(repo));
     CHECK(before.files.size() == 2);
     const auto changed = [&] {
@@ -1208,6 +1208,12 @@ TEST_CASE("audit: a patch to the index alone is a change, in a checkout of any n
     git("git add b.txt"); // the bytes of the tree
     CHECK(changed().empty());
     git("git update-index --cacheinfo 100644,$(echo three | git hash-object -w --stdin),a.txt");
+    CHECK(changed() == std::vector<std::string>{"a.txt"});
+    // What is staged alone is gone with its entry, unless it was committed.
+    git("git reset -q --hard && echo two > a.txt && git add a.txt && echo one > a.txt");
+    before = seen();
+    CHECK(changed().empty());
+    git("git reset -q");
     CHECK(changed() == std::vector<std::string>{"a.txt"});
 }
 

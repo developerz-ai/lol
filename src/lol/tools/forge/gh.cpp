@@ -87,6 +87,17 @@ bool ForgeState::note_told(const std::string& comment, const std::string& update
     return told_.emplace(comment, updated).second;
 }
 
+void ForgeState::note_conversation(const std::string& pr_url, Conversation comments) {
+    const std::scoped_lock lock(mutex_);
+    conversations_.insert_or_assign(pr_url, std::move(comments));
+}
+
+Conversation ForgeState::conversation(const std::string& pr_url) const {
+    const std::scoped_lock lock(mutex_);
+    const auto it = conversations_.find(pr_url);
+    return it == conversations_.end() ? Conversation{} : it->second;
+}
+
 void ForgeState::note_receipt(std::int64_t pr, std::string text) {
     const std::scoped_lock lock(mutex_);
     receipts_.insert_or_assign(pr, std::move(text));
@@ -383,6 +394,16 @@ run_paced(GhRunner& gh, const std::vector<std::string>& args, const std::filesys
 }
 
 } // namespace
+
+std::expected<void, std::string> refuse_partial(const json::value& response) {
+    if (const auto* errors = at(response, {"errors"});
+        errors != nullptr && errors->is_array() && !errors->as_array().empty()) {
+        return std::unexpected(
+            std::format("GitHub returned partial data ({}): nothing follows from it, try again",
+                        str_at(errors->as_array().front(), {"message"})));
+    }
+    return {};
+}
 
 asio::awaitable<std::expected<std::string, std::string>>
 run_text(GhRunner& gh, std::vector<std::string> args, const std::filesystem::path& cwd) {

@@ -360,7 +360,8 @@ Lead lead_of(const Parsed& parsed, std::size_t at, const std::filesystem::path& 
                         parsed.links.begin() + static_cast<std::ptrdiff_t>(at),
                         [](Link l) { return l == Link::and_then || l == Link::pipe; });
         if (either || (conditional && !with_the_commit) ||
-            (moves && (parsed.pipes(k) || (!with_the_commit && cd_may_not_last(parsed, k))))) {
+            (moves && (parsed.pipes(k) || cd_may_be_left_out(parsed, k) ||
+                       (!with_the_commit && cd_may_not_last(parsed, k))))) {
             out.known = false;
             out.dir_known = out.dir_known && !moves;
         }

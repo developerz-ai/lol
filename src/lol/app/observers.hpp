@@ -135,9 +135,10 @@ private:
 };
 
 // Writes all of `text` to `fd`, however slowly its reader takes it: a pipe or file lol was given
-// may be non-blocking, or full for a while. False: some of it could not be written. Once
-// `stop_fd` of give_up_after is readable, a reader that takes nothing for two seconds is given up:
-// from then on every write to it fails at once, if it is stdout or stderr.
+// may be non-blocking, or full for a while. One call at a time, whatever the fd. False: some of it
+// could not be written. Once `stop_fd` of give_up_after is readable, a reader that takes nothing
+// for two seconds is given up: from then on every write to it fails at once, if it is stdout or
+// stderr.
 [[nodiscard]] bool write_all(int fd, std::string_view text) noexcept;
 
 // Readable once a signal stopped lol; -1: nothing can. Read by every write_all, in any thread.

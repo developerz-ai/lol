@@ -709,37 +709,61 @@ TEST_CASE("run: met with a test bent to fit is asked about once more, once a fil
     }
 }
 
-TEST_CASE("run: a yes to a changed test holds for that change, not for the next one",
+TEST_CASE("run: a yes to a changed test holds for that diff, not for the next one",
           "[agent][run][judge]") {
+    const auto fee_diff = [](int line, std::string_view added) {
+        return std::format("diff --git a/tests/fee_test.py b/tests/fee_test.py\n"
+                           "index 1c1c1c1..2d2d2d{0} 100644\n--- a/tests/fee_test.py\n"
+                           "+++ b/tests/fee_test.py\n@@ -4,1 +{0},1 @@\n"
+                           "-    assert fee(1000) == 61\n+{1}\n",
+                           line,
+                           added);
+    };
+    constexpr std::string_view kYes = "    assert fee(1000) == 59";
+    constexpr std::string_view kRow = "1 existing assertion changed or removed";
+    int line = 4;
+    std::string added(kYes);
+    bool again = true;
+    SECTION("the same line, another value") {
+        added = "    assert fee(1000) == 57";
+    }
+    SECTION("the same change, moved by what was added above it") {
+        line = 9;
+        again = false;
+    }
     const std::string prompt = "The fee is 2.9 % now, adapt what depends on it";
     Rig rig(prompt);
     rig.shell.on("git diff --numstat", 0, std::string("1\t1\trates.py\0", 13));
-    rig.shell.on("git diff --no-color --no-ext-diff -U1 abc123 --",
-                 0,
-                 "diff --git a/tests/fee_test.py b/tests/fee_test.py\n+x\n");
-    int looks = 0;
-    static constexpr auto kRows = [](int look) -> asio::awaitable<std::string> {
-        co_return std::string("- tests/fee_test.py:4 1 existing assertion changed or removed") +
-            (look == 1 ? "\n- tests/tax_test.py:9 test skipped"
-                       : "\n- tests/fee_test.py:9 test skipped");
+    rig.loosened = [&, looks = 0]() mutable {
+        const bool first = ++looks == 1; // a second file, sent back, brings the second round
+        rig.shell.on("git diff --no-color --no-ext-diff -U1 abc123 --",
+                     0,
+                     first ? fee_diff(4, kYes) : fee_diff(line, added));
+        return said(std::format("- tests/fee_test.py:{} {}{}",
+                                first ? 4 : line,
+                                kRow,
+                                first ? "\n- tests/tax_test.py:9 test skipped" : ""));
     };
-    rig.loosened = [&looks] { return kRows(++looks); };
     rig.model.respond([](const auto&) { return FakeProvider::Reply(say(std::string(kReport))); });
-    int asked = 0;
+    std::vector<std::string> asked;
     rig.judge_model.respond([&asked](const auto& req) {
         if (!last_text(req).starts_with("A run changed tests")) {
             return FakeProvider::Reply(say(verdict(true)));
         }
+        asked.push_back(last_text(req));
         return FakeProvider::Reply(say(
-            ++asked == 1
+            asked.size() == 1
                 ? R"({"changes":[{"file":"tests/fee_test.py","asked":true,"words":"the fee is 2.9 % now"}]})"
                 : R"({"changes":[]})"));
     });
     const auto result = drive_rig(rig, prompt);
     CHECK(result.status == RunResult::Status::met);
-    CHECK(asked == 2);
-    REQUIRE(result.verdicts.size() == 3);
-    CHECK(result.verdicts[1].gaps.at(0).contains("line 9: test skipped"));
+    REQUIRE(asked.size() == (again ? 2 : 1));
+    REQUIRE(result.verdicts.size() == (again ? 3 : 2)); // a no is sent back once
+    if (again) {
+        CHECK(asked[1].contains("+    assert fee(1000) == 57"));
+        CHECK(result.verdicts[1].gaps.at(0).starts_with("\"tests/fee_test.py\": "));
+    }
 }
 
 TEST_CASE("run: a bent test whose diff nobody can show is looked at, not put back",

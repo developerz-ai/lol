@@ -3,7 +3,6 @@
 #include "lol/provider/message.hpp"
 #include "lol/ui/panel.hpp"
 
-#include <cstdint>
 #include <functional>
 #include <optional>
 #include <string>
@@ -52,12 +51,15 @@ struct PrEvent {
 [[nodiscard]] std::vector<int> merges_asked(const provider::ToolCall& call,
                                             const provider::ToolResult& result);
 
-// Whether a `bash` call changed the files that checks run on, by a git verb that does (`merge`,
-// `pull`, `restore`), `sed -i` or `patch`; and whether its own checks came after that (`git pull &&
-// make test`) or before. What a script does inside is not seen.
-enum class TreeChange : std::uint8_t { none, before_checks, after_checks };
+// A command of a `bash` call that changed the files checks run on: a git verb that does (`merge`,
+// `pull`, `restore`), `sed -i` or `patch`.
+struct TreeChange {
+    std::string dir{};    // where it did, seen from the directory the line begins in
+    bool checked = false; // the line ran a check before it: `make test && git pull`
+};
 
-[[nodiscard]] TreeChange tree_change(const provider::ToolCall& call);
+// In order. What a script does inside is not seen.
+[[nodiscard]] std::vector<TreeChange> tree_changes(const provider::ToolCall& call);
 
 // The paths a `bash` call gives to `git worktree add`, as it writes them.
 [[nodiscard]] std::vector<std::string> opened_trees(const provider::ToolCall& call);

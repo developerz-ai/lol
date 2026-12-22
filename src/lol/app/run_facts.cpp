@@ -54,20 +54,16 @@ bool scratch(const std::string& path, const std::string& rel) {
 // `cd ../other && gh pr merge 7`, by an agent that works in `home`: maybe #7 of another repo, or of
 // a submodule. lol's worktrees are of this one.
 bool may_leave(std::string_view line, const std::string& home, const fs::path& root) {
-    auto dir = home;
-    for (const auto& command : commands_of(line)) {
-        const auto words = words_of(command.text);
-        if (words.empty() || words.front() != "cd") {
-            continue;
+    const auto commands = commands_of(line);
+    return std::ranges::any_of(dirs_of(commands), [&](const std::string& at) {
+        const auto dir = after_cd(home, at);
+        if (dir == home) {
+            return false;
         }
-        dir = after_cd(dir, words.size() == 2 ? words[1] : "~");
         const auto top = config::repo_root(dir);
-        if (!dir.starts_with('/') || !top ||
-            (*top != root && !in_repo(top->string(), root).empty())) {
-            return true;
-        }
-    }
-    return false;
+        return !dir.starts_with('/') || !top ||
+               (*top != root && !in_repo(top->string(), root).empty());
+    });
 }
 
 // The checkout `dir` is in: one of lol's worktrees, or `root`.
@@ -312,25 +308,19 @@ void RunFacts::note_checks_locked(std::string_view agent,
                                   const provider::ToolResult& result) {
     const auto& call = pending.call;
     const auto home = home_locked(agent);
-    CheckList::Start start{.changes = pending.changes, .at = pending.at};
-    const auto change = tree_change(call);
-    const auto edit = edit_fact(call, result);
-    if (change != TreeChange::none || (edit && !is_scratch(edit->path))) {
-        auto dir = edit ? after_cd(home, edit->path) : home;
-        const auto line = text_arg(call, "command"); // the commands are views of it
-        for (const auto& command : commands_of(line)) {
-            const auto words = words_of(command.text);
-            if (words.size() < 2 || words.front() != "cd") {
-                break; // what changes them comes behind it
-            }
-            dir = after_cd(dir, words[1]);
+    std::map<std::string, bool> changed; // by tree: a check of the line ran before
+    for (const auto& change : tree_changes(call)) {
+        changed[tree_of(after_cd(home, change.dir), root_)] = change.checked;
+    }
+    if (const auto edit = edit_fact(call, result); edit && !is_scratch(edit->path)) {
+        changed[tree_of(after_cd(home, edit->path), root_)] = true;
+    }
+    std::set<std::string> brought; // `git pull && make test` checked what it brought
+    for (const auto& [tree, checked] : changed) {
+        if (!checked && !checks_.changed_since(tree, pending.changes)) {
+            brought.insert(tree);
         }
-        const auto tree = tree_of(dir, root_);
-        const bool alone = !checks_.changed_since(tree, start.changes);
         checks_.changed(tree);
-        if (alone && change == TreeChange::before_checks) {
-            start.changes = checks_.changes(); // `git pull && make test` checked what it brought
-        }
     }
     const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(clock_() - pending.at);
     const auto shown = [&](const std::string& dir) {
@@ -343,7 +333,11 @@ void RunFacts::note_checks_locked(std::string_view agent,
             name.starts_with(kCd)
                 ? after_cd(root_.string(), name.substr(kCd.size(), name.find(" && ") - kCd.size()))
                 : root_.string();
-        if (checks_.ran(check, tree_of(dir, root_), start, took) && check.exit) {
+        const auto tree = tree_of(dir, root_);
+        const CheckList::Start start{.changes = brought.contains(tree) ? checks_.changes()
+                                                                       : pending.changes,
+                                     .at = pending.at};
+        if (checks_.ran(check, tree, start, took) && check.exit) {
             gates_.insert_or_assign(std::string{agent}, checks_.checks().back().command);
         }
     }

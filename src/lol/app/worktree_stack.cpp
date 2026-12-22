@@ -10,6 +10,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 // Stacked branches: a PR of the run merged, and the branches built on it follow its base.
@@ -176,16 +177,24 @@ bool have_commit(const fs::path& tree, const std::string& head, const RunCommand
     return here();
 }
 
-// The files a merge left in conflict, for the error: a few, then how many more.
-std::string conflicted(const fs::path& tree, const RunCommand& run) {
+// Where merging `incoming` into `tree`'s branch would conflict, for the error: a few files, then
+// how many more. git makes that merge in its object store: index and worktree are not touched.
+// nullopt: nowhere, or this git cannot tell (before 2.38).
+std::optional<std::string>
+conflicts(const fs::path& tree, const std::string& incoming, const RunCommand& run) {
     constexpr std::size_t kNamed = 5;
-    const auto r = git(run, tree, {"diff", "--name-only", "--diff-filter=U"});
-    if (!r || r->exit != 0) {
-        return {};
+    const auto r =
+        git(run,
+            tree,
+            {"merge-tree", "--write-tree", "-z", "--name-only", "--no-messages", "HEAD", incoming});
+    if (!r || r->exit != 1 || r->out.empty()) { // 1 with no output: not a merge at all
+        return std::nullopt;
     }
+    std::string_view files{r->out};
+    files.remove_prefix(std::min(files.find('\0'), files.size())); // the merged tree's id
     std::string named;
     std::size_t n = 0;
-    for (const auto part : std::views::split(trim(r->out), '\n')) {
+    for (const auto part : std::views::split(files, '\0')) {
         if (const std::string_view file{part}; !file.empty() && ++n <= kNamed) {
             named += named.empty() ? " in " : ", ";
             named += file;
@@ -194,11 +203,25 @@ std::string conflicted(const fs::path& tree, const RunCommand& run) {
     return n > kNamed ? named + std::format(" and {} more", n - kNamed) : named;
 }
 
+// What to merge, by the name a person knows and as the one commit it was when looked up: a fetch
+// may move a ref at any moment, and what was checked is what must be merged.
+struct Step {
+    std::string name;
+    std::string id;
+};
+
+std::expected<Step, Error>
+step_of(const fs::path& tree, const std::string& name, const RunCommand& run) {
+    auto id = git_ok(run, tree, {"rev-parse", "--verify", name + "^{commit}"});
+    if (!id) {
+        return std::unexpected(id.error());
+    }
+    return Step{.name = name, .id = std::string{trim(*id)}};
+}
+
 // Why `step`, on the way to `base`, must not be merged into `tree` as it is now.
-std::expected<void, Error> may_merge(const fs::path& tree,
-                                     std::string_view base,
-                                     const std::string& step,
-                                     const RunCommand& run) {
+std::expected<void, Error>
+may_merge(const fs::path& tree, std::string_view base, const Step& step, const RunCommand& run) {
     auto dirty = git_ok(run, tree, {"status", "--porcelain", "--untracked-files=no"});
     if (!dirty) {
         return std::unexpected(dirty.error());
@@ -218,7 +241,7 @@ std::expected<void, Error> may_merge(const fs::path& tree,
             .fix = "commit or abort it, then merge the base"});
     }
     // git overwrites an ignored file with one the base starts to track: an `.env` would be lost.
-    auto clash = ignored_overwritten(tree, step, run);
+    auto clash = ignored_overwritten(tree, step.id, run);
     if (!clash) {
         return std::unexpected(clash.error());
     }
@@ -231,7 +254,7 @@ std::expected<void, Error> may_merge(const fs::path& tree,
                                          tree.string(),
                                          path,
                                          base),
-                  .fix = std::format("move {} aside, then merge {}", path, step)});
+                  .fix = std::format("move {} aside, then merge {}", path, step.name)});
     }
     return {};
 }
@@ -308,55 +331,69 @@ std::expected<Restacked, Error> restack_worktree(const fs::path& tree,
     }
     // Built on an earlier head: the PR's later commits first, as what they are. A squashed base
     // alone would show them as a change to lines this branch has too, a conflict nobody made.
-    std::vector<std::string> steps;
+    std::vector<std::string> names;
     if (!*on_head) {
-        steps.push_back(head);
+        names.push_back(head);
     }
-    steps.push_back(incoming);
+    names.push_back(incoming);
+    std::vector<Step> steps;
+    for (const auto& name : names) {
+        auto step = step_of(tree, name, run);
+        if (!step) {
+            return std::unexpected(step.error());
+        }
+        steps.push_back(std::move(*step));
+    }
     // A merge, never a rebase: the branch is pushed and its PR open, and a rewrite would need a
     // force-push. After a squash merge both sides made the same change, which git merges cleanly.
     for (const auto& step : steps) {
+        const auto stands = &step == &steps.front()
+                                ? std::string{"left as it was"}
+                                : std::format("only {} is merged in", steps.front().name);
+        const auto then = step.name == incoming ? "" : std::format(", then {}", incoming);
+        const auto fix =
+            std::format("git -C {} merge {}{}", shell_word(tree.string()), step.name, then);
+        if (const auto files = conflicts(tree, step.id, run)) {
+            return std::unexpected(
+                Error{.exit = Exit::stopped,
+                      .message = std::format(
+                          "{} conflicts with {}{}: {}", tree.string(), step.name, *files, stands),
+                      .fix = fix});
+        }
         // Looked at right before this merge, in the tree it runs in: the one before changed that.
         if (auto may = may_merge(tree, base, step, run); !may) {
             return std::unexpected(may.error());
         }
-        auto done = git(run, tree, {"merge", "--no-edit", "--quiet", step});
+        // By its id, and the history names the branch, in git's own words: a commit-msg hook that
+        // wants conventional commits lets those pass.
+        constexpr std::string_view kRemotes = "refs/remotes/";
+        const auto name = std::string_view{step.name};
+        const auto message = std::format(
+            "Merge branch '{}'", name.substr(name.starts_with(kRemotes) ? kRemotes.size() : 0));
+        auto done = git(run, tree, {"merge", "--no-edit", "--quiet", "-m", message, step.id});
         if (!done) {
             return std::unexpected(done.error());
         }
         if (done->exit == 0) {
             continue;
         }
-        const auto stands = &step == &steps.front()
-                                ? std::string{"left as it was"}
-                                : std::format("only {} is merged in", steps.front());
-        const auto fix = std::format("git -C {} merge {}{}",
-                                     shell_word(tree.string()),
-                                     step,
-                                     step == incoming ? "" : std::format(", then {}", incoming));
-        // Exit 1, and what it asked for is being merged: it is lol's own, stopped by a conflict.
-        // git refuses to begin one with another exit, and then whatever is open is somebody else's.
-        const auto asked = git_ok(run, tree, {"rev-parse", "--verify", step + "^{commit}"});
-        if (done->exit != 1 || !asked || merge_head(tree, run) != std::string{trim(*asked)}) {
-            return std::unexpected(Error{.exit = Exit::stopped,
-                                         .message = std::format("git could not merge {} into {}: "
-                                                                "{} ({})",
-                                                                step,
-                                                                tree.string(),
-                                                                worktrees::tail(trim(done->err)),
-                                                                stands),
-                                         .fix = fix});
+        // Never aborted, and never back over a step that merged: what somebody resolved, staged or
+        // committed here by now would go with it.
+        if (merge_head(tree, run) == step.id) {
+            return std::unexpected(Error{
+                .exit = Exit::stopped,
+                .message = std::format("the merge of {} into {} did not finish and is open there",
+                                       step.name,
+                                       tree.string()),
+                .fix = "resolve and commit it there" + then});
         }
-        const auto files = conflicted(tree, run);
-        if (auto aborted = git_ok(run, tree, {"merge", "--abort"}); !aborted) {
-            log::warn("worktrees: {}", aborted.error().message);
-        }
-        // Never back over a step that merged: a reset takes a commit made here meanwhile with it,
-        // and the branch needs that merge anyway.
         return std::unexpected(
             Error{.exit = Exit::stopped,
-                  .message =
-                      std::format("{} conflicts with {}{}: {}", tree.string(), step, files, stands),
+                  .message = std::format("git could not merge {} into {}: {} ({})",
+                                         step.name,
+                                         tree.string(),
+                                         worktrees::tail(trim(done->err)),
+                                         stands),
                   .fix = fix});
     }
     return Restacked::merged;

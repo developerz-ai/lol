@@ -4,6 +4,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <string>
 #include <string_view>
@@ -229,6 +230,33 @@ TEST_CASE("app checks: each checkout has its own results, and its own changes", 
     CHECK(r.checks() == Names{"make test", "cd .claude/worktrees/x && make test old"});
     r.write("src/a.cpp");
     CHECK(r.checks() == Names{"make test old", "cd .claude/worktrees/x && make test old"});
+
+    // git changes the tree it works in, from wherever it is called.
+    for (const auto* const line : {"git -C .claude/worktrees/x pull",
+                                   "git -C .claude -C worktrees/x pull",
+                                   "cd .claude && git -c a.b=c -C worktrees/x/src pull",
+                                   "(cd .claude/worktrees/x && git pull)",
+                                   "make test && git -C /repo/.claude/worktrees/x pull"}) {
+        CAPTURE(line);
+        r.now += 1s;
+        r.bash("make test");
+        r.bash("cd .claude/worktrees/x && make test");
+        r.now += 1s;
+        r.bash(line);
+        const auto after = r.checks();
+        CHECK(std::ranges::contains(after, "make test"));
+        CHECK(std::ranges::contains(after, "cd .claude/worktrees/x && make test old"));
+    }
+    r.now += 1s;
+    r.bash("cd .claude/worktrees/x && make test");
+    r.bash("(cd .claude/worktrees/x && make lint) && git pull"); // the checkout's own files
+    CHECK(r.checks() == Names{"make test old",
+                              "cd .claude/worktrees/x && make test",
+                              "cd .claude/worktrees/x && make lint"});
+    r.now += 1s;
+    r.bash("git pull && git -C .claude/worktrees/x pull && make test && "
+           "cd .claude/worktrees/x && make test && make lint"); // each on what it brought
+    CHECK(r.checks() == Names{"make test", "cd .claude/worktrees/x && make test && make lint"});
 
     // Each directory of a line that failed is the worker's: main's pass in its own `api` stands.
     r.now += 1s;

@@ -54,9 +54,6 @@ public:
 
     // One more event. True: what follows it is worth no wait.
     [[nodiscard]] bool after(const StreamEvent& event) {
-        if (std::holds_alternative<ToolCallStart>(event)) {
-            in_string_ = escaped_ = false;
-        }
         const auto* args = std::get_if<ToolCallArgsDelta>(&event);
         std::string_view piece = args != nullptr ? args->json_fragment : std::string_view{};
         if (const auto* text = std::get_if<TextDelta>(&event)) {
@@ -69,14 +66,15 @@ public:
         }
         ++pieces_;
         bytes_ += static_cast<std::int64_t>(piece.size());
-        if (args == nullptr) {
-            blanks_ = 0;
-        } else {
-            std::ranges::for_each(piece, [this](char c) { read_json(c); });
+        const Arguments* call = nullptr;
+        if (args != nullptr) {
+            auto& read = calls_.try_emplace(std::string{args->id}).first->second;
+            std::ranges::for_each(piece, [&read](char c) { read.next(c); });
+            call = &read;
         }
         // A string of the arguments may be a file's text, blanks or one letter for kilobytes: how
         // much came is the only measure there.
-        if (args != nullptr && in_string_) {
+        if (call != nullptr && call->in_string) {
             same_ = 0;
         } else if (piece == last_) {
             ++same_;
@@ -84,7 +82,8 @@ public:
             last_ = piece;
             same_ = 1;
         }
-        return same_ > kSamePieces || blanks_ > kBlanks || tokens() > most_;
+        return same_ > kSamePieces || (call != nullptr && call->blanks > kBlanks) ||
+               tokens() > most_;
     }
 
     // One more event of the server. True: as many in a row as a whole reply has said nothing lol
@@ -95,17 +94,22 @@ public:
     }
 
 private:
-    // One more letter of a call's arguments: whether a string is open, and the blanks in a row
-    // outside of one.
-    void read_json(char c) {
-        if (in_string_) {
-            in_string_ = escaped_ || c != '"';
-            escaped_ = !escaped_ && c == '\\';
-        } else {
-            in_string_ = c == '"';
-            blanks_ = c == ' ' || c == '\t' || c == '\r' || c == '\n' ? blanks_ + 1 : 0;
+    // Where the arguments of one call are: calls may come side by side, piece by piece.
+    struct Arguments {
+        bool in_string = false;
+        bool escaped = false;   // after a backslash in it
+        std::size_t blanks = 0; // in a row, outside of a string
+
+        void next(char c) {
+            if (in_string) {
+                in_string = escaped || c != '"';
+                escaped = !escaped && c == '\\';
+            } else {
+                in_string = c == '"';
+                blanks = c == ' ' || c == '\t' || c == '\r' || c == '\n' ? blanks + 1 : 0;
+            }
         }
-    }
+    };
 
     // The tokens there are at least: a piece is one or more, unless the server sends letters.
     [[nodiscard]] std::int64_t tokens() const {
@@ -121,10 +125,8 @@ private:
     std::int64_t bytes_ = 0;
     std::int64_t same_ = 0;
     std::int64_t silent_ = 0;
-    std::int64_t heard_ = 0; // pieces_ at the event before
-    std::size_t blanks_ = 0;
-    bool in_string_ = false; // of a call's arguments
-    bool escaped_ = false;   // after a backslash in it
+    std::int64_t heard_ = 0;                   // pieces_ at the event before
+    std::map<std::string, Arguments> calls_{}; // by id
     std::string last_{};
 };
 
@@ -436,7 +438,9 @@ boost::asio::awaitable<std::expected<Message, Error>> Provider::stream(const Req
             Message message = assembler.take();
             message.model = request.model;
             message.provider = name_;
-            message.usage.out = 0; // its last count never came: the router estimates it
+            // Its last count never came: the router estimates the output, and the cost.
+            message.usage.out = 0;
+            message.usage.cost_usd.reset();
             co_return message;
         }
         const bool whole = decoder->done() && assembler.stopped() && !turn.error();
@@ -444,6 +448,9 @@ boost::asio::awaitable<std::expected<Message, Error>> Provider::stream(const Req
         const auto note_output = [&](bool billed) {
             base.output_started = turn.output_started();
             base.usage = assembler.usage();
+            if (!assembler.stopped()) {
+                base.usage.cost_usd.reset(); // said before the reply ended, it is no bill
+            }
             if (base.output_started || billed) {
                 const auto counted = estimate_usage(request, turn.bytes(), base.usage);
                 base.likely = counted.likely;

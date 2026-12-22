@@ -4,8 +4,12 @@
 
 #include "support/tools_fakes.hpp"
 #include <fcntl.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <sys/prctl.h>
 #include <sys/ptrace.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -20,7 +24,9 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <csignal>
+#include <cstddef>
 #include <format>
 #include <fstream>
 #include <future>
@@ -272,12 +278,12 @@ void die_as_killed() {
     (void)::kill(::getpid(), SIGKILL);
 }
 
-enum class Ran : std::uint8_t { killed, to_its_end, untraceable };
+enum class Ran : std::uint8_t { stopped, to_its_end, untraceable };
 
-// Runs `f` in a child process that is killed as it enters its `n`-th system call, so between two of
-// them whatever they are.
-template <class F>
-Ran killed_at_call(int n, F&& f) {
+// Runs `f` in a child process that stops as it enters its `n`-th system call, so between two of
+// them whatever they are. `then(pid)` runs meanwhile, and the child goes on if it is still alive.
+template <class F, class Then>
+Ran stopped_at_call(int n, F&& f, Then&& then) {
     const auto pid = ::fork();
     REQUIRE(pid >= 0);
     if (pid == 0) {
@@ -302,9 +308,100 @@ Ran killed_at_call(int n, F&& f) {
         }
         REQUIRE(WIFSTOPPED(status));
     }
-    REQUIRE(::kill(pid, SIGKILL) == 0);
+    then(pid);
+    (void)::ptrace(PTRACE_DETACH, pid, nullptr, nullptr); // a killed one is gone already
     REQUIRE(::waitpid(pid, &status, 0) == pid);
-    return Ran::killed;
+    REQUIRE((WIFSIGNALED(status) || WEXITSTATUS(status) == 0));
+    return Ran::stopped;
+}
+
+void kill_it(pid_t pid) {
+    REQUIRE(::kill(pid, SIGKILL) == 0);
+}
+
+template <class F>
+Ran killed_at_call(int n, F&& f) {
+    return stopped_at_call(n, std::forward<F>(f), kill_it);
+}
+
+// a.txt and b.txt, and the journal of a batch that a kill stopped when it had replaced only a.txt.
+struct HalfDone {
+    TempDir dir;
+    TempDir scratch;
+    std::filesystem::path a = put(dir, "a.txt", "old a");
+    std::filesystem::path b = put(dir, "b.txt", "old b");
+    std::filesystem::path journals = FileBatch::journals(scratch.path());
+
+    [[nodiscard]] Ran kill_batch_at(int call) const {
+        return killed_at_call(call, [this] {
+            FileBatch batch(journals);
+            for (const auto& f : {a, b}) {
+                const auto fresh = "new " + f.stem().string();
+                [[maybe_unused]] const auto staged =
+                    batch.stage(f, ByteSource{.bytes = fresh}, {}, stamp_of(f));
+            }
+            [[maybe_unused]] const auto written = batch.commit();
+        });
+    }
+
+    void sweep() const { FileBatch::sweep(journals); }
+
+    // What is beside the two files.
+    [[nodiscard]] std::vector<std::string> beside() const {
+        auto left = names_in(dir.path());
+        std::erase_if(left,
+                      [](const std::string& name) { return name == "a.txt" || name == "b.txt"; });
+        return left;
+    }
+
+    [[nodiscard]] bool only_the_old_a_beside() const {
+        const auto left = beside();
+        return left.size() == 1 && left[0].starts_with(".a.txt.lol-") &&
+               slurp(dir, left[0]) == "old a";
+    }
+};
+
+// nullptr: a child process cannot be traced here.
+std::unique_ptr<HalfDone> half_done() {
+    static int call = 0; // the last that left it so: near the next, the heap makes a few calls too
+    for (int past = 0; past < 2;) {
+        auto half = std::make_unique<HalfDone>();
+        const auto ran = half->kill_batch_at(call);
+        if (ran == Ran::untraceable) {
+            return nullptr;
+        }
+        const bool a_in = slurp(half->dir, "a.txt") == "new a";
+        const bool b_in = slurp(half->dir, "b.txt") == "new b";
+        if (a_in && !b_in) {
+            return half;
+        }
+        past += b_in ? 1 : 0;
+        call = b_in ? 0 : call + 1;
+    }
+    FAIL("no kill leaves the batch half done");
+    return nullptr;
+}
+
+// As an editor saves: a new file, renamed over the old one, or the old one written again.
+void save(const std::filesystem::path& p, std::string_view text, bool in_place) {
+    const auto to = in_place ? p : std::filesystem::path(p.string() + "~");
+    std::ofstream(to, std::ios::trunc) << text;
+    if (!in_place) {
+        std::filesystem::rename(to, p);
+    }
+}
+
+// Ends each renameat2 of this process with EINVAL, as a file system does that cannot swap files.
+bool without_swap() {
+    std::array<sock_filter, 4> code{
+        sock_filter{
+            .code = BPF_LD | BPF_W | BPF_ABS, .jt = 0, .jf = 0, .k = offsetof(seccomp_data, nr)},
+        sock_filter{.code = BPF_JMP | BPF_JEQ | BPF_K, .jt = 0, .jf = 1, .k = SYS_renameat2},
+        sock_filter{.code = BPF_RET | BPF_K, .jt = 0, .jf = 0, .k = SECCOMP_RET_ERRNO | EINVAL},
+        sock_filter{.code = BPF_RET | BPF_K, .jt = 0, .jf = 0, .k = SECCOMP_RET_ALLOW}};
+    const sock_fprog program{.len = code.size(), .filter = code.data()};
+    return ::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0 &&
+           ::prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &program) == 0;
 }
 
 } // namespace
@@ -376,6 +473,147 @@ TEST_CASE("FileBatch: killed at any system call, it is swept to all of the files
     }
     CHECK(told);
     CHECK(half > 0);
+}
+
+TEST_CASE("FileBatch: a file rewritten after the kill keeps its bytes, whatever its size and mtime",
+          "[tools][mmap]") {
+    const auto half = half_done();
+    if (!half) {
+        SKIP("a child process cannot be traced here");
+    }
+    SECTION("written again, its size and mtime as they were") {
+        struct stat was{};
+        REQUIRE(::stat(half->a.c_str(), &was) == 0);
+        save(half->a, "mine!", true);
+        const std::array<timespec, 2> times{was.st_atim, was.st_mtim};
+        REQUIRE(::utimensat(AT_FDCWD, half->a.c_str(), times.data(), 0) == 0);
+        struct stat now{};
+        REQUIRE(::stat(half->a.c_str(), &now) == 0);
+        REQUIRE(now.st_size == was.st_size);
+        REQUIRE(now.st_mtim.tv_nsec == was.st_mtim.tv_nsec);
+        half->sweep();
+        CHECK(slurp(half->dir, "a.txt") == "mine!");
+    }
+    SECTION("moved, with a link where it was") {
+        const auto moved = half->scratch.path() / "moved.txt";
+        std::filesystem::rename(half->a, moved);
+        std::filesystem::create_symlink(moved, half->a);
+        half->sweep();
+        CHECK(std::filesystem::is_symlink(half->a));
+        CHECK(slurp(half->dir, "a.txt") == "new a");
+    }
+    CHECK(slurp(half->dir, "b.txt") == "old b");
+    CHECK(half->only_the_old_a_beside());
+    CHECK(names_in(half->journals).empty());
+}
+
+TEST_CASE("FileBatch: a save at any moment of the sweep is in the file when the sweep ends",
+          "[tools][mmap]") {
+    for (const bool in_place : {false, true}) {
+        for (int call = 0;; ++call) {
+            const auto half = half_done();
+            if (!half) {
+                SKIP("a child process cannot be traced here");
+            }
+            const auto ran = stopped_at_call(
+                call, [&half] { half->sweep(); }, [&](pid_t) { save(half->a, "mine", in_place); });
+            INFO("saved at call " << call << (in_place ? ", in place" : ", by a rename"));
+            if (ran == Ran::to_its_end) {
+                CHECK(call > 0);
+                CHECK(slurp(half->dir, "a.txt") == "old a");
+                CHECK(half->beside().empty());
+                break;
+            }
+            REQUIRE(slurp(half->dir, "a.txt") == "mine");
+            REQUIRE(slurp(half->dir, "b.txt") == "old b");
+            REQUIRE((half->beside().empty() || half->only_the_old_a_beside()));
+        }
+    }
+}
+
+TEST_CASE("FileBatch: a sweep killed at any system call is finished by the next one",
+          "[tools][mmap]") {
+    for (int call = 0;; ++call) {
+        const auto half = half_done();
+        if (!half) {
+            SKIP("a child process cannot be traced here");
+        }
+        const auto ran = killed_at_call(call, [&half] { half->sweep(); });
+        half->sweep();
+        INFO("killed at call " << call);
+        REQUIRE(slurp(half->dir, "a.txt") == "old a");
+        REQUIRE(slurp(half->dir, "b.txt") == "old b");
+        REQUIRE(half->beside().empty());
+        REQUIRE(names_in(half->journals).empty());
+        if (ran == Ran::to_its_end) {
+            break;
+        }
+    }
+}
+
+TEST_CASE(
+    "FileBatch: where files cannot be swapped, a sweep leaves the old content beside the file",
+    "[tools][mmap]") {
+    const auto half = half_done();
+    if (!half) {
+        SKIP("a child process cannot be traced here");
+    }
+    const auto pid = ::fork();
+    REQUIRE(pid >= 0);
+    if (pid == 0) {
+        if (!without_swap()) {
+            ::_exit(1);
+        }
+        half->sweep();
+        ::_exit(0);
+    }
+    int status = 0;
+    REQUIRE(::waitpid(pid, &status, 0) == pid);
+    if (WEXITSTATUS(status) != 0) {
+        SKIP("a system call cannot be filtered here");
+    }
+    CHECK(slurp(half->dir, "a.txt") == "new a");
+    CHECK(slurp(half->dir, "b.txt") == "old b");
+    CHECK(half->only_the_old_a_beside());
+    CHECK(names_in(half->journals).empty());
+}
+
+TEST_CASE("FileBatch: a file saved while a failed batch is undone keeps the save",
+          "[tools][mmap]") {
+    // b.txt changed since it was staged, so the batch takes a.txt back.
+    for (int call = 0;; ++call) {
+        TempDir dir;
+        const auto a = put(dir, "a.txt", "old a");
+        const auto b = put(dir, "b.txt", "old b");
+        bool saved = false;
+        const auto ran = stopped_at_call(
+            call,
+            [&] {
+                FileBatch batch;
+                [[maybe_unused]] const auto one =
+                    batch.stage(a, ByteSource{.bytes = "new a"}, {}, stamp_of(a));
+                [[maybe_unused]] const auto two =
+                    batch.stage(b, ByteSource{.bytes = "new b"}, {}, stamp_of(b));
+                save(b, "changed", true);
+                [[maybe_unused]] const auto written = batch.commit();
+            },
+            [&](pid_t) {
+                if (slurp(dir, "a.txt") == "new a") {
+                    save(a, "mine", false);
+                    saved = true;
+                }
+            });
+        if (ran == Ran::untraceable) {
+            SKIP("a child process cannot be traced here");
+        }
+        INFO("at call " << call);
+        REQUIRE(slurp(dir, "a.txt") == (saved ? "mine" : "old a"));
+        if (ran == Ran::to_its_end) {
+            CHECK(slurp(dir, "b.txt") == "changed");
+            CHECK(names_in(dir.path()).size() == 2);
+            break;
+        }
+    }
 }
 
 TEST_CASE("FileBatch: a sweep deletes the file the batch made, not another of that name",

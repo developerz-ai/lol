@@ -73,7 +73,7 @@ fragment pr on PullRequest {{
     comments(first: 1) {{ nodes {{ replyTo {{ id }} }} }}
   }} }}
   comments(last: 30) {{ pageInfo {{ hasPreviousPage }} nodes {{
-    id url isMinimized authorAssociation author {{ __typename login }} viewerDidAuthor updatedAt body
+    id url isMinimized authorAssociation author {{ __typename login }} viewerDidAuthor createdAt updatedAt body
   }} }}
   reviewThreads(first: 100) {{ pageInfo {{ hasNextPage }} nodes {{ isResolved }} }}
   commits(last: 1) {{ nodes {{ commit {{
@@ -174,18 +174,6 @@ asio::awaitable<void> page_files(GhRunner& gh, PrFacts& facts, const std::filesy
         facts.changed.clear();
     }
     facts.files_cursor.clear();
-}
-
-// A partial answer (GraphQL errors beside data, or a list GitHub nulled) never becomes a verdict: a
-// missing thread list would read as "no open threads".
-std::expected<void, std::string> refuse_partial(const json::value& response) {
-    if (const auto* errors = at(response, {"errors"});
-        errors != nullptr && errors->is_array() && !errors->as_array().empty()) {
-        return std::unexpected(
-            std::format("GitHub returned partial data ({}); no verdict from it, try again",
-                        str_at(errors->as_array().front(), {"message"})));
-    }
-    return {};
 }
 
 // Every check name `base` requires: its rulesets' required status checks and its classic branch
@@ -386,7 +374,7 @@ fetch_status(GhRunner& gh, std::optional<std::int64_t> pr, const std::filesystem
     // have been edited.
     if (const auto* more = at(*node, {"comments", "pageInfo", "hasPreviousPage"});
         facts->state == "OPEN" && more != nullptr && more->is_bool() && more->as_bool()) {
-        const auto whole = co_await fetch_conversation(gh, facts->number, cwd);
+        const auto whole = co_await fetch_conversation(gh, facts->number, facts->url, cwd);
         if (!whole) {
             co_return std::unexpected(whole.error());
         }

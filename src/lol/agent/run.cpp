@@ -294,18 +294,46 @@ verdict_of(Agent& agent,
     co_return verdict;
 }
 
+// What `diff` shows of `file`, from git's own header on; empty when it names no such file.
+std::string_view part_about(std::string_view diff, std::string_view file) {
+    const auto header = std::format(" b/{}", file);
+    while (!diff.empty()) {
+        const auto next = diff.find("\ndiff --git ");
+        const auto part = diff.substr(0, next == diff.npos ? diff.size() : next + 1);
+        if (part.substr(0, part.find('\n')).ends_with(header)) {
+            return part;
+        }
+        diff.remove_prefix(part.size());
+    }
+    return {};
+}
+
+// The change a yes is given for: the diff without the lines that say where it stands and what the
+// file hashes to, or, where git shows none, what the scan says (`rows`).
+std::uint64_t change_key(std::string_view file, std::string_view diff, std::string_view rows) {
+    auto key = fnv1a(file);
+    if (diff.empty()) {
+        return fnv1a(rows, key);
+    }
+    while (!diff.empty()) {
+        const auto line = diff.substr(0, std::min(diff.find('\n'), diff.size() - 1) + 1);
+        if (!line.starts_with("@@ ") && !line.starts_with("index ")) {
+            key = fnv1a(line, key);
+        }
+        diff.remove_prefix(line.size());
+    }
+    return key;
+}
+
 // Beside a `met`: the gaps for tests the run bent to get there. Each file is asked about once while
-// what is told of it stays the same, so a judge or an agent that insists costs one round.
+// its change_key() stays the same, so a judge or an agent that insists costs one round.
 boost::asio::awaitable<std::vector<std::string>> bent_gaps(Agent& agent,
                                                            Judging& judging,
                                                            const Pins& pins,
                                                            const Evidence& evidence,
-                                                           std::set<std::string>& asked_about,
+                                                           std::set<std::uint64_t>& asked_about,
                                                            Observer& observer) {
     auto files = bent_tests(evidence.loosened);
-    std::erase_if(files, [&](const std::string& f) {
-        return !asked_about.insert(rows_of(evidence.loosened, {f})).second;
-    });
     if (!files.empty()) {
         files = (co_await on_behalf(agent, judging.evidence.there_before(files)))
                     .value_or(std::vector<std::string>{});
@@ -313,9 +341,20 @@ boost::asio::awaitable<std::vector<std::string>> bent_gaps(Agent& agent,
     if (files.empty()) {
         co_return std::vector<std::string>{};
     }
-    const auto diff = co_await on_behalf(agent, judging.evidence.diff_of(files));
-    const auto change = rows_of(evidence.loosened, files) +
-                        diff.value_or("(git does not show it)"); // empty for one git has never had
+    const auto diff = (co_await on_behalf(agent, judging.evidence.diff_of(files)))
+                          .value_or("(git does not show it)"); // empty for one git has never had
+    std::erase_if(files, [&](const std::string& f) {
+        const auto rows = rows_of(evidence.loosened, {f});
+        return !asked_about.insert(change_key(f, part_about(diff, f), rows)).second;
+    });
+    if (files.empty()) {
+        co_return std::vector<std::string>{};
+    }
+    std::string shown;
+    for (const auto& file : files) {
+        shown += part_about(diff, file);
+    }
+    const auto change = rows_of(evidence.loosened, files) + (shown.empty() ? diff : shown);
     const auto goal = pins.goal_with_user_lines();
     const auto sources = read_before(evidence, files);
     const auto answer = co_await on_behalf(
@@ -327,9 +366,9 @@ boost::asio::awaitable<std::vector<std::string>> bent_gaps(Agent& agent,
     }
     std::vector<std::string> gaps;
     for (const auto& file : unasked(**answer, files, goal, sources)) {
-        // git's own header names the file; without it nobody sees what the test was before.
-        const bool shown = diff && diff->contains(std::format(" b/{}\n", file));
-        gaps.push_back(put_back(file, rows_of(evidence.loosened, {file}), shown));
+        // Without its diff nobody sees what the test was before.
+        gaps.push_back(
+            put_back(file, rows_of(evidence.loosened, {file}), !part_about(diff, file).empty()));
     }
     co_return gaps;
 }
@@ -409,7 +448,7 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
     int answer_rounds = 0; // a question sent back
     int round = 0;         // of gaps sent back
     std::vector<std::string> sent_back;
-    std::set<std::string> asked_about;    // the rows of each test the run bent
+    std::set<std::uint64_t> asked_about;  // change_key() of each test the run bent
     std::optional<std::uint64_t> told_of; // what_stands() when the kept report was written
     int still = 0; // rounds in a row in which nothing landed: no change, proof, PR or plan step
     std::optional<std::uint64_t> last_landed;

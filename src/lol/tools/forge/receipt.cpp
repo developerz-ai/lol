@@ -77,17 +77,19 @@ asio::awaitable<std::expected<std::string, std::string>> body_under(
     if (!v) {
         co_return std::unexpected(v.error());
     }
+    if (auto whole = refuse_partial(*v); !whole) {
+        co_return std::unexpected(whole.error());
+    }
     const auto* edits = at(*v, {"data", "repository", "pullRequest", "userContentEdits", "nodes"});
     if (edits != nullptr && edits->is_array()) {
         for (const auto& e : edits->as_array()) {
-            auto text = str_at(e, {"diff"});
-            if (text.contains(receipt)) {
-                continue;
+            const auto* text = at(e, {"diff"});
+            if (text == nullptr || !text->is_string() || !str_at(e, {"deletedAt"}).empty()) {
+                break; // a text GitHub does not show is not an empty one
             }
-            if (!str_at(e, {"deletedAt"}).empty()) {
-                break; // its text is gone: nothing to compare with
+            if (const std::string_view body = text->as_string(); !body.contains(receipt)) {
+                co_return std::string(body);
             }
-            co_return text;
         }
     }
     co_return std::unexpected(std::string("GitHub shows no earlier text"));
@@ -178,6 +180,9 @@ asio::awaitable<std::string> refresh_receipt(GhRunner& gh, std::int64_t pr, cons
         ctx.cwd);
     if (!v) {
         co_return not_updated(v.error());
+    }
+    if (auto whole = refuse_partial(*v); !whole) {
+        co_return not_updated(whole.error());
     }
     const auto* node = at(*v, {"data", "repository", "pullRequest"});
     const auto* own = node == nullptr ? nullptr : at(*node, {"viewerDidAuthor"});

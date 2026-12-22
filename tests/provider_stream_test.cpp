@@ -717,6 +717,40 @@ TEST_CASE("stream: a file's text may be blanks or one letter for kilobytes", "[p
     }
 }
 
+TEST_CASE("stream: a call that starts inside another's string leaves that string open",
+          "[provider][stream]") {
+    // Failure first: the blanks after it were counted as between two values, and ended the reply.
+    const auto args = [](int index, std::string_view fragment) {
+        return std::format(
+            "data: {}\n\n",
+            boost::json::serialize(boost::json::object{
+                {"choices",
+                 {{{"index", 0},
+                   {"delta",
+                    {{"tool_calls",
+                      {{{"index", index},
+                        {"id", std::format("c{}", index)},
+                        {"function", {{"name", "write"}, {"arguments", fragment}}}}}}}}}}}}));
+    };
+    std::string body = args(0, R"({"path":"a","content":")") + args(1, R"({"path":"b"})");
+    for (int i = 0; i < 300; ++i) {
+        body += args(0, std::string(16, ' '));
+    }
+    body += args(0, "\"}") +
+            R"(data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]})"
+            "\n\ndata: [DONE]\n\n";
+    FakeTransport transport;
+    transport.push(response(200, std::move(body), {{"content-type", "text/event-stream"}}));
+    Provider p(chat_endpoint(), {.transport = transport});
+    RecordingSink sink;
+    const auto r = run(p.stream(hello(), sink));
+    REQUIRE(r.has_value());
+    CHECK(r->stop == StopReason::tool_use);
+    REQUIRE(r->parts.size() == 2);
+    const auto& first = std::get<ToolCall>(r->parts.front()).args;
+    CHECK((first.contains("content") && first.at("content").as_string() == std::string(4800, ' ')));
+}
+
 TEST_CASE("errors: a spent balance is not a rate limit, and a plan's window is not a spent balance",
           "[provider][stream]") {
     // Failure first: z.ai's empty balance is a 429, so an unattended run waited for it without

@@ -769,8 +769,9 @@ TEST_CASE("messages: text that is not UTF-8 is stored valid, U+FFFD in place", "
     CHECK_FALSE(stored[0].repaired);
 }
 
-TEST_CASE("messages: a row an older lol stored with bad bytes is repaired once, and says so",
-          "[store]") {
+TEST_CASE(
+    "messages: a row an older lol stored with bad bytes is read repaired until it is replaced",
+    "[store]") {
     Fixture f;
     const auto id = sessions::create(f.db, in_repo("/r"), f.clock.at()).value().id;
     REQUIRE(messages::append(f.db, id, {.role = "user", .content_json = "{}"}, f.clock.at()));
@@ -780,9 +781,16 @@ TEST_CASE("messages: a row an older lol stored with bad bytes is repaired once, 
     REQUIRE(first.size() == 1);
     CHECK(first[0].repaired);
     CHECK(first[0].content_json == "{\"t\":\"caf\xEF\xBF\xBD\"}");
+    // A resume that dies before it saved, or a bug report, leaves the next one the same to say:
+    // what stands behind such a row was signed after other bytes.
     const auto second = messages::list(f.db, id).value();
-    CHECK_FALSE(second[0].repaired); // the row itself was rewritten
+    CHECK(second[0].repaired);
     CHECK(second[0].content_json == first[0].content_json);
+    // The first save of the resumed session writes every row anew.
+    REQUIRE(messages::clear(f.db, id));
+    REQUIRE(messages::append(
+        f.db, id, {.role = "user", .content_json = second[0].content_json}, f.clock.at()));
+    CHECK_FALSE(messages::list(f.db, id).value()[0].repaired);
 }
 
 TEST_CASE("usage: a worker's usage on its lead's row counts as the subagents' share", "[store]") {

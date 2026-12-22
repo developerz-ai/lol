@@ -256,8 +256,9 @@ struct Written {
 // Files replaced as one, or one file with a splice. stage() streams each new content to a temp file
 // beside its target (pread, write, never held whole in RAM); commit() makes them durable, renames
 // them all in, and when one rename fails puts back every file it had already replaced (from a hard
-// link to the old inode kept until the commit ends). Whatever is still staged when the object dies
-// is removed, so an abandoned batch leaves nothing behind.
+// link to the old inode kept until the commit ends) as sweep() does; the error names each that it
+// did not. Whatever is still staged when the object dies is removed, so an abandoned batch leaves
+// nothing behind.
 // A batch killed with its lol cannot tidy: what it makes is recorded in a journal in `journal_dir`
 // (lol's scratch), locked while the batch lives, and the next batch or lol's next start sweeps what
 // an unlocked journal records.
@@ -279,8 +280,13 @@ public:
     }
 
     // Settles batches that were killed: one that had every file in loses its backups; of any other,
-    // each file it replaced gets its old content back, unless someone has worked on it since. Temp
-    // files are deleted. A batch still running keeps its journal and its files.
+    // each file it replaced gets its old content back if it is still the file, with the bytes, that
+    // the batch put there. The two are swapped, and what came out is read again before it is
+    // deleted: a save made meanwhile goes back in. A file that stays keeps its old content beside
+    // it (".<name>.lol-<8 hex digits>"), as every one does where the file system cannot swap two
+    // files (renameat2 with RENAME_EXCHANGE). Not noticed: what a program writes after that second
+    // read, through a handle it opened before the swap. Temp files are deleted. A batch still
+    // running keeps its journal and its files.
     static void sweep(const std::filesystem::path& journal_dir);
 
     // `before`: the stamp of `p` taken before its content was read (nullopt: a new file). A

@@ -760,36 +760,11 @@ Result<std::vector<StoredMessage>> list(Db& db, std::int64_t session_id) {
     }
     // A lol before v1.1 stored bytes that are not UTF-8 (a Latin-1 file a tool read): such a row
     // no longer parses, and every resume would stop on it. valid_utf8 turns each bad byte into
-    // the three of U+FFFD, so a longer result is a repaired row: written back once, and marked.
-    std::optional<Txn> txn;
+    // the three of U+FFFD, so a longer result is a repaired row.
     for (auto& m : *listed) {
         auto valid = simd::valid_utf8(m.content_json);
-        if (valid.size() == m.content_json.size()) {
-            continue;
-        }
-        if (!txn) {
-            auto begun = Txn::begin(db);
-            if (!begun) {
-                return std::unexpected(begun.error());
-            }
-            txn.emplace(std::move(*begun));
-        }
+        m.repaired = valid.size() != m.content_json.size();
         m.content_json = std::move(valid);
-        m.repaired = true;
-        auto fixed = guard([&] {
-            auto q = db.stmt("UPDATE messages SET content_json = ? WHERE id = ?");
-            q->bind(1, m.content_json);
-            q->bind(2, m.id);
-            q->exec();
-        });
-        if (!fixed) {
-            return std::unexpected(fixed.error());
-        }
-    }
-    if (txn) {
-        if (auto committed = txn->commit(); !committed) {
-            return std::unexpected(committed.error());
-        }
     }
     return listed;
 }

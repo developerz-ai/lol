@@ -55,6 +55,18 @@ std::span<const std::string> told(std::span<const std::string> words, std::strin
     return words;
 }
 
+// Where a command run in `dir` works: git behind each `-C` before its verb, one after the other.
+std::string git_dir(std::string dir, std::span<const std::string> words) {
+    const auto verb = told(words, "git");
+    const auto before = program_of(words).first(program_of(words).size() - verb.size());
+    for (std::size_t i = 1; !verb.empty() && i + 1 < before.size(); ++i) {
+        if (before[i] == "-C") {
+            dir = after_cd(dir, before[++i]);
+        }
+    }
+    return dir;
+}
+
 bool starts(std::span<const std::string> words, std::initializer_list<std::string_view> with) {
     return words.size() >= with.size() &&
            std::ranges::equal(words.first(with.size()), with, std::equal_to<std::string_view>{});
@@ -433,15 +445,18 @@ bool changes_files(std::span<const std::string> words) {
 
 } // namespace
 
-TreeChange tree_change(const provider::ToolCall& call) {
+std::vector<TreeChange> tree_changes(const provider::ToolCall& call) {
     const auto line = call.name == "bash" ? arg(call, "command") : std::string{};
+    const auto commands = commands_of(line);
+    const auto dirs = dirs_of(commands);
+    std::vector<TreeChange> out;
     bool checked = false;
-    auto out = TreeChange::none;
-    for (const auto& command : commands_of(line)) {
-        if (changes_files(words_of(command.text))) {
-            out = checked ? TreeChange::after_checks : TreeChange::before_checks;
+    for (std::size_t i = 0; i < commands.size(); ++i) {
+        const auto words = words_of(commands[i].text);
+        if (changes_files(words)) {
+            out.push_back({.dir = git_dir(dirs[i], words), .checked = checked});
         }
-        checked = checked || tools::is_heavy(command.text, {});
+        checked = checked || tools::is_heavy(commands[i].text, {});
     }
     return out;
 }
@@ -528,9 +543,7 @@ std::vector<CheckFact> check_facts(const provider::ToolCall& call,
     const auto commands = commands_of(line);
     const LineExits exits(commands, *exit, printed_by(result.content));
     std::vector<CheckFact> out;
-    std::string where;   // the directory it runs in: the same check elsewhere is another check
-    std::string outside; // of any `( … )`
-    int shell = 0;
+    const auto dirs = dirs_of(commands); // the same check elsewhere is another check
     // Behind a `cd` that failed it ran here, or not at all: the shell says so, if it may.
     bool lost = printed_by(result.content).contains(": cd: ");
     const auto in = [&shown](const std::string& place, const std::string& name) {
@@ -553,14 +566,10 @@ std::vector<CheckFact> check_facts(const provider::ToolCall& call,
         };
         for (; i < last; ++i) {
             const auto text = one_line(commands[i].text);
-            if (std::exchange(shell, commands[i].shell) != shell) {
-                where = outside; // a `cd` in a `( … )` ends with it
-            }
+            const auto& where = dirs[i];
             const bool in_pipe = i > first && commands[i - 1].then == Then::pipe;
-            if (text.starts_with("cd ")) {
-                const auto words = words_of(text);
-                where = after_cd(where, words.size() > 1 ? words[1] : "~");
-                outside = shell == 0 ? where : outside;
+            const auto words = words_of(text);
+            if (starts(program_of(words), {"cd"})) {
                 lost = lost || text.contains('>');
                 continue;
             }

@@ -278,8 +278,9 @@ std::optional<std::int64_t> number_before(std::string_view text, std::string_vie
     return ec == std::errc{} && begin < end && value > 0 ? std::optional{value} : std::nullopt;
 }
 
+// v3: a v2 list does not say which prices vary, so it is simply not read and is fetched again.
 std::string list_key(const Endpoint& endpoint) {
-    return std::format("catalog:v2:{}:{}:{}",
+    return std::format("catalog:v3:{}:{}:{}",
                        endpoint.name,
                        endpoint_identity(endpoint.base_url),
                        to_string(endpoint.dialect));

@@ -8,6 +8,7 @@
 #include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/utsname.h>
 #include <sys/xattr.h>
 #include <unistd.h>
@@ -590,9 +591,58 @@ std::string id_of(const std::optional<FileStamp>& s) {
     return s ? std::format("{}:{}", s->dev, s->ino) : std::string();
 }
 
-// A rename keeps it; whoever works on the file changes it.
-std::string version_of(const std::optional<FileStamp>& s) {
-    return s ? std::format("{}:{}:{}", id_of(s), s->size, s->mtime_ns) : std::string();
+// A file and the bytes in it (their hash): a rename keeps both.
+std::string version_of(const std::optional<FileStamp>& s, std::uint64_t hash) {
+    return std::format("{}:{}", id_of(s), hash);
+}
+
+// Of what is at `p` now; empty: nothing, no regular file (a link to one neither), or unreadable.
+std::string version_of(const std::filesystem::path& p) {
+    struct stat st{};
+    if (::lstat(p.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
+        return {};
+    }
+    const auto now = digest_file(p);
+    return now ? version_of(now->stamp, now->hash) : std::string();
+}
+
+// Each of the two names gets the other's file, in one step; false: errno says why not. The system
+// call itself: not every libc has a function for it.
+bool swap_files(const std::filesystem::path& a, const std::filesystem::path& b) {
+    constexpr unsigned kExchange = 1U << 1; // RENAME_EXCHANGE
+    return ::syscall(SYS_renameat2, AT_FDCWD, a.c_str(), AT_FDCWD, b.c_str(), kExchange) == 0;
+}
+
+enum class PutBack : std::uint8_t {
+    done,
+    kept,   // the target is not as the batch left it, or cannot be swapped: both files stay
+    failed, // not now
+};
+
+// After the swap: `out` is what was in the target's place. As the batch had put it there (`by`) it
+// is deleted; anything else is someone's save and goes back in.
+PutBack finish_swap(const std::filesystem::path& out,
+                    const std::filesystem::path& target,
+                    std::string_view by) {
+    if (version_of(out) == by) {
+        return ::unlink(out.c_str()) == 0 ? PutBack::done : PutBack::failed;
+    }
+    return swap_files(out, target) ? PutBack::kept : PutBack::failed;
+}
+
+// Gives a target its old content back. A rename over it would lose a save made since it was looked
+// at, so it is swapped with its backup and looked at again once it is out.
+PutBack put_back(const std::filesystem::path& backup,
+                 const std::filesystem::path& target,
+                 std::string_view by) {
+    if (version_of(target) != by) {
+        return PutBack::kept;
+    }
+    if (!swap_files(backup, target)) {
+        // The file system (or a kernel or a sandbox) knows no swap: no later try will do better.
+        return errno == EINVAL || errno == ENOSYS ? PutBack::kept : PutBack::failed;
+    }
+    return finish_swap(backup, target, by);
 }
 
 // The whole records of a journal; one that a kill cut short tells of nothing yet.
@@ -614,25 +664,31 @@ std::vector<Made> records_in(std::string_view journal) {
 }
 
 // Settles what a dead batch left: a complete one loses its backups, any other never was, and each
-// file it had replaced gets its old content back. Only what the batch made is touched. A file
-// someone has worked on since (or deleted) stays as it is, and its backup beside it: it may be the
-// only copy. false: a file could not be put back now.
+// file it had replaced gets its old content back. A file someone has worked on since (or deleted)
+// stays as it is, and its backup beside it: it may be the only copy. false: a file could not be put
+// back now.
 bool settle(std::span<const Made> made) {
     const bool complete = std::ranges::contains(made, kComplete, &Made::id);
     bool settled = true;
     for (const auto& m : made) {
         const std::filesystem::path path(m.path);
-        const auto there = stamp_of(path);
-        if (!there || id_of(there) != m.id) {
-            continue; // renamed in, put back or tidied then; or not the batch's
+        const std::filesystem::path target(m.target);
+        const auto there = id_of(stamp_of(path));
+        if (there.empty()) {
+            continue; // renamed in or tidied then
         }
-        const auto target =
-            m.target.empty() ? std::nullopt : stamp_of(std::filesystem::path(m.target));
-        if (m.target.empty() || complete || id_of(target) == m.id) {
-            (void)::unlink(path.c_str());
-        } else if (target && version_of(target) == m.by) {
-            settled = ::rename(path.c_str(), std::string(m.target).c_str()) == 0 && settled;
+        const bool old_in = !m.target.empty() && id_of(stamp_of(target)) == m.id;
+        auto put = PutBack::done;
+        if (there == m.id) {
+            if (m.target.empty() || complete || old_in) {
+                (void)::unlink(path.c_str());
+            } else {
+                put = put_back(path, target, m.by);
+            }
+        } else if (old_in && !complete) { // a sweep was killed right after its swap
+            put = finish_swap(path, target, m.by);
         }
+        settled = put != PutBack::failed && settled;
     }
     return settled;
 }
@@ -838,22 +894,25 @@ std::expected<void, std::string> FileBatch::sync() const {
 
 std::expected<std::vector<Written>, std::string> FileBatch::commit() {
     // Each old inode keeps a second name until every new file is in, so a failed rename puts the
-    // ones before it back with a rename of their own, and a sweep does the same for a batch that
-    // was killed. All of them are in the journal, on disk, before the first is made. A batch of one
-    // needs none: its rename is all or nothing by itself. A new file (no `before`) has no old one,
-    // and a sweep leaves it.
+    // ones before it back (put_back), and a sweep does the same for a batch that was killed. All of
+    // them are in the journal, on disk, before the first is made. A batch of one needs none: its
+    // rename is all or nothing by itself. A new file (no `before`) has no old one, and a sweep
+    // leaves it.
     std::vector<std::filesystem::path> backups(staged_.size());
+    std::vector<std::string> by(staged_.size()); // the version that takes each target's place
     const bool many = staged_.size() > 1;
     if (many) {
         std::string records;
         for (std::size_t i = 0; i < staged_.size(); ++i) {
             const auto& s = staged_[i];
+            by[i] = version_of(stamp_of(s.tmp), s.hash);
             if (s.before) {
                 backups[i] = s.target.parent_path() / temp_name(s.target);
                 const auto id = id_of(s.before);
-                const auto by = version_of(stamp_of(s.tmp));
-                records += record(
-                    {.id = id, .path = backups[i].native(), .target = s.target.native(), .by = by});
+                records += record({.id = id,
+                                   .path = backups[i].native(),
+                                   .target = s.target.native(),
+                                   .by = by[i]});
             }
         }
         note(records, true);
@@ -865,23 +924,26 @@ std::expected<std::vector<Written>, std::string> FileBatch::commit() {
     struct Backup {
         std::filesystem::path target;
         std::filesystem::path saved; // empty: the target did not exist
+        std::string by;
     };
 
     std::vector<Backup> done;
-    // Puts back every file already replaced; returns the ones it could not (a directory moved
-    // meanwhile, a disk error), each with where its old content still is.
+    // Puts back every file already replaced; returns the ones it did not (saved by someone since, a
+    // file system that cannot swap, a disk error), each with where its old content still is.
     const auto undo = [&] {
         std::vector<std::string> stuck;
         for (auto it = done.rbegin(); it != done.rend(); ++it) {
-            const bool back = it->saved.empty()
-                                  ? ::unlink(it->target.c_str()) == 0
-                                  : ::rename(it->saved.c_str(), it->target.c_str()) == 0;
+            const bool back =
+                it->saved.empty()
+                    ? version_of(it->target) == it->by && ::unlink(it->target.c_str()) == 0
+                    : put_back(it->saved, it->target, it->by) == PutBack::done;
             if (!back) {
-                stuck.push_back(it->saved.empty()
-                                    ? std::format("{} (new; delete it)", it->target.string())
-                                    : std::format("{} (its old content is at {})",
-                                                  it->target.string(),
-                                                  it->saved.string()));
+                stuck.push_back(
+                    it->saved.empty()
+                        ? std::format("{} (new; read it before you delete it)", it->target.string())
+                        : std::format("{} (its old content is at {})",
+                                      it->target.string(),
+                                      it->saved.string()));
             }
         }
         return stuck;
@@ -911,7 +973,8 @@ std::expected<std::vector<Written>, std::string> FileBatch::commit() {
             }
             break;
         }
-        done.push_back(Backup{.target = s.target, .saved = std::move(saved)});
+        done.push_back(
+            Backup{.target = s.target, .saved = std::move(saved), .by = std::move(by[i])});
     }
     if (!failure.empty()) {
         const auto stuck = undo();

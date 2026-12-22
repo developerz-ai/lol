@@ -218,8 +218,8 @@ std::optional<Named> named_from(const json::value& node, std::string_view reposi
     n.link = std::format("Re [{}]({}):", n.where, str_at(node, {"url"}));
     const auto updated = str_at(node, {"updatedAt"});
     for (const auto& c : list_at(node, {"pullRequest", "comments", "nodes"})) {
-        // One from before the comment's last edit answered other words (mark_answered).
-        if (flag_at(c, {"viewerDidAuthor"}) && str_at(c, {"updatedAt"}) >= updated) {
+        // One written before the comment's last edit answered other words (mark_answered).
+        if (flag_at(c, {"viewerDidAuthor"}) && str_at(c, {"createdAt"}) >= updated) {
             n.answers.push_back(trim(str_at(c, {"body"})));
         }
     }
@@ -276,7 +276,7 @@ ReplyDocument named_document(std::span<const std::string> ids) {
         "first: comments(first: 1) {{ nodes {{ author {{ __typename }} }} }} last: comments(last: "
         "1) {{ nodes {{ viewerDidAuthor body }} }} }} ... on IssueComment {{ id url updatedAt "
         "author {{ login }} pullRequest {{ id number repository {{ nameWithOwner }} "
-        "comments(last: 50) {{ nodes {{ viewerDidAuthor updatedAt body }} }} }} }} }} }}",
+        "comments(last: 50) {{ nodes {{ viewerDidAuthor createdAt body }} }} }} }} }} }}",
         params,
         list);
     return doc;

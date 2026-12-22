@@ -111,6 +111,39 @@ TEST_CASE("app: output waits for a slow reader, also on a pipe that does not blo
     }
 }
 
+TEST_CASE("app: what two threads print at once comes out one after the other", "[app]") {
+    // Else both find room in the pipe, one fills it, and the other blocks where no stop reaches it.
+    constexpr std::size_t kSize = 20'000; // some of what the pipe holds, several writes each
+    constexpr std::size_t kTimes = 20;
+    Pipe pipe{0};
+    std::string read;
+    std::jthread reader([&] {
+        std::array<char, 1000> some{};
+        for (auto n = ::read(pipe.out.get(), some.data(), some.size()); n > 0;
+             n = ::read(pipe.out.get(), some.data(), some.size())) {
+            read.append(some.data(), static_cast<std::size_t>(n));
+        }
+    });
+    const auto print = [&pipe](char c) {
+        const std::string text(kSize, c);
+        for (std::size_t i = 0; i < kTimes; ++i) {
+            static_cast<void>(write_all(pipe.in.get(), text));
+        }
+    };
+    std::jthread other(print, 'b');
+    print('a');
+    other.join();
+    pipe.in = tools::UniqueFd{}; // the reader's end of it
+    reader.join();
+    CHECK(read.size() == 2 * kTimes * kSize);
+    std::size_t mixed = 0;
+    for (std::size_t at = 0; at < read.size(); at += kSize) {
+        const auto message = std::string_view(read).substr(at, kSize);
+        mixed += message.find_first_not_of(message.front()) == message.npos ? 0U : 1U;
+    }
+    CHECK(mixed == 0);
+}
+
 TEST_CASE("app: output into a full disk or a closed pipe fails", "[app]") {
     const tools::UniqueFd full{::open("/dev/full", O_WRONLY | O_CLOEXEC)};
     if (full.get() >= 0) {

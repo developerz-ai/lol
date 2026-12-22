@@ -632,6 +632,10 @@ bool cd_may_not_last(const Parsed& parsed, std::size_t at) {
     return false;
 }
 
+bool cd_may_be_left_out(const Parsed& parsed, std::size_t at) {
+    return at > 0 && (parsed.links[at - 1] == Link::or_else || parsed.pipes(at - 1));
+}
+
 std::optional<std::string> cd_target(const Words& w) {
     if (w.empty() || (w.front() != "cd" && w.front() != "pushd")) {
         return std::nullopt;
@@ -648,16 +652,25 @@ std::optional<std::string> cd_target(const Words& w) {
     return k + 1 == w.size() ? std::optional(w[k]) : std::nullopt;
 }
 
+std::filesystem::path
+cd_path(const Words& w, const std::filesystem::path& from, const std::filesystem::path& to) {
+    bool physical = false; // the last of -L and -P counts
+    for (std::size_t k = 1; k < w.size() && w[k].starts_with('-') && w[k] != "--"; ++k) {
+        const auto last = w[k].find_last_of("LP");
+        physical = last == std::string::npos ? physical : w[k][last] == 'P';
+    }
+    std::error_code ec;
+    return physical ? std::filesystem::weakly_canonical(from / to, ec)
+                    : (from / to).lexically_normal();
+}
+
 std::optional<std::filesystem::path> cd_to(const Words& w, const std::filesystem::path& from) {
     const auto word = cd_target(w);
     if (!word || word->empty() || word->starts_with('-') ||
         word->find_first_of("$*?[`") != std::string::npos) {
         return std::nullopt;
     }
-    const auto to = from / home_path(*word);
-    std::error_code ec;
-    return std::ranges::contains(w, "-P") ? std::filesystem::weakly_canonical(to, ec)
-                                          : to.lexically_normal();
+    return cd_path(w, from, home_path(*word));
 }
 
 bool literal_cd(const Words& w) {

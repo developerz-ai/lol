@@ -14,6 +14,7 @@
 #include <ranges>
 #include <set>
 #include <span>
+#include <tuple>
 #include <utility>
 
 namespace lol::tools::forge {
@@ -34,18 +35,26 @@ constexpr std::string_view kQuery =
     "viewerDidAuthor body diffHunk } } last: comments(last: 1) { nodes { viewerDidAuthor } } } } "
     "reviews(last: 50) { nodes { author { __typename login } viewerDidAuthor state body "
     "commit { oid } } } comments(first: 100) { pageInfo { hasNextPage endCursor } nodes { id url "
-    "isMinimized authorAssociation author { __typename login } viewerDidAuthor updatedAt body } } "
+    "isMinimized authorAssociation author { __typename login } viewerDidAuthor createdAt updatedAt "
+    "body } } "
     "} } }";
 
-// A page of the conversation, 100 comments.
+// The rest of the conversation, past its first 100 comments.
 constexpr std::string_view kCommentsQuery =
     "query($owner: String!, $name: String!, $number: Int!, $cursor: String) { repository(owner: "
     "$owner, name: $name) { pullRequest(number: $number) { comments(first: 100, after: $cursor) { "
     "pageInfo { hasNextPage endCursor } nodes { id url isMinimized authorAssociation author { "
-    "__typename login } viewerDidAuthor updatedAt body } } } } }";
+    "__typename login } viewerDidAuthor createdAt updatedAt body } } } } }";
 
-// Follows the conversation's cursors from `cursor` (empty: from its start) to its end, appending
-// to `out`.
+// The conversation, what changed last first.
+constexpr std::string_view kChangedQuery =
+    "query($owner: String!, $name: String!, $number: Int!, $cursor: String) { repository(owner: "
+    "$owner, name: $name) { pullRequest(number: $number) { comments(first: 100, after: $cursor, "
+    "orderBy: {field: UPDATED_AT, direction: DESC}) { totalCount pageInfo { hasNextPage endCursor "
+    "} nodes { id url isMinimized authorAssociation author { __typename login } viewerDidAuthor "
+    "createdAt updatedAt body } } } } }";
+
+// Follows the conversation's cursors from `cursor` to its end, appending to `out`.
 asio::awaitable<std::expected<void, std::string>>
 page_conversation(GhRunner& gh,
                   std::int64_t pr,
@@ -59,9 +68,7 @@ page_conversation(GhRunner& gh,
                 std::format("PR #{}: more than {} pages of conversation; stopped", pr, kMaxPages));
         }
         auto argv = pr_query(kCommentsQuery, pr);
-        if (!cursor.empty()) {
-            argv.insert(argv.end(), {"-f", "cursor=" + cursor});
-        }
+        argv.insert(argv.end(), {"-f", "cursor=" + cursor});
         auto v = co_await run_json(gh, std::move(argv), cwd);
         if (!v) {
             co_return std::unexpected(v.error());
@@ -173,12 +180,60 @@ fetch_threads(GhRunner& gh,
     co_return threads;
 }
 
-asio::awaitable<std::expected<std::vector<ConversationComment>, std::string>>
-fetch_conversation(GhRunner& gh, std::int64_t pr, const std::filesystem::path& cwd) {
-    std::vector<ConversationComment> comments;
-    if (auto read = co_await page_conversation(gh, pr, cwd, {}, comments); !read) {
-        co_return std::unexpected(read.error());
+asio::awaitable<std::expected<std::vector<ConversationComment>, std::string>> fetch_conversation(
+    GhRunner& gh, std::int64_t pr, const std::string& url, const std::filesystem::path& cwd) {
+    auto known = gh.state().conversation(url);
+    Conversation read;
+    std::set<std::string> cursors;
+    std::string cursor;
+    while (true) {
+        auto argv = pr_query(kChangedQuery, pr);
+        if (!cursor.empty()) {
+            argv.insert(argv.end(), {"-f", "cursor=" + cursor});
+        }
+        const auto v = co_await run_json(gh, std::move(argv), cwd);
+        if (!v) {
+            co_return std::unexpected(v.error());
+        }
+        const auto page = parse_comment_page(*v);
+        if (!page) {
+            co_return std::unexpected(std::format("PR #{}: {}", pr, page.error()));
+        }
+        bool changed = false;
+        for (const auto& c : page->comments) {
+            const auto it = known.find(c.id);
+            changed = changed || it == known.end() || it->second.updated != c.updated;
+            read.insert_or_assign(c.id, c);
+        }
+        if (!page->has_next) {
+            break;
+        }
+        if (!changed) { // from here on it is as it was read, unless one was deleted
+            auto all = read;
+            all.insert(known.begin(), known.end());
+            if (all.size() == page->total) {
+                read = std::move(all);
+                break;
+            }
+            known.clear(); // to the end: what is not listed there is gone
+        }
+        if (page->end_cursor.empty() || cursors.size() == kMaxPages ||
+            !cursors.insert(page->end_cursor).second) {
+            co_return std::unexpected(
+                std::format("PR #{}: the conversation did not page to its end; stopped", pr));
+        }
+        cursor = page->end_cursor;
     }
+    std::vector<ConversationComment> comments;
+    comments.reserve(read.size());
+    for (const auto& [id, c] : read) {
+        comments.push_back(c);
+    }
+    gh.state().note_conversation(url, std::move(read));
+    // Oldest first; of one second, the lower number in the url.
+    std::ranges::sort(comments, {}, [](const ConversationComment& c) {
+        return std::tuple(std::string_view(c.created), c.url.size(), std::string_view(c.url));
+    });
     mark_answered(comments);
     co_return comments;
 }
@@ -191,10 +246,8 @@ int unresolved_count(const std::vector<ReviewThread>& threads) {
 std::expected<ThreadPage, std::string> parse_thread_page(const json::value& response) {
     // Fails closed: an incomplete page must never read as "no open threads" (pr_write merge relies
     // on it).
-    if (const auto* errors = at(response, {"errors"});
-        errors != nullptr && errors->is_array() && !errors->as_array().empty()) {
-        return std::unexpected(std::format("GitHub returned partial data ({})",
-                                           str_at(errors->as_array().front(), {"message"})));
+    if (auto whole = refuse_partial(response); !whole) {
+        return std::unexpected(whole.error());
     }
     const auto* rt = at(response, {"data", "repository", "pullRequest", "reviewThreads"});
     if (rt == nullptr || !rt->is_object()) {
@@ -298,6 +351,9 @@ std::vector<Said> parse_said(const json::value& response) {
 }
 
 std::expected<CommentPage, std::string> parse_comment_page(const json::value& response) {
+    if (auto whole = refuse_partial(response); !whole) {
+        return std::unexpected(whole.error());
+    }
     const auto* list = at(response, {"data", "repository", "pullRequest", "comments"});
     const auto* nodes = list == nullptr ? nullptr : at(*list, {"nodes"});
     if (nodes == nullptr || !nodes->is_array()) {
@@ -310,6 +366,9 @@ std::expected<CommentPage, std::string> parse_comment_page(const json::value& re
         }
         page.has_next = next->as_bool();
         page.end_cursor = str_at(*list, {"pageInfo", "endCursor"});
+    }
+    if (const auto* total = at(*list, {"totalCount"}); total != nullptr && total->is_int64()) {
+        page.total = static_cast<std::size_t>(std::max<std::int64_t>(total->as_int64(), 0));
     }
     page.comments = conversation_of(nodes->as_array());
     return page;
@@ -329,6 +388,7 @@ std::vector<ConversationComment> conversation_of(const json::array& nodes) {
                        .url = str_at(n, {"url"}),
                        .author = author.empty() ? "ghost" : std::move(author),
                        .body = visible_text(str_at(n, {"body"})),
+                       .created = str_at(n, {"createdAt"}),
                        .updated = str_at(n, {"updatedAt"}),
                        .bot = str_at(n, {"author", "__typename"}) == "Bot",
                        .ours = is(n, "viewerDidAuthor"),
@@ -365,7 +425,7 @@ void mark_answered(std::vector<ConversationComment>& comments) {
         const auto before = std::span(comments).first(i);
         // ISO times of one form: the later one is the greater string.
         const auto settle = [&answer](ConversationComment& c) {
-            c.answered = c.answered || c.updated <= answer.updated;
+            c.answered = c.answered || c.updated <= answer.created;
         };
         for (auto& earlier : before) {
             if (!earlier.ours && links(answer.body, earlier.url)) {

@@ -137,6 +137,32 @@ TEST_CASE("cost: a 0 at the start of a reply is no bill yet", "[provider][cost]"
     CHECK(must(record.cost_usd) >= 0.001);
 }
 
+TEST_CASE("cost: a cost said before the reply ended is no bill", "[provider][cost]") {
+    // Failure first: a 0 in a first chunk made a reply free that lol stopped reading, or that was
+    // cut off, and --max-cost did not count it.
+    for (const bool runaway : {true, false}) {
+        CAPTURE(runaway);
+        std::string body =
+            R"(data: {"choices":[{"index":0,"delta":{"content":"ha"}}],)"
+            R"("usage":{"prompt_tokens":1000,"completion_tokens":0,"cost":0,"is_byok":false}})"
+            "\n\n";
+        for (int i = 0; runaway && i < 3000; ++i) {
+            body += "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ha\"}}]}\n\n";
+        }
+        const auto record =
+            record_of(kOpenRouter,
+                      Dialect::openai_chat,
+                      response(200, std::move(body), {{"content-type", "text/event-stream"}}),
+                      true,
+                      runaway);
+        CHECK(record.estimated);
+        CHECK(record.usage.in == 1000); // the count it said stands
+        CHECK(record.usage.out > 0);
+        CHECK(must(record.cost_usd) > 0.001);
+        CHECK(must(record.ceiling_usd) > 0.001);
+    }
+}
+
 TEST_CASE("cost: another server's `cost` is in a unit lol does not know", "[provider][cost]") {
     const auto record = record_of(
         "https://router.example.com/v1", Dialect::openai_chat, chat_reply(R"(,"cost":7)"));

@@ -81,20 +81,27 @@ bool refuses_method(std::string_view error) {
     return error.contains("merges are not allowed") || error.contains("commits are not allowed");
 }
 
-// One attempt to merge `head`; an empty method leaves it to the merge queue.
+// The PR as the gate saw it last.
+struct Look {
+    Status status;
+    std::string text;
+};
+
+// One attempt to merge the head the gate just saw. A base with a merge queue then is left to the
+// queue, which picks the method and builds on the tip itself: gh refuses a method there.
 asio::awaitable<std::expected<std::string, std::string>> attempt(GhRunner& gh,
-                                                                 std::int64_t pr,
-                                                                 const std::string& head,
+                                                                 const Look& look,
                                                                  const std::string& method,
                                                                  bool admin,
                                                                  const std::filesystem::path& cwd) {
+    const auto& f = look.status.facts;
     // Never --delete-branch: gh would then also delete the local branch and switch the user's
     // checkout; the remote branch goes in a call of its own once GitHub says merged.
-    std::vector<std::string> argv{"pr", "merge", std::to_string(pr)};
-    if (!method.empty()) {
+    std::vector<std::string> argv{"pr", "merge", std::to_string(f.number)};
+    if (!f.merge_queue) {
         argv.push_back("--" + method);
     }
-    argv.insert(argv.end(), {"--match-head-commit", head});
+    argv.insert(argv.end(), {"--match-head-commit", f.head_sha});
     if (admin) {
         argv.emplace_back("--admin");
     }
@@ -196,12 +203,6 @@ merged_before(GhRunner& gh, std::int64_t pr, const PrFacts& f, const Ctx& ctx) {
                              receipt));
 }
 
-// The PR as the gate saw it last.
-struct Look {
-    Status status;
-    std::string text;
-};
-
 // What every attempt to merge goes through, right before it: the PR as GitHub has it now is green,
 // still at the head of the look before (when there was one), holds the base's tip, and nobody's
 // words wait to be read. The result that ends the merge here; nullopt: try it. `refused`: what
@@ -293,18 +294,13 @@ asio::awaitable<ToolResult> pr_merge_action(const Args& args, Ctx& ctx) {
         co_return std::move(*end);
     }
     const auto sha = look.status.facts.head_sha;
-    // A merge queue picks the method and builds on the tip itself: gh refuses a method there, and
-    // an admin merge would jump the queue.
-    const bool queue = look.status.facts.merge_queue;
     std::string method = opt_str(args, "method");
     const bool asked = !method.empty();
-    if (queue) {
-        method.clear();
-    } else if (!asked) {
+    if (!asked) {
         method = "squash";
     }
-    auto merged = co_await attempt(*gh, *pr, sha, method, false, ctx.cwd);
-    if (!merged && !queue && refuses_method(merged.error())) {
+    auto merged = co_await attempt(*gh, look, method, false, ctx.cwd);
+    if (!merged && !look.status.facts.merge_queue && refuses_method(merged.error())) {
         const auto allowed = co_await instead_of(*gh, method, ctx.cwd);
         if (!allowed.empty() && asked) { // never swapped behind the caller's back
             std::string names;
@@ -323,9 +319,10 @@ asio::awaitable<ToolResult> pr_merge_action(const Args& args, Ctx& ctx) {
                 co_return std::move(*end);
             }
             method = allowed.front();
-            merged = co_await attempt(*gh, *pr, sha, method, false, ctx.cwd);
+            merged = co_await attempt(*gh, look, method, false, ctx.cwd);
         }
     }
+    const bool queue = look.status.facts.merge_queue; // at the attempt just made
     const auto via = queue ? std::string("the merge queue") : method;
     std::string admin; // the rule merged past, when it took an admin
     std::optional<json::value> view;
@@ -347,6 +344,14 @@ asio::awaitable<ToolResult> pr_merge_action(const Args& args, Ctx& ctx) {
             co_return std::move(*end);
         }
         const auto& d = look.status.decision;
+        // An admin merge would jump a merge queue; one that is new here gets its own attempt.
+        if (look.status.facts.merge_queue && !queue) {
+            co_return fail(std::format("not merged: {}\n{} has a merge queue now: merge again to "
+                                       "hand the PR to it\n{}",
+                                       refused,
+                                       look.status.facts.base_ref,
+                                       look.text));
+        }
         if (queue || d.verdict != Verdict::green || refuses_method(refused)) {
             co_return fail(std::format("not merged: {}\n{}", refused, look.text));
         }
@@ -377,7 +382,7 @@ asio::awaitable<ToolResult> pr_merge_action(const Args& args, Ctx& ctx) {
                                : std::format("the gh login is {}, not ADMIN", role),
                 look.text));
         }
-        if (auto forced = co_await attempt(*gh, *pr, sha, method, true, ctx.cwd); !forced) {
+        if (auto forced = co_await attempt(*gh, look, method, true, ctx.cwd); !forced) {
             co_return fail(std::format(
                 "not merged: {}; as an admin too: {}\n{}", rule, forced.error(), look.text));
         }

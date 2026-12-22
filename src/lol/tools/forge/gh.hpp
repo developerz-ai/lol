@@ -6,6 +6,7 @@
 // pr wait tasks), so that state lives exactly as long as the session.
 
 #include "lol/tools/forge/ci_logs.hpp"
+#include "lol/tools/forge/threads.hpp"
 #include "lol/tools/process.hpp"
 
 #include <boost/asio/awaitable.hpp>
@@ -93,6 +94,11 @@ public:
     // time.
     bool note_told(const std::string& comment, const std::string& updated);
 
+    // A PR's conversation as read last, by the PR's url (a session may see more than one
+    // repository); empty before the first read.
+    void note_conversation(const std::string& pr_url, Conversation comments);
+    [[nodiscard]] Conversation conversation(const std::string& pr_url) const;
+
     // The receipt (receipt.hpp) this session left in the PR's body: empty when it opened the PR
     // before any check was recorded, nullopt when it never wrote that body.
     void note_receipt(std::int64_t pr, std::string text);
@@ -127,6 +133,7 @@ private:
     std::map<std::int64_t, Rerun> reran_; // claimed or done: never requested a second time
     std::map<std::int64_t, Blame> judged_;
     std::set<std::pair<std::string, std::string>> told_; // comment id, its updatedAt
+    std::map<std::string, Conversation> conversations_;
     std::map<std::int64_t, std::string> receipts_;
     std::map<std::filesystem::path, RepoInfo> repos_; // by cwd: its remote names the repository
     std::vector<std::shared_ptr<WaitHandle>> waits_;
@@ -202,6 +209,10 @@ private:
 // naming the command and an excerpt (gh printed a page, not data).
 [[nodiscard]] boost::asio::awaitable<std::expected<boost::json::value, std::string>>
 run_json(GhRunner& gh, std::vector<std::string> args, const std::filesystem::path& cwd);
+
+// A partial answer (GraphQL errors beside data) is an error for whoever would conclude from what is
+// missing in it: no thread list is not "no open threads", no text is not "empty".
+[[nodiscard]] std::expected<void, std::string> refuse_partial(const boost::json::value& response);
 
 // Same, keeping stdout as text (logs, URLs).
 [[nodiscard]] boost::asio::awaitable<std::expected<std::string, std::string>>

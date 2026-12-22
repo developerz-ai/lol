@@ -26,6 +26,7 @@ import {
   Files,
   type Fingerprint,
   fingerprint,
+  forClang,
   type KeyInputs,
   preprocessFlags,
   rerooted,
@@ -496,6 +497,19 @@ describe('reading Clang', () => {
     });
     const [one, two, other] = [entry('one'), entry('two'), entry('three', '-DX')];
     expect(distinctCommands([one, two, other])).toEqual([one, other]);
+  });
+
+  test('forClang: the option only GCC knows is left out, in both ways to write a command', () => {
+    const at = { directory: '/b', file: '/a.cpp' };
+    const flag = '-fno-range-for-ext-temps';
+    expect(forClang({ ...at, command: `g++ -O2 ${flag} -c /a.cpp` })).toEqual({
+      ...at,
+      command: 'g++ -O2 -c /a.cpp',
+    });
+    expect(forClang({ ...at, arguments: ['g++', flag, '-c', '/a.cpp'] })).toEqual({
+      ...at,
+      arguments: ['g++', '-c', '/a.cpp'],
+    });
   });
 
   test('depfilePaths: continuation lines, escaped spaces, dollars and hashes', () => {

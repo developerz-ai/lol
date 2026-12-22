@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -40,11 +41,12 @@ struct Said {
 // have nothing to resolve, but a "please also change X" there is work, and the last word tells
 // whether it is answered.
 struct ConversationComment {
-    std::string id;      // GitHub's node id: pr_write reply answers it by this
-    std::string url;     // …#issuecomment-<n>
-    std::string author;  // its login
-    std::string body;    // as a reader sees it
-    std::string updated; // GitHub's updatedAt: an edit moves it, a reaction does not
+    std::string id;     // GitHub's node id: pr_write reply answers it by this
+    std::string url;    // …#issuecomment-<n>
+    std::string author; // its login
+    std::string body;   // as a reader sees it
+    std::string created;
+    std::string updated; // GitHub's updatedAt: an edit moves it, and so does hiding it
     bool bot = false;
     bool ours = false;
     bool insider = false;  // an owner, member or collaborator of the repository
@@ -58,11 +60,15 @@ struct ConversationComment {
 // GitHub keeps no resolved state for a comment, so the proof that one was answered is in the
 // answer: a later comment of ours that links it (its whole address, as pr_write reply writes) or
 // quotes a line that no other comment holds (GitHub's "Quote reply"). A comment edited after that
-// may ask for something new: it has no answer yet.
+// answer was written may ask for something new: it has none yet, whatever is edited in the answer.
 void mark_answered(std::vector<ConversationComment>& comments);
+
+// A PR's comments by their id.
+using Conversation = std::map<std::string, ConversationComment>;
 
 struct CommentPage {
     std::vector<ConversationComment> comments;
+    std::size_t total = 0; // of the whole conversation, where the query asks for it
     bool has_next = false;
     std::string end_cursor;
 };

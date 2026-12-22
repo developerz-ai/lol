@@ -209,6 +209,7 @@ TEST_CASE("run facts: another repo's PR is none of this ledger's", "[app][ledger
     }
     for (const auto* const line : {"gh pr merge 7 -R team/other",
                                    "gh pr merge https://github.com/team/other/pull/7 -s",
+                                   "(cd app && ls); cd ../other && gh pr merge 7",
                                    "cd ../other && gh pr merge 7"}) {
         CAPTURE(line);
         CHECK(known(line, "") == "open");

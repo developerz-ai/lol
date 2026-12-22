@@ -471,8 +471,8 @@ Verdict inspect_one(std::string_view command, const Where& start, int depth) {
             for (const auto& where : wheres) {
                 const auto to = cd_to(called, where.cwd);
                 std::error_code ec;
-                if (parsed.nested || i > 0 || called.front() == "pushd" || !to ||
-                    !std::filesystem::is_directory(*to, ec)) {
+                if (parsed.nested || cd_may_be_left_out(parsed, at) || i > 0 ||
+                    called.front() == "pushd" || !to || !std::filesystem::is_directory(*to, ec)) {
                     add(where);
                 }
                 if (to) {

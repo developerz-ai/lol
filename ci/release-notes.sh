@@ -39,8 +39,9 @@ git log --no-merges --format='%s%x1f%b%x1e' "$range" | awk '
     # heading its first paragraph and its lists. Measurements and reasons after them stay in the
     # PR. A squash wraps lines at 72 columns and GitHub shows each break in a release, so a wrapped
     # line joins the one it continues. A fence ends at its own character, at least as many of them
-    # and nothing behind; one the body never ends is ended here.
-    function for_user(body,    n, line, i, l, out, on, fence, indent, mark, rest_of, open, text) {
+    # and nothing behind; one the body never ends is ended here. Four spaces in, it is one only in a
+    # list: elsewhere they make the line itself code.
+    function for_user(body,    n, line, i, l, out, on, fence, indent, mark, rest_of, open, text, list) {
         n = split(body, line, "\n")
         for (i = 1; i <= n; i++) {
             l = line[i]
@@ -57,6 +58,9 @@ git log --no-merges --format='%s%x1f%b%x1e' "$range" | awk '
                     rest_of ~ /^[ \t]*$/) fence = ""
                 continue
             }
+            if (l ~ /^ ? ? ?([-*+]|[0-9]+[.)]) /) list = 1
+            else if (l ~ /^[^ \t]/) list = 0
+            if (l ~ /^    / && !list) mark = ""
             if (mark != "" && !(mark ~ /^`/ && rest_of ~ /`/)) { # ```x``` in a line is no fence
                 fence = mark
                 indent = substr(l, 1, index(l, mark) - 1)

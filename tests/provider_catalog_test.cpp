@@ -479,6 +479,39 @@ TEST_CASE("catalog: a price that depends on who answers is not filled in from el
     CHECK(models.at(1).pricing == Pricing{.in = 1, .out = 2}); // not said is filled in
 }
 
+TEST_CASE("catalog: a list an earlier build cached is fetched again", "[provider][catalog]") {
+    // Failure first: it did not say that a price varies, and its made-up one let --max-cost run.
+    FakeTransport t;
+    MemoryKv kv;
+    FakeClock clock;
+    const auto router = ep("openrouter", "https://openrouter.ai/api/v1");
+    const auto list = [](std::string_view price) {
+        return ok(std::format(
+            R"({{"data":[{{"id":"openrouter/auto","pricing":{{"prompt":"{0}","completion":"{0}"}}}}]}})",
+            price));
+    };
+    {
+        Catalog earlier(t, kv, clock);
+        t.push(list("0.000001"));
+        t.push(ok("{}")); // models.dev
+        REQUIRE(run(earlier.models(router)).has_value());
+    }
+    MemoryKv old;
+    for (const auto& [key, value] : kv.values) {
+        const auto at = key.find("catalog:v");
+        old.put(at == std::string::npos ? key
+                                        : key.substr(0, at) + "catalog:v2" + key.substr(at + 10),
+                value);
+    }
+    REQUIRE(std::ranges::any_of(
+        old.values, [](const auto& row) { return row.first.starts_with("enriched:catalog:v2:"); }));
+    Catalog catalog(t, old, clock);
+    t.push(list("-1"));
+    REQUIRE(run(catalog.models(router)).has_value());
+    CHECK(t.requests.back().url == "https://openrouter.ai/api/v1/models");
+    CHECK_FALSE(must(catalog.find("openrouter", "openrouter/auto")).pricing.has_value());
+}
+
 TEST_CASE("catalog: a learned window of an earlier build is learned again", "[provider][catalog]") {
     // Builds of this branch stored a key's tokens per minute under it.
     FakeTransport t;

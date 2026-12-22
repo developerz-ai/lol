@@ -148,9 +148,16 @@ asio::awaitable<Changes> changes_between(Shell& shell,
             changed.insert(p);
         }
     }
-    for (auto& p : co_await committed_between(shell, before, after)) {
+    const auto committed = co_await committed_between(shell, before, after);
+    for (const auto& p : committed) {
         if (!same_bytes(p)) {
-            changed.insert(std::move(p));
+            changed.insert(p);
+        }
+    }
+    for (const auto& [p, entry] : before.staged) { // unstaged, and nobody committed it
+        if (!after.staged.contains(p) && !after.files.contains(p) &&
+            !std::ranges::contains(committed, p)) {
+            changed.insert(p);
         }
     }
     Changes out;

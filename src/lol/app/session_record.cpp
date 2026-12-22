@@ -336,7 +336,7 @@ std::expected<void, Error> Session::open_record() {
     if (!stored) {
         return std::unexpected(setup_error(stored.error().message, stored.error().fix));
     }
-    // The store made every row that was not UTF-8 (written by an older lol) valid again.
+    // The store read every row that was not UTF-8 (written by an older lol) as valid text.
     if (const auto repaired = std::ranges::count_if(
             *stored, [](const store::StoredMessage& m) { return m.repaired; });
         repaired > 0) {

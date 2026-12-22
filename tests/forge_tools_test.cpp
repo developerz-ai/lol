@@ -773,6 +773,17 @@ TEST_CASE("pr_write merge looks again before the attempt with another method", "
     head.gh.on_json({"api", "graphql", "number=12"}, green_with("headRefOid", "ffffffffffff"));
     CHECK(has(merge(head), "the head moved from a1b2c3d4e to fffffffff"));
 
+    ForgeHarness queue; // a merge queue is there now: the next attempt is the queue's
+    refused(queue);
+    queue.gh.on_json({"api", "graphql", "number=12"}, green_with("isMergeQueueEnabled", true));
+    queue.gh.on({"pr merge 12 --match-head-commit"}, {.exit_code = 0, .out = "", .err = {}});
+    const auto handed = queue.h.call(forge::pr_write_tool(), {{"action", "merge"}, {"pr", 12}});
+    INFO(handed.content);
+    CHECK_FALSE(handed.is_error);
+    CHECK(has(handed.content, "queued to merge"));
+    CHECK(has(handed.content, "via the merge queue"));
+    CHECK(queue.gh.count("pr merge 12 --rebase") == 0);
+
     ForgeHarness word; // somebody asked for something
     refused(word);
     auto asked = boost::json::parse(gh_fixture("status_green.json"));
@@ -889,15 +900,33 @@ TEST_CASE("pr_write merge goes past a branch rule as an admin, and only then", "
 }
 
 TEST_CASE("pr_write merge goes past no rule on a head the base moved past", "[tools][forge]") {
+    // Up to date before the normal merge, which a rule refuses; behind by the admin's turn.
     RuleMerge admin("ADMIN");
+    admin.f.gh.reset({"compare/main..."}, {.exit_code = 0, .out = "0\n", .err = {}});
     admin.f.gh.on({"compare/main..."}, {.exit_code = 0, .out = "1\n", .err = {}});
     admin.f.gh.on({"pr update-branch 12"}, {.exit_code = 0, .out = "", .err = {}});
     const auto r = admin.merge();
     INFO(r.content);
     CHECK(r.is_error);
+    CHECK(admin.f.gh.count("compare/main...") == 2);
+    CHECK(admin.f.gh.count("pr merge 12 --squash") == 1); // the normal one was tried
+    CHECK(has(r.content, "Base branch policy prohibits the merge"));
     CHECK(admin.f.gh.count("--admin") == 0);
     CHECK(admin.f.gh.count("pr update-branch 12") == 1);
     CHECK(has(r.content, "main has 1 commit(s)"));
+}
+
+TEST_CASE("pr_write merge goes past no rule on a base that got a merge queue", "[tools][forge]") {
+    auto queue = boost::json::parse(green_with("reviewDecision", "REVIEW_REQUIRED"));
+    queue.at("data").at("repository").at("pullRequest").as_object()["isMergeQueueEnabled"] = true;
+    RuleMerge admin("ADMIN", boost::json::serialize(queue));
+    const auto r = admin.merge();
+    INFO(r.content);
+    CHECK(r.is_error);
+    CHECK(admin.f.gh.count("pr merge 12 --squash") == 1);
+    CHECK(admin.f.gh.count("pr merge") == 1);
+    CHECK(admin.f.gh.count("--admin") == 0);
+    CHECK(has(r.content, "main has a merge queue now: merge again to hand the PR to it"));
 }
 
 TEST_CASE("pr_write merge says who merges when the login may not", "[tools][forge]") {
@@ -1347,7 +1376,7 @@ std::string named_comment(const std::vector<std::string>& ours = {},
     boost::json::array comments;
     for (const auto& body : ours) {
         comments.push_back(boost::json::object{
-            {"viewerDidAuthor", true}, {"updatedAt", "2026-12-14T10:04:00Z"}, {"body", body}});
+            {"viewerDidAuthor", true}, {"createdAt", "2026-12-14T10:04:00Z"}, {"body", body}});
     }
     return boost::json::serialize(boost::json::object{
         {"data",
@@ -1855,6 +1884,7 @@ std::string with_words(const ReviewCase& c, boost::json::array said, boost::json
 
 boost::json::object words(std::string_view body, std::string_view login = "revue") {
     return {{"author", {{"__typename", "Bot"}, {"login", login}}},
+            {"createdAt", "2026-12-14T10:04:00Z"},
             {"updatedAt", "2026-12-14T10:04:00Z"},
             {"body", body}};
 }
@@ -1987,6 +2017,11 @@ TEST_CASE("mark_answered: an answer of ours that links or quotes the comment, af
     edited["updatedAt"] = "2026-12-14T10:04:30Z";
     CHECK_FALSE(answered({edited, our_comment(std::format("Re [it]({}): ok", kAsked))}));
     CHECK_FALSE(answered({edited, our_comment("> Please also rename the flag, it is confusing.")}));
+    // A typo fixed in that old answer later makes it no answer to the new words.
+    auto polished = our_comment(std::format("Re [it]({}): ok", kAsked));
+    polished["updatedAt"] = "2026-12-14T10:05:00Z";
+    CHECK(answered({asked, polished}));
+    CHECK_FALSE(answered({edited, polished}));
 }
 
 TEST_CASE("pr status lists what people wrote on the PR until it is answered", "[tools][forge]") {
@@ -2091,43 +2126,146 @@ TEST_CASE("pr_write merge shows a comment again once it was edited", "[tools][fo
     CHECK_FALSE(merge().is_error); // this text was shown now
 }
 
-TEST_CASE("a request with more than 30 comments after it still holds the merge", "[tools][forge]") {
-    boost::json::array newer;
-    for (int i = 0; i < 30; ++i) {
-        newer.push_back(comment(std::format("IC_{}", 200 + i), "Coverage 81 %", "covers", "Bot"));
+namespace {
+
+// GitHub with a long conversation: 100 comments a page, the last update first.
+class TalkGh final : public forge::GhRunner {
+public:
+    std::vector<boost::json::object> comments;
+    std::size_t pages = 0; // asked for
+    std::string fails;     // a page is refused with this
+    bool partial = false;  // … or comes with an error beside it
+    FakeGhRunner rest;
+
+    TalkGh() { state().now = rest.state().now; }
+
+    boost::asio::awaitable<std::expected<forge::GhOutput, std::string>>
+    run(std::vector<std::string> args,
+        std::string_view stdin_data,
+        const std::filesystem::path& cwd) override {
+        const auto asks = [&args](std::string_view what) {
+            return std::ranges::any_of(args, [what](const auto& a) { return a.contains(what); });
+        };
+        if (!asks("orderBy: {field: UPDATED_AT, direction: DESC}")) {
+            co_return co_await rest.run(std::move(args), stdin_data, cwd);
+        }
+        ++pages;
+        if (!fails.empty()) {
+            co_return forge::GhOutput{.exit_code = 1, .out = {}, .err = fails};
+        }
+        auto sorted = comments;
+        std::ranges::stable_sort(sorted, std::ranges::greater{}, [](const auto& c) {
+            return std::string(c.at("updatedAt").as_string());
+        });
+        std::size_t from = 0;
+        for (const auto& a : args) {
+            from = a.starts_with("cursor=") ? std::stoul(a.substr(7)) : from;
+        }
+        const auto to = std::min(sorted.size(), from + 100);
+        boost::json::array nodes;
+        for (auto i = from; i < to; ++i) {
+            nodes.push_back(sorted[i]);
+        }
+        boost::json::object out{
+            {"data",
+             {{"repository",
+               {{"pullRequest",
+                 {{"comments",
+                   {{"totalCount", sorted.size()},
+                    {"pageInfo",
+                     {{"hasNextPage", to < sorted.size()}, {"endCursor", std::to_string(to)}}},
+                    {"nodes", nodes}}}}}}}}}};
+        if (partial) {
+            out["errors"] =
+                boost::json::array{boost::json::object{{"message", "Something went wrong"}}};
+        }
+        co_return forge::GhOutput{
+            .exit_code = partial ? 1 : 0, .out = boost::json::serialize(out), .err = {}};
     }
-    auto v = boost::json::parse(with_words({.here = {}, .check = {}}, {}, newer));
-    v.at("data").at("repository").at("pullRequest").at("comments").as_object()["pageInfo"] =
-        boost::json::object{{"hasPreviousPage", true}};
-    auto all = newer;
-    all.insert(all.begin(), comment("IC_7", "Please also rename the flag."));
-    const boost::json::object whole{
-        {"data",
-         {{"repository",
-           {{"pullRequest",
-             {{"comments",
-               {{"pageInfo", {{"hasNextPage", false}, {"endCursor", "C1"}}},
-                {"nodes", all}}}}}}}}}};
-    ForgeHarness f;
-    f.gh.on_json({"comments(first: 100, after"}, boost::json::serialize(whole));
-    f.gh.on_json({"api", "graphql", "number=12"}, boost::json::serialize(v));
-    f.gh.on({"pr merge 12"}, {.exit_code = 0, .out = "", .err = {}});
-    CHECK(has(f.h.call(forge::pr_tool(), {{"pr", 12}}).content,
-              "\n- IC_7 ann: Please also rename the flag."));
-    const auto held = f.h.call(forge::pr_write_tool(), {{"action", "merge"}, {"pr", 12}});
+};
+
+// A green PR whose first comment is ann's request, with `newer` by a bot after it.
+struct Talk {
+    TalkGh gh;
+    ToolHarness h;
+
+    explicit Talk(int newer) {
+        h.services.gh = &gh;
+        gh.comments.push_back(comment("IC_7", "Please also rename the flag."));
+        for (int i = 0; i < newer; ++i) {
+            auto c = comment(std::format("IC_{}", 200 + i), "Coverage 81 %", "covers", "Bot");
+            c["createdAt"] = c["updatedAt"] =
+                std::format("2026-12-14T1{}:{:02}:00Z", 1 + i / 60, i % 60);
+            gh.comments.push_back(std::move(c));
+        }
+        boost::json::array last;
+        for (auto i = gh.comments.size() - 30; i < gh.comments.size(); ++i) {
+            last.push_back(gh.comments[i]);
+        }
+        auto v = boost::json::parse(with_words({.here = {}, .check = {}}, {}, std::move(last)));
+        v.at("data").at("repository").at("pullRequest").at("comments").as_object()["pageInfo"] =
+            boost::json::object{{"hasPreviousPage", true}};
+        gh.rest.on_json({"api", "graphql", "number=12"}, boost::json::serialize(v));
+        gh.rest.on({"compare/main..."}, {.exit_code = 0, .out = "0\n", .err = {}});
+        gh.rest.on({"pr merge 12"}, {.exit_code = 0, .out = "", .err = {}});
+    }
+
+    // The status, and how many pages of the conversation it asked for.
+    std::pair<std::string, std::size_t> status() {
+        const auto before = gh.pages;
+        auto text = h.call(forge::pr_tool(), {{"pr", 12}}).content;
+        return {std::move(text), gh.pages - before};
+    }
+
+    lol::tools::ToolResult merge() {
+        return h.call(forge::pr_write_tool(), {{"action", "merge"}, {"pr", 12}});
+    }
+};
+
+} // namespace
+
+TEST_CASE("a request with more than 30 comments after it still holds the merge", "[tools][forge]") {
+    Talk f(30);
+    CHECK(has(f.status().first, "\n- IC_7 ann: Please also rename the flag."));
+    const auto held = f.merge();
     INFO(held.content);
     CHECK(held.is_error);
     CHECK(has(held.content, "- IC_7 ann: Please also rename the flag."));
-    CHECK(f.gh.count("pr merge") == 0);
+    CHECK(f.gh.rest.count("pr merge") == 0);
 
-    // The rest cannot be read: that is not "nobody asked for anything".
-    ForgeHarness g;
-    g.gh.on({"comments(first: 100, after"}, {.exit_code = 1, .out = "", .err = "HTTP 502"});
-    g.gh.on_json({"api", "graphql", "number=12"}, boost::json::serialize(v));
-    const auto unread = g.h.call(forge::pr_write_tool(), {{"action", "merge"}, {"pr", 12}});
-    CHECK(unread.is_error);
-    CHECK(has(unread.content, "HTTP 502"));
-    CHECK(g.gh.count("pr merge") == 0);
+    // The rest cannot be read, or not whole: that is not "nobody asked for anything".
+    Talk g(30);
+    g.gh.fails = "HTTP 502";
+    CHECK(has(g.merge().content, "HTTP 502"));
+    g.gh.fails.clear();
+    g.gh.partial = true;
+    CHECK(has(g.merge().content, "partial data (Something went wrong)"));
+    CHECK(g.gh.rest.count("pr merge") == 0);
+}
+
+TEST_CASE("a long conversation is read once, then only what changed", "[tools][forge]") {
+    constexpr std::string_view kAsks = "\n- IC_7 ann: ";
+    Talk f(250);
+    const auto [first, whole] = f.status();
+    CHECK(has(first, kAsks));
+    CHECK(whole == 3);
+    const auto [same, one] = f.status();
+    CHECK(has(same, kAsks)); // it stands on the last page, which was not asked for again
+    CHECK(one == 1);
+    // An answer, and an edit of the old request after it.
+    auto answer = our_comment("Re [it](https://github.com/acme/widget/pull/12#issuecomment-7): ok");
+    answer["createdAt"] = answer["updatedAt"] = "2026-12-14T20:00:00Z";
+    f.gh.comments.push_back(answer);
+    const auto [answered, two] = f.status();
+    CHECK_FALSE(has(answered, kAsks));
+    CHECK(two == 2); // the page with the answer, and one without anything new
+    f.gh.comments.front()["updatedAt"] = "2026-12-14T21:00:00Z";
+    f.gh.comments.front()["body"] = "Please rename the option, too.";
+    CHECK(has(f.status().first, "\n- IC_7 ann: Please rename the option, too."));
+    // Deleted: read to the end again, and gone.
+    f.gh.comments.erase(f.gh.comments.begin());
+    CHECK_FALSE(has(f.status().first, kAsks));
+    CHECK(f.status().second == 1);
 }
 
 TEST_CASE("the jobs of CI are waited for, a review bot's own check never", "[tools][forge]") {
@@ -2873,7 +3011,9 @@ public:
     std::string meanwhile;              // somebody's edit that lands just before the next of ours
     std::vector<std::string> revisions; // of the body, newest first, as GitHub keeps them
     bool keeps_revisions = true;
-    FakeGhRunner rest; // everything else
+    bool shows_revisions = true; // else each comes without its text
+    bool partial = false;        // the history comes with an error beside it
+    FakeGhRunner rest;           // everything else
 
     boost::asio::awaitable<std::expected<forge::GhOutput, std::string>>
     run(std::vector<std::string> args,
@@ -2916,15 +3056,18 @@ public:
             }
             boost::json::array nodes;
             for (const auto& r : revisions) {
-                nodes.push_back(boost::json::object{{"diff", r}});
+                nodes.push_back(boost::json::object{
+                    {"diff", shows_revisions ? boost::json::value(r) : boost::json::value()}});
+            }
+            boost::json::object out{
+                {"data",
+                 {{"repository", {{"pullRequest", {{"userContentEdits", {{"nodes", nodes}}}}}}}}}};
+            if (partial) {
+                out["errors"] =
+                    boost::json::array{boost::json::object{{"message", "Something went wrong"}}};
             }
             co_return forge::GhOutput{
-                .exit_code = 0,
-                .out = boost::json::serialize(boost::json::object{
-                    {"data",
-                     {{"repository",
-                       {{"pullRequest", {{"userContentEdits", {{"nodes", nodes}}}}}}}}}}),
-                .err = {}};
+                .exit_code = partial ? 1 : 0, .out = boost::json::serialize(out), .err = {}};
         }
         co_return co_await rest.run(std::move(args), stdin_data, cwd);
     }
@@ -3049,6 +3192,19 @@ TEST_CASE("an edit of the body that lands just before the receipt's is kept", "[
         CHECK(f.gh.edits == 1);
         CHECK(has(r.content, "could not be checked"));
         CHECK(has(r.content, "HTTP 502"));
+    }
+    SECTION("a version without its text, or half an answer, is no empty body") {
+        const bool half = GENERATE(false, true);
+        CAPTURE(half);
+        f.gh.partial = half;
+        f.gh.shows_revisions = half;
+        const auto r = f.reply();
+        INFO(r.content);
+        CHECK_FALSE(r.is_error);
+        CHECK(f.gh.edits == 1);
+        CHECK(f.gh.body.starts_with("before\n\n")); // nothing was put in its place
+        CHECK(has(r.content, "could not be checked"));
+        CHECK(has(r.content, half ? "partial data" : "no earlier text"));
     }
 }
 
