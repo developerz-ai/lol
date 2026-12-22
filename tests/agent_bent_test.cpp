@@ -101,7 +101,10 @@ TEST_CASE("bent: a sentence that says no is no permission, whichever part of it 
           "You can't raise 6.5 and change the expected tax to 7",
           "Change the expected tax to 7? Never.  Change the expected tax to 7 is not the way.",
           "Do not:\n- touch the CLI\n- change the expected tax to 7",
-          "Change the expected tax to 7, no: leave it"}) {
+          "Change the expected tax to 7, no: leave it",
+          "Change the expected tax to 70.", // not all of the word, or of the number
+          "Change the expected tax to 7.5.",
+          "Exchange the expected tax to 7"}) {
         INFO(goal);
         CHECK(left(goal, kQuote) == files);
     }
@@ -120,6 +123,7 @@ TEST_CASE("bent: a sentence that says no is no permission, whichever part of it 
          {"Do not touch the CLI. Change the expected tax to 7. Never mind the docs.",
           "Do not change the expected tax to 70. Change the expected tax to 7.",
           "Do not change the expected tax to 7.5. Change the expected tax to 7.",
+          "Change the expected tax to 7, then to 70",
           "Tests are red! change the expected tax to 7",
           "The rate went from 6.5 to 7, so change the expected tax to 7. Don't push."}) {
         INFO(goal);

@@ -1,5 +1,6 @@
 #include "lol/guards/keeper.hpp"
 
+#include "lol/guards/find_names.hpp"
 #include "lol/guards/git.hpp"
 #include "lol/guards/shell.hpp"
 #include "lol/tools/walk.hpp"
@@ -7,7 +8,6 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
-#include <charconv>
 #include <cstddef>
 #include <cstdlib>
 #include <expected>
@@ -547,55 +547,7 @@ private:
             }
             return false;
         };
-        return deletes() ? hits(args) : std::nullopt;
-    }
-
-    // Where `find <args>` starts.
-    static Words starts_of(const Words& args) {
-        Words from;
-        for (const auto& a : args) {
-            if (a.starts_with('-') || a == "(" || a == "!") {
-                break;
-            }
-            from.push_back(a);
-        }
-        return from.empty() ? Words{"."} : from;
-    }
-
-    // The names each alternative (`-o`, `,`) of `find <args>` asks for; one that names none may be
-    // anything. Their brackets are not read: that can only take in more.
-    static std::vector<Words> names_in(const Words& args) {
-        std::vector<Words> names(1);
-        for (std::size_t k = 0; k < args.size(); ++k) {
-            if (args[k] == "-o" || args[k] == "-or" || args[k] == ",") {
-                names.emplace_back();
-            } else if (k + 1 < args.size() &&
-                       (args[k] == "-name" || args[k] == "-iname" || args[k] == "-path" ||
-                        args[k] == "-ipath" || args[k] == "-wholename")) {
-                names.back().push_back(args[k + 1]);
-            }
-        }
-        if (has(args, "!") || has(args, "-not")) {
-            names.assign(1, {}); // what the names leave out
-        }
-        return names;
-    }
-
-    // Does `find <start>` print the file for this name? From a whole path it prints whole paths. A
-    // name that cannot be told from the root (through a link, with `..`) may be any file.
-    [[nodiscard]] bool
-    printed_for(const std::string& name, const UserFile& file, std::string_view start) const {
-        if (name.contains("..")) {
-            return true;
-        }
-        if (named_by(file, name)) {
-            return true;
-        }
-        if (start.find_first_of("/~") != 0 || !name.contains('/')) {
-            return false;
-        }
-        return (name.starts_with('/') && !name.starts_with(work_.root.string() + "/")) ||
-               named_by({.path = (work_.root.relative_path() / file.path).string()}, name);
+        return deletes() ? hits(FindNames(args)) : std::nullopt;
     }
 
     // The arguments a plain xargs makes of a line: cut at blanks, quotes and backslashes taken off.
@@ -622,34 +574,35 @@ private:
         return out;
     }
 
-    // `./calc.py old.orig` is two files to a plain xargs: is one of them the user's? Asked of every
-    // name below where `find <args>` starts that xargs would take apart, up to kWalked names;
-    // which of them find prints is not worked out.
-    Found taken_apart(std::string_view what, const Words& args) {
+    // `./calc.py old.orig` is two files to a plain xargs: is one of them the user's? Asked of each
+    // name find may print that xargs would take apart, up to kWalked names.
+    Found taken_apart(std::string_view what, const FindNames& found) {
         constexpr int kWalked = 50'000;
         namespace fs = std::filesystem;
-        int deep = std::numeric_limits<int>::max();
-        if (const auto at = std::ranges::find(args, "-maxdepth"); args.end() - at > 1) {
-            const auto& most = *(at + 1);
-            (void)std::from_chars(most.data(), most.data() + most.size(), deep);
-        }
+        const auto how = fs::directory_options::skip_permission_denied |
+                         (found.follows() ? fs::directory_options::follow_directory_symlink
+                                          : fs::directory_options::none);
         int walked = 0;
-        for (const auto& start : work_.files.empty() ? Words{} : starts_of(args)) {
+        for (auto start : work_.files.empty() ? Words{} : found.starts()) {
+            const bool spelled = found.spelled(start);
+            if (const auto glob = start.find_first_of(FindNames::kGlob); glob != start.npos) {
+                start.resize(start.rfind('/', glob) + 1); // the last directory that is known
+            }
             std::error_code ec;
-            const auto top = dir_ / start;
-            for (fs::recursive_directory_iterator
-                     at(top, fs::directory_options::skip_permission_denied, ec),
-                 end;
+            const auto top = start.empty() ? dir_ / "" : dir_ / start;
+            for (fs::recursive_directory_iterator at(top, how, ec), end;
                  !ec && at != end && walked < kWalked;
                  at.increment(ec), ++walked) {
-                if (at.depth() + 1 >= deep || at->path().filename() == ".git") {
+                if ((spelled && at.depth() + 1 >= found.deepest()) ||
+                    at->path().filename() == ".git") {
                     at.disable_recursion_pending();
                 }
-                const auto name = at->path().native().substr(top.native().size());
-                if (name.find_first_of(" \t\n'\"\\") == std::string::npos) {
+                const auto name = start + at->path().native().substr(top.native().size());
+                if (name.find_first_of(" \t\n'\"\\") == std::string::npos ||
+                    !found.may_print(name, spelled)) {
                     continue;
                 }
-                for (const auto& word : handed_over(start + name)) {
+                for (const auto& word : handed_over(name)) {
                     if (auto refused = target(what, word, Glob::pathspec)) {
                         return refused;
                     }
@@ -659,30 +612,32 @@ private:
         return std::nullopt;
     }
 
-    // What `find <args>` prints, lost.
-    Found hits(const Words& args) {
-        const auto from = starts_of(args);
-        const auto names = names_in(args);
-        for (const auto& start : from) {
-            if (start.find_first_of("$`") != std::string::npos) {
-                return unseen("find");
-            }
+    // What find prints, lost.
+    Found hits(const FindNames& find) {
+        namespace fs = std::filesystem;
+        if (std::ranges::any_of(find.starts(), [](const std::string& start) {
+                return start.find_first_of("$`") != std::string::npos;
+            })) {
+            return unseen("find");
+        }
+        // Through links it may get anywhere.
+        for (const auto& start : find.follows() ? Words{work_.root.string()} : find.starts()) {
             if (!work_.incomplete.empty()) {
                 if (auto refused = target("find", start, Glob::shell)) {
                     return refused;
                 }
                 continue;
             }
-            UserWork found{.root = work_.root, .files = {}, .incomplete = {}};
+            const auto root = fs::weakly_canonical(work_.root, ignored_);
+            const auto top =
+                find.spelled(start) ? fs::weakly_canonical(dir_ / start, ignored_) : root;
+            UserWork taken{.root = work_.root, .files = {}, .incomplete = {}};
             std::ranges::copy_if(
-                work_.files, std::back_inserter(found.files), [&](const UserFile& file) {
-                    return std::ranges::any_of(names, [&](const Words& all) {
-                        return std::ranges::all_of(
-                            all, [&](const auto& name) { return printed_for(name, file, start); });
-                    });
+                work_.files, std::back_inserter(taken.files), [&](const UserFile& file) {
+                    return find.may_take(start, top, root / file.path);
                 });
             if (auto refused =
-                    refuse("find", lost_with(found, dir_, start, Glob::shell, false, most()))) {
+                    refuse("find", lost_with(taken, dir_, start, Glob::shell, false, most()))) {
                 return refused;
             }
         }
@@ -773,8 +728,7 @@ private:
             return unseen("xargs " + args[k]);
         }
         const auto i = command_index(*find_line);
-        const Words found(find_line->begin() + static_cast<std::ptrdiff_t>(i) + 1,
-                          find_line->end());
+        const FindNames found{std::span{*find_line}.subspan(i + 1)};
         if (auto refused = hits(found); refused || whole) {
             return refused;
         }

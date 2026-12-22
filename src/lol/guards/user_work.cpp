@@ -590,18 +590,4 @@ std::vector<std::string> lost_with(const UserWork& work,
     return out;
 }
 
-bool named_by(const UserFile& file, std::string_view pattern) {
-    const auto wanted = lower(pattern); // -iname too: one match too many refuses, never loses
-    const auto path = bare(file);
-    if (pattern.contains('/')) {
-        // `find .` prints ./a/b, `find src` src/a/b: the pattern is held against any tail of it.
-        const auto slashed = "/" + lower(path.string());
-        const auto tail = wanted.substr(wanted.starts_with('.') ? 1 : 0);
-        return ::fnmatch(("*" + tail + "*").c_str(), slashed.c_str(), 0) == 0;
-    }
-    return std::ranges::any_of(path, [&wanted](const fs::path& part) {
-        return ::fnmatch(wanted.c_str(), lower(part.string()).c_str(), 0) == 0;
-    });
-}
-
 } // namespace lol::guards

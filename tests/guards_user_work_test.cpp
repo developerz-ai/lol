@@ -208,6 +208,8 @@ TEST_CASE("guards: a name with a blank is two files to a plain xargs", "[guards]
     const std::string plain = "find . -name '*.orig' | xargs rm -f";
     put(t.dir, "sub/old notes.orig", "x");
     CHECK(t.refusal(plain).empty()); // `./sub/old` and `notes.orig` are nobody's
+    put(t.dir, "calc.py old.txt", "x");
+    CHECK(t.refusal(plain).empty()); // find does not print it
     const auto* const name = GENERATE("calc.py old.orig",
                                       "sub/draft calc.py old.orig",
                                       "sub/draft 'calc.py' old.orig",
@@ -222,22 +224,32 @@ TEST_CASE("guards: a name with a blank is two files to a plain xargs", "[guards]
     CHECK(t.refusal("find . -name '*.orig' -print0 | xargs -0 rm -f").empty());
 }
 
-TEST_CASE("guards: from a whole path find prints whole paths", "[guards]") {
+TEST_CASE("guards: what find prints is spelled as its start is", "[guards]") {
     const Tree t; // calc.py is the user's
     const auto root = t.work.root.string();
+    const auto name = t.work.root.filename().string();
     const auto told = [&](std::string_view start, std::string_view path, std::string_view then) {
         return t.refusal(std::format("find {} -path '{}' {}", start, path, then));
     };
     CHECK(told(root, root + "/calc*", "-delete").contains("calc.py"));
-    CHECK(told(root, "*/" + t.work.root.filename().string() + "/calc*", "-delete")
-              .contains("calc.py"));
-    CHECK(told(root, "/through/a/link/calc*", "-delete").contains("calc.py"));
-    CHECK(told(root, root + "/drafts/*.orig", "-delete").empty());
+    CHECK(told(root, "*/" + name + "/calc*", "-delete").contains("calc.py"));
+    CHECK(told(root, "/elsewhere/calc*", "-delete").empty());
+    CHECK(told("../" + name, "../" + name + "/calc*", "-delete").contains("calc.py"));
+    CHECK(told(".", "*alc*", "-delete").contains("calc.py")); // no slash, and still the path
+    // Through a link the path is the link's.
+    const lol::test::TempDir other;
+    fs::create_directory_symlink(t.work.root, other / "current");
+    const auto current = (other / "current").string();
+    CHECK(told(current + "/src", "*/current/src/*.ts", "-delete").contains("src/new.ts"));
+    CHECK(told(current + "/src", current + "/src/*.o", "-delete").empty());
+    CHECK(told("-L " + other.path().string(), "*/current/calc*", "-delete").contains("calc.py"));
     // Where the checkout itself lies is no part of what `find .` prints.
     CHECK(told(".", "./tmp/*", "-delete").empty());
     CHECK(told(root, root + "/drafts/*.orig", "| xargs rm -f").empty());
     put(t.dir, "drafts/old calc.py copy.orig", "x");
     CHECK(told(root, root + "/drafts/*.orig", "| xargs rm -f").contains("calc.py"));
+    CHECK(told("dr*", "drafts/*.orig", "| xargs rm -f").contains("calc.py"));
+    CHECK(told(root, root + "/sub/*.orig", "| xargs rm -f").empty());
 }
 
 TEST_CASE("guards: after `--` every word is a file, whatever it looks like", "[guards]") {
