@@ -120,7 +120,7 @@ void Repl::type(std::string_view line) {
 }
 
 void Repl::esc() {
-    press("\x1b");
+    press_alone("\x1b"); // the pause counts from when lol has it
     (void)reads_until(400ms, [] { return false; });
 }
 

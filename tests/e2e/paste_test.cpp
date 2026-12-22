@@ -14,6 +14,7 @@
 #include <iterator>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -61,6 +62,24 @@ ScriptedModel answers(int runs) {
 bool sent_as_one(const Repl& repl, std::string_view text) {
     const auto asked = repl.asked();
     return !asked.empty() && asked.front().contains(in_json(text));
+}
+
+// The start mark of a paste in two halves, as a slow line brings it. The pause is what is tested:
+// longer than lol once waited for the rest of a key (300 ms), shorter than the 1 s it waits now. A
+// machine too busy to keep it under that begins again: a half lol has given up on does nothing.
+void begin_slow_paste(Repl& repl) {
+    using Clock = std::chrono::steady_clock;
+    for (int tries = 0; tries < 10; ++tries) {
+        const auto began = Clock::now();
+        repl.press_alone("\x1b[20");
+        std::this_thread::sleep_for(400ms);
+        if (Clock::now() - began < 900ms) {
+            repl.press_alone("0~");
+            return;
+        }
+        std::this_thread::sleep_for(1500ms);
+    }
+    FAIL("this machine is too busy: no pause of 400 ms stayed under 900 ms");
 }
 
 } // namespace
@@ -157,12 +176,13 @@ TEST_CASE("e2e: a paste of megabytes takes no time, and neither does the queue t
 
     // Back on the prompt it is the mark again, and goes as the whole text.
     repl.mark();
-    repl.press("\x1b[A");
-    REQUIRE(repl.shows("[pasted #1:"));
-    repl.press(" so?\r");
+    repl.press("\x1b[A so?");
+    // On the prompt's own line: the queue's row holds the mark too, and is painted again at any
+    // time. Until lol has read the ↑ the run may take the line as it was, so the gate waits.
+    REQUIRE(repl.shows("❯ [pasted #1: 100000 lines] so?"));
+    repl.press("\r");
     gate.open();
-    // "so?" on the screen may be the input before Enter is read: the line goes in this run or the
-    // next, whichever it reaches.
+    // Enter may be read before or after the run goes on: the line goes in this run or the next.
     REQUIRE(repl.sends("line 100000 "));
     CHECK(repl.asked_with(in_json(numbered(100'000, "\n") + " so?")) > 0); // whole, then the edit
     CHECK(repl.quit());
@@ -208,7 +228,8 @@ TEST_CASE("e2e: a slow paste, its marks cut, is one paste; one without an end do
           "[e2e]") {
     Repl repl{answers(2)};
     repl.start();
-    for (const std::string_view piece : {"\x1b[20", "0~ab\rc", "d\r", "ef\x1b[2", "01~"}) {
+    begin_slow_paste(repl);
+    for (const std::string_view piece : {"ab\rc", "d\r", "ef\x1b[2", "01~"}) {
         repl.press_alone(piece);
     }
     REQUIRE(repl.shows("ef"));

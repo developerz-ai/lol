@@ -214,6 +214,7 @@ TEST_CASE("e2e: a second request in the REPL records again, and a line typed mea
     repl.type("look again");
     REQUIRE(repl.reads_until(20s, [&] { return repl.asked().size() > before; }));
     repl.type("TYPED-MEANWHILE");
+    REQUIRE(repl.shows("⧗ queued  TYPED-MEANWHILE"));
     git.release();
     REQUIRE(repl.done());
     CHECK(std::filesystem::exists(repl.root() / "later.txt"));
@@ -251,7 +252,7 @@ TEST_CASE("e2e: a line typed while lol records that asks for a deletion is heard
     repl.type("look around");
     REQUIRE(repl.reads_until(20s, [&] { return repl.asked().size() > before; }));
     repl.type("delete later.txt too"); // the `rm` waits for the record meanwhile
-    REQUIRE(repl.shows("delete later.txt too"));
+    REQUIRE(repl.shows("⧗ queued  delete later.txt too")); // on the prompt it is not sent yet
     git.release();
     REQUIRE(repl.done());
     CHECK_FALSE(std::filesystem::exists(repl.root() / "later.txt"));

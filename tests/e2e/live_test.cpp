@@ -135,9 +135,9 @@ TEST_CASE("e2e: the queue shows under the prompt and ↑ takes the last line bac
     repl.type("LINE-TWO");
     REQUIRE(repl.shows("⧗ queued  LINE-TWO"));
     repl.mark();
-    repl.press("\x1b[A"); // ↑: back on the prompt
-    REQUIRE(repl.shows("LINE-TWO"));
-    repl.esc(); // drop it
+    repl.press("\x1b[A");              // ↑: back on the prompt
+    REQUIRE(repl.shows("❯ LINE-TWO")); // the queue's row says LINE-TWO as well
+    repl.esc();                        // drop it
     here.open();
     REQUIRE(repl.shows("judge: met"));
     CHECK(repl.asked_with("LINE-ONE") > 0);
