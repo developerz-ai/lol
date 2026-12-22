@@ -517,9 +517,12 @@ private:
             if (from != step.was) {
                 own = co_await put_together(step.now, step.was, from, scratch);
             }
-            const auto* built_on = own && *own != from ? origin(path, *own) : nullptr;
             // What a merge of the run's changes is what it took in.
-            if (built_on != nullptr && *built_on == from && !merged_.contains(own->blob)) {
+            if (!own || *own == from || merged_.contains(own->blob)) {
+                continue;
+            }
+            if (const auto* const built_on = origin(path, *own);
+                built_on != nullptr && *built_on == from) {
                 co_return true;
             }
         }
