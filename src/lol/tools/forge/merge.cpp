@@ -202,11 +202,17 @@ asio::awaitable<ToolResult> pr_merge_action(const Args& args, Ctx& ctx) {
     if (s->facts.state == "MERGED") { // a merge asked for twice, or somebody was faster
         const auto done = co_await read_back(*gh, *pr, ctx.cwd);
         const auto merge_sha = done ? str_at(*done, {"mergeCommit", "oid"}) : std::string();
-        co_return ok(std::format("PR #{} merged: merge sha {} (head {} before this call)\n{}",
+        std::string receipt;
+        // Without one of this session it may be an old PR: these checks say nothing about it.
+        if (!gh->state().receipt(*pr).empty()) {
+            receipt = co_await refresh_receipt(*gh, *pr, ctx);
+        }
+        co_return ok(std::format("PR #{} merged: merge sha {} (head {} before this call)\n{}{}",
                                  *pr,
                                  merge_sha.empty() ? "unknown" : merge_sha,
                                  sha,
-                                 s->facts.url));
+                                 s->facts.url,
+                                 receipt));
     }
     // Behind the base with nothing else in the way: updating it is what is left to do.
     const bool behind_only = s->decision.verdict == Verdict::unmergeable &&
@@ -241,15 +247,17 @@ asio::awaitable<ToolResult> pr_merge_action(const Args& args, Ctx& ctx) {
             if (auto updated = co_await run_text(*gh, std::move(update), ctx.cwd); !updated) {
                 co_return fail(std::format("not merged: {}, and updating the branch failed: {}. "
                                            "Merge {} into the branch, resolve, push, then "
-                                           "pr {{action: \"wait\"}} and merge again",
+                                           "pr {{action: \"wait\", pr: {}}} and merge again",
                                            why,
                                            updated.error(),
-                                           s->facts.base_ref));
+                                           s->facts.base_ref,
+                                           *pr));
             }
             co_return fail(std::format("not merged: {}. Updated the branch to include them, so "
-                                       "its checks run again: pr {{action: \"wait\"}}, then merge "
-                                       "again",
-                                       why));
+                                       "its checks run again: pr {{action: \"wait\", pr: {}}}, "
+                                       "then merge again",
+                                       why,
+                                       *pr));
         }
     }
     // A merge queue picks the method and builds on the tip itself: gh refuses a method there, and
@@ -352,12 +360,13 @@ asio::awaitable<ToolResult> pr_merge_action(const Args& args, Ctx& ctx) {
         // A merge queue (or auto-merge) took it: nothing is merged and the branch still exists.
         co_return ok(std::format("PR #{} queued to merge{} (state {}) at head {} via {}; not "
                                  "merged yet, branch kept until it lands. next: pr {{action: "
-                                 "\"wait\"}} wakes you when it merged or was dropped\n{}",
+                                 "\"wait\", pr: {}}} wakes you when it merged or was dropped\n{}",
                                  *pr,
                                  waived,
                                  state.empty() ? "unknown" : state,
                                  sha,
                                  via,
+                                 *pr,
                                  str_at(*view, {"url"})));
     }
     // Only now: an edit before the merge starts the checks again that run on an edited PR.

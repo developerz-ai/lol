@@ -552,7 +552,7 @@ TEST_CASE("pr_write merge updates, and never merges, a green head the base moved
     CHECK(f.gh.count("pr update-branch 12") == 1);
     CHECK(has(r.content, "main has 3 commit(s) that head a1b2c3d4e lacks"));
     CHECK(has(r.content, "Updated the branch"));
-    CHECK(has(r.content, "pr {action: \"wait\"}, then merge again"));
+    CHECK(has(r.content, "pr {action: \"wait\", pr: 12}, then merge again"));
 }
 
 TEST_CASE("pr_write merge reports a branch it cannot update, unmerged", "[tools][forge]") {
@@ -602,7 +602,7 @@ TEST_CASE("pr_write merge leaves a base with a merge queue to the queue", "[tool
     CHECK(f.gh.count("--admin") == 0); // an admin merge would jump the queue
     CHECK(f.gh.count("git/refs") == 0);
     CHECK(has(r.content, "queued to merge"));
-    CHECK(has(r.content, "next: pr {action: \"wait\"}"));
+    CHECK(has(r.content, "next: pr {action: \"wait\", pr: 12}")); // not the checkout's own PR
 }
 
 TEST_CASE("pr: a PR in the merge queue is waited for, and a drop says why", "[tools][forge]") {
@@ -672,7 +672,7 @@ TEST_CASE("pr_write merge brings a PR up to date that a rule holds for being beh
     CHECK(f.gh.count("pr update-branch 12") == 1);
     CHECK(f.gh.count("pr merge") == 0);
     CHECK(has(r.content, "Updated the branch"));
-    CHECK(has(r.content, "pr {action: \"wait\"}"));
+    CHECK(has(r.content, "pr {action: \"wait\", pr: 12}"));
 }
 
 TEST_CASE("pr_write merge of a merged PR is done, not refused", "[tools][forge]") {
@@ -1873,6 +1873,14 @@ TEST_CASE("mark_answered: an answer of ours that links or quotes the comment, af
     CHECK_FALSE(answered({asked, our_comment("see #issuecomment-77")}));
     CHECK_FALSE(answered({asked, our_comment("All green now.")}));
     CHECK_FALSE(answered({asked, our_comment("> Nice\n\nthanks")}));
+    // A line two people wrote names neither; the line only one of them wrote names that one.
+    auto two =
+        forge::conversation_of({comment("IC_7", "Nice work!\nPlease rename the flag."),
+                                comment("IC_8", "Nice work!\nPlease add tests.", "bob"),
+                                our_comment("> Nice work!\n> Please rename the flag.\n\nDone.")});
+    forge::mark_answered(two);
+    CHECK(two.at(0).answered);
+    CHECK_FALSE(two.at(1).answered);
     // Somebody else's answer is not ours, and one written before it is none.
     CHECK_FALSE(answered({asked, comment("IC_8", "> Please also rename the flag\n\n+1", "bob")}));
     auto all = forge::conversation_of({our_comment("> Please also rename the flag"), asked});
@@ -2860,4 +2868,30 @@ TEST_CASE("pr_write merge updates the receipt after the merge, never before it",
     CHECK(f.gh.edits == 1);
     CHECK(f.gh.edits_at_merge == 0);
     CHECK(has(f.gh.body, "Checks lol ran: 1 passed"));
+}
+
+TEST_CASE("pr_write merge of a PR the queue merged updates the receipt it holds",
+          "[tools][forge]") {
+    ReceiptHarness f;
+    f.record = {{.command = "npm test", .exit = 1}};
+    REQUIRE_FALSE(f.create("the body").is_error);
+    f.record = {{.command = "npm test"}};
+    f.gh.rest.on_json({"api", "graphql", "number=12"}, green_with("state", "MERGED"));
+    f.gh.rest.on_json({"pr", "view", "12"}, gh_fixture("pr_view_merged.json"));
+    const auto merge = [](ReceiptHarness& h) {
+        return h.h.call(forge::pr_write_tool(), {{"action", "merge"}, {"pr", 12}});
+    };
+    const auto r = merge(f);
+    INFO(r.content);
+    CHECK_FALSE(r.is_error);
+    CHECK(has(r.content, "before this call"));
+    CHECK(has(f.gh.body, "Checks lol ran: 1 passed"));
+    // One without a receipt of this session may be an old PR: these checks say nothing about it.
+    ReceiptHarness old;
+    old.record = {{.command = "npm test"}};
+    old.gh.body = "the body";
+    old.gh.rest.on_json({"api", "graphql", "number=12"}, green_with("state", "MERGED"));
+    old.gh.rest.on_json({"pr", "view", "12"}, gh_fixture("pr_view_merged.json"));
+    CHECK_FALSE(merge(old).is_error);
+    CHECK(old.gh.body == "the body");
 }

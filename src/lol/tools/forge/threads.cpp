@@ -353,14 +353,20 @@ void mark_answered(std::vector<ConversationComment>& comments) {
                 }
             }
         }
-        for (auto& earlier : std::span(comments).first(i)) {
+        const auto before = std::span(comments).first(i);
+        for (auto& earlier : before) {
             const auto number = anchor(earlier.url);
             earlier.answered =
                 !earlier.ours &&
-                (earlier.answered || (!number.empty() && std::ranges::contains(linked, number)) ||
-                 std::ranges::any_of(quoted, [&earlier](std::string_view line) {
-                     return earlier.body.contains(line);
-                 }));
+                (earlier.answered || (!number.empty() && std::ranges::contains(linked, number)));
+        }
+        for (const auto line : quoted) { // a line that two comments hold names neither
+            const auto holds = [line](const ConversationComment& c) {
+                return !c.ours && c.body.contains(line);
+            };
+            if (std::ranges::count_if(before, holds) == 1) {
+                std::ranges::find_if(before, holds)->answered = true;
+            }
         }
     }
 }

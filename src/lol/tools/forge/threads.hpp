@@ -56,7 +56,7 @@ struct ConversationComment {
 
 // GitHub keeps no resolved state for a comment, so the proof that one was answered is in the
 // answer: a later comment of ours that links it (…#issuecomment-<n>, as pr_write reply writes) or
-// quotes a line of it (GitHub's "Quote reply").
+// quotes a line that no other comment holds (GitHub's "Quote reply").
 void mark_answered(std::vector<ConversationComment>& comments);
 
 struct CommentPage {
