@@ -7,6 +7,7 @@
 #include "lol/ui/text.hpp"
 
 #include <poll.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <boost/json/value.hpp>
@@ -371,6 +372,13 @@ namespace {
 // NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables): the process has one stop
 std::atomic<int> g_stop_fd = -1;
 
+bool same_file(int a, int b) noexcept {
+    struct stat one{};
+    struct stat other{};
+    return ::fstat(a, &one) == 0 && ::fstat(b, &other) == 0 && one.st_dev == other.st_dev &&
+           one.st_ino == other.st_ino;
+}
+
 } // namespace
 
 void give_up_after(int stop_fd) noexcept {
@@ -379,9 +387,10 @@ void give_up_after(int stop_fd) noexcept {
 
 bool write_all(int fd, std::string_view text) noexcept {
     constexpr int kStallMs = 2000;
-    // One at a time: with `2>&1` both are one pipe, and room that two threads saw one can take.
-    static std::mutex mutex;
-    const std::scoped_lock lock(mutex);
+    // One at a time where both go to one pipe (`2>&1`): room that two threads saw one can take.
+    static std::array<std::mutex, 2> mutexes;
+    const bool apart = fd == STDERR_FILENO && !same_file(STDOUT_FILENO, STDERR_FILENO);
+    const std::scoped_lock lock(mutexes.at(apart ? 1 : 0));
     static std::array<bool, 2> given_up{}; // stdout, stderr
     bool of_this_call = false;
     auto& gone = fd == STDOUT_FILENO   ? given_up[0]

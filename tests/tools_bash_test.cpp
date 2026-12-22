@@ -1251,6 +1251,28 @@ TEST_CASE("a push waits for a call beside it that commits", "[tools][bash][concu
     CHECK(refused.content.contains("- a:1: "));
 }
 
+TEST_CASE("what a call commits unread does not get beside a push that still runs",
+          "[tools][bash][concurrency]") {
+    lol::test::ToolHarness h;
+    const std::string id = "git -c user.name=t -c user.email=t@example.com";
+    const auto bash = bash_tool();
+    REQUIRE_FALSE(h.call(bash, cmd("git init -q -b main && echo a > a && git add a")).is_error);
+    REQUIRE_FALSE(h.call(bash, cmd(id + " commit -qm base")).is_error);
+    lol::test::TalkPipe gate(h.dir);
+    const auto pushes = h.start(
+        bash, cmd(std::format("echo > up; read -r _ < '{}'; git push -q . main:out", gate.path())));
+    REQUIRE(lol::test::run_until(h.io, [&] { return std::filesystem::exists(h.dir / "up"); }));
+    const auto unread = cmd("printf b > a; " + id + " commit -qam made");
+    const auto refused = h.call(bash, unread);
+    INFO(refused.content);
+    CHECK(refused.content.contains("still runs here with a `git push` in it"));
+    CHECK_FALSE(h.call(bash, cmd("printf c > a")).is_error);
+    CHECK_FALSE(h.call(bash, cmd(id + " commit -qam own")).is_error); // read before it is made
+    REQUIRE(gate.say("\n"));
+    REQUIRE(lol::test::run_until(h.io, [&] { return pushes->done(); }));
+    CHECK_FALSE(h.call(bash, unread).is_error);
+}
+
 TEST_CASE("a commit of a call that was cancelled is scanned at the next one",
           "[tools][bash][concurrency]") {
     lol::test::ToolHarness h;

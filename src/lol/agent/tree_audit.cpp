@@ -91,6 +91,9 @@ asio::awaitable<TreeState> tree_state(Shell& shell, fs::path cwd) {
         if (!std::string_view(" ?!").contains(record[0]) && record[1] != ' ') {
             apart.insert(paths.front());
         }
+        if (std::string_view(" ?").contains(record[0])) {
+            out.unstaged.emplace(paths.front());
+        }
         const bool moved =
             record[0] == 'R' || record[0] == 'C' || record[1] == 'R' || record[1] == 'C';
         if (moved && i + 1 < fields.size()) {
@@ -155,7 +158,7 @@ asio::awaitable<Changes> changes_between(Shell& shell,
         }
     }
     for (const auto& [p, entry] : before.staged) { // unstaged, and nobody committed it
-        if (!after.staged.contains(p) && !after.files.contains(p) &&
+        if (!after.staged.contains(p) && (!after.files.contains(p) || after.unstaged.contains(p)) &&
             !std::ranges::contains(committed, p)) {
             changed.insert(p);
         }

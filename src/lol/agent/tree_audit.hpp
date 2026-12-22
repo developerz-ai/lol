@@ -10,6 +10,7 @@
 #include <functional>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -25,7 +26,8 @@ struct TreeState {
     std::filesystem::path top;
     std::string head;
     std::map<std::string, std::uint64_t, std::less<>> files;
-    std::map<std::string, std::string, std::less<>> staged;
+    std::map<std::string, std::string, std::less<>> staged; // where the index has its own version
+    std::set<std::string, std::less<>> unstaged;            // changed, and not in the index
 };
 
 [[nodiscard]] boost::asio::awaitable<TreeState> tree_state(Shell& shell, std::filesystem::path cwd);

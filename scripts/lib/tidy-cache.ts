@@ -113,12 +113,10 @@ const GCC_ONLY = '-fno-range-for-ext-temps';
 
 /** The entry as clang-tidy can read it. */
 export function forClang(entry: CompileEntry): CompileEntry {
-  const { command, arguments: argv } = entry;
-  return {
-    ...entry,
-    ...(command !== undefined && { command: command.replaceAll(` ${GCC_ONLY}`, '') }),
-    ...(argv !== undefined && { arguments: argv.filter((arg) => arg !== GCC_ONLY) }),
-  };
+  const argv = argvOf(entry);
+  if (!argv.includes(GCC_ONLY)) return entry;
+  const { command: _, ...rest } = entry;
+  return { ...rest, arguments: argv.filter((arg) => arg !== GCC_ONLY) };
 }
 
 /**

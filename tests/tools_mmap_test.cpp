@@ -375,8 +375,9 @@ std::unique_ptr<HalfDone> half_done() {
         if (a_in && !b_in) {
             return half;
         }
-        past += b_in ? 1 : 0;
-        call = b_in ? 0 : call + 1;
+        const bool over = b_in || ran == Ran::to_its_end; // there is no later call to try
+        past += over ? 1 : 0;
+        call = over ? 0 : call + 1;
     }
     FAIL("no kill leaves the batch half done");
     return nullptr;

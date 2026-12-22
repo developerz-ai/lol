@@ -566,6 +566,33 @@ TEST_CASE("app: a base that starts tracking a file the stack ignores is not merg
     CHECK(slurp(top / "out/settings.json") == "the stack's own, ignored\n");
 }
 
+TEST_CASE("app: a file that git moves into a renamed directory is not merged over an ignored one",
+          "[app][worktree]") {
+    Pruning p;
+    auto& git = p.git;
+    git.git(p.root, {"config", "merge.directoryRenames", "true"});
+    write_file(p.root / "src/a.txt", "a\n");
+    write_file(p.root / "src/b.txt", "b\n");
+    git.git(p.root, {"add", "-A"});
+    git.git(p.root, {"commit", "-q", "-m", "src"});
+    git.git(p.root, {"push", "-q", "origin", "main"});
+    const auto base = p.worktree("base");
+    const auto top = p.worktree("top");
+    git.git(top, {"reset", "-q", "--hard", "lol/base"});
+    git.git(top, {"mv", "src", "lib"});
+    git.git(top, {"commit", "-q", "-m", "lib"});
+    write_file(top / "lib/.env", "the only copy\n");
+    git.git(p.root, {"merge", "-q", "--squash", "lol/base"});
+    write_file(p.root / "src/.env", "main's\n"); // becomes lib/.env in `top`
+    git.git(p.root, {"add", "-f", "src/.env"});
+    git.git(p.root, {"commit", "-q", "-m", "base (#1)"});
+    git.git(p.root, {"push", "-q", "origin", "main"});
+    const auto refused = restack_worktree(top, "main", {.head = p.head(base)}, git.runner());
+    CHECK(slurp(top / "lib/.env") == "the only copy\n");
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error().message.contains("ignored lib/.env where main now tracks a file"));
+}
+
 TEST_CASE("app: a base that starts tracking a file where the stack has an ignored directory is not "
           "merged over it",
           "[app][worktree]") {

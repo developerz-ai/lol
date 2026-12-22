@@ -795,6 +795,7 @@ struct Owed {
     std::uint64_t id = 0;
     std::string task;
     std::weak_ptr<Job> job{};
+    std::filesystem::path cwd; // its agent's
     std::vector<Unscanned> places;
     bool over = false; // the call itself does not look any more: whoever calls bash next does
     bool told = false; // what was found
@@ -806,6 +807,40 @@ struct OwedList {
     std::mutex mutex;
     std::vector<Owed> calls;
     std::uint64_t last = 0;
+
+    struct Push {
+        std::string task;
+        std::weak_ptr<Job> job;
+        std::filesystem::path cwd;
+    };
+
+    std::vector<Push> pushes; // that may still run
+
+    // Why a call must not start now, with the mutex held: in one checkout a push could take along
+    // what the other call commits before lol has read it. Empty: it may.
+    std::string in_the_way(const std::filesystem::path& cwd, bool push, bool commits) {
+        if (push) {
+            const auto beside = std::ranges::find(calls, cwd, &Owed::cwd);
+            return beside == calls.end()
+                       ? std::string()
+                       : std::format("not run: {} commits in this checkout meanwhile, and lol "
+                                     "reads that first. Push again.",
+                                     beside->task);
+        }
+        std::erase_if(pushes, [](const Push& p) {
+            const auto job = p.job.lock();
+            return !job || job->settled();
+        });
+        const auto beside =
+            commits ? std::ranges::find(pushes, cwd, &Push::cwd) : std::ranges::end(pushes);
+        return beside == pushes.end()
+                   ? std::string()
+                   : std::format("not run: {} still runs here with a `git push` in it, which could "
+                                 "take along what this call commits before lol has read it. Commit "
+                                 "in a call of its own (`git add … && git commit …`: lol reads "
+                                 "that first), or once it has ended.",
+                                 beside->task);
+    }
 
     // Holds the mutex while `change` runs; not at all when the call is gone.
     template <typename Change>
@@ -1212,10 +1247,18 @@ asio::awaitable<ToolResult> run_bash(const Args& args, Ctx& ctx, std::shared_ptr
         .pipe_drain = svc.bash.pipe_drain,
         .heavy = std::move(lease),
     };
-    Owed made{.task = id, .places = std::move(unscanned)};
-    const auto job = [&] { // nobody sees the list while the command runs and is not in it
+    Owed made{.task = id, .cwd = ctx.cwd, .places = std::move(unscanned)};
+    const bool push = std::ranges::any_of(guards::command_words(command), pushes);
+    // Nobody sees the list while the command runs and is not in it.
+    const auto job = [&]() -> std::expected<std::shared_ptr<Job>, std::string> {
         const std::scoped_lock lock(owed->mutex);
+        if (auto why = owed->in_the_way(ctx.cwd, push, !made.places.empty()); !why.empty()) {
+            return std::unexpected(std::move(why));
+        }
         auto started = Job::start(svc.executor, std::move(spec));
+        if (started && push) {
+            owed->pushes.push_back({.task = id, .job = *started, .cwd = ctx.cwd});
+        }
         if (started && !made.places.empty()) {
             made.id = ++owed->last;
             made.job = *started;

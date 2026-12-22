@@ -1215,6 +1215,12 @@ TEST_CASE("audit: a patch to the index alone is a change, in a checkout of any n
     CHECK(changed().empty());
     git("git reset -q");
     CHECK(changed() == std::vector<std::string>{"a.txt"});
+    git("echo two > a.txt && git add a.txt && echo three > a.txt");
+    before = seen();
+    git("git restore --staged a.txt"); // the tree's own edit stays
+    CHECK(changed() == std::vector<std::string>{"a.txt"});
+    git("git add a.txt"); // the bytes of the tree
+    CHECK(changed().empty());
 }
 
 TEST_CASE("task: files a command changed outside the set are reported", "[agent][subagents]") {

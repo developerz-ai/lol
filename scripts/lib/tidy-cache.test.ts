@@ -499,16 +499,16 @@ describe('reading Clang', () => {
     expect(distinctCommands([one, two, other])).toEqual([one, other]);
   });
 
-  test('forClang: the option only GCC knows is left out, in both ways to write a command', () => {
+  test('forClang: the option only GCC knows is left out as a word, never out of a value', () => {
     const at = { directory: '/b', file: '/a.cpp' };
     const flag = '-fno-range-for-ext-temps';
-    expect(forClang({ ...at, command: `g++ -O2 ${flag} -c /a.cpp` })).toEqual({
+    const command = `g++ -DHELP="Pass ${flag}" ${flag} -c /a.cpp`;
+    const without = { ...at, arguments: ['g++', `-DHELP=Pass ${flag}`, '-c', '/a.cpp'] };
+    expect(forClang({ ...at, command })).toEqual(without);
+    expect(forClang({ ...without, arguments: [...without.arguments, flag] })).toEqual(without);
+    expect(forClang({ ...at, command: 'g++ -c /a.cpp' })).toEqual({
       ...at,
-      command: 'g++ -O2 -c /a.cpp',
-    });
-    expect(forClang({ ...at, arguments: ['g++', flag, '-c', '/a.cpp'] })).toEqual({
-      ...at,
-      arguments: ['g++', '-c', '/a.cpp'],
+      command: 'g++ -c /a.cpp',
     });
   });
 
