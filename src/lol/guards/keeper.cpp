@@ -58,7 +58,12 @@ private:
                     const std::filesystem::path& cwd,
                     int depth) {
         std::vector<std::filesystem::path> dirs{cwd}; // where the next command may run
+        std::vector<std::filesystem::path> stayed;    // and where, had a `cd` been skipped
         for (std::size_t at = 0; at < parsed.commands.size(); ++at) {
+            if (at > 0 && parsed.links[at - 1] != Link::and_then) {
+                dirs.insert(dirs.end(), stayed.begin(), stayed.end());
+                stayed.clear();
+            }
             const auto& line = parsed.commands[at];
             const auto i = program_at(line);
             if (i >= line.size()) {
@@ -67,6 +72,9 @@ private:
             const Words w(line.begin() + static_cast<std::ptrdiff_t>(i), line.end());
             const auto name = basename(w.front());
             if (name == "cd" || name == "pushd") {
+                if (cd_may_not_last(parsed, at) || name == "pushd") { // which a popd takes back
+                    stayed.insert(stayed.end(), dirs.begin(), dirs.end());
+                }
                 change_dir(parsed, w, dirs);
                 continue;
             }
@@ -205,18 +213,28 @@ private:
 
     void
     change_dir(const Parsed& parsed, const Words& w, std::vector<std::filesystem::path>& dirs) {
-        dir_ = dirs.back();
-        const auto to = w.size() == 2 ? spelled_out(w[1]) : std::nullopt;
-        if (!to || to->size() != 1 || !literal_cd({"cd", to->front()})) {
-            return; // unknown: what follows is still checked against where it was
+        constexpr std::size_t kMost = 16;
+        const auto word = cd_target(w);
+        std::vector<std::filesystem::path> next;
+        for (const auto& from : dirs) {
+            dir_ = from;
+            const auto to = word ? spelled_out(*word) : std::nullopt;
+            if (!to || to->size() != 1 || !literal_cd({"cd", to->front()})) {
+                next.push_back(from); // unknown: what follows is checked against where it was
+                continue;
+            }
+            auto dir = (from / to->front()).lexically_normal();
+            std::error_code ec;
+            // A subshell's cd ends with it, and one that fails goes nowhere: then both count.
+            if (parsed.nested || !std::filesystem::is_directory(dir, ec)) {
+                next.push_back(from);
+            }
+            next.push_back(std::move(dir));
         }
-        auto dir = (dirs.back() / to->front()).lexically_normal();
-        std::error_code ec;
-        // A subshell's cd ends with it, and one that fails goes nowhere: then both count.
-        if (!parsed.nested && std::filesystem::is_directory(dir, ec)) {
-            dirs.clear();
+        if (next.size() > kMost) { // each may double them: the newest count
+            next.erase(next.begin(), next.end() - static_cast<std::ptrdiff_t>(kMost));
         }
-        dirs.push_back(std::move(dir));
+        dirs = std::move(next);
     }
 
     // The git command this is, if any; where `-C` hides its directory, it may be the user's.
@@ -371,7 +389,15 @@ private:
     }
 
     static bool has(std::span<const std::string> args, std::string_view option) {
-        return std::ranges::contains(args, option);
+        return std::ranges::any_of(args, [&](std::string_view a) { return is_option(a, option); });
+    }
+
+    // Is `a` this option? Git takes a long one cut short (`--workt`), and with `=value`.
+    static bool is_option(std::string_view a, std::string_view option) {
+        constexpr std::size_t kShortest = 3; // `--h`
+        const auto name = a.substr(0, a.find('='));
+        return a == option ||
+               (option.starts_with("--") && name.size() >= kShortest && option.starts_with(name));
     }
 
     // Up to the `--` past which every word is a path.
@@ -383,29 +409,36 @@ private:
     // `-f` also as one letter of `-fd`, up to a letter that takes the rest as its value (`-sHEAD`).
     static bool flag(const Words& args, char letter, std::string_view name) {
         return std::ranges::any_of(options(args), [&](const std::string_view a) {
-            return a == name || (a.size() > 1 && a[0] == '-' && a[1] != '-' &&
-                                 a.substr(0, a.find_first_of("sebBcC")).contains(letter));
+            return is_option(a, name) || (a.size() > 1 && a[0] == '-' && a[1] != '-' &&
+                                          a.substr(0, a.find_first_of("sebBcC")).contains(letter));
         });
     }
 
-    // The words that are no options; after `--` every one.
+    // The words that are no options; after `--` every one. `with_value`: the options that have one,
+    // attached (`-smain`) or as the next word (`-s main`, `-fde '*.txt'`).
     static Words operands(const Words& args, std::span<const std::string_view> with_value = {}) {
         Words out;
         bool all = false;
-        // `-e`, `--exclude`, and `-e` as the last letter of `-fde`.
         const auto takes_next = [&](std::string_view a) {
-            return std::ranges::any_of(with_value, [&](std::string_view option) {
-                return a == option || (option.size() == 2 && a.size() > 2 && a[0] == '-' &&
-                                       a[1] != '-' && a.back() == option[1]);
-            });
+            if (a.starts_with("--")) {
+                return !a.contains('=') && std::ranges::any_of(with_value, [&](std::string_view o) {
+                    return is_option(a, o);
+                });
+            }
+            for (std::size_t at = 1; at < a.size(); ++at) {
+                if (std::ranges::contains(with_value, std::string{'-', a[at]})) {
+                    return at + 1 == a.size(); // else the rest of the word is its value
+                }
+            }
+            return false;
         };
         for (std::size_t k = 0; k < args.size(); ++k) {
             if (!all && args[k] == "--") {
                 all = true;
-            } else if (!all && takes_next(args[k])) {
-                ++k;
-            } else if (all || !args[k].starts_with('-')) {
+            } else if (all || args[k].size() < 2 || !args[k].starts_with('-')) {
                 out.push_back(args[k]);
+            } else if (takes_next(args[k])) {
+                ++k;
             }
         }
         return out;
@@ -569,8 +602,15 @@ private:
         if (other_checkout(g)) {
             return std::nullopt;
         }
-        return refuse(what,
-                      lost_with(work_, work_.root, {}, Glob::pathspec, untracked_only, most()));
+        auto lost = lost_with(work_, work_.root, {}, Glob::pathspec, untracked_only, most());
+        // One the user had deleted comes back, and what they had staged of it is gone.
+        for (const auto& file : work_.files) {
+            if (!untracked_only && file.hash == 0 && lost.size() < most() &&
+                !std::filesystem::exists(work_.root / file.path, ignored_)) {
+                lost.push_back(file.path);
+            }
+        }
+        return refuse(what, std::move(lost));
     }
 
     [[nodiscard]] bool other_checkout(const GitCall& g) const {
@@ -639,7 +679,8 @@ private:
         }
         for (const auto& spec : specs) {
             const auto path = (dir_ / spec).lexically_normal();
-            if (ignored && !other_checkout(g) && under(work_.root, path)) {
+            if (ignored && !other_checkout(g) &&
+                (under(work_.root, path) || holds_env_file(path))) {
                 return Redirect{
                     "refused: `git clean -x` also deletes the ignored files git has no copy of, "
                     "like the user's .env. Delete the build directories by name instead."};
@@ -655,6 +696,26 @@ private:
             }
         }
         return std::nullopt;
+    }
+
+    // Is there an `.env` or `.env.local` in this directory? In one too big to look through: yes.
+    [[nodiscard]] bool holds_env_file(const std::filesystem::path& dir) const {
+        namespace fs = std::filesystem;
+        int walked = 0;
+        std::error_code ec;
+        for (fs::recursive_directory_iterator
+                 at(dir, fs::directory_options::skip_permission_denied, ec),
+             end;
+             !ec && at != end;
+             at.increment(ec)) {
+            const auto name = at->path().filename().string();
+            if (++walked > kWalked || name == ".env" ||
+                (name.starts_with(".env.") && !name.ends_with("example") &&
+                 !name.ends_with("sample") && !name.ends_with("template"))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     // A redirection that truncates its file.
@@ -913,6 +974,15 @@ private:
     }
 
     Found unseen(std::string_view what) {
+        if (const auto kept = where_.scratch / kKeptDir;
+            !where_.scratch.empty() && std::filesystem::is_directory(kept, ignored_) &&
+            !std::filesystem::is_empty(kept, ignored_)) {
+            return Redirect{std::format(
+                "refused: lol cannot see which files this {} would hit, and {} holds the only copy "
+                "of files of the user's. Name the files literally, only ones this run made.",
+                what,
+                kept.string())};
+        }
         const auto mine = lost_with(work_, work_.root, {}, Glob::pathspec, false, most());
         if (mine.empty()) {
             return std::nullopt; // nothing of the user's to lose

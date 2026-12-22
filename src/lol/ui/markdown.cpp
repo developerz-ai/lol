@@ -26,7 +26,8 @@ constexpr std::size_t kColumnWord = 24; // a word up to this keeps its column wi
 // A run of text with the SGR that was active for it.
 struct Piece {
     std::string text;
-    std::string sgr; // concatenated "on" codes; empty = plain
+    std::string sgr;   // concatenated "on" codes; empty = plain
+    bool code = false; // inline code: text to copy, so its blanks count
 };
 
 // A container's line prefix: the first line it contributes uses `first`, later lines `cont`.
@@ -59,7 +60,6 @@ enum class Leaf : std::uint8_t {
     paragraph,
     heading,
     code,
-    html,
     cell,
 };
 
@@ -157,7 +157,8 @@ private:
 // there when `cut` (a table's cell), else it has a line of its own, for the terminal to wrap: a URL
 // that lol cut in two cannot be clicked or copied. Text of several lines keeps the columns the
 // model lined up: runs of spaces stay, and a line that opens with a label (`Changed:  a.cpp, …`)
-// goes on under its text.
+// goes on under its text. Inside code only a single blank between two words can end a row; any
+// other is part of its word.
 class Wrapper {
 public:
     Wrapper(std::size_t cols, bool cut) : cols_(cols), cut_(cut) {}
@@ -180,7 +181,8 @@ public:
                 const bool space = p.text[i] == ' ';
                 const auto end = std::min(
                     space ? p.text.find_first_not_of(' ', i) : p.text.find(' ', i), p.text.size());
-                if (space) {
+                const bool literal = p.code && (end - i > 1 || i == 0 || end == p.text.size());
+                if (space && !literal) {
                     end_word();
                     spaces_ += end - i;
                 } else {
@@ -288,6 +290,11 @@ std::string without_trailing_spaces(std::string line) {
     return line;
 }
 
+// A line of a code block, indented. Its own trailing blanks are text to copy.
+std::string code_row(const std::string& line) {
+    return line.empty() ? line : std::string{kCodeIndent} + line;
+}
+
 std::string_view attr(const MD_ATTRIBUTE& a) {
     return a.text == nullptr ? std::string_view{} : std::string_view{a.text, a.size};
 }
@@ -355,11 +362,6 @@ public:
             leaf_ = Leaf::code;
             info_ = text::sanitize(attr(static_cast<MD_BLOCK_CODE_DETAIL*>(detail)->info));
             break;
-        case MD_BLOCK_HTML:
-            flush_leaf();
-            begin_block();
-            leaf_ = Leaf::html;
-            break;
         case MD_BLOCK_P:
             flush_leaf();
             begin_block();
@@ -390,7 +392,8 @@ public:
                 push_tone(Tone::bold);
             }
             break;
-        // Extensions lol does not turn on (footnotes, admonitions, blank-line reporting).
+        // HTML blocks are off, and so are these extensions.
+        case MD_BLOCK_HTML:
         case MD_BLOCK_FOOTNOTE_DEF_SECTION:
         case MD_BLOCK_FOOTNOTE_DEF:
         case MD_BLOCK_ADMONITION:
@@ -425,7 +428,6 @@ public:
             tones_.clear();
             break;
         case MD_BLOCK_CODE:
-        case MD_BLOCK_HTML:
         case MD_BLOCK_P:
             flush_leaf();
             break;
@@ -457,6 +459,7 @@ public:
             leaf_ = Leaf::none;
             break;
         }
+        case MD_BLOCK_HTML:
         case MD_BLOCK_FOOTNOTE_DEF_SECTION:
         case MD_BLOCK_FOOTNOTE_DEF:
         case MD_BLOCK_ADMONITION:
@@ -553,17 +556,11 @@ public:
         case MD_TEXT_NORMAL:
         case MD_TEXT_CODE:
         case MD_TEXT_LATEXMATH:
-            if (leaf_ == Leaf::code || leaf_ == Leaf::html) {
-                raw_ += s;
-            } else {
-                add_text(s);
-            }
-            break;
         case MD_TEXT_HTML:
-            if (leaf_ == Leaf::html) {
+            if (leaf_ == Leaf::code) {
                 raw_ += s;
             } else {
-                add_text(s);
+                add_text(s, type == MD_TEXT_CODE);
             }
             break;
         case MD_TEXT_ENTITY:
@@ -606,15 +603,16 @@ private:
         return sgr;
     }
 
-    void add_text(std::string_view s) {
+    void add_text(std::string_view s, bool code = false) {
         if (!links_.empty()) {
             links_.back().second += s;
         }
         auto sgr = current_sgr();
-        if (!pieces_.empty() && pieces_.back().sgr == sgr && pieces_.back().text != "\n") {
+        if (!pieces_.empty() && pieces_.back().sgr == sgr && pieces_.back().code == code &&
+            pieces_.back().text != "\n") {
             pieces_.back().text += s;
         } else {
-            pieces_.push_back({std::string{s}, std::move(sgr)});
+            pieces_.push_back({std::string{s}, std::move(sgr), code});
         }
     }
 
@@ -641,7 +639,7 @@ private:
             prefix += c.first_pending ? c.first : c.cont;
             c.first_pending = false;
         }
-        out_.push_back(without_trailing_spaces(prefix + line));
+        out_.push_back(line.empty() ? without_trailing_spaces(prefix) : prefix + line);
     }
 
     void flush_leaf() {
@@ -652,17 +650,11 @@ private:
         case Leaf::code: {
             Highlighter highlighter{info_, style_};
             for (const auto line : text::lines(raw_)) {
-                emit(std::string{kCodeIndent} + highlighter.line(line));
+                emit(code_row(highlighter.line(line)));
             }
             raw_.clear();
             break;
         }
-        case Leaf::html:
-            for (const auto line : text::lines(raw_)) {
-                emit(style_.paint(Tone::dim, line));
-            }
-            raw_.clear();
-            break;
         case Leaf::paragraph:
         case Leaf::heading:
             emit_all(wrapped(pieces_, room(), false));
@@ -738,6 +730,7 @@ private:
             }
             for (std::size_t h = 0; h < height; ++h) {
                 std::string line;
+                bool filled = false; // the last cell, whose trailing blanks can be code
                 for (std::size_t c = 0; c < widths.size(); ++c) {
                     const auto part =
                         c < cells.size() && h < cells[c].size() ? cells[c][h] : Line{};
@@ -746,10 +739,12 @@ private:
                     const auto before = align == MD_ALIGN_RIGHT    ? pad
                                         : align == MD_ALIGN_CENTER ? pad / 2
                                                                    : 0;
+                    const auto after = c + 1 < widths.size() ? pad - before : 0;
                     line += (c > 0 ? sep : "") + std::string(before, ' ') + part.text +
-                            std::string(pad - before, ' ');
+                            std::string(after, ' ');
+                    filled = part.cols > 0;
                 }
-                emit(line);
+                emit(filled ? line : without_trailing_spaces(std::move(line)));
             }
             if (r + 1 == header_rows_) {
                 std::string rule;
@@ -769,7 +764,7 @@ private:
             std::vector<Piece> out;
             if (header_rows_ > 0 && c < table_.front().size()) {
                 for (const auto& p : table_.front()[c].pieces) {
-                    out.push_back({p.text, std::string{style_.on(Tone::dim)}});
+                    out.push_back({p.text, std::string{style_.on(Tone::dim)}, p.code});
                 }
                 out.push_back({": ", std::string{style_.on(Tone::dim)}});
             }
@@ -914,7 +909,9 @@ render_markdown(std::string_view markdown, std::size_t width, const Style& style
     Renderer r{width, style};
     MD_PARSER parser{};
     parser.abi_version = 0;
-    parser.flags = MD_DIALECT_GITHUB | MD_FLAG_NOHTMLSPANS;
+    // A terminal shows no HTML: a tag is text, and what is under it is markdown as anywhere else.
+    // So a fence opens a block whatever is above it, for this parser and for BlockScanner.
+    parser.flags = MD_DIALECT_GITHUB | MD_FLAG_NOHTML;
     parser.enter_block = [](MD_BLOCKTYPE t, void* d, void* u) { return self(u).enter_block(t, d); };
     parser.leave_block = [](MD_BLOCKTYPE t, void* /*detail*/, void* u) {
         return self(u).leave_block(t);
@@ -1066,8 +1063,7 @@ void MarkdownStream::feed_code(std::vector<std::string>& out) {
             out.emplace_back();
         }
         code_shown_ = emitted_ = true;
-        out.push_back(without_trailing_spaces(std::string{kCodeIndent} +
-                                              code_->second.line(text::sanitize(line))));
+        out.push_back(code_row(code_->second.line(text::sanitize(line))));
     }
     if (at > kCodeIndent.size()) {
         buffer_.replace(0, at, code_ ? kCodeIndent : std::string_view{});

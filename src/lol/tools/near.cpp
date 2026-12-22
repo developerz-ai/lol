@@ -173,7 +173,8 @@ std::optional<std::string> comma_list(std::string_view body) {
 
 std::string meant_glob(std::string_view glob,
                        const std::filesystem::path& root,
-                       const std::filesystem::path& cwd) {
+                       const std::filesystem::path& cwd,
+                       LeadingSlash slash) {
     const std::string_view sign = glob.substr(0, glob.starts_with('!') ? 1 : 0);
     std::string body(glob.substr(sign.size()));
     std::error_code ec;
@@ -182,6 +183,10 @@ std::string meant_glob(std::string_view glob,
         if (const auto list = comma_list(body)) {
             return std::format("{}{}", sign, *list);
         }
+    }
+    const bool from_root = slash == LeadingSlash::search_root;
+    if (from_root && body.starts_with(root.generic_string() + "/")) {
+        body.erase(0, root.generic_string().size()); // absolute, and below the root: from there
     }
     const auto under = root.lexically_relative(cwd).generic_string();
     if (!under.empty() && under != "." && !under.starts_with("..") &&
@@ -195,8 +200,9 @@ std::string meant_glob(std::string_view glob,
         if (body == ".") {
             return std::format("{}**", sign);
         }
-        const auto relative = body.substr(body.starts_with('/') ? 1 : 0);
-        if (!body.empty() && std::filesystem::is_directory(root / relative, ec)) {
+        // `root / body` is `body` itself where that is absolute.
+        const auto named = root / body.substr(from_root && body.starts_with('/') ? 1 : 0);
+        if (!body.empty() && std::filesystem::is_directory(named, ec)) {
             body += "/**";
         }
     }

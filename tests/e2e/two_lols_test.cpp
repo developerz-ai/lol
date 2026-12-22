@@ -76,7 +76,7 @@ TEST_CASE("e2e: two lols at work in one checkout are told of each other", "[e2e]
     const auto to_b = posts(**second);
     REQUIRE_FALSE(to_b.empty());
     CHECK(to_b.front().contains(kToTheLater));
-    CHECK(to_b.front().contains("GOAL-ALPHA"));
+    CHECK_FALSE(to_b.front().contains("GOAL-ALPHA")); // two providers: that is not for this one
     CHECK_FALSE(posts(**first).front().contains("Another lol")); // it was alone then
 
     one.open();
@@ -84,11 +84,12 @@ TEST_CASE("e2e: two lols at work in one checkout are told of each other", "[e2e]
     const auto to_a = posts(**first);
     REQUIRE(to_a.size() >= 2);
     CHECK(to_a[1].contains(kToTheEarlier));
-    CHECK(to_a[1].contains("GOAL-BETA"));
+    CHECK_FALSE(to_a[1].contains("GOAL-BETA"));
     two.open();
     CHECK(b->wait(60s).has_value());
     INFO(b->out() << b->err());
     CHECK((b->out() + b->err()).contains("another lol works in this checkout"));
+    CHECK((b->out() + b->err()).contains("GOAL-ALPHA")); // the user is told what it works on
 
     // Both have ended: the next one is alone.
     const auto before = posts(**first).size();

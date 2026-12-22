@@ -1,10 +1,17 @@
 #include "lol/app/observers.hpp"
+#include "lol/tools/fs.hpp"
+
+#include <fcntl.h>
+#include <unistd.h>
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <array>
 #include <chrono>
 #include <ctime>
 #include <string>
+#include <string_view>
+#include <thread>
 
 using namespace lol;
 using namespace lol::app;
@@ -62,4 +69,68 @@ TEST_CASE("app ledger: an estimated cost marks the total, it does not blank it",
     unpriced.cost_usd.reset(); // no price: there is nothing to estimate with
     ledger.on_usage(unpriced);
     CHECK_FALSE(ledger.totals().cost_usd);
+}
+
+namespace {
+
+struct Pipe {
+    tools::UniqueFd out;
+    tools::UniqueFd in;
+
+    explicit Pipe(int flags) {
+        std::array<int, 2> fds{-1, -1};
+        REQUIRE(::pipe2(fds.data(), O_CLOEXEC | flags) == 0);
+        out = tools::UniqueFd{fds[0]};
+        in = tools::UniqueFd{fds[1]};
+    }
+};
+
+} // namespace
+
+TEST_CASE("app: output waits for a slow reader, also on a pipe that does not block", "[app]") {
+    for (const int flags : {0, O_NONBLOCK}) {
+        INFO(flags);
+        Pipe pipe{0};
+        REQUIRE(::fcntl(pipe.in.get(), F_SETFL, flags) == 0);
+        const std::string text(300'000, 'x'); // more than the pipe holds
+        std::string read;
+        std::jthread reader([&] {
+            std::array<char, 1000> some{};
+            for (;;) {
+                const auto n = ::read(pipe.out.get(), some.data(), some.size());
+                if (n <= 0 ||
+                    (read.append(some.data(), static_cast<std::size_t>(n))).size() >= text.size()) {
+                    return;
+                }
+            }
+        });
+        CHECK(write_all(pipe.in.get(), text));
+        pipe.in = tools::UniqueFd{}; // the reader's end of it
+        reader.join();
+        CHECK(read == text);
+    }
+}
+
+TEST_CASE("app: output into a full disk or a closed pipe fails", "[app]") {
+    const tools::UniqueFd full{::open("/dev/full", O_WRONLY | O_CLOEXEC)};
+    if (full.get() >= 0) {
+        CHECK_FALSE(write_all(full.get(), "x"));
+    }
+    Pipe pipe{0};
+    pipe.out = tools::UniqueFd{};
+    CHECK_FALSE(write_all(pipe.in.get(), "x"));
+}
+
+TEST_CASE("app: after a stop, output gives up a reader that takes nothing", "[app]") {
+    const Pipe stop{0};
+    const Pipe pipe{0};
+    give_up_after(stop.out.get());
+    CHECK(write_all(pipe.in.get(), "x")); // no stop yet
+    std::jthread signal([&] {
+        std::string_view byte = "!";
+        CHECK(::write(stop.in.get(), byte.data(), 1) == 1);
+    });
+    CHECK_FALSE(write_all(pipe.in.get(), std::string(300'000, 'x')));
+    signal.join();
+    give_up_after(-1);
 }

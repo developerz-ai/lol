@@ -21,13 +21,18 @@ struct Rig {
     RunFacts facts{"/repo", [this] { return now; }};
     int next = 0;
 
-    provider::ToolCall start(std::string name, boost::json::object args) {
+    provider::ToolCall call(std::string name, boost::json::object args) {
         provider::ToolCall call;
         call.id = std::to_string(++next);
         call.name = std::move(name);
         call.args = std::move(args);
-        facts.on_tool("main", call);
         return call;
+    }
+
+    provider::ToolCall start(std::string name, boost::json::object args) {
+        auto started = call(std::move(name), std::move(args));
+        facts.on_tool("main", started);
+        return started;
     }
 
     void end(const provider::ToolCall& call, std::string text = "exit=0 (3 ms)") {
@@ -150,6 +155,14 @@ TEST_CASE("app checks: a line that failed takes the older pass of each check in 
     r.now += 1s;
     r.end(r.start("bash", {{"command", "make test"}}), "exit=2 (3 ms)");
     CHECK(r.checks() == Names{"make test"});
+
+    Rig two;
+    two.bash("(cd web && npm test) && (cd api && npm test) && make lint");
+    CHECK(two.checks() == Names{"cd web && npm test", "cd api && npm test", "make lint"});
+    two.now += 1s;
+    two.end(two.start("bash", {{"command", "(cd api && npm test) && make lint"}}), "exit=2 (3 ms)");
+    CHECK(two.checks() ==
+          Names{"cd web && npm test", "cd api && npm test && cd . && make lint"}); // web's stands
 }
 
 TEST_CASE("app checks: git and sed change files too, before or after the check on their line",
@@ -163,6 +176,9 @@ TEST_CASE("app checks: git and sed change files too, before or after the check o
                                    "git rm -q src/a.cpp",
                                    "git mv src/a.cpp src/b.cpp",
                                    "sed -i 's/a/b/' src/a.cpp",
+                                   "sed --in-place=.bak 's/a/b/' src/a.cpp",
+                                   "git switch -c fix origin/main",
+                                   "git checkout -b fix v1",
                                    "patch -p1 < fix.diff"}) {
         CAPTURE(line);
         Rig r;
@@ -187,6 +203,42 @@ TEST_CASE("app checks: git and sed change files too, before or after the check o
         r.bash(line);
         CHECK(r.checks() == Names{"make test"});
     }
+}
+
+TEST_CASE("app checks: each checkout has its own results, and its own changes", "[app]") {
+    Rig r;
+    r.facts.on_agent(
+        "worker:x", "worker", lol::agent::AgentPhase::start, "m", {".claude/worktrees/x/src/**"});
+    const auto worker = [&r](std::string_view command, std::string text) {
+        r.now += 1s;
+        const auto call = r.call("bash", {{"command", command}});
+        r.facts.on_tool("worker:x", call);
+        r.facts.on_tool_result("worker:x", {.call_id = call.id, .content = std::move(text)});
+    };
+    r.end(r.start("bash", {{"command", "make test"}}), "exit=2 (3 ms)");
+    worker("make test", "exit=0 (3 ms)"); // proves nothing of main's files
+    CHECK(r.checks() == Names{"make test", "cd .claude/worktrees/x && make test"});
+    CHECK(r.facts.checks().front().exit == 2);
+
+    worker("git pull", "exit=0 (3 ms)"); // changes its own files alone
+    CHECK(r.checks() == Names{"make test", "cd .claude/worktrees/x && make test old"});
+    r.now += 1s;
+    r.bash("cd .claude/worktrees/x && make test"); // main's look at them is the same check
+    CHECK(r.checks() == Names{"make test", "cd .claude/worktrees/x && make test"});
+    r.write("/repo/.claude/worktrees/x/src/a.cpp");
+    CHECK(r.checks() == Names{"make test", "cd .claude/worktrees/x && make test old"});
+    r.write("src/a.cpp");
+    CHECK(r.checks() == Names{"make test old", "cd .claude/worktrees/x && make test old"});
+
+    // Each directory of a line that failed is the worker's: main's pass in its own `api` stands.
+    r.now += 1s;
+    r.bash("cd api && npm test");
+    worker("cd web && npm test && cd ../api && npm test", "exit=2 (3 ms)");
+    const auto names = r.checks();
+    REQUIRE(names.size() == 4);
+    CHECK(names[2] == "cd api && npm test");
+    CHECK(names[3] == "cd .claude/worktrees/x/web && npm test && "
+                      "cd .claude/worktrees/x/api && npm test");
 }
 
 TEST_CASE("app checks: a check is named from the repo's root", "[app]") {

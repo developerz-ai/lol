@@ -9,6 +9,7 @@
 #include "support/lol.hpp"
 #include "support/requests.hpp"
 #include "support/scripted_model.hpp"
+#include <unistd.h>
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
@@ -1112,6 +1113,9 @@ TEST_CASE("e2e: what a run loosened before it was cut is told when it goes on", 
 }
 
 TEST_CASE("e2e: a line whose file cannot be read does not go on without it", "[e2e]") {
+    if (::geteuid() == 0) {
+        SKIP("root reads through mode 000");
+    }
     const auto cut = std::make_shared<std::atomic<bool>>(true);
     auto r = rig({{Call{"t", "bash", R"({"command":"true"})"}}, {report("done")}},
                  [=](const HttpRequest& q) -> std::optional<HttpResponse> {

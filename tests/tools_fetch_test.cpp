@@ -480,9 +480,14 @@ TEST_CASE("a file's page on GitHub or GitLab gives the file", "[tools][web][fetc
     const tools::web::Headers text{{"Content-Type", "text/plain; charset=utf-8"}};
     f.http.on("https://github.com/o/r/raw/main/src/blob/a.py",
               test::response(200, "a = 1\n", text));
+    f.http.on("https://gitlab.com/g/p/-/raw/main/c.rb", test::response(200, "c = 3\n", text));
+    // Another host is one when its page says so.
+    f.http.on(
+        "https://lab.example/g/p/-/blob/main/b.rb?ref_type=heads",
+        test::response(200, R"(<meta content="GitLab" property="og:site_name"><p>an app</p>)"));
     f.http.on("https://lab.example/g/p/-/raw/main/b.rb", test::response(200, "b = 2\n", text));
     f.http.on("https://github.com/o/r/raw/main/x/-/blob/y", test::response(200, "a dir called -"));
-    f.http.on("https://site.example/docs/-/blob/start", test::response(200, "<p>no GitLab</p>"));
+    f.http.on("https://site.example/docs/-/blob/a/start", test::response(200, "<p>no GitLab</p>"));
     f.http.on("https://github.com/o/blob/issues/3", test::response(200, "<p>an issue</p>"));
     f.http.on("https://github.com/o/r/blob/main/gone.py",
               test::response(404, "<p>no such file</p>"));
@@ -491,10 +496,13 @@ TEST_CASE("a file's page on GitHub or GitLab gives the file", "[tools][web][fetc
                                  "https://github.com/o/blob/issues/3",
                                  "https://github.com/o/r/blob/main/gone.py",
                                  "https://github.com/o/r/blob/main/x/-/blob/y",
-                                 "https://site.example/docs/-/blob/start"}));
+                                 "https://site.example/docs/-/blob/a/start",
+                                 "https://gitlab.com/g/p/-/blob/main/c.rb"}));
     CHECK(r.content.contains("a dir called -"));
     CHECK(r.content.contains("no GitLab"));
-    CHECK(f.http.count("https://site.example/docs/-/raw/start") == 0);
+    CHECK(f.http.count("https://site.example/docs/-/raw/a/start") == 0);
+    CHECK(r.content.contains("\n\nc = 3\n"));
+    CHECK(f.http.count("https://gitlab.com/g/p/-/blob/main/c.rb") == 0); // known: not asked for
     INFO(r.content);
     CHECK(r.content.find("\n\na = 1\n") != std::string::npos);
     CHECK(r.content.find("\n\nb = 2\n") != std::string::npos);
@@ -773,6 +781,34 @@ TEST_CASE("a page read through Chrome is named and judged as Chrome found it",
         CHECK(r.is_error); // the page behind the challenge does not exist
         CHECK(r.content.starts_with("## " + url + "cart\nstatus: 404\nread by: headless Chrome"));
     }
+}
+
+TEST_CASE("a page Chrome finds missing is no success, also when it shows nothing",
+          "[tools][web][fetch][chrome]") {
+    ChromeFixture f({.status = 404, .html = "<html><body></body></html>"});
+    f.http.on("https://app.example/",
+              test::response(200, "<html><body><script src=\"/app.js\"></script></body></html>"));
+    const auto r = f.fetch(urls({"https://app.example/"}));
+    INFO(r.content);
+    CHECK(r.is_error);
+    CHECK(r.content.starts_with("## https://app.example/\nstatus: 404\n"));
+}
+
+TEST_CASE("a page and the same page raw are saved apart", "[tools][web][fetch]") {
+    Fixture f;
+    const tools::web::Headers text{{"Content-Type", "text/plain"}};
+    f.http.on("https://a.example/x", test::response(200, "for an agent", text));
+    f.http.on("https://a.example/x", test::response(200, "for a browser", text));
+    const auto saved = [&f](bool raw) {
+        auto args = urls({"https://a.example/x"});
+        args["raw"] = raw;
+        const auto r = f.fetch(args);
+        const auto at = r.content.find("saved: ") + 7;
+        return std::filesystem::path(r.content.substr(at, r.content.find('\n', at) - at));
+    };
+    const auto page = saved(false);
+    CHECK(page != saved(true));
+    CHECK(test::slurp(f.h.dir, page.string()) == "for an agent");
 }
 
 TEST_CASE("a section left out is named in whole characters", "[tools][web][fetch]") {

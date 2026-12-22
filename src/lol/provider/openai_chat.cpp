@@ -488,12 +488,15 @@ private:
                 continue;
             }
             auto* last = details_.empty() ? nullptr : details_.back().if_object();
-            const auto same = [&](std::string_view key) {
+            const auto differs = [&](std::string_view key) -> std::optional<bool> {
                 const auto* a = last->if_contains(key);
                 const auto* b = piece->if_contains(key);
-                return a == nullptr || b == nullptr || *a == *b;
+                const bool said = a != nullptr && b != nullptr && !a->is_null() && !b->is_null();
+                return said ? std::optional{*a != *b} : std::nullopt;
             };
-            if (last == nullptr || !same("type") || !same("index") ||
+            // Blocks are told apart by their index, and by their id where there is none.
+            if (last == nullptr || differs("type") == true ||
+                differs("index").or_else([&] { return differs("id"); }) == true ||
                 json::string_at(*piece, "type") == "reasoning.encrypted") {
                 details_.emplace_back(*piece);
                 continue;

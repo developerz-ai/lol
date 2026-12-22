@@ -216,8 +216,10 @@ std::optional<Named> named_from(const json::value& node, std::string_view reposi
     n.where = (author.empty() ? "ghost" : author) + "'s comment";
     n.post_on = str_at(node, {"pullRequest", "id"});
     n.link = std::format("Re [{}]({}):", n.where, str_at(node, {"url"}));
+    const auto updated = str_at(node, {"updatedAt"});
     for (const auto& c : list_at(node, {"pullRequest", "comments", "nodes"})) {
-        if (flag_at(c, {"viewerDidAuthor"})) {
+        // One from before the comment's last edit answered other words (mark_answered).
+        if (flag_at(c, {"viewerDidAuthor"}) && str_at(c, {"updatedAt"}) >= updated) {
             n.answers.push_back(trim(str_at(c, {"body"})));
         }
     }
@@ -272,9 +274,9 @@ ReplyDocument named_document(std::span<const std::string> ids) {
         "nameWithOwner }} nodes(ids: [{}]) {{ __typename ... on PullRequestReviewThread {{ id "
         "isResolved path line originalLine pullRequest {{ number repository {{ nameWithOwner }} }} "
         "first: comments(first: 1) {{ nodes {{ author {{ __typename }} }} }} last: comments(last: "
-        "1) {{ nodes {{ viewerDidAuthor body }} }} }} ... on IssueComment {{ id url author {{ "
-        "login }} pullRequest {{ id number repository {{ nameWithOwner }} comments(last: 50) {{ "
-        "nodes {{ viewerDidAuthor body }} }} }} }} }} }}",
+        "1) {{ nodes {{ viewerDidAuthor body }} }} }} ... on IssueComment {{ id url updatedAt "
+        "author {{ login }} pullRequest {{ id number repository {{ nameWithOwner }} "
+        "comments(last: 50) {{ nodes {{ viewerDidAuthor updatedAt body }} }} }} }} }} }}",
         params,
         list);
     return doc;

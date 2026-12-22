@@ -2,7 +2,6 @@
 
 #include "lol/tools/forge/gh.hpp"
 #include "lol/tools/forge/review_text.hpp"
-#include "lol/tools/forge/threads.hpp"
 
 #include <algorithm>
 #include <array>
@@ -241,6 +240,12 @@ std::string first_words(std::string_view body) {
     return std::format("{}{}", line.substr(0, end), end < body.size() ? " …" : "");
 }
 
+// A person of the repository, not the PR's author, wrote it, and it has no answer.
+bool wants_answer(const ConversationComment& c, std::string_view opener) {
+    return c.insider && !c.bot && !c.ours && !c.answered && !c.hidden && !c.body.empty() &&
+           !c.id.empty() && c.author != opener;
+}
+
 // Reads what was written on this PR into `f`: which bots will not review this head, which were here
 // at all, and who said something outside threads. Returns the reviews that are nothing but a
 // refusal or a placeholder.
@@ -287,6 +292,7 @@ std::set<ReviewOf> read_words(const json::value& pr, PrFacts& f) {
     auto conversation = conversation_of(comments);
     mark_answered(conversation);
     const auto opener = str_at(pr, {"author", "login"});
+    f.unanswered = unanswered_of(conversation, opener);
     for (std::size_t i = 0; i < comments.size(); ++i) {
         const auto& c = comments[i];
         const auto& comment = conversation[i];
@@ -299,12 +305,7 @@ std::set<ReviewOf> read_words(const json::value& pr, PrFacts& f) {
         // What a bot said about an earlier head says nothing about this one.
         const bool current = !written || !f.head_committed || *written >= *f.head_committed;
         if (login.empty()) {
-            if (comment.insider && !comment.ours && !comment.body.empty() && !comment.id.empty() &&
-                comment.author != opener) {
-                f.unanswered.push_back({.id = comment.id,
-                                        .author = comment.author,
-                                        .said = first_words(comment.body)});
-            } else {
+            if (!wants_answer(comment, opener)) {
                 hear(c, body);
             }
         } else if (auto why = refusal(body); !why.empty()) {
@@ -339,19 +340,19 @@ std::set<ReviewOf> read_words(const json::value& pr, PrFacts& f) {
     return empty;
 }
 
-// Why the merge queue dropped this very head: "failed_checks: test (linux); pr {action: \"logs\",
-// run: 7}". Empty when the drop was of an earlier head.
+// What the merge queue's last drop says: "the merge queue dropped this head (failed_checks: test
+// (linux); pr {action: \"logs\", run: 7})", or "… this PR at …" when GitHub names no head. Empty
+// for a drop of an earlier head.
 std::string dropped_for(const json::value& drop, const PrFacts& f) {
-    // The queue tests a commit of its own: the base and, unless it squashes, the head.
+    // The queue tests a commit of its own, made of the base and the head: both are its parents,
+    // unless the queue squashes or rebases. Then the event names no head.
     const auto& group = at_or_null(drop, "beforeCommit");
     const auto& parents = nodes_of(group, "parents");
     const auto when = parse_time(str_at(drop, {"createdAt"}));
-    const bool ours =
-        parents.size() > 1
-            ? std::ranges::any_of(
-                  parents, [&f](const json::value& p) { return str_at(p, {"oid"}) == f.head_sha; })
-            : when && f.head_committed && *when > *f.head_committed;
-    if (!ours) {
+    const bool named = parents.size() > 1;
+    const bool ours = std::ranges::any_of(
+        parents, [&f](const json::value& p) { return str_at(p, {"oid"}) == f.head_sha; });
+    if (named ? !ours : !when || (f.head_committed && *f.head_committed >= *when)) {
         return {};
     }
     std::vector<std::string> failed;
@@ -365,13 +366,34 @@ std::string dropped_for(const json::value& drop, const PrFacts& f) {
     }
     constexpr std::size_t kNamed = 4;
     failed.resize(std::min(failed.size(), kNamed));
-    return std::format("{}{}{}",
-                       str_at(drop, {"reason"}),
-                       failed.empty() ? "" : ": " + join(failed),
-                       run == 0 ? "" : std::format("; pr {{action: \"logs\", run: {}}}", run));
+    const auto why =
+        std::format("{}{}{}",
+                    str_at(drop, {"reason"}),
+                    failed.empty() ? "" : ": " + join(failed),
+                    run == 0 ? "" : std::format("; pr {{action: \"logs\", run: {}}}", run));
+    return named ? std::format("the merge queue dropped this head ({})", why)
+                 : std::format(
+                       "the merge queue dropped this PR at {:%F %H:%M} UTC ({}), and GitHub "
+                       "does not say at which head: if you pushed since, it was an earlier one",
+                       std::chrono::floor<std::chrono::minutes>(*when),
+                       why);
 }
 
 } // namespace
+
+std::vector<Unanswered> unanswered_of(std::span<const ConversationComment> comments,
+                                      std::string_view opener) {
+    std::vector<Unanswered> out;
+    for (const auto& c : comments) {
+        if (wants_answer(c, opener)) {
+            out.push_back({.id = c.id,
+                           .updated = c.updated,
+                           .author = c.author,
+                           .said = first_words(c.body)});
+        }
+    }
+    return out;
+}
 
 Check check_from_json(const json::value& node) {
     Check c;
@@ -669,7 +691,7 @@ Decision decide(const PrFacts& f, TimePoint now) {
         }
     }
     if (!f.dropped.empty()) {
-        reason += std::format(". But the merge queue dropped this head ({}): find out why first. "
+        reason += std::format(". But {}. Find out why first. "
                               "Not the change's fault: pr_write merge queues it again; else merge "
                               "{} into the branch, fix, push",
                               f.dropped,

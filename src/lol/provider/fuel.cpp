@@ -501,6 +501,9 @@ std::optional<SystemTime> usage_limit_reset(const Error& error, SystemTime now) 
         over_rate_size(error)) {
         return std::nullopt;
     }
+    if (error.status != 402 && out_of_credit(error)) {
+        return std::nullopt; // the vendor's words for an empty balance: no clock fills it
+    }
     // Every source is checked: a short Retry-After (retry in 5 s) can sit next to a body that
     // says the account's quota resets in an hour, and the quota is what decides.
     const auto long_enough = [&](std::optional<SystemTime> t) {

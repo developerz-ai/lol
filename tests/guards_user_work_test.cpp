@@ -276,6 +276,28 @@ TEST_CASE("guards: a path counts as the shell and the kernel read it", "[guards]
                                 std::string("git clean -f {src,x}/new.ts"),
                                 std::string("git clean -fd \"$PWD\"/src"),
                                 std::string("git clean -fde '*.txt'"), // `-e` with its value
+                                std::string("git clean -d -f -e x src"),
+                                // A `cd` with options, or one that may be skipped.
+                                std::string("cd -- src && rm new.ts"),
+                                std::string("cd -P src; rm new.ts"),
+                                std::string("test -f gone && cd src; rm calc.py"),
+                                std::string("test -f gone && cd src; rm new.ts"),
+                                std::string("false || cd src; cd out; rm ../calc.py"),
+                                std::string("test -f a && cd build && cd ..; rm calc.py"),
+                                std::string("test -f a && cd src && cd ../out; rm calc.py"),
+                                std::string("pushd build; popd; rm calc.py"),
+                                // One in a subshell ends with it.
+                                std::string("cd src & rm calc.py"),
+                                std::string("cd src && ls & rm calc.py"),
+                                std::string("cd src | true; rm calc.py"),
+                                std::string("true | cd src; rm calc.py"),
+                                // An option's value is no option, and git takes them cut short.
+                                std::string("git restore -sbasis calc.py"),
+                                std::string("git restore -srelease-s calc.py"),
+                                std::string("git restore -s basis -- calc.py"),
+                                std::string("git restore --source=basis calc.py"),
+                                std::string("git restore --staged --workt calc.py"),
+                                std::string("git reset --har"),
                                 // Behind another program, or a keyword.
                                 std::string("nice -n 5 rm calc.py"),
                                 std::string("timeout -s KILL 5 rm calc.py"),
@@ -300,10 +322,50 @@ TEST_CASE("guards: a path counts as the shell and the kernel read it", "[guards]
                              "rm sub/*",
                              "timeout 5 rm own.txt",
                              "nice rm -rf build",
-                             "git -C .claude/worktrees/x clean -fd"}) {
+                             "git -C .claude/worktrees/x clean -fd",
+                             "test -d src && cd src && rm calc.py",
+                             "cd src && ls | wc -l; rm calc.py",
+                             "git restore --stag calc.py",
+                             "git rm --cach calc.py"}) {
         CAPTURE(runs);
         CHECK(t.refusal(runs).empty());
     }
+}
+
+TEST_CASE("guards: git clean -x is refused where an ignored .env lies", "[guards]") {
+    const Tree t;
+    CHECK(t.refusal("cd build && git clean -fdx").empty());
+    CHECK(t.refusal("git clean -fdx build").empty());
+    put(t.dir, "build/.env.example", "x");
+    CHECK(t.refusal("git clean -fdx build").empty());
+    put(t.dir, "build/app/.env", "x");
+    CHECK(t.refusal("cd build && git clean -fdx").contains(".env"));
+    CHECK(t.refusal("git clean -fdX build").contains(".env"));
+    CHECK(t.refusal("git clean -fd build").empty());
+}
+
+TEST_CASE("guards: a file the user deleted is their work too, and maybe staged", "[guards]") {
+    Tree t;
+    t.work.files = {{.path = "gone.py", .hash = 0, .untracked = false}};
+    CHECK(t.refusal("git reset --hard").contains("gone.py"));
+    CHECK(t.refusal("git clean -fd").empty());
+    t.work.asked_all = true;
+    t.work.asked = {"discard all my changes"};
+    const auto v = inspect_command("git reset --hard",
+                                   {.repo_root = t.work.root, .cwd = t.cwd, .user_work = &t.work});
+    REQUIRE(std::holds_alternative<Allow>(v));
+    CHECK(std::get<Allow>(v).keep == std::vector<std::string>{"gone.py"}); // the index is kept
+}
+
+TEST_CASE("guards: targets nobody can see may be the only copy of the user's", "[guards]") {
+    Tree t;
+    t.work.files.clear();
+    CHECK(t.refusal("xargs rm < cleanup.txt").empty());
+    fs::create_directories(t.dir / "tmp/lol/kept");
+    CHECK(t.refusal("xargs rm < cleanup.txt").empty());
+    put(t.dir, "tmp/lol/kept/notes.txt", "x");
+    CHECK(t.refusal("xargs rm < cleanup.txt").contains("only copy"));
+    CHECK(t.refusal("rm own.txt").empty());
 }
 
 TEST_CASE("guards: find looks into a directory whose files nobody listed", "[guards]") {

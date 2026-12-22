@@ -341,7 +341,7 @@ TEST_CASE("mcp http: after a session expiry the next call opens a new session; n
     o.connect_deadline = std::chrono::seconds(5);
     o.call_timeout = std::chrono::seconds(5);
     Manager m(h.io.get_executor(), o, nullptr, &http);
-    m.start({http_config()});
+    m.reconcile({http_config()});
     REQUIRE(lol::test::run_until(h.io, [&m] { return m.settled(); }));
     const auto tool = gateway_tool(m, lol::tools::Tier::main);
     const auto args = calling({{"server", "remote"}, {"tool", "a"}});
@@ -455,7 +455,7 @@ TEST_CASE("mcp list: a one-line description never splits a UTF-8 character", "[t
     ManagerOptions o;
     o.connect_deadline = std::chrono::seconds(5);
     Manager m(h.io.get_executor(), o, nullptr, &http);
-    m.start({http_config()});
+    m.reconcile({http_config()});
     const auto r =
         h.call(gateway_tool(m, lol::tools::Tier::main), json::object{{"server", "remote"}});
     REQUIRE_FALSE(r.is_error);
@@ -491,7 +491,7 @@ TEST_CASE("mcp manager: a reconfigured server is dialled at its new address; aft
     ManagerOptions o;
     o.connect_deadline = std::chrono::seconds(5);
     Manager m(h.io.get_executor(), o, nullptr, &http);
-    m.start({http_config()});
+    m.reconcile({http_config()});
     REQUIRE(lol::test::run_until(h.io, [&m] { return m.settled(); }));
     CHECK(http.requests.empty()); // lazy: nothing sent before the first use
     REQUIRE(lol::test::run(h.io, m.list({})).at(0).state == "ready");
@@ -533,7 +533,7 @@ lol::tools::ToolResult shot_with(lol::test::ToolHarness& h,
     o.result_cap = result_cap;
     o.image_cap = image_cap;
     Manager m(h.io.get_executor(), o, nullptr, &http);
-    m.start({http_config()});
+    m.reconcile({http_config()});
     REQUIRE(lol::test::run_until(h.io, [&m] { return m.settled(); }));
     auto r = h.call(gateway_tool(m, lol::tools::Tier::main),
                     calling({{"server", "remote"}, {"tool", "shot"}}));
@@ -630,7 +630,7 @@ TEST_CASE("mcp call: text and notices share one result budget", "[tools][mcp]") 
         o.call_timeout = std::chrono::seconds(5);
         o.result_cap = 1024;
         Manager m(h.io.get_executor(), o, nullptr, &http);
-        m.start({http_config()});
+        m.reconcile({http_config()});
         REQUIRE(lol::test::run_until(h.io, [&m] { return m.settled(); }));
         auto r = h.call(gateway_tool(m, lol::tools::Tier::main),
                         calling({{"server", "remote"}, {"tool", "shot"}}));

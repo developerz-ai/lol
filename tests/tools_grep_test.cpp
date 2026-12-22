@@ -484,18 +484,38 @@ TEST_CASE("grep: max is bounded whatever the call asks", "[tools][grep]") {
     });
 }
 
-TEST_CASE("grep: an rg record past the cap says the result is incomplete", "[tools][grep]") {
+TEST_CASE("grep: an absolute glob below the searched directory finds its files", "[tools][grep]") {
+    // Read as a path from that directory, it matched nothing and nothing said why.
+    ToolHarness h;
+    (void)put(h.dir, "src/a.ts", "needle\n");
+    (void)put(h.dir, "b.ts", "needle\n");
+    with_each_engine([&](bool with_rg) {
+        const auto r =
+            h.call(grep_tool(), {{"pattern", "needle"}, {"glob", (h.dir / "src/*.ts").string()}});
+        INFO(with_rg << ": " << r.content);
+        CHECK(r.content == "src/a.ts\n1:needle");
+    });
+}
+
+TEST_CASE("grep: a line too long to hold is left out and named, the search goes on",
+          "[tools][grep]") {
     if (find_program("rg").empty()) {
         SKIP("rg is not installed");
     }
     ToolHarness h;
     // one 1 MiB line of x: as rg JSON, one submatch record per byte, far past 32 MiB
+    const std::string line = std::string(1024UZ * 1024, 'x') + "\n";
     (void)put(h.dir, "a.txt", "x\n");
-    (void)put(h.dir, "z.txt", std::string(1024UZ * 1024, 'x') + "\n");
+    (void)put(h.dir, "m.dat", std::string(1, '\0') + line); // binary: not searched, not named
+    (void)put(h.dir, "n.txt", line + "x after\n");
+    (void)put(h.dir, "z.txt", "x\n");
     const auto r = h.call(grep_tool(), {{"pattern", "x"}});
     INFO(r.content.substr(0, 300));
-    CHECK(r.content.find("the search stopped early") != std::string::npos);
-    CHECK(r.content.find("incomplete") != std::string::npos);
+    CHECK(r.content.contains("a.txt\n1:x"));
+    CHECK(r.content.contains("n.txt\n2:x after"));
+    CHECK(r.content.contains("z.txt\n1:x"));
+    CHECK(r.content.contains("a matching line of n.txt"));
+    CHECK_FALSE(r.content.contains("m.dat"));
 }
 
 TEST_CASE("grep {refs}: a qualified name keeps every name match and says they are candidates",

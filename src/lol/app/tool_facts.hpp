@@ -4,6 +4,7 @@
 #include "lol/ui/panel.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -36,22 +37,20 @@ namespace lol::app {
                                  const provider::ToolResult& result);
 
 struct PrEvent {
-    int number = 0; // 0: the command did not say which, or of which repo
+    int number = 0;
     bool merged = false;
-    bool of_branch = false; // `gh pr merge` that names none: the PR of the branch checked out
 
     bool operator==(const PrEvent&) const = default;
 };
 
-// The pull requests opened or merged by `pr_write`, or by gh in bash (`gh pr create`, `gh pr
-// merge`), in order. What a shell line hides is not guessed.
+// The pull requests that `pr_write` opened or merged, or `gh pr create` in bash opened: it prints
+// their URLs. That a shell line merged one is not told by it: GitHub can queue it.
 [[nodiscard]] std::vector<PrEvent> pr_events(const provider::ToolCall& call,
                                              const provider::ToolResult& result);
 
-// The PR that a look at it (`pr`, `gh pr view`) says is merged. Nobody claims it with that: it can
-// be anyone's.
-[[nodiscard]] std::optional<int> seen_merged(const provider::ToolCall& call,
-                                             const provider::ToolResult& result);
+// The PRs of this repo that a `gh pr merge 7` in bash asked GitHub to merge, by their number.
+[[nodiscard]] std::vector<int> merges_asked(const provider::ToolCall& call,
+                                            const provider::ToolResult& result);
 
 // Whether a `bash` call changed the files that checks run on, by a git verb that does (`merge`,
 // `pull`, `restore`), `sed -i` or `patch`; and whether its own checks came after that (`git pull &&
@@ -62,9 +61,6 @@ enum class TreeChange : std::uint8_t { none, before_checks, after_checks };
 
 // The paths a `bash` call gives to `git worktree add`, as it writes them.
 [[nodiscard]] std::vector<std::string> opened_trees(const provider::ToolCall& call);
-
-// Another branch may be checked out after it.
-[[nodiscard]] bool changes_branch(const provider::ToolCall& call);
 
 struct EditFact {
     std::string path;
@@ -87,8 +83,11 @@ struct CheckFact {
     bool operator==(const CheckFact&) const = default;
 };
 
-// The checks `call` ran, or may have run, in order.
-[[nodiscard]] std::vector<CheckFact> check_facts(const provider::ToolCall& call,
-                                                 const provider::ToolResult& result);
+// The checks `call` ran, or may have run, in order. `shown` names a directory of the line (empty:
+// the one it began in) for the reader; without it they are as the line has them.
+[[nodiscard]] std::vector<CheckFact>
+check_facts(const provider::ToolCall& call,
+            const provider::ToolResult& result,
+            const std::function<std::string(const std::string&)>& shown = {});
 
 } // namespace lol::app

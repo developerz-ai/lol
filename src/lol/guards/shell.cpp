@@ -14,6 +14,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -148,6 +149,8 @@ std::optional<std::string> literal_substitution(std::string_view text, std::size
 Parsed parse_commands(std::string_view text) {
     Parsed out;
     std::size_t here = 0;                         // where the character being read is
+    std::size_t remark = std::string_view::npos;  // where a comment behind the command starts
+    bool ticked = false;                          // between two backticks
     std::size_t started = std::string_view::npos; // where the command being read starts
     Words words;
     std::string word;
@@ -181,10 +184,10 @@ Parsed parse_commands(std::string_view text) {
             out.expands.push_back(std::exchange(flags, {}));
             out.redirects.push_back(std::exchange(redirs, {}));
             out.links.push_back(link);
-            const auto source = text.substr(started, here - started);
+            const auto source = text.substr(started, std::min(here, remark) - started);
             out.sources.push_back(source.substr(0, source.find_last_not_of(" \t\n") + 1));
         }
-        started = std::string_view::npos;
+        started = remark = std::string_view::npos;
     };
     // A bare `$(…)` ends the command here: its output lands in the word before it.
     auto splice = [&] {
@@ -217,6 +220,11 @@ Parsed parse_commands(std::string_view text) {
     for (std::size_t i = 0; i < text.size(); ++i) {
         const char c = text[i];
         here = i;
+        if (c == '#' && quote == 0 && !in_word) { // to the end of the line, or of its backticks
+            remark = std::min(remark, i);
+            i = std::min(text.find_first_of(ticked ? "\n`" : "\n", i), text.size()) - 1;
+            continue;
+        }
         if (started == std::string_view::npos && !std::string_view(" \t\n;&|()").contains(c)) {
             started = i;
         }
@@ -336,6 +344,7 @@ Parsed parse_commands(std::string_view text) {
             break;
         }
         case '`':
+            ticked = !ticked;
             splice();
             break;
         case '&':
@@ -602,6 +611,53 @@ std::string shell_word(std::string_view w) {
         out += c == '\'' ? std::string("'\\''") : std::string(1, c);
     }
     return out + "'";
+}
+
+bool cd_may_not_last(const Parsed& parsed, std::size_t at) {
+    for (std::size_t k = at; k < parsed.links.size() && parsed.links[k] != Link::next; ++k) {
+        if (parsed.links[k] == Link::background || (k == at && parsed.pipes(k))) {
+            return true;
+        }
+    }
+    for (; at > 0; --at) {
+        const auto link = parsed.links[at - 1];
+        if (link == Link::next || link == Link::background) {
+            return false;
+        }
+        const auto& before = parsed.commands[at - 1];
+        if (link != Link::and_then || before.empty() || before.front() != "cd") {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::optional<std::string> cd_target(const Words& w) {
+    if (w.empty() || (w.front() != "cd" && w.front() != "pushd")) {
+        return std::nullopt;
+    }
+    std::size_t k = 1;
+    while (k < w.size() && w[k].size() > 1 && w[k].starts_with('-')) {
+        if (w[k++] == "--") {
+            break;
+        }
+    }
+    if (k == w.size()) {
+        return "~";
+    }
+    return k + 1 == w.size() ? std::optional(w[k]) : std::nullopt;
+}
+
+std::optional<std::filesystem::path> cd_to(const Words& w, const std::filesystem::path& from) {
+    const auto word = cd_target(w);
+    if (!word || word->empty() || word->starts_with('-') ||
+        word->find_first_of("$*?[`") != std::string::npos) {
+        return std::nullopt;
+    }
+    const auto to = from / home_path(*word);
+    std::error_code ec;
+    return std::ranges::contains(w, "-P") ? std::filesystem::weakly_canonical(to, ec)
+                                          : to.lexically_normal();
 }
 
 bool literal_cd(const Words& w) {

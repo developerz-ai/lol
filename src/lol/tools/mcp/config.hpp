@@ -8,6 +8,7 @@
 #include <expected>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <optional>
 #include <span>
 #include <string>
@@ -45,11 +46,21 @@ struct ServerConfig {
 [[nodiscard]] std::expected<std::string, std::string> expand(std::string_view text,
                                                              const EnvLookup& env);
 
+// What one file says, before any other has a say.
+struct ConfigFile {
+    std::vector<ServerConfig> servers;
+    std::vector<std::string> off;         // names switched off
+    std::vector<std::string> turned_down; // names of .mcp.json servers, in Claude Code
+};
+
+using ConfigFiles = std::map<std::filesystem::path, ConfigFile>;
+
 struct ParseResult {
     std::vector<ServerConfig> servers;
     std::vector<std::string> errors; // in .mcp.json or ~/.lol/mcp.json: "<file>: server x: <why>"
     std::vector<std::string> notes;  // the same in another agent's file, which may hold what lol
                                      // cannot use: for the log
+    ConfigFiles files{};             // load(): each file as it last was a config
 };
 
 // One file's text, in the format its path says; a malformed entry is reported, the rest kept.
@@ -59,15 +70,16 @@ struct ParseResult {
                                 const EnvLookup& env,
                                 const std::filesystem::path& root = {});
 
-// Files in priority order; missing ones are skipped. The first to use a name has it. A command
-// line or URL that an earlier file has too is that same server: it gets the later one's env or
-// headers when its own are missing, and only a second account (both set, and different) stays
-// apart. A server switched off in its agent is not one, and hides that agent's own of the name.
-// A file that is no config as a whole (half saved) counts with its servers among `had`.
+// Files in priority order; missing ones are skipped. The first to use a name has it. An entry that
+// an earlier file has too, byte for byte (same_server in config.cpp), is that same server: the
+// earlier one gets its headers when it has none, or gives way to it when it lacks a ${VAR}, and
+// only a second account (both set, and different) stays apart. A server switched off in its agent
+// is not one, and hides that agent's own of the name. A file that is no config as a whole (half
+// saved) counts as in `last`, the `files` of the load before.
 [[nodiscard]] ParseResult load(std::span<const std::filesystem::path> files,
                                const EnvLookup& env,
                                const std::filesystem::path& root = {},
-                               std::span<const ServerConfig> had = {});
+                               const ConfigFiles& last = {});
 
 // The places of formats.hpp: the project's, then home's.
 [[nodiscard]] std::vector<std::filesystem::path>

@@ -10,6 +10,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 using namespace lol;
 using lol::app::RunFacts;
@@ -224,8 +225,9 @@ TEST_CASE("run facts: another repo's PR is none of this ledger's", "[app][ledger
                              std::string{"cd app && cd ../third && gh pr merge 7"},
                              std::string{"cd .claude/worktrees/x && gh pr merge 7"}}) {
         CAPTURE(line);
-        CHECK(known(line, "") == "merged");
+        CHECK(known(line, "") == "asked to merge"); // a merge queue exits 0, too
     }
+    CHECK(known("gh pr merge -s", "") == "open"); // of the branch: which one is a guess
     CHECK(known("git push -u origin x && gh pr create -t x -b https://o.example/1", kNine) ==
           "2 PRs");
     CHECK(known("cat pr-url.txt; gh pr create --fill || true", kUrl) == "open");
@@ -273,7 +275,54 @@ TEST_CASE("run facts: a review whose report says nothing countable is open", "[a
     CHECK(lol::app::pr_named("no number") == 0);
 }
 
-TEST_CASE("run facts: a gate another agent's run overruled goes with no PR", "[app][ledger]") {
+TEST_CASE("run facts: a merge asked for in the shell is one once GitHub says so", "[app][ledger]") {
+    RunFacts facts{"/repo"};
+    facts.begin({});
+    std::vector<int> merged;
+    facts.ledger().set_on_merged([&](const agent::PrEntry& e) { merged.push_back(e.number); });
+    ran(facts, "main", with_args("1", "bash", {{"command", "gh pr merge 7 -s"}}), "exit=0 (1 s)");
+    const auto state = [&facts] { return facts.ledger().find(7).value_or(agent::PrEntry{}).state; };
+    CHECK(state() == "asked to merge");
+    ran(facts,
+        "main",
+        with_args("2", "bash", {{"command", "gh pr view 7 --json state"}}),
+        "exit=0 (1 s)\n{\"state\":\"MERGED\"}"); // a title can say that, too
+    CHECK(state() == "asked to merge");
+    CHECK(merged.empty());
+    const auto look = [&facts](std::string_view shown) {
+        ran(facts,
+            "main",
+            with_args("3", "pr", {{"pr", 7}}),
+            std::format("verdict: x\npr: #7 ({}) https://x/pull/7\nhead: abc", shown));
+    };
+    look("OPEN"); // queued
+    CHECK(state() == "open");
+    look("MERGED");
+    CHECK(state() == "merged");
+    CHECK(merged == std::vector<int>{7});
+}
+
+TEST_CASE("run facts: a PR goes with no gate that is of older files", "[app][ledger]") {
+    RunFacts facts{"/repo"};
+    facts.begin({});
+    facts.on_agent("worker:x", "worker", agent::AgentPhase::start, "m", {".claude/worktrees/x"});
+    const auto gate_of = [&facts](std::string_view agent, int number) {
+        ran(facts,
+            agent,
+            with_args("p", "bash", {{"command", "gh pr create --fill"}}),
+            std::format("exit=0 (1 s)\nhttps://github.com/o/r/pull/{}", number));
+        return facts.ledger().find(number).value_or(agent::PrEntry{}).gate_cmd;
+    };
+    const auto check = with_args("1", "bash", {{"command", "bin/check"}});
+    const auto edit = with_args("2", "write", {{"path", "src/a.cpp"}, {"content", "a"}});
+    ran(facts, "main", check, "exit=0 (3 s)");
+    ran(facts, "worker:x", check, "exit=0 (3 s)");
+    ran(facts, "main", edit, "wrote 1 lines");
+    CHECK(gate_of("main", 12).empty());
+    CHECK(gate_of("worker:x", 13) == "cd .claude/worktrees/x && bin/check"); // its own files
+}
+
+TEST_CASE("run facts: a gate that another agent overruled goes as it stands now", "[app][ledger]") {
     RunFacts facts{"/repo"};
     facts.begin({});
     ran(facts, "main", with_args("1", "bash", {{"command", "bin/check"}}), "exit=0 (3 s)\nok");
@@ -288,7 +337,8 @@ TEST_CASE("run facts: a gate another agent's run overruled goes with no PR", "[a
         "exit=0 (1 s)\nhttps://github.com/o/r/pull/12");
     const auto pr = facts.ledger().find(12).value_or(agent::PrEntry{});
     CHECK(pr.state == "open");
-    CHECK(pr.gate_cmd.empty());
+    CHECK(pr.gate_cmd == "bin/check");
+    CHECK(pr.gate_exit == 1); // in the same checkout: not the 0 main saw
 }
 
 TEST_CASE("run facts: a PR goes with the gate that ran last, a red one too", "[app][ledger]") {

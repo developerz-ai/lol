@@ -2,9 +2,11 @@
 // Caching is automatic, on the prefix of `input`. The system prompt goes there as the first
 // developer message, never as `instructions`: from GPT-6.2 on those are appended after the input
 // and billed in full on every request.
-// Reasoning items come encrypted (what stateless means there) and go back as they came, so a tool
-// loop goes on from its own thinking and its prefix stays the one that was cached. OpenAI drops an
-// item the model of the day cannot read; that is no error.
+// Reasoning items go back as they came, so a tool loop goes on from its own thinking and its prefix
+// stays the one that was cached. A stateless request gets each with its `encrypted_content`,
+// unasked: `include: ["reasoning.encrypted_content"]` is a legacy value the API accepts and does
+// not need (developers.openai.com/api/docs/guides/reasoning, 2026-12-22). OpenAI drops an item the
+// model of the day cannot read; that is no error.
 
 #include "lol/provider/dialect.hpp"
 #include "lol/provider/dialect_util.hpp"

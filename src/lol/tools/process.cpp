@@ -872,9 +872,11 @@ constexpr std::array<std::string_view, 20> kForced{
 };
 
 // Added after the user's own GIT_CONFIG_* entries (git reads them in order: lol's win).
-constexpr std::array<std::pair<std::string_view, std::string_view>, 2> kGitConfig{{
+constexpr std::array<std::pair<std::string_view, std::string_view>, 3> kGitConfig{{
     {"core.pager", "cat"},
     {"core.editor", "true"},
+    // The first `git push` of a new branch sets its upstream instead of failing for want of one.
+    {"push.autoSetupRemote", "true"},
 }};
 
 std::string_view key_of(std::string_view kv) {

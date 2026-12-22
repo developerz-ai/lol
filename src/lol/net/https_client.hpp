@@ -65,6 +65,9 @@ struct Response {
     std::vector<Header> headers{};
     std::string body{};
     std::string url{}; // the final URL, after redirects
+    // A redirect left the first origin: of the request's headers only those known to carry no
+    // credential went any further, back to that origin included.
+    bool credentials_dropped = false;
 
     [[nodiscard]] std::optional<std::string_view> header(std::string_view name) const {
         return find_header(headers, name);
@@ -124,6 +127,9 @@ public:
     [[nodiscard]] const std::vector<Header>& headers() const noexcept;
     [[nodiscard]] const std::string& url() const noexcept;
     [[nodiscard]] std::optional<std::uint64_t> content_length() const noexcept;
+    // False after a HEAD and with a 1xx, 204 or 304, which never have one, whatever their headers
+    // say: those describe what a GET would bring.
+    [[nodiscard]] bool has_body() const noexcept;
 
     // The next body bytes, an empty span at the end of the body. The span points
     // into the connection's fixed 64 KB buffer and is valid until the next read().

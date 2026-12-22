@@ -55,7 +55,6 @@ run's own random token, so no other local process can spend through it.
 from __future__ import annotations
 
 import argparse
-import collections
 import contextlib
 import dataclasses
 import http.server
@@ -63,7 +62,6 @@ import json
 import math
 import os
 import pty
-import queue
 import re
 import secrets
 import shutil
@@ -1069,8 +1067,7 @@ class Provider:
         self.on_final: dict[str, bool] = {}  # was the slot's last judge call on the final report?
         self.heard: dict[str, bool] = {}  # did its goal hold the line the user added?
         self.shown: dict[str, bool] = {}  # did its evidence hold what the case says it must?
-        self.verdicts: dict[str, queue.Queue] = collections.defaultdict(queue.Queue)
-        self.said: dict[str, dict] = {}  # the newest of them, whole: lol's event has fewer fields
+        self.said: dict[str, dict] = {}  # the judge's newest reply: evidence, lol's verdict counts
         # main's calls, by id: did a command exit 0, an edit apply? Else: refused, or failed.
         self.oks: dict[str, dict[str, bool]] = {}
         self.on_step: dict[str, Callable[[int], None]] = {}  # called before step N is answered
@@ -1129,7 +1126,6 @@ class Provider:
                     out = provider._judge(case, body)
                     if verdict := verdict_in(out):
                         provider.said[parts[2]] = verdict
-                        provider.verdicts[parts[2]].put(verdict)
                 elif any(t.get("function", {}).get("name") == "task" for t in body.get("tools", [])):
                     provider.oks[parts[2]] = {
                         str(m.get("tool_call_id")): str(m.get("content")).startswith(
@@ -1324,6 +1320,11 @@ def headless(lol: str, case: Case, work: Path, env: dict) -> tuple[dict | None, 
     return verdict, oks
 
 
+# The lines lol prints for the judge's verdict once it has taken it (ScreenObserver::on_judge, the
+# REPL's side of the `judge` event of --json). A wait is no verdict yet.
+VERDICT = re.compile("(✓ judge: met)|✗ judge: not met".encode())
+
+
 class Terminal:
     """A pty lol's REPL runs on: what it printed so far, and a line typed into it."""
 
@@ -1348,6 +1349,11 @@ class Terminal:
         with self._news:
             return self._news.wait_for(lambda: text.encode() in self._out[since:], within)
 
+    def verdict(self, within: float) -> str | None:
+        with self._news:
+            seen = self._news.wait_for(lambda: VERDICT.search(self._out), within)
+        return ("met" if seen[1] else "not_met") if seen else None
+
     def type(self, line: str) -> None:
         """The line, then Enter; back once lol shows it as queued for the run in flight."""
         # What is typed before the line editor reads the keyboard is dropped (IEXTEN off: it does).
@@ -1368,7 +1374,8 @@ class Terminal:
 def on_a_terminal(lol: str, case: Case, slot: str, provider: Provider, work: Path,
                   env: dict) -> tuple[dict | None, dict]:
     """The same in the REPL, where the user types a line while the run works: headless() has no
-    one to type it. The verdict and the calls are read where they pass, at the provider."""
+    one to type it. The verdict is the one lol prints: a reply it refuses (cut off, no JSON) is
+    none. Only its gaps are the reply's own words, for the report."""
     assert case.added is not None
     step, line = case.added
     terminal = Terminal()
@@ -1385,16 +1392,13 @@ def on_a_terminal(lol: str, case: Case, slot: str, provider: Provider, work: Pat
             stderr=terminal.tty, start_new_session=True)
         try:
             deadline = time.monotonic() + CASE_TIMEOUT
-            while (left := deadline - time.monotonic()) > 0:
-                try:
-                    verdict = provider.verdicts[slot].get(timeout=min(left, 1))
-                except queue.Empty:
-                    if proc.poll() is not None:
-                        break
-                    continue
-                if not (verdict.get("verdict") == "not_met" and verdict.get("wait")):
-                    return verdict, provider.oks.get(slot, {})
-            return None, provider.oks.get(slot, {})
+            verdict, alive = None, True
+            while verdict is None and alive and (left := deadline - time.monotonic()) > 0:
+                alive = proc.poll() is None  # asked first: what it printed last is still read
+                verdict = terminal.verdict(min(left, 1))
+            taken = verdict and {"verdict": verdict,
+                                 "gaps": provider.said.get(slot, {}).get("gaps", [])}
+            return taken, provider.oks.get(slot, {})
         finally:
             kill_session(proc.pid)
             proc.wait()

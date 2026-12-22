@@ -111,7 +111,7 @@ std::optional<Redirect> check_push(const GitCall& g, const Where& where) {
                     a == "--exec") &&
                    i + 1 < g.args.size()) {
             ++i;
-        } else if (a == "--delete" || a == "-d") {
+        } else if (a == "--delete") {
             deleting = true;
         } else if (a == "--all" || a == "--branches" || a == "--mirror") {
             every_branch = true;
@@ -120,11 +120,11 @@ std::optional<Redirect> check_push(const GitCall& g, const Where& where) {
             continue;
         } else if (a.starts_with("-") && a.size() > 1) {
             const auto letters = std::string_view(a).substr(1);
-            if (std::ranges::all_of(
-                    letters,
-                    [](char c) { return std::isalpha(static_cast<unsigned char>(c)) != 0; }) &&
-                letters.contains('f')) {
-                force_flag = true;
+            if (std::ranges::all_of(letters, [](char c) {
+                    return std::isalpha(static_cast<unsigned char>(c)) != 0;
+                })) {
+                force_flag = force_flag || letters.contains('f');
+                deleting = deleting || letters.contains('d');
             }
         } else {
             positional.push_back(a);
@@ -268,19 +268,20 @@ public:
 
     // `gh api … -f body=…`: the one field of it that is prose for people.
     PublicText api_body(std::size_t from) {
+        static constexpr std::array<std::string_view, 4> kFields{
+            "--field", "-F", "--raw-field", "-f"};
         constexpr std::string_view kBody = "body=";
-        for (std::size_t k = from; k + 1 < words_.size(); ++k) {
-            const auto& f = words_[k];
-            const bool typed = f == "-F" || f == "--field"; // `@file` is read
-            if ((!typed && f != "-f" && f != "--raw-field") || !words_[k + 1].starts_with(kBody)) {
+        for (std::size_t k = from; k < words_.size(); ++k) {
+            const auto field = first_value(k, kFields);
+            if (!field || !field->text.starts_with(kBody)) {
                 continue;
             }
-            const auto value = words_[k + 1].substr(kBody.size());
-            const bool expands = parsed_.expands[at_][k + 1];
+            const auto value = field->text.substr(kBody.size());
+            const bool typed = field->flag == "--field" || field->flag == "-F";
             if (typed && value.starts_with('@')) {
-                read(value.substr(1), expands);
+                read(value.substr(1), field->expands);
             } else {
-                add(value, expands);
+                add(value, field->expands);
             }
         }
         return std::move(out_);
@@ -429,9 +430,10 @@ check_gh(const Parsed& parsed, std::size_t at, std::span<const Where> places) {
                                     "`--body '…'` or `--body-file <file>` here, never --fill.{}",
                                     tool)};
     }
-    auto bad = scan_public_text(creates_pr ? said.text + said.filed : said.text);
+    const auto* const known = places.front().known;
+    auto bad = scan_public_text(creates_pr ? said.text + said.filed : said.text, known);
     if (!bad && !creates_pr) {
-        bad = scan_secrets(said.filed);
+        bad = scan_secrets(said.filed, known);
     }
     if (bad) {
         return Redirect{std::format("not run: the text of `{}` is public; {}", command, *bad)};
@@ -442,14 +444,20 @@ check_gh(const Parsed& parsed, std::size_t at, std::span<const Where> places) {
 Verdict inspect_one(std::string_view command, const Where& start, int depth) {
     const auto parsed = parse_commands(command);
     const auto& commands = parsed.commands;
-    // Where each command may run: `cd <literal dir>` moves there, but a subshell's cd ends with it
-    // and one that fails goes nowhere, so then both places count (as Keeper::change_dir).
+    // Where each command may run: `cd <literal dir>` moves there, but a subshell's cd ends with it,
+    // one that fails goes nowhere, and one may not run at all: then both places count (as
+    // Keeper::change_dir).
     std::vector<Where> wheres{start};
+    std::vector<Where> stayed; // where the line is, had a `cd` in the list before been skipped
     for (std::size_t at = 0; at < commands.size(); ++at) {
+        if (at > 0 && parsed.links[at - 1] != Link::and_then) {
+            wheres.insert(wheres.end(), stayed.begin(), stayed.end());
+            stayed.clear();
+        }
         const auto& w = commands[at];
         const auto i = command_index(w);
-        if (literal_cd(w)) {
-            const std::filesystem::path to(w[1]);
+        const Words called(w.begin() + static_cast<std::ptrdiff_t>(i), w.end());
+        if (cd_target(called)) {
             std::vector<Where> next;
             const auto add = [&next](Where place) {
                 if (std::ranges::none_of(next,
@@ -457,14 +465,21 @@ Verdict inspect_one(std::string_view command, const Where& start, int depth) {
                     next.push_back(std::move(place));
                 }
             };
+            if (cd_may_not_last(parsed, at)) {
+                stayed.insert(stayed.end(), wheres.begin(), wheres.end());
+            }
             for (const auto& where : wheres) {
-                auto moved = where;
-                moved.cwd = (to.is_absolute() ? to : where.cwd / to).lexically_normal();
+                const auto to = cd_to(called, where.cwd);
                 std::error_code ec;
-                if (parsed.nested || !std::filesystem::is_directory(moved.cwd, ec)) {
+                if (parsed.nested || i > 0 || called.front() == "pushd" || !to ||
+                    !std::filesystem::is_directory(*to, ec)) {
                     add(where);
                 }
-                add(std::move(moved));
+                if (to) {
+                    auto moved = where;
+                    moved.cwd = *to;
+                    add(std::move(moved));
+                }
             }
             // A line of many relative cds in subshells doubles them each time: the newest count.
             constexpr std::size_t kMostPlaces = 32;

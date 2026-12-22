@@ -278,6 +278,11 @@ TEST_CASE("plan status: a proof is written once, whatever its lines, escapes or 
           "evidence:  # proofs\n  - \"a → exit 0\"\n  - \"it's → exit 0\"\n  - \"b → exit 0\"\n"
           "works: []\n");
 
+    // A doubled apostrophe closes no quote: the comma after it splits nothing.
+    CHECK(with_mechanics("evidence: ['it''s a,b → exit 0', 'a → exit 0']\nworks: []\n", facts) ==
+          "evidence:\n  - \"it's a,b → exit 0\"\n  - \"a → exit 0\"\n  - \"b → exit 0\"\n"
+          "works: []\n");
+
     // Over several lines, an escaped quote and a bracket in an item: the same block list.
     CHECK(with_mechanics("evidence: [\n  \"a \\\"]\\\" → exit 0\",\n  'c → exit 0'\n]  # proofs\n"
                          "works: []\n",

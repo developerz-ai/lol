@@ -32,8 +32,11 @@ public:
 };
 
 // The record of one reply, by a model whose list says 1, 2 and (cached) 0.1 USD per million.
-UsageRecord
-record_of(std::string_view base, Dialect dialect, lol::net::Response reply, bool priced = true) {
+UsageRecord record_of(std::string_view base,
+                      Dialect dialect,
+                      lol::net::Response reply,
+                      bool priced = true,
+                      bool whole = true) {
     FakeTransport transport;
     MemoryKv kv;
     FakeClock clock;
@@ -64,7 +67,7 @@ record_of(std::string_view base, Dialect dialect, lol::net::Response reply, bool
                                        .messages = {Message{.parts = {Text{"hi"}}}},
                                        .agent = "main"},
                                sink))
-                .has_value());
+                .has_value() == whole);
     REQUIRE(records.usage.size() == 1);
     return records.usage.front();
 }
@@ -89,14 +92,49 @@ auto usd(double v) {
 
 } // namespace
 
-TEST_CASE("cost: a 0, a negative or a missing cost is not a free reply", "[provider][cost]") {
+TEST_CASE("cost: a cost the reply does not say is the list's", "[provider][cost]") {
     for (const auto* more :
-         {"", R"(,"cost":0)", R"(,"cost":null)", R"(,"cost":-1)", R"(,"cost":{"total":3})"}) {
+         {"",
+          R"(,"cost":null)",
+          R"(,"cost":-1)",
+          R"(,"cost":{"total":3})",
+          // The user's own upstream key: a fee of 0, and what the upstream took is not said.
+          R"(,"cost":0,"is_byok":true,"cost_details":{"upstream_inference_cost":null})"}) {
         CAPTURE(more);
         const auto record = record_of(kOpenRouter, Dialect::openai_chat, chat_reply(more));
         CHECK_THAT(must(record.cost_usd), usd(kList));
         CHECK_THAT(must(record.ceiling_usd), usd(kList));
     }
+}
+
+TEST_CASE("cost: a reported 0 is what the reply cost, for the cap too", "[provider][cost]") {
+    // Failure first: it was counted at the list price, so a cap could end a run that cost nothing.
+    for (const auto* more :
+         {R"(,"cost":0)",
+          R"(,"cost":0,"is_byok":false,"cost_details":{"upstream_inference_cost":null})"}) {
+        CAPTURE(more);
+        const auto record = record_of(kOpenRouter, Dialect::openai_chat, chat_reply(more));
+        CHECK(record.cost_usd == 0.0);
+        CHECK(record.ceiling_usd == 0.0);
+        CHECK_FALSE(record.estimated);
+    }
+}
+
+TEST_CASE("cost: a 0 at the start of a reply is no bill yet", "[provider][cost]") {
+    // Cut before its last count: what came is estimated, never taken for free.
+    const auto record = record_of(
+        kOpenRouter,
+        Dialect::anthropic,
+        response(200,
+                 "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1000,"
+                 "\"output_tokens\":0,\"cost\":0}}}\n\n"
+                 "data: {\"type\":\"content_block_start\",\"index\":0,"
+                 "\"content_block\":{\"type\":\"text\",\"text\":\"Hel\"}}\n\n",
+                 {{"content-type", "text/event-stream"}}),
+        true,
+        false);
+    CHECK(record.estimated);
+    CHECK(must(record.cost_usd) >= 0.001);
 }
 
 TEST_CASE("cost: another server's `cost` is in a unit lol does not know", "[provider][cost]") {

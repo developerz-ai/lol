@@ -120,8 +120,8 @@ boost::asio::awaitable<ToolResult> run_write(const Args& args, Ctx& ctx) {
     auto r = ctx.agent.redirected.contains(path)
                  ? std::nullopt
                  : guards::redirect_write(path, {.repo_root = ctx.repo_root, .cwd = ctx.cwd});
+    const auto asked = path;
     if (r) {
-        ctx.agent.redirected.insert(path);
         note = std::format(
             "\n{}; if the user wants it there, write it to {} again", r->note, path.string());
         path = std::move(r->path);
@@ -164,6 +164,9 @@ boost::asio::awaitable<ToolResult> run_write(const Args& args, Ctx& ctx) {
         co_return fail(done.error());
     }
     record_write(ctx.agent, path, done->written);
+    if (r) {
+        ctx.agent.redirected.insert(asked); // the note above has said so by now, and only now
+    }
     co_return ok(std::format("wrote {} lines to {}{}", done->lines, path.string(), note));
 }
 

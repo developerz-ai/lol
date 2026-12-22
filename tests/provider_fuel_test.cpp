@@ -211,6 +211,11 @@ TEST_CASE("usage limits: only far resets are waits", "[provider][fuel]") {
         Error{.status = 503, .body = R"({"resetAt":"2026-12-14T13:00:00Z"})"}, now));
     CHECK_FALSE(usage_limit_reset(Error{.status = 429, .headers = {{"retry-after", "5"}}}, now));
     CHECK_FALSE(usage_limit_reset(Error{.status = 429, .body = "usage limit reached"}, now));
+    // An empty balance: no clock fills it, whatever a header says.
+    CHECK_FALSE(usage_limit_reset(Error{.status = 429,
+                                        .body = R"({"error":{"code":"1113"}})",
+                                        .headers = {{"retry-after", "3600"}}},
+                                  now));
 
     CHECK(usage_limit_reset(Error{.status = 429, .headers = {{"retry-after", "3600"}}}, now) ==
           at("2026-12-14T13:00:00Z"));

@@ -2,10 +2,13 @@
 
 #include "lol/provider/messages.hpp"
 
+#include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 // A call that brings back, byte for byte, what the same call brought before is answered with one
@@ -20,11 +23,40 @@ inline constexpr std::size_t kRepeatMin = 512;
 // What of a result can repeat: all of it, but for `bash` not its first line (`exit=0 (12 ms)`).
 [[nodiscard]] std::string_view repeatable(std::string_view tool, std::string_view result);
 
-// Steps from the end of `history` (the reply whose calls just ran) up to the newest result that
-// holds `body` whole and answered the same call, alone or in a batch; nullopt = none does.
-[[nodiscard]] std::optional<std::size_t> steps_to_same(const provider::Messages& history,
-                                                       const provider::ToolCall& call,
-                                                       std::string_view body);
+// The bytes of one result of a step that can repeat, and where they stand in it.
+struct Body {
+    std::uint64_t call = 0; // the call's fingerprint
+    std::uint64_t key = 0;  // of the call and the bytes; 0: nothing in it can repeat
+    std::size_t from = 0;
+    std::size_t size = 0;
+    bool line = false; // a line stands there instead
+
+    [[nodiscard]] std::string_view in(std::string_view result) const {
+        return result.substr(std::min(from, result.size()), size);
+    }
+};
+
+// Where the history holds what each call brought. An entry is only a place to look: the line is
+// given when the very bytes stand there now, else the result is.
+class Brought {
+public:
+    // The result with `body` is part of message `at`.
+    void note(const Body& body, std::size_t at) { at_.insert_or_assign(body.key, at); }
+
+    // Steps from the end of `history` (the reply whose calls just ran) up to the result with the
+    // same `bytes` for the same call, alone or in a batch; nullopt = it is not there.
+    [[nodiscard]] std::optional<std::size_t> steps_to(const provider::Messages& history,
+                                                      const provider::ToolCall& call,
+                                                      std::string_view tool,
+                                                      std::uint64_t key,
+                                                      std::string_view bytes) const;
+
+    // The messages moved.
+    void clear() { at_.clear(); }
+
+private:
+    std::unordered_map<std::uint64_t, std::size_t> at_; // Body::key → message
+};
 
 // The line for `bytes` bytes, `steps` steps above; 0 = above in the same reply.
 [[nodiscard]] std::string repeat_line(std::size_t bytes, std::size_t steps);
@@ -45,7 +77,7 @@ struct Repeated {
 
 // Before the messages in front of `tail` go: each line from `tail` on that points at one of them
 // gets the result itself back, the last step's always, older ones while `room` bytes last. What
-// does not fit, or came in a batch, says that it is gone.
+// does not fit, came in a batch, or may be either of two results, says that it is gone.
 void bring_repeats_along(provider::Messages& history, std::size_t tail, std::size_t room);
 
 } // namespace lol::agent

@@ -58,6 +58,7 @@ struct ModelInfo {
     std::int64_t context = 0;    // 0 = unknown
     std::int64_t max_output = 0; // 0 = unknown
     std::optional<Pricing> pricing{};
+    bool price_varies = false; // listed at -1 (OpenRouter's routers): who answers sets the price
     std::optional<bool> tools{};
     std::optional<bool> reasoning{};
     std::optional<bool> images{}; // takes image input

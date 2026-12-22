@@ -4,6 +4,7 @@
 // (a path, a symbol, a server), so an error can say the corrected call instead of just "not found".
 
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <optional>
 #include <span>
@@ -29,12 +30,17 @@ nearest(std::string_view want, std::span<const std::string> candidates, std::siz
 [[nodiscard]] std::optional<std::filesystem::path>
 nearest_path(const std::filesystem::path& missing);
 
+// What a glob that starts with `/` starts from: `glob` and `edit {paths}` take it as any path,
+// grep as .gitignore does.
+enum class LeadingSlash : std::uint8_t { file_system, search_root };
+
 // A file glob as a model writes it, as the search under `root` takes it, so a search that would
 // match nothing finds what was meant: `src/**/*.ts` from the cwd while the path already is src
 // (`**/*.ts`), a directory (`src/api` → `src/api/**`), a list (`*.ts,*.tsx` → `{*.ts,*.tsx}`). A
 // leading `!` stays. A glob that has a meaning as it stands is returned as it is.
 [[nodiscard]] std::string meant_glob(std::string_view glob,
                                      const std::filesystem::path& root,
-                                     const std::filesystem::path& cwd);
+                                     const std::filesystem::path& cwd,
+                                     LeadingSlash slash = LeadingSlash::file_system);
 
 } // namespace lol::tools

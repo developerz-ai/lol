@@ -38,7 +38,7 @@ struct Box {
     app::RegistryToolbox box{registry, executor, h.services, {{}, h.dir.path(), "s"}};
 
     Box() {
-        mcp.start({test::fake_stdio("fake")});
+        mcp.reconcile({test::fake_stdio("fake")});
         const auto added = registry.add(tools::mcp::gateway_tool(mcp, tools::Tier::main));
         REQUIRE(added);
     }

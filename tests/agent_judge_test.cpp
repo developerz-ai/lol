@@ -275,7 +275,9 @@ TEST_CASE("evidence: a run that never went to the forge asks it nothing", "[agen
     };
     log.record({"main", "make test", 0});
     log.record({"main", "git -C ../wt status", 0});
-    CHECK(states() == "none: this run opened no PR and pushed nothing");
+    log.record({"main", "make pr", 0}); // what a script does is not seen
+    CHECK(states() == "unknown: lol saw no push and no PR of this run, and does not see what a "
+                      "script does");
     CHECK(std::ranges::none_of(shell.commands(), [](const auto& c) { return c.contains("gh "); }));
 
     // Seen: a push from a worktree, and the judge was told that nothing was pushed.
@@ -354,7 +356,7 @@ TEST_CASE("evidence: diff stat, untracked files, PR states, plan status.yml", "[
         dir,
         log);
     CHECK(ev.diff_stat == "a.cpp | +1 -1\nnew file new.cpp");
-    CHECK(ev.pr_states == "(this run opened no PR; your newest 10)\n#3 OPEN feat/x");
+    CHECK(ev.pr_states == "(lol recorded no PR of this run; your newest 10)\n#3 OPEN feat/x");
     CHECK(std::ranges::any_of(shell.commands(), [](const auto& c) { // did its head pass?
         return c.contains("gh pr list") && c.contains("headRefOid,statusCheckRollup");
     }));

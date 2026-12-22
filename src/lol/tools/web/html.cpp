@@ -868,9 +868,12 @@ private:
             fragment != std::string::npos && std::string_view(url).substr(0, fragment) == page_) {
             return {};
         }
-        if (!origin_.empty() && url.size() > origin_.size() && url.starts_with(origin_) &&
-            url[origin_.size()] == '/') {
-            url.erase(0, origin_.size());
+        if (!origin_.empty() && url.starts_with(origin_)) {
+            const auto path = std::string_view(url).substr(origin_.size());
+            // `//x`, and to a browser `/\x`, is the host x.
+            if (path.starts_with('/') && !path.starts_with("//") && !path.starts_with("/\\")) {
+                url.erase(0, origin_.size());
+            }
         }
         return url;
     }
@@ -1006,9 +1009,15 @@ private:
                 if (!td->has_class("blob-code") || unseen(*td)) {
                     continue;
                 }
-                std::string line; // the cell's own markup is indented around the code
+                std::string line;
                 for (const auto& c : td->children) {
-                    line += c->is_text() ? "" : code_text(*c);
+                    auto text = code_text(*c);
+                    // A line break in the cell's own text, and the indentation after it, is markup.
+                    for (auto nl = text.find('\n'); c->is_text() && nl != std::string::npos;
+                         nl = text.find('\n')) {
+                        text.erase(nl, text.find_first_not_of(" \t\r\n", nl) - nl);
+                    }
+                    line += text;
                 }
                 std::erase(line, '\n');
                 out += td->has_class("blob-code-addition")   ? '+'

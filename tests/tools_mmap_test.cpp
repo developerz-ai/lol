@@ -4,6 +4,7 @@
 
 #include "support/tools_fakes.hpp"
 #include <fcntl.h>
+#include <sys/ptrace.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -271,7 +272,147 @@ void die_as_killed() {
     (void)::kill(::getpid(), SIGKILL);
 }
 
+enum class Ran : std::uint8_t { killed, to_its_end, untraceable };
+
+// Runs `f` in a child process that is killed as it enters its `n`-th system call, so between two of
+// them whatever they are.
+template <class F>
+Ran killed_at_call(int n, F&& f) {
+    const auto pid = ::fork();
+    REQUIRE(pid >= 0);
+    if (pid == 0) {
+        if (::ptrace(PTRACE_TRACEME, 0, nullptr, nullptr) != 0) {
+            ::_exit(1);
+        }
+        (void)::raise(SIGSTOP);
+        f();
+        ::_exit(0);
+    }
+    int status = 0;
+    REQUIRE(::waitpid(pid, &status, 0) == pid);
+    if (WIFEXITED(status)) {
+        return Ran::untraceable;
+    }
+    // Each call stops it twice: where it enters, where it leaves.
+    for (int stop = 0; stop < (2 * n) + 1; ++stop) {
+        REQUIRE(::ptrace(PTRACE_SYSCALL, pid, nullptr, nullptr) == 0);
+        REQUIRE(::waitpid(pid, &status, 0) == pid);
+        if (WIFEXITED(status)) {
+            return Ran::to_its_end;
+        }
+        REQUIRE(WIFSTOPPED(status));
+    }
+    REQUIRE(::kill(pid, SIGKILL) == 0);
+    REQUIRE(::waitpid(pid, &status, 0) == pid);
+    return Ran::killed;
+}
+
 } // namespace
+
+TEST_CASE("FileBatch: killed at any system call, it is swept to all of the files or none",
+          "[tools][mmap]") {
+    // The sweep deleted the backups of a batch killed between two renames: one file new, one old,
+    // and the first one's old content gone.
+    const std::array<std::string, 3> names{"a.txt", "b.txt", "c.txt"};
+    bool told = false; // the half-done batch whose file someone worked on
+    int half = 0;
+    for (int n = 0;; ++n) {
+        TempDir dir;
+        const TempDir scratch;
+        const auto journals = FileBatch::journals(scratch.path());
+        std::vector<std::filesystem::path> files;
+        for (const auto& name : names) {
+            files.push_back(put(dir, name, "old " + name));
+        }
+        const auto ran = killed_at_call(n, [&] {
+            FileBatch batch(journals);
+            for (const auto& f : files) {
+                const auto fresh = "new " + f.filename().string();
+                [[maybe_unused]] const auto staged =
+                    batch.stage(f, ByteSource{.bytes = fresh}, {}, stamp_of(f));
+            }
+            [[maybe_unused]] const auto written = batch.commit();
+        });
+        if (ran == Ran::untraceable) {
+            SKIP("a child process cannot be traced here");
+        }
+        const auto is_new = [&dir](const std::string& name) {
+            return slurp(dir, name).starts_with("new ");
+        };
+        const auto news = std::ranges::count_if(names, is_new);
+        half += news != 0 && news != 3 ? 1 : 0;
+        INFO("killed at call " << n << ", " << news << " files new");
+        if (news == 1 && !told) {
+            told = true;
+            std::ofstream(files[0], std::ios::app) << " and mine";
+            FileBatch::sweep(journals);
+            CHECK(slurp(dir, "a.txt") == "new a.txt and mine");
+            CHECK(slurp(dir, "b.txt") == "old b.txt");
+            const auto left = names_in(dir.path());
+            CHECK(std::ranges::any_of(left, [&dir](const std::string& name) {
+                return name.starts_with(".a.txt.lol-") && slurp(dir, name) == "old a.txt";
+            }));
+            continue;
+        }
+        FileBatch::sweep(journals);
+        const auto now = std::ranges::count_if(names, is_new);
+        REQUIRE((now == 0 || now == 3));
+        for (const auto& name : names) {
+            REQUIRE(slurp(dir, name) == (now == 0 ? "old " : "new ") + name);
+        }
+        REQUIRE(names_in(journals.parent_path()).size() <= 1);
+        REQUIRE((!std::filesystem::exists(journals) || names_in(journals).empty()));
+        // At most the temp file it was killed right after making, still empty.
+        auto left = names_in(dir.path());
+        std::erase_if(
+            left, [&names](const std::string& name) { return std::ranges::contains(names, name); });
+        REQUIRE(left.size() <= 1);
+        REQUIRE((left.empty() || slurp(dir, left[0]).empty()));
+        if (ran == Ran::to_its_end) {
+            CHECK(now == 3);
+            CHECK(left.empty());
+            break;
+        }
+    }
+    CHECK(told);
+    CHECK(half > 0);
+}
+
+TEST_CASE("FileBatch: a sweep deletes the file the batch made, not another of that name",
+          "[tools][mmap]") {
+    TempDir dir;
+    const TempDir scratch;
+    const auto other = put(dir, ".a.txt.lol-0123abcd", "it was there before");
+    const auto made = put(dir, ".b.txt.lol-0123abcd", "half");
+    const auto journal = put(scratch, "batch/.batch.lol-00000000.journal", "");
+    const auto id = [](const std::filesystem::path& p) {
+        struct stat st{};
+        REQUIRE(::stat(p.c_str(), &st) == 0);
+        return std::format("{}:{}", st.st_dev, st.st_ino) + '\0';
+    };
+    const std::string none(2, '\0'); // a temp file: the backup of nothing
+    std::ofstream(journal) << id(journal) << id(journal) << other.string() << '\0' << none
+                           << id(made) << made.string() << '\0' << none;
+    FileBatch::sweep(FileBatch::journals(scratch.path()));
+    CHECK(std::filesystem::exists(other));
+    CHECK_FALSE(std::filesystem::exists(made));
+    CHECK_FALSE(std::filesystem::exists(journal));
+}
+
+TEST_CASE("replace_one: a file whose mode shuts its owner out is replaced and synced",
+          "[tools][mmap]") {
+    if (::geteuid() == 0) {
+        SKIP("root opens every file");
+    }
+    TempDir dir;
+    const auto p = put(dir, "a.txt", "old");
+    REQUIRE(::chmod(p.c_str(), 0) == 0);
+    const auto done = replace_one({}, p, ByteSource{.bytes = "new"}, {}, stamp_of(p));
+    INFO((done ? std::string() : done.error()));
+    CHECK(done);
+    REQUIRE(::chmod(p.c_str(), 0600) == 0);
+    CHECK(slurp(dir, "a.txt") == "new");
+}
 
 TEST_CASE("FileBatch: what a killed batch left beside the files is swept", "[tools][mmap]") {
     // FT17: a kill -9 while a codemod staged left one hidden temp file per file, for good.

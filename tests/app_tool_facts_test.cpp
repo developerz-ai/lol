@@ -82,14 +82,6 @@ TEST_CASE("app facts: PRs from pr_write and from gh in bash", "[app]") {
     CHECK(pr_event(call("bash", R"({"command":"git push && gh pr create --fill"})"),
                    result("exit=0 (900 ms)\nhttps://github.com/o/r/pull/7\n")) ==
           PrEvent{.number = 7});
-    CHECK(pr_event(call("bash", R"({"command":"gh pr merge 7 --squash"})"),
-                   result("exit=0 (9 ms)")) == PrEvent{.number = 7, .merged = true});
-    CHECK(pr_event(call("bash", R"({"command":"cd a && GH_HOST=h gh pr merge 7"})"),
-                   result("exit=0 (9 ms)")) == PrEvent{.number = 7, .merged = true});
-    // The command names none: it is the one of the branch checked out.
-    CHECK(
-        pr_event(call("bash", R"({"command":"gh pr merge --squash"})"), result("exit=0 (9 ms)")) ==
-        PrEvent{.number = 0, .merged = true, .of_branch = true});
 }
 
 TEST_CASE("app facts: tool lines", "[app]") {
@@ -103,10 +95,11 @@ TEST_CASE("app facts: tool lines", "[app]") {
     CHECK(tool_line_of(bash, red).note == "(exit 2)");
     CHECK(tool_line_of(bash, red).output.contains("boom"));
     CHECK(worth_showing(bash, red));
-    const auto merged =
+    // What it did is GitHub's to say: the line says what was asked.
+    const auto merge =
         tool_line_of(call("bash", R"({"command":"gh pr merge 7"})"), result("exit=0 (9 ms)"));
-    CHECK(merged.name == "PR");
-    CHECK(merged.summary == "#7 merged");
+    CHECK(merge.name == "bash");
+    CHECK(merge.summary == "gh pr merge 7");
     // Which one failed, when two directories have one.
     CHECK(check_facts(call("bash", R"({"command":"cd app && make test"})"), red) ==
           std::vector<CheckFact>{{"cd app && make test", 2}});
@@ -230,6 +223,9 @@ TEST_CASE("app facts: the line names what was taken away, wherever it stands in 
     CHECK(tool_line_of(shell("git push && rm -rf w && gh pr create --fill"),
                        result("exit=0 (9 ms)\nhttps://github.com/o/r/pull/7"))
               .summary == "#7 opened · rm -rf w");
+    CHECK(tool_line_of(shell("gh pr create --head a --fill && gh pr merge --squash"),
+                       result("exit=0 (9 ms)\nhttps://github.com/o/r/pull/7"))
+              .summary == "#7 opened · gh pr merge --squash");
 }
 
 TEST_CASE("app facts: what runs another command hides no deletion", "[app]") {
@@ -352,7 +348,19 @@ TEST_CASE("app facts: a check whose exit code the shell line still tells is repo
                   "exit=0 (3 ms)\n[exit codes of the pipe: 0 1 0]",
                   {{"make build && make test", 0}}},
              // The pipe's own exit code, when the line asked for it.
-             Case{"set -o pipefail; make test | tee log", "exit=2 (3 ms)", {{"make test", 2}}},
+             Case{"set -o pipefail; make test | tee log", "exit=0 (3 ms)", {{"make test", 0}}},
+             // A shell of its own: `set` and `cd` in it end with it.
+             Case{"(set -e; true); make test; echo done", "exit=0 (3 ms)", {{"make test", {}}}},
+             Case{"(cd web && npm test) && (cd api && npm test) && make lint",
+                  "exit=0 (3 ms)",
+                  {{"cd web && npm test", 0}, {"cd api && npm test", 0}, {"make lint", 0}}},
+             Case{"cd web && npm test && cd ../api && npm test",
+                  "exit=2 (3 ms)",
+                  {{"cd web && npm test && cd api && npm test", 2}}}, // one of them
+             Case{"cd app && cd lib && make test",
+                  "exit=0 (3 ms)",
+                  {{"cd app/lib && make test", 0}}},
+             Case{"cd app/ && cd .. && make test", "exit=0 (3 ms)", {{"make test", 0}}},
              Case{"set -euo pipefail\nmake build\nmake test 2>&1 | tail -3",
                   "exit=0 (3 ms)",
                   {{"make build && make test", 0}}},
@@ -408,7 +416,8 @@ TEST_CASE("app facts: a check whose exit code the shell line hides has none", "[
              {"cd app 2>/dev/null; make test", "exit=0 (3 ms)"},
              {"make test 2>&1 | tail -5", "exit=0 (3 ms)\n[exit codes of the pipe: 0 0 0]"},
              {"make test 2>&1 | tail -5; ls", "exit=0 (3 ms)\n[exit codes of the pipe: 0 0]"},
-             {"make build && make test | tail -5", "exit=1 (3 ms)"}, // which one is not known
+             {"make build && make test | tail -5", "exit=1 (3 ms)"},    // which one is not known
+             {"set -o pipefail; make test | tee log", "exit=2 (3 ms)"}, // it may be tee's
              {"set -o pipefail; set +o pipefail; make test | tail", "exit=0 (3 ms)"},
              // The program prints the same line: which one is the shell's is not known.
              {"make test; echo \"exit $?\"; ls", "exit=0 (3 ms)\nexit 0\nexit 1"},
@@ -423,114 +432,90 @@ TEST_CASE("app facts: a check whose exit code the shell line hides has none", "[
     }
 }
 
-TEST_CASE("app facts: a merge is read from the forms gh takes", "[app]") {
+TEST_CASE("app facts: a PR is opened by the URL that gh prints for it", "[app]") {
+    const std::string seven = "\nhttps://github.com/o/r/pull/7";
+    for (const auto& [line, said] : std::vector<std::pair<std::string_view, std::string>>{
+             {"gh pr create --fill", "exit=0 (9 ms)" + seven},
+             {"cat notes.md && gh pr create --fill", "exit=0 (9 ms)\nsee #6" + seven},
+             // GitHub answers a push with a /pull/ link of its own.
+             {"git push -u origin feat/x && gh pr create --fill",
+              "exit=0 (9 ms)\nremote: Create a pull request for 'feat/x' on GitHub by visiting:\n"
+              "remote:   https://github.com/o/r/pull/new/feat/x" +
+                  seven},
+             // What came after it on the line failed.
+             {"git push -u origin x && gh pr create --fill && gh pr checks --watch",
+              "exit=1 (9 s)" + seven + "\nbuild\tfail"}}) {
+        CAPTURE(line);
+        CHECK(pr_event(shell(line), result(said)) == PrEvent{.number = 7});
+    }
+    for (const auto& [line, said] : std::vector<std::pair<std::string_view, std::string>>{
+             // It was there before: gh names it, and nothing was opened.
+             {"gh pr create --fill && gh pr checks --watch",
+              "exit=1 (9 ms)\na pull request for branch \"x\" into branch \"main\" already "
+              "exists:" +
+                  seven},
+             // The URL is another command's: the create failed, or never ran.
+             {"gh pr view 7 --json url -q .url && gh pr create --fill", "exit=1 (9 ms)" + seven},
+             {"gh pr view 7 --json url -q .url || gh pr create --fill", "exit=0 (9 ms)" + seven},
+             {"cat pr-url.txt; gh pr create --fill", "exit=1 (9 ms)" + seven},
+             {"tail -1 pr-url.txt; gh pr create --fill", "exit=1 (9 ms)" + seven},
+             {"git commit -m 'as in PR 7' && gh pr create --fill",
+              "exit=1 (9 ms)\n[x 1a2b3c4] as in https://github.com/o/r/pull/7\nno commits"},
+             // Which one is it?
+             {"gh pr view 6 --json url -q .url && gh pr create --fill",
+              "exit=0 (9 ms)\nhttps://github.com/o/r/pull/6" + seven},
+             {"gh -R o/other pr create --fill", "exit=0 (9 ms)" + seven}}) {
+        CAPTURE(line);
+        CHECK_FALSE(pr_event(shell(line), result(said)));
+    }
+}
+
+TEST_CASE("app facts: no shell line proves a merge", "[app]") {
+    for (const auto& [line, said] : std::vector<std::pair<std::string_view, std::string_view>>{
+             {"gh pr merge 7 --squash", ""},
+             {"gh pr create --fill && gh pr merge 7", ""},
+             {"gh pr view 7 --json state -q .state", "\nMERGED"},
+             {"gh pr view 7 --json number,state", "\n{\"number\":7,\"state\":\"MERGED\"}"},
+             {"gh api -X PUT repos/o/r/pulls/7/merge", "\n{\"merged\":true}"}}) {
+        CAPTURE(line);
+        CHECK_FALSE(pr_event(shell(line), result("exit=0 (9 ms)" + std::string{said})));
+    }
+    using Numbers = std::vector<int>;
     const auto done = result("exit=0 (9 ms)");
-    const auto merged = PrEvent{.number = 7, .merged = true};
     for (const auto* const line : {"gh pr merge --squash --delete-branch 7",
                                    "gh pr merge '#7' -s",
+                                   "gh pr merge 7 --auto --squash",
                                    "gh pr merge -t 'feat: 12 more' -b '' 7 --squash",
                                    "GH_TOKEN=\"$(cat t)\" gh pr merge 7",
                                    "timeout 60 gh pr merge 7 --squash",
                                    "cd a\ngh pr merge 7 --squash"}) {
         CAPTURE(line);
-        CHECK(pr_event(shell(line), done) == merged);
+        CHECK(merges_asked(shell(line), done) == Numbers{7});
     }
-    CHECK(pr_event(shell("gh pr create --fill && gh pr merge --squash"),
-                   result("exit=0 (9 ms)\nhttps://github.com/o/r/pull/7")) == merged);
-    CHECK(pr_event(shell("gh api -X PUT repos/o/r/pulls/7/merge -f merge_method=squash"),
-                   result("exit=0 (9 ms)\n{\"sha\":\"a\",\"merged\":true,\"message\":\"m\"}")) ==
-          PrEvent{.merged = true});
-    // Opened, and what came after it on the line failed.
-    CHECK(pr_event(shell("git push -u origin x && gh pr create --fill && gh pr checks --watch"),
-                   result("exit=1 (9 s)\nhttps://github.com/o/r/pull/7\nbuild\tfail", true)) ==
-          PrEvent{.number = 7});
-    CHECK_FALSE(
-        pr_event(shell("gh pr create --fill && gh pr checks --watch"),
-                 result("exit=1 (9 s)\na pull request for branch \"x\" into branch \"main\" "
-                        "already exists:\nhttps://github.com/o/r/pull/7",
-                        true)));
-
-    for (const auto& [line, said] : std::vector<std::pair<std::string_view, std::string_view>>{
-             {"NOTE=\"gh pr merge 7\" true", ""},
-             {"NOTE=\"x gh pr merge 7\" true", ""},
-             {"exit 0; gh pr merge 7", ""},
-             {"gh pr merge 7 --disable-auto", ""},
-             {"gh pr merge 7 --squash 2>&1 | tail -3", "\nX Pull request #7 is not mergeable"},
-             {"gh pr merge 7 --squash | tail -n 0", ""}, // silence is no merge
-             {"true || gh pr merge 7 || true", ""},
-             {"gh pr merge --help", "\nMerge a pull request"},
-             {"gh api repos/o/r/pulls/7/merge", ""}}) {
-        CAPTURE(line);
-        CHECK_FALSE(pr_event(shell(line), result("exit=0 (9 ms)" + std::string{said})));
-    }
-    // GitHub answers a push with a /pull/ link of its own.
-    CHECK(pr_event(shell("git push -u origin feat/x && gh pr create --fill"),
-                   result("exit=0 (9 ms)\nremote: Create a pull request for 'feat/x' on GitHub by "
-                          "visiting:\nremote:   https://github.com/o/r/pull/new/feat/x\n"
-                          "https://github.com/o/r/pull/7")) == PrEvent{.number = 7});
-    CHECK(pr_events(shell("gh pr merge 6 -s && gh pr create --fill"),
-                    result("exit=0 (9 ms)\nhttps://github.com/o/r/pull/7")) ==
-          std::vector<PrEvent>{{.number = 6, .merged = true}, {.number = 7}});
-    // One URL and one `gh pr create`, and it is not that one's: the create failed, or never ran.
-    const std::string six = "\n{\"url\":\"https://github.com/o/r/pull/6\"}";
-    CHECK_FALSE(pr_event(shell("gh pr view 6 --json url && gh pr create --fill"),
-                         result("exit=1 (9 ms)" + six, true)));
-    for (const auto* const line :
-         {"cat pr-url.txt; gh pr create --fill", "tail -1 pr-url.txt; gh pr create --fill"}) {
-        CAPTURE(line);
-        CHECK_FALSE(pr_event(shell(line), result("exit=1 (9 ms)" + six, true)));
-    }
-    CHECK_FALSE(pr_event(shell("gh pr view 6 --json url || gh pr create --fill"),
-                         result("exit=0 (9 ms)" + six)));
-    CHECK_FALSE(pr_event(shell("gh pr view 6 --json url && gh pr create --fill"),
-                         result("exit=0 (9 ms)\nhttps://github.com/o/r/pull/6\n"
-                                "https://github.com/o/r/pull/7")));
-    // The merge is of another directory's, branch's or repo's PR: which one is not known here.
-    for (const auto* const line : {"gh pr create --fill && cd ../other && gh pr merge --squash",
-                                   "gh pr create --fill && git switch b && gh pr merge --squash",
-                                   "gh pr create --fill && gh -R o/b pr merge --squash"}) {
-        CAPTURE(line);
-        CHECK(pr_events(shell(line), result("exit=0 (9 ms)\nhttps://github.com/o/r/pull/7")) ==
-              std::vector<PrEvent>{{.number = 7}, {.merged = true}});
-    }
-    for (const auto* const line : {"gh -R o/r pr merge 7",
+    for (const auto* const line : {"NOTE=\"gh pr merge 7\" true",
+                                   "exit 0; gh pr merge 7",
+                                   "gh pr merge 7 --disable-auto",
+                                   "gh pr merge 7 --squash | tail -3", // it may have failed
+                                   "true || gh pr merge 7 || true",
+                                   "gh pr merge --help",
+                                   "gh pr merge --squash", // of the branch: which one is a guess
+                                   "gh pr merge feat/x --squash",
+                                   "gh pr merge \"$PR\" --squash",
+                                   "gh -R o/r pr merge 7",
                                    "gh pr merge -R o/r 7 -d",
                                    "gh pr merge https://github.com/o/r/pull/7 --squash"}) {
         CAPTURE(line);
-        CHECK(pr_event(shell(line), done) == PrEvent{.merged = true});
+        CHECK(merges_asked(shell(line), done).empty());
     }
-    // A branch or a variable names one that is not known here.
-    CHECK(pr_event(shell("gh pr merge feat/x --squash"), done) == PrEvent{.merged = true});
-    CHECK(pr_event(shell("gh pr merge \"$PR\" --squash"), done) == PrEvent{.merged = true});
-    // It was there before: gh names it, and nothing was opened.
-    CHECK_FALSE(pr_event(
-        shell("gh pr create --fill"),
-        result("exit=1 (9 ms)\na pull request for branch \"x\" into branch \"main\" already "
-               "exists:\nhttps://github.com/o/r/pull/7",
-               true)));
+    CHECK(merges_asked(shell("gh pr merge 7"), result("exit=1 (9 ms)\nnot mergeable")).empty());
 }
 
-TEST_CASE("app facts: a look at a PR that says merged is a fact about it", "[app]") {
-    CHECK(seen_merged(shell("gh pr view 7 --json state -q .state"),
-                      result("exit=0 (9 ms)\nMERGED")) == 7);
-    CHECK(seen_merged(shell("gh pr merge 7 --squash --auto; gh pr view 7 --json number,state"),
-                      result("exit=0 (9 ms)\n{\"number\":7,\"state\":\"MERGED\"}")) == 7);
-    CHECK(seen_merged(shell("gh pr view"),
-                      result("exit=0 (9 ms)\ntitle:\tx\nstate:\tMERGED\nnumber:\t7\n")) == 7);
-    CHECK(seen_merged(call("pr", R"({"pr":7})"),
-                      result("verdict: merged\npr: #7 (MERGED) https://x/pull/7\nhead: abc")) == 7);
-
-    CHECK_FALSE(seen_merged(shell("gh pr view 7 --json state"),
-                            result("exit=0 (9 ms)\n{\"state\":\"OPEN\"}")));
-    CHECK_FALSE(seen_merged(shell("gh pr view 7; gh pr view 8"),
-                            result("exit=0 (9 ms)\nMERGED\nOPEN"))); // which one
-    CHECK_FALSE(seen_merged(shell("gh pr view 7"),
-                            result("exit=0 (9 ms)\ntitle:\tMERGED states\nstate:\tOPEN")));
-    CHECK_FALSE(seen_merged(shell("grep MERGED log"), result("exit=0 (9 ms)\nMERGED")));
-    CHECK_FALSE(seen_merged(shell("gh pr view 7 --json title,state -q '.title, .state'"),
-                            result("exit=0 (9 ms)\nMERGED\nOPEN"))); // its title
-    CHECK_FALSE(seen_merged(shell("gh pr view 7 -R o/b --json state -q .state"),
-                            result("exit=0 (9 ms)\nMERGED"))); // another repo's
+TEST_CASE("app facts: a dry run of edit changes nothing", "[app]") {
+    const auto dry = call("edit", R"({"path":"a","dry_run":true,"edits":[{"old":"x","new":"y"}]})");
+    const auto plan = result("+1 −1 in a, as a dry run");
+    CHECK_FALSE(edit_fact(dry, plan));
+    CHECK(diff_of(dry, plan).empty());
+    CHECK_FALSE(changes_something(dry));
 }
 
 TEST_CASE("app facts: the worktrees a command line opens", "[app]") {

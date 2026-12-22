@@ -345,6 +345,18 @@ TEST_CASE("hive: two worktree workers land two PRs at once, each reported as its
 
 namespace {
 
+asio::awaitable<std::string> next_mail(std::shared_ptr<Mailbox> box) {
+    asio::steady_timer timer(co_await asio::this_coro::executor);
+    for (int i = 0; i < 2000; ++i) {
+        if (auto mail = box->drain(); !mail.empty()) {
+            co_return mail.front().text;
+        }
+        timer.expires_after(5ms);
+        co_await timer.async_wait(asio::use_awaitable);
+    }
+    co_return "nothing came";
+}
+
 struct SpawnsAndWorktrees {
     CallOutcome spawned;
     CallOutcome reader;
@@ -370,7 +382,12 @@ asio::awaitable<SpawnsAndWorktrees> spawns_and_worktrees(std::shared_ptr<Hive> h
         timer.expires_after(2ms);
         co_await timer.async_wait(asio::use_awaitable);
     }
+    // In the background when the report before it is not posted yet: then it comes as mail.
+    const auto box = rig.post.join("main");
     o.alone = co_await task(hive, {{"prompt", "solo"}, {"worktree", "solo"}}, "e");
+    if (o.alone.result.content.starts_with("started agent ")) {
+        o.alone.result.content = co_await next_mail(box);
+    }
     co_return o;
 }
 
@@ -453,6 +470,54 @@ TEST_CASE("hive: a merged PR merges its base into the worktrees built on it and 
     CHECK(mail[0].from == "lol");
     CHECK(mail[0].text ==
           "worker:top: #7 merged into main: your branch has main merged in; push it");
+}
+
+namespace {
+
+asio::awaitable<bool> wait_until(std::function<bool()> done) {
+    asio::steady_timer timer(co_await asio::this_coro::executor);
+    for (int i = 0; i < 2000 && !done(); ++i) {
+        timer.expires_after(2ms);
+        co_await timer.async_wait(asio::use_awaitable);
+    }
+    co_return done();
+}
+
+// One worker of a worktree is done, a second one is at work in it, and a PR merges.
+asio::awaitable<bool> merge_under_the_second(std::shared_ptr<Hive> hive, Rig& rig) {
+    (void)co_await task(hive, {{"prompt", "first"}, {"worktree", "w"}});
+    (void)co_await task(hive, {{"prompt", "second"}, {"worktree", "w"}, {"background", true}}, "b");
+    (void)co_await wait_until([&rig] { return rig.arrived.load() > 0; });
+    PrEntry pr;
+    pr.number = 7;
+    pr.base = "main";
+    pr.head_sha = "abc1234";
+    pr.state = "merged";
+    hive->merged(pr);
+    const bool told = co_await wait_until([&rig] {
+        return std::ranges::any_of(rig.observer.events(), [](const auto& e) {
+            return e.starts_with("✉ lol → worker:w:1") && e.contains("#7 merged into main");
+        });
+    });
+    rig.release = true;
+    co_return told;
+}
+
+} // namespace
+
+TEST_CASE("hive: nothing is merged into a worktree while any worker is at work in it",
+          "[agent][hive][concurrency]") {
+    Rig rig;
+    rig.provider.respond([](const auto& req) -> FakeProvider::Reply {
+        return req.messages.size() == 1 && first_text(req) == "second"
+                   ? FakeProvider::Reply(calls({call("h", "hold", {})}))
+                   : FakeProvider::Reply(say("Status: done"));
+    });
+    const bool told = with_hive(rig, [&rig](std::shared_ptr<Hive> hive) {
+        return merge_under_the_second(std::move(hive), rig);
+    });
+    CHECK(told);                            // to merge at a point of its own choosing
+    CHECK(rig.worktrees.restacked.empty()); // failure first: the idle worker's record was asked
 }
 
 TEST_CASE("hive: a change in another agent's claim is theirs only when their edit made it",
@@ -1496,10 +1561,14 @@ TEST_CASE("hive: main's third message to a silent worker is answered when there 
 
 namespace {
 
-// Two workers and one slot: the second is stopped while it waits for it. Were its files free at
-// once, and what its report says when the slot is free.
-asio::awaitable<std::pair<bool, std::string>>
-stop_the_queued(std::shared_ptr<Hive> hive, Rig& rig, Latch& go_on) {
+struct Stopped {
+    bool files_free = false;
+    std::string report;   // while the slot was still taken
+    std::string followed; // what the follow-up after it read
+};
+
+// Two workers and one slot: the second gets mail, then is stopped, while it waits for the slot.
+asio::awaitable<Stopped> stop_the_queued(std::shared_ptr<Hive> hive, Rig& rig, Latch& go_on) {
     const auto box = rig.post.join("main");
     (void)co_await task(hive, {{"prompt", "holder"}, {"background", true}}, "h");
     asio::steady_timer timer(co_await asio::this_coro::executor);
@@ -1509,25 +1578,30 @@ stop_the_queued(std::shared_ptr<Hive> hive, Rig& rig, Latch& go_on) {
     }
     (void)co_await task(
         hive, {{"prompt", "x"}, {"files_owned", {"b/**"}}, {"background", true}}, "q");
+    (void)co_await task(hive, {{"id", "worker:b"}, {"prompt", "use the pool"}}, "m");
     (void)co_await task(hive, {{"id", "worker:b"}, {"stop", true}}, "s");
-    const bool at_once = rig.ownership.claim("another", {"b/**"}).has_value();
-    go_on.open();
-    std::string report;
-    for (int i = 0; i < 2000 && report.empty(); ++i) {
+    Stopped out;
+    out.files_free = rig.ownership.claim("another", {"b/**"}).has_value();
+    rig.ownership.release("another");
+    for (int i = 0; i < 1000 && out.report.empty(); ++i) {
         for (const auto& mail : box->drain()) {
-            if (mail.text.contains("worker:b ")) {
-                report = mail.text;
-            }
+            out.report = mail.text;
         }
         timer.expires_after(5ms);
         co_await timer.async_wait(asio::use_awaitable);
     }
-    co_return std::pair{at_once, report};
+    go_on.open();
+    (void)co_await next_mail(box); // the holder's
+    (void)co_await task(
+        hive, {{"id", "worker:b"}, {"prompt", "start over"}, {"background", true}}, "f");
+    (void)co_await next_mail(box);
+    out.followed = all_text(rig.provider.requests().back().messages);
+    co_return out;
 }
 
 } // namespace
 
-TEST_CASE("hive: an agent stopped while it waits for a slot lets its files go at once",
+TEST_CASE("hive: an agent stopped while it waits for a slot ends at once, with its unread mail",
           "[agent][hive][concurrency]") {
     Rig rig;
     rig.width = 1;
@@ -1540,27 +1614,58 @@ TEST_CASE("hive: an agent stopped while it waits for a slot lets its files go at
         return req.messages.size() == 1 ? FakeProvider::Reply(calls({call("w", "work", {})}))
                                         : FakeProvider::Reply(say("Status: done"));
     });
-    const auto [at_once, report] = with_hive(rig, [&](std::shared_ptr<Hive> hive) {
+    const auto out = with_hive(rig, [&](std::shared_ptr<Hive> hive) {
         return stop_the_queued(std::move(hive), rig, go_on);
     });
-    CHECK(at_once); // failure first: held until the one at work ended, however long it hung
-    INFO(report);
-    CHECK(report.contains("agent worker:b cancelled before it started"));
+    // Failure first: all of it waited until the one at work ended, however long it hung.
+    CHECK(out.files_free);
+    INFO(out.report);
+    CHECK(out.report.contains("agent worker:b cancelled before it started"));
+    CHECK(out.report.contains("lol: mail worker:b never read:\n- from main: use the pool"));
+    INFO(out.followed);
+    CHECK(out.followed.contains("start over"));
+    CHECK_FALSE(out.followed.contains("use the pool")); // told once, not again as news
 }
 
 namespace {
 
-asio::awaitable<std::string> next_mail(std::shared_ptr<Mailbox> box) {
-    asio::steady_timer timer(co_await asio::this_coro::executor);
-    for (int i = 0; i < 2000; ++i) {
-        if (auto mail = box->drain(); !mail.empty()) {
-            co_return mail.front().text;
-        }
-        timer.expires_after(5ms);
-        co_await timer.async_wait(asio::use_awaitable);
+// A background worker has ended, but its report waits for the history of another to be saved: what
+// `task` answers main meanwhile.
+asio::awaitable<std::string> task_before_the_report(std::shared_ptr<Hive> hive,
+                                                    Rig& rig,
+                                                    asio::thread_pool& pool,
+                                                    std::shared_ptr<std::promise<void>> held) {
+    for (int i = 0; i < 4; ++i) { // as many as stay in memory
+        (void)co_await task(hive, {{"prompt", std::format("job {}", i)}});
     }
-    co_return "nothing came";
+    auto gate = held->get_future().share();
+    asio::post(pool, [gate] { gate.wait(); });
+    (void)co_await task(hive, {{"prompt", "last"}, {"background", true}}, "b");
+    // It has run, and rests.
+    (void)co_await wait_until(
+        [&] { return rig.provider.requests().size() == 5 && hive->running() == 0; });
+    auto out = co_await task(hive, {{"prompt", "next"}, {"role", "advisor"}}, "n");
+    held->set_value();
+    co_return out.result.content;
 }
+
+} // namespace
+
+TEST_CASE("hive: main is not held by a new agent while a report is still on its way",
+          "[agent][hive][concurrency]") {
+    Rig rig;
+    asio::thread_pool pool{1};
+    auto held = std::make_shared<std::promise<void>>();
+    rig.blocking = pool.get_executor();
+    rig.provider.respond([](const auto&) { return FakeProvider::Reply(say("Status: done")); });
+    const auto out = with_hive(rig, [&](std::shared_ptr<Hive> hive) {
+        return task_before_the_report(std::move(hive), rig, pool, held);
+    });
+    pool.join();
+    CHECK(out.starts_with("started agent "));
+}
+
+namespace {
 
 // A worker whose reply never ends: main hears of it, stops it, and has its report.
 asio::awaitable<std::vector<std::string>> stop_the_stuck(std::shared_ptr<Hive> hive, Rig& rig) {

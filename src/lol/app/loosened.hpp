@@ -6,6 +6,7 @@
 
 #include <boost/asio/awaitable.hpp>
 
+#include <cstddef>
 #include <filesystem>
 #include <optional>
 #include <string>
@@ -21,13 +22,21 @@ namespace lol::app {
 [[nodiscard]] boost::asio::awaitable<std::optional<std::vector<guards::Loosening>>>
 loosened_since(ProcessShell& shell, std::filesystem::path cwd, std::string commit);
 
-// What the run loosened since `start`, a `- file:line what` row each: not what it took in with a
-// merge, a pull or a rebase (gate_baseline), nor what `before` holds, the tree's own at the start.
-// Empty when it is nothing, or git does not say (nullopt: nor did it then).
+// In the report: a codemod that skips a thousand tests is told in a screenful.
+inline constexpr std::size_t kLoosenedShown = 40;
+// To the judge, who asks about each file.
+inline constexpr std::size_t kLoosenedJudged = 400;
+
+// What the run loosened since `start`, a `- file:line what` row each, at most `most` and then how
+// many more: not what it took in with a merge, a pull or a rebase (gate_baseline), nor what
+// `before` holds, the tree's own at the start. `Cannot tell what this run changed …` when git did
+// not record which changes are the run's. Empty when it is nothing, or git does not answer
+// (nullopt: nor did it then).
 [[nodiscard]] boost::asio::awaitable<std::string>
 loosened_rows(ProcessShell& shell,
               std::filesystem::path cwd,
               RunStart start,
-              std::optional<std::vector<guards::Loosening>> before);
+              std::optional<std::vector<guards::Loosening>> before,
+              std::size_t most = kLoosenedJudged);
 
 } // namespace lol::app

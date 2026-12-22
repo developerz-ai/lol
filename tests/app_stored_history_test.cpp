@@ -3,6 +3,7 @@
 #include <boost/json/serialize.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <utility>
@@ -40,14 +41,15 @@ std::vector<Message> conversation() {
              .parts = {provider::Thinking{.text = "hm", .signature = "sig"},
                        ToolCall{.id = "a", .name = "read"},
                        ToolCall{.id = "b", .name = "read"}}},
-            {.role = Role::user,
+            {.role = Role::tool,
              .parts = {ToolResult{.call_id = "a", .content = "A-TEXT"},
                        ToolResult{.call_id = "b", .content = "B-TEXT"}}},
             {.role = Role::assistant,
              .parts = {provider::Thinking{.text = "so", .signature = "sig"}, Text{"done"}}}};
 }
 
-// A provider refuses a call without its result right after it, and a result without its call.
+// A provider refuses a call without its result right after it, and a result without its call. Text
+// beside a result does not reach every one, and a compaction may cut in front of a user's message.
 void check_pairs(const std::vector<Message>& messages) {
     std::vector<std::string> open;
     for (const auto& m : messages) {
@@ -58,6 +60,9 @@ void check_pairs(const std::vector<Message>& messages) {
             }
         }
         CHECK(answered == open);
+        CHECK((m.role == Role::tool) == !answered.empty());
+        CHECK((answered.empty() || answered.size() == m.parts.size()));
+        CHECK_FALSE(m.parts.empty());
         open.clear();
         for (const auto& part : m.parts) {
             if (const auto* c = std::get_if<ToolCall>(&part)) {
@@ -75,6 +80,41 @@ TEST_CASE("stored history: what was saved comes back as it was", "[app]") {
     const auto back = app::read_back(rows_of(said));
     CHECK(back.messages == said);
     CHECK(back.lost == 0);
+    CHECK_FALSE(back.changed);
+}
+
+TEST_CASE("stored history: a call that ends it is answered when a row before was lost", "[app]") {
+    auto said = conversation();
+    said.push_back(user("again"));
+    said.push_back({.role = Role::assistant, .parts = {ToolCall{.id = "c", .name = "bash"}}});
+    auto rows = rows_of(said);
+    rows[0].content_json = "{\"ro";
+    const auto back = app::read_back(rows);
+    CHECK(back.changed);
+    check_pairs(back.messages);
+    REQUIRE(back.messages.size() == said.size() + 1);
+    const auto* last = std::get_if<ToolResult>(&back.messages.back().parts.at(0));
+    REQUIRE(last != nullptr);
+    CHECK(last->call_id == "c");
+    CHECK(last->is_error);
+}
+
+TEST_CASE("stored history: signed thinking goes from the first repaired row on", "[app]") {
+    const auto said = conversation();
+    const auto signed_at = [](const Message& m) {
+        return std::ranges::any_of(m.parts, [](const provider::Part& part) {
+            return std::holds_alternative<provider::Thinking>(part);
+        });
+    };
+    auto rows = rows_of(said);
+    rows[2].repaired = true; // a byte in a result became U+FFFD, and the row still parses
+    const auto back = app::read_back(rows);
+    CHECK(back.lost == 0);
+    CHECK(back.changed); // so that the next save writes it like this
+    REQUIRE(back.messages.size() == said.size());
+    CHECK(back.messages[1] == said[1]);
+    CHECK_FALSE(signed_at(back.messages[3]));
+    check_pairs(back.messages);
 }
 
 TEST_CASE("stored history: arguments nested as deep as a model may send come back", "[app]") {

@@ -30,6 +30,7 @@
 #include <functional>
 #include <initializer_list>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <stop_token>
@@ -496,11 +497,15 @@ scan_commit(const guards::CommitPlan& plan, const Ctx& ctx, std::vector<std::str
         .hooks = {.on_spawn = ctx.services.on_spawn, .on_exit = ctx.services.on_exit},
     };
     auto inside = co_await run_command(std::move(probe), 4096, kGitDeadline);
-    if (inside && inside->exit_code != 0) {
+    if (!inside) {
+        co_return std::format("not run: the commit could not be checked for secrets first ({})",
+                              inside.error());
+    }
+    if (inside->exit_code != 0) {
         co_return std::nullopt; // not a repository: `git commit` fails on its own
     }
     std::optional<IndexCopy> copy;
-    if (inside && !plan.stage.empty()) {
+    if (!plan.stage.empty()) {
         const auto index = inside->out.substr(inside->out.find('\n') + 1);
         copy.emplace(plan.dir / index.substr(0, index.find('\n')));
         if (copy->failed()) {
@@ -549,8 +554,11 @@ struct Unscanned {
     std::filesystem::path dir;
     std::vector<std::string> env; // git's
     std::string head;
-    std::int64_t since = 0;
+    std::string since;  // as git's option
+    bool dated = false; // every commit gets one given date (GIT_COMMITTER_DATE): `since` finds none
 };
+
+constexpr std::size_t kMostRead = 1UZ << 20U; // of what a git command says about them
 
 asio::awaitable<std::string> commit_at(const Ctx& ctx,
                                        const std::filesystem::path& dir,
@@ -571,7 +579,12 @@ before_commit(const guards::CommitPlan& plan, const Ctx& ctx, std::vector<std::s
     env.emplace_back("LC_ALL=C");
     env.emplace_back("GIT_OPTIONAL_LOCKS=0");
     // Git's clock may tick a moment behind this one.
-    const auto now = std::chrono::system_clock::now() - std::chrono::seconds(1);
+    const auto since = std::chrono::duration_cast<std::chrono::seconds>(
+                           std::chrono::system_clock::now().time_since_epoch())
+                           .count() -
+                       1;
+    const bool dated = std::ranges::any_of(
+        env, [](const std::string& e) { return e.starts_with("GIT_COMMITTER_DATE="); });
     std::vector<std::filesystem::path> dirs{plan.dir};
     std::error_code ec;
     if (!std::filesystem::is_directory(plan.dir, ec)) {
@@ -580,33 +593,85 @@ before_commit(const guards::CommitPlan& plan, const Ctx& ctx, std::vector<std::s
     std::vector<Unscanned> out;
     for (auto& dir : dirs) {
         auto head = co_await commit_at(ctx, dir, env, "HEAD");
-        out.push_back(
-            {.dir = std::move(dir),
-             .env = env,
-             .head = std::move(head),
-             .since =
-                 std::chrono::duration_cast<std::chrono::seconds>(now.time_since_epoch()).count()});
+        out.push_back({.dir = std::move(dir),
+                       .env = env,
+                       .head = std::move(head),
+                       .since = std::format("--since={}", since),
+                       .dated = dated});
     }
     co_return out;
 }
 
-// What the call committed up to `tip`, read for secrets before the model gets to push it. Empty:
-// nothing committed, or nothing found.
-asio::awaitable<std::string> scan_made(const Unscanned& before, const Ctx& ctx, std::string tip) {
-    const auto head = co_await commit_at(ctx, before.dir, before.env, tip);
-    if (head.empty() || head == before.head) {
+// Everywhere HEAD has been since: the checkout may be on another branch by now, and a pull that
+// rebases and stops at a conflict leaves the commit on ORIG_HEAD alone. Empty: it did not move. Of
+// a branch without a commit, HEAD alone: the reflog may be of commits taken back before.
+asio::awaitable<std::vector<std::string>> tips_since(const Unscanned& before, const Ctx& ctx) {
+    std::vector<std::string> tips;
+    if (!before.dated && !before.head.empty()) {
+        std::vector<std::string> argv{"git", "log", "-g", "--format=%H", before.since, "HEAD"};
+        const auto moved =
+            co_await git_out(ctx, before.dir, before.env, std::move(argv), kMostRead);
+        for (std::string_view rest = moved ? *moved : std::string_view(); !rest.empty();) {
+            const auto line = rest.substr(0, rest.find('\n'));
+            tips.emplace_back(line);
+            rest.remove_prefix(std::min(line.size() + 1, rest.size()));
+        }
+    }
+    if (tips.empty()) { // git may keep no reflog
+        auto head = co_await commit_at(ctx, before.dir, before.env, "HEAD");
+        if (!head.empty() && head != before.head) {
+            tips.push_back(std::move(head));
+        }
+    }
+    co_return tips;
+}
+
+// How to get back at what a call committed, up to what to do then.
+asio::awaitable<std::string> way_back(const Unscanned& before,
+                                      const std::vector<std::string>& tips,
+                                      const Ctx& ctx,
+                                      std::string_view with_git,
+                                      std::string_view by_hand) {
+    // A session that is back in its own checkout by now would reset that one.
+    std::error_code ec;
+    const auto git = std::filesystem::equivalent(before.dir, ctx.cwd, ec)
+                         ? std::string("git")
+                         : std::format("git -C '{}'", before.dir.string());
+    // One commit right on what HEAD was, and HEAD moved for it alone (no `git switch -c` since):
+    // only then is it known which one, and how to undo it.
+    bool alone = true;
+    for (const auto* const was : {"HEAD^", "HEAD@{1}"}) {
+        alone = alone && co_await commit_at(ctx, before.dir, before.env, was) == before.head;
+    }
+    if (alone) {
+        co_return std::format("Before any push, {}",
+                              std::vformat(with_git, std::make_format_args(git)));
+    }
+    const auto stopped = co_await commit_at(ctx, before.dir, before.env, "REBASE_HEAD");
+    const auto aside = co_await commit_at(ctx, before.dir, before.env, "ORIG_HEAD");
+    co_return (stopped.empty() || !std::ranges::contains(tips, aside)
+                   ? std::string()
+                   : std::format("A rebase stopped over the commit: it is on ORIG_HEAD, and `{} "
+                                 "rebase --abort` brings the branch back to it. ",
+                                 git)) +
+        std::format("Before any push, {}", by_hand);
+}
+
+// What a call committed, read for secrets before the model gets to push it. Empty: nothing
+// committed, or nothing found.
+asio::awaitable<std::string> scan_made(const Unscanned& before, const Ctx& ctx) {
+    const auto tips = co_await tips_since(before, ctx);
+    if (tips.empty()) {
         co_return std::string();
     }
     // Each commit against its first parent: a key that a later one takes out again is in the
     // history all the same. By date too: a pull or a switch in the call brings older ones along.
-    std::vector<std::string> range{tip};
+    auto range = tips;
     if (!before.head.empty()) {
         range.push_back("^" + before.head);
     }
-    if (std::ranges::none_of(before.env, [](const std::string& e) {
-            return e.starts_with("GIT_COMMITTER_DATE=");
-        })) {
-        range.push_back(std::format("--since={}", before.since));
+    if (!before.dated) {
+        range.push_back(before.since);
     }
     std::vector<std::string> argv{"git",
                                   "log",
@@ -626,56 +691,116 @@ asio::awaitable<std::string> scan_made(const Unscanned& before, const Ctx& ctx, 
                               "`git show` before you push it",
                               hits.error());
     }
-    // A session that is back in its own checkout by now would reset that one.
-    std::error_code ec;
-    const auto git = std::filesystem::equivalent(before.dir, ctx.cwd, ec)
-                         ? std::string("git")
-                         : std::format("git -C '{}'", before.dir.string());
-    const bool aside = tip != "HEAD";
-    // One commit right on what HEAD was, and HEAD moved for it alone (no `git switch -c` since):
-    // only then is it known which one, and how to undo it.
-    bool alone = !aside;
-    for (const auto* const was : {"HEAD^", "HEAD@{1}"}) {
-        alone = alone && co_await commit_at(ctx, before.dir, before.env, was) == before.head;
+    if (!hits->empty()) {
+        const auto* const undo = before.head.empty()
+                                     ? "take it back with `{} update-ref -d HEAD`, then "
+                                     : "take it back with `{} reset --soft HEAD~1`, then ";
+        co_return guards::secrets_committed(
+            *hits, co_await way_back(before, tips, ctx, undo, "take that commit back, then "));
     }
-    const auto where =
-        (aside ? std::format("A rebase stopped over the commit: it is on {}, and `{} rebase "
-                             "--abort` brings the branch back to it. ",
-                             tip,
-                             git)
-               : std::string()) +
-        "Before any push, ";
-    if (hits->empty()) {
-        // The message as it was recorded: the call may have written the file `-F` names.
-        constexpr std::size_t kLongest = 1UZ << 20U;
-        std::vector<std::string> said{"git", "log", "--first-parent", "--format=%B"};
-        said.insert(said.end(), range.begin(), range.end());
-        auto message = co_await git_out(ctx, before.dir, before.env, std::move(said), kLongest);
-        if (message && message->size() >= kLongest) { // the rest was dropped
-            message = std::unexpected(std::string("it is longer than 1 MiB"));
-        }
-        if (!message) {
-            co_return std::format("lol could not check the message of what this call committed "
-                                  "({}): read `git log` before you push it",
-                                  message.error());
-        }
-        const auto bad = guards::scan_public_text(
-            *message, ctx.services.scrubber ? ctx.services.scrubber() : nullptr);
-        co_return bad ? std::format("the message of a commit this call made is public text; {}. "
-                                    "{}write it anew{}",
-                                    *bad,
-                                    where,
-                                    alone ? std::format(" with `{} commit --amend -m '…'`", git)
-                                          : std::string())
-                      : std::string();
+    // The message as it was recorded: the call may have written the file `-F` names.
+    std::vector<std::string> said{"git", "log", "--first-parent", "--format=%B"};
+    said.insert(said.end(), range.begin(), range.end());
+    auto message = co_await git_out(ctx, before.dir, before.env, std::move(said), kMostRead);
+    if (message && message->size() >= kMostRead) { // the rest was dropped
+        message = std::unexpected(std::string("it is longer than 1 MiB"));
     }
-    co_return guards::secrets_committed(
-        *hits,
-        where +
-            (alone ? std::format("take it back with `{} {}`, then ",
-                                 git,
-                                 before.head.empty() ? "update-ref -d HEAD" : "reset --soft HEAD~1")
-                   : std::string("take that commit back, then ")));
+    if (!message) {
+        co_return std::format("lol could not check the message of what this call committed ({}): "
+                              "read `git log` before you push it",
+                              message.error());
+    }
+    const auto bad = guards::scan_public_text(
+        *message, ctx.services.scrubber ? ctx.services.scrubber() : nullptr);
+    if (!bad) {
+        co_return std::string();
+    }
+    const auto anew = co_await way_back(
+        before, tips, ctx, "write it anew with `{} commit --amend -m '…'`", "write it anew");
+    co_return std::format(
+        "the message of a commit this call made is public text; {}. {}", *bad, anew);
+}
+
+// Commits of a call that ended out of lol's sight, or has not yet: it went on in the background, or
+// was cut.
+struct Owed {
+    std::string task;
+    std::weak_ptr<Job> job;
+    std::vector<Unscanned> commits;
+};
+
+// The session's, any agent's: whoever calls bash next looks at them.
+struct OwedList {
+    std::mutex mutex;
+    std::vector<Owed> calls;
+};
+
+// Leaves to the next call what this one did not look at itself, however it ends.
+class OwedLease {
+public:
+    OwedLease(OwedList& list, Owed owed) : list_(list), owed_(std::move(owed)) {}
+
+    OwedLease(const OwedLease&) = delete;
+    OwedLease& operator=(const OwedLease&) = delete;
+    OwedLease(OwedLease&&) = delete;
+    OwedLease& operator=(OwedLease&&) = delete;
+
+    ~OwedLease() {
+        if (!owed_.commits.empty()) {
+            const std::scoped_lock lock(list_.mutex);
+            list_.calls.push_back(std::move(owed_));
+        }
+    }
+
+    [[nodiscard]] Owed* operator->() noexcept { return &owed_; }
+
+private:
+    OwedList& list_;
+    Owed owed_;
+};
+
+asio::awaitable<std::string> scan_all(const std::vector<Unscanned>& commits, const Ctx& ctx) {
+    std::string found;
+    for (const auto& commit : commits) {
+        const auto one = co_await scan_made(commit, ctx);
+        found += (found.empty() || one.empty() ? "" : "\n") + one;
+    }
+    co_return found;
+}
+
+// Before a call: what earlier ones committed since, once they have ended. Until then a `git push`
+// could take it along.
+asio::awaitable<std::optional<std::string>>
+scan_owed(OwedList& list, std::string_view command, const Ctx& ctx) {
+    std::vector<Owed> calls;
+    {
+        const std::scoped_lock lock(list.mutex);
+        calls = list.calls;
+    }
+    const bool pushes =
+        !calls.empty() && std::ranges::any_of(guards::command_words(command), [](const Words& w) {
+            return base_of(w.front()) == "git" && std::ranges::contains(w, "push");
+        });
+    for (const auto& call : calls) {
+        if (const auto job = call.job.lock(); job && !job->settled()) {
+            if (pushes) {
+                co_return std::format("not run: {} still runs and may commit, and lol can check "
+                                      "that for secrets only once it has ended. A reminder arrives "
+                                      "then: push after it.",
+                                      call.task);
+            }
+            continue;
+        }
+        const auto found = co_await scan_all(call.commits, ctx);
+        {
+            const std::scoped_lock lock(list.mutex);
+            std::erase_if(list.calls, [&call](const Owed& o) { return o.task == call.task; });
+        }
+        if (!found.empty()) {
+            co_return std::format("not run. {} has ended meanwhile, and {}", call.task, found);
+        }
+    }
+    co_return std::nullopt;
 }
 
 // The tracked files' staged and unstaged state as one commit (`git stash create`: the stash stack
@@ -878,7 +1003,7 @@ void remind_on_match(Job& job, const std::string& id, const Ctx& ctx) {
     });
 }
 
-asio::awaitable<ToolResult> run_bash(const Args& args, Ctx& ctx) {
+asio::awaitable<ToolResult> run_bash(const Args& args, Ctx& ctx, std::shared_ptr<OwedList> owed) {
     const std::string command(args.at("command").as_string());
     if (command.find_first_not_of(" \t\n") == std::string::npos) {
         co_return fail("command is empty");
@@ -894,16 +1019,21 @@ asio::awaitable<ToolResult> run_bash(const Args& args, Ctx& ctx) {
     auto& svc = ctx.services;
     const auto user_work = svc.user_work ? svc.user_work() : nullptr;
     const bool background = args.contains("background") && args.at("background").as_bool();
+    const auto* const known = svc.scrubber ? svc.scrubber() : nullptr;
     // A readiness loop is allowed where it cannot block the agent: in the background, or behind
     // `until`.
     const guards::Where where{.repo_root = ctx.repo_root,
                               .cwd = ctx.cwd,
                               .scratch = ctx.scratch_dir,
                               .user_work = user_work.get(),
-                              .background = background || static_cast<bool>(until)};
+                              .background = background || static_cast<bool>(until),
+                              .known = known};
     const auto verdict = guards::inspect_command(command, where);
     if (const auto* r = std::get_if<guards::Redirect>(&verdict)) {
         co_return fail(r->message);
+    }
+    if (auto refused = co_await scan_owed(*owed, command, ctx)) {
+        co_return fail(std::move(*refused));
     }
     auto env = child_environment({.strip = svc.secret_env,
                                   .set = {std::format("LOL_SESSION_ID={}", ctx.session_id),
@@ -929,7 +1059,7 @@ asio::awaitable<ToolResult> run_bash(const Args& args, Ctx& ctx) {
             }
         }
     }
-    const auto plan = guards::commit_plan(command, ctx.cwd);
+    const auto plan = guards::commit_plan(command, ctx.cwd, known);
     if (auto refused = co_await scan_commit(plan, ctx, env)) {
         co_return fail(std::move(*refused));
     }
@@ -1007,6 +1137,7 @@ asio::awaitable<ToolResult> run_bash(const Args& args, Ctx& ctx) {
         r.waited = waited_in_queue;
         return r;
     };
+    OwedLease unseen(*owed, {.task = id, .job = *job, .commits = std::move(unscanned)});
     ForegroundLease owner(*job);
     if (background) {
         // The fast-fail window only: a match in it is reported by the reminder below.
@@ -1038,18 +1169,11 @@ asio::awaitable<ToolResult> run_bash(const Args& args, Ctx& ctx) {
         if (waits_for_line && !waited.matched) {
             r.content += "\n[until never matched]";
         }
-        for (const auto& commit : unscanned) {
-            // A pull that rebases and stops at a conflict leaves the commit on ORIG_HEAD alone.
-            const auto stopped = co_await commit_at(ctx, commit.dir, commit.env, "REBASE_HEAD");
-            auto found =
-                stopped.empty() ? std::string() : co_await scan_made(commit, ctx, "ORIG_HEAD");
-            if (found.empty()) {
-                found = co_await scan_made(commit, ctx, "HEAD");
-            }
-            if (!found.empty()) {
-                r.content += "\n" + found;
-                r.is_error = true;
-            }
+        const auto found = co_await scan_all(unseen->commits, ctx);
+        unseen->commits.clear();
+        if (!found.empty()) {
+            r.content += "\n" + found;
+            r.is_error = true;
         }
         co_return with_kept(std::move(r));
     }
@@ -1064,9 +1188,10 @@ asio::awaitable<ToolResult> run_bash(const Args& args, Ctx& ctx) {
         remind_on_match(**job, bg, ctx); // the ready line may still come
     }
     auto tail = co_await tail_of(*job);
-    if (!unscanned.empty()) {
-        tail += "\n[lol does not check for secrets what this call commits now: read `git show` "
-                "before you push it]";
+    if (!unseen->commits.empty()) {
+        unseen->task = bg;
+        tail += "\n[it may still commit: lol checks that for secrets at your next bash call after "
+                "it has ended, and a `git push` waits for it]";
     }
     if (!serving.empty()) {
         if (!args.contains("silence_ms")) {
@@ -1129,7 +1254,8 @@ Tool bash_tool() {
             },
             "required": ["command"]
 })json"),
-        .run = run_bash,
+        .run = [owed = std::make_shared<OwedList>()](
+                   const Args& args, Ctx& ctx) { return run_bash(args, ctx, owed); },
     };
 }
 

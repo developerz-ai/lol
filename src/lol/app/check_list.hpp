@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <optional>
 #include <span>
 #include <string>
@@ -26,10 +27,16 @@ public:
         bool stale = false; // a file changed after it started
     };
 
-    // The files changed. A check that started before saw other ones, also when it ends later.
-    void changed() { ++changes_; }
+    // The files of `tree` changed. A check of it that started before saw other ones, also when it
+    // ends later; one of another tree did not.
+    void changed(const std::string& tree) { last_[tree] = ++changes_; }
 
-    // How often they have: what a call remembers when it starts.
+    [[nodiscard]] bool changed_since(const std::string& tree, std::uint64_t changes) const {
+        const auto it = last_.find(tree);
+        return it != last_.end() && it->second > changes;
+    }
+
+    // How often any did: what a call remembers when it starts.
     [[nodiscard]] std::uint64_t changes() const { return changes_; }
 
     struct Start {
@@ -43,7 +50,9 @@ public:
     // over one whose checks are all in it, and when it did not over a pass of any of them. A red
     // `make a && make b` stays when only `make b` passes later, and a red `make b` when `make a`
     // of that line fails before it. False when `check` is overruled.
-    [[nodiscard]] bool ran(const CheckFact& check, Start start, std::chrono::milliseconds took);
+    // `tree`: the checkout it ran in, which its name tells, too, when it is not the run's own.
+    [[nodiscard]] bool
+    ran(const CheckFact& check, std::string tree, Start start, std::chrono::milliseconds took);
 
     // In the order they ran, without those whose end nobody knows.
     [[nodiscard]] std::vector<Check> checks() const;
@@ -51,6 +60,7 @@ public:
 private:
     struct Entry {
         std::string command;
+        std::string tree{};
         std::optional<int> exit{};
         std::vector<std::string> checks{}; // in `command`: `make a && make b` is of two
         Start start{};
@@ -61,6 +71,7 @@ private:
 
     std::vector<Entry> entries_;
     std::uint64_t changes_ = 0;
+    std::map<std::string, std::uint64_t> last_; // changes_ at the last one of each tree
 };
 
 // `checks` as a public page may show them (contracts § 3b, the receipt): the repo's gate first,

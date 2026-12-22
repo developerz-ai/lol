@@ -308,6 +308,9 @@ public:
     // --max-cost was reached, by any agent.
     [[nodiscard]] bool over_budget() const { return over_budget_; }
 
+    // Whether lol.db has how the last run ended; tried again when it did not fit then.
+    [[nodiscard]] bool keep_end();
+
     // Ends the background tasks: the daily maintenance stops at once, a VACUUM in flight too.
     void finish_background();
 

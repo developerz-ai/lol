@@ -79,16 +79,16 @@ void print_error(const Error& e) {
     }
 }
 
-// A run whose --json stream lost an event did not deliver its result: never exit 0 then.
-int finish(const JsonEvents& events, const cli::Run& run, Exit exit) {
-    if (run.json && events.failed()) {
-        if (stdout_widowed()) {
-            return kClosedPipe;
-        }
-        tell_stderr("lol: --json: an event could not be written to stdout\n");
-        return exit == Exit::done ? code(Exit::stopped) : code(exit);
+// The exit code, with what stdout got: a run that did not deliver its result is never exit 0.
+int finish(Exit exit, bool delivered, std::string_view what) {
+    if (delivered) {
+        return code(exit);
     }
-    return code(exit);
+    if (stdout_widowed()) {
+        return kClosedPipe;
+    }
+    tell_stderr(std::format("lol: {} could not be written to stdout\n", what));
+    return exit == Exit::done ? code(Exit::stopped) : code(exit);
 }
 
 // `done` as its fragments: `net merged (#12) · config green`.
@@ -243,13 +243,16 @@ private:
 // What the handler of StopSignals knows; a handler can reach nothing but a global.
 // NOLINTBEGIN(cppcoreguidelines-avoid-non-const-global-variables)
 volatile std::sig_atomic_t g_stop_fd = -1;
-std::atomic<std::int64_t> g_stopped_at = 0; // monotonic ns of the first signal; 0 = none
+std::atomic<int> g_stopped_by = 0;          // the first signal; 0 = none
+std::atomic<std::int64_t> g_stopped_at = 0; // and when, monotonic ns
 // NOLINTEND(cppcoreguidelines-avoid-non-const-global-variables)
-static_assert(std::atomic<std::int64_t>::is_always_lock_free);
+static_assert(std::atomic<std::int64_t>::is_always_lock_free &&
+              std::atomic<int>::is_always_lock_free);
 
 // SIGTERM, SIGINT or SIGHUP (`timeout`, a Ctrl-C, a closed ssh) ends a run like Esc, from its first
 // wait for stdin to its last word: the report or the `done` event is still written, the run is
-// paused for `lol -c`, exit 1. The first one is written to a pipe, which is all a handler can do.
+// paused for `lol -c`, exit 1. The first one is written to a pipe, which is all a handler can do;
+// its byte stays there, so whoever waits for room on stdout or stderr wakes too (write_all).
 // A later one ends lol at once, unless it comes within a second: `timeout` sends its signal twice,
 // to lol and to its process group. The handlers it replaced come back when it goes.
 class StopSignals {
@@ -265,7 +268,9 @@ public:
             return;
         }
         g_stop_fd = write_.get();
+        g_stopped_by = 0;
         g_stopped_at = 0;
+        give_up_after(read_.get());
         struct sigaction on_signal{};
         on_signal.sa_handler = note;
         ::sigemptyset(&on_signal.sa_mask);
@@ -287,18 +292,16 @@ public:
             }
         }
         g_stop_fd = -1;
+        give_up_after(-1);
     }
 
     // Readable once a signal came; -1 when nothing listens.
     [[nodiscard]] int fd() const { return read_.get(); }
 
     // The signal that stopped the run, if any.
-    [[nodiscard]] std::optional<int> heard() {
-        unsigned char sig = 0;
-        if (!heard_ && read_.get() >= 0 && ::read(read_.get(), &sig, 1) == 1) {
-            heard_ = sig;
-        }
-        return heard_;
+    [[nodiscard]] static std::optional<int> heard() {
+        const int sig = g_stopped_by;
+        return sig == 0 ? std::nullopt : std::optional{sig};
     }
 
 private:
@@ -317,11 +320,11 @@ private:
         timespec t{};
         ::clock_gettime(CLOCK_MONOTONIC, &t);
         const auto now = (static_cast<std::int64_t>(t.tv_sec) * kSecond) + t.tv_nsec;
-        std::int64_t first = 0;
-        if (g_stopped_at.compare_exchange_strong(first, now)) {
-            const auto byte = static_cast<unsigned char>(sig);
-            [[maybe_unused]] const auto wrote = ::write(g_stop_fd, &byte, 1); // it is empty
-        } else if (now - first > kSecond) {
+        int none = 0;
+        if (g_stopped_by.compare_exchange_strong(none, sig)) {
+            g_stopped_at = now;
+            [[maybe_unused]] const auto wrote = ::write(g_stop_fd, "!", 1); // it is empty
+        } else if (const auto first = g_stopped_at.load(); first != 0 && now - first > kSecond) {
             struct sigaction by_default{};
             by_default.sa_handler = SIG_DFL;
             ::sigaction(sig, &by_default, nullptr);
@@ -335,7 +338,6 @@ private:
     std::array<std::pair<int, struct sigaction>, 3> before_{
         {{SIGINT, {}}, {SIGTERM, {}}, {SIGHUP, {}}}};
     bool installed_ = false;
-    std::optional<int> heard_;
 };
 
 // Cancels the session once StopSignals heard one. The wait is shared with its handler, which may
@@ -383,12 +385,12 @@ private:
 
     // On a busy machine the wait can end with nothing to read: the reactor hands a new descriptor
     // an event of the one that had its slot before. Only a signal stops the run, and ends the
-    // waiting: nobody reads its byte, so another wait would end at once, again and again.
+    // waiting: its byte stays, so another wait would end at once, again and again.
     static void listen(const std::shared_ptr<State>& state) {
         if (state->over) {
             return;
         }
-        if (g_stopped_at != 0) {
+        if (StopSignals::heard()) {
             log::info("a signal: stopping the run");
             state->session.cancel();
             return;
@@ -489,20 +491,20 @@ void signal_end(const cli::Run& run, const Session& session, const Outcome& outc
 } // namespace
 
 int run_headless(const cli::Run& run, const std::filesystem::path& cwd) {
+    StopSignals signals; // to the end: `timeout` can signal while the report goes out
     // The scrubber exists only once the session has resolved the keys; until then nothing
     // secret can reach an event. Asked each time: a key renewed mid-run replaces it.
     Session* session_ptr = nullptr;
     // `--json | head -1`: once nobody reads the stream, the run has no one to work for.
     // Posted, never called here: an event can be told under a lock that cancel() takes.
     std::atomic<bool> widowed = false;
-    const auto write_event =
-        [&session_ptr, &widowed, write = JsonEvents::to(stdout)](std::string_view line) {
-            const bool written = write(line);
-            if (!written && session_ptr != nullptr && stdout_widowed() && !widowed.exchange(true)) {
-                asio::post(session_ptr->io(), [session = session_ptr] { session->cancel(); });
-            }
-            return written;
-        };
+    const auto write_event = [&session_ptr, &widowed](std::string_view line) {
+        const bool written = write_all(STDOUT_FILENO, line);
+        if (!written && session_ptr != nullptr && stdout_widowed() && !widowed.exchange(true)) {
+            asio::post(session_ptr->io(), [session = session_ptr] { session->cancel(); });
+        }
+        return written;
+    };
     JsonEvents events(write_event, [&session_ptr](std::string_view s) {
         return session_ptr == nullptr ? std::string{s} : session_ptr->scrubber().scrub(s);
     });
@@ -512,10 +514,9 @@ int run_headless(const cli::Run& run, const std::filesystem::path& cwd) {
             events.done(code(e.exit), e.message);
         }
         print_error(e);
-        return finish(events, run, e.exit);
+        return finish(e.exit, !events.failed(), "--json: an event");
     };
 
-    StopSignals signals; // to the end: `timeout` can signal while the report goes out
     const auto stopped_early = [&](int sig) {
         return setup_failed(
             {.exit = Exit::stopped,
@@ -531,7 +532,7 @@ int run_headless(const cli::Run& run, const std::filesystem::path& cwd) {
                             "if nothing is piped in, start lol with </dev/null\n");
             },
             signals.fd());
-        if (const auto sig = signals.heard()) {
+        if (const auto sig = StopSignals::heard()) {
             return stopped_early(*sig);
         }
         if (!piped) {
@@ -566,7 +567,7 @@ int run_headless(const cli::Run& run, const std::filesystem::path& cwd) {
     }
     session_ptr = session->get();
     std::optional<Stopper> stopper{std::in_place, **session, signals};
-    if (const auto sig = signals.heard()) {
+    if (const auto sig = StopSignals::heard()) {
         return stopped_early(*sig);
     }
     for (const auto& warning : (*session)->warnings()) {
@@ -629,7 +630,7 @@ int run_headless(const cli::Run& run, const std::filesystem::path& cwd) {
     if (outcome.paused || outcome.exit == Exit::budget) {
         outcome.report += (outcome.report.empty() ? "" : "\n\n") +
                           measured(board,
-                                   outcome.paused ? stopped_by(signals.heard()) : "so far",
+                                   outcome.paused ? stopped_by(StopSignals::heard()) : "so far",
                                    (*session)->ledger().totals());
     }
     for (const auto& command : (*session)->commands_at_work()) {
@@ -639,11 +640,18 @@ int run_headless(const cli::Run& run, const std::filesystem::path& cwd) {
     if (const auto where = work_elsewhere(**session, cwd); !where.empty()) {
         outcome.report += "\n\n" + where;
     }
-    log::info("run ended, exit {}", code(outcome.exit));
     (*session)->finish_background();
-    bool delivered = true;
     const bool asks = !outcome.asked.empty();
     const auto next = next_step(run, **session, outcome);
+    const bool kept = (*session)->keep_end();
+    // Exit 0 says all of it: the verdict, a record a resume finds done, a stream without a hole,
+    // and no signal up to the last word, which with --json holds the exit code itself.
+    bool delivered = true;
+    const auto settled = [&] {
+        const bool whole = kept && delivered && !StopSignals::heard();
+        return outcome.exit == Exit::done && !whole ? Exit::stopped : outcome.exit;
+    };
+    auto exit = outcome.exit;
     if (run.json) {
         if (!outcome.asked.empty()) {
             std::vector<JsonEvents::Question> questions;
@@ -652,7 +660,10 @@ int run_headless(const cli::Run& run, const std::filesystem::path& cwd) {
             }
             events.ask(questions, next);
         }
-        events.done(code(outcome.exit), outcome.report, next);
+        delivered = !events.failed();
+        exit = settled();
+        events.done(code(exit), outcome.report, next);
+        delivered = !events.failed();
     } else if (outcome.exit == Exit::config) {
         // The provider's error, not a report: stdout stays for what the run delivers.
         tell_stderr(std::format(
@@ -660,9 +671,13 @@ int run_headless(const cli::Run& run, const std::filesystem::path& cwd) {
     } else {
         const auto report =
             for_fd(STDOUT_FILENO, (*session)->scrubber().scrub(outcome.report)) + "\n";
-        // Flushed here: a full disk shows only at the write, and must not exit 0.
-        delivered = std::fwrite(report.data(), 1, report.size(), stdout) == report.size();
-        delivered = std::fflush(stdout) == 0 && delivered;
+        delivered = write_all(STDOUT_FILENO, report); // a full disk shows only here
+        exit = settled();
+    }
+    log::info("run ended, exit {}", code(exit));
+    if (const auto sig = StopSignals::heard();
+        sig && outcome.exit == Exit::done && exit != Exit::done) {
+        tell_stderr(std::format("lol: {}, after the run was done\n", stopped_by(sig)));
     }
     if (outcome.exit == Exit::budget) {
         tell_stderr("lol: stopped at a budget cap (--max-turns / --max-cost)\n");
@@ -672,14 +687,7 @@ int run_headless(const cli::Run& run, const std::filesystem::path& cwd) {
     session_ptr = nullptr; // what speaks after this neither prices nor holds a key
     session->reset();
     log::close();
-    if (!delivered) {
-        if (stdout_widowed()) {
-            return kClosedPipe;
-        }
-        tell_stderr("lol: the report could not be written to stdout\n");
-        return outcome.exit == Exit::done ? code(Exit::stopped) : code(outcome.exit);
-    }
-    return finish(events, run, outcome.exit);
+    return finish(exit, delivered, run.json ? "--json: an event" : "the report");
 }
 
 } // namespace lol::app

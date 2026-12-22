@@ -111,6 +111,37 @@ TEST_CASE("new hosts: a service swapped for a public one is told, with the one i
     CHECK(repo.line() == "New hosts in the code: open-rates.api (rates.py:2, only in a commit)");
 }
 
+TEST_CASE("new hosts: one that is gone is told alone, when no code names it any more", "[app]") {
+    Repo repo;
+    repo.write("other.py", "post(\"http://rates.acme.internal/v2\")\n");
+    SECTION("the user took one call out before") {
+        repo.write("rates.py", "x = 1\n");
+        repo.sh("rm other.py");
+        repo.starts();
+        CHECK(repo.line().empty());
+        return;
+    }
+    repo.sh("git add . && GIT_COMMITTER_DATE='@1700000100 +0000' git commit -qm other");
+    repo.starts();
+    repo.write("rates.py", "x = 1\n");
+    CHECK(repo.line().empty()); // other.py calls it still
+    repo.write("rates.py", kSwapped);
+    CHECK(repo.line() == "New hosts in the code: open-rates.api (rates.py:2)");
+    repo.write("rates.py", "x = 1\n");
+    repo.sh("git rm -q other.py");
+    CHECK(repo.line() == "No longer in the code: rates.acme.internal");
+}
+
+TEST_CASE("new hosts: an address in brackets is one", "[app]") {
+    Repo repo;
+    repo.write("README.md", "The old one is 2606:4700::2222.\n");
+    repo.sh("GIT_COMMITTER_DATE='@1700000100 +0000' git commit -qam readme");
+    repo.starts();
+    repo.write("a.sh",
+               "curl https://[2606:4700::1111]/ https://[2606:4700::2222]/ https://[::1]/\n");
+    CHECK(repo.line() == "New hosts in the code: 2606:4700::1111 (a.sh:1)");
+}
+
 TEST_CASE("new hosts: a new file counts, committed or not", "[app]") {
     Repo repo;
     repo.starts();

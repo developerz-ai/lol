@@ -130,7 +130,9 @@ public:
             const auto r = ::waitpid(pid_, &status, WNOHANG);
             if (r == pid_) {
                 reaped_ = true;
-                pump(std::chrono::steady_clock::now() + std::chrono::milliseconds{50});
+                // All it left behind: one read takes 4 KiB, and the last words stand at the end.
+                while (pump(std::chrono::steady_clock::now() + std::chrono::milliseconds{50})) {
+                }
                 return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
             }
             pump(std::chrono::steady_clock::now() + std::chrono::milliseconds{20});

@@ -98,10 +98,14 @@ struct Asked {
 
     // Words that stand in both are no permission: in doubt it was not asked for.
     [[nodiscard]] bool ask_for(std::string_view quote) const {
-        return holds(ask, quote) && std::ranges::none_of(sentences(quote), [this](auto one) {
-                   // `to 7!` is `to 7.`
-                   return holds(deny, one.substr(0, one.find_last_not_of(".!? ") + 1));
-               });
+        return holds(ask, quote) && !denies(quote);
+    }
+
+    [[nodiscard]] bool denies(std::string_view quote) const {
+        return std::ranges::any_of(sentences(quote), [this](auto one) {
+            // `to 7!` is `to 7.`
+            return holds(deny, one.substr(0, one.find_last_not_of(".!? ") + 1));
+        });
     }
 
 private:
@@ -229,7 +233,9 @@ std::vector<std::string> unasked(std::string_view answer,
                 continue;
             }
             const auto quote = folded(words->get_string());
-            if (asks_for_more(quote) && (asked_in.ask_for(quote) || told_in.ask_for(quote))) {
+            // What the run read may ask for it, but not against the user.
+            if (asks_for_more(quote) &&
+                (asked_in.ask_for(quote) || (told_in.ask_for(quote) && !asked_in.denies(quote)))) {
                 std::erase(out, std::string_view(file->get_string()));
             }
         }

@@ -120,6 +120,7 @@ bool pem_body(std::string_view text) {
 // past `Proc-Type:`, `DEK-Info:` and a blank line.
 struct PemHeader {
     std::uint64_t line = 0;
+    std::uint64_t behind = 0; // in a diff: the number of the line right behind the last one read
     bool encrypted = false;
 
     [[nodiscard]] bool goes_on(std::string_view next) {
@@ -206,10 +207,13 @@ private:
         if (added.kind != '+') {
             return;
         }
-        if (pem_ && pem_->first == added.file && pem_body(added.text)) {
+        if (pem_ && (pem_->first != added.file || pem_->second.behind++ != added.line)) {
+            pem_.reset();
+        }
+        if (pem_ && pem_body(added.text)) {
             add(added.file, pem_->second.line, kPemKind);
         }
-        if (pem_ && (pem_->first != added.file || !pem_->second.goes_on(added.text))) {
+        if (pem_ && !pem_->second.goes_on(added.text)) {
             pem_.reset();
         }
         look_at(added.file, added.line, added.text);
@@ -226,7 +230,7 @@ private:
             if (pem_body(text.substr(end))) {
                 add(file, line, kPemKind); // "…-----\nMIIE…" in one string
             } else {
-                pem_.emplace(std::string(file), PemHeader{.line = line});
+                pem_.emplace(std::string(file), PemHeader{.line = line, .behind = line + 1});
             }
         }
     }

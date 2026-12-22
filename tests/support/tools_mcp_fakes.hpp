@@ -87,7 +87,7 @@ public:
                 co_return std::unexpected("request cancelled"); // as net's client: no throw
             }
         }
-        co_return reply(requests.back());
+        co_return reply(req);
     }
 
     // A reply that answers a JSON-RPC request with `result` for the id it was sent.

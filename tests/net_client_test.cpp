@@ -398,6 +398,25 @@ TEST_CASE("client: an error says whether the whole request had been sent", "[net
         REQUIRE_FALSE(res.has_value());
         CHECK(res.error().sent);
     }
+    SECTION("the page a POST was sent on to cannot be reached: sent") {
+        const FakeServer server([](const Received&) {
+            return Script{Send{http_response(303, "", "Location: /done\r\nConnection: close\r\n")}};
+        });
+        const auto lookups = std::make_shared<std::atomic<int>>(0);
+        HttpsClient once(ClientOptions{.resolver = [lookups](const std::string&, std::uint16_t)
+                                           -> std::expected<std::vector<std::string>, std::string> {
+                                           if (lookups->fetch_add(1) > 0) {
+                                               return std::unexpected("no such host");
+                                           }
+                                           return std::vector<std::string>{"127.0.0.1"};
+                                       },
+                                       .dns_ttl = 0ms});
+        const auto url = std::format("http://once.test:{}/", server.port());
+        auto res = run(ioc, once.request({.method = Method::post, .url = url, .body = "{}"}));
+        REQUIRE_FALSE(res.has_value());
+        CHECK(res.error().code == Code::resolve);
+        CHECK(res.error().sent);
+    }
     SECTION("nobody listening: not sent") {
         std::uint16_t port = 0;
         {
@@ -491,6 +510,22 @@ TEST_CASE("client: a header value with a line break is refused and named", "[net
     CHECK(server.requests().empty());
 }
 
+TEST_CASE("client: a header name that is no name is refused, and only its start is shown",
+          "[net][client]") {
+    const FakeServer server([](const Received&) { return ok(); });
+    const std::string name = GENERATE("X-Key: sk-1", "X-Key sk-1", "X-Key\r\nX-Evil", " X-Key", "");
+    INFO(name);
+    asio::io_context ioc;
+    HttpsClient client;
+    auto res = run(
+        ioc, client.request({.url = server.url(), .headers = {{.name = name, .value = "sk-2"}}}));
+    REQUIRE_FALSE(res.has_value());
+    CHECK(res.error().code == Code::bad_url);
+    CHECK_FALSE(res.error().message.contains("sk-"));
+    CHECK_FALSE(res.error().message.contains('\n'));
+    CHECK(server.requests().empty());
+}
+
 TEST_CASE("client: a non-GET is never redirected to another origin", "[net][client]") {
     FakeServer target([](const Received&) { return ok("moved"); });
     const FakeServer server([&](const Received&) {
@@ -503,6 +538,7 @@ TEST_CASE("client: a non-GET is never redirected to another origin", "[net][clie
         run(ioc, client.request({.method = Method::post, .url = server.url(), .body = "{}"}));
     REQUIRE_FALSE(res.has_value());
     CHECK(res.error().code == Code::redirect_refused);
+    CHECK(res.error().sent); // to the first server
     CHECK(target.requests().empty());
 }
 
@@ -716,6 +752,31 @@ TEST_CASE("client: HEAD reads no body", "[net][client]") {
     CHECK(res->body.empty());
     CHECK(res->header("content-length") == "42"); // both describe what a GET would bring
     CHECK(res->header("content-encoding") == "gzip");
+}
+
+TEST_CASE("client: a response that cannot have a body is not decoded", "[net][client]") {
+    struct Case {
+        Method method;
+        unsigned status;
+    };
+
+    const auto c = GENERATE(Case{.method = Method::head, .status = 200},
+                            Case{.method = Method::get, .status = 204},
+                            Case{.method = Method::get, .status = 304});
+    INFO(c.status);
+    const FakeServer server([&](const Received&) {
+        return Script{Send{
+            std::format("HTTP/1.1 {} X\r\nContent-Encoding: br\r\nETag: \"1\"\r\n\r\n", c.status)}};
+    });
+    asio::io_context ioc;
+    HttpsClient client;
+    for (int i = 0; i < 2; ++i) {
+        auto res = run(ioc, client.request({.method = c.method, .url = server.url()}));
+        REQUIRE(res.has_value());
+        CHECK(res->status == c.status);
+        CHECK(res->header("content-encoding") == "br"); // of what a GET would bring
+    }
+    CHECK(client.stats().connects == 1); // the connection is as good as after a body
 }
 
 TEST_CASE("client: sequential requests reuse one keep-alive connection", "[net][client][pool]") {

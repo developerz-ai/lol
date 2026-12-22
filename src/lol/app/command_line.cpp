@@ -4,6 +4,7 @@
 #include <array>
 #include <cctype>
 #include <charconv>
+#include <filesystem>
 #include <initializer_list>
 #include <set>
 #include <utility>
@@ -56,11 +57,17 @@ std::vector<Command> commands_of(std::string_view line, bool nest) {
     }
     std::vector<Command> out;
     std::size_t begin = 0;
+    int shells = 0; // the `(` that opened outside all others
+    int depth = 0;
+    int before = 0; // `depth` where the command begins
     const auto cut = [&](std::size_t end, Then then) {
-        auto command = line.substr(begin, end - begin);
+        const auto whole = line.substr(begin, end - begin);
+        auto command = whole;
         skip_blank(command);
+        const bool inside = std::exchange(before, depth) > 0 ||
+                            whole.substr(0, whole.size() - command.size()).contains('(');
         if (!command.empty()) {
-            out.push_back({.text = command, .then = then});
+            out.push_back({.text = command, .then = then, .shell = inside ? shells : 0});
         } else if (!out.empty() && out.back().then == Then::next) {
             out.back().then = then; // `a # why`, `a;`: what follows comes only now
         }
@@ -127,6 +134,10 @@ std::vector<Command> commands_of(std::string_view line, bool nest) {
                            : Then::next);
             i += twice || (c == '|' && next == '&') ? 1U : 0U; // `|&` is a pipe too
             begin = i + 1;
+        } else if (c == '(') {
+            shells += depth++ == 0 ? 1 : 0;
+        } else if (c == ')') {
+            depth = std::max(depth - 1, 0); // `case x in a)` opens none
         }
     }
     if (!nested.empty()) {
@@ -335,6 +346,17 @@ std::string one_line(std::string_view command) {
     return out;
 }
 
+std::string after_cd(std::string_view from, std::string_view to) {
+    if (to.find_first_of("~$`-") == 0) {
+        return std::string{to};
+    }
+    auto out = (std::filesystem::path{from} / to).lexically_normal().generic_string();
+    if (out.size() > 1 && out.ends_with('/')) {
+        out.pop_back();
+    }
+    return out == "." ? std::string{} : out;
+}
+
 std::size_t LineExits::pipe_first(std::size_t i) const {
     while (i > 0 && commands_[i - 1].then == Then::pipe) {
         --i;
@@ -386,7 +408,7 @@ void LineExits::tell(List& list, int code) const {
     list.exit = code;
     // A code above 0 behind a pipe may be the pipe's last command's: `a && b | grep x`.
     const bool piped = pipe_first(list.last - 1) != list.last - 1;
-    list.before = !piped || list.pipefail || code == 0 ? std::optional{code} : std::nullopt;
+    list.before = !piped || code == 0 ? std::optional{code} : std::nullopt;
 }
 
 void LineExits::split() {
@@ -406,7 +428,8 @@ void LineExits::split() {
     bool chain = false; // an `&&` since the last `;`
     List list;
     for (std::size_t i = 0; i < commands_.size(); ++i) {
-        const bool sets = !words[i].empty() && words[i][0] == "set";
+        // In a `( … )` it is of that shell alone.
+        const bool sets = commands_[i].shell == 0 && !words[i].empty() && words[i][0] == "set";
         for (const auto& w : sets ? words[i] : Words{}) {
             const bool on = w.starts_with('-');
             if ((on || w.starts_with('+')) && w.contains('e')) {
@@ -550,8 +573,10 @@ std::optional<int> LineExits::of(std::size_t i) const {
     std::optional<int> code;
     if (i >= last_pipe && i - last_pipe < list->pipe.size()) {
         code = list->pipe[i - last_pipe];
-    } else if (!piped || list->pipefail) {
-        code = i < last_pipe ? list->before : list->exit;
+    } else if (i < last_pipe) {
+        code = !piped || list->pipefail ? list->before : std::nullopt;
+    } else if (!(list->pipefail ? list->exit != 0 && last_pipe + 1 < list->last : piped)) {
+        code = list->exit; // with `pipefail`, a code above 0 is that of any command of the pipe
     }
     const bool may_not_have_run =
         i < list->skipped || (list->after_other && pipe_first(i) == list->first);

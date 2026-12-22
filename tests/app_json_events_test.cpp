@@ -8,8 +8,6 @@
 
 #include <algorithm>
 #include <cstdint>
-#include <cstdio>
-#include <memory>
 #include <string>
 #include <vector>
 
@@ -98,23 +96,6 @@ TEST_CASE("app: a --json line that cannot be written marks the stream failed", "
     CHECK_FALSE(events.failed());
     events.done(0, "ok");
     CHECK(calls == 1);
-    CHECK(events.failed());
-}
-
-TEST_CASE("app: --json to /dev/full reports the failed write", "[app]") {
-    struct Close {
-        void operator()(std::FILE* f) const noexcept {
-            std::fclose(f);
-        } // NOLINT(cert-err33-c,bugprone-unused-return-value): the stream already failed
-    };
-
-    const std::unique_ptr<std::FILE, Close> full(std::fopen("/dev/full", "w"));
-    if (!full) {
-        SKIP("no /dev/full");
-    }
-    JsonEvents events{JsonEvents::to(full.get()),
-                      [](std::string_view s) { return std::string{s}; }};
-    events.done(0, "ok");
     CHECK(events.failed());
 }
 

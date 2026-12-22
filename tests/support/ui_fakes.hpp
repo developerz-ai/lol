@@ -181,7 +181,6 @@ private:
             while (!line.empty() && line.back() == " ") {
                 line.pop_back();
             }
-            const auto first = out.size();
             std::size_t from = 0;
             do {
                 auto to = std::min(from + cols, line.size());
@@ -193,12 +192,12 @@ private:
                          .wraps = to < line.size()};
                 next.cells.resize(cols, " ");
                 out.push_back(std::move(next));
+                if (at && *at >= from) { // the last row that begins before the cursor has it
+                    cursor = out.size() - 1;
+                    col_ = std::min(*at - from, cols - 1);
+                }
                 from = to;
             } while (from < line.size());
-            if (at) {
-                cursor = std::min(first + (*at / cols), out.size() - 1);
-                col_ = *at % cols;
-            }
         }
         grid_ = std::move(out);
         cols_ = cols;

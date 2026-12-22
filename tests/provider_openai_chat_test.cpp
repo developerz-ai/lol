@@ -190,6 +190,34 @@ TEST_CASE("chat: OpenRouter's signed reasoning goes back as it came", "[provider
     CHECK_FALSE(encode_anthropic(claude, req).body.contains("\"thinking\""));
 }
 
+TEST_CASE("chat: two signed thoughts without an index stay two", "[provider][chat]") {
+    // Failure first: their text was joined under the second one's id and signature.
+    auto decoder = make_decoder(Dialect::openai_chat);
+    Assembler assembler;
+    const auto say = [&](std::string_view piece) {
+        decoder->on_event(
+            "",
+            std::format(R"({{"choices":[{{"index":0,"delta":{{"reasoning_details":[{}]}}}}]}})",
+                        piece),
+            assembler);
+    };
+    say(R"({"type":"reasoning.text","id":"t1","text":"One, "})");
+    say(R"({"type":"reasoning.text","id":null,"text":"still one."})");
+    say(R"({"type":"reasoning.text","id":"t1","signature":"s1"})");
+    say(R"({"type":"reasoning.text","id":"t2","text":"Two.","signature":"s2"})");
+    decoder->on_event(
+        "",
+        R"({"choices":[{"index":0,"delta":{"content":"Done."},"finish_reason":"stop"}]})",
+        assembler);
+    const auto reply = assembler.take();
+    const auto thinking = std::ranges::find_if(
+        reply.parts, [](const Part& p) { return std::holds_alternative<Thinking>(p); });
+    REQUIRE(thinking != reply.parts.end());
+    CHECK(boost::json::parse(std::get<Thinking>(*thinking).signature) == boost::json::parse(R"([
+      {"type": "reasoning.text", "id": "t1", "text": "One, still one.", "signature": "s1"},
+      {"type": "reasoning.text", "id": "t2", "text": "Two.", "signature": "s2"}])"));
+}
+
 TEST_CASE("chat decoder: a finish that says the vendor failed is no finish", "[provider][chat]") {
     // Failure first: "network_error" read as the model's last word, and the run went on with
     // half a reply.

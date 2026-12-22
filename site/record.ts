@@ -13,7 +13,7 @@ import { bare, cut, type Recording, type Sample, type Screen } from "./run";
 const ASK = "add discount codes to the checkout";
 const ROOT = join(import.meta.dir, "..");
 
-type Call = [name: string, input: object];
+type Call = [name: string, input: object, red?: "red"]; // red: this one fails, as the script wants
 type Reply = { say?: string; calls?: Call[]; ms: number };
 
 const TOTAL = "def total(prices):\n    return sum(prices)\n";
@@ -63,14 +63,14 @@ function answer(body: string): Reply {
   if (has("You are the judge of an autonomous engineering run")) return { say: has("#12 merged") ? '{"verdict":"met","gaps":[],"progress":true,"wait":false,"proved":[]}' : '{"verdict":"not_met","gaps":["merge #12 once its checks pass"],"progress":true,"wait":true,"proved":[]}', ms: 500 };
   if (has("agent on a team run by a coordinator")) {
     const work = WORK[has("CHECKOUT") ? "CHECKOUT" : "RECEIPT"] as (typeof WORK)[string];
-    const check: Call = ["bash", { command: `python3 -m unittest -q test_${work.file}` }];
+    const check = { command: `python3 -m unittest -q test_${work.file}` };
     const put = (path: string, text: string, was?: string): Call => (was ? ["edit", { path, edits: [{ old: was, new: text }] }] : ["write", { path, content: text }]);
     const steps: Reply[] = [
       { calls: [["read", { path: "checkout.py" }], ["read", { path: "test_checkout.py" }]], ms: 700 },
       { calls: [put(`test_${work.file}.py`, work.test, work.was?.test)], ms: 1500 },
-      { calls: [check], ms: 500 },
+      { calls: [["bash", check, "red"]], ms: 500 },
       { calls: [put(`${work.file}.py`, work.code, work.was?.code)], ms: 1700 },
-      { calls: [check], ms: 500 },
+      { calls: [["bash", check]], ms: 500 },
       { say: `Status: done\n${work.file}.py is in, its tests pass.`, ms: 700 },
     ];
     return steps[Math.min(turns, steps.length - 1)] as Reply;
@@ -98,20 +98,35 @@ const MODELS = [
   { id: "glm-5.4", context_length: 200_000, supported_parameters: ["tools"], pricing: { prompt: "0.0000006", completion: "0.0000022", input_cache_read: "0.0000001" } },
 ];
 
+type Part = { type: string; tool_use_id?: string; content?: unknown; is_error?: boolean };
+
+// The first tool result that is not what the script counts on. The script goes on by the calls a
+// request holds, so none of them may have failed: the report would tell of work that is not there.
+export function unexpected(messages: { content: string | Part[] }[]): string | undefined {
+  const results = messages.flatMap(({ content }) => (typeof content === "string" ? [] : content)).filter((part) => part.type === "tool_result");
+  const wrong = results.find((part) => (part.is_error === true) !== part.tool_use_id?.endsWith("_red"));
+  return wrong && `a call ${wrong.is_error ? "failed" : "was to fail and did not"}: ${JSON.stringify(wrong.content)}`;
+}
+
 // An Anthropic-compatible provider on this machine. Tokens are counted from the bytes sent.
-function provider() {
+function provider(stop: (why: string) => void) {
   const before = new Map<string, number>(); // what an agent sent last time is its cache now
   return Bun.serve({
     hostname: "127.0.0.1", port: 0, idleTimeout: 60,
     async fetch(request) {
       if (request.method === "GET") return new URL(request.url).pathname.endsWith("/models") ? Response.json({ data: MODELS.map((m) => ({ type: "model", display_name: m.id, ...m })), has_more: false }) : new Response("{}", { status: 404 });
       const body = await request.text();
-      const model = (JSON.parse(body) as { model: string }).model;
+      const { model, messages } = JSON.parse(body) as { model: string; messages: { content: string | Part[] }[] };
+      const wrong = unexpected(messages);
+      if (wrong) {
+        stop(wrong);
+        return new Response("{}", { status: 400 });
+      }
       const reply = answer(body);
       const agent = request.headers.get("x-session-id") ?? "";
       const [input, cached] = [Math.round(body.length / 4), before.get(agent) ?? 0];
       before.set(agent, input);
-      const blocks = [...(reply.say ? [{ type: "text", text: reply.say }] : []), ...(reply.calls ?? []).map(([name, args], i) => ({ type: "tool_use", id: `t${input}_${i}`, name, input: args }))];
+      const blocks = [...(reply.say ? [{ type: "text", text: reply.say }] : []), ...(reply.calls ?? []).map(([name, args, red], i) => ({ type: "tool_use", id: `t${input}_${i}${red ? "_red" : ""}`, name, input: args }))];
       const events = async function* () {
         const event = (type: string, data: object) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`;
         await Bun.sleep(reply.ms);
@@ -134,14 +149,21 @@ function provider() {
   });
 }
 
-// A `gh` that knows one pull request: its one check runs for three seconds, then it is green.
-const GH = (state: string, status: string) => `#!/bin/sh
+// A `gh` that knows one pull request: its one check runs for three seconds, then it is green, and a
+// merge squashes it onto main of the remote, a directory here.
+const GH = (state: string, status: string, remote: string) => `#!/bin/sh
 case "$*" in
   "auth token"*) echo gho_demo ;;
   "repo view"*) echo acme/shop ;;
   "pr create"*) git rev-parse HEAD > '${state}'; date +%s > '${state}.at'; echo https://github.com/acme/shop/pull/12 ;;
-  "pr merge"*) echo MERGED > '${state}.merged' ;;
-  "pr view"*) echo '{"state":"MERGED","mergeCommit":{"oid":"0123456789abcdef0123456789abcdef01234567"},"url":"https://github.com/acme/shop/pull/12"}' ;;
+  "pr merge"*"--match-head-commit $(cat '${state}')"*)
+    tip=$(git -C '${remote}' -c user.name=acme -c user.email=acme@example.com commit-tree "$(cat '${state}')^{tree}" -p main -m 'feat: discount codes (#12)') &&
+      git -C '${remote}' update-ref refs/heads/main "$tip" && echo "$tip" > '${state}.merged' ;;
+  "pr merge"*) echo "the head is not what was to be merged" >&2; exit 1 ;;
+  "pr view"*)
+    open=OPEN; commit=null
+    [ ! -f '${state}.merged' ] || { open=MERGED; commit="{\\"oid\\":\\"$(cat '${state}.merged')\\"}"; }
+    echo "{\\"state\\":\\"$open\\",\\"headRefOid\\":\\"$(cat '${state}')\\",\\"mergeCommit\\":$commit,\\"url\\":\\"https://github.com/acme/shop/pull/12\\"}" ;;
   *compare/*) echo 0 ;;
   *graphql*)
     check='"status": "COMPLETED", "conclusion": "SUCCESS"'
@@ -163,7 +185,7 @@ function run(cmd: string[], cwd: string): string {
 }
 
 // The demo project with a remote that is a directory here, and the fake gh with its one status.
-export function project(dir: string): { shop: string; bin: string } {
+export function project(dir: string): { shop: string; bin: string; remote: string } {
   const [shop, bin, remote] = [join(dir, "shop"), join(dir, "bin"), join(dir, "shop.git")];
   for (const d of [shop, bin, join(dir, "home", ".lol")]) mkdirSync(d, { recursive: true, mode: 0o700 });
   for (const [name, text] of Object.entries(FILES)) writeFileSync(join(shop, name), text);
@@ -183,17 +205,18 @@ export function project(dir: string): { shop: string; bin: string } {
   // The fixture's dates are old: a check that has run for days would read as stalled.
   const text = JSON.stringify(status, null, 1).replace(/"status": "COMPLETED",\s*"conclusion": "SUCCESS"/, "@CHECK@").replace(/"2026-[^"]*Z"/g, JSON.stringify(new Date().toISOString().replace(/\.\d+/, "")));
   writeFileSync(join(dir, "status.json"), text);
-  writeFileSync(join(bin, "gh"), GH(join(dir, "pr"), join(dir, "status.json")));
+  writeFileSync(join(bin, "gh"), GH(join(dir, "pr"), join(dir, "status.json"), remote));
   chmodSync(join(bin, "gh"), 0o755);
-  return { shop, bin };
+  return { shop, bin, remote };
 }
 
 async function record(lol: string, cols: number): Promise<Screen> {
   const dir = mkdtempSync(join(tmpdir(), "lol-record-"));
-  const server = provider();
+  let wrong = "";
+  const server = provider((why) => (wrong ||= why));
   const tmux = (...args: string[]) => run(["tmux", "-S", join(dir, "tmux"), "-f", "/dev/null", ...args], dir);
   try {
-    const { shop, bin } = project(dir);
+    const { shop, bin, remote } = project(dir);
     writeFileSync(join(dir, "home/.lol/config.toml"), `[work]\nurl = "http://127.0.0.1:${server.port}"\nkey = "demo"\n`, { mode: 0o600 });
     // No https goes out: auto staff then goes by the scripted provider's prices.
     const env = [`HOME=${join(dir, "home")}`, `PATH=${bin}:/usr/bin:/bin`, "TERM=tmux-256color", "LANG=C.UTF-8", "GIT_CONFIG_NOSYSTEM=1", "LOL_NO_UPDATE_CHECK=1", "HTTPS_PROXY=http://127.0.0.1:9"];
@@ -207,6 +230,7 @@ async function record(lol: string, cols: number): Promise<Screen> {
     };
     const until = async (what: RegExp, seconds: number) => {
       for (const end = performance.now() + seconds * 1000; !what.test(look()); await Bun.sleep(60)) {
+        if (wrong) throw new Error(`the run is not the one of the script: ${wrong}`);
         if (performance.now() > end) throw new Error(`after ${seconds} s the terminal does not show ${what}:\n${look()}`);
       }
     };
@@ -220,6 +244,10 @@ async function record(lol: string, cols: number): Promise<Screen> {
     await until(/^PRs +#12 merged/m, 60);
     await Bun.sleep(1500); // the rows of the finished run go
     look();
+    // What the report says of main, asked of main.
+    run(["git", "clone", "-q", remote, "main"], dir);
+    const tested = run(["sh", "-c", "make test 2>&1"], join(dir, "main"));
+    if (!/^Ran 4 tests/m.test(tested)) throw new Error(`main is not what the report says: ${tested}`);
     return cut(samples, ASK, cols);
   } finally {
     Bun.spawnSync(["tmux", "-S", join(dir, "tmux"), "kill-server"], { stderr: "ignore" });

@@ -27,6 +27,7 @@ enum class Then : std::uint8_t {
 struct Command {
     std::string_view text; // as written
     Then then = Then::next;
+    int shell = 0; // which `( … )` of the line it stands in; 0: none
 };
 
 // The simple commands of `line`, in order; the views point into it.
@@ -43,6 +44,10 @@ using Words = std::vector<std::string>;
 
 // `command` as written, on one line: what a long text in it says after its first line is left out.
 [[nodiscard]] std::string one_line(std::string_view command);
+
+// Where `cd to` leads from `from`, empty for where it all began: `app`, `lib` → `app/lib`. What
+// only the shell knows (`~/x`, `$DIR`) stays as written.
+[[nodiscard]] std::string after_cd(std::string_view from, std::string_view to);
 
 // How the commands of one line ended.
 class LineExits {

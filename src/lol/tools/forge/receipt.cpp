@@ -18,6 +18,7 @@ namespace {
 constexpr std::string_view kBegin = "<!-- lol:checks -->";
 constexpr std::string_view kEnd = "<!-- /lol:checks -->";
 constexpr std::size_t kCommandMax = 120;
+constexpr int kEdits = 3; // of one body, while people edit it at the same time
 
 std::string took(std::chrono::milliseconds t) {
     const auto s = (t.count() + 999) / 1000;
@@ -46,6 +47,50 @@ std::string cell(std::string_view command) {
     const std::string_view tick = text.contains('`') ? "``" : "`";
     const std::string_view pad = text.contains('`') ? " " : "";
     return std::format("{}{}{}{}{}", tick, pad, text, pad, tick);
+}
+
+asio::awaitable<std::expected<void, std::string>>
+edit_body(GhRunner& gh, std::int64_t pr, std::string_view body, const Ctx& ctx) {
+    const auto file = BodyFile::write(ctx.scratch_dir, body);
+    if (!file) {
+        co_return std::unexpected(file.error());
+    }
+    std::vector<std::string> argv{
+        "pr", "edit", std::to_string(pr), "--body-file", file->path().string()};
+    if (auto edited = co_await run_text(gh, std::move(argv), ctx.cwd); !edited) {
+        co_return std::unexpected(edited.error());
+    }
+    co_return std::expected<void, std::string>{};
+}
+
+// What the PR's body was before `receipt` went into it: the newest text in its edit history
+// (GitHub keeps each one whole) without it.
+asio::awaitable<std::expected<std::string, std::string>> body_under(
+    GhRunner& gh, std::int64_t pr, std::string_view receipt, const std::filesystem::path& cwd) {
+    const auto v = co_await run_json(
+        gh,
+        pr_query("query($owner: String!, $name: String!, $number: Int!) { repository(owner: "
+                 "$owner, name: $name) { pullRequest(number: $number) { userContentEdits(first: 5) "
+                 "{ nodes { deletedAt diff } } } } }",
+                 pr),
+        cwd);
+    if (!v) {
+        co_return std::unexpected(v.error());
+    }
+    const auto* edits = at(*v, {"data", "repository", "pullRequest", "userContentEdits", "nodes"});
+    if (edits != nullptr && edits->is_array()) {
+        for (const auto& e : edits->as_array()) {
+            auto text = str_at(e, {"diff"});
+            if (text.contains(receipt)) {
+                continue;
+            }
+            if (!str_at(e, {"deletedAt"}).empty()) {
+                break; // its text is gone: nothing to compare with
+            }
+            co_return text;
+        }
+    }
+    co_return std::unexpected(std::string("GitHub shows no earlier text"));
 }
 
 } // namespace
@@ -143,21 +188,43 @@ asio::awaitable<std::string> refresh_receipt(GhRunner& gh, std::int64_t pr, cons
     if (!own->as_bool()) {
         co_return std::string(); // somebody else's words
     }
-    const auto body = std::string(text->as_string());
-    const auto updated = with_receipt(body, receipt);
-    if (updated != body) {
-        const auto file = BodyFile::write(ctx.scratch_dir, updated);
-        if (!file) {
-            co_return not_updated(file.error());
+    std::string body(text->as_string());
+    std::string done;
+    // GitHub has no conditional edit, and `gh pr edit` takes a moment: somebody's edit can land
+    // between the read and ours, which then replaces it. The body's history tells, and theirs is
+    // put back, with the receipt.
+    const auto lost = [](std::string_view why) {
+        return std::format("\nsomebody edited the PR's body at the same moment as the checks in it "
+                           "were updated, and their text could not be put back ({}): it is in the "
+                           "PR's edit history",
+                           why);
+    };
+    for (int tries = 1;; ++tries) {
+        const auto updated = with_receipt(body, receipt);
+        if (updated == body) {
+            break;
         }
-        std::vector<std::string> argv{
-            "pr", "edit", std::to_string(pr), "--body-file", file->path().string()};
-        if (auto edited = co_await run_text(gh, std::move(argv), ctx.cwd); !edited) {
-            co_return not_updated(edited.error());
+        if (auto edited = co_await edit_body(gh, pr, updated, ctx); !edited) {
+            co_return tries == 1 ? not_updated(edited.error()) : lost(edited.error());
         }
+        auto under = co_await body_under(gh, pr, receipt, ctx.cwd);
+        if (!under) {
+            done = std::format("\nthe checks in the PR's body were updated; whether that replaced "
+                               "somebody's edit of the same moment could not be checked: {}",
+                               under.error());
+            break;
+        }
+        if (*under == body) {
+            break;
+        }
+        if (tries == kEdits) {
+            done = lost("it was edited again each time");
+            break;
+        }
+        body = std::move(*under);
     }
     gh.state().note_receipt(pr, receipt);
-    co_return std::string();
+    co_return done;
 }
 
 } // namespace lol::tools::forge

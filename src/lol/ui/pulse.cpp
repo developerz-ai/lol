@@ -262,7 +262,7 @@ std::vector<std::string> render_pulse(const Pulse& pulse,
     for (const auto& pr : snapshot.prs) {
         if (pr.state == "merged") {
             ++merged;
-        } else if (pr.state == "open") {
+        } else if (pr.state != "closed") {
             ++open;
         }
     }

@@ -175,6 +175,26 @@ TEST_CASE("web http: a decoded body past max_body is refused while it inflates",
     CHECK(res.error() == "response body over 65536 bytes");
 }
 
+TEST_CASE("web http: an answer that never has a body is not judged by what a GET would bring",
+          "[app][web]") {
+    const bool head = GENERATE(true, false);
+    const FakeServer server([head](const Received&) {
+        return Script{Send{std::format("HTTP/1.1 {}\r\nContent-Encoding: br\r\n"
+                                       "Content-Length: 99999999\r\nETag: \"v1\"\r\n\r\n",
+                                       head ? "200 OK" : "304 Not Modified")}};
+    });
+    boost::asio::io_context ioc;
+    HttpsClient client;
+    NetWebHttp http(client);
+    auto request = get(server);
+    request.method = head ? "HEAD" : "GET";
+    const auto res = run(ioc, http.request(std::move(request)));
+    REQUIRE(res.has_value());
+    CHECK(res->status == (head ? 200 : 304));
+    CHECK(res->body.empty());
+    CHECK(res->header("etag") == "\"v1\"");
+}
+
 TEST_CASE("web http: an encoding lol did not ask for is an error that names it", "[app][web]") {
     const FakeServer server([](const Received&) { return encoded("\x0b\x02\x80", "br", 64); });
     boost::asio::io_context ioc;

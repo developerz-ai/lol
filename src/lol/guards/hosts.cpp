@@ -2,10 +2,14 @@
 
 #include "lol/guards/diff.hpp"
 
+#include <arpa/inet.h>
+#include <netinet/in.h>
+
 #include <algorithm>
 #include <array>
 #include <charconv>
 #include <cstddef>
+#include <format>
 #include <optional>
 #include <ranges>
 #include <set>
@@ -16,6 +20,7 @@ namespace lol::guards {
 namespace {
 
 constexpr std::size_t kLongLine = std::size_t{64} * 1024; // minified, or data
+constexpr std::string_view kLetters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
 
 std::string lower(std::string_view s) {
     std::string out(s);
@@ -142,14 +147,22 @@ bool has_labels(std::string_view host) {
            !host.ends_with('.') && !host.ends_with('-');
 }
 
-// The host at the start of what follows `://`; empty when part of it is only known at run time.
+std::optional<in6_addr> ipv6(std::string_view host) {
+    in6_addr out{};
+    return ::inet_pton(AF_INET6, std::string(host).c_str(), &out) == 1 ? std::optional(out)
+                                                                       : std::nullopt;
+}
+
+// The host of a URL by what follows its `://`; empty when part of it is only known at run time. An
+// address in brackets comes without them.
 std::string host_at(std::string_view rest) {
-    const auto authority = rest.substr(0, rest.find_first_of("/?#\"'`\\ \t<>"));
-    const auto user = authority.substr(0, std::min(authority.rfind('@'), authority.size()));
-    // A password may hold `;` or `)`; without one they end the URL: `url(https://a.com);@import`.
-    if (user.size() < authority.size() &&
-        (user.contains(':') || user.find_first_of("()[],;|") == user.npos)) {
-        rest.remove_prefix(user.size() + 1); // a name and password: never shown
+    const auto authority = rest.substr(0, rest.find_first_of("/?#\\ \t<>"));
+    if (const auto user = authority.rfind('@'); user != authority.npos) {
+        rest.remove_prefix(user + 1); // a name and password: never shown
+    }
+    if (rest.starts_with('[')) {
+        const auto address = rest.substr(1, std::min(rest.find(']'), rest.size()) - 1);
+        return ipv6(address) ? lower(address) : std::string{};
     }
     const auto end =
         static_cast<std::size_t>(std::ranges::find_if_not(rest, host_char) - rest.begin());
@@ -205,7 +218,8 @@ std::optional<std::array<int, 4>> ipv4(std::string_view host) {
 }
 
 bool is_loopback(std::string_view host) {
-    return host.starts_with("127.") || host == "0.0.0.0" || host.ends_with(".localhost");
+    return host.starts_with("127.") || host == "0.0.0.0" || host == "::1" ||
+           host.ends_with(".localhost");
 }
 
 } // namespace
@@ -230,6 +244,18 @@ std::vector<std::string> hosts_in(std::string_view file, std::string_view line) 
         return std::ranges::any_of(text.strings,
                                    [at](const auto& s) { return s.first <= at && at < s.second; });
     };
+    // What follows `://` there, up to where the string or the `url(` it stands in ends.
+    const auto url_from = [&](std::size_t at) {
+        const auto rest = text.code.substr(at + 3);
+        const auto string =
+            std::ranges::find_if(text.strings, [at](const auto& s) { return at < s.second; });
+        const auto scheme = text.code.find_last_not_of(kLetters, at - 1);
+        return rest.substr(
+            0,
+            std::min(in_string(at) ? string->second - at - 3 : rest.find_first_of("\"'`"),
+                     scheme != text.code.npos && text.code[scheme] == '(' ? rest.find(')')
+                                                                          : rest.npos));
+    };
     for (auto at = text.code.find("://"); at != text.code.npos;
          at = text.code.find("://", at + 3)) {
         const auto before =
@@ -237,7 +263,7 @@ std::vector<std::string> hosts_in(std::string_view file, std::string_view line) 
         if ((before.ends_with("http") || before.ends_with("https") || before.ends_with("ws") ||
              before.ends_with("wss")) &&
             (!syntax.quoted || in_string(at))) {
-            add(host_at(text.code.substr(at + 3)));
+            add(host_at(url_from(at)));
         }
     }
     const auto constant = [&](std::size_t from, std::size_t to) {
@@ -279,6 +305,16 @@ bool no_stranger(std::string_view host) {
                (a == 192 && b == 168) || (a == 192 && b == 0 && c == 2) ||
                (a == 198 && b == 51 && c == 100) || (a == 203 && b == 0 && c == 113);
     }
+    if (const auto ip = ipv6(host)) {
+        const auto& byte = ip->s6_addr;
+        if (IN6_IS_ADDR_V4MAPPED(&*ip) != 0) {
+            return no_stranger(std::format("{}.{}.{}.{}", byte[12], byte[13], byte[14], byte[15]));
+        }
+        return IN6_IS_ADDR_UNSPECIFIED(&*ip) != 0 || IN6_IS_ADDR_LOOPBACK(&*ip) != 0 ||
+               byte[0] == 0xff || (byte[0] & 0xfeU) == 0xfc || // a group, a private network
+               IN6_IS_ADDR_LINKLOCAL(&*ip) != 0 ||
+               (byte[0] == 0x20 && byte[1] == 0x01 && byte[2] == 0x0d && byte[3] == 0xb8);
+    }
     const auto dot = host.rfind('.');
     const auto before = dot == host.npos || dot == 0 ? host.npos : host.rfind('.', dot - 1);
     const auto domain = before == host.npos ? host : host.substr(before + 1);
@@ -288,19 +324,18 @@ bool no_stranger(std::string_view host) {
 
 struct HostScanner::Reader {
     std::vector<HostUse> added;
-    std::vector<std::string> gone;
+    std::vector<HostUse> gone;
 
     struct OnLine {
         Reader* self;
 
         void operator()(const DiffLine& l) const {
             for (auto& host : hosts_in(l.file, l.text)) {
-                if (l.kind == '-') {
-                    self->gone.push_back(std::move(host));
-                } else {
-                    self->added.push_back(
-                        {.host = std::move(host), .file = std::string(l.file), .line = l.line});
-                }
+                const bool out = l.kind == '-';
+                (out ? self->gone : self->added)
+                    .push_back({.host = std::move(host),
+                                .file = std::string(l.file),
+                                .line = out ? 0 : l.line});
             }
         }
     };
@@ -330,9 +365,9 @@ HostScanner::Change HostScanner::finish() {
             out.added.push_back(std::move(use));
         }
     }
-    for (auto& host : reader_->gone) {
-        if (!is_loopback(host) && seen.insert(host).second) {
-            out.removed.push_back(std::move(host));
+    for (auto& use : reader_->gone) {
+        if (!is_loopback(use.host) && seen.insert(use.host).second) {
+            out.removed.push_back(std::move(use));
         }
     }
     reader_ = std::make_unique<Reader>();

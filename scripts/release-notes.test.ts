@@ -74,6 +74,32 @@ Measured on a quiet machine:
 
 Co-authored-by: t <t@example.com>`;
 
+// Fences of each kind: only their own character, as long and alone on its line, ends them.
+const FENCES = `~~~~md
+${FOR_USER}
+- an example, not the section
+~~~~
+
+${FOR_USER}
+Run it.
+
+~~~sh
+# setup
+\`\`\`
+~~~ not the end
+## neither
+~~~~
+
+\`\`\`\`md
+\`\`\`
+# inside
+\`\`\`\`
+
+\`\`\`lol -c\`\`\` goes on.
+
+## Proof
+- none`;
+
 beforeAll(async () => {
   await git('init', '-q', '-b', 'main');
   await release('v0.1.0', 'feat: first');
@@ -96,6 +122,10 @@ beforeAll(async () => {
   await release('v1.1.1', 'revert!: restore the old config format', 'revert: a small one');
   for (const n of [1, 2, 3, 4]) await commit(`feat: thing ${n}`, `${FOR_USER}\n- detail ${n}`);
   await release('v1.2.0', 'Something else');
+  await commit('feat: tildes', FENCES);
+  await release('v1.2.1', 'fix: after it');
+  await commit('feat: never closed', `${FOR_USER}\n- run\n  ~~~~sh\n  lol\n  ~~~`);
+  await release('v1.2.2', 'fix: after that');
 });
 afterAll(() => rmSync(scratch, { recursive: true, force: true }));
 
@@ -202,4 +232,35 @@ test('a breaking subject is Breaking whatever its type', async () => {
   const text = await notes('v1.1.1');
   expect(text).toStartWith('## Breaking\n\n* revert!: restore the old config format\n');
   expect(text).toContain('## Other changes\n\n* revert: a small one\n');
+});
+
+test('a code block of the section ends where Markdown ends it, whatever fence it has', async () => {
+  const text = await notes('v1.2.1');
+  expect(text).toStartWith(`## What changed for you
+
+### tildes
+
+Run it.
+
+~~~sh
+# setup
+\`\`\`
+~~~ not the end
+## neither
+~~~~
+
+\`\`\`\`md
+\`\`\`
+# inside
+\`\`\`\`
+
+## Fixes
+
+* after it
+`);
+});
+
+test('a code block the PR never closed does not swallow the rest of the notes', async () => {
+  const text = await notes('v1.2.2');
+  expect(text).toContain('\n  ~~~~sh\n  lol\n  ~~~\n  ~~~~\n\n## Fixes\n\n* after that\n');
 });

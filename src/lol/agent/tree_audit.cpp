@@ -66,8 +66,10 @@ asio::awaitable<TreeState> tree_state(Shell& shell, fs::path cwd) {
     TreeState out;
     // Porcelain paths are relative to the checkout's root, wherever the member runs from.
     auto top = co_await shell.run("git rev-parse --show-toplevel", cwd);
-    out.top =
-        top && top->exit_code == 0 ? fs::path(std::string(trim_chars(top->output, kEnd))) : cwd;
+    if (top && top->output.ends_with('\n')) {
+        top->output.pop_back(); // git's own; a name may end in a blank
+    }
+    out.top = top && top->exit_code == 0 ? fs::path(top->output) : cwd;
     auto head = co_await shell.run("git rev-parse --verify -q HEAD", out.top);
     out.head =
         head && head->exit_code == 0 ? std::string(trim_chars(head->output, kEnd)) : std::string{};
@@ -79,12 +81,16 @@ asio::awaitable<TreeState> tree_state(Shell& shell, fs::path cwd) {
     }
     const OwnOutput own; // it grows as lol prints: nobody's change
     const auto fields = nul_fields(r->output);
+    std::set<std::string_view> apart; // the staged version is not the one in the tree
     for (std::size_t i = 0; i < fields.size(); ++i) {
         const auto record = fields[i];
         if (record.size() < 4) {
             continue;
         }
         std::vector<std::string_view> paths{record.substr(3)};
+        if (!std::string_view(" ?!").contains(record[0]) && record[1] != ' ') {
+            apart.insert(paths.front());
+        }
         const bool moved =
             record[0] == 'R' || record[0] == 'C' || record[1] == 'R' || record[1] == 'C';
         if (moved && i + 1 < fields.size()) {
@@ -93,6 +99,16 @@ asio::awaitable<TreeState> tree_state(Shell& shell, fs::path cwd) {
         for (auto path : paths) {
             if (!own.holds(out.top / path)) {
                 out.files.emplace(path, entry_fingerprint(out.top / path));
+            }
+        }
+    }
+    if (!apart.empty()) {
+        const auto index =
+            co_await shell.run("git diff --cached --raw --no-abbrev --no-renames -z", out.top);
+        const auto entries = nul_fields(index ? index->output : std::string_view{});
+        for (std::size_t n = 1; n < entries.size(); n += 2) { // what is staged, then the path
+            if (apart.contains(entries[n])) {
+                out.staged.emplace(entries[n], entries[n - 1]);
             }
         }
     }
@@ -118,6 +134,12 @@ asio::awaitable<Changes> changes_between(Shell& shell,
     for (const auto& [p, hash] : after.files) {
         const auto was = before.files.find(p);
         if (was == before.files.end() || was->second != hash) {
+            changed.insert(p);
+        }
+    }
+    for (const auto& [p, entry] : after.staged) { // `git apply --cached` leaves the tree alone
+        const auto was = before.staged.find(p);
+        if (was == before.staged.end() || was->second != entry) {
             changed.insert(p);
         }
     }

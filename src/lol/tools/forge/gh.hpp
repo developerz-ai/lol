@@ -88,13 +88,15 @@ public:
     void note_judged(std::int64_t job, Blame blame);
     [[nodiscard]] std::optional<Blame> judged(std::int64_t job) const;
 
-    // A PR comment shown to an agent of this session: a merge is held for it once, never again.
-    // True the first time.
-    bool note_told(const std::string& comment);
+    // A PR comment shown to an agent of this session, as it read at `updated` (GitHub's
+    // updatedAt): a merge is held for it once, and once more when it was edited. True the first
+    // time.
+    bool note_told(const std::string& comment, const std::string& updated);
 
-    // The receipt (receipt.hpp) this PR's body holds, as posted last; empty when unknown.
+    // The receipt (receipt.hpp) this session left in the PR's body: empty when it opened the PR
+    // before any check was recorded, nullopt when it never wrote that body.
     void note_receipt(std::int64_t pr, std::string text);
-    [[nodiscard]] std::string receipt(std::int64_t pr) const;
+    [[nodiscard]] std::optional<std::string> receipt(std::int64_t pr) const;
 
     // The repository facts read in this directory, if any call read them yet.
     void note_repo(const std::filesystem::path& cwd, RepoInfo info);
@@ -124,7 +126,7 @@ private:
     std::map<std::pair<std::int64_t, std::string>, std::chrono::system_clock::time_point> seen_;
     std::map<std::int64_t, Rerun> reran_; // claimed or done: never requested a second time
     std::map<std::int64_t, Blame> judged_;
-    std::set<std::string> told_; // comment ids
+    std::set<std::pair<std::string, std::string>> told_; // comment id, its updatedAt
     std::map<std::int64_t, std::string> receipts_;
     std::map<std::filesystem::path, RepoInfo> repos_; // by cwd: its remote names the repository
     std::vector<std::shared_ptr<WaitHandle>> waits_;

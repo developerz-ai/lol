@@ -233,6 +233,18 @@ TEST_CASE("write: a path asked for again is meant, and is not redirected twice",
     CHECK(has(second.content, "wrote 1 lines to " + (h.dir / "debug.log").string()));
 }
 
+TEST_CASE("write: a refused write does not make the next one a second request", "[tools][write]") {
+    // The refusal never said that the file would go to scratch, so the repeated call asked for it
+    // at the root no more than the first.
+    ToolHarness h;
+    h.repo_root = h.dir.path();
+    CHECK(write(h, "debug.log", "a\n// ... rest of code\n").is_error);
+    const auto r = write(h, "debug.log", "a\n");
+    CHECK_FALSE(r.is_error);
+    CHECK(has(r.content, "tmp/lol"));
+    CHECK_FALSE(std::filesystem::exists(h.dir / "debug.log"));
+}
+
 TEST_CASE("write: no temp files left behind", "[tools][write]") {
     ToolHarness h;
     REQUIRE_FALSE(write(h, "a.txt", "x\n").is_error);

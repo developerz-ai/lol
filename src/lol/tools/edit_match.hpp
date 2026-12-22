@@ -64,6 +64,11 @@ keep_typography(std::string_view matched, std::string_view old, std::string_view
 // there is nothing to unescape.
 [[nodiscard]] std::optional<std::string> xml_unescape(std::string_view s);
 
+// Whether a line of `text` starts at `at`: where text that was shown with a line number has to.
+[[nodiscard]] constexpr bool starts_line(std::string_view text, std::size_t at) noexcept {
+    return at == 0 || text[at - 1] == '\n';
+}
+
 // `old` pasted with the line numbers it was shown with (read's `N: text`, grep's `N:text`, every
 // line, counting up by one) and found without them, and `new` without the same numbers.
 struct Unnumbered {

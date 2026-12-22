@@ -135,7 +135,6 @@ private:
         std::vector<std::string> done_when;
         std::vector<std::string> gaps;
         bool met = false;
-        std::vector<ui::PrState> prs;
         std::vector<std::pair<std::string, File>> files; // in the order first changed
         bool spec = false;                               // wrote docs/idea/
         std::int64_t main_context = 0;                   // tokens main's last request carried
@@ -148,7 +147,7 @@ private:
     [[nodiscard]] std::uint64_t subs_tokens_locked() const;
     Agent& agent_locked(std::string_view name);
     void set_todo_locked(const provider::ToolCall& call);
-    void read_prs_locked();
+    [[nodiscard]] std::vector<ui::PrState> prs() const;
     void forget_calls_locked(std::string_view agent);
     void note_file_locked(std::string path, int added, int removed);
 

@@ -587,7 +587,7 @@ TEST_CASE("install.sh makes a missing install dir the user's alone, whatever the
     CHECK(std::filesystem::exists(f.bin / "lol"));
 }
 
-TEST_CASE("install.sh names the one chmod for the user's own open dirs, and changes none itself",
+TEST_CASE("install.sh names the outermost open dir of the user's own, and changes none itself",
           "[update][slow]") {
     if (!have("curl")) {
         SKIP("needs curl");
@@ -614,16 +614,19 @@ TEST_CASE("install.sh names the one chmod for the user's own open dirs, and chan
     const auto local = f.bin.parent_path();
     open_dir(local);
     open_dir(f.bin);
-    SECTION("all of them in one command, a parent before its child; then the next run installs") {
-        CHECK(f.run("/usr/bin:/bin", {"LOL_SKIP_SIGNATURE=1"}) == 1);
-        INFO(f.output());
-        CHECK(f.output().contains(std::format(
-            "fix: chmod go-w {} {} and run this again", local.string(), f.bin.string())));
-        CHECK_FALSE(f.output().contains("$HOME")); // refused as well
-        CHECK_FALSE(f.output().contains("downloading"));
-        CHECK(mode_of(f.bin) == k0775);
-        CHECK(mode_of(local) == k0775);
-        CHECK(do_the_fix() == 0);
+    SECTION("a child only once its parent is closed: until then others can swap it") {
+        for (const auto& dir : {local, f.bin}) {
+            CHECK(f.run("/usr/bin:/bin", {"LOL_SKIP_SIGNATURE=1"}) == 1);
+            INFO(f.output());
+            CHECK(f.output().contains(
+                std::format("fix: chmod go-w {} and run this again", dir.string())));
+            CHECK_FALSE(f.output().contains("$HOME")); // refused as well
+            CHECK_FALSE(f.output().contains("downloading"));
+            CHECK(mode_of(dir) == k0775);
+            CHECK(mode_of(f.bin) == k0775);
+            CHECK(do_the_fix() == 0);
+            CHECK(mode_of(dir) == k0755);
+        }
         REQUIRE(f.run("/usr/bin:/bin", {"LOL_SKIP_SIGNATURE=1"}) == 0);
         CHECK(test::read_file(f.bin / "lol") == test::fake_binary("0.2.0"));
     }
@@ -634,19 +637,13 @@ TEST_CASE("install.sh names the one chmod for the user's own open dirs, and chan
         open_dir(bin);
         const std::vector<std::string> env{"LOL_SKIP_SIGNATURE=1",
                                            "LOL_INSTALL_DIR=" + bin.string()};
-        CHECK(f.run("/usr/bin:/bin", env) == 1);
-        INFO(f.output());
-        CHECK(do_the_fix() == 0);
+        for (int open_dirs = 2; open_dirs > 0; --open_dirs) {
+            CHECK(f.run("/usr/bin:/bin", env) == 1);
+            INFO(f.output());
+            CHECK(do_the_fix() == 0);
+        }
         REQUIRE(f.run("/usr/bin:/bin", env) == 0);
         CHECK(test::read_file(bin / "lol") == test::fake_binary("0.2.0"));
-    }
-    SECTION("the parent alone") {
-        std::filesystem::permissions(f.bin, k0755);
-        CHECK(f.run("/usr/bin:/bin", {"LOL_SKIP_SIGNATURE=1"}) == 1);
-        INFO(f.output());
-        CHECK(f.output().contains(
-            std::format("fix: chmod go-w {} and run this again", local.string())));
-        CHECK(mode_of(local) == k0775);
     }
 }
 

@@ -38,7 +38,7 @@ std::vector<std::string> checks_in(std::string_view line) {
     for (const auto& command : commands_of(line)) {
         const auto text = one_line(command.text);
         if (text.starts_with("cd ")) {
-            where = text + " && ";
+            where = text == "cd ." ? "" : text + " && ";
         } else if (tools::is_heavy(command.text, {})) {
             out.push_back(where + text);
         }
@@ -61,8 +61,12 @@ bool CheckList::overrules(const Entry& newer, const Entry& older) {
     return older.exit == 0 && std::ranges::any_of(older.checks, again);
 }
 
-bool CheckList::ran(const CheckFact& check, Start start, std::chrono::milliseconds took) {
+bool CheckList::ran(const CheckFact& check,
+                    std::string tree,
+                    Start start,
+                    std::chrono::milliseconds took) {
     Entry fresh{.command = check.command,
+                .tree = std::move(tree),
                 .exit = check.exit,
                 .checks = checks_in(check.command),
                 .start = start,
@@ -90,7 +94,7 @@ std::vector<CheckList::Check> CheckList::checks() const {
             out.push_back({.command = std::string{agent::first_line(e.command, kNameLength)},
                            .exit = *e.exit,
                            .took = e.took,
-                           .stale = e.start.changes < changes_});
+                           .stale = changed_since(e.tree, e.start.changes)});
         }
     }
     return out;

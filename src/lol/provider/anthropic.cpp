@@ -258,7 +258,9 @@ public:
         if (type == "message_start") {
             if (const auto* msg = json::object_at(*o, "message")) {
                 if (const auto* u = json::object_at(*msg, "usage")) {
-                    out.on_event(UsageEvent{usage_of(*u)});
+                    auto usage = usage_of(*u);
+                    usage.cost_usd.reset(); // nothing is billed yet
+                    out.on_event(UsageEvent{usage});
                 }
             }
         } else if (type == "content_block_start") {

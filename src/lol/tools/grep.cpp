@@ -408,21 +408,29 @@ RgCollector::RgCollector(std::size_t max,
 bool RgCollector::feed(std::string_view chunk) {
     while (!chunk.empty()) {
         const auto nl = chunk.find('\n');
-        if (nl == std::string_view::npos) {
-            if (partial_.size() + chunk.size() > kMaxJsonLine) {
-                return false; // one line bigger than any file rg reads: stop rather than hold it
+        const auto part = chunk.substr(0, nl);
+        if (!too_long_ && partial_.size() + part.size() > kMaxJsonLine) {
+            too_long_ = true;
+            std::string().swap(partial_);
+            if (!keep_ || keep_(current_)) {
+                notes_.push_back(std::format("a matching line of {} is not shown: with its matches "
+                                             "it is over {} MiB",
+                                             quoted_name(current_),
+                                             kMaxJsonLine / (1024UZ * 1024)));
             }
-            partial_ += chunk;
+        }
+        if (nl == std::string_view::npos) {
+            if (!too_long_) {
+                partial_ += part;
+            }
             return true;
         }
+        const bool whole = !std::exchange(too_long_, false);
         bool go_on = true;
-        if (partial_.size() + nl > kMaxJsonLine) {
-            return false; // the record ends here, but whole it is past the cap all the same
-        }
-        if (partial_.empty()) {
-            go_on = line(chunk.substr(0, nl));
-        } else {
-            partial_ += chunk.substr(0, nl);
+        if (whole && partial_.empty()) {
+            go_on = line(part);
+        } else if (whole) {
+            partial_ += part;
             go_on = line(partial_);
             partial_.clear();
         }
@@ -454,6 +462,9 @@ bool RgCollector::line(std::string_view json) {
     }
     if (more_ && (path != last_path_ || t == "end")) {
         return false; // the window after the last kept match is complete
+    }
+    if (t == "begin") {
+        current_ = path;
     }
     if (t != "match" && t != "context") {
         return true;
@@ -499,6 +510,7 @@ GrepFindings RgCollector::finish() && {
     out.context = context_ > 0;
     out.context_lines = context_;
     out.files = std::move(files_);
+    out.notes = std::move(notes_);
     // context read before a match that was past max: a file with nothing to show
     std::erase_if(out.files,
                   [](const FileHits& f) { return std::ranges::none_of(f.lines, &HitLine::match); });
@@ -817,29 +829,16 @@ rg_findings(const std::vector<std::string>& argv,
                    .cwd = q.cwd,
                    .env = child_environment({.strip = ctx.services.secret_env, .set = {}}),
                    .hooks = {.on_spawn = ctx.services.on_spawn, .on_exit = ctx.services.on_exit}};
-    // feed() stops for one of two reasons: the window after the last kept match is complete
-    // (findings.more says so), or one rg record was past kMaxJsonLine. Only the second leaves
-    // `more` unset, and the result must then say it is incomplete.
-    bool stopped = false;
     auto run = co_await stream_command(
         std::move(spec),
         // by reference: the stream ends before this frame does
-        [&collector, &stopped](std::string_view chunk) {
-            stopped = !collector.feed(chunk);
-            return !stopped;
-        },
+        [&collector](std::string_view chunk) { return collector.feed(chunk); },
         kRgSilence);
     if (!run) {
         co_return std::unexpected(
             std::format("grep: {}; narrow the path or the pattern", run.error()));
     }
     auto findings = std::move(collector).finish();
-    if (stopped && !findings.more) {
-        findings.notes.push_back(std::format(
-            "the search stopped early: one matching line is over {} MiB; the results above are "
-            "incomplete; narrow the path or the glob to skip that file",
-            search::kMaxJsonLine / (1024UZ * 1024)));
-    }
     if (!run->stopped && run->exit_code >= 2) {
         if (auto reason = search::rg_regex_error(run->err)) {
             co_return std::unexpected(search::bad_regex(q.pattern, *reason));
@@ -1283,7 +1282,7 @@ asio::awaitable<ToolResult> run_grep(const Args& args, Ctx& ctx) {
     q.cwd = ctx.cwd;
     q.scratch = ctx.scratch_dir;
     if (args.contains("glob")) {
-        q.glob = meant_glob(args.at("glob").as_string(), q.root, q.cwd);
+        q.glob = meant_glob(args.at("glob").as_string(), q.root, q.cwd, LeadingSlash::search_root);
     }
     if (args.contains("context")) {
         q.context = static_cast<int>(

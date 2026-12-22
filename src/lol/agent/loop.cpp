@@ -244,7 +244,8 @@ std::uint64_t call_fingerprint(const provider::ToolCall& call, std::pmr::memory_
 
 // What follows a call of one of `defs` that `text` starts with as mere text, seen from models that
 // call tools well otherwise: its arguments (`{"command": …}` and then the report), or the whole of
-// it (`{"name": "bash", "arguments": {…}}`). Nothing ran. An answer that is JSON is none.
+// it (`{"name": "bash", "arguments": {…}}`). Nothing ran. Arguments that the tool would not take
+// are no call. It may still be an answer that shows a call: end_turn() asks.
 std::optional<std::string_view> after_written_call(std::string_view text,
                                                    const std::vector<provider::ToolDef>& defs) {
     const auto from = text.find_first_not_of(" \t\r\n");
@@ -262,23 +263,35 @@ std::optional<std::string_view> after_written_call(std::string_view text,
     const auto& o = value.get_object(); // it began with a brace
     const auto rest = text.substr(std::min(text.find_first_not_of(" \t\r\n", size), text.size()));
     const auto* name = o.if_contains("name");
-    const bool named = name != nullptr && name->is_string() &&
-                       (o.contains("arguments") || o.contains("parameters"));
+    const auto* args =
+        o.contains("arguments") ? o.if_contains("arguments") : o.if_contains("parameters");
+    const bool named = name != nullptr && name->is_string() && args != nullptr;
+    boost::json::value parsed;
+    if (named && args->is_string()) { // as OpenAI's API carries them
+        parsed = boost::json::parse(args->get_string(), ec);
+        args = &parsed;
+    }
+    const auto* given = named ? args->if_object() : &o;
+    if (given == nullptr || (!named && rest.empty())) {
+        return std::nullopt;
+    }
     const bool written = std::ranges::any_of(defs, [&](const auto& def) {
-        if (named) {
-            return std::string_view(name->get_string()) == def.name;
+        if (named && std::string_view(name->get_string()) != def.name) {
+            return false;
         }
         const auto* known = def.schema.if_contains("properties");
         const auto* needed = def.schema.if_contains("required");
         const bool lists = needed != nullptr && needed->is_array() && !needed->get_array().empty();
         const bool enough =
-            lists ? std::ranges::all_of(
-                        needed->get_array(),
-                        [&](const auto& k) { return k.is_string() && o.contains(k.get_string()); })
-                  : def.name == "task" && (o.contains("prompt") || o.contains("stop")); // either
-        return !rest.empty() && enough && known != nullptr && known->is_object() &&
+            lists ? std::ranges::all_of(needed->get_array(),
+                                        [&](const auto& k) {
+                                            return k.is_string() && given->contains(k.get_string());
+                                        })
+                  : named || (def.name == "task" &&
+                              (given->contains("prompt") || given->contains("stop"))); // either
+        return enough && known != nullptr && known->is_object() &&
                std::ranges::all_of(
-                   o, [&](const auto& kv) { return known->get_object().contains(kv.key()); });
+                   *given, [&](const auto& kv) { return known->get_object().contains(kv.key()); });
     });
     return written ? std::optional{rest} : std::nullopt;
 }
@@ -625,6 +638,7 @@ asio::awaitable<std::expected<void, Failure>> Agent::maybe_compact(Why why) {
         }
     }
     repeats_.clear(); // what those calls said may be gone from the history: asking again is no loop
+    brought_.clear();
     seen_results_.clear();
     services_.observer.on_compact(spec_.name, before, after);
     co_return std::expected<void, Failure>{};
@@ -996,45 +1010,56 @@ void Agent::dead_call(std::string_view told) {
     dead_why_ = first_line(told);
 }
 
-void Agent::point_back(std::span<const provider::ToolCall> calls,
-                       std::span<CallOutcome> outcomes,
-                       std::size_t i,
-                       std::uint64_t fingerprint) {
-    auto& outcome = outcomes[i];
+Body Agent::point_back(const provider::ToolCall& call,
+                       CallOutcome& outcome,
+                       std::uint64_t fingerprint,
+                       bool asked_again) {
     auto& content = outcome.result.content;
-    const auto tool = ran_as(calls[i], outcome);
-    const auto body = repeatable(tool, content);
-    if (body.size() < kRepeatMin || outcome.image || outcome.ends_run ||
+    const auto tool = ran_as(call, outcome);
+    const auto bytes = repeatable(tool, content);
+    Body body{.call = fingerprint};
+    if (bytes.size() < kRepeatMin || outcome.image || outcome.ends_run ||
         (outcome.result.is_error && tool != "bash")) {
-        return;
+        return body;
     }
-    const auto say = [&](std::size_t steps) {
-        content.replace(
-            content.size() - body.size(), std::string::npos, repeat_line(body.size(), steps));
-    };
-    // Twice in one reply: the first answers for both.
-    for (std::size_t k = 0; k < i; ++k) {
-        if (!same_call(calls[k], calls[i])) {
+    body.key = fnv1a(bytes, fingerprint);
+    body.from = content.size() - bytes.size();
+    body.size = bytes.size();
+    if (asked_again) {
+        pointed_.erase(fingerprint);
+    } else if (const auto steps = brought_.steps_to(history_, call, tool, body.key, bytes)) {
+        content.replace(body.from, body.size, repeat_line(body.size, *steps));
+        body.line = true;
+        pointed_.insert(fingerprint);
+    }
+    return body;
+}
+
+void Agent::point_within_step(std::span<Body> bodies,
+                              std::span<CallOutcome> outcomes,
+                              const std::vector<bool>& whole) {
+    for (std::size_t i = 0; i < bodies.size(); ++i) {
+        auto& body = bodies[i];
+        if (body.key == 0 || body.line || !whole[i]) {
             continue;
         }
-        const auto first = repeatable(tool, outcomes[k].result.content);
-        if (is_repeat_line(first)) { // an older result: this one may differ from it
-            if (const auto steps = steps_to_same(history_, calls[i], body)) {
-                say(*steps);
+        auto& content = outcomes[i].result.content;
+        // Every such call above brought these bytes, and the first of them shows them.
+        std::optional<std::size_t> first;
+        bool same = true;
+        for (std::size_t k = 0; k < i && same; ++k) {
+            if (bodies[k].call == body.call) {
+                first = first.value_or(k);
+                same = whole[k] && bodies[k].key == body.key;
             }
-            return;
         }
-        if (first.starts_with(body)) {
-            say(0);
-            return;
+        if (first && same && !bodies[*first].line &&
+            bodies[*first].in(outcomes[*first].result.content) == body.in(content)) {
+            content.replace(body.from, body.size, repeat_line(body.size, 0));
+            body.line = true;
+        } else {
+            brought_.note(body, history_.size()); // the message these results become
         }
-    }
-    if (pointed_.erase(fingerprint) > 0) {
-        return;
-    }
-    if (const auto steps = steps_to_same(history_, calls[i], body)) {
-        say(*steps);
-        pointed_.insert(fingerprint);
     }
 }
 
@@ -1096,9 +1121,9 @@ std::expected<std::filesystem::path, std::string> Agent::spill(std::string_view 
     return create_private_unique(services_.scratch_dir, "out", stem, text);
 }
 
-void Agent::apply_output_budget(std::span<const provider::ToolCall> calls,
-                                std::vector<CallOutcome>& outcomes,
-                                std::size_t reserved) {
+std::vector<bool> Agent::apply_output_budget(std::span<const provider::ToolCall> calls,
+                                             std::vector<CallOutcome>& outcomes,
+                                             std::size_t reserved) {
     // Everything the model sees inline counts: notices, and the `reserved` bytes of reminders
     // and mail that follow. Each result not shown whole keeps room for its notice.
     const auto budget = step_budget();
@@ -1164,6 +1189,7 @@ void Agent::apply_output_budget(std::span<const provider::ToolCall> calls,
         }
         shown += r.content.size();
     }
+    return whole;
 }
 
 std::expected<void, std::string> Agent::restore(provider::Messages history) {
@@ -1205,20 +1231,19 @@ void Agent::keep_unread(std::string news) {
 
 asio::awaitable<std::optional<TurnEnd>> Agent::end_turn(std::string said, Report& report) {
     if (const auto rest = after_written_call(said, services_.tools.defs()); rest) {
-        if (!rest->empty()) {
+        const bool reports = is_final_report(*rest);
+        if (reports) {
             said = std::string(*rest); // the user reads no raw call
         }
         if (!std::exchange(asked_written_, true)) {
-            if (is_final_report(said)) {
+            if (reports) {
                 report.add(said);
             }
             history_.push_back(
                 user_message("That call was written as text, so it did not run. Make it as a tool "
-                             "call, or finish without it."));
+                             "call, or finish without it. If it is the answer itself, send it "
+                             "again as it is."));
             co_return std::nullopt;
-        }
-        if (rest->empty()) {
-            said = "A tool call was written as text, twice, so it did not run.";
         }
     }
     const auto hold = spec_.reported(said)       ? Hold::agents
@@ -1388,7 +1413,7 @@ asio::awaitable<TurnEnd> Agent::run_on_strand(std::string user_text) {
             }
         }
         if (auto end = co_await compact_for_request(Why::due)) {
-            co_return std::move(*end);
+            co_return cancelled_ ? esc() : std::move(*end);
         }
         co_await begin_step();
         if (cancelled_) {
@@ -1429,7 +1454,7 @@ asio::awaitable<TurnEnd> Agent::run_on_strand(std::string user_text) {
             }
             if (overflow && ++overflows_ <= kOverflowTries && services_.compactor != nullptr) {
                 if (auto end = co_await compact_for_request(Why::overflow)) {
-                    co_return std::move(*end);
+                    co_return cancelled_ ? esc() : std::move(*end);
                 }
                 --turns_;
                 continue;
@@ -1518,13 +1543,17 @@ asio::awaitable<TurnEnd> Agent::run_on_strand(std::string user_text) {
         dead_in_step_ = 0;
         co_await hold_looks(flat);
         auto outcomes = co_await run_calls(ptrs, batch_of, ran);
-        dead_steps_ = dead_in_step_ < flat.size() ? 0 : dead_steps_ + (cut_at_ > 0 ? 2 : 1);
+        const auto tried =
+            flat.size() - static_cast<std::size_t>(std::ranges::count(ran, Ran::skipped));
+        dead_steps_ = dead_in_step_ < tried ? 0 : dead_steps_ + (cut_at_ > 0 ? 2 : 1);
         held_ += std::ranges::max(outcomes, {}, &CallOutcome::waited).waited; // side by side
         // Asked with nobody to answer: the step's results go into the history, then the run stops.
         const bool stops = std::ranges::any_of(outcomes, &CallOutcome::ends_run);
 
         std::vector<std::string> reminders;
+        std::vector<Body> bodies(flat.size());
         {
+            const auto pointed = pointed_; // before this step: twice in one reply is not again
             std::pmr::monotonic_buffer_resource arena(&pool_);
             for (std::size_t i = 0; i < flat.size(); ++i) {
                 if (ran[i] == Ran::skipped) {
@@ -1533,7 +1562,7 @@ asio::awaitable<TurnEnd> Agent::run_on_strand(std::string user_text) {
                 const auto fp = call_fingerprint(flat[i], arena);
                 const auto count = repeats_[fp];
                 const bool nothing_new = note_seen(flat[i], outcomes[i]);
-                point_back(flat, outcomes, i, fp);
+                bodies[i] = point_back(flat[i], outcomes[i], fp, pointed.contains(fp));
                 if (count >= kLoopNote && count < kLoopRefuse) {
                     outcomes[i].result.content += std::format(
                         "\n<lol-reminder>this exact call has run {} times; if it is not getting "
@@ -1591,7 +1620,8 @@ asio::awaitable<TurnEnd> Agent::run_on_strand(std::string user_text) {
                                          joined.size(),
                                          saved.error());
         }
-        apply_output_budget(flat, outcomes, joined.size() + labels);
+        const auto whole = apply_output_budget(flat, outcomes, joined.size() + labels);
+        point_within_step(bodies, outcomes, whole);
 
         for (auto& o : outcomes) {
             if (o.image && limits_.images == false) {

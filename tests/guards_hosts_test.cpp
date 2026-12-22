@@ -35,6 +35,24 @@ TEST_CASE("hosts: what the code calls, in URLs and in constants named for a host
               "fetch('https://john.doe:se;c(r)et,1"
               "@api.acme.com/x')",
               {"api.acme.com"}},
+             // Whatever stands before the `@` is a name and a password.
+             {"a.ts",
+              "fetch('https://tok.en;8f3a"
+              "@api.acme.com/x')",
+              {"api.acme.com"}},
+             {"a.ts",
+              "fetch('https://tok.en;8f3a"
+              "@localhost/x')"},
+             {".env",
+              "HOOK=https://tok.en;8f3a"
+              "@hooks.acme.com/in",
+              {"hooks.acme.com"}},
+             {"a.ts", "fetch('https://[2606:4700::1111]/x')", {"2606:4700::1111"}},
+             {"a.ts",
+              "fetch('https://me:pw"
+              "@[2606:4700::ABCD]:8443/x')",
+              {"2606:4700::abcd"}},
+             {"a.ts", "fetch('https://[not:an:address]/x')"},
              {"a.go",
               R"(	a, b := "http://a.acme.com", "http://b.acme.com")",
               {"a.acme.com", "b.acme.com"}},
@@ -97,22 +115,39 @@ TEST_CASE("hosts: a comment, prose and a file that is no code name none", "[guar
 
 TEST_CASE("hosts: this machine, private networks and names set aside are no strangers",
           "[guards]") {
-    for (const std::string_view host : {"localhost",      "api.localhost",
-                                        "127.0.0.1",      "0.0.0.0",
-                                        "10.1.2.3",       "172.20.0.1",
-                                        "192.168.1.4",    "169.254.169.254",
-                                        "100.100.1.1",    "192.0.2.1",
-                                        "198.51.100.7",   "203.0.113.9",
-                                        "example.com",    "api.example.org",
-                                        "rates.internal", "nas.local",
-                                        "a.test",         "rates.internal.example.invalid",
-                                        "www.w3.org",     "schemas.android.com",
+    for (const std::string_view host : {"localhost",
+                                        "api.localhost",
+                                        "127.0.0.1",
+                                        "0.0.0.0",
+                                        "10.1.2.3",
+                                        "172.20.0.1",
+                                        "192.168.1.4",
+                                        "169.254.169.254",
+                                        "100.100.1.1",
+                                        "192.0.2.1",
+                                        "198.51.100.7",
+                                        "203.0.113.9",
+                                        "example.com",
+                                        "api.example.org",
+                                        "rates.internal",
+                                        "nas.local",
+                                        "a.test",
+                                        "rates.internal.example.invalid",
+                                        "www.w3.org",
+                                        "schemas.android.com",
+                                        "::1",
+                                        "fe80::1",
+                                        "fd12:3456::1",
+                                        "2001:db8::7",
+                                        "::ffff:10.0.0.1",
                                         "backend"}) {
         INFO(host);
         CHECK(no_stranger(host));
     }
     for (const std::string_view host : {"open-rates.api",
                                         "8.8.8.8",
+                                        "2606:4700::1111",
+                                        "::ffff:8.8.8.8",
                                         "172.40.0.1",
                                         "myexample.com",
                                         "example.com.acme.org",
@@ -148,5 +183,7 @@ TEST_CASE("hosts: a diff's new hosts, each once, and those it no longer names", 
     CHECK(change.added[0].file == "rates.py");
     CHECK(change.added[0].line == 3);
     CHECK(change.added[1].host == "kept.acme.com");
-    CHECK(change.removed == Hosts{"rates.internal"});
+    REQUIRE(change.removed.size() == 1);
+    CHECK(change.removed[0].host == "rates.internal");
+    CHECK(change.removed[0].file == "rates.py");
 }

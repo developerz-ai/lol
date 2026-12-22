@@ -441,9 +441,14 @@ Item picture(const Request& req,
     return Item{.text = std::move(text), .ok = f.status < 400 && (saved.has_value() || shown)};
 }
 
+// GitLab on a host of its own: its pages name it.
+bool is_gitlab(std::string_view page) {
+    return page.contains(R"(<meta content="GitLab" property="og:site_name">)");
+}
+
 // A file's page on GitHub or GitLab is an app around the text it shows: the URL of the text itself.
-// Empty for any other page.
-std::string file_url(std::string_view url) {
+// Empty for any other page; `gitlab`: its host is known to be one.
+std::string file_url(std::string_view url, bool gitlab = false) {
     const auto end = std::min(url.find_first_of("?#"), url.size());
     const auto page = url.substr(0, end);
     constexpr std::string_view kGitHub = "https://github.com/";
@@ -457,10 +462,13 @@ std::string file_url(std::string_view url) {
         if (at == std::string_view::npos || !page.substr(at).starts_with(kBlob)) {
             return {};
         }
-    } else if (at = page.find(kGitLabBlob); at != std::string_view::npos) {
-        at += 2;
     } else {
-        return {};
+        at = gitlab || page.starts_with("https://gitlab.com/") ? page.find(kGitLabBlob)
+                                                               : std::string_view::npos;
+        if (at == std::string_view::npos) {
+            return {};
+        }
+        at += 2;
     }
     const auto file = page.substr(at + kBlob.size()); // <ref>/<path>, or it is no file's page
     return file.contains('/') ? std::format("{}/raw/{}", page.substr(0, at), file) : std::string();
@@ -510,14 +518,22 @@ asio::awaitable<Item> fetch_one(Request req, std::string url, std::size_t index)
     auto got = co_await req.state->get(*req.http, file.empty() ? url : file, req.raw);
     if (!file.empty() && (!got || got->status >= 400)) { // the page may say more: a login, a 404
         got = co_await req.state->get(*req.http, url);
+    } else if (file.empty() && !req.raw && got && is_gitlab(got->body)) {
+        if (const auto text = file_url(got->final_url, true); !text.empty()) {
+            if (auto shown = co_await req.state->get(*req.http, text);
+                shown && shown->status < 400) {
+                got = std::move(shown);
+            }
+        }
     }
     if (!got) {
         co_return Item{.text = std::format("## {}\nerror: {}", url, got.error()), .ok = false};
     }
     const auto& f = *got;
     const auto type = lower(f.content_type);
-    // Two URLs can land on one final URL with different bodies: each keeps its own file.
-    const auto id = hex_id(std::format("{}\n{}", f.url, f.final_url));
+    // Two URLs can land on one final URL with different bodies, and a URL answers `raw` with
+    // another: each keeps its own file.
+    const auto id = hex_id(std::format("{}{}\n{}", req.raw ? "raw " : "", f.url, f.final_url));
     std::optional<Shown> shown;
     std::string via;  // how the page was read, when not by a plain request
     std::string note; // what the reader should know about the text below
@@ -600,6 +616,7 @@ asio::awaitable<Item> fetch_one(Request req, std::string url, std::size_t index)
                                                 "with web {{urls: [\"{}\"], look: \"desktop\"}}",
                                                 r ? std::string("it rendered no text") : r.error(),
                                                 f.url);
+                status = r && r->status >= 400 ? r->status : status;
                 if (visible == 0) {
                     content = std::format(
                         "(no text: the page builds itself with JavaScript, and {})", failed);

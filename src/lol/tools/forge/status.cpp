@@ -72,7 +72,7 @@ fragment pr on PullRequest {{
     author {{ __typename login }} viewerDidAuthor body commit {{ oid }}
     comments(first: 1) {{ nodes {{ replyTo {{ id }} }} }}
   }} }}
-  comments(last: 30) {{ nodes {{
+  comments(last: 30) {{ pageInfo {{ hasPreviousPage }} nodes {{
     id url isMinimized authorAssociation author {{ __typename login }} viewerDidAuthor updatedAt body
   }} }}
   reviewThreads(first: 100) {{ pageInfo {{ hasNextPage }} nodes {{ isResolved }} }}
@@ -381,6 +381,16 @@ fetch_status(GhRunner& gh, std::optional<std::int64_t> pr, const std::filesystem
             co_return std::unexpected(threads.error());
         }
         facts->unresolved_threads = unresolved_count(*threads);
+    }
+    // Over 30 comments: a request further up has no answer all the same, and one read before can
+    // have been edited.
+    if (const auto* more = at(*node, {"comments", "pageInfo", "hasPreviousPage"});
+        facts->state == "OPEN" && more != nullptr && more->is_bool() && more->as_bool()) {
+        const auto whole = co_await fetch_conversation(gh, facts->number, cwd);
+        if (!whole) {
+            co_return std::unexpected(whole.error());
+        }
+        facts->unanswered = unanswered_of(*whole, str_at(*node, {"author", "login"}));
     }
     Status s{.facts = std::move(*facts), .decision = {}};
     s.decision = decide(s.facts, gh.state().now());

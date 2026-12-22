@@ -20,10 +20,12 @@ namespace lol::agent {
 
 // The checkout: its root, HEAD, and every dirty or untracked path (root-relative, git status -z)
 // → content hash (0 = gone). A file lol itself prints into (`lol -p … > out.txt`) is left out.
+// `staged`: the index entry of those whose staged version is not the one in the tree.
 struct TreeState {
     std::filesystem::path top;
     std::string head;
     std::map<std::string, std::uint64_t, std::less<>> files;
+    std::map<std::string, std::string, std::less<>> staged;
 };
 
 [[nodiscard]] boost::asio::awaitable<TreeState> tree_state(Shell& shell, std::filesystem::path cwd);

@@ -11,11 +11,11 @@
 #include <cctype>
 #include <charconv>
 #include <csignal>
+#include <cstdint>
 #include <cstdio>
 #include <format>
 #include <map>
 #include <string_view>
-#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -330,16 +330,12 @@ std::vector<int> version_of(std::string_view id) {
     return out;
 }
 
-// Of a family, but not its model for work: a small one, another trade, a rate variant (`:free`).
-bool is_variant(std::string_view id) {
-    constexpr std::array<std::string_view, 16> kOther{"mini",
-                                                      "nano",
-                                                      "lite",
-                                                      "flash",
-                                                      "small",
-                                                      "tiny",
-                                                      "-air",
-                                                      "embed",
+// What a model is for, as its id says it: general work, or a small one (or a rate variant of
+// one, `:free`), or another trade.
+enum class Trade : std::uint8_t { work, small, other };
+
+Trade trade_of(std::string_view id) {
+    constexpr std::array<std::string_view, 13> kOther{"embed",
                                                       "audio",
                                                       "realtime",
                                                       "speech",
@@ -347,47 +343,51 @@ bool is_variant(std::string_view id) {
                                                       "transcribe",
                                                       "tts",
                                                       "moderation",
-                                                      "search"};
-    return id.contains(':') ||
-           std::ranges::any_of(kOther, [&](std::string_view word) { return id.contains(word); });
+                                                      "search",
+                                                      "whisper",
+                                                      "dall-e",
+                                                      "rerank",
+                                                      "video"};
+    constexpr std::array<std::string_view, 7> kSmall{
+        "-mini", "-nano", "-lite", "-flash", "-small", "-tiny", "-air"}; // not gemini
+    const auto named = [id](std::string_view word) { return id.contains(word); };
+    return std::ranges::any_of(kOther, named)                       ? Trade::other
+           : id.contains(':') || std::ranges::any_of(kSmall, named) ? Trade::small
+                                                                    : Trade::work;
 }
 
 } // namespace
 
 std::string suggest_default(std::span<const std::string> models) {
-    // The model for work before a variant, then the newest, then the plain id: "opus-4-8" before
-    // the dated "opus-4-8-20261101", which is the same one pinned.
+    // The newest, then the plain id: "opus-4-8" before the dated "opus-4-8-20261101", which is the
+    // same one pinned.
     const auto better = [](const std::string& a, const std::string& b) {
-        const auto rank = [](const std::string& id) {
-            return std::tuple{!is_variant(id), version_of(id)};
-        };
-        const auto left = rank(a);
-        const auto right = rank(b);
+        const auto left = version_of(a);
+        const auto right = version_of(b);
         return left != right ? left > right : std::pair{a.size(), a} < std::pair{b.size(), b};
     };
-    const auto best_of = [&](std::string_view family, bool variants) {
-        const std::string* best = nullptr;
-        for (const auto& m : models) {
-            if (m.contains(family) && is_variant(m) == variants &&
-                (best == nullptr || better(m, *best))) {
-                best = &m;
-            }
-        }
-        return best;
-    };
-    // Families in order of coding strength as of the spec. A variant only where no family has a
-    // model for work.
+    // Families in order of coding strength as of the spec, then a model of none of them. A small
+    // one only where no model for work is listed, and one of another trade last.
     constexpr std::array<std::string_view, 7> kFamilies{
         "opus", "gpt-", "sonnet", "glm", "kimi", "deepseek", "qwen"};
-    for (const bool variants : {false, true}) {
+    for (const auto trade : {Trade::work, Trade::small, Trade::other}) {
         for (const auto family : kFamilies) {
-            if (const auto* best = best_of(family, variants)) {
+            const std::string* best = nullptr;
+            for (const auto& m : models) {
+                if (m.contains(family) && trade_of(m) == trade &&
+                    (best == nullptr || better(m, *best))) {
+                    best = &m;
+                }
+            }
+            if (best != nullptr) {
                 return *best;
             }
         }
+        if (const auto any = std::ranges::find(models, trade, trade_of); any != models.end()) {
+            return *any;
+        }
     }
-    const auto plain = std::ranges::find_if_not(models, is_variant);
-    return plain != models.end() ? *plain : models.empty() ? std::string{} : models.front();
+    return {};
 }
 
 std::expected<void, Error> run_init(const std::filesystem::path& config_file,

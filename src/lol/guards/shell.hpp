@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -62,6 +63,20 @@ struct Written {
 };
 
 [[nodiscard]] Written written_before(const Parsed& parsed, std::size_t at, std::string_view file);
+
+// Does the shell perhaps stand where it stood, behind the list that `cd` `at` is in? It may be
+// skipped (`test -d x && cd x; rm y`), or a subshell of its own (`cd x | y`, `cd x && y & rm z`).
+// A `cd` before it that is followed anyway does not count.
+[[nodiscard]] bool cd_may_not_last(const Parsed& parsed, std::size_t at);
+
+// Where a `cd` goes, past its options (`cd -- x`, `cd -P x`); "~" for a bare one. nullopt: no `cd`,
+// or one that the shell refuses.
+[[nodiscard]] std::optional<std::string> cd_target(const Words& w);
+
+// The directory a `cd` run in `from` leads to; nullopt when only the shell knows it (`cd $X`,
+// `cd -`).
+[[nodiscard]] std::optional<std::filesystem::path> cd_to(const Words& w,
+                                                         const std::filesystem::path& from);
 
 // `~/x` under the home directory; any other word as it is.
 [[nodiscard]] std::filesystem::path home_path(std::string_view word);

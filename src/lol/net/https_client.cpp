@@ -305,13 +305,43 @@ asio::awaitable<std::pair<boost::system::error_code, std::size_t>> read_raw(Conn
     co_return std::pair{ec, n};
 }
 
+// What a header's name is made of (RFC 9110 § 5.6.2).
+bool is_name_char(char c) {
+    constexpr std::string_view kMarks = "!#$%&'*+-.^_`|~";
+    return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+           kMarks.contains(c);
+}
+
+// Whether a header can be written as it is. A line break in one would end it and start another
+// the caller never wrote (a key read from a file with its newline, most often). The error never
+// shows the value, and of a bad name only its start: the rest may be a value put into the name.
+std::expected<void, Error> check_header(std::string_view name, std::string_view value) {
+    constexpr std::size_t kShown = 64;
+    const std::string_view start(name.begin(), std::ranges::find_if_not(name, is_name_char));
+    if (start.empty() || start.size() != name.size()) {
+        return std::unexpected(
+            make_error(Code::bad_url,
+                       std::format("a header's name is empty or holds a character no name may "
+                                   "have, after '{}'",
+                                   start.substr(0, kShown)),
+                       "write its name and its value apart, with no space or colon in the name"));
+    }
+    if (value.find_first_of(std::string_view{"\r\n\0", 3}) != std::string_view::npos) {
+        return std::unexpected(make_error(
+            Code::bad_url,
+            std::format("header '{}' holds a line break or a NUL", start.substr(0, kShown)),
+            "remove the line break from its value (a key read from a file keeps its newline)"));
+    }
+    return {};
+}
+
 // A request's head as it goes on the wire. `headers` replace the defaults (Host, User-Agent) and
 // each other by name, the last one wins; the framing of the body is the client's alone.
-std::string head_of(const Request& request,
-                    std::string_view target,
-                    std::string_view host,
-                    std::string_view user_agent,
-                    std::string_view proxy_authorization) {
+std::expected<std::string, Error> head_of(const Request& request,
+                                          std::string_view target,
+                                          std::string_view host,
+                                          std::string_view user_agent,
+                                          std::string_view proxy_authorization) {
     std::vector<std::pair<std::string_view, std::string_view>> fields{{"Host", host},
                                                                       {"User-Agent", user_agent}};
     const auto set = [&fields](std::string_view name, std::string_view value) {
@@ -336,6 +366,9 @@ std::string head_of(const Request& request,
     }
     std::string head = std::format("{} {} HTTP/1.1\r\n", name_of(request.method), target);
     for (const auto& [name, value] : fields) {
+        if (auto ok = check_header(name, value); !ok) {
+            return std::unexpected(std::move(ok.error()));
+        }
         head.append(name).append(": ").append(value).append("\r\n");
     }
     head += "\r\n";
@@ -1107,8 +1140,9 @@ struct Stream::Impl {
     std::chrono::milliseconds idle_timeout{};
     std::chrono::milliseconds first_byte_timeout{}; // until the body's first byte
     bool body_started = false;
-    bool sent = false;          // the whole request was written: Error::sent of every failure
-    std::optional<Error> error; // set once; every later read() returns it
+    bool sent = false;                // the whole request was written: Error::sent of every failure
+    bool credentials_dropped = false; // Response::credentials_dropped
+    std::optional<Error> error;       // set once; every later read() returns it
 
     // Records the failure, closes the socket now (cancellation = close), returns the error.
     const Error& fail(Error why) {
@@ -1134,6 +1168,11 @@ unsigned Stream::status() const noexcept {
 
 const std::vector<Header>& Stream::headers() const noexcept {
     return impl_->headers;
+}
+
+bool Stream::has_body() const noexcept {
+    const unsigned code = status();
+    return !impl_->head_request && code / 100 != 1 && code != 204 && code != 304;
 }
 
 const std::string& Stream::url() const noexcept {
@@ -1207,30 +1246,23 @@ asio::awaitable<std::expected<std::span<const char>, Error>> Stream::read() {
 
 asio::awaitable<std::expected<Stream, Error>>
 ClientCore::open_once(std::shared_ptr<ClientCore> self, const Url& url, const Request& request) {
-    // A line break in a header would end it and start another the caller never wrote (a key
-    // read from a file with its newline, most often). Named, never sent.
-    for (const auto& header : request.headers) {
-        if (header.name.find_first_of("\r\n:") != std::string::npos ||
-            header.value.find_first_of(std::string_view{"\r\n\0", 3}) != std::string::npos) {
-            co_return std::unexpected(make_error(
-                Code::bad_url,
-                std::format("header '{}' holds a line break or a NUL", header.name.substr(0, 64)),
-                "remove the line break from its value (a key read from a file keeps its newline)"));
-        }
-    }
     auto proxy = proxy_for(options.proxy, url);
     if (!proxy) {
         co_return std::unexpected(std::move(proxy.error()));
     }
     const std::optional<Url>& via = *proxy;
     const bool absolute_form = via.has_value() && !url.tls;
-    // Head and body start go out in one write; the rest of the body is sent from where it lies.
-    std::string first =
+    auto head =
         head_of(request,
                 absolute_form ? std::format("{}{}", url.origin(), url.target) : url.target,
                 host_header(url),
                 options.user_agent,
                 absolute_form && !via->userinfo.empty() ? "Basic " + base64(via->userinfo) : "");
+    if (!head) {
+        co_return std::unexpected(std::move(head.error()));
+    }
+    // Head and body start go out in one write; the rest of the body is sent from where it lies.
+    std::string& first = *head;
     const std::string_view body = request.body;
     const std::size_t joined =
         std::min(body.size(), kFirstWrite - std::min(kFirstWrite, first.size()));
@@ -1363,12 +1395,21 @@ asio::awaitable<std::expected<Stream, Error>> HttpsClient::open(Request request)
         co_return std::unexpected(std::move(url.error()));
     }
     const Method original = request.method;
+    bool credentials_dropped = false;
+    // Every error from the first redirect on: a server had the whole request and answered it.
+    const auto failed = [](Error why) {
+        why.sent = true;
+        return std::unexpected(std::move(why));
+    };
     for (unsigned redirects = 0;; ++redirects) {
-        // An error's `sent` is this hop's: a server that answered with a redirect did no work.
         auto stream = co_await impl_->open_once(impl_, *url, request);
         if (!stream) {
+            if (redirects > 0) {
+                co_return failed(std::move(stream.error()));
+            }
             co_return stream;
         }
+        stream->impl_->credentials_dropped = credentials_dropped;
         const unsigned status = stream->status();
         const bool redirect =
             status == 301 || status == 302 || status == 303 || status == 307 || status == 308;
@@ -1378,22 +1419,22 @@ asio::awaitable<std::expected<Stream, Error>> HttpsClient::open(Request request)
             co_return stream;
         }
         if (redirects == impl_->options.max_redirects) {
-            co_return std::unexpected(
+            co_return failed(
                 make_error(Code::too_many_redirects,
                            std::format("more than {} redirects", impl_->options.max_redirects)));
         }
         auto next_text = resolve_url(stream->url(), location);
         if (!next_text) {
-            co_return std::unexpected(std::move(next_text.error()));
+            co_return failed(std::move(next_text.error()));
         }
         auto next = parse_url(*next_text);
         if (!next) {
-            co_return std::unexpected(std::move(next.error()));
+            co_return failed(std::move(next.error()));
         }
         const bool cross_origin = next->origin() != url->origin();
         // A body is never sent to an origin it wasn't meant for, whatever the method.
         if (cross_origin && (original != Method::get || !request.body.empty())) {
-            co_return std::unexpected(make_error(
+            co_return failed(make_error(
                 Code::redirect_refused,
                 std::format("refused to follow a redirect of a request with a method other than "
                             "GET or with a body from {} to {}",
@@ -1411,6 +1452,7 @@ asio::awaitable<std::expected<Stream, Error>> HttpsClient::open(Request request)
             });
         }
         if (cross_origin) {
+            credentials_dropped = true;
             // Only headers known to carry no credential follow the request to another origin:
             // API keys hide under any name (x-api-key, x-goog-api-key, api-key, ...).
             std::erase_if(request.headers, [](const Header& h) {
@@ -1470,8 +1512,14 @@ asio::awaitable<std::expected<Response, Error>> HttpsClient::request(Request req
         why.sent = true;
         return std::unexpected(std::move(why));
     };
-    Response response{
-        .status = stream->status(), .headers = stream->headers(), .body = {}, .url = stream->url()};
+    Response response{.status = stream->status(),
+                      .headers = stream->headers(),
+                      .body = {},
+                      .url = stream->url(),
+                      .credentials_dropped = stream->impl_->credentials_dropped};
+    if (!stream->has_body()) {
+        co_return response; // its headers say what a GET would bring, and stay
+    }
     std::string codings; // of every such line: a second one names one more layer
     for (const auto& h : response.headers) {
         if (decodes && iequals(h.name, "content-encoding")) {
@@ -1508,9 +1556,8 @@ asio::awaitable<std::expected<Response, Error>> HttpsClient::request(Request req
     if (auto ok = decoder.finish(response.body, limit); !ok) {
         co_return failed(std::move(ok.error()));
     }
-    if (*coding != Coding::identity && wire > 0) {
-        // The body is decoded: its coding and its length on the wire no longer describe it. With no
-        // body (HEAD, 304) they still say what a GET would bring.
+    if (*coding != Coding::identity) {
+        // The body is decoded: its coding and its length on the wire no longer describe it.
         std::erase_if(response.headers, [](const Header& h) {
             return iequals(h.name, "content-encoding") || iequals(h.name, "content-length");
         });
@@ -1524,8 +1571,11 @@ HttpsClient::stream(Request request, std::function<bool(std::span<const char>)> 
     if (!stream) {
         co_return std::unexpected(std::move(stream.error()));
     }
-    Response response{
-        .status = stream->status(), .headers = stream->headers(), .body = {}, .url = stream->url()};
+    Response response{.status = stream->status(),
+                      .headers = stream->headers(),
+                      .body = {},
+                      .url = stream->url(),
+                      .credentials_dropped = stream->impl_->credentials_dropped};
     const bool success = response.status / 100 == 2;
     for (;;) {
         auto chunk = co_await stream->read();

@@ -84,7 +84,7 @@ TEST_CASE("scrub: common key shapes are redacted", "[config][scrub]") {
 
 TEST_CASE("scrub: ordinary URLs and what looks like a signature stay as they are",
           "[config][scrub]") {
-    const std::string hex(64, 'a'); // no digit: no signature
+    const std::string digits(40, '7'); // an id, however long, is not the 64 hex digits of S3
     const std::vector<std::string> ordinary{
         "https://github.com/o/r/pull/12/files?w=1&diff=split#r1234567890",
         "https://example.com/search?q=sig&page=2&token=abc&signature=none",
@@ -93,7 +93,8 @@ TEST_CASE("scrub: ordinary URLs and what looks like a signature stay as they are
         "https://s3.example.com/b/k?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Expires=300",
         "https://s3.example.com/b/k?X-Amz-Date=20260101T000000Z&X-Amz-SignedHeaders=host",
         "?X-Amz-Signature=<signature>&X-Amz-Signature={sig}&sig=$SIG",
-        "?X-Amz-Signature=" + hex,
+        "?sig=" + digits + "&Signature=" + digits,
+        "?X-Amz-Signature=" + std::string(65, 'a'),
         // Not a parameter: a header, a config line, code.
         "Signature=0123456789abcdef0123456789abcdef; design=0123456789abcdef0123456789abcdef",
         "sig=0123456789abcdef0123456789abcdef0123456789abcdef",
@@ -121,6 +122,9 @@ TEST_CASE("scrub: the signature of a signed URL goes, the rest of the URL stays"
          "GET https://b.s3.amazonaws.com/k.zip?X-Amz-Expires=300&X-Amz-Security-Token=" + r() +
              "&X-Amz-Signature=" + r() + "&x-id=GetObject 200"},
         {"/k?x-amz-signature=" + hex, "/k?x-amz-signature=" + r()},
+        {"/k?X-Amz-Signature=" + std::string(64, '7') + "&a=1",
+         "/k?X-Amz-Signature=" + r() + "&a=1"},
+        {"/k?X-Amz-Signature=" + std::string(64, 'f'), "/k?X-Amz-Signature=" + r()},
         {"\"https://storage.googleapis.com/b/o?X-Goog-Signature=" + hex + hex + "\"",
          "\"https://storage.googleapis.com/b/o?X-Goog-Signature=" + r() + "\""},
         {"https://acct.blob.core.windows.net/c/log.txt?sv=2025-01-05&se=2026-01-01&sig=" + base64 +

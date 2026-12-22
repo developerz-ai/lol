@@ -61,6 +61,15 @@ TEST_CASE("near: a glob is taken as the search under its root means it", "[tools
          {"", "*.ts", "api/*.ts", "**/*.{ts,tsx}", "a.ts", "other/x.ts", "/api/*.ts"}) {
         CHECK(meant(same) == same);
     }
+    // A leading `/` is the file system's, but in grep the search root's.
+    const auto in_grep = [&](std::string_view glob) {
+        return meant_glob(glob, root, t.path(), LeadingSlash::search_root);
+    };
+    CHECK(meant("/api") == "/api");
+    CHECK(in_grep("/api") == "/api/**");
+    CHECK(meant(root.string()) == root.string() + "/**");
+    CHECK(in_grep((root / "api/*.ts").string()) == "/api/*.ts");
+    CHECK(in_grep((root / "api").string()) == "/api/**");
     (void)put(t, "src/src/b.ts", "x"); // there is a src in src: that one is meant
     CHECK(meant("src/*.ts") == "src/*.ts");
 }

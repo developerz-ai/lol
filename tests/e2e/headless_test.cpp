@@ -1,17 +1,23 @@
 // `lol -p` end to end: the real binary, a fixture repo, a recorded provider on 127.0.0.1.
 #include "lol/store/db.hpp"
 #include "lol/store/sessions.hpp"
+#include "lol/tools/fs.hpp"
 
 #include "support/fake_provider.hpp"
 #include "support/fixture_repo.hpp"
+#include "support/held_git.hpp"
 #include "support/lol.hpp"
 #include "support/procs.hpp"
 #include "support/scripted_model.hpp"
+#include <fcntl.h>
+#include <sys/ioctl.h>
+#include <sys/stat.h>
 
 #include <boost/json/parse.hpp>
 #include <boost/json/serialize.hpp>
 #include <boost/json/value.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -976,6 +982,91 @@ TEST_CASE("e2e: SIGTERM mid-tool ends lol -p --json with `done`, and lol -c goes
     INFO(show(*again));
     INFO(r.model.misses_text());
     CHECK(again->exit.code == 0);
+}
+
+TEST_CASE("e2e: SIGTERM while lol looks where the work is, after the run was done, is no exit 0",
+          "[e2e]") {
+    const auto json = GENERATE(false, true);
+    INFO(json);
+    ScriptedModel model{kModel};
+    model.main(
+        {{Call{"t1", "bash", R"({"command":"git worktree add -q .claude/worktrees/x -b feat/x"})"}},
+         {Say{"ok\nChanged: nothing.\nVerified: nothing to run.\nDeferred: nothing.\n"
+              "Next: nothing."}}});
+    model.judge({ScriptedModel::met()});
+    auto r = rig(std::move(model));
+    const HeldGit git{r.world, "worktree list"};
+    std::vector<std::string> args{"-p", "open a worktree"};
+    if (json) {
+        args.emplace_back("--json");
+    }
+    auto child = r.world.start(r.repo.root(), args, false);
+    REQUIRE(child.has_value());
+    REQUIRE(child->read_until(std::chrono::seconds{60}, [&] { return git.held(); }));
+    child->signal(SIGTERM);
+    git.release();
+    const auto exit = child->wait(std::chrono::seconds{30});
+    REQUIRE(exit.has_value());
+    INFO(child->out());
+    INFO(child->err());
+    CHECK(exit.value_or(Exit{}).code == 1);
+    CHECK(child->err().contains("stopped by SIGTERM, after the run was done"));
+    CHECK(child->out().contains("Changed: nothing.")); // the report still goes out
+    CHECK(child->out().contains(R"("t":"done","exit":1)") == json);
+}
+
+TEST_CASE("e2e: one SIGTERM ends lol when nobody reads what it prints", "[e2e]") {
+    const auto* flags = GENERATE("", "--json", "--json 2>&1");
+    INFO(flags);
+    ScriptedModel model{kModel};
+    model.main({{Say{std::string(200'000, 'x') + "\nChanged: nothing.\nVerified: nothing to run.\n"
+                                                 "Deferred: nothing.\nNext: nothing."}}});
+    model.judge({ScriptedModel::met()});
+    auto r = rig(std::move(model));
+    const auto pipe = r.world.home() / "stdout";
+    REQUIRE(::mkfifo(pipe.c_str(), 0600) == 0);
+    const lol::tools::UniqueFd reader{::open(pipe.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC)};
+    REQUIRE(reader.get() >= 0);
+    auto child =
+        Child::spawn({.argv = {"/bin/sh",
+                               "-c",
+                               std::format("exec \"$0\" -p hi </dev/null >\"$1\" {}", flags),
+                               lol_binary().string(),
+                               pipe.string()},
+                      .cwd = r.repo.root(),
+                      .env = r.world.env(),
+                      .stdin_data = {}});
+    REQUIRE(child.has_value());
+    const int room = ::fcntl(reader.get(), F_GETPIPE_SZ);
+    REQUIRE(child->read_until(std::chrono::seconds{60}, [&] { // full: lol waits for the reader
+        int waiting = 0;
+        return ::ioctl(reader.get(), FIONREAD, &waiting) == 0 && waiting > room - 4096;
+    }));
+    child->signal(SIGTERM);
+    const auto exit = child->wait(std::chrono::seconds{30});
+    REQUIRE(exit.has_value());
+    INFO(child->err());
+    CHECK(exit.value_or(Exit{}).code == 1);
+}
+
+TEST_CASE("e2e: a run whose end lol.db did not take is not exit 0", "[e2e]") {
+    ScriptedModel model{kModel};
+    model.main({{Say{"THE-END\nChanged: nothing.\nVerified: nothing to run.\nDeferred: nothing.\n"
+                     "Next: nothing."}}});
+    model.judge({ScriptedModel::met()});
+    auto r = rig(std::move(model));
+    std::filesystem::create_directories(r.world.home() / ".lol");
+    auto db = lol::store::Db::open(r.world.home() / ".lol" / "lol.db");
+    REQUIRE(db.has_value());
+    REQUIRE(db->exec("CREATE TRIGGER full BEFORE INSERT ON messages "
+                     "WHEN NEW.content_json LIKE '%THE-END%' "
+                     "BEGIN SELECT RAISE(ABORT, 'disk full'); END"));
+    const auto ran = r.world.run(r.repo.root(), {"-p", "hi"});
+    REQUIRE(ran.has_value());
+    INFO(show(*ran));
+    CHECK(ran->exit.code == 1);
+    CHECK(ran->out.contains("THE-END"));
+    CHECK(ran->err.contains("the end of this run could not be saved"));
 }
 
 TEST_CASE("e2e: lol -p started with stdin closed runs, and does not wait on itself", "[e2e]") {

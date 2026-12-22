@@ -1,21 +1,12 @@
 #include "lol/app/gate_baseline.hpp"
 
 #include "lol/agent/commands.hpp"
-#include "lol/tools/fs.hpp"
 
 #include <algorithm>
-#include <array>
-#include <cerrno>
-#include <charconv>
-#include <cstddef>
-#include <cstdint>
-#include <cstdlib>
 #include <format>
-#include <map>
-#include <optional>
 #include <ranges>
 #include <string_view>
-#include <system_error>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 
@@ -29,550 +20,447 @@ namespace {
 template <typename T>
 using Answer = std::expected<T, std::string>;
 
-constexpr std::size_t kOwnCommits = 2000; // of the reflog, the newest
-constexpr std::size_t kMerges = 200;      // files put together one by one; past it: unknown
+using Hashes = std::vector<std::string>;
 
-// A file at some commit: its mode and blob as git writes them, all zeros where it is not there.
-struct Version {
-    std::string mode = "000000";
-    std::string blob{};
-
-    bool operator==(const Version& other) const {
-        return blob == other.blob || (!exists() && !other.exists());
-    }
-
-    [[nodiscard]] bool exists() const { return mode != "000000"; }
-
-    [[nodiscard]] bool regular() const { return mode.starts_with("100"); }
-};
-
-struct Commit {
-    std::string hash{};
-    std::int64_t at = 0; // when it was written (a rebase keeps that)
-    std::string author{};
-    std::string committer{};
-    bool merge = false; // with the change at hand: that one it has from no parent
-};
-
-bool is_hash(std::string_view s) {
-    return s.size() >= 7 && s.find_first_not_of("0123456789abcdef") == std::string_view::npos;
-}
-
-std::vector<std::string_view> words(std::string_view s) {
-    std::vector<std::string_view> out;
-    for (const auto part : std::views::split(s, ' ')) {
-        out.emplace_back(part);
+std::vector<std::string> split(std::string_view text, char by) {
+    std::vector<std::string> out;
+    for (const auto part : std::views::split(text, by)) {
+        out.emplace_back(std::string_view(part));
     }
     return out;
 }
 
-// Splits what git writes into its NUL-ended fields as it comes.
-class Fields {
-public:
-    explicit Fields(std::function<void(std::string_view)> on_field)
-        : on_field_(std::move(on_field)) {}
-
-    void feed(std::string_view chunk) {
-        for (auto nul = chunk.find('\0'); nul != chunk.npos; nul = chunk.find('\0')) {
-            partial_ += chunk.substr(0, nul);
-            on_field_(partial_);
-            partial_.clear();
-            chunk.remove_prefix(nul + 1);
-        }
-        partial_ += chunk;
+std::string spaced(const Hashes& hashes) {
+    std::string out;
+    for (const auto& hash : hashes) {
+        out += " " + hash;
     }
-
-private:
-    std::function<void(std::string_view)> on_field_;
-    std::string partial_;
-};
-
-using OnChange =
-    std::function<void(const Commit&, std::string_view, const Version&, const Version&)>;
-
-// Reads `git diff-tree --stdin -c --raw -z` with a header per commit (kChangesOf): each file a
-// commit changed, against its first parent; of a merge, those it has from no parent.
-class Changes {
-public:
-    explicit Changes(OnChange on_change) : on_change_(std::move(on_change)) {}
-
-    void field(std::string_view text) {
-        if (text.starts_with('\n')) {
-            text.remove_prefix(1);
-        }
-        if (now_.exists() || was_.exists()) {
-            on_change_(commit_, text, was_, now_);
-            was_ = now_ = {};
-        } else if (text.starts_with('\x02')) {
-            header(text.substr(1));
-        } else if (const auto parents = text.find_first_not_of(':');
-                   parents != 0 && parents != text.npos) {
-            change(text.substr(parents), parents);
-        }
-    }
-
-private:
-    void header(std::string_view text) { // <hash> <time> <author>\t<committer>
-        const auto tab = text.rfind('\t');
-        const auto w = words(text.substr(0, tab));
-        commit_ = {};
-        if (w.size() >= 3 && tab != text.npos) {
-            commit_ = {.hash = std::string(w[0]),
-                       .author = std::string(text.substr(w[0].size() + w[1].size() + 2,
-                                                         tab - w[0].size() - w[1].size() - 2)),
-                       .committer = std::string(text.substr(tab + 1))};
-            std::from_chars(w[1].data(), w[1].data() + w[1].size(), commit_.at);
-        }
-    }
-
-    // <mode>… <mode> <blob>… <blob> <status>: one of each per parent, then the commit's own.
-    void change(std::string_view text, std::size_t parents) {
-        const auto w = words(text);
-        if (w.size() < (2 * parents) + 2) {
-            return;
-        }
-        commit_.merge = parents > 1;
-        was_ = {.mode = std::string(w[0]), .blob = std::string(w[parents + 1])};
-        now_ = {.mode = std::string(w[parents]), .blob = std::string(w[(2 * parents) + 1])};
-    }
-
-    OnChange on_change_;
-    Commit commit_{};
-    Version was_{}; // of the change whose path comes next
-    Version now_{};
-};
-
-constexpr std::string_view kChangesOf =
-    " | git diff-tree --stdin -r -c --root --raw -z --no-abbrev --no-renames "
-    "--format='%x02%H %at %ae%x09%ce'";
-
-// A directory of our own outside the checkout, gone with the object.
-class ScratchDir {
-public:
-    static Answer<ScratchDir> make() {
-        std::error_code ec;
-        auto pattern = (fs::temp_directory_path(ec) / "lol-gate-XXXXXX").string();
-        if (ec || ::mkdtemp(pattern.data()) == nullptr) {
-            return std::unexpected(std::format(
-                "{}: {}", pattern, ec ? ec.message() : std::generic_category().message(errno)));
-        }
-        return ScratchDir(pattern);
-    }
-
-    ScratchDir(ScratchDir&& other) noexcept : path_(std::exchange(other.path_, {})) {}
-
-    ScratchDir(const ScratchDir&) = delete;
-    ScratchDir& operator=(const ScratchDir&) = delete;
-    ScratchDir& operator=(ScratchDir&&) = delete;
-
-    ~ScratchDir() {
-        if (!path_.empty()) {
-            std::error_code ec; // our own temp files; what stays is the system's to clean
-            fs::remove_all(path_, ec);
-        }
-    }
-
-    [[nodiscard]] const fs::path& path() const { return path_; }
-
-private:
-    explicit ScratchDir(fs::path path) : path_(std::move(path)) {}
-
-    fs::path path_;
-};
-
-// The entries of HEAD's reflog that made a commit here, not those that moved to one.
-bool made_here(std::string_view how) {
-    if (how.contains("Fast-forward")) {
-        return false;
-    }
-    static constexpr std::array<std::string_view, 5> kMakes{
-        "commit", "revert", "cherry-pick", "merge ", "pull"};
-    static constexpr std::array<std::string_view, 6> kRebase{
-        "(pick)", "(reword)", "(edit)", "(squash)", "(fixup)", "(continue)"};
-    return std::ranges::any_of(kMakes, [how](std::string_view m) { return how.starts_with(m); }) ||
-           (how.starts_with("rebase") &&
-            std::ranges::any_of(kRebase, [how](std::string_view m) { return how.contains(m); }));
+    return out;
 }
 
+// A commit the start does not hold.
+struct Commit {
+    Hashes parents{};
+    std::string author{}; // name, address and date: a rebase and a cherry-pick keep them
+    bool own = false;     // the run made it
+    // What the run made it from when that is not its parents: the commit an amend replaced, the
+    // branch and its new base of a rebase, the base and the head of a squashed PR.
+    Hashes sides{};
+    std::string unclear{}; // why git did not record whose lines are whose
+};
+
 // One reading of the repository.
-class Replay {
+class History {
 public:
-    Replay(ProcessShell& shell, fs::path cwd, RunStart start)
-        : shell_(shell)
-        , cwd_(std::move(cwd))
-        , start_(std::move(start))
-        , since_(std::chrono::duration_cast<std::chrono::seconds>(start_.at.time_since_epoch())
-                     .count()) {}
+    History(ProcessShell& shell, fs::path cwd, RunStart start)
+        : shell_(shell), cwd_(std::move(cwd)), start_(std::move(start)) {
+        std::erase_if(start_.landed, [](const std::string& head) { // they go into commands
+            return head.empty() || head.find_first_not_of("0123456789abcdef") != head.npos;
+        });
+    }
 
     asio::awaitable<Answer<GateBaseline>> baseline() {
-        const auto fork = co_await line("git merge-base " + start_.commit + " HEAD");
-        if (!fork) { // no commit then or now, or none in common: nothing was taken in
+        // A merge that is still open has its files in the tree, too: with a head for each branch.
+        auto tips = co_await lines(std::format(
+            "git rev-parse -q --verify {}^{{commit}} && git rev-parse -q --verify HEAD && "
+            "cat \"$(git rev-parse --git-path MERGE_HEAD)\" 2>/dev/null; true",
+            start_.commit));
+        if (!tips) {
+            co_return std::unexpected(tips.error());
+        }
+        if (tips->size() < 2) { // no commit then or now: nothing was taken in
             co_return GateBaseline{.tree = start_.commit};
         }
-        // A merge that is still open has its files in the tree, too.
-        const auto merging = co_await line("git rev-parse -q --verify MERGE_HEAD");
-        const auto range = std::format("HEAD {} ^{}", merging.value_or(""), *fork);
-        const auto theirs = co_await lines("git rev-list -n 1 " + range);
-        if (!theirs) {
-            co_return std::unexpected(theirs.error());
+        start_.commit = tips->front();
+        tips->erase(tips->begin());
+        head_ = tips->front();
+        if (head_ == start_.commit && tips->size() == 1) {
+            co_return GateBaseline{.tree = head_};
         }
-        if (theirs->empty()) {
-            co_return GateBaseline{.tree = *fork};
-        }
-        if (auto own = co_await learn_own(*fork); !own) {
-            co_return std::unexpected(own.error());
-        }
-        const auto local = co_await lines("git rev-list " + range + " --not --remotes");
-        if (!local) {
-            co_return std::unexpected(local.error());
-        }
-        local_.insert(local->begin(), local->end());
-        if (auto read =
-                co_await changes_of("git rev-list --reverse --topo-order " + range,
-                                    [this](const Commit& c,
-                                           std::string_view path,
-                                           const Version& was,
-                                           const Version& now) { take(c, path, was, now); });
-            !read) {
+        if (auto read = co_await read_commits(*tips); !read) {
             co_return std::unexpected(read.error());
         }
-        if (auto read = co_await read_fork(*fork); !read) {
-            co_return std::unexpected(read.error());
-        }
-        co_return co_await replay(*fork);
-    }
-
-private:
-    using Path = std::string;
-
-    // A change to replay; the run's own ones stand for what it built on (origins_).
-    struct Step {
-        Version was;
-        Version now;
-        bool own = false;
-        bool may_have_landed = false; // since the start, in a file the run changed: see landed()
-    };
-
-    struct File {
-        Version fork{};
-        std::vector<Step> steps{};
-    };
-
-    asio::awaitable<Answer<std::vector<std::string>>> lines(std::string command) {
-        const auto r = co_await shell_.run(std::move(command), cwd_);
-        if (!r || r->exit_code != 0) {
-            co_return std::unexpected(r ? r->output : r.error());
-        }
-        std::vector<std::string> out;
-        for (const auto part : std::views::split(r->output, '\n')) {
-            if (const std::string_view l(part); !l.empty()) {
-                out.emplace_back(l);
-            }
-        }
-        co_return out;
-    }
-
-    // The hash a command answers with.
-    asio::awaitable<Answer<std::string>> line(std::string command) {
-        auto all = co_await lines(std::move(command));
-        if (!all) {
-            co_return std::unexpected(all.error());
-        }
-        const auto hash = std::ranges::find_if(*all, is_hash); // past a warning of git's
-        co_return hash != all->end() ? Answer<std::string>(*hash)
-                                     : std::unexpected(std::string("git answered with no hash"));
-    }
-
-    asio::awaitable<Answer<void>> changes_of(std::string commits, OnChange on_change) {
-        Changes changes(std::move(on_change));
-        Fields fields([&changes](std::string_view f) { changes.field(f); });
-        // Named first: GCC 14 cannot compile a braced list with temporaries inside a co_await.
-        std::vector<std::string> argv{"sh", "-c", std::move(commits) + std::string(kChangesOf)};
-        co_return co_await shell_.stream(
-            std::move(argv), cwd_, [&fields](std::string_view chunk) { fields.feed(chunk); });
-    }
-
-    [[nodiscard]] bool written_by_the_run(const Commit& c) const {
-        if (c.at == since_ && !before_.empty() && remade_.contains(c.hash)) {
-            return false; // `git commit && lol`: by its date it is as well one of before the start
-        }
-        return c.at >= since_ && !before_.contains(c.hash) && c.author == c.committer &&
-               (made_.contains(c.hash) || (c.committer == me_ && local_.contains(c.hash)));
-    }
-
-    // What the run committed since the start, also what no branch holds any more: the entries of
-    // this checkout's reflog, then its PRs. Oldest first, or a file's origin would be wrong.
-    asio::awaitable<Answer<void>> learn_own(const std::string& fork) {
-        if (const auto ident = co_await lines("git var GIT_COMMITTER_IDENT"); ident) {
-            for (const auto& l : *ident) {
-                if (const auto from = l.rfind('<'), to = l.rfind('>'); from < to && to != l.npos) {
-                    me_ = l.substr(from + 1, to - from - 1);
-                }
-            }
-        }
-        // Made in the very second the run started, but before it.
-        const auto before =
-            co_await lines(std::format("git rev-list --since={} {}", since_, start_.commit));
-        if (!before) {
-            co_return std::unexpected(before.error());
-        }
-        before_.insert(before->begin(), before->end());
-        const auto entries = co_await lines(
-            std::format("git log -g --format='%H %gs' --since={} HEAD 2>/dev/null", since_));
-        std::vector<std::string> made; // none where the reflog is off
-        std::unordered_set<std::string> amended;
-        const auto moves = entries.value_or(std::vector<std::string>{});
-        for (std::size_t i = 0; i < moves.size(); ++i) {
-            const auto hash = moves[i].substr(0, moves[i].find(' '));
-            const auto how =
-                std::string_view(moves[i]).substr(std::min(hash.size() + 1, moves[i].size()));
-            if (!is_hash(hash) || made.size() == kOwnCommits || !made_here(how) ||
-                !made_.insert(hash).second) {
-                continue;
-            }
-            const bool amends = how.starts_with("commit (amend)");
-            if (amends || how.starts_with("rebase") || how.starts_with("cherry-pick")) {
-                remade_.insert(hash);
-            }
-            // An amended commit keeps its first date, so it can pass for one from before the
-            // start. The run's is what it adds to the one it replaced: that one stands for its
-            // parent below.
-            const auto replaced = i + 1 < moves.size()
-                                      ? moves[i + 1].substr(0, moves[i + 1].find(' '))
-                                      : start_.commit;
-            if (amends && is_hash(replaced)) {
-                amended.insert(hash);
-                made.push_back(std::format("'{} {}'", hash, replaced));
-            } else {
-                made.push_back(hash);
-            }
-        }
-        const OnChange learn = [this, &amended](const Commit& c,
-                                                std::string_view path,
-                                                const Version& was,
-                                                const Version& now) {
-            if (written_by_the_run(c) || amended.contains(c.hash)) {
-                remember(c, path, was, now);
-            }
-        };
-        if (!made.empty()) {
-            std::string list = "printf '%s\\n'";
-            for (const auto& hash : made | std::views::reverse) {
-                list += " " + hash;
-            }
-            if (auto read = co_await changes_of(std::move(list), learn); !read) {
-                co_return std::unexpected(read.error());
-            }
-        }
-        std::string heads;
-        for (const auto& head : start_.landed) {
-            if (is_hash(head)) {
-                heads += " " + head;
-            }
-        }
-        if (heads.empty()) {
-            co_return Answer<void>{};
-        }
-        const auto ours = co_await lines(
-            std::format("git rev-list --reverse --topo-order --ignore-missing{} ^{} --not "
-                        "--remotes='*/HEAD' --remotes='*/main' --remotes='*/master'",
-                        heads,
-                        fork));
-        if (!ours || ours->empty()) {
-            co_return Answer<void>{}; // an object git no longer has: those changes stay unknown
-        }
-        std::string list = "printf '%s\\n'";
-        for (const auto& hash : *ours | std::views::take(kOwnCommits)) {
-            local_.insert(hash);
-            list += " " + hash;
-        }
-        co_return co_await changes_of(std::move(list), learn);
-    }
-
-    // `now` is what the run made of a file; it traces back to the version it first laid hands on.
-    void remember(const Commit& c, std::string_view path, const Version& was, const Version& now) {
-        if (c.merge) {
-            merged_.insert(now.blob);
-        }
-        auto& of_file = origins_[Path(path)];
-        const auto before = of_file.find(was.blob);
-        of_file.insert_or_assign(now.blob, before == of_file.end() ? was : Version(before->second));
-    }
-
-    [[nodiscard]] const Version* origin(std::string_view path, const Version& now) const {
-        const auto of_file = origins_.find(path);
-        if (of_file == origins_.end()) {
-            return nullptr;
-        }
-        const auto at = of_file->second.find(now.blob);
-        return at == of_file->second.end() ? nullptr : &at->second;
-    }
-
-    void take(const Commit& c, std::string_view path, const Version& was, const Version& now) {
-        if (written_by_the_run(c)) {
-            remember(c, path, was, now);
-        }
-        const auto* from = origin(path, now);
-        const bool may_have_landed = c.at >= since_ && origins_.contains(path);
-        auto& steps = files_[Path(path)].steps;
-        if (from != nullptr) {
-            steps.push_back({.was = {}, .now = *from, .own = true});
-        } else if (!may_have_landed && !steps.empty() && !steps.back().own &&
-                   !steps.back().may_have_landed && steps.back().now == was) {
-            steps.back().now = now; // the usual case: a line of commits on top of each other
-        } else {
-            steps.push_back({.was = was, .now = now, .may_have_landed = may_have_landed});
-        }
-    }
-
-    // The versions the replay starts from.
-    asio::awaitable<Answer<void>> read_fork(const std::string& fork) {
-        Fields fields([this](std::string_view entry) { // <mode> <type> <hash>\t<path>
-            const auto tab = entry.find('\t');
-            const auto w = words(entry.substr(0, tab));
-            if (tab == entry.npos || w.size() != 3) {
-                return;
-            }
-            if (const auto file = files_.find(entry.substr(tab + 1)); file != files_.end()) {
-                file->second.fork = {.mode = std::string(w[0]), .blob = std::string(w[2])};
-            }
-        });
-        std::vector<std::string> argv{"git", "ls-tree", "-r", "-z", "--full-tree", fork};
-        co_return co_await shell_.stream(
-            std::move(argv), cwd_, [&fields](std::string_view chunk) { fields.feed(chunk); });
-    }
-
-    asio::awaitable<Answer<GateBaseline>> replay(std::string fork) {
-        auto scratch = ScratchDir::make();
-        if (!scratch) {
-            co_return std::unexpected(scratch.error());
-        }
-        GateBaseline out{.commits = true};
-        std::string gone;
-        std::string there;
-        for (const auto& [path, file] : files_) {
-            std::optional<Version> now = file.fork;
-            for (const auto& step : file.steps) {
-                const auto& was = step.own ? file.fork : step.was;
-                if (was == step.now || *now == step.now ||
-                    (step.may_have_landed && co_await landed(path, step, *scratch))) {
-                    continue;
-                }
-                if (*now == was) {
-                    now = step.now;
-                    continue;
-                }
-                now = co_await put_together(*now, was, step.now, *scratch);
-                if (!now) {
-                    break;
-                }
-            }
-            if (!now) {
-                out.unknown.insert(path);
-            } else if (*now != file.fork) {
-                auto& entries = now->exists() ? there : gone;
-                entries +=
-                    now->exists()
-                        ? std::format("{} {}\t{}", now->mode, now->blob, path)
-                        : std::format("0 {}\t{}", std::string(file.fork.blob.size(), '0'), path);
-                entries.push_back('\0');
-            }
-        }
-        if (gone.empty() && there.empty()) {
-            out.tree = std::move(fork);
-            co_return out;
-        }
-        // What is gone first: its name may be a directory now.
-        const auto list = scratch->path() / "entries";
-        if (auto written = tools::write_private(list, gone + there); !written) {
-            co_return std::unexpected(written.error());
-        }
-        auto tree = co_await line(
-            std::format("export GIT_INDEX_FILE={}; git read-tree {} && git update-index -z "
-                        "--index-info < {} && git write-tree --missing-ok",
-                        agent::shell_quote((scratch->path() / "index").string()),
-                        fork,
-                        agent::shell_quote(list.string())));
+        auto tree = co_await joined(*tips);
         if (!tree) {
             co_return std::unexpected(tree.error());
         }
-        out.tree = std::move(*tree);
+        co_return GateBaseline{.tree = std::move(*tree),
+                               .commits = head_ != start_.commit,
+                               .unknown = std::move(unknown_)};
+    }
+
+private:
+    asio::awaitable<Answer<std::string>> output(std::string command) {
+        std::string out;
+        // Named first: GCC 14 cannot compile a braced list with temporaries inside a co_await.
+        std::vector<std::string> argv{"sh", "-c", std::move(command)};
+        const auto ran = co_await shell_.stream(
+            std::move(argv), cwd_, [&out](std::string_view chunk) { out += chunk; });
+        if (!ran) {
+            co_return std::unexpected(ran.error());
+        }
         co_return out;
     }
 
-    // Did GitHub make `step` of the run's PR, on top of what others changed in that file meanwhile?
-    // Then it is a version the run committed once the others' part is taken out again. One merge
-    // for each version the run built on (mostly one), however many it made of it.
-    asio::awaitable<bool> landed(std::string_view path, Step step, const ScratchDir& scratch) {
-        const auto of_file = origins_.find(path);
-        if (of_file == origins_.end()) {
-            co_return false;
+    asio::awaitable<Answer<std::vector<std::string>>> lines(std::string command) {
+        auto text = co_await output(std::move(command));
+        if (!text) {
+            co_return std::unexpected(text.error());
         }
-        std::unordered_set<std::string> tried;
-        for (const auto& from : of_file->second | std::views::values) {
-            if (!tried.insert(from.blob).second) {
-                continue;
-            }
-            std::optional<Version> own = step.now;
-            if (from != step.was) {
-                own = co_await put_together(step.now, step.was, from, scratch);
-            }
-            // What a merge of the run's changes is what it took in.
-            if (!own || *own == from || merged_.contains(own->blob)) {
-                continue;
-            }
-            if (const auto* const built_on = origin(path, *own);
-                built_on != nullptr && *built_on == from) {
-                co_return true;
-            }
-        }
-        co_return false;
+        auto out = split(*text, '\n');
+        std::erase(out, "");
+        co_return out;
     }
 
-    // `was` → `theirs` on top of `ours`, a three-way merge. Where they conflict both stand between
-    // conflict markers, and guards::LooseningScanner holds nothing there against the run.
-    asio::awaitable<std::optional<Version>>
-    put_together(Version ours, Version was, Version theirs, const ScratchDir& scratch) {
-        if (!ours.regular() || !theirs.regular() || ++merges_ > kMerges) {
-            co_return std::nullopt; // one side deleted it, or it is no file
+    // The moves of a reflog since the start, the oldest first: a hash and how it came to be there.
+    asio::awaitable<Answer<std::vector<std::string>>> moves(std::string_view of) {
+        auto out = co_await lines(entries("%H %gs", of));
+        if (out) {
+            std::ranges::reverse(*out);
         }
-        const auto dir = agent::shell_quote(scratch.path().string());
-        auto blob = co_await line(std::format(
-            "cat() {{ git cat-file blob \"$1\"; }}; cat {1} > {0}/ours && {2} > {0}/was && cat {3} "
-            "> {0}/theirs && {{ git merge-file -q {0}/ours {0}/was {0}/theirs; [ $? -lt 128 ]; }} "
-            "&& git hash-object -w --no-filters {0}/ours",
-            dir,
-            ours.blob,
-            was.regular() ? "cat " + was.blob : ":",
-            theirs.blob));
-        if (!blob) {
-            co_return std::nullopt; // a binary file
+        co_return out;
+    }
+
+    [[nodiscard]] std::string entries(std::string_view format, std::string_view of) const {
+        const auto since =
+            std::chrono::duration_cast<std::chrono::seconds>(start_.at.time_since_epoch());
+        return std::format("git log -g --format='{}' --since=@{} {}", format, since.count(), of);
+    }
+
+    asio::awaitable<Answer<void>> read_commits(const Hashes& tips) {
+        const auto here = co_await moves("HEAD");
+        const auto elsewhere = co_await moves("--branches");
+        if (!here || !elsewhere) {
+            co_return std::unexpected(here ? elsewhere.error() : here.error());
         }
-        co_return Version{.mode = std::move(theirs.mode), .blob = std::move(*blob)};
+        if (head_ != start_.commit && (here->empty() || !here->back().starts_with(head_))) {
+            co_return std::unexpected(std::string("the reflog of HEAD does not end at HEAD"));
+        }
+        const auto log = co_await lines(
+            std::format("{{ {}; }} | git log --stdin --no-show-signature --ignore-missing "
+                        "--format='%H%x09%P%x09%an <%ae> %at'{}{} ^{}",
+                        entries("%H", "HEAD"),
+                        spaced(tips),
+                        spaced(start_.landed),
+                        start_.commit));
+        if (!log) {
+            co_return std::unexpected(log.error());
+        }
+        for (const auto& line : *log) {
+            const auto field = split(line, '\t');
+            auto parents = split(field.at(1), ' ');
+            std::erase(parents, "");
+            commits_.emplace(field.at(0),
+                             Commit{.parents = std::move(parents), .author = field.back()});
+        }
+        const auto finished = co_await made_here(*here);
+        if (!finished) {
+            co_return std::unexpected(finished.error());
+        }
+        if (!*finished) {
+            co_return std::unexpected(std::string("a rebase is not finished"));
+        }
+        if (auto read = co_await made_elsewhere(*elsewhere); !read) {
+            co_return read;
+        }
+        for (const auto& head : start_.landed) {
+            if (auto read = co_await landed(head); !read) {
+                co_return read;
+            }
+        }
+        std::unordered_set<std::string> authors;
+        for (const auto& commit : commits_ | std::views::values) {
+            if (commit.own && commit.sides.empty() && commit.unclear.empty()) {
+                authors.insert(commit.author);
+            }
+        }
+        for (auto& commit : commits_ | std::views::values) {
+            if ((!commit.own || !commit.unclear.empty()) && commit.parents.size() == 1 &&
+                authors.contains(commit.author)) {
+                commit.own = true;
+                commit.unclear.clear();
+            }
+        }
+        co_return Answer<void>{};
+    }
+
+    void own(const std::string& hash, Hashes sides = {}, std::string unclear = {}) {
+        if (const auto at = commits_.find(hash); at != commits_.end() && !at->second.own) {
+            at->second.own = true;
+            at->second.sides = std::move(sides);
+            at->second.unclear = std::move(unclear);
+        }
+    }
+
+    // Where the branch that `finish` (`rebase (finish): returning to refs/heads/x`) names stood
+    // before: `git rebase <base> x` is asked for from another branch. Empty: it has no record.
+    asio::awaitable<Answer<std::string>> stood_at(std::string finish, std::string hash) {
+        constexpr std::string_view kBranch = "refs/heads/";
+        const auto name = finish.find(kBranch);
+        if (name == std::string::npos) {
+            co_return std::string();
+        }
+        const auto all =
+            co_await lines(std::format("git log -g --format='%H %gs' {} -- 2>/dev/null",
+                                       agent::shell_quote(finish.substr(name))));
+        if (!all) {
+            co_return std::unexpected(all.error());
+        }
+        const auto end = std::ranges::find_if(*all, [&hash](std::string_view move) {
+            return move.starts_with(hash) && move.contains("(finish)");
+        });
+        if (end == all->end() || std::next(end) == all->end()) {
+            co_return std::string();
+        }
+        co_return std::next(end)->substr(0, std::next(end)->find(' '));
+    }
+
+    // False when a rebase is still under way.
+    asio::awaitable<Answer<bool>> made_here(const std::vector<std::string>& moves) {
+        std::string before = start_.commit;
+        std::string tip; // of the branch being rebased
+        std::string onto;
+        for (const auto& move : moves) {
+            const auto hash = move.substr(0, move.find(' '));
+            const auto how = std::string_view(move).substr(std::min(hash.size() + 1, move.size()));
+            const auto step = how.substr(0, how.find(": ")); // `rebase (pick)`, `commit`, …
+            if (step.ends_with("(start)")) {
+                tip = before;
+                onto = hash;
+            } else if (step.ends_with("(finish)") || step.ends_with("(abort)")) {
+                if (step.ends_with("(finish)") && !tip.empty()) {
+                    auto stood = co_await stood_at(std::string(how), hash);
+                    if (!stood) {
+                        co_return std::unexpected(stood.error());
+                    }
+                    if (!stood->empty()) {
+                        tip = std::move(*stood);
+                    }
+                }
+                if (tip.empty()) {
+                    own(hash, {}, "a rebase was under way when it started");
+                } else if (hash != tip && hash != onto) {
+                    own(hash, {tip, onto});
+                }
+                tip.clear();
+            } else if (!tip.empty()) {
+                // A step of the rebase: its end says what became of the branch.
+            } else if (how.starts_with("commit (amend)")) {
+                if (hash != before) {
+                    own(hash, {before});
+                }
+            } else if (how.starts_with("commit (cherry-pick)")) {
+                own(hash, {}, "a conflict in a cherry-pick was settled by hand");
+            } else if (how.starts_with("commit") || how.starts_with("revert") ||
+                       ((how.starts_with("merge ") || how.starts_with("pull")) &&
+                        !how.contains("Fast-forward"))) {
+                own(hash);
+            }
+            before = hash;
+        }
+        const bool over = tip.empty();
+        co_return over;
+    }
+
+    // A worker commits in a checkout of its own; its branch keeps the record. Another session's may
+    // stand there as well, and comes back through the remote.
+    asio::awaitable<Answer<void>> made_elsewhere(const std::vector<std::string>& moves) {
+        std::unordered_set<std::string> made;
+        for (const auto& move : moves) {
+            const auto hash = move.substr(0, move.find(' '));
+            if (const auto at = commits_.find(hash);
+                at != commits_.end() && !at->second.own &&
+                move.substr(hash.size()).starts_with(" commit")) {
+                made.insert(hash);
+            }
+        }
+        if (made.empty()) {
+            co_return Answer<void>{};
+        }
+        const auto local = co_await lines(
+            std::format("{{ {}; }} | git rev-list --stdin ^{} --not --remotes='*/HEAD' "
+                        "--remotes='*/main' --remotes='*/master'",
+                        entries("%H", "--branches"),
+                        start_.commit));
+        if (!local) {
+            co_return std::unexpected(local.error());
+        }
+        for (const auto& hash : *local) {
+            if (made.contains(hash)) {
+                own(hash);
+            }
+        }
+        co_return Answer<void>{};
+    }
+
+    // The commits `from` leads to, up to the start and to those of the run's when `past_own` is
+    // off.
+    [[nodiscard]] std::unordered_set<std::string> reach(const std::string& from,
+                                                        bool past_own = true) const {
+        std::unordered_set<std::string> seen;
+        for (Hashes next{from}; !next.empty();) {
+            const auto hash = std::move(next.back());
+            next.pop_back();
+            const auto at = commits_.find(hash);
+            if (at == commits_.end() || !seen.insert(hash).second ||
+                (at->second.own && !past_own)) {
+                continue;
+            }
+            next.insert(next.end(), at->second.parents.begin(), at->second.parents.end());
+        }
+        return seen;
+    }
+
+    // A PR of the run's that came back: as a merge, or as the one commit whose files are what git
+    // makes of its parent and the PR. A rebased one is copies of its commits.
+    asio::awaitable<Answer<void>> landed(std::string head) {
+        const auto pr = commits_.find(head);
+        if (pr == commits_.end()) {
+            co_return Answer<void>{};
+        }
+        const auto merge = std::ranges::find_if(commits_, [&head](const auto& c) {
+            return std::ranges::contains(c.second.parents | std::views::drop(1), head);
+        });
+        if (!pr->second.own) { // made in a checkout whose record is gone
+            const auto others =
+                reach(merge == commits_.end() ? head_ : merge->second.parents.front());
+            for (const auto& hash : reach(head)) {
+                if (!others.contains(hash)) {
+                    own(hash);
+                }
+            }
+        }
+        if (merge != commits_.end() || reach(head_).contains(head)) {
+            co_return Answer<void>{};
+        }
+        const auto squashed = co_await lines(std::format(
+            "f=$(git diff --name-only --no-renames -z $(git merge-base {0} {1}) {0} | tr '\\0' "
+            "'\\n' | head -n 1); git rev-list --no-merges -n 50 {1} ^{2} -- \":(top,literal)$f\" | "
+            "while read c; do if [ \"$(git merge-tree --write-tree $c^ {0} 2>/dev/null)\" = "
+            "\"$(git rev-parse $c^{{tree}})\" ]; then echo $c; break; fi; done",
+            head,
+            head_,
+            start_.commit));
+        if (!squashed) {
+            co_return std::unexpected(squashed.error());
+        }
+        if (!squashed->empty()) {
+            const auto& hash = squashed->front();
+            own(hash, {commits_.at(hash).parents.front(), head});
+        }
+        co_return Answer<void>{};
+    }
+
+    // The files of `hash` as they would be without the run: a commit or a tree.
+    asio::awaitable<Answer<std::string>> without_run(std::string hash) {
+        const auto at = commits_.find(hash);
+        if (at == commits_.end()) {
+            co_return hash; // the start holds it
+        }
+        const auto [known, first] = without_.try_emplace(
+            hash, std::unexpected(std::string("its commits are made of each other")));
+        auto& out = known->second;
+        if (!first) {
+            co_return out;
+        }
+        const auto& commit = at->second;
+        if (!commit.unclear.empty()) {
+            out = std::unexpected(commit.unclear);
+        } else if (commit.own) {
+            out = co_await joined(commit.sides.empty() ? commit.parents : commit.sides);
+        } else {
+            out = hash;
+            for (const auto& own : reach(hash, false)) { // taken back out, the last ones of the run
+                if (!out || !commits_.at(own).own) {
+                    continue;
+                }
+                const auto clean = co_await without_run(own);
+                out = clean ? co_await merged(own, *out, *clean) : clean;
+            }
+        }
+        co_return out;
+    }
+
+    // The same for what the run put together from `sides`.
+    asio::awaitable<Answer<std::string>> joined(Hashes sides) {
+        if (sides.empty()) {
+            co_return co_await tree_of("git hash-object -t tree /dev/null");
+        }
+        auto out = co_await without_run(sides.front());
+        for (const auto& side : sides | std::views::drop(1)) {
+            const auto theirs = co_await without_run(side);
+            const auto fork = co_await tree_of(std::format(
+                "git merge-base {} {} || git hash-object -t tree /dev/null", sides.front(), side));
+            const auto base = fork ? co_await without_run(*fork) : fork;
+            if (!out || !theirs || !base) {
+                co_return !out ? out : !theirs ? theirs : base;
+            }
+            out = co_await merged(*base, *out, *theirs);
+        }
+        co_return out;
+    }
+
+    asio::awaitable<Answer<std::string>> tree_of(std::string command) {
+        const auto said = co_await lines(std::move(command));
+        if (!said || said->empty()) {
+            co_return std::unexpected(said ? std::string("git named no tree") : said.error());
+        }
+        co_return said->front();
+    }
+
+    // `base` → `theirs` on top of `ours`. Where they conflict both stand between conflict markers,
+    // which guards::LooseningScanner reads.
+    asio::awaitable<Answer<std::string>>
+    merged(std::string base, std::string ours, std::string theirs) {
+        if (base == theirs || ours == theirs) {
+            co_return ours;
+        }
+        if (base == ours) {
+            co_return theirs;
+        }
+        const auto said = co_await output(std::format(
+            "export GIT_AUTHOR_NAME=lol GIT_AUTHOR_EMAIL=lol GIT_COMMITTER_NAME=lol "
+            "GIT_COMMITTER_EMAIL=lol; c() {{ git commit-tree -m lol \"$@\"; }}; b=$(c {}^{{tree}}) "
+            "&& o=$(c {}^{{tree}} -p $b) && t=$(c {}^{{tree}} -p $b) && {{ git -c "
+            "merge.conflictStyle=merge merge-tree --write-tree -z $o $t; [ $? -le 1 ]; }}",
+            base,
+            ours,
+            theirs));
+        if (!said) {
+            co_return std::unexpected(said.error());
+        }
+        const auto fields = split(*said, '\0'); // the tree, then `<mode> <hash> <stage>\t<path>`…
+        std::unordered_map<std::string, int> sides;
+        for (const auto& field : fields | std::views::drop(1)) {
+            const auto tab = field.find('\t');
+            if (tab == field.npos || tab == 0) {
+                break;
+            }
+            sides[field.substr(tab + 1)] += field[tab - 1] == '1' ? 0 : 1;
+        }
+        for (const auto& [path, have] : sides) {
+            if (have < 2) {
+                unknown_.insert(path);
+            }
+        }
+        co_return fields.front();
     }
 
     ProcessShell& shell_;
     fs::path cwd_;
     RunStart start_;
-    std::int64_t since_;
-    std::string me_;                         // the committer's address in this checkout
-    std::unordered_set<std::string> made_;   // commits made in this checkout since the start
-    std::unordered_set<std::string> local_;  // commits no remote has
-    std::unordered_set<std::string> before_; // commits the start holds, of its own second
-    std::unordered_set<std::string> remade_; // of made_, those that keep another commit's date
-    // Per file, each version the run committed → the one it had when the run first touched it.
-    std::map<Path, std::map<std::string, Version, std::less<>>, std::less<>> origins_;
-    std::unordered_set<std::string> merged_;  // of those versions, the ones a merge made
-    std::map<Path, File, std::less<>> files_; // that a commit since the fork changed
-    std::size_t merges_ = 0;
+    std::string head_;
+    std::unordered_map<std::string, Commit> commits_; // that the start does not hold
+    std::unordered_map<std::string, Answer<std::string>> without_;
+    std::set<std::string, std::less<>> unknown_;
 };
 
 } // namespace
 
 asio::awaitable<Answer<GateBaseline>>
 gate_baseline(ProcessShell& shell, fs::path cwd, RunStart start) {
-    Replay replay(shell, std::move(cwd), std::move(start));
-    co_return co_await replay.baseline();
+    History history(shell, std::move(cwd), std::move(start));
+    co_return co_await history.baseline();
 }
 
 } // namespace lol::app

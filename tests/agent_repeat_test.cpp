@@ -186,6 +186,66 @@ TEST_CASE("repeat: output that stood further down in the older one is shown whol
     CHECK(content(rig.run(), 4).starts_with("exit=0 (1 ms)\n" + page('t')));
 }
 
+TEST_CASE("repeat: output that lost its end since is shown, not called unchanged",
+          "[agent][loop]") {
+    Rig rig;
+    int runs = 0;
+    rig.tools.add("bash", [&](const auto& c, const auto&) {
+        return ok(c, "exit=0 (1 ms)\n" + page('t') + (++runs == 1 ? "\n3 more tests" : ""));
+    });
+    const auto test = [](std::string id) {
+        return call(std::move(id), "bash", {{"command", "make test"}});
+    };
+    SECTION("in a later step") {
+        rig.model.push(calls({test("t1")}));
+        rig.model.push(calls({test("t2")}));
+        CHECK(content(rig.run(), 4).starts_with("exit=0 (1 ms)\n" + page('t')));
+    }
+    SECTION("in the same reply") {
+        rig.model.push(calls({test("t1"), test("t2")}));
+        CHECK(content(rig.run(), 2, 1).starts_with("exit=0 (1 ms)\n" + page('t')));
+    }
+}
+
+TEST_CASE("repeat: a line stands only for what the model was shown whole", "[agent][loop]") {
+    // Two results that do not fit the step beside each other are saved, both.
+    Rig rig;
+    rig.files["a.cpp"] = page('a', 70'000);
+    rig.model.push(calls({read("r1", "a.cpp"), read("r2", "a.cpp")}));
+    rig.model.push(calls({read("r3", "a.cpp")}));
+    const auto h = rig.run();
+    for (const auto* text : {&content(h, 2), &content(h, 2, 1), &content(h, 4)}) {
+        CHECK(text->contains("output saved: "));
+        CHECK_FALSE(text->contains("[unchanged: "));
+    }
+}
+
+TEST_CASE("repeat: of two answers to one call, a line never brings back the other one",
+          "[agent][loop][compact]") {
+    Rig rig;
+    rig.tools.add("bash", [n = 0](const auto& c, const auto&) mutable {
+        return ok(c, "exit=0 (1 ms)\n" + page(++n == 1 ? 'x' : 'y'));
+    });
+    const auto test = [](std::string id) {
+        return call(std::move(id), "bash", {{"command", "make test"}});
+    };
+    rig.model.push(calls({test("t1"), test("t2")}));
+    rig.model.push(calls({test("t3")}));
+    auto h = rig.run();
+    CHECK(content(h, 4).starts_with("exit=0 (1 ms)\n" + page('y')));
+
+    // Nor in a history written before that was so.
+    Messages old{
+        user_message("go"),
+        calls({test("o1"), test("o2")}),
+        results({{"o1", "exit=0 (1 ms)\n" + page('x')}, {"o2", "exit=0 (1 ms)\n" + page('y')}}),
+        calls({test("o3")}),
+        results({{"o3", "exit=0 (1 ms)\n" + repeat_line(8'000, 1)}})};
+    pin_without_summary(old, Pins{.goal = "g"}, 200, "test");
+    CHECK_FALSE(all_text(old).contains(page('x')));
+    CHECK(all_text(old).contains("call it again if you need it"));
+}
+
 namespace {
 
 // user, then `between` + 1 exchanges: the read, others, and the line that points at it.

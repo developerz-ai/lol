@@ -71,7 +71,7 @@ expand_field(const json::value& v, const EnvLookup& env, std::string& missing) {
         if (missing.empty()) {
             missing = r.error();
         }
-        return std::string();
+        return std::string(v.get_string()); // as written: no value equals it
     }
     return *r;
 }
@@ -139,9 +139,9 @@ std::expected<ServerConfig, std::string> parse_server(std::string_view name,
             return std::unexpected(std::string(R"(needs "command" (stdio) or "url" (http))"));
         }
         auto command = expand_field(*cmd, env, missing);
-        // An unset ${VAR} empties the command but is not malformed: the server is kept and shown
-        // down with the variable to export, so a same-named global server cannot take its place.
-        if (!command || (command->empty() && missing.empty())) {
+        // An unset ${VAR} is not malformed: the server is kept and shown down with the variable to
+        // export, so a same-named global server cannot take its place.
+        if (!command || command->empty()) {
             return std::unexpected(std::string("command must be a non-empty string"));
         }
         c.command = std::move(*command);
@@ -216,25 +216,18 @@ EnvLookup with_editor_names(const EnvLookup& env, const std::filesystem::path& r
     };
 }
 
-struct FileContent {
-    std::vector<ServerConfig> servers;
-    std::vector<std::string> off;         // names switched off
-    std::vector<std::string> turned_down; // names of .mcp.json servers, in Claude Code
-    std::vector<std::string> problems;
-    bool broken = false; // the file as a whole
-};
-
-FileContent read_config(std::string_view text,
-                        const std::filesystem::path& source,
-                        const EnvLookup& env,
-                        const std::filesystem::path& root) {
-    FileContent out;
+// nullopt: no config as a whole.
+std::optional<ConfigFile> read_config(std::string_view text,
+                                      const std::filesystem::path& source,
+                                      const EnvLookup& env,
+                                      const std::filesystem::path& root,
+                                      std::vector<std::string>& problems) {
     auto entries = entries_of(text, format_of(source), source, root, env);
     if (!entries) {
-        out.problems.push_back(std::move(entries.error()));
-        out.broken = true;
-        return out;
+        problems.push_back(std::move(entries.error()));
+        return std::nullopt;
     }
+    ConfigFile out;
     const auto names = with_editor_names(env, root);
     for (auto& entry : *entries) {
         if (entry.turned_down) {
@@ -247,7 +240,7 @@ FileContent read_config(std::string_view text,
         }
         auto server = parse_server(entry.name, entry.server, source, names);
         if (!server) {
-            out.problems.push_back(
+            problems.push_back(
                 std::format("{}: server {}: {}", source.string(), entry.name, server.error()));
             continue;
         }
@@ -257,25 +250,14 @@ FileContent read_config(std::string_view text,
     return out;
 }
 
-// What a server is, whatever two agents call it: the URL, or the directory and the command line as
-// written (npx's `-y` aside: it answers a question of npx). Nothing looser: a server gets the
-// credentials of its equal, and `/usr/bin/x` need not be the `x` on the PATH, nor `npx pkg`, which
-// takes the project's own first, `npx pkg@latest`. Empty: unknown, an unset ${VAR}.
-std::string endpoint(const ServerConfig& c, const std::filesystem::path& root) {
-    if (c.kind == Kind::http) {
-        const auto end = c.url.find_last_not_of('/');
-        return c.url.substr(0, end == std::string::npos ? 0 : end + 1);
-    }
-    if (c.command.empty()) {
-        return {};
-    }
-    auto out = (root / c.cwd / "").lexically_normal().string() + '\0' + c.command;
-    for (const auto& arg : c.args) {
-        if (c.command != "npx" || (arg != "-y" && arg != "--yes")) {
-            out += '\0' + arg;
-        }
-    }
-    return out;
+// Whether two agents' entries are one server, whatever they call it: every byte that says where it
+// is. Nothing looser, not `/mcp/` for `/mcp` nor `.` for no directory: the one may get the other's
+// credentials, and a key sent to the wrong place costs more than a server listed twice.
+bool same_server(const ServerConfig& a, const ServerConfig& b) {
+    using Pair = KeyValues::value_type;
+    return a.kind == b.kind && a.url == b.url && a.command == b.command && a.args == b.args &&
+           a.cwd.native() == b.cwd.native() &&
+           std::ranges::equal(a.env, b.env, {}, &Pair::first, &Pair::first);
 }
 
 KeyValues& credentials(ServerConfig& c) {
@@ -305,16 +287,17 @@ ParseResult parse(std::string_view text,
                   const EnvLookup& env,
                   const std::filesystem::path& root) {
     ParseResult out;
-    auto content = read_config(text, source, env, root);
-    (lols_own(source) ? out.errors : out.notes) = std::move(content.problems);
-    out.servers = std::move(content.servers);
+    if (auto file =
+            read_config(text, source, env, root, lols_own(source) ? out.errors : out.notes)) {
+        out.servers = std::move(file->servers);
+    }
     return out;
 }
 
 ParseResult load(std::span<const std::filesystem::path> files,
                  const EnvLookup& env,
                  const std::filesystem::path& root,
-                 std::span<const ServerConfig> had) {
+                 const ConfigFiles& last) {
     ParseResult out;
     std::vector<ServerConfig> found;
     std::set<std::pair<Format, std::string>> off;
@@ -328,30 +311,31 @@ ParseResult load(std::span<const std::filesystem::path> files,
         auto text =
             read_file_upto(file, format == Format::claude_state ? kMaxClaudeState : kMaxFile);
         const auto body = text ? std::move(*text) : std::nullopt;
-        FileContent content;
+        std::optional<ConfigFile> content;
         if (body) {
-            content = read_config(*body, file, env, root);
+            content = read_config(*body, file, env, root, problems);
         } else {
-            content.broken = true;
             problems.push_back(text
                                    ? std::format("{}: too large to be an MCP config", file.string())
                                    : std::move(text.error()));
         }
-        std::ranges::move(content.problems, std::back_inserter(problems));
-        for (const auto& server : had) {
-            if (content.broken && server.source == file) {
-                content.servers.push_back(server);
+        if (!content) {
+            const auto before = last.find(file);
+            if (before == last.end()) {
+                continue;
             }
+            content = before->second;
         }
-        for (auto& server : content.servers) {
+        out.files.emplace(file, *content);
+        for (auto& server : content->servers) {
             if (!off.contains({format, server.name})) {
                 found.push_back(std::move(server));
             }
         }
-        for (auto& name : content.off) {
+        for (auto& name : content->off) {
             off.emplace(format, std::move(name));
         }
-        for (const auto& name : content.turned_down) {
+        for (const auto& name : content->turned_down) {
             const auto theirs = [&](const ServerConfig& server) {
                 return server.name == name && server.source.filename() == ".mcp.json";
             };
@@ -364,19 +348,16 @@ ParseResult load(std::span<const std::filesystem::path> files,
         }
     }
     std::ranges::stable_partition(found, &ServerConfig::local);
-    std::vector<std::string> endpoints; // of out.servers
     for (auto& server : found) {
-        auto what = endpoint(server, root);
         bool same = false;
-        for (std::size_t i = 0; i < endpoints.size() && !same; ++i) {
+        for (auto& have : out.servers) {
             // Two entries of one file are two on purpose.
-            same = !what.empty() && endpoints[i] == what &&
-                   out.servers[i].source != server.source && merge(out.servers[i], server);
+            same = same || (have.source != server.source && same_server(have, server) &&
+                            merge(have, server));
         }
         if (same || std::ranges::contains(out.servers, server.name, &ServerConfig::name)) {
             continue;
         }
-        endpoints.push_back(std::move(what));
         out.servers.push_back(std::move(server));
     }
     return out;

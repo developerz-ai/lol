@@ -144,7 +144,7 @@ TEST_CASE("e2e: only the first start in a checkout waits for gh's login", "[e2e]
     const auto before = posts(**provider).size();
     auto lol = world.start(repo->root(), {"-p", "hello"}, false);
     REQUIRE(lol.has_value());
-    CHECK(within(20s, [&] { return posts(**provider).size() > before; })); // gh hangs meanwhile
+    REQUIRE(within(20s, [&] { return posts(**provider).size() > before; })); // gh hangs meanwhile
     CHECK(gh.held());
     CHECK(posts(**provider)[before].contains(kOffersPr));
     gh.release();

@@ -41,13 +41,30 @@ call_answered(const provider::Messages& history, std::size_t at, std::string_vie
     return it == calls.end() ? nullptr : *it;
 }
 
-bool answers(const provider::ToolCall& answered, const provider::ToolCall& call) {
-    if (!is_batch(answered.name)) {
-        return same_call(answered, call);
+// The `bytes` bytes that the answers to `call` in message `at` begin with, behind the first line of
+// a `bash` one: empty when there are none, or when two answers differ there.
+std::string_view brought_by(const provider::Messages& history,
+                            std::size_t at,
+                            const provider::ToolCall& call,
+                            std::string_view tool,
+                            std::size_t bytes) {
+    std::string_view out;
+    for (const auto& part : history[at].parts) {
+        const auto* r = std::get_if<provider::ToolResult>(&part);
+        const auto* answered = r == nullptr ? nullptr : call_answered(history, at, r->call_id);
+        if (answered == nullptr || !same_call(*answered, call)) {
+            continue;
+        }
+        const auto body = repeatable(tool, r->content).substr(0, bytes);
+        if (body.size() < bytes) {
+            continue;
+        }
+        if (!out.empty() && out != body) {
+            return {};
+        }
+        out = body;
     }
-    const auto opened = open_batch(answered);
-    return opened &&
-           std::ranges::any_of(*opened, [&](const auto& inner) { return same_call(inner, call); });
+    return out;
 }
 
 struct Line {
@@ -120,33 +137,30 @@ std::string_view repeatable(std::string_view tool, std::string_view result) {
     return first == result.npos ? std::string_view{} : result.substr(first + 1);
 }
 
-std::optional<std::size_t> steps_to_same(const provider::Messages& history,
-                                         const provider::ToolCall& call,
-                                         std::string_view body) {
-    std::size_t steps = 0;
-    for (auto i = history.size(); i-- > 0;) {
-        if (history[i].role == provider::Role::assistant) {
-            ++steps;
-            continue;
-        }
-        for (const auto& part : history[i].parts) {
-            const auto* r = std::get_if<provider::ToolResult>(&part);
-            const auto* answered = r == nullptr || r->content.size() < body.size()
-                                       ? nullptr
-                                       : call_answered(history, i, r->call_id);
-            if (answered == nullptr || !answers(*answered, call)) {
-                continue;
-            }
-            // Where bring_repeats_along() takes it from: a match further in would be cut there.
-            const std::string_view content = r->content;
-            if (is_batch(answered->name)
-                    ? content.contains(body)
-                    : content.starts_with(body) || repeatable("bash", content).starts_with(body)) {
-                return steps;
-            }
-        }
+std::optional<std::size_t> Brought::steps_to(const provider::Messages& history,
+                                             const provider::ToolCall& call,
+                                             std::string_view tool,
+                                             std::uint64_t key,
+                                             std::string_view bytes) const {
+    const auto it = at_.find(key);
+    if (it == at_.end() || it->second >= history.size()) {
+        return std::nullopt;
     }
-    return std::nullopt;
+    const auto at = it->second;
+    const auto in_batch = [&](const provider::Part& part) {
+        const auto* r = std::get_if<provider::ToolResult>(&part);
+        const auto* answered = r == nullptr ? nullptr : call_answered(history, at, r->call_id);
+        return answered != nullptr && is_batch(answered->name) && r->content.contains(bytes);
+    };
+    if (brought_by(history, at, call, tool, bytes.size()) != bytes &&
+        std::ranges::none_of(history[at].parts, in_batch)) {
+        return std::nullopt;
+    }
+    std::size_t steps = 0;
+    for (auto i = at + 1; i < history.size(); ++i) {
+        steps += history[i].role == provider::Role::assistant ? 1U : 0U;
+    }
+    return steps;
 }
 
 std::string repeat_line(std::size_t bytes, std::size_t steps) {
@@ -196,22 +210,14 @@ void bring_repeats_along(provider::Messages& history, std::size_t tail, std::siz
                 }
                 std::string text(kGone);
                 const auto* call = call_answered(history, i, id);
-                if (at && call != nullptr && (last || line->bytes <= room)) {
-                    for (const auto& part : history[*at].parts) {
-                        const auto* whole = std::get_if<provider::ToolResult>(&part);
-                        const auto* answered = whole == nullptr
-                                                   ? nullptr
-                                                   : call_answered(history, *at, whole->call_id);
-                        // The line stands where the bytes stood: behind the first line, or not.
-                        const auto body = whole == nullptr  ? std::string_view{}
-                                          : line->from == 0 ? std::string_view(whole->content)
-                                                            : repeatable("bash", whole->content);
-                        if (answered != nullptr && same_call(*answered, *call) &&
-                            body.size() >= line->bytes) {
-                            text = body.substr(0, line->bytes);
-                            room -= std::min(room, line->bytes);
-                            break;
-                        }
+                if (at && call != nullptr && !is_batch(call->name) &&
+                    (last || line->bytes <= room)) {
+                    // The line stands where the bytes stood: behind the first line, or not.
+                    const auto body =
+                        brought_by(history, *at, *call, line->from == 0 ? "" : "bash", line->bytes);
+                    if (!body.empty()) {
+                        text = body;
+                        room -= std::min(room, line->bytes);
                     }
                 }
                 auto& content = std::get<provider::ToolResult>(history.edit(i).parts[p]).content;

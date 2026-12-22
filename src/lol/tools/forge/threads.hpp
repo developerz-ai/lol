@@ -40,10 +40,11 @@ struct Said {
 // have nothing to resolve, but a "please also change X" there is work, and the last word tells
 // whether it is answered.
 struct ConversationComment {
-    std::string id;     // GitHub's node id: pr_write reply answers it by this
-    std::string url;    // …#issuecomment-<n>
-    std::string author; // its login
-    std::string body;   // as a reader sees it
+    std::string id;      // GitHub's node id: pr_write reply answers it by this
+    std::string url;     // …#issuecomment-<n>
+    std::string author;  // its login
+    std::string body;    // as a reader sees it
+    std::string updated; // GitHub's updatedAt: an edit moves it, a reaction does not
     bool bot = false;
     bool ours = false;
     bool insider = false;  // an owner, member or collaborator of the repository
@@ -55,8 +56,9 @@ struct ConversationComment {
 [[nodiscard]] std::vector<ConversationComment> conversation_of(const boost::json::array& nodes);
 
 // GitHub keeps no resolved state for a comment, so the proof that one was answered is in the
-// answer: a later comment of ours that links it (…#issuecomment-<n>, as pr_write reply writes) or
-// quotes a line that no other comment holds (GitHub's "Quote reply").
+// answer: a later comment of ours that links it (its whole address, as pr_write reply writes) or
+// quotes a line that no other comment holds (GitHub's "Quote reply"). A comment edited after that
+// may ask for something new: it has no answer yet.
 void mark_answered(std::vector<ConversationComment>& comments);
 
 struct CommentPage {

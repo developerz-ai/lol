@@ -419,6 +419,42 @@ TEST_CASE("run: an Esc after the report still delivers it", "[agent][run]") {
     CHECK(result.report == kReport);
 }
 
+TEST_CASE("run: an Esc while the closing report is written ends the run as an Esc does",
+          "[agent][run]") {
+    Rig rig;
+    Agent* running = nullptr;
+    rig.model.respond([&, asked = 0](const auto&) mutable {
+        if (++asked == 3) { // the closing report
+            running->cancel();
+        }
+        return FakeProvider::Reply(say(std::string(kReport)));
+    });
+    rig.judge_model.respond([&, judged = 0](const auto&) mutable {
+        if (++judged == 1) {
+            rig.ledger.upsert({.number = 12, .state = "open"});
+            return FakeProvider::Reply(say(verdict(false, {"docs"})));
+        }
+        return FakeProvider::Reply(say(verdict(true)));
+    });
+    const auto result = run_async([&](auto ex) {
+        return [](auto ex2, Rig& r, Agent*& out) -> asio::awaitable<RunResult> {
+            AgentSpec spec;
+            spec.models = {"main-model"};
+            spec.waits_for_commands = false;
+            Agent agent(ex2, spec, r.services());
+            out = &agent;
+            Judge judge(r.judge_model, "judge-model", std::string(kJudgePrompt));
+            EvidenceCollector ev(r.shell, r.dir.path(), "abc123");
+            ev.use_ledger(&r.ledger);
+            Judging judging{judge, ev, r.commands};
+            co_return co_await drive(agent, r.goal, "go", &judging, r.observer);
+        }(ex, rig, running);
+    });
+    CHECK(rig.model.requests().size() == 3);
+    CHECK(result.status == RunResult::Status::cancelled);
+    CHECK(result.report == kReport);
+}
+
 TEST_CASE("run: the judge's reply room is clamped to the model's limits", "[agent][run]") {
     Rig rig;
     rig.judge_model.known = ModelLimits{.window = 16000, .max_output = 0, .images = std::nullopt};
@@ -671,6 +707,39 @@ TEST_CASE("run: met with a test bent to fit is asked about once more, once a fil
         CHECK(told.contains("First put back"));
         CHECK_FALSE(result.verdicts.at(0).met);
     }
+}
+
+TEST_CASE("run: a yes to a changed test holds for that change, not for the next one",
+          "[agent][run][judge]") {
+    const std::string prompt = "The fee is 2.9 % now, adapt what depends on it";
+    Rig rig(prompt);
+    rig.shell.on("git diff --numstat", 0, std::string("1\t1\trates.py\0", 13));
+    rig.shell.on("git diff --no-color --no-ext-diff -U1 abc123 --",
+                 0,
+                 "diff --git a/tests/fee_test.py b/tests/fee_test.py\n+x\n");
+    int looks = 0;
+    static constexpr auto kRows = [](int look) -> asio::awaitable<std::string> {
+        co_return std::string("- tests/fee_test.py:4 1 existing assertion changed or removed") +
+            (look == 1 ? "\n- tests/tax_test.py:9 test skipped"
+                       : "\n- tests/fee_test.py:9 test skipped");
+    };
+    rig.loosened = [&looks] { return kRows(++looks); };
+    rig.model.respond([](const auto&) { return FakeProvider::Reply(say(std::string(kReport))); });
+    int asked = 0;
+    rig.judge_model.respond([&asked](const auto& req) {
+        if (!last_text(req).starts_with("A run changed tests")) {
+            return FakeProvider::Reply(say(verdict(true)));
+        }
+        return FakeProvider::Reply(say(
+            ++asked == 1
+                ? R"({"changes":[{"file":"tests/fee_test.py","asked":true,"words":"the fee is 2.9 % now"}]})"
+                : R"({"changes":[]})"));
+    });
+    const auto result = drive_rig(rig, prompt);
+    CHECK(result.status == RunResult::Status::met);
+    CHECK(asked == 2);
+    REQUIRE(result.verdicts.size() == 3);
+    CHECK(result.verdicts[1].gaps.at(0).contains("line 9: test skipped"));
 }
 
 TEST_CASE("run: a bent test whose diff nobody can show is looked at, not put back",

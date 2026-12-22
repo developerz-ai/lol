@@ -95,13 +95,6 @@ private:
         std::string model{};
     };
 
-    // The latest check (a test, a build, a gate) an agent ran.
-    struct Gate {
-        std::string cmd{};
-        int exit = 0;
-        bool fresh = false; // not yet given to a PR
-    };
-
     // A call whose result has not come.
     struct Pending {
         provider::ToolCall call;
@@ -121,9 +114,10 @@ private:
                                                     const provider::ToolCall& call,
                                                     const provider::ToolResult& result,
                                                     const std::vector<PrEvent>& prs);
-    std::vector<PrEvent> prs_of_locked(std::string_view agent,
-                                       const provider::ToolCall& call,
-                                       const provider::ToolResult& result);
+    std::vector<PrEvent> prs_of(std::string_view agent,
+                                const provider::ToolCall& call,
+                                const provider::ToolResult& result) const;
+    [[nodiscard]] std::string home_locked(std::string_view agent) const;
     std::optional<agent::PrEntry> reviewed(const Review& review, std::string_view report) const;
     void note_result_locked(std::string_view agent,
                             const provider::ToolCall& call,
@@ -141,9 +135,9 @@ private:
     std::map<std::pair<std::string, std::string>, Pending> calls_; // by agent, call id
     CheckList checks_;
     std::set<std::string> trees_;
-    std::map<std::string, Gate, std::less<>> gates_; // by agent
-    std::map<std::string, int, std::less<>>
-        branch_prs_; // opened from the branch it is on, by agent
+    // The latest check (a test, a build, a gate) an agent ran and gave to no PR yet, by agent.
+    std::map<std::string, std::string, std::less<>> gates_;
+    std::map<std::string, std::string, std::less<>> homes_;  // home_locked()
     std::map<std::string, Review, std::less<>> reviews_;     // background reviewers, by name
     std::map<std::string, std::string, std::less<>> models_; // review agents' models, by name
     // A review task's PR head when it started, by agent and call id (its brief named no sha).

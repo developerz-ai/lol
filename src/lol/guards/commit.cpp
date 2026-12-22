@@ -68,8 +68,8 @@ CommitScope scope_of(const GitCall& g) {
                     }
                     break; // `-mmsg`: the rest is this option's value
                 }
-                if (c == 'u') {
-                    break; // -u[mode]: only an attached value
+                if (c == 'u' || c == 'S') {
+                    break; // -u[mode], -S[key]: only an attached value
                 }
             }
         } else {
@@ -338,7 +338,8 @@ Lead lead_of(const Parsed& parsed, std::size_t at, const std::filesystem::path& 
         }
         either = either || before == Link::or_else;
         const auto& w = parsed.commands[k];
-        const bool moves = literal_cd(w);
+        const auto to = cd_to(w, out.dir);
+        const bool moves = to.has_value();
         const auto g = git_call(w, out.dir);
         auto step = moves ? Step::harmless : step_of(parsed, k);
         if (g && moves_head(*g)) {
@@ -359,14 +360,11 @@ Lead lead_of(const Parsed& parsed, std::size_t at, const std::filesystem::path& 
                         parsed.links.begin() + static_cast<std::ptrdiff_t>(at),
                         [](Link l) { return l == Link::and_then || l == Link::pipe; });
         if (either || (conditional && !with_the_commit) ||
-            (moves && (parsed.pipes(k) || parsed.links[k] == Link::background))) {
+            (moves && (parsed.pipes(k) || (!with_the_commit && cd_may_not_last(parsed, k))))) {
             out.known = false;
             out.dir_known = out.dir_known && !moves;
         }
-        if (moves) {
-            const std::filesystem::path d(w[1]);
-            out.dir = (d.is_absolute() ? d : out.dir / d).lexically_normal();
-        }
+        out.dir = to.value_or(out.dir);
         // `&&` whatever stood there: a step that fails must not pass for one that staged nothing.
         out.stage += (out.stage.empty() ? "" : " && ") + std::exchange(conditions, {}) + source;
         stages = stages || !moves;
@@ -384,7 +382,7 @@ bool may_publish(const Parsed& parsed, std::size_t k) {
         "add", "pull", "merge", "tag", "restore", "stash", "mv", "notes", "gc"};
     const auto& w = parsed.commands[k];
     const auto i = command_index(w);
-    if (i >= w.size() || literal_cd(w)) {
+    if (i >= w.size() || cd_to(w, {})) {
         return false;
     }
     static constexpr std::array<std::string_view, 5> kEnds{"done", "fi", "}", "esac", "for"};
@@ -416,7 +414,7 @@ Look look_after(const Parsed& parsed, std::size_t at, const Lead& lead, bool loo
         const auto& w = commands[k];
         const auto i = command_index(w);
         const bool moves = i < w.size() && std::ranges::contains(kElsewhere, basename(w[i]));
-        known = (!moves || (literal_cd(w) && !parsed.nested && !looped)) &&
+        known = (!moves || (cd_to(w, {}) && !parsed.nested && !looped)) &&
                 std::ranges::none_of(w, [](const std::string& word) {
                     return points_git_elsewhere(word) || word.starts_with("GIT_COMMITTER_DATE=");
                 });
@@ -468,6 +466,7 @@ namespace {
 struct CommitMessage {
     std::string text;
     bool expands = false; // the shell would expand something in it
+    bool reused = false;  // another commit's: -C, -c
     std::string unread;   // a -F file that could not be read, and why
 };
 
@@ -523,6 +522,8 @@ CommitMessage commit_message(const GitCall& g, const Parsed& parsed, std::size_t
         } else if (a == "--message" || a == "--trailer" || a == "--file") {
             option = a[2] == 'f' ? 'F' : 'm';
             next = true;
+        } else if (a.starts_with("--reuse-message") || a.starts_with("--reedit-message")) {
+            out.reused = true;
         } else if (a.starts_with('-') && !a.starts_with("--")) {
             // A cluster (-am, -m<text>): the first option that takes a value ends it.
             const auto k = a.find_first_of("mFCctuS", 1);
@@ -531,6 +532,8 @@ CommitMessage commit_message(const GitCall& g, const Parsed& parsed, std::size_t
                 value = a.substr(k + 1);
                 next = value.empty();
             }
+            out.reused =
+                out.reused || (k != std::string_view::npos && (a[k] == 'C' || a[k] == 'c'));
         }
         bool expands = flags[first + i];
         if (next && i + 1 < g.args.size()) {
@@ -550,7 +553,9 @@ CommitMessage commit_message(const GitCall& g, const Parsed& parsed, std::size_t
 
 } // namespace
 
-CommitPlan commit_plan(std::string_view command, const std::filesystem::path& cwd) {
+CommitPlan commit_plan(std::string_view command,
+                       const std::filesystem::path& cwd,
+                       const config::Scrubber* known) {
     static constexpr std::string_view kWhy =
         "not run: lol checks for secrets what `git commit` takes, and here it cannot tell where it "
         "runs or what may take it away before the check.";
@@ -593,7 +598,7 @@ CommitPlan commit_plan(std::string_view command, const std::filesystem::path& cw
     const bool fed = at > 0 && parsed.pipes(at - 1);
     auto lead = lead_of(parsed, at, cwd);
     const auto& dir = lead.dir;
-    const bool plain = lead.known && !looped && !fed && !parsed.nested;
+    bool plain = lead.known && !looped && !fed && !parsed.nested;
     const auto i = command_index(commit);
     const bool redirected = std::ranges::any_of(commit.begin(),
                                                 commit.begin() + static_cast<std::ptrdiff_t>(i),
@@ -637,6 +642,7 @@ CommitPlan commit_plan(std::string_view command, const std::filesystem::path& cw
             "quotes, `git commit -m '…'`, or for many lines `git commit -F - <<'EOF'`.");
         return plan;
     }
+    plain = plain && !message.reused; // read from the commit made
     const auto look = look_after(parsed, at, lead, looped);
     if (!message.unread.empty() && (plain || !look.can)) { // else it is read from the commit made
         plan.refusal =
@@ -645,7 +651,7 @@ CommitPlan commit_plan(std::string_view command, const std::filesystem::path& cw
                         message.unread);
         return plan;
     }
-    if (auto bad = scan_public_text(message.text)) {
+    if (auto bad = scan_public_text(message.text, known)) {
         plan.refusal = std::format("not run: the commit message is public text; {}", *bad);
         return plan;
     }

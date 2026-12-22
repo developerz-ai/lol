@@ -601,9 +601,10 @@ ModelHub::stream(const provider::Request& request, provider::EventSink& sink) {
             sink.on_restart();
             gap = kCutGaps.at(cuts++);
         } else if (provider::is_retryable(error) && request.wait_out_outages) {
-            // A 429 is the host answering: the URL and the network work, so it is waited out
-            // (free tiers send it all the time).
-            if (!known_to_work(*ref) && error.status != 429) {
+            // A limit is the host answering: the URL and the network work, so it is waited out. A
+            // 429 (free tiers send it all the time), or a 403, which is_retryable() takes only for
+            // a plan's window that is used up.
+            if (!known_to_work(*ref) && error.status != 429 && error.status != 403) {
                 const auto configured = find(ref->provider);
                 error.message = std::format(
                     "no reply yet from {}, so lol does not wait for it (check the URL and the "

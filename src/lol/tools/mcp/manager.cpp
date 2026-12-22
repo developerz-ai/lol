@@ -143,6 +143,7 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
     std::vector<Kept> kept;                               // handle rN = kept[N-1]
     const Kept* find_kept(std::string_view handle) const; // caller holds mu
     std::vector<ServerConfig> desired;
+    ConfigFiles files; // the config files as each last was one
 
     struct Closing {
         std::shared_ptr<Client> client;
@@ -884,12 +885,13 @@ void Manager::reconcile(std::vector<ServerConfig> servers) {
     asio::co_spawn(impl_->strand, Impl::reconcile_loop(impl_), asio::detached);
 }
 
-void Manager::start(std::vector<ServerConfig> servers, std::vector<std::string> problems) {
+void Manager::start(ParseResult config) {
     {
         const std::scoped_lock lock(impl_->mu);
-        impl_->load_errors = std::move(problems);
+        impl_->load_errors = std::move(config.errors);
+        impl_->files = std::move(config.files);
     }
-    reconcile(std::move(servers));
+    reconcile(std::move(config.servers));
 }
 
 bool Manager::reload_if_changed(FileWatch& watch, const EnvLookup& env) {
@@ -900,17 +902,12 @@ bool Manager::reload_if_changed(FileWatch& watch, const EnvLookup& env) {
     for (const auto& w : watch.paths()) {
         files.push_back(w.path);
     }
-    std::vector<ServerConfig> had;
+    ConfigFiles last;
     {
         const std::scoped_lock lock(impl_->mu);
-        had = impl_->desired;
+        last = impl_->files;
     }
-    auto loaded = load(files, env, impl_->options.cwd, had);
-    {
-        const std::scoped_lock lock(impl_->mu);
-        impl_->load_errors = std::move(loaded.errors);
-    }
-    reconcile(std::move(loaded.servers));
+    start(load(files, env, impl_->options.cwd, last));
     return true;
 }
 

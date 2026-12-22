@@ -3,10 +3,17 @@
 #include "lol/store/usage.hpp"
 
 #include "support/store_fakes.hpp"
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
 
 #include <SQLiteCpp/Database.h>
 #include <catch2/catch_test_macros.hpp>
 
+#include <array>
+#include <cerrno>
+#include <cstddef>
 #include <filesystem>
 #include <format>
 #include <optional>
@@ -16,6 +23,7 @@
 #include <vector>
 
 using namespace lol::store;
+using lol::store::test::Child;
 using lol::store::test::FakeClock;
 using lol::store::test::TempDir;
 
@@ -704,6 +712,29 @@ TEST_CASE("archive: past the cap per session the oldest goes first", "[store]") 
     CHECK(archived.back().content_json.starts_with(R"({"n":11,)"));
     CHECK_FALSE(archived.front().content_json.starts_with(R"({"n":0,)"));
     CHECK(messages::archived(f.db, other).value().size() == 1); // another session's is its own
+}
+
+TEST_CASE("sessions: a sandbox without getrandom still gives a secret, stored or new", "[store]") {
+    Fixture f;
+    const auto old = used(f, in_repo("/r"));
+    const auto fresh = used(f, in_repo("/r"));
+    const auto stored = sessions::secret(f.db, old).value();
+    Child sandboxed([&] {
+        std::array<sock_filter, 4> filter{
+            sock_filter BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(seccomp_data, nr)),
+            sock_filter BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_getrandom, 0, 1),
+            sock_filter BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
+            sock_filter BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW)};
+        const sock_fprog program{.len = filter.size(), .filter = filter.data()};
+        if (::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 ||
+            ::prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &program) != 0) {
+            return 0; // this kernel has no such sandbox
+        }
+        auto db = Db::open(f.dir.path() / "lol.db").value();
+        const auto made = sessions::secret(db, fresh);
+        return sessions::secret(db, old) == stored && made && made->size() == 32 ? 0 : 1;
+    });
+    CHECK(sandboxed.wait() == 0);
 }
 
 TEST_CASE("sessions: secret is made on first ask, then the same, per session", "[store]") {

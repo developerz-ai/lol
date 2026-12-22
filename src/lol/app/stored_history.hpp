@@ -14,15 +14,18 @@ namespace lol::app {
 // A session's conversation as lol.db gives it back.
 struct StoredHistory {
     std::vector<provider::Message> messages{};
-    // Rows that no longer read as a message, and why the first one does not. Then `messages` is not
-    // what the rows say: it takes their place at the next save.
+    // Rows that no longer read as a message, and why the first one does not.
     std::size_t lost = 0;
     std::string why{};
+    // A row was lost or repaired: `messages` is not what the rows say, and takes their place at
+    // the next save.
+    bool changed = false;
 };
 
 // One row that cannot be read (written by a newer lol, damaged by a disk) costs that message, never
 // the session: a line that says so stands in its place, and a tool call or result it leaves without
-// its other half is mended, because a provider refuses a request that holds one.
+// its other half is mended, because a provider refuses a request that holds one. From the first
+// changed row on nothing keeps its signed thinking.
 [[nodiscard]] StoredHistory read_back(std::span<const store::StoredMessage> rows);
 
 // What lol.db keeps of a message: keys scrubbed, pictures left out (megabytes each; the result

@@ -207,6 +207,7 @@ std::expected<std::vector<Planned>, std::string> plan_one(std::string_view text,
             }
         }
     }
+    bool from_line_start = false; // `old` stood behind a line number: only there does it count
     if (!match) {
         // Copied with the line numbers read and grep show.
         auto found = edit::find_unnumbered(text, old, replacement);
@@ -217,6 +218,7 @@ std::expected<std::vector<Planned>, std::string> plan_one(std::string_view text,
             match = std::move(bare->match);
             old = std::move(bare->old);
             replacement = std::move(bare->replacement);
+            from_line_start = true;
             notes.push_back(std::format("edit {}: matched without its line numbers", n));
         }
     }
@@ -243,9 +245,13 @@ std::expected<std::vector<Planned>, std::string> plan_one(std::string_view text,
     if (match->spans.size() == 1 && (!s.all || !basis.known)) {
         const auto first = match->spans.front().begin;
         std::optional<std::size_t> again;
+        const auto counts = [&](std::size_t at) {
+            return !from_line_start || edit::starts_line(text, at);
+        };
         if (match->rung == edit::Rung::exact) {
-            if (const auto at = text.find(old, first + 1); at != std::string_view::npos) {
-                again = at;
+            for (auto at = text.find(old, first + 1); at != std::string_view::npos && !again;
+                 at = text.find(old, at + 1)) {
+                again = counts(at) ? std::optional(at) : std::nullopt;
             }
         } else {
             // whole-line rungs match from a line start: the next one after the first hit
@@ -254,7 +260,11 @@ std::expected<std::vector<Planned>, std::string> plan_one(std::string_view text,
                               : nl == std::string_view::npos         ? text.size()
                                                                      : nl + 1;
             if (auto m = edit::find(text.substr(from), old); m && m->rung <= match->rung) {
-                again = from + m->spans.front().begin;
+                const auto next = std::ranges::find_if(
+                    m->spans, counts, [from](const edit::Span& hit) { return from + hit.begin; });
+                if (next != m->spans.end()) {
+                    again = from + next->begin;
+                }
             }
         }
         if (again) {

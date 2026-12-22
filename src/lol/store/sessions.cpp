@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <filesystem>
 #include <format>
+#include <fstream>
 #include <functional>
 #include <iterator>
 #include <optional>
@@ -349,20 +350,32 @@ Result<std::vector<std::string>> repo_roots(Db& db) {
 }
 
 Result<std::string> secret(Db& db, std::int64_t id) {
+    auto stored = guard([&]() -> Result<std::string> {
+        auto q = db.stmt("SELECT secret FROM sessions WHERE id = ?");
+        q->bind(1, id);
+        if (!q->executeStep()) {
+            return fail(Code::not_found, std::format("session {} does not exist", id));
+        }
+        return q->getColumn(0).getString();
+    });
+    if (!stored || !stored->empty()) {
+        return stored;
+    }
     // The kernel's, as OpenSSL's are, without building its generator at every start (2 M
-    // instructions). Up to 256 bytes come whole or not at all.
-    std::array<unsigned char, 16> bytes{};
+    // instructions). Up to 256 bytes come whole or not at all; a sandbox may refuse the call.
+    std::array<char, 16> bytes{};
     ssize_t got = 0;
     do {
         got = ::getrandom(bytes.data(), bytes.size(), 0);
     } while (got < 0 && errno == EINTR);
-    if (got != static_cast<ssize_t>(bytes.size())) {
-        return fail(Code::io, "no random bytes for the session secret (getrandom)");
+    if (got != std::ssize(bytes) &&
+        !std::ifstream("/dev/urandom", std::ios::binary).read(bytes.data(), std::ssize(bytes))) {
+        return fail(Code::io, "no random bytes for the session secret");
     }
     std::string made;
     made.reserve(bytes.size() * 2);
-    for (const unsigned char b : bytes) {
-        std::format_to(std::back_inserter(made), "{:02x}", b);
+    for (const char b : bytes) {
+        std::format_to(std::back_inserter(made), "{:02x}", static_cast<unsigned char>(b));
     }
     auto txn = Txn::begin(db);
     if (!txn) {

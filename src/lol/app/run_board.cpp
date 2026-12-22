@@ -156,8 +156,9 @@ std::vector<ui::Stage> RunBoard::stages_locked() const {
     const auto plan = facts_->plan();
     // /feature is given its plan: what it writes there is not planning.
     const bool planned = !plan.dir.empty() && run_.command != "feature";
+    const auto known = prs();
     if (!planx && run_.command != "feature" && !run_.spec && !planned && !plan.built &&
-        run_.prs.empty()) {
+        known.empty()) {
         return {};
     }
     std::vector<ui::Stage> out;
@@ -166,7 +167,7 @@ std::vector<ui::Stage> RunBoard::stages_locked() const {
     }
     std::vector<ui::PrState> plan_prs;
     std::vector<ui::PrState> build_prs;
-    for (const auto& pr : run_.prs) {
+    for (const auto& pr : known) {
         const bool of_plan = planned && (std::ranges::contains(plan.open_prs, pr.number) ||
                                          std::ranges::contains(plan.merged_prs, pr.number));
         (of_plan ? plan_prs : build_prs).push_back(pr);
@@ -217,8 +218,9 @@ ui::RunView RunBoard::view(const Ledger::Totals& spent, std::optional<std::int64
         v.eta = eta->left;
         v.eta_range = eta->range;
     }
-    v.prs_merged = merged_of(run_.prs);
-    v.prs_opened = static_cast<int>(run_.prs.size());
+    const auto known = prs();
+    v.prs_merged = merged_of(known);
+    v.prs_opened = static_cast<int>(known.size());
     v.tokens = unsigned_of(spent.tokens);
     v.tokens_subs = subs_tokens_locked();
     v.cost.usd = spent.cost_usd;
@@ -288,7 +290,7 @@ ui::PulseSnapshot RunBoard::pulse_state() const {
     for (const auto& t : run_.todo) {
         s.todo.emplace_back(t.text, std::string{tools::name_of(t.status)});
     }
-    s.prs = run_.prs;
+    s.prs = prs();
     for (const auto& a : run_.agents) {
         if (a.row.state == ui::AgentState::working) {
             s.agents.emplace_back(a.row.name, a.row.action);
@@ -359,7 +361,7 @@ ui::Report RunBoard::report(std::string outcome, const Ledger::Totals& spent) co
         r.verified.erase(r.verified.begin(),
                          r.verified.end() - static_cast<std::ptrdiff_t>(kChecksShown));
     }
-    for (const auto& pr : run_.prs) {
+    for (const auto& pr : prs()) {
         r.prs.push_back({.number = pr.number, .state = pr.state});
     }
     if (!run_.met) {
@@ -457,13 +459,14 @@ void RunBoard::set_todo_locked(const provider::ToolCall& call) {
 
 // The run's PRs are the ledger's, which hears of a result before the board does: opened or merged
 // by one of its agents, with the state last seen. One that was only reviewed is not the run's.
-void RunBoard::read_prs_locked() {
-    run_.prs.clear();
+std::vector<ui::PrState> RunBoard::prs() const {
+    std::vector<ui::PrState> out;
     for (const auto& pr : facts_->ledger().entries()) {
         if (!pr.state.empty()) {
-            run_.prs.push_back({.number = pr.number, .state = pr.state});
+            out.push_back({.number = pr.number, .state = pr.state});
         }
     }
+    return out;
 }
 
 void RunBoard::note_file_locked(std::string path, int added, int removed) {
@@ -513,7 +516,6 @@ void RunBoard::on_tool_result(std::string_view agent, const provider::ToolResult
     if (auto edit = edit_fact(call, result); edit && !facts_->is_scratch(edit->path)) {
         note_file_locked(std::move(edit->path), edit->added, edit->removed);
     }
-    read_prs_locked();
     if (agent != kMain || result.is_error) {
         return;
     }

@@ -135,12 +135,14 @@ TEST_CASE("ui screen: input wider than a row makes room before the editor draws 
     REQUIRE(screen.begin_input());
     // rows: 3 rule, 4 prompt, 5 rule, 6 status (1-based); no blank rows left below.
     CHECK(sink.vt().screen() == V{"", "", rule(10), "❯", rule(10), "status"});
-    sink.vt().feed("❯ abcdefg");
-    REQUIRE(screen.input_changed("abcdefghijk")); // 2 + 11 columns: two rows
+    sink.vt().feed("❯ abcdef");
+    REQUIRE(screen.input_changed("abcdef")); // the most the editor puts on a row of ten
+    CHECK(sink.vt().screen() == V{"", "", rule(10), "❯ abcdef", rule(10), "status"});
+    REQUIRE(screen.input_changed("abcdefg"));
     // The screen scrolled one row and the cursor moved up with the prompt.
     CHECK(sink.vt().cursor_row() == 2);
-    CHECK(sink.vt().cursor_col() == 9);
-    CHECK(sink.vt().screen() == V{"", rule(10), "❯ abcdefgh", "ijk", rule(10), "status"});
+    CHECK(sink.vt().cursor_col() == 8);
+    CHECK(sink.vt().screen() == V{"", rule(10), "❯ abcdef←", "  g", rule(10), "status"});
 }
 
 TEST_CASE("ui screen: a prompt on a short terminal hides frame rows, never loses them", "[ui]") {
@@ -166,7 +168,7 @@ TEST_CASE("ui screen: a paste taller than the terminal keeps the live area insid
     const std::string paste(70, 'x');
     REQUIRE(screen.input_changed(paste));
     const auto shown = sink.vt().screen();
-    CHECK(shown == V{rule(10), std::string(10, 'x'), std::string(10, 'x'), "xx", rule(10), ""});
+    CHECK(shown == V{rule(10), "  xxxxxx←", "  xxxxxx←", "  xxxx", rule(10), ""});
     // ↑ the end of the paste; the frame gave its row up
     CHECK(sink.vt().cursor_row() < 6);
     REQUIRE(screen.end_input());
@@ -432,6 +434,54 @@ TEST_CASE("ui screen: a narrower window makes room for all rows of the input", "
     CHECK(sink.vt().cursor_col() == 8);
 }
 
+TEST_CASE("ui screen: after a resize the line editor's next key finds its rows", "[ui]") {
+    // At the next key the editor goes up as many rows as the ones it wrote before take at the new
+    // width, by its own count, and writes the input anew from there.
+    struct Case {
+        std::size_t from;
+        std::size_t to;
+        std::size_t up;
+        V rows;
+    };
+
+    for (const auto& c : {Case{20, 40, 1, {"❯ abcdefghijklmnopqrstuvwxyz!"}},
+                          Case{40, 20, 1, {"❯ abcdefghijklmnop←", "  qrstuvwxyz!"}},
+                          Case{20, 19, 2, {"❯ abcdefghijklmno←", "  pqrstuvwxyz!"}},
+                          Case{20, 14, 2, {"❯ abcdefghij←", "  klmnopqrst←", "  uvwxyz!"}}}) {
+        INFO(c.from << " to " << c.to << " columns");
+        test::VtSink sink{16, c.from};
+        Screen screen{sink, opts(16, c.from)};
+        REQUIRE(screen.open(1));
+        screen.set_frame({"status"});
+        const V text{"1", "2", "3", "4", "5", "6"};
+        REQUIRE(screen.print(text));
+        REQUIRE(screen.begin_input());
+        REQUIRE(screen.input_changed("abcdefghijklmnopqrstuvwxyz"));
+        sink.vt().feed(c.from < 30 ? "❯ abcdefghijklmnop\r\n  qrstuvwxyz" // over what is there
+                                   : "❯ abcdefghijklmnopqrstuvwxyz");
+
+        sink.vt().resize(16, c.to);
+        REQUIRE(screen.resize({16, c.to}));
+        REQUIRE(screen.input_changed("abcdefghijklmnopqrstuvwxyz!"));
+        std::string typed = std::format("\r\x1b[{}A", c.up);
+        for (const auto& row : c.rows) {
+            typed += (&row == c.rows.data() ? "" : "\r\n") + row + "\x1b[K";
+        }
+        sink.vt().feed(typed);
+        for (auto left = c.rows.size(); left <= c.up; ++left) { // the rows it had and needs no more
+            sink.vt().feed("\r\n\x1b[K");
+        }
+        auto want = text;
+        want.push_back(rule(c.to));
+        std::ranges::copy(c.rows, std::back_inserter(want));
+        auto shown = sink.vt().transcript();
+        std::erase(shown, "");
+        want.push_back(rule(c.to));
+        want.emplace_back("status");
+        CHECK(shown == want);
+    }
+}
+
 TEST_CASE("ui screen: Ctrl-L takes no text away, wherever the cursor is in the input", "[ui]") {
     test::VtSink sink{10, 20};
     Screen screen{sink, opts(10, 20)};
@@ -455,6 +505,13 @@ TEST_CASE("ui screen: the fake terminal takes a character wider than its window"
     vt.feed("a界b");
     vt.resize(4, 1);
     CHECK(vt.screen() == V{"a", "界", "b", ""});
+
+    test::Vt wide{2, 8}; // the cursor stays on its character, also behind a short row
+    wide.feed("ab界c\x1b[1D");
+    wide.resize(2, 3);
+    CHECK(wide.transcript() == V{"ab", "界c"});
+    CHECK(wide.row(wide.cursor_row()) == "界c");
+    CHECK(wide.cursor_col() == 2);
 }
 
 TEST_CASE("ui screen: a lower window loses no text and keeps the prompt under the cursor", "[ui]") {

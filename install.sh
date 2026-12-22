@@ -121,8 +121,8 @@ home=$(cd -P "${HOME:-/nonexistent}" 2>/dev/null && pwd -P) || home=/nonexistent
 in_home() { case $1/ in "$home"/*) ;; *) return 1 ;; esac }
 # Prints the dir's real path (symlinks resolved) when every dir from it up to / is trusted: the
 # caller uses only that path from then on, never the one it was given. Else it prints what is not:
-# exit 1, the user's own dirs that others can write, as words of a command, a parent before its
-# child; exit 2, a dir that is not theirs.
+# exit 1, the outermost of the user's own dirs that others can write (what is below it can still be
+# swapped, so only the next run can tell what it is); exit 2, a dir that is not theirs.
 # It changes no permission: a dir may be shared on purpose, and that is the user's to end.
 trusted_dir() {
     real=$(cd -P "$1" 2>/dev/null && pwd -P) || {
@@ -139,7 +139,7 @@ trusted_dir() {
         ?????w* | ????????w*) writable=yes ;;
         esac
         if [ "$3" = "$uid" ]; then
-            [ "$writable" = no ] || open="$(word "$dir") $open"
+            [ "$writable" = no ] || open=$dir
         elif [ "$3" != 0 ] || [ "$writable" = yes ]; then
             printf '%s\n' "$dir"
             return 2
@@ -149,7 +149,7 @@ trusted_dir() {
         dir=${dir:-/}
     done
     [ -z "$open" ] || {
-        printf '%s\n' "${open% }"
+        printf '%s\n' "$open"
         return 1
     }
     printf '%s\n' "$real"
@@ -157,7 +157,7 @@ trusted_dir() {
 # Refuses what trusted_dir printed ($2, its exit code is $1). $3 is the variable that picks another
 # dir, $4 a value below $HOME that would do.
 refuse() {
-    fix="chmod go-w $2 and run this again, or "
+    fix="chmod go-w $(word "$2") and run this again, or "
     if [ "$1" -eq 2 ]; then
         [ -d "$2" ] || die "$2 is not a directory you can enter; nothing was installed"
         fix=''

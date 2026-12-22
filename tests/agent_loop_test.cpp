@@ -1967,6 +1967,23 @@ TEST_CASE("loop: calls that never run, each time another way, end the turn", "[a
         most = 12; // three move it to the next model, which gets its own eight
         why = "unknown tool";
     }
+    SECTION("a refused edit, and the call behind it in the batch skipped each time") {
+        rig.tools.add("edit", [](const auto& c, const auto&) { return ok(c, "ok: 1 edit"); });
+        rig.tools.add("batch", [](const auto& c, const auto&) { return ok(c, "never runs"); });
+        rig.provider.respond([&n](const auto&) {
+            const auto inner = [](std::string tool) {
+                return json::object{{"tool", std::move(tool)},
+                                    {"args", json::object{{"path", "a"}}}};
+            };
+            return FakeProvider::Reply(
+                calls({call(std::format("b{}", ++n),
+                            "batch",
+                            {{"calls", json::array{inner("edit"), inner("read")}}})}));
+        });
+        rig.tools.add("read", [](const auto& c, const auto&) { return ok(c, "1: a"); }, true);
+        most = 16; // seven that ran, eight that did not
+        why = "refused";
+    }
     const auto end = run_async([&](auto ex) {
         return [](auto ex2, Rig& r) -> asio::awaitable<TurnEnd> {
             auto spec = r.spec();
@@ -2187,11 +2204,15 @@ TEST_CASE("loop: a call written as text is asked for once, and never delivered",
         rig.provider.push(say(std::format("{}\n\n{}", kCall, kDone)));
         CHECK(run().text == kDone);
     }
-    SECTION("asked once only, and with nothing beside it, it says what happened") {
-        constexpr std::string_view kNamed = R"({"name":"bash","arguments":{"command":"ls"}})";
-        rig.provider.push(say(std::string(kNamed)));
-        rig.provider.push(say(std::string(kNamed)));
-        CHECK(run().text == "A tool call was written as text, twice, so it did not run.");
+    SECTION("sent again when told that nothing ran, it is the answer") {
+        const std::string example =
+            GENERATE(std::string(R"({"name":"bash","arguments":{"command":"ls"}})"),
+                     std::string("{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":"
+                                 "\\\"ls\\\"}\"}\n\nThat is how a call looks."));
+        rig.provider.push(say(std::string(example)));
+        rig.provider.push(say(std::string(example)));
+        CHECK(run().text == example);
+        CHECK(last_text(rig.provider.requests()[1]).contains("send it again as it is"));
     }
     SECTION("with its name it needs no text behind it") {
         rig.provider.push(say(R"({"name":"bash","arguments":{"command":"ls"}})"));
@@ -2216,6 +2237,9 @@ TEST_CASE("loop: a call written as text is asked for once, and never delivered",
     }
     SECTION("an answer that is JSON, or shows some, is an answer") {
         const std::string answer = GENERATE(std::string(R"({"command":"ls"})"),
+                                            std::string(R"({"name":"bash","arguments":{}})"),
+                                            std::string(R"({"name":"bash","parameters":["ls"]})"),
+                                            std::string(R"({"name":"cron","arguments":{}})"),
                                             std::string("{\"port\":8080}\nThat is all."),
                                             std::string("Run {\"command\":\"ls\"} yourself."),
                                             std::string("{not json} and more"));

@@ -132,9 +132,17 @@ Result<void> migrate(SQLite::Database& db, const fs::path& path) {
             txn.commit();
             return {};
         }
-        steps[static_cast<std::size_t>(version)](db);
-        db.exec(std::format("PRAGMA user_version = {}", version + 1));
-        txn.commit();
+        try {
+            steps[static_cast<std::size_t>(version)](db);
+            db.exec(std::format("PRAGMA user_version = {}", version + 1));
+            txn.commit();
+        } catch (const SQLite::Exception& e) {
+            // A disk without room for the copy keeps the table it has; a later start tries again.
+            if (e.getErrorCode() == SQLITE_FULL && version >= detail::kEnough) {
+                return {};
+            }
+            throw;
+        }
     }
 }
 

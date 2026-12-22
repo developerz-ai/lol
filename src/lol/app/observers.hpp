@@ -134,6 +134,15 @@ private:
     std::atomic<bool> tripped_{false};
 };
 
+// Writes all of `text` to `fd`, however slowly its reader takes it: a pipe or file lol was given
+// may be non-blocking, or full for a while. False: some of it could not be written. Once
+// `stop_fd` of give_up_after is readable, a reader that takes nothing for two seconds is given up:
+// from then on every write to it fails at once, if it is stdout or stderr.
+[[nodiscard]] bool write_all(int fd, std::string_view text) noexcept;
+
+// Readable once a signal stopped lol; -1: nothing can. Read by every write_all, in any thread.
+void give_up_after(int stop_fd) noexcept;
+
 // Writes `text` to stderr in one piece. A stderr that takes nothing (its reader is gone, a full
 // disk) is no reason to end a run, so nothing is thrown, as std::print would.
 void tell_stderr(std::string_view text) noexcept;

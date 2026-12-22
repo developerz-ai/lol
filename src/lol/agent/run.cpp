@@ -294,8 +294,8 @@ verdict_of(Agent& agent,
     co_return verdict;
 }
 
-// Beside a `met`: the gaps for tests the run bent to get there. Each file is asked about once in a
-// run, so a judge or an agent that insists costs one round, not a loop.
+// Beside a `met`: the gaps for tests the run bent to get there. Each file is asked about once while
+// what is told of it stays the same, so a judge or an agent that insists costs one round.
 boost::asio::awaitable<std::vector<std::string>> bent_gaps(Agent& agent,
                                                            Judging& judging,
                                                            const Pins& pins,
@@ -303,7 +303,9 @@ boost::asio::awaitable<std::vector<std::string>> bent_gaps(Agent& agent,
                                                            std::set<std::string>& asked_about,
                                                            Observer& observer) {
     auto files = bent_tests(evidence.loosened);
-    std::erase_if(files, [&](const std::string& f) { return !asked_about.insert(f).second; });
+    std::erase_if(files, [&](const std::string& f) {
+        return !asked_about.insert(rows_of(evidence.loosened, {f})).second;
+    });
     if (!files.empty()) {
         files = (co_await on_behalf(agent, judging.evidence.there_before(files)))
                     .value_or(std::vector<std::string>{});
@@ -407,7 +409,7 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
     int answer_rounds = 0; // a question sent back
     int round = 0;         // of gaps sent back
     std::vector<std::string> sent_back;
-    std::set<std::string> asked_about;    // tests the run bent
+    std::set<std::string> asked_about;    // the rows of each test the run bent
     std::optional<std::uint64_t> told_of; // what_stands() when the kept report was written
     int still = 0; // rounds in a row in which nothing landed: no change, proof, PR or plan step
     std::optional<std::uint64_t> last_landed;
@@ -540,9 +542,13 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
                 // What it reported first no longer holds, and what came after tells of parts: only
                 // the model can write the one text the user needs.
                 // Nobody judges what comes now, so nothing may be done now.
-                if (auto whole = co_await agent.closing_report(std::string(kOneReport)); whole) {
+                auto whole = co_await agent.closing_report(std::string(kOneReport));
+                if (agent.cancelled()) {
+                    co_return cancelled();
+                }
+                if (whole) {
                     report.rewrite(std::move(*whole));
-                } else if (!agent.cancelled()) {
+                } else {
                     observer.on_notice(std::format("lol: no closing report ({}); the reports of "
                                                    "the run stand as they came",
                                                    whole.error()));

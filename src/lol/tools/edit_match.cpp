@@ -736,39 +736,50 @@ bool has_numbers_of_its_own(std::string_view text, std::string_view mark) {
 
 std::expected<std::optional<Unnumbered>, std::string>
 find_unnumbered(std::string_view text, std::string_view old, std::string_view replacement) {
-    std::optional<ShownText> shown;
-    std::optional<Match> match;
-    // Both ways to read it, the stricter match wins: grep's `2:    x` read as `N: text` is one
-    // space short.
+    struct Reading {
+        ShownText shown;
+        Match match;
+        bool elsewhere = false; // not at the line the number names
+
+        [[nodiscard]] auto rank() const { return std::pair(match.rung, elsewhere); }
+    };
+
+    // Both ways to read it, the stricter match wins, then the one at the line the number names:
+    // grep's `2:    x` read as `N: text` is one space short.
+    std::optional<Reading> best;
+    bool either = false; // nothing tells the two apart
     for (const auto mark : {kReadMark, kGrepMark}) {
         auto as = shown_text(old, mark);
         auto found = as ? find(text, as->text) : std::nullopt;
-        if (found) { // a number stands before a whole line, so what follows it starts one
-            std::erase_if(found->spans,
-                          [&](const Span& s) { return s.begin != 0 && text[s.begin - 1] != '\n'; });
+        if (!as || !found) {
+            continue;
         }
-        if (found && !found->spans.empty() && (!match || found->rung < match->rung)) {
-            shown = std::move(as);
-            match = std::move(found);
+        std::erase_if(found->spans, [&](const Span& s) { return !starts_line(text, s.begin); });
+        if (found->spans.empty()) {
+            continue;
+        }
+        const bool elsewhere =
+            std::ranges::none_of(found->spans, [&text, first = as->first](const Span& s) {
+                return line_of(text, s.begin) == first;
+            });
+        Reading reading{
+            .shown = std::move(*as), .match = std::move(*found), .elsewhere = elsewhere};
+        either = best && best->rank() == reading.rank();
+        if (!best || reading.rank() < best->rank()) {
+            best = std::move(reading);
         }
     }
-    if (!shown || !match) {
+    if (!best || either || (best->elsewhere && has_numbers_of_its_own(text, best->shown.mark))) {
         return std::nullopt;
     }
-    const bool where_it_says =
-        std::ranges::any_of(match->spans, [&text, first = shown->first](const Span& s) {
-            return line_of(text, s.begin) == first;
-        });
-    if (!where_it_says && has_numbers_of_its_own(text, shown->mark)) {
-        return std::nullopt;
-    }
-    Unnumbered out{.match = std::move(*match), .old = std::move(shown->text), .replacement = {}};
+    const auto shown = std::move(best->shown);
+    Unnumbered out{.match = std::move(best->match), .old = shown.text, .replacement = {}};
     std::size_t n = 0;
     for (const auto& l : split_lines(replacement)) {
         ++n;
         const auto line = text_of(replacement, l);
-        const auto numbered = shown_line(line, shown->mark);
-        if (numbered && numbered->number >= shown->first && numbered->number <= shown->last) {
+        const auto numbered = shown_line(line, shown.mark);
+        if (numbered && numbered->number >= shown.first && numbered->number <= shown.last) {
             out.replacement += numbered->text;
         } else if (shown_line(line, kGrepMark)) {
             return std::unexpected(std::format(

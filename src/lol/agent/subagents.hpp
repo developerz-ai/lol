@@ -199,9 +199,12 @@ private:
     static boost::asio::awaitable<CallOutcome> task_holding(std::shared_ptr<Hive> self,
                                                             const provider::ToolCall& call,
                                                             const CallContext& ctx);
-    static boost::asio::awaitable<void> restack_all(std::shared_ptr<Hive> self, PrEntry entry);
-    // Idle worktree members get the merged base merged in; busy ones are told to do it.
-    boost::asio::awaitable<void> restack_each(const PrEntry& entry);
+    static boost::asio::awaitable<void>
+    restack_all(std::shared_ptr<Hive> self, PrEntry entry, Worktrees::MergedPr merged);
+    // A worktree nobody is at work in gets the merged base merged in; else its worker is told to
+    // do it.
+    boost::asio::awaitable<void> restack_each(const PrEntry& entry,
+                                              const Worktrees::MergedPr& merged);
 
     // A worktree's place under the cap while its spawn runs; given back in the destructor.
     class Reservation {
@@ -242,6 +245,9 @@ private:
         bool fresh_;
     };
 
+    // Ends what `member` does, as an Esc does; one that still waits for a slot leaves the line and
+    // lets its files go. Under mu_.
+    void cancel_locked(const std::shared_ptr<Member>& member);
     // `task {id, stop}`: ends what it does now, as an Esc does; its report says what it left.
     [[nodiscard]] std::expected<std::string, std::string> stop(const std::string& id);
     // Mails `parent` while `member` is at one step for longer than HiveSetup::long_step, until
@@ -258,6 +264,8 @@ private:
                                                     std::string from,
                                                     std::string to,
                                                     std::string text);
+    // Refuses more mail for `member`; what it never read, as lines for its report.
+    [[nodiscard]] std::string close_mail(const Member& member);
     // A member that stops, however it got there: its files are free, its mail is refused, and its
     // agent is freed in its turn.
     void rest(const std::shared_ptr<Member>& member);
@@ -329,6 +337,7 @@ private:
     mutable std::mutex mu_;
     std::map<std::string, std::shared_ptr<Member>, std::less<>> members_;
     std::size_t background_ = 0; // background jobs not over yet
+    std::size_t unreported_ = 0; // background runs whose report is not posted yet
     bool closing_ = false;       // shutdown began: no new background work runs uncancelled
     std::size_t running_ = 0;
     // Finished members whose agent is in memory, oldest first: past kWarmMembers the oldest go.

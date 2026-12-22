@@ -27,7 +27,8 @@ struct Error {
     Code code{};
     std::string message;
     std::string fix; // a command or config line that fixes it, when known
-    // The whole request was on the wire: the server may have worked on it (and billed it).
+    // The whole request was on the wire, to this server or to one that redirected it: a server may
+    // have worked on it (and billed it).
     bool sent = false;
 };
 

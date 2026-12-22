@@ -133,7 +133,8 @@ private:
 
     [[nodiscard]] Fit fit() const;
     [[nodiscard]] std::size_t max_block_rows() const;
-    [[nodiscard]] std::vector<std::string> input_rows(std::string_view input) const;
+    [[nodiscard]] std::vector<std::string> input_rows(std::string_view input,
+                                                      std::size_t laid) const;
     [[nodiscard]] std::vector<std::string> live_rows(std::span<const std::string> preview,
                                                      std::size_t block,
                                                      std::span<const std::string> frame) const;
@@ -180,6 +181,8 @@ private:
     std::vector<std::string> frame_;
     bool input_active_ = false;
     std::string input_;
+    // The width the editor laid it out at: after a resize the old one, until its next key.
+    std::size_t input_cols_ = 0;
     std::size_t block_rows_ = 0; // input rows reserved (grows while editing, never shrinks)
 
     std::string title_;

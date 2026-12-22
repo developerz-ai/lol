@@ -29,13 +29,6 @@ JsonEvents::JsonEvents(Write write, Scrub scrub)
     : write_(std::move(write)), scrub_(std::move(scrub)) {
 }
 
-JsonEvents::Write JsonEvents::to(std::FILE* stream) {
-    return [stream](std::string_view line) {
-        const bool whole = std::fwrite(line.data(), 1, line.size(), stream) == line.size();
-        return std::fflush(stream) == 0 && whole;
-    };
-}
-
 std::string JsonEvents::clean(std::string_view s) const {
     return simd::valid_utf8(scrub_(s));
 }

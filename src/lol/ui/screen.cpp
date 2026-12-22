@@ -99,21 +99,31 @@ std::string Screen::fit_row(std::string_view row) const {
     return text::truncate(text::strip_ansi(row), options_.size.cols);
 }
 
-std::vector<std::string> Screen::input_rows(std::string_view input) const {
+// As the line editor lays it out in `laid` columns, each row then wrapped by a terminal that is
+// narrower now, and counted as the editor counts them: its wrap mark takes two columns, and the
+// cursor behind the input one.
+std::vector<std::string> Screen::input_rows(std::string_view input, std::size_t laid) const {
     std::vector<std::string> rows;
     const auto marker_cols = text::width(options_.prompt_marker);
     const auto marker = options_.style.paint(Tone::green, options_.prompt_marker);
     const auto cont = std::string(marker_cols, ' ');
+    const auto wraps = options_.style.paint(Tone::dim, "←") + " ";
+    const auto room = laid - std::min(laid, marker_cols + 2);
     const auto safe = text::sanitize(input);
     auto segments = text::lines(safe);
     if (segments.empty() || safe.ends_with('\n')) {
         segments.emplace_back();
     }
-    for (std::size_t i = 0; i < segments.size(); ++i) {
-        const auto head = i == 0 ? marker : cont;
-        for (auto& r : text::split_cols(head + std::string{segments[i]}, options_.size.cols)) {
-            rows.push_back(std::move(r));
-        }
+    for (auto rest : segments) {
+        do {
+            const auto part = text::first_row(rest, room);
+            rest.remove_prefix(part.size());
+            auto row = text::split_cols((rows.empty() ? marker : cont) + std::string{part} +
+                                            (rest.empty() ? " " : wraps),
+                                        options_.size.cols);
+            row.back().pop_back(); // the blank only counts
+            std::ranges::move(row, std::back_inserter(rows));
+        } while (!rest.empty());
     }
     return rows;
 }
@@ -155,7 +165,7 @@ std::vector<std::string> Screen::live_rows(std::span<const std::string> preview,
     const auto rule = st.paint(Tone::dim, text::repeat("─", options_.size.cols));
     std::vector<std::string> in;
     if (input_active_) {
-        in = input_rows(input_);
+        in = input_rows(input_, input_cols_);
         if (in.size() > block) { // the end of a long input, where the cursor usually is
             in.erase(in.begin(), in.begin() + static_cast<std::ptrdiff_t>(in.size() - block));
         }
@@ -445,6 +455,7 @@ std::expected<void, Error> Screen::begin_input() {
     const std::scoped_lock lock{mutex_};
     input_active_ = true;
     input_.clear();
+    input_cols_ = options_.size.cols;
     block_rows_ = 1;
     if (!open_) {
         return {};
@@ -455,7 +466,8 @@ std::expected<void, Error> Screen::begin_input() {
 std::expected<void, Error> Screen::input_changed(std::string_view input) {
     const std::scoped_lock lock{mutex_};
     input_ = input;
-    const auto needed = std::min(input_rows(input_).size(), max_block_rows());
+    input_cols_ = options_.size.cols;
+    const auto needed = std::min(input_rows(input_, input_cols_).size(), max_block_rows());
     if (!open_ || !input_active_ || needed <= block_rows_) {
         return {}; // the editor draws it; the room is already there
     }
@@ -476,7 +488,7 @@ std::expected<void, Error> Screen::end_input() {
 
 bool Screen::fits_input(std::string_view input) const {
     const std::scoped_lock lock{mutex_};
-    return input_rows(input).size() <= max_block_rows();
+    return input_rows(input, options_.size.cols).size() <= max_block_rows();
 }
 
 std::expected<void, Error> Screen::resize(Size size) {
@@ -486,7 +498,7 @@ std::expected<void, Error> Screen::resize(Size size) {
     }
     options_.size = size;
     if (input_active_) { // a narrower row holds less of it
-        block_rows_ = std::max(block_rows_, input_rows(input_).size());
+        block_rows_ = std::max(block_rows_, input_rows(input_, input_cols_).size());
     }
     return relayout_locked();
 }
@@ -534,7 +546,8 @@ void Screen::after_resize(Size old, Size size) {
 // The cursor's row in the prompt block, counted from its rule: the editor's business, which is
 // where the input ends unless the user went back into a long one.
 std::size_t Screen::cursor_row() const {
-    return std::clamp<std::size_t>(input_rows(input_).size(), 1, std::max(drawn_block_, 1UZ));
+    return std::clamp<std::size_t>(
+        input_rows(input_, input_cols_).size(), 1, std::max(drawn_block_, 1UZ));
 }
 
 Size Screen::size() const {

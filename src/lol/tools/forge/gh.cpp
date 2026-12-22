@@ -82,9 +82,9 @@ std::optional<Blame> ForgeState::judged(std::int64_t job) const {
     return it == judged_.end() ? std::nullopt : std::optional{it->second};
 }
 
-bool ForgeState::note_told(const std::string& comment) {
+bool ForgeState::note_told(const std::string& comment, const std::string& updated) {
     const std::scoped_lock lock(mutex_);
-    return told_.insert(comment).second;
+    return told_.emplace(comment, updated).second;
 }
 
 void ForgeState::note_receipt(std::int64_t pr, std::string text) {
@@ -92,10 +92,10 @@ void ForgeState::note_receipt(std::int64_t pr, std::string text) {
     receipts_.insert_or_assign(pr, std::move(text));
 }
 
-std::string ForgeState::receipt(std::int64_t pr) const {
+std::optional<std::string> ForgeState::receipt(std::int64_t pr) const {
     const std::scoped_lock lock(mutex_);
     const auto it = receipts_.find(pr);
-    return it == receipts_.end() ? std::string() : it->second;
+    return it == receipts_.end() ? std::nullopt : std::optional{it->second};
 }
 
 void ForgeState::note_repo(const std::filesystem::path& cwd, RepoInfo info) {

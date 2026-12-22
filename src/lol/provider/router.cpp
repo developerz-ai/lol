@@ -149,7 +149,11 @@ void Router::report_estimate(const Target& target,
     if (deps_.catalog != nullptr) {
         if (const auto price = deps_.catalog->run_price(target.provider->name(), target.model)) {
             record.cost_usd = cost_ceiling(likely, price->shown);
-            record.ceiling_usd = cost_ceiling(capped(estimate.most, request), price->cap);
+            // Written to the cache or not: the dearer of the two, whatever a list asks for a write.
+            auto plain = estimate.most;
+            plain.in += std::exchange(plain.cache_write, 0);
+            record.ceiling_usd = std::max(cost_ceiling(capped(estimate.most, request), price->cap),
+                                          cost_ceiling(plain, price->cap));
         }
     }
     deps_.listener->on_usage(record);
@@ -253,11 +257,17 @@ boost::asio::awaitable<std::expected<Message, Error>> Router::stream_targets(Req
                 for (std::size_t attempt = 0;; ++attempt) {
                     auto result = co_await target->provider->stream(request, sink);
                     if (result) {
-                        if (result->usage != Usage{}) {
-                            report_usage(*target, request, result->usage);
-                        } else { // the server never says
-                            report_estimate(
-                                *target, request, estimate_usage(request, text_bytes(*result)));
+                        auto& usage = result->usage;
+                        const auto bytes = text_bytes(*result);
+                        if (usage == Usage{} || (usage.out == 0 && bytes > 0 && !usage.cost_usd)) {
+                            // The server never says, or lol stopped reading before it did.
+                            const auto counted = estimate_usage(request, bytes, usage);
+                            if (usage != Usage{}) {
+                                usage.out = counted.likely.out;
+                            }
+                            report_estimate(*target, request, counted);
+                        } else {
+                            report_usage(*target, request, usage);
                         }
                         co_return std::move(*result);
                     }

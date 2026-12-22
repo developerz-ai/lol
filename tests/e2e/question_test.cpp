@@ -104,6 +104,28 @@ TEST_CASE("e2e: a run that stops to ask names the commits it leaves", "[e2e]") {
     CHECK_FALSE(asked.below().contains(kChanged));
 }
 
+TEST_CASE("e2e: a run that went on after a stop names what it had committed before", "[e2e]") {
+    ScriptedModel model{"claude-e2e-1"};
+    model.main(
+        {{Call{"w0", "bash", boost::json::serialize(boost::json::object{{"command", kCommit}})}},
+         {Call{"q", "ask", R"({"questions":[{"q":"59 or 61?","options":["59","61"]}]})"}}});
+    model.refuses_once(1, "no such thing");
+    auto provider = FakeProvider::start(model.responder());
+    REQUIRE(provider.has_value());
+    const LolWorld world{(*provider)->base_url()};
+    const auto repo = calc();
+    const auto cut = world.run(repo.root(), {"-p", "go"});
+    REQUIRE(cut.has_value());
+    REQUIRE(cut->exit.code == 2);
+    auto ran = world.run(repo.root(), {"-c", "-p", "go on"});
+    REQUIRE(ran.has_value());
+    INFO(show(*ran));
+    CHECK(ran->exit.code == 4);
+    const auto head = repo.git({"rev-parse", "--short", "HEAD"});
+    REQUIRE(head.has_value());
+    CHECK(ran->out.contains(std::string{kLeft} + head->substr(0, head->find('\n'))));
+}
+
 TEST_CASE("e2e: of many commits left with a question, the last five are named", "[e2e]") {
     const auto asked = asks_after(calc(), std::vector<std::string>(7, std::string{kCommit}));
     INFO(show(asked.ran));

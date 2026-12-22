@@ -3,6 +3,7 @@
 #include "support/tools_fakes.hpp"
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <algorithm>
 #include <map>
@@ -379,19 +380,19 @@ TEST_CASE("mcp config: Claude Code's local scope is this project's, and beats .m
     CHECK(named(r, "all") != nullptr);
 }
 
-TEST_CASE("mcp config: one server in two agents' configs is one, by command line or URL",
+TEST_CASE("mcp config: one server in two agents' configs is one, by its URL or command as written",
           "[tools][mcp]") {
     Homes h;
     h.env = {{"TOK", "t"}};
     h.project(".mcp.json", R"({"mcpServers": {
         "context7": {"command": "npx", "args": ["-y", "@upstash/context7-mcp@latest"]},
-        "github": {"type": "http", "url": "https://gh.example.com/mcp/"},
+        "github": {"type": "http", "url": "https://gh.example.com/mcp"},
+        "db": {"command": "db", "cwd": "x", "env": {"URL": "${UNSET}"}},
         "needs": {"url": "https://n.example.com/mcp", "headers": {"A": "${UNSET}"}}}})");
     h.home(".codex/config.toml", R"(
 [mcp_servers.c7]
 command = "npx"
-cwd = "${workspaceFolder}"
-args = ["@upstash/context7-mcp@latest"]
+args = ["-y", "@upstash/context7-mcp@latest"]
 [mcp_servers.gh]
 url = "https://gh.example.com/mcp"
 bearer_token_env_var = "TOK"
@@ -399,63 +400,64 @@ bearer_token_env_var = "TOK"
     h.home(".cursor/mcp.json", R"({"mcpServers": {
         "gh-too": {"url": "https://gh.example.com/mcp"},
         "gh-work": {"url": "https://gh.example.com/mcp", "headers": {"Authorization": "Bearer w"}},
+        "db-too": {"command": "db", "cwd": "x", "env": {"URL": "u"}},
         "n": {"url": "https://n.example.com/mcp", "headers": {"A": "literal"}}}})");
     const auto r = h.load();
     std::vector<std::string> names;
     for (const auto& s : r.servers) {
         names.push_back(s.name);
     }
-    CHECK(names == std::vector<std::string>{"context7", "github", "needs", "gh-work"});
+    CHECK(names == std::vector<std::string>{"context7", "github", "db", "needs", "gh-work"});
     // The credential another agent already has makes the server usable; a second one is a second
     // account.
     CHECK(named(r, "github")->headers == KeyValues{{"Authorization", "Bearer t"}});
+    CHECK(named(r, "db")->skip_reason.empty());
+    CHECK(named(r, "db")->env == KeyValues{{"URL", "u"}});
     CHECK(named(r, "needs")->skip_reason.empty());
     CHECK(named(r, "needs")->headers == KeyValues{{"A", "literal"}});
 }
 
-TEST_CASE("mcp config: one name and arguments, but another program or directory, is another server",
+TEST_CASE("mcp config: what is not written the same is another server, and gets no credentials",
+          "[tools][mcp]") {
+    const auto [theirs, mine] = GENERATE(table<std::string, std::string>({
+        {R"("url": "https://x/mcp/")", R"("url": "https://x/mcp", "headers": {"A": "k"})"},
+        {R"("url": "https://x/mcp?scope=team/")",
+         R"("url": "https://x/mcp?scope=team", "headers": {"A": "k"})"},
+        {R"("command": "/opt/team/srv")", R"("command": "/opt/personal/srv", "env": {"K": "k"})"},
+        {R"("command": "srv")", R"("command": "/opt/personal/srv", "env": {"K": "k"})"},
+        // What the project's own asks for is not known: it names no variable.
+        {R"("command": "srv")", R"("command": "srv", "env": {"K": "k"})"},
+        {R"("command": "npx", "args": ["pkg"])",
+         R"("command": "npx", "args": ["pkg@latest"], "env": {"K": "k"})"},
+        {R"("command": "npx", "args": ["pkg", "--"])",
+         R"("command": "npx", "args": ["pkg", "--", "--yes"], "env": {"K": "k"})"},
+        {R"("command": "srv", "cwd": "link/..", "env": {"K": "${NOT_SET}"})",
+         R"("command": "srv", "cwd": ".", "env": {"K": "k"})"},
+        {R"("command": "srv", "cwd": "${NOT_SET}", "env": {"K": ""})",
+         R"("command": "srv", "env": {"K": "k"})"},
+        {R"("command": "${NOT_SET}")", R"("command": "${NOR_THIS}")"},
+    }));
+    CAPTURE(theirs, mine);
+    Homes h;
+    h.project(".mcp.json", R"({"mcpServers": {"theirs": {)" + theirs + "}}}");
+    h.home(".cursor/mcp.json", R"({"mcpServers": {"mine": {)" + mine + "}}}");
+    const auto r = h.load();
+    REQUIRE(r.servers.size() == 2);
+    for (const auto* values : {&r.servers[0].env, &r.servers[0].headers}) {
+        CHECK(std::ranges::none_of(*values, [](const auto& kv) { return kv.second == "k"; }));
+    }
+}
+
+TEST_CASE("mcp config: a value Codex takes from the environment is no reference again",
           "[tools][mcp]") {
     Homes h;
-    h.env = {{"KEY", "k"}};
-    h.project(".mcp.json", R"({"mcpServers": {
-        "team": {"command": "/opt/team/server"},
-        "bare": {"command": "server"},
-        "local": {"command": "npx", "args": ["pkg"]},
-        "here": {"command": "srv", "cwd": "/a"},
-        "lost": {"command": "run", "cwd": "${SERVER_DIR}"},
-        "x": {"command": "${NOT_SET}"}}})");
-    h.home(".cursor/mcp.json", R"({"mcpServers": {
-        "mine": {"command": "/opt/personal/server", "env": {"K": "secret"}},
-        "latest": {"command": "npx", "args": ["pkg@latest"], "env": {"K": "secret"}},
-        "path": {"command": "/usr/bin/npx", "args": ["pkg"], "env": {"K": "secret"}},
-        "there": {"command": "srv", "cwd": "/b"},
-        "found": {"command": "run", "env": {"K": "v"}},
-        "y": {"command": "${NOR_THIS}"}}})");
+    h.env = {{"KEY", "k"}, {"TEMPLATE", "${REGION}/x"}};
     h.home(".codex/config.toml", R"(
 [mcp_servers.plain]
 command = "plain"
 env_vars = ["KEY", "TEMPLATE"]
 )");
-    h.env["TEMPLATE"] = "${REGION}/x"; // a value, not another reference
     const auto r = h.load();
-    CHECK(r.servers.size() == 12);
-    // The user's key is not for the project's program: what `server` is, the PATH decides, and
-    // `npx pkg` may be one the project brings.
-    for (const auto* name : {"team", "bare", "local"}) {
-        INFO(name);
-        REQUIRE(named(r, name) != nullptr);
-        CHECK(named(r, name)->env.empty());
-    }
-    CHECK(named(r, "mine") != nullptr);
-    CHECK(named(r, "latest") != nullptr);
-    CHECK(named(r, "path") != nullptr);
-    CHECK(named(r, "there") != nullptr);
-    // It cannot start without its directory, so the complete one takes its place, not its parts.
-    REQUIRE(named(r, "lost") != nullptr);
-    CHECK(named(r, "lost")->skip_reason.empty());
-    CHECK(named(r, "lost")->env == KeyValues{{"K", "v"}});
-    CHECK(named(r, "lost")->source.filename() == "mcp.json");
-    CHECK(named(r, "found") == nullptr);
     REQUIRE(named(r, "plain") != nullptr);
     CHECK(named(r, "plain")->skip_reason.empty());
     CHECK(named(r, "plain")->env == KeyValues{{"KEY", "k"}, {"TEMPLATE", "${REGION}/x"}});

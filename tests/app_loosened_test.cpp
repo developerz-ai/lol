@@ -12,6 +12,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <chrono>
+#include <cstddef>
 #include <filesystem>
 #include <format>
 #include <optional>
@@ -71,11 +72,14 @@ public:
     // GitHub merges `branch` into main: `how` is a git command line that ends in a commit.
     void github(std::string_view how) const { as("GitHub", "noreply@github.com", how); }
 
-    void landed(std::string head) { start_.landed.push_back(std::move(head)); }
+    // The run's PR has the head `ref` names here.
+    void landed(const std::string& ref) {
+        start_.landed.push_back(said("me", "git rev-parse " + ref));
+    }
 
     // What lol tells about the run now, a row each.
-    [[nodiscard]] std::string rows() {
-        return block_on(lol::app::loosened_rows(shell_, root("me"), start_, before_));
+    [[nodiscard]] std::string rows(std::size_t most = lol::app::kLoosenedJudged) {
+        return block_on(lol::app::loosened_rows(shell_, root("me"), start_, before_, most));
     }
 
     [[nodiscard]] std::string said(const std::string& dir, const std::string& command) const {
@@ -203,7 +207,7 @@ TEST_CASE("loosened: the user's own changes to a file do not hide the run's", "[
     team.starts();
     CHECK(team.rows().empty());
     team.run("sed -i 's/== 55/== 5/; s/a(7) == 7/a(7) == 77/' tests/a.py"); // as many as before
-    CHECK(team.rows() == "- tests/a.py:7 2 existing assertions changed or removed");
+    CHECK(team.rows() == "- tests/a.py:15 1 existing assertion changed or removed");
 }
 
 TEST_CASE("loosened: a conflict settled for either side is no change of the run's", "[app][slow]") {
@@ -233,6 +237,7 @@ TEST_CASE("loosened: the run's own change stays told once its PR landed", "[app]
     team.mate(expects('b', 8, 80));
     team.run(expects('a', 3, 5) + " && git fetch -q && git merge -q --no-edit origin/main && git "
                                   "push -q origin feature");
+    team.landed("feature");
     SECTION("squashed") {
         team.github("git merge -q --squash origin/feature && git commit -qm 'feature (#1)'");
     }
@@ -249,6 +254,7 @@ TEST_CASE("loosened: a squashed PR is the run's on top of others' changes to the
     Team team;
     team.starts();
     team.run("git switch -q -c one && " + expects('a', 3, 5) + " && git push -q origin one");
+    team.landed("one");
     std::string rows = kOneOfA;
     SECTION("a teammate's") {
         team.mate(expects('a', 8, 80));
@@ -256,6 +262,7 @@ TEST_CASE("loosened: a squashed PR is the run's on top of others' changes to the
     SECTION("another PR of the run's") {
         team.run("git switch -q -c two main && " + expects('a', 9, 99) +
                  " && git push -q origin two");
+        team.landed("two");
         team.github("git merge -q --squash origin/two && git commit -qm 'two (#2)'");
         rows = "- tests/a.py:7 2 existing assertions changed or removed";
     }
@@ -264,7 +271,6 @@ TEST_CASE("loosened: a squashed PR is the run's on top of others' changes to the
     CHECK(team.rows() == rows);
 }
 
-// With a merge for each pair of the two, 300, the search ended before it came to the PR.
 TEST_CASE("loosened: a squashed PR of many commits, in a file others changed many times",
           "[app][slow]") {
     Team team;
@@ -272,6 +278,7 @@ TEST_CASE("loosened: a squashed PR of many commits, in a file others changed man
     team.run(
         "git switch -q -c one && for i in $(seq 100 129); do sed -i \"s/^assert a(3) == "
         ".*/assert a(3) == $i/\" tests/a.py; git commit -qam $i; done; git push -q origin one");
+    team.landed("one");
     team.mate("for i in $(seq 100 109); do sed -i \"s/^assert a(8) == .*/assert a(8) == $i/\" "
               "tests/a.py; git commit -qam $i; done");
     team.github("git merge -q --squash origin/one && git commit -qm 'one (#1)'");
@@ -326,6 +333,21 @@ TEST_CASE("loosened: a rebase of the run's own commits, and its rebased PR", "[a
     CHECK(team.rows() == kOneOfA);
 }
 
+TEST_CASE("loosened: a branch rebased from another one", "[app][slow]") {
+    Team team;
+    team.starts();
+    team.mate(expects('a', 8, 80));
+    team.run("git switch -q -c fix && " + expects('a', 3, 5) + " && git switch -q main");
+    SECTION("from the base") {
+        team.run("git fetch -q && git rebase -q origin/main fix");
+    }
+    SECTION("from a branch with work of its own") {
+        team.run("git switch -q -c third && " + expects('b', 3, 5) +
+                 " && git fetch -q && git rebase -q origin/main fix");
+    }
+    CHECK(team.rows() == kOneOfA);
+}
+
 TEST_CASE("loosened: a worker's landed PR is the run's, another session's is not", "[app][slow]") {
     Team team;
     team.starts();
@@ -334,12 +356,12 @@ TEST_CASE("loosened: a worker's landed PR is the run's, another session's is not
              " && git push -q origin worker");
     team.run("git worktree add -q ../other -b other && cd ../other && " + expects('b', 3, 5) +
              " && git push -q origin other");
-    const auto head = team.said("me", "git rev-parse worker");
+    team.run("git tag worker-head worker");
     team.github("git merge -q --squash origin/worker && git commit -qm 'worker (#1)' && git merge "
                 "-q --squash origin/other && git commit -qm 'other (#2)'");
     team.run("git worktree remove ../worker && git branch -D worker && git pull -q");
     CHECK(team.rows().empty()); // nobody said whose they are
-    team.landed(head);
+    team.landed("worker-head");
     CHECK(team.rows() == kOneOfA);
 }
 
@@ -399,4 +421,109 @@ TEST_CASE("loosened: a bent test in a commit is told also when the tree has it b
     CHECK(team.rows() == kOneOfA + " (in a commit; put back in the working tree only)");
     team.run("git commit -qam 'back again'");
     CHECK(team.rows().empty());
+}
+
+TEST_CASE("loosened: a merge others settled hides nothing the run changes after it",
+          "[app][slow]") {
+    Team team;
+    team.starts();
+    team.mate(expects('a', 3, 21) + " && git switch -q -c x HEAD~1 && " + expects('a', 3, 33) +
+              " && git switch -q main && { git merge -q x || git checkout -q --theirs tests/a.py; "
+              "} && git commit -qam merged");
+    team.run("git pull -q");
+    CHECK(team.rows().empty());
+    team.run(expects('a', 3, 5));
+    CHECK(team.rows() == kOneOfA);
+}
+
+TEST_CASE("loosened: an open merge of two branches", "[app][slow]") {
+    Team team;
+    team.starts();
+    team.mate(expects('a', 3, 21) +
+              " && git push -q origin main:x && git reset -q --hard HEAD~1 "
+              "&& " +
+              expects('b', 3, 21) + " && git push -q origin main:y && git reset -q --hard HEAD~1");
+    team.run("git fetch -q && git merge -q --no-commit --no-ff origin/x origin/y");
+    CHECK(team.rows().empty());
+    team.run("git commit -qm both");
+    CHECK(team.rows().empty());
+}
+
+TEST_CASE("loosened: a value neither side of a conflict had is the run's", "[app][slow]") {
+    Team team;
+    team.before("git switch -q -c feature && " + expects('a', 3, 33));
+    team.starts();
+    team.mate(expects('a', 3, 21));
+    team.run("git fetch -q; git rebase -q origin/main; sed -i -e '/^<<<<<<</d' -e '/^=======/d' -e "
+             "'/^>>>>>>>/d' -e '/== 33/d' -e 's/== 21/== 44/' tests/a.py; git add tests/a.py");
+    CHECK(team.rows().ends_with(": a rebase is not finished"));
+    team.run("git rebase --continue");
+    CHECK(team.rows() == kOneOfA);
+}
+
+TEST_CASE("loosened: whose a commit is stands in the reflog, not in its names and dates",
+          "[app][slow]") {
+    Team team;
+    SECTION("the run's, with another author") {
+        team.starts();
+        team.run("export GIT_AUTHOR_NAME=bot GIT_AUTHOR_EMAIL=bot@example.com; " +
+                 expects('a', 3, 5));
+        CHECK(team.rows() == kOneOfA);
+    }
+    SECTION("mine, amended under a new date") {
+        team.before("git switch -q -c feature && " + expects('a', 3, 33));
+        team.starts();
+        team.run("echo hello > greet.py && git commit -qa --amend --reset-author --no-edit");
+        CHECK(team.rows().empty());
+    }
+    SECTION("a teammate's, with the same change as one the run gave up") {
+        team.starts();
+        team.run("git switch -q -c gone && " + expects('a', 3, 5));
+        team.mate(expects('a', 3, 5));
+        team.run("git switch -q main && git branch -D gone && git pull -q");
+        CHECK(team.rows().empty());
+    }
+}
+
+TEST_CASE("loosened: what git did not record is not told as anybody's", "[app][slow]") {
+    Team team;
+    std::string why;
+    SECTION("a conflict of a cherry-pick, settled by hand") {
+        team.starts();
+        team.mate(expects('a', 3, 21));
+        team.run(expects('a', 3, 5) +
+                 "; git fetch -q; git cherry-pick origin/main; sed -i -e '/^<<<<<<</d' -e "
+                 "'/^=======/d' -e '/^>>>>>>>/d' -e '/== 21/d' -e 's/== 5/== 44/' tests/a.py; git "
+                 "commit -qam picked");
+        why = "a conflict in a cherry-pick was settled by hand";
+    }
+    SECTION("no reflog") {
+        team.run("git config core.logAllRefUpdates false && rm -r .git/logs");
+        team.starts();
+        team.run(expects('a', 3, 5));
+        why = "the reflog of HEAD does not end at HEAD";
+    }
+    const auto told = team.rows();
+    CHECK(told.starts_with("Cannot tell what this run changed in the tests since "));
+    CHECK(told.ends_with(": " + why));
+}
+
+TEST_CASE("loosened: of two checks a commit took out, the one the tree has back", "[app][slow]") {
+    Team team;
+    team.starts();
+    team.run("sed -i 's/^assert a(5) == .*/assert a(5) == 50/' tests/a.py; " + expects('a', 3, 5));
+    team.run("sed -i 's/^assert a(5) == 50/assert a(5) == 5/' tests/a.py");
+    CHECK(team.rows() == kOneOfA + "\n- tests/a.py:11 1 existing assertion changed or removed (in "
+                                   "a commit; put back in the working tree only)");
+}
+
+TEST_CASE("loosened: the judge gets each file, the report a screenful", "[app][slow]") {
+    Team team;
+    team.before("for i in $(seq 10 60); do echo \"assert f() == $i\" > tests/f$i.py; done; git add "
+                ". && git commit -qm many");
+    team.starts();
+    team.run("sed -i 's/f() == /f() == 1/' tests/f*.py");
+    CHECK(team.rows().contains("- tests/f60.py:1 "));
+    CHECK_FALSE(team.rows(lol::app::kLoosenedShown).contains("- tests/f60.py:1 "));
+    CHECK(team.rows(lol::app::kLoosenedShown).contains("- … and 11 more: `git diff -U0 "));
 }

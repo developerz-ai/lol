@@ -217,6 +217,8 @@ std::optional<ModelInfo> model_from_list_entry(const boost::json::object& m) {
     info.billing = json::string_at(m, "billing_class");
     if (const auto* p = json::object_at(m, "pricing")) { // OpenRouter
         info.pricing = read_prices(*p, kOpenRouterPrices);
+        info.price_varies = std::min(json::number_at(*p, kOpenRouterPrices.in).value_or(0),
+                                     json::number_at(*p, kOpenRouterPrices.out).value_or(0)) < 0;
         if (info.pricing) {
             each_object(*p, "overrides", [&](const auto& step) {
                 add_step(*info.pricing,
@@ -335,7 +337,7 @@ bool awaits_price(const std::vector<ModelInfo>& models,
         return false;
     }
     const auto* match = lookup(models, model).match;
-    return match != nullptr && !match->pricing;
+    return match != nullptr && !match->pricing && !match->price_varies;
 }
 
 // One record per endpoint ({model: limit}): a cached list costs one lookup, not one per model.
@@ -623,7 +625,7 @@ void enrich(std::vector<ModelInfo>& models, const ModelsDev& dev, std::string_vi
         if (m.max_output == 0) {
             m.max_output = d.max_output;
         }
-        if (!m.pricing && own != nullptr) {
+        if (!m.pricing && !m.price_varies && own != nullptr) {
             m.pricing = own->pricing ? own->pricing : own_price;
         }
         if (!m.tools) {
@@ -755,6 +757,9 @@ boost::json::value to_json(const ModelInfo& m) {
         }
         o["pricing"] = std::move(price);
     }
+    if (m.price_varies) {
+        o["price_varies"] = true;
+    }
     if (m.tools) {
         o["tools"] = *m.tools;
     }
@@ -796,6 +801,7 @@ std::optional<ModelInfo> model_from_json(const boost::json::value& v) {
             });
         }
     }
+    m.price_varies = json::bool_at(*o, "price_varies");
     if (const auto* t = o->if_contains("tools"); t != nullptr && t->is_bool()) {
         m.tools = t->get_bool();
     }

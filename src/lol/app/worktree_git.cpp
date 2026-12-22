@@ -5,6 +5,7 @@
 #include <format>
 #include <fstream>
 #include <iterator>
+#include <ranges>
 #include <span>
 #include <system_error>
 
@@ -153,6 +154,8 @@ fs::path main_checkout(const fs::path& dir, const RunCommand& run) {
         return *top; // no linked worktree
     }
     std::error_code ec;
+    auto checkout = git_dir->filename() == ".git" ? git_dir->parent_path() : dir;
+    // To the outermost: a worktree can hold another one.
     for (auto at = *top; at.has_relative_path(); at = at.parent_path()) {
         if (at.filename() != "worktrees" || at.parent_path().filename() != ".claude") {
             continue;
@@ -160,10 +163,36 @@ fs::path main_checkout(const fs::path& dir, const RunCommand& run) {
         const auto candidate = at.parent_path().parent_path();
         if (const auto theirs = path_of(candidate, "--git-common-dir");
             theirs && fs::equivalent(*theirs, *git_dir, ec)) {
-            return candidate;
+            checkout = candidate;
         }
     }
-    return git_dir->filename() == ".git" ? git_dir->parent_path() : dir;
+    return checkout;
+}
+
+std::expected<std::vector<Listed>, Error> list_worktrees(const fs::path& dir,
+                                                         const RunCommand& run) {
+    // -z: a line break in a path ends no line.
+    auto out = git_ok(run, dir, {"worktree", "list", "--porcelain", "-z"});
+    if (!out) {
+        return std::unexpected(out.error());
+    }
+    std::vector<Listed> listed;
+    for (const auto part : std::views::split(std::string_view{*out}, '\0')) {
+        const std::string_view line{part};
+        if (line.starts_with("worktree ")) {
+            listed.push_back(Listed{.path = fs::path{line.substr(9)}, .head = {}, .branch = {}});
+        } else if (!listed.empty() && line.starts_with("HEAD ")) {
+            listed.back().head = line.substr(5);
+        } else if (!listed.empty() && line.starts_with("branch refs/heads/")) {
+            listed.back().branch = line.substr(18);
+        }
+    }
+    return listed;
+}
+
+std::optional<std::string> merge_head(const fs::path& tree, const RunCommand& run) {
+    const auto r = git(run, tree, {"rev-parse", "--verify", "--quiet", "MERGE_HEAD"});
+    return r && r->exit == 0 ? std::optional{std::string{trim(r->out)}} : std::nullopt;
 }
 
 std::optional<std::string>

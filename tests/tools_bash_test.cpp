@@ -1137,6 +1137,75 @@ TEST_CASE("a commit that a stopped rebase set aside is scanned all the same", "[
     CHECK_FALSE(said.content.contains("--amend"));
 }
 
+TEST_CASE("a commit made after the call moved to the background is scanned before a push",
+          "[tools][bash][concurrency]") {
+    lol::test::ToolHarness h;
+    const std::string key = std::string("sk-or-v1-") + "a83b5c71d9e24f6a8b0c2d4e6f80a1b3";
+    const std::string id = "git -c user.name=t -c user.email=t@example.com";
+    const auto bash = bash_tool(); // the session's one: it keeps what is still to be looked at
+    const auto run = [&](const std::string& line) { return h.call(bash, cmd(line)); };
+    REQUIRE_FALSE(run("git init -q -b main && echo a > a && git add a").is_error);
+    REQUIRE_FALSE(run(id + " commit -qm base && git switch -qc topic").is_error);
+    lol::test::TalkPipe gate(h.dir);
+    h.services.bash.foreground_window = milliseconds(20);
+    const auto moved = run(std::format("read -r _ < '{0}'; echo 'K={1}' > a; {2} commit -qam "
+                                       "keyed; echo > made; head -n1 '{0}'",
+                                       gate.path(),
+                                       key,
+                                       id));
+    INFO(moved.content);
+    CHECK(moved.content.contains("moved to the background as bg_1"));
+    CHECK(moved.content.contains("a `git push` waits for it"));
+    h.services.bash.foreground_window = std::chrono::minutes(10);
+    const auto early = run("git push");
+    INFO(early.content);
+    CHECK(early.is_error);
+    CHECK(early.content.contains("bg_1"));
+    REQUIRE(gate.say("\n"));
+    REQUIRE(lol::test::run_until(h.io, [&] { return std::filesystem::exists(h.dir / "made"); }));
+    // Nothing else waits, and HEAD is where it was before the call again: nobody finds it there.
+    REQUIRE_FALSE(run("git switch -q main").is_error);
+    REQUIRE(gate.say("\n"));
+    REQUIRE(lol::test::run_until(h.io, [&] { return h.tasks.running() == 0; }));
+    const auto told = run("echo next");
+    INFO(told.content);
+    CHECK(told.is_error);
+    CHECK(told.content.contains("bg_1"));
+    CHECK(told.content.contains("- a:1: "));
+    CHECK_FALSE(told.content.contains(key));
+    CHECK_FALSE(told.content.contains("\nnext"));
+    CHECK_FALSE(run("echo next").is_error); // told once
+}
+
+TEST_CASE("a commit of a call that was cancelled is scanned at the next one",
+          "[tools][bash][concurrency]") {
+    lol::test::ToolHarness h;
+    const std::string key = std::string("sk-or-v1-") + "a83b5c71d9e24f6a8b0c2d4e6f80a1b3";
+    const std::string id = "git -c user.name=t -c user.email=t@example.com";
+    const auto bash = bash_tool();
+    REQUIRE_FALSE(h.call(bash, cmd("git init -q -b main && echo a > a && git add a")).is_error);
+    REQUIRE_FALSE(h.call(bash, cmd(id + " commit -qm base")).is_error);
+    auto ctx = h.ctx();
+    const auto args =
+        cmd("echo 'K=" + key + "' > a; " + id + " commit -qam keyed; echo > made; sleep 300");
+    asio::cancellation_signal cancel;
+    bool done = false;
+    asio::co_spawn(
+        h.io,
+        bash.run(args, ctx),
+        asio::bind_cancellation_slot(
+            cancel.slot(), [&](const std::exception_ptr&, const ToolResult&) { done = true; }));
+    REQUIRE(lol::test::run_until(h.io, [&] { return std::filesystem::exists(h.dir / "made"); }));
+    cancel.emit(asio::cancellation_type::terminal);
+    REQUIRE(lol::test::run_until(h.io, [&] { return done; }));
+    bool told = false; // once
+    lol::test::run_until(h.io, [&] {
+        told = told || h.call(bash, cmd("echo next")).content.contains("- a:1: ");
+        return told;
+    });
+    CHECK(told);
+}
+
 TEST_CASE("a commit after a reset is read against where the reset went", "[tools][bash]") {
     lol::test::ToolHarness h;
     const std::string id = "git -c user.name=t -c user.email=t@example.com";

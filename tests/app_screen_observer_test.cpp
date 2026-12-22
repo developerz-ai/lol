@@ -157,6 +157,13 @@ TEST_CASE("app screen: the run's report shows whole when main's last words are n
         s.out.end_run(); // and one that has no report
         CHECK(count(s, "refused the key") == 1);
     }
+    {
+        Scrollback s; // what was said only starts the report's first word
+        s.out.on_text("main", "Added auth");
+        s.out.on_judge(met);
+        s.out.end_run("Added authentication.\nVerified: make test, exit 0");
+        CHECK(count(s, "Added authentication.") == 1);
+    }
     Scrollback s;
     s.out.on_text("main", report);
     s.out.on_judge({}); // a gap

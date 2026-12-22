@@ -5,6 +5,7 @@
 #include "lol/agent/imports.hpp"
 #include "lol/agent/mailbox.hpp"
 #include "lol/agent/ports.hpp"
+#include "lol/agent/repeat.hpp"
 #include "lol/agent/report.hpp"
 
 #include <boost/asio/any_io_executor.hpp>
@@ -286,16 +287,22 @@ private:
     // Remembers what the call brought. True: the kSameResultsNote-th call in a row that brought
     // nothing new, and it gets a reminder (never a refusal: it may be waiting on purpose).
     [[nodiscard]] bool note_seen(const provider::ToolCall& call, const CallOutcome& outcome);
-    // Call `i` of the step brought what the same call brought before and the history still holds:
-    // one line that points there (repeat.hpp). A call sent again right after its line gets the
-    // whole result: the model did not find it.
-    void point_back(std::span<const provider::ToolCall> calls,
-                    std::span<CallOutcome> outcomes,
-                    std::size_t i,
-                    std::uint64_t fingerprint);
-    void apply_output_budget(std::span<const provider::ToolCall> calls,
-                             std::vector<CallOutcome>& outcomes,
-                             std::size_t reserved);
+    // The call brought what it brought before and the history still holds: one line that points
+    // there (repeat.hpp). `asked_again`: its last answer was such a line, so the model did not
+    // find it and gets the whole result.
+    [[nodiscard]] Body point_back(const provider::ToolCall& call,
+                                  CallOutcome& outcome,
+                                  std::uint64_t fingerprint,
+                                  bool asked_again);
+    // The same call twice in one reply, once it is known which results are shown `whole`: the first
+    // answers for both. Remembers where the others will stand.
+    void point_within_step(std::span<Body> bodies,
+                           std::span<CallOutcome> outcomes,
+                           const std::vector<bool>& whole);
+    // Per call: is its result shown whole?
+    std::vector<bool> apply_output_budget(std::span<const provider::ToolCall> calls,
+                                          std::vector<CallOutcome>& outcomes,
+                                          std::size_t reserved);
     // Does this edit or write go to a scratch file (the repo's tmp/, the session's scratchpad)?
     // What was checked before it still holds for the tree.
     [[nodiscard]] bool into_scratch(const provider::ToolCall& call);
@@ -324,6 +331,7 @@ private:
     std::map<std::uint64_t, int> repeats_;           // canonical call fingerprint → count
     std::unordered_set<std::uint64_t> seen_results_; // tool + result since the last change
     std::unordered_set<std::uint64_t> pointed_;      // calls whose last answer was a line
+    Brought brought_;                                // where history_ holds what each call brought
     std::uint64_t counted_at_epoch_ = 0;             // the edits and the HEAD repeats_ counts from
     std::string counted_at_head_;
     mutable std::mutex cancel_mu_;

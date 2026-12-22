@@ -550,7 +550,8 @@ Outcome Session::continue_run() {
 }
 
 Outcome Session::run_wake() {
-    if (const auto open = unfinished(); open && open->paused) {
+    auto open = unfinished();
+    if (open && open->paused) {
         return Outcome{}; // nothing goes to a model until the user types
     }
     if (auto refused = refuse_run()) {
@@ -576,7 +577,9 @@ Outcome Session::run_wake() {
                         .gaps = {},
                         .model = {},
                         .plan = {.handed_over = true},
-                        .judged = false},
+                        .judged = false,
+                        // The news may be of them, and what it did to them is kept with them.
+                        .prs = open ? std::move(open->prs) : std::vector<agent::PrEntry>{}},
                 .wake = true});
 }
 
@@ -849,7 +852,9 @@ Outcome Session::run(Work work) {
                     std::chrono::nanoseconds{work.run.started_at})};
         }
         for (const auto& pr : facts_->ledger().entries()) {
-            start.landed.push_back(pr.head_sha);
+            if (pr.state == "merged") {
+                start.landed.push_back(pr.head_sha);
+            }
         }
         return start;
     };
@@ -1054,7 +1059,8 @@ Outcome Session::run(Work work) {
     if (recorded && !closing) {
         std::vector<std::string> lines;
         if (needs_input) {
-            lines.push_back(block_on(commits_left(run_shell(), cwd_, before.commit, began)));
+            const auto start = run_start(); // of the run, also when it stopped since
+            lines.push_back(block_on(commits_left(run_shell(), cwd_, start.commit, start.at)));
         }
         if (!out.report.empty()) { // cut short: headless's own account names them
             lines.push_back(
@@ -1067,7 +1073,9 @@ Outcome Session::run(Work work) {
                 below += (below.empty() ? "\n\n" : "\n") + line;
             }
         }
-        if (const auto rows = block_on(loosened()); !rows.empty()) {
+        if (const auto rows = block_on(
+                loosened_rows(*shell_, cwd_, run_start(), before.loosened, kLoosenedShown));
+            !rows.empty()) {
             below += "\n\nGate loosened by this run:\n" + rows;
         }
         if (!below.empty()) {

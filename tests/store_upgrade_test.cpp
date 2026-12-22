@@ -228,19 +228,37 @@ TEST_CASE("upgrade: a lol killed in the middle of the migration loses nothing",
     CHECK(db->raw().execAndGet("PRAGMA integrity_check").getString() == "ok");
 }
 
-TEST_CASE("upgrade: a migration the disk has no room for changes nothing", "[store][upgrade]") {
+TEST_CASE("upgrade: a disk without room for the faster kv keeps the one it has",
+          "[store][upgrade]") {
     const TempDir dir;
     const auto path = restore(dir, "v1.1.0");
     Child upgrade([&] {
         sqlite3_auto_extension(reinterpret_cast<void (*)()>(&no_room_to_grow)); // NOLINT
-        const auto db = Db::open(path);
-        return !db && db.error().message.contains("full") ? 0 : 1;
+        auto db = Db::open(path);
+        const bool usable = db && db->user_version().value() == 5 &&
+                            kv::get(*db, "default_model").value() == "work/claude-x" &&
+                            kv::set(*db, "autocompact", "70%") &&
+                            sessions::set_title(*db, 1, "goes on") &&
+                            messages::list(*db, 1).value().size() == 4;
+        return usable ? 0 : 1;
     });
     CHECK(upgrade.wait() == 0);
     auto db = Db::open(path); // there is room again
     REQUIRE(db.has_value());
     CHECK(db->user_version().value() == schema_version());
     CHECK(count(*db, "kv") == 3);
+    CHECK(kv::get(*db, "autocompact").value() == "70%");
+}
+
+TEST_CASE("upgrade: a schema the code needs is still an error on a full disk", "[store][upgrade]") {
+    const TempDir dir;
+    const auto path = restore(dir, "v0.1.0");
+    Child upgrade([&] {
+        sqlite3_auto_extension(reinterpret_cast<void (*)()>(&no_room_to_grow)); // NOLINT
+        const auto db = Db::open(path);
+        return !db && db.error().message.contains("full") ? 0 : 1;
+    });
+    CHECK(upgrade.wait() == 0);
 }
 
 TEST_CASE("upgrade: heavy rows of an earlier release count as the heavy pool", "[store][upgrade]") {

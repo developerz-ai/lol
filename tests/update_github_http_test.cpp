@@ -239,3 +239,30 @@ TEST_CASE("github http: a GITHUB_TOKEN the API refuses is dropped, not fatal", "
     CHECK(refused.error().message.ends_with("HTTP 401"));
     CHECK(closed.requests().size() == 1);
 }
+
+TEST_CASE("github http: a 401 to a request that lost the token on the way keeps it", "[update]") {
+    const Fixture f;
+    std::string back; // the API's own address, known once it listens
+    const FakeServer cdn(
+        [&](const Received&) {
+            return Script{Send{http_response(302, {}, "Location: " + back + "\r\n")}};
+        },
+        &f.ca);
+    const FakeServer api(
+        [&](const Received& got) {
+            if (got.target == "/download") {
+                return Script{Send{http_response(302, {}, "Location: " + cdn.url("/x") + "\r\n")}};
+            }
+            return Script{Send{got.header("Authorization") == "Bearer valid"
+                                   ? http_response(200, "release")
+                                   : http_response(401, "{}")}};
+        },
+        &f.ca);
+    back = api.url("/back");
+    GithubHttp http(f.options, std::string{"valid"}, api.url(""));
+    const auto download = http.get(api.url("/download"), kLimit);
+    REQUIRE(!download.has_value());
+    CHECK(download.error().message.ends_with("HTTP 401"));
+    CHECK(http.get(api.url("/repos/o/lol/releases"), kLimit).has_value());
+    CHECK(api.requests().back().header("Authorization") == "Bearer valid");
+}

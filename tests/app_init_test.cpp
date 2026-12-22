@@ -332,6 +332,10 @@ TEST_CASE("app: suggest_default goes by the version, and takes no small or speci
     CHECK(suggest_default(Ids{"gpt-6.3-nano", "kimi-k3"}) == "kimi-k3");
     CHECK(suggest_default(Ids{"gpt-6.3-nano", "gpt-6.3-mini"}) == "gpt-6.3-mini");
     CHECK(suggest_default(Ids{"text-embedding-4", "llama-3"}) == "llama-3");
+    // Nor before a model for work of no family lol knows, and another trade comes last of all.
+    CHECK(suggest_default(Ids{"gpt-4o-mini-tts", "llama-3"}) == "llama-3");
+    CHECK(suggest_default(Ids{"gpt-4o-mini-tts", "whisper-2", "phi-5-mini"}) == "phi-5-mini");
+    CHECK(suggest_default(Ids{"gemini-3-flash", "gemini-3-pro"}) == "gemini-3-pro");
 }
 
 TEST_CASE("app: suggest_default takes no part of a date for a version", "[app]") {

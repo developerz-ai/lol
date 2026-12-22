@@ -11,6 +11,8 @@
 #include "lol/tools/fs.hpp"
 
 #include <boost/asio/as_tuple.hpp>
+#include <boost/asio/bind_cancellation_slot.hpp>
+#include <boost/asio/cancellation_signal.hpp>
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/detached.hpp>
 #include <boost/asio/steady_timer.hpp>
@@ -30,6 +32,7 @@
 #include <set>
 #include <span>
 #include <thread>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 
@@ -294,23 +297,16 @@ struct Hive::Member {
     std::string system; // prompts/subagent.md, rendered at its spawn
     fs::path cwd;
     std::string worktree;       // its PR's worktree; empty = it runs in the checkout
-    bool beside = false;        // another worktree member ran while it did: its worktree was needed
     std::shared_ptr<void> hold; // its worktree's live marker, for as long as the member exists
-    bool read_only = false;
-    bool plans = false;
-    bool advises = false; // `advisor`: no tools, no repo, no audit; its brief is all it has
     std::shared_ptr<const imports::RoleDef> role_def; // null = a built-in role
     std::unique_ptr<ToolSet> tools;
     std::unique_ptr<Agent> agent; // null while evicted
     std::shared_ptr<Mailbox> inbox;
     std::string summary; // its last report, short: what stays of an evicted member
     fs::path saved;      // its history while evicted
-    std::shared_ptr<const std::string> parked; // that history until its file is complete
-    bool busy = false;
+    std::shared_ptr<const std::string> parked;       // that history until its file is complete
     int sent_back = 0;                               // follow-ups: how often its work did not pass
     int unanswered = 0;                              // main's messages since it last said anything
-    bool background = false;                         // this run's report goes out as mail
-    bool waiting = true;                             // taken for a run that has no slot yet
     std::chrono::steady_clock::time_point started{}; // its run
 
     // Since when it is at the step it is at: it looks at its mail between two.
@@ -318,9 +314,17 @@ struct Hive::Member {
         return inbox ? std::max(started, inbox->looked_at()) : started;
     }
 
-    bool cancel_requested = false; // Esc before the agent existed: honoured once it does
+    asio::cancellation_signal leave_line; // a background run's wait for a slot; on its strand
+    std::uint64_t finished = 0; // when its last run ended (Hive::finished_): the oldest go first
+    bool beside = false;        // another worktree member ran while it did: its worktree was needed
+    bool read_only = false;
+    bool plans = false;
+    bool advises = false; // `advisor`: no tools, no repo, no audit; its brief is all it has
+    bool busy = false;
+    bool background = false;       // this run's report goes out as mail
+    bool waiting = true;           // taken for a run that has no slot yet
+    bool cancel_requested = false; // before the agent existed, or while it waited for a slot
     bool restacking = false;       // idle, its base being merged in: no follow-up meanwhile
-    std::uint64_t finished = 0;    // when its last run ended (Hive::finished_): the oldest go first
 };
 
 namespace {
@@ -382,6 +386,7 @@ void Hive::rest(const std::shared_ptr<Member>& member) {
     deps_.post.leave(member->name); // it reads no more mail: a `send` from here on is refused
     const std::scoped_lock lock(mu_);
     member->busy = false;
+    member->waiting = false;
     member->background = false;
     member->finished = ++finished_;
     if (member->agent && !std::ranges::contains(warm_, member)) {
@@ -456,16 +461,29 @@ std::shared_ptr<const imports::RoleCatalog> Hive::roles() {
     return roles_;
 }
 
+void Hive::cancel_locked(const std::shared_ptr<Member>& member) {
+    if (member->agent) {
+        member->agent->cancel();
+    }
+    if (member->agent && !member->waiting) {
+        return;
+    }
+    member->cancel_requested = true;
+    if (!member->files.empty()) {
+        deps_.ownership.release(member->name); // it has changed nothing: free now
+    }
+    if (member->background) { // in line for a slot, which may be long in coming: it leaves the line
+        asio::post(member->agent->strand(), [self = shared_from_this(), member] {
+            member->leave_line.emit(asio::cancellation_type::terminal);
+        });
+    }
+}
+
 void Hive::cancel_all() {
     std::scoped_lock lock(mu_);
     for (const auto& [name, m] : members_) {
-        if (!m->busy) { // busy includes queued for a slot and mid-spawn
-            continue;
-        }
-        if (m->agent) {
-            m->agent->cancel();
-        } else {
-            m->cancel_requested = true;
+        if (m->busy) { // busy includes queued for a slot and mid-spawn
+            cancel_locked(m);
         }
     }
 }
@@ -680,16 +698,7 @@ std::expected<std::string, std::string> Hive::stop(const std::string& id) {
     if (it == members_.end() || !it->second->busy) {
         return std::unexpected(std::format("{} is not running: nothing to stop", id));
     }
-    if (it->second->agent) {
-        it->second->agent->cancel();
-    } else {
-        it->second->cancel_requested = true;
-    }
-    if (it->second->waiting && !it->second->files.empty()) {
-        // It has changed nothing: its files are free now, not when a slot is.
-        it->second->cancel_requested = true;
-        deps_.ownership.release(id);
-    }
+    cancel_locked(it->second);
     return std::format(
         "stopping {0}; its report says what it left, and task {{id: \"{0}\", prompt}} "
         "goes on from there",
@@ -716,6 +725,10 @@ asio::awaitable<void> Hive::run_background(std::shared_ptr<Hive> self,
     if (!self->deps_.post.send(member->name, parent, text)) {
         // The parent left (its run ended): the report still reaches the session log.
         self->deps_.observer.on_mail(member->name, parent, "undelivered: " + text);
+    }
+    {
+        const std::scoped_lock lock(self->mu_);
+        --self->unreported_;
     }
     held.reset(); // the report is in the parent's box: nothing more to wait for
     self->background_ended();
@@ -1404,16 +1417,43 @@ bool Hive::first_told(const std::string& path, std::uint64_t bytes) {
     return fresh || std::exchange(it->second, bytes) != bytes;
 }
 
+std::string Hive::close_mail(const Member& member) {
+    deps_.post.leave(member.name);
+    std::string out;
+    for (const auto& m : member.inbox ? member.inbox->drain() : std::vector<Mail>{}) {
+        out += out.empty() ? std::format("\n\nlol: mail {} never read:", member.name) : "";
+        out += std::format("\n- from {}: {}", m.from, m.text);
+    }
+    return out;
+}
+
 asio::awaitable<Hive::Report> Hive::run_member(std::shared_ptr<Member> member, std::string brief) {
     auto& gate = gate_;
-    auto [queued] =
-        co_await gate.async_send(boost::system::error_code{}, asio::as_tuple(asio::use_awaitable));
-    const auto not_started = [&] {
+    const auto not_started = [&](const std::string& why) {
+        auto text = std::format("agent {} {}{}", member->name, why, close_mail(*member));
         rest(member);
-        return Report{std::format("agent {} cancelled before it started", member->name), false};
+        return Report{std::move(text), false};
     };
+    const std::string kDropped = "cancelled before it started";
+    const auto dropped = [&] {
+        const std::scoped_lock lock(mu_);
+        return member->cancel_requested;
+    };
+    if (dropped()) {
+        co_return not_started(kDropped);
+    }
+    boost::system::error_code queued;
+    if (member->background) { // nobody awaits it: a stop ends its wait
+        std::tie(queued) = co_await gate.async_send(
+            boost::system::error_code{},
+            asio::bind_cancellation_slot(member->leave_line.slot(),
+                                         asio::as_tuple(asio::use_awaitable)));
+    } else {
+        std::tie(queued) = co_await gate.async_send(boost::system::error_code{},
+                                                    asio::as_tuple(asio::use_awaitable));
+    }
     if (queued) {
-        co_return not_started(); // Esc while it waited: it holds no slot, so it gives none back
+        co_return not_started(kDropped); // it holds no slot, so it gives none back
     }
 
     struct Slot {
@@ -1431,17 +1471,13 @@ asio::awaitable<Hive::Report> Hive::run_member(std::shared_ptr<Member> member, s
         }
     } slot{gate};
 
-    const bool dropped = [&] {
-        const std::scoped_lock lock(mu_);
-        member->waiting = false;
-        return member->cancel_requested;
-    }();
-    if (dropped) { // while it waited: its files may be another's by now
-        co_return not_started();
+    if (dropped()) { // just as its turn came: its files may be another's by now
+        co_return not_started(kDropped);
     }
     {
         std::scoped_lock lock(mu_);
         member->busy = true;
+        member->waiting = false;
         member->started = std::chrono::steady_clock::now();
         ++running_;
         // Two branches live at once: what a worktree is for. Marked on both.
@@ -1457,11 +1493,10 @@ asio::awaitable<Hive::Report> Hive::run_member(std::shared_ptr<Member> member, s
     if (!member->files.empty()) {
         // Re-claim on a follow-up; a fresh spawn already holds it.
         if (auto claimed = deps_.ownership.claim(member->name, member->files); !claimed) {
-            rest(member);
+            auto report = not_started("could not start: " + claimed.error());
             const std::scoped_lock lock(mu_);
             --running_;
-            co_return Report{
-                std::format("agent {} could not start: {}", member->name, claimed.error()), false};
+            co_return report;
         }
     }
     deps_.post.attach(member->name, member->inbox);
@@ -1493,8 +1528,7 @@ asio::awaitable<Hive::Report> Hive::run_member(std::shared_ptr<Member> member, s
     co_await asio::this_coro::reset_cancellation_state(asio::disable_cancellation());
     // It reads no more mail: a `send` from here on is refused, not "delivered" into a box nobody
     // reads, and what came after its last tool call goes into its report.
-    deps_.post.leave(member->name);
-    const auto unread = member->inbox ? member->inbox->drain() : std::vector<Mail>{};
+    const auto unread = close_mail(*member);
     std::string body;
     const bool stopped = finished ? finished->status == TurnEnd::Status::cancelled : cancelled;
     if (stopped) {
@@ -1510,12 +1544,7 @@ asio::awaitable<Hive::Report> Hive::run_member(std::shared_ptr<Member> member, s
     if (ended && !member->read_only) {
         body += unbacked(*member, body);
     }
-    if (!unread.empty()) {
-        body += std::format("\n\nlol: mail {} never read:", member->name);
-        for (const auto& m : unread) {
-            body += std::format("\n- from {}: {}", m.from, m.text);
-        }
-    }
+    body += unread;
 
     // Diff the tree against the set and report, not block (05 § Limits).
     const auto after =
@@ -1638,13 +1667,25 @@ void Hive::merged(PrEntry entry) {
         }
         ++background_; // shutdown waits for it
     }
-    asio::co_spawn(executor_, restack_all(shared_from_this(), std::move(entry)), asio::detached);
+    // As of this merge: two branches built on a PR that landed before share its commits, and that
+    // makes no stack. One that lands while this job waits for its turn landed after.
+    Worktrees::MergedPr pr{.head = entry.head_sha, .landed_before = {}};
+    for (const auto& e :
+         deps_.ledger != nullptr ? deps_.ledger->entries() : std::vector<PrEntry>{}) {
+        if (e.number != entry.number && e.state == "merged" && !e.head_sha.empty()) {
+            pr.landed_before.push_back(e.head_sha);
+        }
+    }
+    asio::co_spawn(executor_,
+                   restack_all(shared_from_this(), std::move(entry), std::move(pr)),
+                   asio::detached);
 }
 
-asio::awaitable<void> Hive::restack_all(std::shared_ptr<Hive> self, PrEntry entry) {
+asio::awaitable<void>
+Hive::restack_all(std::shared_ptr<Hive> self, PrEntry entry, Worktrees::MergedPr merged) {
     // Whatever happens below, shutdown() is told this job is over: it waits for exactly as many.
     try {
-        co_await self->restack_each(entry);
+        co_await self->restack_each(entry, merged);
     } catch (const std::exception& e) {
         self->deps_.observer.on_notice(std::format(
             "#{} merged; following it in the worktrees failed: {}", entry.number, e.what()));
@@ -1652,33 +1693,39 @@ asio::awaitable<void> Hive::restack_all(std::shared_ptr<Hive> self, PrEntry entr
     self->background_ended();
 }
 
-asio::awaitable<void> Hive::restack_each(const PrEntry& entry) {
+asio::awaitable<void> Hive::restack_each(const PrEntry& entry, const Worktrees::MergedPr& merged) {
+    // Each worktree once, with who hears of it: the worker at work in it, else the last one there.
     struct Tree {
         std::shared_ptr<Member> member;
-        std::string name;
-        fs::path path;
         bool busy = false;
     };
 
-    // An idle one is held (restacking) from the snapshot until its merge is done: no follow-up
-    // starts editing the branch while git merges into it.
-    std::vector<Tree> trees;
+    // An idle one is held (restacking) from the snapshot until its merge is done: nobody starts
+    // editing the branch while git merges into it.
+    std::map<std::string, Tree, std::less<>> trees;
     {
         std::scoped_lock lock(mu_);
         for (const auto& [name, m] : members_) {
-            if (!m->worktree.empty()) {
-                const bool held = m->busy || m->restacking; // another merge's restack has it
-                trees.push_back(Tree{m, name, m->cwd, held});
-                m->restacking = m->restacking || !held;
+            if (m->worktree.empty()) {
+                continue;
             }
+            const bool held = m->busy || m->restacking; // another merge's restack has it
+            if (auto& t = trees[m->worktree];
+                !t.member || std::pair{held, m->finished} > std::pair{t.busy, t.member->finished}) {
+                t = Tree{m, held};
+            }
+        }
+        for (auto& [worktree, t] : trees) {
+            t.busy = t.busy || opening_.contains(worktree); // a worker is on its way there
+            t.member->restacking = t.member->restacking || !t.busy;
         }
     }
 
     struct Release {
         Hive& hive;
-        std::vector<Tree>& trees;
+        std::map<std::string, Tree, std::less<>>& trees;
 
-        Release(Hive& h, std::vector<Tree>& t) : hive(h), trees(t) {}
+        Release(Hive& h, std::map<std::string, Tree, std::less<>>& t) : hive(h), trees(t) {}
 
         Release(const Release&) = delete;
         Release& operator=(const Release&) = delete;
@@ -1687,7 +1734,7 @@ asio::awaitable<void> Hive::restack_each(const PrEntry& entry) {
 
         ~Release() {
             std::scoped_lock lock(hive.mu_);
-            for (auto& t : trees) {
+            for (auto& [worktree, t] : trees) {
                 if (!t.busy) {
                     t.member->restacking = false;
                 }
@@ -1695,15 +1742,8 @@ asio::awaitable<void> Hive::restack_each(const PrEntry& entry) {
         }
     } release{*this, trees};
 
-    // Two branches built on a PR that landed before share its commits: that makes no stack.
-    std::vector<std::string> landed;
-    for (const auto& e :
-         deps_.ledger != nullptr ? deps_.ledger->entries() : std::vector<PrEntry>{}) {
-        if (e.number != entry.number && e.state == "merged" && !e.head_sha.empty()) {
-            landed.push_back(e.head_sha);
-        }
-    }
-    for (const auto& t : trees) {
+    for (const auto& [worktree, t] : trees) {
+        const auto& name = t.member->name;
         std::string text;
         if (t.busy) {
             // Never merged under a worker mid-edit: it merges at a point of its own choosing.
@@ -1715,14 +1755,15 @@ asio::awaitable<void> Hive::restack_each(const PrEntry& entry) {
                                entry.head_sha,
                                entry.base);
         } else {
-            auto done = co_await deps_.worktrees->restack(
-                t.path,
-                entry.base,
-                Worktrees::MergedPr{.head = entry.head_sha, .landed_before = landed});
+            auto done = co_await deps_.worktrees->restack(t.member->cwd, entry.base, merged);
             if (done && done->starts_with("not stacked")) {
-                if (same_commit(co_await head_of(t.path), entry.head_sha)) {
+                if (same_commit(co_await head_of(t.member->cwd), entry.head_sha)) {
                     const std::scoped_lock lock(mu_);
-                    t.member->hold.reset(); // its own PR landed: pruning may have the worktree
+                    for (const auto& [n, m] : members_) {
+                        if (m->worktree == worktree) {
+                            m->hold.reset(); // its own PR landed: pruning may have the worktree
+                        }
+                    }
                 }
                 continue;
             }
@@ -1735,9 +1776,9 @@ asio::awaitable<void> Hive::restack_each(const PrEntry& entry) {
                                       entry.base,
                                       done.error());
         }
-        if (!deps_.post.send("lol", t.name, text) &&
-            !deps_.post.send("lol", "main", std::format("{}: {}", t.name, text))) {
-            deps_.observer.on_notice(std::format("{}: {}", t.name, text));
+        if (!deps_.post.send("lol", name, text) &&
+            !deps_.post.send("lol", "main", std::format("{}: {}", name, text))) {
+            deps_.observer.on_notice(std::format("{}: {}", name, text));
         }
     }
 }
@@ -1766,10 +1807,7 @@ asio::awaitable<CallOutcome> Hive::task(const provider::ToolCall& call, const Ca
     }
     {
         const std::scoped_lock lock(mu_);
-        // Asked of the agents, not of the jobs: one whose report is in is out of the way at once.
-        background = background || std::ranges::any_of(members_, [](const auto& kv) {
-                         return kv.second->busy && kv.second->background;
-                     });
+        background = background || unreported_ > 0;
     }
     const auto thinking = thinking_of(call.args);
     if (!thinking) {
@@ -1897,6 +1935,7 @@ asio::awaitable<CallOutcome> Hive::task(const provider::ToolCall& call, const Ca
     {
         std::scoped_lock lock(mu_);
         ++background_;
+        ++unreported_;
         member->background = true;
         member->busy = true; // no follow-up may slip in before the background run starts
         if (closing_) {

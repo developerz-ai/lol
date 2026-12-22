@@ -458,6 +458,27 @@ TEST_CASE("catalog: a price below zero is none", "[provider][catalog]") {
     CHECK_FALSE(must(stored).pricing.has_value());
 }
 
+TEST_CASE("catalog: a price that depends on who answers is not filled in from elsewhere",
+          "[provider][catalog]") {
+    // Failure first: models.dev's number for it became the price, and --max-cost let it run.
+    const auto dev = parse_models_dev(R"json({"openrouter":{"id":"openrouter","models":{
+      "openrouter/auto":{"id":"openrouter/auto","cost":{"input":1,"output":2},"limit":{"context":7}},
+      "a/new":{"id":"a/new","cost":{"input":1,"output":2}}}}})json");
+    REQUIRE(dev.has_value());
+    const auto listed = parse_model_list(
+        R"json({"data":[{"id":"openrouter/auto","pricing":{"prompt":"-1","completion":"-1"}},
+          {"id":"a/new"}]})json");
+    REQUIRE(listed.has_value());
+    std::vector<ModelInfo> models;
+    for (const auto& model : *listed) { // the list is kept in the cache before it is enriched
+        models.push_back(must(model_from_json(to_json(model))));
+    }
+    enrich(models, *dev, "openrouter");
+    CHECK_FALSE(models.at(0).pricing.has_value());
+    CHECK(models.at(0).context == 7);
+    CHECK(models.at(1).pricing == Pricing{.in = 1, .out = 2}); // not said is filled in
+}
+
 TEST_CASE("catalog: a learned window of an earlier build is learned again", "[provider][catalog]") {
     // Builds of this branch stored a key's tokens per minute under it.
     FakeTransport t;

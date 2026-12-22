@@ -60,6 +60,14 @@ bool is_letter(char c) {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
 }
 
+// S3's signature: a SHA-256, which may be all digits.
+bool is_digest(std::string_view text) {
+    constexpr std::size_t kSha256 = 64; // in hex
+    return text.size() == kSha256 && std::ranges::all_of(text, [](char c) {
+               return is_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+           });
+}
+
 using Edge = std::pair<unsigned char, std::uint32_t>;
 
 // The run of tail characters a prefix stands in front of, scanned once however many prefixes fall
@@ -295,8 +303,10 @@ Scrubber::Found Scrubber::find(std::string_view text, char before) const {
                     if (run_end == text.size()) {
                         mark_open(begin);
                     }
-                    if (run_end - (i + 1) >= pattern.min_tail &&
-                        (!pattern.mixed || run.mixed_after(i + 1))) {
+                    const auto tail = text.substr(i + 1, run_end - (i + 1));
+                    if (tail.size() >= pattern.min_tail &&
+                        (!pattern.mixed || run.mixed_after(i + 1) ||
+                         (pattern.param && is_digest(tail)))) {
                         spans.push_back(
                             Span{.begin = begin + pattern.shown, .end = run_end, .from = begin});
                         shape_until = run_end;

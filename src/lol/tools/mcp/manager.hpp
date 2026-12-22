@@ -86,12 +86,12 @@ public:
     // Desired set of servers; returns at once. start() is the first reconcile.
     void reconcile(std::vector<ServerConfig> servers);
 
-    // `problems`: what load() found wrong, for status().
-    void start(std::vector<ServerConfig> servers, std::vector<std::string> problems = {});
+    // With what load() read, so that a file half saved later still counts as it was.
+    void start(ParseResult config);
 
     // Turn boundary: re-stat the config files `watch` looks at; on a change load them and
-    // reconcile. A file that no longer parses (saved half way) changes nothing: its servers stay,
-    // and status() says where it breaks. true = reloaded.
+    // reconcile. A file that no longer parses (saved half way) counts as it last was, and status()
+    // says where it breaks. true = reloaded.
     bool reload_if_changed(FileWatch& watch, const EnvLookup& env);
 
     // News for the agent (contracts § Reminders channel): a server that comes up while no call

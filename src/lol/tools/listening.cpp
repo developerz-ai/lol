@@ -69,6 +69,28 @@ std::optional<std::string> address_of(std::string_view hex) {
     return v4 ? std::format("{}:{}", text.data(), port) : std::format("[{}]:{}", text.data(), port);
 }
 
+// The addresses that the sockets `inodes` listen on, of a /proc/net/tcp or tcp6.
+void add_listening(std::istream& in,
+                   const std::set<std::string>& inodes,
+                   std::set<std::string>& found) {
+    std::string line;
+    std::getline(in, line); // the header
+    while (std::getline(in, line)) {
+        // sl local remote state queues timer retransmits uid timeout inode
+        std::istringstream fields(line);
+        std::array<std::string, 10> f;
+        for (auto& each : f) {
+            fields >> each;
+        }
+        constexpr std::string_view kListen = "0A";
+        if (f[3] == kListen && inodes.contains(f[9])) {
+            if (auto address = address_of(f[1])) {
+                found.insert(std::move(*address));
+            }
+        }
+    }
+}
+
 } // namespace
 
 std::vector<std::string> listening_on(pid_t pgid) {
@@ -81,23 +103,21 @@ std::vector<std::string> listening_on(pid_t pgid) {
     if (inodes.empty()) {
         return {};
     }
-    for (const auto* table : {"tcp", "tcp6"}) {
-        // The command's own tables: it may run in another network namespace.
-        std::ifstream in(std::format("/proc/{}/net/{}", pids.front(), table));
-        std::string line;
-        std::getline(in, line); // the header
-        while (std::getline(in, line)) {
-            // sl local remote state queues timer retransmits uid timeout inode
-            std::istringstream fields(line);
-            std::array<std::string, 10> f;
-            for (auto& each : f) {
-                fields >> each;
-            }
-            constexpr std::string_view kListen = "0A";
-            if (f[3] == kListen && inodes.contains(f[9])) {
-                if (auto address = address_of(f[1])) {
-                    found.insert(std::move(*address));
-                }
+    // Each member's own tables, once a network namespace: it may run in another than lol, and one
+    // that has ended has none.
+    std::set<std::string> read;
+    for (const auto pid : pids) {
+        std::error_code gone;
+        const auto space =
+            std::filesystem::read_symlink(std::format("/proc/{}/ns/net", pid), gone).string();
+        if (gone || read.contains(space)) {
+            continue;
+        }
+        for (const auto* table : {"tcp", "tcp6"}) {
+            std::ifstream in(std::format("/proc/{}/net/{}", pid, table));
+            if (in) {
+                read.insert(space);
+                add_listening(in, inodes, found);
             }
         }
     }

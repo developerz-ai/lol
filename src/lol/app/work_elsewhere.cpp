@@ -4,13 +4,14 @@
 #include "lol/app/pulser.hpp"
 #include "lol/app/session.hpp"
 #include "lol/app/worktree.hpp"
+#include "lol/app/worktree_git.hpp"
 
 #include <algorithm>
 #include <array>
 #include <format>
+#include <ranges>
 #include <span>
 #include <string_view>
-#include <vector>
 
 namespace lol::app {
 
@@ -21,32 +22,6 @@ namespace {
 bool inside(const fs::path& path, const fs::path& dir) {
     const auto rel = path.lexically_normal().lexically_relative(dir.lexically_normal());
     return !rel.empty() && *rel.begin() != "..";
-}
-
-struct Linked {
-    fs::path path;
-    std::string head;
-};
-
-// The worktrees of `git worktree list --porcelain`, without the main checkout, its first.
-std::vector<Linked> linked_of(std::string_view listing) {
-    std::vector<Linked> out;
-    constexpr std::string_view kPath = "worktree ";
-    constexpr std::string_view kHead = "HEAD ";
-    while (!listing.empty()) {
-        const auto end = std::min(listing.find('\n'), listing.size());
-        const auto row = listing.substr(0, end);
-        listing.remove_prefix(std::min(end + 1, listing.size()));
-        if (row.starts_with(kPath)) {
-            out.push_back({.path = row.substr(kPath.size()), .head = {}});
-        } else if (row.starts_with(kHead) && !out.empty()) {
-            out.back().head = row.substr(kHead.size());
-        }
-    }
-    if (!out.empty()) {
-        out.erase(out.begin());
-    }
-    return out;
 }
 
 // Whether a command that wrote `named` meant the worktree at `path`. Where it ran is not known, so
@@ -73,27 +48,27 @@ std::string work_elsewhere(Session& session, const fs::path& here) {
         return run_command(argv, cwd, probe_limit(), session.harness_owner());
     };
     const auto& tree = session.repo_root();
+    std::string own; // the session's worktree
     if (tree.string().contains("/.claude/worktrees/") && !inside(here, tree)) {
         if (const auto left = work_left(tree, run)) {
-            return std::format("The work is in {}. This checkout has none of it.", *left);
+            own = std::format("The work is in {}. This checkout has none of it.", *left);
         }
     }
     const auto named = session.facts()->trees();
     if (named.empty()) {
-        return {};
+        return own;
     }
-    const std::array<std::string, 4> list{"git", "worktree", "list", "--porcelain"};
-    const auto listed = run(list, tree);
-    if (!listed || listed->exit != 0) {
-        log::warn("worktrees: {}", listed ? listed->err : listed.error());
-        return {};
+    const auto listed = worktrees::list_worktrees(tree, run);
+    if (!listed) {
+        log::warn("worktrees: {}", listed.error().message);
+        return own;
     }
     const auto prs = session.facts()->ledger().entries();
-    std::string out;
-    for (const auto& wt : linked_of(listed->out)) {
+    std::string others;
+    for (const auto& wt : *listed | std::views::drop(1)) { // the main checkout is first
         const bool opened =
             std::ranges::any_of(named, [&wt](const std::string& n) { return means(n, wt.path); });
-        if (!opened || inside(here, wt.path)) {
+        if (!opened || inside(here, wt.path) || (!own.empty() && inside(tree, wt.path))) {
             continue;
         }
         // Its PR says where the work is, but for what is not committed.
@@ -107,10 +82,14 @@ std::string work_elsewhere(Session& session, const fs::path& here) {
             }
         }
         if (const auto left = work_left(wt.path, run)) {
-            out += (out.empty() ? "Not in this checkout: " : "; ") + *left;
+            others += (others.empty() ? "" : "; ") + *left;
         }
     }
-    return out.empty() ? out : out + ".";
+    if (others.empty()) {
+        return own;
+    }
+    return own.empty() ? std::format("Not in this checkout: {}.", others)
+                       : std::format("{} Nor of what is in {}.", own, others);
 }
 
 } // namespace lol::app

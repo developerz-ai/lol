@@ -34,16 +34,18 @@ constexpr std::string_view kQuery =
     "viewerDidAuthor body diffHunk } } last: comments(last: 1) { nodes { viewerDidAuthor } } } } "
     "reviews(last: 50) { nodes { author { __typename login } viewerDidAuthor state body "
     "commit { oid } } } comments(first: 100) { pageInfo { hasNextPage endCursor } nodes { id url "
-    "isMinimized authorAssociation author { __typename login } viewerDidAuthor body } } } } }";
+    "isMinimized authorAssociation author { __typename login } viewerDidAuthor updatedAt body } } "
+    "} } }";
 
-// The rest of the conversation, past its first 100 comments.
+// A page of the conversation, 100 comments.
 constexpr std::string_view kCommentsQuery =
     "query($owner: String!, $name: String!, $number: Int!, $cursor: String) { repository(owner: "
     "$owner, name: $name) { pullRequest(number: $number) { comments(first: 100, after: $cursor) { "
     "pageInfo { hasNextPage endCursor } nodes { id url isMinimized authorAssociation author { "
-    "__typename login } viewerDidAuthor body } } } } }";
+    "__typename login } viewerDidAuthor updatedAt body } } } } }";
 
-// Follows the conversation's cursors from `cursor` to its end, appending to `out`.
+// Follows the conversation's cursors from `cursor` (empty: from its start) to its end, appending
+// to `out`.
 asio::awaitable<std::expected<void, std::string>>
 page_conversation(GhRunner& gh,
                   std::int64_t pr,
@@ -57,7 +59,9 @@ page_conversation(GhRunner& gh,
                 std::format("PR #{}: more than {} pages of conversation; stopped", pr, kMaxPages));
         }
         auto argv = pr_query(kCommentsQuery, pr);
-        argv.insert(argv.end(), {"-f", "cursor=" + cursor});
+        if (!cursor.empty()) {
+            argv.insert(argv.end(), {"-f", "cursor=" + cursor});
+        }
         auto v = co_await run_json(gh, std::move(argv), cwd);
         if (!v) {
             co_return std::unexpected(v.error());
@@ -167,6 +171,16 @@ fetch_threads(GhRunner& gh,
         mark_answered(*conversation);
     }
     co_return threads;
+}
+
+asio::awaitable<std::expected<std::vector<ConversationComment>, std::string>>
+fetch_conversation(GhRunner& gh, std::int64_t pr, const std::filesystem::path& cwd) {
+    std::vector<ConversationComment> comments;
+    if (auto read = co_await page_conversation(gh, pr, cwd, {}, comments); !read) {
+        co_return std::unexpected(read.error());
+    }
+    mark_answered(comments);
+    co_return comments;
 }
 
 int unresolved_count(const std::vector<ReviewThread>& threads) {
@@ -315,6 +329,7 @@ std::vector<ConversationComment> conversation_of(const json::array& nodes) {
                        .url = str_at(n, {"url"}),
                        .author = author.empty() ? "ghost" : std::move(author),
                        .body = visible_text(str_at(n, {"body"})),
+                       .updated = str_at(n, {"updatedAt"}),
                        .bot = str_at(n, {"author", "__typename"}) == "Bot",
                        .ours = is(n, "viewerDidAuthor"),
                        .insider = role == "OWNER" || role == "MEMBER" || role == "COLLABORATOR",
@@ -323,49 +338,52 @@ std::vector<ConversationComment> conversation_of(const json::array& nodes) {
     return out;
 }
 
-void mark_answered(std::vector<ConversationComment>& comments) {
-    constexpr std::string_view kAnchor = "issuecomment-";
-    constexpr std::size_t kTelling = 8; // a shorter quote ("ok", "> 1") names no comment
-    const auto anchor = [&](std::string_view text) { // the digits after the first anchor
-        const auto from = text.find(kAnchor);
-        if (from == std::string_view::npos) {
-            return std::string_view();
+namespace {
+
+// `text` holds this comment's whole address: the same number in another PR or repository, or a
+// longer one, is another comment.
+bool links(std::string_view text, std::string_view url) {
+    for (auto at = text.find(url); !url.empty() && at != std::string_view::npos;
+         at = text.find(url, at + 1)) {
+        const auto rest = text.substr(at + url.size());
+        if (rest.empty() || rest.front() < '0' || rest.front() > '9') {
+            return true;
         }
-        const auto digits = text.substr(from + kAnchor.size());
-        return digits.substr(0, digits.find_first_not_of("0123456789"));
-    };
+    }
+    return false;
+}
+
+} // namespace
+
+void mark_answered(std::vector<ConversationComment>& comments) {
+    constexpr std::size_t kTelling = 8; // a shorter quote ("ok", "> 1") names no comment
     for (std::size_t i = 0; i < comments.size(); ++i) {
-        if (!comments[i].ours) {
+        const auto& answer = comments[i];
+        if (!answer.ours) {
             continue;
         }
-        std::vector<std::string_view> linked;
-        std::vector<std::string_view> quoted;
-        for (const auto part : std::views::split(std::string_view(comments[i].body), '\n')) {
-            std::string_view line(part.begin(), part.end());
-            for (auto at = line.find(kAnchor); at != std::string_view::npos;
-                 at = line.find(kAnchor, at + 1)) {
-                linked.push_back(anchor(line.substr(at)));
-            }
-            if (line.starts_with('>')) {
-                line.remove_prefix(std::min(line.size(), line.find_first_not_of("> \t")));
-                if (line.size() >= kTelling) {
-                    quoted.push_back(line);
-                }
-            }
-        }
         const auto before = std::span(comments).first(i);
+        // ISO times of one form: the later one is the greater string.
+        const auto settle = [&answer](ConversationComment& c) {
+            c.answered = c.answered || c.updated <= answer.updated;
+        };
         for (auto& earlier : before) {
-            const auto number = anchor(earlier.url);
-            earlier.answered =
-                !earlier.ours &&
-                (earlier.answered || (!number.empty() && std::ranges::contains(linked, number)));
+            if (!earlier.ours && links(answer.body, earlier.url)) {
+                settle(earlier);
+            }
         }
-        for (const auto line : quoted) { // a line that two comments hold names neither
+        for (const auto part : std::views::split(std::string_view(answer.body), '\n')) {
+            std::string_view line(part.begin(), part.end());
+            if (!line.starts_with('>')) {
+                continue;
+            }
+            line.remove_prefix(std::min(line.size(), line.find_first_not_of("> \t")));
             const auto holds = [line](const ConversationComment& c) {
                 return !c.ours && c.body.contains(line);
             };
-            if (std::ranges::count_if(before, holds) == 1) {
-                std::ranges::find_if(before, holds)->answered = true;
+            // A line that two comments hold names neither.
+            if (line.size() >= kTelling && std::ranges::count_if(before, holds) == 1) {
+                settle(*std::ranges::find_if(before, holds));
             }
         }
     }
@@ -655,7 +673,7 @@ asio::awaitable<ToolResult> pr_threads_action(const Args& args, Ctx& ctx) {
                           .offset = page("offset", 0, std::numeric_limits<std::int32_t>::max()),
                           .limit = page("limit", kThreadPage, kMaxThreadPage)};
     for (const auto& c : conversation) { // read whole here: pr_write merge need not show it again
-        gh->state().note_told(c.id);
+        gh->state().note_told(c.id, c.updated);
     }
     co_return ok(std::format("PR #{}\n{}{}{}",
                              *pr,

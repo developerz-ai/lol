@@ -148,7 +148,8 @@ TEST_CASE("diff scan: an assertion one hunk takes out and the next puts back is 
     scanner.feed("diff --git a/tests/t.py b/tests/t.py\n--- a/tests/t.py\n+++ b/tests/t.py\n"
                  "@@ -3,1 +3,1 @@\n-    assert fee(1) == 2\n+    assert fee(1) == 3\n"
                  "@@ -20,1 +20,1 @@\n-    assert fee(2) == 4\n+    assert fee(2) == 5\n");
-    CHECK(scanner.finish().size() == 1); // a row for the file, not one a hunk
+    CHECK(scanner.finish().size() ==
+          2); // one for each assertion; the report puts a file's on one line
     CHECK(scanner.pieces() == 4);
 }
 

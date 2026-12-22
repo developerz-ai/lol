@@ -1164,6 +1164,46 @@ TEST_CASE("compact: a request after one the window refused for good gets its own
     CHECK(ends.at(1).text == "done");
 }
 
+TEST_CASE("compact: an Esc in it still delivers the report written before", "[agent][compact]") {
+    FakeProvider model;
+    FakeProvider cheap;
+    FakeTools tools;
+    RecordingObserver obs;
+    const TempDir dir;
+    auto inbox = std::make_shared<Mailbox>();
+    Agent* running = nullptr;
+    const std::string report =
+        "Done.\nChanged: a.cpp\nVerified: make test → 0\n" + std::string(8'000, 'x');
+    model.known = {.window = 32'000, .max_output = 0, .images = std::nullopt};
+    model.respond([&](const auto&) {
+        inbox->post(Mail{"worker:1", "one more thing"}); // the turn stays open
+        return FakeProvider::Reply(say(std::string(report)));
+    });
+    cheap.respond([&](const auto&) {
+        running->cancel();
+        return FakeProvider::Reply(say("SUMMARY"));
+    });
+    const auto end = run_async([&](auto ex) {
+        return [](auto ex2,
+                  Services services,
+                  FakeProvider& small,
+                  Agent*& out) -> asio::awaitable<TurnEnd> {
+            Compactor compactor(small, "cheap", "SUMMARISE", 100'000);
+            services.compactor = &compactor;
+            services.pins = [] { return Pins{.goal = "the goal"}; };
+            AgentSpec spec;
+            spec.models = {"main"};
+            spec.compact = *CompactPolicy::parse("5");
+            Agent agent(ex2, spec, services);
+            out = &agent;
+            co_return co_await agent.run("work");
+        }(ex, Services{model, tools, obs, dir.path(), dir.path(), inbox}, cheap, running);
+    });
+    REQUIRE(cheap.requests().size() == 1);
+    CHECK(end.status == TurnEnd::Status::cancelled);
+    CHECK(end.text == report);
+}
+
 namespace {
 
 // A provider that counts as a real one does (system prompt, tools, arguments; 3 bytes a token, as

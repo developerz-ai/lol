@@ -44,6 +44,7 @@ struct Where {
     std::filesystem::path scratch{};     // tmp/lol, wherever it is
     const UserWork* user_work = nullptr; // null: nobody recorded it, so nothing is refused for it
     bool background = false;             // the command runs as a background task
+    const config::Scrubber* known = nullptr; // configured keys: secrets in public text too
 };
 
 // Where a refused command is told to move what must not be lost: the weekly sweep of the scratch
@@ -86,7 +87,9 @@ struct CommitPlan {
     std::string refusal{};       // non-empty: refused, saying exactly how to run it instead
 };
 
-[[nodiscard]] CommitPlan commit_plan(std::string_view command, const std::filesystem::path& cwd);
+[[nodiscard]] CommitPlan commit_plan(std::string_view command,
+                                     const std::filesystem::path& cwd,
+                                     const config::Scrubber* known = nullptr);
 
 struct SecretHit {
     std::string file{};

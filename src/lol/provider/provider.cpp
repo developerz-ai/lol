@@ -54,6 +54,9 @@ public:
 
     // One more event. True: what follows it is worth no wait.
     [[nodiscard]] bool after(const StreamEvent& event) {
+        if (std::holds_alternative<ToolCallStart>(event)) {
+            in_string_ = escaped_ = false;
+        }
         const auto* args = std::get_if<ToolCallArgsDelta>(&event);
         std::string_view piece = args != nullptr ? args->json_fragment : std::string_view{};
         if (const auto* text = std::get_if<TextDelta>(&event)) {
@@ -66,21 +69,20 @@ public:
         }
         ++pieces_;
         bytes_ += static_cast<std::int64_t>(piece.size());
-        if (piece == last_) {
+        if (args == nullptr) {
+            blanks_ = 0;
+        } else {
+            std::ranges::for_each(piece, [this](char c) { read_json(c); });
+        }
+        // A string of the arguments may be a file's text, blanks or one letter for kilobytes: how
+        // much came is the only measure there.
+        if (args != nullptr && in_string_) {
+            same_ = 0;
+        } else if (piece == last_) {
             ++same_;
         } else {
             last_ = piece;
             same_ = 1;
-        }
-        // Raw blanks: a line break in a string is written \n, and 2 KB of spaces in a row are
-        // far more often a loop, between two values or inside one, than a file's text.
-        const auto written = piece.find_last_not_of(" \t\r\n");
-        if (args == nullptr) {
-            blanks_ = 0;
-        } else if (written == std::string_view::npos) {
-            blanks_ += piece.size();
-        } else {
-            blanks_ = piece.size() - written - 1;
         }
         return same_ > kSamePieces || blanks_ > kBlanks || tokens() > most_;
     }
@@ -93,6 +95,18 @@ public:
     }
 
 private:
+    // One more letter of a call's arguments: whether a string is open, and the blanks in a row
+    // outside of one.
+    void read_json(char c) {
+        if (in_string_) {
+            in_string_ = escaped_ || c != '"';
+            escaped_ = !escaped_ && c == '\\';
+        } else {
+            in_string_ = c == '"';
+            blanks_ = c == ' ' || c == '\t' || c == '\r' || c == '\n' ? blanks_ + 1 : 0;
+        }
+    }
+
     // The tokens there are at least: a piece is one or more, unless the server sends letters.
     [[nodiscard]] std::int64_t tokens() const {
         return std::max(std::min(pieces_, bytes_ / 4), bytes_ / 8);
@@ -109,6 +123,8 @@ private:
     std::int64_t silent_ = 0;
     std::int64_t heard_ = 0; // pieces_ at the event before
     std::size_t blanks_ = 0;
+    bool in_string_ = false; // of a call's arguments
+    bool escaped_ = false;   // after a backslash in it
     std::string last_{};
 };
 
@@ -420,7 +436,7 @@ boost::asio::awaitable<std::expected<Message, Error>> Provider::stream(const Req
             Message message = assembler.take();
             message.model = request.model;
             message.provider = name_;
-            message.usage = {}; // its last count never came: the router estimates it
+            message.usage.out = 0; // its last count never came: the router estimates it
             co_return message;
         }
         const bool whole = decoder->done() && assembler.stopped() && !turn.error();

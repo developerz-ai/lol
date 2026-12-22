@@ -14,7 +14,7 @@ namespace lol::guards {
 struct HostUse {
     std::string host{};
     std::string file{};
-    std::uint64_t line = 0;
+    std::uint64_t line = 0; // 0: the file named it before
 };
 
 // The hosts one line of `file` names, lowercase: in http(s) and ws(s) URLs, and in a constant that
@@ -33,8 +33,8 @@ struct HostUse {
 class HostScanner {
 public:
     struct Change {
-        std::vector<HostUse> added{};       // each host once, where it stands first
-        std::vector<std::string> removed{}; // in no line the change adds
+        std::vector<HostUse> added{};   // each host once, where it stands first
+        std::vector<HostUse> removed{}; // in no line the change adds; another may still hold it
     };
 
     HostScanner();

@@ -86,6 +86,9 @@ NetWebHttp::request(tools::web::HttpRequest request) {
     for (const auto& h : stream->headers()) {
         in.headers.emplace_back(h.name, h.value);
     }
+    if (!stream->has_body()) {
+        co_return in; // a HEAD, a 304: its length and coding are those of what a GET would bring
+    }
     if (!request.follow_redirects && is_redirect(in.status) && !in.header("location").empty()) {
         co_return in; // the caller follows it: its body is never read (closing drops it)
     }

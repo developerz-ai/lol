@@ -98,7 +98,7 @@ TEST_CASE("mcp manager: a down server is named with its reason, never absent",
     remote.name = "remote";
     remote.kind = Kind::http;
     remote.url = "https://x.test/mcp";
-    m.start({missing, broken, remote});
+    m.reconcile({missing, broken, remote});
     REQUIRE(lol::test::run_until(h.io, [&m] { return m.settled(); }));
     // lazy: nothing was dialled, only the unconfigurable server is down already
     auto st = m.status();
@@ -129,7 +129,7 @@ TEST_CASE("mcp manager: nothing connects until a list or call needs it",
         config_hash(cfg),
         R"([{"name":"cached_tool","description":"from the cache","inputSchema":{"type":"object"}}])");
     Manager m(h.io.get_executor(), fast_options(), &cache, nullptr);
-    m.start({cfg});
+    m.reconcile({cfg});
     REQUIRE(lol::test::run_until(h.io, [&m] { return m.settled(); }));
     CHECK(has_line(m.status(), "fake: not connected (1 cached tools)"));
     CHECK(lol::tools::zombie_children().empty());
@@ -151,7 +151,7 @@ TEST_CASE("mcp manager: ids are slugs; a slug two names share is told apart", "[
     a.skip_reason = "off";
     ServerConfig b = a;
     b.name = "my_server";
-    m.start({a, b});
+    m.reconcile({a, b});
     REQUIRE(lol::test::run_until(h.io, [&m] { return m.settled(); }));
     const auto refs = m.servers();
     REQUIRE(refs.size() == 2);
@@ -174,7 +174,7 @@ TEST_CASE("mcp manager: calls are forwarded once; list_changed refreshes the lis
     }
     lol::test::ToolHarness h;
     Manager m(h.io.get_executor(), fast_options(), nullptr, nullptr);
-    m.start({fake_stdio("fake")});
+    m.reconcile({fake_stdio("fake")});
     REQUIRE(lol::test::run_until(h.io, [&m] { return m.settled(); }));
     CHECK(text_of(lol::test::run(h.io, m.call("fake", "echo", json::object{{"text", "yo"}}))) ==
           R"({"text": "yo"})");
@@ -200,7 +200,7 @@ TEST_CASE("mcp manager: list_changed refreshes at most one list a second",
     lol::test::ToolHarness h;
     const auto lists = h.dir / "lists.txt";
     Manager m(h.io.get_executor(), fast_options(), nullptr, nullptr);
-    m.start({fake_stdio("fake", {{"FAKE_MCP_LISTS", lists.string()}})});
+    m.reconcile({fake_stdio("fake", {{"FAKE_MCP_LISTS", lists.string()}})});
     REQUIRE(lol::test::run_until(h.io, [&m] { return m.settled(); }));
     REQUIRE(lol::test::run(h.io, m.call("fake", "trigger_change", {})));
     REQUIRE(lol::test::run_until(h.io, [&m] { return m.settled(); }));
@@ -330,9 +330,11 @@ TEST_CASE("mcp manager: what a half saved file keeps follows every other rule", 
     lol::test::ToolHarness h;
     auto o = fast_options();
     o.cwd = h.dir.path();
-    Manager m(h.io.get_executor(), o, nullptr, nullptr);
+    lol::test::FakeHttp http;
+    Manager m(h.io.get_executor(), o, nullptr, &http);
     FileWatch watch({{.path = h.dir / ".mcp.json"},
                      {.path = h.dir / ".claude/settings.json"},
+                     {.path = h.dir / ".cursor/mcp.json"},
                      {.path = h.dir / "home/.claude.json"}});
     const auto reload = [&] {
         return m.reload_if_changed(watch, process_env()) &&
@@ -360,6 +362,40 @@ TEST_CASE("mcp manager: what a half saved file keeps follows every other rule", 
         REQUIRE(reload());
         CHECK_FALSE(has_line(m.status(), "no:"));
         CHECK(has_line(m.status(), "db: not connected"));
+    }
+    SECTION("what it turned down stays down until it says otherwise") {
+        put(h.dir, ".claude/settings.json", R"({"disabledMcpjsonServers": ["no"]})");
+        // Read once at the start, as a session does: the first edit is the half saved one.
+        std::vector<std::filesystem::path> files;
+        for (const auto& w : watch.paths()) {
+            files.push_back(w.path);
+        }
+        m.start(load(files, process_env(), h.dir.path()));
+        REQUIRE(lol::test::run_until(h.io, [&m] { return m.settled(); }));
+        REQUIRE_FALSE(has_line(m.status(), "no:"));
+        put(h.dir, ".claude/settings.json", R"({"disabledMcpjsonServers": ["no"], "x")");
+        REQUIRE(reload());
+        CHECK_FALSE(has_line(m.status(), "no:"));
+        put(h.dir, ".claude/settings.json", "{}");
+        REQUIRE(reload());
+        CHECK(has_line(m.status(), "no: not connected"));
+    }
+    SECTION("headers it borrowed go with the entry they came from") {
+        const auto sent = [&] {
+            [[maybe_unused]] const auto r = lol::test::run(h.io, m.call("web", "t", {}));
+            REQUIRE_FALSE(http.requests.empty());
+            return lol::test::header_value(http.requests.back().headers, "A");
+        };
+        put(h.dir, ".mcp.json", R"({"mcpServers": {"web": {"url": "https://w.example/mcp"}}})");
+        put(h.dir,
+            ".cursor/mcp.json",
+            R"({"mcpServers": {"w": {"url": "https://w.example/mcp", "headers": {"A": "k"}}}})");
+        REQUIRE(reload());
+        CHECK(sent() == "k");
+        put(h.dir, ".mcp.json", R"({"mcpServers": {"web")");
+        put(h.dir, ".cursor/mcp.json", "{}");
+        REQUIRE(reload());
+        CHECK(sent().empty());
     }
 }
 
@@ -413,7 +449,7 @@ TEST_CASE("mcp manager: a changed server starts only after its old process has e
     Manager m(h.io.get_executor(), fast_options(), nullptr, nullptr);
     // Each server holds the lock for its whole life and exits at once when another one has it.
     const auto lock = (h.dir / "lock").string();
-    m.start({fake_stdio("fake", {{"FAKE_MCP_LOCK", lock}, {"FAKE_MCP_IGNORE_EOF", "1"}})});
+    m.reconcile({fake_stdio("fake", {{"FAKE_MCP_LOCK", lock}, {"FAKE_MCP_IGNORE_EOF", "1"}})});
     REQUIRE(lol::test::run_until(h.io, [&m] { return m.settled(); }));
     REQUIRE(listed_one(h, m, "fake").state == "ready");
 
@@ -437,7 +473,7 @@ TEST_CASE("mcp manager: a config replaced while it waits for the old server neve
         return std::uint64_t{1};
     };
     Manager m(h.io.get_executor(), o, nullptr, nullptr);
-    m.start({fake_stdio("fake", {{"FAKE_MCP_IGNORE_EOF", "1"}})});
+    m.reconcile({fake_stdio("fake", {{"FAKE_MCP_IGNORE_EOF", "1"}})});
     REQUIRE(lol::test::run_until(h.io, [&m] { return m.settled(); }));
     REQUIRE(listed_one(h, m, "fake").state == "ready");
     REQUIRE(spawned.size() == 1);
@@ -487,7 +523,7 @@ TEST_CASE("mcp manager: a server removed and added back waits for its old proces
     spawned.watch(o);
     Manager m(h.io.get_executor(), o, nullptr, nullptr);
     const auto server = fake_stdio("s", {{"FAKE_MCP_IGNORE_EOF", "1"}});
-    m.start({server});
+    m.reconcile({server});
     REQUIRE(lol::test::run_until(h.io, [&m] { return m.settled(); }));
     REQUIRE(listed_one(h, m, "s").state == "ready");
     m.reconcile({});
@@ -521,7 +557,7 @@ TEST_CASE("mcp manager: a replacement dropped while it waits never starts, unles
         return fake_stdio("q",
                           {{"FAKE_MCP_EXIT_DELAY", "0.5"}, {"FAKE_MCP_EXTRA", std::move(extra)}});
     };
-    m.start({quick("0"), slow("0")});
+    m.reconcile({quick("0"), slow("0")});
     REQUIRE(lol::test::run_until(h.io, [&m] { return m.settled(); }));
     REQUIRE(listed_one(h, m, "s").state == "ready");
     REQUIRE(listed_one(h, m, "q").state == "ready");
@@ -558,7 +594,7 @@ TEST_CASE("mcp manager: shutdown and destruction cover a server a reload is stil
     lol::test::ToolHarness h;
     std::optional<Manager> m;
     m.emplace(h.io.get_executor(), fast_options(), nullptr, nullptr);
-    m->start({fake_stdio("fake", {{"FAKE_MCP_IGNORE_EOF", "1"}})});
+    m->reconcile({fake_stdio("fake", {{"FAKE_MCP_IGNORE_EOF", "1"}})});
     REQUIRE(lol::test::run_until(h.io, [&m] { return m->settled(); }));
     std::istringstream ids(text_of(lol::test::run(h.io, m->call("fake", "whoami", {}))));
     pid_t pid = 0;
@@ -591,7 +627,7 @@ TEST_CASE("mcp manager: shutdown waits for a server whose handshake just failed"
         return std::uint64_t{1};
     };
     Manager m(h.io.get_executor(), o, nullptr, nullptr);
-    m.start({fake_stdio("fake", {{"FAKE_MCP_SILENT", "1"}, {"FAKE_MCP_IGNORE_EOF", "1"}})});
+    m.reconcile({fake_stdio("fake", {{"FAKE_MCP_SILENT", "1"}, {"FAKE_MCP_IGNORE_EOF", "1"}})});
     boost::asio::co_spawn(h.io, m.list({}), boost::asio::detached);
     REQUIRE(lol::test::run_until(h.io, [&m] { return has_line(m.status(), "fake: down"); }));
     REQUIRE(pid > 0);
@@ -617,7 +653,7 @@ TEST_CASE("mcp manager: a read-only call is not sent once the tool loses its rea
     }
     lol::test::ToolHarness h;
     Manager m(h.io.get_executor(), fast_options(), nullptr, nullptr);
-    m.start({fake_stdio("fake")});
+    m.reconcile({fake_stdio("fake")});
     REQUIRE(lol::test::run_until(h.io, [&m] { return m.settled(); }));
     CHECK(lol::test::run(h.io, m.call("fake", "echo", {}, Tier::read_only)));
     // The server announces a new list, in which echo is no longer read-only.
@@ -637,7 +673,7 @@ TEST_CASE("mcp manager: a server that died while idle is dialled again by the ne
     }
     lol::test::ToolHarness h;
     Manager m(h.io.get_executor(), fast_options(), nullptr, nullptr);
-    m.start({fake_stdio("fake")});
+    m.reconcile({fake_stdio("fake")});
     REQUIRE(lol::test::run_until(h.io, [&m] { return m.settled(); }));
     std::istringstream ids(text_of(lol::test::run(h.io, m.call("fake", "whoami", {}))));
     pid_t pid = 0;
@@ -664,7 +700,7 @@ TEST_CASE("mcp manager: destruction leaves no server process behind", "[tools][m
     {
         lol::test::ToolHarness h;
         Manager m(h.io.get_executor(), fast_options(), nullptr, nullptr);
-        m.start({fake_stdio("fake", {{"FAKE_MCP_IGNORE_EOF", "1"}})});
+        m.reconcile({fake_stdio("fake", {{"FAKE_MCP_IGNORE_EOF", "1"}})});
         REQUIRE(lol::test::run_until(h.io, [&m] { return m.settled(); }));
         REQUIRE(lol::test::run(h.io, m.call("fake", "spawn_child", {})));
         std::istringstream ids(text_of(lol::test::run(h.io, m.call("fake", "whoami", {}))));
@@ -703,7 +739,7 @@ TEST_CASE("mcp manager: stubborn servers stop side by side, under one deadline",
         servers.push_back(
             fake_stdio(name, {{"FAKE_MCP_IGNORE_EOF", "1"}, {"FAKE_MCP_IGNORE_TERM", "1"}}));
     }
-    m->start(servers);
+    m->reconcile(servers);
     for (const auto& l : lol::test::run(h.io, m->list({}))) {
         REQUIRE(l.state == "ready");
     }
@@ -734,7 +770,7 @@ TEST_CASE("mcp manager: a list of every server does not wait out one that hangs"
     auto o = fast_options();
     o.list_wait = 300ms;
     Manager m(h.io.get_executor(), o, nullptr, nullptr);
-    m.start({fake_stdio("hangs", {{"FAKE_MCP_SILENT", "1"}}), fake_stdio("quick")});
+    m.reconcile({fake_stdio("hangs", {{"FAKE_MCP_SILENT", "1"}}), fake_stdio("quick")});
     // First on its own: how long python takes to start is not what is tested.
     REQUIRE(listed_one(h, m, "quick").state == "ready");
     const auto listed = lol::test::run(h.io, m.list({}));
@@ -753,7 +789,7 @@ TEST_CASE("mcp manager: a server that comes up after its caller stopped waiting 
     std::vector<std::string> news;
     Manager m(h.io.get_executor(), fast_options(), nullptr, nullptr);
     m.on_up([&news](std::string text) { news.push_back(std::move(text)); });
-    m.start({fake_stdio("slow", {{"FAKE_MCP_DELAY", "0.5"}}), fake_stdio("quick")});
+    m.reconcile({fake_stdio("slow", {{"FAKE_MCP_DELAY", "0.5"}}), fake_stdio("quick")});
     REQUIRE(lol::test::run_until(h.io, [&m] { return m.settled(); }));
 
     // A call that waits for the dial gets the answer itself: no reminder. The hook may be set from
@@ -798,7 +834,7 @@ TEST_CASE("mcp manager: a server that never connects is given up after 6 tries",
     ServerConfig broken;
     broken.name = "broken";
     broken.command = "lol-no-such-mcp-server";
-    m.start({broken});
+    m.reconcile({broken});
     REQUIRE(lol::test::run_until(h.io, [&m] { return m.settled(); }));
     const auto state = [&] { return listed_one(h, m, "broken").state; };
     auto wait = 2s;

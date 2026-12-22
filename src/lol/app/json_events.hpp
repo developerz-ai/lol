@@ -4,7 +4,6 @@
 
 #include <chrono>
 #include <cstdint>
-#include <cstdio>
 #include <functional>
 #include <optional>
 #include <string>
@@ -109,9 +108,6 @@ public:
     void ask(const std::vector<Question>& questions, std::string_view continue_with);
     // `continue_with`: the command that goes on, when the run left work undone; empty otherwise.
     void done(int exit, std::string_view report, std::string_view continue_with = {});
-
-    // Writes to a stdio stream, flushing per line.
-    [[nodiscard]] static Write to(std::FILE* stream);
 
     // An event could not be written: the consumer missed part of the stream, so the run must
     // not report success.

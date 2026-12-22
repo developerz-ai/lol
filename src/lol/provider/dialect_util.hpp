@@ -262,7 +262,7 @@ add_data_policy(boost::json::object& body, const Endpoint& endpoint, const Reque
 // What the server says it charged for the call, in USD: OpenRouter's `usage.cost`, the same field
 // in every format (openrouter.ai/docs, Usage Accounting; a credit is a dollar). With the user's own
 // upstream key it is OpenRouter's fee alone, and what the upstream took stands beside it. nullopt
-// when a part is not said, and for a 0: a reply is no gift because its price is not known yet.
+// when a part is not said; a 0 is said, and is the cost.
 [[nodiscard]] inline std::optional<double> billed_usd(const boost::json::object& usage) {
     const auto cost = json::number_at(usage, "cost");
     if (!cost || !std::isfinite(*cost) || *cost < 0) {
@@ -278,8 +278,7 @@ add_data_policy(boost::json::object& body, const Endpoint& endpoint, const Reque
     if (own_key && (!upstream || !std::isfinite(*upstream) || *upstream <= 0)) {
         return std::nullopt;
     }
-    const auto total = own_key ? *cost + *upstream : *cost;
-    return total > 0 ? std::optional{total} : std::nullopt;
+    return own_key ? *cost + *upstream : *cost;
 }
 
 // MiniMax says what went wrong beside the reply, with HTTP 200: `base_resp: {status_code}`, 0 when

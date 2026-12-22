@@ -56,8 +56,8 @@ inline constexpr std::array kKeyShapes{
 // A query parameter that signs a URL: whoever has the URL has what it opens, until it expires. Its
 // value is redacted, the rest of the URL stays readable. Matched only after `?`, `&`, `&amp;` or
 // JSON's `\u0026`, so prose, code and headers never match; the value is at least `min_value` of
-// [A-Za-z0-9_-] and % + / = . ~, with a digit and a letter. The guards do not refuse them: a
-// fixture may hold an expired one.
+// [A-Za-z0-9_-] and % + / = . ~, with a digit and a letter, or 64 hex digits. The guards do not
+// refuse them: a fixture may hold an expired one.
 struct SignedParam {
     std::string_view text; // up to the value's fixed start: redaction begins after the `=`
     std::size_t min_value; // counted after `text`
@@ -127,7 +127,8 @@ private:
         std::size_t length;
         Kind kind;
         std::size_t min_tail = 0; // shapes: chars of the tail's alphabet after the prefix
-        bool mixed = false;       // shapes: the tail must hold a digit and a letter
+        bool mixed = false;       // shapes: the tail must hold a digit and a letter, or, a
+                                  // parameter's, be 64 hex digits
         bool param = false;       // a signed URL's: starts at its separator, has the wide alphabet
         std::size_t shown = 0;    // bytes of the match that stay readable: `?sig=`
 

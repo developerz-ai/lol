@@ -9,6 +9,7 @@
 #include <chrono>
 #include <ctime>
 #include <format>
+#include <random>
 #include <span>
 
 using namespace lol::ui;
@@ -242,6 +243,33 @@ TEST_CASE("ui markdown: a word cut over many rows of a cell is whole, and costs 
     CHECK(large < 8 * small);
 }
 
+TEST_CASE("ui markdown: code keeps its blanks, in a block, a sentence and a table", "[ui]") {
+    for (const bool color : {false, true}) {
+        const auto show = [color](std::string_view doc) {
+            auto lines = render_markdown(doc, 40, Style{.color = color});
+            std::ranges::transform(lines, lines.begin(), text::strip_ansi);
+            return lines;
+        };
+        CHECK(show("```sh\ncat <<E\ntwo  \n   \n\nE\n```\n") ==
+              V{"  cat <<E", "  two  ", "     ", "", "  E"});
+        CHECK(show("Set `a  b` and `c  ` now\n") == V{"Set a  b and c   now"});
+        CHECK(show("| k | v |\n|---|---|\n| `a  b` | `c   d  ` |\n") ==
+              V{"k    │ v", "─────┼────────", "a  b │ c   d  "});
+    }
+    // Too narrow: the row ends at the cell's edge, or at a single blank.
+    CHECK(
+        render_markdown("| k | v |\n|---|---|\n| `ls     -l     --sort=size --reverse` | some |\n",
+                        30,
+                        Style{}) == V{"k                       │ v",
+                                      "────────────────────────┼─────",
+                                      "ls     -l     --sort=si │ some",
+                                      "ze --reverse            │"});
+    // No room for columns: a record.
+    CHECK(render_markdown("| key | value |\n|---|---|\n| `a  b` | `c   d` some more words |\n",
+                          14,
+                          Style{}) == V{"a  b", "  value: c   d", "  some more", "  words"});
+}
+
 TEST_CASE("ui markdown: a code block shows line by line, not when it closes", "[ui]") {
     MarkdownStream stream{80, Style{.color = true}};
     CHECK(stream.feed("Look:\n```cpp\nint") == V{"Look:"});
@@ -255,18 +283,43 @@ TEST_CASE("ui markdown: a code block shows line by line, not when it closes", "[
 }
 
 TEST_CASE("ui markdown: a fence that is not one, not at the margin or never closed", "[ui]") {
+    static constexpr const char* kDetails =
+        "<details>\n<summary>log</summary>\n```\na\n\nb // *x*\n```\n</details>\n\n**after**\n";
     for (const std::string_view doc : {"```x``` is a span\n\nmore\n",
                                        "- item\n\n  ```py\n  if x:\n  ```\n- next\n",
                                        "text\n```sh\nmake\n\n\nend",
                                        "```\n```\n\nafter\n",
                                        "a\n\n```\n```\n\nb\n",
                                        "~~~diff\n@@ -1 +1 @@\n-a\n+b\n~~~\n~~~\nx\n~~~~",
+                                       "```sh\ncat <<E\ntwo  \n   \n\nE\n```\n",
+                                       "<pre>\n```\nint x;\n```\n</pre>\n",
+                                       kDetails,
+                                       "<!-- a\n```\nx\n\n-->\n```\ny\n",
+                                       "<script>\n\n~~~\na\n</script>\n~~~\nb\n",
                                        "```\r\nx\r\n```\r\ny\r\n"}) {
         const auto whole = render_markdown(doc, 80, Style{.color = true});
         for (const std::size_t chunk : {1UZ, 2UZ, 7UZ, 4096UZ}) {
             INFO(test::visible(doc) << " in chunks of " << chunk);
             CHECK(stream_all(doc, chunk, 80, Style{.color = true}) == whole);
         }
+    }
+}
+
+TEST_CASE("ui markdown: whatever stands above a fence, a stream is the whole text", "[ui]") {
+    const std::vector<std::string_view> lines{
+        "",       "",           "```",     "```sh",     "~~~~",        "a `b  c` **d**",
+        "<pre>",  "</pre>",     "<!-- e",  "-->",       "<script>",    "<details>",
+        "<div>",  "  <b>f</b>", "<?php",   "<![CDATA[", "<https://x>", "- item",
+        "  more", "    four",   "> quote", "# Title",   "two  ",       "---"};
+    std::mt19937 rng(20261222);
+    for (int round = 0; round < 2000; ++round) {
+        std::string doc;
+        for (auto n = 1 + rng() % 8; n > 0; --n) {
+            doc += std::string{lines[rng() % lines.size()]} + "\n";
+        }
+        INFO(doc);
+        REQUIRE(stream_all(doc, 1 + rng() % 7, 60, Style{.color = true}) ==
+                render_markdown(doc, 60, Style{.color = true}));
     }
 }
 

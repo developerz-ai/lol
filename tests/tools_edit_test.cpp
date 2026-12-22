@@ -936,6 +936,24 @@ TEST_CASE("edit: no line number of a pasted `new` ever reaches the file", "[tool
     }
 }
 
+TEST_CASE("edit: a numbered line is unique where it is the only whole line", "[tools][edit]") {
+    // The look for a second place counted the `run()` inside `rerun()`.
+    ToolHarness h;
+    const auto p = put(h.dir, "a.js", "run()\nrerun()\n");
+    read_it(h, p);
+    auto r = h.call(lol::tools::edit_tool(), one_edit(p, "1: run()", "1: stop()"));
+    INFO(r.content);
+    CHECK_FALSE(r.is_error);
+    CHECK(slurp(h.dir, "a.js") == "stop()\nrerun()\n");
+    // Twice at the start of a line is still twice, overlapping or not.
+    (void)put(h.dir, "a.js", "a\na\na\n");
+    read_it(h, p);
+    r = h.call(lol::tools::edit_tool(), one_edit(p, "1: a\n2: a", "1: b"));
+    INFO(r.content);
+    CHECK(r.is_error);
+    CHECK(slurp(h.dir, "a.js") == "a\na\na\n");
+}
+
 TEST_CASE("edit: text that starts with a number of its own is kept as it is", "[tools][edit]") {
     ToolHarness h;
     const auto p = put(h.dir, "codes.yml", "200: OK\n404: Not found\nGone\n");

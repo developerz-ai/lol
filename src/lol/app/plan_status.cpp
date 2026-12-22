@@ -70,8 +70,10 @@ public:
     bool hold(std::string_view text, std::size_t& i) {
         const char c = text[i];
         if (open_ != 0) {
-            if (c == '\\' && open_ == '"') {
-                ++i; // an escaped character, never the closing quote
+            // An escaped character is never the closing quote, and `''` is one apostrophe.
+            if ((c == '\\' && open_ == '"') ||
+                (c == '\'' && open_ == c && text.substr(i + 1).starts_with(c))) {
+                ++i;
             } else if (c == open_) {
                 open_ = 0;
             }
@@ -572,7 +574,7 @@ bool update_prs(Doc& doc, const std::vector<agent::PrEntry>& prs) {
         auto& map = item.map;
         const auto before = map.text();
         map.set("number", std::to_string(pr.number));
-        map.set("state", pr.state.empty() ? "open" : pr.state);
+        map.set("state", pr.state == "merged" || pr.state == "closed" ? pr.state : "open");
         if (!pr.base.empty() && !map.get("base")) {
             map.set("base", pr.base);
         }

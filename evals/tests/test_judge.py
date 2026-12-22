@@ -655,11 +655,11 @@ class ProviderTest(unittest.TestCase):
         post(self.url, {"messages": history, "tools": tools})
         self.assertEqual(seen, [1])
 
-    def test_the_provider_keeps_the_verdicts_it_gave_and_what_each_call_came_to(self):
+    def test_the_provider_keeps_the_last_verdict_it_gave_and_what_each_call_came_to(self):
         marker = judge.judge_marker()
         post(self.url, {"messages": [{"role": "system", "content": marker},
                                      {"role": "user", "content": self.case.final}]})
-        self.assertEqual(self.provider.verdicts["fix-0"].get(timeout=5)["verdict"], "met")
+        self.assertEqual(self.provider.said["fix-0"]["verdict"], "met")
         tools = [{"function": {"name": "task"}}]
         post(self.url, {"tools": tools, "messages": [
             {"role": "user", "content": "go"}, {"role": "assistant"},
@@ -777,6 +777,34 @@ class AddedLineTest(unittest.TestCase):
             reply = judge.sse({"content": f'{{"verdict": "{verdict}", "wait": {wait}}}'})
             self.assertIs(judge.verdict_in(reply)["wait"], waits)
         self.assertIsNone(judge.verdict_in(b""))
+
+
+class TerminalTest(unittest.TestCase):
+    """The REPL cases score what lol says of the verdict, never what the judge was heard to say."""
+
+    def run_as(self, prints: str) -> dict | None:
+        """The verdict of a run whose judge replied `met`, with a program in lol's place."""
+        case = next(c for c in judge.CASES if c.name == "added-no-pr")
+        said = {"verdict": "met", "gaps": ["of the reply"]}
+        provider = mock.Mock(on_step={}, oks={}, said={"s": said})
+        with tempfile.TemporaryDirectory() as home:
+            lol = Path(home) / "lol"
+            lol.write_text(f"#!/bin/sh\n{prints}\n")
+            lol.chmod(0o755)
+            verdict, _ = judge.on_a_terminal(str(lol), case, "s", provider, Path(home),
+                                             {"PATH": os.environ["PATH"]})
+        return verdict
+
+    def test_the_verdict_is_the_line_lol_prints(self):
+        for line, want in (("✓ judge: met", "met"), ("✗ judge: not met · one gap", "not_met")):
+            with self.subTest(line):
+                verdict = self.run_as(f"echo '… judge: waits for what still runs'; echo '{line}'; "
+                                      "sleep 60")
+                self.assertEqual(verdict, {"verdict": want, "gaps": ["of the reply"]})
+
+    def test_a_reply_lol_did_not_take_is_no_verdict(self):
+        # Cut off at its limit, or lol gone before it read it: `met` was on its way, not taken.
+        self.assertIsNone(self.run_as("echo 'judge reply cut off'"))
 
 
 class UsageTest(unittest.TestCase):

@@ -73,6 +73,19 @@ std::string_view thing_named(std::string_view word) {
                : std::string_view{};
 }
 
+// Does `text` name it, and not only something longer: `#12`, not `#123`?
+bool names(std::string_view text, std::string_view thing) {
+    const auto goes_on = [&text](std::size_t at) {
+        return at < text.size() && (letter(text[at]) || digit(text[at]) || text[at] == '_');
+    };
+    for (auto at = text.find(thing); at != text.npos; at = text.find(thing, at + 1)) {
+        if ((at == 0 || !goes_on(at - 1)) && !goes_on(at + thing.size())) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // The things `earlier` names and `later` does not, each once.
 std::vector<std::string_view> left_out(std::string_view later, std::string_view earlier) {
     std::vector<std::string_view> out;
@@ -86,7 +99,7 @@ std::vector<std::string_view> left_out(std::string_view later, std::string_view 
         const auto word = earlier.substr(0, earlier.find_first_of(kBetween));
         earlier.remove_prefix(word.size());
         if (const auto name = thing_named(word);
-            !name.empty() && !later.contains(name) && !std::ranges::contains(out, name)) {
+            !name.empty() && !names(later, name) && !std::ranges::contains(out, name)) {
             out.push_back(name);
         }
     }
@@ -158,7 +171,6 @@ void Report::add(std::string said) {
         return;
     }
     const bool report = is_final_report(said);
-    const bool as_whole = (report || !whole_) && said.size() >= text_.size();
     if (kept()) {
         // What was said before the last word may be what this takes back.
         const auto since = text_.rfind(kSince);
@@ -166,12 +178,16 @@ void Report::add(std::string said) {
         if (in_sentences(last).contains(in_sentences(said))) {
             return;
         }
-        if (!whole_ && !report && said_in(words_of(text_), words_of(said)) >= 60) {
-            text_ = std::move(said); // the answer again, as a whole
-            return;
-        }
     }
-    if (!kept() || (as_whole && left_out(said, text_).empty())) {
+    const auto told = words_of(text_);
+    const auto tells = words_of(said);
+    // An answer is given again only with every number in it; in a report they move on.
+    const bool as_much = report || (!whole_ && std::ranges::all_of(told, [&](const auto& word) {
+                             return std::ranges::none_of(word, digit) || tells.contains(word);
+                         }));
+    const bool again = !report && said_in(told, tells) >= 60;
+    if (!kept() ||
+        (as_much && (again || (said.size() >= text_.size() && left_out(said, text_).empty())))) {
         text_ = std::move(said);
         whole_ = report;
         return;

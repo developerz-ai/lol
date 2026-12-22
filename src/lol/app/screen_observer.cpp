@@ -221,11 +221,14 @@ void ScreenObserver::end_run(std::string_view report) {
     // The last reply is on the screen already, and is the report, or how it starts, most of the
     // time; what lol adds at the report's end came after the verdict. After a judge round the last
     // reply can be the answer to a gap: then the report shows whole.
+    // Whole lines only: "Added auth" is not how "Added authentication" starts.
     auto rest = trimmed(report);
     if (const auto& start = judged.empty() ? said : judged;
-        !start.empty() && rest.starts_with(start)) {
+        !start.empty() && (std::string{rest} + "\n").starts_with(start + "\n")) {
         rest.remove_prefix(start.size());
-        rest.remove_suffix(!judged.empty() && rest.ends_with(said) ? said.size() : 0);
+        if (!judged.empty() && rest.ends_with("\n" + said)) {
+            rest.remove_suffix(said.size());
+        }
         rest = trimmed(rest);
     }
     auto lines = markdown_.feed(rest);

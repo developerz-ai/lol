@@ -3,6 +3,8 @@
 // The PR verdict (contracts § 3b): one word the agent acts on, decided by a pure function over the
 // facts one GraphQL call gathered. Table-tested in tests/forge_verdict_test.cpp.
 
+#include "lol/tools/forge/threads.hpp"
+
 #include <boost/json/value.hpp>
 
 #include <chrono>
@@ -12,6 +14,7 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -62,10 +65,15 @@ void drop_superseded(std::vector<Check>& checks);
 
 // A person of the repository commented on the PR, outside its threads, and nobody answered yet.
 struct Unanswered {
-    std::string id; // pr_write reply answers it by this
+    std::string id;      // pr_write reply answers it by this
+    std::string updated; // GitHub's updatedAt: an edit is something new to read
     std::string author;
     std::string said; // its first line, cut
 };
+
+// Those among `comments` (answers marked: threads.hpp); never the PR author's own.
+[[nodiscard]] std::vector<Unanswered> unanswered_of(std::span<const ConversationComment> comments,
+                                                    std::string_view opener);
 
 struct PrFacts {
     // Ordered by alignment, the ints and bools last, so the struct carries no padding to speak of.
@@ -87,13 +95,13 @@ struct PrFacts {
     std::vector<std::string> bots_here; // every bot that reviewed or commented on the PR
     std::vector<std::pair<std::string, std::string>> refusals; // bot → how it said it will not
     std::set<std::string> outside;                             // who said something outside threads
-    std::vector<Unanswered> unanswered;                        // the last 30 comments' own
+    std::vector<Unanswered> unanswered;                        // of the whole conversation
     std::vector<std::string> changes_by; // whose latest review requests changes
     std::vector<std::string> unapproved; // workflows that wait for a maintainer to allow them
-    std::string dropped;                 // why the merge queue dropped this very head; else empty
-    std::optional<TimePoint> queued_at;  // in the merge queue since then
-    std::string queue_state;             // its entry there: "position 2, awaiting_checks"
-    std::vector<std::string> changed;    // the paths it changes; empty when not all were read
+    std::string dropped; // the merge queue's last drop, in words; empty: none, or an earlier head's
+    std::optional<TimePoint> queued_at; // in the merge queue since then
+    std::string queue_state;            // its entry there: "position 2, awaiting_checks"
+    std::vector<std::string> changed;   // the paths it changes; empty when not all were read
     std::string
         files_cursor; // non-empty: `changed` holds a first page; fetch_status pages the rest
     // The check names the base branch requires (branch protection and rulesets). Read only when

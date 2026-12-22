@@ -14,6 +14,22 @@
 
 namespace lol::guards {
 
+namespace {
+
+// Where the kernel goes: `link/..` is the directory above the one `link` points to. As it is
+// written wherever that is the same.
+std::filesystem::path kernel_path(const std::filesystem::path& path) {
+    auto plain = path.lexically_normal();
+    if (!std::ranges::contains(path, std::filesystem::path(".."))) {
+        return plain;
+    }
+    std::error_code ec;
+    auto real = std::filesystem::weakly_canonical(path, ec);
+    return ec || real == std::filesystem::weakly_canonical(plain, ec) ? plain : real;
+}
+
+} // namespace
+
 std::optional<GitCall> git_call(const Words& w, const std::filesystem::path& cwd) {
     auto i = command_index(w);
     if (i >= w.size() || basename(w[i]) != "git") {
@@ -23,8 +39,7 @@ std::optional<GitCall> git_call(const Words& w, const std::filesystem::path& cwd
     for (++i; i < w.size(); ++i) {
         const auto& a = w[i];
         if (a == "-C" && i + 1 < w.size()) {
-            const std::filesystem::path d(w[++i]);
-            g.dir = (d.is_absolute() ? d : g.dir / d).lexically_normal();
+            g.dir = kernel_path(g.dir / w[++i]);
         } else if ((a == "-c" || a == "--git-dir" || a == "--work-tree" || a == "--namespace") &&
                    i + 1 < w.size()) {
             ++i;

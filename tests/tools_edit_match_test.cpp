@@ -209,6 +209,10 @@ TEST_CASE("find_unnumbered", "[tools][edit_match]") {
     const auto whole_line = find_unnumbered("run()\nrerun()\n", "1: run()", "go()");
     REQUIRE(whole_line);
     CHECK(must(*whole_line).match.spans.size() == 1); // so `all` does not reach into `rerun()`
+    // Both ways to read the number fit a line: the one the number names is meant, else neither.
+    CHECK(old_of("    run();\n   run();\n", "1:    run();") == "    run();");
+    CHECK(old_of("    run();\n   run();\n", "2:    run();") == "   run();");
+    CHECK(old_of("    run();\n   run();\n", "9:    run();") == "<none>");
     // A file with numbers of its own: only on the line the number names.
     CHECK(old_of("a\n7: b\n", "7: a") == "<none>");
     CHECK(old_of("a\n7: b\n", "2: 7: b") == "7: b");

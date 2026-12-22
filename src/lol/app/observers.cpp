@@ -10,10 +10,13 @@
 #include <unistd.h>
 
 #include <boost/json/value.hpp>
+#include <climits>
 
 #include <algorithm>
 #include <array>
-#include <cstdio>
+#include <atomic>
+#include <cerrno>
+#include <cstddef>
 #include <ctime>
 #include <format>
 #include <functional>
@@ -362,10 +365,58 @@ void JsonObserver::on_notice(std::string_view text) {
     events_.notice(text);
 }
 
-void tell_stderr(std::string_view text) noexcept {
-    if (std::fwrite(text.data(), 1, text.size(), stderr) != text.size()) {
-        std::clearerr(stderr); // nobody is left to tell
+namespace {
+
+// NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables): the process has one stop
+std::atomic<int> g_stop_fd = -1;
+
+} // namespace
+
+void give_up_after(int stop_fd) noexcept {
+    g_stop_fd = stop_fd;
+}
+
+bool write_all(int fd, std::string_view text) noexcept {
+    constexpr int kStallMs = 2000;
+    static std::array<std::atomic<bool>, 2> given_up{}; // stdout, stderr
+    std::atomic<bool> of_this_call = false;
+    auto& gone = fd == STDOUT_FILENO   ? given_up[0]
+                 : fd == STDERR_FILENO ? given_up[1]
+                                       : of_this_call;
+    bool stopped = false;
+    while (!text.empty()) {
+        if (gone) {
+            return false;
+        }
+        std::array<pollfd, 2> on{
+            {{.fd = fd, .events = POLLOUT, .revents = 0},
+             {.fd = stopped ? -1 : g_stop_fd.load(), .events = POLLIN, .revents = 0}}};
+        const int ready = ::poll(on.data(), on.size(), stopped ? kStallMs : -1);
+        if (ready < 0 && errno != EINTR) {
+            return false;
+        }
+        if (ready == 0) {
+            gone = true;
+        }
+        if (ready <= 0) {
+            continue;
+        }
+        if (on[0].revents == 0) { // the signal, and no room
+            stopped = true;
+            continue;
+        }
+        // At most what a pipe that has room takes without blocking.
+        const auto n = ::write(fd, text.data(), std::min<std::size_t>(text.size(), PIPE_BUF));
+        if (n < 0 && errno != EINTR && errno != EAGAIN) {
+            return false;
+        }
+        text.remove_prefix(n < 0 ? 0 : static_cast<std::size_t>(n));
     }
+    return true;
+}
+
+void tell_stderr(std::string_view text) noexcept {
+    static_cast<void>(write_all(STDERR_FILENO, text)); // else nobody is left to tell
 }
 
 bool stdout_widowed() noexcept {

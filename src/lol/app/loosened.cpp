@@ -65,10 +65,6 @@ guards::Loosening unscanned_new_files() {
             .text = {}};
 }
 
-// At most this many lines in the report's section: a codemod that skips a thousand tests is told
-// in a screenful, with the count of the rest.
-constexpr std::size_t kLoosenedShown = 40;
-
 // `rows` without those `known` holds too, matched by file, kind and text, since a line may have
 // moved.
 std::vector<guards::Loosening> beyond(const std::vector<guards::Loosening>& known,
@@ -88,19 +84,35 @@ std::vector<guards::Loosening> beyond(const std::vector<guards::Loosening>& know
     return rows;
 }
 
-std::string shown(const std::vector<guards::Loosening>& rows, std::string_view record) {
-    std::string out;
-    std::size_t found = 0;
+// A row for each, but one for the assertions of a file, `2 existing assertions changed or removed`,
+// where the first of them stood.
+std::string shown(std::vector<guards::Loosening> rows, std::string_view record, std::size_t most) {
+    constexpr std::string_view kAssertion = "existing assertion";
+    std::unordered_map<std::string, std::size_t> assertions; // by file and kind
     for (const auto& l : rows) {
-        if (++found <= kLoosenedShown) {
-            out += l.line == 0 ? std::format("- {}: {}\n", l.file, l.what)
-                               : std::format("- {}:{} {}\n", l.file, l.line, l.what);
-        }
+        ++assertions[l.file + '\0' + l.what];
     }
-    if (found > kLoosenedShown) {
+    std::erase_if(rows, [&](guards::Loosening& l) {
+        if (!l.what.starts_with(kAssertion)) {
+            return false;
+        }
+        const auto count = std::exchange(assertions[l.file + '\0' + l.what], 0);
+        l.what = std::format("{} {}{}{}",
+                             count,
+                             kAssertion,
+                             count == 1 ? "" : "s",
+                             std::string_view(l.what).substr(kAssertion.size()));
+        return count == 0;
+    });
+    std::string out;
+    for (const auto& l : rows | std::views::take(most)) {
+        out += l.line == 0 ? std::format("- {}: {}\n", l.file, l.what)
+                           : std::format("- {}:{} {}\n", l.file, l.line, l.what);
+    }
+    if (rows.size() > most) {
         out += std::format("- … and {} more: `git diff -U0 {}` and the untracked files show "
                            "every one\n",
-                           found - kLoosenedShown,
+                           rows.size() - most,
                            record.substr(0, 12));
     }
     if (!out.empty()) {
@@ -141,14 +153,17 @@ loosened_since(ProcessShell& shell, fs::path cwd, std::string commit) {
 asio::awaitable<std::string> loosened_rows(ProcessShell& shell,
                                            fs::path cwd,
                                            RunStart start,
-                                           std::optional<std::vector<guards::Loosening>> before) {
+                                           std::optional<std::vector<guards::Loosening>> before,
+                                           std::size_t most) {
     if (!before || start.commit.empty()) {
         co_return std::string{};
     }
+    const auto since = start.commit.substr(0, 12);
     const auto baseline = co_await gate_baseline(shell, cwd, std::move(start));
     if (!baseline) { // measured from the start, others' merged work would stand here as the run's
         log::warn("gate check: baseline: {}", baseline.error());
-        co_return std::string{};
+        co_return std::format(
+            "Cannot tell what this run changed in the tests since {}: {}", since, baseline.error());
     }
     auto now = co_await loosened_since(shell, cwd, baseline->tree);
     if (!now) {
@@ -168,7 +183,7 @@ asio::awaitable<std::string> loosened_rows(ProcessShell& shell,
     std::erase_if(*now, [&baseline](const guards::Loosening& l) {
         return baseline->unknown.contains(l.file);
     });
-    co_return shown(beyond(*before, std::move(*now)), baseline->tree);
+    co_return shown(beyond(*before, std::move(*now)), baseline->tree, most);
 }
 
 } // namespace lol::app

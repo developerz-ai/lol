@@ -1174,6 +1174,43 @@ TEST_CASE("audit: a file lol itself prints into is nobody's change", "[agent][su
     CHECK_FALSE(state.files.contains("err.txt"));
 }
 
+TEST_CASE("audit: a patch to the index alone is a change, in a checkout of any name",
+          "[agent][subagents]") {
+    const lol::test::TempDir dir;
+    const auto repo = dir.path() / "project ";
+    fs::create_directories(repo);
+    RealShell shell;
+    const auto git = [&](const std::string& command) {
+        const auto ran = run_async([&](auto) { return shell.run(command, repo); });
+        REQUIRE(ran.has_value());
+        INFO(command << ": " << ran->output);
+        REQUIRE(ran->exit_code == 0);
+    };
+    const auto seen = [&] { return run_async([&](auto) { return tree_state(shell, repo); }); };
+    git("git init -q && echo one > a.txt && echo one > b.txt && git add . && git -c user.name=a "
+        "-c user.email=a commit -qm a && echo two > a.txt && git add a.txt && echo mine > b.txt");
+    const auto before = seen();
+    CHECK(before.top == fs::canonical(repo));
+    CHECK(before.files.size() == 2);
+    const auto changed = [&] {
+        const Ownership ownership(repo);
+        const auto after = seen();
+        const auto changes = run_async([&](auto) {
+            return changes_between(shell, ownership, "worker", false, before, after, 0);
+        });
+        std::vector<std::string> out;
+        for (const auto& each : changes.outside) {
+            out.push_back(each.path);
+        }
+        return out;
+    };
+    CHECK(changed().empty());
+    git("git add b.txt"); // the bytes of the tree
+    CHECK(changed().empty());
+    git("git update-index --cacheinfo 100644,$(echo three | git hash-object -w --stdin),a.txt");
+    CHECK(changed() == std::vector<std::string>{"a.txt"});
+}
+
 TEST_CASE("task: files a command changed outside the set are reported", "[agent][subagents]") {
     Hive_ h;
     h.provider.respond([&](const auto& req) -> FakeProvider::Reply {

@@ -57,27 +57,46 @@ std::vector<std::pair<std::string, std::string>> ran_claims(std::string_view rep
     return out;
 }
 
-// Does a `Ran:` result say the command passed? A zero count of failures (`12 passed, 0 failed`,
-// `0 errors`) says so; any other mention of a failure or an error does not.
+// Does a `Ran:` result say the command passed? Failures that are counted as none say so (`0
+// failed`, `0 tests failed out of 42`, `Errors: 0`); any other mention of a failure or an error
+// does not.
 bool claims_pass(std::string_view result) {
-    std::string rest(result);
     bool zero_failures = false;
-    for (const std::string_view zero :
-         {"0 failed", "0 failures", "0 failure", "0 errors", "0 error"}) {
-        for (auto at = rest.find(zero); at != std::string::npos; at = rest.find(zero, at + 1)) {
-            if (at == 0 || std::isdigit(static_cast<unsigned char>(rest[at - 1])) == 0) {
-                rest.replace(at, zero.size(), " ");
-                zero_failures = true;
+    for (auto rest = result; !rest.empty();) {
+        const auto clause = rest.substr(0, rest.find_first_of(",;.()"));
+        rest.remove_prefix(std::min(clause.size() + 1, rest.size()));
+        std::vector<std::string> words;
+        bool inside = false;
+        for (const char c : clause) {
+            const bool letter = std::isalnum(static_cast<unsigned char>(c)) != 0;
+            if (letter && !inside) {
+                words.emplace_back();
             }
+            if (letter) {
+                words.back() += c;
+            }
+            inside = letter;
         }
-    }
-    if (rest.contains("fail") || rest.contains("error")) {
-        return false;
+        for (std::size_t i = 0; i < words.size(); ++i) {
+            if (!words[i].contains("fail") && !words[i].contains("error")) {
+                continue;
+            }
+            auto count = i;
+            while (count > 0 && (count == i || words[count].starts_with("test") ||
+                                 words[count].starts_with("case"))) {
+                --count;
+            }
+            if (words[count] != "0" && words[count] != "no" &&
+                (i + 1 == words.size() || words[i + 1] != "0")) {
+                return false;
+            }
+            zero_failures = true;
+        }
     }
     return zero_failures || std::ranges::any_of(
                                 std::array<std::string_view, 6>{
                                     "pass", "ok", "exit 0", "exit=0", "green", "succeed"},
-                                [&](std::string_view w) { return rest.contains(w); });
+                                [&](std::string_view w) { return result.contains(w); });
 }
 
 // The words of a plain command (no quotes, see ran_exactly), without the wrappers that do not

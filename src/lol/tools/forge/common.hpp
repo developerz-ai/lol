@@ -43,6 +43,10 @@ fetch_threads(GhRunner& gh,
               std::vector<Said>* said = nullptr,
               std::vector<ConversationComment>* conversation = nullptr);
 
+// The PR's whole conversation, oldest first, with what is answered marked.
+[[nodiscard]] boost::asio::awaitable<std::expected<std::vector<ConversationComment>, std::string>>
+fetch_conversation(GhRunner& gh, std::int64_t pr, const std::filesystem::path& cwd);
+
 [[nodiscard]] int unresolved_count(const std::vector<ReviewThread>& threads);
 
 // The status GraphQL document (exposed for the fixture test).

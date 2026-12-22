@@ -40,10 +40,11 @@ bool word_char(char c) {
     return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '_';
 }
 
-// The first coverage floor `text` of `file` sets, and its number: `fail_under = 80`,
-// `"lines": 92.5`.
-std::optional<std::pair<std::string, double>> coverage_floor(std::string_view file,
-                                                             std::string_view text) {
+// The coverage floors `text` of `file` sets, with their numbers: `fail_under = 80`,
+// `"lines": 92.5`, and Jest's `lines: -10`, at most ten uncovered.
+std::vector<std::pair<std::string, double>> coverage_floors(std::string_view file,
+                                                            std::string_view text) {
+    std::vector<std::pair<std::string, double>> out;
     static constexpr std::array<std::string_view, 10> kKeys{"fail_under",
                                                             "fail-under",
                                                             "cov-fail-under",
@@ -77,12 +78,14 @@ std::optional<std::pair<std::string, double>> coverage_floor(std::string_view fi
                 continue;
             }
             double value = 0;
+            const auto number = digits - (rest[digits - 1] == '-' ? 1 : 0);
             (void)std::from_chars(
-                rest.data() + digits, rest.data() + rest.size(), value, std::chars_format::fixed);
-            return std::pair{std::string(key), value};
+                rest.data() + number, rest.data() + rest.size(), value, std::chars_format::fixed);
+            out.emplace_back(key, value);
+            break;
         }
     }
-    return std::nullopt;
+    return out;
 }
 
 } // namespace
@@ -346,12 +349,12 @@ Expectation expectation(std::string_view line) {
                                                                "abs"};
     static constexpr std::array<std::string_view, 5> kWords{
         "assert", "expect", "should", "not_", "to_not"};
-    static constexpr std::array<std::string_view, 34> kValues{
-        "true",     "false",  "null",      "nil",     "undefined", "is",    "not",
-        "notEqual", "eq",     "ne",        "lt",      "gt",        "le",    "ge",
-        "equal",    "eql",    "deepEqual", "same",    "least",     "most",  "above",
-        "below",    "deep",   "include",   "contain", "match",     "throw", "throws",
-        "raises",   "truthy", "falsy",     "ok",      "refute",    "notOk"};
+    static constexpr std::array<std::string_view, 36> kValues{
+        "and",   "or",       "true",      "false", "null",  "nil",    "undefined", "is",
+        "not",   "notEqual", "eq",        "ne",    "lt",    "gt",     "le",        "ge",
+        "equal", "eql",      "deepEqual", "same",  "least", "most",   "above",     "below",
+        "deep",  "include",  "contain",   "match", "throw", "throws", "raises",    "truthy",
+        "falsy", "ok",       "refute",    "notOk"};
     const auto upper = [](char c) { return c >= 'A' && c <= 'Z'; };
     const auto matcher = [upper](std::string_view w) { // toBe, to_eq; not `total`
         return w.size() > 2 && w.starts_with("to") && (upper(w[2]) || w[2] == '_');
@@ -387,6 +390,9 @@ Expectation expectation(std::string_view line) {
                        !std::ranges::contains(kBuiltin, word)) {
                 out.calls.emplace(word);
             }
+        } else if ((c == '&' || c == '|') && i < line.size() && line[i] == c) {
+            keep(line.substr(from, 2));
+            ++i;
         } else if (i < line.size() && line[i] == '>' && (c == '=' || c == '-')) {
             ++i; // `=>`, `->`: no comparison
         } else if (c == '=' || c == '!' || c == '<' || c == '>') {
@@ -447,11 +453,24 @@ private:
 
     using Floors = std::map<std::string, std::multimap<std::uint64_t, Floor>>; // by key and line
 
+    struct Off { // a line that turns a check off
+        std::string directive{};
+        std::string on{}; // of a decorator: the test below it, or else its place
+        Loosening row{};
+    };
+
     struct Gone { // a line the file lost
         std::uint64_t line = 0;
         std::string text;
         Expectation expects{}; // of an assertion
         bool back = false;     // that a new one stands for
+    };
+
+    struct Conflict {
+        std::uint64_t line = 0;
+        std::vector<Gone> first{}; // the assertions of its first side
+        bool in_second = false;
+        bool second_checks = false;
     };
 
     void line(const DiffLine& dl) {
@@ -463,34 +482,64 @@ private:
         }
         const auto text = trimmed(dl.text);
         const bool checks = in_tests_ && asserts(dl.file, text);
-        if (dl.kind == '-' && in_conflict(dl.text)) {
+        if (dl.kind == '-' && in_conflict(dl, text, checks)) {
             return;
         }
-        names(dl, text);
         const bool gone = dl.kind == '-';
-        if (const auto c = has_floors_ ? coverage_floor(file_, dl.text) : std::nullopt) {
-            (gone ? floors_ : floors_come_)[c->first].emplace(
-                dl.line, Floor{.value = c->second, .text = std::string(text)});
+        // Lines that replace each other share the place where their block starts.
+        if (gone || last_kind_ != '+' || dl.line != last_line_ + 1) {
+            place_ = dl.line;
         }
-        if (auto off = off_by(dl.text); off && gone) {
-            off_.insert(std::move(off->second));
-        } else if (off) {
-            off_come_.emplace_back(std::move(off->second),
-                                   Loosening{.file = file_,
-                                             .line = dl.line,
-                                             .what = std::string(off->first),
-                                             .text = std::string(text)});
+        stands_on(dl.kind, text, names(dl, text));
+        last_kind_ = dl.kind;
+        last_line_ = dl.line;
+        for (auto& [key, value] : has_floors_ ? coverage_floors(file_, dl.text)
+                                              : std::vector<std::pair<std::string, double>>{}) {
+            (gone ? floors_ : floors_come_)[key].emplace(
+                dl.line, Floor{.value = value, .text = std::string(text)});
+        }
+        if (auto off = off_by(dl.text)) {
+            const bool decorator = decorates(text);
+            auto& all = gone ? off_ : off_come_;
+            all.push_back({.directive = std::move(off->second),
+                           .on = decorator ? std::format("line {}", place_) : std::string{},
+                           .row = {.file = file_,
+                                   .line = dl.line,
+                                   .what = std::string(off->first),
+                                   .text = std::string(text)}});
+            if (decorator) {
+                decorators_.push_back(all.size() - 1);
+                decorators_place_ = place_;
+            }
         }
         if (checks && gone) {
-            gone_.push_back(
-                {.line = dl.line, .text = std::string(text), .expects = expectation(text)});
+            gone_.push_back(lost(dl, text));
         } else if (checks) {
             come_.push_back(expectation(text));
         }
     }
 
-    // A test by its name, wherever in the file it stands and whatever it checks.
-    void names(const DiffLine& dl, std::string_view text) {
+    static bool decorates(std::string_view text) {
+        return text.starts_with('@') || text.starts_with("#[");
+    }
+
+    // `test` stands below the decorators read last, when it is in the diff right after them. Else
+    // it stayed where it was, and they are known by that place.
+    void stands_on(char kind, std::string_view text, std::string_view test) {
+        const bool below = kind == last_kind_ && place_ == decorators_place_;
+        if (below && test.empty() && decorates(text)) {
+            return; // more of them
+        }
+        for (const auto at : decorators_) {
+            if (below && !test.empty()) {
+                (kind == '-' ? off_ : off_come_).at(at).on = test;
+            }
+        }
+        decorators_.clear();
+    }
+
+    // A test by its name, wherever in the file it stands and whatever it checks. Returns it.
+    std::string_view names(const DiffLine& dl, std::string_view text) {
         const bool announced = std::exchange(announced_, ' ') == dl.kind;
         if (const auto name =
                 in_tests_ || announced ? test_name(dl.file, text, announced) : std::string_view{};
@@ -506,22 +555,41 @@ private:
             } else {
                 tests_gone_.emplace(name, Gone{.line = dl.line, .text = std::string(text)});
             }
-            return;
+            return name;
         }
         // Rust's tests stand beside the code they test; more attributes may follow the first.
         if ((announced && text.find_first_of("@[#") == 0) ||
             ((in_tests_ || dl.file.ends_with(".rs")) && announces_test(text))) {
             announced_ = dl.kind;
         }
+        return {};
     }
 
-    // Between the markers of a conflict both sides stand; which one is kept loosens nothing.
-    bool in_conflict(std::string_view text) {
-        const bool ends = text.starts_with(">>>>>>> ");
+    // Between the markers of a conflict both sides stand; which one is kept loosens nothing. When
+    // no line between them is, what the first side checked is gone, if the second did, too.
+    bool in_conflict(const DiffLine& dl, std::string_view text, bool checks) {
         const bool inside = conflicts_ > 0;
-        conflicts_ += text.starts_with("<<<<<<< ") ? 1 : 0;
-        conflicts_ -= ends && inside ? 1 : 0;
+        if (dl.text.starts_with("<<<<<<< ")) {
+            if (++conflicts_ == 1) {
+                conflict_ = {.line = dl.line};
+            }
+        } else if (inside && dl.text.starts_with(">>>>>>> ")) {
+            if (--conflicts_ == 0 && conflict_.line == dl.line && conflict_.second_checks) {
+                std::ranges::move(conflict_.first, std::back_inserter(gone_));
+            }
+        } else if (conflicts_ == 1 && dl.text == "=======") {
+            conflict_.in_second = true;
+        } else if (inside && checks) {
+            conflict_.second_checks = conflict_.second_checks || conflict_.in_second;
+            if (!conflict_.in_second) {
+                conflict_.first.push_back(lost(dl, text));
+            }
+        }
         return inside || conflicts_ > 0;
+    }
+
+    static Gone lost(const DiffLine& dl, std::string_view text) {
+        return {.line = dl.line, .text = std::string(text), .expects = expectation(text)};
     }
 
     // What a marker in `text` does, and the directive it stands in.
@@ -634,19 +702,11 @@ private:
             keys.push_back(now.literals > 1 || now.calls.empty() ? now.asks : now.key(""));
             (void)std::ranges::any_of(keys, take);
         }
-        std::erase_if(gone_, [](const Gone& gone) { return gone.back; });
-        if (gone_.empty()) {
-            return;
-        }
-        std::string all; // of them: a row is known from before by its text (app::loosened_rows)
         for (const auto& gone : gone_) {
-            all += (all.empty() ? "" : "\n") + gone.text;
+            if (!gone.back) {
+                add(line_of(gone.line), "existing assertion changed or removed", gone.text);
+            }
         }
-        add(line_of(gone_.front().line),
-            std::format("{} existing assertion{} changed or removed",
-                        gone_.size(),
-                        gone_.size() == 1 ? "" : "s"),
-            all);
     }
 
     // A file may hold several floors under one key: each is held against the one nearest to where
@@ -679,9 +739,13 @@ private:
 
     // Off before, wherever in the file, is not turned off again.
     void tell_off() {
-        for (auto& [directive, row] : off_come_) {
-            if (off_.extract(directive).empty()) {
-                out_.push_back(std::move(row));
+        std::multiset<std::pair<std::string, std::string>> before;
+        for (auto& off : off_) {
+            before.emplace(std::move(off.directive), std::move(off.on));
+        }
+        for (auto& off : off_come_) {
+            if (before.extract({off.directive, off.on}).empty()) {
+                out_.push_back(std::move(off.row));
             }
         }
     }
@@ -705,6 +769,8 @@ private:
         floors_come_.clear();
         off_.clear();
         off_come_.clear();
+        decorators_.clear();
+        last_kind_ = ' ';
         conflicts_ = 0;
         added_ = false;
     }
@@ -717,13 +783,19 @@ private:
     std::vector<Loosening> out_;
     std::string file_; // the file being read, and what it had so far
     bool added_ = false;
-    bool in_tests_ = false;   // it is a test file
+    bool in_tests_ = false; // it is a test file
+    Conflict conflict_{};
     int conflicts_ = 0;       // removed `<<<<<<<` not closed yet
     bool has_floors_ = false; // a number there can be a coverage floor
     Floors floors_;           // coverage floors it lost
     Floors floors_come_;
-    std::multiset<std::string> off_;                           // directives it lost
-    std::vector<std::pair<std::string, Loosening>> off_come_;  // what to tell of those it gained
+    std::vector<Off> off_; // what turned a check off and is gone
+    std::vector<Off> off_come_;
+    std::vector<std::size_t> decorators_; // of the last lines, in off_ or off_come_
+    std::uint64_t decorators_place_ = 0;
+    std::uint64_t place_ = 0; // where the block of changed lines being read starts
+    std::uint64_t last_line_ = 0;
+    char last_kind_ = ' ';
     std::vector<Gone> gone_;                                   // assertions it lost
     std::vector<Expectation> come_;                            // the ones it gained
     std::multimap<std::string, Gone, std::less<>> tests_gone_; // tests it lost, by name

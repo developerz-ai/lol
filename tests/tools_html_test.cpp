@@ -205,6 +205,18 @@ TEST_CASE("tables that only lay a page out are not written as tables", "[tools][
              "<span>\ta();</span>\n</td></tr><tr><td class=\"blob-num\"></td>"
              "<td class=\"blob-code blob-code-addition\">\n   <span>\tb();</span>\n</td></tr>"
              "</table>") == "```diff\n if (x) {\n-\ta();\n+\tb();\n```");
+    // or code beside the marks in it
+    CHECK(
+        md("<table><tr><td class=\"blob-code blob-code-addition\">return <span>1</span>;</td></tr>"
+           "<tr><td class=\"blob-code\">\n    if <b>a</b> <b>b</b>\n  </td></tr></table>") ==
+        "```diff\n+return 1;\n if a b\n```");
+}
+
+TEST_CASE("a link's path is never one that names another host", "[tools][web][html]") {
+    CHECK(extract("<p><a href=\"https://a.example//docs.example/x\">x</a> <a href=\"/y\">y</a></p>",
+                  "https://a.example/",
+                  false)
+              .markdown == "[x](https://a.example//docs.example/x) [y](/y)");
 }
 
 TEST_CASE("a code sample without <pre> keeps its lines", "[tools][web][html]") {

@@ -160,27 +160,27 @@ void Session::tell_of_others() {
             continue; // open, and nothing asked of it
         }
         told_of_.insert(other.id);
-        const auto who = std::format(
-            "session {}: \"{}\"",
-            other.id,
-            agent::first_line(other.title.empty() ? run->goal : other.title, kOtherGoalShown));
+        // For the user alone: what the other works on may be nothing for this one's provider.
+        const auto title =
+            agent::first_line(other.title.empty() ? run->goal : other.title, kOtherGoalShown);
         main_tools_.toolbox->reminders("main")->push(
             later ? std::format(
-                        "Another lol is at work in this checkout ({}). What changes here besides "
-                        "your own edits is its work. Before your first change, make a worktree of "
-                        "your own (`git worktree add .claude/worktrees/<name> -b <branch>`) and "
-                        "work there; never switch the branch here.",
-                        who)
+                        "Another lol is at work in this checkout (session {}). What changes here "
+                        "besides your own edits is its work. Before your first change, make a "
+                        "worktree of your own (`git worktree add .claude/worktrees/<name> -b "
+                        "<branch>`) and work there; never switch the branch here.",
+                        other.id)
                   : std::format(
-                        "Another lol began to work in this checkout ({}). Files that change from "
-                        "now on may be its work: commit only what you wrote, by path (no `git add "
-                        "-A`, no `git commit -a`), and never switch the branch, stash or restore "
-                        "here.",
-                        who));
+                        "Another lol began to work in this checkout (session {}). Files that "
+                        "change from now on may be its work: commit only what you wrote, by path "
+                        "(no `git add -A`, no `git commit -a`), and never switch the branch, stash "
+                        "or restore here.",
+                        other.id));
         fanout_.on_notice(
-            std::format("another lol works in this checkout ({}): `lol -w <name>` keeps two runs "
-                        "apart",
-                        who));
+            std::format("another lol works in this checkout (session {}: \"{}\"): `lol -w <name>` "
+                        "keeps two runs apart",
+                        other.id,
+                        title));
     }
 }
 
@@ -356,6 +356,8 @@ std::expected<void, Error> Session::open_record() {
                         back.lost == 1 ? "" : "s",
                         back.why,
                         back.lost == 1 ? "it" : "them"));
+    }
+    if (back.changed) {
         compacted_ = true; // the next save writes the mended ones in their place
     }
     history_ = std::move(back.messages);
@@ -511,6 +513,10 @@ void Session::save_end(std::string status) {
         fanout_.on_notice("the end of this run could not be saved: a resume goes on from the last "
                           "step that was (see ~/.lol/logs/)");
     }
+}
+
+bool Session::keep_end() {
+    return end_saved_ || save_history();
 }
 
 bool Session::save_messages(const provider::Messages& history,

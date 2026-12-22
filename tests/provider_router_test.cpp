@@ -182,6 +182,23 @@ TEST_CASE("router: a usage limit parks until the reset, then resumes", "[provide
     CHECK(w.transport.requests.size() == 2); // no retries burned on the limit
 }
 
+TEST_CASE("router: an empty balance is no quota window, whatever its headers say",
+          "[provider][router]") {
+    // Failure first: the run waited for an hour, again and again, for money nobody was asked for.
+    World w;
+    auto spent = fixture("zai/429-balance.http");
+    spent.headers.push_back({"retry-after", "3600"});
+    w.transport.push(std::move(spent));
+    auto router = w.router({{&w.first, "glm"}});
+    RecordingSink sink;
+    const auto r = run(router.stream(hello(), sink));
+    REQUIRE_FALSE(r.has_value());
+    CHECK(describe(r.error()).contains("Please recharge"));
+    CHECK(w.listener.parks.empty());
+    CHECK(w.clock.sleeps.empty());
+    CHECK_FALSE(w.gauge.exhausted_until("zai", "glm", w.clock.now()).has_value());
+}
+
 TEST_CASE("router: a pause the machine slept through is over when it wakes", "[provider][router]") {
     // The timer stood still for the hour, the wall clock did not.
     class Sleeper final : public Clock {
@@ -478,6 +495,55 @@ TEST_CASE("router: a reply without usage is estimated from its bytes, and says s
     // The cap counts three bytes a token: never less than it was.
     CHECK_THAT(must(record.ceiling_usd),
                Catch::Matchers::WithinAbs((1334 * 1.0 + 134 * 2.0) / 1e6, 1e-12));
+}
+
+TEST_CASE("router: a reply lol stopped reading costs what was counted, and the rest estimated",
+          "[provider][router]") {
+    // Failure first: the 10 000 tokens the server had counted were guessed from the bytes.
+    Priced w;
+    std::string body = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ha\"}}],"
+                       "\"usage\":{\"prompt_tokens\":10000,\"completion_tokens\":1,"
+                       "\"prompt_tokens_details\":{\"cached_tokens\":9000}}}\n\n";
+    for (int i = 0; i < 3000; ++i) {
+        body += "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ha\"}}]}\n\n";
+    }
+    w.transport.push(response(200, std::move(body)));
+    auto router = w.router({{&w.first, "glm"}}, &w.catalog);
+    RecordingSink sink;
+    const auto r = run(router.stream(long_request(), sink));
+    REQUIRE(r.has_value());
+    REQUIRE(w.listener.usage.size() == 1);
+    const auto& record = w.listener.usage[0];
+    CHECK(record.estimated);
+    CHECK(record.usage.in == 1000);
+    CHECK(record.usage.cache_read == 9000);
+    CHECK(record.usage.out == 1001); // 2 001 pieces of two bytes
+    CHECK(r->usage == record.usage); // the history's size goes by the same count
+    CHECK(must(record.ceiling_usd) > must(record.cost_usd));
+}
+
+TEST_CASE("router: the cap counts a prompt that may not have been cached, too",
+          "[provider][router]") {
+    // Failure first: a list that asks nothing for a cache write made the whole prompt free.
+    World w;
+    MemoryKv kv;
+    Catalog catalog{w.transport, kv, w.clock};
+    w.transport.push(
+        response(200,
+                 R"({"data":[{"id":"qwen","pricing":{"prompt":"0.000003","completion":"0.000015",)"
+                 R"("input_cache_write":"0"}}]})"));
+    w.transport.push(response(200, "{}")); // models.dev
+    REQUIRE(run(catalog.models(endpoint("zai"))).has_value());
+    w.transport.push(response(200,
+                              "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"b\"},"
+                              "\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"));
+    auto router = w.router({{&w.first, "qwen"}}, &catalog);
+    RecordingSink sink;
+    REQUIRE(run(router.stream(long_request(), sink)).has_value());
+    REQUIRE(w.listener.usage.size() == 1);
+    // 4 000 bytes at three a token, one token of output.
+    CHECK_THAT(must(w.listener.usage[0].ceiling_usd),
+               Catch::Matchers::WithinAbs((1334 * 3.0 + 1 * 15.0) / 1e6, 1e-12));
 }
 
 TEST_CASE("router: a reply stopped with Esc is counted, one stopped before it was sent is not",

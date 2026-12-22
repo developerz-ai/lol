@@ -258,9 +258,9 @@ struct Written {
 // them all in, and when one rename fails puts back every file it had already replaced (from a hard
 // link to the old inode kept until the commit ends). Whatever is still staged when the object dies
 // is removed, so an abandoned batch leaves nothing behind.
-// A batch killed with its lol cannot tidy: the names of its temp files and backups go first to a
-// journal in `journal_dir` (lol's scratch), locked while the batch lives, and the next batch or
-// lol's next start sweeps what an unlocked journal names.
+// A batch killed with its lol cannot tidy: what it makes is recorded in a journal in `journal_dir`
+// (lol's scratch), locked while the batch lives, and the next batch or lol's next start sweeps what
+// an unlocked journal records.
 class FileBatch {
 public:
     // Empty: no journal.
@@ -278,9 +278,9 @@ public:
         return scratch / "batch";
     }
 
-    // Deletes the temp files and backups that batches killed in the middle left beside the files
-    // they were writing. The files themselves are never touched: they may have been worked on
-    // since. A batch still running keeps its journal and its files.
+    // Settles batches that were killed: one that had every file in loses its backups; of any other,
+    // each file it replaced gets its old content back, unless someone has worked on it since. Temp
+    // files are deleted. A batch still running keeps its journal and its files.
     static void sweep(const std::filesystem::path& journal_dir);
 
     // `before`: the stamp of `p` taken before its content was read (nullopt: a new file). A
@@ -299,12 +299,13 @@ private:
         std::filesystem::path tmp;
         std::uint64_t hash = 0;
         std::optional<FileStamp> before;
+        bool synced = false;
     };
 
-    // The names of a 20,000-file batch at the longest path Linux takes stay under it.
+    // The records of a 20,000-file batch at the longest path Linux takes stay under it.
     static constexpr std::size_t kMaxJournalBytes = 256UZ * 1024 * 1024;
 
-    void note(std::string_view names);
+    void note(std::string_view records, bool durable = false);
     [[nodiscard]] std::expected<void, std::string> sync() const;
 
     std::filesystem::path journal_dir_;

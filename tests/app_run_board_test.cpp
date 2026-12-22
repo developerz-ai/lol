@@ -5,6 +5,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <chrono>
+#include <format>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -58,6 +59,13 @@ struct Rig {
         tool("main", "bash", R"({"command":")" + std::string{command} + "\"}", std::move(text));
     }
 
+    void merged(int number) {
+        tool("main",
+             "pr_write",
+             R"({"action":"merge"})",
+             std::format("PR #{} merged: merge sha abc", number));
+    }
+
     void write(std::string_view path) {
         tool("main", "write", R"({"path":")" + std::string{path} + "\"}", "wrote 3 lines to it");
     }
@@ -100,13 +108,15 @@ TEST_CASE("app board: stages follow from files and PRs", "[app]") {
     CHECK(r.stages() == "plan* build  ship  ");
     r.bash("gh pr create --fill", "exit=0 (9 ms)\nhttps://github.com/o/r/pull/1");
     CHECK(r.stages() == "plan+ merged* build  ship  ");
-    r.bash("gh pr merge 1 --squash", "exit=0 (9 ms)");
+    r.bash("gh pr merge 1 --squash", "exit=0 (9 ms)"); // asked for, and maybe queued
+    CHECK(r.stages() == "plan+ merged* build  ship  ");
+    r.merged(1);
     CHECK(r.stages() == "plan+ merged+ build  ship  ");
     r.edit("src/auth.cpp");
     CHECK(r.stages() == "plan+ merged+ build* ship  ");
     r.bash("gh pr create --fill", "exit=0 (9 ms)\nhttps://github.com/o/r/pull/2");
     CHECK(r.stages() == "plan+ merged+ build* ship* ");
-    r.bash("gh pr merge 2 --squash", "exit=0 (9 ms)");
+    r.merged(2);
     CHECK(r.stages() == "plan+ merged+ build+ ship+ ");
     CHECK(r.board.view({}, std::nullopt).prs_merged == 2);
 
@@ -119,20 +129,13 @@ TEST_CASE("app board: stages follow from files and PRs", "[app]") {
     CHECK(r.stages() == "plan* ");
 }
 
-TEST_CASE("app board: gh pr merge without a number is of the PR this branch has", "[app]") {
+TEST_CASE("app board: a run that goes on has its PRs before its first tool result", "[app]") {
     Rig r;
+    r.facts->begin({}, {{.number = 4, .state = "open"}, {.number = 5, .state = "merged"}});
     r.board.begin("g", "feature", {});
-    r.bash("gh pr create --fill", "exit=0 (9 ms)\nhttps://github.com/o/r/pull/1");
-    r.tool("worker:a", "bash", R"({"command":"gh pr merge -s"})", "exit=0 (9 ms)");
-    CHECK(r.board.view({}, std::nullopt).prs_merged == 0); // in a checkout of its own
-    r.bash("gh pr merge -s", "exit=0 (9 ms)");
+    CHECK(r.board.report("stopped", {}).prs.size() == 2);
     CHECK(r.board.view({}, std::nullopt).prs_merged == 1);
-
-    r.bash("git checkout -b b && gh pr create --fill",
-           "exit=0 (9 ms)\nhttps://github.com/o/r/pull/2");
-    r.bash("git checkout other", "exit=0 (9 ms)");
-    r.bash("gh pr merge -s", "exit=0 (9 ms)"); // another branch's: which one is a guess
-    CHECK(r.board.view({}, std::nullopt).prs_merged == 1);
+    CHECK(r.board.pulse_state().prs.size() == 2);
 }
 
 TEST_CASE("app board: a PR that GitHub merges later is merged once a look says so", "[app]") {
@@ -141,7 +144,7 @@ TEST_CASE("app board: a PR that GitHub merges later is merged once a look says s
     r.bash("gh pr create --fill", "exit=0 (9 ms)\nhttps://github.com/o/r/pull/7");
     r.bash("gh pr merge 7 --auto --squash", "exit=0 (9 ms)");
     CHECK(r.board.view({}, std::nullopt).prs_merged == 0);
-    r.bash("gh pr view 9 --json state -q .state", "exit=0 (9 ms)\nMERGED"); // someone else's
+    CHECK(r.board.report("done", {}).prs.at(0).state == "asked to merge");
     r.tool("main",
            "pr",
            R"({"pr":7})",

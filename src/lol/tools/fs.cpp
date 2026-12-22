@@ -326,12 +326,13 @@ struct Staged {
     std::filesystem::path target;
     std::filesystem::path tmp;
     std::uint64_t hash = 0;
+    bool synced = true;
 };
 
-// How a temp file is made: `named` hears its path before it exists (a batch's journal); without
-// `sync` its bytes are not yet on disk and the caller syncs them before the rename.
+// How a temp file is made: `made` hears its path once it exists, still empty (a batch's journal);
+// without `sync` its bytes are not yet on disk and the caller syncs them before the rename.
 struct Staging {
-    std::function<void(const std::filesystem::path&)> named{};
+    std::function<void(const std::filesystem::path&)> made{};
     bool sync = true;
 };
 
@@ -394,14 +395,14 @@ std::expected<Staged, std::string> stage_file(const std::filesystem::path& p,
     }
     auto tmp = target.parent_path() / temp_name(target);
     const mode_t mode = only.value_or(exists ? (st.st_mode & 07777) : 0666);
-    if (how.named) {
-        how.named(tmp);
-    }
     UniqueFd fd(::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, mode));
     if (!fd) {
         return std::unexpected(sys_error(tmp, "create"));
     }
     TempGuard guard(tmp);
+    if (how.made) {
+        how.made(tmp);
+    }
     if (only) {
         // The umask may have taken bits from the owner. Best effort: a file system without modes
         // still gets the file.
@@ -416,14 +417,18 @@ std::expected<Staged, std::string> stage_file(const std::filesystem::path& p,
     if (!hash) {
         return std::unexpected(hash.error());
     }
-    if (how.sync && ::fsync(fd.get()) != 0) {
+    // Whoever syncs it later opens it again: a mode that shuts its owner out leaves only now.
+    struct stat as_made{};
+    const bool sync = how.sync || ::fstat(fd.get(), &as_made) != 0 ||
+                      (as_made.st_mode & (S_IRUSR | S_IWUSR)) == 0;
+    if (sync && ::fsync(fd.get()) != 0) {
         return std::unexpected(sys_error(tmp, "fsync"));
     }
     if (::close(fd.release()) != 0) {
         return std::unexpected(sys_error(tmp, "close"));
     }
     guard.armed = false;
-    return Staged{.target = target, .tmp = std::move(tmp), .hash = *hash};
+    return Staged{.target = target, .tmp = std::move(tmp), .hash = *hash, .synced = sync};
 }
 
 std::expected<void, std::string> install(const Staged& staged,
@@ -559,21 +564,77 @@ std::expected<void, std::string> write_private(const std::filesystem::path& p,
 
 namespace {
 
-// A journal names files as "<path>\0"; its own file ends in this.
+// A journal's own file ends in this. It is fields that each end in a NUL: its mark, then four for
+// each thing its batch made (Made); kComplete as the first of four says that every file is in.
 constexpr std::string_view kJournalExt = ".journal";
+constexpr std::string_view kComplete = "complete";
 
-// Whether `p` is a name temp_name() makes: the only files a journal may have deleted, whatever
-// else a file in the scratch dir says.
-bool is_temp_name(const std::filesystem::path& p) {
-    constexpr std::string_view kMark = ".lol-";
-    constexpr std::size_t kHex = 8;
-    const auto name = p.filename().string();
-    return p.is_absolute() && name.starts_with('.') && name.size() > kMark.size() + kHex + 1 &&
-           std::string_view(name).substr(name.size() - kHex - kMark.size(), kMark.size()) ==
-               kMark &&
-           std::ranges::all_of(name.substr(name.size() - kHex), [](char c) {
-               return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
-           });
+// A temp file or a backup, and how to tell it from another file that has its name by now.
+struct Made {
+    std::string_view id; // its device and inode
+    std::string_view path;
+    std::string_view target; // of a backup: whose old content it is; empty: a temp file
+    std::string_view by;     // of a backup: the version of the file that takes the target's place
+};
+
+std::string record(const Made& made) {
+    std::string out;
+    for (const auto field : {made.id, made.path, made.target, made.by}) {
+        out += field;
+        out += '\0';
+    }
+    return out;
+}
+
+std::string id_of(const std::optional<FileStamp>& s) {
+    return s ? std::format("{}:{}", s->dev, s->ino) : std::string();
+}
+
+// A rename keeps it; whoever works on the file changes it.
+std::string version_of(const std::optional<FileStamp>& s) {
+    return s ? std::format("{}:{}:{}", id_of(s), s->size, s->mtime_ns) : std::string();
+}
+
+// The whole records of a journal; one that a kill cut short tells of nothing yet.
+std::vector<Made> records_in(std::string_view journal) {
+    std::vector<Made> out;
+    std::array<std::string_view, 4> fields;
+    for (std::size_t n = 0;; ++n) {
+        const auto nul = journal.find('\0');
+        if (nul == std::string_view::npos) {
+            return out;
+        }
+        fields.at(n % 4) = journal.substr(0, nul);
+        journal.remove_prefix(nul + 1);
+        if (n % 4 == 3) {
+            out.push_back(
+                {.id = fields[0], .path = fields[1], .target = fields[2], .by = fields[3]});
+        }
+    }
+}
+
+// Settles what a dead batch left: a complete one loses its backups, any other never was, and each
+// file it had replaced gets its old content back. Only what the batch made is touched. A file
+// someone has worked on since (or deleted) stays as it is, and its backup beside it: it may be the
+// only copy. false: a file could not be put back now.
+bool settle(std::span<const Made> made) {
+    const bool complete = std::ranges::contains(made, kComplete, &Made::id);
+    bool settled = true;
+    for (const auto& m : made) {
+        const std::filesystem::path path(m.path);
+        const auto there = stamp_of(path);
+        if (!there || id_of(there) != m.id) {
+            continue; // renamed in, put back or tidied then; or not the batch's
+        }
+        const auto target =
+            m.target.empty() ? std::nullopt : stamp_of(std::filesystem::path(m.target));
+        if (m.target.empty() || complete || id_of(target) == m.id) {
+            (void)::unlink(path.c_str());
+        } else if (target && version_of(target) == m.by) {
+            settled = ::rename(path.c_str(), std::string(m.target).c_str()) == 0 && settled;
+        }
+    }
+    return settled;
 }
 
 // The journal's lock, for as long as `fd` is open; the kernel lets go of it however lol dies.
@@ -677,31 +738,23 @@ void FileBatch::sweep(const std::filesystem::path& journal_dir) {
             continue; // its lol is alive, or it is none of ours
         }
         const auto held = read_fd(fd.get(), path, kMaxJournalBytes);
-        const auto names = held ? *held : std::nullopt;
-        if (!names) {
+        const auto text = held ? *held : std::nullopt;
+        if (!text) {
             continue; // unreadable now: the next sweep tries again
         }
         const auto mark = journal_mark(fd.get());
-        if (mark.empty() || (!names->empty() && !names->starts_with(mark))) {
+        if (mark.empty() || (!text->empty() && !text->starts_with(mark))) {
             continue; // no journal of lol's: it proves nothing about the files it names
         }
-        for (std::string_view rest = *names; !rest.empty();) {
-            const auto nul = rest.find('\0');
-            if (nul == std::string_view::npos) {
-                break; // cut short by the kill: that file was never made
-            }
-            if (const std::filesystem::path left(rest.substr(0, nul)); is_temp_name(left)) {
-                (void)::unlink(left.c_str()); // gone already: renamed in, or tidied then
-            }
-            rest.remove_prefix(nul + 1);
+        if (text->empty() || settle(records_in(std::string_view(*text).substr(mark.size())))) {
+            (void)::unlink(path.c_str());
         }
-        (void)::unlink(path.c_str());
     }
 }
 
-// Best effort: a scratch dir that cannot be written costs only the clean-up after a kill -9, never
-// the edit that was asked for.
-void FileBatch::note(std::string_view names) {
+// Best effort: a scratch dir that cannot be written costs only what a sweep does after a kill -9,
+// never the edit that was asked for. A journal that misses a record is worse than none, so it goes.
+void FileBatch::note(std::string_view records, bool durable) {
     if (!journal_ && !journal_dir_.empty()) {
         std::error_code ec;
         std::filesystem::create_directories(journal_dir_, ec);
@@ -725,8 +778,11 @@ void FileBatch::note(std::string_view names) {
             journal_dir_.clear(); // not tried again for each file
         }
     }
-    if (journal_) {
-        [[maybe_unused]] const auto noted = write_all(journal_.get(), names, journal_path_);
+    if (journal_ && (!write_all(journal_.get(), records, journal_path_) ||
+                     (durable && ::fsync(journal_.get()) != 0))) {
+        (void)::unlink(journal_path_.c_str());
+        journal_ = UniqueFd();
+        journal_dir_.clear();
     }
 }
 
@@ -734,17 +790,25 @@ std::expected<void, std::string> FileBatch::stage(const std::filesystem::path& p
                                                   const ByteSource& source,
                                                   std::span<const Splice> splices,
                                                   const std::optional<FileStamp>& before) {
+    note({}); // opens the journal: what a dead batch left is swept before anything is made here
     auto staged = stage_file(
         p,
         std::nullopt,
         spliced(source, splices),
-        Staging{.named = [this](const std::filesystem::path& tmp) { note(tmp.string() + '\0'); },
+        Staging{.made =
+                    [this](const std::filesystem::path& tmp) {
+                        const auto id = id_of(stamp_of(tmp));
+                        note(record({.id = id, .path = tmp.native(), .target = {}, .by = {}}));
+                    },
                 .sync = false});
     if (!staged) {
         return std::unexpected(staged.error());
     }
-    staged_.push_back(Staged{
-        .target = staged->target, .tmp = staged->tmp, .hash = staged->hash, .before = before});
+    staged_.push_back(Staged{.target = staged->target,
+                             .tmp = staged->tmp,
+                             .hash = staged->hash,
+                             .before = before,
+                             .synced = staged->synced});
     return {};
 }
 
@@ -753,7 +817,9 @@ std::expected<void, std::string> FileBatch::sync() const {
     std::vector<std::filesystem::path> files;
     files.reserve(staged_.size());
     for (const auto& s : staged_) {
-        files.push_back(s.tmp);
+        if (!s.synced) {
+            files.push_back(s.tmp);
+        }
     }
     if (one_sync_for(files.size())) {
         return sync_file_systems(files);
@@ -771,12 +837,31 @@ std::expected<void, std::string> FileBatch::sync() const {
 }
 
 std::expected<std::vector<Written>, std::string> FileBatch::commit() {
+    // Each old inode keeps a second name until every new file is in, so a failed rename puts the
+    // ones before it back with a rename of their own, and a sweep does the same for a batch that
+    // was killed. All of them are in the journal, on disk, before the first is made. A batch of one
+    // needs none: its rename is all or nothing by itself. A new file (no `before`) has no old one,
+    // and a sweep leaves it.
+    std::vector<std::filesystem::path> backups(staged_.size());
+    const bool many = staged_.size() > 1;
+    if (many) {
+        std::string records;
+        for (std::size_t i = 0; i < staged_.size(); ++i) {
+            const auto& s = staged_[i];
+            if (s.before) {
+                backups[i] = s.target.parent_path() / temp_name(s.target);
+                const auto id = id_of(s.before);
+                const auto by = version_of(stamp_of(s.tmp));
+                records += record(
+                    {.id = id, .path = backups[i].native(), .target = s.target.native(), .by = by});
+            }
+        }
+        note(records, true);
+    }
     if (auto synced = sync(); !synced) {
         return std::unexpected(std::format("{}; no file was changed", synced.error()));
     }
 
-    // Each old inode keeps a second name until every new file is in, so a failed rename puts the
-    // ones before it back with a rename of their own.
     struct Backup {
         std::filesystem::path target;
         std::filesystem::path saved; // empty: the target did not exist
@@ -801,16 +886,6 @@ std::expected<std::vector<Written>, std::string> FileBatch::commit() {
         }
         return stuck;
     };
-    // Every backup's name is in the journal before the first one is made. The last file needs none:
-    // nothing after it can fail.
-    std::vector<std::filesystem::path> backups;
-    std::string names;
-    for (std::size_t i = 0; i + 1 < staged_.size(); ++i) {
-        const auto& target = staged_[i].target;
-        names += backups.emplace_back(target.parent_path() / temp_name(target)).string() + '\0';
-    }
-    note(names);
-    backups.emplace_back();
     std::string failure;
     for (std::size_t i = 0; i < staged_.size(); ++i) {
         const auto& s = staged_[i];
@@ -822,7 +897,7 @@ std::expected<std::vector<Written>, std::string> FileBatch::commit() {
             break;
         }
         std::filesystem::path saved;
-        if (!backups[i].empty() && ::access(s.target.c_str(), F_OK) == 0) {
+        if (!backups[i].empty()) {
             saved = backups[i];
             if (::link(s.target.c_str(), saved.c_str()) != 0) {
                 failure = sys_error(s.target, "link (to keep the old file until the batch is in)");
@@ -852,6 +927,9 @@ std::expected<std::vector<Written>, std::string> FileBatch::commit() {
         }
         return std::unexpected(std::format(
             "{}; {} files of the batch could not be put back:{}", failure, stuck.size(), list));
+    }
+    if (many) { // from here on a sweep only tidies
+        note(record({.id = kComplete, .path = {}, .target = {}, .by = {}}), true);
     }
     std::vector<Written> out;
     std::map<std::filesystem::path, std::filesystem::path> dirs; // → one file renamed into it

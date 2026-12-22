@@ -678,7 +678,7 @@ std::expected<void, Error> Session::open_tools() {
     mcp_ = std::make_unique<tools::mcp::Manager>(
         io_.get_executor(), std::move(mcp_options), nullptr, web_http_.get());
     // Dials nothing: the first mcp call does.
-    mcp_->start(std::move(mcp_config.servers), std::move(mcp_config.errors));
+    mcp_->start(std::move(mcp_config));
 
     // Main and workers get every tool; explore and review agents the reading ones only.
     for (const auto tier : {tools::Tier::main, tools::Tier::read_only}) {

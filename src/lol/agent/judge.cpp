@@ -1083,7 +1083,8 @@ std::expected<std::vector<std::string>, std::string> pr_state_lines(std::string_
 boost::asio::awaitable<std::string> EvidenceCollector::pr_states(const std::vector<PrEntry>& prs,
                                                                  const CommandLog& log) {
     if (prs.empty() && !log.reached_forge()) {
-        co_return "none: this run opened no PR and pushed nothing";
+        co_return "unknown: lol saw no push and no PR of this run, and does not see what a script "
+                  "does";
     }
     if (prs.empty()) {
         // A shell line may have opened one behind the ledger's back.
@@ -1100,7 +1101,8 @@ boost::asio::awaitable<std::string> EvidenceCollector::pr_states(const std::vect
             co_return "unavailable: gh is not installed";
         }
         if (list && list->exit_code == 0 && !list->truncated) {
-            co_return "(this run opened no PR; your newest 10)\n" + std::string(trim(list->output));
+            co_return "(lol recorded no PR of this run; your newest 10)\n" +
+                std::string(trim(list->output));
         }
         co_return !list ? "unavailable: " + list.error()
                         : std::format("unavailable: exit {}: {}",

@@ -12,11 +12,13 @@
 #include <algorithm>
 #include <format>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <memory>
 #include <span>
 #include <string>
 #include <thread>
+#include <utility>
 
 using namespace lol::app;
 using lol::app::test::GitRunner;
@@ -216,6 +218,72 @@ TEST_CASE("app: a merged worktree holding only build output goes to the trash, n
         CHECK(why == "it is in the trash; lol deletes no worktree. Look through it, then remove it "
                      "yourself");
     }
+}
+
+TEST_CASE("app: what begins in a worktree while it is looked at keeps it in place",
+          "[app][worktree]") {
+    namespace fs = std::filesystem;
+    Pruning p;
+    const auto done = p.worktree("done");
+    CHECK(fs::exists(p.worktree("side"))); // a branch to merge
+    p.land(done);
+    std::string kept;
+    std::function<void()> begin;
+    SECTION("a commit") {
+        begin = [&] {
+            write_file(done / "more.txt", "more\n");
+            p.git.git(done, {"add", "-A"});
+            p.git.git(done, {"commit", "-q", "-m", "more"});
+        };
+        kept = "a commit was made in it just now";
+    }
+    SECTION("a merge that leaves its status clean") {
+        begin = [&] { p.git.git(done, {"merge", "-q", "--no-commit", "-s", "ours", "lol/side"}); };
+        kept = "a merge is open in it";
+    }
+    SECTION("a shell") {
+        begin = [&] { fs::current_path(done); };
+        kept = "a process is running inside it";
+    }
+
+    struct Back { // of this process's own directory
+        fs::path was = fs::current_path();
+
+        Back() = default;
+        Back(const Back&) = delete;
+        Back& operator=(const Back&) = delete;
+        Back(Back&&) = delete;
+        Back& operator=(Back&&) = delete;
+
+        ~Back() { fs::current_path(was); }
+    } const back;
+
+    const RunCommand racing = [&](std::span<const std::string> argv, const fs::path& cwd) {
+        auto r = p.git.runner()(argv, cwd);
+        if (begin && cwd == done && std::ranges::contains(argv, "--ignored")) { // the last look
+            std::exchange(begin, {})();
+        }
+        return r;
+    };
+    const auto r = prune_worktrees(p.root, {.base = "origin/main"}, racing);
+    REQUIRE(r.has_value());
+    REQUIRE_FALSE(begin);
+    CHECK(p.kept_why(*r, done) == kept);
+    CHECK(fs::exists(done / "done.txt"));
+}
+
+TEST_CASE("app: a name is free again although lol was killed while it moved its worktree",
+          "[app][worktree]") {
+    Pruning p;
+    const auto done = p.worktree("done");
+    p.land(done);
+    // Moved, but its branch not renamed yet.
+    const auto trash = p.root / ".claude/worktrees/.trash";
+    std::filesystem::create_directories(trash);
+    p.git.git(p.root, {"worktree", "move", done.string(), (trash / "123-done").string()});
+    (void)p.prune();
+    CHECK(p.git.git(trash / "123-done", {"branch", "--show-current"}) == "lol/trash/123-done\n");
+    CHECK(ensure_worktree(p.root, "done", p.git.runner(), p.git.runner()).has_value());
 }
 
 TEST_CASE("app: a commit made while a prune looks around keeps its worktree", "[app][worktree]") {
@@ -564,6 +632,51 @@ TEST_CASE("app: a base that starts a directory where the stack has an ignored fi
     CHECK(slurp(s.top / ".env") == "TOKEN=the-only-copy\n");
     REQUIRE_FALSE(refused.has_value());
     CHECK(refused.error().message.contains("ignored .env where main now tracks a file"));
+}
+
+TEST_CASE("app: what a restack's first merge makes ignored is not overwritten by its second",
+          "[app][worktree]") {
+    Stack s("top.txt");
+    auto& git = s.p.git;
+    // The PR's last commit ignores `notes`; the base tracks it; `top` has one of its own.
+    s.commit(s.base, ".gitignore", slurp(s.base / ".gitignore") + "notes\n");
+    git.git(s.p.root, {"merge", "-q", "--squash", "lol/base"});
+    git.git(s.p.root, {"commit", "-q", "-m", "base, again (#2)"});
+    write_file(s.p.root / "notes", "main's\n");
+    git.git(s.p.root, {"add", "-f", "notes"});
+    git.git(s.p.root, {"commit", "-q", "-m", "notes"});
+    git.git(s.p.root, {"push", "-q", "origin", "main"});
+    write_file(s.top / "notes", "the only copy\n");
+    const auto refused = restack_worktree(s.top, "main", {.head = s.p.head(s.base)}, git.runner());
+    CHECK(slurp(s.top / "notes") == "the only copy\n");
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error().message.contains("ignored notes where main now tracks a file"));
+}
+
+TEST_CASE("app: a restack never aborts a merge somebody else began", "[app][worktree]") {
+    Stack s("top.txt");
+    auto& git = s.p.git;
+    const auto side = s.p.worktree("side");
+    s.commit(side, "top.txt", "side\n"); // conflicts with top's own
+    bool begun = false;
+    const RunCommand racing = [&](std::span<const std::string> argv,
+                                  const std::filesystem::path& cwd) {
+        if (!begun && std::ranges::contains(argv, "--no-edit")) { // lol's merge is next
+            begun = true;
+            [[maybe_unused]] const auto merged =
+                git.runner()(std::vector<std::string>{"git", "merge", "-q", "lol/side"}, s.top);
+            write_file(s.top / "top.txt", "resolved by hand\n");
+            git.git(s.top, {"add", "top.txt"});
+        }
+        return git.runner()(argv, cwd);
+    };
+    const auto refused = restack_worktree(s.top, "main", {.head = s.head}, racing);
+    REQUIRE(begun);
+    REQUIRE_FALSE(refused.has_value());
+    INFO(refused.error().message);
+    CHECK(slurp(s.top / "top.txt") == "resolved by hand\n"); // failure first: aborted, and gone
+    CHECK(git.git(s.top, {"rev-parse", "MERGE_HEAD"}) == s.p.head(side) + "\n");
+    CHECK(refused.error().message.contains("could not merge"));
 }
 
 TEST_CASE("app: a commit made between a restack's two merges is never reset away",

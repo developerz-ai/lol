@@ -1,5 +1,6 @@
 // What ends a run, and what must not go on after it: background agents after a failure, an Esc or
 // the cap, what the user had queued, the escape codes a model writes.
+#include "lol/app/unfinished.hpp"
 #include "lol/store/db.hpp"
 #include "lol/store/session_lock.hpp"
 #include "lol/store/sessions.hpp"
@@ -394,6 +395,43 @@ TEST_CASE("e2e: a background agent's report wakes main between runs", "[e2e]") {
     CHECK(repl.shows("HEARD-IT"));
     CHECK(repl.asked_with("A-REPORT") > 0);
     CHECK(repl.quit());
+}
+
+TEST_CASE("e2e: news about a failed run leaves the PRs it had opened on its record", "[e2e]") {
+    ScriptedModel model{kModel};
+    model.main(
+        {{background("t0", "AGENT-A")},
+         {Call{
+             "t1", "bash", R"({"command":"gh pr create --title 'add it' --body 'it is there'"})"}},
+         {Say{"HEARD-IT"}}});
+    model.refuses_once(2, "no such thing");
+    const Gate gate{"", "agent"};
+    model.agent("AGENT-A", {{Call{"a0", "bash", gate.bash()}}, {Say{"A-REPORT"}}});
+    Repl repl{model};
+    REQUIRE(repl.repo().git({"remote", "add", "origin", "https://github.com/acme/widget.git"}));
+    const auto bin = repl.world().home() / "bin";
+    std::filesystem::create_directories(bin);
+    std::ofstream(bin / "gh") << "#!/bin/sh\ncase \"$*\" in\n"
+                                 "*'pr create'*) echo https://github.com/acme/widget/pull/12 ;;\n"
+                                 "*) exit 1 ;;\nesac\n";
+    std::filesystem::permissions(bin / "gh", std::filesystem::perms::owner_all);
+    repl.world().path_first(bin);
+    const Gate here{repl.root(), "agent"};
+    repl.start({"go"});
+    REQUIRE(repl.shows("no such thing"));
+    REQUIRE(repl.reaches(here));
+    auto db = open_db(repl);
+    const auto has_pr = [&db] {
+        const auto stored = lol::store::sessions::get(db, 1);
+        const auto run = stored ? lol::app::work_state_from(stored->run_json).run : std::nullopt;
+        return run && std::ranges::contains(run->prs, 12, &lol::agent::PrEntry::number);
+    };
+    REQUIRE(has_pr());
+    repl.mark();
+    here.open();
+    REQUIRE(repl.shows("HEARD-IT"));
+    CHECK(repl.quit());
+    CHECK(has_pr());
 }
 
 TEST_CASE("e2e: Esc on a run the background work started leaves nothing that starts another",

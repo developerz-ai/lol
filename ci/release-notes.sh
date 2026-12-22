@@ -38,18 +38,36 @@ git log --no-merges --format='%s%x1f%b%x1e' "$range" | awk '
     # The opening of the section of a body that tells a user what changed, or "": under each
     # heading its first paragraph and its lists. Measurements and reasons after them stay in the
     # PR. A squash wraps lines at 72 columns and GitHub shows each break in a release, so a wrapped
-    # line joins the one it continues.
-    function for_user(body,    n, line, i, l, out, on, fence, open, text) {
+    # line joins the one it continues. A fence ends at its own character, at least as many of them
+    # and nothing behind; one the body never ends is ended here.
+    function for_user(body,    n, line, i, l, out, on, fence, indent, mark, rest_of, open, text) {
         n = split(body, line, "\n")
         for (i = 1; i <= n; i++) {
             l = line[i]
             sub(/\r$/, "", l)
+            mark = rest_of = ""
+            if (match(l, /^ *(````*|~~~~*)/)) {
+                mark = substr(l, 1, RLENGTH)
+                rest_of = substr(l, RLENGTH + 1)
+                sub(/^ */, "", mark)
+            }
+            if (fence != "") {
+                if (on) out = out "\n" l
+                if (substr(mark, 1, 1) == substr(fence, 1, 1) && length(mark) >= length(fence) &&
+                    rest_of ~ /^[ \t]*$/) fence = ""
+                continue
+            }
+            if (mark != "" && !(mark ~ /^`/ && rest_of ~ /`/)) { # ```x``` in a line is no fence
+                fence = mark
+                indent = substr(l, 1, index(l, mark) - 1)
+                open = 0
+                if (on) out = out "\n" l
+                continue
+            }
             if (!on) {
                 on = tolower(l) ~ /^## what (a user gets|change[sd]? for (a user|users|you))[ .:]*$/
                 continue
             }
-            if (l ~ /^ *```/) { fence = !fence; open = 0; out = out "\n" l; continue }
-            if (fence) { out = out "\n" l; continue }
             if (l ~ /^(##? |---+$|\||Co-[Aa]uthored-[Bb]y: |BREAKING[ -]CHANGE: )/) break
             if (l ~ /^[ \t]*$/) { open = 0; out = out "\n"; continue }
             if (l ~ /^#/) { text = 0; open = 0; out = out "\n#" l; continue }
@@ -57,6 +75,10 @@ git log --no-merges --format='%s%x1f%b%x1e' "$range" | awk '
             if (open || l ~ /^ /) { sub(/^ +/, "", l); out = out (open ? " " : "\n  ") l; open = 1; continue }
             if (text) break
             text = 1; open = 1; out = out "\n" l
+        }
+        if (on && fence != "") {
+            sub(/\n+$/, "", out)
+            out = out "\n" indent fence
         }
         gsub(/^\n+|[ \n]+$/, "", out)
         gsub(/\n\n\n+/, "\n\n", out)

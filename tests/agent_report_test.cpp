@@ -127,6 +127,22 @@ TEST_CASE("report: a correction made of the same words is news, a sentence said 
     CHECK(report.text().ends_with("Since then:\nCI is green.\n\nSince then:\nCI is red."));
 }
 
+TEST_CASE("report: what a later reply no longer names stays", "[agent][run]") {
+    Report report;
+    report.add("PR #12 is open.\nChanged: a.cpp\nVerified: make test → 0");
+    const auto before = report.text();
+    const std::string other =
+        "PR #123 is open, on top of it.\nChanged: a.cpp\nVerified: make test → 0, all 40 tests";
+    report.add(other);
+    CHECK(report.text() == std::format("{}\n\nSince then:\n{}", before, other));
+
+    Report answer;
+    answer.add("The server listens on port 3000, the worker on port 9000.");
+    answer.stands();
+    answer.add("The server listens on port 3000, as you asked: the worker too.");
+    CHECK(answer.text().contains("9000"));
+}
+
 TEST_CASE("report: until there is one, the last reply counts, byte for byte", "[agent][run]") {
     CHECK(joined({"I look first.", "The port is 8080.\n"}) == "The port is 8080.\n");
     CHECK(joined({"I look first.", kWhole}) == kWhole);

@@ -71,6 +71,11 @@ TEST_CASE("bent: only the user's words or what was read before the first change 
     };
     CHECK(left(says("t/fee_test.py", true, "the fee is 2.9 % now")).empty());
     CHECK(left("Sure: " + says("t/fee_test.py", true, "3.1 % per order")).empty());
+    // What the run read asks for nothing the user forbade.
+    CHECK(unasked(says("t/fee_test.py", true, "change the fee to 3.1 %"),
+                  files,
+                  "Do not change the fee to 3.1 %.",
+                  "TODO: change the fee to 3.1 %") == files);
     for (const std::string& answer : {says("t/fee_test.py", false, "the fee is 2.9 % now"),
                                       says("t/fee_test.py", true, "tests are red, please fix them"),
                                       says("t/fee_test.py", true, "the fee is 59"),

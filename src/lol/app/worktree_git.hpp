@@ -58,6 +58,21 @@ rev_parse_path(const RunCommand& run, const std::filesystem::path& dir, std::str
 [[nodiscard]] std::filesystem::path main_checkout(const std::filesystem::path& dir,
                                                   const RunCommand& run);
 
+struct Listed {
+    std::filesystem::path path;
+    std::string head;
+    std::string branch; // without refs/heads/; empty = detached
+};
+
+// The worktrees git has of the repo `dir` is in, its main checkout first.
+[[nodiscard]] std::expected<std::vector<Listed>, Error>
+list_worktrees(const std::filesystem::path& dir, const RunCommand& run);
+
+// The commit a merge open in `tree` brings in; nullopt = none is open. One can be with a clean
+// status (`git merge --no-commit -s ours`).
+[[nodiscard]] std::optional<std::string> merge_head(const std::filesystem::path& tree,
+                                                    const RunCommand& run);
+
 // What "merged" is checked against: `named`, else the remote's HEAD, else its main or master.
 [[nodiscard]] std::optional<std::string>
 base_ref(const std::filesystem::path& root, const std::string& named, const RunCommand& run);

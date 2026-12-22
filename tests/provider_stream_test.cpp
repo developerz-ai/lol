@@ -564,6 +564,10 @@ TEST_CASE("stream: a reply that would not end is ended, as at max_tokens", "[pro
          .head = args(R"({"path":"README.md",)"),
          .next = [&](int i) { return args(i % 2 == 0 ? " " : "\n"); },
          .most = 2100},
+        {.name = "blanks after a string that ends in a backslash",
+         .head = args(R"({"path":"C:\\\\","content":"say \"hi\"",)"),
+         .next = [&](int i) { return args(i % 2 == 0 ? " " : "\n"); },
+         .most = 2100},
         {.name = "the same piece",
          .head = chunk({{"content", "Here: "}}),
          .next = [&](int /*i*/) { return chunk({{"content", "ha"}}); },
@@ -596,6 +600,32 @@ TEST_CASE("stream: a reply that would not end is ended, as at max_tokens", "[pro
         CHECK(sink.lines.size() < c.most);
         CHECK(sink.lines.back() == "stop:max_tokens");
     }
+}
+
+TEST_CASE("stream: a reply lol stopped reading keeps the counts that came", "[provider][stream]") {
+    // Failure first: Anthropic says the input and its cache at the start, and all of it was lost.
+    std::string body =
+        R"(data: {"type":"message_start","message":{"usage":{"input_tokens":50,)"
+        R"("cache_read_input_tokens":9000,"cache_creation_input_tokens":700,"output_tokens":1}}})"
+        "\n\n"
+        R"(data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}})"
+        "\n\n";
+    for (int i = 0; i < 3000; ++i) {
+        body += R"(data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta",)"
+                R"("text":"ha"}})"
+                "\n\n";
+    }
+    FakeTransport transport;
+    transport.push(response(200, std::move(body), {{"content-type", "text/event-stream"}}));
+    auto endpoint = chat_endpoint();
+    endpoint.dialect = Dialect::anthropic;
+    Provider p(endpoint, {.transport = transport});
+    RecordingSink sink;
+    const auto r = run(p.stream(hello(), sink));
+    REQUIRE(r.has_value());
+    CHECK(r->stop == StopReason::max_tokens);
+    // The output's last count never came: 0, for the router to estimate.
+    CHECK(r->usage == Usage{.in = 50, .out = 0, .cache_read = 9000, .cache_write = 700});
 }
 
 TEST_CASE("stream: an error after a long silence is the error, no cut reply",
@@ -650,6 +680,41 @@ TEST_CASE("stream: a long reply that is going somewhere is left alone", "[provid
     CHECK(r->stop == StopReason::tool_use);
     CHECK(std::get<ToolCall>(r->parts.back()).args.at("content").as_string() ==
           std::string_view{file});
+}
+
+TEST_CASE("stream: a file's text may be blanks or one letter for kilobytes", "[provider][stream]") {
+    // Failure first: 2 KB of blanks in a file ended the call that wrote it as a loop.
+    const auto file = R"(say "\)" + std::string(5000, ' ') + std::string(5000, '=');
+    const auto text = boost::json::serialize(boost::json::object{{"path", "a"}, {"content", file}});
+    for (const std::size_t size : {1U, 16U}) { // letter by letter, and as a tokenizer cuts it
+        CAPTURE(size);
+        std::string body;
+        for (std::size_t at = 0; at < text.size(); at += size) {
+            body += std::format(
+                "data: {}\n\n",
+                boost::json::serialize(boost::json::object{
+                    {"choices",
+                     {{{"index", 0},
+                       {"delta",
+                        {{"tool_calls",
+                          {{{"index", 0},
+                            {"id", "c1"},
+                            {"function",
+                             {{"name", "write"}, {"arguments", text.substr(at, size)}}}}}}}}}}}}));
+        }
+        body += R"(data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]})"
+                "\n\ndata: [DONE]\n\n";
+        FakeTransport transport;
+        transport.chunk_size = 1 << 16U;
+        transport.push(response(200, std::move(body), {{"content-type", "text/event-stream"}}));
+        Provider p(chat_endpoint(), {.transport = transport});
+        RecordingSink sink;
+        const auto r = run(p.stream(hello(), sink));
+        REQUIRE(r.has_value());
+        CHECK(r->stop == StopReason::tool_use);
+        const auto& args = std::get<ToolCall>(r->parts.back()).args;
+        CHECK((args.contains("content") && args.at("content").as_string() == file));
+    }
 }
 
 TEST_CASE("errors: a spent balance is not a rate limit, and a plan's window is not a spent balance",
