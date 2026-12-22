@@ -2,7 +2,9 @@
 
 #include <boost/json/parse.hpp>
 
+#include <ranges>
 #include <utility>
+#include <vector>
 
 namespace lol::provider {
 
@@ -24,6 +26,16 @@ void merge_usage(Usage& into, const Usage& reading) {
     keep(into.cache_read, reading.cache_read);
     keep(into.cache_write, reading.cache_write);
     keep(into.cache_write_hour, reading.cache_write_hour);
+}
+
+// The newest thinking that has no signature yet; nullptr when there is none.
+Thinking* unsigned_thinking(std::vector<Part>& parts) {
+    for (auto& part : parts | std::views::reverse) {
+        if (auto* thinking = std::get_if<Thinking>(&part)) {
+            return thinking->signature.empty() ? thinking : nullptr;
+        }
+    }
+    return nullptr;
 }
 
 } // namespace
@@ -75,6 +87,9 @@ void Assembler::on_event(const StreamEvent& event) {
             },
             [&](const ThinkingDelta& e) {
                 auto* last = parts.empty() ? nullptr : std::get_if<Thinking>(&parts.back());
+                if (last == nullptr && e.text.empty() && !e.block_start && !e.redacted) {
+                    last = unsigned_thinking(parts); // signed after the answer began
+                }
                 if (last == nullptr || last->redacted != e.redacted || e.block_start) {
                     parts.emplace_back(Thinking{.redacted = e.redacted});
                     last = &std::get<Thinking>(parts.back());

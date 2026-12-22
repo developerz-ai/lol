@@ -136,13 +136,26 @@ std::optional<SystemTime> reset_in_json(const boost::json::value& v) {
 
 // Plain-text notices: "… session limit · resets at 2026-12-14T13:00:00Z".
 std::optional<SystemTime> reset_in_text(std::string_view body) {
-    for (auto pos = body.find("resets"); pos != std::string_view::npos;
-         pos = body.find("resets", pos + 1)) {
+    // "resets at 2026-12-14T19:00:00Z"; z.ai: "Your limit will reset at 2026-08-01 10:03:40", in
+    // its own time (UTC+8) without saying so.
+    constexpr std::string_view kWord = "eset"; // of "reset", "Resets"
+    constexpr std::size_t kStamp = 19;         // "2026-08-01 10:03:40"
+    constexpr std::size_t kNear = 40;
+    for (auto pos = body.find(kWord); pos != std::string_view::npos;
+         pos = body.find(kWord, pos + 1)) {
         const auto rest = body.substr(pos);
-        for (std::size_t i = 0; i + 20 <= rest.size() && i < 40; ++i) {
-            if (std::isdigit(static_cast<unsigned char>(rest[i])) != 0) {
-                const auto end = rest.find_first_of(" \"',)\n", i);
-                if (auto t = parse_rfc3339(rest.substr(i, end - i))) {
+        for (std::size_t i = 0; i + kStamp <= rest.size() && i < kNear; ++i) {
+            if (std::isdigit(static_cast<unsigned char>(rest[i])) == 0) {
+                continue;
+            }
+            const auto end = rest.find_first_of(" \"',)\n", i);
+            if (auto t = parse_rfc3339(rest.substr(i, end - i))) {
+                return t;
+            }
+            std::string stamp{rest.substr(i, kStamp)};
+            if (stamp[10] == ' ') {
+                stamp[10] = 'T';
+                if (auto t = parse_rfc3339(stamp + "+08:00")) {
                     return t;
                 }
             }
@@ -477,7 +490,8 @@ std::optional<FuelReading> reading_from_router_providers(std::string_view body) 
 }
 
 std::optional<SystemTime> usage_limit_reset(const Error& error, SystemTime now) {
-    if (error.status != 429 && error.status != 402 && error.status != 529) { // 529: overloaded
+    if ((error.status != 429 && error.status != 402 && error.status != 529) || // 529: overloaded
+        over_rate_size(error)) {
         return std::nullopt;
     }
     // Every source is checked: a short Retry-After (retry in 5 s) can sit next to a body that
@@ -519,14 +533,11 @@ void FuelGauge::update(std::string_view provider, FuelReading reading) {
     readings_.insert_or_assign(std::string{provider}, std::move(reading));
 }
 
-void FuelGauge::mark_exhausted(std::string_view provider, SystemTime until) {
+void FuelGauge::mark_exhausted(std::string_view provider,
+                               std::string_view model,
+                               SystemTime until) {
     const std::scoped_lock lock(mutex_);
-    auto& r = readings_[std::string{provider}];
-    r.exhausted = true;
-    r.reset_at = until;
-    if (r.label.empty()) {
-        r.label = "out of fuel";
-    }
+    spent_.insert_or_assign({std::string{provider}, std::string{model}}, until);
 }
 
 std::optional<FuelReading> FuelGauge::reading(std::string_view provider) const {
@@ -536,17 +547,19 @@ std::optional<FuelReading> FuelGauge::reading(std::string_view provider) const {
 }
 
 std::optional<SystemTime> FuelGauge::exhausted_until(std::string_view provider,
+                                                     std::string_view model,
                                                      SystemTime now) const {
     const std::scoped_lock lock(mutex_);
-    const auto it = readings_.find(provider);
-    if (it == readings_.end() || !it->second.exhausted) {
-        return std::nullopt;
+    std::optional<SystemTime> until{};
+    if (const auto it = spent_.find({std::string{provider}, std::string{model}});
+        it != spent_.end()) {
+        until = it->second;
     }
-    const auto& reset = it->second.reset_at;
-    if (!reset || *reset <= now) {
-        return std::nullopt;
+    if (const auto it = readings_.find(provider);
+        it != readings_.end() && it->second.exhausted && it->second.reset_at) {
+        until = std::max(until, it->second.reset_at); // none is before every time
     }
-    return reset;
+    return until && *until > now ? until : std::nullopt;
 }
 
 boost::asio::awaitable<std::expected<std::optional<FuelReading>, Error>>

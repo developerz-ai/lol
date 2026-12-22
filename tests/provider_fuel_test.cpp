@@ -265,20 +265,32 @@ TEST_CASE("time parsers: dates SystemTime cannot hold are refused", "[provider][
               now) == std::chrono::milliseconds{3600000});
 }
 
+TEST_CASE("usage limits: z.ai's reset is Beijing time, though it does not say so",
+          "[provider][fuel]") {
+    // Failure first: no reset was read, so a five-hour window was asked again every few minutes.
+    const auto window = fixture("zai/429-window.http");
+    Error error{.kind = ErrorKind::http, .status = 429, .body = window.body};
+    CHECK(usage_limit_reset(error, at("2026-12-14T12:00:00Z")) == at("2026-12-14T13:00:00Z"));
+    error.body = R"({"error":{"code":"1316","message":"Usage limit reached for the past 5 hours. )"
+                 R"(Insufficient balance for extra usage. Resets at 2026-12-14 21:00:00."}})";
+    CHECK(usage_limit_reset(error, at("2026-12-14T12:00:00Z")) == at("2026-12-14T13:00:00Z"));
+}
+
 TEST_CASE("fuel gauge", "[provider][fuel]") {
     const auto now = at("2026-12-14T12:00:00Z");
     FuelGauge g;
     CHECK_FALSE(g.reading("x").has_value());
-    CHECK_FALSE(g.exhausted_until("x", now).has_value());
+    CHECK_FALSE(g.exhausted_until("x", "m", now).has_value());
     g.update("x",
              FuelReading{.label = "pool 0/2 ready",
                          .reset_at = now + std::chrono::hours{1},
                          .exhausted = true});
-    CHECK(g.exhausted_until("x", now) == now + std::chrono::hours{1});
-    CHECK_FALSE(g.exhausted_until("x", now + std::chrono::hours{2}).has_value()); // reset passed
-    g.mark_exhausted("y", now + std::chrono::minutes{5});
-    CHECK(must(g.reading("y")).label == "out of fuel");
-    CHECK(g.exhausted_until("y", now) == now + std::chrono::minutes{5});
+    CHECK(g.exhausted_until("x", "m", now) == now + std::chrono::hours{1});
+    CHECK_FALSE(
+        g.exhausted_until("x", "m", now + std::chrono::hours{2}).has_value()); // reset passed
+    g.mark_exhausted("y", "m", now + std::chrono::minutes{5});
+    CHECK(g.exhausted_until("y", "m", now) == now + std::chrono::minutes{5});
+    CHECK_FALSE(g.exhausted_until("y", "other", now).has_value()); // served by other accounts
 }
 
 TEST_CASE("fuel fetches", "[provider][fuel]") {
@@ -315,13 +327,13 @@ TEST_CASE("fuel gauge is safe to share across threads", "[provider][fuel][concur
             const auto name = "p" + std::to_string(t % 2);
             for (int i = 0; i < 500; ++i) {
                 g.update(name, FuelReading{.label = std::to_string(i)});
-                g.mark_exhausted(name, now + std::chrono::seconds{i + 1});
-                (void)g.exhausted_until(name, now);
+                g.mark_exhausted(name, "m", now + std::chrono::seconds{i + 1});
+                (void)g.exhausted_until(name, "m", now);
                 (void)g.reading(name);
             }
         });
     }
     threads.clear(); // joins
-    CHECK(g.exhausted_until("p0", now).has_value());
-    CHECK(g.exhausted_until("p1", now).has_value());
+    CHECK(g.exhausted_until("p0", "m", now).has_value());
+    CHECK(g.exhausted_until("p1", "m", now).has_value());
 }

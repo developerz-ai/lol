@@ -1,0 +1,5 @@
+HTTP/1.1 429 Too Many Requests
+content-type: application/json
+retry-after: 61
+
+{"error": {"message": "Request too large for gpt-test in organization org-test on tokens per min (TPM): Limit 30000, Requested 45123. The input or output tokens must be reduced in order to run successfully. Visit https://platform.openai.com/account/rate-limits to learn more.", "type": "tokens", "param": null, "code": "rate_limit_exceeded"}}

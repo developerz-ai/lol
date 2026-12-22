@@ -8,6 +8,7 @@
 
 using namespace lol::provider;
 using lol::provider::testing::decode_fixture;
+using lol::provider::testing::must;
 using lol::provider::testing::RecordingSink;
 
 namespace {
@@ -39,11 +40,12 @@ TEST_CASE("responses encoder golden request", "[provider][responses]") {
     Request req{
         .model = "gpt-test",
         .system = "You are lol.",
+        .system_tail = "Today is Monday.",
         .messages =
             {Message{.role = Role::user,
                      .parts = {Text{"look"}, Image{.media_type = "image/png", .base64 = "AAA"}}},
              Message{.role = Role::assistant,
-                     .parts = {Thinking{.text = "never replayed"},
+                     .parts = {Thinking{.text = "a summary, unsealed: never replayed"},
                                Text{"Reading."},
                                ToolCall{.id = "call_1", .name = "read", .args = {{"path", "a"}}}},
                      .provider = "openai"},
@@ -61,8 +63,9 @@ TEST_CASE("responses encoder golden request", "[provider][responses]") {
     CHECK(lol::net::find_header(r.headers, "authorization") == "Bearer test-key");
     const auto want = boost::json::parse(R"({
       "model": "gpt-test", "stream": true, "store": false, "max_output_tokens": 4000,
-      "instructions": "You are lol.",
       "input": [
+        {"role": "developer", "content": [{"type": "input_text", "text": "You are lol."}]},
+        {"role": "developer", "content": [{"type": "input_text", "text": "Today is Monday."}]},
         {"role": "user", "content": [{"type": "input_text", "text": "look"},
                                      {"type": "input_image", "image_url": "data:image/png;base64,AAA"}]},
         {"role": "assistant", "content": "Reading."},
@@ -78,6 +81,52 @@ TEST_CASE("responses encoder golden request", "[provider][responses]") {
     const auto body = boost::json::parse(r.body);
     INFO(boost::json::serialize(body));
     CHECK(body == want);
+}
+
+TEST_CASE("responses: a reasoning item goes back sealed, before the call it led to",
+          "[provider][responses]") {
+    // Failure first: it was dropped, so each step of a tool loop thought from nothing.
+    auto decoder = make_decoder(Dialect::openai_responses);
+    Assembler assembler;
+    lol::net::SseParser parser;
+    const auto recorded = lol::provider::testing::fixture("openai/reasoning_tool_call.sse");
+    parser.feed(std::string_view{recorded.body});
+    for (auto next = parser.next(); next && next->has_value(); next = parser.next()) {
+        const auto& event = must(*next);
+        decoder->on_event(event.event, event.data, assembler);
+    }
+    auto reply = assembler.take();
+    reply.provider = "openai";
+    CHECK(reply.usage == Usage{.in = 100, .out = 60, .cache_read = 4000, .cache_write = 900});
+    REQUIRE(reply.parts.size() == 2);
+    CHECK(std::get<Thinking>(reply.parts[0]).text == "Read it.");
+
+    Request req{
+        .model = "gpt-test",
+        .messages = {Message{.role = Role::user, .parts = {Text{"read a"}}},
+                     reply,
+                     Message{.role = Role::tool,
+                             .parts = {ToolResult{.call_id = "call_oa_1", .content = "data"}}}},
+        .max_tokens = 10};
+    const auto input = [&](const Request& r) {
+        return boost::json::parse(encode_openai_responses(openai_endpoint(), r).body).at("input");
+    };
+    CHECK(input(req) == boost::json::parse(R"([
+      {"role": "user", "content": [{"type": "input_text", "text": "read a"}]},
+      {"type": "reasoning", "id": "rs_1", "encrypted_content": "gAAAABrs1",
+       "summary": [{"type": "summary_text", "text": "Read it."}]},
+      {"type": "function_call", "call_id": "call_oa_1", "name": "read",
+       "arguments": "{\"path\":\"a\"}"},
+      {"type": "function_call_output", "call_id": "call_oa_1", "output": "data"}
+    ])"));
+
+    // Another provider's, and one with nothing after it (a 400 there), stay out.
+    req.messages.edit(1).provider = "mar";
+    CHECK(input(req).as_array().size() == 3);
+    req.messages.edit(1).provider = "openai";
+    req.messages.edit(1).parts.pop_back();
+    req.messages.pop_back();
+    CHECK(input(req).as_array().size() == 1);
 }
 
 TEST_CASE("responses decoder replays recorded streams", "[provider][responses]") {

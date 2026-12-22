@@ -11,6 +11,7 @@
 
 #include "lol/provider/catalog.hpp"
 #include "lol/provider/error.hpp"
+#include "lol/provider/estimate.hpp"
 #include "lol/provider/events.hpp"
 #include "lol/provider/fuel.hpp"
 #include "lol/provider/provider.hpp"
@@ -48,10 +49,14 @@ struct UsageRecord {
     std::string provider{};
     std::string model{};
     Usage usage{};
-    std::optional<double> cost_usd{}; // unknown price → nullopt, never 0
-    // What --max-cost counts: the cost, or the most it can be when a cache price is
-    // unknown or a price went up since the run began.
+    std::optional<double> cost_usd{}; // no known price → nullopt, never 0
+    // What --max-cost counts: the cost, or the most it can be when it is estimated or a price went
+    // up since the run began.
     std::optional<double> ceiling_usd{};
+    // `cost_usd` is lol's estimate, shown as one (`~$0.12`). The reply was cut off, stopped with
+    // Esc or came without usage, so `usage` is counted from its bytes; or it used the cache and
+    // the list has no price for that.
+    bool estimated = false;
 };
 
 // What the router tells the agent/UI besides the stream itself.
@@ -79,16 +84,21 @@ struct RouterDeps {
     // Uniform in [0, 1): spreads each backoff wait up to 20 % longer, so the agents of a hive that
     // failed together do not retry in step. Empty: no spread (tests).
     std::function<double()> roll{};
+    // Those that stand in for create()'s targets, in order, looked up only by a call that needs
+    // one: a fallback that does not answer must not hold up a first ref that does. Asked once a
+    // call; what it returns lives as long as the router. Same profile as the targets.
+    std::function<boost::asio::awaitable<std::vector<Target>>()> fallbacks{};
 };
 
-// Cost of one call from per-million prices; nullopt when the call used a token class (cache
-// read or write) whose price is unknown.
-[[nodiscard]] std::optional<double> cost_of(const Usage& usage, const Pricing& pricing);
+// Cost of one call from per-million prices; nullopt when the call used a token class (cache read
+// or write) whose price is unknown. Never of several calls summed: the size of the one prompt
+// decides whether the list's long-prompt prices apply (Pricing::at).
+[[nodiscard]] std::optional<double> cost_of(const Usage& usage, const Pricing& list);
 
 // The same, with a cache price the list leaves out taken at its upper bound: a cached token read
 // for the full input price, a written one for 1.25 times it (Anthropic's five-minute cache); an
 // hour-long write is twice the input price either way. For a spending cap, never for display.
-[[nodiscard]] double cost_ceiling(const Usage& usage, const Pricing& pricing);
+[[nodiscard]] double cost_ceiling(const Usage& usage, const Pricing& list);
 
 class Router {
 public:
@@ -121,14 +131,18 @@ private:
     backoff(std::chrono::milliseconds step, std::optional<std::chrono::milliseconds> told) const;
     // `request` says whose call it was and whether it asked for the hour-long cache.
     void report_usage(const Target& target, const Request& request, const Usage& usage) const;
-    void report_cut(const Target& target, const Request& request, const Error& error) const;
+    void report_estimate(const Target& target, const Request& request, Estimate estimate) const;
 
     // The calls of one turn, without the gap bookkeeping.
     [[nodiscard]] boost::asio::awaitable<std::expected<Message, Error>>
     stream_targets(Request request, EventSink& sink);
     // Whether this agent (session secret + name) ever waited past kLongGap between two calls.
     [[nodiscard]] bool waits_long(std::string_view agent);
-    void call_ended(std::string_view agent);
+    // `reply`: what came of the call, nullptr for an error.
+    void call_ended(std::string_view agent, const Message* reply);
+    // The part of an estimated prompt that was likely read from the cache: as much as this agent's
+    // last request to the same model had, when that one used the cache.
+    [[nodiscard]] std::int64_t likely_cached(const Target& target, const Request& request) const;
 
     // Past it, a five-minute cache mark has expired: the agent's marks last an hour from then.
     static constexpr std::chrono::minutes kLongGap{4};
@@ -136,9 +150,16 @@ private:
     static constexpr std::chrono::hours kForgetAfter{1};
 
     struct Gaps {
+        struct Agent {
+            SystemTime ended{};      // its last call
+            bool long_waits = false; // it once waited past kLongGap
+            std::string provider{};  // who answered it last, with which model
+            std::string model{};
+            std::int64_t cached = 0; // the prompt of that reply, when it used the cache
+        };
+
         std::mutex mutex;
-        // Per session and agent: when its last call ended, and whether it ever waited long.
-        std::map<std::string, std::pair<SystemTime, bool>, std::less<>> by_agent;
+        std::map<std::string, Agent, std::less<>> by_agent; // per session and agent (agent_key)
     };
 
     std::vector<Target> targets_{};

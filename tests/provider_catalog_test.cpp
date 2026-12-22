@@ -244,7 +244,7 @@ TEST_CASE("catalog: a warm start never reads models.dev; the enriched list expir
     REQUIRE(run(catalog.models(second)).has_value());
     REQUIRE(t.requests.size() == 3);
 
-    const auto dev = kv.values.extract("models.dev:v3"); // reading it now would mean a fetch
+    const auto dev = kv.values.extract("models.dev:v4"); // reading it now would mean a fetch
     REQUIRE_FALSE(dev.empty());
     Catalog restarted(t, kv, clock);
     const auto warm = run(restarted.models(second));
@@ -262,6 +262,34 @@ TEST_CASE("catalog: a warm start never reads models.dev; the enriched list expir
     REQUIRE(t.requests.size() == 5);
     CHECK(t.requests[4].url == Catalog::kModelsDevUrl);
     CHECK_FALSE(run(restarted.models(second))->stale);
+}
+
+namespace {
+
+boost::asio::awaitable<bool> warmed(Catalog& catalog) {
+    co_await catalog.warm();
+    co_return true;
+}
+
+} // namespace
+
+TEST_CASE("catalog: warmed before the first list, models.dev is not waited for",
+          "[provider][catalog]") {
+    FakeTransport t;
+    MemoryKv kv;
+    FakeClock clock;
+    Catalog catalog(t, kv, clock);
+    t.push(net_error(lol::net::Code::resolve, "no dns")); // silent: the list says so if it lasts
+    CHECK(run(warmed(catalog)));
+    t.push(ok(kModelsDev));
+    CHECK(run(warmed(catalog)));
+    CHECK(run(warmed(catalog)));
+    CHECK(t.requests.size() == 2);
+    t.push(ok(kOpenAiList));
+    const auto listed = run(catalog.models(ep("openai", "https://api.openai.com/v1")));
+    REQUIRE(listed.has_value());
+    CHECK(listed->models[0].context == 400000);
+    CHECK(t.requests.size() == 3);
 }
 
 TEST_CASE("catalog: a refresh without a network keeps the old list and tries again later",
@@ -353,6 +381,58 @@ TEST_CASE("catalog: a run keeps the prices it started with; a cap counts the dea
     catalog.begin_run();
     CHECK_THAT(must(catalog.run_price("r", "acme/m")).shown.in,
                Catch::Matchers::WithinAbs(5.0, 1e-9));
+
+    // A long prompt's price that appears during the run counts for the cap from its threshold.
+    clock.advance(Catalog::kTtl);
+    t.push(ok(R"({"data":[{"id":"acme/m","pricing":{"prompt":"0.000001","completion":"0.000002",)"
+              R"("overrides":[{"min_prompt_tokens":1000,"prompt":"0.000009",)"
+              R"("completion":"0.000001"}]}}]})"));
+    t.push(ok(kModelsDev));
+    REQUIRE(run(catalog.refresh(router)).has_value());
+    const auto cap = must(catalog.run_price("r", "acme/m")).cap;
+    CHECK_THAT(cap.at(999).in, Catch::Matchers::WithinAbs(5.0, 1e-9));
+    CHECK_THAT(cap.at(1000).in, Catch::Matchers::WithinAbs(9.0, 1e-9));
+    CHECK_THAT(cap.at(1000).out, Catch::Matchers::WithinAbs(2.0, 1e-9));
+}
+
+TEST_CASE("catalog: a long prompt's prices are read from every list that has them",
+          "[provider][catalog]") {
+    // Failure first: they were ignored, so a 150k prompt to Claude Haiku showed, and counted for
+    // --max-cost, a fifth of its price.
+    const auto check = [](const std::optional<Pricing>& pricing) {
+        const auto& list = must(pricing);
+        const auto near = [](double v) { return Catch::Matchers::WithinAbs(v, 1e-9); };
+        CHECK_THAT(list.at(99'999).in, near(0.1));
+        const auto dear = list.at(100'000);
+        CHECK_THAT(dear.in, near(0.5));
+        CHECK_THAT(dear.out, near(2.5));
+        CHECK_THAT(must(dear.cache_read), near(0.05));
+        CHECK_THAT(must(dear.cache_write), near(0.625));
+    };
+    const auto listed = parse_model_list(R"json({"data":[{"id":"anthropic/claude-h","pricing":{
+      "prompt":"0.0000001","completion":"0.0000005","input_cache_read":"0.00000001",
+      "input_cache_write":"0.000000125","overrides":[{"min_prompt_tokens":100000,
+      "prompt":"0.0000005","completion":"0.0000025","input_cache_read":"0.00000005",
+      "input_cache_write":"0.000000625"}]}}]})json");
+    REQUIRE(listed.has_value());
+    check(listed->front().pricing);
+
+    const auto dev = parse_models_dev(R"json({"anthropic":{"models":{"claude-h":{"cost":{
+      "input":0.1,"output":0.5,"cache_read":0.01,"cache_write":0.125,"tiers":[
+      {"input":0.5,"output":2.5,"cache_read":0.05,"cache_write":0.625,
+       "tier":{"type":"context","size":100000}}]}}}}})json");
+    REQUIRE(dev.has_value());
+    check(dev->at("anthropic/claude-h").pricing);
+    // The cached copy too.
+    check(must(model_from_json(to_json(dev->at("anthropic/claude-h")))).pricing);
+
+    std::vector<ModelInfo> models{ModelInfo{.id = "claude-h"}};
+    apply_gateway_catalog(R"json({"data":[{"id":"claude-h","pricing":{"input_per_mtok":0.1,
+      "output_per_mtok":0.5,"cache_read_per_mtok":0.01,"cache_write_per_mtok":0.125,
+      "long_context":{"from_prompt_tokens":100000,"input_per_mtok":0.5,"output_per_mtok":2.5,
+      "cache_read_per_mtok":0.05,"cache_write_per_mtok":0.625}}}]})json",
+                          models);
+    check(models.front().pricing);
 }
 
 TEST_CASE("models.dev: what is kept answers as the whole document does", "[provider][catalog]") {

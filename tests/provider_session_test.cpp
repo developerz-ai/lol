@@ -145,5 +145,9 @@ TEST_CASE("system tail: after the cached part, unmarked", "[provider][session]")
     CHECK(plain.at("messages").at(0).at("content") == "You are lol.\n\ndate: today");
     const auto responses = boost::json::parse(
         encode(endpoint(Dialect::openai_responses, "https://api.openai.com/v1"), req).body);
-    CHECK(responses.at("instructions") == "You are lol.\n\ndate: today");
+    // `instructions` go after the input and are billed in full each time (GPT-6.2 on).
+    CHECK_FALSE(responses.as_object().contains("instructions"));
+    const auto& input = responses.at("input").as_array();
+    CHECK(input.at(0).at("content").at(0).at("text") == "You are lol.");
+    CHECK(input.at(1).at("content").at(0).at("text") == "date: today");
 }

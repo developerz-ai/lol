@@ -22,7 +22,8 @@ struct TextDelta {
 
 // Thinking text and/or signature arrive in pieces; `redacted` marks an opaque block whose
 // payload is carried in `signature`. `block_start` marks the first piece of a new block, so two
-// adjacent blocks keep their own signatures and payloads.
+// adjacent blocks keep their own signatures and payloads. A signature alone, after the answer
+// began, belongs to the thinking before it.
 struct ThinkingDelta {
     std::string_view text{};
     std::string_view signature{};

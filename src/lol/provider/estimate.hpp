@@ -1,0 +1,30 @@
+#pragma once
+
+// What a call came to, counted by lol from its bytes: for a reply the provider reported no usage
+// of (cut off, stopped with Esc, or a server that never says). Two counts, for two readers: what
+// it likely used, which is shown as an estimate, and the most it can have used, which is what a
+// spending cap adds up.
+
+#include "lol/provider/message.hpp"
+#include "lol/provider/request.hpp"
+
+#include <cstddef>
+
+namespace lol::provider {
+
+struct Estimate {
+    Usage likely{};
+    Usage most{};
+
+    bool operator==(const Estimate&) const = default;
+};
+
+// `received`: the bytes of output that came. A count the provider did report stands; only what it
+// left out is estimated.
+[[nodiscard]] Estimate
+estimate_usage(const Request& request, std::size_t received, const Usage& reported = {});
+
+// The bytes a message's text, thinking, calls and results come to, pictures left out.
+[[nodiscard]] std::size_t text_bytes(const Message& message);
+
+} // namespace lol::provider

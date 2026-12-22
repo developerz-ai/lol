@@ -501,9 +501,12 @@ TEST_CASE("hub: an upstream error in the middle of a reply is a cut, whatever ha
         CHECK(text_of(*reply) == "Hello from lol.");
         CHECK(reply->parts.size() == 1); // no part of a tool call
         REQUIRE(r.usage.records.size() == 2);
-        CHECK(r.usage.records[0].usage == provider::Usage{});
-        CHECK_FALSE(r.usage.records[0].cost_usd.has_value());
-        CHECK(r.usage.records[0].ceiling_usd.value_or(0) > 0);
+        // The cut reply is billed too: an estimate of it is shown, the most it can be is capped.
+        const auto& cut = r.usage.records[0];
+        CHECK(cut.estimated);
+        CHECK(must(cut.cost_usd) > 0);
+        CHECK(must(cut.cost_usd) <= must(cut.ceiling_usd));
+        CHECK_FALSE(r.usage.records[1].estimated);
         CHECK(r.usage.records[1].cost_usd.has_value());
     }
 }
@@ -692,8 +695,8 @@ TEST_CASE("hub: a list that is too old answers at once, and its owner is told", 
         });
     };
     // models.dev is down in this rig: an old copy stands in for it.
-    rig.kv.put("models.dev:v3", "{}");
-    rig.kv.put("models.dev:v3:fetched", R"({"at":1,"etag":""})");
+    rig.kv.put("models.dev:v4", "{}");
+    rig.kv.put("models.dev:v4:fetched", R"({"at":1,"etag":""})");
     REQUIRE(run(hub.models("openrouter")).has_value());
     const auto asked = lists();
     told.clear();

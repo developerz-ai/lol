@@ -3,6 +3,7 @@
 // What a caller asks a provider for: one model turn.
 
 #include "lol/provider/message.hpp"
+#include "lol/provider/messages.hpp"
 #include "lol/provider/quirks.hpp"
 
 #include <boost/json/object.hpp>
@@ -29,7 +30,7 @@ struct Request {
     // change to it leaves the long stable part warm. Anthropic: a second system block without a
     // mark; the OpenAI formats: appended after a blank line.
     std::string system_tail{};
-    std::vector<Message> messages{};
+    Messages messages{}; // shared with the history they come from, never copied
     std::vector<ToolDef> tools{};
     std::int64_t max_tokens = 16384;
     Reasoning reasoning = Reasoning::off;

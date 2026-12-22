@@ -1,6 +1,8 @@
 #include "lol/provider/endpoint.hpp"
 #include "lol/provider/quirks.hpp"
 
+#include "support/provider_fakes.hpp"
+
 #include <boost/json/parse.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
@@ -107,8 +109,12 @@ TEST_CASE("learn_from_400 flips the flag the body names", "[provider][quirks]") 
     CAPTURE(c.body);
     CHECK(learn_from_400(c.body, kSentAll, q));
     CHECK(q == c.want);
-    CHECK_FALSE(
-        learn_from_400(c.body, kSentAll, q)); // a second time changes nothing: no retry loop
+    // Asked for reasoning that is sent back already: then for the turns without any, once.
+    if (c.want.replay_reasoning && !c.start.replay_reasoning) {
+        CHECK(learn_from_400(c.body, kSentAll, q));
+        CHECK(q.reasoning_on_every_turn);
+    }
+    CHECK_FALSE(learn_from_400(c.body, kSentAll, q)); // nothing left to learn: no retry loop
 }
 
 TEST_CASE("learn_from_400 learns nothing from a parameter lol did not send", "[provider][quirks]") {
@@ -159,16 +165,25 @@ TEST_CASE("host defaults", "[provider][quirks]") {
     const auto openrouter = quirks_for_host("openrouter.ai");
     CHECK(openrouter.thinking == ThinkingFormat::openrouter);
     CHECK(openrouter.require_parameters);
-    CHECK(openrouter.claude_cache_control);
+    CHECK(openrouter.cache_marks);
+    CHECK(openrouter.reasoning_details);
 
     for (const auto* host : {"api.z.ai", "open.bigmodel.cn", "api.deepseek.com"}) {
         CAPTURE(host);
         const auto q = quirks_for_host(host);
         CHECK(q.thinking == ThinkingFormat::thinking_object);
+        CHECK(q.efforts == Efforts::low_high);
         CHECK(q.replay_reasoning);
     }
-    CHECK(quirks_for_host("api.moonshot.ai").replay_reasoning);
+    CHECK(quirks_for_host("api.z.ai").keep_thinking);
+    CHECK_FALSE(quirks_for_host("api.deepseek.com").keep_thinking); // z.ai's own parameter
+    CHECK(quirks_for_host("api.deepseek.com").reasoning_on_every_turn);
+    const auto kimi = quirks_for_host("api.moonshot.ai");
+    CHECK(kimi.replay_reasoning);
+    CHECK(kimi.thinking == ThinkingFormat::openai); // unsaid, Kimi thinks at its dearest
+    CHECK(kimi.efforts == Efforts::low_high);
     CHECK(quirks_for_host("dashscope-intl.aliyuncs.com").thinking == ThinkingFormat::qwen);
+    CHECK(quirks_for_host("dashscope-intl.aliyuncs.com").cache_marks);
     for (const auto* host : {"localhost", "127.0.0.1", "::1"}) {
         CAPTURE(host);
         const auto q = quirks_for_host(host);
@@ -177,6 +192,74 @@ TEST_CASE("host defaults", "[provider][quirks]") {
     }
     // A look-alike suffix is not the host.
     CHECK(quirks_for_host("notopenrouter.ai") == generic);
+}
+
+TEST_CASE("behind a gateway the quirks are those of the vendor that serves the model",
+          "[provider][quirks]") {
+    struct Case {
+        const char* model;
+        Efforts efforts;
+        bool replays;
+        bool every_turn;
+        bool marks;
+    };
+
+    const auto c = GENERATE(
+        Case{"glm-5.4", Efforts::low_high, true, false, false},
+        Case{"zai/GLM-5.3", Efforts::low_high, true, false, false},
+        Case{"deepseek-flash", Efforts::low_high, true, true, false},
+        Case{"moonshotai/kimi-k3.1-pro", Efforts::low_high, true, true, false},
+        Case{"MiniMax-M4", Efforts::low_medium_high, true, false, false},
+        Case{"claude-sonnet-5-5", Efforts::low_medium_high, false, false, true},
+        Case{"qwen3.8-max", Efforts::low_medium_high, false, false, true},
+        Case{"gpt-6.2-sol", Efforts::low_medium_high, false, false, false}); // the generic set
+    CAPTURE(c.model);
+    const auto q = quirks_for_model({}, "router.example.com", c.model);
+    CHECK(q.efforts == c.efforts);
+    CHECK(q.replay_reasoning == c.replays);
+    CHECK(q.reasoning_on_every_turn == c.every_turn);
+    CHECK(q.cache_marks == c.marks);
+    CHECK(q.thinking == ThinkingFormat::openai); // the one spelling every relay knows
+}
+
+TEST_CASE("a host of one vendor, OpenRouter and a local server keep their own quirks",
+          "[provider][quirks]") {
+    for (const auto* host :
+         {"api.openai.com", "openrouter.ai", "api.z.ai", "api.deepseek.com", "localhost"}) {
+        CAPTURE(host);
+        CHECK(quirks_for_model(quirks_for_host(host), host, "deepseek-flash") ==
+              quirks_for_host(host));
+    }
+}
+
+TEST_CASE("learn_from_400: a level the model does not take, a mark a server cannot read",
+          "[provider][quirks]") {
+    Quirks q;
+    const std::string_view medium = R"({"model":"m","reasoning_effort":"medium"})";
+    const auto effort = lol::provider::testing::fixture("router/400-effort.http").body;
+    CHECK(learn_from_400(effort, medium, q));
+    CHECK(q.efforts == Efforts::low_high);
+    CHECK(q.thinking == ThinkingFormat::openai); // still told how much to think
+
+    // The parameter itself, refused by an older GLM: only thinking on or off is left.
+    auto zai = quirks_for_host("api.z.ai");
+    CHECK(learn_from_400(R"({"error":{"message":"Unknown parameter: reasoning_effort"}})",
+                         R"({"thinking":{"type":"enabled"},"reasoning_effort":"low"})",
+                         zai));
+    CHECK(zai.efforts == Efforts::none);
+    CHECK(zai.thinking == ThinkingFormat::thinking_object);
+
+    Quirks marked{.cache_marks = true};
+    const auto only_strings =
+        lol::provider::testing::fixture("router/400-content-string.http").body;
+    const std::string_view parts =
+        R"({"messages":[{"role":"system","content":[{"type":"text","text":"x",)"
+        R"("cache_control":{"type":"ephemeral"}}]}]})";
+    CHECK(learn_from_400(only_strings, parts, marked));
+    CHECK_FALSE(marked.cache_marks);
+    Quirks plain{.cache_marks = true}; // no mark was sent: the complaint is about something else
+    CHECK_FALSE(learn_from_400(
+        only_strings, R"({"messages":[{"role":"user","content":[{"type":"text"}]}]})", plain));
 }
 
 TEST_CASE("quirks JSON: bad values are refused, missing fields keep the base",

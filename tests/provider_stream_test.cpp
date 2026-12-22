@@ -6,9 +6,11 @@
 #include "support/provider_fakes.hpp"
 
 #include <boost/json/parse.hpp>
+#include <boost/json/serialize.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
+#include <format>
 #include <functional>
 #include <span>
 #include <string>
@@ -177,7 +179,7 @@ TEST_CASE("stream: a 400 naming a parameter teaches a quirk, re-sends once, and 
               .contains("max_completion_tokens"));
     CHECK(p.quirks_for("m").max_tokens_field == MaxTokensField::max_completion_tokens);
     CHECK(p.endpoint().quirks.max_tokens_field == MaxTokensField::max_tokens); // the host's stay
-    REQUIRE(kv.values.contains("quirks:v2:llm.example.test:m"));
+    REQUIRE(kv.values.contains("quirks:v3:llm.example.test:m"));
 
     // A new Provider for the same host starts with what was learned, for that model only.
     Provider again(chat_endpoint(), {.transport = transport, .cache = &kv});
@@ -407,14 +409,18 @@ TEST_CASE("stream: a key is never sent over plain http to a remote host", "[prov
 TEST_CASE("stream: a turn that outgrows its byte budget is stopped", "[provider][stream][slow]") {
     FakeTransport transport;
     transport.chunk_size = std::size_t{1} << 20U;
-    const std::string piece(std::size_t{60} << 10U, 'x');
-    const std::string event =
-        R"(data: {"choices":[{"index":0,"delta":{"content":")" + piece + "\"}}]}\n\n";
+    // What no count of tokens sees: calls without arguments, their ids 60 KiB long.
+    const std::string id(std::size_t{60} << 10U, 'x');
     std::string body;
     constexpr std::size_t kEvents = 600; // ~35 MiB, over the 32 MiB budget
-    body.reserve(event.size() * kEvents);
+    body.reserve((id.size() + 256) * kEvents);
     for (std::size_t i = 0; i < kEvents; ++i) {
-        body += event;
+        body +=
+            std::format(R"(data: {{"choices":[{{"index":0,"delta":{{"tool_calls":[{{"index":{0},)"
+                        R"("id":"{1}{0}","function":{{"name":"read"}}}}]}}}}]}})"
+                        "\n\n",
+                        i,
+                        id);
     }
     transport.push(response(200, std::move(body)));
     Provider p(chat_endpoint(), {.transport = transport});
@@ -509,6 +515,185 @@ TEST_CASE("stream: an in-stream error type maps onto the status the router decid
     CHECK(transport.requests.size() == 1);
     // The provider's own words reach the user, not just "error event in stream".
     CHECK_FALSE(describe(r.error()).ends_with("error event in stream"));
+}
+
+TEST_CASE("stream: a reply that would not end is ended, as at max_tokens", "[provider][stream]") {
+    // Failure first: seen live, a call whose arguments went on as blanks held an unattended run
+    // until its timeout: bytes kept coming, so no idle limit could end it.
+    const auto chunk = [](const boost::json::object& delta) {
+        return std::format("data: {}\n\n",
+                           boost::json::serialize(boost::json::object{
+                               {"choices", {{{"index", 0}, {"delta", delta}}}}}));
+    };
+    const auto args = [&](std::string_view fragment) {
+        return chunk({{"tool_calls",
+                       {{{"index", 0},
+                         {"id", "c1"},
+                         {"function", {{"name", "write"}, {"arguments", fragment}}}}}}});
+    };
+
+    struct Case {
+        std::string name;
+        std::string head;
+        std::function<std::string(int)> next;
+        std::size_t most; // events passed on, at the most
+    };
+
+    const std::vector<Case> cases{
+        {.name = "blanks in the arguments",
+         .head = args(R"({"path":"README.md",)"),
+         .next = [&](int i) { return args(i % 2 == 0 ? " " : "\n"); },
+         .most = 2100},
+        {.name = "the same piece",
+         .head = chunk({{"content", "Here: "}}),
+         .next = [&](int /*i*/) { return chunk({{"content", "ha"}}); },
+         .most = 2100},
+        {.name = "nothing lol reads",
+         .head = chunk({{"content", "Here: "}}),
+         .next = [&](int /*i*/) { return chunk({{"thoughts", "hm"}}); },
+         .most = 3},
+        {.name = "max_tokens not passed on",
+         .head = chunk({{"content", "Here: "}}),
+         .next = [&](int i) { return chunk({{"content", std::format("w{:05} ", i)}}); },
+         .most = 20'500},
+    };
+    for (const auto& c : cases) {
+        CAPTURE(c.name);
+        std::string body = c.head;
+        for (int i = 0; i < 40'000; ++i) {
+            body += c.next(i);
+        }
+        FakeTransport transport;
+        transport.chunk_size = 1 << 14U;
+        transport.push(response(200, std::move(body), {{"content-type", "text/event-stream"}}));
+        Provider p(chat_endpoint(), {.transport = transport});
+        RecordingSink sink;
+        const auto r = run(p.stream(hello(), sink));
+        REQUIRE(r.has_value());
+        CHECK(r->stop == StopReason::max_tokens);
+        CHECK(r->usage == Usage{}); // for the router to estimate
+        CHECK_FALSE(r->parts.empty());
+        CHECK(sink.lines.size() < c.most);
+        CHECK(sink.lines.back() == "stop:max_tokens");
+    }
+}
+
+TEST_CASE("stream: a long reply that is going somewhere is left alone", "[provider][stream]") {
+    // A big file written in one call: deep indents, a table's rulers, sent letter by letter.
+    std::string file;
+    for (int i = 0; i < 600; ++i) {
+        file += std::format("{}case {}: return {};\n", std::string(40, ' '), i, i * 7);
+        file += std::string(60, '-') + "\n";
+    }
+    const auto text = boost::json::serialize(boost::json::object{{"path", "a"}, {"content", file}});
+    REQUIRE(text.size() > 65'000);
+    std::string body;
+    for (const char letter : text) {
+        body += std::format(
+            "data: {}\n\n",
+            boost::json::serialize(boost::json::object{
+                {"choices",
+                 {{{"index", 0},
+                   {"delta",
+                    {{"tool_calls",
+                      {{{"index", 0},
+                        {"id", "c1"},
+                        {"function",
+                         {{"name", "write"}, {"arguments", std::string(1, letter)}}}}}}}}}}}}));
+    }
+    body += R"(data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]})"
+            "\n\ndata: [DONE]\n\n";
+    FakeTransport transport;
+    transport.chunk_size = 1 << 16U;
+    transport.push(response(200, std::move(body), {{"content-type", "text/event-stream"}}));
+    Provider p(chat_endpoint(), {.transport = transport});
+    RecordingSink sink;
+    const auto r = run(p.stream(hello(), sink));
+    REQUIRE(r.has_value());
+    CHECK(r->stop == StopReason::tool_use);
+    CHECK(std::get<ToolCall>(r->parts.back()).args.at("content").as_string() ==
+          std::string_view{file});
+}
+
+TEST_CASE("errors: a spent balance is not a rate limit, and a plan's window is not a spent balance",
+          "[provider][stream]") {
+    // Failure first: z.ai's empty balance is a 429, so an unattended run waited for it without
+    // end; Kimi's five-hour window is a 403, so the run ended a few hours before it could go on.
+    struct Case {
+        const char* fixture;
+        bool spent;
+        bool retryable;
+    };
+
+    const auto c = GENERATE(Case{"zai/429-balance.http", true, false},
+                            Case{"zai/429-window.http", false, true},
+                            Case{"zai/429.http", false, true},
+                            Case{"moonshot/403-window.http", false, true},
+                            Case{"anthropic/400-credit.http", true, false},
+                            Case{"anthropic/429.http", false, true},
+                            Case{"router/400-context.http", false, false});
+    CAPTURE(c.fixture);
+    FakeTransport transport;
+    transport.push_fixture(c.fixture);
+    Provider p(chat_endpoint(), {.transport = transport});
+    RecordingSink sink;
+    const auto r = run(p.stream(hello(), sink));
+    REQUIRE_FALSE(r.has_value());
+    CHECK(out_of_credit(r.error()) == c.spent);
+    CHECK(is_retryable(r.error()) == c.retryable);
+    // Another provider may well have fuel left.
+    CHECK(can_fail_over(r.error()) == (c.spent || c.retryable));
+}
+
+TEST_CASE("errors: a request over the key's tokens per minute is too long, not too early",
+          "[provider][stream]") {
+    // Failure first: a 429 like any other, so it was sent again every few minutes, never fitting.
+    FakeTransport transport;
+    transport.push_fixture("openai/429-request-too-large.http");
+    Provider p(chat_endpoint(), {.transport = transport});
+    RecordingSink sink;
+    const auto r = run(p.stream(hello(), sink));
+    REQUIRE_FALSE(r.has_value());
+    CHECK_FALSE(is_retryable(r.error()));
+    CHECK_FALSE(usage_limit_reset(r.error(), FakeClock{}.now()).has_value());
+    CHECK(is_context_overflow(r.error()));
+    CHECK(context_limit_from_error(r.error().body) == 30000);
+}
+
+TEST_CASE("errors: MiniMax says what went wrong beside a 200", "[provider][stream]") {
+    for (const bool streamed : {true, false}) {
+        CAPTURE(streamed);
+        FakeTransport transport;
+        if (streamed) {
+            transport.push_fixture("minimax/balance.sse");
+        } else {
+            transport.push(response(
+                200,
+                R"({"base_resp":{"status_code":1008,"status_msg":"insufficient balance"}})",
+                {{"content-type", "application/json"}}));
+        }
+        Provider p(chat_endpoint(), {.transport = transport});
+        RecordingSink sink;
+        const auto r = run(p.stream(hello(), sink));
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error().status == 402);
+        CHECK(out_of_credit(r.error()));
+        CHECK(describe(r.error()).contains("insufficient balance"));
+    }
+}
+
+TEST_CASE("errors: z.ai's and Kimi's words for a request that is too long", "[provider][stream]") {
+    for (const auto* name : {"zai/400-overflow.http", "moonshot/400-overflow.http"}) {
+        CAPTURE(name);
+        FakeTransport transport;
+        transport.push_fixture(name);
+        Provider p(chat_endpoint(), {.transport = transport});
+        RecordingSink sink;
+        const auto r = run(p.stream(hello(), sink));
+        REQUIRE_FALSE(r.has_value());
+        CHECK(is_context_overflow(r.error()));
+    }
+    CHECK(context_limit_from_error(fixture("moonshot/400-overflow.http").body) == 262144);
 }
 
 TEST_CASE("stream: an overflow reported in-stream states the window, as a 400 body does",

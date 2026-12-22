@@ -29,10 +29,25 @@ namespace lol::provider {
 // USD per million tokens. A cache price the provider does not publish stays unknown, never 0:
 // a turn that used that token class then has no cost rather than a wrong one.
 struct Pricing {
+    // A long prompt costs more, all of it: Claude Haiku 5.5 five times as much from 100k tokens.
+    struct Step {
+        std::int64_t from = 0; // tokens of the prompt, cached ones included
+        double in = 0;
+        double out = 0;
+        std::optional<double> cache_read{};
+        std::optional<double> cache_write{};
+
+        bool operator==(const Step&) const = default;
+    };
+
     double in = 0;
     double out = 0;
     std::optional<double> cache_read{};
     std::optional<double> cache_write{};
+    std::vector<Step> steps{}; // by `from`, ascending
+
+    // What a request with a prompt of that many tokens is billed at: the last step it reaches.
+    [[nodiscard]] Pricing at(std::int64_t prompt) const;
 
     bool operator==(const Pricing&) const = default;
 };
@@ -78,7 +93,8 @@ using ModelsDev = std::map<std::string, ModelInfo, std::less<>>;
 parse_model_list(std::string_view body);
 
 // https://models.dev/api.json: {provider: {models: {id: {name, tool_call, reasoning,
-// limit: {context, output}, cost: {input, output, cache_read, cache_write}, release_date}}}}.
+// limit: {context, output}, cost: {input, output, cache_read, cache_write, tiers: [{…the same…,
+// tier: {type: "context", size}}]}, release_date}}}}.
 [[nodiscard]] std::expected<ModelsDev, std::string> parse_models_dev(std::string_view body);
 
 // The models.dev provider id of the seller behind an endpoint ("" when unknown).
@@ -90,8 +106,9 @@ parse_model_list(std::string_view body);
 void enrich(std::vector<ModelInfo>& models, const ModelsDev& dev, std::string_view seller);
 
 // multi-ai-router's `GET /v1/catalog` ({"data": [{id, context_length, max_output_tokens,
-// pricing: {input_per_mtok, output_per_mtok, cache_read_per_mtok, cache_write_per_mtok}}]}) onto
-// the listed models: its window, output and prices win (null = unknown, kept).
+// pricing: {input_per_mtok, output_per_mtok, cache_read_per_mtok, cache_write_per_mtok,
+// long_context: {from_prompt_tokens, …the same…}}}]}) onto the listed models: its window, output
+// and prices win (null = unknown, kept).
 void apply_gateway_catalog(std::string_view body, std::vector<ModelInfo>& models);
 
 // The real context limit a context-overflow error states, e.g. "maximum context length is
@@ -99,7 +116,8 @@ void apply_gateway_catalog(std::string_view body, std::vector<ModelInfo>& models
 [[nodiscard]] std::optional<std::int64_t> context_limit_from_error(std::string_view body);
 
 // The request did not fit the model's window: a 400 or 413 (or the same in-stream) that states the
-// limit, or says so without a number (then the known window stands). Compaction is the cure.
+// limit, or says so without a number (then the known window stands), or over_rate_size(), whose
+// limit is what the key can send at once. Compaction is the cure.
 [[nodiscard]] bool is_context_overflow(const Error& error);
 
 [[nodiscard]] boost::json::value to_json(const ModelInfo& model);
@@ -155,6 +173,9 @@ public:
     // old list in use.
     [[nodiscard]] boost::asio::awaitable<std::expected<void, Error>>
     refresh(const Endpoint& endpoint);
+    // Downloads models.dev when no copy is cached, for a first use: ready before the user has
+    // typed a key. A failure is models()' to report; a models() meanwhile downloads its own.
+    [[nodiscard]] boost::asio::awaitable<void> warm();
     // The list in use is older than kTtl. False when none was loaded yet.
     [[nodiscard]] bool stale(std::string_view provider) const;
 

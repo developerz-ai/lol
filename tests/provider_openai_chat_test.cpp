@@ -7,12 +7,14 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
+#include <format>
 #include <iterator>
 #include <string>
 #include <vector>
 
 using namespace lol::provider;
 using lol::provider::testing::decode_fixture;
+using lol::provider::testing::must;
 using lol::provider::testing::RecordingSink;
 
 namespace {
@@ -89,7 +91,8 @@ TEST_CASE("chat encoder golden request: OpenRouter + Claude", "[provider][chat]"
       "messages": [
         {"role": "system", "content": [{"type": "text", "text": "You are lol.",
                                         "cache_control": {"type": "ephemeral"}}]},
-        {"role": "user", "content": "read main"},
+        {"role": "user", "content": [{"type": "text", "text": "read main",
+                                      "cache_control": {"type": "ephemeral"}}]},
         {"role": "assistant", "content": null, "tool_calls": [
           {"id": "call_1", "type": "function",
            "function": {"name": "read", "arguments": "{\"path\":\"main.cpp\"}"}}]},
@@ -109,8 +112,12 @@ TEST_CASE("chat encoder golden request: OpenRouter + Claude", "[provider][chat]"
 
 TEST_CASE("chat encoder: z.ai replays its own reasoning, drops others'", "[provider][chat]") {
     const auto ep = endpoint_for("zai", "https://api.z.ai/api/coding/paas/v4");
-    auto own = body_of(encode_openai_chat(ep, conversation("glm-test", "zai")));
-    CHECK(own.at("thinking") == boost::json::parse(R"({"type":"enabled"})"));
+    auto req = conversation("glm-test", "zai");
+    req.reasoning = Reasoning::medium;
+    auto own = body_of(encode_openai_chat(ep, req));
+    // GLM before 5.4 clears past reasoning unless told not to, and with it the cached prefix.
+    CHECK(own.at("thinking") == boost::json::parse(R"({"type":"enabled","clear_thinking":false})"));
+    CHECK(own.at("reasoning_effort") == "high"); // there is no medium, and unsaid it is max
     CHECK(own.at("messages").as_array()[2].at("reasoning_content") == "look first");
 
     auto other = body_of(encode_openai_chat(ep, conversation("glm-test", "openrouter")));
@@ -118,8 +125,93 @@ TEST_CASE("chat encoder: z.ai replays its own reasoning, drops others'", "[provi
 
     auto off = conversation("glm-test", "zai");
     off.reasoning = Reasoning::off;
-    CHECK(body_of(encode_openai_chat(ep, off)).at("thinking") ==
-          boost::json::parse(R"({"type":"disabled"})"));
+    const auto unthinking = body_of(encode_openai_chat(ep, off));
+    CHECK(unthinking.at("thinking") == boost::json::parse(R"({"type":"disabled"})"));
+    CHECK_FALSE(unthinking.contains("reasoning_effort"));
+}
+
+TEST_CASE("chat encoder: a DeepSeek history has reasoning on every turn, whoever wrote it",
+          "[provider][chat]") {
+    // Failure first: after a switch from another model every request was a 400, "The
+    // reasoning_content in the thinking mode must be passed back to the API".
+    const auto ep = endpoint_for("deepseek", "https://api.deepseek.com");
+    auto req = conversation("deepseek-test", "anthropic"); // written by Claude
+    req.messages.push_back(
+        Message{.role = Role::assistant, .parts = {Text{"welcome"}}, .provider = "deepseek"});
+    const auto body = body_of(encode_openai_chat(ep, req));
+    const auto& messages = body.at("messages").as_array();
+    CHECK(messages[2].at("reasoning_content") == " "); // the least the API takes
+    CHECK(messages[5].at("reasoning_content") == " ");
+    CHECK(body.at("reasoning_effort") == "high");
+    CHECK(body.at("thinking") == boost::json::parse(R"({"type":"enabled"})"));
+
+    req.reasoning = Reasoning::off; // said so: nothing to pass back
+    const auto off = body_of(encode_openai_chat(ep, req));
+    CHECK_FALSE(off.at("messages").as_array()[2].as_object().contains("reasoning_content"));
+}
+
+TEST_CASE("chat: OpenRouter's signed reasoning goes back as it came", "[provider][chat]") {
+    using lol::provider::testing::fixture;
+    auto decoder = make_decoder(Dialect::openai_chat);
+    Assembler assembler;
+    lol::net::SseParser parser;
+    const auto recorded = fixture("openrouter/reasoning_details.sse");
+    parser.feed(std::string_view{recorded.body});
+    for (auto next = parser.next(); next && next->has_value(); next = parser.next()) {
+        const auto& event = must(*next);
+        decoder->on_event(event.event, event.data, assembler);
+    }
+    auto reply = assembler.take();
+    reply.provider = "openrouter";
+    REQUIRE(reply.parts.size() == 2); // the signature joined the thinking before the call
+    CHECK(std::get<Thinking>(reply.parts[0]).text == "Plan: read it.");
+    CHECK(std::holds_alternative<ToolCall>(reply.parts[1]));
+
+    Request req{.model = "openai/gpt-test",
+                .messages = {Message{.role = Role::user, .parts = {Text{"read a"}}},
+                             reply,
+                             Message{.role = Role::tool,
+                                     .parts = {ToolResult{.call_id = "call_1", .content = "x"}}}},
+                .max_tokens = 10};
+    const auto ep = endpoint_for("openrouter", "https://openrouter.ai/api/v1");
+    const auto body = body_of(encode_openai_chat(ep, req));
+    const auto& sent = body.at("messages").as_array()[1].as_object();
+    CHECK(sent.at("reasoning_details") == boost::json::parse(R"([
+      {"type": "reasoning.summary", "summary": "Plan: read it.",
+       "format": "openai-responses-v1", "index": 0},
+      {"type": "reasoning.encrypted", "data": "gAAAAB", "id": "rs_1",
+       "format": "openai-responses-v1", "index": 1}])"));
+    CHECK_FALSE(sent.contains("reasoning_content")); // said once
+
+    // Claude, the next model at the same provider, speaks the other format: no signature of its.
+    auto claude = ep;
+    claude.dialect = Dialect::anthropic;
+    req.model = "anthropic/claude-test";
+    CHECK_FALSE(encode_anthropic(claude, req).body.contains("\"thinking\""));
+}
+
+TEST_CASE("chat decoder: a finish that says the vendor failed is no finish", "[provider][chat]") {
+    // Failure first: "network_error" read as the model's last word, and the run went on with
+    // half a reply.
+    for (const auto* name : {"zai/network_error.sse", "openrouter/choice_error.sse"}) {
+        CAPTURE(name);
+        const auto lines = decode_fixture(Dialect::openai_chat, name);
+        CHECK(std::ranges::find(lines, "error:502") != lines.end());
+        CHECK(std::ranges::none_of(lines, [](const auto& l) { return l.starts_with("stop:"); }));
+    }
+    const auto finish = [](std::string_view reason) {
+        auto decoder = make_decoder(Dialect::openai_chat);
+        RecordingSink sink;
+        decoder->on_event(
+            "message",
+            std::format(R"({{"choices":[{{"index":0,"delta":{{}},"finish_reason":"{}"}}]}})",
+                        reason),
+            sink);
+        return sink.lines.back();
+    };
+    CHECK(finish("insufficient_system_resource") == "error:502"); // DeepSeek
+    CHECK(finish("model_context_window_exceeded") == "stop:max_tokens");
+    CHECK(finish("sensitive") == "stop:refusal");
 }
 
 TEST_CASE("chat encoder: api.openai.com spelling", "[provider][chat]") {
@@ -310,7 +402,9 @@ TEST_CASE("chat encoder: Claude's cache mark sits on a tool result that ends the
     CHECK(tool.at("role") == "tool");
     CHECK(tool.at("content") == boost::json::parse(R"([{"type": "text", "text": "int main() {}",
                                                        "cache_control": {"type": "ephemeral"}}])"));
-    CHECK(messages[1].at("content") == "read main"); // the first user turn stays plain
+    // And where the request before this one ended, so its entry is found from here.
+    CHECK(messages[1].at("content") == boost::json::parse(R"([{"type": "text", "text": "read main",
+                                  "cache_control": {"type": "ephemeral"}}])"));
 }
 
 TEST_CASE("chat decoder: content as typed parts is text", "[provider][chat]") {

@@ -1,0 +1,4 @@
+HTTP/1.1 400 Bad Request
+content-type: application/json
+
+{"error": {"message": "Invalid value: 'medium'. Supported values for reasoning_effort are: 'low', 'high', and 'max'.", "type": "invalid_request_error", "param": "reasoning_effort", "code": "invalid_value"}}
