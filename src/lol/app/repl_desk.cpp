@@ -1233,7 +1233,6 @@ void ReplDesk::tick() {
             staff_models.emplace_back(ui::show::model(worker));
         }
     }
-    auto agents = session_.agents();
     // A command file added since shows at the next Tab after the next look.
     const auto now = std::chrono::steady_clock::now();
     const bool look = !completions_given_ || now - names_looked_ >= kNamesEvery;
@@ -1241,7 +1240,7 @@ void ReplDesk::tick() {
     if (look) {
         names_looked_ = now;
     }
-    bool changed = false;
+    std::vector<std::string> frame;
     {
         const std::scoped_lock lock(mutex_);
         sync_locked();
@@ -1250,9 +1249,7 @@ void ReplDesk::tick() {
         if (!has_run_locked() || view.models.empty()) {
             view.models = std::move(staff_models);
         }
-        if (!picking_) { // a picker owns the rows while it is open
-            screen_.set_frame(frame_locked(view));
-        }
+        frame = frame_locked(view);
         show_title_locked(title_locked(view));
         if (running_ && !compacting_ && !pulser_.hopeless() &&
             schedule_.due(view.elapsed, ui::fingerprint(board_.pulse_state()))) {
@@ -1261,6 +1258,13 @@ void ReplDesk::tick() {
         if (woken_) {
             wake_.notify_all();
         }
+    }
+    // What is on the screen can be completed: Tab learns the names before the frame shows. They are
+    // read after it was made, and an agent has its mailbox before its row, so none is missing.
+    auto agents = session_.agents();
+    bool changed = false;
+    {
+        const std::scoped_lock lock(mutex_);
         changed = !completions_given_ || agents != agents_ || (look && names != commands_);
         completions_given_ = true;
         agents_ = agents;
@@ -1273,6 +1277,12 @@ void ReplDesk::tick() {
     if (changed) {
         completions_(
             {.commands = std::move(names), .agents = std::move(agents), .root = attach_root()});
+    }
+    {
+        const std::scoped_lock lock(mutex_);
+        if (!picking_) { // a picker owns the rows while it is open
+            screen_.set_frame(std::move(frame));
+        }
     }
     say_checklist_news();
 }
