@@ -268,6 +268,23 @@ std::string truncate(std::string_view s, std::size_t max) {
     return out;
 }
 
+std::string truncate_path(std::string_view s, std::size_t max) {
+    const auto path = s.rfind(' ') + 1; // 0 without a space
+    const auto name = s.rfind('/');
+    if (width(s) <= max || name == std::string_view::npos || name < path || name + 1 == s.size()) {
+        return truncate(s, max);
+    }
+    const auto lead = std::string{s.substr(0, path)} + "…";
+    for (auto at = s.find('/', path); at < name; at = s.find('/', at + 1)) {
+        if (width(lead) + width(s.substr(at)) <= max) {
+            return lead + std::string{s.substr(at)};
+        }
+    }
+    // Its name does not fit either: its start does, unless that is only a few letters.
+    return width(lead) + 8 <= max ? truncate(lead + std::string{s.substr(name)}, max)
+                                  : truncate(s, max);
+}
+
 std::string fit(std::string_view s, std::size_t cols) {
     auto out = truncate(s, cols);
     out.append(cols - width(out), ' ');
@@ -347,6 +364,31 @@ std::vector<std::string> wrap(std::string_view s, std::size_t cols) {
     }
     if (!line.empty() || out.empty()) {
         flush();
+    }
+    return out;
+}
+
+std::vector<std::string> wrap_line(std::string_view s, std::size_t cols, std::size_t indent) {
+    std::vector<std::string> out(1);
+    std::size_t used = 0; // columns of the open row
+    for (std::size_t from = 0; from < s.size();) {
+        // The spaces before a word go with it, unless it opens a row.
+        const auto word = std::min(s.find_first_not_of(' ', from), s.size());
+        if (word == s.size()) {
+            break;
+        }
+        const auto end = std::min(s.find(' ', word), s.size());
+        const auto gap = word - from;
+        const auto wide = width(s.substr(word, end - word));
+        if (from > 0 && used + gap + wide > cols) {
+            out.emplace_back(indent, ' ');
+            used = indent + wide;
+        } else {
+            out.back().append(gap, ' ');
+            used += gap + wide;
+        }
+        out.back() += s.substr(word, end - word);
+        from = end;
     }
     return out;
 }

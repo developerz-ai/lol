@@ -14,7 +14,7 @@ verified  ctest (green)
 PRs       #12 merged · #13 merged
 ────────────────────────────────────────────────────────────────────────────────────────────────────
  plan ✓ ── merged ✓ ── build ━━━━━░░░░ ── ship ○   ETA ~40m · PRs 1/4 · 2.4M tok · ~$3.10 → ~$7
- /goal MCP + web s… · opus + glm · 4s · ETA ~40m · PRs 1/4 · 3/5 done · 2.4M tok (subs 900k) · $3.10
+ /goal MCP + web search · opus + glm · 4s · 3/5 done · subs 900k tok
  ● graph-lite   checking huge page grants                                      27m   239k
  ◐ engine       waiting: build blocked on graph-lite/src/traversal.cpp         27m   239k
  ✓ ci           done: ASan 6 shards, macOS nightly                             27m   239k

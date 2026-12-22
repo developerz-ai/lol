@@ -277,7 +277,7 @@ std::vector<std::string> render_pulse(const Pulse& pulse,
         eta += " (subs " + show::tokens(totals.tokens_subs) + ")";
     }
     if (totals.cost_usd) {
-        eta += " · " + show::money(*totals.cost_usd);
+        eta += (totals.cost_estimated ? " · ~" : " · ") + show::money(*totals.cost_usd);
     }
     out.push_back(labelled("ETA", eta, width, style));
     return out;

@@ -15,8 +15,10 @@ namespace lol::ui::show {
 // Elapsed time, coarse: 45s · 28m · 1h05m · 2d03h.
 [[nodiscard]] std::string duration(std::chrono::seconds d);
 
-// An estimate: `~40m`, `~1h10m`, or `?` when there is none yet.
-[[nodiscard]] std::string eta(std::optional<std::chrono::seconds> d);
+// An estimate: `~40m`, `~1h10m`, or `?` when there is none yet. With a `range` (±) of more than a
+// quarter of it, from when to when: `20m–1h`, `<1h` when it may land any minute.
+[[nodiscard]] std::string eta(std::optional<std::chrono::seconds> d,
+                              std::optional<std::chrono::seconds> range = {});
 
 // Dollars: $0.84 · $3.10 · $41 (no cents from $100 up); `<$0.01` below a cent.
 [[nodiscard]] std::string money(double usd);

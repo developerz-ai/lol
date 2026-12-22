@@ -389,3 +389,50 @@ TEST_CASE("ui panel: a coloured row strips back to the plain one; plain has no e
     CHECK(color[0].find(s.paint(Tone::green, "84 t/s")) != std::string::npos);
     CHECK(color[1].find(s.paint(Tone::yellow, "12 t/s")) != std::string::npos);
 }
+
+TEST_CASE("ui panel: a replacement shows as the lines only one side has", "[ui]") {
+    CHECK(change_lines("a\nb\nc\nd\n", "a\nb\nx\ny\nd\n") == " b\n-c\n+x\n+y\n");
+    CHECK(change_lines("a", "a\nb") == " a\n+b\n");
+    CHECK(change_lines("a\nb", "b") == "-a\n");
+    CHECK(change_lines("", "new\n\nfile\n") == "+new\n+\n+file\n");
+    CHECK(change_lines("a\na", "a\na\na") == " a\n+a\n"); // no line counted twice
+    CHECK(change_lines("same", "same") == " same\n");
+}
+
+TEST_CASE("ui panel: Ctrl-O shows an edit's diff and a command's in colour, other output dim",
+          "[ui]") {
+    using V = std::vector<std::string>;
+    const Style color{.color = true};
+    const auto body = [&](const ToolLine& tool, std::size_t width, std::size_t most) {
+        auto lines = tool_detail(tool, width, most, color);
+        lines.erase(lines.begin());
+        std::ranges::transform(
+            lines, lines.begin(), [](const auto& l) { return test::visible(l); });
+        return lines;
+    };
+    const ToolLine edit{.name = "edit",
+                        .summary = "x.cpp",
+                        .note = "+1 −1",
+                        .output = "ok: 1 edits, +1 −1",
+                        .diff = change_lines("int f() {\nreturn 1;", "int f() {\nreturn 0;")};
+    CHECK(body(edit, 80, 10) == V{"    \\e[2m int f() {\\e[22m",
+                                  "    \\e[31m-return 1;\\e[39m",
+                                  "    \\e[32m+return 0;\\e[39m"});
+    CHECK(body(edit, 12, 10).at(2) == "    \\e[32m+return…\\e[39m");
+    CHECK(body({.name = "bash", .output = "exit=0\n@@ -1 +1 @@\n-a\n+b\n"}, 80, 10) ==
+          V{"    \\e[2mexit=0\\e[22m",
+            "    \\e[2m@@ -1 +1 @@\\e[22m",
+            "    \\e[31m-a\\e[39m",
+            "    \\e[32m+b\\e[39m"});
+    CHECK(body({.name = "bash", .output = "- a\n+ b"}, 80, 10) ==
+          V{"    \\e[2m- a\\e[22m", "    \\e[2m+ b\\e[22m"});
+}
+
+TEST_CASE("ui panel: a long path keeps its file's name in rows and tool lines", "[ui]") {
+    const std::vector<AgentRow> rows{
+        {.name = "engine", .action = "edit src/lol/provider/dialects/openai_chat.cpp"}};
+    CHECK(panel(rows, kNow, 60, Style{}).at(0).contains("edit …/dialects/openai_chat.cpp"));
+    const ToolLine tool{
+        .name = "edit", .summary = "src/lol/provider/dialects/openai_chat.cpp", .note = "+12 −3"};
+    CHECK(tool_line(tool, 40, Style{}) == "  ✓ edit …/openai_chat.cpp +12 −3");
+}

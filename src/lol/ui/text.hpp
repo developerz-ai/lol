@@ -18,6 +18,10 @@ namespace lol::ui::text {
 // `s` cut to at most `max` columns; a cut ends in `…`. Plain text only (no escapes).
 [[nodiscard]] std::string truncate(std::string_view s, std::size_t max);
 
+// The same for an action that may end in a path (`edit src/a/b.cpp`): the path loses its first
+// directories (`edit …/b.cpp`), as its name says the most.
+[[nodiscard]] std::string truncate_path(std::string_view s, std::size_t max);
+
 // `s` padded with spaces to exactly `cols` columns (truncated first when wider).
 [[nodiscard]] std::string fit(std::string_view s, std::size_t cols);
 
@@ -29,6 +33,12 @@ namespace lol::ui::text {
 
 // Greedy word wrap of plain text to `cols` columns; a word longer than a line is split.
 [[nodiscard]] std::vector<std::string> wrap(std::string_view s, std::size_t cols);
+
+// One line of prose (escapes allowed) broken at its spaces into rows of at most `cols` columns,
+// the rows after the first `indent` spaces in. A word wider than a row stays whole, for the
+// terminal to wrap, so a copied URL is all of it.
+[[nodiscard]] std::vector<std::string>
+wrap_line(std::string_view s, std::size_t cols, std::size_t indent);
 
 // Hard-splits a line (escapes allowed) into rows of at most `cols` columns, the way the terminal
 // would wrap it; escape sequences stay with the text that follows them.

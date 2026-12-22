@@ -14,6 +14,7 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -22,8 +23,10 @@
 namespace lol::ui::test {
 
 // The subset of a VT100/xterm the UI emits: printable UTF-8 with autowrap, CR, LF (scrolling into
-// a history), BEL, DECSC/DECRC, CUP, CUU/CUD/CUF/CUB, CHA, ED 0, EL 0/2, SGR (ignored), private
-// modes (counted), OSC 2 (title). Unknown sequences fail the test: the UI should not emit them.
+// a history), BEL, DECSC/DECRC, CUP, CUU/CUD/CUF/CUB, CHA, VPA, ED 0, EL 0/2, IL, DL, SGR
+// (ignored), private modes (counted), OSC 2 (title). Unknown sequences fail the test: the UI should
+// not emit them. Where terminals differ it is tmux: what a clear from the first cell removes goes
+// to the history, and resize() drops, scrolls and wraps rows as tmux does.
 class Vt {
 public:
     Vt(std::size_t rows, std::size_t cols) : rows_(rows), cols_(cols), grid_(rows, blank_row()) {}
@@ -44,13 +47,47 @@ public:
     // Row `r` (0-based) as text, trailing spaces trimmed.
     [[nodiscard]] std::string row(std::size_t r) const {
         std::string out;
-        for (const auto& cell : grid_.at(r)) {
+        for (const auto& cell : grid_.at(r).cells) {
             out += cell;
         }
         while (!out.empty() && out.back() == ' ') {
             out.pop_back();
         }
         return out;
+    }
+
+    // Row `r` goes on in the next one: the terminal wrapped a line, so a copy joins them.
+    [[nodiscard]] bool wraps(std::size_t r) const { return grid_.at(r).wraps; }
+
+    // The window's new size, with the cursor kept on its character.
+    void resize(std::size_t rows, std::size_t cols) {
+        while (rows_ > rows) {
+            if (row_ + 1 < rows_) { // first what is under the cursor
+                grid_.pop_back();
+            } else {
+                scroll_off();
+                --row_;
+            }
+            --rows_;
+        }
+        if (cols != cols_) {
+            wrap_at(cols);
+        }
+        for (rows_ = grid_.size(); rows_ < rows; ++rows_) {
+            if (history_.empty()) {
+                grid_.push_back(blank_row());
+            } else {
+                grid_.push_front(row_of(history_.back()));
+                history_.pop_back();
+                ++row_;
+            }
+        }
+        while (rows_ > rows) {
+            scroll_off();
+            --rows_;
+            row_ -= std::min<std::size_t>(row_, 1);
+        }
+        wrap_pending_ = false;
     }
 
     [[nodiscard]] std::vector<std::string> screen() const {
@@ -93,8 +130,79 @@ public:
     }
 
 private:
-    [[nodiscard]] std::vector<std::string> blank_row() const {
-        return std::vector<std::string>(cols_, " ");
+    struct Row {
+        std::vector<std::string> cells;
+        bool wraps = false;
+    };
+
+    [[nodiscard]] Row blank_row() const { return {.cells = std::vector<std::string>(cols_, " ")}; }
+
+    [[nodiscard]] Row row_of(std::string_view shown) const {
+        auto out = blank_row();
+        std::size_t col = 0;
+        while (!shown.empty() && col < cols_) {
+            std::size_t len = 1;
+            while (len < shown.size() &&
+                   (static_cast<unsigned char>(shown[len]) & 0xC0U) == 0x80U) {
+                ++len;
+            }
+            out.cells[col] = std::string{shown.substr(0, len)};
+            const auto width = text::width(shown.substr(0, len));
+            if (width == 2 && col + 1 < cols_) {
+                out.cells[col + 1] = "";
+            }
+            col += width;
+            shown.remove_prefix(len);
+        }
+        return out;
+    }
+
+    void scroll_off() {
+        history_.push_back(row(0));
+        grid_.pop_front();
+    }
+
+    // Lines the terminal wrapped are joined, and every line is cut at `cols`.
+    void wrap_at(std::size_t cols) {
+        std::deque<Row> out;
+        std::size_t cursor = 0;
+        for (std::size_t r = 0; r < grid_.size(); ++r) {
+            std::vector<std::string> line;
+            std::optional<std::size_t> at; // the cursor in this line
+            for (;; ++r) {
+                if (r == row_) {
+                    at = line.size() + col_;
+                }
+                line.insert(line.end(), grid_[r].cells.begin(), grid_[r].cells.end());
+                if (!grid_[r].wraps || r + 1 == grid_.size()) {
+                    break;
+                }
+            }
+            while (!line.empty() && line.back() == " ") {
+                line.pop_back();
+            }
+            const auto first = out.size();
+            std::size_t from = 0;
+            do {
+                auto to = std::min(from + cols, line.size());
+                if (to < line.size() && line[to].empty()) {
+                    --to; // no wide character is cut in two
+                }
+                Row next{.cells = {line.begin() + static_cast<std::ptrdiff_t>(from),
+                                   line.begin() + static_cast<std::ptrdiff_t>(to)},
+                         .wraps = to < line.size()};
+                next.cells.resize(cols, " ");
+                out.push_back(std::move(next));
+                from = to;
+            } while (from < line.size());
+            if (at) {
+                cursor = std::min(first + (*at / cols), out.size() - 1);
+                col_ = *at % cols;
+            }
+        }
+        grid_ = std::move(out);
+        cols_ = cols;
+        row_ = cursor;
     }
 
     void line_feed() {
@@ -102,36 +210,30 @@ private:
             ++row_;
             return;
         }
-        std::string top;
-        for (const auto& c : grid_.front()) {
-            top += c;
-        }
-        while (!top.empty() && top.back() == ' ') {
-            top.pop_back();
-        }
-        history_.push_back(std::move(top));
-        grid_.pop_front();
+        scroll_off();
         grid_.push_back(blank_row());
     }
 
     void put(std::string_view glyph, std::size_t width) {
         if (wrap_pending_) {
             col_ = 0;
+            grid_[row_].wraps = true;
             line_feed();
             wrap_pending_ = false;
         }
         if (width == 0) {
             const auto c = col_ > 0 ? col_ - 1 : 0;
-            grid_[row_][c] += glyph;
+            grid_[row_].cells[c] += glyph;
             return;
         }
         if (col_ + width > cols_) {
             col_ = 0;
+            grid_[row_].wraps = true;
             line_feed();
         }
-        grid_[row_][col_] = std::string{glyph};
+        grid_[row_].cells[col_] = std::string{glyph};
         if (width == 2 && col_ + 1 < cols_) {
-            grid_[row_][col_ + 1] = "";
+            grid_[row_].cells[col_ + 1] = "";
         }
         col_ += width;
         if (col_ >= cols_) {
@@ -142,8 +244,9 @@ private:
 
     void erase_line_from(std::size_t r, std::size_t c) {
         for (auto k = c; k < cols_; ++k) {
-            grid_[r][k] = " ";
+            grid_[r].cells[k] = " ";
         }
+        grid_[r].wraps = false;
     }
 
     static std::vector<std::size_t> params(std::string_view p) {
@@ -192,11 +295,22 @@ private:
         case 'D':
             move_to(row_, col_ >= n ? col_ - n : 0);
             break;
+        case 'd':
+            move_to(n - 1, col_);
+            break;
         case 'G':
             move_to(row_, n - 1);
             break;
         case 'J':
             REQUIRE(ps.at(0) == 0);
+            if (row_ == 0 && col_ == 0) { // a cleared screen: into the history, up to its last text
+                for (auto r = screen(); !r.empty(); r.pop_back()) {
+                    if (!r.back().empty()) {
+                        history_.insert(history_.end(), r.begin(), r.end());
+                        break;
+                    }
+                }
+            }
             erase_line_from(row_, col_);
             for (auto r = row_ + 1; r < rows_; ++r) {
                 erase_line_from(r, 0);
@@ -204,6 +318,20 @@ private:
             break;
         case 'K':
             erase_line_from(row_, ps.at(0) == 2 ? 0 : col_);
+            break;
+        case 'L': // the rows from the cursor's on move down, the last ones out
+        case 'M': // and up, over the cursor's
+            for (std::size_t i = 0; i < std::min(n, rows_ - row_); ++i) {
+                const auto here = static_cast<std::ptrdiff_t>(row_);
+                if (final == 'L') {
+                    grid_.pop_back();
+                    grid_.insert(grid_.begin() + here, blank_row());
+                } else {
+                    grid_.erase(grid_.begin() + here);
+                    grid_.push_back(blank_row());
+                }
+            }
+            col_ = 0;
             break;
         case 'm':
         case 'r':
@@ -299,7 +427,7 @@ private:
 
     std::size_t rows_;
     std::size_t cols_;
-    std::deque<std::vector<std::string>> grid_;
+    std::deque<Row> grid_;
     std::vector<std::string> history_;
     std::size_t row_ = 0;
     std::size_t col_ = 0;

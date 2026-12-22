@@ -134,7 +134,9 @@ private:
     [[nodiscard]] Fit fit() const;
     [[nodiscard]] std::size_t max_block_rows() const;
     [[nodiscard]] std::vector<std::string> input_rows(std::string_view input) const;
-    [[nodiscard]] std::vector<std::string> live_rows(const Fit& fit) const;
+    [[nodiscard]] std::vector<std::string> live_rows(std::span<const std::string> preview,
+                                                     std::size_t block,
+                                                     std::span<const std::string> frame) const;
     [[nodiscard]] std::vector<std::string> shown_frame(const Fit& fit) const;
     [[nodiscard]] std::vector<std::string> shown_preview(const Fit& fit) const;
     [[nodiscard]] std::string fit_row(std::string_view row) const;
@@ -147,8 +149,13 @@ private:
     // Erases the live area, prints `committed` rows into the scrollback, redraws the live area.
     [[nodiscard]] std::expected<void, Error> redraw(std::span<const std::string> committed,
                                                     Cursor cursor);
+    // The same with the rows under the preview left alone but for the frame's changed ones: they
+    // move, by scrolling and insert-line. redraw() when the live area's shape changed.
+    [[nodiscard]] std::expected<void, Error> update(std::span<const std::string> committed);
     [[nodiscard]] std::expected<void, Error> paint_locked();
     [[nodiscard]] std::expected<void, Error> resize_locked(Size size);
+    void after_resize(Size old, Size size);
+    [[nodiscard]] std::size_t cursor_row() const;
     [[nodiscard]] std::expected<void, Error> emit(const std::string& bytes);
 
     mutable std::mutex mutex_;
@@ -162,6 +169,9 @@ private:
     std::size_t blank_below_ = 0; // blank rows between the live area and the screen's bottom
     std::size_t drawn_height_ = 0;
     std::size_t drawn_block_top_ = 0; // offset of the prompt block inside the live area
+    std::size_t drawn_block_ = 0;     // its input rows
+    // Right after a resize: how far the cursor is below the live area's first row.
+    std::optional<std::size_t> cursor_down_;
     std::vector<std::string> drawn_frame_;
     std::vector<std::string> drawn_preview_;
 

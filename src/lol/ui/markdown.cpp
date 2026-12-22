@@ -1,5 +1,6 @@
 #include "lol/ui/markdown.hpp"
 
+#include "lol/ui/highlight.hpp"
 #include "lol/ui/text.hpp"
 
 #include <md4c.h>
@@ -9,12 +10,18 @@
 #include <charconv>
 #include <cstdint>
 #include <format>
+#include <functional>
+#include <iterator>
 #include <optional>
 #include <utility>
 
 namespace lol::ui {
 
 namespace {
+
+constexpr std::string_view kCodeIndent = "  ";
+constexpr std::size_t kColumnMin = 8;   // a table's column narrower than this reads as a stripe
+constexpr std::size_t kColumnWord = 24; // a word up to this keeps its column wide enough for it
 
 // A run of text with the SGR that was active for it.
 struct Piece {
@@ -35,9 +42,16 @@ struct ListState {
 };
 
 struct Cell {
-    std::string rendered;
-    std::size_t cols = 0;
+    std::vector<Piece> pieces;
+    std::size_t cols = 0; // on one line
+    std::size_t word = 0; // its longest word
     MD_ALIGN align = MD_ALIGN_DEFAULT;
+};
+
+// One line of wrapped text.
+struct Line {
+    std::string text;
+    std::size_t cols = 0;
 };
 
 enum class Leaf : std::uint8_t {
@@ -96,6 +110,184 @@ std::string decode_entity(std::string_view e) {
     return std::string{e};
 }
 
+std::string paint(std::string_view sgr, std::string_view s) {
+    if (sgr.empty() || s.empty()) {
+        return std::string{s};
+    }
+    return std::string{sgr} + std::string{s} + "\x1b[0m";
+}
+
+// One line being filled, a word at a time: neighbours of one style share its codes, the space
+// between them too.
+class LineBuilder {
+public:
+    [[nodiscard]] std::size_t cols() const { return cols_; }
+
+    void add(const std::string& sgr, std::string_view plain) {
+        if (plain.empty()) {
+            return;
+        }
+        if (runs_.empty() || runs_.back().sgr != sgr) {
+            runs_.push_back({std::string{}, sgr});
+        }
+        runs_.back().text += plain;
+        cols_ += text::width(plain);
+    }
+
+    void add_spaces(std::size_t n, const std::string& next_sgr) {
+        add(!runs_.empty() && runs_.back().sgr == next_sgr ? next_sgr : std::string{},
+            std::string(n, ' '));
+    }
+
+    Line take() {
+        Line out{.text = {}, .cols = std::exchange(cols_, 0)};
+        for (const auto& run : runs_) {
+            out.text += paint(run.sgr, run.text);
+        }
+        runs_.clear();
+        return out;
+    }
+
+private:
+    std::vector<Piece> runs_;
+    std::size_t cols_ = 0;
+};
+
+// Greedy word wrap over styled pieces; `\n` pieces are line breaks. A word wider than `cols` is cut
+// there when `cut` (a table's cell), else it has a line of its own, for the terminal to wrap: a URL
+// that lol cut in two cannot be clicked or copied. Text of several lines keeps the columns the
+// model lined up: runs of spaces stay, and a line that opens with a label (`Changed:  a.cpp, …`)
+// goes on under its text.
+class Wrapper {
+public:
+    Wrapper(std::size_t cols, bool cut) : cols_(cols), cut_(cut) {}
+
+    std::vector<Line> wrap(const std::vector<Piece>& pieces) {
+        lines_ = std::ranges::contains(pieces, "\n", &Piece::text);
+        for (const auto& p : pieces) {
+            if (p.text == "\n") {
+                end_word();
+                if (std::exchange(ended_, false)) {
+                    line_.take(); // only the indent of a row that nothing came to
+                } else {
+                    end_row(0);
+                }
+                spaces_ = hang_ = 0;
+                label_ = false;
+                continue;
+            }
+            for (std::size_t i = 0; i < p.text.size();) {
+                const bool space = p.text[i] == ' ';
+                const auto end = std::min(
+                    space ? p.text.find_first_not_of(' ', i) : p.text.find(' ', i), p.text.size());
+                if (space) {
+                    end_word();
+                    spaces_ += end - i;
+                } else {
+                    word_.push_back({p.text.substr(i, end - i), p.sgr});
+                    word_cols_ += text::width(word_.back().text);
+                }
+                i = end;
+            }
+        }
+        end_word();
+        if (!fresh_) {
+            end_row(0);
+        }
+        return std::move(out_);
+    }
+
+private:
+    static constexpr std::size_t kLabelMax = 16;
+
+    void end_row(std::size_t indent) {
+        out_.push_back(line_.take());
+        line_.add({}, std::string(indent, ' '));
+        fresh_ = true;
+    }
+
+    void end_word() {
+        if (word_.empty()) {
+            return;
+        }
+        const auto gap = fresh_ ? 0 : lines_ ? spaces_ : std::min(spaces_, 1UZ);
+        const auto at = line_.cols() + gap;
+        if (label_ && at <= kLabelMax && at < cols_ / 2) {
+            hang_ = at;
+        }
+        const bool too_wide = hang_ + word_cols_ > cols_;
+        const bool alone = too_wide && !cut_;
+        if (!fresh_ && (too_wide || at + word_cols_ > cols_)) {
+            end_row(alone ? 0 : hang_);
+        } else {
+            line_.add_spaces(gap, word_.front().sgr);
+        }
+        if (too_wide && cut_) {
+            cut_word();
+        } else {
+            for (const auto& part : word_) {
+                line_.add(part.sgr, part.text);
+            }
+        }
+        fresh_ = false;
+        label_ = lines_ && hang_ == 0 && word_.back().text.ends_with(':');
+        if (alone) {
+            end_row(hang_);
+        }
+        ended_ = alone;
+        word_.clear();
+        word_cols_ = spaces_ = 0;
+    }
+
+    void cut_word() {
+        for (const auto& part : word_) {
+            for (std::string_view rest = part.text; !rest.empty();) {
+                if (line_.cols() >= cols_) {
+                    end_row(0);
+                }
+                const auto first = text::split_cols(rest, cols_ - line_.cols()).front();
+                if (line_.cols() > 0 && text::width(first) > cols_ - line_.cols()) {
+                    end_row(0); // a wide character that does not fit the row's last column
+                    continue;
+                }
+                auto n = first.empty() ? rest.size() : first.size();
+                const bool goes_on = n < rest.size();
+                if (const auto at = first.find_last_of("/-");
+                    goes_on && at != std::string::npos && 2 * at >= n) {
+                    n = at + 1; // a path breaks between its parts
+                }
+                line_.add(part.sgr, rest.substr(0, n));
+                rest.remove_prefix(n);
+                if (goes_on) {
+                    end_row(0);
+                }
+            }
+        }
+    }
+
+    std::size_t cols_;
+    bool cut_;
+    std::vector<Line> out_;
+    LineBuilder line_;
+    std::vector<Piece> word_;
+    std::size_t word_cols_ = 0;
+    std::size_t spaces_ = 0; // before the word
+    std::size_t hang_ = 0;   // where the rows after the first begin
+    bool lines_ = false;     // the text has several
+    bool label_ = false;     // the last word ended one
+    bool fresh_ = true;      // no word on the open row yet
+    bool ended_ = false;     // a word with a line of its own just closed it
+};
+
+std::vector<Line> wrapped(const std::vector<Piece>& pieces, std::size_t cols, bool cut) {
+    return Wrapper{cols, cut}.wrap(pieces);
+}
+
+std::string without_trailing_spaces(std::string line) {
+    line.resize(line.find_last_not_of(' ') + 1);
+    return line;
+}
+
 std::string_view attr(const MD_ATTRIBUTE& a) {
     return a.text == nullptr ? std::string_view{} : std::string_view{a.text, a.size};
 }
@@ -147,7 +339,6 @@ public:
             flush_leaf();
             begin_block();
             emit(style_.paint(Tone::dim, text::repeat("─", std::min<std::size_t>(room(), 40))));
-            end_block();
             break;
         case MD_BLOCK_H:
             flush_leaf();
@@ -162,6 +353,7 @@ public:
             flush_leaf();
             begin_block();
             leaf_ = Leaf::code;
+            info_ = text::sanitize(attr(static_cast<MD_BLOCK_CODE_DETAIL*>(detail)->info));
             break;
         case MD_BLOCK_HTML:
             flush_leaf();
@@ -216,13 +408,11 @@ public:
         case MD_BLOCK_QUOTE:
             flush_leaf();
             containers_.pop_back();
-            end_block();
             break;
         case MD_BLOCK_UL:
         case MD_BLOCK_OL:
             flush_leaf();
             lists_.pop_back();
-            end_block();
             break;
         case MD_BLOCK_LI:
             flush_leaf();
@@ -233,17 +423,14 @@ public:
         case MD_BLOCK_H:
             flush_leaf();
             tones_.clear();
-            end_block();
             break;
         case MD_BLOCK_CODE:
         case MD_BLOCK_HTML:
         case MD_BLOCK_P:
             flush_leaf();
-            end_block();
             break;
         case MD_BLOCK_TABLE:
             render_table();
-            end_block();
             break;
         case MD_BLOCK_THEAD:
             in_head_ = false;
@@ -253,15 +440,15 @@ public:
             break;
         case MD_BLOCK_TH:
         case MD_BLOCK_TD: {
-            std::string rendered;
-            std::size_t cols = 0;
-            for (const auto& p : pieces_) {
-                const auto flat = text::strip_ansi(p.text);
-                cols += text::width(flat);
-                rendered += paint(p.sgr, flat);
-            }
             if (!table_.empty()) {
-                table_.back().push_back({std::move(rendered), cols, cell_align_});
+                Cell cell{.pieces = std::move(pieces_), .align = cell_align_};
+                for (const auto& line : wrapped(cell.pieces, 1, false)) {
+                    cell.word = std::max(cell.word, line.cols); // a line a word
+                }
+                for (const auto& p : cell.pieces) {
+                    cell.cols += text::width(p.text);
+                }
+                table_.back().push_back(std::move(cell));
             }
             pieces_.clear();
             if (type == MD_BLOCK_TH) {
@@ -386,10 +573,8 @@ public:
             add_text("�");
             break;
         case MD_TEXT_BR:
+        case MD_TEXT_SOFTBR: // the line as the model broke it: `Changed: …` under `Cause: …`
             pieces_.push_back({"\n", {}});
-            break;
-        case MD_TEXT_SOFTBR:
-            add_text(" ");
             break;
         }
         return 0;
@@ -421,13 +606,6 @@ private:
         return sgr;
     }
 
-    [[nodiscard]] static std::string paint(const std::string& sgr, std::string_view s) {
-        if (sgr.empty() || s.empty()) {
-            return std::string{s};
-        }
-        return sgr + std::string{s} + "\x1b[0m";
-    }
-
     void add_text(std::string_view s) {
         if (!links_.empty()) {
             links_.back().second += s;
@@ -440,31 +618,30 @@ private:
         }
     }
 
-    // Top-level blocks are separated by one blank line.
+    // Top-level blocks are separated by one blank line; one without a line has none.
     void begin_block() {
-        if (containers_.empty() && lists_.empty() && blank_pending_) {
-            out_.emplace_back();
-            blank_pending_ = false;
+        if (containers_.empty() && lists_.empty()) {
+            blank_pending_ = !out_.empty();
         }
     }
 
-    void end_block() {
-        if (containers_.empty() && lists_.empty()) {
-            blank_pending_ = true;
+    void emit_all(const std::vector<Line>& lines) {
+        for (const auto& line : lines) {
+            emit(line.text);
         }
     }
 
     void emit(const std::string& line) {
+        if (blank_pending_) {
+            out_.emplace_back();
+            blank_pending_ = false;
+        }
         std::string prefix;
         for (auto& c : containers_) {
             prefix += c.first_pending ? c.first : c.cont;
             c.first_pending = false;
         }
-        auto full = prefix + line;
-        while (!full.empty() && full.back() == ' ') {
-            full.pop_back();
-        }
-        out_.push_back(std::move(full));
+        out_.push_back(without_trailing_spaces(prefix + line));
     }
 
     void flush_leaf() {
@@ -472,184 +649,165 @@ private:
         case Leaf::none:
         case Leaf::cell:
             return;
-        case Leaf::code:
-        case Leaf::html: {
-            const bool code = leaf_ == Leaf::code;
+        case Leaf::code: {
+            Highlighter highlighter{info_, style_};
             for (const auto line : text::lines(raw_)) {
-                emit(code ? "  " + style_.paint(Tone::cyan, line) : style_.paint(Tone::dim, line));
+                emit(std::string{kCodeIndent} + highlighter.line(line));
             }
             raw_.clear();
             break;
         }
+        case Leaf::html:
+            for (const auto line : text::lines(raw_)) {
+                emit(style_.paint(Tone::dim, line));
+            }
+            raw_.clear();
+            break;
         case Leaf::paragraph:
         case Leaf::heading:
-            wrap_pieces();
+            emit_all(wrapped(pieces_, room(), false));
             break;
         }
         pieces_.clear();
         leaf_ = Leaf::none;
     }
 
-    // Greedy word wrap over styled pieces; `\n` pieces are hard breaks. A word wider than the
-    // room (a long URL) is cut at column boundaries, each cut keeping its style.
-    void wrap_pieces() {
-        const auto cols = std::max<std::size_t>(room(), 1);
-        std::string line;
-        std::size_t line_cols = 0;
-        std::vector<std::pair<std::string, std::string>> word; // sgr, plain text
-        std::size_t word_cols = 0;
-        bool space_before = false;
-
-        const auto push_line = [&] {
-            emit(line);
-            line.clear();
-            line_cols = 0;
-        };
-        const auto paint_word = [&] {
-            std::string out;
-            for (const auto& [sgr, plain] : word) {
-                out += paint(sgr, plain);
-            }
-            return out;
-        };
-        const auto split_word = [&] { // the word is wider than a whole row
-            if (line_cols > 0) {
-                push_line();
-            }
-            for (const auto& [sgr, plain] : word) {
-                std::string_view rest = plain;
-                while (!rest.empty()) {
-                    if (line_cols == cols) {
-                        push_line();
-                    }
-                    const auto first = text::split_cols(rest, cols - line_cols).front();
-                    if (line_cols > 0 && text::width(first) > cols - line_cols) {
-                        push_line(); // a wide character that does not fit the row's last column
-                        continue;
-                    }
-                    const auto take = first.empty() ? rest.size() : first.size();
-                    line += paint(sgr, rest.substr(0, take));
-                    line_cols += text::width(rest.substr(0, take));
-                    rest.remove_prefix(take);
-                }
-            }
-        };
-        const auto push_word = [&] {
-            if (word.empty()) {
-                return;
-            }
-            const auto gap = line_cols > 0 && space_before ? 1U : 0U;
-            if (word_cols > cols) {
-                split_word();
-            } else {
-                if (line_cols > 0 && line_cols + gap + word_cols > cols) {
-                    push_line();
-                } else if (gap != 0) {
-                    line += ' ';
-                    ++line_cols;
-                }
-                line += paint_word();
-                line_cols += word_cols;
-            }
-            word.clear();
-            word_cols = 0;
-            space_before = false;
-        };
-
-        for (const auto& p : pieces_) {
-            if (p.text == "\n") {
-                push_word();
-                push_line();
-                space_before = false;
-                continue;
-            }
-            std::size_t i = 0;
-            while (i < p.text.size()) {
-                if (p.text[i] == ' ') {
-                    push_word();
-                    space_before = true;
-                    while (i < p.text.size() && p.text[i] == ' ') {
-                        ++i;
-                    }
-                    continue;
-                }
-                const auto end = std::min(p.text.find(' ', i), p.text.size());
-                const auto chunk = std::string_view{p.text}.substr(i, end - i);
-                word.emplace_back(p.sgr, std::string{chunk});
-                word_cols += text::width(chunk);
-                i = end;
+    // How wide each column gets in `room` columns: what it needs when that fits. Else the narrow
+    // ones keep what they need, a column of long words, of up to `longest`, keeps those whole, and
+    // the rest share. Empty: some column would have no readable width.
+    [[nodiscard]] std::vector<std::size_t> column_widths(std::size_t cols,
+                                                         std::size_t longest) const {
+        std::vector<std::size_t> need;
+        std::vector<std::size_t> least;
+        for (const auto& row : table_) {
+            need.resize(std::max(need.size(), row.size()), 1);
+            least.resize(need.size(), 1);
+            for (std::size_t c = 0; c < row.size(); ++c) {
+                need[c] = std::max(need[c], row[c].cols);
+                least[c] = std::max(least[c], std::min(row[c].word, longest));
             }
         }
-        push_word();
-        if (!line.empty()) {
-            push_line();
+        std::vector<std::size_t> widths(need.size());
+        const auto rules = need.empty() ? 0 : 3 * (need.size() - 1); // ` │ `
+        auto left = cols - std::min(cols, rules);
+        auto open = need.size(); // columns without a width yet
+        const auto settle = [&](const std::vector<std::size_t>& want, auto fits) {
+            for (std::size_t c = 0; c < need.size(); ++c) {
+                if (widths[c] == 0 && want[c] <= left && fits(want[c], left / open)) {
+                    widths[c] = want[c];
+                    left -= want[c];
+                    --open;
+                    return true;
+                }
+            }
+            return false;
+        };
+        while (open > 0 && (settle(need, std::less_equal{}) || settle(least, std::greater{}))) {
         }
+        for (std::size_t c = 0; c < need.size(); ++c) {
+            if (widths[c] == 0) {
+                widths[c] = left / open;
+                left -= widths[c];
+                --open;
+            }
+            if (widths[c] < std::min(need[c], kColumnMin)) {
+                return {};
+            }
+        }
+        return widths;
     }
 
     void render_table() {
-        std::vector<std::size_t> widths;
-        for (const auto& row : table_) {
-            if (widths.size() < row.size()) {
-                widths.resize(row.size(), 0);
-            }
-            for (std::size_t c = 0; c < row.size(); ++c) {
-                widths[c] = std::max(widths[c], row[c].cols);
-            }
+        auto widths = column_widths(room(), std::max(room() * 2 / 3, kColumnWord));
+        if (widths.empty()) {
+            widths = column_widths(room(), kColumnWord);
         }
-        std::size_t total = 0;
-        for (const auto w : widths) {
-            total += w;
-        }
-        total += widths.empty() ? 0 : 3 * (widths.size() - 1);
         const auto sep = style_.paint(Tone::dim, " │ ");
-
-        if (total > room()) { // too wide for columns: one row per line, cells joined
-            for (const auto& row : table_) {
-                std::string flat;
-                for (const auto& cell : row) {
-                    if (!flat.empty()) {
-                        flat += " · ";
-                    }
-                    flat += text::strip_ansi(cell.rendered);
-                }
-                for (const auto& l : text::wrap(flat, room())) {
-                    emit(l);
-                }
-            }
+        if (widths.empty()) {
+            render_records();
             table_.clear();
             return;
         }
         for (std::size_t r = 0; r < table_.size(); ++r) {
-            std::string line;
-            for (std::size_t c = 0; c < widths.size(); ++c) {
-                if (c > 0) {
-                    line += sep;
-                }
-                const Cell empty{};
-                const auto& cell = c < table_[r].size() ? table_[r][c] : empty;
-                const auto pad = widths[c] - cell.cols;
-                if (cell.align == MD_ALIGN_RIGHT) {
-                    line += std::string(pad, ' ') + cell.rendered;
-                } else if (cell.align == MD_ALIGN_CENTER) {
-                    line += std::string(pad / 2, ' ') + cell.rendered +
-                            std::string(pad - (pad / 2), ' ');
-                } else {
-                    line += cell.rendered + std::string(pad, ' ');
-                }
+            const auto& row = table_[r];
+            std::vector<std::vector<Line>> cells;
+            std::size_t height = 1;
+            for (std::size_t c = 0; c < row.size(); ++c) {
+                cells.push_back(wrapped(row[c].pieces, widths[c], true));
+                height = std::max(height, cells.back().size());
             }
-            emit(line);
+            for (std::size_t h = 0; h < height; ++h) {
+                std::string line;
+                for (std::size_t c = 0; c < widths.size(); ++c) {
+                    const auto part =
+                        c < cells.size() && h < cells[c].size() ? cells[c][h] : Line{};
+                    const auto align = c < row.size() ? row[c].align : MD_ALIGN_DEFAULT;
+                    const auto pad = widths[c] - std::min(widths[c], part.cols);
+                    const auto before = align == MD_ALIGN_RIGHT    ? pad
+                                        : align == MD_ALIGN_CENTER ? pad / 2
+                                                                   : 0;
+                    line += (c > 0 ? sep : "") + std::string(before, ' ') + part.text +
+                            std::string(pad - before, ' ');
+                }
+                emit(line);
+            }
             if (r + 1 == header_rows_) {
                 std::string rule;
-                for (std::size_t c = 0; c < widths.size(); ++c) {
-                    if (c > 0) {
-                        rule += "─┼─";
-                    }
-                    rule += text::repeat("─", widths[c]);
+                for (const auto w : widths) {
+                    rule += (rule.empty() ? "" : "─┼─") + text::repeat("─", w);
                 }
                 emit(style_.paint(Tone::dim, rule));
             }
         }
         table_.clear();
+    }
+
+    // The table where no columns fit: a record per row, its first cell as the title, then each
+    // other cell with its column's name, on one line when they fit, else a line each.
+    void render_records() {
+        const auto label = [&](std::size_t c) {
+            std::vector<Piece> out;
+            if (header_rows_ > 0 && c < table_.front().size()) {
+                for (const auto& p : table_.front()[c].pieces) {
+                    out.push_back({p.text, std::string{style_.on(Tone::dim)}});
+                }
+                out.push_back({": ", std::string{style_.on(Tone::dim)}});
+            }
+            return out;
+        };
+        const auto push = [&](const std::vector<Piece>& pieces) {
+            const auto lines = wrapped(pieces, room() - 2, false);
+            for (const auto& line : lines) {
+                emit("  " + line.text);
+            }
+        };
+        for (auto r = table_.size() > header_rows_ ? header_rows_ : 0; r < table_.size(); ++r) {
+            const auto& row = table_[r];
+            std::vector<std::vector<Piece>> fields;
+            std::vector<Piece> all;
+            for (std::size_t c = 1; c < row.size(); ++c) {
+                if (row[c].pieces.empty()) {
+                    continue;
+                }
+                auto field = label(c);
+                std::ranges::copy(row[c].pieces, std::back_inserter(field));
+                if (!all.empty()) {
+                    all.push_back({" · ", std::string{style_.on(Tone::dim)}});
+                }
+                std::ranges::copy(field, std::back_inserter(all));
+                fields.push_back(std::move(field));
+            }
+            auto title = row.empty() ? std::vector<Piece>{} : row.front().pieces;
+            for (auto& p : title) {
+                p.sgr.insert(0, style_.on(Tone::bold));
+            }
+            emit_all(wrapped(title, room(), false));
+            if (wrapped(all, room() - 2, false).size() <= 1) {
+                push(all);
+            } else {
+                std::ranges::for_each(fields, push);
+            }
+        }
     }
 
     std::size_t width_;
@@ -665,6 +823,7 @@ private:
     bool in_head_ = false;
     MD_ALIGN cell_align_ = MD_ALIGN_DEFAULT;
     std::string raw_;
+    std::string info_; // the open code block's info string
     Leaf leaf_ = Leaf::none;
     bool blank_pending_ = false;
 };
@@ -687,14 +846,21 @@ std::optional<std::pair<char, std::size_t>> fence(std::string_view line) noexcep
     while (i + n < line.size() && line[i + n] == c) {
         ++n;
     }
-    if (n < 3) {
-        return std::nullopt;
+    if (n < 3 || (c == '`' && line.find('`', i + n) != std::string_view::npos)) {
+        return std::nullopt; // ```x``` on one line is a span in a paragraph
     }
     return std::pair{c, n};
 }
 
 bool blank(std::string_view line) noexcept {
     return line.find_first_not_of(" \t\r") == std::string_view::npos;
+}
+
+// Whether `line` ends the block that `open` opened.
+bool closes(std::string_view line, const std::pair<char, std::size_t>& open) noexcept {
+    const auto f = fence(line);
+    return f && f->first == open.first && f->second >= open.second &&
+           blank(line.substr(line.find(f->first) + f->second));
 }
 
 bool atx_heading(std::string_view line) noexcept {
@@ -782,8 +948,7 @@ void BlockScanner::scan(std::string_view markdown) noexcept {
         pos_ = nl + 1;
         const auto f = fence(line);
         if (fence_) {
-            if (f && f->first == fence_->first && f->second >= fence_->second &&
-                blank(line.substr(line.find(f->first) + f->second))) {
+            if (closes(line, *fence_)) {
                 if (fence_top_) {
                     done_ = pos_;
                 }
@@ -813,6 +978,9 @@ void BlockScanner::scan(std::string_view markdown) noexcept {
         if (f) {
             fence_ = f;
             fence_top_ = !line.empty() && line.front() == f->first;
+            if (fence_top_) {
+                done_ = pos_ - line.size() - 1; // nothing above goes on past it
+            }
         } else if (line.starts_with('#') && atx_heading(line)) {
             done_ = pos_;
         }
@@ -852,20 +1020,79 @@ std::vector<std::string> MarkdownStream::render(std::string_view markdown) {
 
 std::vector<std::string> MarkdownStream::feed(std::string_view delta) {
     buffer_ += delta;
-    scanner_.scan(buffer_);
-    const auto n = scanner_.done();
-    if (n == 0) {
-        return {};
+    std::vector<std::string> out;
+    if (code_) {
+        feed_code(out);
+        if (code_) {
+            return out;
+        }
     }
-    auto lines = render(std::string_view{buffer_}.substr(0, n));
-    buffer_.erase(0, n);
-    scanner_.drop(n);
-    return lines;
+    scanner_.scan(buffer_);
+    if (const auto n = scanner_.done(); n > 0) {
+        std::ranges::move(render(std::string_view{buffer_}.substr(0, n)), std::back_inserter(out));
+        buffer_.erase(0, n);
+        scanner_.drop(n);
+    }
+    if (scanner_.in_code()) { // its fence opens the buffer
+        const auto end = buffer_.find('\n');
+        const auto line = std::string_view{buffer_}.substr(0, end);
+        const auto open = fence(line).value_or(std::pair{'`', std::size_t{3}});
+        code_.emplace(open, Highlighter{text::sanitize(line.substr(open.second)), style_});
+        buffer_.replace(0, end + 1, kCodeIndent);
+        searched_ = 0;
+        scanner_ = BlockScanner{};
+        feed_code(out);
+    }
+    return out;
+}
+
+void MarkdownStream::feed_code(std::vector<std::string>& out) {
+    auto at = kCodeIndent.size(); // the buffer's own: its open line is previewed where it will be
+    while (code_) {
+        const auto nl = buffer_.find('\n', std::max(at, searched_));
+        if (nl == std::string::npos) {
+            break;
+        }
+        auto line = std::string_view{buffer_}.substr(at, nl - at);
+        at = nl + 1;
+        if (closes(line, code_->first)) {
+            code_.reset();
+            break;
+        }
+        if (line.ends_with('\r')) {
+            line.remove_suffix(1);
+        }
+        if (emitted_ && !code_shown_) {
+            out.emplace_back();
+        }
+        code_shown_ = emitted_ = true;
+        out.push_back(without_trailing_spaces(std::string{kCodeIndent} +
+                                              code_->second.line(text::sanitize(line))));
+    }
+    if (at > kCodeIndent.size()) {
+        buffer_.replace(0, at, code_ ? kCodeIndent : std::string_view{});
+    }
+    searched_ = buffer_.size();
+    if (!code_) {
+        searched_ = 0;
+        code_shown_ = false;
+    }
 }
 
 std::vector<std::string> MarkdownStream::finish() {
-    auto lines = render(buffer_);
+    std::vector<std::string> lines;
+    if (code_) { // often the reply's last fence, without a newline after it
+        if (buffer_.size() > kCodeIndent.size()) {
+            buffer_ += '\n';
+            feed_code(lines);
+        }
+        code_.reset();
+        code_shown_ = false;
+    } else {
+        lines = render(buffer_);
+    }
     buffer_.clear();
+    searched_ = 0;
     scanner_ = BlockScanner{};
     emitted_ = false;
     return lines;

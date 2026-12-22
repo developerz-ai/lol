@@ -227,3 +227,29 @@ TEST_CASE("ui text: the tail that fills the last rows, never more", "[ui]") {
     CHECK(cut == "\xe2\x82\xac");
     CHECK(text::tail_rows("", 6, 80).empty());
 }
+
+TEST_CASE("ui text: a line of prose breaks between words, its later rows indented", "[ui]") {
+    using V = std::vector<std::string>;
+    CHECK(text::wrap_line("", 10, 2) == V{""});
+    CHECK(text::wrap_line("  a bc", 10, 2) == V{"  a bc"});
+    CHECK(text::wrap_line("run `make test` now", 10, 2) == V{"run `make", "  test`", "  now"});
+    CHECK(text::wrap_line("see https://example.com/x ok", 10, 0) ==
+          V{"see", "https://example.com/x", "ok"}); // whole: the terminal wraps it
+    // Escapes take no room and stay with their word.
+    CHECK(text::wrap_line("\x1b[32mab\x1b[39m cd ef", 5, 1) == V{"\x1b[32mab\x1b[39m cd", " ef"});
+    CHECK(text::wrap_line("a  b", 3, 0) == V{"a", "b"});
+    CHECK(text::wrap_line("a b", 0, 4) == V{"a", "    b"}); // no room at all still says everything
+}
+
+TEST_CASE("ui text: a path too long for its place loses its front, not its name", "[ui]") {
+    constexpr std::string_view kEdit = "edit src/lol/provider/openai_chat.cpp";
+    CHECK(text::truncate_path(kEdit, 40) == kEdit);
+    CHECK(text::truncate_path(kEdit, 32) == "edit …/provider/openai_chat.cpp");
+    CHECK(text::truncate_path(kEdit, 25) == "edit …/openai_chat.cpp");
+    CHECK(text::truncate_path(kEdit, 15) == "edit …/openai_…");
+    CHECK(text::truncate_path("src/模型/文件.cpp", 11) == "…/文件.cpp");
+    CHECK(text::truncate_path("ctest -R engine_mcp_tools", 10) == "ctest -R…"); // no path
+    CHECK(text::truncate_path("rm -rf a/b && make all", 12) == "rm -rf a/b…");  // not at the end
+    CHECK(text::truncate_path("ls a/very/long/dir/", 8) == "ls a/ve…");
+    CHECK(text::truncate_path(kEdit, 0).empty());
+}
