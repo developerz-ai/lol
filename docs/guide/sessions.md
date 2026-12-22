@@ -7,6 +7,7 @@ Everything is saved while lol works. You can close the window and go on later.
 lol -c        # the last session in this project
 lol -r        # choose one
 lol -r 2      # the second in that list
+lol --resume=id:83   # exactly session 83, as a stopped run prints it
 ```
 ```
  /resume  ❯

@@ -218,6 +218,19 @@ TEST_CASE("cli: a number after -r is always an index, never a paid prompt", "[cl
     }
 }
 
+TEST_CASE("cli: a session by its own number", "[cli]") {
+    using lol::cli::parse;
+    CHECK(run_of({"--resume=id:83"}).resume == "id:83");
+    const auto answered = run_of({"-p", "-r", "id:83", "the", "answers"});
+    CHECK(answered.resume == "id:83");
+    CHECK(answered.prompt == "the answers");
+    for (const auto* bad : {"--resume=id:", "--resume=id:0", "--resume=id:x", "--resume=id:8x"}) {
+        INFO(bad);
+        CHECK_FALSE(parse(Args{bad}).has_value());
+    }
+    CHECK(run_of({"-r", "id:x"}).prompt == "id:x"); // a word, as ever
+}
+
 TEST_CASE("cli: a prompt that is not UTF-8 is made valid, and says so", "[cli]") {
     const auto run = run_of({"-p", "fix", "caf\xe9"});
     CHECK(run.prompt == "fix caf\xEF\xBF\xBD");
@@ -233,17 +246,19 @@ TEST_CASE("cli: the command that goes on with a run keeps its caps, and parses",
     lol::cli::Run run;
     run.prompt = "add auth";
     run.headless = true;
-    CHECK(next_command(run, false) == "lol -c -p");
-    CHECK(next_command(run, true) == "lol -c -p '<answers>'");
+    CHECK(next_command(run, false, 83) == "lol -p --resume=id:83");
+    CHECK(next_command(run, true, 83) == "lol -p --resume=id:83 '<answers>'");
+    CHECK(next_command(run, true, 0).empty()); // never saved: any other command is another run's
     run.json = true;
     run.worktree = "auth";
     run.max_cost_usd = 2.5;
     run.max_turns = 40;
     run.width = 3;
-    CHECK(next_command(run, true) ==
-          "lol -c -p --json -w auth --max-cost 2.5 --max-turns 40 --width 3 '<answers>'");
-    const auto parsed = lol::cli::parse(Args{"-c",
-                                             "-p",
+    CHECK(next_command(run, true, 83) ==
+          "lol -p --resume=id:83 --json -w auth --max-cost 2.5 --max-turns 40 --width 3 "
+          "'<answers>'");
+    const auto parsed = lol::cli::parse(Args{"-p",
+                                             "--resume=id:83",
                                              "--json",
                                              "-w",
                                              "auth",
@@ -256,7 +271,7 @@ TEST_CASE("cli: the command that goes on with a run keeps its caps, and parses",
                                              "<answers>"});
     REQUIRE(parsed.has_value());
     const auto& next = std::get<lol::cli::Run>(*parsed);
-    CHECK(next.resume == "last");
+    CHECK(next.resume == "id:83");
     CHECK(next.prompt == "<answers>");
     CHECK(next.max_cost_usd == run.max_cost_usd);
 }

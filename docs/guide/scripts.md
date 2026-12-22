@@ -48,11 +48,11 @@ stopped: --max-turns 2 reached
 so far · 1s · 14.5k tok · $0.04
 changed   test_calc.py (+4 −1, 1 file)
 lol: stopped at a budget cap (--max-turns / --max-cost)
-next: lol -c -p --max-turns 2
+next: lol -p --resume=id:12 --max-turns 2
 $ echo $?
 3
 ```
-The `next:` line, on stderr, is the command that goes on with the run, with the same caps. With `--json` it is `continue` in the `done` event.
+The `next:` line, on stderr, is the command that goes on with this run, with the same caps, also when other runs have finished in the project since. With `--json` it is `continue` in the `done` event.
 
 ## When it needs you
 When the task needs something only you have (a key, a service, a decision the repo cannot settle), `lol -p` does not guess. It stops with exit 4 and prints what it needs:
@@ -62,14 +62,14 @@ Needs input: lol stopped to ask.
 1. Which host serves the docs?
    options: GitHub Pages (recommended) · Netlify
    why: the deploy job differs
-Answer and go on: lol -c -p '<answers>'
+Answer and go on: lol -p --resume=id:13 '<answers>'
 lol: stopped to ask: the questions are on stdout
-next: lol -c -p '<answers>'
+next: lol -p --resume=id:13 '<answers>'
 $ echo $?
 4
-$ lol -c -p 'GitHub Pages' </dev/null
+$ lol -p --resume=id:13 'GitHub Pages' </dev/null
 ```
-The last command goes on with the same run, your answers in its context. Keep the answers in single quotes: inside double quotes your shell would run a `$(…)` or a backtick in them. With `--json` the questions come as an `ask` event before `done`.
+The last command goes on with the same run, your answers in its context. Take the one lol printed: `lol -c` goes on with the newest session, which can be another one by then. Keep the answers in single quotes: inside double quotes your shell would run a `$(…)` or a backtick in them. With `--json` the questions come as an `ask` event before `done`.
 
 If the run had already committed something, the commits stand under the questions: `Committed before the question, not accepted by anyone yet: 308d3a9.` Look at them before you merge.
 

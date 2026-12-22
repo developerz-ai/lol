@@ -63,7 +63,7 @@ jobs:
 | 3 | `--max-cost` or `--max-turns` reached | read the report, then run again with a higher cap |
 | 4 | lol stopped to ask: something only you can settle (a key, a service, a choice the repo can't make) | answer in the task and run again |
 
-On your own machine, an exit 4 goes on with `lol -c -p '<answers>'`. A CI runner starts with an empty `~/.lol` each time, so there is no session to continue: run the job again with the answers written into the task ("deploy the docs site to GitHub Pages").
+On your own machine, an exit 4 goes on with the command lol prints, your answers in it. A CI runner starts with an empty `~/.lol` each time, so there is no session to continue: run the job again with the answers written into the task ("deploy the docs site to GitHub Pages").
 
 ## Before you run it
 **Everything the job can reach, the model can use**: lol runs commands without asking. Give the token only the rights the task needs, and think twice before you feed it text that strangers write, such as issues or pull requests from forks ([SECURITY.md](../../SECURITY.md)).

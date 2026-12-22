@@ -26,7 +26,7 @@ Your config, your sessions and your repos' `.claude/` are kept. Three things can
 What is new:
 
 - **The report is the last word.** On the screen, in `lol -p` and in the `done` event stands the same report, whole. What the agent says after it goes below, under `Since then:`. Line breaks stay line breaks, code and diffs have colours.
-- **A run that stops tells you how to go on**: `next: lol -c -p …` on stderr, `continue` in the `done` event. One that was cut short reports what lol measured until then ([Scripts](scripts.md#when-it-needs-you)).
+- **A run that stops tells you how to go on**: `next: lol -p --resume=id:83 …` on stderr, `continue` in the `done` event. One that was cut short reports what lol measured until then ([Scripts](scripts.md#when-it-needs-you)).
 - **`verified` says when it is old**: a check that ran before the last edit is marked `before the last change`. A check behind a pipe (`make test | tail`) counts now, with its own exit code. A changed or removed assertion in a test stands under `Gate loosened by this run`.
 - **Pull requests carry their proof**: a folded table of the checks lol ran, their results and times, as lol recorded them ([Reviews and CI](reviews-and-ci.md)). Comments outside review threads are answered too.
 - **The cost is never blank because of one reply**: what no provider counted is estimated, and shown as `~$1.23`.

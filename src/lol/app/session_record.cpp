@@ -49,6 +49,30 @@ std::expected<store::Session, Error> Session::choose_resumed() {
         }
         return std::move(*named);
     }
+    if (const std::string_view asked = launch_.run.resume; asked.starts_with(cli::kSessionId)) {
+        const auto digits = asked.substr(cli::kSessionId.size());
+        std::int64_t id = 0; // stays 0, which no session has, when it is no number
+        (void)std::from_chars(digits.data(), digits.data() + digits.size(), id);
+        const std::scoped_lock lock(db_mutex_);
+        auto named = store::sessions::get(*db_, id);
+        if (!named) {
+            return std::unexpected(
+                setup_error(named.error().message, "the sessions kept here: lol -r"));
+        }
+        // Typed or printed, not picked from this project's list: it may be any session there is.
+        if (named->parent_id ||
+            named->scope != store::scope_of(cwd_.string(), repo_root_.string())) {
+            return std::unexpected(
+                named->parent_id
+                    ? setup_error(std::format("session {} is a subagent's", id),
+                                  std::format("resume the one it worked for: lol --resume={}{}",
+                                              cli::kSessionId,
+                                              *named->parent_id))
+                    : setup_error(std::format("session {} is of another project", id),
+                                  "run it there: cd " + named->scope));
+        }
+        return std::move(*named);
+    }
     auto listed = this->recent();
     if (!listed) {
         return std::unexpected(std::move(listed.error()));

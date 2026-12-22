@@ -420,8 +420,8 @@ void StderrObserver::on_park(std::chrono::system_clock::time_point until) {
     const auto now = std::chrono::system_clock::now();
     tell_stderr(std::format("lol: ⏸ rate limited; resumes {} by itself\n", until_text(until, now)));
     if (until - now >= std::chrono::hours{1}) { // longer than anyone waits for it unasked
-        tell_stderr("lol: to go on now, stop it and use another model: lol -c -p -m <ref> (lol "
-                    "models lists them)\n");
+        tell_stderr("lol: to go on now, stop it and run the command it prints with another model: "
+                    "-m <ref> (lol models lists them)\n");
     }
 }
 

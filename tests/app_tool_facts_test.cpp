@@ -334,6 +334,12 @@ TEST_CASE("app facts: a check whose exit code the shell line still tells is repo
              Case{"git add -A && git commit -m 'a long message, as they are' && make test",
                   "exit=0 (3 ms)",
                   {{"make test", 0}}},
+             // Had it been over at `exit`, the line would have ended 1.
+             Case{"cd app || exit 1; make test", "exit=0 (3 ms)", {{"cd app && make test", 0}}},
+             Case{"[ -d b ] || exit 1\nmake test", "exit=0 (3 ms)", {{"make test", 0}}},
+             Case{"make test && exit 0", "exit=0 (3 ms)", {{"make test", 0}}},
+             Case{"exec 2>&1; make test", "exit=0 (3 ms)", {{"make test", 0}}},
+             Case{"cd app || exit 1; make test", "exit=1 (3 ms)", {{"cd app && make test", 1}}},
              // The bash tool tells the codes of a pipe (15 § 3).
              Case{"make test 2>&1 | tail -20",
                   "exit=0 (3 ms)\n1 failed\n[exit codes of the pipe: 2 0]",
@@ -376,6 +382,13 @@ TEST_CASE("app facts: a check whose exit code the shell line hides is left out",
              {"if make test; then echo ok; fi", "exit=0 (3 ms)"},
              {"! make test", "exit=0 (3 ms)"},
              {"make test & wait", "exit=0 (3 ms)"},
+             {"exit 0; make test", "exit=0 (3 ms)"}, // the line was over before it
+             {"exit\nmake test", "exit=0 (3 ms)"},
+             {"exec true; make test", "exit=0 (3 ms)"},
+             {"set -e; exit 0; make test", "exit=0 (3 ms)"},
+             {"[ -f a ] || exit 0; make test", "exit=0 (3 ms)"}, // it may have been
+             {"if [ -f a ]; then exit 0; fi; make test", "exit=0 (3 ms)"},
+             {"exit 0; make test 2>&1 | tail -5", "exit=0 (3 ms)"},
              {"make test 2>&1 | tail -5", "exit=0 (3 ms)\n[exit codes of the pipe: 0 0 0]"},
              {"make test 2>&1 | tail -5; ls", "exit=0 (3 ms)\n[exit codes of the pipe: 0 0]"},
              {"make build && make test | tail -5", "exit=1 (3 ms)"}, // which one is not known
@@ -422,6 +435,7 @@ TEST_CASE("app facts: a merge is read from the forms gh takes", "[app]") {
     for (const auto& [line, said] : std::vector<std::pair<std::string_view, std::string_view>>{
              {"NOTE=\"gh pr merge 7\" true", ""},
              {"NOTE=\"x gh pr merge 7\" true", ""},
+             {"exit 0; gh pr merge 7", ""},
              {"gh pr merge 7 --disable-auto", ""},
              {"gh pr merge 7 --squash 2>&1 | tail -3", "\nX Pull request #7 is not mergeable"},
              {"gh pr merge 7 --squash 2>/dev/null | cat", ""},

@@ -89,7 +89,7 @@ Sessions are kept per repo, latest 4 ([07](07-storage.md)). `/resume` (or `lol -
 3  yesterday     fix flaky auth test             done · 95k tok
 ```
 Planned: progress, PRs and the plan's name per row.
-Pick by number (`/resume 1`, `lol -r 1`), arrows + Enter, or `lol -c` for the newest.
+Pick by number (`/resume 1`, `lol -r 1`), arrows + Enter, or `lol -c` for the newest. `lol --resume=id:83` takes exactly that session, which a script or a printed command needs: the other two mean another one as soon as something else runs here.
 - Restores the full history (compacted as stored, pictures left out), the model and the todo list (every item's status, PR, reason and needs). An open PR is re-read with `pr {}`; background commands ended with the lol that ran them.
 - **An unfinished `/feature` continues by itself**: goal, done-when list and the judge's last gaps are re-injected; the run re-checks the workspace (`git status`, `pr {}`, `status.yml`) before acting, since the world may have moved (distrust the paperwork); then the loop runs until done. No "continue" needed. The same holds for a plain goal. Two cases wait for a line instead: a run you paused with Esc, and one that a cap (`--max-cost`, `--max-turns`) stopped. A plain line then goes on with the same goal, and is added to it (the judge reads the goal, not the conversation); `/goal`, another command or a skill replaces it.
 - The picker shows how a session ended: `done`, `paused`, or `stopped: <why>`.

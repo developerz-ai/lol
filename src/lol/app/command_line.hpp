@@ -71,6 +71,9 @@ private:
 
     [[nodiscard]] std::size_t pipe_first(std::size_t i) const;
     void split();
+    // An `exit` or an `exec` in it can have ended the line, with the 0 it ended with, before its
+    // last command: `exit 0; make test`.
+    [[nodiscard]] bool may_end_before_last() const;
     void tell(List& list, int code) const;
     void read_printed(int exit, std::string_view output);
 

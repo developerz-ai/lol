@@ -615,8 +615,9 @@ int run_headless(const cli::Run& run, const std::filesystem::path& cwd) {
     (*session)->finish_background();
     bool delivered = true;
     const bool asks = !outcome.asked.empty();
-    const auto next =
-        asks || (*session)->unfinished() ? cli::next_command(run, asks) : std::string{};
+    const auto next = asks || (*session)->unfinished()
+                          ? cli::next_command(run, asks, (*session)->id())
+                          : std::string{};
     if (run.json) {
         if (!outcome.asked.empty()) {
             std::vector<JsonEvents::Question> questions;

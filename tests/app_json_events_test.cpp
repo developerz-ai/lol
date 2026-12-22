@@ -192,8 +192,8 @@ TEST_CASE("app: --json events have the contract shapes", "[app]") {
     CHECK(e.at("t").as_string() == "done");
     CHECK(e.at("exit").as_int64() == 0);
     CHECK_FALSE(e.contains("continue")); // there is nothing to go on with
-    s.events.done(1, "stopped by SIGTERM", "lol -c -p --json");
-    CHECK(s.last().at("continue").as_string() == "lol -c -p --json");
+    s.events.done(1, "stopped by SIGTERM", "lol -p --resume=id:8 --json");
+    CHECK(s.last().at("continue").as_string() == "lol -p --resume=id:8 --json");
 }
 
 TEST_CASE("app: a --json line is UTF-8 whatever bytes come in", "[app]") {
@@ -265,10 +265,10 @@ TEST_CASE("app: a run that stopped to ask sends its questions and how to answer 
     Sink s;
     s.events.ask({{.q = "Which host?", .options = {"Pages", "Netlify"}, .why = "the deploy job"},
                   {.q = "Key sk-secret?", .options = {"a", "b"}}},
-                 "lol -c -p '<answers>'");
+                 "lol -p --resume=id:8 '<answers>'");
     const auto e = s.last();
     CHECK(e.at("t").as_string() == "ask");
-    CHECK(e.at("continue").as_string() == "lol -c -p '<answers>'");
+    CHECK(e.at("continue").as_string() == "lol -p --resume=id:8 '<answers>'");
     const auto& questions = e.at("questions").as_array();
     REQUIRE(questions.size() == 2);
     CHECK(questions[0].at("q").as_string() == "Which host?");

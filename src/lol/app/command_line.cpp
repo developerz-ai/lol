@@ -348,7 +348,8 @@ LineExits::LineExits(std::span<const Command> commands, int exit, std::string_vi
     if (lists_.empty()) {
         return;
     }
-    if (auto& last = lists_.back(); commands_.back().then == Then::end) {
+    if (auto& last = lists_.back();
+        commands_.back().then == Then::end && !(exit == 0 && may_end_before_last())) {
         tell(last, exit);
         const auto from = pipe_first(last.last - 1);
         if (auto codes = pipe_codes(output); codes.size() == last.last - from && codes.size() > 1) {
@@ -357,6 +358,27 @@ LineExits::LineExits(std::span<const Command> commands, int exit, std::string_vi
         }
     }
     read_printed(exit, output);
+}
+
+bool LineExits::may_end_before_last() const {
+    static constexpr std::array<std::string_view, 4> kBefore{"then", "do", "else", "{"};
+    return std::ranges::any_of(commands_.first(commands_.size() - 1), [](const Command& command) {
+        const auto all = words_of(command.text);
+        std::span<const std::string> words = all;
+        while (!words.empty() && std::ranges::contains(kBefore, words.front())) {
+            words = words.subspan(1);
+        }
+        if (words.empty()) {
+            return false;
+        }
+        const auto after = words.subspan(1);
+        if (words.front() == "exit") { // with another code written, the line would have ended so
+            return after.empty() || number(after.front()).value_or(0) == 0;
+        }
+        // `exec make` runs in the shell's place; `exec 2>&1` only turns its output.
+        return words.front() == "exec" && !after.empty() &&
+               after.front().find_first_of("<>") == std::string::npos;
+    });
 }
 
 // `list` ended with `code`, as `$?` has it.
