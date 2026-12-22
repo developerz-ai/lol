@@ -518,6 +518,13 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
             }
             collected->loosened = rows ? std::move(*rows) : "unknown: " + rows.error();
         }
+        if (judging->hosts && changed_something(*collected)) {
+            auto line = co_await on_behalf(agent, judging->hosts());
+            if (agent.cancelled()) {
+                co_return cancelled();
+            }
+            collected->hosts = std::move(line).value_or(""); // the callback logs why
+        }
         const auto& evidence = *collected;
         auto judged = co_await verdict_of(agent, *judging, pins, evidence, observer);
         if (!judged) {

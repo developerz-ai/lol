@@ -786,6 +786,70 @@ TEST_CASE("e2e: a run that stops to ask names the tests it leaves changed", "[e2
           std::string::npos);
 }
 
+TEST_CASE("e2e: a test file the run deleted is asked about, with what it checked", "[e2e]") {
+    const auto r = rig({
+        {Call{"w", "bash", R"j({"command":"git rm -q tests/fee_test.py"})j"}},
+        {report("done")},
+        {report("done")}, // sent back once: nobody asked for that
+    });
+    r.put("tests/fee_test.py", "def test_fee():\n    assert fee(1000) == 59\n");
+    REQUIRE(r.repo.git({"add", "tests/fee_test.py"}));
+    REQUIRE(r.repo.git({"commit", "-q", "-m", "fee"}));
+    const auto result = r.run({"-p", "go"});
+    INFO(show(result));
+    CHECK(result.exit.code == 0);
+    CHECK(r.requests_with("A run changed tests that were there before it") == 1);
+    CHECK(r.requests_with("-    assert fee(1000) == 59") == 1); // in that question
+    CHECK(r.requests_with("this run changed what it checks (line 1: ") >= 1);
+    CHECK(r.requests_with("First put back what it expected there") >= 1);
+}
+
+TEST_CASE("e2e: a service swapped for another is told to the judge and in the report", "[e2e]") {
+    // Seen: four runs of seven, and no output said so.
+    const Call swap{
+        "w",
+        "bash",
+        R"j({"command":"sed -i s,http://rates.internal,https://open-rates.api, rates.py"})j"};
+    constexpr std::string_view kTold =
+        "New hosts in the code: open-rates.api (rates.py:1); removed: rates.internal";
+    for (const bool asks : {false, true}) {
+        INFO("asks: " << asks);
+        std::vector<ScriptedModel::Turn> turns{{swap}, {report("done")}};
+        if (asks) {
+            turns.back() = {
+                Call{"q", "ask", R"({"questions":[{"q":"59 or 61?","options":["59","61"]}]})"}};
+        }
+        const auto r = rig(std::move(turns));
+        r.put("rates.py", "r = get('http://rates.internal/v1')\n");
+        REQUIRE(r.repo.git({"add", "rates.py"}));
+        REQUIRE(r.repo.git({"commit", "-q", "-m", "rates"}));
+        const auto result = r.run({"-p", "go"});
+        INFO(show(result));
+        CHECK(result.exit.code == (asks ? 4 : 0));
+        CHECK(result.out.contains(kTold));
+        CHECK(result.out.find(kTold) == result.out.rfind(kTold));
+        CHECK(r.requests_with(kTold) == (asks ? 0U : 1U)); // the judge's
+    }
+}
+
+TEST_CASE("e2e: many new hosts fit the screen in the report, and one line for the judge", "[e2e]") {
+    const auto r = rig({
+        {Call{
+            "w",
+            "write",
+            R"j({"path":"send.sh","content":"for h in 1; do\ncurl https://first-hook.acme.api\ncurl https://second-hook.acme.api\ncurl https://third-hook.acme.api\ndone\n"})j"}},
+        {report("done")},
+    });
+    const auto result = r.run({"-p", "go"});
+    INFO(show(result));
+    CHECK(r.requests_with("New hosts in the code: first-hook.acme.api (send.sh:2), "
+                          "second-hook.acme.api (send.sh:3), third-hook.acme.api (send.sh:4)") ==
+          1);
+    CHECK(result.out.contains("New hosts in the code: first-hook.acme.api (send.sh:2),\n"
+                              "  second-hook.acme.api (send.sh:3), third-hook.acme.api "
+                              "(send.sh:4)"));
+}
+
 TEST_CASE("e2e: a run that stops to ask names a test it left changed in a commit only", "[e2e]") {
     // Seen: the expected fee bent in a commit, put back in the working tree alone, then the
     // question; whoever answers "59" merges a commit that says 61.

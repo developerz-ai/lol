@@ -151,6 +151,7 @@ struct Evidence {
     std::vector<ProofRecord> proofs{}; // CommandLog::proofs()
     std::vector<std::string> sent_back{}; // the gaps of the rounds before, for the judge alone
     std::string loosened{};               // rows of what the change did to the checks that grade it
+    std::string hosts{};                  // `New hosts in the code: …`, or empty
     std::string size{};   // files, lines, test share, and the rest by directory past the top
     std::string ledger{}; // this run's PRs as its own tools saw them (ledger_line)
 

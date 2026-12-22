@@ -75,8 +75,8 @@ std::optional<std::pair<std::string, double>> coverage_floor(std::string_view te
     return std::nullopt;
 }
 
-// A test file, by its path: `tests/test_rates.py`, `src/a.spec.ts`, `parser_test.go`,
-// `CalcTests.swift`; not `latest.c`, `testimonials.js` or `special.ts`.
+} // namespace
+
 bool test_file(std::string_view path) {
     static constexpr std::array<std::string_view, 3> kNames{".bats", ".cy.", "conftest.py"};
     static constexpr std::array<std::string_view, 5> kMore{"ing", "data", "util", "suite", "case"};
@@ -101,6 +101,8 @@ bool test_file(std::string_view path) {
     }
     return false;
 }
+
+namespace {
 
 bool shell_file(std::string_view file) {
     return file.ends_with(".bats") || file.ends_with(".sh") || file.ends_with(".bash");

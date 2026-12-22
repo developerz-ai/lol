@@ -678,6 +678,9 @@ std::string Evidence::render() const {
     if (!loosened.empty()) {
         out += "\nChecks this run changed (lol compared them):\n" + loosened + "\n";
     }
+    if (!hosts.empty()) {
+        out += "\n" + hosts + "\n";
+    }
     if (!user_work.empty()) {
         out += "\nUncommitted before the request started (the user's, set apart: lol compared each "
                "with how it was, so none needs checking):\n";
@@ -756,6 +759,7 @@ std::uint64_t Evidence::fingerprint() const {
     h = fnv1a(std::to_string(facts.value_or(facts_of(commands))), h);
     h = fnv1a(ledger, h);
     h = fnv1a(loosened, h);
+    h = fnv1a(hosts, h);
     for (const auto& p : proofs) {
         h = fnv1a(std::format("{}\x1f{}", p.item, p.call.seq), h);
     }

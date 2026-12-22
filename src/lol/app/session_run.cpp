@@ -148,6 +148,26 @@ std::string named(std::string_view fact, std::span<const std::string> names) {
     return out;
 }
 
+// A line of such a list, broken after a `,` or `;` to the same width.
+std::string in_columns(std::string_view line) {
+    constexpr std::size_t kColumns = 80;
+    std::string out;
+    std::size_t column = 0;
+    while (!line.empty()) {
+        const auto sign = line.find_first_of(",;");
+        auto piece = line.substr(0, sign == line.npos ? sign : sign + 1);
+        line.remove_prefix(piece.size());
+        if (column > 0 && column + piece.size() > kColumns) {
+            piece.remove_prefix(piece.starts_with(' ') ? 1 : 0);
+            out += "\n  ";
+            column = 2;
+        }
+        out += piece;
+        column += piece.size();
+    }
+    return out;
+}
+
 // The commits a run that stops to ask leaves, for a line under its question: they stand on what
 // nobody has confirmed, and the working tree alone does not show them. Not what the run took in (it
 // is older than `began`) or landed (it is on a remote's default branch). Empty: none, or git does
@@ -358,8 +378,11 @@ std::shared_ptr<Session::PendingGate> Session::look_at_gate(ProcessShell& shell)
         asio::make_strand(io_),
         [](ProcessShell& git, fs::path cwd) -> asio::awaitable<GateBefore> {
             auto commit = co_await agent::EvidenceCollector::start_commit(git, cwd);
-            auto loosened = co_await loosened_since(git, std::move(cwd), commit);
-            co_return GateBefore{.commit = std::move(commit), .loosened = std::move(loosened)};
+            auto loosened = co_await loosened_since(git, cwd, commit);
+            auto hosts = co_await hosts_since(git, std::move(cwd), commit);
+            co_return GateBefore{.commit = std::move(commit),
+                                 .loosened = std::move(loosened),
+                                 .hosts = std::move(hosts)};
         }(shell, cwd_),
         [gate](const std::exception_ptr& error, GateBefore value) {
             if (error) { // it stays "git did not answer"
@@ -394,6 +417,7 @@ Session::record_start(Unfinished& run, std::shared_ptr<PendingGate> gate, GateBe
     auto commit = co_await agent::EvidenceCollector::start_commit(git, cwd_);
     if (commit != found.commit) { // committed while the model thought: not this run's doing
         found.loosened = co_await loosened_since(git, cwd_, commit);
+        found.hosts = co_await hosts_since(git, cwd_, commit);
         found.commit = commit;
     }
     // What it committed before it stopped is its work, too. Commits since then are not, and a
@@ -798,12 +822,19 @@ Outcome Session::run(Work work) {
 
     // The checks the run loosened so far (09 § No gate loosening): the judge weighs them, and the
     // report names them.
-    const std::function<asio::awaitable<std::string>()> loosened = [this, &before, began] {
+    const auto run_start = [this, &before, began] {
         RunStart start{.commit = before.commit, .at = began};
         for (const auto& pr : facts_->ledger().entries()) {
             start.landed.push_back(pr.head_sha);
         }
-        return loosened_rows(*shell_, cwd_, std::move(start), before.loosened);
+        return start;
+    };
+    const std::function<asio::awaitable<std::string>()> loosened = [this, &before, run_start] {
+        return loosened_rows(*shell_, cwd_, run_start(), before.loosened);
+    };
+    // Whom the code talks to now that it did not before, for both as well.
+    const std::function<asio::awaitable<std::string>()> hosts = [this, &before, run_start] {
+        return new_hosts(*shell_, cwd_, run_start(), before.hosts);
     };
     const auto asked = work.prompt;
     auto result = block_on([](Session& s,
@@ -814,7 +845,8 @@ Outcome Session::run(Work work) {
                               bool with_judge,
                               RecordGate& record,
                               const agent::EvidenceCollector::Start& from,
-                              std::function<asio::awaitable<std::string>()> loose)
+                              std::function<asio::awaitable<std::string>()> loose,
+                              std::function<asio::awaitable<std::string>()> named_hosts)
                                -> asio::awaitable<agent::RunResult> {
         if (!with_judge) {
             co_return co_await agent::drive(a, g, std::move(prompt), nullptr, o);
@@ -830,6 +862,7 @@ Outcome Session::run(Work work) {
             .commands = s.commands_,
             .running = [&s] { return s.background_work(); },
             .loosened = std::move(loose),
+            .hosts = std::move(named_hosts),
             // Ladder rung 3: the planner's model, the strongest auto staff picks. One that is
             // main's already has had its tries.
             .strongest =
@@ -842,7 +875,16 @@ Outcome Session::run(Work work) {
                     return s.ledger_->totals().cost_usd.value_or(0.0) - spent_before;
                 }};
         co_return co_await agent::drive(a, g, std::move(prompt), &judging, o);
-    }(*this, agent, goal, observer, std::move(work.prompt), judged, tools, started, loosened));
+    }(*this,
+                               agent,
+                               goal,
+                               observer,
+                               std::move(work.prompt),
+                               judged,
+                               tools,
+                               started,
+                               loosened,
+                               hosts));
 
     bool closing = false;
     {
@@ -983,14 +1025,16 @@ Outcome Session::run(Work work) {
 
     // Last: a lol that dies while git answers must not leave a finished run to be done again.
     if (recorded && !closing) {
-        std::string below;
+        std::vector<std::string> lines;
         if (needs_input) {
-            for (const auto& line :
-                 {block_on(commits_left(*shell_, cwd_, before.commit, began)),
-                  block_on(changes_left(*shell_, cwd_, work.run.user_work.value()))}) {
-                if (!line.empty()) {
-                    below += (below.empty() ? "\n\n" : "\n") + line;
-                }
+            lines.push_back(block_on(commits_left(*shell_, cwd_, before.commit, began)));
+            lines.push_back(block_on(changes_left(*shell_, cwd_, work.run.user_work.value())));
+        }
+        lines.push_back(in_columns(block_on(hosts())));
+        std::string below;
+        for (const auto& line : lines) {
+            if (!line.empty()) {
+                below += (below.empty() ? "\n\n" : "\n") + line;
             }
         }
         if (const auto rows = block_on(loosened()); !rows.empty()) {

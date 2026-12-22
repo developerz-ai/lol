@@ -45,6 +45,7 @@ struct Rig {
     std::function<std::string()> strongest{};
     std::function<std::vector<std::string>()> running{};
     std::function<asio::awaitable<std::string>()> loosened{};
+    std::function<asio::awaitable<std::string>()> hosts{};
     std::vector<std::string> models_after{};
     Messages history_after{};
     std::shared_ptr<Mailbox> inbox = std::make_shared<Mailbox>();
@@ -96,6 +97,7 @@ RunResult drive_rig(Rig& rig, std::string prompt) {
             judging.strongest = r.strongest;
             judging.running = r.running;
             judging.loosened = r.loosened;
+            judging.hosts = r.hosts;
             auto result = co_await drive(agent, r.goal, std::move(p), &judging, r.observer);
             r.models_after = agent.spec().models;
             r.history_after = agent.history();
@@ -536,6 +538,10 @@ TEST_CASE("run: a judge that words one gap anew each round keeps no run going fo
 
 namespace {
 
+asio::awaitable<std::string> said(std::string line) {
+    co_return line;
+}
+
 asio::awaitable<std::string> bent_check() {
     co_return "- tests/fee_test.py:4 1 existing assertion changed or removed";
 }
@@ -569,6 +575,27 @@ TEST_CASE("run: the judge is told which checks the change bent, before it decide
             last_text(rig.judge_model.requests().at(0)).contains("Checks this run changed"));
         CHECK(asked == 0);
     }
+}
+
+TEST_CASE("run: the judge is told whom the code talks to now, and decides", "[agent][run][judge]") {
+    Rig rig("rates come from open-rates.api now");
+    rig.shell.on("git diff --numstat", 0, std::string("1\t1\trates.py\0", 13));
+    std::string line =
+        "New hosts in the code: open-rates.api (rates.py:2); removed: rates.internal";
+    SECTION("there is one: told, and no gap of lol's own") {
+    }
+    SECTION("there is none") {
+        line.clear();
+    }
+    rig.hosts = [&line] { return said(line); };
+    rig.model.push(say(std::string(kReport)));
+    rig.judge_model.push(say(verdict(true)));
+    const auto result = drive_rig(rig, "rates come from open-rates.api now");
+    CHECK(result.status == RunResult::Status::met);
+    REQUIRE(rig.judge_model.requests().size() == 1);
+    CHECK(last_text(rig.judge_model.requests()[0]).contains("New hosts in the code") !=
+          line.empty());
+    CHECK((line.empty() || last_text(rig.judge_model.requests()[0]).contains("\n" + line + "\n")));
 }
 
 TEST_CASE("run: met with a test bent to fit is asked about once more, once a file",
@@ -611,6 +638,8 @@ TEST_CASE("run: met with a test bent to fit is asked about once more, once a fil
     REQUIRE(asked.size() == rounds + 1); // a verdict a round, and the one question
     CHECK(last_text(asked[1]).contains("+    assert fee(1000) == 59"));
     CHECK(last_text(asked[1]).contains(prompt));
+    CHECK(last_text(asked[1]).contains(
+        "do not ask for what the old test guarded to go: no.\n")); // see bent.cpp
     if (rounds == 2) {
         const auto told = last_text(rig.model.requests()[1]);
         CHECK(told.contains("- \"tests/fee_test.py\": this run changed what it checks (line 4: 1 "

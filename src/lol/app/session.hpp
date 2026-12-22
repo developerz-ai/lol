@@ -20,6 +20,7 @@
 #include "lol/app/live_scrubber.hpp"
 #include "lol/app/model_hub.hpp"
 #include "lol/app/models.hpp"
+#include "lol/app/new_hosts.hpp"
 #include "lol/app/observers.hpp"
 #include "lol/app/pulser.hpp"
 #include "lol/app/run_facts.hpp"
@@ -585,6 +586,7 @@ private:
     struct GateBefore {
         std::string commit;                                       // what it was compared with
         std::optional<std::vector<guards::Loosening>> loosened{}; // nullopt: git did not answer
+        std::optional<Hosts> hosts{};                             // the user's own uncommitted ones
     };
 
     // What `/compact` must not lose, with no run in flight.

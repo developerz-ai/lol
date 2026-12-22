@@ -27,6 +27,10 @@ struct FileHeader {
 // printable ASCII, a quote or a backslash ("caf\303\251/.env" with core.quotePath, the default).
 [[nodiscard]] std::string git_path(std::string_view p);
 
+// A test file, by its path: `tests/test_rates.py`, `src/a.spec.ts`, `parser_test.go`,
+// `CalcTests.swift`; not `latest.c`, `testimonials.js` or `special.ts`.
+[[nodiscard]] bool test_file(std::string_view path);
+
 // "-a,b" / "+c,d" → (start, count); a missing count is 1.
 [[nodiscard]] std::pair<std::uint64_t, std::uint64_t> hunk_range(std::string_view s);
 

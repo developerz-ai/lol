@@ -60,6 +60,8 @@ constexpr std::array kShapes{
     "--max-cost: {} has no known price, so it stands in for nothing"sv,
     "mcp: configuration reloaded"sv,
     "mcp: {e}"sv,
+    "new hosts: git grep: {e}"sv,
+    "new hosts: git: {e}"sv,
     "no process guard ({e}): a kill -9 leaves groups for the next start"sv,
     "once {}: {e}"sv,
     "parked: every account is out of fuel"sv,
