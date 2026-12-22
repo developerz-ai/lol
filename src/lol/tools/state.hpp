@@ -73,6 +73,9 @@ public:
     struct Seen {
         std::uint64_t hash = 0;
         FileOp op = FileOp::read;
+        // The agent read these bytes, or wrote all of them. False once it edited a file it never
+        // read, or one that had changed since: more edits are safe, replacing the file is not.
+        bool whole = true;
     };
 
     static constexpr std::size_t kMaxEntries = 16384;
@@ -84,7 +87,8 @@ public:
     void record(const std::filesystem::path& path,
                 std::uint64_t hash,
                 const std::optional<FileStamp>& stamp,
-                FileOp op);
+                FileOp op,
+                bool whole = true);
     // The path is no longer "read" (a read whose page was never shown).
     void forget(const std::filesystem::path& path);
     [[nodiscard]] bool seen(const std::filesystem::path& path) const;
@@ -140,6 +144,7 @@ private:
         FileOp op = FileOp::read;
         std::optional<FileStamp> stamp{}; // as last seen on disk (by the record or a check)
         std::int64_t stamped_at = 0;      // when, for racy()
+        bool whole = true;                // Seen::whole
         bool reported = false;            // the change to reported_hash (or the delete) was said
         std::uint64_t reported_hash = 0;
     };
@@ -179,6 +184,9 @@ struct AgentState {
     };
 
     TurnCounts turn_counts{};
+
+    // The paths the root-clutter guard sent to scratch: asked for again, they are meant.
+    std::set<std::filesystem::path> redirected{};
 };
 
 // The disk side of a scan: each probe stat'ed, and hashed only when its stamp moved or is racy.
@@ -208,8 +216,11 @@ void note_writer(const std::filesystem::path& path, std::string_view agent, cons
                                                    const FileStamp& now);
 
 // A write this agent made, recorded on its strand: its file state now holds the new bytes, and
-// other agents that see the change are told this agent made it.
-void record_write(AgentState& agent, const std::filesystem::path& path, const Written& written);
+// other agents that see the change are told this agent made it. `whole`: FileState::Seen::whole.
+void record_write(AgentState& agent,
+                  const std::filesystem::path& path,
+                  const Written& written,
+                  bool whole = true);
 
 // XXH64 (seed 0), streamed: content identity for the stale-read guard, the line index and stable
 // ids. Word-at-a-time, about 20 times the byte-wise FNV it replaced, with no dependency.

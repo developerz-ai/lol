@@ -6,11 +6,14 @@
 #include "lol/guards/guards.hpp"
 #include "lol/tools/builtin.hpp"
 #include "lol/tools/heavy.hpp"
+#include "lol/tools/listening.hpp"
 #include "lol/tools/process.hpp"
 #include "lol/tools/regex_guard.hpp"
 #include "lol/tools/services.hpp"
 #include "lol/tools/state.hpp"
 #include "lol/tools/tasks.hpp"
+#include "lol/tools/walk.hpp"
+#include "lol/tools/workers.hpp"
 
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/use_awaitable.hpp>
@@ -25,6 +28,7 @@
 #include <initializer_list>
 #include <memory>
 #include <span>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -317,10 +321,18 @@ private:
     std::shared_ptr<Job> job_;
 };
 
-std::string wrap(std::string_view command) {
+// `pipe_codes`: a build or a test whose last pipe had more than one command also says how each of
+// them ended, as the last line of the output. Its own exit code is the last command's alone:
+// `make test | tail` ends with 0 however the tests went.
+std::string wrap(std::string_view command, bool pipe_codes) {
     // fd 3 carries the final cwd back without touching the model-visible output. An EXIT trap,
     // so `cd sub; exit 0` reports it too; bash keeps the command's own exit status.
-    return std::format("trap 'pwd -P >&3 2>/dev/null' EXIT\n{}", command);
+    constexpr std::string_view kCodes =
+        R"(__lol=("${PIPESTATUS[@]}"); [ ${#__lol[@]} -gt 1 ] && IFS=" " && )"
+        R"(echo "[exit codes of the pipe: ${__lol[*]}]"; )";
+    return std::format("trap '{}pwd -P >&3 2>/dev/null' EXIT\n{}",
+                       pipe_codes ? kCodes : std::string_view(),
+                       command);
 }
 
 // One `git diff -U0` of the commit candidate streamed through the secret scanner: no size limit
@@ -358,9 +370,9 @@ scan_diff_of(std::vector<std::string> argv,
     co_return std::move(scanner).finish();
 }
 
-// The secret scan before a commit runs. A commit runs alone in its call (guards::commit_plan), so
-// the diff read now is what it commits. Fails closed: a candidate that cannot be read in full is
-// refused.
+// The secret scan before a commit runs. Nothing in its call but the `git add` steps staged here
+// can change what it takes (guards::commit_plan refuses the rest), so the diff read now is what it
+// commits. Fails closed: a candidate that cannot be read in full is refused.
 asio::awaitable<std::optional<std::string>>
 scan_commit(std::string_view command, const Ctx& ctx, std::vector<std::string> env) {
     const auto plan = guards::commit_plan(command, ctx.cwd);
@@ -389,8 +401,20 @@ scan_commit(std::string_view command, const Ctx& ctx, std::vector<std::string> e
     if (inside && inside->exit_code != 0) {
         co_return std::nullopt; // not a repository: `git commit` fails on its own
     }
-    // Every byte the commit can take, since nothing else runs in the call. The index against HEAD
-    // (an unborn branch: against nothing); for -a, --include, --only and pathspecs also the
+    if (!plan.stage.empty()) {
+        // The call's own `git add`, run first so the index holds what it commits; run again with
+        // the line, it changes nothing. A failure of it is the line's to tell.
+        SpawnSpec stage{
+            .argv = {"bash", "-c", plan.stage},
+            .cwd = ctx.cwd,
+            .env = env,
+            .hooks = {.on_spawn = ctx.services.on_spawn, .on_exit = ctx.services.on_exit},
+        };
+        [[maybe_unused]] const auto ran =
+            co_await run_command(std::move(stage), 4096, kGitDeadline);
+    }
+    // Every byte the commit can take, since nothing else in the call changes it. The index against
+    // HEAD (an unborn branch: against nothing); for -a, --include, --only and pathspecs also the
     // working tree against the index: together, everything that differs from HEAD in either, a
     // superset of the candidate. -U0: added lines are all the scan reads.
     std::vector<std::vector<std::string>> diffs{
@@ -550,6 +574,52 @@ asio::awaitable<std::string> tail_of(const std::shared_ptr<Job>& job) {
         asio::use_awaitable);
 }
 
+asio::awaitable<std::uint64_t> bytes_of(const std::shared_ptr<Job>& job) {
+    co_return co_await asio::co_spawn(
+        job->strand(),
+        [](std::shared_ptr<Job> j) -> asio::awaitable<std::uint64_t> {
+            co_return j->output().raw_bytes();
+        }(job),
+        asio::use_awaitable);
+}
+
+// The foreground wait: the command settled, `until` matched, or the window passed. With `watch`,
+// also once the command says nothing for a whole server_check and listens on a port: `serving` then
+// names the addresses. Such a command ends only when someone stops it; it was waited for until the
+// silence killed it, two minutes for a server that had been ready since the first second.
+asio::awaitable<Job::Waited> wait_unless_server(const std::shared_ptr<Job>& job,
+                                                const Services& svc,
+                                                bool watch,
+                                                std::string& serving) {
+    auto left = svc.bash.foreground_window;
+    if (!watch) {
+        co_return co_await job->wait_for(left);
+    }
+    std::uint64_t before = 0;
+    for (;;) {
+        const auto step = std::min(left, svc.bash.server_check);
+        auto waited = co_await job->wait_for(step);
+        left -= step;
+        if (waited.settled || waited.matched || left.count() <= 0) {
+            co_return waited;
+        }
+        const auto now = co_await bytes_of(job);
+        if (std::exchange(before, now) != now) {
+            continue;
+        }
+        const auto addresses =
+            co_await offload(svc.blocking, [pgid = job->pgid()](const std::stop_token&) {
+                return listening_on(pgid);
+            });
+        for (const auto& each : addresses) {
+            serving += (serving.empty() ? "" : ", ") + each;
+        }
+        if (!serving.empty()) {
+            co_return waited;
+        }
+    }
+}
+
 // `until` as a line matcher, or why the pattern cannot be one (a broken or runaway regex).
 std::expected<std::function<bool(std::string_view)>, std::string>
 until_matcher(std::string_view pattern) {
@@ -570,12 +640,26 @@ until_matcher(std::string_view pattern) {
     }
 }
 
+// Whether `dir` (as `pwd -P` gives it) lies in the repo; outside one, everywhere is as good.
+bool in_repo(const std::filesystem::path& dir, const std::filesystem::path& repo_root) {
+    std::error_code ec;
+    return repo_root.empty() ||
+           search::within(dir.lexically_normal(), std::filesystem::weakly_canonical(repo_root, ec));
+}
+
 ToolResult finished(const Job& job, Ctx& ctx) {
     const auto& r = job.result();
-    if (r.cwd && std::filesystem::is_directory(*r.cwd)) {
-        ctx.cwd = *r.cwd;
-    }
     auto text = render_job(job);
+    if (r.cwd && std::filesystem::is_directory(*r.cwd)) {
+        if (in_repo(*r.cwd, ctx.repo_root)) {
+            ctx.cwd = *r.cwd;
+        } else {
+            // A relative path in any later call means the repo: a `write README.md` after a `cd
+            // /tmp` five calls ago left the repo's README as it was, and nothing said so.
+            text += std::format("\n[cwd is back at {}: a cd out of the repo lasts one command]",
+                                ctx.cwd.string());
+        }
+    }
     return r.exit_code == 0 ? ok(std::move(text)) : fail(std::move(text));
 }
 
@@ -643,14 +727,17 @@ asio::awaitable<ToolResult> run_bash(const Args& args, Ctx& ctx) {
 
     const auto weight = weigh(command, svc.bash.gate_commands);
     const bool heavy = weight != Weight::light;
-    std::vector<std::string> argv{"bash", "-c", wrap(command)};
+    std::vector<std::string> argv{"bash", "-c", wrap(command, heavy)};
     std::unique_ptr<HeavyLease> lease;
+    std::chrono::steady_clock::duration waited_in_queue{};
     if (weight == Weight::heavy && svc.bash.external_heavy) {
         argv.insert(argv.begin(), {"heavy", "--label", "lol"});
     } else if (heavy && svc.heavy != nullptr && !svc.bash.external_heavy) {
         auto pending =
             weight == Weight::small ? svc.heavy->acquire_small("lol") : svc.heavy->acquire("lol");
+        const auto queued = std::chrono::steady_clock::now();
         auto got = co_await std::move(pending);
+        waited_in_queue = std::chrono::steady_clock::now() - queued;
         if (!got) {
             co_return fail(std::format("heavy queue: {}", got.error()));
         }
@@ -694,10 +781,11 @@ asio::awaitable<ToolResult> run_bash(const Args& args, Ctx& ctx) {
     }
 
     const bool waits_for_line = args.contains("until");
-    const auto with_kept = [&kept](ToolResult r) {
+    const auto with_kept = [&kept, waited_in_queue](ToolResult r) {
         if (!kept.empty()) {
             r.content = kept + "\n" + r.content;
         }
+        r.waited = waited_in_queue;
         return r;
     };
     ForegroundLease owner(*job);
@@ -724,7 +812,8 @@ asio::awaitable<ToolResult> run_bash(const Args& args, Ctx& ctx) {
                            log,
                            (*job)->pgid())));
     }
-    const auto waited = co_await (*job)->wait_for(svc.bash.foreground_window);
+    std::string serving; // the addresses a quiet command listens on: a server
+    const auto waited = co_await wait_unless_server(*job, svc, weight == Weight::light, serving);
     if (waited.settled) {
         auto r = finished(**job, ctx);
         if (waits_for_line && !waited.matched) {
@@ -743,6 +832,21 @@ asio::awaitable<ToolResult> run_bash(const Args& args, Ctx& ctx) {
         remind_on_match(**job, bg, ctx); // the ready line may still come
     }
     const auto tail = co_await tail_of(*job);
+    if (!serving.empty()) {
+        if (!args.contains("silence_ms")) {
+            (*job)->allow_silence();
+        }
+        co_return with_kept(
+            ok(std::format("listening on {} and quiet: a server, left running as {} (pgid {}). A "
+                           "reminder arrives {}when it exits. stop it: kill -TERM -{}\noutput so "
+                           "far:\n{}",
+                           serving,
+                           bg,
+                           (*job)->pgid(),
+                           waits_for_line ? "when a line matches `until`, and " : "",
+                           (*job)->pgid(),
+                           tail)));
+    }
     if (waited.matched) {
         co_return with_kept(
             ok(std::format("matched: {}\nstill running as {} (pgid {}); a reminder arrives "
@@ -771,12 +875,13 @@ Tool bash_tool() {
         .description =
             "Run a shell command in the session cwd: builds, tests, git, any program. Not for "
             "files (read, grep, glob, edit, write), GitHub (pr, pr_write) or the web (web). cd "
-            "persists; stdin is /dev/null. No time limit: killed only after silence_ms without "
+            "persists in the repo; stdin is /dev/null. No time limit: killed only after silence_ms "
+            "without "
             "output, moved to the background after 10 min. background: for servers and "
             "watchers; returns a task id, and a reminder arrives when it ends, so never poll "
             "with sleep. until: a regex; the call returns at the first output line that "
             "matches and the command keeps running (a server's ready line). Long output keeps "
-            "its tail and the path of the full log.",
+            "its tail and the full log's path.",
         .schema = schema(R"json({
             "type": "object",
             "properties": {

@@ -5,6 +5,7 @@
 #include "support/tools_fakes.hpp"
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <boost/asio/bind_cancellation_slot.hpp>
@@ -15,8 +16,10 @@
 #include <boost/asio/use_future.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <csignal>
 #include <format>
 #include <fstream>
 #include <future>
@@ -113,8 +116,7 @@ TEST_CASE("mmap: the line index counts lines, hashes like hash_bytes and is cach
     CHECK(digest->hash == hash_bytes(text));
 }
 
-TEST_CASE("write_spliced streams the old bytes from a file and from memory alike",
-          "[tools][mmap]") {
+TEST_CASE("replace_one streams the old bytes from a file and from memory alike", "[tools][mmap]") {
     TempDir dir;
     const auto p = put(dir, "a.txt", "0123456789");
     const std::vector<Splice> splices{{.begin = 1, .end = 3, .with = "AB"},
@@ -123,15 +125,53 @@ TEST_CASE("write_spliced streams the old bytes from a file and from memory alike
     {
         auto m = MappedFile::open(p);
         REQUIRE(m);
-        auto w = write_spliced(p, ByteSource{.fd = m->fd(), .size = m->size()}, splices);
+        auto w =
+            replace_one({}, p, ByteSource{.fd = m->fd(), .size = m->size()}, splices, m->stamp());
         REQUIRE(w);
         CHECK(w->hash == hash_bytes("0AB34++5678"));
         REQUIRE(w->stamp);
     }
     CHECK(slurp(dir, "a.txt") == "0AB34++5678");
-    auto w = write_spliced(p, ByteSource{.bytes = "xyz"}, {});
+    auto w = replace_one({}, p, ByteSource{.bytes = "xyz"}, {}, stamp_of(p));
     REQUIRE(w);
     CHECK(slurp(dir, "a.txt") == "xyz");
+}
+
+TEST_CASE("replace_one writes the pieces of a rewrite together", "[tools][mmap]") {
+    // One write(2) each was 1.8 million of them for a rename across 3,000 files.
+    const auto writes = [] {
+        std::ifstream in("/proc/self/io");
+        for (std::string key; in >> key;) {
+            std::size_t value = 0;
+            in >> value;
+            if (key == "syscw:") {
+                return value;
+            }
+        }
+        return std::size_t{0};
+    };
+    if (writes() == 0) {
+        SKIP("this kernel counts no writes in /proc/self/io");
+    }
+    TempDir dir;
+    const auto old = numbered_lines(0, 5'000);
+    const auto p = put(dir, "a.txt", old);
+    std::vector<Splice> splices;
+    std::string want = old;
+    const std::string big(300UZ * 1024, 'b'); // more than is ever held back
+    for (std::size_t at = 0; at < old.size(); at += 64) {
+        splices.push_back({.begin = at, .end = at + 6, .with = "NUMBER"});
+        want.replace(at, 6, "NUMBER");
+    }
+    splices.push_back({.begin = old.size(), .end = old.size(), .with = big});
+    want += big;
+    const auto before = writes();
+    const auto done =
+        replace_one(dir / "journals", p, ByteSource{.bytes = old}, splices, stamp_of(p));
+    REQUIRE(done);
+    CHECK(writes() - before < 50); // 10,001 pieces
+    CHECK(slurp(dir, "a.txt") == want);
+    CHECK(done->hash == hash_bytes(want));
 }
 
 TEST_CASE("FileBatch: all renamed in on commit; nothing changed and nothing left when it dies",
@@ -196,6 +236,136 @@ TEST_CASE("FileBatch: a file saved while the batch was staged is kept, the batch
     CHECK(slurp(dir, "b.txt") == "the user's B");
     CHECK(std::distance(std::filesystem::directory_iterator(dir.path()),
                         std::filesystem::directory_iterator{}) == 2); // no temp file left
+}
+
+namespace {
+
+// The files of a directory, sorted.
+std::vector<std::string> names_in(const std::filesystem::path& dir) {
+    std::vector<std::string> out;
+    for (const auto& e : std::filesystem::directory_iterator(dir)) {
+        out.push_back(e.path().filename().string());
+    }
+    std::ranges::sort(out);
+    return out;
+}
+
+// Runs `f` in a child process, which it ends with die_as_killed().
+template <class F>
+void in_a_killed_process(F&& f) {
+    const auto pid = ::fork();
+    REQUIRE(pid >= 0);
+    if (pid == 0) {
+        f();
+        ::_exit(1); // f gave up before it was killed
+    }
+    int status = 0;
+    REQUIRE(::waitpid(pid, &status, 0) == pid);
+    REQUIRE(WIFSIGNALED(status));
+    REQUIRE(WTERMSIG(status) == SIGKILL);
+}
+
+// As `kill -9` ends a process: no destructor and no handler of it runs.
+void die_as_killed() {
+    (void)::kill(::getpid(), SIGKILL);
+}
+
+} // namespace
+
+TEST_CASE("FileBatch: what a killed batch left beside the files is swept", "[tools][mmap]") {
+    // FT17: a kill -9 while a codemod staged left one hidden temp file per file, for good.
+    TempDir dir;
+    const TempDir scratch;
+    const auto a = put(dir, "a.txt", "A");
+    const auto b = put(dir, "sub/b.txt", "B");
+    const auto journals = FileBatch::journals(scratch.path());
+    in_a_killed_process([&] {
+        FileBatch batch(journals);
+        if (batch.stage(a, ByteSource{.bytes = "A2"}, {}, stamp_of(a)) &&
+            batch.stage(b, ByteSource{.bytes = "B2"}, {}, stamp_of(b))) {
+            die_as_killed();
+        }
+    });
+    REQUIRE(names_in(dir.path()).size() == 3); // the kill left the temp files
+    REQUIRE(names_in(journals).size() == 1);
+    FileBatch::sweep(journals);
+    CHECK(names_in(dir.path()) == std::vector<std::string>{"a.txt", "sub"});
+    CHECK(names_in(dir / "sub") == std::vector<std::string>{"b.txt"});
+    CHECK(slurp(dir, "a.txt") == "A");
+    CHECK(slurp(dir, "sub/b.txt") == "B");
+    CHECK(names_in(journals).empty());
+}
+
+TEST_CASE("FileBatch: the next batch sweeps what a killed one left", "[tools][mmap]") {
+    TempDir dir;
+    const TempDir scratch;
+    const auto a = put(dir, "a.txt", "A");
+    const auto journals = FileBatch::journals(scratch.path());
+    in_a_killed_process([&] {
+        FileBatch batch(journals);
+        if (batch.stage(a, ByteSource{.bytes = "A2"}, {}, stamp_of(a))) {
+            die_as_killed();
+        }
+    });
+    REQUIRE(names_in(dir.path()).size() == 2);
+    REQUIRE(replace_one(journals, a, ByteSource{.bytes = "A3"}, {}, stamp_of(a)));
+    CHECK(names_in(dir.path()) == std::vector<std::string>{"a.txt"});
+    CHECK(slurp(dir, "a.txt") == "A3");
+    CHECK(names_in(journals).empty()); // its own journal too
+}
+
+TEST_CASE("FileBatch: a batch still at work keeps its files through a sweep", "[tools][mmap]") {
+    TempDir dir;
+    const TempDir scratch;
+    const auto a = put(dir, "a.txt", "A");
+    const auto journals = FileBatch::journals(scratch.path());
+    FileBatch batch(journals);
+    REQUIRE(batch.stage(a, ByteSource{.bytes = "A2"}, {}, stamp_of(a)));
+    FileBatch::sweep(journals);
+    REQUIRE(batch.commit());
+    CHECK(slurp(dir, "a.txt") == "A2");
+}
+
+TEST_CASE("FileBatch: a journal has only lol's own temp files deleted", "[tools][mmap]") {
+    // The scratch dir lies in the checkout: a journal there may have come with the repo.
+    TempDir dir;
+    const TempDir scratch;
+    const auto precious = put(dir, "precious.txt", "P");
+    const auto hidden = put(dir, ".env.lol-local", "P");
+    const auto temp = put(dir, ".a.txt.lol-0123abcd", "half");
+    const auto last = put(dir, ".b.txt.lol-0123abcd", "its name was cut short");
+    std::string names;
+    for (const auto& p : {precious, hidden, temp, dir / ".gone.lol-0123abcd"}) {
+        names += p.string() + '\0';
+    }
+    (void)put(scratch, "batch/.batch.lol-00000000.journal", names + last.string());
+    (void)put(scratch, "batch/notes.txt", names); // no journal
+    FileBatch::sweep(FileBatch::journals(scratch.path()));
+    CHECK(names_in(dir.path()) ==
+          std::vector<std::string>{".b.txt.lol-0123abcd", ".env.lol-local", "precious.txt"});
+    CHECK(names_in(scratch / "batch") == std::vector<std::string>{"notes.txt"});
+}
+
+TEST_CASE("FileBatch: many files are synced as one and all go in, nothing left beside them",
+          "[tools][mmap]") {
+    TempDir dir;
+    const TempDir scratch;
+    FileBatch batch(FileBatch::journals(scratch.path()));
+    std::vector<std::filesystem::path> files;
+    for (int i = 0; i < 40; ++i) {
+        files.push_back(put(dir, std::format("d{:02}/f.txt", i), "old"));
+        REQUIRE(batch.stage(files.back(), ByteSource{.bytes = "new"}, {}, stamp_of(files.back())));
+    }
+    const auto written = batch.commit();
+    REQUIRE(written);
+    REQUIRE(written->size() == 40);
+    CHECK(written->back().path == files.back());
+    CHECK(written->back().stamp == stamp_of(files.back()));
+    for (const auto& f : files) {
+        CHECK(names_in(f.parent_path()) == std::vector<std::string>{"f.txt"});
+    }
+    CHECK(slurp(dir, "d00/f.txt") == "new");
+    CHECK(slurp(dir, "d39/f.txt") == "new");
 }
 
 TEST_CASE("read: a 200 MB file pages with peak RSS under 25 MiB plus a page",

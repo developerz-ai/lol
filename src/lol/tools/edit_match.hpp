@@ -63,8 +63,13 @@ keep_typography(std::string_view matched, std::string_view old, std::string_view
 // there is nothing to unescape.
 [[nodiscard]] std::optional<std::string> xml_unescape(std::string_view s);
 
-// Why an edit missed, phrased as the next move: "already applied" when `new_text` is in the file
-// and `old` is not, else the 12 numbered lines where `old` came closest (line-vote alignment).
+// `old` pasted with the line numbers it was shown with (read's `N: text`, grep's `N:text`, every
+// line, counting up by one), without them. nullopt when it carries none.
+[[nodiscard]] std::optional<std::string> without_line_numbers(std::string_view s);
+
+// Why an edit missed, phrased as the next move: "already applied" when `new_text` is where `old`
+// was meant to go (or nothing says where that is), else the numbered lines (at most 12) around
+// what differs in the region `old` comes closest to, so the next `old` needs no read.
 [[nodiscard]] std::string
 miss_hint(std::string_view text, std::string_view old, std::string_view new_text);
 

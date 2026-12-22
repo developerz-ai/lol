@@ -358,10 +358,20 @@ std::string_view without_bom(std::string_view text) {
     return text;
 }
 
+// The line `offset` names in a text of `total` lines: -20 is the first of the last 20.
+std::int64_t first_line_of(std::int64_t offset, std::uint64_t total) {
+    return std::max<std::int64_t>(
+        offset < 0 ? static_cast<std::int64_t>(total) + offset + 1 : offset, 1);
+}
+
 // `N: text` for lines [offset, offset+limit) of text in memory.
 std::string
 numbered(std::string_view text, std::int64_t offset, std::int64_t limit, std::size_t page) {
     text = without_bom(text);
+    if (offset < 0) {
+        const auto breaks = static_cast<std::uint64_t>(std::ranges::count(text, '\n'));
+        offset = first_line_of(offset, breaks + (text.empty() || text.ends_with('\n') ? 0 : 1));
+    }
     Pager pager(offset, limit, page);
     std::uint64_t line = 0;
     std::size_t pos = 0;
@@ -391,6 +401,7 @@ std::expected<std::string, std::string> numbered(const MappedFile& file,
                                                  std::int64_t limit,
                                                  std::size_t page,
                                                  std::string call = {}) {
+    offset = first_line_of(offset, index.lines);
     Pager pager(offset, limit, page, std::move(call));
     const auto want = static_cast<std::uint64_t>(offset);
     if (want > index.lines) {
@@ -609,6 +620,7 @@ read_diff(const Args& args, Ctx& ctx, std::string range, std::int64_t offset, st
                 std::format("git diff {} failed (exit {}): {}", range, out->exit_code, out->err));
         }
         auto files = parse_numstat(out->out);
+        offset = first_line_of(offset, files.size());
         std::ranges::stable_sort(files, [](const Churn& a, const Churn& b) {
             return a.added + a.removed > b.added + b.removed;
         });
@@ -794,8 +806,8 @@ boost::asio::awaitable<ToolResult> read_pdf(Ctx& ctx,
 }
 
 boost::asio::awaitable<ToolResult> run_read(const Args& args, Ctx& ctx) {
-    const auto offset =
-        args.contains("offset") ? std::max<std::int64_t>(args.at("offset").as_int64(), 1) : 1;
+    // Negative: from the end (first_line_of), once the number of lines is known.
+    const auto offset = args.contains("offset") ? args.at("offset").as_int64() : 1;
     const auto limit = args.contains("limit")
                            ? std::max<std::int64_t>(args.at("limit").as_int64(), 1)
                            : kDefaultLimit;
@@ -879,7 +891,7 @@ Tool read_tool() {
             "type": "object",
             "properties": {
                 "path": {"type": "string"},
-                "offset": {"type": "integer", "description": "first line, 1-based"},
+                "offset": {"type": "integer", "description": "first line; -50: the last 50"},
                 "limit": {"type": "integer", "description": "lines, default 2000"},
                 "diff": {"type": "string", "description": "base..head: files by churn; with path, its hunks"}
             }

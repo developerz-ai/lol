@@ -40,3 +40,23 @@ TEST_CASE("near: a missing path is mended one component at a time", "[tools][nea
     CHECK_FALSE(nearest_path(t / "qqqqqq/x"));
     CHECK_FALSE(nearest_path(t / "src")); // it exists: nothing to mend
 }
+
+TEST_CASE("near: a glob is taken as the search under its root means it", "[tools][near]") {
+    const TempDir t;
+    (void)put(t, "src/api/a.ts", "x");
+    const auto root = t / "src";
+    const auto meant = [&](std::string_view glob) { return meant_glob(glob, root, t.path()); };
+    CHECK(meant("src/api/*.ts") == "api/*.ts"); // from the cwd, though the path is src already
+    CHECK(meant("!src/api/**") == "!api/**");
+    CHECK(meant("api") == "api/**"); // a directory: what is in it
+    CHECK(meant("api/") == "api/**");
+    CHECK(meant(".") == "**");
+    CHECK(meant("*.ts,*.tsx") == "{*.ts,*.tsx}");
+    CHECK(meant("*.ts, *.tsx") == "{*.ts,*.tsx}");
+    for (const std::string_view same :
+         {"", "*.ts", "api/*.ts", "**/*.{ts,tsx}", "a.ts", "other/x.ts", "/api/*.ts"}) {
+        CHECK(meant(same) == same);
+    }
+    (void)put(t, "src/src/b.ts", "x"); // there is a src in src: that one is meant
+    CHECK(meant("src/*.ts") == "src/*.ts");
+}

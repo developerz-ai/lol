@@ -31,6 +31,7 @@ struct WriteDone {
 // The write under the path's lock, judged on `seen` (the strand's snapshot): for the blocking
 // pool, it touches no AgentState.
 std::expected<WriteDone, std::string> write_locked(PathLocks& locks,
+                                                   const std::filesystem::path& scratch,
                                                    const std::filesystem::path& path,
                                                    const std::filesystem::path& parent,
                                                    std::string content,
@@ -42,6 +43,7 @@ std::expected<WriteDone, std::string> write_locked(PathLocks& locks,
         return std::unexpected(std::format("cancelled; {} was not written", path.string()));
     }
     std::error_code ec;
+    const auto stamp = stamp_of(path); // taken first: a save from here on is noticed
     const bool exists = std::filesystem::exists(path, ec);
     std::string old;
     if (exists) {
@@ -61,6 +63,13 @@ std::expected<WriteDone, std::string> write_locked(PathLocks& locks,
         }
         if (auto current = fresh(path, *seen, now->hash); !current) {
             return std::unexpected(current.error());
+        }
+        if (!seen->whole) {
+            return std::unexpected(
+                std::format("{}: you have edited it, but never read all of it as "
+                            "it is now; read it first (a blind write would "
+                            "discard what you have not seen), or use edit",
+                            path.string()));
         }
         // Its conventions and its own read prefixes are judged on its head: a big file is never
         // loaded for that.
@@ -94,7 +103,8 @@ std::expected<WriteDone, std::string> write_locked(PathLocks& locks,
     if (ec) {
         return std::unexpected(std::format("{}: {}", parent.string(), ec.message()));
     }
-    auto written = write_spliced(path, ByteSource{.bytes = content}, {});
+    auto written =
+        replace_one(FileBatch::journals(scratch), path, ByteSource{.bytes = content}, {}, stamp);
     if (!written) {
         return std::unexpected(written.error());
     }
@@ -105,9 +115,15 @@ boost::asio::awaitable<ToolResult> run_write(const Args& args, Ctx& ctx) {
     auto path = ctx.resolve(args.at("path").as_string());
     std::string content(args.at("content").as_string());
     std::string note;
-    if (auto r = guards::redirect_write(path, {.repo_root = ctx.repo_root, .cwd = ctx.cwd})) {
-        note = std::format("\n{}", r->note);
-        path = r->path;
+    // Asked for a second time, the path is meant: the guard redirects it once.
+    auto r = ctx.agent.redirected.contains(path)
+                 ? std::nullopt
+                 : guards::redirect_write(path, {.repo_root = ctx.repo_root, .cwd = ctx.cwd});
+    if (r) {
+        ctx.agent.redirected.insert(path);
+        note = std::format(
+            "\n{}; if the user wants it there, write it to {} again", r->note, path.string());
+        path = std::move(r->path);
     }
     if (auto refused = edit::refuse_path(path)) {
         co_return fail(std::move(*refused));
@@ -135,11 +151,12 @@ boost::asio::awaitable<ToolResult> run_write(const Args& args, Ctx& ctx) {
     // The locked part runs on the blocking pool: a path lock may be held there for minutes (a
     // codemod), and the agent's strand must never wait on it.
     auto work = [&locks = ctx.services.locks,
+                 scratch = ctx.scratch_dir,
                  path,
                  parent = target->parent_path(),
                  content = std::move(content),
                  seen = ctx.agent.files.seen_as(path)](const std::stop_token& stop) mutable {
-        return write_locked(locks, path, parent, std::move(content), seen, stop);
+        return write_locked(locks, scratch, path, parent, std::move(content), seen, stop);
     };
     auto done = co_await offload(ctx.services.blocking, std::move(work));
     if (!done) {

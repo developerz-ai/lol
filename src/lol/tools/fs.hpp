@@ -1,8 +1,8 @@
 #pragma once
 
 // File-system primitives the file tools share: an owned fd, git's binary rule, a mapped view of a
-// big file with its line index, the atomic durable write (whole, spliced, or several files as one),
-// and per-path mutation locks.
+// big file with its line index, the atomic durable write (one file whole, or several, spliced, as
+// one), and per-path mutation locks.
 
 #include <atomic>
 #include <cstddef>
@@ -244,24 +244,35 @@ struct Written {
     std::optional<FileStamp> stamp{};
 };
 
-// write_atomic of `source` with the splices applied, streamed in bounded chunks (pread, write,
-// fsync, rename): the new content is never held whole in RAM.
-[[nodiscard]] std::expected<Written, std::string> write_spliced(const std::filesystem::path& p,
-                                                                const ByteSource& source,
-                                                                std::span<const Splice> splices);
-
-// Several files replaced as one. stage() writes each new content to a temp file beside its target
-// (fsynced); commit() renames them all in, and when one rename fails puts back every file it had
-// already replaced (from a hard link to the old inode kept until the commit ends). Whatever is
-// still staged when the object dies is removed, so an abandoned batch leaves nothing behind.
+// Files replaced as one, or one file with a splice. stage() streams each new content to a temp file
+// beside its target (pread, write, never held whole in RAM); commit() makes them durable, renames
+// them all in, and when one rename fails puts back every file it had already replaced (from a hard
+// link to the old inode kept until the commit ends). Whatever is still staged when the object dies
+// is removed, so an abandoned batch leaves nothing behind.
+// A batch killed with its lol cannot tidy: the names of its temp files and backups go first to a
+// journal in `journal_dir` (lol's scratch), locked while the batch lives, and the next batch or
+// lol's next start sweeps what an unlocked journal names.
 class FileBatch {
 public:
-    FileBatch() = default;
+    // Empty: no journal.
+    explicit FileBatch(std::filesystem::path journal_dir = {})
+        : journal_dir_(std::move(journal_dir)) {}
+
     FileBatch(const FileBatch&) = delete;
     FileBatch& operator=(const FileBatch&) = delete;
     FileBatch(FileBatch&&) = delete;
     FileBatch& operator=(FileBatch&&) = delete;
     ~FileBatch();
+
+    // Where the batches of a scratch dir keep their journals.
+    [[nodiscard]] static std::filesystem::path journals(const std::filesystem::path& scratch) {
+        return scratch / "batch";
+    }
+
+    // Deletes the temp files and backups that batches killed in the middle left beside the files
+    // they were writing. The files themselves are never touched: they may have been worked on
+    // since. A batch still running keeps its journal and its files.
+    static void sweep(const std::filesystem::path& journal_dir);
 
     // `before`: the stamp of `p` taken before its content was read (nullopt: a new file). A
     // codemod over thousands of files stages for seconds; whoever saves one meanwhile keeps it.
@@ -281,8 +292,25 @@ private:
         std::optional<FileStamp> before;
     };
 
+    // The names of a 20,000-file batch at the longest path Linux takes stay under it.
+    static constexpr std::size_t kMaxJournalBytes = 256UZ * 1024 * 1024;
+
+    void note(std::string_view names);
+    [[nodiscard]] std::expected<void, std::string> sync() const;
+
+    std::filesystem::path journal_dir_;
+    std::filesystem::path journal_path_;
+    UniqueFd journal_; // open and locked from the first staged file on
     std::vector<Staged> staged_;
 };
+
+// One file, as a batch of one.
+[[nodiscard]] std::expected<Written, std::string>
+replace_one(const std::filesystem::path& journal_dir,
+            const std::filesystem::path& p,
+            const ByteSource& source,
+            std::span<const Splice> splices,
+            const std::optional<FileStamp>& before);
 
 // Parallel edit/write calls to one file serialise and different files run in parallel. A lock
 // holds the file's name (stable across a rename that replaces the inode) and, when it exists, its

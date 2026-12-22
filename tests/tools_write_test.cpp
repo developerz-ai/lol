@@ -195,6 +195,20 @@ TEST_CASE("write: a scratch file at the repo root is redirected to tmp/lol", "[t
     CHECK(has(r.content, "tmp/lol"));
 }
 
+TEST_CASE("write: a path asked for again is meant, and is not redirected twice", "[tools][write]") {
+    // The model wrote a file the user had asked for, was redirected, wrote it again, was redirected
+    // again, and then moved it with bash.
+    ToolHarness h;
+    h.repo_root = h.dir.path();
+    const auto first = write(h, "debug.log", "trace\n");
+    CHECK(has(first.content, "write it to " + (h.dir / "debug.log").string() + " again"));
+    CHECK_FALSE(std::filesystem::exists(h.dir / "debug.log"));
+    const auto second = write(h, "debug.log", "trace\n");
+    CHECK_FALSE(second.is_error);
+    CHECK(slurp(h.dir, "debug.log") == "trace\n");
+    CHECK(has(second.content, "wrote 1 lines to " + (h.dir / "debug.log").string()));
+}
+
 TEST_CASE("write: no temp files left behind", "[tools][write]") {
     ToolHarness h;
     REQUIRE_FALSE(write(h, "a.txt", "x\n").is_error);

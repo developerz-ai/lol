@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <format>
 #include <system_error>
 #include <tuple>
 
@@ -146,6 +147,36 @@ std::optional<std::filesystem::path> nearest_path(const std::filesystem::path& m
         out /= hit.front();
     }
     return out;
+}
+
+std::string meant_glob(std::string_view glob,
+                       const std::filesystem::path& root,
+                       const std::filesystem::path& cwd) {
+    const std::string_view sign = glob.substr(0, glob.starts_with('!') ? 1 : 0);
+    std::string body(glob.substr(sign.size()));
+    if (body.find('{') == std::string::npos && body.find(',') != std::string::npos) {
+        std::erase(body, ' ');
+        return std::format("{}{{{}}}", sign, body);
+    }
+    std::error_code ec;
+    const auto under = root.lexically_relative(cwd).generic_string();
+    if (!under.empty() && under != "." && !under.starts_with("..") &&
+        body.starts_with(under + "/") && !std::filesystem::exists(root / under, ec)) {
+        body.erase(0, under.size() + 1);
+    }
+    if (body.find_first_of("*?[{\\") == std::string::npos) {
+        while (body.ends_with('/')) {
+            body.pop_back();
+        }
+        if (body == ".") {
+            return std::format("{}**", sign);
+        }
+        const auto relative = body.substr(body.starts_with('/') ? 1 : 0);
+        if (!body.empty() && std::filesystem::is_directory(root / relative, ec)) {
+            body += "/**";
+        }
+    }
+    return std::format("{}{}", sign, body);
 }
 
 } // namespace lol::tools

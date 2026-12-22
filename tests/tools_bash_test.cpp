@@ -12,6 +12,9 @@
 #include <boost/asio/bind_cancellation_slot.hpp>
 #include <boost/asio/cancellation_signal.hpp>
 #include <boost/asio/co_spawn.hpp>
+#include <boost/asio/steady_timer.hpp>
+#include <boost/asio/this_coro.hpp>
+#include <boost/asio/use_awaitable.hpp>
 #include <catch2/catch_test_macros.hpp>
 
 #include <charconv>
@@ -129,6 +132,25 @@ TEST_CASE("children get the non-interactive env and lol's ids, not provider keys
     CHECK(r.content.find("ci=1 prompt=0 key=none mine=none call=call_") != std::string::npos);
 }
 
+TEST_CASE("bash: a check piped into another command says how the check itself ended",
+          "[tools][bash]") {
+    // `make test 2>&1 | tail -20` read as green when the tests failed: the exit code is tail's.
+    lol::test::ToolHarness h;
+    h.services.bash.gate_commands = {"./check.sh"};
+    std::filesystem::permissions(put(h.dir, "check.sh", "#!/bin/sh\necho one\necho two\nexit 3\n"),
+                                 std::filesystem::perms::owner_all);
+    const auto output_of = [&h](std::string c) {
+        const auto r = h.call(bash_tool(), cmd(std::move(c)));
+        return r.content.substr(0, r.content.find(' ')) + r.content.substr(r.content.find('\n'));
+    };
+    CHECK(output_of("./check.sh 2>&1 | tail -1") == "exit=0\ntwo\n[exit codes of the pipe: 3 0]");
+    CHECK(output_of("cd . && IFS=, && ./check.sh | tail -1 | cat") ==
+          "exit=0\ntwo\n[exit codes of the pipe: 3 0 0]");
+    CHECK(output_of("./check.sh") == "exit=3\none\ntwo"); // no pipe: its own code says it
+    CHECK(output_of("./check.sh | tail -1; true") == "exit=0\ntwo"); // the pipe is not the last
+    CHECK(output_of("false | echo hi") == "exit=0\nhi");             // no check: no word about it
+}
+
 TEST_CASE("cd persists across calls", "[tools][bash]") {
     lol::test::ToolHarness h;
     std::filesystem::create_directories(h.dir / "sub");
@@ -136,6 +158,29 @@ TEST_CASE("cd persists across calls", "[tools][bash]") {
     CHECK(h.cwd == h.dir / "sub");
     auto r = h.call(bash_tool(), cmd("pwd"));
     CHECK(r.content.find((h.dir / "sub").string()) != std::string::npos);
+}
+
+TEST_CASE("bash: a cd out of the repo lasts one command, and is said", "[tools][bash]") {
+    // Five commands began with `cd <scratchpad>`; the `write README.md` after them went there, not
+    // to the repo, and no result had said that the cwd had moved.
+    lol::test::ToolHarness h;
+    const lol::test::TempDir elsewhere;
+    h.repo_root = h.dir.path();
+    std::filesystem::create_directories(h.dir / "sub");
+    const auto away = h.call(bash_tool(), cmd("cd " + elsewhere.path().string() + " && pwd"));
+    CHECK(away.content.contains(elsewhere.path().filename().string()));
+    CHECK(away.content.ends_with("[cwd is back at " + h.dir.path().string() +
+                                 ": a cd out of the repo lasts one command]"));
+    REQUIRE_FALSE(
+        h.call(write_tool(), {{"path", "README.md"}, {"content", "in the repo\n"}}).is_error);
+    CHECK(slurp(h.dir, "README.md") == "in the repo\n");
+    CHECK_FALSE(std::filesystem::exists(elsewhere / "README.md"));
+    // Inside the repo a cd stays, and costs no word.
+    const auto moved = h.call(bash_tool(), cmd("cd sub"));
+    CHECK_FALSE(moved.content.contains("cwd"));
+    CHECK(h.cwd.filename() == "sub");
+    (void)h.call(bash_tool(), cmd("cd /"));
+    CHECK(h.cwd.filename() == "sub"); // back where it was, not at the root
 }
 
 TEST_CASE("silence kills the command and its grandchildren", "[tools][bash]") {
@@ -334,6 +379,37 @@ TEST_CASE("background tasks are listed in the order they were started", "[tools]
     REQUIRE(list.size() == 11);
     CHECK(list.front().id == "bg_1");
     CHECK(list.back().id == "bg_11");
+}
+
+TEST_CASE("bash: a quiet command that listens on a port is a server, left running",
+          "[tools][bash]") {
+    // D25: a server started in the foreground was waited for until the silence killed it: 120 s,
+    // four times in three real runs.
+    if (find_program("python3").empty()) {
+        SKIP("python3 is not on PATH");
+    }
+    lol::test::ToolHarness h;
+    h.services.bash.server_check = milliseconds(50);
+    const auto r = h.call(bash_tool(), cmd("python3 -m http.server 0 --bind 127.0.0.1 2>&1"));
+    INFO(r.content);
+    CHECK_FALSE(r.is_error);
+    CHECK(r.content.starts_with("listening on 127.0.0.1:"));
+    CHECK(r.content.contains("a server, left running as bg_1"));
+    CHECK(h.tasks.running() == 1);
+    // Quiet and no server: waited for, as ever.
+    CHECK(h.call(bash_tool(), cmd("sleep 0.3")).content.starts_with("exit=0"));
+}
+
+TEST_CASE("a job told it may be quiet is not killed for silence", "[tools][bash]") {
+    lol::test::ToolHarness h;
+    auto job = Job::start(h.io.get_executor(),
+                          JobSpec{.spawn = {.argv = {"sleep", "30"}, .cwd = h.dir.path()},
+                                  .log = h.dir / "x.log",
+                                  .silence = milliseconds(200)});
+    REQUIRE(job);
+    (*job)->allow_silence();
+    CHECK_FALSE(lol::test::run_until(h.io, [&] { return (*job)->settled(); }, milliseconds(700)));
+    (*job)->kill_sync("test over");
 }
 
 TEST_CASE("a foreground command past the window moves to the background, not killed",
@@ -652,17 +728,30 @@ TEST_CASE("cd then exit still carries the cwd to the next call", "[tools][bash]"
     CHECK(h.cwd == h.dir.path());
 }
 
-TEST_CASE("a commit with anything else in its call is refused with the calls to run instead",
+TEST_CASE("`git add` and the commit of it run in one call", "[tools][bash]") {
+    // D23: refused in 8 of 25 real runs, a turn each.
+    lol::test::ToolHarness h;
+    REQUIRE_FALSE(
+        h.call(bash_tool(), cmd("git init -q && mkdir -p sub && echo hi > sub/a.txt")).is_error);
+    const std::string id = "git -c user.name=t -c user.email=t@example.com";
+    const auto r = h.call(bash_tool(), cmd("cd sub && git add a.txt && " + id + " commit -qm one"));
+    INFO(r.content);
+    CHECK_FALSE(r.is_error);
+    CHECK(h.call(bash_tool(), cmd("git show --stat HEAD")).content.contains("sub/a.txt"));
+}
+
+TEST_CASE("a key staged in the same call as its commit is refused, no commit made",
           "[tools][bash]") {
     lol::test::ToolHarness h;
-    REQUIRE_FALSE(h.call(bash_tool(), cmd("git init -q && echo hi > a.txt")).is_error);
-    const auto r = h.call(bash_tool(), cmd("git add a.txt && git commit -m 'first one'"));
+    REQUIRE_FALSE(h.call(bash_tool(),
+                         cmd(std::string("git init -q && echo 'K=sk-or-v1-") +
+                             "a83b5c71d9e24f6a8b0c2d4e6f80a1b3' > key.txt"))
+                      .is_error);
+    const auto r = h.call(bash_tool(), cmd("git add key.txt && git commit -m 'first one'"));
     INFO(r.content);
     CHECK(r.is_error);
-    CHECK(r.content.find("must run alone") != std::string::npos);
-    CHECK(r.content.find("\n  1. git add a.txt\n") != std::string::npos);
-    CHECK(r.content.find("\n  2. git commit -m 'first one'") != std::string::npos);
-    CHECK(h.call(bash_tool(), cmd("git rev-parse -q --verify HEAD")).is_error); // nothing ran
+    CHECK(r.content.contains("key.txt:1"));
+    CHECK(h.call(bash_tool(), cmd("git rev-parse -q --verify HEAD")).is_error);
 }
 
 TEST_CASE("a tracked file changed in the same call as `git commit -a` is never committed",
@@ -675,7 +764,7 @@ TEST_CASE("a tracked file changed in the same call as `git commit -a` is never c
                               "a83b5c71d9e24f6a8b0c2d4e6f80a1b3' > c.txt; git commit -qam x"));
     INFO(r.content);
     CHECK(r.is_error);
-    CHECK(r.content.find("must run alone") != std::string::npos);
+    CHECK(slurp(h.dir, "c.txt") == "safe\n"); // refused: no part of the line ran
     CHECK(h.call(bash_tool(), cmd("git rev-parse -q --verify HEAD")).is_error);
 }
 
@@ -869,6 +958,29 @@ TEST_CASE("`grep -r test` runs at once, a single-file test takes the small pool"
     (void)h.call(bash_tool(), cmd("pytest t.py >/dev/null 2>&1 || true"));
     (void)h.call(bash_tool(), cmd("make -q nothing >/dev/null 2>&1 || true"));
     CHECK(gate.asked == std::vector<std::string>{"small", "heavy"});
+}
+
+TEST_CASE("bash: the time in the heavy queue is told apart from the command's", "[tools][bash]") {
+    // AL9: the run's watchdog took a wait for a heavy slot for work that went nowhere.
+    struct Queue final : HeavyGate {
+        boost::asio::awaitable<std::expected<std::unique_ptr<HeavyLease>, std::string>>
+        acquire(std::string) override {
+            asio::steady_timer turn(co_await asio::this_coro::executor, milliseconds(20));
+            co_await turn.async_wait(asio::use_awaitable);
+            co_return std::make_unique<HeavyLease>();
+        }
+
+        boost::asio::awaitable<std::expected<std::unique_ptr<HeavyLease>, std::string>>
+        acquire_small(std::string label) override {
+            return acquire(std::move(label));
+        }
+    } gate;
+
+    lol::test::ToolHarness h;
+    h.services.heavy = &gate;
+    CHECK(h.call(bash_tool(), cmd("make -q nothing >/dev/null 2>&1 || true")).waited >=
+          milliseconds(20));
+    CHECK(h.call(bash_tool(), cmd("true")).waited == milliseconds(0));
 }
 
 TEST_CASE("a staged diff over 8 MiB is scanned whole, not refused", "[tools][bash][slow]") {

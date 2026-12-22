@@ -191,27 +191,119 @@ TEST_CASE("edit paths: a codemod across 2,000 files in one call", "[tools][edit]
     CHECK(h.agent.files.seen(h.dir / "src/m7/f7.cpp"));
 }
 
-TEST_CASE("edit paths: all or nothing when one file changed since it was read", "[tools][edit]") {
+TEST_CASE("edit paths: all or nothing when one file cannot be written", "[tools][edit]") {
     ToolHarness h;
     put(h.dir, "a.txt", "foo\n");
     const auto b = put(h.dir, "b.txt", "foo\n");
-    read_it(h, b);
-    put(h.dir, "b.txt", "foo bar\n"); // changed under the agent
+    std::filesystem::create_hard_link(b, h.dir / "b.link");
     json::object args{{"paths", "*.txt"},
                       {"edits", json::array{json::object{{"old", "foo"}, {"new", "baz"}}}}};
     const auto r = h.call(lol::tools::edit_tool(), args);
     CHECK(r.is_error);
-    CHECK(has(r.content, "changed on disk since you read it"));
+    CHECK(has(r.content, "hard links"));
+    CHECK(has(r.content, "no file was changed"));
     CHECK(slurp(h.dir, "a.txt") == "foo\n");
-    CHECK(slurp(h.dir, "b.txt") == "foo bar\n");
-    // A protected path in the set stops the whole call too.
-    put(h.dir, "package-lock.json", "foo");
-    const auto lock =
+    CHECK(slurp(h.dir, "b.txt") == "foo\n");
+}
+
+TEST_CASE("edit paths: a file that changed since it was read is edited as it is now",
+          "[tools][edit]") {
+    // A formatter run over files read earlier refused every codemod after it. The pattern says what
+    // changes, in a file never read too; replacing the file whole still needs a read.
+    ToolHarness h;
+    const auto p = put(h.dir, "b.txt", "foo\n");
+    read_it(h, p);
+    put(h.dir, "b.txt", "foo bar\n");
+    const auto r =
         h.call(lol::tools::edit_tool(),
-               json::object{{"paths", "{a.txt,package-lock.json}"},
+               json::object{{"paths", "*.txt"},
                             {"edits", json::array{json::object{{"old", "foo"}, {"new", "baz"}}}}});
-    CHECK(lock.is_error);
-    CHECK(slurp(h.dir, "a.txt") == "foo\n");
+    REQUIRE_FALSE(r.is_error);
+    CHECK(slurp(h.dir, "b.txt") == "baz bar\n");
+    const auto blind =
+        h.call(lol::tools::write_tool(), json::object{{"path", p.string()}, {"content", "baz\n"}});
+    CHECK(blind.is_error);
+    CHECK(has(blind.content, "read it first"));
+    CHECK(slurp(h.dir, "b.txt") == "baz bar\n");
+}
+
+TEST_CASE("edit paths: a lockfile among the files is left out and named", "[tools][edit]") {
+    // FT15: one package-lock.json in `**/*.json` refused the whole codemod.
+    ToolHarness h;
+    put(h.dir, "package.json", R"({"lodash": "1"})");
+    put(h.dir, "package-lock.json", R"({"lodash": "1", "x": {"lodash": "2"}})");
+    put(h.dir, "web/package.json", R"({"lodash": "1"})");
+    put(h.dir, "web/package-lock.json", "{}"); // no match in it: not worth a word
+    json::object args{{"paths", "**/*.json"},
+                      {"edits", json::array{json::object{{"old", "lodash"}, {"new", "lodash-es"}}}},
+                      {"dry_run", true}};
+    auto r = h.call(lol::tools::edit_tool(), args);
+    REQUIRE_FALSE(r.is_error);
+    CHECK(r.content.starts_with("dry run: 2 replacements in 2 files"));
+    CHECK(has(r.content, "left out, 2 matches: "));
+    args.erase("dry_run");
+    r = h.call(lol::tools::edit_tool(), args);
+    INFO(r.content);
+    REQUIRE_FALSE(r.is_error);
+    CHECK(r.content.starts_with("ok: 2 replacements in 2 files"));
+    CHECK(has(r.content, "/package-lock.json is a lockfile"));
+    CHECK(has(r.content, "run `npm install`"));
+    CHECK_FALSE(has(r.content, "web/package-lock.json"));
+    CHECK(slurp(h.dir, "web/package.json") == R"({"lodash-es": "1"})");
+    CHECK(slurp(h.dir, "package-lock.json") == R"({"lodash": "1", "x": {"lodash": "2"}})");
+    CHECK_FALSE(h.agent.files.seen(h.dir / "package-lock.json"));
+    // Nothing but a lockfile matches: an error, which says why.
+    args["edits"] = json::array{json::object{{"old", R"("x")"}, {"new", R"("y")"}}};
+    r = h.call(lol::tools::edit_tool(), args);
+    CHECK(r.is_error);
+    CHECK(has(r.content, "nothing was changed"));
+    CHECK(has(r.content, "is a lockfile"));
+    // Named by itself it is refused, as ever.
+    r = h.call(lol::tools::edit_tool(),
+               json::object{
+                   {"path", (h.dir / "package-lock.json").string()},
+                   {"edits",
+                    json::array{json::object{{"old", "lodash"}, {"new", "z"}, {"regex", true}}}}});
+    CHECK(r.is_error);
+}
+
+TEST_CASE("edit paths: a comma list or a directory is taken as meant", "[tools][edit]") {
+    // Both matched no file, a round trip each; grep and glob take them the same way.
+    ToolHarness h;
+    put(h.dir, "a.txt", "old\n");
+    put(h.dir, "src/b.cpp", "old\n");
+    put(h.dir, "src/deep/c.cpp", "old\n");
+    const auto change = [&](std::string_view paths, std::string_view old, std::string_view with) {
+        return h.call(
+            lol::tools::edit_tool(),
+            {{"paths", paths}, {"edits", json::array{json::object{{"old", old}, {"new", with}}}}});
+    };
+    auto r = change("a.txt, src/*.cpp", "old", "new");
+    INFO(r.content);
+    CHECK(r.content.starts_with("ok: 2 replacements in 2 files"));
+    CHECK(slurp(h.dir, "src/deep/c.cpp") == "old\n");
+    r = change("src", "o", "0");
+    CHECK(r.content.starts_with("ok: 1 replacements in 1 files"));
+    CHECK(slurp(h.dir, "src/deep/c.cpp") == "0ld\n");
+}
+
+TEST_CASE("edit paths: files a regex or any edit cannot reach are left out and said",
+          "[tools][edit]") {
+    ToolHarness h;
+    put(h.dir, "a.txt", "foo\n");
+    put(h.dir, "big.txt", std::string(6UZ * 1024 * 1024, 'x') + "\nfoo\n");
+    put(h.dir, "pic.txt", std::string("foo\0\1", 5));
+    const auto r = h.call(
+        lol::tools::edit_tool(),
+        json::object{
+            {"paths", "*.txt"},
+            {"edits", json::array{json::object{{"old", "fo+"}, {"new", "bar"}, {"regex", true}}}}});
+    INFO(r.content);
+    REQUIRE_FALSE(r.is_error);
+    CHECK(slurp(h.dir, "a.txt") == "bar\n");
+    CHECK(has(r.content, "big.txt is over 5 MiB"));
+    CHECK(has(r.content, "use a literal old for it"));
+    CHECK(has(r.content, "1 binary files not searched"));
 }
 
 TEST_CASE("edit: regex replace with groups, in one file or many", "[tools][edit]") {
@@ -400,26 +492,41 @@ TEST_CASE("edit: a failing edit in the list writes none of them", "[tools][edit]
     CHECK(slurp(h.dir, "a.txt") == "one\ntwo\n");
 }
 
-TEST_CASE("edit: stale read asks to re-read", "[tools][edit]") {
+TEST_CASE("edit: a file that changed since it was read takes a unique exact match, and says so",
+          "[tools][edit]") {
+    // edit, run the formatter, edit: the second edit was refused until the whole file was read
+    // again, while a file never read took it.
     ToolHarness h;
-    const auto p = put(h.dir, "a.txt", "one\n");
+    const auto p = put(h.dir, "a.txt", "one\ntwo\n");
     read_it(h, p);
-    put(h.dir, "a.txt", "one changed by someone\n");
-    const auto r = h.call(lol::tools::edit_tool(), one_edit(p, "one", "1"));
+    put(h.dir, "a.txt", "one\n  two\nthree\n");
+    auto r = h.call(lol::tools::edit_tool(), one_edit(p, "one", "1"));
+    INFO(r.content);
+    REQUIRE_FALSE(r.is_error);
+    CHECK(slurp(h.dir, "a.txt") == "1\n  two\nthree\n"); // the other change is kept
+    CHECK(has(r.content, "had changed on disk since you last saw it"));
+    CHECK(has(r.content, "read it again for what else changed"));
+    // The rest of it is still unread: no whole-file write over it.
+    r = h.call(lol::tools::write_tool(),
+               json::object{{"path", p.string()}, {"content", "1\ntwo\n"}});
     CHECK(r.is_error);
-    CHECK(has(r.content, "read it again"));
+    CHECK(slurp(h.dir, "a.txt") == "1\n  two\nthree\n");
+    read_it(h, p);
+    CHECK_FALSE(h.call(lol::tools::write_tool(),
+                       json::object{{"path", p.string()}, {"content", "1\ntwo\n"}})
+                    .is_error);
 }
 
-TEST_CASE("edit: freshness is judged on the bytes the edit is planned on", "[tools][edit]") {
-    // The planned bytes differ from what was read: refused, even if a later reread could match.
+TEST_CASE("edit: a changed file takes nothing looser than one exact match", "[tools][edit]") {
     ToolHarness h;
     const auto p = put(h.dir, "a.txt", "one\n");
     read_it(h, p);
-    put(h.dir, "a.txt", "one two\n");
-    CHECK(h.call(lol::tools::edit_tool(), one_edit(p, "one", "1")).is_error);
-    CHECK(slurp(h.dir, "a.txt") == "one two\n");
-    CHECK_FALSE(h.agent.files.check_fresh(p, "one two\n").has_value());
-    CHECK(h.agent.files.check_fresh(p, "one\n").has_value());
+    put(h.dir, "a.txt", "one\none\n    two();\n");
+    CHECK(h.call(lol::tools::edit_tool(), one_edit(p, "one", "x", true)).is_error);
+    const auto loose = h.call(lol::tools::edit_tool(), one_edit(p, "two(); \n", "x\n"));
+    CHECK(loose.is_error);
+    CHECK(has(loose.content, "only a unique exact match may edit this file"));
+    CHECK(slurp(h.dir, "a.txt") == "one\none\n    two();\n");
 }
 
 TEST_CASE("edit: a symlink to a protected file is refused", "[tools][edit]") {
@@ -709,4 +816,78 @@ TEST_CASE("edit: `alias/../file` edits the file the kernel names, through the sy
     CHECK_FALSE(r.is_error);
     CHECK(slurp(h.dir, "real/file") == "new text\n");
     CHECK(slurp(h.dir, "file") == "same text\n");
+}
+
+TEST_CASE("edit: every failing edit of a call is told at once", "[tools][edit]") {
+    // Only the first was: three wrong edits took three more calls, each with all of them.
+    ToolHarness h;
+    const auto p = put(h.dir, "a.cpp", "int first(int a);\nint second(int b);\nint x;\nint x;\n");
+    read_it(h, p);
+    const auto r = h.call(
+        lol::tools::edit_tool(),
+        json::object{{"path", p.string()},
+                     {"edits",
+                      json::array{json::object{{"old", "int first(long a);"}, {"new", "int f();"}},
+                                  json::object{{"old", "int second(int b);"}, {"new", "int s();"}},
+                                  json::object{{"old", "int x;"}, {"new", "int y;"}}}}});
+    INFO(r.content);
+    CHECK(r.is_error);
+    CHECK(has(r.content, "2 of 3 edits failed, so none was applied"));
+    CHECK(has(r.content, "edit 1: `old` not found"));
+    CHECK(has(r.content, "1: int first(int a);"));
+    CHECK(has(r.content, "edit 3: old matches 2 places (lines 3, 4)"));
+    CHECK(slurp(h.dir, "a.cpp").starts_with("int first(int a);"));
+}
+
+TEST_CASE("edit: an old copied with its line numbers matches without them", "[tools][edit]") {
+    ToolHarness h;
+    const auto p = put(h.dir, "a.py", "def f():\n    a = 1\n\n    return a\n");
+    read_it(h, p);
+    auto r = h.call(
+        lol::tools::edit_tool(),
+        one_edit(p, "2:     a = 1\n3:\n4:     return a", "2:     a = 2\n3:\n4:     return a"));
+    INFO(r.content);
+    REQUIRE_FALSE(r.is_error);
+    CHECK(has(r.content, "matched without its line numbers"));
+    CHECK(slurp(h.dir, "a.py") == "def f():\n    a = 2\n\n    return a\n");
+    // as grep shows a line, and a `new` without numbers
+    r = h.call(lol::tools::edit_tool(), one_edit(p, "1:def f():", "def g():"));
+    REQUIRE_FALSE(r.is_error);
+    CHECK(slurp(h.dir, "a.py").starts_with("def g():\n"));
+    // A file whose own text looks like it is matched as it is.
+    const auto y = put(h.dir, "codes.yml", "200: OK\nOK\n");
+    read_it(h, y);
+    REQUIRE_FALSE(h.call(lol::tools::edit_tool(), one_edit(y, "200: OK", "201: OK")).is_error);
+    CHECK(slurp(h.dir, "codes.yml") == "201: OK\nOK\n");
+}
+
+TEST_CASE("edit: an edit that changes nothing is skipped, the others go in", "[tools][edit]") {
+    // One `old` == `new` in a list refused the good edits beside it, twice in one real run; both
+    // times the model then rewrote the whole file.
+    ToolHarness h;
+    const auto p = put(h.dir, "a.py", "import os\nx = 1\n");
+    read_it(h, p);
+    json::object args{{"path", p.string()},
+                      {"edits",
+                       json::array{json::object{{"old", "import os"}, {"new", "import os"}},
+                                   json::object{{"old", "x = 1"}, {"new", "x = 2"}}}}};
+    auto r = h.call(lol::tools::edit_tool(), args);
+    REQUIRE_FALSE(r.is_error);
+    CHECK(r.content.starts_with("ok: 1 edits, +1 −1\nedit 1 changes nothing"));
+    CHECK(slurp(h.dir, "a.py") == "import os\nx = 2\n");
+    args["edits"] = json::array{json::object{{"old", "import os"}, {"new", "import os"}}};
+    r = h.call(lol::tools::edit_tool(), args);
+    CHECK(r.is_error);
+    CHECK(has(r.content, "identical"));
+}
+
+TEST_CASE("edit: an error does not repeat the path the call gave", "[tools][edit]") {
+    // On screen the absolute path pushed the reason out of the line.
+    ToolHarness h;
+    const auto p = put(h.dir, "a.py", "self.reply(200, store.get(note_id))\n");
+    read_it(h, p);
+    const auto r = h.call(lol::tools::edit_tool(),
+                          one_edit(p, "return self.reply(200, store.get(note_id))", "pass"));
+    CHECK(r.content.starts_with("edit 1: `old` not found; the closest region is lines 1-1"));
+    CHECK(r.content.ends_with("1: self.reply(200, store.get(note_id))"));
 }

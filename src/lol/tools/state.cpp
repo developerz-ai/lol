@@ -5,8 +5,10 @@
 
 #include <algorithm>
 #include <bit>
+#include <compare>
 #include <cstring>
 #include <format>
+#include <map>
 #include <utility>
 
 namespace lol::tools {
@@ -253,8 +255,11 @@ std::optional<std::string> writer_of(const std::filesystem::path& path, const Fi
     return last->agent;
 }
 
-void record_write(AgentState& agent, const std::filesystem::path& path, const Written& written) {
-    agent.files.record(path, written.hash, written.stamp, FileOp::write);
+void record_write(AgentState& agent,
+                  const std::filesystem::path& path,
+                  const Written& written,
+                  bool whole) {
+    agent.files.record(path, written.hash, written.stamp, FileOp::write, whole);
     if (written.stamp) {
         note_writer(path, agent.name, *written.stamp);
     }
@@ -267,9 +272,11 @@ void FileState::record(const std::filesystem::path& path, std::string_view conte
 void FileState::record(const std::filesystem::path& path,
                        std::uint64_t hash,
                        const std::optional<FileStamp>& stamp,
-                       FileOp op) {
-    entries_.put(path.string(),
-                 Entry{.hash = hash, .op = op, .stamp = stamp, .stamped_at = now_ns()});
+                       FileOp op,
+                       bool whole) {
+    entries_.put(
+        path.string(),
+        Entry{.hash = hash, .op = op, .stamp = stamp, .stamped_at = now_ns(), .whole = whole});
 }
 
 void FileState::forget(const std::filesystem::path& path) {
@@ -310,7 +317,7 @@ std::optional<FileState::Seen> FileState::seen_as(const std::filesystem::path& p
     if (e == nullptr) {
         return std::nullopt;
     }
-    return Seen{.hash = e->hash, .op = e->op};
+    return Seen{.hash = e->hash, .op = e->op, .whole = e->whole};
 }
 
 std::expected<void, std::string>
@@ -403,40 +410,49 @@ std::vector<FileState::Change> FileState::changed_on_disk() {
 
 namespace {
 
-// One reminder per changed path, the first kOnePerPath of them; the rest in one line: a checkout
-// that touched 500 files is one fact, not 500 reminders.
+// One reminder per fact: the files that changed the same way, by the same hand, share one. A
+// formatter or a checkout that touched 20 files is one fact with 20 paths, not 20 reminders.
 void push_changes(AgentState& agent, const std::vector<FileState::Change>& changes) {
-    constexpr std::size_t kOnePerPath = 20;
+    constexpr std::size_t kNamed = 40; // of one fact
 
-    for (std::size_t i = 0; i < changes.size() && i < kOnePerPath; ++i) {
-        const auto& c = changes[i];
-        agent.reminders->push(
-            c.deleted
-                ? std::format("{} was deleted since you {} it (by {})",
-                              c.path.string(),
-                              op_word(c.op),
-                              who(std::nullopt))
-                : std::format("{} changed on disk since you {} it (by {}); read it again before "
-                              "you edit it",
-                              c.path.string(),
-                              op_word(c.op),
-                              who(c.by)));
+    struct Fact {
+        bool deleted = false;
+        FileOp op = FileOp::read;
+        std::string by;
+
+        auto operator<=>(const Fact&) const = default;
+    };
+
+    std::map<Fact, std::vector<std::string>> facts;
+    for (const auto& c : changes) {
+        facts[Fact{.deleted = c.deleted, .op = c.op, .by = who(c.deleted ? std::nullopt : c.by)}]
+            .push_back(c.path.string());
     }
-    if (changes.size() <= kOnePerPath) {
-        return;
+    for (const auto& [fact, paths] : facts) {
+        const bool one = paths.size() == 1;
+        const auto what =
+            std::format("{} since you {} {} (by {})",
+                        fact.deleted ? (one ? "was deleted" : "were deleted") : "changed on disk",
+                        op_word(fact.op),
+                        one ? "it" : "them",
+                        fact.by);
+        const std::string_view next =
+            fact.deleted ? ""
+                         : ": an edit still lands where its `old` is there exactly once; read "
+                           "again for the rest";
+        if (one) {
+            agent.reminders->push(std::format("{} {}{}", paths.front(), what, next));
+            continue;
+        }
+        std::string list;
+        for (std::size_t i = 0; i < paths.size() && i < kNamed; ++i) {
+            list += "\n  " + paths[i];
+        }
+        if (paths.size() > kNamed) {
+            list += std::format("\n  … and {} more", paths.size() - kNamed);
+        }
+        agent.reminders->push(std::format("{} files {}{}{}", paths.size(), what, next, list));
     }
-    const auto more = changes.size() - kOnePerPath;
-    std::string paths;
-    for (std::size_t i = kOnePerPath; i < changes.size() && i < 2 * kOnePerPath; ++i) {
-        paths += std::format("\n  {}", changes[i].path.string());
-    }
-    if (more > kOnePerPath) {
-        paths += std::format("\n  … and {} more", more - kOnePerPath);
-    }
-    agent.reminders->push(std::format(
-        "{} more files you read or wrote changed on disk; read each again before you edit it:{}",
-        more,
-        paths));
 }
 
 } // namespace

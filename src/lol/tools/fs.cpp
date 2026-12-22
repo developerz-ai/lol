@@ -5,8 +5,10 @@
 #include "lol/tools/state.hpp"
 
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/utsname.h>
 #include <sys/xattr.h>
 #include <unistd.h>
 
@@ -14,6 +16,7 @@
 #include <array>
 #include <cctype>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <csetjmp>
 #include <csignal>
@@ -21,12 +24,17 @@
 #include <cstring>
 #include <format>
 #include <functional>
+#include <iterator>
 #include <map>
 #include <optional>
 #include <random>
+#include <ranges>
 #include <set>
+#include <span>
+#include <string>
 #include <system_error>
 #include <utility>
+#include <vector>
 
 namespace lol::tools {
 
@@ -313,6 +321,13 @@ struct Staged {
     std::uint64_t hash = 0;
 };
 
+// How a temp file is made: `named` hears its path before it exists (a batch's journal); without
+// `sync` its bytes are not yet on disk and the caller syncs them before the rename.
+struct Staging {
+    std::function<void(const std::filesystem::path&)> named{};
+    bool sync = true;
+};
+
 // Best effort, as `cp -p` does: the new file keeps the old one's owner (when lol may set it), its
 // extended attributes and so its ACL (`system.posix_acl_access` is one). A file system without
 // them, or an attribute lol may not set, leaves the new file as created.
@@ -342,10 +357,12 @@ void keep_owner_and_xattrs(const std::filesystem::path& old, const struct stat& 
 }
 
 // The new content of `p` in a temp file beside where it lands (O_EXCL, the old mode or `only`,
-// fsynced): renaming it in is the only step left. A symlink chain is followed to its final target;
-// a file with more than one hard link is refused.
-std::expected<Staged, std::string>
-stage_file(const std::filesystem::path& p, std::optional<mode_t> only, const Fill& fill) {
+// fsynced unless `how` leaves that to the caller): renaming it in is the only step left. A symlink
+// chain is followed to its final target; a file with more than one hard link is refused.
+std::expected<Staged, std::string> stage_file(const std::filesystem::path& p,
+                                              std::optional<mode_t> only,
+                                              const Fill& fill,
+                                              const Staging& how = {}) {
     const auto followed = write_target(p);
     if (!followed) {
         return std::unexpected(followed.error());
@@ -370,6 +387,9 @@ stage_file(const std::filesystem::path& p, std::optional<mode_t> only, const Fil
     }
     auto tmp = target.parent_path() / temp_name(target);
     const mode_t mode = only.value_or(exists ? (st.st_mode & 07777) : 0666);
+    if (how.named) {
+        how.named(tmp);
+    }
     UniqueFd fd(::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, mode));
     if (!fd) {
         return std::unexpected(sys_error(tmp, "create"));
@@ -389,7 +409,7 @@ stage_file(const std::filesystem::path& p, std::optional<mode_t> only, const Fil
     if (!hash) {
         return std::unexpected(hash.error());
     }
-    if (::fsync(fd.get()) != 0) {
+    if (how.sync && ::fsync(fd.get()) != 0) {
         return std::unexpected(sys_error(tmp, "fsync"));
     }
     if (::close(fd.release()) != 0) {
@@ -424,15 +444,32 @@ Fill whole(std::string_view content) {
         };
 }
 
-// The source with the splices applied, streamed through a bounded buffer.
+// The source with the splices applied, streamed through a bounded buffer: its pieces are written
+// together (one write each was 1.8 million of them for a rename across 3,000 files).
 Fill spliced(const ByteSource& source, std::span<const Splice> splices) {
     return [&source, splices](
                int fd,
                const std::filesystem::path& tmp) -> std::expected<std::uint64_t, std::string> {
+        constexpr std::size_t kHeld = 256UZ * 1024;
         Hasher hasher;
+        std::string held;
+        const auto flush = [&]() -> std::expected<void, std::string> {
+            auto written = write_all(fd, held, tmp);
+            held.clear();
+            return written;
+        };
         const auto put = [&](std::string_view bytes) -> std::expected<void, std::string> {
             hasher.update(bytes);
-            return write_all(fd, bytes, tmp);
+            if (held.size() + bytes.size() > kHeld) {
+                if (auto flushed = flush(); !flushed) {
+                    return flushed;
+                }
+            }
+            if (bytes.size() > kHeld) {
+                return write_all(fd, bytes, tmp);
+            }
+            held += bytes;
+            return {};
         };
         const std::uint64_t size = source.fd >= 0 ? source.size : source.bytes.size();
         std::vector<char> buf;
@@ -482,6 +519,9 @@ Fill spliced(const ByteSource& source, std::span<const Splice> splices) {
         if (auto c = copy(at, size); !c) {
             return std::unexpected(c.error());
         }
+        if (auto flushed = flush(); !flushed) {
+            return std::unexpected(flushed.error());
+        }
         return hasher.digest();
     };
 }
@@ -507,22 +547,163 @@ std::expected<void, std::string> write_private(const std::filesystem::path& p,
     return replace_file(p, content, 0600);
 }
 
-std::expected<Written, std::string> write_spliced(const std::filesystem::path& p,
-                                                  const ByteSource& source,
-                                                  std::span<const Splice> splices) {
-    auto staged = stage_file(p, std::nullopt, spliced(source, splices));
-    if (!staged) {
-        return std::unexpected(staged.error());
-    }
-    if (auto done = install(*staged); !done) {
-        return std::unexpected(done.error());
-    }
-    return Written{.path = staged->target, .hash = staged->hash, .stamp = stamp_of(staged->target)};
+namespace {
+
+// A journal names files as "<path>\0"; its own file ends in this.
+constexpr std::string_view kJournalExt = ".journal";
+
+// Whether `p` is a name temp_name() makes: the only files a journal may have deleted, whatever
+// else a file in the scratch dir says.
+bool is_temp_name(const std::filesystem::path& p) {
+    constexpr std::string_view kMark = ".lol-";
+    constexpr std::size_t kHex = 8;
+    const auto name = p.filename().string();
+    return p.is_absolute() && name.starts_with('.') && name.size() > kMark.size() + kHex + 1 &&
+           std::string_view(name).substr(name.size() - kHex - kMark.size(), kMark.size()) ==
+               kMark &&
+           std::ranges::all_of(name.substr(name.size() - kHex), [](char c) {
+               return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+           });
 }
+
+// The journal's lock, for as long as `fd` is open; the kernel lets go of it however lol dies.
+// false: another process holds it, or the file was swept away between its open and its lock.
+bool lock_journal(int fd) {
+    struct stat st{};
+    return ::flock(fd, LOCK_EX | LOCK_NB) == 0 && ::fstat(fd, &st) == 0 && st.st_nlink == 1 &&
+           S_ISREG(st.st_mode) && st.st_uid == ::geteuid();
+}
+
+// syncfs tells of a failed write since Linux 5.8: before it, only an fsync per file does.
+bool syncfs_reports_errors() {
+    static const bool reports = [] {
+        struct utsname u{};
+        if (::uname(&u) != 0) {
+            return false;
+        }
+        const char* const release = u.release;
+        const char* const end = release + std::strlen(release);
+        int major = 0;
+        int minor = 0;
+        const auto [dot, bad] = std::from_chars(release, end, major);
+        if (bad != std::errc{} || dot == end || *dot != '.' ||
+            std::from_chars(dot + 1, end, minor).ec != std::errc{}) {
+            return false;
+        }
+        return major > 5 || (major == 5 && minor >= 8);
+    }();
+    return reports;
+}
+
+std::expected<UniqueFd, std::string> open_to_sync(const std::filesystem::path& p) {
+    UniqueFd fd(::open(p.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+    if (!fd && (errno == EACCES || errno == EPERM)) { // a write-only file
+        fd = UniqueFd(::open(p.c_str(), O_WRONLY | O_CLOEXEC | O_NOFOLLOW));
+    }
+    if (!fd) {
+        return std::unexpected(sys_error(p, "open"));
+    }
+    return fd;
+}
+
+// Whether one syncfs costs less than an fsync of each of `count` files or directories (it also
+// writes what others left unwritten there), and can be trusted to report a failed write.
+bool one_sync_for(std::size_t count) {
+    constexpr std::size_t kSyncfsFrom = 16;
+    return count >= kSyncfsFrom && syncfs_reports_errors();
+}
+
+// One syncfs for each file system that holds any of the files.
+std::expected<void, std::string> sync_file_systems(std::span<const std::filesystem::path> files) {
+    std::set<dev_t> synced;
+    for (const auto& f : files) {
+        struct stat st{};
+        if (::lstat(f.c_str(), &st) != 0) {
+            return std::unexpected(sys_error(f, "stat"));
+        }
+        if (!synced.insert(st.st_dev).second) {
+            continue;
+        }
+        const auto fd = open_to_sync(f);
+        if (!fd) {
+            return std::unexpected(fd.error());
+        }
+        if (::syncfs(fd->get()) != 0) {
+            return std::unexpected(sys_error(f, "syncfs"));
+        }
+    }
+    return {};
+}
+
+} // namespace
 
 FileBatch::~FileBatch() {
     for (const auto& s : staged_) {
         (void)::unlink(s.tmp.c_str()); // never committed: only tidies
+    }
+    if (journal_) {
+        (void)::unlink(journal_path_.c_str()); // everything it named is gone
+    }
+}
+
+void FileBatch::sweep(const std::filesystem::path& journal_dir) {
+    std::error_code ec;
+    for (std::filesystem::directory_iterator it(journal_dir, ec), end; !ec && it != end;
+         it.increment(ec)) {
+        const auto& path = it->path();
+        if (path.extension() != kJournalExt) {
+            continue;
+        }
+        const UniqueFd fd(::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
+        if (!fd || !lock_journal(fd.get())) {
+            continue; // its lol is alive, or it is none of ours
+        }
+        const auto held = read_fd(fd.get(), path, kMaxJournalBytes);
+        const auto names = held ? *held : std::nullopt;
+        if (!names) {
+            continue; // unreadable now: the next sweep tries again
+        }
+        for (std::string_view rest = *names; !rest.empty();) {
+            const auto nul = rest.find('\0');
+            if (nul == std::string_view::npos) {
+                break; // cut short by the kill: that file was never made
+            }
+            if (const std::filesystem::path left(rest.substr(0, nul)); is_temp_name(left)) {
+                (void)::unlink(left.c_str()); // gone already: renamed in, or tidied then
+            }
+            rest.remove_prefix(nul + 1);
+        }
+        (void)::unlink(path.c_str());
+    }
+}
+
+// Best effort: a scratch dir that cannot be written costs only the clean-up after a kill -9, never
+// the edit that was asked for.
+void FileBatch::note(std::string_view names) {
+    if (!journal_ && !journal_dir_.empty()) {
+        std::error_code ec;
+        std::filesystem::create_directories(journal_dir_, ec);
+        sweep(journal_dir_);
+        // A sweep of another lol may take a new journal before it is locked: then another.
+        for (int tries = 0; tries < 8 && !journal_; ++tries) {
+            journal_path_ = journal_dir_ / (temp_name("batch") + std::string(kJournalExt));
+            UniqueFd fd(::open(
+                journal_path_.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_APPEND | O_CLOEXEC, 0600));
+            if (!fd) {
+                break;
+            }
+            if (lock_journal(fd.get())) {
+                journal_ = std::move(fd);
+            } else {
+                (void)::unlink(journal_path_.c_str()); // never locked: no sweep would trust it
+            }
+        }
+        if (!journal_) {
+            journal_dir_.clear(); // not tried again for each file
+        }
+    }
+    if (journal_) {
+        [[maybe_unused]] const auto noted = write_all(journal_.get(), names, journal_path_);
     }
 }
 
@@ -530,7 +711,12 @@ std::expected<void, std::string> FileBatch::stage(const std::filesystem::path& p
                                                   const ByteSource& source,
                                                   std::span<const Splice> splices,
                                                   const std::optional<FileStamp>& before) {
-    auto staged = stage_file(p, std::nullopt, spliced(source, splices));
+    auto staged = stage_file(
+        p,
+        std::nullopt,
+        spliced(source, splices),
+        Staging{.named = [this](const std::filesystem::path& tmp) { note(tmp.string() + '\0'); },
+                .sync = false});
     if (!staged) {
         return std::unexpected(staged.error());
     }
@@ -539,7 +725,33 @@ std::expected<void, std::string> FileBatch::stage(const std::filesystem::path& p
     return {};
 }
 
+// Every staged byte on disk.
+std::expected<void, std::string> FileBatch::sync() const {
+    std::vector<std::filesystem::path> files;
+    files.reserve(staged_.size());
+    for (const auto& s : staged_) {
+        files.push_back(s.tmp);
+    }
+    if (one_sync_for(files.size())) {
+        return sync_file_systems(files);
+    }
+    for (const auto& f : files) {
+        const auto fd = open_to_sync(f);
+        if (!fd) {
+            return std::unexpected(fd.error());
+        }
+        if (::fsync(fd->get()) != 0) {
+            return std::unexpected(sys_error(f, "fsync"));
+        }
+    }
+    return {};
+}
+
 std::expected<std::vector<Written>, std::string> FileBatch::commit() {
+    if (auto synced = sync(); !synced) {
+        return std::unexpected(std::format("{}; no file was changed", synced.error()));
+    }
+
     // Each old inode keeps a second name until every new file is in, so a failed rename puts the
     // ones before it back with a rename of their own.
     struct Backup {
@@ -566,18 +778,29 @@ std::expected<std::vector<Written>, std::string> FileBatch::commit() {
         }
         return stuck;
     };
+    // Every backup's name is in the journal before the first one is made. The last file needs none:
+    // nothing after it can fail.
+    std::vector<std::filesystem::path> backups;
+    std::string names;
+    for (std::size_t i = 0; i + 1 < staged_.size(); ++i) {
+        const auto& target = staged_[i].target;
+        names += backups.emplace_back(target.parent_path() / temp_name(target)).string() + '\0';
+    }
+    note(names);
+    backups.emplace_back();
     std::string failure;
-    for (const auto& s : staged_) {
+    for (std::size_t i = 0; i < staged_.size(); ++i) {
+        const auto& s = staged_[i];
         // Compared before the link below, which moves the ctime of the file it names.
         if (stamp_of(s.target) != s.before) {
-            failure = std::format("{} changed on disk while the batch was prepared (saved by "
-                                  "someone else); read it again, then repeat the edit",
+            failure = std::format("{} changed on disk while its new content was prepared (saved "
+                                  "by someone else); read it again, then repeat the call",
                                   s.target.string());
             break;
         }
         std::filesystem::path saved;
-        if (::access(s.target.c_str(), F_OK) == 0) {
-            saved = s.target.parent_path() / temp_name(s.target);
+        if (!backups[i].empty() && ::access(s.target.c_str(), F_OK) == 0) {
+            saved = backups[i];
             if (::link(s.target.c_str(), saved.c_str()) != 0) {
                 failure = sys_error(s.target, "link (to keep the old file until the batch is in)");
                 break;
@@ -595,7 +818,10 @@ std::expected<std::vector<Written>, std::string> FileBatch::commit() {
     if (!failure.empty()) {
         const auto stuck = undo();
         if (stuck.empty()) {
-            return std::unexpected(std::format("{}; no file of the batch was changed", failure));
+            return std::unexpected(
+                std::format("{}; {} changed",
+                            failure,
+                            staged_.size() == 1 ? "it was not" : "no file of the batch was"));
         }
         std::string list;
         for (const auto& each : stuck) {
@@ -616,13 +842,39 @@ std::expected<std::vector<Written>, std::string> FileBatch::commit() {
                               .stamp = stamp_of(staged_[i].target)});
     }
     staged_.clear();
-    for (const auto& [d, inside] : dirs) {
-        if (auto synced = sync_dir(d, inside); !synced) {
-            return std::unexpected(std::format(
-                "the files were written, but making them durable failed: {}", synced.error()));
+    std::expected<void, std::string> synced;
+    if (one_sync_for(dirs.size())) {
+        std::vector<std::filesystem::path> insides;
+        std::ranges::copy(dirs | std::views::values, std::back_inserter(insides));
+        synced = sync_file_systems(insides);
+    } else {
+        for (const auto& [d, inside] : dirs) {
+            if (synced = sync_dir(d, inside); !synced) {
+                break;
+            }
         }
     }
+    if (!synced) {
+        return std::unexpected(std::format(
+            "the files were written, but making them durable failed: {}", synced.error()));
+    }
     return out;
+}
+
+std::expected<Written, std::string> replace_one(const std::filesystem::path& journal_dir,
+                                                const std::filesystem::path& p,
+                                                const ByteSource& source,
+                                                std::span<const Splice> splices,
+                                                const std::optional<FileStamp>& before) {
+    FileBatch batch(journal_dir);
+    if (auto staged = batch.stage(p, source, splices, before); !staged) {
+        return std::unexpected(staged.error());
+    }
+    auto written = batch.commit();
+    if (!written) {
+        return std::unexpected(written.error());
+    }
+    return std::move(written->front());
 }
 
 namespace {

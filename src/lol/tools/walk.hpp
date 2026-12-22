@@ -288,9 +288,9 @@ struct Site {
 };
 
 [[nodiscard]] GrepFindings findings_at(std::span<const Site> sites, const GrepQuery& query);
-// `path:line:text` for matches, `path-line-text` for context, `--` between context groups; at most
-// `max` match lines, then "N+ matches, the first N shown; …" and `next_call`, the call that gets
-// more.
+// By file, in path order: the path, then `line:text` for a match and `line-text` for context, `--`
+// between context groups, an empty line before the next file; at most `max` match lines, then "N+
+// matches: the first N in path order are shown …" and `next_call`, the call that gets more.
 [[nodiscard]] std::string
 render_grep(GrepFindings findings, std::size_t max, std::string_view next_call = {});
 

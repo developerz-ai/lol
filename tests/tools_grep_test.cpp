@@ -93,9 +93,8 @@ TEST_CASE("grep fallback honours .gitignore, prunes, scratch, .git and binaries"
     fixture(t);
     auto found = search::grep_fallback(query(t, "needle"));
     REQUIRE(found.has_value());
-    CHECK(search::render_grep(*found, 200) == "src/a.cpp:2:  // needle one\n"
-                                              "src/deep/c.cpp:3:needle two\n"
-                                              "src/deep/c.cpp:6:needle three");
+    CHECK(search::render_grep(*found, 200) == "src/a.cpp\n2:  // needle one\n\n"
+                                              "src/deep/c.cpp\n3:needle two\n6:needle three");
 }
 
 TEST_CASE("grep fallback: context, case, glob and the max cap", "[tools][grep]") {
@@ -106,12 +105,8 @@ TEST_CASE("grep fallback: context, case, glob and the max cap", "[tools][grep]")
     q.glob = "c.cpp";
     auto found = search::grep_fallback(q);
     REQUIRE(found.has_value());
-    CHECK(search::render_grep(*found, 200) == "src/deep/c.cpp-2-b\n"
-                                              "src/deep/c.cpp:3:needle two\n"
-                                              "src/deep/c.cpp-4-c\n"
-                                              "src/deep/c.cpp-5-d\n"
-                                              "src/deep/c.cpp:6:needle three\n"
-                                              "src/deep/c.cpp-7-e");
+    CHECK(search::render_grep(*found, 200) ==
+          "src/deep/c.cpp\n2-b\n3:needle two\n4-c\n5-d\n6:needle three\n7-e");
 
     q = query(t, "needle");
     q.case_insensitive = true;
@@ -119,9 +114,10 @@ TEST_CASE("grep fallback: context, case, glob and the max cap", "[tools][grep]")
     found = search::grep_fallback(q);
     REQUIRE(found.has_value());
     CHECK(search::render_grep(*found, 2) ==
-          "src/a.cpp:2:  // needle one\n"
-          "src/b.hpp:2:// NEEDLE upper\n"
-          "2+ matches, the first 2 shown; narrow the pattern or raise max");
+          "src/a.cpp\n2:  // needle one\n\n"
+          "src/b.hpp\n2:// NEEDLE upper\n\n"
+          "2+ matches: the first 2 in path order are shown, nothing after src/b.hpp; narrow the "
+          "pattern or raise max");
 }
 
 TEST_CASE("grep: rg and the fallback give the same result", "[tools][grep]") {
@@ -173,9 +169,9 @@ TEST_CASE("grep: past max, a hit inside the kept context stays, as context", "[t
     q.max = 1;
     const auto found = search::grep_fallback(q);
     REQUIRE(found.has_value());
-    const std::string want = "f.txt:1:hit\nf.txt-2-hit\nf.txt-3-after\n1+ matches, the first 1 "
-                             "shown; narrow the pattern "
-                             "or raise max";
+    const std::string want =
+        "f.txt\n1:hit\n2-hit\n3-after\n\n1+ matches: the first 1 in path order "
+        "are shown, nothing after f.txt; narrow the pattern or raise max";
     CHECK(search::render_grep(*found, 1) == want);
     if (!find_program("rg").empty()) { // the rg engine renders the same
         ToolHarness h;
@@ -207,8 +203,8 @@ TEST_CASE("grep fallback stops at the first match past max", "[tools][grep]") {
     REQUIRE(found->files.size() == 1); // b.txt was never read
     CHECK(found->files[0].lines.size() == 4);
     CHECK(search::render_grep(*found, 3) ==
-          "a.txt:1:x\na.txt:2:x\na.txt:3:x\n3+ matches, the first 3 shown; narrow the pattern or "
-          "raise max");
+          "a.txt\n1:x\n2:x\n3:x\n\n3+ matches: the first 3 in path order are shown, nothing after "
+          "a.txt; narrow the pattern or raise max");
 }
 
 TEST_CASE("rg's stream is cut once max matches and their context are in", "[tools][grep]") {
@@ -241,8 +237,8 @@ TEST_CASE("rg's stream is cut once max matches and their context are in", "[tool
         const auto f = std::move(c).finish();
         CHECK(f.more);
         CHECK(search::render_grep(f, 2) ==
-              "a.txt:1:hit\na.txt:2:hit\na.txt-3-after\n2+ matches, the first 2 shown; narrow "
-              "the pattern or raise max");
+              "a.txt\n1:hit\n2:hit\n3-after\n\n2+ matches: the first 2 in path order are shown, "
+              "nothing after a.txt; narrow the pattern or raise max");
     }
 }
 
@@ -263,8 +259,10 @@ TEST_CASE("grep: rg is stopped early and says how many it kept", "[tools][grep]"
     const auto r = h.call(grep_tool(), {{"pattern", "needle"}, {"max", 5}});
     CHECK_FALSE(r.is_error);
     CHECK(r.content.ends_with(
-        R"(5+ matches, the first 5 shown; narrow the pattern or raise max: grep {"pattern":"needle","max":10})"));
-    CHECK(std::ranges::count(r.content, '\n') == 5);
+        R"(5+ matches: the first 5 in path order are shown, nothing after f0.txt; narrow the pattern or raise max: grep {"pattern":"needle","max":10})"));
+    CHECK(std::ranges::count(r.content, '\n') == 7);
+    // DZ2: rg's threads finish in any order, so a cut result was a random part, another each time.
+    CHECK(r.content == h.call(grep_tool(), {{"pattern", "needle"}, {"max", 5}}).content);
 }
 
 TEST_CASE("grep: a glob narrows to its literal prefixes and basename patterns", "[tools][grep]") {
@@ -304,8 +302,8 @@ TEST_CASE("grep: a tracked build/ is searched; an untracked one is pruned and sa
             {{"PATH", with_rg ? full_path.c_str() : only_git.path().c_str()}});
         const auto r = h.call(grep_tool(), {{"pattern", "needle"}});
         INFO(with_rg << ": " << r.content);
-        CHECK(r.content.find("build/gen.cpp:1:needle") != std::string::npos);
-        CHECK(r.content.find("src/a.cpp:1:needle") != std::string::npos);
+        CHECK(r.content.find("build/gen.cpp\n1:needle") != std::string::npos);
+        CHECK(r.content.find("src/a.cpp\n1:needle") != std::string::npos);
         CHECK(r.content.find("dist/out.cpp") == std::string::npos);
         CHECK(r.content.ends_with("[1 dirs pruned: dist (untracked build output or vendored code; "
                                   "name one as the path to search it)]"));
@@ -322,12 +320,12 @@ TEST_CASE("grep: a glob never brings back a gitignored file", "[tools][grep]") {
     h.cwd = t.path();
     const auto r = h.call(grep_tool(), {{"pattern", "needle"}, {"glob", "*.txt"}});
     CHECK_FALSE(r.is_error);
-    CHECK(r.content == "public.txt:1:needle");
+    CHECK(r.content == "public.txt\n1:needle");
     auto q = query(t, "needle");
     q.glob = "*.txt";
     const auto found = search::grep_fallback(q);
     REQUIRE(found.has_value());
-    CHECK(search::render_grep(*found, 200) == "public.txt:1:needle");
+    CHECK(search::render_grep(*found, 200) == "public.txt\n1:needle");
 }
 
 TEST_CASE("grep: a file named - is searched, not stdin", "[tools][grep]") {
@@ -337,7 +335,7 @@ TEST_CASE("grep: a file named - is searched, not stdin", "[tools][grep]") {
     h.cwd = t.path();
     const auto r = h.call(grep_tool(), {{"pattern", "needle"}, {"path", "-"}});
     CHECK_FALSE(r.is_error);
-    CHECK(r.content.ends_with(":1:needle"));
+    CHECK(r.content.ends_with("-\n1:needle"));
 }
 
 TEST_CASE("grep: an over-budget brace glob is an error", "[tools][grep]") {
@@ -374,7 +372,7 @@ TEST_CASE("parse_rg_json reads matches, context and non-UTF-8 lines", "[tools][g
         R"({"type":"match","data":{"path":{"bytes":"Yy5iaW4="},"lines":{"text":"yo\n"},"line_number":1}})"
         "\n"
         R"({"type":"match","data":{"path":{"text":"cut")");
-    CHECK(search::render_grep(f, 10) == "a.txt-1-before\na.txt:2:hit\nb.bin:7:hi\nc.bin:1:yo");
+    CHECK(search::render_grep(f, 10) == "a.txt\n1-before\n2:hit\n\nb.bin\n7:hi\n\nc.bin\n1:yo");
 }
 
 TEST_CASE("grep: `--` separates context groups only when context was asked for", "[tools][grep]") {
@@ -383,13 +381,12 @@ TEST_CASE("grep: `--` separates context groups only when context was asked for",
     auto q = query(t, "hit");
     auto found = search::grep_fallback(q);
     REQUIRE(found.has_value());
-    CHECK(search::render_grep(*found, 200) == "f.txt:2:hit\nf.txt:8:hit");
+    CHECK(search::render_grep(*found, 200) == "f.txt\n2:hit\n8:hit");
 
     q.context = 1;
     found = search::grep_fallback(q);
     REQUIRE(found.has_value());
-    CHECK(search::render_grep(*found, 200) ==
-          "f.txt-1-x\nf.txt:2:hit\nf.txt-3-x\n--\nf.txt-7-x\nf.txt:8:hit\nf.txt-9-x");
+    CHECK(search::render_grep(*found, 200) == "f.txt\n1-x\n2:hit\n3-x\n--\n7-x\n8:hit\n9-x");
 }
 
 TEST_CASE("grep: a root-anchored glob matches the path from the search root", "[tools][grep]") {
@@ -399,7 +396,7 @@ TEST_CASE("grep: a root-anchored glob matches the path from the search root", "[
     q.glob = "/src/*.cpp";
     const auto found = search::grep_fallback(q);
     REQUIRE(found.has_value());
-    CHECK(search::render_grep(*found, 200) == "src/a.cpp:2:  // needle one");
+    CHECK(search::render_grep(*found, 200) == "src/a.cpp\n2:  // needle one");
 }
 
 TEST_CASE("grep: max keeps the context after the last match it shows", "[tools][grep]") {
@@ -410,8 +407,8 @@ TEST_CASE("grep: max keeps the context after the last match it shows", "[tools][
     const auto found = search::grep_fallback(q);
     REQUIRE(found.has_value());
     CHECK(search::render_grep(*found, 1) ==
-          "f.txt-1-x\nf.txt:2:hit\nf.txt-3-after\n1+ matches, the first 1 shown; narrow the "
-          "pattern or raise max");
+          "f.txt\n1-x\n2:hit\n3-after\n\n1+ matches: the first 1 in path order are shown, nothing "
+          "after f.txt; narrow the pattern or raise max");
 }
 
 TEST_CASE("grep: a missing path names the closest one", "[tools][grep]") {
@@ -455,7 +452,7 @@ TEST_CASE("grep: a glob prefix a .gitignore hides is not searched, by either eng
     with_each_engine([&](bool with_rg) {
         const auto r = h.call(grep_tool(), {{"pattern", "needle"}, {"glob", "{gen,src}/*.txt"}});
         INFO(with_rg << ": " << r.content);
-        CHECK(r.content == "src/y.txt:1:needle");
+        CHECK(r.content == "src/y.txt\n1:needle");
     });
 }
 
@@ -468,8 +465,8 @@ TEST_CASE("grep: a prefix one alternative names is entered beside one that cover
     with_each_engine([&](bool with_rg) {
         const auto r = h.call(grep_tool(), {{"pattern", "needle"}, {"glob", "{dist/*.cpp,*.hpp}"}});
         INFO(with_rg << ": " << r.content);
-        CHECK(r.content.find("dist/out.cpp:1:needle") != std::string::npos);
-        CHECK(r.content.find("src/a.hpp:1:needle") != std::string::npos);
+        CHECK(r.content.find("dist/out.cpp\n1:needle") != std::string::npos);
+        CHECK(r.content.find("src/a.hpp\n1:needle") != std::string::npos);
     });
 }
 
@@ -483,7 +480,7 @@ TEST_CASE("grep: max is bounded whatever the call asks", "[tools][grep]") {
     with_each_engine([&](bool with_rg) {
         const auto r = h.call(grep_tool(), {{"pattern", "needle"}, {"max", 1'000'000}});
         INFO(with_rg);
-        CHECK(r.content.find("the first 20000 shown") != std::string::npos);
+        CHECK(r.content.find("the first 20000 in path order") != std::string::npos);
     });
 }
 
@@ -512,8 +509,8 @@ TEST_CASE("grep {refs}: a qualified name keeps every name match and says they ar
     REQUIRE_FALSE(h.call(bash_tool(), {{"command", "git init -q && git add src"}}).is_error);
     const auto r = h.call(grep_tool(), {{"refs", "Foo::bar"}});
     INFO(r.content);
-    CHECK(r.content.find("use.cpp:2:") != std::string::npos); // Alias::bar: the same function
-    CHECK(r.content.find("use.cpp:3:") != std::string::npos);
+    // Alias::bar: the same function
+    CHECK(r.content.find("use.cpp\n2:void a() { Alias::bar(); }\n3:") != std::string::npos);
     CHECK(r.content.find("candidate, not a resolved use") != std::string::npos);
 }
 
@@ -526,7 +523,7 @@ TEST_CASE("grep: lol's own state dir is never searched, by either engine", "[too
     with_each_engine([&](bool with_rg) {
         const auto r = h.call(grep_tool(), {{"pattern", "sk-"}});
         INFO(with_rg << ": " << r.content);
-        CHECK(r.content == ".profile:1:export K=sk-mine");
+        CHECK(r.content == ".profile\n1:export K=sk-mine");
     });
 }
 
@@ -545,7 +542,7 @@ TEST_CASE("grep: a linked config under any directory name is never searched, by 
     with_each_engine([&](bool with_rg) {
         const auto r = h.call(grep_tool(), {{"pattern", "sk-"}});
         INFO(with_rg << ": " << r.content);
-        CHECK(r.content == ".profile:1:export K=sk-mine");
+        CHECK(r.content == ".profile\n1:export K=sk-mine");
     });
 }
 
@@ -556,7 +553,7 @@ TEST_CASE("grep: a path that is not text is shown quoted, by either engine", "[t
     with_each_engine([&](bool with_rg) {
         const auto r = h.call(grep_tool(), {{"pattern", "needle"}});
         INFO(with_rg << ": " << r.content);
-        CHECK(r.content == "\"new\\nline.txt\":1:needle\n"
+        CHECK(r.content == "\"new\\nline.txt\"\n1:needle\n"
                            "[a quoted name holds bytes that are not text, written as C escapes: "
                            "bash reads it as $'new\\nline.txt']");
     });
@@ -576,7 +573,7 @@ TEST_CASE("grep: a checkout git refuses as another user's is searched, and said"
                                           {"GIT_CONFIG_GLOBAL", "/dev/null"}});
         const auto r = h.call(grep_tool(), {{"pattern", "needle"}});
         INFO(with_rg << ": " << r.content);
-        CHECK(r.content == "src/y.txt:1:needle");
+        CHECK(r.content == "src/y.txt\n1:needle");
         const auto said = h.agent.reminders->drain();
         REQUIRE_FALSE(said.empty());
         CHECK(said.front().find("safe.directory") != std::string::npos);
@@ -591,7 +588,7 @@ TEST_CASE("grep: files over 5 MiB are named as not searched, by either engine", 
     with_each_engine([&](bool with_rg) {
         const auto r = h.call(grep_tool(), {{"pattern", "needle"}});
         INFO(with_rg << ": " << r.content);
-        CHECK(r.content == "src/y.txt:1:needle\n"
+        CHECK(r.content == "src/y.txt\n1:needle\n"
                            "[1 files over 5 MiB not searched: big.log (search one with bash: "
                            "`grep -n <pattern> <file>`)]");
     });
@@ -607,7 +604,7 @@ TEST_CASE("grep: a search cut by max does not walk the rest of the tree, by eith
     with_each_engine([&](bool with_rg) {
         const auto r = h.call(grep_tool(), {{"pattern", "needle"}, {"max", 1}});
         INFO(with_rg << ": " << r.content);
-        CHECK(r.content.starts_with("a/x.txt:1:needle\n1+ matches"));
+        CHECK(r.content.starts_with("a/x.txt\n1:needle\n\n1+ matches"));
         CHECK(r.content.find("not searched") == std::string::npos);
     });
 }
@@ -617,10 +614,10 @@ TEST_CASE("grep: a bad regex says why and what to do, by either engine", "[tools
     ToolHarness h;
     (void)put(h.dir, "a.txt", "foo(x)\n");
     with_each_engine([&](bool with_rg) {
-        const auto r = h.call(grep_tool(), {{"pattern", "foo("}});
+        const auto r = h.call(grep_tool(), {{"pattern", "bar("}});
         INFO(with_rg << ": " << r.content);
         CHECK(r.is_error);
-        CHECK(r.content.starts_with("invalid regex `foo(`: "));
+        CHECK(r.content.starts_with("invalid regex `bar(`: "));
         CHECK(r.content.find("escape it") != std::string::npos);
     });
     if (find_program("rg").empty()) {
@@ -642,11 +639,11 @@ TEST_CASE("grep {refs}: names that end or start on punctuation, by either engine
     with_each_engine([&](bool with_rg) {
         auto r = h.call(grep_tool(), {{"refs", "empty?"}});
         INFO(with_rg << ": " << r.content);
-        CHECK(r.content == "a.rb:1:items.empty?");
+        CHECK(r.content == "a.rb\n1:items.empty?");
         r = h.call(grep_tool(), {{"refs", "save!"}});
-        CHECK(r.content == "a.rb:3:record.save!");
+        CHECK(r.content == "a.rb\n3:record.save!");
         r = h.call(grep_tool(), {{"refs", "$x"}});
-        CHECK(r.content == "b.php:1:$x = 1;");
+        CHECK(r.content == "b.php\n1:$x = 1;");
     });
 }
 
@@ -661,9 +658,9 @@ TEST_CASE("grep {refs}: a name that starts or ends on a non-ASCII letter is a wh
     with_each_engine([&](bool with_rg) {
         auto r = h.call(grep_tool(), {{"refs", "caf\u00e9"}});
         INFO(with_rg << ": " << r.content);
-        CHECK(r.content == "a.py:1:caf\u00e9 = 1\na.py:3:print(caf\u00e9)");
+        CHECK(r.content == "a.py\n1:caf\u00e9 = 1\n3:print(caf\u00e9)");
         r = h.call(grep_tool(), {{"refs", "\u00e9t\u00e9"}});
-        CHECK(r.content == "b.py:1:\u00e9t\u00e9 = 1");
+        CHECK(r.content == "b.py\n1:\u00e9t\u00e9 = 1");
     });
 }
 
@@ -674,22 +671,125 @@ TEST_CASE("grep: `$` matches at the end of a CRLF line, by either engine", "[too
     with_each_engine([&](bool with_rg) {
         const auto r = h.call(grep_tool(), {{"pattern", "foo;$"}});
         INFO(with_rg << ": " << r.content);
-        CHECK(r.content == "a.c:1:foo;");
+        CHECK(r.content == "a.c\n1:foo;");
     });
 }
 
 TEST_CASE("grep: a long line is cut on a character boundary, by either engine", "[tools][grep]") {
-    // FT1's door in grep: the cut at 500 bytes split `é`, and the result was not UTF-8.
+    // FT1's door in grep: the cut at 500 bytes split `é`, and the result was not UTF-8. The second
+    // line is one byte further on, so a cut that counts bytes splits an `é` in one of them, on both
+    // sides of the match.
     ToolHarness h;
-    std::string line(499, 'a');
-    for (int i = 0; i < 10; ++i) {
-        line += "\xC3\xA9";
+    std::string accents;
+    for (int i = 0; i < 600; ++i) {
+        accents += "\xC3\xA9";
     }
-    (void)put(h.dir, "a.txt", line + " needle\n");
+    const auto line = accents + " needle " + accents + "\n";
+    (void)put(h.dir, "a.txt", line + "a" + line + accents + " needle  " + accents + "\n");
     with_each_engine([&](bool with_rg) {
         const auto r = h.call(grep_tool(), {{"pattern", "needle"}});
         INFO(with_rg);
-        CHECK(r.content.find("[line cut]") != std::string::npos);
+        CHECK(r.content.contains("chars cut]"));
+        CHECK(r.content.contains("[line cut]"));
         CHECK(lol::simd::valid_utf8(r.content) == r.content);
     });
+}
+
+TEST_CASE("grep: a long line is shown around its match, by either engine", "[tools][grep]") {
+    // The first 500 bytes of a minified line were shown, whatever they said: the match was hidden.
+    ToolHarness h;
+    (void)put(h.dir, "min.js", std::string(3000, 'a') + " needle(1) " + std::string(3000, 'b'));
+    with_each_engine([&](bool with_rg) {
+        const auto r = h.call(grep_tool(), {{"pattern", "needle"}});
+        INFO(with_rg << ": " << r.content);
+        CHECK(r.content.starts_with("min.js\n1:[2901 chars cut]… aaa"));
+        CHECK(r.content.find("needle(1) bbb") != std::string::npos);
+        CHECK(r.content.ends_with(" …[line cut]"));
+        CHECK(r.content.size() < 600);
+    });
+}
+
+TEST_CASE("grep: a text file with a stray NUL is searched, a binary one is not, by either engine",
+          "[tools][grep]") {
+    // rg drops a file with a NUL in what it has read, matches before it included, without a word:
+    // a crash log cut short read as "no matches".
+    ToolHarness h;
+    std::string log;
+    for (int i = 0; i < 1000; ++i) {
+        log += "a line of log\n";
+    }
+    (void)put(
+        h.dir, "app.log", "needle early\n" + log + std::string("cut\0here\n", 9) + "needle\n");
+    (void)put(h.dir, "data.bin", std::string("\0\1", 2) + "needle\n");
+    (void)put(h.dir, "pics.png/note.txt", "needle\n"); // a directory named like a picture
+    (void)put(h.dir, "x.so", "needle\n");
+    with_each_engine([&](bool with_rg) {
+        auto r = h.call(grep_tool(), {{"pattern", "needle"}});
+        INFO(with_rg << ": " << r.content);
+        CHECK(r.content == "app.log\n1:needle early\n1003:needle\n\npics.png/note.txt\n1:needle");
+        r = h.call(grep_tool(), {{"pattern", "needle"}, {"path", "data.bin"}});
+        INFO(r.content);
+        CHECK(r.content ==
+              "no matches\n[data.bin is a binary file: not searched (bash: `grep -a`)]");
+    });
+}
+
+TEST_CASE("grep: a pattern across lines says what to do, by either engine", "[tools][grep]") {
+    // The fallback said "no matches"; rg's error named flags the tool does not have.
+    ToolHarness h;
+    (void)put(h.dir, "a.txt", "foo(\nbar)\n");
+    with_each_engine([&](bool with_rg) {
+        auto r = h.call(grep_tool(), {{"pattern", R"(foo\(\nbar)"}});
+        INFO(with_rg << ": " << r.content);
+        CHECK(r.is_error);
+        CHECK(r.content.find("a match cannot cross a line break; search for one of its lines, "
+                             "with context") != std::string::npos);
+        r = h.call(grep_tool(), {{"pattern", R"(foo[^\n]$)"}});
+        CHECK(r.content == "a.txt\n1:foo(");
+    });
+}
+
+TEST_CASE("grep: code pasted as a pattern is found as text, by either engine", "[tools][grep]") {
+    // `run(int n)` is a group to a regex: "no matches" read as "never called".
+    ToolHarness h;
+    (void)put(h.dir, "a.c", "int run(int n);\nrow[i] = $x;\n");
+    with_each_engine([&](bool with_rg) {
+        const auto grep = [&h](std::string_view pattern) {
+            return h.call(grep_tool(), {{"pattern", pattern}}).content;
+        };
+        INFO(with_rg);
+        CHECK(grep("run(int n)") == "a.c\n1:int run(int n);\n"
+                                    "[`run(int n)` matches nothing as a regex; these hold it as "
+                                    "text]");
+        CHECK(grep("row[i]").starts_with("a.c\n2:row[i] = $x;\n[`row[i]`"));
+        CHECK(grep("run(").starts_with("a.c\n1:int run(int n);\n[")); // no regex at all
+        CHECK(grep("$x").starts_with("a.c\n2:"));
+        CHECK(grep("walk(int n)") == "no matches");
+        CHECK(grep("run\\(int m\\)") == "no matches"); // a regex on purpose
+    });
+}
+
+TEST_CASE("grep and glob: a glob from the cwd under a path, a directory, a list", "[tools][grep]") {
+    // Each found nothing, and said "no matches" as if there were none.
+    ToolHarness h;
+    (void)put(h.dir, "src/api/a.ts", "needle\n");
+    (void)put(h.dir, "src/b.tsx", "needle\n");
+    (void)put(h.dir, "src/c.md", "needle\n");
+    with_each_engine([&](bool with_rg) {
+        const auto grep = [&h](std::string_view path, std::string_view glob) {
+            return h.call(grep_tool(), {{"pattern", "needle"}, {"path", path}, {"glob", glob}})
+                .content;
+        };
+        INFO(with_rg);
+        CHECK(grep("src", "src/**/*.ts") == "src/api/a.ts\n1:needle");
+        CHECK(grep(".", "src/api") == "src/api/a.ts\n1:needle");
+        CHECK(grep("src", "!src/api/**") == "src/b.tsx\n1:needle\n\nsrc/c.md\n1:needle");
+        CHECK(grep("src", "!api/**") == "src/b.tsx\n1:needle\n\nsrc/c.md\n1:needle");
+        CHECK(grep(".", "*.ts,*.tsx") == "src/api/a.ts\n1:needle\n\nsrc/b.tsx\n1:needle");
+    });
+    const auto glob = [&h](std::string_view path, std::string_view pattern) {
+        return h.call(glob_tool(), {{"path", path}, {"pattern", pattern}}).content;
+    };
+    CHECK(glob("src", "src/**/*.ts") == "src/api/a.ts");
+    CHECK(glob(".", "src/api/") == "src/api/a.ts");
 }
