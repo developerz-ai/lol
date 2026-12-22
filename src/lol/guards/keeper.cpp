@@ -562,12 +562,12 @@ private:
         return from.empty() ? Words{"."} : from;
     }
 
-    // The names each alternative (`-o`) of `find <args>` asks for; one that names none may be
+    // The names each alternative (`-o`, `,`) of `find <args>` asks for; one that names none may be
     // anything. Their brackets are not read: that can only take in more.
     static std::vector<Words> names_in(const Words& args) {
         std::vector<Words> names(1);
         for (std::size_t k = 0; k < args.size(); ++k) {
-            if (args[k] == "-o" || args[k] == "-or") {
+            if (args[k] == "-o" || args[k] == "-or" || args[k] == ",") {
                 names.emplace_back();
             } else if (k + 1 < args.size() &&
                        (args[k] == "-name" || args[k] == "-iname" || args[k] == "-path" ||
@@ -581,11 +581,21 @@ private:
         return names;
     }
 
-    static bool asked_by(const std::vector<Words>& names, const UserFile& file) {
-        return std::ranges::any_of(names, [&file](const Words& all) {
-            return std::ranges::all_of(all,
-                                       [&file](const auto& name) { return named_by(file, name); });
-        });
+    // Does `find <start>` print the file for this name? From a whole path it prints whole paths. A
+    // name that cannot be told from the root (through a link, with `..`) may be any file.
+    [[nodiscard]] bool
+    printed_for(const std::string& name, const UserFile& file, std::string_view start) const {
+        if (name.contains("..")) {
+            return true;
+        }
+        if (named_by(file, name)) {
+            return true;
+        }
+        if (start.find_first_of("/~") != 0 || !name.contains('/')) {
+            return false;
+        }
+        return (name.starts_with('/') && !name.starts_with(work_.root.string() + "/")) ||
+               named_by({.path = (work_.root.relative_path() / file.path).string()}, name);
     }
 
     // The arguments a plain xargs makes of a line: cut at blanks, quotes and backslashes taken off.
@@ -612,12 +622,12 @@ private:
         return out;
     }
 
-    // `./calc.py old.orig` is two files to a plain xargs: is one of them the user's? Asked of each
-    // name `find <args>` may print that xargs would take apart, up to kWalked names.
+    // `./calc.py old.orig` is two files to a plain xargs: is one of them the user's? Asked of every
+    // name below where `find <args>` starts that xargs would take apart, up to kWalked names;
+    // which of them find prints is not worked out.
     Found taken_apart(std::string_view what, const Words& args) {
         constexpr int kWalked = 50'000;
         namespace fs = std::filesystem;
-        const auto names = names_in(args);
         int deep = std::numeric_limits<int>::max();
         if (const auto at = std::ranges::find(args, "-maxdepth"); args.end() - at > 1) {
             const auto& most = *(at + 1);
@@ -636,10 +646,7 @@ private:
                     at.disable_recursion_pending();
                 }
                 const auto name = at->path().native().substr(top.native().size());
-                if (name.find_first_of(" \t\n'\"\\") == std::string::npos ||
-                    !asked_by(
-                        names,
-                        {.path = at->path().lexically_relative(work_.root).generic_string()})) {
+                if (name.find_first_of(" \t\n'\"\\") == std::string::npos) {
                     continue;
                 }
                 for (const auto& word : handed_over(start + name)) {
@@ -667,9 +674,13 @@ private:
                 continue;
             }
             UserWork found{.root = work_.root, .files = {}, .incomplete = {}};
-            std::ranges::copy_if(work_.files,
-                                 std::back_inserter(found.files),
-                                 [&names](const UserFile& file) { return asked_by(names, file); });
+            std::ranges::copy_if(
+                work_.files, std::back_inserter(found.files), [&](const UserFile& file) {
+                    return std::ranges::any_of(names, [&](const Words& all) {
+                        return std::ranges::all_of(
+                            all, [&](const auto& name) { return printed_for(name, file, start); });
+                    });
+                });
             if (auto refused =
                     refuse("find", lost_with(found, dir_, start, Glob::shell, false, most()))) {
                 return refused;

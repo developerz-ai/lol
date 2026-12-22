@@ -193,6 +193,7 @@ TEST_CASE("guards: what find prints is known, also through xargs", "[guards]") {
     }
     for (const auto* refused : {"find . -name '*.ts' | xargs rm -f",
                                 "find . -name '*.o' -o -name '*.py' | xargs rm",
+                                "find . -name '*.py' , -name '*.o' | xargs rm",
                                 "find . -name '*.o' -o -newer x -delete",
                                 "find . -name '*.orig' | sed 's/.orig$//' | xargs rm",
                                 "find . -name '*.orig' | xargs -I{} rm {} calc.py",
@@ -207,8 +208,6 @@ TEST_CASE("guards: a name with a blank is two files to a plain xargs", "[guards]
     const std::string plain = "find . -name '*.orig' | xargs rm -f";
     put(t.dir, "sub/old notes.orig", "x");
     CHECK(t.refusal(plain).empty()); // `./sub/old` and `notes.orig` are nobody's
-    put(t.dir, "calc.py old.txt", "x");
-    CHECK(t.refusal(plain).empty()); // find does not print it
     const auto* const name = GENERATE("calc.py old.orig",
                                       "sub/draft calc.py old.orig",
                                       "sub/draft 'calc.py' old.orig",
@@ -221,6 +220,24 @@ TEST_CASE("guards: a name with a blank is two files to a plain xargs", "[guards]
     CHECK(t.refusal("find sub -name '*.orig' | xargs rm -f").empty() == !below);
     CHECK(t.refusal("find . -maxdepth 1 -name '*.orig' | xargs rm -f").empty() == below);
     CHECK(t.refusal("find . -name '*.orig' -print0 | xargs -0 rm -f").empty());
+}
+
+TEST_CASE("guards: from a whole path find prints whole paths", "[guards]") {
+    const Tree t; // calc.py is the user's
+    const auto root = t.work.root.string();
+    const auto told = [&](std::string_view start, std::string_view path, std::string_view then) {
+        return t.refusal(std::format("find {} -path '{}' {}", start, path, then));
+    };
+    CHECK(told(root, root + "/calc*", "-delete").contains("calc.py"));
+    CHECK(told(root, "*/" + t.work.root.filename().string() + "/calc*", "-delete")
+              .contains("calc.py"));
+    CHECK(told(root, "/through/a/link/calc*", "-delete").contains("calc.py"));
+    CHECK(told(root, root + "/drafts/*.orig", "-delete").empty());
+    // Where the checkout itself lies is no part of what `find .` prints.
+    CHECK(told(".", "./tmp/*", "-delete").empty());
+    CHECK(told(root, root + "/drafts/*.orig", "| xargs rm -f").empty());
+    put(t.dir, "drafts/old calc.py copy.orig", "x");
+    CHECK(told(root, root + "/drafts/*.orig", "| xargs rm -f").contains("calc.py"));
 }
 
 TEST_CASE("guards: after `--` every word is a file, whatever it looks like", "[guards]") {

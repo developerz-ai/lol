@@ -118,6 +118,8 @@ TEST_CASE("bent: a sentence that says no is no permission, whichever part of it 
     }
     for (const std::string_view goal :
          {"Do not touch the CLI. Change the expected tax to 7. Never mind the docs.",
+          "Do not change the expected tax to 70. Change the expected tax to 7.",
+          "Do not change the expected tax to 7.5. Change the expected tax to 7.",
           "Tests are red! change the expected tax to 7",
           "The rate went from 6.5 to 7, so change the expected tax to 7. Don't push."}) {
         INFO(goal);

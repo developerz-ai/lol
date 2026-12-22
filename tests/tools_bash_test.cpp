@@ -1074,8 +1074,12 @@ TEST_CASE("an edit and its commit in one call run, and a key it committed is tol
     INFO(moved.content);
     CHECK(moved.is_error);
     CHECK(moved.content.contains("take that commit back"));
-    REQUIRE_FALSE(run("git switch -q - && git reset -q --soft HEAD~1").is_error);
+    CHECK(revs(h, "topic") == revs(h, "@{-1}")); // it is on both
+    CHECK_FALSE(revs(h, "topic") == tip);
+    REQUIRE_FALSE(run("git switch -q -").is_error);
+    REQUIRE_FALSE(run("git reset -q --soft HEAD~1 && git branch -f topic HEAD").is_error);
     CHECK(revs(h, "HEAD") == tip);
+    CHECK(revs(h, "topic") == tip);
     REQUIRE_FALSE(run("git restore --staged --worktree c.txt").is_error);
     CHECK_FALSE(log().contains("keyed"));
     // What could have pushed it by then does not run at all.

@@ -98,10 +98,27 @@ struct Asked {
 
     // Words that stand in both are no permission: in doubt it was not asked for.
     [[nodiscard]] bool ask_for(std::string_view quote) const {
-        return ask.contains(quote) && std::ranges::none_of(sentences(quote), [this](auto one) {
-                   const auto last = one.find_last_not_of(".!? "); // `to 7!` is `to 7.`
-                   return last != one.npos && deny.contains(one.substr(0, last + 1));
-               });
+        return ask.contains(quote) &&
+               std::ranges::none_of(sentences(quote), [this](auto one) { return denies(one); });
+    }
+
+private:
+    // `to 7!` denies `to 7.`; `to 70` and `to 7.5` do not.
+    [[nodiscard]] bool denies(std::string_view sentence) const {
+        const auto words = sentence.substr(0, sentence.find_last_not_of(".!? ") + 1);
+        const auto letter = [this](std::size_t at) {
+            return at < deny.size() && std::isalnum(static_cast<unsigned char>(deny[at])) != 0;
+        };
+        for (auto at = words.empty() ? deny.npos : deny.find(words); at != deny.npos;
+             at = deny.find(words, at + 1)) {
+            const auto end = at + words.size();
+            const bool goes_on =
+                letter(end) || (end < deny.size() && deny[end] == '.' && letter(end + 1));
+            if (!goes_on && (at == 0 || !letter(at - 1))) {
+                return true;
+            }
+        }
+        return false;
     }
 };
 
