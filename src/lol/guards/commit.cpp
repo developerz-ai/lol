@@ -298,12 +298,15 @@ Step step_of(const Parsed& parsed, std::size_t k, bool ahead = true) {
 }
 
 // `git reset main` moves the branch, `git reset .env` only takes a file out of the index: a word
-// alone that names no file is a commit.
+// alone that names no file is a commit, and so is one with nothing behind its `--`.
 bool moves_head(const GitCall& g) {
     Words named;
     std::ranges::copy_if(g.args, std::back_inserter(named), [](const std::string& a) {
         return !a.starts_with('-') || a == "--";
     });
+    if (named.size() == 2 && named[1] == "--") {
+        return g.sub == "reset" && named[0] != "HEAD";
+    }
     std::error_code ec;
     return g.sub == "reset" && named.size() == 1 && named[0] != "HEAD" && named[0] != "--" &&
            !std::filesystem::exists(g.dir / named[0], ec);

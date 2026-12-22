@@ -427,31 +427,53 @@ const Redir* here_document(const Parsed& parsed, std::size_t at) {
 
 namespace {
 
-// What `printf` prints with this format; nullopt for all but `%s`, `\n` and `\t`.
+// `\n` and `\t` as what they stand for; nullopt for any other backslash.
+std::optional<std::string> unescaped(std::string_view text) {
+    std::string said;
+    for (std::size_t at = 0; at < text.size(); ++at) {
+        const auto two = text.substr(at, 2);
+        if (two == "\\n" || two == "\\t") {
+            said += two == "\\n" ? '\n' : '\t';
+            ++at;
+        } else if (text[at] == '\\') {
+            return std::nullopt;
+        } else {
+            said += text[at];
+        }
+    }
+    return said;
+}
+
+// What `printf` prints with this format; nullopt for all but `%s`, `\n` and `\t`, and for more than
+// a public text can hold.
 std::optional<std::string> formatted(std::string_view format, std::span<const std::string> words) {
+    constexpr std::size_t kMost = 1UZ << 20U;
+    std::vector<std::string> between; // what stands around each `%s`
+    for (auto rest = format;;) {
+        const auto at = rest.find('%');
+        const auto piece = unescaped(rest.substr(0, at));
+        if (!piece || (at != rest.npos && rest.substr(at, 2) != "%s")) {
+            return std::nullopt;
+        }
+        between.push_back(*piece);
+        if (at == rest.npos) {
+            break;
+        }
+        rest.remove_prefix(at + 2);
+    }
     std::string said;
     do { // the format again while words are left
-        auto rest = format;
-        for (auto at = rest.find('%'); at != rest.npos; at = rest.find('%')) {
-            if (rest.substr(at, 2) != "%s") {
-                return std::nullopt;
-            }
-            said += rest.substr(0, at);
-            if (!words.empty()) {
+        for (std::size_t k = 0; k < between.size(); ++k) {
+            said += between[k];
+            if (k + 1 < between.size() && !words.empty()) {
                 said += words.front();
                 words = words.subspan(1);
             }
-            rest.remove_prefix(at + 2);
+            if (said.size() > kMost) {
+                return std::nullopt;
+            }
         }
-        said += rest;
-    } while (!words.empty() && format.contains('%'));
-    for (auto at = said.find('\\'); at != said.npos; at = said.find('\\', at)) {
-        const char escape = at + 1 < said.size() ? said[at + 1] : '\0';
-        if (escape != 'n' && escape != 't') {
-            return std::nullopt;
-        }
-        said.replace(at, 2, 1, escape == 'n' ? '\n' : '\t');
-    }
+    } while (!words.empty() && between.size() > 1);
     return said;
 }
 
@@ -465,8 +487,12 @@ std::optional<std::string> printed(const Parsed& parsed, std::size_t k) {
     }
     if ((w[i] == "echo" || w[i] == "printf") && !std::ranges::contains(parsed.expands[k], true)) {
         const auto words = std::span(w).subspan(i + 1);
-        if (w[i] == "echo") {
-            return formatted("%s ", words);
+        if (w[i] == "echo") { // which shell takes escapes without `-e` is not asked
+            std::string said;
+            for (const auto& word : words) {
+                said += word + " ";
+            }
+            return unescaped(said);
         }
         return words.empty() || words[0].starts_with('-') ? std::nullopt
                                                           : formatted(words[0], words.subspan(1));

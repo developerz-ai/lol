@@ -649,8 +649,8 @@ private:
             all);
     }
 
-    // A file may hold several floors under one key: each is held against the first one from where
-    // it stood on, or, with none there, against the last one before.
+    // A file may hold several floors under one key: each is held against the one nearest to where
+    // it stood.
     void tell_floors() {
         for (const auto& [key, gone] : floors_) {
             auto& come = floors_come_[key];
@@ -661,8 +661,11 @@ private:
                         was.text);
                     continue;
                 }
-                const auto next = come.lower_bound(line);
-                const auto at = next == come.end() ? std::prev(next) : next;
+                auto at = come.lower_bound(line); // or the one before, when that is nearer
+                if (at == come.end() ||
+                    (at != come.begin() && line - std::prev(at)->first < at->first - line)) {
+                    --at;
+                }
                 if (const auto& now = at->second; now.value < was.value) {
                     add(at->first,
                         std::format(

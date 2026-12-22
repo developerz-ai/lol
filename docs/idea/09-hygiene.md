@@ -35,7 +35,7 @@ On first use in a repo, lol adds `tmp/lol/` and `.claude/worktrees/` to `.git/in
 
 ## Limits
 The guard on the user's uncommitted work keeps a model from wiping it by mistake, for anyone who works on beside a run. It reads the command, not what programs do, and only its common forms:
-- Not seen: scripts, `make clean`, an overwrite with `>`, `cp`, `mv` or the edit tools; `git apply -R`; a name with a blank that a plain `xargs` splits (lol judges the names `find` gives); a command behind `if`, `timeout` or `sudo -n`, inside `"$(…)"`, or after an apostrophe in a `#` comment; a path relative to a `cd` lol cannot follow (`cd $dir`, `cd -`, `popd`); a glob or `find` into a directory recorded as one entry (past 2,000 files, or a repository inside this one).
+- Not seen: scripts, `make clean`, an overwrite with `>`, `cp`, `mv` or the edit tools; `git apply -R`; a name with a blank that a plain `xargs` splits, past the first 50,000 names below where `find` starts; a command behind `if`, `timeout` or `sudo -n`, inside `"$(…)"`, or after an apostrophe in a `#` comment; a path relative to a `cd` lol cannot follow (`cd $dir`, `cd -`, `popd`); a glob or `find` into a directory recorded as one entry (past 2,000 files, or a repository inside this one).
 - Only the checkout lol works in is covered: not the main one with `lol -w`, nor a worktree you made. Ignored files only from `git clean -x`.
 - Refused though harmless: `git reset --hard` with just an untracked file of yours around, and, for a subagent that works on while you ask for something new, deleting what it had made before.
 

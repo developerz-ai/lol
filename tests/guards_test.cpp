@@ -426,6 +426,7 @@ TEST_CASE("guards: only a reset of the index runs ahead of the scan", "[guards]"
                                "git reset main",
                                "git reset -q origin/main",
                                "git reset --soft HEAD~1",
+                               "git reset --soft HEAD~1 --",
                                "git reset @{u}"}) {
         CAPTURE(branch);
         const auto line = std::format("{} && git add -A && git commit -m x", branch);
@@ -807,6 +808,13 @@ TEST_CASE("guards: a floor taken out is one lowered, a plain number is none", "[
     };
     CHECK(two(50, 85).empty());
     CHECK(two(90, 75).size() == 1);
+    // Lowered two lines further up, and another one comes in far below.
+    const auto near = loosened("diff --git a/jest.config.js b/jest.config.js\n"
+                               "--- a/jest.config.js\n+++ b/jest.config.js\n"
+                               "@@ -17,0 +18 @@\n+  lines: 75,\n@@ -20 +20,0 @@\n-  lines: 90,\n"
+                               "@@ -60,0 +60 @@\n+  lines: 95,\n");
+    REQUIRE(near.size() == 1);
+    CHECK(near[0].line == 18);
     CHECK(told("README.md", "-Run it with --cov-fail-under=80\n").empty());
     CHECK(told("tests/test_gate.py", "-text = 'fail_under = 80'\n").empty());
 }
@@ -1503,6 +1511,13 @@ TEST_CASE("guards: every text a body file may hold by then is read", "[guards]")
                   .contains("written earlier in this call"));
     }
     CHECK(told("echo '50% faster' > clean/b.md; " + pr + "clean/b.md").empty());
+    CHECK(told("printf '%s\\n' 'Use a\\.b' > clean/b.md; " + pr + "clean/b.md").empty());
+    // More than a page can hold is not put together to be read.
+    std::string many = "printf '" + std::string(30'000, 'x') + "%s'";
+    for (int n = 0; n < 20'000; ++n) {
+        many += " a";
+    }
+    CHECK(told(many + " > clean/b.md; " + pr + "clean/b.md").contains("written earlier"));
     // A here-document on another descriptor is not what `-` reads.
     CHECK(told("gh pr comment 3 --body-file - 3<<'EOF' < b.md\nx\nEOF").contains("standard input"));
     CHECK(told("gh pr comment 3 --body-file - < b.md 3<<'EOF'\nx\nEOF").contains("standard input"));

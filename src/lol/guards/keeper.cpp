@@ -19,6 +19,7 @@
 #include <optional>
 #include <ranges>
 #include <span>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -549,8 +550,8 @@ private:
         return deletes() ? hits(args) : std::nullopt;
     }
 
-    // What `find <args>` prints, lost.
-    Found hits(const Words& args) {
+    // Where `find <args>` starts.
+    static Words starts_of(const Words& args) {
         Words from;
         for (const auto& a : args) {
             if (a.starts_with('-') || a == "(" || a == "!") {
@@ -558,9 +559,44 @@ private:
             }
             from.push_back(a);
         }
-        if (from.empty()) {
-            from.emplace_back(".");
+        return from.empty() ? Words{"."} : from;
+    }
+
+    // By the word, xargs makes two files of `./calc.py old.orig`: is one of them the user's? Every
+    // name with a blank below the starts is taken apart as xargs does it, up to kWalked names.
+    Found taken_apart(std::string_view what, const Words& args) {
+        constexpr int kWalked = 50'000;
+        namespace fs = std::filesystem;
+        int walked = 0;
+        for (const auto& start : work_.files.empty() ? Words{} : starts_of(args)) {
+            std::error_code ec;
+            const auto top = dir_ / start;
+            for (fs::recursive_directory_iterator
+                     at(top, fs::directory_options::skip_permission_denied, ec),
+                 end;
+                 !ec && at != end && walked < kWalked;
+                 at.increment(ec), ++walked) {
+                const auto name = at->path().native().substr(top.native().size());
+                if (at->path().filename() == ".git") {
+                    at.disable_recursion_pending();
+                }
+                if (name.find_first_of(" \t\n") == std::string::npos) {
+                    continue;
+                }
+                std::istringstream words(start + name);
+                for (std::string word; words >> word;) {
+                    if (auto refused = target(what, word, Glob::pathspec)) {
+                        return refused;
+                    }
+                }
+            }
         }
+        return std::nullopt;
+    }
+
+    // What `find <args>` prints, lost.
+    Found hits(const Words& args) {
+        const auto from = starts_of(args);
         // The names each alternative (`-o`) asks for; one that names none may be anything. Their
         // brackets are not read: that can only take in more.
         std::vector<Words> names(1);
@@ -686,8 +722,12 @@ private:
             return unseen("xargs " + args[k]);
         }
         const auto i = command_index(*find_line);
-        return hits(
-            Words(find_line->begin() + static_cast<std::ptrdiff_t>(i) + 1, find_line->end()));
+        const Words found(find_line->begin() + static_cast<std::ptrdiff_t>(i) + 1,
+                          find_line->end());
+        if (auto refused = hits(found); refused || whole) {
+            return refused;
+        }
+        return taken_apart("xargs " + args[k], found);
     }
 
     // ---- answers ----

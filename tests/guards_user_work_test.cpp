@@ -202,6 +202,19 @@ TEST_CASE("guards: what find prints is known, also through xargs", "[guards]") {
     }
 }
 
+TEST_CASE("guards: a name with a blank is two files to a plain xargs", "[guards]") {
+    const Tree t; // calc.py is the user's
+    const std::string plain = "find . -name '*.orig' | xargs rm -f";
+    put(t.dir, "sub/old notes.orig", "x");
+    CHECK(t.refusal(plain).empty()); // `./sub/old` and `notes.orig` are nobody's
+    const auto name = GENERATE("calc.py old.orig", "sub/draft calc.py old.orig");
+    put(t.dir, name, "x");
+    CHECK(t.refusal(plain).contains("calc.py"));
+    CHECK(t.refusal("find sub -name '*.orig' | xargs rm -f").empty() ==
+          !std::string_view(name).starts_with("sub/"));
+    CHECK(t.refusal("find . -name '*.orig' -print0 | xargs -0 rm -f").empty());
+}
+
 TEST_CASE("guards: after `--` every word is a file, whatever it looks like", "[guards]") {
     Tree t;
     const auto theirs = [&t](std::string name, bool untracked) {
