@@ -53,6 +53,7 @@ std::expected<void, Error> Session::choose_models() {
         }
     }
     if (wanted.empty()) {
+        const std::scoped_lock lock(db_mutex_); // the probe for the forge may be writing
         if (auto stored = store::kv::get(*db_, kDefaultModelKey); stored) {
             if (const std::optional<std::string>& value = *stored; value.has_value()) {
                 wanted = *value;

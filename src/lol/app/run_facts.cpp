@@ -317,7 +317,8 @@ void RunFacts::note_checks_locked(std::string_view agent,
     const auto edit = edit_fact(call, result);
     if (change != TreeChange::none || (edit && !is_scratch(edit->path))) {
         auto dir = edit ? after_cd(home, edit->path) : home;
-        for (const auto& command : commands_of(text_arg(call, "command"))) {
+        const auto line = text_arg(call, "command"); // the commands are views of it
+        for (const auto& command : commands_of(line)) {
             const auto words = words_of(command.text);
             if (words.size() < 2 || words.front() != "cd") {
                 break; // what changes them comes behind it
