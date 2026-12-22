@@ -17,6 +17,7 @@
 
 #include <csignal>
 #include <fstream>
+#include <memory>
 #include <optional>
 #include <sstream>
 #include <thread>
@@ -290,6 +291,39 @@ TEST_CASE("mcp manager: .mcp.json edits add, change and remove servers while con
     CHECK(has_line(st, "two: 10 tools")); // restarted with the changed env
     CHECK(has_tool(two, "t1"));
     lol::test::run(h.io, m.shutdown());
+}
+
+TEST_CASE("mcp manager: a config saved half way keeps its servers and says where it breaks",
+          "[tools][mcp]") {
+    lol::test::ToolHarness h;
+    Manager m(h.io.get_executor(), fast_options(), nullptr, nullptr);
+    FileWatch watch({{.path = h.dir / ".mcp.json"}, {.path = h.dir / ".lol" / "mcp.json"}});
+    put(h.dir,
+        ".mcp.json",
+        R"({"mcpServers": {"one": {"command": "a"}, "both": {"command": "b"}}})");
+    const auto reload = [&] {
+        return m.reload_if_changed(watch, process_env()) &&
+               lol::test::run_until(h.io, [&m] { return m.settled(); });
+    };
+    REQUIRE(reload());
+    CHECK(m.status() == std::vector<std::string>{"both: not connected", "one: not connected"});
+
+    // The other file changes too: it adds its own, and takes no name from the broken one.
+    put(h.dir, ".mcp.json", R"({"mcpServers": {"one": {"command": "a"},)");
+    put(h.dir, ".lol/mcp.json", R"({"mcpServers": {"two": {"url": "https://t.example/mcp"},
+                                       "both": {"command": "other"}}})");
+    REQUIRE(reload());
+    const auto st = m.status();
+    REQUIRE(st.size() == 4);
+    CHECK(st[0] == "both: not connected");
+    CHECK(st[1] == "one: not connected");
+    CHECK(st[2] == "two: not connected");
+    CHECK(st[3].starts_with("config: " + (h.dir / ".mcp.json").string() + ":1:"));
+    CHECK(st[3].contains("not JSON"));
+
+    put(h.dir, ".mcp.json", R"({"mcpServers": {}})"); // whole again: what it dropped is gone
+    REQUIRE(reload());
+    CHECK(m.status() == std::vector<std::string>{"both: not connected", "two: not connected"});
 }
 
 TEST_CASE("mcp manager: a reload never makes a new server wait for old servers to exit",
@@ -609,6 +643,68 @@ TEST_CASE("mcp manager: destruction leaves no server process behind", "[tools][m
     }
     CHECK(lol::tools::group_members(pgid).empty());
     CHECK(lol::tools::zombie_children().empty());
+}
+
+TEST_CASE("mcp manager: stubborn servers stop side by side, under one deadline",
+          "[tools][mcp][concurrency][slow]") {
+    if (lol::test::python3().empty()) {
+        SKIP("python3 not installed");
+    }
+    // Each ignores its closed stdin and SIGTERM, so each takes its whole time.
+    constexpr auto kGrace = 1s;
+    std::vector<Clock::time_point> gone;
+    std::uint64_t started = 0;
+    lol::test::ToolHarness h;
+    auto o = fast_options();
+    o.stdio = {.exit_wait = 4 * kGrace, .kill_grace = kGrace};
+    o.shutdown_limit = kGrace;
+    o.stdio.hooks = {.on_spawn = [&started](pid_t, std::string_view) { return ++started; },
+                     .on_exit = [&gone](std::uint64_t) { gone.push_back(Clock::now()); }};
+    auto m = std::make_unique<Manager>(h.io.get_executor(), o, nullptr, nullptr);
+    std::vector<ServerConfig> servers;
+    for (const auto* name : {"a", "b", "c", "d"}) {
+        servers.push_back(
+            fake_stdio(name, {{"FAKE_MCP_IGNORE_EOF", "1"}, {"FAKE_MCP_IGNORE_TERM", "1"}}));
+    }
+    m->start(servers);
+    for (const auto& l : lol::test::run(h.io, m->list({}))) {
+        REQUIRE(l.state == "ready");
+    }
+    SECTION("the destructor") {
+        m.reset();
+    }
+    SECTION("an orderly shutdown") {
+        lol::test::run(h.io, m->shutdown());
+    }
+    SECTION("a shutdown while a reload is closing them") {
+        m->reconcile({});
+        REQUIRE(lol::test::run_until(h.io, [&m] { return m->servers().empty(); }));
+        const auto asked = Clock::now();
+        lol::test::run(h.io, m->shutdown());
+        CHECK(Clock::now() - asked < 3 * kGrace); // not the reload's exit window: 4, then a grace
+    }
+    REQUIRE(gone.size() == 4);
+    // One after the other, the last would be three graces behind the first.
+    CHECK(gone.back() - gone.front() < 2 * kGrace);
+}
+
+TEST_CASE("mcp manager: a list of every server does not wait out one that hangs",
+          "[tools][mcp][concurrency]") {
+    if (lol::test::python3().empty()) {
+        SKIP("python3 not installed");
+    }
+    lol::test::ToolHarness h;
+    auto o = fast_options();
+    o.list_wait = 300ms;
+    Manager m(h.io.get_executor(), o, nullptr, nullptr);
+    m.start({fake_stdio("hangs", {{"FAKE_MCP_SILENT", "1"}}), fake_stdio("quick")});
+    // First on its own: how long python takes to start is not what is tested.
+    REQUIRE(listed_one(h, m, "quick").state == "ready");
+    const auto listed = lol::test::run(h.io, m.list({}));
+    REQUIRE(listed.size() == 2);
+    CHECK(listed[0].state == "still connecting: a reminder tells when it is up");
+    CHECK(listed[1].state == "ready");
+    lol::test::run(h.io, m.shutdown());
 }
 
 TEST_CASE("mcp manager: a server that comes up after its caller stopped waiting is news",

@@ -13,16 +13,11 @@
 #include <boost/asio/detached.hpp>
 #include <boost/asio/experimental/awaitable_operators.hpp>
 #include <boost/asio/experimental/concurrent_channel.hpp>
-#include <boost/asio/ip/address.hpp>
-#include <boost/asio/ip/tcp.hpp>
 #include <boost/asio/readable_pipe.hpp>
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/this_coro.hpp>
 #include <boost/asio/use_awaitable.hpp>
-#include <boost/beast/core/buffers_to_string.hpp>
-#include <boost/beast/core/flat_buffer.hpp>
-#include <boost/beast/core/tcp_stream.hpp>
-#include <boost/beast/websocket/stream.hpp>
+#include <boost/asio/writable_pipe.hpp>
 #include <boost/json/object.hpp>
 #include <boost/json/parse.hpp>
 #include <boost/json/serialize.hpp>
@@ -40,25 +35,30 @@
 #include <unordered_map>
 #include <utility>
 #include <variant>
+#include <vector>
 
 namespace lol::tools::web {
 
 namespace {
 
 namespace asio = boost::asio;
-namespace beast = boost::beast;
 namespace json = boost::json;
-using Ws = beast::websocket::stream<beast::tcp_stream>;
 
-constexpr std::size_t kMaxListed = 20;          // console errors, failed requests
-constexpr std::size_t kMaxLine = 300;           // each of them
-constexpr std::size_t kMaxName = 120;           // a name in the outline
-constexpr std::size_t kMaxBanner = 64UZ * 1024; // browser output before it says where it listens
-constexpr std::size_t kMaxTracked = 4096;       // request ids remembered for their URL
+constexpr std::size_t kMaxListed = 20;                  // console errors, failed requests
+constexpr std::size_t kMaxLine = 300;                   // each of them
+constexpr std::size_t kMaxName = 120;                   // a name in the outline
+constexpr std::size_t kMaxSaid = 600;                   // the end of the browser's own output
+constexpr std::size_t kMaxTracked = 4096;               // request ids remembered for their URL
 constexpr std::size_t kMaxMessage = 64UZ * 1024 * 1024; // a screenshot or a large tree
-constexpr std::chrono::milliseconds kSettle{500};       // after load: late scripts and their errors
+constexpr std::chrono::milliseconds kSettle{500};       // after the last request: late scripts
+constexpr std::chrono::milliseconds kStuck{2000};       // a request without news: a stream, a poll
+constexpr std::chrono::milliseconds kMaxSettle{8000};   // after load, however busy the page is
+constexpr std::size_t kSomeText = 200;                  // less: a spinner, a challenge
 constexpr std::chrono::milliseconds kGrace{500};
-constexpr std::string_view kListening = "DevTools listening on ";
+// Chrome takes its DevTools calls on fd 3 and answers on fd 4 (--remote-debugging-pipe): no port,
+// so nothing else on the machine can drive it. A Child has pipes on 0, 1 and 2, so the shell moves
+// them and becomes the browser.
+constexpr const char* kOnPipes = R"(exec "$0" "$@" 3<&0 4>&1 </dev/null >&2)";
 
 std::string cut(std::string_view s, std::size_t max) {
     std::string out;
@@ -128,7 +128,8 @@ private:
 struct Events {
     Look& look;
     bool loaded = false;
-    std::unordered_map<std::string, std::string> urls{}; // request id → URL
+    std::unordered_map<std::string, std::string> urls{}; // requests under way: id → URL
+    std::chrono::steady_clock::time_point last{};        // when one started or ended, or the load
 
     static void add(std::vector<std::string>& list, std::string_view line) {
         if (list.size() < kMaxListed) {
@@ -143,6 +144,10 @@ struct Events {
         const auto* params = obj_at(msg, "params");
         if (params == nullptr) {
             return;
+        }
+        if (method == "Page.loadEventFired" || method == "Network.requestWillBeSent" ||
+            method == "Network.loadingFinished" || method == "Network.loadingFailed") {
+            last = std::chrono::steady_clock::now();
         }
         if (method == "Page.loadEventFired") {
             loaded = true;
@@ -201,89 +206,14 @@ struct Events {
                 std::format("{} {}",
                             str_at(*params, "errorText"),
                             it != urls.end() ? std::string_view(it->second) : "(unknown URL)"));
-        }
-    }
-};
-
-struct WsUrl {
-    std::string host; // host:port, for the handshake
-    asio::ip::tcp::endpoint endpoint;
-    std::string target;
-};
-
-// ws://127.0.0.1:PORT/devtools/browser/ID: always loopback, the browser was told so.
-std::optional<WsUrl> parse_ws(std::string_view url) {
-    constexpr std::string_view kScheme = "ws://";
-    if (!url.starts_with(kScheme)) {
-        return std::nullopt;
-    }
-    url.remove_prefix(kScheme.size());
-    const auto slash = url.find('/');
-    const auto authority = url.substr(0, slash);
-    const auto colon = authority.rfind(':');
-    if (slash == std::string_view::npos || colon == std::string_view::npos) {
-        return std::nullopt;
-    }
-    std::uint16_t port = 0;
-    const auto digits = authority.substr(colon + 1);
-    if (std::from_chars(digits.data(), digits.data() + digits.size(), port).ec != std::errc{}) {
-        return std::nullopt;
-    }
-    auto host = std::string(authority.substr(0, colon));
-    if (host.starts_with('[') && host.ends_with(']')) {
-        host = host.substr(1, host.size() - 2);
-    }
-    boost::system::error_code ec;
-    const auto address = asio::ip::make_address(host, ec);
-    if (ec || !address.is_loopback()) {
-        return std::nullopt;
-    }
-    return WsUrl{.host = std::string(authority),
-                 .endpoint = {address, port},
-                 .target = std::string(url.substr(slash))};
-}
-
-// The browser's own output up to the line that says where DevTools listens.
-asio::awaitable<std::expected<std::string, std::string>> listening(Child& child) {
-    std::string seen;
-    std::array<char, 4096> chunk{};
-    for (;;) {
-        if (const auto at = seen.find(kListening); at != std::string::npos) {
-            if (const auto eol = seen.find('\n', at); eol != std::string::npos) {
-                auto url = seen.substr(at + kListening.size(), eol - at - kListening.size());
-                while (!url.empty() && (url.back() == '\r' || url.back() == ' ')) {
-                    url.pop_back();
-                }
-                co_return url;
+            if (it != urls.end()) {
+                urls.erase(it);
             }
-        }
-        if (seen.size() > kMaxBanner) {
-            co_return std::unexpected(std::string("chrome: never said where DevTools listens"));
-        }
-        auto [ec, n] = co_await child.out().async_read_some(asio::buffer(chunk),
-                                                            asio::as_tuple(asio::use_awaitable));
-        seen.append(chunk.data(), n);
-        if (ec) {
-            const auto tail =
-                std::string_view(seen).substr(seen.size() > 600 ? seen.size() - 600 : 0);
-            co_return std::unexpected(
-                std::format("chrome: exited before it opened a page: {}", cut(tail, 600)));
+        } else if (method == "Network.loadingFinished") {
+            urls.erase(std::string(str_at(*params, "requestId")));
         }
     }
-}
-
-// The rest of the browser's output, read and dropped so its pipe never fills; ends at its exit.
-// It owns the pipe: a read that completes after the Browser (and its Child) is gone reads on.
-asio::awaitable<void> drain(asio::readable_pipe pipe) {
-    std::array<char, 4096> chunk{};
-    for (;;) {
-        auto [ec, n] =
-            co_await pipe.async_read_some(asio::buffer(chunk), asio::as_tuple(asio::use_awaitable));
-        if (ec) {
-            co_return;
-        }
-    }
-}
+};
 
 using Wake = asio::experimental::concurrent_channel<void(boost::system::error_code)>;
 using Reply = std::expected<json::object, std::string>;
@@ -304,18 +234,29 @@ struct Tab {
     Events events{.look = look};
 };
 
-// The DevTools connection, shared with the coroutine that reads it: replies go to their caller by
-// id, events to their tab by session id. Writes go one at a time.
+// The DevTools connection: JSON messages, each ended by a NUL, over two pipes. Shared with the
+// coroutines that read it: replies go to their caller by id, events to their tab by session id.
+// Writes go one at a time.
 struct Wire {
-    explicit Wire(const asio::any_io_executor& ex) : ws(ex) {}
+    explicit Wire(const asio::any_io_executor& ex) : to(ex), from(ex), said_all(ex, 1) {}
 
-    Ws ws;
+    asio::writable_pipe to;
+    asio::readable_pipe from;
     Semaphore writing{1};
+    Wake said_all; // the browser's own output has ended
     std::mutex mutex;
     std::int64_t next = 1;
     std::unordered_map<std::int64_t, std::shared_ptr<Pending>> pending;
     std::unordered_map<std::string, std::shared_ptr<Tab>> tabs;
+    std::string said;                // the end of the browser's own output
     std::optional<std::string> dead; // why the connection ended
+
+    // Both pipes: the reader sees its read fail and ends; the browser sees the end of its input.
+    void close() {
+        boost::system::error_code ignored; // nothing left to do with either
+        to.close(ignored);
+        from.close(ignored);
+    }
 };
 
 void hang_up(Wire& w, std::string why) {
@@ -331,37 +272,91 @@ void hang_up(Wire& w, std::string why) {
     }
 }
 
-asio::awaitable<void> read_loop(std::shared_ptr<Wire> w) {
-    beast::flat_buffer buf;
-    for (;;) {
-        buf.clear();
-        auto [ec, n] = co_await w->ws.async_read(buf, asio::as_tuple(asio::use_awaitable));
-        if (ec) {
-            hang_up(*w, std::format("chrome: the connection ended: {}", ec.message()));
-            co_return;
-        }
-        boost::system::error_code pec;
-        auto v = json::parse(beast::buffers_to_string(buf.data()), pec);
-        if (pec || !v.is_object()) {
-            continue;
-        }
-        const auto& msg = v.get_object();
-        const std::scoped_lock lock(w->mutex);
-        if (const auto* id = msg.if_contains("id"); id != nullptr && id->is_int64()) {
-            if (const auto it = w->pending.find(id->get_int64()); it != w->pending.end()) {
-                if (const auto* err = obj_at(msg, "error")) {
-                    it->second->reply = std::unexpected(std::string(str_at(*err, "message")));
-                } else {
-                    const auto* result = obj_at(msg, "result");
-                    it->second->reply = result != nullptr ? *result : json::object{};
-                }
-                (void)it->second->wake.try_send(boost::system::error_code{});
+// A message goes to who waits for it.
+void deliver(Wire& w, std::string_view text) {
+    boost::system::error_code ec;
+    const auto v = json::parse(text, ec);
+    if (ec || !v.is_object()) {
+        return;
+    }
+    const auto& msg = v.get_object();
+    const std::scoped_lock lock(w.mutex);
+    if (const auto* id = msg.if_contains("id"); id != nullptr && id->is_int64()) {
+        if (const auto it = w.pending.find(id->get_int64()); it != w.pending.end()) {
+            if (const auto* err = obj_at(msg, "error")) {
+                it->second->reply = std::unexpected(std::string(str_at(*err, "message")));
+            } else {
+                const auto* result = obj_at(msg, "result");
+                it->second->reply = result != nullptr ? *result : json::object{};
             }
-        } else if (const auto it = w->tabs.find(std::string(str_at(msg, "sessionId")));
-                   it != w->tabs.end()) {
-            it->second->events.take(msg);
             (void)it->second->wake.try_send(boost::system::error_code{});
         }
+    } else if (const auto it = w.tabs.find(std::string(str_at(msg, "sessionId")));
+               it != w.tabs.end()) {
+        it->second->events.take(msg);
+        (void)it->second->wake.try_send(boost::system::error_code{});
+    }
+}
+
+// The browser's own output, kept to its last bytes: why it ended, when it ends early.
+asio::awaitable<void> listen(asio::readable_pipe pipe, std::shared_ptr<Wire> w) {
+    std::array<char, 4096> chunk{};
+    for (;;) {
+        auto [ec, n] =
+            co_await pipe.async_read_some(asio::buffer(chunk), asio::as_tuple(asio::use_awaitable));
+        const std::scoped_lock lock(w->mutex);
+        w->said.append(chunk.data(), n);
+        if (w->said.size() > 2 * kMaxSaid) {
+            w->said.erase(0, w->said.size() - kMaxSaid);
+        }
+        if (ec) {
+            (void)w->said_all.try_send(boost::system::error_code{});
+            co_return;
+        }
+    }
+}
+
+asio::awaitable<void> read_loop(std::shared_ptr<Wire> w) {
+    std::string buf;
+    std::vector<char> chunk(64UZ * 1024);
+    bool spoke = false;
+    for (;;) {
+        auto [ec, n] = co_await w->from.async_read_some(asio::buffer(chunk),
+                                                        asio::as_tuple(asio::use_awaitable));
+        const std::string_view fresh(chunk.data(), n);
+        std::size_t at = 0;
+        for (auto end = fresh.find('\0'); end != std::string_view::npos;
+             end = fresh.find('\0', at)) {
+            buf.append(fresh.substr(at, end - at));
+            deliver(*w, buf);
+            buf.clear();
+            at = end + 1;
+            spoke = true;
+        }
+        buf.append(fresh.substr(at));
+        if (!ec && buf.size() <= kMaxMessage) {
+            continue;
+        }
+        if (spoke || !ec || ec == asio::error::operation_aborted) {
+            hang_up(*w,
+                    ec ? std::format("chrome: the connection ended: {}", ec.message())
+                       : std::string("chrome: a message over 64 MiB"));
+            co_return;
+        }
+        // It ended without a word here: its last words are on its own output.
+        asio::steady_timer limit(co_await asio::this_coro::executor, kGrace);
+        using namespace asio::experimental::awaitable_operators;
+        (void)co_await (w->said_all.async_receive(asio::use_awaitable) ||
+                        limit.async_wait(asio::use_awaitable));
+        std::string said;
+        {
+            const std::scoped_lock lock(w->mutex);
+            said = cut(std::string_view(w->said).substr(
+                           w->said.size() > kMaxSaid ? w->said.size() - kMaxSaid : 0),
+                       kMaxSaid);
+        }
+        hang_up(*w, std::format("chrome: exited before it opened a page: {}", said));
+        co_return;
     }
 }
 
@@ -400,14 +395,18 @@ call(Wire& w, std::string_view method, json::object params = {}, std::string_vie
     if (!session.empty()) {
         msg["sessionId"] = session;
     }
-    const auto text = json::serialize(msg);
+    auto text = json::serialize(msg);
+    text.push_back('\0');
     {
         const auto permit = co_await w.writing.take();
-        auto [ec, n] =
-            co_await w.ws.async_write(asio::buffer(text), asio::as_tuple(asio::use_awaitable));
-        if (ec) {
-            co_return std::unexpected(
-                std::format("chrome: the connection ended: {}", ec.message()));
+        for (std::size_t at = 0; at < text.size();) {
+            auto [ec, n] =
+                co_await w.to.async_write_some(asio::buffer(text.data() + at, text.size() - at),
+                                               asio::as_tuple(asio::use_awaitable));
+            if (ec) {
+                break; // it has gone: the reader knows why, and wakes this call
+            }
+            at += n;
         }
     }
     (void)co_await pending->wake.async_receive(asio::as_tuple(asio::use_awaitable));
@@ -434,9 +433,58 @@ struct Opened {
     std::shared_ptr<Tab> tab;
 };
 
+// A string the page's script returns; empty when it fails.
+asio::awaitable<std::string> evaluate(Wire& w, const std::string& sid, std::string_view expr) {
+    auto r =
+        co_await call(w, "Runtime.evaluate", {{"expression", expr}, {"returnByValue", true}}, sid);
+    const auto* res = r ? obj_at(*r, "result") : nullptr;
+    co_return res != nullptr ? std::string(str_at(*res, "value")) : std::string();
+}
+
+asio::awaitable<bool> has_text(Wire& w, const std::string& sid) {
+    const auto length = co_await evaluate(
+        w, sid, "String(document.body ? document.body.innerText.trim().length : 0)");
+    std::size_t n = 0;
+    std::from_chars(length.data(), length.data() + length.size(), n);
+    co_return n >= kSomeText;
+}
+
+// Until the page has stopped fetching: one that builds itself asks for its data after the load
+// event. `for_text`: one with hardly any text gets longer, as a challenge that lets the browser
+// through loads the real page a second later.
+asio::awaitable<void> settle(Wire& w, const Opened& o, bool for_text) {
+    using Clock = std::chrono::steady_clock;
+    const auto end = Clock::now() + kMaxSettle;
+    asio::steady_timer t(co_await asio::this_coro::executor);
+    for (;;) {
+        Clock::time_point last;
+        bool busy = false;
+        {
+            const std::scoped_lock lock(w.mutex);
+            if (w.dead) {
+                co_return; // the next call says why
+            }
+            last = o.tab->events.last;
+            busy = !o.tab->events.urls.empty();
+        }
+        auto next = last + (busy ? kStuck : kSettle);
+        if (const auto now = Clock::now(); now >= next) {
+            if (now >= last + kStuck || !for_text || co_await has_text(w, o.session)) {
+                co_return;
+            }
+            next = now + kSettle;
+        }
+        if (Clock::now() >= end) {
+            co_return;
+        }
+        t.expires_at(std::min(next, end));
+        co_await t.async_wait(asio::use_awaitable);
+    }
+}
+
 // A new tab at `viewport` with what a look listens to enabled, then `url` loaded and settled.
 asio::awaitable<std::expected<void, std::string>>
-load(Wire& w, Opened& o, const std::string& url, Viewport viewport) {
+load(Wire& w, Opened& o, const std::string& url, Viewport viewport, bool for_text) {
     const auto ex = co_await asio::this_coro::executor;
     auto target = co_await call(w, "Target.createTarget", {{"url", "about:blank"}});
     if (!target) {
@@ -472,6 +520,7 @@ load(Wire& w, Opened& o, const std::string& url, Viewport viewport) {
     {
         const std::scoped_lock lock(w.mutex);
         o.tab->events.loaded = false;
+        o.tab->events.urls.clear(); // about:blank's
     }
     auto nav = co_await call(w, "Page.navigate", {{"url", url}}, o.session);
     if (!nav) {
@@ -495,22 +544,13 @@ load(Wire& w, Opened& o, const std::string& url, Viewport viewport) {
             co_return std::unexpected(std::string("chrome: cancelled"));
         }
     }
-    asio::steady_timer settle(ex, kSettle);
-    co_await settle.async_wait(asio::use_awaitable);
+    co_await settle(w, o, for_text);
     co_return std::expected<void, std::string>{};
-}
-
-// A string the page's script returns; empty when it fails.
-asio::awaitable<std::string> evaluate(Wire& w, const std::string& sid, std::string_view expr) {
-    auto r =
-        co_await call(w, "Runtime.evaluate", {{"expression", expr}, {"returnByValue", true}}, sid);
-    const auto* res = r ? obj_at(*r, "result") : nullptr;
-    co_return res != nullptr ? std::string(str_at(*res, "value")) : std::string();
 }
 
 asio::awaitable<std::expected<Look, std::string>>
 look_in(Wire& w, Opened& o, std::string url, Viewport viewport) {
-    if (auto loaded = co_await load(w, o, url, viewport); !loaded) {
+    if (auto loaded = co_await load(w, o, url, viewport, false); !loaded) {
         co_return std::unexpected(loaded.error());
     }
     auto title = co_await evaluate(w, o.session, "document.title");
@@ -543,7 +583,7 @@ look_in(Wire& w, Opened& o, std::string url, Viewport viewport) {
 
 asio::awaitable<std::expected<Rendered, std::string>>
 render_in(Wire& w, Opened& o, std::string url) {
-    if (auto loaded = co_await load(w, o, url, kDesktop); !loaded) {
+    if (auto loaded = co_await load(w, o, url, kDesktop, true); !loaded) {
         co_return std::unexpected(loaded.error());
     }
     Rendered out;
@@ -571,8 +611,7 @@ asio::awaitable<void> close_tab(Wire& w, const Opened& o) {
                                   limit.async_wait(asio::use_awaitable));
     if (closed.index() == 1) {
         hang_up(w, "chrome: stopped answering");
-        boost::system::error_code ignored; // the reader sees its read fail and ends
-        beast::get_lowest_layer(w.ws).socket().close(ignored);
+        w.close();
     }
 }
 
@@ -607,10 +646,7 @@ struct Browser::Impl {
     Impl(Impl&&) = delete;
     Impl& operator=(Impl&&) = delete;
 
-    ~Impl() {
-        boost::system::error_code ignored; // the reader sees its read fail and ends
-        beast::get_lowest_layer(wire->ws).socket().close(ignored);
-    }
+    ~Impl() { wire->close(); }
 
     Spec spec;
     ProfileDir profile;           // before the child: removed after it is gone
@@ -625,29 +661,6 @@ Browser::Browser(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {
 Browser::~Browser() = default;
 
 namespace {
-
-asio::awaitable<std::expected<void, std::string>> connect(Child& child, Wire& wire) {
-    auto url = co_await listening(child);
-    if (!url) {
-        co_return std::unexpected(url.error());
-    }
-    const auto at = parse_ws(*url);
-    if (!at) {
-        co_return std::unexpected(std::format("chrome: not a loopback DevTools URL: {}", *url));
-    }
-    auto [cec] = co_await beast::get_lowest_layer(wire.ws).async_connect(
-        at->endpoint, asio::as_tuple(asio::use_awaitable));
-    if (cec) {
-        co_return std::unexpected(std::format("chrome: connecting to DevTools: {}", cec.message()));
-    }
-    wire.ws.read_message_max(kMaxMessage);
-    auto [hec] =
-        co_await wire.ws.async_handshake(at->host, at->target, asio::as_tuple(asio::use_awaitable));
-    if (hec) {
-        co_return std::unexpected(std::format("chrome: DevTools handshake: {}", hec.message()));
-    }
-    co_return std::expected<void, std::string>{};
-}
 
 std::string too_slow(std::string_view url, std::chrono::milliseconds limit) {
     return std::format("chrome: {} did not finish loading within {} s",
@@ -665,10 +678,12 @@ asio::awaitable<std::expected<std::unique_ptr<Browser>, std::string>> Browser::l
         co_return std::unexpected(
             std::format("chrome: {}: {}", s.profile_dir.string(), impl->profile.error().message()));
     }
-    std::vector<std::string> argv{s.exe.string(),
+    std::vector<std::string> argv{"/bin/sh",
+                                  "-c",
+                                  kOnPipes,
+                                  s.exe.string(),
                                   "--headless=new",
-                                  "--remote-debugging-address=127.0.0.1",
-                                  "--remote-debugging-port=0",
+                                  "--remote-debugging-pipe",
                                   "--user-data-dir=" + s.profile_dir.string(),
                                   "--no-first-run",
                                   "--no-default-browser-check",
@@ -684,24 +699,28 @@ asio::awaitable<std::expected<std::unique_ptr<Browser>, std::string>> Browser::l
                               SpawnSpec{.argv = std::move(argv),
                                         .cwd = s.profile_dir,
                                         .env = child_environment({}),
+                                        .stdin_pipe = true,
+                                        .separate_stderr = true,
                                         .hooks = s.hooks});
     if (!child) {
         co_return std::unexpected(std::format("chrome: {}", child.error()));
     }
     impl->child = std::move(*child);
     impl->child->set_grace(kGrace);
+    impl->wire->to = std::move(*impl->child->in());
+    impl->wire->from = std::move(impl->child->out());
+    asio::co_spawn(ex, listen(std::move(*impl->child->err()), impl->wire), asio::detached);
+    asio::co_spawn(ex, read_loop(impl->wire), asio::detached);
     asio::steady_timer limit(ex, s.page_limit);
     using namespace asio::experimental::awaitable_operators;
     auto up =
-        co_await (connect(*impl->child, *impl->wire) || limit.async_wait(asio::use_awaitable));
+        co_await (call(*impl->wire, "Browser.getVersion") || limit.async_wait(asio::use_awaitable));
     if (up.index() == 1) {
         co_return std::unexpected(too_slow("about:blank", s.page_limit));
     }
     if (auto& r = std::get<0>(up); !r) {
         co_return std::unexpected(r.error());
     }
-    asio::co_spawn(ex, read_loop(impl->wire), asio::detached);
-    asio::co_spawn(ex, drain(std::move(impl->child->out())), asio::detached);
     co_return std::unique_ptr<Browser>(new Browser(std::move(impl)));
 }
 
@@ -735,8 +754,7 @@ asio::awaitable<std::expected<Rendered, std::string>> Browser::render(std::strin
 }
 
 asio::awaitable<void> Browser::close() {
-    boost::system::error_code ignored;
-    beast::get_lowest_layer(impl_->wire->ws).socket().close(ignored);
+    impl_->wire->close();
     if (impl_->child) {
         (void)co_await impl_->child->kill_tree(kGrace);
     }

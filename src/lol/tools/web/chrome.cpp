@@ -1,23 +1,26 @@
 #include "lol/tools/web/chrome.hpp"
 
+#include <format>
+
 namespace lol::tools::web {
 
 namespace {
 
-constexpr std::string_view kVersion = "143";
+constexpr std::string_view kVersion = "159";
 constexpr std::string_view kUserAgent =
-    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 "
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 "
     "Safari/537.36";
 
+// As this version names itself: the third brand and the order change from version to version.
 std::string sec_ch_ua() {
-    return std::string(R"("Google Chrome";v=")") + std::string(kVersion) + R"(", "Chromium";v=")" +
-           std::string(kVersion) + R"(", "Not A(Brand";v="24")";
+    return std::format(R"("Google Chrome";v="{0}", "Not/A)Brand";v="8", "Chromium";v="{0}")",
+                       kVersion);
 }
 
 } // namespace
 
 Headers chrome_headers() {
-    // A navigation over HTTP/1.1 as Chrome 143 sends it, in its order (net puts Host first).
+    // A navigation over HTTP/1.1 as Chrome 159 sends it, in its order (net puts Host first).
     // Accept-Encoding lacks Chrome's br and zstd: lol decodes only what it advertises.
     return {
         {"Connection", "keep-alive"},

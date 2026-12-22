@@ -203,26 +203,13 @@ struct SkillCatalog {
 // One line per skill: `- name: description`.
 [[nodiscard]] std::string render_skill_index(std::span<const SkillDef> skills);
 
-struct McpServer {
-    std::string name;
-    std::string scope;  // project | global
-    std::string source; // the file it came from
-    std::string type;   // stdio | http
-    std::string command;
-    std::vector<std::string> args;
-    std::vector<std::pair<std::string, std::string>> env;
-    std::string url;
-    std::vector<std::pair<std::string, std::string>> headers;
-};
-
+// lol's own MCP configs (`.mcp.json`, `~/.lol/mcp.json`): what the prompt says of them. The
+// servers themselves, of every agent's config, are tools/mcp/config.hpp's.
 struct McpConfig {
-    std::vector<McpServer> servers;
     std::vector<Listed> problems;
-    std::vector<std::string> sources; // every config file read, for the re-stat on each turn
+    std::vector<std::string> sources; // the files there are, for the re-stat on each turn
 };
 
-// Project beats global for one name; within a scope lol's own file first, then Claude Code's,
-// then the rest (contracts § 9).
 [[nodiscard]] McpConfig discover_mcp(const Roots& roots);
 
 } // namespace lol::agent::imports

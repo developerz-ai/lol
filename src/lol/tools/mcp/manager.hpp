@@ -51,10 +51,12 @@ public:
 };
 
 struct ManagerOptions {
-    std::filesystem::path cwd;
+    std::filesystem::path cwd; // the project: where servers start, and what its configs are for
     std::chrono::milliseconds connect_deadline{30'000}; // the whole handshake, per server
     std::chrono::milliseconds call_timeout{300'000};
-    std::chrono::milliseconds backoff_min{1'000}; // after a server was connected: 1 s → 10 s
+    std::chrono::milliseconds list_wait{8'000};    // a list of every server waits this long for one
+    std::chrono::milliseconds shutdown_limit{900}; // for every server together
+    std::chrono::milliseconds backoff_min{1'000};  // after a server was connected: 1 s → 10 s
     std::chrono::milliseconds backoff_max{10'000};
     std::chrono::milliseconds cold_backoff{2'000}; // never connected: 2 s · 4^(n-1), 6 tries
     int cold_tries = 6;
@@ -77,16 +79,19 @@ public:
     Manager& operator=(const Manager&) = delete;
     Manager(Manager&&) = delete;
     Manager& operator=(Manager&&) = delete;
-    // Kills every server (blocking ladder); no server process outlives the session.
+    // Kills every server, all at once under one kill grace (blocking); no server process outlives
+    // the session.
     ~Manager();
 
     // Desired set of servers; returns at once. start() is the first reconcile.
     void reconcile(std::vector<ServerConfig> servers);
 
-    void start(std::vector<ServerConfig> servers) { reconcile(std::move(servers)); }
+    // `problems`: what load() found wrong, for status().
+    void start(std::vector<ServerConfig> servers, std::vector<std::string> problems = {});
 
     // Turn boundary: re-stat the config files `watch` looks at; on a change load them and
-    // reconcile. true = reloaded.
+    // reconcile. A file that no longer parses (saved half way) changes nothing: its servers stay,
+    // and status() says where it breaks. true = reloaded.
     bool reload_if_changed(FileWatch& watch, const EnvLookup& env);
 
     // News for the agent (contracts § Reminders channel): a server that comes up while no call
@@ -94,7 +99,8 @@ public:
     // "mcp server <id> is up: its tools are callable via mcp". Called off the manager's lock.
     void on_up(std::function<void(std::string reminder)> push);
 
-    // One line per server, for the banner: "github: down: connect timeout".
+    // One line per server ("github: down: connect timeout"), then one per problem in lol's own
+    // config files: "config: <file>:<line>:<column>: not JSON: …".
     [[nodiscard]] std::vector<std::string> status() const;
 
     // The configured servers (id + config label), in id order. Never dials.
@@ -102,12 +108,13 @@ public:
 
     struct Listed {
         std::string id;
-        std::string state;          // "ready", "connecting", "not connected", "down: <reason>"
+        std::string state;          // "ready", "still connecting: …", "not connected", "down: …"
         std::vector<ToolDef> tools; // the live list, or the cached one while still connecting
     };
 
     // The tools of `ids` (all servers when empty), dialling each that is not connected; every dial
-    // starts at once, then each is awaited (the connect deadline bounds it).
+    // starts at once, then each is awaited: the connect deadline bounds it, and list_wait when all
+    // are listed. One that is still connecting then says so, and on_up tells when it is up.
     [[nodiscard]] boost::asio::awaitable<std::vector<Listed>> list(std::vector<std::string> ids);
 
     struct Found {
@@ -140,7 +147,8 @@ public:
     // No connect, refresh or reconcile in flight (tests and shutdown).
     [[nodiscard]] bool settled() const;
 
-    // Orderly shutdown of every server (close stdin, wait, ladder).
+    // Orderly shutdown of every server side by side (close stdin, wait, ladder), over in
+    // shutdown_limit.
     [[nodiscard]] boost::asio::awaitable<void> shutdown();
 
     struct Impl;

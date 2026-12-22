@@ -54,6 +54,21 @@ std::string method_of(const lol::tools::web::HttpRequest& r) {
 
 } // namespace
 
+TEST_CASE("mcp http: a server that wants a login says how to give it a token", "[tools][mcp]") {
+    boost::asio::io_context io;
+    FakeHttp http;
+    http.replies.push_back(FakeHttp::status(401, "unauthorized"));
+    auto config = http_config();
+    config.headers.clear();
+    Client client(start_http(http, config));
+    const auto hs = lol::test::run(io, client.handshake(Clock::now() + std::chrono::seconds(5)));
+    REQUIRE_FALSE(hs);
+    CHECK(describe(hs.error())
+              .ends_with("HTTP 401: it wants a login (fix: give it a token, headers: "
+                         "{\"Authorization\": \"Bearer "
+                         "${TOKEN}\"} in .mcp.json)"));
+}
+
 TEST_CASE("mcp http: a credential echoed by the server never reaches a diagnostic",
           "[tools][mcp]") {
     constexpr std::string_view kToken = "tok-s3cr3t-4242";

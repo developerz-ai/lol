@@ -22,7 +22,7 @@ lol is a yolo agent ([decision 002](docs/decisions/002-yolo-only.md)): it runs t
 | the conversation: your task, the files and command output the model reads | the model providers you configured. Each call carries an `x-session-id`: a hash of the provider's host and a random secret, different at each host, with no path, name or row id in it |
 | pull requests, reviews, CI logs | GitHub, through your own `gh` |
 | pages the model opens with the `web` tool | the page's host, from lol or from your own headless Chrome or Chromium when a page needs a browser or `look` asks for one |
-| web searches | see [Web search](docs/guide/project-setup.md#web-search): DuckDuckGo first, others when it refuses, or only your own SearXNG |
+| web search queries | DuckDuckGo; when it refuses, a search service whose key is in your environment, then [Parallel](https://parallel.ai). With `[search] brave`, Brave comes first. With your own server in `[search] url`, only there, also when it fails ([Web search](docs/guide/project-setup.md#web-search)) |
 | what your MCP servers are asked | the servers in your MCP config |
 | a request for models and prices | [models.dev](https://models.dev), and Epoch's open index for auto staff (`LOL_AUTO_STAFF=0` turns that off) |
 | a request for the newest version, once a day | GitHub's release API (`LOL_NO_UPDATE_CHECK=1` turns it off) |

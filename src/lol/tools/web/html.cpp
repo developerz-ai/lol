@@ -11,6 +11,7 @@
 #include <format>
 #include <functional>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 namespace lol::tools::web {
@@ -21,6 +22,9 @@ constexpr std::size_t kMaxDepth = 256;
 // A table wider than this is cut (and says so): one huge row must not make every short row pay
 // for it.
 constexpr std::size_t kMaxTableColumns = 64;
+// A longer link is a prefilled form, a longer picture URL a proxy's: neither is read or followed.
+constexpr std::size_t kMaxLink = 300;
+constexpr std::size_t kMaxPictureUrl = 200;
 
 bool is_space(char c) {
     return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f';
@@ -78,7 +82,7 @@ constexpr std::array<std::string_view, 41> kBlock{
     "td",      "tfoot",   "th",    "thead",      "tr",       "ul"};
 
 // Page chrome, never content.
-constexpr std::array<std::string_view, 15> kDrop{"script",
+constexpr std::array<std::string_view, 21> kDrop{"script",
                                                  "style",
                                                  "nav",
                                                  "footer",
@@ -92,10 +96,22 @@ constexpr std::array<std::string_view, 15> kDrop{"script",
                                                  "template",
                                                  "select",
                                                  "dialog",
-                                                 "canvas"};
+                                                 "canvas",
+                                                 // GitHub's own elements: menus, copy buttons, tips
+                                                 "clipboard-copy",
+                                                 "tool-tip",
+                                                 "action-menu",
+                                                 "details-menu",
+                                                 "details-dialog",
+                                                 "include-fragment"};
+
+// Inline markup: what stands in it stays in the line. Any other tag with a block inside (a <span>,
+// a page's own <app-root>) is a container.
+constexpr std::array<std::string_view, 10> kInline{
+    "a", "b", "strong", "i", "em", "code", "kbd", "samp", "tt", "label"};
 
 // class/id tokens that mark boilerplate blocks.
-constexpr std::array<std::string_view, 15> kBoilerplate{"cookie",
+constexpr std::array<std::string_view, 25> kBoilerplate{"cookie",
                                                         "cookies",
                                                         "sidebar",
                                                         "share",
@@ -109,7 +125,18 @@ constexpr std::array<std::string_view, 15> kBoilerplate{"cookie",
                                                         "popup",
                                                         "modal",
                                                         "subscribe",
-                                                        "related"};
+                                                        "related",
+                                                        // Wikipedia and other MediaWiki sites
+                                                        "navbar",
+                                                        "navbox",
+                                                        "toc",
+                                                        "catlinks",
+                                                        "interlanguage",
+                                                        "t-navbar",
+                                                        "mw-portlet",
+                                                        "mw-portlet-lang",
+                                                        "mw-editsection",
+                                                        "noprint"};
 
 struct Entity {
     std::string_view name;
@@ -475,11 +502,23 @@ bool content_header(const Node& n) {
     return false;
 }
 
+// Bootstrap's and GitHub's `d-none`, unless another class shows it at some width (`d-md-block`).
+bool hidden_by_class(const Node& n) {
+    const auto cls = n.attr("class");
+    if (cls.find("d-none") == std::string_view::npos || !n.has_class("d-none")) {
+        return false;
+    }
+    return cls.find("-block") == std::string_view::npos &&
+           cls.find("-flex") == std::string_view::npos &&
+           cls.find("-inline") == std::string_view::npos &&
+           cls.find("-table") == std::string_view::npos;
+}
+
 // Not laid out at all: it takes no space, not even a table column.
 bool not_rendered(const Node& n) {
     const auto style = lower(n.attr("style"));
     return n.has_attr("hidden") || style.find("display:none") != std::string::npos ||
-           style.find("display: none") != std::string::npos;
+           style.find("display: none") != std::string::npos || hidden_by_class(n);
 }
 
 // Never shown, or page chrome by its tag alone: dropped inside lists, tables and code too, where a
@@ -495,7 +534,7 @@ bool unseen(const Node& n) {
 bool boilerplate_word(std::string_view name) {
     const auto low = lower(name);
     const auto first = std::string_view(low).substr(0, low.find_first_of("-_"));
-    return in(first, kBoilerplate);
+    return in(first, kBoilerplate) || in(std::string_view(low), kBoilerplate);
 }
 
 bool boilerplate_name(const Node& n) {
@@ -593,30 +632,6 @@ void mark_content(Node& root) {
     }
 }
 
-// One pass over the tree: chrome, pruned, text and link lengths for every node. Every later
-// question (densest, largest, the 30 % rule) reads these instead of walking a subtree again.
-void measure(Node& n, bool inside_chrome) {
-    if (n.is_text()) {
-        n.facts.pruned = inside_chrome;
-        n.facts.text = collapsed_size(n.text);
-        return;
-    }
-    n.facts.chrome = n.parent != nullptr && chrome_by_markup(n);
-    n.facts.pruned = inside_chrome || n.facts.chrome;
-    std::size_t text = 0;
-    std::size_t links = 0;
-    for (auto& c : n.children) {
-        measure(*c, n.facts.pruned);
-        if (c->facts.chrome) {
-            continue;
-        }
-        text += c->facts.text;
-        links += c->tag == "a" ? c->facts.text : c->facts.links;
-    }
-    n.facts.text = n.facts.chrome ? 0 : text;
-    n.facts.links = n.facts.chrome ? 0 : links;
-}
-
 // The text of n without the parts `dropped` names.
 std::string kept_text(const Node& n, bool (*dropped)(const Node&)) {
     if (n.is_text()) {
@@ -629,6 +644,55 @@ std::string kept_text(const Node& n, bool (*dropped)(const Node&)) {
         }
     }
     return out;
+}
+
+// A <code> that holds several lines and is all its block shows: a code block some highlighters
+// write without <pre>. Within a sentence, a cell or an item a line break in it is only a wrap.
+bool code_sample(const Node& n) {
+    if (n.tag != "code" || n.parent == nullptr ||
+        (n.parent->tag != "div" && n.parent->tag != "figure" && n.parent->tag != "section")) {
+        return false;
+    }
+    const bool alone = std::ranges::all_of(n.parent->children, [&n](const auto& c) {
+        return c.get() == &n || (c->is_text() && collapsed_size(c->text) == 0);
+    });
+    if (!alone) {
+        return false;
+    }
+    const auto text = kept_text(n, unseen);
+    const auto first = text.find_first_not_of(" \t\r\n");
+    const auto last = text.find_last_not_of(" \t\r\n");
+    return first != std::string::npos && text.find('\n', first) < last;
+}
+
+// One pass over the tree: chrome, pruned, text and link lengths for every node. Every later
+// question (densest, largest, the 30 % rule) reads these instead of walking a subtree again.
+void measure(Node& n, bool inside_chrome) {
+    if (n.is_text()) {
+        n.facts.pruned = inside_chrome;
+        n.facts.text = collapsed_size(n.text);
+        return;
+    }
+    n.facts.chrome = n.parent != nullptr && chrome_by_markup(n);
+    n.facts.pruned = inside_chrome || n.facts.chrome;
+    n.facts.sample = code_sample(n);
+    std::size_t text = 0;
+    std::size_t links = 0;
+    for (auto& c : n.children) {
+        measure(*c, n.facts.pruned);
+        if (c->facts.chrome) {
+            continue;
+        }
+        const auto& f = c->facts;
+        n.facts.holds_block = n.facts.holds_block || f.holds_block || f.sample ||
+                              (!c->is_text() && in(c->tag, kBlock));
+        n.facts.holds_code =
+            n.facts.holds_code || f.holds_code || c->tag == "table" || c->tag == "pre" || f.sample;
+        text += c->facts.text;
+        links += c->tag == "a" ? c->facts.text : c->facts.links;
+    }
+    n.facts.text = n.facts.chrome ? 0 : text;
+    n.facts.links = n.facts.chrome ? 0 : links;
 }
 
 // Readability-style: paragraphs vote for their parent (full) and grandparent (half).
@@ -699,9 +763,40 @@ std::string code_text(const Node& n) {
     return kept_text(n, unseen);
 }
 
+// Shown on lines of its own.
+bool stands_alone(const Node& n) {
+    return !n.is_text() &&
+           (in(n.tag, kBlock) || n.facts.sample || (n.facts.holds_block && !in(n.tag, kInline)));
+}
+
+// The mark a heading's link to itself shows on hover; any other text may be a footnote's.
+constexpr std::array<std::string_view, 4> kAnchorMarks{"#", "\u00B6", "\u00A7", "\U0001F517"};
+
+// Zero-width spaces and marks are no text.
+std::string without_zero_width(std::string_view text) {
+    std::string out;
+    out.reserve(text.size());
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        const auto three = text.substr(i, 3);
+        if (three == "\u200B" || three == "\uFEFF") {
+            i += 2;
+        } else {
+            out.push_back(text[i]);
+        }
+    }
+    return out;
+}
+
 class Markdown {
 public:
-    explicit Markdown(std::string base) : base_(std::move(base)) {}
+    // `page` is where the page is, `base` what its relative links count from (<base href>).
+    Markdown(std::string_view page, std::string base)
+        : base_(std::move(base)), page_(page.substr(0, page.find('#'))) {
+        const auto host = page_.find("://");
+        if (host != std::string::npos) {
+            origin_ = page_.substr(0, page_.find_first_of("/?", host + 3));
+        }
+    }
 
     std::string blocks(const Node& n, std::string_view sep = "\n\n") {
         std::vector<std::string> parts;
@@ -717,7 +812,7 @@ public:
             if (!c->is_text() && boilerplate(*c)) {
                 continue;
             }
-            if (!c->is_text() && in(c->tag, kBlock)) {
+            if (stands_alone(*c)) {
                 flush();
                 auto b = block(*c);
                 if (!b.empty()) {
@@ -761,22 +856,63 @@ private:
         return out;
     }
 
+    // The link as it is written: a path when it stays on the page's host. Empty for one that leads
+    // nowhere: within the page, a script, a form's worth of query.
     [[nodiscard]] std::string href(std::string_view raw) const {
-        if (raw.empty() || raw.front() == '#' || lower(raw).starts_with("javascript:")) {
+        if (raw.empty() || raw.front() == '#' || lower(raw.substr(0, 11)) == "javascript:" ||
+            raw.starts_with("data:")) {
             return {};
         }
-        auto r = resolve_url(base_, raw);
-        return r ? *r : std::string(raw);
+        auto url = resolve_url(base_, raw).value_or(std::string(raw));
+        if (const auto fragment = url.find('#');
+            fragment != std::string::npos && std::string_view(url).substr(0, fragment) == page_) {
+            return {};
+        }
+        if (!origin_.empty() && url.size() > origin_.size() && url.starts_with(origin_) &&
+            url[origin_.size()] == '/') {
+            url.erase(0, origin_.size());
+        }
+        return url;
+    }
+
+    // The link once: later ones to the same place are their text.
+    std::string link(const std::string& text, std::string_view raw) {
+        const auto url = href(raw);
+        if (url.empty() || url.size() > kMaxLink || !linked_.insert(url).second) {
+            return text;
+        }
+        return url == text ? url : std::format("[{}]({})", text, url);
+    }
+
+    static bool in_link(const Node& n) {
+        for (const auto* p = n.parent; p != nullptr && !in(p->tag, kBlock); p = p->parent) {
+            if (p->tag == "a") {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // A picture by its alternative text: a badge or an avatar in a link is that link's text.
+    [[nodiscard]] std::string picture(const Node& n) const {
+        const auto alt = collapse(n.attr("alt"));
+        if (alt.empty() || in_link(n)) {
+            return alt;
+        }
+        const auto src = href(n.attr("src"));
+        return src.empty() || src.size() > kMaxPictureUrl ? std::format("[picture: {}]", alt)
+                                                          : std::format("![{}]({})", alt, src);
     }
 
     std::string inline_text(const Node& n) {
         if (n.is_text()) {
+            const auto text = without_zero_width(n.text);
             std::string out;
-            if (!n.text.empty() && is_space(n.text.front())) {
+            if (!text.empty() && is_space(text.front())) {
                 out += ' ';
             }
-            out += collapse(n.text);
-            if (!n.text.empty() && is_space(n.text.back()) && !out.ends_with(' ')) {
+            out += collapse(text);
+            if (!text.empty() && is_space(text.back()) && !out.ends_with(' ')) {
                 out += ' ';
             }
             return out;
@@ -791,9 +927,7 @@ private:
             return "\n";
         }
         if (n.tag == "img") {
-            const auto alt = collapse(n.attr("alt"));
-            const auto src = href(n.attr("src"));
-            return alt.empty() || src.empty() ? std::string() : std::format("![{}]({})", alt, src);
+            return n.has_class("avatar") ? std::string() : picture(n); // its owner's name is by it
         }
         std::string inner;
         for (const auto& c : n.children) {
@@ -801,11 +935,12 @@ private:
         }
         const auto trimmed = collapse(inner);
         if (n.tag == "a") {
-            const auto url = href(n.attr("href"));
-            if (trimmed.empty()) {
+            const auto raw = n.attr("href");
+            if (trimmed.empty() || (in(trimmed, kAnchorMarks) && raw.starts_with('#'))) {
                 return {};
             }
-            return url.empty() ? inner : std::format("[{}]({})", trimmed, url);
+            auto shown = link(trimmed, raw);
+            return shown == trimmed ? inner : shown;
         }
         if (trimmed.empty()) {
             return inner;
@@ -862,6 +997,28 @@ private:
         return out;
     }
 
+    // GitHub's diff table: one line of code a row, the sign in a class name.
+    static std::string diff(const std::vector<const Node*>& trs) {
+        std::string out;
+        for (const auto* tr : trs) {
+            for (const auto& td : tr->children) {
+                if (!td->has_class("blob-code") || unseen(*td)) {
+                    continue;
+                }
+                std::string line; // the cell's own markup is indented around the code
+                for (const auto& c : td->children) {
+                    line += c->is_text() ? "" : code_text(*c);
+                }
+                std::erase(line, '\n');
+                out += td->has_class("blob-code-addition")   ? '+'
+                       : td->has_class("blob-code-deletion") ? '-'
+                                                             : ' ';
+                out += line + "\n";
+            }
+        }
+        return out.empty() ? out : std::format("```diff\n{}```", out);
+    }
+
     std::string table(const Node& n) {
         std::vector<std::vector<std::string>> rows;
         std::vector<const Node*> trs;
@@ -876,6 +1033,12 @@ private:
                     }
                 }
             }
+        }
+        if (auto code = diff(trs); !code.empty()) {
+            return code;
+        }
+        if (n.facts.holds_code) {
+            return layout(trs);
         }
         std::size_t width = 0;
         bool cut = false;
@@ -926,6 +1089,16 @@ private:
                 rows.push_back(std::move(cells));
             }
         }
+        std::erase_if(rows, [](const auto& row) {
+            return std::ranges::all_of(row, [](const std::string& cell) { return cell.empty(); });
+        });
+        // A column nothing stands in is spacing.
+        std::vector<bool> used(width);
+        for (const auto& row : rows) {
+            for (std::size_t k = 0; k < row.size(); ++k) {
+                used[k] = used[k] || !row[k].empty();
+            }
+        }
         if (rows.empty()) {
             return {};
         }
@@ -933,6 +1106,9 @@ private:
         for (std::size_t r = 0; r < rows.size(); ++r) {
             out += '|';
             for (std::size_t k = 0; k < width; ++k) { // a short row pads without allocating
+                if (!used[k]) {
+                    continue;
+                }
                 out += ' ';
                 out += k < rows[r].size() ? rows[r][k] : std::string_view{};
                 out += " |";
@@ -941,7 +1117,7 @@ private:
             if (r == 0) {
                 out += '|';
                 for (std::size_t k = 0; k < width; ++k) {
-                    out += " --- |";
+                    out += used[k] ? " --- |" : "";
                 }
                 out += '\n';
             }
@@ -949,6 +1125,25 @@ private:
         out.pop_back();
         if (cut) {
             out += std::format("\n[table cut at {} columns]", kMaxTableColumns);
+        }
+        return out;
+    }
+
+    // A table around other tables or code blocks places them on the page: its cells one after the
+    // other, a gutter of line numbers left out.
+    std::string layout(const std::vector<const Node*>& trs) {
+        std::string out;
+        for (const auto* tr : trs) {
+            for (const auto& td : tr->children) {
+                if (td->is_text() || unseen(*td) || td->has_class("linenos") ||
+                    td->has_class("gutter") || td->has_class("rouge-gutter")) {
+                    continue;
+                }
+                if (const auto cell = blocks(*td); !cell.empty()) {
+                    out += out.empty() ? "" : "\n\n";
+                    out += cell;
+                }
+            }
         }
         return out;
     }
@@ -982,7 +1177,7 @@ private:
         if (t == "ul" || t == "ol") {
             return list(n);
         }
-        if (t == "pre") {
+        if (t == "pre" || n.facts.sample) {
             auto raw = code_text(n);
             while (!raw.empty() && (raw.back() == '\n' || raw.back() == '\r')) {
                 raw.pop_back();
@@ -1031,6 +1226,9 @@ private:
     }
 
     std::string base_;
+    std::string page_;   // without its fragment
+    std::string origin_; // scheme://host[:port] of the page
+    std::unordered_set<std::string> linked_;
 };
 
 // At most one blank line between blocks, but never inside a fenced code block: a sample's blank
@@ -1277,7 +1475,7 @@ Page extract(std::string_view html,
     if (stop.stop_requested()) {
         return page;
     }
-    Markdown md(base);
+    Markdown md(base_url, std::move(base));
     page.markdown = squeeze_blank_lines(md.blocks(*root));
     return page;
 }

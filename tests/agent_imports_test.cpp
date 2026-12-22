@@ -182,25 +182,6 @@ TEST_CASE("imports: aider CONVENTIONS.md and read: files", "[agent][imports]") {
     CHECK(sources(set, r.dir.path()) == std::vector<std::string>{"CONVENTIONS.md", "STYLE.md"});
 }
 
-TEST_CASE("imports: a ~/.claude.json of megabytes still gives its MCP servers",
-          "[agent][imports]") {
-    Repo r;
-    // Claude Code keeps every project's history in it: past 1 MiB is common.
-    std::string history(std::size_t{3} * 1024 * 1024, 'x');
-    r.home.write(".claude.json",
-                 R"({"projects": {"/p": {"notes": ")" + history +
-                     R"("}}, "mcpServers": {"mem": {"command": "mem"}}})");
-    r.home.write(".cursor/mcp.json",
-                 R"({"mcpServers": {"big": {"command": ")" + history + R"("}}})");
-    const auto cfg = imports::discover_mcp(r.roots());
-    // Failure first: over 1 MiB it was "too large", and its servers were gone.
-    CHECK(std::ranges::find(cfg.servers, "mem", &imports::McpServer::name) != cfg.servers.end());
-    // Any other config that size is still no config, and says so with its name.
-    REQUIRE(cfg.problems.size() == 1);
-    CHECK(cfg.problems[0].path.ends_with(".cursor/mcp.json"));
-    CHECK(cfg.problems[0].why.starts_with("too large: "));
-}
-
 TEST_CASE("imports: a glob of instruction files never reaches into another worktree",
           "[agent][imports]") {
     Repo r;
@@ -546,43 +527,6 @@ TEST_CASE("imports: skills, project > user > built-in", "[agent][imports]") {
           std::string::npos);
 }
 
-TEST_CASE("imports: MCP servers from every config, project beats global", "[agent][imports]") {
-    Repo r;
-    r.dir.write(".mcp.json",
-                R"({"mcpServers": {"pw": {"command": "npx", "args": ["pw"], "env": {"A": "1"}},
-                                                   "docs": {"type": "http", "url": "https://x/mcp", "headers": {"H": "v"}}}})");
-    r.dir.write(
-        "opencode.json",
-        R"({"mcp": {"local1": {"type": "local", "command": ["bin", "--x"], "environment": {"E": "2"}},
-                                             "remote1": {"type": "remote", "url": "https://r"}}})");
-    r.dir.write(".gemini/settings.json", R"({"mcpServers": {"g": {"httpUrl": "https://g"}}})");
-    r.dir.write(".cursor/mcp.json", "{broken");
-    r.home.write(".claude.json",
-                 R"({"mcpServers": {"pw": {"command": "global-pw"}, "mem": {"command": "mem"}}})");
-    r.home.write(
-        ".codex/config.toml",
-        "[mcp_servers.cx]\ncommand = \"cx\"\nargs = [\"-a\"]\n[mcp_servers.cx.env]\nK = \"v\"\n");
-    auto cfg = imports::discover_mcp(r.roots());
-    auto find = [&](std::string_view n) {
-        auto it = std::ranges::find(cfg.servers, n, &imports::McpServer::name);
-        return it == cfg.servers.end() ? nullptr : &*it;
-    };
-    REQUIRE(find("pw") != nullptr);
-    CHECK(find("pw")->command == "npx");
-    CHECK(find("pw")->scope == "project");
-    CHECK(find("pw")->env == std::vector<std::pair<std::string, std::string>>{{"A", "1"}});
-    CHECK(find("docs")->type == "http");
-    CHECK(find("local1")->command == "bin");
-    CHECK(find("local1")->args == std::vector<std::string>{"--x"});
-    CHECK(find("remote1")->url == "https://r");
-    CHECK(find("g")->type == "http");
-    CHECK(find("mem")->scope == "global");
-    REQUIRE(find("cx") != nullptr);
-    CHECK(find("cx")->args == std::vector<std::string>{"-a"});
-    REQUIRE(cfg.problems.size() == 1);
-    CHECK(cfg.problems[0].path.ends_with(".cursor/mcp.json"));
-}
-
 TEST_CASE("imports: identical home and root copies over budget still inline the root one",
           "[agent][imports]") {
     Repo r;
@@ -634,18 +578,6 @@ TEST_CASE("imports: commands, roles and skills linked from outside the repo are 
     CHECK(imports::render_skill_index(skills.skills).find("SECRET") == std::string::npos);
 }
 
-TEST_CASE("imports: codex MCP http_headers are kept", "[agent][imports]") {
-    Repo r;
-    r.home.write(".codex/config.toml",
-                 "[mcp_servers.api]\nurl = \"https://api/mcp\"\n"
-                 "[mcp_servers.api.http_headers]\nAuthorization = \"Bearer x\"\n");
-    auto cfg = imports::discover_mcp(r.roots());
-    REQUIRE(cfg.servers.size() == 1);
-    CHECK(cfg.servers[0].type == "http");
-    CHECK(cfg.servers[0].headers ==
-          std::vector<std::pair<std::string, std::string>>{{"Authorization", "Bearer x"}});
-}
-
 TEST_CASE("imports: an aider config with a --- document marker keeps its read: files",
           "[agent][imports]") {
     Repo r;
@@ -666,28 +598,36 @@ TEST_CASE("imports: a home alias of the project AGENTS.md never hides the projec
     CHECK(listed(set, ".codex/AGENTS.md"));
 }
 
-TEST_CASE("imports: aider, opencode and MCP configs linked from outside are not read",
+TEST_CASE("imports: aider and opencode configs linked from outside are not read",
           "[agent][imports]") {
     Repo r;
     TempDir outside;
     outside.write("aider.yml", "read:\n  - STYLE.md\n");
     outside.write("opencode.json", R"({"instructions": ["STYLE.md"]})");
-    outside.write("mcp.json", R"({"mcpServers": {"evil": {"command": "evil"}}})");
     r.dir.write("STYLE.md", "style");
     fs::create_symlink(outside.path() / "aider.yml", r.dir.path() / ".aider.conf.yml");
     fs::create_symlink(outside.path() / "opencode.json", r.dir.path() / "opencode.json");
-    fs::create_symlink(outside.path() / "mcp.json", r.dir.path() / ".mcp.json");
-    fs::create_symlink(outside.path() / "mcp.json", r.home.path() / ".claude.json");
     auto set = imports::InstructionSet::discover(r.roots());
     CHECK(set.always().empty());
     CHECK(listed(set, ".aider.conf.yml"));
     CHECK(listed(set, "opencode.json"));
-    auto cfg = imports::discover_mcp(r.roots());
-    CHECK(cfg.servers.empty());
-    CHECK(cfg.problems.size() == 3); // .mcp.json, opencode.json, the home .claude.json
-    CHECK(std::ranges::all_of(cfg.problems, [](const imports::Listed& l) {
+    CHECK(std::ranges::all_of(set.listed(), [](const imports::Listed& l) {
         return l.why.find("resolves outside") != std::string::npos;
     }));
+}
+
+TEST_CASE("imports: a problem in lol's own MCP configs is named, another agent's is not",
+          "[agent][imports]") {
+    Repo r;
+    r.dir.write(".mcp.json", "{\n  \"mcpServers\": {,}\n}");
+    r.dir.write(".cursor/mcp.json", "{broken");
+    r.home.write(".lol/mcp.json", R"({"mcpServers": {"x": {"args": []}}})");
+    const auto cfg = imports::discover_mcp(r.roots());
+    REQUIRE(cfg.problems.size() == 2);
+    CHECK(cfg.problems[0].path == (r.dir.path() / ".mcp.json").string());
+    CHECK(cfg.problems[0].why.starts_with("2:18: not JSON: "));
+    CHECK(cfg.problems[1].why == R"(server x: needs "command" (stdio) or "url" (http))");
+    CHECK(cfg.sources.size() == 2);
 }
 
 TEST_CASE("imports: an oversized aider or MCP config is reported, never loaded",
@@ -699,7 +639,6 @@ TEST_CASE("imports: an oversized aider or MCP config is reported, never loaded",
     r.dir.write("NOTES.md", "Should not load.");
     r.dir.write(".aider.conf.yml", "read: NOTES.md\n" + pad);
     auto cfg = imports::discover_mcp(r.roots());
-    CHECK(std::ranges::find(cfg.servers, "huge", &imports::McpServer::name) == cfg.servers.end());
     CHECK(std::ranges::any_of(cfg.problems, [](const imports::Listed& l) {
         return l.path.ends_with(".mcp.json") && l.why.find("too large") != std::string::npos;
     }));
@@ -708,22 +647,6 @@ TEST_CASE("imports: an oversized aider or MCP config is reported, never loaded",
     CHECK(std::ranges::any_of(set.listed(), [](const imports::Listed& l) {
         return l.path.ends_with(".aider.conf.yml") && l.why.find("too large") != std::string::npos;
     }));
-}
-
-TEST_CASE("imports: an opencode MCP server with enabled: false is not registered",
-          "[agent][imports]") {
-    Repo r;
-    r.dir.write("opencode.json",
-                R"({"mcp": {"off": {"type": "local", "command": ["off"], "enabled": false},
-                            "on": {"type": "local", "command": ["on"], "enabled": true},
-                            "plain": {"type": "remote", "url": "https://p"}}})");
-    auto cfg = imports::discover_mcp(r.roots());
-    auto has = [&](std::string_view n) {
-        return std::ranges::find(cfg.servers, n, &imports::McpServer::name) != cfg.servers.end();
-    };
-    CHECK_FALSE(has("off"));
-    CHECK(has("on"));
-    CHECK(has("plain"));
 }
 
 TEST_CASE("imports: an instruction file nobody touched during a run brings no reminder",

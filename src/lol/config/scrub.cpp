@@ -29,6 +29,29 @@ bool is_tail(char c) {
     return is_word(c) || c == '-';
 }
 
+// The value of a query parameter: base64 and percent-encoding too.
+bool is_value(char c) {
+    return is_tail(c) || c == '%' || c == '+' || c == '/' || c == '=' || c == '.' || c == '~';
+}
+
+// What stands before a query parameter: in a URL, in HTML, in JSON that escapes `&`.
+constexpr std::array<std::string_view, 4> kSeparators{"?", "&", "&amp;", "\\u0026"};
+
+// How a signed parameter starts, two bytes each, for a prefilter of its own: beside the keys' in
+// one table they would match far more ordinary text. In rows of its 8 buckets, so that the pairs of
+// a column share their first byte and no other text looks like them.
+constexpr std::array<std::string_view, 14> kParamStarts{
+    "?X", "&X", "?S", "&S", "?j", "&j", "&a", "\\u", "?x", "&x", "?s", "&s", "?t", "&t"};
+
+// Every parameter, after every separator, starts with one of them.
+static_assert(std::ranges::all_of(kSignedParams, [](const SignedParam& param) {
+    return std::ranges::all_of(kSeparators, [&param](std::string_view separator) {
+        const std::array start{separator.front(),
+                               separator.size() > 1 ? separator[1] : param.text.front()};
+        return std::ranges::contains(kParamStarts, std::string_view(start.data(), start.size()));
+    });
+}));
+
 bool is_digit(char c) {
     return c >= '0' && c <= '9';
 }
@@ -39,17 +62,52 @@ bool is_letter(char c) {
 
 using Edge = std::pair<unsigned char, std::uint32_t>;
 
+// The run of tail characters a prefix stands in front of, scanned once however many prefixes fall
+// inside it.
+class TailRun {
+public:
+    TailRun(std::string_view text, bool (*in_tail)(char)) : text_(text), in_tail_(in_tail) {}
+
+    // The end of the run that holds `from`.
+    std::size_t end_after(std::size_t from) {
+        if (begin_ == std::string_view::npos || from < begin_ || from > end_) {
+            begin_ = from;
+            digit_end_ = 0;
+            letter_end_ = 0;
+            for (end_ = from; end_ < text_.size() && in_tail_(text_[end_]); ++end_) {
+                if (is_digit(text_[end_])) {
+                    digit_end_ = end_ + 1;
+                } else if (is_letter(text_[end_])) {
+                    letter_end_ = end_ + 1;
+                }
+            }
+        }
+        return end_;
+    }
+
+    // Whether the run holds a digit and a letter at `from` or later.
+    [[nodiscard]] bool mixed_after(std::size_t from) const {
+        return digit_end_ > from && letter_end_ > from;
+    }
+
+private:
+    std::string_view text_;
+    bool (*in_tail_)(char);
+    std::size_t begin_ = std::string_view::npos;
+    std::size_t end_ = 0;
+    std::size_t digit_end_ = 0; // one past the last digit
+    std::size_t letter_end_ = 0;
+};
+
 } // namespace
 
 Scrubber::Scrubber(std::span<const std::string> secrets) {
-    std::vector<std::string> texts; // every pattern's text, for the start prefilter
+    std::vector<std::string> texts; // for the start prefilter
     nodes_.emplace_back();
     for (const auto& secret : secrets) {
         if (secret.size() >= kMinSecretLength) {
             texts.push_back(secret);
-            add(secret,
-                Pattern{
-                    .length = secret.size(), .kind = Kind::literal, .min_tail = 0, .mixed = false});
+            add(secret, Pattern{.length = secret.size(), .kind = Kind::literal});
         }
     }
     for (const auto& shape : kKeyShapes) {
@@ -60,11 +118,23 @@ Scrubber::Scrubber(std::span<const std::string> secrets) {
                     .min_tail = shape.min_tail,
                     .mixed = shape.mixed});
     }
+    for (const auto& param : kSignedParams) {
+        for (const auto separator : kSeparators) {
+            const auto text = std::string(separator) + std::string(param.text);
+            add(text,
+                Pattern{.length = text.size(),
+                        .kind = Kind::shape,
+                        .min_tail = param.min_value,
+                        .mixed = true,
+                        .param = true,
+                        .shown = separator.size() + param.text.find('=') + 1});
+        }
+    }
     texts.emplace_back(kPemBegin);
-    add(kPemBegin,
-        Pattern{.length = kPemBegin.size(), .kind = Kind::pem, .min_tail = 0, .mixed = false});
+    add(kPemBegin, Pattern{.length = kPemBegin.size(), .kind = Kind::pem});
     link();
     starts_ = simd::MultiLiteral(texts);
+    param_starts_ = simd::MultiLiteral({kParamStarts.begin(), kParamStarts.end()});
 }
 
 void Scrubber::add(std::string_view text, Pattern pattern) {
@@ -171,36 +241,23 @@ Scrubber::Found Scrubber::find(std::string_view text, char before) const {
         found.open = true;
     };
 
-    // The current run of tail characters, scanned once however many prefixes fall inside it.
-    constexpr auto kNoPos = std::string_view::npos;
-    std::size_t run_begin = kNoPos;
-    std::size_t run_end = 0;
-    std::size_t last_digit = kNoPos;
-    std::size_t last_letter = kNoPos;
-    const auto tail_run = [&](std::size_t from) {
-        if (run_begin != kNoPos && from >= run_begin && from <= run_end) {
-            return;
-        }
-        run_begin = from;
-        run_end = from;
-        last_digit = kNoPos;
-        last_letter = kNoPos;
-        while (run_end < text.size() && is_tail(text[run_end])) {
-            if (is_digit(text[run_end])) {
-                last_digit = run_end;
-            } else if (is_letter(text[run_end])) {
-                last_letter = run_end;
-            }
-            ++run_end;
-        }
-    };
+    TailRun key_tail(text, &is_tail);
+    TailRun value(text, &is_value);
+    auto next_start = starts_.find(text);
+    auto next_param = param_starts_.find(text);
 
     std::uint32_t node = 0;
     for (std::size_t i = 0; i < text.size(); ++i) {
         if (node == 0) {
-            // At the root no match is under way, and one can only start where the prefilter
-            // says a pattern may (exact: every pattern start is a candidate).
-            i = starts_.find(text, i);
+            // At the root no match is under way, and one can only start where a prefilter says a
+            // pattern may (exact: every pattern start is a candidate).
+            if (next_start < i) {
+                next_start = starts_.find(text, i);
+            }
+            if (next_param < i) {
+                next_param = param_starts_.find(text, i);
+            }
+            i = std::min(next_start, next_param);
             if (i == simd::kNpos) {
                 break;
             }
@@ -209,7 +266,8 @@ Scrubber::Found Scrubber::find(std::string_view text, char before) const {
         const auto& state = nodes_.at(node);
         if (state.longest_literal > 0) {
             // Shorter literals ending here lie inside this one.
-            spans.push_back(Span{.begin = i + 1 - state.longest_literal, .end = i + 1});
+            const auto begin = i + 1 - state.longest_literal;
+            spans.push_back(Span{.begin = begin, .end = i + 1, .from = begin});
         }
         for (auto at = state.special_link; at != kNone;
              at = at == 0 ? kNone : nodes_.at(nodes_.at(at).fail).special_link) {
@@ -220,18 +278,20 @@ Scrubber::Found Scrubber::find(std::string_view text, char before) const {
                     if (begin < shape_until) {
                         continue; // inside a redacted run: its tail ends where that one ends
                     }
-                    // A shape starts a word: "task-…" holds "sk-" but is no key.
-                    if (is_word(begin > 0 ? text[begin - 1] : before)) {
+                    // A shape starts a word: "task-…" holds "sk-" but is no key. A parameter
+                    // starts with its separator.
+                    if (!pattern.param && is_word(begin > 0 ? text[begin - 1] : before)) {
                         continue;
                     }
-                    tail_run(i + 1);
+                    auto& run = pattern.param ? value : key_tail;
+                    const auto run_end = run.end_after(i + 1);
                     if (run_end == text.size()) {
                         mark_open(begin);
                     }
-                    const bool mixed = last_digit != kNoPos && last_digit > i &&
-                                       last_letter != kNoPos && last_letter > i;
-                    if (run_end - (i + 1) >= pattern.min_tail && (!pattern.mixed || mixed)) {
-                        spans.push_back(Span{.begin = begin, .end = run_end});
+                    if (run_end - (i + 1) >= pattern.min_tail &&
+                        (!pattern.mixed || run.mixed_after(i + 1))) {
+                        spans.push_back(
+                            Span{.begin = begin + pattern.shown, .end = run_end, .from = begin});
                         shape_until = run_end;
                     }
                     continue;
@@ -266,7 +326,7 @@ Scrubber::Found Scrubber::find(std::string_view text, char before) const {
                 } else {
                     end = close + kPemDashes.size();
                 }
-                spans.push_back(Span{.begin = begin, .end = end});
+                spans.push_back(Span{.begin = begin, .end = end, .from = begin});
                 pem_until = end;
             }
         }
@@ -276,6 +336,7 @@ Scrubber::Found Scrubber::find(std::string_view text, char before) const {
     for (const auto& span : spans) {
         if (!found.spans.empty() && span.begin <= found.spans.back().end) {
             found.spans.back().end = std::max(found.spans.back().end, span.end);
+            found.spans.back().from = std::min(found.spans.back().from, span.from);
         } else {
             found.spans.push_back(span);
         }
@@ -422,8 +483,8 @@ std::string ScrubStream::drain(bool final) {
         const auto hold = scrubber_->longest_pattern() - 1;
         const auto settle = [&](std::size_t cut) {
             for (const auto& span : found.spans) {
-                if (span.begin < cut && span.end > cut) {
-                    return span.begin;
+                if (span.from < cut && span.end > cut) {
+                    return span.from;
                 }
             }
             return cut;

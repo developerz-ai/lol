@@ -453,8 +453,9 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
                                                  strand, asio::steady_timer::time_point::max())});
     }
 
-    static asio::awaitable<void> close_client(std::shared_ptr<Client> client) {
-        co_await client->transport().close();
+    static asio::awaitable<void> close_client(std::shared_ptr<Client> client,
+                                              Clock::time_point by) {
+        co_await client->transport().close(by);
     }
 
     static asio::awaitable<void> close_old(std::shared_ptr<Impl> self, Closing c) {
@@ -564,12 +565,16 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
     }
 
     static asio::awaitable<void> shutdown_all(std::shared_ptr<Impl> self) {
+        const auto by = Clock::now() + self->options.shutdown_limit;
         std::vector<std::shared_ptr<Client>> clients;
         std::vector<Closing> retiring;
         {
             const std::scoped_lock lock(self->mu);
             self->stopped = true;
             retiring = self->retiring;
+            for (const auto& c : retiring) {
+                clients.push_back(c.client); // closing already: hurried along
+            }
             for (auto& [name, s] : self->servers) {
                 if (s.client) {
                     clients.push_back(s.client);
@@ -584,15 +589,24 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
         // other.
         if (!clients.empty()) {
             using Op = decltype(asio::co_spawn(
-                self->strand, close_client(std::shared_ptr<Client>{}), asio::deferred));
+                self->strand, close_client(std::shared_ptr<Client>{}, by), asio::deferred));
             std::vector<Op> ops;
             ops.reserve(clients.size());
             for (auto& c : clients) {
-                ops.push_back(asio::co_spawn(self->strand, close_client(c), asio::deferred));
+                ops.push_back(asio::co_spawn(self->strand, close_client(c, by), asio::deferred));
             }
             (void)co_await asio::experimental::make_parallel_group(std::move(ops))
                 .async_wait(asio::experimental::wait_for_all(), asio::use_awaitable);
         }
+        // One a reload caught in its own kill grace does not hold the rest up.
+        asio::steady_timer limit(self->strand, by);
+        limit.async_wait([retiring, by](const boost::system::error_code& ec) {
+            if (!ec) {
+                for (const auto& c : retiring) {
+                    c.client->transport().kill_now(by);
+                }
+            }
+        });
         for (auto& c : retiring) { // being closed already
             (void)co_await c.closed->async_wait(asio::as_tuple(asio::use_awaitable));
         }
@@ -601,7 +615,11 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
     // ---- calls ---------------------------------------------------------------------------------
 
     asio::awaitable<void> wait_connect(const std::string& name) {
-        asio::steady_timer t(strand, options.connect_deadline);
+        return wait_connect(name, Clock::now() + options.connect_deadline);
+    }
+
+    asio::awaitable<void> wait_connect(const std::string& name, Clock::time_point until) {
+        asio::steady_timer t(strand, until);
         {
             const std::scoped_lock lock(mu);
             const auto it = servers.find(name);
@@ -637,7 +655,7 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
         case State::ready:
             return "ready";
         case State::connecting:
-            return "connecting";
+            return "still connecting: a reminder tells when it is up";
         case State::idle:
             return "not connected";
         case State::down:
@@ -671,10 +689,13 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
             }
         }
         self->spawn(pending);
+        const auto until = Clock::now() + (ids.empty() ? std::min(self->options.list_wait,
+                                                                  self->options.connect_deadline)
+                                                       : self->options.connect_deadline);
         std::vector<Listed> out;
         for (std::size_t i = 0; i < names.size(); ++i) {
             const auto& name = names[i];
-            co_await self->wait_connect(name);
+            co_await self->wait_connect(name, until);
             const std::scoped_lock lock(self->mu);
             watches[i].release_locked();
             if (const auto it = self->servers.find(name); it != self->servers.end()) {
@@ -835,8 +856,13 @@ Manager::~Manager() {
             clients.push_back(c.client);
         }
     }
-    for (auto& c : clients) {
-        c->transport().kill_now();
+    // Side by side: each may take its whole grace.
+    const auto by = Clock::now() + impl_->options.stdio.kill_grace;
+    for (const auto& c : clients) {
+        c->transport().ask_to_stop();
+    }
+    for (const auto& c : clients) {
+        c->transport().kill_now(by);
     }
 }
 
@@ -858,6 +884,14 @@ void Manager::reconcile(std::vector<ServerConfig> servers) {
     asio::co_spawn(impl_->strand, Impl::reconcile_loop(impl_), asio::detached);
 }
 
+void Manager::start(std::vector<ServerConfig> servers, std::vector<std::string> problems) {
+    {
+        const std::scoped_lock lock(impl_->mu);
+        impl_->load_errors = std::move(problems);
+    }
+    reconcile(std::move(servers));
+}
+
 bool Manager::reload_if_changed(FileWatch& watch, const EnvLookup& env) {
     if (watch.changed().empty()) {
         return false;
@@ -866,10 +900,24 @@ bool Manager::reload_if_changed(FileWatch& watch, const EnvLookup& env) {
     for (const auto& w : watch.paths()) {
         files.push_back(w.path);
     }
-    auto loaded = load(files, env);
+    auto loaded = load(files, env, impl_->options.cwd);
+    const auto rank = [&files](const ServerConfig& c) {
+        return std::ranges::find(files, c.source) - files.begin(); // an earlier file wins a name
+    };
     {
         const std::scoped_lock lock(impl_->mu);
         impl_->load_errors = std::move(loaded.errors);
+        for (const auto& had : impl_->desired) {
+            if (!std::ranges::contains(loaded.unread, had.source)) {
+                continue;
+            }
+            const auto same = std::ranges::find(loaded.servers, had.name, &ServerConfig::name);
+            if (same == loaded.servers.end()) {
+                loaded.servers.push_back(had);
+            } else if (rank(had) < rank(*same)) {
+                *same = had;
+            }
+        }
     }
     reconcile(std::move(loaded.servers));
     return true;

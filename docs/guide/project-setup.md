@@ -66,10 +66,12 @@ A problem in another agent's file goes to the [log](trouble.md#the-log) only.
 ## Web search
 Works without setup: lol asks DuckDuckGo, and when that refuses, another service. Those whose key is in your environment come first (`BRAVE_API_KEY`, `TAVILY_API_KEY`, `EXA_API_KEY`, `JINA_API_KEY`), then Parallel's free public one. The result names who answered.
 
+So a query can reach more than one service. With your own server in `url`, it goes only there: when that server fails, the search fails and lol asks nobody else.
+
 To choose, add one line to `~/.lol/config.toml`:
 ```toml
 [search]
-url = "https://searx.example.com"   # your own SearXNG: then nobody else is asked
+url = "https://searx.example.com"   # your own SearXNG, and nobody else
 # or: brave = "$BRAVE_KEY"          # Brave first, the others when it refuses
 ```
 

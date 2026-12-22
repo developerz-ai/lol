@@ -64,8 +64,9 @@ class FetchState {
 public:
     explicit FetchState(FetchLimits limits = {}) : limits_(limits), in_flight_(limits.in_flight) {}
 
-    [[nodiscard]] boost::asio::awaitable<std::expected<Fetched, std::string>> get(Http& http,
-                                                                                  std::string url);
+    // raw: as a browser gets it. Else the site may answer with the page's own Markdown.
+    [[nodiscard]] boost::asio::awaitable<std::expected<Fetched, std::string>>
+    get(Http& http, std::string url, bool raw = false);
 
     [[nodiscard]] CookieJar& cookies() noexcept { return jar_; }
 
@@ -82,12 +83,13 @@ private:
         std::chrono::steady_clock::time_point at;
     };
 
-    boost::asio::awaitable<std::expected<Fetched, std::string>> fetch(Http& http, std::string url);
+    boost::asio::awaitable<std::expected<Fetched, std::string>>
+    fetch(Http& http, std::string url, bool raw);
     std::shared_ptr<Semaphore> host_slots(const std::string& host);
-    void finish(const std::string& url,
+    void finish(const std::string& key,
                 const std::shared_ptr<Flight>& flight,
                 std::expected<Fetched, std::string> result);
-    void abandon(const std::string& url, const std::shared_ptr<Flight>& flight);
+    void abandon(const std::string& key, const std::shared_ptr<Flight>& flight);
 
     FetchLimits limits_;
     CookieJar jar_;

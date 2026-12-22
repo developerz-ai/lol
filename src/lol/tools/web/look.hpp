@@ -1,7 +1,7 @@
 #pragma once
 
-// The machine's Chrome or Chromium, headless, driven over the DevTools protocol on a loopback
-// websocket (decision 018). One Browser is one process with its own temp profile, owned here: its
+// The machine's Chrome or Chromium, headless, driven over the DevTools protocol on a pair of pipes
+// (decision 018). One Browser is one process with its own temp profile, owned here: its
 // own process group, the tree killed and the profile removed when the Browser goes. Pages open in
 // tabs side by side (at most kTabs at once), each with a limit. Two uses:
 // - web {urls, look}: a page as text (title, an outline of roles and names, console errors, failed

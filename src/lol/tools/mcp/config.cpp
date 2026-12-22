@@ -1,15 +1,16 @@
 #include "lol/tools/mcp/config.hpp"
 
 #include "lol/tools/fs.hpp"
+#include "lol/tools/mcp/formats.hpp"
 #include "lol/tools/state.hpp"
 
-#include <boost/json/error.hpp>
-#include <boost/json/parser.hpp>
 #include <boost/json/value.hpp>
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdlib>
 #include <format>
+#include <set>
 #include <utility>
 
 namespace lol::tools::mcp {
@@ -161,81 +162,204 @@ std::expected<ServerConfig, std::string> parse_server(std::string_view name,
             return std::unexpected(e.error());
         }
         c.env = std::move(*e);
+        if (const auto* cwd = o.if_contains("cwd"); cwd != nullptr) {
+            auto dir = expand_field(*cwd, env, missing);
+            if (!dir) {
+                return std::unexpected("cwd " + dir.error());
+            }
+            c.cwd = std::move(*dir);
+        }
     } else {
         return std::unexpected(std::format("unknown type \"{}\"", type));
     }
-    if (!missing.empty()) {
+    if (missing.contains(':')) { // ${input:token}, ${command:x}, {file:p}
+        c.skip_reason = std::format("only its own editor or agent can fill in {} (fix: put the "
+                                    "server in .mcp.json, with an env variable there)",
+                                    missing);
+    } else if (!missing.empty()) {
         c.skip_reason = std::format("missing env {} (fix: export {}=…)", missing, missing);
     }
     return c;
 }
 
-} // namespace
+// A config file is a few KB; ~/.claude.json also holds every project's history.
+constexpr std::size_t kMaxFile = 1024UZ * 1024;
+constexpr std::size_t kMaxClaudeState = 64UZ * 1024 * 1024;
 
-ParseResult
-parse(std::string_view json_text, const std::filesystem::path& source, const EnvLookup& env) {
-    ParseResult out;
-    boost::system::error_code ec;
-    json::parser parser;
-    const auto read = parser.write_some(json_text.data(), json_text.size(), ec);
-    if (!ec && read < json_text.size()) {
-        ec = json::error::extra_data;
-    }
-    if (ec) {
-        // file:line:column, as compilers name a place: an editor opens it there.
-        const auto before = json_text.substr(0, std::min(read, json_text.size()));
-        const auto line = std::ranges::count(before, '\n') + 1;
-        const auto column = before.size() - (before.rfind('\n') + 1) + 1; // npos + 1 is 0
-        out.errors.push_back(
-            std::format("{}:{}:{}: not JSON: {}", source.string(), line, column, ec.message()));
+bool lols_own(const std::filesystem::path& file) {
+    return file.filename() == ".mcp.json" ||
+           (file.filename() == "mcp.json" && file.parent_path().filename() == ".lol");
+}
+
+// `env` with the names Cursor and VS Code put in `${…}`.
+EnvLookup with_editor_names(const EnvLookup& env, const std::filesystem::path& root) {
+    return [&env, &root](std::string_view name) -> std::optional<std::string> {
+        if (name.starts_with("env:")) {
+            return env(name.substr(4));
+        }
+        if (name == "workspaceFolder" && !root.empty()) {
+            return root.string();
+        }
+        if (name == "workspaceFolderBasename" && !root.empty()) {
+            return root.filename().string();
+        }
+        if (name == "userHome") {
+            return env("HOME");
+        }
+        if (name == "pathSeparator" || name == "/") {
+            return "/";
+        }
+        return env(name);
+    };
+}
+
+struct Read {
+    ServerConfig server;
+    bool local = false; // Claude Code's local scope beats every file, as it does there
+    std::size_t file = 0;
+};
+
+struct FileContent {
+    std::vector<Read> servers;
+    std::vector<std::string> off; // names switched off
+    std::vector<std::string> problems;
+    bool broken = false; // the file as a whole
+};
+
+FileContent read_config(std::string_view text,
+                        const std::filesystem::path& source,
+                        const EnvLookup& env,
+                        const std::filesystem::path& root) {
+    FileContent out;
+    auto entries = entries_of(text, format_of(source), source, root, env);
+    if (!entries) {
+        out.problems.push_back(std::move(entries.error()));
+        out.broken = true;
         return out;
     }
-    const auto doc = parser.release();
-    if (!doc.is_object()) {
-        out.errors.push_back(std::format("{}: must be a JSON object", source.string()));
-        return out;
-    }
-    const auto* servers = doc.get_object().if_contains("mcpServers");
-    if (servers == nullptr) {
-        return out;
-    }
-    if (!servers->is_object()) {
-        out.errors.push_back(std::format("{}: mcpServers must be an object", source.string()));
-        return out;
-    }
-    for (const auto& [name, v] : servers->get_object()) {
-        auto c = parse_server(name, v, source, env);
-        if (!c) {
-            out.errors.push_back(std::format(
-                "{}: server {}: {}", source.string(), std::string_view(name), c.error()));
+    const auto names = with_editor_names(env, root);
+    for (auto& entry : *entries) {
+        if (entry.off) {
+            out.off.push_back(std::move(entry.name));
             continue;
         }
-        out.servers.push_back(std::move(*c));
+        auto server = parse_server(entry.name, entry.server, source, names);
+        if (!server) {
+            out.problems.push_back(
+                std::format("{}: server {}: {}", source.string(), entry.name, server.error()));
+            continue;
+        }
+        out.servers.push_back(Read{.server = std::move(*server), .local = entry.local});
     }
     return out;
 }
 
-ParseResult load(std::span<const std::filesystem::path> files, const EnvLookup& env) {
+// What a server is, however two agents write it down: the URL, or the command line without npx's
+// `-y` and an `@latest`.
+std::string endpoint(const ServerConfig& c) {
+    if (c.kind == Kind::http) {
+        const auto end = c.url.find_last_not_of('/');
+        return c.url.substr(0, end == std::string::npos ? 0 : end + 1);
+    }
+    auto out = std::filesystem::path(c.command).filename().string();
+    for (std::string_view arg : c.args) {
+        if (arg == "-y" || arg == "--yes") {
+            continue;
+        }
+        if (arg.ends_with("@latest")) {
+            arg.remove_suffix(std::string_view("@latest").size());
+        }
+        out.push_back('\0');
+        out += arg;
+    }
+    return out;
+}
+
+KeyValues& credentials(ServerConfig& c) {
+    return c.kind == Kind::http ? c.headers : c.env;
+}
+
+// `later` is the server `have` already is. true: merged; false: a second account on it.
+bool merge(ServerConfig& have, ServerConfig& later) {
+    auto& mine = credentials(have);
+    auto& theirs = credentials(later);
+    if (later.skip_reason.empty() && (!have.skip_reason.empty() || mine.empty())) {
+        mine = std::move(theirs);
+        have.skip_reason.clear();
+        return true;
+    }
+    return !later.skip_reason.empty() || theirs.empty() || theirs == mine;
+}
+
+} // namespace
+
+ParseResult parse(std::string_view text,
+                  const std::filesystem::path& source,
+                  const EnvLookup& env,
+                  const std::filesystem::path& root) {
     ParseResult out;
-    for (const auto& f : files) {
+    auto content = read_config(text, source, env, root);
+    (lols_own(source) ? out.errors : out.notes) = std::move(content.problems);
+    for (auto& read : content.servers) {
+        out.servers.push_back(std::move(read.server));
+    }
+    return out;
+}
+
+ParseResult load(std::span<const std::filesystem::path> files,
+                 const EnvLookup& env,
+                 const std::filesystem::path& root) {
+    ParseResult out;
+    std::vector<Read> found;
+    std::set<std::pair<Format, std::string>> off;
+    for (std::size_t i = 0; i < files.size(); ++i) {
+        const auto& file = files[i];
         std::error_code ec;
-        if (!std::filesystem::is_regular_file(f, ec)) {
+        if (!std::filesystem::is_regular_file(file, ec)) {
             continue;
         }
-        auto text = read_file(f);
-        if (!text) {
-            out.errors.push_back(text.error());
+        auto& problems = lols_own(file) ? out.errors : out.notes;
+        const auto format = format_of(file);
+        auto text =
+            read_file_upto(file, format == Format::claude_state ? kMaxClaudeState : kMaxFile);
+        const auto body = text ? std::move(*text) : std::nullopt;
+        if (!body) {
+            problems.push_back(text
+                                   ? std::format("{}: too large to be an MCP config", file.string())
+                                   : std::move(text.error()));
+            out.unread.push_back(file);
             continue;
         }
-        auto one = parse(*text, f, env);
-        out.errors.insert(out.errors.end(), one.errors.begin(), one.errors.end());
-        for (auto& s : one.servers) {
-            const bool shadowed = std::ranges::any_of(
-                out.servers, [&s](const ServerConfig& have) { return have.name == s.name; });
-            if (!shadowed) {
-                out.servers.push_back(std::move(s));
+        auto content = read_config(*body, file, env, root);
+        std::ranges::move(content.problems, std::back_inserter(problems));
+        if (content.broken) {
+            out.unread.push_back(file);
+        }
+        for (auto& read : content.servers) {
+            if (!off.contains({format, read.server.name})) {
+                read.file = i;
+                found.push_back(std::move(read));
             }
         }
+        for (auto& name : content.off) {
+            off.emplace(format, std::move(name));
+        }
+    }
+    std::ranges::stable_partition(found, &Read::local);
+    std::vector<std::pair<std::string, std::size_t>> endpoints; // of out.servers: what, which file
+    for (auto& read : found) {
+        auto what = endpoint(read.server);
+        bool same = false;
+        for (std::size_t i = 0; i < endpoints.size() && !same; ++i) {
+            // Two entries of one file are two on purpose.
+            same = !what.empty() && endpoints[i].first == what &&
+                   endpoints[i].second != read.file && merge(out.servers[i], read.server);
+        }
+        if (same || std::ranges::contains(out.servers, read.server.name, &ServerConfig::name)) {
+            continue;
+        }
+        endpoints.emplace_back(std::move(what), read.file);
+        out.servers.push_back(std::move(read.server));
     }
     return out;
 }
@@ -243,13 +367,16 @@ ParseResult load(std::span<const std::filesystem::path> files, const EnvLookup& 
 std::vector<std::filesystem::path> default_files(const std::filesystem::path& project_root,
                                                  const std::filesystem::path& home) {
     std::vector<std::filesystem::path> out;
-    if (!project_root.empty()) {
-        out.push_back(project_root / ".mcp.json");
-    }
-    if (!home.empty()) {
-        out.push_back(home / ".lol" / "mcp.json");
-        out.push_back(home / ".claude.json");
-    }
+    const auto add = [&out](const std::filesystem::path& dir, const std::vector<Place>& places) {
+        for (const auto& place : places) {
+            // Once, when home is the project.
+            if (auto file = dir / place.path; !dir.empty() && !std::ranges::contains(out, file)) {
+                out.push_back(std::move(file));
+            }
+        }
+    };
+    add(project_root, project_places());
+    add(home, home_places());
     return out;
 }
 
@@ -277,6 +404,9 @@ std::string config_hash(const ServerConfig& c) {
         mix(acc, k);
     }
     mix(acc, c.url);
+    if (!c.cwd.empty()) {
+        mix(acc, "cwd:" + c.cwd.string());
+    }
     return std::format("{:016x}", hash_bytes(acc));
 }
 

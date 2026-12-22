@@ -4,6 +4,7 @@
 #include "lol/agent/files.hpp"
 #include "lol/agent/frontmatter.hpp"
 #include "lol/agent/glob.hpp"
+#include "lol/tools/mcp/config.hpp"
 #include "lol/tools/skill.hpp"
 
 #include <boost/json.hpp>
@@ -165,40 +166,8 @@ constexpr std::array kUserSkillDirs = {
     std::string_view{".lol/skills"},
 };
 
-enum class McpFormat {
-    mcp_servers, // `{"mcpServers": {name: {command, args, env} | {type: "http", url, headers}}}`
-    opencode,   // `{"mcp": {name: {type: "local", command: [..], environment} | {type: "remote"}}}`
-    codex_toml, // `[mcp_servers.name] command args env`
-    gemini_settings // `.gemini/settings.json` `mcpServers` (httpUrl for http)
-};
-
-// A config file (aider, opencode, MCP) is a few KB; anything this big is not one.
+// A config file (aider, opencode) is a few KB; anything this big is not one.
 constexpr std::size_t kMaxConfigFile = std::size_t{1024} * 1024;
-// ~/.claude.json is Claude Code's state too (every project's history): megabytes, its
-// `mcpServers` among them.
-constexpr std::size_t kMaxClaudeState = std::size_t{64} * 1024 * 1024;
-
-struct McpSource {
-    std::string_view path;
-    McpFormat format;
-    std::size_t limit = kMaxConfigFile;
-};
-
-constexpr std::array kProjectMcp = {
-    McpSource{".mcp.json", McpFormat::mcp_servers},
-    McpSource{"opencode.json", McpFormat::opencode},
-    McpSource{"opencode.jsonc", McpFormat::opencode},
-    McpSource{".cursor/mcp.json", McpFormat::mcp_servers},
-    McpSource{".gemini/settings.json", McpFormat::gemini_settings},
-};
-
-constexpr std::array kGlobalMcp = {
-    McpSource{".lol/mcp.json", McpFormat::mcp_servers},
-    McpSource{".claude.json", McpFormat::mcp_servers, kMaxClaudeState},
-    McpSource{".codex/config.toml", McpFormat::codex_toml},
-    McpSource{".cursor/mcp.json", McpFormat::mcp_servers},
-    McpSource{".gemini/settings.json", McpFormat::gemini_settings},
-};
 
 // Never descended into when expanding globs.
 constexpr std::array kSkipDirs = {
@@ -407,13 +376,6 @@ std::expected<boost::json::value, std::string> parse_jsonc(std::string_view text
         return std::unexpected(ec.message());
     }
     return v;
-}
-
-std::string json_string(const boost::json::value* v) {
-    if (v == nullptr || !v->is_string()) {
-        return {};
-    }
-    return std::string(v->get_string());
 }
 
 } // namespace
@@ -1187,188 +1149,22 @@ std::string render_skill_index(std::span<const SkillDef> skills) {
 
 // ---- MCP -------------------------------------------------------------------------------------
 
-namespace {
-
-std::vector<std::pair<std::string, std::string>> string_pairs(const boost::json::value* v) {
-    std::vector<std::pair<std::string, std::string>> out;
-    if (v == nullptr || !v->is_object()) {
-        return out;
-    }
-    for (const auto& [k, val] : v->get_object()) {
-        if (val.is_string()) {
-            out.emplace_back(std::string(k), std::string(val.get_string()));
-        }
-    }
-    return out;
-}
-
-std::vector<std::string> strings(const boost::json::value* v) {
-    std::vector<std::string> out;
-    if (v == nullptr || !v->is_array()) {
-        return out;
-    }
-    for (const auto& item : v->get_array()) {
-        if (item.is_string()) {
-            out.emplace_back(item.get_string());
-        }
-    }
-    return out;
-}
-
-std::expected<std::vector<McpServer>, std::string> parse_mcp(std::string_view text,
-                                                             McpFormat format) {
-    std::vector<McpServer> out;
-    if (format == McpFormat::codex_toml) {
-#if TOML_EXCEPTIONS
-        toml::table tbl;
-        try {
-            tbl = toml::parse(text);
-        } catch (const toml::parse_error& e) {
-            return std::unexpected(std::string(e.description()));
-        }
-#else
-        auto parsed = toml::parse(text);
-        if (!parsed) {
-            return std::unexpected(std::string(parsed.error().description()));
-        }
-        auto tbl = std::move(parsed).table();
-#endif
-        const auto* servers = tbl["mcp_servers"].as_table();
-        if (servers == nullptr) {
-            return out;
-        }
-        for (const auto& [name, node] : *servers) {
-            const auto* t = node.as_table();
-            if (t == nullptr) {
-                continue;
-            }
-            McpServer s;
-            s.name = std::string(name.str());
-            s.type = (*t)["url"] ? "http" : "stdio";
-            s.command = (*t)["command"].value_or(std::string{});
-            s.url = (*t)["url"].value_or(std::string{});
-            if (const auto* args = (*t)["args"].as_array()) {
-                for (const auto& a : *args) {
-                    if (auto str = a.value<std::string>()) {
-                        s.args.push_back(*str);
-                    }
-                }
-            }
-            auto pairs = [](const toml::table* table) {
-                std::vector<std::pair<std::string, std::string>> kv;
-                if (table != nullptr) {
-                    for (const auto& [k, v] : *table) {
-                        if (auto str = v.value<std::string>()) {
-                            kv.emplace_back(std::string(k.str()), *str);
-                        }
-                    }
-                }
-                return kv;
-            };
-            s.env = pairs((*t)["env"].as_table());
-            s.headers = pairs((*t)["http_headers"].as_table());
-            out.push_back(std::move(s));
-        }
-        return out;
-    }
-    auto json = parse_jsonc(text);
-    if (!json) {
-        return std::unexpected(json.error());
-    }
-    const auto* root = json->if_object();
-    if (root == nullptr) {
-        return std::unexpected("not a JSON object");
-    }
-    const auto* servers = root->if_contains(format == McpFormat::opencode ? "mcp" : "mcpServers");
-    if (servers == nullptr || !servers->is_object()) {
-        return out;
-    }
-    for (const auto& [name, val] : servers->get_object()) {
-        const auto* o = val.if_object();
-        if (o == nullptr) {
-            continue;
-        }
-        McpServer s;
-        s.name = std::string(name);
-        if (format == McpFormat::opencode) {
-            // `enabled: false` is how OpenCode turns a server off without deleting it.
-            if (const auto* on = o->if_contains("enabled");
-                on != nullptr && on->is_bool() && !on->get_bool()) {
-                continue;
-            }
-            auto type = json_string(o->if_contains("type"));
-            if (type == "remote") {
-                s.type = "http";
-                s.url = json_string(o->if_contains("url"));
-                s.headers = string_pairs(o->if_contains("headers"));
-            } else {
-                s.type = "stdio";
-                auto cmd = strings(o->if_contains("command"));
-                if (!cmd.empty()) {
-                    s.command = cmd.front();
-                    s.args.assign(cmd.begin() + 1, cmd.end());
-                }
-                s.env = string_pairs(o->if_contains("environment"));
-            }
-        } else {
-            auto url = json_string(o->if_contains("url"));
-            if (url.empty()) {
-                url = json_string(o->if_contains("httpUrl"));
-            }
-            s.type = url.empty() ? "stdio" : "http";
-            s.url = url;
-            s.command = json_string(o->if_contains("command"));
-            s.args = strings(o->if_contains("args"));
-            s.env = string_pairs(o->if_contains("env"));
-            s.headers = string_pairs(o->if_contains("headers"));
-        }
-        out.push_back(std::move(s));
-    }
-    return out;
-}
-
-template <typename Sources>
-void collect_mcp(const fs::path& root,
-                 const Sources& sources,
-                 std::string_view scope,
-                 McpConfig& cfg) {
-    for (const auto& src : sources) {
-        auto p = root / src.path;
-        if (!is_file(p)) {
-            continue;
-        }
-        // A config linked in from outside its root is not this project's (or user's) config.
-        auto text = load_inside(p, root, src.limit);
-        if (!text) {
-            cfg.problems.push_back(Listed{p.string(), std::move(text.error().why)});
-            continue;
-        }
-        cfg.sources.push_back(p.string());
-        auto servers = parse_mcp(*text, src.format);
-        if (!servers) {
-            cfg.problems.push_back(Listed{p.string(), "unparseable: " + servers.error()});
-            continue;
-        }
-        for (auto& s : *servers) {
-            if (std::ranges::find(cfg.servers, s.name, &McpServer::name) != cfg.servers.end()) {
-                continue;
-            }
-            s.scope = std::string(scope);
-            s.source = p.string();
-            cfg.servers.push_back(std::move(s));
-        }
-    }
-}
-
-} // namespace
-
 McpConfig discover_mcp(const Roots& roots) {
-    McpConfig cfg;
-    collect_mcp(roots.git_root, kProjectMcp, "project", cfg);
-    if (!roots.home.empty()) {
-        collect_mcp(roots.home, kGlobalMcp, "global", cfg);
+    McpConfig out;
+    for (const auto& file : {roots.git_root / ".mcp.json", roots.home / ".lol/mcp.json"}) {
+        if (!is_file(file) || !file.is_absolute()) {
+            continue;
+        }
+        out.sources.push_back(file.string());
+        const auto read = tools::mcp::load(std::span(&file, 1), tools::mcp::process_env());
+        for (const std::string_view problem : read.errors) {
+            // "<file>: server x: why", "<file>:3:31: not JSON: why"
+            const auto why = problem.find_first_not_of(": ", file.string().size());
+            out.problems.push_back(
+                Listed{file.string(), std::string(problem.substr(std::min(why, problem.size())))});
+        }
     }
-    return cfg;
+    return out;
 }
 
 } // namespace lol::agent::imports

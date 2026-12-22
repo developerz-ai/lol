@@ -244,7 +244,7 @@ public:
 
     void on_notification(NotificationFn fn) override { on_notification_ = std::move(fn); }
 
-    boost::asio::awaitable<void> close() override {
+    boost::asio::awaitable<void> close(Clock::time_point by) override {
         if (closed_ || session_.empty()) {
             closed_ = true;
             co_return;
@@ -254,13 +254,16 @@ public:
         req.method = "DELETE";
         req.url = config_.url;
         req.headers = base_headers();
-        req.idle_timeout = milliseconds(5'000);
+        req.idle_timeout = std::clamp(
+            duration_cast<milliseconds>(by - Clock::now()), milliseconds(1), milliseconds(5'000));
         // Best effort: the server expires the session itself if this does not arrive.
         (void)co_await http_.request(std::move(req));
         session_.clear();
     }
 
-    void kill_now() noexcept override { closed_ = true; }
+    void ask_to_stop() noexcept override { closed_ = true; }
+
+    void kill_now(Clock::time_point /*by*/) noexcept override { closed_ = true; }
 
     // An expired session is dead for calls: the manager opens a new one on the next call.
     [[nodiscard]] bool alive() const override {
@@ -340,10 +343,16 @@ private:
                 RpcError{.kind = RpcError::Kind::session_expired, .message = label_});
         }
         if (resp->status >= 400) {
-            last_error_ = std::format("{}: HTTP {} ({} bytes of body, not shown)",
-                                      label_,
-                                      resp->status,
-                                      resp->body.size());
+            // Another agent may have logged in to it with OAuth, which lol does not do.
+            last_error_ =
+                resp->status == 401
+                    ? std::format("{}: HTTP 401: it wants a login (fix: give it a token, headers: "
+                                  "{{\"Authorization\": \"Bearer ${{TOKEN}}\"}} in .mcp.json)",
+                                  label_)
+                    : std::format("{}: HTTP {} ({} bytes of body, not shown)",
+                                  label_,
+                                  resp->status,
+                                  resp->body.size());
             co_return std::unexpected(
                 RpcError{.kind = RpcError::Kind::transport, .message = last_error_});
         }

@@ -53,11 +53,32 @@ inline constexpr std::array kKeyShapes{
     KeyShape{.kind = "Slack token", .prefix = "xoxs-", .min_tail = 10, .mixed = true},
 };
 
+// A query parameter that signs a URL: whoever has the URL has what it opens, until it expires. Its
+// value is redacted, the rest of the URL stays readable. Matched only after `?`, `&`, `&amp;` or
+// JSON's `\u0026`, so prose, code and headers never match; the value is at least `min_value` of
+// [A-Za-z0-9_-] and % + / = . ~, with a digit and a letter. The guards do not refuse them: a
+// fixture may hold an expired one.
+struct SignedParam {
+    std::string_view text; // up to the value's fixed start: redaction begins after the `=`
+    std::size_t min_value; // counted after `text`
+};
+
+inline constexpr std::array kSignedParams{
+    SignedParam{.text = "X-Amz-Signature=", .min_value = 64}, // S3 and what speaks it (R2, MinIO)
+    SignedParam{.text = "x-amz-signature=", .min_value = 64},
+    SignedParam{.text = "X-Amz-Security-Token=", .min_value = 40},
+    SignedParam{.text = "X-Goog-Signature=", .min_value = 64}, // Google Cloud Storage
+    SignedParam{.text = "Signature=", .min_value = 26},        // S3's v2, CloudFront, older Google
+    SignedParam{.text = "sig=", .min_value = 40}, // Azure SAS: GitHub Actions logs, artifacts
+    SignedParam{.text = "jwt=", .min_value = 40}, // GitHub's private images
+    SignedParam{.text = "token=GHSAT0", .min_value = 20}, // raw files of private GitHub repos
+};
+
 // Replaces secrets with «redacted»: every configured key value of kMinSecretLength or more
-// (exact, anywhere), the key shapes of kKeyShapes and PEM private key blocks. One
-// Aho–Corasick pass over the text for all of them: O(text) whatever the number of keys (16 § Key
-// scrubber). Logs, lol.db writes, display and
-// `--json` all pass through it. Immutable after construction, so one instance is shared by threads.
+// (exact, anywhere), the key shapes of kKeyShapes, the signatures of kSignedParams and PEM private
+// key blocks. One Aho–Corasick pass over the text for all of them: O(text) whatever the number of
+// keys (16 § Key scrubber). Logs, lol.db writes, display and `--json` all pass through it.
+// Immutable after construction, so one instance is shared by threads.
 class Scrubber {
 public:
     explicit Scrubber(std::span<const std::string> secrets);
@@ -67,6 +88,7 @@ public:
     struct Span {
         std::size_t begin;
         std::size_t end;
+        std::size_t from = 0; // where its match starts: before `begin` when a part stays readable
     };
 
     struct Found {
@@ -104,8 +126,10 @@ private:
     struct Pattern {
         std::size_t length;
         Kind kind;
-        std::size_t min_tail; // shapes: chars of [A-Za-z0-9_-] after the prefix
-        bool mixed;           // shapes: the tail must hold a digit and a letter
+        std::size_t min_tail = 0; // shapes: chars of the tail's alphabet after the prefix
+        bool mixed = false;       // shapes: the tail must hold a digit and a letter
+        bool param = false;       // a signed URL's: starts at its separator, has the wide alphabet
+        std::size_t shown = 0;    // bytes of the match that stay readable: `?sig=`
 
         bool operator==(const Pattern&) const = default;
     };
@@ -130,7 +154,8 @@ private:
     std::vector<Node> nodes_;
     std::vector<Pattern> patterns_;
     // Where a pattern may start (16 § SIMD): the automaton skips straight there from its root.
-    simd::MultiLiteral starts_;
+    simd::MultiLiteral starts_;       // keys and PEM headers
+    simd::MultiLiteral param_starts_; // signed parameters
     std::size_t longest_ = 0;
 };
 

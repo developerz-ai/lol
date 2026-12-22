@@ -1,25 +1,26 @@
 #pragma once
 
-// A fake Chrome for web {look}: a shell script that says where DevTools listens, as Chrome does on
-// stderr, then sleeps (so a test can prove its tree is killed), and an in-process DevTools server
-// on 127.0.0.1:0 that answers the calls look makes with a page's worth of events.
+// A fake Chrome for web {look}: a shell script that, like Chrome with --remote-debugging-pipe,
+// takes DevTools calls on fd 3 and answers on fd 4 until it is killed (so a test can prove its tree
+// is). It passes both through named pipes to an in-process DevTools server that answers the calls
+// look makes with a page's worth of events.
 
 #include "lol/tools/web/limiter.hpp"
 
 #include "support/temp_dir.hpp"
+#include <fcntl.h>
 #include <sys/stat.h>
 
 #include <boost/asio/as_tuple.hpp>
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/detached.hpp>
 #include <boost/asio/io_context.hpp>
-#include <boost/asio/ip/tcp.hpp>
+#include <boost/asio/posix/stream_descriptor.hpp>
 #include <boost/asio/post.hpp>
+#include <boost/asio/read_until.hpp>
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/use_awaitable.hpp>
-#include <boost/beast/core/buffers_to_string.hpp>
-#include <boost/beast/core/flat_buffer.hpp>
-#include <boost/beast/websocket/stream.hpp>
+#include <boost/asio/write.hpp>
 #include <boost/json/object.hpp>
 #include <boost/json/parse.hpp>
 #include <boost/json/serialize.hpp>
@@ -32,6 +33,8 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -47,6 +50,10 @@ struct FakeDevToolsOptions {
     bool answer_close = true; // false: Target.closeTarget is never answered (a browser that stalls)
     std::string
         redirect_to{}; // set: app.js's request redirects there (same request id) before it fails
+    // Set: this long after the load event the page gets its data, and only then is it `html`; until
+    // then its body is empty. Its request is under way all that time, or with `silent` comes last.
+    std::chrono::milliseconds data_after{0};
+    bool silent = false;
     std::string html = "<html><head><title>Shop</title></head><body><main><p>the page as "
                        "the browser rendered it</p></main></body></html>";
 };
@@ -57,9 +64,9 @@ public:
 
     explicit FakeDevTools(Options options = {})
         : options_(std::move(options))
-        , acceptor_(ioc_,
-                    boost::asio::ip::tcp::endpoint(boost::asio::ip::make_address("127.0.0.1"), 0)) {
-        boost::asio::co_spawn(ioc_, serve(), boost::asio::detached);
+        , calls_in_(ioc_, open_fifo(dir_ / "calls"))
+        , answers_(ioc_, open_fifo(dir_ / "answers")) {
+        boost::asio::co_spawn(ioc_, session(), boost::asio::detached);
         thread_ = std::thread([this] { ioc_.run(); });
     }
 
@@ -68,23 +75,22 @@ public:
     FakeDevTools(FakeDevTools&&) = delete;
     FakeDevTools& operator=(FakeDevTools&&) = delete;
 
-    // Ends every coroutine on the server's own thread (the acceptor and the open connection
-    // closed, so their reads fail and they return), then joins: a coroutine frame left for
-    // ~io_context to destroy would close its socket after the reactor is gone.
+    // Ends every coroutine on the server's own thread (both pipes closed, so their reads and writes
+    // fail and they return), then joins.
     ~FakeDevTools() {
         boost::asio::post(ioc_, [this] {
             boost::system::error_code ignored; // closing what may already be closed
-            acceptor_.close(ignored);
-            if (current_) {
-                boost::beast::get_lowest_layer(*current_).close(ignored);
-            }
+            calls_in_.close(ignored);
+            answers_.close(ignored);
         });
         thread_.join();
     }
 
-    [[nodiscard]] std::string ws_url() const {
-        return "ws://127.0.0.1:" + std::to_string(acceptor_.local_endpoint().port()) +
-               "/devtools/browser/fake";
+    // The shell line that passes DevTools through until it is killed.
+    [[nodiscard]] std::string pass_through() const {
+        return std::format("/bin/cat <&3 >'{}' &\nexec /bin/cat '{}' >&4", // PATH may be a test's
+                           (dir_ / "calls").string(),
+                           (dir_ / "answers").string());
     }
 
     // Every call received, as sent (method and params).
@@ -93,8 +99,8 @@ public:
         return calls_;
     }
 
-    // A browser executable in `dir` that prints where this server listens, writes its argv to
-    // dir/argv, then sleeps; `exit_now` prints a complaint and exits instead.
+    // A browser executable in `dir` that writes its argv to dir/argv, then passes DevTools through;
+    // `exit_now` prints a complaint and exits instead.
     [[nodiscard]] std::filesystem::path browser(const std::filesystem::path& dir,
                                                 const std::string& name = "chromium",
                                                 bool exit_now = false) const {
@@ -106,8 +112,7 @@ public:
         if (exit_now) {
             f << "echo 'cannot open display' >&2\nexit 1\n";
         } else {
-            f << "echo 'DevTools listening on " << ws_url() << "' >&2\n";
-            f << "exec /bin/sleep 600\n";
+            f << pass_through() << "\n";
         }
         f.close();
         ::chmod(path.c_str(), 0700);
@@ -115,7 +120,17 @@ public:
     }
 
 private:
-    using Ws = boost::beast::websocket::stream<boost::asio::ip::tcp::socket>;
+    // Open for both directions, so opening never waits and a browser that goes is no end of file:
+    // the next one finds it as it was.
+    static int open_fifo(const std::filesystem::path& path) {
+        const int fd =
+            ::mkfifo(path.c_str(), 0600) == 0 ? ::open(path.c_str(), O_RDWR | O_CLOEXEC) : -1;
+        if (fd < 0) {
+            throw std::runtime_error("cannot make " + path.string());
+        }
+        return fd;
+    }
+
     static constexpr auto kTuple = boost::asio::as_tuple(boost::asio::use_awaitable);
 
     static boost::json::object reply(const boost::json::object& call, boost::json::object result) {
@@ -128,17 +143,18 @@ private:
     }
 
     // One write at a time: a page's events and another tab's replies interleave. False once the
-    // client hung up.
-    boost::asio::awaitable<bool> send(Ws& ws, const boost::json::object& msg) {
-        const auto text = boost::json::serialize(msg);
+    // server is going away.
+    boost::asio::awaitable<bool> send(const boost::json::object& msg) {
+        auto text = boost::json::serialize(msg);
+        text.push_back('\0');
         const auto permit = co_await writing_.take();
-        auto [ec, n] = co_await ws.async_write(boost::asio::buffer(text), kTuple);
+        auto [ec, n] =
+            co_await boost::asio::async_write(answers_, boost::asio::buffer(text), kTuple);
         co_return !ec;
     }
 
     // A page's load: its events after load_delay, as a page of its own tab.
-    boost::asio::awaitable<void>
-    load(std::shared_ptr<Ws> shared, std::string url, std::string sid) {
+    boost::asio::awaitable<void> load(std::string url, std::string sid) {
         if (options_.load_delay.count() > 0) {
             boost::asio::steady_timer t(ioc_, options_.load_delay);
             (void)co_await t.async_wait(kTuple);
@@ -171,11 +187,34 @@ private:
                                  {"redirectResponse", {{"status", 302}}}},
                                 sid));
         }
+        const auto asks = event("Network.requestWillBeSent",
+                                {{"requestId", "r2"}, {"request", {{"url", url + "api"}}}},
+                                sid);
+        if (options_.data_after.count() > 0 && !options_.silent) {
+            events.push_back(asks);
+        }
         for (const auto& e : events) {
-            if (!co_await send(*shared, e)) {
-                co_return; // the client hung up mid-load
+            if (!co_await send(e)) {
+                co_return;
             }
         }
+        if (options_.data_after.count() > 0) {
+            boost::asio::steady_timer t(ioc_, options_.data_after);
+            (void)co_await t.async_wait(kTuple);
+            {
+                const std::scoped_lock lock(mutex_);
+                built_.insert(sid);
+            }
+            if (options_.silent) {
+                (void)co_await send(asks);
+            }
+            (void)co_await send(event("Network.loadingFinished", {{"requestId", "r2"}}, sid));
+        }
+    }
+
+    [[nodiscard]] bool built(const std::string& sid) const {
+        const std::scoped_lock lock(mutex_);
+        return options_.data_after.count() == 0 || built_.contains(sid);
     }
 
     static boost::json::array ax_nodes() {
@@ -193,30 +232,16 @@ private:
             .as_array();
     }
 
-    boost::asio::awaitable<void> serve() {
+    boost::asio::awaitable<void> session() {
+        std::string buf;
         for (;;) {
-            auto [aec, socket] = co_await acceptor_.async_accept(kTuple);
-            if (aec) {
+            auto [ec, n] = co_await boost::asio::async_read_until(
+                calls_in_, boost::asio::dynamic_buffer(buf), '\0', kTuple);
+            if (ec) {
                 co_return; // the server is going away
             }
-            auto ws = std::make_shared<Ws>(std::move(socket));
-            current_ = ws;
-            if (auto [hec] = co_await ws->async_accept(kTuple); !hec) {
-                co_await session(ws); // until the client hangs up; then the next one
-            }
-            current_.reset();
-        }
-    }
-
-    boost::asio::awaitable<void> session(const std::shared_ptr<Ws>& shared) {
-        Ws& ws = *shared;
-        boost::beast::flat_buffer buf;
-        for (;;) {
-            buf.clear();
-            if (auto [ec, n] = co_await ws.async_read(buf, kTuple); ec) {
-                co_return;
-            }
-            auto call = boost::json::parse(boost::beast::buffers_to_string(buf.data())).as_object();
+            auto call = boost::json::parse(std::string_view(buf).substr(0, n - 1)).as_object();
+            buf.erase(0, n);
             {
                 const std::scoped_lock lock(mutex_);
                 calls_.push_back(call);
@@ -226,12 +251,12 @@ private:
                                  ? std::string(call.at("sessionId").as_string())
                                  : std::string();
             if (method == "Target.createTarget") {
-                if (!co_await send(ws, reply(call, {{"targetId", std::format("T{}", ++tabs_)}}))) {
+                if (!co_await send(reply(call, {{"targetId", std::format("T{}", ++tabs_)}}))) {
                     co_return;
                 }
             } else if (method == "Target.attachToTarget") {
                 const std::string target(call.at("params").at("targetId").as_string());
-                if (!co_await send(ws, reply(call, {{"sessionId", "S" + target.substr(1)}}))) {
+                if (!co_await send(reply(call, {{"sessionId", "S" + target.substr(1)}}))) {
                     co_return;
                 }
             } else if (method == "Page.navigate") {
@@ -246,10 +271,10 @@ private:
                     const std::scoped_lock lock(mutex_);
                     urls_[sid] = url;
                 }
-                if (!co_await send(ws, reply(call, {{"frameId", "F" + sid}}))) {
+                if (!co_await send(reply(call, {{"frameId", "F" + sid}}))) {
                     co_return;
                 }
-                boost::asio::co_spawn(ioc_, load(shared, url, sid), boost::asio::detached);
+                boost::asio::co_spawn(ioc_, load(url, sid), boost::asio::detached);
             } else if (method == "Runtime.evaluate") {
                 const auto expr = call.at("params").at("expression").as_string();
                 std::string value;
@@ -258,25 +283,27 @@ private:
                 } else if (expr == "location.href") {
                     const std::scoped_lock lock(mutex_);
                     value = urls_[sid] + "cart";
-                } else {
-                    value = options_.html;
+                } else if (expr == "document.documentElement.outerHTML") {
+                    value = built(sid) ? options_.html : "<html></html>";
+                } else { // the length of its text
+                    value = built(sid) ? "1000" : "0";
                 }
                 if (!co_await send(
-                        ws, reply(call, {{"result", {{"type", "string"}, {"value", value}}}}))) {
+                        reply(call, {{"result", {{"type", "string"}, {"value", value}}}}))) {
                     co_return;
                 }
             } else if (method == "Accessibility.getFullAXTree") {
-                if (!co_await send(ws, reply(call, {{"nodes", ax_nodes()}}))) {
+                if (!co_await send(reply(call, {{"nodes", ax_nodes()}}))) {
                     co_return;
                 }
             } else if (method == "Page.captureScreenshot") {
-                if (!co_await send(ws, reply(call, {{"data", "iVBORw0KGgo="}}))) {
+                if (!co_await send(reply(call, {{"data", "iVBORw0KGgo="}}))) {
                     co_return;
                 }
             } else if (method == "Target.closeTarget" && !options_.answer_close) {
                 continue;
             } else {
-                if (!co_await send(ws, reply(call, {}))) {
+                if (!co_await send(reply(call, {}))) {
                     co_return;
                 }
             }
@@ -284,14 +311,16 @@ private:
     }
 
     Options options_;
+    TempDir dir_;
     boost::asio::io_context ioc_;
-    boost::asio::ip::tcp::acceptor acceptor_;
+    boost::asio::posix::stream_descriptor calls_in_;
+    boost::asio::posix::stream_descriptor answers_;
     std::thread thread_;
     mutable std::mutex mutex_;
     std::vector<boost::json::object> calls_;
     std::map<std::string, std::string> urls_; // session → the URL its tab navigated to
+    std::set<std::string> built_;             // sessions whose page has its data
     int tabs_ = 0;
-    std::shared_ptr<Ws> current_; // the open connection, on the server's thread only
     lol::tools::web::Semaphore writing_{1};
 };
 

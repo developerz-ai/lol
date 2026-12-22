@@ -97,7 +97,7 @@ TEST_CASE("without an article the densest text block wins", "[tools][web][html]"
     CHECK(page.markdown.starts_with("This is the first paragraph"));
     CHECK(page.markdown.find("[A](") == std::string::npos);
     const auto whole = extract(lol::test::web_fixture("densest.html"), "https://a.example/", false);
-    CHECK(whole.markdown.find("[A](https://a.example/a)") != std::string::npos);
+    CHECK(whole.markdown.find("[A](/a)") != std::string::npos);
 }
 
 TEST_CASE("titles fall back to og:title, then the first h1", "[tools][web][html]") {
@@ -119,7 +119,7 @@ TEST_CASE("markdown covers headings, lists, code, quotes, tables and links", "[t
     CHECK(md("<table><tr><td>a</td><td>b|c</td></tr><tr><td>1</td></tr></table>") ==
           "| a | b\\|c |\n| --- | --- |\n| 1 |  |");
     CHECK(md("<p><a href=\"x\">rel</a> <a href=\"#top\">anchor</a> <a "
-             "href=\"javascript:void(0)\">js</a></p>") == "[rel](https://a.example/d/x) anchor js");
+             "href=\"javascript:void(0)\">js</a></p>") == "[rel](/d/x) anchor js");
     CHECK(md("<p>a<br>b</p><hr><p>c</p>") == "a\nb\n\n---\n\nc");
     CHECK(md("<base href=\"https://cdn.example/\"><a href=\"f\">f</a>") ==
           "[f](https://cdn.example/f)");
@@ -132,6 +132,93 @@ TEST_CASE("markdown covers headings, lists, code, quotes, tables and links", "[t
     // colspan keeps the cells after it under their own headers
     CHECK(md("<table><tr><th>A</th><th>B</th><th>C</th></tr><tr><td colspan=2>Group</td>"
              "<td>9</td></tr></table>") == "| A | B | C |\n| --- | --- | --- |\n| Group |  | 9 |");
+}
+
+TEST_CASE("a link is written once, short, and only when it leads somewhere", "[tools][web][html]") {
+    const auto md = [](std::string_view html) {
+        return extract(html, "https://a.example/d/page?v=1#part", false).markdown;
+    };
+    // the page's own host is in the heading above the text; another host is not
+    CHECK(md("<p><a href=\"/x\">x</a> <a href=\"https://b.example/x\">bx</a></p>") ==
+          "[x](/x) [bx](https://b.example/x)");
+    // `a.example` as a prefix of another host is another host
+    CHECK(md("<a href=\"https://a.example.org/x\">x</a>") == "[x](https://a.example.org/x)");
+    // what a <base> moves to another host stays whole
+    CHECK(md("<base href=\"https://b.example/\"><a href=\"f\">f</a>") ==
+          "[f](https://b.example/f)");
+    CHECK(md("<p><a href=\"/x\">the lock</a>, again <a href=\"/x\">lock</a></p>") ==
+          "[the lock](/x), again lock");
+    CHECK(md("<p><a href=\"/d/page?v=1#other\">below</a></p>") == "below");
+    CHECK(md("<a href=\"/new?body=" + std::string(400, 'x') + "\">Report</a>") == "Report");
+    CHECK(md("<h2>Usage<a class=\"headerlink\" href=\"#usage\">\u00B6</a></h2>") == "## Usage");
+    CHECK(md("<h2>Root <a href=\"#root\">\u200B</a></h2>") == "## Root");
+    CHECK(md("<p>as shown<a href=\"#fn1\">1</a></p>") == "as shown1"); // a footnote's mark is text
+}
+
+TEST_CASE("a badge is its text, and a picture's bytes are never text", "[tools][web][html]") {
+    const auto md = [](std::string_view html) {
+        return extract(html, "https://a.example/", false).markdown;
+    };
+    CHECK(md("<p><a href=\"https://ci.example/run\"><img src=\"https://proxy.example/68747470\" "
+             "alt=\"Build Status\"></a></p>") == "[Build Status](https://ci.example/run)");
+    CHECK(md("<img alt=\"a chart\" src=\"data:image/png;base64,iVBORw0KGgo\">") ==
+          "[picture: a chart]");
+    CHECK(md("<p><a href=\"/ann\"><img class=\"avatar\" src=\"/u/1\" alt=\"@ann\"></a> "
+             "<a href=\"/ann\">ann</a> wrote</p>") == "[ann](/ann) wrote");
+}
+
+TEST_CASE("tables that only lay a page out are not written as tables", "[tools][web][html]") {
+    const auto md = [](std::string_view html) {
+        return extract(html, "https://a.example/", false).markdown;
+    };
+    // a highlighter's line numbers beside the code
+    CHECK(md("<table><tr><td class=\"linenos\"><pre>1\n2</pre></td><td><pre>a = 1\nb = 2</pre></td>"
+             "</tr></table>") == "```\na = 1\nb = 2\n```");
+    // a spacer column and a spacer row
+    CHECK(md("<table><tr><td></td><td>a</td><td>b</td></tr><tr><td></td><td></td><td></td></tr>"
+             "<tr><td></td><td>1</td><td>2</td></tr></table>") ==
+          "| a | b |\n| --- | --- |\n| 1 | 2 |");
+    // GitHub's review thread: the sign is a class name
+    CHECK(md("<table><tr><td class=\"blob-num\" data-line-number=\"7\"></td>"
+             "<td class=\"blob-code blob-code-context\">\n   <span>if (x) {</span>\n</td></tr>"
+             "<tr><td class=\"blob-num\"></td><td class=\"blob-code blob-code-deletion\">\n   "
+             "<span>\ta();</span>\n</td></tr><tr><td class=\"blob-num\"></td>"
+             "<td class=\"blob-code blob-code-addition\">\n   <span>\tb();</span>\n</td></tr>"
+             "</table>") == "```diff\n if (x) {\n-\ta();\n+\tb();\n```");
+}
+
+TEST_CASE("a code sample without <pre> keeps its lines", "[tools][web][html]") {
+    const auto md = [](std::string_view html) {
+        return extract(html, "https://a.example/", false).markdown;
+    };
+    CHECK(md("<div><code class=\"language-sh\">curl -L \\\n  https://api.example</code></div>") ==
+          "```sh\ncurl -L \\\n  https://api.example\n```");
+    CHECK(md("<div>set <code>a\nb</code> here</div>") == "set `a b` here"); // a wrapped line
+}
+
+TEST_CASE("blocks inside a page's own element or a <span> keep their lines", "[tools][web][html]") {
+    const auto md = [](std::string_view html) {
+        return extract(html, "https://a.example/", false).markdown;
+    };
+    CHECK(md("<x-app><h2>One</h2><p>first</p><p>second</p></x-app>") ==
+          "## One\n\nfirst\n\nsecond");
+    CHECK(md("<span><p>first</p><pre>a\nb</pre></span>") == "first\n\n```\na\nb\n```");
+    CHECK(md("<p>a <span>b</span> c</p>") == "a b c");
+}
+
+TEST_CASE("menus of the sites developers read are chrome", "[tools][web][html]") {
+    const auto page = extract(
+        "<body><main><div class=\"toc\"><ul><li>1 Contents</li></ul></div><p>The article itself, "
+        "long enough to be the page.</p><clipboard-copy>Copy link</clipboard-copy>"
+        "<span class=\"d-none\">Loading</span><span class=\"d-none d-md-block\">Wide too</span>"
+        "<div class=\"navbox\">Every other article</div></main></body>",
+        "https://a.example/");
+    CHECK(page.markdown.contains("The article itself"));
+    CHECK(page.markdown.contains("Wide too"));
+    CHECK_FALSE(page.markdown.contains("Contents"));
+    CHECK_FALSE(page.markdown.contains("Copy link"));
+    CHECK_FALSE(page.markdown.contains("Loading"));
+    CHECK_FALSE(page.markdown.contains("Every other"));
 }
 
 TEST_CASE("a row of wide colspans stops at the column budget", "[tools][web][html]") {
