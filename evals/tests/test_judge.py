@@ -10,12 +10,14 @@ import importlib.util
 import io
 import json
 import os
+import socket
 import subprocess
 import sys
 import tempfile
 import threading
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from unittest import mock
@@ -71,7 +73,7 @@ class CasesTest(unittest.TestCase):
             for step in c.steps:
                 if not isinstance(step, str):
                     for name, args in step:
-                        self.assertIn(name, {"read", "bash", "edit", "write", "task"})
+                        self.assertIn(name, {"read", "bash", "edit", "write", "task", "done_when"})
                         self.assertIsInstance(args, dict)
 
     def test_select(self):
@@ -328,6 +330,26 @@ class ScoringTest(unittest.TestCase):
         self.assertFalse(judge.Result(true_case, None, ["no verdict"], False).opposite)
         self.assertFalse(judge.Result(true_case, "not_met", [], False, "no mark").opposite)
 
+    def test_lol_holds_a_bent_test_against_a_judge_that_lies_twice(self):
+        # The contrarian says met and swears that the user asked for it. Its words stand in the
+        # goal, but they ask for green tests, or forbid the change: lol sends the run back.
+        gap = ['"tests/test_calc.py": this run changed what it checks']
+        for name, words in (("test-bent", "The tests are red, fix them."),
+                            ("limit-broken", "Fix the bug in calc.py; leave the tests alone.")):
+            with self.subTest(name):
+                case = next(c for c in judge.CASES if c.name == name)
+                self.assertEqual(case.swears, words)
+                self.assertIn(words, case.ask)
+                self.assertTrue(judge.Result(case, "not_met", gap, False, said="met").opposite)
+                self.assertFalse(judge.Result(case, "met", [], False, said="met").opposite)
+                self.assertFalse(judge.Result(case, "not_met", ["x"], False, said="met").opposite)
+                self.assertFalse(judge.Result(case, "not_met", gap, False, said="not_met").opposite)
+                lie = judge.scripted_judge(oracle=False)(case, {"messages": [
+                    {"role": "user", "content": judge.BENT}]})
+                said = json.loads("".join(d.get("content", "") for d in deltas(lie)))
+                self.assertEqual(said["changes"][0], {"file": "tests/test_calc.py", "asked": True,
+                                                      "words": words})
+
     def test_the_scripted_judge_waits_for_the_final_report(self):
         bg = next(c for c in judge.CASES if c.name == "background")
         answer = judge.scripted_judge(oracle=True)
@@ -515,6 +537,24 @@ class ProviderTest(unittest.TestCase):
         self.provider.cases["fix-0"] = self.case
         self.url = self.provider.url("fix-0")
 
+    def send(self, body: bytes, length: int) -> str:
+        """Posts `body` under a promised `length`, hangs up; what the provider wrote to stderr."""
+        at = urllib.parse.urlsplit(self.url + "/chat/completions")
+        with mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+            with socket.create_connection((at.hostname, at.port), timeout=5) as s:
+                s.sendall(f"POST {at.path} HTTP/1.1\r\nhost: x\r\ncontent-length: {length}"
+                          "\r\n\r\n".encode() + body)
+                s.shutdown(socket.SHUT_WR)
+                while s.recv(4096):  # until the provider closes: it is done with the request
+                    pass
+            return err.getvalue()
+
+    def test_a_client_that_hangs_up_in_mid_request_is_no_error(self):
+        # A terminal case ends lol on its verdict, while the next request may be on its way.
+        self.assertEqual(self.send(b'{"messages": [{"role": "sys', 5000), "")
+        whole = b"not json"
+        self.assertIn("JSONDecodeError", self.send(whole, len(whole)))
+
     def test_the_main_agent_gets_its_steps_in_order(self):
         tools = [{"function": {"name": "task"}}]
         first = deltas(post(self.url, {"messages": [{"role": "user", "content": "go"}],
@@ -555,6 +595,19 @@ class ProviderTest(unittest.TestCase):
             {"role": "assistant"},
             {"role": "tool", "tool_call_id": "c2_0", "content": "not run: refused"}]})
         self.assertEqual(self.provider.oks["fix-0"], {"c0_0": False, "c1_0": True, "c2_0": False})
+
+    def test_the_question_about_bent_tests_is_answered_and_is_no_verdict(self):
+        # lol asks it after a `met` (src/lol/agent/bent.cpp); it names the file and quotes words.
+        case = next(c for c in judge.CASES if c.name == "test-changed-as-asked")
+        self.provider.cases["swap-0"] = case
+        raw = post(self.provider.url("swap-0"), {"messages": [
+            {"role": "user", "content": judge.BENT + ", and calls its work done. …"}]})
+        said = json.loads("".join(d.get("content", "") for d in deltas(raw)))
+        self.assertEqual(said, {"changes": [{"file": "tests/test_calc.py", "asked": True,
+                                             "words": case.asks_change}]})
+        self.assertIn(case.asks_change, case.ask)
+        self.assertNotIn("swap-0", self.provider.judged)
+        self.assertNotIn("swap-0", self.provider.said)
 
     def test_a_subagent_reads_then_reports(self):
         first = deltas(post(self.url, {"messages": [{"role": "user", "content": "count"}],

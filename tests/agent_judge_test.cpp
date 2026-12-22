@@ -216,8 +216,8 @@ TEST_CASE("run: news that came with an Esc is not lost", "[agent][judge]") {
             co_return last_text(agent.history());
         }(ex, rig, inbox);
     });
-    CHECK(kept.contains("skip the suite")); // the conversation has it
-    CHECK(inbox->count("user") == 1);       // and the user is owed the turn
+    CHECK_FALSE(kept.contains("skip the suite")); // it comes once,
+    CHECK(inbox->count("user") == 1);             // with the turn the user is owed
 }
 
 TEST_CASE("run: a judge that waits for nothing sends the agent back as usual", "[agent][judge]") {
@@ -244,6 +244,36 @@ TEST_CASE("verdict: fenced JSON, gaps, progress default", "[agent][judge]") {
     CHECK(bare->gaps.size() == 1); // a not_met with no gap still tells the agent what to do
 }
 
+TEST_CASE("verdict: met or not is read however it is spelled", "[agent][judge]") {
+    // Asked again, the same model spells it the same way: five tries, and a finished run deferred.
+    for (const auto* no : {"not met", "NOT_MET", "Not-Met", "unmet"}) {
+        const auto v = parse_verdict(std::format(R"({{"verdict": "{}", "gaps": ["x"]}})", no));
+        REQUIRE(v);
+        CHECK_FALSE(v->met);
+    }
+    CHECK(parse_verdict(R"({"verdict": "Met"})").value_or(Verdict{}).met);
+    CHECK_FALSE(parse_verdict(R"({"verdict": "partially met"})"));
+}
+
+TEST_CASE("evidence: a run that never went to the forge asks it nothing", "[agent][judge]") {
+    const TempDir dir;
+    FakeShell shell;
+    shell.on("git diff", 0, "");
+    shell.on("git status", 0, "");
+    CommandLog log;
+    log.record({"main", "make test", 0});
+    const auto ev = run_co(
+        [](FakeShell& sh, const TempDir& d, CommandLog& l) -> asio::awaitable<Evidence> {
+            EvidenceCollector c(sh, d.path(), "abc");
+            co_return co_await c.collect("done", l, "goal");
+        },
+        shell,
+        dir,
+        log);
+    CHECK(ev.pr_states == "none: this run opened no PR and pushed nothing");
+    CHECK(std::ranges::none_of(shell.commands(), [](const auto& c) { return c.contains("gh "); }));
+}
+
 TEST_CASE("bash exit codes come only from the bash result head", "[agent][judge]") {
     CHECK(bash_exit_code("exit=0 (812 ms)\nok") == 0);
     CHECK(bash_exit_code("exit=2 (1 ms)") == 2);
@@ -261,6 +291,7 @@ TEST_CASE("evidence: probes that fail are reported, not dropped", "[agent][judge
     for (int i = 0; i < 85; ++i) {
         log.record({"main", std::format("cmd{}", i), i % 2});
     }
+    log.record({"main", "gh pr create", 1});
     TempDir dir;
     auto ev = run_co(
         [](FakeShell& sh, TempDir& d, CommandLog& l) -> asio::awaitable<Evidence> {
@@ -273,7 +304,7 @@ TEST_CASE("evidence: probes that fail are reported, not dropped", "[agent][judge
     CHECK(ev.diff_stat == "unavailable: spawn failed: no git");
     CHECK(ev.pr_states == "unavailable: exit 1: gh: not logged in");
     REQUIRE(ev.commands.size() == 80);
-    CHECK(ev.commands.front().command == "cmd5");
+    CHECK(ev.commands.front().command == "cmd6");
     auto text = ev.render();
     CHECK(text.find("- #85 [main] cmd84 → exit 0") != std::string::npos);
 }
@@ -286,8 +317,9 @@ TEST_CASE("evidence: diff stat, untracked files, PR states, plan status.yml", "[
              0,
              std::string("1\t1\ta.cpp\0", 10));
     shell.on("git status --porcelain", 0, porcelain_z({" M a.cpp", "?? new.cpp"}));
-    shell.on("command -v gh", 0, "[{\"number\":3,\"state\":\"OPEN\"}]");
+    shell.on("command -v gh", 0, "#3 OPEN feat/x \n");
     CommandLog log;
+    log.record({"main", "git push -u origin feat/x", 0});
     auto ev = run_co(
         [](FakeShell& sh, TempDir& d, CommandLog& l) -> asio::awaitable<Evidence> {
             EvidenceCollector c(sh, d.path(), "abc");
@@ -297,10 +329,8 @@ TEST_CASE("evidence: diff stat, untracked files, PR states, plan status.yml", "[
         dir,
         log);
     CHECK(ev.diff_stat == "a.cpp | +1 -1\nnew file new.cpp");
-    CHECK(ev.pr_states ==
-          "(this run opened no PR; your newest 10)\n[{\"number\":3,\"state\":\"OPEN\"}]");
+    CHECK(ev.pr_states == "(this run opened no PR; your newest 10)\n#3 OPEN feat/x");
     CHECK(ev.status_yml == "percent: 40\n");
-    CHECK(ev.render().find("(none: no command was run in this session)") != std::string::npos);
 }
 
 TEST_CASE("evidence: editing an untracked file anywhere in the checkout changes the fingerprint",
@@ -449,12 +479,12 @@ TEST_CASE("run: the judge says not_met, its gaps become the next turn, then met"
     REQUIRE(result.verdicts.size() == 2);
     auto reqs = rig.model.requests();
     REQUIRE(reqs.size() == 4);
-    CHECK(last_text(reqs[2]) ==
-          "Not done yet. Gaps:\n- run make test and show its exit code\nContinue.");
+    CHECK(last_text(reqs[2]).starts_with(
+        "Not done yet. Gaps:\n- run make test and show its exit code\nContinue."));
     auto jreqs = rig.judge_model.requests();
     REQUIRE(jreqs.size() == 2);
     CHECK(jreqs[0].model == "judge-model");
-    CHECK(last_text(jreqs[0]).find("ITEMS=- make test exits 0") != std::string::npos);
+    CHECK(last_text(jreqs[0]).find("ITEMS=1. make test exits 0") != std::string::npos);
     CHECK(last_text(jreqs[1]).find("- #2 [main] true → exit 0") != std::string::npos);
     CHECK(rig.observer.saw("judge not_met"));
     CHECK(rig.observer.saw("judge met"));
@@ -807,7 +837,7 @@ TEST_CASE("evidence: calls of earlier requests are told apart from this one's", 
 
 TEST_CASE("evidence: what was said before is quoted, bounded, and no tool output",
           "[agent][judge]") {
-    std::vector<Message> history;
+    Messages history;
     CHECK(said_before(history).empty());
     history.push_back(user_message("the codeword is PINEAPPLE"));
     history.push_back(calls({call("x", "bash", {{"command", "true"}})}));
@@ -852,9 +882,8 @@ TEST_CASE("run: the form of a report never sends finished work back", "[agent][j
     std::string_view said;
     std::string_view shown;
     SECTION("a section is missing: lol says so") {
-        said = "Fixed.\nChanged: calc.py\nVerified: make test → exit 0\nDeferred: none";
-        shown = "Fixed.\nChanged: calc.py\nVerified: make test → exit 0\nDeferred: none\n"
-                "Next: not stated";
+        said = "Fixed.\nChanged: calc.py\nVerified: make test → exit 0";
+        shown = "Fixed.\nChanged: calc.py\nVerified: make test → exit 0\nDeferred: not stated";
     }
     SECTION("an answer without any stays an answer") {
         said = "It keeps x in the range.";
@@ -891,7 +920,7 @@ TEST_CASE("report: only a report gets the sections it lacks", "[agent]") {
         "Fixed.\n**Changed**: a\n**Verified:** b\n## Deferred\nnone\n- Next: c";
     CHECK(with_all_sections(bold) == bold);
     CHECK(with_all_sections("Changed: a\nVerified: b") ==
-          "Changed: a\nVerified: b\nDeferred: not stated\nNext: not stated");
+          "Changed: a\nVerified: b\nDeferred: not stated");
     CHECK(with_all_sections(" \n") == "Done; the model wrote no report.");
 }
 
@@ -927,7 +956,7 @@ TEST_CASE("run: a judge that never gives a verdict defers the run with the reaso
         [](const auto&) { return FakeProvider::Reply(say("looks good to me")); });
     auto result = drive_with_judge(rig, "goal");
     CHECK(result.status == RunResult::Status::deferred);
-    CHECK(result.report.contains("the judge gave no verdict after 5 tries (no JSON object"));
+    CHECK(result.report.contains("the judge gave no verdict (no JSON object"));
 }
 
 TEST_CASE("run: done_when rejects a malformed list", "[agent][judge]") {
@@ -987,8 +1016,9 @@ TEST_CASE("evidence: a repo with no commit yet lists staged files; PRs of every 
     FakeShell shell;
     shell.on("git diff --numstat", 0, "");
     shell.on("git status --porcelain", 0, porcelain_z({"A  src/new.cpp", "?? notes.txt"}));
-    shell.on("command -v gh", 0, "[]");
+    shell.on("command -v gh", 0, "");
     CommandLog log;
+    log.record({"main", "gh pr view", 0});
     auto ev = run_co(
         [](FakeShell& sh, TempDir& d, CommandLog& l) -> asio::awaitable<Evidence> {
             EvidenceCollector c(sh, d.path(), "");
@@ -1562,7 +1592,7 @@ TEST_CASE("judge: a judge list stands in, in order, when the first fails before 
     CHECK(reqs[1].model == "judge-b");
 }
 
-TEST_CASE("run: a line the user typed mid-run reaches the judge, above the goal",
+TEST_CASE("run: a line the user typed mid-run reaches the judge, below the goal it wins over",
           "[agent][judge]") {
     Rig rig;
     const auto inbox = std::make_shared<Mailbox>();
@@ -1591,11 +1621,13 @@ TEST_CASE("run: a line the user typed mid-run reaches the judge, above the goal"
     CHECK(result.status == RunResult::Status::met);
     REQUIRE(rig.judge_model.requests().size() == 1);
     const auto asked = last_text(rig.judge_model.requests()[0]);
-    const auto goal_at = asked.find("GOAL=");
     const auto line_at = asked.find("no PR, just commit");
     REQUIRE(line_at != std::string::npos);
     CHECK(line_at < asked.find("ITEMS=")); // in the goal block, not lost in the evidence
-    CHECK(asked.substr(goal_at, line_at - goal_at).contains("win over the goal"));
+    // The goal first: a list in front of it would read as the goal.
+    CHECK(
+        asked.contains("GOAL=make the tests pass\n\nThe user added while it ran (the newest last; "
+                       "these win over the goal where they differ):\n- no PR, just commit\n"));
 }
 
 TEST_CASE("verdict: the last verdict object wins; met beside not_met is not_met",

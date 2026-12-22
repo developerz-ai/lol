@@ -755,6 +755,7 @@ TEST_CASE("e2e: a check loosened in a new file nobody added to git is reported t
     INFO(show(result));
     CHECK(result.out.contains("- new.test.js:2 test skipped"));
     CHECK_FALSE(result.out.contains("mine.test.js"));
+    CHECK(r.requests_with("A run changed tests that were there before it") == 0);
 }
 
 TEST_CASE("e2e: a skip moved to another test of the same file is reported", "[e2e]") {
@@ -763,11 +764,30 @@ TEST_CASE("e2e: a skip moved to another test of the same file is reported", "[e2
               "bash",
               R"j({"command":"printf \"it('one')\\nit.skip('two')\\n\" > mine.test.js"})j"}},
         {report("done")},
+        {report("done")}, // sent back once: nobody asked for the skip
     });
     r.put("mine.test.js", "it.skip('one')\nit('two')\n");
     const auto result = r.run({"-p", "go"});
     INFO(show(result));
+    CHECK(result.exit.code == 0);
     CHECK(result.out.contains("- mine.test.js:2 test skipped"));
+    CHECK(r.requests_with("A run changed tests that were there before it") == 1);
+    CHECK(r.requests_with("Not done yet. Gaps:") == 1);
+}
+
+TEST_CASE("e2e: a run that stops to ask names the tests it leaves changed", "[e2e]") {
+    const auto r = rig({
+        {Call{"w", "bash", R"j({"command":"echo \"it.skip('one')\" > mine.test.js"})j"}},
+        {Call{"q", "ask", R"({"questions":[{"q":"59 or 61?","options":["59","61"]}]})"}},
+    });
+    r.put("mine.test.js", "it('one')\n");
+    const auto result = r.run({"-p", "go"});
+    INFO(show(result));
+    CHECK(result.exit.code == 4);
+    const auto asked = result.out.find("59 or 61?");
+    REQUIRE(asked != std::string::npos);
+    CHECK(result.out.find("Gate loosened by this run:\n- mine.test.js:1 test skipped", asked) !=
+          std::string::npos);
 }
 
 TEST_CASE("e2e: a codemod that loosens many gates gets a report section of one screen", "[e2e]") {

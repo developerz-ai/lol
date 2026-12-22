@@ -3,6 +3,7 @@
 #include "lol/provider/error.hpp"
 #include "lol/provider/events.hpp"
 #include "lol/provider/message.hpp"
+#include "lol/provider/messages.hpp"
 #include "lol/provider/request.hpp"
 
 #include <boost/asio/awaitable.hpp>
@@ -107,6 +108,9 @@ struct CallOutcome {
     // What the call recorded as read: shown to the model only when its output is. A result the
     // loop then spills un-reads them (Toolbox::forget_reads), so an edit asks for a read first.
     std::vector<std::filesystem::path> forget_paths{};
+    // Of the call's time, what it waited for its turn (a heavy slot): no work, so the watchdog of
+    // done-when items leaves it out.
+    std::chrono::steady_clock::duration waited{};
     // The run stops after this step (`ask` with nobody at the keyboard): TurnEnd::Status::asked.
     bool ends_run = false;
 };
@@ -237,8 +241,7 @@ public:
 
     // A tool exchange completed (every call has its result), so `history` is a point a resume
     // can continue from. The session checkpoints it: a kill mid-run loses only the step in flight.
-    virtual void on_exchange(std::string_view /*agent*/,
-                             const std::vector<provider::Message>& /*history*/) {}
+    virtual void on_exchange(std::string_view /*agent*/, const provider::Messages& /*history*/) {}
 };
 
 } // namespace lol::agent

@@ -1,5 +1,6 @@
 #include "lol/agent/judge.hpp"
 
+#include "lol/agent/commands.hpp"
 #include "lol/agent/failover.hpp"
 #include "lol/agent/files.hpp"
 #include "lol/agent/history.hpp"
@@ -11,6 +12,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <charconv>
 #include <cstddef>
 #include <format>
@@ -45,6 +47,7 @@ std::string one_line(std::string_view command) {
 
 constexpr std::size_t kCommandMax = 1000;
 constexpr std::size_t kArgsMax = 300;
+constexpr std::size_t kSentBackShown = 12; // gaps of earlier rounds, the newest
 
 // A cut goes where a word ends, when one does nearby: half a key is one no redaction knows.
 constexpr std::size_t kWordMax = 200;
@@ -218,11 +221,13 @@ std::string lines_of(const std::vector<std::string>& lines, std::size_t limit) {
 
 // The run's changes and the user's uncommitted work, told apart (contracts § 4). Nothing is said
 // about who changed a file when that is not known.
-// `dirty`: what git says is uncommitted now.
+// `dirty`: what git says is uncommitted now. What lol itself prints into (`own`) is in `changes`
+// no more; the user's list says what it is.
 void set_apart(Evidence& ev,
                const std::vector<Change>& changes,
                const std::set<std::string>& dirty,
-               const guards::UserWork& mine) {
+               const guards::UserWork& mine,
+               const OwnOutput& own) {
     std::vector<std::string> run;
     if (!mine.incomplete.empty()) {
         for (const auto& c : changes) {
@@ -261,14 +266,20 @@ void set_apart(Evidence& ev,
     ev.diff_stat = lines_of(run, kChangesShown);
     std::vector<std::string> theirs;
     for (const auto& file : mine.files) {
+        // Each row says what the comparison came to: a row without words was taken for an open
+        // question, and the agent sent to check files it never touched.
         std::string line = "- " + one_line(file.path);
-        if (!file.hash) {
-            line += " (not read: whether it changed since is not known)";
+        if (own.holds(mine.root / file.path)) {
+            line += " (lol's own output)";
+        } else if (!file.hash) {
+            line += " (too big to compare)";
         } else if (!same(file)) {
             line += changed.contains(file.path) ? " (changed further since)"
                                                 : " (no longer there as it was)";
         } else if (!dirty.contains(file.path)) {
             line += " (committed since)";
+        } else {
+            line += " (unchanged since)";
         }
         theirs.push_back(std::move(line));
     }
@@ -287,8 +298,6 @@ constexpr std::array<std::string_view, Ladder::kRungs> kRungText = {
     "Escalation rung 4 of 4: still no progress. Route around: pick another library or design that "
     "meets the same done-when, and build that instead.",
 };
-
-constexpr std::int64_t kJudgeReply = 8192;
 
 // The checkout's top: paths git reports are relative to it, wherever lol runs.
 boost::asio::awaitable<fs::path> top_of(Shell& shell, const fs::path& cwd) {
@@ -331,25 +340,30 @@ bool test_path(std::string_view path) {
 
 namespace {
 
-bool is_verdict_object(const boost::json::value& v) {
-    if (!v.is_object()) {
-        return false;
+// Its `verdict`: met or not, however it is spelled (`not met`, `NOT_MET`, `unmet`), since asking
+// the same model again brings the same spelling. Unset: no verdict object.
+std::optional<bool> verdict_in(const boost::json::value& v) {
+    const auto* object = v.if_object();
+    const auto* verdict = object != nullptr ? object->if_contains("verdict") : nullptr;
+    if (verdict == nullptr || !verdict->is_string()) {
+        return std::nullopt;
     }
-    const auto* verdict = v.get_object().if_contains("verdict");
-    return verdict != nullptr && verdict->is_string() &&
-           (verdict->get_string() == "met" || verdict->get_string() == "not_met");
+    std::string word;
+    for (const char c : verdict->get_string()) {
+        if (std::isalpha(static_cast<unsigned char>(c)) != 0) {
+            word += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        }
+    }
+    if (word == "met") {
+        return true;
+    }
+    return word == "notmet" || word == "unmet" ? std::optional(false) : std::nullopt;
 }
 
 } // namespace
 
-std::expected<Verdict, std::string> parse_verdict(std::string_view text) {
-    // Prose around the JSON may hold braces of its own. A `{` or `[` that starts one complete JSON
-    // value is consumed as a unit (an object nested in an object or array is never a verdict);
-    // one that does not is prose. The last top-level verdict object wins (a draft comes first);
-    // `met` beside a `not_met` is `not_met`: one doubt is enough.
-    std::optional<boost::json::value> found;
-    bool doubted = false;
-    bool any_json = false;
+std::vector<boost::json::value> json_in(std::string_view text) {
+    std::vector<boost::json::value> out;
     for (auto open = text.find_first_of("{["); open != std::string_view::npos;) {
         boost::json::stream_parser p;
         boost::system::error_code ec;
@@ -358,16 +372,26 @@ std::expected<Verdict, std::string> parse_verdict(std::string_view text) {
             open = text.find_first_of("{[", open + 1);
             continue;
         }
-        auto value = p.release();
+        out.push_back(p.release());
+        open = text.find_first_of("{[", open + used);
+    }
+    return out;
+}
+
+std::expected<Verdict, std::string> parse_verdict(std::string_view text) {
+    // The last top-level verdict object wins (a draft comes first); `met` beside a `not_met` is
+    // `not_met`: one doubt is enough.
+    std::optional<boost::json::value> found;
+    bool doubted = false;
+    bool any_json = false;
+    for (auto& value : json_in(text)) {
         any_json = any_json || value.is_object();
-        if (is_verdict_object(value)) {
-            const bool met = value.get_object().at("verdict").get_string() == "met";
-            if (!met || !doubted) {
-                doubted = doubted || !met;
+        if (const auto met = verdict_in(value)) {
+            if (!*met || !doubted) {
+                doubted = doubted || !*met;
                 found = std::move(value);
             }
         }
-        open = text.find_first_of("{[", open + used);
     }
     if (!found) {
         if (!any_json) {
@@ -377,9 +401,8 @@ std::expected<Verdict, std::string> parse_verdict(std::string_view text) {
         return std::unexpected("judge answer has no \"verdict\": \"met\" | \"not_met\"");
     }
     const auto& obj = found->get_object();
-    const auto* verdict = obj.if_contains("verdict");
     Verdict v;
-    v.met = verdict->get_string() == "met";
+    v.met = !doubted;
     if (const auto* gaps = obj.if_contains("gaps"); gaps != nullptr && gaps->is_array()) {
         for (const auto& g : gaps->get_array()) {
             if (g.is_string() && !g.get_string().empty()) {
@@ -392,6 +415,8 @@ std::expected<Verdict, std::string> parse_verdict(std::string_view text) {
     if (wait != nullptr && wait->is_bool()) {
         v.wait = !v.met && wait->get_bool();
     }
+    const auto* answer = obj.if_contains("answer");
+    v.answer = answer != nullptr && answer->is_bool() && answer->get_bool();
     // Missing `progress` leaves the decision to the evidence fingerprint alone. Waiting has no such
     // check: there only what was said counts.
     const auto* progress = obj.if_contains("progress");
@@ -540,6 +565,14 @@ std::uint64_t CommandLog::facts() const {
     return hash_of(facts_);
 }
 
+bool CommandLog::reached_forge() const {
+    std::scoped_lock lock(mu_);
+    return std::ranges::any_of(records_, [](const CommandRecord& c) {
+        return c.tool.starts_with("bash") &&
+               (c.command.contains("gh ") || c.command.contains("git push"));
+    });
+}
+
 std::size_t CommandLog::size() const {
     std::scoped_lock lock(mu_);
     return dropped_ + records_.size();
@@ -639,8 +672,12 @@ std::string Evidence::render() const {
     if (!size.empty()) {
         out += size + "\n";
     }
+    if (!loosened.empty()) {
+        out += "\nChecks this run changed (lol compared them):\n" + loosened + "\n";
+    }
     if (!user_work.empty()) {
-        out += "\nUncommitted before the request started (the user's, no part of this run):\n";
+        out += "\nUncommitted before the request started (the user's, set apart: lol compared each "
+               "with how it was, so none needs checking):\n";
         out += user_work + "\n";
     }
     if (!ledger.empty()) {
@@ -672,6 +709,15 @@ std::string Evidence::render() const {
         }
         for (const auto& row : rows | std::views::reverse) {
             out += row;
+        }
+    }
+    if (!sent_back.empty()) {
+        // Each verdict is a request of its own: a judge that does not know what it asked for
+        // before asks for it again in other words.
+        out += "\nGaps you sent back before in this run (the agent worked on them since):\n";
+        const auto from = sent_back.size() - std::min(sent_back.size(), kSentBackShown);
+        for (const auto& gap : sent_back | std::views::drop(from)) {
+            out += std::format("- {}\n", middle_cut(one_line(gap), kArgsMax));
         }
     }
     // The agent's own words, quoted line by line: a heading or a ledger-like row in them can
@@ -706,6 +752,7 @@ std::uint64_t Evidence::fingerprint() const {
     h = fnv1a(status_yml, h);
     h = fnv1a(std::to_string(facts.value_or(facts_of(commands))), h);
     h = fnv1a(ledger, h);
+    h = fnv1a(loosened, h);
     for (const auto& p : proofs) {
         h = fnv1a(std::format("{}\x1f{}", p.item, p.call.seq), h);
     }
@@ -1020,12 +1067,19 @@ std::expected<std::vector<std::string>, std::string> pr_state_lines(std::string_
     return out;
 }
 
-boost::asio::awaitable<std::string> EvidenceCollector::pr_states(const std::vector<PrEntry>& prs) {
+boost::asio::awaitable<std::string> EvidenceCollector::pr_states(const std::vector<PrEntry>& prs,
+                                                                 const CommandLog& log) {
+    if (prs.empty() && !log.reached_forge()) {
+        co_return "none: this run opened no PR and pushed nothing";
+    }
     if (prs.empty()) {
-        auto list = co_await shell_.run("command -v gh >/dev/null 2>&1 || exit 127; "
-                                        "gh pr list --author @me --state all --limit 10 "
-                                        "--json number,state,mergedAt,statusCheckRollup",
-                                        cwd_);
+        // A shell line may have opened one behind the ledger's back.
+        auto list = co_await shell_.run(
+            "command -v gh >/dev/null 2>&1 || exit 127; "
+            "gh pr list --author @me --state all --limit 10 "
+            "--json number,state,mergedAt,headRefName --jq "
+            R"jq('.[] | "#\(.number) \(.state) \(.headRefName) \(.mergedAt // "")"')jq",
+            cwd_);
         if (list && list->exit_code == 127) {
             co_return "unavailable: gh is not installed";
         }
@@ -1165,6 +1219,7 @@ EvidenceCollector::collect(std::string final_text, const CommandLog& log, std::s
     auto untracked = co_await shell_.run("git status --porcelain -z --untracked-files=all", cwd_);
     std::vector<Change> changes;
     std::set<std::string> dirty;
+    const OwnOutput own;
     if (diff && diff->exit_code == 0) {
         changes = changes_in(diff->output);
         const auto size = change_size(diff->output, kChangesShown);
@@ -1207,9 +1262,15 @@ EvidenceCollector::collect(std::string final_text, const CommandLog& log, std::s
             // followed, and anything else (a socket) is its name alone.
             std::vector<std::string_view> files;
             for (const auto& f : fresh) {
-                ev.diff_hash = fnv1a(f, ev.diff_hash);
                 std::error_code ec;
                 const auto path = top.value_or(cwd_) / f;
+                if (own.holds(path)) {
+                    // It grows with every line lol prints: hashed, no round would ever bring
+                    // "no new fact", and a run that is stuck would go on.
+                    std::erase_if(changes, [&f](const Change& c) { return c.path == f; });
+                    continue;
+                }
+                ev.diff_hash = fnv1a(f, ev.diff_hash);
                 const auto status = fs::symlink_status(path, ec);
                 if (fs::is_symlink(status)) {
                     ev.diff_hash = fnv1a(fs::read_symlink(path, ec).native(), ev.diff_hash);
@@ -1222,7 +1283,7 @@ EvidenceCollector::collect(std::string final_text, const CommandLog& log, std::s
     }
 
     if (diff && diff->exit_code == 0) {
-        set_apart(ev, changes, dirty, user_work_);
+        set_apart(ev, changes, dirty, user_work_, own);
     } else {
         ev.diff_stat = describe(diff);
         std::vector<std::string> theirs;
@@ -1244,7 +1305,7 @@ EvidenceCollector::collect(std::string final_text, const CommandLog& log, std::s
     for (const auto& e : prs) {
         ev.ledger += (ev.ledger.empty() ? "" : "\n") + ledger_line(e);
     }
-    ev.pr_states = co_await pr_states(prs);
+    ev.pr_states = co_await pr_states(prs, log);
 
     if (auto status = plan_status_in(goal, cwd_)) {
         // Read only what lives in the checkout, checked and read through one descriptor: a
@@ -1270,6 +1331,41 @@ EvidenceCollector::collect(std::string final_text, const CommandLog& log, std::s
 
 // ---- judge -----------------------------------------------------------------------------------
 
+boost::asio::awaitable<std::vector<std::string>>
+EvidenceCollector::there_before(std::vector<std::string> files) {
+    std::string command = "git ls-tree -z --name-only --full-tree " + start_commit_ + " --";
+    for (const auto& file : files) {
+        command += " " + shell_quote(file);
+    }
+    const auto listed = co_await shell_.run(std::move(command), cwd_);
+    if (listed && listed->exit_code == 0) {
+        std::set<std::string, std::less<>> committed;
+        for (const auto name : std::views::split(listed->output, '\0')) {
+            committed.emplace(std::string_view(name));
+        }
+        std::erase_if(files, [&](const std::string& file) {
+            return !committed.contains(file) && user_work_.find(file) == nullptr;
+        });
+    }
+    co_return files;
+}
+
+boost::asio::awaitable<std::string> EvidenceCollector::diff_of(std::vector<std::string> files) {
+    constexpr std::size_t kMost = 6000;
+    std::string command = "git diff --no-color --no-ext-diff -U1 " + start_commit_ + " --";
+    for (const auto& file : files) {
+        command += " " + shell_quote(":(top,literal)" + file);
+    }
+    const auto diff = co_await shell_.run(std::move(command), cwd_);
+    if (!diff || diff->exit_code != 0) {
+        co_return std::format("(git does not show it: {})",
+                              diff ? first_line(diff->output) : std::string_view(diff.error()));
+    }
+    co_return diff->output.size() <= kMost
+        ? diff->output
+        : std::format("{}\n[cut]", utf8_prefix(diff->output, kMost));
+}
+
 boost::asio::awaitable<std::expected<Verdict, Failure>>
 Judge::judge(std::string_view goal,
              const std::vector<std::string>& done_when,
@@ -1278,9 +1374,9 @@ Judge::judge(std::string_view goal,
     const auto shown = [this](std::string_view text) {
         return redact_ ? redact_(text) : std::string(text);
     };
-    std::string items;
-    for (const auto& item : done_when) {
-        items += std::format("- {}\n", item);
+    std::string items; // numbered: `proved` names an item by its number
+    for (std::size_t i = 0; i < done_when.size(); ++i) {
+        items += std::format("{}. {}\n", i + 1, done_when[i]);
     }
     if (items.empty()) {
         // contracts § 4 derives items with a separate call; folding it into this one saves the
@@ -1297,21 +1393,51 @@ Judge::judge(std::string_view goal,
     if (!text) {
         co_return std::unexpected(Failure{.message = "judge prompt: " + text.error().message});
     }
+    auto reply = co_await answer(std::move(*text), std::move(on_switch));
+    if (!reply) {
+        co_return std::unexpected(std::move(reply.error()));
+    }
+    co_return parse_verdict(*reply).transform_error(
+        [](std::string why) { return Failure{.message = std::move(why)}; });
+}
+
+boost::asio::awaitable<std::expected<std::string, Failure>> Judge::ask(std::string question,
+                                                                       OnSwitch on_switch) {
+    if (redact_) {
+        question = redact_(question);
+    }
+    co_return co_await answer(std::move(question), std::move(on_switch));
+}
+
+boost::asio::awaitable<std::expected<std::string, Failure>> Judge::answer(std::string text,
+                                                                          OnSwitch on_switch) {
     provider::Request req;
     auto models = model_();
     req.model = models.empty() ? std::string{} : models.front();
     req.agent = "judge"; // its effort and its identity to the staff
     req.session_secret = session_;
     req.cache = false; // one message, asked once: a cache written for it is never read
-    req.messages.push_back(user_message(std::move(*text)));
+    req.messages.push_back(user_message(std::move(text)));
     // A reasoning model thinks in them first; never more than the model gives or its window
     // leaves, as for the compactor.
-    req.max_tokens = reply_room(co_await provider_.limits(req.model), kJudgeReply);
+    req.max_tokens = reply_room(co_await provider_.limits(req.model), room_);
+    if (plain_) {
+        req.reasoning = provider::Reasoning::off;
+        req.reasoning_chosen = true;
+    }
     provider::NullSink sink;
     auto reply = co_await stream_through(
         provider_, req, sink, std::move(models), nullptr, std::move(on_switch));
     if (!reply) {
+        cuts_ = 0; // an outage: that one waits before it asks again
         co_return std::unexpected(failure_of(reply.error(), "judge call failed: "));
+    }
+    if (reply->stop == provider::StopReason::max_tokens) {
+        ++cuts_;
+        plain_ = true;
+        room_ *= 2;
+    } else {
+        cuts_ = 0;
     }
     if (reply->stop == provider::StopReason::max_tokens ||
         reply->stop == provider::StopReason::error) {
@@ -1320,13 +1446,11 @@ Judge::judge(std::string_view goal,
             .message = std::format("judge reply ended with {}", provider::to_string(reply->stop)),
             .cause = cause_of(reply->stop)});
     }
-    co_return parse_verdict(provider::text_of(*reply)).transform_error([](std::string why) {
-        return Failure{.message = std::move(why)};
-    });
+    co_return provider::text_of(*reply);
 }
 
 std::string gaps_turn(const std::vector<std::string>& gaps) {
-    std::string out = "Not done yet. Gaps:\n";
+    std::string out(kGapsHead);
     for (const auto& g : gaps) {
         out += std::format("- {}\n", g);
     }
@@ -1345,7 +1469,7 @@ std::string not_proven(const std::vector<std::string>& gaps) {
     return out;
 }
 
-std::string said_before(std::span<const provider::Message> history) {
+std::string said_before(const provider::Messages& history) {
     constexpr std::size_t kAll = 6000;
     constexpr std::size_t kEach = 1500;
     std::vector<std::string> newest;

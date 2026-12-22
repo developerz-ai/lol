@@ -177,7 +177,7 @@ std::string Environment::render() const {
                                        "path: `python3 {0}/x.py`; deleted when lol exits: what to "
                                        "keep goes in the repo or the scratch dir)\n",
                                        scratchpad);
-    return std::format("- cwd: {}\n{}- OS: {}\n- date: {}\n- model: {}\n- staff: {}\n- git: {}\n"
+    return std::format("- cwd: {}\n{}- OS: {}\n- date: {}\n- model: {}\n- staff: {}\n{}- git: {}\n"
                        "- tree (2 levels):\n{}",
                        cwd,
                        pad,
@@ -185,6 +185,7 @@ std::string Environment::render() const {
                        date,
                        model,
                        staff,
+                       user.empty() ? std::string{} : std::format("- user: {}\n", user),
                        git,
                        tree);
 }

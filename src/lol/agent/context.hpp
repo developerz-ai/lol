@@ -30,6 +30,7 @@ struct Environment {
     std::string model;
     std::string staff;
     std::string scratchpad{}; // the session's; empty: none (it could not be made)
+    std::string user{}; // where the user is, when that changes the rules (`lol -p`); else empty
 
     [[nodiscard]] std::string render() const;
 };

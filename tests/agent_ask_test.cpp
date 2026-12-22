@@ -150,6 +150,8 @@ TEST_CASE("ask: questions read without the screen", "[agent]") {
                           {.text = "Tone?", .options = {"plain", "bold"}, .why = {}}}) ==
           "1. Host?\n   options: pages (recommended) · netlify\n   why: deploy\n"
           "2. Tone?\n   options: plain (recommended) · bold\n");
+    CHECK(questions_text({{.text = "Host?", .options = {"pages (Recommended)", "x"}, .why = {}}}) ==
+          "1. Host?\n   options: pages (Recommended) · x\n");
 }
 
 TEST_CASE("ask: questions and answers are scrubbed before anyone gets them", "[agent]") {

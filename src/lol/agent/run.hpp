@@ -3,6 +3,7 @@
 #include "lol/agent/compact.hpp"
 #include "lol/agent/judge.hpp"
 #include "lol/agent/loop.hpp"
+#include "lol/agent/report.hpp"
 #include "lol/agent/toolset.hpp"
 
 #include <boost/asio/awaitable.hpp>
@@ -34,14 +35,6 @@ private:
 
 // `done_when {items: [string]}` → `recorded N items` (contracts § 3).
 [[nodiscard]] LocalTool done_when_tool(Goal& goal);
-
-// Sections of the final-report shape (prompts/system.md § Communicating) that every report
-// carries; Root cause, PRs and Decisions are conditional and not checked.
-[[nodiscard]] std::vector<std::string_view> missing_report_sections(std::string_view report);
-
-// A report that lacks some of them says so: "Next: not stated". Asking the model for them starts
-// it working again on a task that is done. A plain answer stays as it is.
-[[nodiscard]] std::string with_all_sections(std::string report);
 
 struct RunResult {
     enum class Status {
@@ -96,11 +89,15 @@ struct Judging {
     CommandLog& commands;
     // What works or has ended in the background when the agent reports; the judge is told.
     std::function<std::vector<std::string>()> running{};
-    // How long each wait for what still runs lasts: one that keeps printing and never reports (a
-    // server) would hold the run for ever.
+    // What the run did so far to the checks that grade it, a row each (Evidence::loosened). Asked
+    // before each verdict of a run that changed something.
+    std::function<boost::asio::awaitable<std::string>()> loosened{};
+    // How long the first wait for what still runs lasts, each one after it twice as long: one that
+    // keeps printing and never reports (a server) would hold the run for ever.
     std::chrono::milliseconds end_wait{std::chrono::minutes{10}};
-    // A judge reply that is cut or fails is asked again after this, doubling, kJudgeTries times
-    // in all: a judge that cannot answer defers the run, never fails it.
+    // A judge reply that fails is asked again after this, doubling, kJudgeTries times in all; one
+    // that is cut at once, with more room (Judge::cuts). A judge that cannot answer defers the run,
+    // never fails it.
     std::chrono::milliseconds judge_backoff{std::chrono::seconds{2}};
     // The staff's strongest model: a piece that ran out of rungs goes to it once before it is
     // deferred (ladder rung 3, 03 § The escalation ladder). Empty or unset: none.
@@ -111,7 +108,9 @@ struct Judging {
 };
 
 inline constexpr int kJudgeTries = 5;
-// Rounds in a row on the same gaps after which the ladder climbs, whatever the judge says.
+inline constexpr int kJudgeCuts = 3; // replies cut in a row: more room did not help
+// Rounds in a row on the same gaps, or in which nothing landed (no change, no proof, no PR), after
+// which the ladder climbs, whatever the judge says.
 inline constexpr int kSameGapsClimb = 2;
 
 // Drives an agent to a verdict: end_turn → evidence → judge → gaps (+ ladder rung) as the next

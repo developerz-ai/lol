@@ -9,8 +9,11 @@
 
 #include "support/agent_fakes.hpp"
 
+#include <boost/asio/detached.hpp>
+#include <boost/asio/post.hpp>
 #include <boost/asio/steady_timer.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <algorithm>
 #include <fstream>
@@ -128,7 +131,7 @@ TEST_CASE("loop: restore after a run is refused; before, the history leads the n
             auto refused = used.restore({user_message("old")});
 
             Agent fresh(ex2, r.spec(), r.services());
-            std::vector<Message> stored{user_message("earlier question"), say("earlier answer")};
+            Messages stored{user_message("earlier question"), say("earlier answer")};
             auto restored = fresh.restore(std::move(stored));
             auto ended = co_await fresh.run("go on");
             co_return std::tuple{std::move(refused), std::move(restored), std::move(ended)};
@@ -152,9 +155,9 @@ TEST_CASE("loop: tool round trip, then end_turn", "[agent][loop]") {
     rig.tools.add("read", [](const auto& c, const auto&) { return ok(c, "1: hello"); }, true);
     rig.provider.push(calls({call("c1", "read", {{"path", "a.txt"}})}, "Reading."));
     rig.provider.push(say("The file says hello."));
-    std::vector<Message> history;
+    Messages history;
     auto end = run_async([&](auto ex) {
-        return [](auto ex2, Rig& r, std::vector<Message>& h) -> asio::awaitable<TurnEnd> {
+        return [](auto ex2, Rig& r, Messages& h) -> asio::awaitable<TurnEnd> {
             Agent agent(ex2, r.spec(), r.services());
             auto e = co_await agent.run("what is in a.txt?");
             h = agent.history();
@@ -182,7 +185,7 @@ TEST_CASE("loop: each completed tool exchange is reported, so a session can chec
     struct Exchanges final : Observer {
         std::vector<std::size_t> sizes;
 
-        void on_exchange(std::string_view /*agent*/, const std::vector<Message>& history) override {
+        void on_exchange(std::string_view /*agent*/, const Messages& history) override {
             sizes.push_back(history.size());
         }
     };
@@ -225,9 +228,9 @@ TEST_CASE("loop: independent reads run in parallel, writes alone and in order", 
                              call("e1", "edit", {{"path", "a"}}),
                              call("e2", "edit", {{"path", "b"}})}));
     rig.provider.push(say("done"));
-    std::vector<Message> history;
+    Messages history;
     run_async([&](auto ex) {
-        return [](auto ex2, Rig& r, std::vector<Message>& h) -> asio::awaitable<TurnEnd> {
+        return [](auto ex2, Rig& r, Messages& h) -> asio::awaitable<TurnEnd> {
             Agent agent(ex2, r.spec(), r.services());
             auto e = co_await agent.run("go");
             h = agent.history();
@@ -301,6 +304,28 @@ TEST_CASE("loop: mail at end_turn keeps the loop going", "[agent][loop]") {
           std::string::npos);
 }
 
+TEST_CASE("loop: mail that comes after the report adds to it, never replaces it", "[agent][loop]") {
+    constexpr std::string_view kDone = "Done.\nChanged: a.cpp\nVerified: make test → 0";
+    Rig rig;
+    PostOffice post(rig.observer);
+    auto inbox = post.join("main");
+    rig.provider.respond([&](const auto& req) -> FakeProvider::Reply {
+        if (req.messages.size() == 1) {
+            CHECK(post.send("worker:a", "main", "the docs are up too"));
+            return say(std::string(kDone));
+        }
+        return say("Noted: docs up.");
+    });
+    const auto end = run_async([&](auto ex) {
+        return [](auto ex2, Rig& r, std::shared_ptr<Mailbox> box) -> asio::awaitable<TurnEnd> {
+            Agent agent(ex2, r.spec(), r.services(box));
+            co_return co_await agent.run("fix a.cpp");
+        }(ex, rig, inbox);
+    });
+    CHECK(end.status == TurnEnd::Status::end_turn);
+    CHECK(end.text == std::format("{}\n\nSince then:\nNoted: docs up.", kDone));
+}
+
 TEST_CASE("loop: Esc cancels a hanging stream, the next run continues", "[agent][loop]") {
     Rig rig;
     rig.provider.push_hang();
@@ -340,9 +365,9 @@ TEST_CASE("loop: Esc during tool calls answers every call", "[agent][loop]") {
         std::chrono::milliseconds(2000));
     rig.provider.push(calls(
         {call("b1", "bash", {{"command", "sleep"}}), call("b2", "bash", {{"command", "x"}})}));
-    std::vector<Message> history;
+    Messages history;
     auto end = run_async([&](auto ex) {
-        return [](auto ex2, Rig& r, std::vector<Message>& h) -> asio::awaitable<TurnEnd> {
+        return [](auto ex2, Rig& r, Messages& h) -> asio::awaitable<TurnEnd> {
             Agent agent(ex2, r.spec(), r.services());
             asio::steady_timer t(ex2);
             t.expires_after(std::chrono::milliseconds(20));
@@ -487,9 +512,9 @@ TEST_CASE("loop: past 60 KB in one step, later results spill to a file", "[agent
     rig.provider.push(
         calls({call("r1", "read", {{"path", "a"}}), call("r2", "read", {{"path", "b"}})}));
     rig.provider.push(say("ok"));
-    std::vector<Message> history;
+    Messages history;
     run_async([&](auto ex) {
-        return [](auto ex2, Rig& r, std::vector<Message>& h) -> asio::awaitable<TurnEnd> {
+        return [](auto ex2, Rig& r, Messages& h) -> asio::awaitable<TurnEnd> {
             Agent agent(ex2, r.spec(), r.services());
             auto e = co_await agent.run("read both");
             h = agent.history();
@@ -512,9 +537,9 @@ TEST_CASE("loop: one result over 60 KB is spilled too, with a bounded head", "[a
     rig.tools.add("read", [&](const auto& c, const auto&) { return ok(c, huge); }, true);
     rig.provider.push(calls({call("r1", "read", {{"path", "a"}})}));
     rig.provider.push(say("ok"));
-    std::vector<Message> history;
+    Messages history;
     run_async([&](auto ex) {
-        return [](auto ex2, Rig& r, std::vector<Message>& h) -> asio::awaitable<TurnEnd> {
+        return [](auto ex2, Rig& r, Messages& h) -> asio::awaitable<TurnEnd> {
             Agent agent(ex2, r.spec(), r.services());
             auto e = co_await agent.run("read it");
             h = agent.history();
@@ -538,9 +563,9 @@ TEST_CASE("loop: a successful edit resets repeats within the same reply", "[agen
     rig.provider.push(
         calls({call("e", "edit", {{"path", "a.cpp"}}), call("r7", "read", {{"path", "a.cpp"}})}));
     rig.provider.push(say("done"));
-    std::vector<Message> history;
+    Messages history;
     run_async([&](auto ex) {
-        return [](auto ex2, Rig& r, std::vector<Message>& h) -> asio::awaitable<TurnEnd> {
+        return [](auto ex2, Rig& r, Messages& h) -> asio::awaitable<TurnEnd> {
             Agent agent(ex2, r.spec(), r.services());
             auto e = co_await agent.run("fix a.cpp");
             h = agent.history();
@@ -603,10 +628,10 @@ TEST_CASE("loop: an edit under any name the model spells keys on the tool that r
                              call("e4", "edit", {{"file_path", "src/net/d.cpp"}})}));
     rig.provider.push(calls({call("e5", "str_replace", {{"path", "src/ui/b.cpp"}})}));
     rig.provider.push(say("ok"));
-    std::vector<Message> history;
+    Messages history;
     std::vector<std::uint64_t> epochs;
     run_async([&](auto ex) {
-        return [](auto ex2, Rig& r, std::vector<Message>& h) -> asio::awaitable<TurnEnd> {
+        return [](auto ex2, Rig& r, Messages& h) -> asio::awaitable<TurnEnd> {
             Agent agent(ex2, r.spec(), r.services());
             auto e = co_await agent.run("go");
             h = agent.history();
@@ -635,9 +660,9 @@ TEST_CASE("loop: a repaired edit that worked is a new situation for the repeat c
     rig.provider.push(calls(
         {call("e", "str_replace", {{"path", "a.cpp"}}), call("r7", "read", {{"path", "a.cpp"}})}));
     rig.provider.push(say("done"));
-    std::vector<Message> history;
+    Messages history;
     run_async([&](auto ex) {
-        return [](auto ex2, Rig& r, std::vector<Message>& h) -> asio::awaitable<TurnEnd> {
+        return [](auto ex2, Rig& r, Messages& h) -> asio::awaitable<TurnEnd> {
             Agent agent(ex2, r.spec(), r.services());
             auto e = co_await agent.run("fix a.cpp");
             h = agent.history();
@@ -759,9 +784,9 @@ TEST_CASE("loop: the step's output cap and the tools' window follow the model's 
     rig.tools.add("read", [&](const auto& c, const auto&) { return ok(c, big); }, true);
     rig.provider.push(calls({call("r1", "read", {{"path", "a"}})}));
     rig.provider.push(say("ok"));
-    std::vector<Message> history;
+    Messages history;
     run_async([&](auto ex) {
-        return [](auto ex2, Rig& r, std::vector<Message>& h) -> asio::awaitable<TurnEnd> {
+        return [](auto ex2, Rig& r, Messages& h) -> asio::awaitable<TurnEnd> {
             auto spec = r.spec();
             spec.window = 1'000'000;
             spec.max_tokens = 1'000;
@@ -976,7 +1001,7 @@ TEST_CASE("loop: a run on a cancelled agent keeps nothing of its text", "[agent]
     Rig rig;
     rig.provider.push(say("fresh"));
     auto history = run_async([&](auto ex) {
-        return [](auto ex2, Rig& r) -> asio::awaitable<std::vector<Message>> {
+        return [](auto ex2, Rig& r) -> asio::awaitable<Messages> {
             Agent agent(ex2, r.spec(), r.services());
             agent.cancel();
             const auto dropped = co_await agent.run("abandoned task");
@@ -1043,9 +1068,9 @@ TEST_CASE("loop: notices count against the step cap; spill names never collide",
                              call("a_b", "read", {{"path", "b"}}),
                              call("c", "read", {{"path", "c"}})}));
     rig.provider.push(say("ok"));
-    std::vector<Message> history;
+    Messages history;
     run_async([&](auto ex) {
-        return [](auto ex2, Rig& r, std::vector<Message>& h) -> asio::awaitable<TurnEnd> {
+        return [](auto ex2, Rig& r, Messages& h) -> asio::awaitable<TurnEnd> {
             Agent agent(ex2, r.spec(), r.services());
             auto e = co_await agent.run("read");
             h = agent.history();
@@ -1087,9 +1112,9 @@ TEST_CASE("loop: each incoming message starts its own agent's tool turn", "[agen
         }
         return say("searched");
     });
-    std::vector<Message> history;
+    Messages history;
     run_async([&](auto ex) {
-        return [](auto ex2, Rig& r, std::vector<Message>& h) -> asio::awaitable<void> {
+        return [](auto ex2, Rig& r, Messages& h) -> asio::awaitable<void> {
             Agent lead(ex2, r.spec("main"), r.services());
             Agent worker(ex2, r.spec("worker:a"), r.services());
             const auto a = co_await lead.run("search");
@@ -1195,12 +1220,12 @@ TEST_CASE("loop: mail and reminders count against the step cap", "[agent][loop]"
         true);
     rig.provider.push(calls({call("r", "read", {{"path", "a"}})}));
     rig.provider.push(say("ok"));
-    std::vector<Message> history;
+    Messages history;
     run_async([&](auto ex) {
         return [](auto ex2,
                   Rig& r,
                   std::shared_ptr<Mailbox> box,
-                  std::vector<Message>& h) -> asio::awaitable<TurnEnd> {
+                  Messages& h) -> asio::awaitable<TurnEnd> {
             Agent agent(ex2, r.spec(), r.services(std::move(box)));
             auto e = co_await agent.run("read");
             h = agent.history();
@@ -1276,9 +1301,9 @@ TEST_CASE("loop: a spill preview never ends inside a UTF-8 character", "[agent][
     rig.tools.add("read", [&](const auto& c, const auto&) { return ok(c, big); }, true);
     rig.provider.push(calls({call("r", "read", {{"path", "a"}})}));
     rig.provider.push(say("ok"));
-    std::vector<Message> history;
+    Messages history;
     run_async([&](auto ex) {
-        return [](auto ex2, Rig& r, std::vector<Message>& h) -> asio::awaitable<TurnEnd> {
+        return [](auto ex2, Rig& r, Messages& h) -> asio::awaitable<TurnEnd> {
             Agent agent(ex2, r.spec(), r.services());
             auto e = co_await agent.run("read");
             h = agent.history();
@@ -1308,9 +1333,9 @@ TEST_CASE("loop: a failed spill's notice counts against the step cap", "[agent][
     rig.provider.push(
         calls({call("r1", "read", {{"path", "a"}}), call("r2", "read", {{"path", "b"}})}));
     rig.provider.push(say("ok"));
-    std::vector<Message> history;
+    Messages history;
     run_async([&](auto ex) {
-        return [](auto ex2, Rig& r, std::vector<Message>& h) -> asio::awaitable<TurnEnd> {
+        return [](auto ex2, Rig& r, Messages& h) -> asio::awaitable<TurnEnd> {
             Agent agent(ex2, r.spec(), r.services());
             auto e = co_await agent.run("read both");
             h = agent.history();
@@ -1329,8 +1354,7 @@ TEST_CASE("loop: a line the user queued stays unread when Esc ends the step", "[
     struct EscOnExchange final : Observer {
         Agent* agent = nullptr;
 
-        void on_exchange(std::string_view /*agent*/,
-                         const std::vector<Message>& /*history*/) override {
+        void on_exchange(std::string_view /*agent*/, const Messages& /*history*/) override {
             agent->cancel();
         }
     };
@@ -1453,9 +1477,9 @@ TEST_CASE("loop: the step's budget is shared fairly: small results whole, the bi
     }
     rig.provider.push(calls(step));
     rig.provider.push(say("ok"));
-    std::vector<Message> history;
+    Messages history;
     run_async([&](auto ex) {
-        return [](auto ex2, Rig& r, std::vector<Message>& h) -> asio::awaitable<TurnEnd> {
+        return [](auto ex2, Rig& r, Messages& h) -> asio::awaitable<TurnEnd> {
             Agent agent(ex2, r.spec(), r.services());
             auto e = co_await agent.run("read all");
             h = agent.history();
@@ -1630,7 +1654,7 @@ Message thinking_say(std::string text) {
     return m;
 }
 
-bool any_thinking(std::span<const Message> h) {
+bool any_thinking(const Messages& h) {
     return std::ranges::any_of(h, [](const Message& m) {
         return std::ranges::any_of(m.parts, [](const auto& p) {
             return std::holds_alternative<lol::provider::Thinking>(p);
@@ -1647,9 +1671,9 @@ TEST_CASE("loop: a 400 refusing replayed thinking strips it all and sends once m
     rig.provider.push(FakeProvider::Reply(std::unexpected(fake_error(
         400, R"({"error":{"message":"thinking block is bound to a different conversation"}})"))));
     rig.provider.push(say("second"));
-    std::vector<Message> kept;
+    Messages kept;
     auto end = run_async([&](auto ex) {
-        return [](auto ex2, Rig& r, std::vector<Message>& out) -> asio::awaitable<TurnEnd> {
+        return [](auto ex2, Rig& r, Messages& out) -> asio::awaitable<TurnEnd> {
             Agent agent(ex2, r.spec(), r.services());
             (void)co_await agent.run("one");
             auto e = co_await agent.run("two");
@@ -1748,9 +1772,9 @@ TEST_CASE("loop: a test run in the same reply as the edit it checks is current, 
                                  call(std::format("b{}", i), "bash", {{"command", "make test"}})}));
     }
     rig.provider.push(say("done"));
-    std::vector<Message> history;
+    Messages history;
     run_async([&](auto ex) {
-        return [](auto ex2, Rig& r, std::vector<Message>& h) -> asio::awaitable<TurnEnd> {
+        return [](auto ex2, Rig& r, Messages& h) -> asio::awaitable<TurnEnd> {
             Agent agent(ex2, r.spec(), r.services());
             auto e = co_await agent.run("fix a.cpp");
             h = agent.history();
@@ -1823,9 +1847,9 @@ TEST_CASE("loop: a call cut at max_tokens is told so, never counted as malformed
         rig.provider.push(std::move(cut));
     }
     rig.provider.push(say("done"));
-    std::vector<Message> history;
+    Messages history;
     run_async([&](auto ex) {
-        return [](auto ex2, Rig& r, std::vector<Message>& h) -> asio::awaitable<TurnEnd> {
+        return [](auto ex2, Rig& r, Messages& h) -> asio::awaitable<TurnEnd> {
             Agent agent(ex2, r.spec(), r.services());
             auto e = co_await agent.run("write big.cpp");
             h = agent.history();
@@ -1856,9 +1880,9 @@ TEST_CASE("loop: a spilled bash result keeps its head and its tail, where the ve
     rig.tools.add("bash", [&](const auto& c, const auto&) { return ok(c, log); });
     rig.provider.push(calls({call("b1", "bash", {{"command", "make test"}})}));
     rig.provider.push(say("ok"));
-    std::vector<Message> history;
+    Messages history;
     run_async([&](auto ex) {
-        return [](auto ex2, Rig& r, std::vector<Message>& h) -> asio::awaitable<TurnEnd> {
+        return [](auto ex2, Rig& r, Messages& h) -> asio::awaitable<TurnEnd> {
             Agent agent(ex2, r.spec(), r.services());
             auto e = co_await agent.run("test");
             h = agent.history();
@@ -1891,6 +1915,332 @@ TEST_CASE("loop: eight refused steps in a row end the turn, for the ladder to ta
     CHECK(rig.provider.requests().size() <= 16);
 }
 
+TEST_CASE("loop: a write to a scratch file leaves what was checked current", "[agent][loop]") {
+    const auto stale_after = [](std::string path) {
+        Rig rig;
+        rig.tools.add("bash",
+                      [](const auto& c, const auto&) { return ok(c, "exit=0 (1 ms)\nok"); });
+        rig.tools.add("write", [](const auto& c, const auto&) { return ok(c, "ok: written"); });
+        rig.provider.push(calls({call("b1", "bash", {{"command", "make test"}})}));
+        rig.provider.push(calls({call("w1", "write", {{"path", std::move(path)}})}));
+        rig.provider.push(say("done"));
+        run_async([&](auto ex) {
+            return [](auto ex2, Rig& r) -> asio::awaitable<TurnEnd> {
+                Agent agent(ex2, r.spec(), r.services());
+                co_return co_await agent.run("go");
+            }(ex, rig);
+        });
+        return rig.commands.last(2)[0].epoch < rig.commands.epoch();
+    };
+    CHECK(stale_after("src/a.cpp"));
+    CHECK(stale_after("tmpfile.py"));
+    CHECK_FALSE(stale_after("tmp/lol/probe.py"));
+    CHECK_FALSE(stale_after("tmp/notes.txt"));
+    CHECK_FALSE(stale_after("/run/user/1000/lol/scratchpad/7/x.py"));
+}
+
+TEST_CASE("loop: calls that never run, each time another way, end the turn", "[agent][loop]") {
+    // A cheap model that always wants to write the whole file in one call, or never finds a tool's
+    // name: every step costs a full reply and nothing happens. 40 steps are the test's own stop.
+    Rig rig;
+    int n = 0;
+    std::size_t most = 0;
+    std::string why;
+    SECTION("cut at the output limit") {
+        rig.provider.respond([&n](const auto&) {
+            auto reply = calls({call(std::format("w{}", ++n), "write", {})});
+            std::get<lol::provider::ToolCall>(reply.parts[0]).raw_args =
+                std::format(R"({{"path":"a","content":"{})",
+                            std::string(50, static_cast<char>('a' + (n % 20))));
+            reply.stop = lol::provider::StopReason::max_tokens;
+            return FakeProvider::Reply(std::move(reply));
+        });
+        most = 4;
+        why = "output limit";
+    }
+    SECTION("no such tool") {
+        rig.provider.respond([&n](const auto&) {
+            ++n;
+            return FakeProvider::Reply(
+                calls({call(std::format("u{}", n), std::format("tool_{}", n), {})}));
+        });
+        most = 12; // three move it to the next model, which gets its own eight
+        why = "unknown tool";
+    }
+    const auto end = run_async([&](auto ex) {
+        return [](auto ex2, Rig& r) -> asio::awaitable<TurnEnd> {
+            auto spec = r.spec();
+            spec.max_turns = 40;
+            Agent agent(ex2, std::move(spec), r.services());
+            co_return co_await agent.run("write a");
+        }(ex, rig);
+    });
+    CHECK(end.status == TurnEnd::Status::end_turn);
+    CHECK(end.text.contains(why));
+    CHECK(rig.provider.requests().size() <= most);
+}
+
+TEST_CASE("loop: a line put back by an Esc is in the next request once", "[agent][loop]") {
+    Rig rig;
+    auto inbox = std::make_shared<Mailbox>();
+    Agent* running = nullptr;
+    rig.tools.add("bash", [&](const auto& c, const auto&) {
+        inbox->post(Mail{"user", "use the pool"});
+        return ok(c, "exit=0 (1 ms)");
+    });
+    // The Esc comes at the next look at the disk: the line was taken, no request carried it.
+    int looks = 0;
+    rig.tools.on_step = [&](std::string_view) {
+        if (++looks == 2) {
+            running->cancel();
+        }
+    };
+    rig.provider.push(calls({call("b", "bash", {{"command", "x"}})}));
+    rig.provider.push(say("done"));
+    const auto lines = run_async([&](auto ex) {
+        return [](auto ex2,
+                  Rig& r,
+                  std::shared_ptr<Mailbox> box,
+                  Agent*& out) -> asio::awaitable<std::vector<std::string>> {
+            Agent agent(ex2, r.spec(), r.services(box));
+            out = &agent;
+            const auto end = co_await agent.run("go");
+            CHECK(end.status == TurnEnd::Status::cancelled);
+            CHECK(agent.user_lines().empty()); // else the goal has it twice, too
+            agent.clear_cancel();
+            std::string typed;
+            for (const auto& mail : box->drain()) {
+                typed += mail.text;
+            }
+            (void)co_await agent.run(typed);
+            co_return agent.user_lines();
+        }(ex, rig, inbox, running);
+    });
+    const auto sent = all_text(rig.provider.requests().back().messages);
+    INFO(sent);
+    const auto first = sent.find("use the pool");
+    REQUIRE(first != std::string::npos);
+    CHECK(sent.find("use the pool", first + 1) == std::string::npos);
+}
+
+TEST_CASE("loop: what it only waited is told apart from what it worked", "[agent][loop]") {
+    using namespace std::chrono_literals;
+    Rig rig;
+    rig.tools.news = std::make_shared<lol::tools::Reminders>();
+    std::shared_ptr<void> wait; // a `pr` wait, begun in the first step
+
+    struct Clock {
+        std::chrono::steady_clock::time_point time{};
+        bool replied = false;
+        bool waits = false; // the first look at the clock after the reply is where the wait begins
+    } clock;
+
+    rig.provider.respond([&](const auto& req) {
+        if (!std::exchange(clock.replied, true)) {
+            wait = lol::tools::Reminders::expect(rig.tools.news, true);
+        }
+        return FakeProvider::Reply(say(req.messages.size() == 1 ? "CI runs." : "Merged."));
+    });
+    const auto held = run_async([&](auto ex) {
+        return [](auto ex2,
+                  Rig& r,
+                  auto& w,
+                  auto& time) -> asio::awaitable<std::chrono::steady_clock::duration> {
+            auto services = r.services();
+            services.now = [&time] {
+                time.waits = time.replied;
+                return time.time;
+            };
+            Agent agent(ex2, r.spec(), services);
+            asio::co_spawn(
+                ex2,
+                [](Rig& rig2, auto& w2, auto& t2) -> asio::awaitable<void> {
+                    while (!t2.waits) {
+                        co_await asio::post(asio::use_awaitable);
+                    }
+                    t2.time += 20min; // CI took that long
+                    rig2.tools.news->push("checks passed");
+                    w2.reset();
+                }(r, w, time),
+                asio::detached);
+            (void)co_await agent.run("land it");
+            co_return agent.held();
+        }(ex, rig, wait, clock);
+    });
+    CHECK(held == 20min);
+}
+
+TEST_CASE("loop: a third look at the tree since their last mail waits for the agents at work",
+          "[agent][loop]") {
+    using namespace std::chrono_literals;
+    Rig rig;
+    const auto inbox = std::make_shared<Mailbox>();
+    auto worker = Mailbox::expect(inbox);
+    std::vector<std::size_t> unread; // when each look ran: mail that was there by then
+    rig.tools.add("bash", [&](const auto& c, const auto&) {
+        unread.push_back(inbox->count());
+        return ok(c, std::format("exit=0 (1 ms)\n M a{}.cpp", unread.size()));
+    });
+    rig.tools.add("edit", [](const auto& c, const auto&) { return ok(c, "ok: 1 edit"); });
+    const auto run = [&](std::vector<std::string> commands, std::chrono::milliseconds hold) {
+        for (const auto& command : commands) {
+            rig.provider.push(calls({command.starts_with("edit ")
+                                         ? call(command, "edit", {{"path", command.substr(5)}})
+                                         : call(command, "bash", {{"command", command}})}));
+        }
+        rig.provider.push(say("The workers are done."));
+        const std::size_t before_mail = commands.size();
+        run_async([&](auto ex) {
+            return [](auto ex2,
+                      Rig& r,
+                      std::shared_ptr<Mailbox> box,
+                      std::shared_ptr<void>& w,
+                      std::size_t requests,
+                      std::chrono::milliseconds h) -> asio::awaitable<void> {
+                auto spec = r.spec();
+                spec.look_hold = h;
+                Agent agent(ex2, spec, r.services(box));
+                asio::co_spawn(
+                    ex2,
+                    [](Rig& r2,
+                       std::shared_ptr<Mailbox> box2,
+                       std::shared_ptr<void>& w2,
+                       std::size_t n) -> asio::awaitable<void> {
+                        while (r2.provider.requests().size() < n) {
+                            co_await asio::post(asio::use_awaitable);
+                        }
+                        box2->post(Mail{.from = "impl:a", .text = "done: a.cpp"});
+                        w2.reset();
+                    }(r, box, w, requests),
+                    asio::detached);
+                (void)co_await agent.run("split it over workers");
+            }(ex, rig, inbox, worker, before_mail, hold);
+        });
+    };
+    SECTION("until their mail comes, whatever small things it did in between") {
+        run({"git status --short",
+             "cat a.cpp && make -n",
+             "cd . && git -C . diff --stat | tail -3",
+             "edit docs/plans/2026/01/01/001-x/status.yml",
+             "git log -1 --oneline"},
+            1h);
+        CHECK(unread == std::vector<std::size_t>{0, 0, 0, 1});
+    }
+    SECTION("a while at most") {
+        run({"git status --short", "git diff --stat", "git diff", "make test"}, 1ms);
+        CHECK(unread.size() == 4);
+    }
+    SECTION("not when it works itself") {
+        // An hour's hold would hang the test.
+        run({"git status --short", "git diff", "edit a.cpp", "git diff", "make test"}, 1h);
+        CHECK(unread.size() == 4);
+    }
+}
+
+TEST_CASE("loop: a call written as text is asked for once, and never delivered", "[agent][loop]") {
+    constexpr std::string_view kCall = R"({"command":"git commit -m x","description":"Commit"})";
+    constexpr std::string_view kDone = "Done.\nChanged: a.cpp\nVerified: make test → 0";
+    Rig rig;
+    int committed = 0;
+    rig.tools.add("bash", [&committed](const auto& c, const auto&) {
+        ++committed;
+        return ok(c, "exit=0 (1 ms)");
+    });
+    rig.tools.schemas["bash"] =
+        boost::json::parse(R"({"type":"object","properties":{"command":{"type":"string"},
+                               "description":{"type":"string"}},"required":["command"]})")
+            .as_object();
+    const auto run = [&rig] {
+        return run_async([&](auto ex) {
+            return [](auto ex2, Rig& r) -> asio::awaitable<TurnEnd> {
+                Agent agent(ex2, r.spec(), r.services());
+                co_return co_await agent.run("fix a.cpp");
+            }(ex, rig);
+        });
+    };
+    SECTION("it makes the call then, and its report is kept") {
+        rig.provider.push(say(std::format("{}\n\n{}", kCall, kDone)));
+        rig.provider.push(calls({call("b1", "bash", {{"command", "git commit -m x"}})}));
+        rig.provider.push(say("Committed."));
+        CHECK(run().text == std::format("{}\n\nSince then:\nCommitted.", kDone));
+        CHECK(committed == 1);
+        CHECK(last_text(rig.provider.requests()[1]).contains("written as text"));
+    }
+    SECTION("asked once only") {
+        rig.provider.push(say(std::format("{}\n\n{}", kCall, kDone)));
+        rig.provider.push(say(std::format("{}\n\n{}", kCall, kDone)));
+        CHECK(run().text == kDone);
+    }
+    SECTION("with its name it needs no text behind it") {
+        rig.provider.push(say(R"({"name":"bash","arguments":{"command":"ls"}})"));
+        rig.provider.push(say("done"));
+        CHECK(run().text == "done");
+    }
+    SECTION("an answer that is JSON, or shows some, is an answer") {
+        const std::string answer = GENERATE(std::string(R"({"command":"ls"})"),
+                                            std::string("{\"port\":8080}\nThat is all."),
+                                            std::string("Run {\"command\":\"ls\"} yourself."),
+                                            std::string("{not json} and more"));
+        rig.provider.push(say(std::string(answer)));
+        CHECK(run().text == answer);
+    }
+}
+
+TEST_CASE("loop: a report sent with a last call is not lost to the word after it",
+          "[agent][loop]") {
+    constexpr std::string_view kDone = "Done.\nChanged: a.cpp\nVerified: make test → 0";
+    Rig rig;
+    rig.tools.add("bash", [](const auto& c, const auto&) { return ok(c, "exit=0 (1 ms)"); });
+    rig.provider.push(calls({call("b1", "bash", {{"command", "git push"}})}, std::string(kDone)));
+    rig.provider.push(say("Pushed."));
+    const auto end = run_async([&](auto ex) {
+        return [](auto ex2, Rig& r) -> asio::awaitable<TurnEnd> {
+            Agent agent(ex2, r.spec(), r.services());
+            co_return co_await agent.run("fix a.cpp");
+        }(ex, rig);
+    });
+    CHECK(end.status == TurnEnd::Status::end_turn);
+    CHECK(end.text == std::format("{}\n\nSince then:\nPushed.", kDone));
+}
+
+TEST_CASE("loop: a report that ticks the list off in the same reply ends the turn there",
+          "[agent][loop]") {
+    constexpr std::string_view kDone = "Done.\nChanged: a.cpp\nVerified: make test → 0";
+    Rig rig;
+    bool fails = false;
+    rig.tools.add("todo", [&fails](const auto& c, const auto&) {
+        return lol::provider::ToolResult{c.id, "[x] fix a.cpp", fails};
+    });
+    rig.tools.add("bash", [](const auto& c, const auto&) { return ok(c, "exit=0 (1 ms)"); });
+    std::string beside = "todo";
+    std::size_t requests = 1;
+    SECTION("only the list") {
+    }
+    SECTION("the list was refused: it says so to the model") {
+        fails = true;
+        requests = 2;
+    }
+    SECTION("real work beside it goes on") {
+        beside = "bash";
+        requests = 2;
+    }
+    rig.provider.push(calls({call("t1", beside, {{"command", "ls"}})}, std::string(kDone)));
+    rig.provider.push(say(std::string(kDone)));
+    const auto end = run_async([&](auto ex) {
+        return [](auto ex2, Rig& r) -> asio::awaitable<TurnEnd> {
+            Agent agent(ex2, r.spec(), r.services());
+            auto first = co_await agent.run("fix a.cpp");
+            CHECK(agent.history().back().role == (r.provider.pending() == 1
+                                                      ? lol::provider::Role::tool
+                                                      : lol::provider::Role::assistant));
+            co_return first;
+        }(ex, rig);
+    });
+    CHECK(end.status == TurnEnd::Status::end_turn);
+    CHECK(end.text == kDone);
+    CHECK(rig.provider.requests().size() == requests);
+}
+
 TEST_CASE("loop: calls whose arguments did not parse differ by what was sent", "[agent][loop]") {
     lol::provider::ToolCall a;
     a.name = "write";
@@ -1914,20 +2264,20 @@ TEST_CASE("loop: a 400 naming a picture drops the newest pictures only, in the p
             lol::provider::Image{.media_type = "image/png", .base64 = std::move(data)});
         return m;
     };
-    std::vector<Message> seed{user_message("look"),
-                              calls({call("r1", "read", {{"path", "old.png"}})}),
-                              shot("r1", "T0xE"),
-                              say("seen"),
-                              user_message("and this one"),
-                              calls({call("r2", "read", {{"path", "full-page.png"}})}),
-                              shot("r2", "TkVX"),
-                              say("seen too")};
+    Messages seed{user_message("look"),
+                  calls({call("r1", "read", {{"path", "old.png"}})}),
+                  shot("r1", "T0xE"),
+                  say("seen"),
+                  user_message("and this one"),
+                  calls({call("r2", "read", {{"path", "full-page.png"}})}),
+                  shot("r2", "TkVX"),
+                  say("seen too")};
     rig.provider.push(FakeProvider::Reply(std::unexpected(fake_error(
         400,
         R"({"error":{"message":"messages.6.content.1.image: image dimensions exceed max allowed size: 8000 pixels"}})"))));
     rig.provider.push(say("compared"));
     auto end = run_async([&](auto ex) {
-        return [](auto ex2, Rig& r, std::vector<Message> h) -> asio::awaitable<TurnEnd> {
+        return [](auto ex2, Rig& r, Messages h) -> asio::awaitable<TurnEnd> {
             Agent agent(ex2, r.spec(), r.services());
             const auto restored = agent.restore(std::move(h));
             REQUIRE(restored);
@@ -1943,7 +2293,7 @@ TEST_CASE("loop: a 400 naming a picture drops the newest pictures only, in the p
     };
     CHECK(images(reqs[1].messages[2]) == 1); // the older picture stays
     CHECK(images(reqs[1].messages[6]) == 0);
-    const auto said = all_text(std::span(reqs[1].messages).subspan(6, 1));
+    const auto said = all_text({reqs[1].messages[6]});
     CHECK(said.contains("8000 pixels"));
     CHECK_FALSE(said.contains("cannot see images"));
 }
@@ -1960,14 +2310,14 @@ TEST_CASE("loop: a 400 naming an older picture by its place drops that one, neve
             lol::provider::Image{.media_type = "image/png", .base64 = std::move(data)});
         return m;
     };
-    std::vector<Message> seed{user_message("look"),
-                              calls({call("r1", "read", {{"path", "huge.png"}})}),
-                              shot("r1", "T0xE"),
-                              say("seen"),
-                              user_message("and this one"),
-                              calls({call("r2", "read", {{"path", "small.png"}})}),
-                              shot("r2", "TkVX"),
-                              say("seen too")};
+    Messages seed{user_message("look"),
+                  calls({call("r1", "read", {{"path", "huge.png"}})}),
+                  shot("r1", "T0xE"),
+                  say("seen"),
+                  user_message("and this one"),
+                  calls({call("r2", "read", {{"path", "small.png"}})}),
+                  shot("r2", "TkVX"),
+                  say("seen too")};
     auto refusal = fake_error(
         400,
         R"({"error":{"message":"messages.2.content.0.content.0: image exceeds 5 MB maximum"}})");
@@ -1975,7 +2325,7 @@ TEST_CASE("loop: a 400 naming an older picture by its place drops that one, neve
     rig.provider.push(FakeProvider::Reply(std::unexpected(std::move(refusal))));
     rig.provider.push(say("compared"));
     auto end = run_async([&](auto ex) {
-        return [](auto ex2, Rig& r, std::vector<Message> h) -> asio::awaitable<TurnEnd> {
+        return [](auto ex2, Rig& r, Messages h) -> asio::awaitable<TurnEnd> {
             Agent agent(ex2, r.spec(), r.services());
             const auto restored = agent.restore(std::move(h));
             REQUIRE(restored);
@@ -1991,7 +2341,7 @@ TEST_CASE("loop: a 400 naming an older picture by its place drops that one, neve
     };
     CHECK(images(reqs[1].messages[2]) == 0);
     CHECK(images(reqs[1].messages[6]) == 1); // the newer, valid picture stays
-    CHECK(all_text(std::span(reqs[1].messages).subspan(2, 1)).contains("5 MB"));
+    CHECK(all_text({reqs[1].messages[2]}).contains("5 MB"));
 }
 
 TEST_CASE("loop: a report continued after a cut is the whole report, first line included",
@@ -2055,9 +2405,9 @@ TEST_CASE("loop: reads in rotation that bring nothing new get one reminder, neve
         }
     }
     rig.provider.push(say("done"));
-    std::vector<Message> history;
+    Messages history;
     run_async([&](auto ex) {
-        return [](auto ex2, Rig& r, std::vector<Message>& h) -> asio::awaitable<TurnEnd> {
+        return [](auto ex2, Rig& r, Messages& h) -> asio::awaitable<TurnEnd> {
             Agent agent(ex2, r.spec(), r.services());
             auto e = co_await agent.run("look around");
             h = agent.history();

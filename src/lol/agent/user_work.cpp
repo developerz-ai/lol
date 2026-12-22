@@ -3,6 +3,7 @@
 #include "lol/agent/files.hpp"
 
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <format>
@@ -112,6 +113,21 @@ std::int64_t changed_ns(const fs::path& path) {
 }
 
 } // namespace
+
+OwnOutput::OwnOutput() {
+    for (const int fd : {STDOUT_FILENO, STDERR_FILENO}) {
+        struct stat st{};
+        if (::fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
+            files_.push_back({.device = st.st_dev, .inode = st.st_ino});
+        }
+    }
+}
+
+bool OwnOutput::holds(const fs::path& file) const {
+    struct stat st{};
+    return !files_.empty() && ::lstat(file.c_str(), &st) == 0 && S_ISREG(st.st_mode) &&
+           std::ranges::contains(files_, Id{.device = st.st_dev, .inode = st.st_ino});
+}
 
 std::int64_t wall_clock_ns() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(

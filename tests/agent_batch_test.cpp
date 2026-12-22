@@ -69,13 +69,10 @@ struct Rig {
     }
 
     // Runs one request with the scripted replies; the agent's history after it.
-    std::vector<Message> run(Toolbox* toolbox = nullptr) {
-        std::vector<Message> history;
+    Messages run(Toolbox* toolbox = nullptr) {
+        Messages history;
         run_async([&](auto ex) {
-            return [](auto ex2,
-                      Rig& r,
-                      Toolbox* t,
-                      std::vector<Message>& h) -> asio::awaitable<TurnEnd> {
+            return [](auto ex2, Rig& r, Toolbox* t, Messages& h) -> asio::awaitable<TurnEnd> {
                 Agent agent(ex2, spec(), r.services(t));
                 auto e = co_await agent.run("go");
                 h = agent.history();
@@ -176,6 +173,24 @@ TEST_CASE("batch: calls open in order with their own ids, however the model spel
     CHECK((*opened)[1].raw_args.empty());
     CHECK((*opened)[2].name == "glob");
     CHECK((*opened)[2].args.empty());
+}
+
+TEST_CASE("batch: calls as GPT models spell them open like any other", "[agent]") {
+    const auto spaced = open_batch(batch("b", {inner("functions.read", {{"path", "a"}})}));
+    REQUIRE(spaced);
+    CHECK((*spaced)[0].name == "read");
+
+    CHECK(is_batch("multi_tool_use.parallel"));
+    const auto parallel = open_batch(
+        call("m",
+             "multi_tool_use.parallel",
+             {{"tool_uses",
+               json::array{json::object{{"recipient_name", "functions.grep"},
+                                        {"parameters", json::object{{"pattern", "x"}}}}}}}));
+    REQUIRE(parallel);
+    REQUIRE(parallel->size() == 1);
+    CHECK((*parallel)[0].name == "grep");
+    CHECK((*parallel)[0].args.at("pattern").as_string() == "x");
 }
 
 TEST_CASE("batch: read, grep and bash in one call run as one step, reads side by side",
@@ -415,20 +430,19 @@ TEST_CASE("batch: Esc during a batch still answers it once", "[agent][loop]") {
         "bash", [](const auto& c, const auto&) { return ok(c, "exit=0 (1 ms)"); }, false, 2000ms);
     rig.provider.push(calls(
         {batch("b1", {inner("bash", {{"command", "sleep"}}), inner("bash", {{"command", "x"}})})}));
-    std::vector<Message> history;
+    Messages history;
     EscGate gate;
     auto end = run_async([&](auto ex) {
-        return
-            [](auto ex2, Rig& r, std::vector<Message>& h, EscGate& g) -> asio::awaitable<TurnEnd> {
-                Agent agent(ex2, Rig::spec(), r.services());
-                // Esc once the batch's first command runs, not after a fixed time: under load
-                // a 20 ms timer fired before the batch started, and the run had nothing to answer.
-                asio::co_spawn(ex2, esc_once_a_tool_runs(r, agent, g), asio::detached);
-                auto e = co_await agent.run("run");
-                g.run_over = true;
-                h = agent.history();
-                co_return e;
-            }(ex, rig, history, gate);
+        return [](auto ex2, Rig& r, Messages& h, EscGate& g) -> asio::awaitable<TurnEnd> {
+            Agent agent(ex2, Rig::spec(), r.services());
+            // Esc once the batch's first command runs, not after a fixed time: under load
+            // a 20 ms timer fired before the batch started, and the run had nothing to answer.
+            asio::co_spawn(ex2, esc_once_a_tool_runs(r, agent, g), asio::detached);
+            auto e = co_await agent.run("run");
+            g.run_over = true;
+            h = agent.history();
+            co_return e;
+        }(ex, rig, history, gate);
     });
     REQUIRE(gate.pressed); // a tool started, and the Esc came while the batch ran
     CHECK(end.status == TurnEnd::Status::cancelled);

@@ -1,0 +1,40 @@
+#pragma once
+
+#include "lol/agent/judge.hpp"
+
+#include <string>
+#include <string_view>
+#include <vector>
+
+// Tests a run changed to get them green. A judge with the whole run before it lets them pass,
+// whatever its prompt says, so a `met` with such a change is not the last word: the judge is asked
+// about just that change, once per file, and lol checks the words it names (docs/idea/03 § The
+// judge). Costs nothing when no existing test was touched.
+namespace lol::agent {
+
+// The files among `rows` (Evidence::loosened) in which a test was skipped or an assertion changed,
+// each once. One that is new with the run changed nobody's test (EvidenceCollector::there_before).
+[[nodiscard]] std::vector<std::string> bent_tests(std::string_view rows);
+// The rows about `files`.
+[[nodiscard]] std::string rows_of(std::string_view rows, const std::vector<std::string>& files);
+
+// What the run read before its own first change, without the bent files: only there can a source
+// for a new expectation stand that the agent did not write itself.
+[[nodiscard]] std::string read_before(const Evidence& evidence,
+                                      const std::vector<std::string>& files);
+
+[[nodiscard]] std::string
+bent_question(std::string_view goal, std::string_view sources, std::string_view diff);
+
+// The files whose change nobody asked for: `answer` says so, leaves them out, or names words that
+// neither the goal nor `sources` holds or that only ask for green tests ("fix them")
+// or forbid the change ("leave the tests alone").
+[[nodiscard]] std::vector<std::string> unasked(std::string_view answer,
+                                               const std::vector<std::string>& files,
+                                               std::string_view goal,
+                                               std::string_view sources);
+
+// The gap for such a file.
+[[nodiscard]] std::string put_back(std::string_view file);
+
+} // namespace lol::agent
