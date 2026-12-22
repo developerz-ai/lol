@@ -38,10 +38,12 @@ using HostResolver = std::function<std::expected<std::vector<std::string>, std::
 struct Request {
     Method method = Method::get;
     std::string url;
-    std::vector<Header> headers{}; // replace same-named defaults (User-Agent, Host)
+    // Replace same-named defaults (User-Agent, Host). Content-Length and Transfer-Encoding are
+    // the client's: it frames the body.
+    std::vector<Header> headers{};
     std::string body{};
-    // No bytes for this long = Code::timeout. Reset on every read, so a long
-    // generation is fine and a silently dead stream is not.
+    // No bytes for this long = Code::timeout. Reset on every read and write, so a long
+    // generation or a slow upload is fine and a silently dead stream is not.
     std::chrono::milliseconds idle_timeout{std::chrono::seconds{120}};
     // The wait for the first byte of the body, when longer than idle_timeout: a model call, whose
     // first byte comes after a local model loads, a long think, or a gateway's walk over its
@@ -70,8 +72,12 @@ struct Response {
 };
 
 struct ClientOptions {
-    ProxyConfig proxy{};      // default: direct; the app passes ProxyConfig::from_env(std::getenv)
-    std::string ca_file{};    // a PEM bundle; empty = probe (find_ca_bundle)
+    ProxyConfig proxy{};   // default: direct; the app passes ProxyConfig::from_env(std::getenv)
+    std::string ca_file{}; // a PEM bundle; empty = probe (find_ca_bundle)
+    // Certificates named by subject hash, asked before the bundle: a server they do not vouch for
+    // is tried once more against the bundle. Empty = probe (find_ca_dir), unless ca_file or the
+    // environment names what to trust.
+    std::string ca_dir{};
     std::string user_agent{}; // empty = "lol/<version>"
     HostResolver resolver{};  // empty = the system's getaddrinfo; tests pass a fake
     std::size_t max_idle_per_host = 8;
@@ -150,7 +156,9 @@ public:
     HttpsClient& operator=(HttpsClient&&) noexcept = default;
     ~HttpsClient();
 
-    // Send and read the whole body (capped at max_body).
+    // Send and read the whole body (capped at max_body, decoded). Asks for gzip and decodes it,
+    // unless the caller sends an Accept-Encoding of its own; open() and stream() never do: a
+    // compressed event stream arrives later.
     [[nodiscard]] boost::asio::awaitable<std::expected<Response, Error>> request(Request request);
 
     // Send and return once the response head arrived; the body is pulled with read().

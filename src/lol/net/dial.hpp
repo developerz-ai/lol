@@ -1,12 +1,13 @@
 #pragma once
 
-// Internal to lol::net (and its tests): TCP connect with happy eyeballs.
+// Internal to lol::net (and its tests): TCP connect with happy eyeballs, the pace of a lookup.
 
 #include "lol/net/error.hpp"
 
 #include <boost/asio/awaitable.hpp>
 #include <boost/asio/ip/tcp.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <expected>
 #include <optional>
@@ -27,5 +28,12 @@ interleave_families(std::span<const boost::asio::ip::tcp::endpoint> endpoints);
 dial(std::vector<boost::asio::ip::tcp::endpoint> endpoints,
      std::chrono::milliseconds delay,
      std::chrono::milliseconds timeout);
+
+// How long to wait before asking a running name lookup again, `waited` into it: a tenth of that, so
+// an answer is noticed at most a tenth late, within 1 to 20 ms.
+[[nodiscard]] constexpr std::chrono::milliseconds lookup_pause(std::chrono::milliseconds waited) {
+    using std::chrono::milliseconds;
+    return std::clamp(waited / 10, milliseconds{1}, milliseconds{20});
+}
 
 } // namespace lol::net::detail

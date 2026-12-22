@@ -1074,6 +1074,29 @@ TEST_CASE("e2e: lol --version onto a full disk exits 1 and says so", "[e2e]") {
     CHECK(result->out.contains("lol: "));
 }
 
+TEST_CASE("e2e: lol with stdout and stderr both full exits, never aborts", "[e2e]") {
+    struct Case {
+        std::string flag;
+        int status;
+    };
+
+    const TempDir dir{"lol-e2e-both-full"};
+    for (const auto& c :
+         {Case{.flag = "-h", .status = 1}, Case{.flag = "--no-such", .status = 2}}) {
+        INFO(c.flag);
+        const auto result = run_capture({"bash",
+                                         "-c",
+                                         "\"$0\" \"$1\" >/dev/full 2>/dev/full; echo \"status=$?\"",
+                                         lol_binary().string(),
+                                         c.flag},
+                                        dir.path(),
+                                        {"PATH=/usr/bin:/bin"});
+        REQUIRE(result.has_value());
+        INFO(show(*result));
+        CHECK(result->out.starts_with(std::format("status={}\n", c.status)));
+    }
+}
+
 TEST_CASE("e2e: lol -p on a terminal prints the report without its escape sequences", "[e2e]") {
     ScriptedModel model{kModel};
     model.main({{Say{"\x1b]0;pwned-title\x07"

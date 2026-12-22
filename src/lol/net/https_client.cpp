@@ -1,6 +1,7 @@
 #include "lol/net/https_client.hpp"
 
 #include "lol/net/ca.hpp"
+#include "lol/net/decode.hpp"
 #include "lol/net/dial.hpp"
 #include "lol/net/url.hpp"
 #include "lol/version.hpp"
@@ -27,12 +28,8 @@
 #include <boost/beast/core/stream_traits.hpp>
 #include <boost/beast/core/tcp_stream.hpp>
 #include <boost/beast/http/buffer_body.hpp>
-#include <boost/beast/http/empty_body.hpp>
 #include <boost/beast/http/error.hpp>
 #include <boost/beast/http/parser.hpp>
-#include <boost/beast/http/read.hpp>
-#include <boost/beast/http/string_body.hpp>
-#include <boost/beast/http/write.hpp>
 
 #include <algorithm>
 #include <array>
@@ -64,12 +61,15 @@ namespace ssl = asio::ssl;
 using asio::ip::tcp;
 using Clock = std::chrono::steady_clock;
 using TlsStream = ssl::stream<beast::tcp_stream>;
+using Parser = http::response_parser<http::buffer_body>;
 
 constexpr auto kTuple = asio::as_tuple(asio::use_awaitable);
 constexpr std::size_t kReadBuffer = std::size_t{64} << 10U;
 constexpr std::size_t kHeaderLimit = std::size_t{64} << 10U;
 constexpr std::size_t kHeadRead = std::size_t{4} << 10U; // one raw read while awaiting the head
 constexpr std::size_t kErrorBodyLimit = std::size_t{1} << 20U;
+constexpr std::size_t kFirstWrite = std::size_t{16} << 10U; // one TLS record: head and body start
+constexpr std::size_t kMaxWrite = std::size_t{1} << 20U;    // offered to the socket at once
 constexpr int kKeepAliveIdleSeconds = 30;
 constexpr std::size_t kMaxIdleTotal = 64;      // idle sockets across every origin
 constexpr std::size_t kMaxCachedSessions = 64; // TLS sessions, one per host
@@ -77,8 +77,8 @@ constexpr std::size_t kMaxDnsEntries = 256;
 constexpr std::size_t kMaxLookups = 32; // lookup threads alive in the process
 constexpr unsigned kMaxInterim = 8;     // 1xx heads before the final one
 
-constexpr std::array<std::string_view, 5> kCrossOriginSafe = {
-    "accept", "accept-language", "cache-control", "content-type", "user-agent"};
+constexpr std::array<std::string_view, 6> kCrossOriginSafe = {
+    "accept", "accept-encoding", "accept-language", "cache-control", "content-type", "user-agent"};
 
 struct SessionFree {
     void operator()(SSL_SESSION* session) const noexcept { SSL_SESSION_free(session); }
@@ -93,22 +93,22 @@ bool iequals(std::string_view a, std::string_view b) {
     });
 }
 
-http::verb to_verb(Method method) {
+std::string_view name_of(Method method) {
     switch (method) {
     case Method::get:
-        return http::verb::get;
+        return "GET";
     case Method::head:
-        return http::verb::head;
+        return "HEAD";
     case Method::post:
-        return http::verb::post;
+        return "POST";
     case Method::put:
-        return http::verb::put;
+        return "PUT";
     case Method::patch:
-        return http::verb::patch;
+        return "PATCH";
     case Method::delete_:
-        return http::verb::delete_;
+        return "DELETE";
     }
-    return http::verb::get;
+    return "GET";
 }
 
 std::string base64(std::string_view in) {
@@ -193,11 +193,11 @@ struct Connection {
     Connection(std::string pool_key,
                std::string tls_host,
                asio::execution_context* context,
-               Transport t)
+               tcp::socket socket)
         : key(std::move(pool_key))
         , owner(context)
         , host(std::move(tls_host))
-        , transport(std::move(t)) {}
+        , transport(std::in_place_type<beast::tcp_stream>, std::move(socket)) {}
 
     std::string key;
     asio::execution_context* owner; // the io_context whose services run this socket
@@ -245,6 +245,12 @@ struct Connection {
         return held != nullptr ? held->get() : nullptr;
     }
 
+    // Puts TLS over the plain socket; the handshake is the caller's.
+    void start_tls(ssl::context& context) {
+        auto tls = std::make_unique<TlsStream>(std::move(tcp()), context);
+        transport = std::move(tls);
+    }
+
     void close() {
         boost::system::error_code ignored; // the socket is being thrown away
         tcp().socket().close(ignored);
@@ -254,6 +260,89 @@ struct Connection {
 } // namespace detail
 
 using detail::Connection;
+
+namespace {
+
+// Asked as `is_cancelled(co_await asio::this_coro::cancellation_state)`: every other co_await of a
+// cancelled coroutine throws.
+bool is_cancelled(const asio::cancellation_state& state) {
+    return state.cancelled() != asio::cancellation_type::none;
+}
+
+// Sends `head`, then `body`; no error once all of it was handed to the socket, a cancellation that
+// arrived with the last piece included. The timeout restarts with each piece the socket takes, so
+// a long history on a slow uplink is not taken for a dead peer.
+asio::awaitable<boost::system::error_code> write_all(Connection& c,
+                                                     std::string_view head,
+                                                     std::string_view body,
+                                                     std::chrono::milliseconds timeout) {
+    for (std::string_view left : {head, body}) {
+        while (!left.empty()) {
+            if (is_cancelled(co_await asio::this_coro::cancellation_state)) {
+                co_return asio::error::operation_aborted;
+            }
+            const asio::const_buffer piece(left.data(), std::min(left.size(), kMaxWrite));
+            c.expires_after(timeout);
+            auto [ec, n] = co_await c.with_stream(
+                [&](auto& stream) { return stream.async_write_some(piece, kTuple); });
+            c.finished();
+            left.remove_prefix(n);
+            if (ec) {
+                co_return ec;
+            }
+        }
+    }
+    co_return boost::system::error_code{};
+}
+
+// One read of at most `max` bytes into the connection's buffer; how many came.
+asio::awaitable<std::pair<boost::system::error_code, std::size_t>> read_raw(Connection& c,
+                                                                            std::size_t max) {
+    auto [ec, n] = co_await c.with_stream(
+        [&](auto& stream) { return stream.async_read_some(c.buffer.prepare(max), kTuple); });
+    c.finished();
+    c.buffer.commit(n);
+    co_return std::pair{ec, n};
+}
+
+// A request's head as it goes on the wire. `headers` replace the defaults (Host, User-Agent) and
+// each other by name, the last one wins; the framing of the body is the client's alone.
+std::string head_of(const Request& request,
+                    std::string_view target,
+                    std::string_view host,
+                    std::string_view user_agent,
+                    std::string_view proxy_authorization) {
+    std::vector<std::pair<std::string_view, std::string_view>> fields{{"Host", host},
+                                                                      {"User-Agent", user_agent}};
+    const auto set = [&fields](std::string_view name, std::string_view value) {
+        std::erase_if(fields, [&](const auto& field) { return iequals(field.first, name); });
+        fields.emplace_back(name, value);
+    };
+    for (const auto& [name, value] : request.headers) {
+        // Proxy credentials come only from the proxy URL, and only reach the proxy.
+        if (!iequals(name, "proxy-authorization") && !iequals(name, "content-length") &&
+            !iequals(name, "transfer-encoding")) {
+            set(name, value);
+        }
+    }
+    if (!proxy_authorization.empty()) {
+        set("Proxy-Authorization", proxy_authorization);
+    }
+    std::string length;
+    if (!request.body.empty() || request.method == Method::post || request.method == Method::put ||
+        request.method == Method::patch) {
+        length = std::to_string(request.body.size());
+        set("Content-Length", length);
+    }
+    std::string head = std::format("{} {} HTTP/1.1\r\n", name_of(request.method), target);
+    for (const auto& [name, value] : fields) {
+        head.append(name).append(": ").append(value).append("\r\n");
+    }
+    head += "\r\n";
+    return head;
+}
+
+} // namespace
 
 // ---- client --------------------------------------------------------------------
 
@@ -337,11 +426,20 @@ struct ClientCore : std::enable_shared_from_this<ClientCore> {
     std::unordered_map<std::string, std::deque<std::unique_ptr<Connection>>> pool;
 
     std::map<std::string, SessionPtr, std::less<>> sessions;
-    std::optional<std::expected<ssl::context, Error>> tls_context; // built on first https use
-    std::unordered_set<const asio::execution_context*> watched;    // contexts with a PoolService
+    // Built on first https use. The certificate directory alone, while its answers do: reading the
+    // bundle parses every certificate in it, over 10 ms.
+    std::optional<std::optional<ssl::context>> directory_context;
+    std::optional<std::expected<ssl::context, Error>> bundle_context;
+    bool ask_bundle = false; // the directory rejected a server: the bundle has the last word
+    std::unordered_set<const asio::execution_context*> watched; // contexts with a PoolService
     std::shared_ptr<DnsState> dns = std::make_shared<DnsState>();
 
-    std::expected<ssl::context*, Error> context();
+    struct Trust {
+        ssl::context* context = nullptr;
+        bool directory = false; // only the certificate directory is trusted
+    };
+
+    std::expected<Trust, Error> trust();
     std::unique_ptr<Connection> take_idle(const std::string& key);
     void release(std::unique_ptr<Connection> conn);
     void collect_stale(Clock::time_point now, std::vector<std::unique_ptr<Connection>>& out);
@@ -356,10 +454,16 @@ struct ClientCore : std::enable_shared_from_this<ClientCore> {
             const std::optional<Url>& proxy,
             std::string key,
             asio::execution_context* owner);
+    asio::awaitable<std::expected<std::unique_ptr<Connection>, Error>>
+    connect_once(const Url& url,
+                 const std::optional<Url>& proxy,
+                 std::string key,
+                 asio::execution_context* owner,
+                 bool& ask_again);
     asio::awaitable<std::expected<void, Error>>
-    tunnel(beast::tcp_stream& stream, const Url& url, const Url& proxy) const;
-    asio::awaitable<std::expected<std::unique_ptr<TlsStream>, Error>>
-    handshake(beast::tcp_stream stream, const Url& url);
+    tunnel(Connection& conn, const Url& url, const Url& proxy) const;
+    asio::awaitable<std::expected<void, Error>>
+    handshake(Connection& conn, const Url& url, bool& ask_again);
     asio::awaitable<std::expected<Stream, Error>>
     open_once(std::shared_ptr<ClientCore> self, const Url& url, const Request& request);
 };
@@ -370,7 +474,7 @@ using detail::ClientCore;
 
 namespace {
 
-std::expected<ssl::context, Error> make_tls_context(const std::string& ca_file) {
+ssl::context client_context() {
     ssl::context ctx(ssl::context::tls_client);
     SSL_CTX* native = ctx.native_handle();
     SSL_CTX_set_min_proto_version(native, TLS1_2_VERSION);
@@ -380,7 +484,29 @@ std::expected<ssl::context, Error> make_tls_context(const std::string& ca_file) 
         8, 'h', 't', 't', 'p', '/', '1', '.', '1'};
     SSL_CTX_set_alpn_protos(native, kAlpn.data(), kAlpn.size());
     ctx.set_verify_mode(ssl::verify_peer);
+    return ctx;
+}
 
+// Trusts what the certificate directory holds, read one certificate at a time as servers ask for
+// it. None when there is no such directory, or when the user named the certificates to trust.
+std::optional<ssl::context> make_directory_context(const ClientOptions& options) {
+    std::optional<std::string> dir;
+    if (!options.ca_dir.empty()) {
+        dir = options.ca_dir;
+    } else if (options.ca_file.empty() && !names_ca(std::getenv)) {
+        dir = find_ca_dir(holds_hashed_certificates);
+    }
+    if (!dir) {
+        return std::nullopt;
+    }
+    auto ctx = client_context();
+    boost::system::error_code ec;
+    ctx.add_verify_path(*dir, ec);
+    return ec ? std::nullopt : std::optional(std::move(ctx)); // the bundle still answers
+}
+
+std::expected<ssl::context, Error> make_bundle_context(const std::string& ca_file) {
+    auto ctx = client_context();
     boost::system::error_code ec;
     const auto source = find_ca_bundle(ca_file, std::getenv, path_exists);
     if (!source) {
@@ -412,15 +538,24 @@ pool_key(const Url& url, const std::optional<Url>& proxy, const asio::execution_
 
 } // namespace
 
-std::expected<ssl::context*, Error> ClientCore::context() {
+std::expected<ClientCore::Trust, Error> ClientCore::trust() {
     const std::scoped_lock lock(mutex);
-    if (!tls_context) {
-        tls_context.emplace(make_tls_context(options.ca_file));
+    if (!ask_bundle) {
+        if (!directory_context) {
+            directory_context.emplace(make_directory_context(options));
+        }
+        if (auto& ctx = *directory_context) {
+            return Trust{.context = &*ctx, .directory = true};
+        }
     }
-    if (!*tls_context) {
-        return std::unexpected(tls_context->error());
+    if (!bundle_context) {
+        bundle_context.emplace(make_bundle_context(options.ca_file));
     }
-    return &**tls_context;
+    auto& ctx = *bundle_context;
+    if (!ctx) {
+        return std::unexpected(ctx.error());
+    }
+    return Trust{.context = &*ctx, .directory = false};
 }
 
 // Under `mutex`: moves out every expired idle connection, of any origin, then the oldest
@@ -650,15 +785,15 @@ lookup_blocking(const HostResolver& resolver, const std::string& host, std::uint
     return endpoints;
 }
 
-// Waits for `lookup` to answer, at most `timeout`, polling with a backoff of 1 to 20 ms.
+// Waits for `lookup` to answer, at most `timeout`, asking again after lookup_pause().
 // A lookup can't be interrupted, so on a deadline or a cancellation it is left to finish on
 // its own thread.
 asio::awaitable<std::expected<Endpoints, Error>>
 await_lookup(std::shared_ptr<Lookup> lookup, std::string host, std::chrono::milliseconds timeout) {
     using std::chrono::milliseconds;
-    const auto deadline = Clock::now() + timeout;
+    const auto started = Clock::now();
+    const auto deadline = started + timeout;
     asio::steady_timer tick(co_await asio::this_coro::executor);
-    milliseconds pause{1};
     std::optional<std::expected<Endpoints, std::string>> result;
     for (;;) {
         {
@@ -669,13 +804,12 @@ await_lookup(std::shared_ptr<Lookup> lookup, std::string host, std::chrono::mill
         if (result || now >= deadline) {
             break;
         }
-        tick.expires_at(std::min(now + pause, deadline));
+        const auto waited = std::chrono::duration_cast<milliseconds>(now - started);
+        tick.expires_at(std::min(now + detail::lookup_pause(waited), deadline));
         (void)co_await tick.async_wait(kTuple);
-        if ((co_await asio::this_coro::cancellation_state).cancelled() !=
-            asio::cancellation_type::none) {
+        if (is_cancelled(co_await asio::this_coro::cancellation_state)) {
             co_return std::unexpected(make_error(Code::cancelled, "DNS lookup cancelled"));
         }
-        pause = std::min(pause * 2, milliseconds{20});
     }
     if (!result) {
         co_return std::unexpected(
@@ -696,6 +830,11 @@ await_lookup(std::shared_ptr<Lookup> lookup, std::string host, std::chrono::mill
 
 asio::awaitable<std::expected<std::vector<tcp::endpoint>, Error>>
 ClientCore::resolve(const std::string& host, std::uint16_t port) {
+    // An address (a router on this machine or the LAN) is its own answer: no thread, no wait.
+    boost::system::error_code not_address;
+    if (const auto address = asio::ip::make_address(host, not_address); !not_address) {
+        co_return Endpoints{tcp::endpoint{address, port}};
+    }
     const std::string key = std::format("{}:{}", host, port);
     std::shared_ptr<Lookup> lookup;
     bool start = false;
@@ -760,46 +899,61 @@ ClientCore::resolve(const std::string& host, std::uint16_t port) {
 }
 
 asio::awaitable<std::expected<void, Error>>
-ClientCore::tunnel(beast::tcp_stream& stream, const Url& url, const Url& proxy) const {
-    http::request<http::empty_body> req{http::verb::connect, url.authority(), 11};
-    req.set(http::field::host, url.authority());
-    req.set(http::field::user_agent, options.user_agent);
+ClientCore::tunnel(Connection& conn, const Url& url, const Url& proxy) const {
+    const std::string authority = url.authority();
+    std::string head = std::format(
+        "CONNECT {0} HTTP/1.1\r\nHost: {0}\r\nUser-Agent: {1}\r\n", authority, options.user_agent);
     if (!proxy.userinfo.empty()) {
-        req.set(http::field::proxy_authorization, "Basic " + base64(proxy.userinfo));
+        head += std::format("Proxy-Authorization: Basic {}\r\n", base64(proxy.userinfo));
     }
-    stream.expires_after(options.connect_timeout);
-    if (auto [ec, n] = co_await http::async_write(stream, req, kTuple); ec) {
+    head += "\r\n";
+    if (const auto ec = co_await write_all(conn, head, {}, options.connect_timeout); ec) {
         co_return std::unexpected(to_error(ec, "proxy CONNECT", Code::proxy));
     }
-    beast::flat_buffer buffer;
-    http::response_parser<http::empty_body> parser;
+    Parser parser;
+    parser.header_limit(static_cast<std::uint32_t>(kHeaderLimit));
     parser.skip(true); // a CONNECT 2xx has no body: the tunnel starts right after the head
-    if (auto [ec, n] = co_await http::async_read(stream, buffer, parser, kTuple); ec) {
-        co_return std::unexpected(to_error(ec, "proxy CONNECT", Code::proxy));
+    conn.expires_after(options.connect_timeout); // for the whole answer
+    while (!parser.is_header_done()) {
+        if (is_cancelled(co_await asio::this_coro::cancellation_state)) {
+            co_return std::unexpected(make_error(Code::cancelled, "proxy CONNECT: cancelled"));
+        }
+        auto [ec, n] = co_await read_raw(conn, kHeadRead);
+        if (!ec) {
+            conn.buffer.consume(parser.put(conn.buffer.data(), ec));
+            if (ec == http::error::need_more) {
+                ec = {};
+            }
+        }
+        if (ec) {
+            co_return std::unexpected(to_error(ec, "proxy CONNECT", Code::proxy));
+        }
     }
     const unsigned status = parser.get().result_int();
     if (status / 100 != 2) {
         co_return std::unexpected(make_error(
             Code::proxy,
-            std::format(
-                "proxy {} answered {} to CONNECT {}", proxy.authority(), status, url.authority()),
+            std::format("proxy {} answered {} to CONNECT {}", proxy.authority(), status, authority),
             status == 407 ? "put credentials in the proxy URL: http://user:pass@host:port" : ""));
     }
-    if (buffer.size() != 0) {
+    if (conn.buffer.size() != 0) {
         co_return std::unexpected(
             make_error(Code::proxy, "proxy sent bytes before the TLS handshake"));
     }
     co_return std::expected<void, Error>{};
 }
 
-asio::awaitable<std::expected<std::unique_ptr<TlsStream>, Error>>
-ClientCore::handshake(beast::tcp_stream stream, const Url& url) {
-    auto ctx = context();
-    if (!ctx) {
-        co_return std::unexpected(ctx.error());
+// `ask_again`: the certificate directory does not vouch for this server and the bundle was not
+// asked yet; a new connection will be judged by the bundle.
+asio::awaitable<std::expected<void, Error>>
+ClientCore::handshake(Connection& conn, const Url& url, bool& ask_again) {
+    const auto trusted = trust();
+    if (!trusted) {
+        co_return std::unexpected(trusted.error());
     }
-    auto tls = std::make_unique<TlsStream>(std::move(stream), **ctx);
-    SSL* native = tls->native_handle();
+    conn.start_tls(*trusted->context);
+    TlsStream& tls = *conn.tls();
+    SSL* native = tls.native_handle();
     if (is_ip_literal(url.host)) {
         X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(native), url.host.c_str());
     } else {
@@ -818,14 +972,18 @@ ClientCore::handshake(beast::tcp_stream stream, const Url& url) {
             }
         }
     }
-    tls->next_layer().expires_after(options.connect_timeout);
-    auto [ec] = co_await tls->async_handshake(ssl::stream_base::client, kTuple);
+    conn.expires_after(options.connect_timeout);
+    auto [ec] = co_await tls.async_handshake(ssl::stream_base::client, kTuple);
+    conn.finished();
     if (ec) {
-        if ((co_await asio::this_coro::cancellation_state).cancelled() !=
-            asio::cancellation_type::none) {
+        if (is_cancelled(co_await asio::this_coro::cancellation_state)) {
             co_return std::unexpected(make_error(Code::cancelled, "TLS handshake cancelled"));
         }
         if (const long verify = SSL_get_verify_result(native); verify != X509_V_OK) {
+            if (trusted->directory) {
+                const std::scoped_lock lock(mutex);
+                ask_bundle = ask_again = true;
+            }
             co_return std::unexpected(make_error(Code::tls,
                                                  std::format("TLS certificate of {} rejected: {}",
                                                              url.host,
@@ -839,7 +997,7 @@ ClientCore::handshake(beast::tcp_stream stream, const Url& url) {
     if (SSL_session_reused(native) != 0) {
         ++tls_resumed;
     }
-    co_return tls;
+    co_return std::expected<void, Error>{};
 }
 
 asio::awaitable<std::expected<std::unique_ptr<Connection>, Error>>
@@ -847,6 +1005,20 @@ ClientCore::connect(const Url& url,
                     const std::optional<Url>& proxy,
                     std::string key,
                     asio::execution_context* owner) {
+    bool ask_again = false;
+    auto conn = co_await connect_once(url, proxy, key, owner, ask_again);
+    if (ask_again) {
+        conn = co_await connect_once(url, proxy, std::move(key), owner, ask_again);
+    }
+    co_return conn;
+}
+
+asio::awaitable<std::expected<std::unique_ptr<Connection>, Error>>
+ClientCore::connect_once(const Url& url,
+                         const std::optional<Url>& proxy,
+                         std::string key,
+                         asio::execution_context* owner,
+                         bool& ask_again) {
     const Url& hop = proxy ? *proxy : url;
     auto endpoints = co_await resolve(hop.host, hop.port);
     if (!endpoints) {
@@ -863,26 +1035,18 @@ ClientCore::connect(const Url& url,
     }
     ++connects;
     tune_socket(*socket);
-    beast::tcp_stream stream(std::move(*socket));
-    bool late = false; // see Connection::late: each step has its own deadline
-    auto deadline = Clock::now() + options.connect_timeout;
-    if (proxy && url.tls) {
-        if (auto ok = co_await tunnel(stream, url, *proxy); !ok) {
+    auto conn = std::make_unique<Connection>(std::move(key), url.host, owner, std::move(*socket));
+    if (url.tls) {
+        if (proxy) {
+            if (auto ok = co_await tunnel(*conn, url, *proxy); !ok) {
+                co_return std::unexpected(std::move(ok.error()));
+            }
+        }
+        if (auto ok = co_await handshake(*conn, url, ask_again); !ok) {
             co_return std::unexpected(std::move(ok.error()));
         }
-        late = Clock::now() >= deadline;
-        deadline = Clock::now() + options.connect_timeout;
     }
-    if (url.tls) {
-        auto tls = co_await handshake(std::move(stream), url);
-        if (!tls) {
-            co_return std::unexpected(std::move(tls.error()));
-        }
-        auto conn = std::make_unique<Connection>(std::move(key), url.host, owner, std::move(*tls));
-        conn->late = late || Clock::now() >= deadline;
-        co_return conn;
-    }
-    co_return std::make_unique<Connection>(std::move(key), url.host, owner, std::move(stream));
+    co_return conn;
 }
 
 // ---- stream ------------------------------------------------------------------
@@ -926,7 +1090,6 @@ struct Stream::Impl {
 
     std::shared_ptr<ClientCore> client;
     std::unique_ptr<Connection> conn;
-    using Parser = http::response_parser<http::buffer_body>;
     bool head_request;
     std::unique_ptr<Parser> parser;
     std::vector<Header> headers;
@@ -934,11 +1097,13 @@ struct Stream::Impl {
     std::chrono::milliseconds idle_timeout{};
     std::chrono::milliseconds first_byte_timeout{}; // until the body's first byte
     bool body_started = false;
+    bool sent = false;          // the whole request was written: Error::sent of every failure
     std::optional<Error> error; // set once; every later read() returns it
 
     // Records the failure, closes the socket now (cancellation = close), returns the error.
     const Error& fail(Error why) {
         error = std::move(why);
+        error->sent = sent;
         if (conn) {
             conn->close();
         }
@@ -1012,13 +1177,8 @@ asio::awaitable<std::expected<std::span<const char>, Error>> Stream::read() {
         // A raw read, so the idle timeout restarts on every byte, chunk framing included
         // (Beast's read_some waits under one deadline until it can parse something).
         s.conn->expires_after(s.body_started ? s.idle_timeout : s.first_byte_timeout);
-        auto [ec, n] = co_await s.conn->with_stream([&](auto& stream) {
-            return stream.async_read_some(buffer.prepare(kReadBuffer), kTuple);
-        });
-        s.conn->finished();
-        buffer.commit(n);
-        if ((co_await asio::this_coro::cancellation_state).cancelled() !=
-            asio::cancellation_type::none) {
+        auto [ec, n] = co_await read_raw(*s.conn, kReadBuffer);
+        if (is_cancelled(co_await asio::this_coro::cancellation_state)) {
             co_return std::unexpected(
                 s.fail(make_error(Code::cancelled, "response read cancelled")));
         }
@@ -1054,26 +1214,17 @@ ClientCore::open_once(std::shared_ptr<ClientCore> self, const Url& url, const Re
     }
     const std::optional<Url>& via = *proxy;
     const bool absolute_form = via.has_value() && !url.tls;
-    http::request<http::string_body> req{
-        to_verb(request.method),
-        absolute_form ? std::format("{}{}", url.origin(), url.target) : url.target,
-        11};
-    req.set(http::field::host, host_header(url));
-    req.set(http::field::user_agent, options.user_agent);
-    for (const auto& header : request.headers) {
-        // Proxy credentials come only from the proxy URL, and only reach the proxy.
-        if (!iequals(header.name, "proxy-authorization")) {
-            req.set(header.name, header.value);
-        }
-    }
-    if (absolute_form && via && !via->userinfo.empty()) {
-        req.set(http::field::proxy_authorization, "Basic " + base64(via->userinfo));
-    }
-    req.body() = request.body;
-    if (!request.body.empty() || request.method == Method::post || request.method == Method::put ||
-        request.method == Method::patch) {
-        req.prepare_payload();
-    }
+    // Head and body start go out in one write; the rest of the body is sent from where it lies.
+    std::string first =
+        head_of(request,
+                absolute_form ? std::format("{}{}", url.origin(), url.target) : url.target,
+                host_header(url),
+                options.user_agent,
+                absolute_form && !via->userinfo.empty() ? "Basic " + base64(via->userinfo) : "");
+    const std::string_view body = request.body;
+    const std::size_t joined =
+        std::min(body.size(), kFirstWrite - std::min(kFirstWrite, first.size()));
+    first.append(body.substr(0, joined));
 
     // Sockets belong to the io_context that created them: never lend one to another.
     const auto ex = co_await asio::this_coro::executor;
@@ -1085,6 +1236,7 @@ ClientCore::open_once(std::shared_ptr<ClientCore> self, const Url& url, const Re
     const bool replayable = request.method == Method::get || request.method == Method::head ||
                             request.method == Method::put || request.method == Method::delete_ ||
                             request.replay_unanswered;
+    bool sent = false; // in either attempt
     for (int attempt = 0; attempt < 2; ++attempt) {
         auto conn = attempt == 0 ? take_idle(key) : nullptr;
         const bool was_reused = conn != nullptr;
@@ -1094,6 +1246,7 @@ ClientCore::open_once(std::shared_ptr<ClientCore> self, const Url& url, const Re
         } else {
             auto fresh = co_await connect(url, via, key, owner);
             if (!fresh) {
+                fresh.error().sent = sent;
                 co_return std::unexpected(std::move(fresh.error()));
             }
             conn = std::move(*fresh);
@@ -1104,18 +1257,16 @@ ClientCore::open_once(std::shared_ptr<ClientCore> self, const Url& url, const Re
         impl->idle_timeout = request.idle_timeout;
         impl->first_byte_timeout = std::max(request.idle_timeout, request.first_byte_timeout);
         Connection& c = *impl->conn;
-        c.expires_after(request.idle_timeout);
-        auto [wec, wn] = co_await c.with_stream(
-            [&](auto& stream) { return http::async_write(stream, req, kTuple); });
-        c.finished();
-        boost::system::error_code ec = wec;
+        auto ec = co_await write_all(c, first, body.substr(joined), request.idle_timeout);
+        sent = sent || !ec;
+        impl->sent = sent;
         bool answered = false; // any response byte arrived: a replay could duplicate the request
         unsigned interim = 0;
         // The head, read in raw pieces and fed to the parser, so the idle timeout restarts
         // whenever bytes arrive (Beast's own reads wait for the whole head under one
         // deadline). Interim responses (100 Continue, 103 Early Hints) are skipped.
         while (!ec) {
-            Stream::Impl::Parser& parser = *impl->parser;
+            Parser& parser = *impl->parser;
             if (parser.is_header_done()) {
                 const unsigned status = parser.get().result_int();
                 if (status / 100 != 1 || status == 101) {
@@ -1137,32 +1288,24 @@ ClientCore::open_once(std::shared_ptr<ClientCore> self, const Url& url, const Re
                     continue;
                 }
             }
-            c.expires_after(answered ? request.idle_timeout : impl->first_byte_timeout);
-            auto [rec, rn] = co_await c.with_stream([&](auto& stream) {
-                return stream.async_read_some(c.buffer.prepare(kHeadRead), kTuple);
-            });
-            c.finished();
-            c.buffer.commit(rn);
-            answered = answered || rn > 0;
-            ec = rec;
-            if ((co_await asio::this_coro::cancellation_state).cancelled() !=
-                asio::cancellation_type::none) {
+            if (is_cancelled(co_await asio::this_coro::cancellation_state)) {
                 break;
             }
+            c.expires_after(answered ? request.idle_timeout : impl->first_byte_timeout);
+            const auto [rec, rn] = co_await read_raw(c, kHeadRead);
+            answered = answered || rn > 0;
+            ec = rec;
         }
-        if ((co_await asio::this_coro::cancellation_state).cancelled() !=
-            asio::cancellation_type::none) {
+        if (is_cancelled(co_await asio::this_coro::cancellation_state)) {
             co_return std::unexpected(impl->fail(make_error(Code::cancelled, "request cancelled")));
         }
         if (ec) {
             // Origin and path only: the query may carry an API key.
-            const Error& failed =
-                impl->fail(to_error(ec,
-                                    std::format("{} {}{}",
-                                                std::string_view(req.method_string()),
-                                                url.origin(),
-                                                without_query(url.target)),
-                                    Code::protocol));
+            const Error& failed = impl->fail(to_error(
+                ec,
+                std::format(
+                    "{} {}{}", name_of(request.method), url.origin(), without_query(url.target)),
+                Code::protocol));
             if (replayable && was_reused && !answered && is_closed(ec)) {
                 continue;
             }
@@ -1289,8 +1432,7 @@ asio::awaitable<std::expected<void, Error>> HttpsClient::warm(std::string url_te
     if (!conn) {
         co_return std::unexpected(std::move(conn.error()));
     }
-    if ((co_await asio::this_coro::cancellation_state).cancelled() !=
-        asio::cancellation_type::none) {
+    if (is_cancelled(co_await asio::this_coro::cancellation_state)) {
         (*conn)->close();
         co_return std::unexpected(make_error(Code::cancelled, "pre-warm cancelled"));
     }
@@ -1303,15 +1445,32 @@ asio::awaitable<std::expected<void, Error>> HttpsClient::warm(std::string url_te
 
 asio::awaitable<std::expected<Response, Error>> HttpsClient::request(Request request) {
     const std::size_t limit = impl_->options.max_body;
+    // A whole body is asked for compressed: a model list is a tenth of its size on the wire. A
+    // caller that names its own codings gets the bytes as they came.
+    const bool decodes = !find_header(request.headers, "accept-encoding");
+    if (decodes) {
+        request.headers.push_back({.name = "Accept-Encoding", .value = "gzip"});
+    }
     auto stream = co_await open(std::move(request));
     if (!stream) {
         co_return std::unexpected(std::move(stream.error()));
     }
+    const auto failed = [](Error why) {
+        why.sent = true;
+        return std::unexpected(std::move(why));
+    };
     Response response{
         .status = stream->status(), .headers = stream->headers(), .body = {}, .url = stream->url()};
-    if (const auto length = stream->content_length(); length && *length <= limit) {
+    const auto coding = decodes ? coding_of(response.header("content-encoding").value_or(""))
+                                : std::expected<Coding, Error>{Coding::identity};
+    if (!coding) {
+        co_return failed(coding.error());
+    }
+    if (const auto length = stream->content_length();
+        *coding == Coding::identity && length && *length <= limit) {
         response.body.reserve(static_cast<std::size_t>(*length));
     }
+    BodyDecoder decoder(*coding);
     for (;;) {
         auto chunk = co_await stream->read();
         if (!chunk) {
@@ -1320,11 +1479,18 @@ asio::awaitable<std::expected<Response, Error>> HttpsClient::request(Request req
         if (chunk->empty()) {
             break;
         }
-        if (response.body.size() + chunk->size() > limit) {
-            co_return std::unexpected(
-                make_error(Code::too_large, std::format("response body over {} bytes", limit)));
+        if (auto ok = decoder.write({chunk->data(), chunk->size()}, response.body, limit); !ok) {
+            co_return failed(std::move(ok.error()));
         }
-        response.body.append(chunk->data(), chunk->size());
+    }
+    if (auto ok = decoder.finish(response.body, limit); !ok) {
+        co_return failed(std::move(ok.error()));
+    }
+    if (*coding != Coding::identity) {
+        // The body is decoded: its coding and its length on the wire no longer describe it.
+        std::erase_if(response.headers, [](const Header& h) {
+            return iequals(h.name, "content-encoding") || iequals(h.name, "content-length");
+        });
     }
     co_return response;
 }
@@ -1350,9 +1516,10 @@ HttpsClient::stream(Request request, std::function<bool(std::span<const char>)> 
             const bool more = on_chunk(*chunk);
             // on_chunk may cancel this coroutine (the user pressed Esc): report it as an
             // error now, before awaiting again would throw.
-            if ((co_await asio::this_coro::cancellation_state).cancelled() !=
-                asio::cancellation_type::none) {
-                co_return std::unexpected(make_error(Code::cancelled, "stream cancelled"));
+            if (is_cancelled(co_await asio::this_coro::cancellation_state)) {
+                auto why = make_error(Code::cancelled, "stream cancelled");
+                why.sent = true;
+                co_return std::unexpected(std::move(why));
             }
             if (!more) {
                 break; // stream dies unread: its connection closes

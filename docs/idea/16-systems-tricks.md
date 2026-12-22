@@ -15,6 +15,8 @@ How lol stays small and fast. Each trick: what · why. Budgets they serve: [12 �
 | **SSO-friendly small types; `std::string_view` in signatures; `std::span` for buffers** | no accidental copies across module boundaries |
 | **No static constructors doing work, no `<iostream>`** (`std::print` only) | startup < 5 ms; iostream init and locale cost ms |
 | **Lazy everything**: OpenSSL, SQLite, catalog, MCP, skills index built on first use | `lol -v` and `lol -h` touch none of it |
+| **The first digests are plain SHA-256** (`net/digest`: `sha256_of`, `hmac_sha256`), not EVP; the session's secret comes from `getrandom(2)`, not `RAND_bytes` | a process's first EVP digest names every algorithm OpenSSL has and reads `openssl.cnf`: 5.2 M instructions the first request waited for, https or not; its first random bytes build a generator: 2.3 M on the main thread |
+| **The judge starts `gh` only when the run opened a PR or pushed** | the bench's six-subagent run counts every program lol starts: `gh` alone held about 40 of its 56 MB; 24.5 MB without it (CI, 2026-12-21). lol's own process went from 16.8 to 14.1 MB in that run, and from 99 to 78 MB with a 1 MB prompt per subagent |
 | **ASan + LSan in `bin/check`; `bench/` tracks RSS** | leaks and regressions fail the gate, not a user's box |
 
 ## SIMD byte scanning
@@ -56,13 +58,15 @@ Binary size and `lol -v` startup keep their own budgets ([12](12-architecture.md
 |---|---|
 | **Connection pool per (host, port, TLS)**: HTTP/1.1 keep-alive, max 8 idle per host, 20 s idle timeout (below common server keep-alive, so a reused socket is rarely already closed); a model POST dropped unanswered on a reused socket is replayed once on a fresh one | a turn reuses a pooled TLS connection when one is idle and eligible: no handshake for it (saves 100–300 ms per turn) |
 | **TLS session resumption** (`SSL_SESSION` cache per host) | a reconnect after idle skips the full handshake |
+| **Certificates by subject hash first** (`/etc/ssl/certs`, Fedora's `directory-hash`), the bundle only when the directory does not vouch for a server (one more connection, once per process) | the bundle is parsed whole before the first handshake: ~110 certificates, 39 M instructions, 11 ms at best; the directory opens the one or two a chain asks for. `SSL_CERT_FILE` and `SSL_CERT_DIR` still name the trust alone |
 | **`TCP_NODELAY` on, `SO_KEEPALIVE` on with 30 s idle** | requests go out immediately; dead routers/NATs are detected instead of hanging a stream |
 | **Happy eyeballs** (Asio `async_connect` over all resolved endpoints, IPv6 first with 250 ms head start) | broken IPv6 on a box doesn't add a 30 s stall |
-| **DNS cache** 60 s in-process | many subagents → one lookup |
-| **Stream read timeout = no bytes for 120 s** (reset per chunk), not a total timeout; a model call waits up to 10 min for its first byte (a router gives each account 5 min) | long generations are fine; a silently dead stream is not |
+| **DNS cache** 60 s in-process; an address is not looked up; a running lookup is asked again after a tenth of the time waited so far (1 to 20 ms) | many subagents → one lookup; a router on this machine or the LAN needs no thread and no wait; an answer is noticed at most a tenth late |
+| **Stream read timeout = no bytes for 120 s** (reset per chunk), not a total timeout; a model call waits up to 10 min for its first byte (a router gives each account 5 min); an upload's limit restarts with each piece the socket takes | long generations and a long history on a slow uplink are fine; a silently dead stream is not |
 | **Pre-warm**: open the connection to the default provider while the user is still typing | first token appears one RTT sooner |
 | **Fixed 64 KB read buffer per connection, SSE parsed in place** (`string_view` lines, partial line kept at buffer start) | zero allocations in the hot path |
-| **gzip off for streams and model lists (`/models`, [00 § Limits](00-thesis.md#limits)), on for `web` fetches** | compression adds latency per SSE chunk |
+| **gzip off for streams, on for whole bodies** (`HttpsClient::request()`: model lists, models.dev; `web` fetches ask by themselves), decoded in `net/decode` | compression adds latency per SSE chunk; a model list is a tenth of its size on the wire |
+| **Requests written by hand**: head and body start in one write of at most 16 KiB (one TLS record), the rest of the body straight from the caller's string; Beast only parses the answer | a long history is not copied to be sent, and Beast's serializer, instantiated for two transports and two bodies, was 1.06 MB of the shipped binary and half of the client's compile time |
 | **`HTTPS_PROXY`/`NO_PROXY` via CONNECT**; CA bundle probe order in [research/cpp-stack.md § 8](../research/cpp-stack.md) | works on corp networks and static OpenSSL |
 | **Cancellation = close the socket** (per-turn `cancellation_signal` bound into reads) | Esc stops token spend immediately; the provider sees the disconnect |
 | **Ignore `SIGPIPE`** (`signal(SIGPIPE, SIG_IGN)`) | a peer closing mid-write is an error code, not a dead process; a closed stdout (`lol models \| head`) ends lol quietly with status 141, never with an abort or a core dump |
@@ -101,7 +105,7 @@ Binary size and `lol -v` startup keep their own budgets ([12](12-architecture.md
 | Detect `isatty`, `NO_COLOR`, `TERM=dumb`, width; plain text when piped | `lol -p … | tee` stays clean |
 
 ## Startup and shutdown
-- `lol` start: parse args → open DB lazily → load config (≤ 1 ms) → show prompt → in background: pre-warm connection (`app/startup` `Prewarm`: DNS, TCP and TLS to the default provider, pooled for the first request), MCP connects, catalog refresh, daily maintenance on a thread at low priority (`SCHED_BATCH`, nice 19, the lowest best-effort I/O class; `SCHED_IDLE` starved exit for 2–3 s). The prompt never waits on the network.
+- `lol` start: parse args → open DB lazily → load config (≤ 1 ms) → show prompt → in background: pre-warm connection (`app/startup` `Prewarm`: DNS, TCP and TLS to the default provider, pooled for the first request), MCP connects, catalog refresh, auto staff's picks, daily maintenance ([07](07-storage.md) § Auto maintenance: its directory walks at `SCHED_BATCH`, nice 19, the lowest best-effort I/O class; `SCHED_IDLE` starved exit for 2–3 s; its database writes at normal priority). The prompt never waits on the network, nor on git or gh: those start beside it, and the first request waits for what of them it holds (the checkout's state; whether `pr` works here, at the first start in it), at most 10 s, which an Esc ends.
 - Shutdown (Ctrl-C ×2, `/exit`, SIGTERM, SIGHUP): cancel turn → kill child groups → join the threads → restore terminal. Every step owned by a destructor, so an exception path does the same.
 
 ## Data structures and algorithms (one pick per hot path)

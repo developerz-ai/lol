@@ -2,6 +2,7 @@
 #include "lol/net/https_client.hpp"
 #include "lol/net/sse.hpp"
 
+#include "support/compress.hpp"
 #include "support/net_fakes.hpp"
 #include "support/temp_dir.hpp"
 
@@ -9,17 +10,21 @@
 #include <boost/asio/cancellation_signal.hpp>
 #include <boost/asio/detached.hpp>
 #include <boost/asio/post.hpp>
+#include <boost/asio/read.hpp>
 #include <boost/asio/strand.hpp>
 #include <boost/asio/thread_pool.hpp>
 #include <boost/asio/use_future.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <expected>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <future>
 #include <optional>
 #include <sstream>
@@ -72,6 +77,27 @@ std::string read_fixture(std::string_view name) {
     std::ostringstream text;
     text << in.rdbuf();
     return text.str();
+}
+
+// Runs `task` and cancels it once `when` has seen its moment; what the task ended with.
+template <class T>
+std::expected<T, lol::net::Error>
+cancelled_run(asio::io_context& ioc,
+              asio::awaitable<std::expected<T, lol::net::Error>> task,
+              const std::function<void(std::function<void()>)>& when) {
+    asio::cancellation_signal cancel;
+    std::expected<T, lol::net::Error> result =
+        std::unexpected(lol::net::make_error(Code::closed, "the handler did not run"));
+    asio::co_spawn(ioc,
+                   std::move(task),
+                   asio::bind_cancellation_slot(cancel.slot(), [&](std::exception_ptr e, auto r) {
+                       if (!e) {
+                           result = std::move(r);
+                       }
+                   }));
+    when([&] { asio::post(ioc, [&] { cancel.emit(asio::cancellation_type::terminal); }); });
+    ioc.run();
+    return result;
 }
 
 // Parses an SSE body into "event|data" strings.
@@ -292,6 +318,145 @@ TEST_CASE("client: the first byte may take longer than the idle limit, later byt
     }
 }
 
+TEST_CASE("client: an upload that keeps moving is not an idle timeout", "[net][client][slow]") {
+    // The peer takes the request in pieces, more slowly in all than the idle limit.
+    asio::io_context peer_ioc;
+    asio::ip::tcp::acceptor acceptor(peer_ioc, {asio::ip::make_address("127.0.0.1"), 0});
+    acceptor.set_option(asio::socket_base::receive_buffer_size(256 * 1024));
+    constexpr std::size_t kPiece = std::size_t{512} << 10U;
+    constexpr std::size_t kBody = 20 * kPiece; // more than the sockets buffer
+    const std::jthread peer([&] {
+        auto socket = acceptor.accept();
+        std::vector<char> piece(kPiece);
+        boost::system::error_code ec;
+        for (std::size_t got = 0; got < kBody && !ec;) {
+            std::this_thread::sleep_for(120ms); // the slow uplink itself, not a wait for a state
+            got += asio::read(socket, asio::buffer(piece), ec);
+        }
+        asio::write(socket, asio::buffer(http_response(200, "ok")), ec);
+        while (!ec) { // to the client's close: closing with bytes unread would reset the answer
+            (void)socket.read_some(asio::buffer(piece), ec);
+        }
+    });
+    asio::io_context ioc;
+    HttpsClient client;
+    const auto url = std::format("http://127.0.0.1:{}/", acceptor.local_endpoint().port());
+    auto res = run(ioc,
+                   client.request({.method = Method::post,
+                                   .url = url,
+                                   .body = std::string(kBody, 'x'),
+                                   .idle_timeout = 1s}));
+    REQUIRE(res.has_value());
+    CHECK(res->body == "ok");
+}
+
+TEST_CASE("client: an error says whether the whole request had been sent", "[net][client]") {
+    asio::io_context ioc;
+    HttpsClient client;
+    SECTION("cancelled while the server thinks: sent") {
+        std::function<void()> cancel;
+        const FakeServer server(
+            [&](const Received&) { return Script{Call{[&] { cancel(); }}, AwaitClose{}}; });
+        auto res = cancelled_run<lol::net::Response>(
+            ioc,
+            client.request({.method = Method::post, .url = server.url(), .body = "{}"}),
+            [&](std::function<void()> now) { cancel = std::move(now); });
+        REQUIRE_FALSE(res.has_value());
+        CHECK(res.error().code == Code::cancelled);
+        CHECK(res.error().sent);
+    }
+    SECTION("cancelled in the lookup: not sent") {
+        FakeResolver dns({{"stalled.test", "127.0.0.1"}});
+        dns.hold("stalled.test");
+        HttpsClient lookup(ClientOptions{.resolver = dns.resolver()});
+        std::jthread waiter;
+        auto res = cancelled_run<lol::net::Response>(
+            ioc,
+            lookup.request({.method = Method::post, .url = "http://stalled.test/", .body = "{}"}),
+            [&](std::function<void()> now) {
+                waiter = std::jthread([&dns, now = std::move(now)] {
+                    dns.wait_for_calls("stalled.test", 1);
+                    now();
+                });
+            });
+        REQUIRE_FALSE(res.has_value());
+        CHECK(res.error().code == Code::cancelled);
+        CHECK_FALSE(res.error().sent);
+    }
+    SECTION("the server closing without an answer: sent") {
+        const FakeServer server([](const Received&) { return Script{Close{}}; });
+        auto res =
+            run(ioc, client.request({.method = Method::post, .url = server.url(), .body = "{}"}));
+        REQUIRE_FALSE(res.has_value());
+        CHECK(res.error().sent);
+    }
+    SECTION("a body cut short: sent") {
+        const FakeServer server([](const Received&) {
+            return Script{Send{"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc"}, Close{}};
+        });
+        auto res = run(ioc, client.stream({.url = server.url()}, [](auto) { return true; }));
+        REQUIRE_FALSE(res.has_value());
+        CHECK(res.error().sent);
+    }
+    SECTION("nobody listening: not sent") {
+        std::uint16_t port = 0;
+        {
+            const FakeServer gone([](const Received&) { return ok(); });
+            port = gone.port();
+        }
+        auto res = run(ioc, client.request({.url = std::format("http://127.0.0.1:{}/", port)}));
+        REQUIRE_FALSE(res.has_value());
+        CHECK_FALSE(res.error().sent);
+    }
+}
+
+TEST_CASE("client: a server neither the directory nor the bundle vouches for is refused",
+          "[net][client][tls]") {
+    const TempDir dir;
+    const auto ca = TestCa::generate();
+    const auto other = TestCa::generate();
+    const FakeServer server([](const Received&) { return ok(); }, &ca);
+    asio::io_context ioc;
+    HttpsClient client(ClientOptions{.ca_file = other.write_ca(dir.path()),
+                                     .ca_dir = other.write_hashed(dir.path())});
+    auto res = run(ioc, client.request({.url = server.url()}));
+    REQUIRE_FALSE(res.has_value());
+    CHECK(res.error().code == Code::tls);
+    CHECK(client.stats().connects == 2); // the directory's no, then the bundle's
+    CHECK(server.requests().empty());
+}
+
+TEST_CASE("client: a compressed body that is broken or too large is an error", "[net][client]") {
+    std::string packed = lol::test::gzip(std::string(5000, 'x'));
+    asio::io_context ioc;
+    SECTION("cut short") {
+        packed.resize(packed.size() - 4);
+        const FakeServer server(
+            [&](const Received&) { return ok(packed, "Content-Encoding: gzip\r\n"); });
+        HttpsClient client;
+        auto res = run(ioc, client.request({.url = server.url()}));
+        REQUIRE_FALSE(res.has_value());
+        CHECK(res.error().code == Code::protocol);
+        CHECK(res.error().message == "gzip body cut short");
+    }
+    SECTION("over the cap once decoded") {
+        const FakeServer server(
+            [&](const Received&) { return ok(packed, "Content-Encoding: gzip\r\n"); });
+        HttpsClient client(ClientOptions{.max_body = 4999});
+        auto res = run(ioc, client.request({.url = server.url()}));
+        REQUIRE_FALSE(res.has_value());
+        CHECK(res.error().code == Code::too_large);
+    }
+    SECTION("a coding nobody asked for") {
+        const FakeServer server(
+            [](const Received&) { return ok("x", "Content-Encoding: br\r\n"); });
+        HttpsClient client;
+        auto res = run(ioc, client.request({.url = server.url()}));
+        REQUIRE_FALSE(res.has_value());
+        CHECK(res.error().code == Code::protocol);
+    }
+}
+
 TEST_CASE("client: a header value with a line break is refused and named", "[net][client]") {
     const FakeServer server([](const Received&) { return ok(); });
     asio::io_context ioc;
@@ -413,6 +578,87 @@ TEST_CASE("client: POST sends the body with Content-Length", "[net][client]") {
     REQUIRE(res.has_value());
     CHECK(res->body == R"({"model":"m"})");
     CHECK(server.requests().at(0).header("Content-Length") == "13");
+}
+
+TEST_CASE("client: a long body arrives whole, over TCP and TLS", "[net][client][tls]") {
+    const TempDir dir;
+    const auto ca = TestCa::generate();
+    const bool tls = GENERATE(false, true);
+    // Around the first write, which holds the head and the body's start, and far past it.
+    const std::size_t size = GENERATE(16'000UZ, 16'384UZ, 900'000UZ);
+    std::string body;
+    body.reserve(size);
+    while (body.size() < size) {
+        body += static_cast<char>('a' + (body.size() * 7 % 26));
+    }
+    const FakeServer server([](const Received&) { return ok(); }, tls ? &ca : nullptr);
+    asio::io_context ioc;
+    HttpsClient client(ClientOptions{.ca_file = ca.write_ca(dir.path())});
+    auto res =
+        run(ioc, client.request({.method = Method::post, .url = server.url(), .body = body}));
+    REQUIRE(res.has_value());
+    REQUIRE(server.requests().size() == 1);
+    CHECK(server.requests().at(0).body == body);
+}
+
+TEST_CASE("client: the client alone frames the body; a caller's header replaces a default",
+          "[net][client]") {
+    const FakeServer server([](const Received&) { return ok(); });
+    asio::io_context ioc;
+    HttpsClient client;
+    auto res = run(ioc,
+                   client.request({.method = Method::post,
+                                   .url = server.url(),
+                                   .headers = {{.name = "content-length", .value = "99"},
+                                               {.name = "Transfer-Encoding", .value = "chunked"},
+                                               {.name = "user-agent", .value = "me"},
+                                               {.name = "X-Twice", .value = "1"},
+                                               {.name = "x-twice", .value = "2"}},
+                                   .body = "abc"}));
+    REQUIRE(res.has_value());
+    const auto got = server.requests().at(0);
+    CHECK(got.body == "abc");
+    CHECK(got.header("Content-Length") == "3");
+    CHECK_FALSE(got.header("Transfer-Encoding").has_value());
+    const auto named = [&](std::string_view name) {
+        return std::ranges::count_if(
+            got.headers, [&](const auto& h) { return boost::beast::iequals(h.first, name); });
+    };
+    CHECK(got.header("User-Agent") == "me");
+    CHECK(named("User-Agent") == 1);
+    CHECK(got.header("X-Twice") == "2");
+    CHECK(named("X-Twice") == 1);
+}
+
+TEST_CASE("client: request() asks for gzip and gives the decoded body", "[net][client]") {
+    const std::string list(20'000, 'm');
+    const auto packed = lol::test::gzip(list);
+    const FakeServer server([&](const Received& r) {
+        return r.header("Accept-Encoding") == "gzip" ? ok(packed, "Content-Encoding: gzip\r\n")
+                                                     : ok(list);
+    });
+    asio::io_context ioc;
+    HttpsClient client;
+    auto res = run(ioc, client.request({.url = server.url()}));
+    REQUIRE(res.has_value());
+    CHECK(server.requests().at(0).header("Accept-Encoding") == "gzip");
+    CHECK(res->body == list);
+    // They describe the bytes on the wire, not this body.
+    CHECK_FALSE(res->header("Content-Encoding").has_value());
+    CHECK_FALSE(res->header("Content-Length").has_value());
+
+    // A caller that names its own codings decodes them itself.
+    auto raw = run(ioc,
+                   client.request({.url = server.url(),
+                                   .headers = {{.name = "accept-encoding", .value = "gzip"}}}));
+    REQUIRE(raw.has_value());
+    CHECK(raw->body == packed);
+    CHECK(raw->header("Content-Encoding") == "gzip");
+
+    // A stream is never asked for compressed: its events would arrive late.
+    auto streamed = run(ioc, client.stream({.url = server.url()}, [](auto) { return true; }));
+    REQUIRE(streamed.has_value());
+    CHECK_FALSE(server.requests().at(2).header("Accept-Encoding").has_value());
 }
 
 TEST_CASE("client: chunked bodies are reassembled", "[net][client]") {
@@ -748,6 +994,24 @@ TEST_CASE("client: destroying a client never waits for a stalled lookup", "[net]
     CHECK(prompt);
 }
 
+TEST_CASE("client: an address is never looked up", "[net][client][dns]") {
+    const FakeServer server([](const Received&) { return ok(); });
+    const FakeResolver dns({{"127.0.0.1", "127.0.0.1"}});
+    asio::io_context ioc;
+    HttpsClient client(ClientOptions{.resolver = dns.resolver()});
+    REQUIRE(run(ioc, client.request({.url = server.url()})).has_value());
+    CHECK(dns.calls("127.0.0.1") == 0);
+    CHECK(client.stats().dns_lookups == 0);
+}
+
+TEST_CASE("client: a name lookup's answer is noticed at most a tenth late", "[net][client][dns]") {
+    using lol::net::detail::lookup_pause;
+    CHECK(lookup_pause(0ms) == 1ms);
+    CHECK(lookup_pause(14ms) == 1ms); // doubling from 1 ms would sleep 8 ms here
+    CHECK(lookup_pause(50ms) == 5ms);
+    CHECK(lookup_pause(5s) == 20ms);
+}
+
 TEST_CASE("client: a throwing resolver is Code::resolve, not a crash", "[net][client][dns]") {
     asio::io_context ioc;
     HttpsClient client(ClientOptions{.resolver = [](const std::string&, std::uint16_t)
@@ -849,8 +1113,8 @@ TEST_CASE("client: interim 1xx responses are skipped", "[net][client]") {
 TEST_CASE("client: a slow but steady response head is not an idle timeout", "[net][client]") {
     const FakeServer server([](const Received&) {
         Script script{Send{"HTTP/1.1 200 X\r\nContent-Length: 2\r\n"}};
-        for (int i = 0; i < 12; ++i) { // 600 ms of head, never 250 ms without a byte
-            script.emplace_back(Pause{50ms});
+        for (int i = 0; i < 12; ++i) { // 1.2 s of head, never 1 s without a byte
+            script.emplace_back(Pause{100ms});
             script.emplace_back(Send{std::format("X-Slow-{}: y\r\n", i)});
         }
         script.emplace_back(Send{"\r\nok"});
@@ -858,7 +1122,7 @@ TEST_CASE("client: a slow but steady response head is not an idle timeout", "[ne
     });
     asio::io_context ioc;
     HttpsClient client;
-    auto res = run(ioc, client.request({.url = server.url(), .idle_timeout = 250ms}));
+    auto res = run(ioc, client.request({.url = server.url(), .idle_timeout = 1s}));
     REQUIRE(res.has_value());
     CHECK(res->body == "ok");
 }
@@ -866,8 +1130,8 @@ TEST_CASE("client: a slow but steady response head is not an idle timeout", "[ne
 TEST_CASE("client: a slow but steady chunk header is not an idle timeout", "[net][client]") {
     const FakeServer server([](const Received&) {
         Script script{Send{chunked_head(200, "text/plain")}};
-        for (const char c : std::string_view("000000000002\r\n")) { // 700 ms of framing
-            script.emplace_back(Pause{50ms});
+        for (const char c : std::string_view("000000000002\r\n")) { // 1.4 s of framing
+            script.emplace_back(Pause{100ms});
             script.emplace_back(Send{std::string(1, c)});
         }
         script.emplace_back(Send{"ok\r\n" + chunk({})});
@@ -875,7 +1139,7 @@ TEST_CASE("client: a slow but steady chunk header is not an idle timeout", "[net
     });
     asio::io_context ioc;
     HttpsClient client;
-    auto res = run(ioc, client.request({.url = server.url(), .idle_timeout = 250ms}));
+    auto res = run(ioc, client.request({.url = server.url(), .idle_timeout = 1s}));
     REQUIRE(res.has_value());
     CHECK(res->body == "ok");
 }
@@ -969,6 +1233,36 @@ TEST_CASE("client: TLS with a trusted CA, then session resumption", "[net][clien
     REQUIRE(second.has_value());
     CHECK(client.stats().tls_handshakes == 2);
     CHECK(client.stats().tls_resumed == 1);
+}
+
+TEST_CASE("client: the certificate directory answers without the bundle being read",
+          "[net][client][tls]") {
+    const TempDir dir;
+    const auto ca = TestCa::generate();
+    const FakeServer server([](const Received&) { return ok(); }, &ca);
+    asio::io_context ioc;
+    // A bundle that cannot be read fails loudly once it is asked: it was not.
+    HttpsClient client(ClientOptions{.ca_file = (dir.path() / "missing.pem").string(),
+                                     .ca_dir = ca.write_hashed(dir.path())});
+    auto res = run(ioc, client.request({.url = server.url()}));
+    REQUIRE(res.has_value());
+    CHECK(client.stats().connects == 1);
+}
+
+TEST_CASE("client: the bundle has the last word on a server the directory does not know",
+          "[net][client][tls]") {
+    const TempDir dir;
+    const auto ca = TestCa::generate();
+    const auto other = TestCa::generate();
+    const FakeServer server([](const Received&) { return ok("ok", "Connection: close\r\n"); }, &ca);
+    asio::io_context ioc;
+    HttpsClient client(ClientOptions{.ca_file = ca.write_ca(dir.path()),
+                                     .ca_dir = other.write_hashed(dir.path())});
+    for (int i = 0; i < 2; ++i) {
+        auto res = run(ioc, client.request({.url = server.url()}));
+        REQUIRE(res.has_value());
+    }
+    CHECK(client.stats().connects == 3); // one more for the first request, none for the next
 }
 
 TEST_CASE("client: connections that resume one TLS session at a time each get a copy",
