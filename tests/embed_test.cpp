@@ -365,6 +365,13 @@ TEST_CASE("embed: the prompts say what a run was seen to trip on", "[embed]") {
     // Four rounds on how explicit one test of a refund was: the judge did not know it had asked.
     contains("prompts/judge.md", "A gap under \"Gaps you sent back before\"");
     contains("prompts/judge.md", "A fact nothing here can show");
+    // 14 of 18 rounds found no defect: a request by hand after a test had sent it, and the exact
+    // `setup.py` line an item named after the command had run from the shell another way.
+    contains("prompts/judge.md", "A passing test is such a call when it goes in where they do");
+    contains("prompts/judge.md", "another call that shows the same proves it too");
+    contains("prompts/judge.md", "a command the user named must run");
+    contains("prompts/judge.md", "Another form of a proof that exists");
+    contains("prompts/system.md", "what must be true for the user");
     // Three finished runs of nine still left a loose diff: as an item, the judge holds it.
     contains("prompts/system.md", "Either is the last item of your done-when list");
     // A line typed mid-run: said where the judge reads what the goal is, before any rule.
