@@ -386,6 +386,24 @@ TEST_CASE("embed: the prompts say what a run was seen to trip on", "[embed]") {
     contains("prompts/judge.md", "newer than the last change that could shut it");
     contains("prompts/judge.md", "whatever file it is in, the earlier use stands");
     contains("prompts/judge.md", "the stale mark alone is no gap");
+    // An item asked for "an explicit identity", so a name the caller made up was enough: everybody
+    // could read everything, the opposite of the ask, and the verdict was met.
+    contains("prompts/judge.md", "it can hold while the goal's words are false");
+    contains("prompts/judge.md", "A goal that keeps somebody out");
+    // Replayed: a rule against it named the hole in 1 of 10 replies, this question in 10 of 10.
+    contains("prompts/judge.md", "name what the program asks for that only the right person has");
+    contains("prompts/judge.md", "through every entry this change opened");
+    // "item 2: …" was enough to owe a gap, so an item of the agent's own was held to the end.
+    contains("prompts/judge.md", "call the work unfinished without it");
+    // Cut from the judge's copy only: without this line 4 of 6 right answers were sent back.
+    contains("prompts/judge.md", "the rest of a file the agent looked at, is no doubt about");
+    contains("prompts/judge.md", "the file holds the whole text");
+    // Without it a run that only added tests was told to restore them.
+    contains("prompts/judge.md", "New tests are not meant.");
+    // Then with real passwords: any new user could call the import, and got everybody's old data.
+    contains("prompts/judge.md", "a stranger who has just signed up");
+    contains("prompts/judge.md", "that only its owner can use");
+    contains("prompts/judge.md", "unless the evidence or the goal's words contradict them");
     // "Register the command", twice, where the file had it before the run: it was not in the
     // evidence.
     contains("prompts/judge.md", "What the evidence does not show is unknown, not missing");
