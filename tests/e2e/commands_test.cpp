@@ -291,6 +291,10 @@ TEST_CASE("e2e: @agent text reaches that agent and not main", "[e2e]") {
     const Gate here{repl.root(), "agent"};
     repl.start({"go"});
     REQUIRE(repl.reaches(here));
+    // Tab learns the agents right after their first paint: by the second one it has them.
+    REQUIRE(repl.shows("● worker:1"));
+    repl.mark();
+    REQUIRE(repl.shows("● worker:1"));
     repl.mark();
     repl.press("@wor\t"); // Tab knows the live agents
     REQUIRE(repl.shows("@worker:1 "));

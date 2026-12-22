@@ -73,12 +73,14 @@ std::expected<Captured, std::string> LolWorld::run(const std::filesystem::path& 
 std::expected<Child, std::string>
 LolWorld::start(const std::filesystem::path& cwd, std::vector<std::string> args, bool pty) const {
     args.insert(args.begin(), lol_binary().string());
+    // Wide enough for a line that names the repo, however long the TMPDIR it is in: a wrapped line
+    // hides the text a case waits for.
     return Child::spawn(SpawnOptions{.argv = std::move(args),
                                      .cwd = cwd,
                                      .env = env(pty),
                                      .stdin_data = {},
                                      .pty = pty,
-                                     .pty_cols = 100,
+                                     .pty_cols = 160,
                                      .pty_rows = 30});
 }
 
