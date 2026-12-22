@@ -335,111 +335,8 @@ std::string wrap(std::string_view command, bool pipe_codes) {
                        command);
 }
 
-// One `git diff -U0` of the commit candidate streamed through the secret scanner: no size limit
-// and no deadline, only the silence window (a git that stops writing is stuck). A refusal when it
-// cannot be read whole.
-asio::awaitable<std::expected<std::vector<guards::SecretHit>, std::string>>
-scan_diff_of(std::vector<std::string> argv,
-             const guards::CommitPlan& plan,
-             const Ctx& ctx,
-             std::vector<std::string> env) {
-    SpawnSpec spec{
-        .argv = std::move(argv),
-        .cwd = plan.dir,
-        .env = std::move(env),
-        .hooks = {.on_spawn = ctx.services.on_spawn, .on_exit = ctx.services.on_exit},
-    };
-    guards::SecretScanner scanner(ctx.services.scrubber ? ctx.services.scrubber() : nullptr);
-    auto diff = co_await stream_command(
-        std::move(spec),
-        [&scanner](std::string_view chunk) { // the stream ends before this frame does
-            scanner.feed(chunk);
-            return true;
-        },
-        kGitSilence);
-    if (!diff) {
-        co_return std::unexpected(std::format(
-            "not run: the commit could not be checked for secrets first ({})", diff.error()));
-    }
-    if (diff->exit_code != 0) {
-        co_return std::unexpected(std::format(
-            "not run: the commit could not be checked for secrets first (git diff exit {}: {})",
-            diff->exit_code,
-            diff->err));
-    }
-    co_return std::move(scanner).finish();
-}
-
-// The secret scan before a commit runs. Nothing in its call but the `git add` steps staged here
-// can change what it takes (guards::commit_plan refuses the rest), so the diff read now is what it
-// commits. Fails closed: a candidate that cannot be read in full is refused.
-asio::awaitable<std::optional<std::string>>
-scan_commit(std::string_view command, const Ctx& ctx, std::vector<std::string> env) {
-    const auto plan = guards::commit_plan(command, ctx.cwd);
-    if (plan.scope == guards::CommitScope::none) {
-        co_return std::nullopt;
-    }
-    if (!plan.refusal.empty()) {
-        co_return plan.refusal;
-    }
-    if (!std::filesystem::is_directory(plan.dir)) {
-        // a `cd` that fails leaves the shell where it was, and the commit would run there
-        co_return std::format(
-            "not run: {} is not a directory, so the commit could not be checked for secrets "
-            "first. cd to the repository in its own bash call, then run `git commit …` alone.",
-            plan.dir.string());
-    }
-    env.emplace_back("LC_ALL=C");
-    env.emplace_back("GIT_OPTIONAL_LOCKS=0");
-    SpawnSpec probe{
-        .argv = {"git", "rev-parse", "--is-inside-work-tree"},
-        .cwd = plan.dir,
-        .env = env,
-        .hooks = {.on_spawn = ctx.services.on_spawn, .on_exit = ctx.services.on_exit},
-    };
-    auto inside = co_await run_command(std::move(probe), 4096, kGitDeadline);
-    if (inside && inside->exit_code != 0) {
-        co_return std::nullopt; // not a repository: `git commit` fails on its own
-    }
-    if (!plan.stage.empty()) {
-        // The call's own `git add`, run first so the index holds what it commits; run again with
-        // the line, it changes nothing. A failure of it is the line's to tell.
-        SpawnSpec stage{
-            .argv = {"bash", "-c", plan.stage},
-            .cwd = ctx.cwd,
-            .env = env,
-            .hooks = {.on_spawn = ctx.services.on_spawn, .on_exit = ctx.services.on_exit},
-        };
-        [[maybe_unused]] const auto ran =
-            co_await run_command(std::move(stage), 4096, kGitDeadline);
-    }
-    // Every byte the commit can take, since nothing else in the call changes it. The index against
-    // HEAD (an unborn branch: against nothing); for -a, --include, --only and pathspecs also the
-    // working tree against the index: together, everything that differs from HEAD in either, a
-    // superset of the candidate. -U0: added lines are all the scan reads.
-    std::vector<std::vector<std::string>> diffs{
-        {"git", "diff", "--no-color", "--no-ext-diff", "-U0", "--cached"}};
-    if (plan.scope == guards::CommitScope::all) {
-        diffs.push_back({"git", "diff", "--no-color", "--no-ext-diff", "-U0"});
-    }
-    std::vector<guards::SecretHit> hits;
-    std::unordered_set<std::string> seen; // file, line, kind of each hit: the two diffs overlap
-    for (auto& argv : diffs) {
-        auto found = co_await scan_diff_of(std::move(argv), plan, ctx, env);
-        if (!found) {
-            co_return std::move(found.error());
-        }
-        for (auto& h : *found) {
-            if (seen.insert(std::format("{}\n{}\n{}", h.file, h.line, h.kind)).second) {
-                hits.push_back(std::move(h));
-            }
-        }
-    }
-    const auto verdict = guards::secrets_verdict(hits);
-    if (const auto* r = std::get_if<guards::Redirect>(&verdict)) {
-        co_return r->message;
-    }
-    co_return std::nullopt;
+std::string first_word(std::string_view out) {
+    return std::string(out.substr(0, out.find_first_of(" \n")));
 }
 
 // A git command's stdout (its first 4 KiB), or why it failed.
@@ -466,8 +363,227 @@ git_out(const Ctx& ctx,
     co_return std::move(run->out);
 }
 
-std::string first_word(std::string_view out) {
-    return std::string(out.substr(0, out.find_first_of(" \n")));
+// One `git diff -U0` of the commit candidate streamed through the secret scanner: no size limit
+// and no deadline, only the silence window (a git that stops writing is stuck). A refusal when it
+// cannot be read whole.
+asio::awaitable<std::expected<std::vector<guards::SecretHit>, std::string>>
+scan_diff_of(std::vector<std::string> argv,
+             const std::filesystem::path& dir,
+             const Ctx& ctx,
+             std::vector<std::string> env) {
+    SpawnSpec spec{
+        .argv = std::move(argv),
+        .cwd = dir,
+        .env = std::move(env),
+        .hooks = {.on_spawn = ctx.services.on_spawn, .on_exit = ctx.services.on_exit},
+    };
+    guards::SecretScanner scanner(ctx.services.scrubber ? ctx.services.scrubber() : nullptr);
+    auto diff = co_await stream_command(
+        std::move(spec),
+        [&scanner](std::string_view chunk) { // the stream ends before this frame does
+            scanner.feed(chunk);
+            return true;
+        },
+        kGitSilence);
+    if (!diff) {
+        co_return std::unexpected(diff.error());
+    }
+    if (diff->exit_code != 0) {
+        co_return std::unexpected(std::format("git exit {}: {}", diff->exit_code, diff->err));
+    }
+    co_return std::move(scanner).finish();
+}
+
+// The call's own `git add` (plan.stage), run first so the index holds what it commits; run again
+// with the line, it changes nothing. One that failed or was cut leaves out files the line may still
+// stage, which the scan then never sees: a refusal.
+asio::awaitable<std::optional<std::string>>
+stage_first(const guards::CommitPlan& plan, const Ctx& ctx, std::vector<std::string> env) {
+    if (plan.stage.empty()) {
+        co_return std::nullopt;
+    }
+    SpawnSpec stage{
+        .argv = {"bash", "-c", plan.stage},
+        .cwd = ctx.cwd,
+        .env = std::move(env),
+        .hooks = {.on_spawn = ctx.services.on_spawn, .on_exit = ctx.services.on_exit},
+    };
+    const auto ran =
+        co_await run_command(std::move(stage), 4096, ctx.services.bash.default_silence);
+    if (!ran) {
+        co_return std::format(
+            "not run: `{}` goes ahead of the commit, so that lol can check for secrets what it "
+            "stages, and it did not end ({}). Nothing was committed. Run it in a bash call of its "
+            "own, then `git commit …` in the next.",
+            plan.stage,
+            ran.error());
+    }
+    if (ran->exit_code != 0) {
+        co_return std::format("not run: `{}` failed before the commit (exit {}), so nothing was "
+                              "committed.\n{}{}",
+                              plan.stage,
+                              ran->exit_code,
+                              ran->out,
+                              ran->err);
+    }
+    co_return std::nullopt;
+}
+
+// The secret scan before a commit runs. Nothing in its call but the `git add` steps staged here
+// can change what it takes (else guards::commit_plan says `after`), so the diff read now is what it
+// commits. Fails closed: a candidate that cannot be read in full is refused.
+asio::awaitable<std::optional<std::string>>
+scan_commit(const guards::CommitPlan& plan, const Ctx& ctx, std::vector<std::string> env) {
+    if (plan.scope == guards::CommitScope::none || plan.after) {
+        co_return std::nullopt;
+    }
+    if (!plan.refusal.empty()) {
+        co_return plan.refusal;
+    }
+    if (!std::filesystem::is_directory(plan.dir)) {
+        // a `cd` that fails leaves the shell where it was, and the commit would run there
+        co_return std::format(
+            "not run: {} is not a directory, so the commit could not be checked for secrets "
+            "first. cd to the repository in its own bash call, then run `git commit …` alone.",
+            plan.dir.string());
+    }
+    env.emplace_back("LC_ALL=C");
+    env.emplace_back("GIT_OPTIONAL_LOCKS=0");
+    SpawnSpec probe{
+        .argv = {"git", "rev-parse", "--is-inside-work-tree"},
+        .cwd = plan.dir,
+        .env = env,
+        .hooks = {.on_spawn = ctx.services.on_spawn, .on_exit = ctx.services.on_exit},
+    };
+    auto inside = co_await run_command(std::move(probe), 4096, kGitDeadline);
+    if (inside && inside->exit_code != 0) {
+        co_return std::nullopt; // not a repository: `git commit` fails on its own
+    }
+    if (auto refusal = co_await stage_first(plan, ctx, env)) {
+        co_return refusal;
+    }
+    // Every byte the commit can take, since nothing else in the call changes it. The index against
+    // HEAD (an unborn branch: against nothing); for -a, --include, --only and pathspecs also the
+    // working tree against the index: together, everything that differs from HEAD in either, a
+    // superset of the candidate. -U0: added lines are all the scan reads.
+    std::vector<std::vector<std::string>> diffs{
+        {"git", "diff", "--no-color", "--no-ext-diff", "--no-textconv", "-U0", "--cached"}};
+    if (plan.scope == guards::CommitScope::all) {
+        diffs.push_back({"git", "diff", "--no-color", "--no-ext-diff", "--no-textconv", "-U0"});
+    }
+    std::vector<guards::SecretHit> hits;
+    std::unordered_set<std::string> seen; // file, line, kind of each hit: the two diffs overlap
+    for (auto& argv : diffs) {
+        auto found = co_await scan_diff_of(std::move(argv), plan.dir, ctx, env);
+        if (!found) {
+            co_return std::format("not run: the commit could not be checked for secrets first ({})",
+                                  found.error());
+        }
+        for (auto& h : *found) {
+            if (seen.insert(std::format("{}\n{}\n{}", h.file, h.line, h.kind)).second) {
+                hits.push_back(std::move(h));
+            }
+        }
+    }
+    const auto verdict = guards::secrets_verdict(hits);
+    if (const auto* r = std::get_if<guards::Redirect>(&verdict)) {
+        co_return r->message;
+    }
+    co_return std::nullopt;
+}
+
+// A commit that can only be scanned once it is made (guards::CommitPlan::after): HEAD before the
+// call and when that was.
+struct Unscanned {
+    std::filesystem::path dir;
+    std::vector<std::string> env; // git's
+    std::string head;
+    std::int64_t since = 0;
+};
+
+asio::awaitable<std::string>
+head_of(const Ctx& ctx, const std::filesystem::path& dir, const std::vector<std::string>& env) {
+    std::error_code ec;
+    if (!std::filesystem::is_directory(dir, ec)) {
+        co_return std::string(); // made by the call itself, maybe
+    }
+    std::vector<std::string> argv{"git", "rev-parse", "-q", "--verify", "HEAD"};
+    const auto head = co_await git_out(ctx, dir, env, std::move(argv));
+    co_return head ? first_word(*head) : std::string();
+}
+
+// One place to look in, or two: where a `cd` leads that fails, the commit runs where it started.
+asio::awaitable<std::vector<Unscanned>>
+before_commit(const guards::CommitPlan& plan, const Ctx& ctx, std::vector<std::string> env) {
+    env.emplace_back("LC_ALL=C");
+    env.emplace_back("GIT_OPTIONAL_LOCKS=0");
+    // Git's clock may tick a moment behind this one.
+    const auto now = std::chrono::system_clock::now() - std::chrono::seconds(1);
+    std::vector<std::filesystem::path> dirs{plan.dir};
+    std::error_code ec;
+    if (!std::filesystem::is_directory(plan.dir, ec)) {
+        dirs.push_back(ctx.cwd);
+    }
+    std::vector<Unscanned> out;
+    for (auto& dir : dirs) {
+        auto head = co_await head_of(ctx, dir, env);
+        out.push_back(
+            {.dir = std::move(dir),
+             .env = env,
+             .head = std::move(head),
+             .since =
+                 std::chrono::duration_cast<std::chrono::seconds>(now.time_since_epoch()).count()});
+    }
+    co_return out;
+}
+
+// What the call committed, read for secrets before the model gets to push it. Empty: nothing
+// committed, or nothing found.
+asio::awaitable<std::string> scan_made(const Unscanned& before, const Ctx& ctx) {
+    const auto head = co_await head_of(ctx, before.dir, before.env);
+    if (head.empty() || head == before.head) {
+        co_return std::string();
+    }
+    // Each commit against its first parent: a key that a later one takes out again is in the
+    // history all the same. By date too: a pull or a switch in the call brings older ones along.
+    std::vector<std::string> range{"HEAD"};
+    if (!before.head.empty()) {
+        range.push_back("^" + before.head);
+    }
+    if (std::ranges::none_of(before.env, [](const std::string& e) {
+            return e.starts_with("GIT_COMMITTER_DATE=");
+        })) {
+        range.push_back(std::format("--since={}", before.since));
+    }
+    std::vector<std::string> argv{"git",
+                                  "log",
+                                  "-p",
+                                  "-m",
+                                  "--first-parent",
+                                  "--root",
+                                  "-U0",
+                                  "--no-color",
+                                  "--no-ext-diff",
+                                  "--no-textconv",
+                                  "--format="};
+    argv.insert(argv.end(), range.begin(), range.end());
+    const auto hits = co_await scan_diff_of(std::move(argv), before.dir, ctx, before.env);
+    if (!hits) {
+        co_return std::format("lol could not check what this call committed for secrets ({}): read "
+                              "`git show` before you push it",
+                              hits.error());
+    }
+    if (hits->empty()) {
+        co_return std::string();
+    }
+    std::vector<std::string> count{"git", "rev-list", "--count", "--first-parent"};
+    count.insert(count.end(), range.begin(), range.end());
+    const auto made = co_await git_out(ctx, before.dir, before.env, std::move(count));
+    const auto to = std::format("HEAD~{}", made ? first_word(*made) : std::string("1"));
+    std::vector<std::string> parent{"git", "rev-parse", "-q", "--verify", to};
+    const bool first = !co_await git_out(ctx, before.dir, before.env, std::move(parent));
+    co_return guards::secrets_committed(
+        *hits, first ? std::string("git update-ref -d HEAD") : "git reset --soft " + to);
 }
 
 // The tracked files' staged and unstaged state as one commit (`git stash create`: the stash stack
@@ -721,8 +837,18 @@ asio::awaitable<ToolResult> run_bash(const Args& args, Ctx& ctx) {
             }
         }
     }
-    if (auto refused = co_await scan_commit(command, ctx, env)) {
+    const auto plan = guards::commit_plan(command, ctx.cwd);
+    if (auto refused = co_await scan_commit(plan, ctx, env)) {
         co_return fail(std::move(*refused));
+    }
+    std::vector<Unscanned> unscanned;
+    if (plan.after) {
+        if (background || until) {
+            co_return fail("not run: what this `git commit` takes is known only once the call ran, "
+                           "and lol would not see that in the background. Run it in a foreground "
+                           "bash call.");
+        }
+        unscanned = co_await before_commit(plan, ctx, env);
     }
 
     const auto weight = weigh(command, svc.bash.gate_commands);
@@ -819,6 +945,12 @@ asio::awaitable<ToolResult> run_bash(const Args& args, Ctx& ctx) {
         if (waits_for_line && !waited.matched) {
             r.content += "\n[until never matched]";
         }
+        for (const auto& commit : unscanned) {
+            if (const auto found = co_await scan_made(commit, ctx); !found.empty()) {
+                r.content += "\n" + found;
+                r.is_error = true;
+            }
+        }
         co_return with_kept(std::move(r));
     }
     const auto bg = svc.tasks.next_id();
@@ -831,7 +963,11 @@ asio::awaitable<ToolResult> run_bash(const Args& args, Ctx& ctx) {
     if (waits_for_line && !waited.matched) {
         remind_on_match(**job, bg, ctx); // the ready line may still come
     }
-    const auto tail = co_await tail_of(*job);
+    auto tail = co_await tail_of(*job);
+    if (!unscanned.empty()) {
+        tail += "\n[lol does not check for secrets what this call commits now: read `git show` "
+                "before you push it]";
+    }
     if (!serving.empty()) {
         if (!args.contains("silence_ms")) {
             (*job)->allow_silence();

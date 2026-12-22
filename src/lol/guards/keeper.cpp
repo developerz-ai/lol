@@ -616,7 +616,7 @@ private:
     static const Words* found_by(const Parsed& parsed, std::size_t at) {
         static constexpr std::array<std::string_view, 5> kFilters{
             "grep", "sort", "head", "tail", "uniq"};
-        while (at > 0 && parsed.pipes_on[at - 1]) {
+        while (at > 0 && parsed.pipes(at - 1)) {
             const auto& w = parsed.commands[--at];
             const auto i = command_index(w);
             if (i < w.size() && basename(w[i]) == "find" &&

@@ -72,14 +72,17 @@ enum class CommitScope : std::uint8_t {
 };
 [[nodiscard]] CommitScope commit_scope(std::string_view command);
 
-// The commit a bash call would make, decided before it runs. What it takes is scanned first, so
-// nothing before it in the call may change that: only `cd <dir>`, commands that read, and
-// `git add`, which `stage` runs ahead of the scan (it may run twice). What follows the commit (a
-// push, a log, a pipe) is no matter of its. Anything else is refused with the calls to run instead.
+// The commit a bash call would make, decided before it runs. No key is committed unseen: what the
+// commit takes is scanned first where nothing before it in the call can change that (`cd <dir>`,
+// commands that read, and `git add`, which `stage` runs ahead of the scan; it may run twice, and a
+// failure of it means the scan has not seen everything). After an edit, a build, or a `git add`
+// that may or may not run, what it takes is known too late: then the commit is scanned `after` it
+// is made. Refused is only what neither can check, such as one the same call may push.
 struct CommitPlan {
     CommitScope scope = CommitScope::none;
     std::filesystem::path dir{}; // where it commits: the cwd after `cd <dir>` and `git -C`
     std::string stage{};         // shell to run in the cwd before the scan; empty = nothing
+    bool after = false;          // scan what the call committed, once it ran
     std::string refusal{};       // non-empty: refused, saying exactly how to run it instead
 };
 
@@ -129,6 +132,10 @@ private:
 
 // Refuses a commit whose diff has hits, naming file:line and the .gitignore fix.
 [[nodiscard]] Verdict secrets_verdict(const std::vector<SecretHit>& hits);
+
+// The same for commits that are made already: `take_back` is the command that undoes them.
+[[nodiscard]] std::string secrets_committed(const std::vector<SecretHit>& hits,
+                                            std::string_view take_back);
 [[nodiscard]] Verdict check_commit_diff(std::string_view unified_diff);
 
 // Text about to leave the machine (a PR body, a thread reply, a commit message): a secret shape,

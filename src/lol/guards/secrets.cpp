@@ -278,19 +278,38 @@ std::vector<SecretHit> scan_diff(std::string_view unified_diff, const config::Sc
     return std::move(scanner).finish();
 }
 
+namespace {
+
+std::string listed(const std::vector<SecretHit>& hits) {
+    std::string out;
+    for (const auto& h : hits) {
+        out += h.line == 0 ? std::format("- {}: {}\n", h.file, h.kind)
+                           : std::format("- {}:{}: {}\n", h.file, h.line, h.kind);
+    }
+    return out;
+}
+
+constexpr std::string_view kMoveOut =
+    "move the value to an env var or secret store, `git restore --staged <file>`, add files that "
+    "must never be committed (like .env) to .gitignore, then commit again. A made-up key in a test "
+    "or a doc: put EXAMPLE in it, or build it from two strings.";
+
+} // namespace
+
 Verdict secrets_verdict(const std::vector<SecretHit>& hits) {
     if (hits.empty()) {
         return Allow{};
     }
-    std::string msg = "refused: this commit would add secrets to git:\n";
-    for (const auto& h : hits) {
-        msg += h.line == 0 ? std::format("- {}: {}\n", h.file, h.kind)
-                           : std::format("- {}:{}: {}\n", h.file, h.line, h.kind);
-    }
-    msg += "fix: move the value to an env var or secret store, `git restore --staged <file>`, add "
-           "files that must never be committed (like .env) to .gitignore, then commit again. A "
-           "made-up key in a test or a doc: put EXAMPLE in it, or build it from two strings.";
-    return Redirect{std::move(msg)};
+    return Redirect{std::format(
+        "refused: this commit would add secrets to git:\n{}fix: {}", listed(hits), kMoveOut)};
+}
+
+std::string secrets_committed(const std::vector<SecretHit>& hits, std::string_view take_back) {
+    return std::format("this call committed secrets:\n{}Nothing was pushed. Before anything else, "
+                       "take it back with `{}`, then {}",
+                       listed(hits),
+                       take_back,
+                       kMoveOut);
 }
 
 Verdict check_commit_diff(std::string_view unified_diff) {

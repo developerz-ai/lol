@@ -112,15 +112,6 @@ std::string shell_line(const Parsed& parsed, std::size_t k) {
     return line;
 }
 
-std::string shell_line(const Parsed& parsed, std::span<const std::size_t> ks) {
-    std::string out;
-    for (const auto k : ks) {
-        out += out.empty() ? "" : " && ";
-        out += shell_line(parsed, k);
-    }
-    return out;
-}
-
 bool contains_commit(std::string_view text, int depth);
 
 // A `git commit` the simple-command split cannot see as one: run through a shell (`bash -c`),
@@ -192,7 +183,8 @@ bool points_git_elsewhere(const std::string& word) {
 }
 
 // Does this step leave what the commit takes as it is? `git add` does not, and says so apart.
-enum class Step : std::uint8_t { harmless, stages, unknown };
+// `reads` can run twice with the same answer; what is only harmless (a branch made, a sleep) not.
+enum class Step : std::uint8_t { reads, harmless, stages, unknown };
 
 // Writes a file of its own beside what it does: `>`, `&>`, but not `>/dev/null` or `2>&1`.
 bool writes_a_file(const std::vector<Redir>& redirects) {
@@ -204,14 +196,43 @@ bool writes_a_file(const std::vector<Redir>& redirects) {
 // A step before a commit: one that only reads, one that stages, or anything else (a build, a
 // formatter, a script: they may write what the commit then takes).
 Step step_of(const Parsed& parsed, std::size_t k) {
-    static constexpr std::array<std::string_view, 24> kReads{
-        "set", "export", "echo",  "printf", "true", ":",    "test",  "[",
-        "[[",  "ls",     "pwd",   "date",   "cat",  "head", "tail",  "grep",
-        "rg",  "wc",     "sleep", "which",  "exit", "diff", "false", "]]"};
-    static constexpr std::array<std::string_view, 20> kGitKeeps{
-        "status",   "diff",     "log",      "show",  "rev-parse", "branch",      "fetch",
-        "ls-files", "remote",   "describe", "blame", "cat-file",  "merge-base",  "config",
-        "grep",     "shortlog", "reflog",   "rm",    "ls-remote", "check-ignore"};
+    static constexpr std::array<std::string_view, 18> kReads{"echo",
+                                                             "printf",
+                                                             "true",
+                                                             ":",
+                                                             "test",
+                                                             "[",
+                                                             "[[",
+                                                             "ls",
+                                                             "pwd",
+                                                             "date",
+                                                             "head",
+                                                             "tail",
+                                                             "grep",
+                                                             "rg",
+                                                             "wc",
+                                                             "which",
+                                                             "diff",
+                                                             "false"};
+    static constexpr std::array<std::string_view, 6> kHarmless{
+        "set", "export", "cat", "sleep", "exit", "]]"};
+    static constexpr std::array<std::string_view, 15> kGitReads{"status",
+                                                                "diff",
+                                                                "log",
+                                                                "show",
+                                                                "rev-parse",
+                                                                "ls-files",
+                                                                "describe",
+                                                                "blame",
+                                                                "cat-file",
+                                                                "merge-base",
+                                                                "grep",
+                                                                "shortlog",
+                                                                "reflog",
+                                                                "check-ignore",
+                                                                "ls-tree"};
+    static constexpr std::array<std::string_view, 6> kGitKeeps{
+        "branch", "fetch", "remote", "config", "rm", "ls-remote"};
     Words w = parsed.commands[k];
     const bool condition = !w.empty() && w.front() == "if";
     if (condition) {
@@ -221,18 +242,25 @@ Step step_of(const Parsed& parsed, std::size_t k) {
     if (writes_a_file(parsed.redirects[k])) {
         return Step::unknown;
     }
-    if (i >= w.size() || std::ranges::contains(kReads, std::string_view(w[i]))) {
-        return std::ranges::any_of(w, points_git_elsewhere) ? Step::unknown : Step::harmless;
+    // Run ahead of the scan as written, a step must stand by itself (not behind `if`, `then`, nor
+    // be fed by a pipe or a here-document) and hold nothing the shell still has to work out.
+    const bool fed = std::ranges::any_of(parsed.redirects[k],
+                                         [](const Redir& r) { return r.op.starts_with("<<"); });
+    const bool stands = !condition && !fed && (i == 0 || (i == 1 && w[0] == "!")) &&
+                        (k == 0 || !parsed.pipes(k - 1)) && parsed.links[k] != Link::background &&
+                        !std::ranges::contains(parsed.expands[k], true);
+    const auto read = stands && !parsed.pipes(k) ? Step::reads : Step::harmless;
+    const bool reads = i < w.size() && std::ranges::contains(kReads, std::string_view(w[i]));
+    if (i >= w.size() || reads || std::ranges::contains(kHarmless, std::string_view(w[i]))) {
+        return std::ranges::any_of(w, points_git_elsewhere) ? Step::unknown
+               : reads                                      ? read
+                                                            : Step::harmless;
     }
     const auto g = git_call(w, {});
     if (!g) {
         return Step::unknown;
     }
-    // Run ahead of the scan as written, so it must stand by itself (not behind `if`, `then`) and
-    // hold nothing the shell still has to work out.
-    const auto staged = i == 0 && !condition && !std::ranges::contains(parsed.expands[k], true)
-                            ? Step::stages
-                            : Step::unknown;
+    const auto staged = i == 0 && stands ? Step::stages : Step::unknown;
     const auto has = [&g](std::string_view option) {
         return std::ranges::contains(g->args, option);
     };
@@ -240,6 +268,9 @@ Step step_of(const Parsed& parsed, std::size_t k) {
         const bool asks = has("-p") || has("--patch") || has("-i") || has("--interactive") ||
                           has("-e") || has("--edit");
         return asks ? Step::unknown : staged;
+    }
+    if (std::ranges::contains(kGitReads, std::string_view(g->sub))) {
+        return read;
     }
     if (std::ranges::contains(kGitKeeps, std::string_view(g->sub))) {
         return Step::harmless;
@@ -266,11 +297,122 @@ Step step_of(const Parsed& parsed, std::size_t k) {
     return branches && g->args.size() == 2 ? Step::harmless : Step::unknown;
 }
 
-// Loops, conditionals, pipes and subshells make a re-quoted split unreliable; redirections are
-// given back as they were.
-bool plain_sequence(std::string_view command,
-                    const Parsed& parsed,
-                    std::span<const std::size_t> steps) {
+// What must run before the scan, so that the index holds what the commit takes.
+struct Lead {
+    std::string stage{}; // the `git add` steps with the `cd`s and the conditions before them
+    std::filesystem::path dir{};
+    bool known = true;     // false: a step may change what is committed, or may not run at all
+    bool dir_known = true; // false: nobody can say where the commit runs
+};
+
+// The steps before command `at`. One that stages (or moves) must run whenever the commit does:
+// `git diff --quiet && git add -A; git commit` stages or not, and run ahead it would stage what
+// the shell leaves out.
+Lead lead_of(const Parsed& parsed, std::size_t at, const std::filesystem::path& cwd) {
+    Lead out{.dir = cwd};
+    std::string conditions;   // reads whose success the next step hangs on
+    bool conditional = false; // something before it in its list decides whether a step runs
+    bool either = false;      // `||` stands before it in its list
+    bool stages = false;
+    for (std::size_t k = 0; k < at; ++k) {
+        const auto before = k == 0 ? Link::next : parsed.links[k - 1];
+        if (before == Link::next || before == Link::background) {
+            conditions.clear();
+            conditional = either = false;
+        }
+        either = either || before == Link::or_else;
+        const auto& w = parsed.commands[k];
+        const bool moves = literal_cd(w);
+        const auto step = moves ? Step::harmless : step_of(parsed, k);
+        const std::string source(parsed.sources[k]);
+        out.known = out.known && step != Step::unknown;
+        if (!moves && step != Step::stages) {
+            conditional = true;
+            if (step == Step::reads && parsed.links[k] == Link::and_then) {
+                conditions += source + " && ";
+            }
+            continue;
+        }
+        const bool with_the_commit =
+            std::all_of(parsed.links.begin() + static_cast<std::ptrdiff_t>(k),
+                        parsed.links.begin() + static_cast<std::ptrdiff_t>(at),
+                        [](Link l) { return l == Link::and_then || l == Link::pipe; });
+        if (either || (conditional && !with_the_commit) ||
+            (moves && (parsed.pipes(k) || parsed.links[k] == Link::background))) {
+            out.known = false;
+            out.dir_known = out.dir_known && !moves;
+        }
+        if (moves) {
+            const std::filesystem::path d(w[1]);
+            out.dir = (d.is_absolute() ? d : out.dir / d).lexically_normal();
+        }
+        // `&&` whatever stood there: a step that fails must not pass for one that staged nothing.
+        out.stage += (out.stage.empty() ? "" : " && ") + std::exchange(conditions, {}) + source;
+        stages = stages || !moves;
+    }
+    if (!stages) {
+        out.stage.clear();
+    }
+    return out;
+}
+
+// May command `k` send a commit away, or leave it where a look at HEAD does not find it? Only what
+// is known to do neither says no.
+bool may_publish(const Parsed& parsed, std::size_t k) {
+    static constexpr std::array<std::string_view, 9> kGitStays{
+        "add", "pull", "merge", "tag", "restore", "stash", "mv", "notes", "gc"};
+    const auto& w = parsed.commands[k];
+    const auto i = command_index(w);
+    if (i >= w.size() || literal_cd(w)) {
+        return false;
+    }
+    static constexpr std::array<std::string_view, 5> kEnds{"done", "fi", "}", "esac", "for"};
+    if (std::ranges::contains(kEnds, std::string_view(w[i]))) {
+        return false;
+    }
+    const auto g = git_call(w, {});
+    if (g && std::ranges::contains(kGitStays, std::string_view(g->sub))) {
+        return false;
+    }
+    const auto step = step_of(parsed, k);
+    return step != Step::reads && step != Step::harmless;
+}
+
+// Could lol look at the commit once it is made? Where it lands must be known, and nothing in the
+// call may take it away first: a program lol does not know may push.
+struct Look {
+    bool can = false;
+    bool but_for_the_rest = false; // it could, without what follows the commit
+};
+
+Look look_after(const Parsed& parsed, std::size_t at, const Lead& lead, bool looped) {
+    static constexpr std::array<std::string_view, 11> kElsewhere{
+        "cd", "pushd", "popd", "source", ".", "eval", "exec", "trap", "alias", "sudo", "su"};
+    const auto& commands = parsed.commands;
+    bool known = lead.dir_known &&
+                 std::ranges::none_of(parsed.links, [](Link l) { return l == Link::background; });
+    for (std::size_t k = 0; k < commands.size() && known; ++k) {
+        const auto& w = commands[k];
+        const auto i = command_index(w);
+        const bool moves = i < w.size() && std::ranges::contains(kElsewhere, basename(w[i]));
+        known = (!moves || (literal_cd(w) && !parsed.nested && !looped)) &&
+                std::ranges::none_of(w, [](const std::string& word) {
+                    return points_git_elsewhere(word) || word.starts_with("GIT_COMMITTER_DATE=");
+                });
+    }
+    Look out;
+    bool rest = false;
+    for (std::size_t k = 0; k < commands.size(); ++k) {
+        if (k != at && (k > at || looped) && may_publish(parsed, k)) {
+            rest = true;
+        }
+    }
+    out.can = known && !rest;
+    out.but_for_the_rest = known && rest && !looped && !parsed.nested;
+    return out;
+}
+
+bool opens_block(const Words& w) {
     static constexpr std::array<std::string_view, 16> kKeywords{"for",
                                                                 "while",
                                                                 "until",
@@ -287,13 +429,19 @@ bool plain_sequence(std::string_view command,
                                                                 "}",
                                                                 "select",
                                                                 "function"};
+    return !w.empty() && std::ranges::contains(kKeywords, std::string_view(w[0]));
+}
+
+// Loops, conditionals, pipes and subshells make a split unreliable.
+bool plain_sequence(std::string_view command,
+                    const Parsed& parsed,
+                    std::span<const std::size_t> steps) {
     if (command.find_first_of("`(") != std::string_view::npos) {
         return false;
     }
     return std::ranges::none_of(steps, [&parsed](std::size_t k) {
         const auto& w = parsed.commands[k];
-        return parsed.pipes_on[k] || (k > 0 && parsed.pipes_on[k - 1]) ||
-               (!w.empty() && std::ranges::find(kKeywords, w[0]) != kKeywords.end());
+        return parsed.pipes(k) || (k > 0 && parsed.pipes(k - 1)) || opens_block(w);
     });
 }
 
@@ -398,8 +546,8 @@ CommitMessage commit_message(const GitCall& g, const Parsed& parsed, std::size_t
 
 CommitPlan commit_plan(std::string_view command, const std::filesystem::path& cwd) {
     static constexpr std::string_view kWhy =
-        "not run: lol checks what `git commit` takes for secrets first, so before it in the same "
-        "bash call only `cd <dir>`, `git add` and commands that read may run.";
+        "not run: lol checks for secrets what `git commit` takes, and here it cannot tell where it "
+        "runs or what may take it away before the check.";
     CommitPlan plan;
     const auto parsed = parse_commands(command);
     const auto& commands = parsed.commands;
@@ -430,42 +578,16 @@ CommitPlan commit_plan(std::string_view command, const std::filesystem::path& cw
     }
     const auto at = commits.front();
     const auto& commit = commands[at];
-    // What pipes into it, or comes before it in the call, may change what it takes; what follows
-    // (a push, a log, `| tail`) may not, unless it all runs again in a loop.
+    // Best checked before it is made. What pipes into it, or comes before it in the call, may
+    // change what it takes (an edit, a build): then it is checked right after, unless something in
+    // the call could have pushed it by then.
     const bool looped = std::ranges::any_of(commands, [](const Words& w) {
         return !w.empty() && (w[0] == "for" || w[0] == "while" || w[0] == "until");
     });
-    const bool fed = at > 0 && parsed.pipes_on[at - 1];
-    auto dir = cwd;
-    bool plain = !looped && !fed && !parsed.nested;
-    bool moved = false; // the last step in plan.stage is a `cd`
-    std::vector<std::size_t> before;
-    std::vector<std::size_t> after;
-    for (std::size_t k = 0; k < commands.size(); ++k) {
-        if (k > at) {
-            after.push_back(k);
-        } else if (k < at) {
-            before.push_back(k);
-            const bool moves = literal_cd(commands[k]);
-            const auto step = moves ? Step::harmless : step_of(parsed, k);
-            plain = plain && step != Step::unknown;
-            if (moves) {
-                const std::filesystem::path d(commands[k][1]);
-                dir = (d.is_absolute() ? d : dir / d).lexically_normal();
-            }
-            if (moves || step == Step::stages) {
-                // `;` between the steps: one that fails must not hide what the next stages.
-                const auto* const glue = plan.stage.empty() ? "" : moved ? " && " : "; ";
-                plan.stage += glue + std::string(parsed.sources[k]);
-                moved = moves;
-            }
-        }
-    }
-    if (std::ranges::none_of(before, [&](std::size_t k) {
-            return !literal_cd(commands[k]) && step_of(parsed, k) == Step::stages;
-        })) {
-        plan.stage.clear(); // only `cd`: nothing to stage
-    }
+    const bool fed = at > 0 && parsed.pipes(at - 1);
+    auto lead = lead_of(parsed, at, cwd);
+    const auto& dir = lead.dir;
+    const bool plain = lead.known && !looped && !fed && !parsed.nested;
     const auto i = command_index(commit);
     const bool redirected = std::ranges::any_of(commit.begin(),
                                                 commit.begin() + static_cast<std::ptrdiff_t>(i),
@@ -511,12 +633,46 @@ CommitPlan commit_plan(std::string_view command, const std::filesystem::path& cw
         return plan;
     }
     if (plain) {
+        plan.stage = std::move(lead.stage);
         return plan;
     }
-    plan.stage.clear();
+    const auto look = look_after(parsed, at, lead, looped);
+    if (look.can) {
+        plan.after = true;
+        return plan;
+    }
+    // The rest as written, but for what joined it to the commit.
+    const auto written = [](const char* from, const char* to) {
+        constexpr std::string_view kJoins = " \t\n;&|";
+        std::string_view part(from, static_cast<std::size_t>(to - from));
+        part.remove_prefix(std::min(part.find_first_not_of(kJoins), part.size()));
+        return std::string(part.substr(0, part.find_last_not_of(kJoins) + 1));
+    };
+    auto last = at; // of the commit's own pipeline: `git commit … | tail`
+    while (last + 1 < commands.size() && parsed.pipes(last)) {
+        ++last;
+    }
+    const auto end_of = [&parsed](std::size_t k) {
+        return parsed.sources[k].data() + parsed.sources[k].size();
+    };
+    const auto after = written(end_of(last), command.data() + command.size());
+    if (look.but_for_the_rest && !after.empty() && parsed.heredocs.empty() &&
+        std::ranges::none_of(commands, opens_block)) {
+        plan.refusal = std::format(
+            "not run: what this `git commit` takes is known only once the call ran, and the rest "
+            "of the call may push it before lol has checked it for secrets. Run these as two bash "
+            "calls (the cwd carries over):\n  1. {}\n  2. {}",
+            written(command.data(), end_of(last)),
+            after);
+        return plan;
+    }
     const auto commit_line = shell_line(parsed, at);
-    std::vector<std::size_t> steps = before;
-    steps.insert(steps.end(), after.begin(), after.end());
+    std::vector<std::size_t> steps;
+    for (std::size_t k = 0; k < commands.size(); ++k) {
+        if (k != at) {
+            steps.push_back(k);
+        }
+    }
     if (!plain_sequence(command, parsed, steps)) {
         plan.refusal = std::format(
             "{} Run the other commands in separate bash calls (the cwd carries over between "
@@ -525,15 +681,16 @@ CommitPlan commit_plan(std::string_view command, const std::filesystem::path& cw
             commit_line);
         return plan;
     }
+    const auto before = written(command.data(), parsed.sources[at].data());
     std::string list;
     int n = 0;
     auto step = [&](const std::string& line) { list += std::format("\n  {}. {}", ++n, line); };
     if (!before.empty()) {
-        step(shell_line(parsed, before));
+        step(before);
     }
     step(commit_line);
     if (!after.empty()) {
-        step(shell_line(parsed, after));
+        step(after);
     }
     plan.refusal = std::format(
         "{} Run these as separate bash calls, in order (the cwd carries over):{}", kWhy, list);

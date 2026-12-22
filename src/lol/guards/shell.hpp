@@ -4,6 +4,7 @@
 // shell parser: enough to see what a command runs, and where it writes. Internal to src/lol/guards.
 
 #include <cstddef>
+#include <cstdint>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -23,16 +24,21 @@ struct Redir {
     bool literal = false; // a here-document with a quoted delimiter
 };
 
+// What stands between a command and the next one.
+enum class Link : std::uint8_t { next, and_then, or_else, pipe, background };
+
 struct Parsed {
     std::vector<Words> commands;
     std::vector<std::vector<bool>>
         expands; // per word: the shell expands something in (or after) it
     std::vector<std::vector<Redir>> redirects; // per command
-    std::vector<bool> pipes_on;   // per command: its output goes into the next one (`|`, `|&`)
-    std::string heredocs;         // every here-document body, one after the other
-    bool heredoc_expands = false; // one of them has an expansion and a bare delimiter
-    bool nested = false;          // a subshell or a substitution: a `cd` in it ends with it
+    std::vector<Link> links;                   // per command: what joins it to the next one
+    std::string heredocs;                      // every here-document body, one after the other
+    bool heredoc_expands = false;              // one of them has an expansion and a bare delimiter
+    bool nested = false; // a subshell or a substitution: a `cd` in it ends with it
     std::vector<std::string_view> sources; // per command: as written, in the text parsed
+
+    [[nodiscard]] bool pipes(std::size_t k) const { return links[k] == Link::pipe; }
 };
 
 // Splits a command line into simple commands (at ; & | && || newlines, $( ) and backticks), each

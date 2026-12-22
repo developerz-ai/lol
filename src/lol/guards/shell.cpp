@@ -169,14 +169,14 @@ Parsed parse_commands(std::string_view text) {
         in_word = false;
         quoted = false;
     };
-    auto end_command = [&](bool pipe) {
+    auto end_command = [&](Link link) {
         end_word();
         to.reset(); // `echo >;`: no word, no redirection
         if (!words.empty() || !redirs.empty()) {
             out.commands.push_back(std::exchange(words, {}));
             out.expands.push_back(std::exchange(flags, {}));
             out.redirects.push_back(std::exchange(redirs, {}));
-            out.pipes_on.push_back(pipe);
+            out.links.push_back(link);
             const auto source = text.substr(started, here - started);
             out.sources.push_back(source.substr(0, source.find_last_not_of(" \t\n") + 1));
         }
@@ -189,7 +189,7 @@ Parsed parse_commands(std::string_view text) {
         if (!flags.empty()) {
             flags.back() = true;
         }
-        end_command(false);
+        end_command(Link::next);
     };
     // An operator at text[i]: the word before it is its fd when it is a bare number (`2>`).
     auto redirect = [&](std::string op, std::size_t& i) {
@@ -299,7 +299,7 @@ Parsed parse_commands(std::string_view text) {
             }
             break;
         case '\n': {
-            end_command(false);
+            end_command(Link::next);
             for (const auto& h : pending) {
                 const auto from = i + 1;
                 i = skip_heredoc_body(text, from, h) - 1;
@@ -330,27 +330,29 @@ Parsed parse_commands(std::string_view text) {
         case '&':
             if (at("&>>") || at("&>")) {
                 redirect(at("&>>") ? "&>>" : "&>", i);
+            } else if (at("&&")) {
+                ++i;
+                end_command(Link::and_then);
             } else {
-                i += at("&&") ? 1UZ : 0UZ;
-                end_command(false);
+                end_command(Link::background);
             }
             break;
         case '|':
             if (at("||")) {
                 ++i;
-                end_command(false);
+                end_command(Link::or_else);
             } else {
                 i += at("|&") ? 1UZ : 0UZ;
-                end_command(true);
+                end_command(Link::pipe);
             }
             break;
         case '(':
         case ')':
             out.nested = true;
-            end_command(false);
+            end_command(Link::next);
             break;
         case ';':
-            end_command(false);
+            end_command(Link::next);
             break;
         default:
             word.push_back(c);
@@ -359,7 +361,7 @@ Parsed parse_commands(std::string_view text) {
         }
     }
     here = text.size();
-    end_command(false);
+    end_command(Link::next);
     return out;
 }
 
