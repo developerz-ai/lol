@@ -584,10 +584,12 @@ bool lock_journal(int fd) {
            S_ISREG(st.st_mode) && st.st_uid == ::geteuid();
 }
 
-// What a journal starts with: its own inode, which no file that came with a checkout can know.
+// What a journal starts with: its own device and inode, which no file that came with a checkout can
+// know, and no copy has.
 std::string journal_mark(int fd) {
     struct stat st{};
-    return ::fstat(fd, &st) == 0 ? std::to_string(st.st_ino) + '\0' : std::string();
+    return ::fstat(fd, &st) == 0 ? std::format("{}:{}", st.st_dev, st.st_ino) + '\0'
+                                 : std::string();
 }
 
 // syncfs tells of a failed write since Linux 5.8: before it, only an fsync per file does.

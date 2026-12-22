@@ -336,7 +336,13 @@ TEST_CASE("FileBatch: a journal that came with a checkout has nothing deleted", 
     FileBatch::sweep(FileBatch::journals(scratch.path()));
     CHECK(std::filesystem::exists(temp));
     CHECK(std::filesystem::exists(journal));
-    // Nor has a copy of a real one: it names its own inode.
+    // Nor has one with the right inode number alone: another file system may give it out too.
+    struct stat st{};
+    REQUIRE(::stat(journal.c_str(), &st) == 0);
+    std::ofstream(journal) << st.st_ino << '\0' << temp.string() << '\0';
+    FileBatch::sweep(FileBatch::journals(scratch.path()));
+    CHECK(std::filesystem::exists(temp));
+    // Nor has a copy of a real one: it names its own device and inode.
     const auto journals = FileBatch::journals(dir / "other");
     in_a_killed_process([&] {
         FileBatch batch(journals);
