@@ -435,7 +435,7 @@ TEST_CASE("embed: the prompts say what a run was seen to trip on", "[embed]") {
     contains("prompts/judge.md", "over the done-when list, which may be older");
     contains("prompts/judge.md", "a question or a remark is no item");
     // A commit after a build in one call is refused (guards/commit.cpp); this form runs.
-    contains("prompts/system.md", "`git add <paths> && git commit -m '…' && git push`");
+    contains("prompts/system.md", "`git add <paths> && git commit -m '…' -- <paths> && git push`");
     // Without a remote, three finished runs of three left their work uncommitted, though the
     // README and the guide promise a commit.
     contains("prompts/system.md", "Without one, done = committed on the branch you were on");
