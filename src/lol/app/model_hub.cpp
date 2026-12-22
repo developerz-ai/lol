@@ -390,11 +390,11 @@ ModelHub::listing(std::string_view provider_name) {
     if (listed && !deps_.gauge.reading(provider_name) &&
         std::ranges::any_of(listed->models,
                             [](const provider::ModelInfo& m) { return !m.billing.empty(); })) {
-        const auto [failed] = co_await asio::co_spawn(
-            co_await asio::this_coro::executor,
-            read_pool(*ep),
-            asio::as_tuple(asio::cancel_after(kPoolWait, asio::use_awaitable)));
-        if (failed) {
+        try {
+            co_await asio::co_spawn(co_await asio::this_coro::executor,
+                                    read_pool(*ep),
+                                    asio::cancel_after(kPoolWait, asio::use_awaitable));
+        } catch (const std::exception&) { // the wait ended; read_pool() logs its own failures
             log::warn("{}: no pool status within {} s", provider_name, kPoolWait.count());
         }
     }

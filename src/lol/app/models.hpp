@@ -38,17 +38,28 @@ struct ModelListing {
 // provider as typed, anything else (`glm 5.4`) matched against their catalogs (contracts § 5).
 class CatalogResolver final : public agent::ModelResolver {
 public:
+    // Reads the catalogs for a name (use()).
+    using Refresh = std::function<boost::asio::awaitable<void>(std::string ref)>;
+
     // `hub` names the configured providers; it outlives the resolver.
     explicit CatalogResolver(const ModelHub& hub) : hub_(hub) {}
 
     // What names other than full refs are matched against; ties go to `profile`.
     void use(std::vector<config::CatalogProvider> catalog, std::string profile);
 
+    // How find() reads them. Set once, before any agent asks.
+    void refresh_with(Refresh refresh) { refresh_ = std::move(refresh); }
+
+    // Against the catalogs read so far.
     [[nodiscard]] std::expected<std::string, std::string>
     resolve(std::string_view ref) const override;
+    // The same, with the catalogs read first when none so far has the name.
+    [[nodiscard]] boost::asio::awaitable<std::expected<std::string, std::string>>
+    find(std::string ref) const override;
 
 private:
     const ModelHub& hub_;
+    Refresh refresh_;
     mutable std::mutex mutex_; // agents resolve from their own strands
     std::vector<config::CatalogProvider> catalog_;
     std::string profile_;
@@ -75,7 +86,17 @@ public:
         , blocking_(deps.blocking)
         , main_model_(std::move(deps.main_model))
         , priced_only_(deps.priced_only)
-        , resolver_(hub_) {}
+        , resolver_(hub_) {
+        resolver_.refresh_with([this](std::string ref) {
+            return read_catalogs(*this, std::vector<std::string>{std::move(ref)});
+        });
+    }
+
+    Models(const Models&) = delete; // resolver_ refers to it
+    Models& operator=(const Models&) = delete;
+    Models(Models&&) = delete;
+    Models& operator=(Models&&) = delete;
+    ~Models() = default;
 
     // `only`: that provider alone, so a slow one nobody named is not waited for. `wanted`: names
     // the caller will match; one the cached lists lack has the providers asked once more.
@@ -105,6 +126,8 @@ private:
     using ToolRun = decltype(agent::LocalTool::run);
     static boost::asio::awaitable<agent::CallOutcome>
     run_with_catalog(Models& m, ToolRun run, provider::ToolCall call, agent::CallContext ctx);
+    // What the providers list goes to the resolver, for `names`.
+    static boost::asio::awaitable<void> read_catalogs(Models& m, std::vector<std::string> names);
     static boost::asio::awaitable<ModelListing> list_on_pool(Models& m,
                                                              std::vector<std::string> wanted);
     [[nodiscard]] ModelListing list_once(std::string_view only);

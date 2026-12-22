@@ -6,9 +6,11 @@
 #include <boost/asio/io_context.hpp>
 
 #include <chrono>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stop_token>
 #include <string>
 #include <string_view>
@@ -29,6 +31,11 @@ namespace lol::app {
 // SIGPIPE ignored (a closed peer is an error code, not a dead lol) and RLIMIT_NOFILE raised to
 // the hard limit (many MCP servers + subagents + pooled sockets). Idempotent.
 void harden_process();
+
+// The branch checked out in the checkout at `root`, read from its HEAD file: a git for it would
+// hold every start. "" = detached. nullopt: only git can say (GIT_DIR is set, or the refs are no
+// files).
+[[nodiscard]] std::optional<std::string> head_branch(const std::filesystem::path& root);
 
 // Start-of-session work that must never delay the prompt (16 § Startup and shutdown):
 // pre-warm, MCP connects, catalog refresh, daily maintenance, update check. Each task runs on
@@ -51,10 +58,13 @@ public:
 
     void start(std::string name, Task task);
 
-    // Runs `task` now and then every `every` while the process lives (the 24 h maintenance of a
-    // lol that runs for days); each failing round is reported. It has no end to wait for, so
-    // join() stops it: a round in flight sees its token and stops at once.
-    void start_periodic(std::string name, std::chrono::milliseconds every, Task task);
+    // Runs `task` after `first` and then every `every` while the process lives (the 24 h
+    // maintenance of a lol that runs for days); each failing round is reported. It has no end to
+    // wait for, so join() stops it: a round in flight sees its token and stops at once.
+    void start_periodic(std::string name,
+                        std::chrono::milliseconds every,
+                        Task task,
+                        std::chrono::milliseconds first = {});
 
     // Waits for every task started with start() to finish (headless runs that want them done
     // before exit); stops the periodic ones first.
@@ -71,9 +81,10 @@ private:
     std::vector<Running> threads_;
 };
 
-// The daily maintenance as a task for start_periodic(): opens its own lol.db connection, lowers
-// its thread with run_at_low_priority(), and runs store::Maintenance when this process
-// wins the day's claim, then prune_merged_worktrees(). Its stop token ends it between jobs and
+// The daily maintenance as a task for start_periodic(): opens its own lol.db connection and runs
+// store::Maintenance when this process wins the day's claim, then prune_merged_worktrees(). What
+// walks directories does so on a thread of its own at low priority; what writes lol.db does not,
+// since the session's own saves wait for that lock. Its stop token ends it between jobs and
 // interrupts a VACUUM in flight (sqlite3_interrupt), so exit never waits for it (06 step 4).
 [[nodiscard]] BackgroundTasks::Task maintenance_task(store::Paths paths,
                                                      store::Now now = store::system_now());

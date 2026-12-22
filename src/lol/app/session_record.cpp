@@ -1,0 +1,560 @@
+#include "lol/agent/history.hpp"
+#include "lol/app/bug_report.hpp"
+#include "lol/app/log.hpp"
+#include "lol/app/plan_status.hpp"
+#include "lol/app/session.hpp"
+#include "lol/app/stored_history.hpp"
+#include "lol/store/kv.hpp"
+#include "lol/store/sessions.hpp"
+#include "lol/store/usage.hpp"
+#include "lol/tools/todo_list.hpp"
+
+#include <boost/asio/post.hpp>
+#include <boost/json/parse.hpp>
+#include <boost/json/serialize.hpp>
+
+#include <algorithm>
+#include <charconv>
+#include <chrono>
+#include <format>
+#include <utility>
+
+namespace lol::app {
+
+namespace fs = std::filesystem;
+namespace asio = boost::asio;
+
+namespace {
+
+constexpr std::size_t kOtherGoalShown = 80; // of what another lol here works on
+
+} // namespace
+
+std::expected<std::vector<store::Session>, Error> Session::recent() {
+    const std::scoped_lock lock(db_mutex_);
+    auto listed =
+        store::sessions::latest(*db_, store::scope_of(cwd_.string(), repo_root_.string()));
+    if (!listed) {
+        return std::unexpected(setup_error(listed.error().message, listed.error().fix));
+    }
+    return std::move(*listed);
+}
+
+std::expected<store::Session, Error> Session::choose_resumed() {
+    if (launch_.resume_id) {
+        const std::scoped_lock lock(db_mutex_);
+        auto named = store::sessions::get(*db_, *launch_.resume_id);
+        if (!named) {
+            return std::unexpected(setup_error(named.error().message, named.error().fix));
+        }
+        return std::move(*named);
+    }
+    auto listed = this->recent();
+    if (!listed) {
+        return std::unexpected(std::move(listed.error()));
+    }
+    auto& recent = *listed;
+    if (recent.empty()) {
+        return std::unexpected(setup_error("no session to resume here", "start one: lol"));
+    }
+    std::size_t index = 0;
+    if (launch_.run.resume == "pick") {
+        if (recent.size() > 1 && launch_.pick) {
+            // Not under db_mutex_: the user may take minutes, and MCP servers record there.
+            auto picked = launch_.pick(recent);
+            if (!picked) {
+                return std::unexpected(std::move(picked.error()));
+            }
+            index = *picked;
+        } else if (recent.size() > 1) {
+            // No terminal to ask on: name the choices instead of guessing one.
+            std::string listing;
+            for (std::size_t i = 0; i < recent.size(); ++i) {
+                const auto& r = recent[i];
+                listing += std::format("\n  {}  {}", i + 1, r.title.empty() ? r.model : r.title);
+            }
+            return std::unexpected(
+                setup_error(std::format("{} sessions here:{}", recent.size(), listing),
+                            "pick one: lol -r <n>"));
+        }
+    } else if (launch_.run.resume == "last") {
+        // Not one another window works in: `lol -c` there takes the next newest.
+        index = first_not_held(recent);
+    } else {
+        const auto& n = launch_.run.resume;
+        std::size_t wanted = 0;
+        const auto [end, ec] = std::from_chars(n.data(), n.data() + n.size(), wanted);
+        index = ec == std::errc{} && end == n.data() + n.size() && wanted > 0 ? wanted - 1
+                                                                              : recent.size();
+    }
+    if (index >= recent.size()) {
+        return std::unexpected(
+            setup_error(std::format("no session {} here ({} kept)", index + 1, recent.size()),
+                        "pick one: lol -r <n>"));
+    }
+    return std::move(recent[index]);
+}
+
+std::string Session::current_branch() {
+    if (repo_root_.empty()) {
+        return {};
+    }
+    if (auto read = head_branch(repo_root_)) {
+        return std::move(*read);
+    }
+    const std::vector<std::string> argv{"git", "branch", "--show-current"};
+    const auto ran = run_command(argv, cwd_, probe_limit(), harness_owner());
+    if (!ran || ran->exit != 0) {
+        return {};
+    }
+    auto name = ran->out;
+    while (!name.empty() && (name.back() == '\n' || name.back() == '\r')) {
+        name.pop_back();
+    }
+    return name; // empty when detached
+}
+
+void Session::tell_of_others() {
+    std::vector<store::Session> live;
+    {
+        const std::scoped_lock lock(db_mutex_);
+        auto held = store::sessions::held(*db_, paths_.locks());
+        if (!held) {
+            log::warn("other lols here: {}", held.error().message);
+            return;
+        }
+        live = std::move(*held);
+    }
+    const bool later = !std::exchange(looked_for_others_, true);
+    const auto here = store::scope_of(cwd_.string(), repo_root_.string());
+    for (const auto& other : live) {
+        if (other.id == session_id_ || other.scope != here || other.status != "active" ||
+            told_of_.contains(other.id)) {
+            continue;
+        }
+        const auto run = work_state_from(other.run_json).run;
+        if (!run) {
+            continue; // open, and nothing asked of it
+        }
+        told_of_.insert(other.id);
+        const auto who = std::format(
+            "session {}: \"{}\"",
+            other.id,
+            agent::first_line(other.title.empty() ? run->goal : other.title, kOtherGoalShown));
+        main_tools_.toolbox->reminders("main")->push(
+            later ? std::format(
+                        "Another lol is at work in this checkout ({}). What changes here besides "
+                        "your own edits is its work. Before your first change, make a worktree of "
+                        "your own (`git worktree add .claude/worktrees/<name> -b <branch>`) and "
+                        "work there; never switch the branch here.",
+                        who)
+                  : std::format(
+                        "Another lol began to work in this checkout ({}). Files that change from "
+                        "now on may be its work: commit only what you wrote, by path (no `git add "
+                        "-A`, no `git commit -a`), and never switch the branch, stash or restore "
+                        "here.",
+                        who));
+        fanout_.on_notice(
+            std::format("another lol works in this checkout ({}): `lol -w <name>` keeps two runs "
+                        "apart",
+                        who));
+    }
+}
+
+std::size_t Session::first_not_held(std::span<const store::Session> recent) {
+    const std::scoped_lock lock(db_mutex_);
+    const auto held = store::sessions::held(*db_, paths_.locks());
+    if (!held) {
+        log::warn("sessions held: {}", held.error().message);
+        return 0;
+    }
+    const auto it = std::ranges::find_if(recent, [&](const store::Session& s) {
+        return std::ranges::none_of(*held, [&](const store::Session& h) { return h.id == s.id; });
+    });
+    return it == recent.end() ? 0 : static_cast<std::size_t>(it - recent.begin());
+}
+
+bool Session::listed_no_more(const std::string& model) {
+    const auto ref = split_ref(model);
+    if (!ref) {
+        return false;
+    }
+    // A provider without a list, or one that did not answer, says nothing against it.
+    const auto listing = models_->list(ref->provider);
+    const auto it =
+        std::ranges::find(listing.providers, ref->provider, &config::CatalogProvider::name);
+    return it != listing.providers.end() && !it->models.empty() &&
+           std::ranges::none_of(it->models,
+                                [&](const config::CatalogModel& m) { return m.id == ref->model; });
+}
+
+std::optional<fs::path> Session::inside_repo(const fs::path& dir) const {
+    if (repo_root_.empty()) {
+        return std::nullopt;
+    }
+    // Where it leads now, not what it was called: a directory that became a link to another
+    // checkout is not this repo's.
+    std::error_code ec;
+    auto real = fs::canonical(dir, ec);
+    if (ec || !fs::is_directory(real, ec)) {
+        return std::nullopt;
+    }
+    const auto root = fs::canonical(repo_root_, ec);
+    if (ec) {
+        return std::nullopt;
+    }
+    const auto rel = real.lexically_relative(root);
+    if (rel.empty() || *rel.begin() == "..") {
+        return std::nullopt;
+    }
+    // A checkout of its own inside it (a clone, a submodule) is another repository.
+    for (auto at = real; at != root && at.has_relative_path(); at = at.parent_path()) {
+        if (fs::exists(at / ".git", ec)) {
+            return std::nullopt;
+        }
+    }
+    return real;
+}
+
+void Session::follow_session_cwd(const store::Session& row) {
+    const fs::path was{row.cwd};
+    if (row.cwd.empty() || was == cwd_) {
+        return;
+    }
+    if (const auto real = inside_repo(was)) {
+        cwd_ = *real;
+        // The first probe looked at the caller's directory: the tree and counts are of this one.
+        repo_probe_.environment = start(agent::probe_environment(*probe_shell_, cwd_, {}, {}));
+        return;
+    }
+    cwd_moved_ = std::format("The working directory was {}, and is {} now: a relative path in the "
+                             "conversation above was relative to the old one.",
+                             was.string(),
+                             cwd_.string());
+}
+
+std::expected<void, Error> Session::open_record() {
+    const bool resuming = this->resuming();
+    const auto branch = current_branch(); // before the lock: a git call
+    const std::scoped_lock lock(db_mutex_);
+    const auto locks_dir = paths_.locks();
+    const auto look_back = [&](const store::Session& before) {
+        if (app::stopped_unexpectedly(before, locks_dir)) {
+            cut_off_ = std::format(
+                "cut-off:{}:{}", before.id, before.updated_at.time_since_epoch().count());
+        }
+    };
+    if (!resuming) {
+        const auto previous =
+            store::sessions::latest(*db_, store::scope_of(cwd_.string(), repo_root_.string()), 1);
+        if (previous && !previous->empty()) { // an unreadable lol.db fails create() below
+            look_back(previous->front());
+        }
+        auto created = store::sessions::create(*db_,
+                                               store::NewSession{.parent_id = std::nullopt,
+                                                                 .cwd = cwd_.string(),
+                                                                 .repo_root = repo_root_.string(),
+                                                                 .branch = branch,
+                                                                 .title = {},
+                                                                 .model = main_model_,
+                                                                 .models_json = "[]"},
+                                               std::chrono::system_clock::now(),
+                                               locks_dir);
+        if (!created) {
+            return std::unexpected(setup_error(created.error().message, created.error().fix));
+        }
+        session_id_ = created->id;
+        if (auto mine = std::move(created->lock)) {
+            lock_.emplace(std::move(*mine));
+        }
+        return {};
+    }
+    // Resuming, before this lol holds its lock.
+    if (const auto before = store::sessions::get(*db_, session_id_)) {
+        look_back(*before);
+    }
+    auto held = store::SessionLock::acquire(locks_dir, session_id_);
+    if (!held) {
+        return std::unexpected(setup_error(held.error().message, held.error().fix));
+    }
+    lock_.emplace(std::move(*held));
+    // Under the lock: retention may have deleted the session between the listing and the lock,
+    // and the previous holder may have saved more turns before it let go.
+    auto still = store::sessions::get(*db_, session_id_);
+    if (!still) {
+        lock_.reset();
+        return std::unexpected(setup_error(still.error().message, "start one: lol"));
+    }
+    // Where it runs now (follow_session_cwd), so that the row tells the truth.
+    if (still->cwd != cwd_.string() || still->branch != branch) {
+        if (auto placed = store::sessions::set_place(*db_, session_id_, cwd_.string(), branch);
+            !placed) {
+            log::warn("session place: {}", placed.error().message);
+        }
+    }
+    titled_ = !still->title.empty();
+    boost::system::error_code no_picks; // "[]": a session that never picked
+    if (const auto picks = boost::json::parse(still->models_json, no_picks); !no_picks) {
+        resumed_picks_ = picks_from_json(picks);
+    }
+    auto work = work_state_from(still->run_json);
+    unfinished_ = std::move(work.run);
+    resumed_ = unfinished_.has_value();
+    // The provider the run itself used (its command's `model:`, else the session's) answered
+    // before: down now, it is waited for.
+    if (const auto ref =
+            resumed_ ? split_ref(unfinished_->model.empty() ? still->model : unfinished_->model)
+                     : std::nullopt) {
+        hub_->wait_from_start(ref->provider);
+        resumed_goal_ = unfinished_->goal;
+    }
+    main_tools_.toolbox->state("main").todo = std::move(work.todo);
+    auto stored = store::messages::list(*db_, session_id_);
+    if (!stored) {
+        return std::unexpected(setup_error(stored.error().message, stored.error().fix));
+    }
+    // The store made every row that was not UTF-8 (written by an older lol) valid again.
+    if (const auto repaired = std::ranges::count_if(
+            *stored, [](const store::StoredMessage& m) { return m.repaired; });
+        repaired > 0) {
+        warnings_.push_back(std::format("session {}: {} stored message{} not valid UTF-8; "
+                                        "repaired (each bad byte is now U+FFFD)",
+                                        session_id_,
+                                        repaired,
+                                        repaired == 1 ? " was" : "s were"));
+    }
+    auto back = read_back(*stored);
+    if (back.lost > 0) {
+        warnings_.push_back(
+            std::format("session {}: {} stored message{} could not be read back ({}): "
+                        "the conversation goes on without {}",
+                        session_id_,
+                        back.lost,
+                        back.lost == 1 ? "" : "s",
+                        back.why,
+                        back.lost == 1 ? "it" : "them"));
+        compacted_ = true; // the next save writes the mended ones in their place
+    }
+    history_ = std::move(back.messages);
+    saved_messages_ = history_.size();
+    if (!history_.empty()) {
+        saved_last_ = history_.back();
+        saved_last_id_ = stored->back().id;
+    }
+    return launch_.run.model.empty() ? resume_model(still->model) : std::expected<void, Error>{};
+}
+
+std::expected<void, Error> Session::resume_model(const std::string& model) {
+    // Else its provider left the config, or lists it no more: the default goes on.
+    if (!models_->provider_of(model).empty() && !resumed_model_gone_) {
+        main_model_ = model;
+    }
+    return models_->check_price(main_model_);
+}
+
+bool Session::open_elsewhere(std::int64_t id) const {
+    return store::SessionLock::held(paths_.locks(), id);
+}
+
+bool Session::once(std::string_view key) {
+    const std::scoped_lock lock(db_mutex_);
+    const auto first = store::kv::replace_if(*db_, std::format("once:{}", key), std::nullopt, "1");
+    if (!first) {
+        log::warn("once {}: {}", key, first.error().message);
+    }
+    return first.value_or(false);
+}
+
+bool Session::stopped_unexpectedly() {
+    return !cut_off_.empty() && once(cut_off_);
+}
+
+std::expected<std::vector<store::UsageTotal>, std::string>
+Session::usage_since(store::TimePoint since) {
+    const std::scoped_lock lock(db_mutex_);
+    return store::usage::totals(*db_, since).transform_error([](store::Error e) {
+        return std::move(e.message);
+    });
+}
+
+std::optional<Unfinished> Session::unfinished() const {
+    const std::scoped_lock lock(agent_mutex_);
+    return unfinished_;
+}
+
+// status.yml of the run's plan, its mechanical fields brought up to what the tools reported (12 §
+// 5). Called on main's strand, which owns its todo list: the facts are taken here, the file is
+// read and written on the blocking pool. Nothing without a plan of the run's own.
+void Session::keep_plan_status() {
+    const auto dir = facts_->plan().dir;
+    if (dir.empty()) {
+        return;
+    }
+    PlanStatusFacts facts{
+        .todo = todo(),
+        .prs = facts_->ledger().entries(),
+        .evidence = evidence_of(commands_.proofs(), *scrubber_), // no key, no token
+        .today = std::format(
+            "{:%F}", std::chrono::floor<std::chrono::days>(std::chrono::system_clock::now()))};
+    asio::post(plan_status_,
+               [path = (repo_root_.empty() ? cwd_ : repo_root_) / dir / "status.yml",
+                facts = std::move(facts),
+                locks = &locks_] { // outlives the pool: the destructor joins it first
+                   std::error_code ec;
+                   if (!fs::is_regular_file(path, ec)) {
+                       return; // the plan keeps none
+                   }
+                   if (const auto written = update_plan_status(path, facts, locks); !written) {
+                       log::warn("plan status {}: {}", path.string(), written.error());
+                   }
+               });
+}
+
+void Session::set_unfinished(std::optional<Unfinished> run) {
+    const std::scoped_lock lock(agent_mutex_);
+    if (resumed_goal_ && (!run || run->goal != *resumed_goal_)) {
+        hub_->stop_waiting_from_start(); // a new goal may name a host that never answered
+        resumed_goal_.reset();
+    }
+    unfinished_ = std::move(run);
+}
+
+std::string Session::work_json() {
+    WorkState state{.run = unfinished(), .todo = main_tools_.toolbox->state("main").todo};
+    const auto scrub = [this](std::string& text) { text = scrubber_->scrub(text); };
+    if (state.run) {
+        scrub(state.run->goal);
+        for (auto& d : state.run->decided) {
+            scrub(d.question);
+            scrub(d.answer);
+        }
+        std::ranges::for_each(state.run->done_when, scrub);
+        std::ranges::for_each(state.run->gaps, scrub);
+    }
+    for (auto& item : state.todo) {
+        scrub(item.text);
+        scrub(item.pr);
+        scrub(item.why);
+        std::ranges::for_each(item.needs, scrub);
+    }
+    return to_json(state);
+}
+
+void Session::save_work(std::string_view status) {
+    const auto work = work_json();
+    const std::scoped_lock lock(db_mutex_);
+    auto ok = store::sessions::set_run(*db_, session_id_, work);
+    if (ok && !status.empty()) {
+        ok = store::sessions::set_status(*db_, session_id_, scrubber_->scrub(status));
+    }
+    if (!ok) {
+        log::warn("saving the run: {}", ok.error().message);
+    }
+}
+
+void Session::title_session(std::string_view line) {
+    if (titled_) {
+        return;
+    }
+    // Scrubbed before the cut: half a key is no longer one the scrubber knows.
+    const auto scrubbed_line = scrubber_->scrub(std::string{line});
+    const std::string title{agent::first_line(scrubbed_line, 80)};
+    const std::scoped_lock lock(db_mutex_);
+    if (auto ok = store::sessions::set_title(*db_, session_id_, title); !ok) {
+        log::warn("session title: {}", ok.error().message);
+        return; // the next line tries again
+    }
+    titled_ = true;
+}
+
+bool Session::save_history() {
+    if (end_saved_) {
+        return save_messages(history_);
+    }
+    // The last run's end did not fit then: with its messages alone, a resume would do it again.
+    end_saved_ = save_messages(history_, work_json(), end_status_);
+    return end_saved_;
+}
+
+void Session::save_end(std::string status) {
+    end_status_ = std::move(status);
+    end_saved_ = save_messages(history_, work_json(), end_status_);
+    if (!end_saved_) {
+        fanout_.on_notice("the end of this run could not be saved: a resume goes on from the last "
+                          "step that was (see ~/.lol/logs/)");
+    }
+}
+
+bool Session::save_messages(const provider::Messages& history,
+                            const std::optional<std::string>& work,
+                            std::string_view status) {
+    const std::scoped_lock lock(db_mutex_);
+    const auto now = std::chrono::system_clock::now();
+    auto last_id = saved_last_id_;
+    const auto save = [&]() -> store::Result<void> {
+        auto txn = store::Txn::begin(*db_);
+        if (!txn) {
+            return std::unexpected(txn.error());
+        }
+        // A line typed after an Esc joins the unanswered user message, which is already stored.
+        const bool extended = saved_messages_ > 0 && saved_messages_ <= history.size() &&
+                              !(history[saved_messages_ - 1] == saved_last_);
+        const bool rewrite = compacted_;
+        if (extended && !rewrite) {
+            const auto m = stored_form(history[saved_messages_ - 1], *scrubber_);
+            if (auto ok = store::messages::update(*db_,
+                                                  last_id,
+                                                  boost::json::serialize(provider::to_json(m)),
+                                                  true,
+                                                  tokens_of(m.usage),
+                                                  now);
+                !ok) {
+                return ok;
+            }
+        }
+        if (rewrite) {
+            if (auto ok = store::messages::clear(*db_, session_id_); !ok) {
+                return ok;
+            }
+        }
+        for (std::size_t i = rewrite ? 0 : saved_messages_; i < history.size(); ++i) {
+            const auto m = stored_form(history[i], *scrubber_);
+            auto ok = store::messages::append(
+                *db_,
+                session_id_,
+                store::NewMessage{.role = std::string{provider::to_string(m.role)},
+                                  .content_json = boost::json::serialize(provider::to_json(m)),
+                                  .model = m.model,
+                                  .tokens = tokens_of(m.usage),
+                                  .complete = true},
+                now);
+            if (!ok) {
+                return std::unexpected(ok.error());
+            }
+            last_id = *ok;
+        }
+        if (work) {
+            if (auto ok = store::sessions::set_run(*db_, session_id_, *work); !ok) {
+                return ok;
+            }
+        }
+        if (!status.empty()) {
+            if (auto ok = store::sessions::set_status(*db_, session_id_, scrubber_->scrub(status));
+                !ok) {
+                return ok;
+            }
+        }
+        return txn->commit();
+    };
+    if (auto ok = save(); !ok) {
+        log::warn("saving messages: {}", ok.error().message);
+        return false; // the next save retries from the same place
+    }
+    saved_last_id_ = last_id;
+    saved_messages_ = history.size();
+    saved_last_ = history.empty() ? provider::Message{} : history.back();
+    compacted_ = false;
+    return true;
+}
+
+} // namespace lol::app

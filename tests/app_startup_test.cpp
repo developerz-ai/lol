@@ -25,14 +25,43 @@
 #include <csignal>
 #include <filesystem>
 #include <format>
+#include <fstream>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
 using lol::app::BackgroundTasks;
 using namespace std::chrono_literals;
+
+TEST_CASE("app: the checked-out branch is read without a git process", "[app]") {
+    using lol::app::head_branch;
+    const lol::test::TempDir d;
+    const auto put = [&](const std::string& rel, std::string_view text) {
+        std::filesystem::create_directories((d.path() / rel).parent_path());
+        std::ofstream(d.path() / rel) << text;
+    };
+    CHECK(head_branch(d.path()) == std::nullopt); // no .git
+
+    put("main/.git/HEAD", "ref: refs/heads/feat/v1-2\n");
+    CHECK(head_branch(d.path() / "main") == "feat/v1-2");
+
+    // A linked worktree's own HEAD, by an absolute and by a relative gitdir.
+    put("main/.git/worktrees/w/HEAD", "ref: refs/heads/lol/w\n");
+    put("abs/.git", "gitdir: " + (d.path() / "main/.git/worktrees/w").string() + "\n");
+    put("rel/.git", "gitdir: ../main/.git/worktrees/w\n");
+    CHECK(head_branch(d.path() / "abs") == "lol/w");
+    CHECK(head_branch(d.path() / "rel") == "lol/w");
+
+    put("detached/.git/HEAD", std::string(40, 'a') + "\n");
+    CHECK(head_branch(d.path() / "detached") == "");
+    put("reftable/.git/HEAD", "ref: refs/heads/.invalid\n");
+    CHECK(head_branch(d.path() / "reftable") == std::nullopt);
+    put("odd/.git/HEAD", "ref: refs/remotes/origin/main\n");
+    CHECK(head_branch(d.path() / "odd") == std::nullopt);
+}
 
 TEST_CASE("app: a failing background task is reported once, with its name", "[app]") {
     std::mutex m;
@@ -149,6 +178,22 @@ TEST_CASE("app: join stops a periodic task in its wait at once", "[app][concurre
     tasks.join();
     CHECK(std::chrono::steady_clock::now() - started < 5s); // not the 24 h period
     CHECK(rounds == 1);
+}
+
+TEST_CASE("app: a periodic task that waits before its first round has not run when join stops it",
+          "[app][concurrency]") {
+    std::atomic<int> rounds{0};
+    BackgroundTasks tasks([](std::string_view, std::string_view) {});
+    tasks.start_periodic(
+        "maintenance",
+        std::chrono::hours{24},
+        [&](const std::stop_token&) {
+            ++rounds;
+            return std::string{};
+        },
+        std::chrono::hours{24});
+    tasks.join();
+    CHECK(rounds == 0);
 }
 
 TEST_CASE("app: run_at_low_priority lowers the thread, and only it", "[app]") {

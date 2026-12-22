@@ -1,0 +1,148 @@
+#include "lol/app/loosened.hpp"
+
+#include "lol/app/log.hpp"
+#include "lol/tools/fs.hpp"
+
+#include <algorithm>
+#include <cstddef>
+#include <format>
+#include <iterator>
+#include <ranges>
+#include <system_error>
+#include <unordered_map>
+#include <utility>
+
+namespace lol::app {
+
+namespace fs = std::filesystem;
+namespace asio = boost::asio;
+
+namespace {
+
+// The same for the files git does not track yet, which `git diff` leaves out: each as a diff that
+// adds it, one at a time. `listing`: the checkout's root on a line, then their names, each ended
+// by a NUL.
+std::vector<guards::Loosening> loosened_in_new_files(std::string_view listing) {
+    constexpr std::size_t kLargest = std::size_t{1} << 20U; // of a source file; data is skipped
+    std::vector<guards::Loosening> out;
+    const auto eol = listing.find('\n');
+    if (eol == std::string_view::npos) {
+        return out;
+    }
+    const fs::path root{listing.substr(0, eol)};
+    for (const auto part : std::views::split(listing.substr(eol + 1), '\0')) {
+        const std::string_view name{part};
+        std::error_code ec;
+        if (name.empty() || !fs::is_regular_file(fs::symlink_status(root / name, ec))) {
+            continue;
+        }
+        const auto text = tools::read_file(root / name, kLargest);
+        if (!text || text->empty() || text->contains('\0')) {
+            continue;
+        }
+        std::string_view body = *text;
+        if (body.ends_with('\n')) {
+            body.remove_suffix(1);
+        }
+        auto diff =
+            std::format("diff --git a/{0} b/{0}\n--- /dev/null\n+++ b/{0}\n@@ -0,0 +1,{1} @@\n",
+                        name,
+                        std::ranges::count(body, '\n') + 1);
+        for (const auto line : std::views::split(body, '\n')) {
+            diff += std::format("+{}\n", std::string_view{line});
+        }
+        std::ranges::move(guards::loosened(diff), std::back_inserter(out));
+    }
+    return out;
+}
+
+// Stands for the new files a listing past its cap left out: reported, never silently skipped.
+guards::Loosening unscanned_new_files() {
+    return {.file = "new files",
+            .line = 0,
+            .what =
+                std::format("not all scanned: git's list of them passed {} MiB", kOutputCap >> 20U),
+            .text = {}};
+}
+
+// At most this many lines in the report's section: a codemod that skips a thousand tests is told
+// in a screenful, with the count of the rest.
+constexpr std::size_t kLoosenedShown = 40;
+
+// What was already there is matched by file, kind and text, since its line may have moved.
+std::string rows_beyond(const std::vector<guards::Loosening>& before,
+                        const std::vector<guards::Loosening>& after,
+                        std::string_view record) {
+    const auto key = [](const guards::Loosening& l) {
+        return l.file + '\0' + l.what + '\0' + l.text;
+    };
+    std::unordered_map<std::string, int> seen; // how often each was there already
+    seen.reserve(before.size());
+    for (const auto& l : before) {
+        ++seen[key(l)];
+    }
+    std::string out;
+    std::size_t found = 0;
+    for (const auto& l : after) {
+        if (const auto it = seen.find(key(l)); it != seen.end() && it->second > 0) {
+            --it->second;
+            continue;
+        }
+        if (++found <= kLoosenedShown) {
+            out += l.line == 0 ? std::format("- {}: {}\n", l.file, l.what)
+                               : std::format("- {}:{} {}\n", l.file, l.line, l.what);
+        }
+    }
+    if (found > kLoosenedShown) {
+        out += std::format("- … and {} more: `git diff -U0 {}` and the untracked files show "
+                           "every one\n",
+                           found - kLoosenedShown,
+                           record.substr(0, 12));
+    }
+    if (!out.empty()) {
+        out.pop_back(); // the last line's end
+    }
+    return out;
+}
+
+} // namespace
+
+asio::awaitable<std::optional<std::vector<guards::Loosening>>>
+loosened_since(ProcessShell& shell, fs::path cwd, std::string commit) {
+    if (commit.empty()) {
+        co_return std::vector<guards::Loosening>{};
+    }
+    auto out = co_await shell.loosened(commit, cwd);
+    if (!out) {
+        log::warn("gate check: git diff: {}", out.error());
+        co_return std::nullopt;
+    }
+    const auto fresh = co_await shell.run("cd \"$(git rev-parse --show-toplevel)\" && pwd && "
+                                          "git ls-files -z --others --exclude-standard",
+                                          cwd);
+    if (!fresh || fresh->exit_code != 0) {
+        log::warn("gate check: git: {}", fresh ? fresh->output : fresh.error());
+        co_return std::nullopt;
+    }
+    std::string_view listing = fresh->output;
+    if (fresh->truncated) {
+        // The last name may be cut: only whole ones are read, and the report says the rest.
+        listing = listing.substr(0, listing.rfind('\0') + 1);
+        out->push_back(unscanned_new_files());
+    }
+    std::ranges::move(loosened_in_new_files(listing), std::back_inserter(*out));
+    co_return std::move(*out);
+}
+
+asio::awaitable<std::string> loosened_rows(ProcessShell& shell,
+                                           fs::path cwd,
+                                           std::string commit,
+                                           std::optional<std::vector<guards::Loosening>> before) {
+    if (!before) {
+        co_return std::string{};
+    }
+    const auto now = co_await loosened_since(shell, std::move(cwd), commit);
+    co_return now ? rows_beyond(*before, *now, commit) : std::string{};
+}
+
+} // namespace lol::app

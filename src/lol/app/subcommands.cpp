@@ -1,6 +1,7 @@
 #include "lol/app/bug_report.hpp"
 #include "lol/app/guard.hpp"
 #include "lol/app/init.hpp"
+#include "lol/app/io_context.hpp"
 #include "lol/app/kv_cache.hpp"
 #include "lol/app/log.hpp"
 #include "lol/app/model_hub.hpp"
@@ -23,6 +24,7 @@
 #include <boost/asio/cancel_after.hpp>
 #include <boost/asio/cancellation_signal.hpp>
 #include <boost/asio/co_spawn.hpp>
+#include <boost/asio/detached.hpp>
 #include <boost/asio/executor_work_guard.hpp>
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/post.hpp>
@@ -114,7 +116,12 @@ public:
     ~NetKit() {
         work_.reset();
         io_.stop();
+        thread_.join();
+        io_.drop_pending(); // a warm() still under way
     }
+
+    // models.dev, which a provider's first list waits for, while the user still types.
+    void warm() { asio::co_spawn(io_, catalog_.warm(), asio::detached); }
 
     template <class T>
     T block_on(asio::awaitable<T> task) {
@@ -216,7 +223,7 @@ private:
     // for input would outlive a Ctrl-C.
     std::expected<ProcessGuard, std::string> guard_ = ProcessGuard::start();
     // Declared before the client: its pooled sockets must die before their io_context.
-    asio::io_context io_;
+    IoContext io_;
     net::HttpsClient client_;
     provider::NetTransport transport_;
     DbKvCache cache_;
@@ -225,7 +232,7 @@ private:
     provider::Catalog catalog_;
     store::Db kv_db_;
     asio::executor_work_guard<asio::io_context::executor_type> work_;
-    std::jthread thread_; // last: joined first
+    std::jthread thread_; // last: nothing it uses is made after it
 };
 
 std::expected<config::Config, std::pair<std::string, std::string>> load_config() {
@@ -323,6 +330,10 @@ int run_init_command() {
         print_error(saved.error().message, saved.error().fix);
         return code(Exit::config);
     }
+    const auto from_env = config::all_providers({}, config::process_env());
+    if (from_env.empty()) {
+        k.warm();
+    }
     auto done = run_init(
         *path,
         terminal_io(),
@@ -335,7 +346,8 @@ int run_init_command() {
             }
             return {};
         },
-        saved->value_or(""));
+        saved->value_or(""),
+        from_env);
     if (!done) {
         print_error(done.error().message, done.error().fix);
         return code(done.error().exit);

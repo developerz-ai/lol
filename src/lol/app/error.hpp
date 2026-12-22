@@ -3,6 +3,7 @@
 #include <csignal>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace lol::app {
 
@@ -30,6 +31,11 @@ struct Error {
     std::string message;
     std::string fix;
 };
+
+// lol cannot start, or go on, as it is set up.
+[[nodiscard]] inline Error setup_error(std::string message, std::string fix = {}) {
+    return Error{.exit = Exit::config, .message = std::move(message), .fix = std::move(fix)};
+}
 
 // The fix under `no provider configured`: either way in one line, the environment's first.
 inline constexpr std::string_view kNoProviderFix =

@@ -1,5 +1,6 @@
 #include "lol/app/command.hpp"
 #include "lol/app/guard.hpp"
+#include "lol/app/secret_env.hpp"
 #include "lol/config/keys.hpp"
 
 #include "support/app_fakes.hpp"
@@ -296,6 +297,22 @@ TEST_CASE("key command: a kill -9 while it waits for input leaves nothing of it 
     for (const pid_t orphan : my_children()) {
         CHECK(reaped_within(orphan, 5s));
     }
+}
+
+TEST_CASE("run_command: a provider key's env var stays out, also one added later", "[app]") {
+    const ScopedEnv env{{"LOL_TEST_KEY_A", "key-a"}, {"LOL_TEST_KEY_B", "key-b"}};
+    const std::vector<std::string> argv{
+        "sh", "-c", "echo \"${LOL_TEST_KEY_A-none} ${LOL_TEST_KEY_B-none}\""};
+    lol::app::SecretEnv secrets;
+    secrets.add(std::vector<std::string>{"LOL_TEST_KEY_A"});
+    const lol::app::CommandOwner owner{.secrets = &secrets};
+    const auto one = run_command(argv, {}, 30s, owner);
+    REQUIRE(one.has_value());
+    CHECK(one->out == "none key-b\n");
+    secrets.add(std::vector<std::string>{"LOL_TEST_KEY_B"}); // a config read again
+    const auto both = run_command(argv, {}, 30s, owner);
+    REQUIRE(both.has_value());
+    CHECK(both->out == "none none\n");
 }
 
 TEST_CASE("run_command: a missing program or directory is a spawn error", "[app]") {

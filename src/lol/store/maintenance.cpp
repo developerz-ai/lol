@@ -216,15 +216,20 @@ Result<bool> Maintenance::unclaim() {
     return kv::replace_if(*db_, kStampKey, claim->stamped, claim->previous);
 }
 
-std::vector<JobResult> Maintenance::run(const std::stop_token& stop) {
-    using Job = Result<std::string> (Maintenance::*)();
+std::vector<JobResult> Maintenance::run(const std::stop_token& stop, const Quietly& quietly) {
+    struct Job {
+        std::string_view name;
+        Result<std::string> (Maintenance::*run)();
+        bool walks = false; // reads lol.db at most
+    };
+
     // The database last: it vacuums what the others freed.
-    constexpr std::array<std::pair<std::string_view, Job>, 5> kJobs{{
-        {"sessions", &Maintenance::sessions},
-        {"scratch", &Maintenance::scratch},
-        {"scratchpads", &Maintenance::scratchpads},
-        {"heavy", &Maintenance::heavy},
-        {"database", &Maintenance::database},
+    constexpr std::array<Job, 5> kJobs{{
+        {.name = "sessions", .run = &Maintenance::sessions},
+        {.name = "scratch", .run = &Maintenance::scratch, .walks = true},
+        {.name = "scratchpads", .run = &Maintenance::scratchpads, .walks = true},
+        {.name = "heavy", .run = &Maintenance::heavy},
+        {.name = "database", .run = &Maintenance::database},
     }};
     std::vector<JobResult> report;
     stop_ = stop; // for the walks and the statements of the jobs
@@ -234,7 +239,7 @@ std::vector<JobResult> Maintenance::run(const std::stop_token& stop) {
     // An interrupt that lands between two statements is lost: the next one (a VACUUM) would run to
     // its end. The progress handler sees the token at that statement's start, and every few steps.
     const Interruptible checked(handle, stop_);
-    for (const auto& [name, job] : kJobs) {
+    for (const auto& [name, job, walks] : kJobs) {
         if (stop.stop_requested()) {
             break;
         }
@@ -244,7 +249,13 @@ std::vector<JobResult> Maintenance::run(const std::stop_token& stop) {
         if (done_since(key, now_() - kEvery)) {
             continue;
         }
-        auto done = (this->*job)();
+        Result<std::string> done;
+        const auto work = [&] { done = (this->*job)(); };
+        if (walks && quietly) {
+            quietly(work);
+        } else {
+            work();
+        }
         if (done) {
             // Not stamped: the job runs again next time, and the report says why.
             if (auto stamped = kv::set(*db_, key, std::to_string(to_ms(now_()))); !stamped) {

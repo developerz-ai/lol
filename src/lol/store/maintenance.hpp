@@ -23,7 +23,7 @@ struct JobResult {
 };
 
 // The daily jobs of docs/idea/07-storage.md § Auto maintenance. The app runs them in the
-// background, at idle priority, whenever kv.maintenance_at is over 24 h old: at start and every
+// background, whenever kv.maintenance_at is over 24 h old: at start and every
 // 24 h while lol lives. Every job is idempotent, safe on an empty DB, and deletes only inside
 // ~/.lol, <repo>/tmp/lol/, the lol cache dir and $TMPDIR/lol-<uid>/scratchpad/. Merged worktrees
 // are the app's to prune (app::prune_merged_worktrees, after these jobs): the store knows no git.
@@ -56,7 +56,12 @@ public:
     // kv.maintenance_at.<job>); a failing job does not stop the next. A stop request ends the run
     // between jobs, and interrupts a statement in flight (a VACUUM of a big lol.db) at once: the
     // jobs left out are not in the report, the interrupted one reports Code::interrupted.
-    [[nodiscard]] std::vector<JobResult> run(const std::stop_token& stop = {});
+    // `quietly` runs the jobs that walk directories, where they can go last in line (a thread at
+    // low priority), and returns when each is done; empty: here. Never one that writes lol.db: the
+    // scheduler may park such a thread in the middle of a write, with every save waiting for it.
+    using Quietly = std::function<void(const std::function<void()>& job)>;
+    [[nodiscard]] std::vector<JobResult> run(const std::stop_token& stop = {},
+                                             const Quietly& quietly = {});
 
     // Retention per repo (the week's, then the latest 4; unfinished judged runs of the last 14 days
     // aside); drops sessions unused for 7 days whose repo dir (or cwd outside a repo) is gone while

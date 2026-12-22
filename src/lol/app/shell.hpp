@@ -44,9 +44,9 @@ private:
     CommandOwner owner_;
 };
 
-// Feeds a unified diff through guards::loosened() as it streams: one file at a time, and a file
-// in pieces of at most kScanPiece bytes (each with its file header and a hunk header that keeps
-// the line numbers). Memory stays bounded however large the diff or one file of it is.
+// Feeds a unified diff through a guards::LooseningScanner as it streams: one file at a time, and a
+// file in pieces of at most kScanPiece bytes (each with its file header and a hunk header that
+// keeps the line numbers). Memory stays bounded however large the diff or one file of it is.
 class DiffScanner {
 public:
     static constexpr std::size_t kScanPiece = std::size_t{1} << 20U;
@@ -77,7 +77,8 @@ private:
     std::uint64_t olds_ = 0; // lines of the old and new side in body_
     std::uint64_t news_ = 0;
     std::size_t pieces_ = 0;
-    std::vector<guards::Loosening> out_;
+    guards::LooseningScanner scan_;
+    std::vector<guards::Loosening> out_; // the lines not scanned whole
 };
 
 } // namespace lol::app

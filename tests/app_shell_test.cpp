@@ -129,6 +129,20 @@ TEST_CASE("diff scan: a check loosened late in a huge diff is found, in bounded 
     CHECK(scanner.pieces() >= 3);
 }
 
+TEST_CASE("diff scan: an assertion one hunk takes out and the next puts back is not lost",
+          "[app]") {
+    lol::app::DiffScanner scanner;
+    scanner.feed("diff --git a/tests/t.py b/tests/t.py\n--- a/tests/t.py\n+++ b/tests/t.py\n"
+                 "@@ -3,1 +3,0 @@\n-    assert fee(1) == 2\n"
+                 "@@ -20,0 +19,1 @@\n+    assert fee(1) == 2\n");
+    CHECK(scanner.finish().empty());
+    scanner.feed("diff --git a/tests/t.py b/tests/t.py\n--- a/tests/t.py\n+++ b/tests/t.py\n"
+                 "@@ -3,1 +3,1 @@\n-    assert fee(1) == 2\n+    assert fee(1) == 3\n"
+                 "@@ -20,1 +20,1 @@\n-    assert fee(2) == 4\n+    assert fee(2) == 5\n");
+    CHECK(scanner.finish().size() == 1); // a row for the file, not one a hunk
+    CHECK(scanner.pieces() == 4);
+}
+
 TEST_CASE("diff scan: an added line over 1 MiB is said to be unscanned, not passed over", "[app]") {
     lol::app::DiffScanner scanner;
     std::string diff = "diff --git a/gen.cpp b/gen.cpp\n--- a/gen.cpp\n+++ b/gen.cpp\n"

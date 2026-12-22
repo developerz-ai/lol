@@ -18,6 +18,7 @@
 #include <atomic>
 #include <chrono>
 #include <format>
+#include <functional>
 #include <optional>
 #include <stop_token>
 #include <string>
@@ -65,6 +66,49 @@ TEST_CASE("maintenance: every job is safe on an empty DB and a home with nothing
             CHECK_FALSE(job.error);
         }
     }
+}
+
+TEST_CASE("maintenance: what goes last in line walks directories and never writes lol.db",
+          "[store]") {
+    // Seen: a nice-19 thread parked inside a write kept a run's own saves waiting for 0.3 s and
+    // more on a loaded box.
+    Fixture f;
+    const auto repo = make_repo(f.dir.path() / "repo");
+    f.session_in(repo);
+    const fs::path old = repo / "tmp" / "lol" / "old.log";
+    write_file(old, "x");
+    set_mtime(old, f.clock.at() - std::chrono::days(30));
+
+    struct Seen {
+        bool quiet = false;
+        int jobs = 0;
+        int commits = 0;
+        int quiet_commits = 0;
+    } seen;
+
+    sqlite3_commit_hook( // of a transaction that wrote
+        f.db.raw().getHandle(),
+        [](void* to) {
+            auto& s = *static_cast<Seen*>(to);
+            ++(s.quiet ? s.quiet_commits : s.commits);
+            return 0;
+        },
+        &seen);
+    bool swept_quietly = false;
+    const auto report = f.maintenance.run({}, [&](const std::function<void()>& job) {
+        seen.quiet = true;
+        const bool there = fs::exists(old);
+        job();
+        swept_quietly = swept_quietly || (there && !fs::exists(old));
+        seen.quiet = false;
+        ++seen.jobs;
+    });
+    sqlite3_commit_hook(f.db.raw().getHandle(), nullptr, nullptr);
+    CHECK(report.size() == 5);
+    CHECK(swept_quietly);
+    CHECK(seen.jobs == 2);
+    CHECK(seen.commits > 0);
+    CHECK(seen.quiet_commits == 0);
 }
 
 TEST_CASE("maintenance: claim runs once per 24 h, across processes sharing the DB", "[store]") {

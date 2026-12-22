@@ -377,6 +377,41 @@ TEST_CASE("hot reload: a key the config adds is masked in the system prompt from
     CHECK_FALSE(system_of(sent).contains("KEY-LATE-0123456789"));
 }
 
+TEST_CASE("hot reload: a key's env var the config adds is kept from a worktree's setup at once",
+          "[app][e2e]") {
+    ScriptedModel model("claude-e2e-1");
+    model
+        .main({{report("first")},
+               {Call{"t",
+                     "task",
+                     R"({"role":"worker","worktree":"wt1","prompt":"IN-A-TREE","why":"test"})"}},
+               {report("second")}})
+        .agent("IN-A-TREE", {{Say{"Status: done"}}})
+        .judge({ScriptedModel::met()});
+    const auto a = start(model);
+    const auto repo = calc();
+    write(repo.root() / "CLAUDE.md", "## Commands\n```\n./setup.sh   # setup\n```\n");
+    write(repo.root() / "setup.sh", "echo \"key=${LATE_KEY-none}\" > setup-saw\n");
+    fs::permissions(repo.root() / "setup.sh", fs::perms::owner_all);
+    REQUIRE(repo.git({"add", "CLAUDE.md", "setup.sh"}).has_value());
+    REQUIRE(repo.git({"commit", "-q", "-m", "setup"}).has_value());
+    LolWorld world(a->base_url());
+    world.set("LATE_KEY=KEY-LATE-0123456789");
+    const SealedEnv env{world};
+    const auto config = world.home() / ".lol/config.toml";
+    write(config,
+          std::format("[alt]\nurl = \"{}\"\nkey = \"KEY-OLD-0123456789\"\n", a->base_url()));
+    cli::Run run;
+    run.model = "alt/claude-e2e-1";
+    const auto session = open_session(repo.root(), nullptr, std::move(run));
+    REQUIRE(session->run_line("first").exit == app::Exit::done);
+
+    write(config, std::format("[alt]\nurl = \"{}\"\nkey = \"$LATE_KEY\"\n", a->base_url()));
+    REQUIRE(session->run_line("second").exit == app::Exit::done);
+    INFO(sent_tool_result(a->requests(), "t").value_or(SentToolResult{}).text);
+    CHECK(repo.read(".claude/worktrees/wt1/setup-saw") == "key=none\n");
+}
+
 TEST_CASE("hot reload: a config.toml lol may no longer read keeps the old one, said once",
           "[app][e2e]") {
     if (::geteuid() == 0) {
@@ -422,4 +457,19 @@ TEST_CASE("hot reload: a config.toml lol may no longer read keeps the old one, s
     REQUIRE(session->run_line("third").exit == app::Exit::done);
     CHECK(main_requests(*a).back().header("x-api-key") == "KEY-OLD-0123456789");
     CHECK(notices.with("lol goes on with the config it read before") == 1);
+}
+
+TEST_CASE("hot reload: /mcp names a server file that broke since, and its servers stay",
+          "[app][e2e]") {
+    const Rig r({{report("not asked")}});
+    const std::string one = R"({"mcpServers":{"SERVER-ONE":{"command":"true"}}})";
+    write(r.file(".mcp.json"), one);
+    const auto session = open_session(r.repo.root());
+    REQUIRE(session->mcp_status().size() == 1);
+    write(r.file(".mcp.json"), one.substr(0, one.size() - 1)); // saved half-way
+    const auto lines = session->mcp_status();
+    REQUIRE(lines.size() == 2);
+    CHECK(lines[0].contains("SERVER-ONE"));
+    CHECK(lines[1].starts_with("config: "));
+    CHECK(lines[1].contains("not JSON"));
 }

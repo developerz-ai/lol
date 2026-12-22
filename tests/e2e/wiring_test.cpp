@@ -742,6 +742,7 @@ TEST_CASE("e2e: the report names a gate the run loosened, not one that already w
     CHECK(result.out.contains("Gate loosened by this run:"));
     CHECK(result.out.contains("calc.sh:"));
     CHECK_FALSE(result.out.contains("- test.sh:"));
+    CHECK(r.requests_with("Checks this run changed (lol compared them)") >= 1); // the judge knows
 }
 
 TEST_CASE("e2e: a check loosened in a new file nobody added to git is reported too", "[e2e]") {
@@ -897,7 +898,7 @@ TEST_CASE("e2e: an unfinished run goes on after a resume with its goal, list and
                         body.contains("DONE-WHEN-ONE") && body.contains("- GAP-ONE") &&
                         body.contains("and hurry"));
         judged = judged || (body.contains("You are the judge") && body.contains("THE-GOAL") &&
-                            body.contains("- DONE-WHEN-ONE"));
+                            body.contains("1. DONE-WHEN-ONE"));
     }
     CHECK(told);
     CHECK(judged);

@@ -4,10 +4,11 @@
 #include "lol/store/session_lock.hpp"
 #include "lol/store/sql.hpp"
 
-#include <openssl/rand.h>
+#include <sys/random.h>
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cstddef>
 #include <filesystem>
 #include <format>
@@ -348,9 +349,15 @@ Result<std::vector<std::string>> repo_roots(Db& db) {
 }
 
 Result<std::string> secret(Db& db, std::int64_t id) {
+    // The kernel's, as OpenSSL's are, without building its generator at every start (2 M
+    // instructions). Up to 256 bytes come whole or not at all.
     std::array<unsigned char, 16> bytes{};
-    if (RAND_bytes(bytes.data(), static_cast<int>(bytes.size())) != 1) {
-        return fail(Code::io, "no random bytes for the session secret (OpenSSL RAND_bytes)");
+    ssize_t got = 0;
+    do {
+        got = ::getrandom(bytes.data(), bytes.size(), 0);
+    } while (got < 0 && errno == EINTR);
+    if (got != static_cast<ssize_t>(bytes.size())) {
+        return fail(Code::io, "no random bytes for the session secret (getrandom)");
     }
     std::string made;
     made.reserve(bytes.size() * 2);

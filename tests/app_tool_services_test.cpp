@@ -59,7 +59,7 @@ TEST_CASE("heavy queue: one command at a time per slot; Esc leaves the queue", "
         REQUIRE(db.has_value());
         return std::move(*db);
     };
-    HeavyQueue queue(open(), "/repo", 1, 1);
+    HeavyQueue queue(dir.path() / "lol.db", "/repo", 1, 1);
     auto ledger = open();
     boost::asio::io_context io;
     auto first = test::run(io, queue.acquire("a"));
@@ -93,7 +93,7 @@ TEST_CASE("heavy queue: another lol holding lol.db's write lock is a wait, not a
         REQUIRE(db.has_value());
         return std::move(*db);
     };
-    HeavyQueue queue(open(), "/repo", 1, 1);
+    HeavyQueue queue(dir.path() / "lol.db", "/repo", 1, 1);
     auto other = open();
     other.raw().exec("BEGIN IMMEDIATE"); // past the 5 s busy timeout
     boost::asio::io_context io;
@@ -116,7 +116,7 @@ TEST_CASE("heavy queue: a single test file waits in the small pool, never behind
         REQUIRE(db.has_value());
         return std::move(*db);
     };
-    HeavyQueue queue(open(), "/repo", 1, 1);
+    HeavyQueue queue(dir.path() / "lol.db", "/repo", 1, 1);
     auto ledger = open();
     boost::asio::io_context io;
     auto gate = test::run(io, queue.acquire("bin/check"));

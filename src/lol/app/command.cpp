@@ -1,6 +1,7 @@
 #include "lol/app/command.hpp"
 
 #include "lol/app/guard.hpp"
+#include "lol/app/secret_env.hpp"
 #include "lol/proc/spawn.hpp"
 #include "lol/tools/process.hpp"
 
@@ -92,14 +93,15 @@ std::string errno_text(std::string_view what, int err) {
 }
 
 // The child's environment: ours, plus the non-interactive settings (16 § Processes) so git
-// never prompts for credentials or opens a pager.
-std::vector<std::string> child_env() {
+// never prompts for credentials or opens a pager, and minus the provider keys.
+std::vector<std::string> child_env(const SecretEnv* secrets) {
     constexpr std::array<std::string_view, 3> forced{
         "GIT_TERMINAL_PROMPT=0", "GIT_PAGER=cat", "PAGER=cat"};
+    const auto kept = secrets != nullptr ? secrets->names() : std::vector<std::string>{};
     std::vector<std::string> env;
     for (char** e = environ; *e != nullptr; ++e) {
         const std::string_view entry{*e};
-        bool overridden = false;
+        bool overridden = std::ranges::contains(kept, entry.substr(0, entry.find('=')));
         for (const auto f : forced) {
             overridden = overridden || entry.starts_with(f.substr(0, f.find('=') + 1));
         }
@@ -237,7 +239,7 @@ std::expected<CommandResult, std::string> run_command(std::span<const std::strin
     const auto started = exe.empty() ? std::unexpected(ENOENT)
                                      : proc::spawn({.exe = exe,
                                                     .argv = {argv.begin(), argv.end()},
-                                                    .env = child_env(),
+                                                    .env = child_env(owner.secrets),
                                                     .cwd = cwd.string(),
                                                     .out = out_write.get(),
                                                     .err = err_write.get()},

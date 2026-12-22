@@ -82,7 +82,18 @@ private:
     std::optional<store::heavy::Slot> slot_;
 };
 
-HeavyQueue::HeavyQueue(store::Db db, std::string repo, int slots, int small_slots)
+std::expected<store::Db*, store::Error> HeavyQueue::Ledger::open() {
+    if (!db) {
+        auto opened = store::Db::open(path);
+        if (!opened) {
+            return std::unexpected(std::move(opened.error()));
+        }
+        db.emplace(std::move(*opened));
+    }
+    return &*db;
+}
+
+HeavyQueue::HeavyQueue(std::filesystem::path db, std::string repo, int slots, int small_slots)
     : ledger_(std::make_shared<Ledger>(std::move(db)))
     , repo_(std::move(repo))
     , slots_(slots)
@@ -128,9 +139,13 @@ HeavyQueue::wait_in(std::string_view pool, int slots, std::string label) {
     for (;;) {
         {
             const std::scoped_lock lock(ledger_->mutex);
-            if (!place.ticket) {
+            auto db = ledger_->open();
+            if (!db && !busy(db.error())) {
+                co_return std::unexpected(db.error().message);
+            }
+            if (db && !place.ticket) {
                 auto queued = store::heavy::Ticket::enqueue(
-                    ledger_->db,
+                    **db,
                     {.repo = repo_, .cmd = label, .pool = std::string{pool}},
                     slots,
                     std::chrono::system_clock::now());

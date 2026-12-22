@@ -192,7 +192,7 @@ void DiffScanner::flush() {
     piece_.append(body_);
     body_.clear();
     ++pieces_;
-    std::ranges::move(guards::loosened(piece_), std::back_inserter(out_));
+    scan_.feed(piece_);
 }
 
 std::vector<guards::Loosening> DiffScanner::finish() {
@@ -204,7 +204,9 @@ std::vector<guards::Loosening> DiffScanner::finish() {
         partial_.clear();
     }
     flush();
-    return std::exchange(out_, {});
+    auto found = scan_.finish();
+    std::ranges::move(std::exchange(out_, {}), std::back_inserter(found));
+    return found;
 }
 
 } // namespace lol::app

@@ -82,8 +82,8 @@ void start_lol(const Rig& r, int umask, std::vector<std::string> args) {
     INFO(lol->out() << lol->err());
     REQUIRE(exit.has_value());
     CHECK(exit.value_or(Exit{}).code == (init ? 1 : 0));
-    if (init) { // it asked, and had no one to answer
-        CHECK(lol->err().contains("provider  1 openrouter"));
+    if (init) { // the environment's key works; it asked for more, and had no one to answer
+        CHECK(lol->err().contains("add another provider?"));
         CHECK(lol->err().contains("init cancelled"));
     }
 }
