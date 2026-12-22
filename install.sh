@@ -96,6 +96,23 @@ case $openssl_version in
     ;;
 esac
 
+# $1 as one word of a command we print: quoted when the shell would take it apart.
+word() {
+    case $1 in
+    *[!A-Za-z0-9/._+@%:,=-]*) ;;
+    *)
+        printf %s "$1"
+        return
+        ;;
+    esac
+    q="'" rest=$1 quoted=''
+    while part=${rest%%"$q"*} && [ "$part" != "$rest" ]; do
+        quoted="$quoted$part'\\''"
+        rest=${rest#*"$q"}
+    done
+    printf "'%s'" "$quoted$rest"
+}
+
 # Another user who can rename entries in a dir on the way (it is theirs, or group/others-writable
 # without the sticky bit) could swap the verified bytes before they run or land. A group's members
 # cannot be known for sure (NSS may list only some accounts), so group-writable counts too.
@@ -104,7 +121,8 @@ home=$(cd -P "${HOME:-/nonexistent}" 2>/dev/null && pwd -P) || home=/nonexistent
 in_home() { case $1/ in "$home"/*) ;; *) return 1 ;; esac }
 # Prints the dir's real path (symlinks resolved) when every dir from it up to / is trusted: the
 # caller uses only that path from then on, never the one it was given. Else it prints what is not:
-# exit 1, the user's own dirs that others can write, all of them; exit 2, a dir that is not theirs.
+# exit 1, the user's own dirs that others can write, all of them, as words of a command; exit 2, a
+# dir that is not theirs.
 # It changes no permission: a dir may be shared on purpose, and that is the user's to end.
 trusted_dir() {
     real=$(cd -P "$1" 2>/dev/null && pwd -P) || {
@@ -121,7 +139,7 @@ trusted_dir() {
         ?????w* | ????????w*) writable=yes ;;
         esac
         if [ "$3" = "$uid" ]; then
-            [ "$writable" = no ] || open="$open $dir"
+            [ "$writable" = no ] || open="$open $(word "$dir")"
         elif [ "$3" != 0 ] || [ "$writable" = yes ]; then
             printf '%s\n' "$dir"
             return 2
@@ -137,7 +155,7 @@ trusted_dir() {
     printf '%s\n' "$real"
 }
 # Refuses what trusted_dir printed ($2, its exit code is $1). $3 is the variable that picks another
-# dir, $4 a value that would do.
+# dir, $4 a value below $HOME that would do.
 refuse() {
     fix="chmod go-w $2 and run this again, or "
     if [ "$1" -eq 2 ]; then
@@ -145,7 +163,9 @@ refuse() {
         fix=''
     fi
     example=$4
-    case $home/.local/bin/ in "${2##* }"/*) example='' ;; esac # it would be refused as well
+    near=$home${4#\$HOME} # the dir it is made in, where it is not there yet
+    while [ ! -d "$near" ]; do near=${near%/*}; near=${near:-/}; done
+    trusted_dir "$near" >/dev/null || example='' # it would be refused as well
     say "another user can replace files in $2; nothing was installed"
     die "fix: ${fix}set $3 to a directory only you can write${example:+: $3=$example}"
 }
@@ -157,7 +177,7 @@ target=$(trusted_dir "$install_dir") ||
 # Before the download, not after it: sudo leaves a ~/.local/bin of root's behind.
 [ -w "$target" ] || {
     fix="run this as root"
-    ! in_home "$target" || fix="sudo chown $uid $target && chmod u+w $target"
+    ! in_home "$target" || fix="sudo chown $uid $(word "$target") && chmod u+w $(word "$target")"
     die "cannot write $target; fix: $fix, or set LOL_INSTALL_DIR to a directory of yours"
 }
 

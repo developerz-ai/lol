@@ -13,6 +13,7 @@
 #include <set>
 #include <string_view>
 #include <system_error>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -129,7 +130,7 @@ in_new_files(ProcessShell& shell, fs::path cwd, agent::UserWorkLimits limits) {
 // Finds whole host names, in any case, in a text that comes in pieces.
 class Finder {
 public:
-    explicit Finder(const std::vector<std::string>& hosts) : hosts_(hosts) {}
+    explicit Finder(const std::vector<std::string>& hosts) : hosts_(hosts.begin(), hosts.end()) {}
 
     void feed(std::string_view chunk) {
         for (const char c : chunk) {
@@ -157,13 +158,13 @@ private:
             name_.pop_back();
         }
         name_.erase(name_.begin(), std::ranges::find_if(name_, plain));
-        if (std::ranges::contains(hosts_, name_)) {
+        if (!name_.empty() && hosts_.contains(name_)) {
             found_.insert(name_);
         }
         name_.clear();
     }
 
-    const std::vector<std::string>& hosts_;
+    std::unordered_set<std::string_view> hosts_;
     std::string name_;
     std::set<std::string, std::less<>> found_;
 };

@@ -379,23 +379,26 @@ private:
         asio::posix::stream_descriptor signalled;
         Session& session;
         std::atomic<bool> over = false;
-        bool told = false; // the session, on the strand
     };
 
     // On a busy machine the wait can end with nothing to read: the reactor hands a new descriptor
-    // an event of the one that had its slot before. Only a signal stops the run. Asked after the
-    // next wait has begun, so that one that comes in between is not missed.
+    // an event of the one that had its slot before. Only a signal stops the run, and ends the
+    // waiting: nobody reads its byte, so another wait would end at once, again and again.
     static void listen(const std::shared_ptr<State>& state) {
+        if (state->over) {
+            return;
+        }
+        if (g_stopped_at != 0) {
+            log::info("a signal: stopping the run");
+            state->session.cancel();
+            return;
+        }
         state->signalled.async_wait(asio::posix::descriptor_base::wait_read,
                                     [state](const boost::system::error_code& ec) {
                                         if (!ec) {
                                             listen(state);
                                         }
                                     });
-        if (g_stopped_at != 0 && !state->over && !std::exchange(state->told, true)) {
-            log::info("a signal: stopping the run");
-            state->session.cancel();
-        }
     }
 
     std::shared_ptr<State> state_;

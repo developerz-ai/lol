@@ -50,14 +50,20 @@ public:
     }
 
     // The run starts: what the tree holds now is mine.
-    void starts() {
+    void starts(std::chrono::system_clock::time_point at = std::chrono::system_clock::now()) {
         start_.commit = said("me", "git rev-parse HEAD");
-        start_.at = std::chrono::system_clock::now();
+        start_.at = at;
         before_ = block_on(lol::app::loosened_since(shell_, root("me"), start_.commit));
         REQUIRE(before_.has_value());
     }
 
     void run(std::string_view command) const { sh("me", command); }
+
+    // `git commit && lol`: the run starts in the very second of my last commit.
+    void starts_at_once() {
+        starts(std::chrono::system_clock::from_time_t(
+            std::stoll(said("me", "git log -1 --format=%at"))));
+    }
 
     // As the teammate, on their clone's main, brought up to date first and pushed after.
     void mate(std::string_view command) const { as("mate", "mate@example.com", command); }
@@ -258,6 +264,21 @@ TEST_CASE("loosened: a squashed PR is the run's on top of others' changes to the
     CHECK(team.rows() == rows);
 }
 
+// With a merge for each pair of the two, 300, the search ended before it came to the PR.
+TEST_CASE("loosened: a squashed PR of many commits, in a file others changed many times",
+          "[app][slow]") {
+    Team team;
+    team.starts();
+    team.run(
+        "git switch -q -c one && for i in $(seq 100 129); do sed -i \"s/^assert a(3) == "
+        ".*/assert a(3) == $i/\" tests/a.py; git commit -qam $i; done; git push -q origin one");
+    team.mate("for i in $(seq 100 109); do sed -i \"s/^assert a(8) == .*/assert a(8) == $i/\" "
+              "tests/a.py; git commit -qam $i; done");
+    team.github("git merge -q --squash origin/one && git commit -qm 'one (#1)'");
+    team.run("git switch -q main && git pull -q && git branch -D one");
+    CHECK(team.rows() == kOneOfA);
+}
+
 TEST_CASE("loosened: an older commit the run amends is the run's for what it added",
           "[app][slow]") {
     Team team;
@@ -271,6 +292,25 @@ TEST_CASE("loosened: an older commit the run amends is the run's for what it add
     CHECK(team.rows() == kOneOfB);
     team.run("echo hi > greet.py && " + amend);
     CHECK(team.rows() == kOneOfB);
+}
+
+TEST_CASE("loosened: a commit of the second the run started in stays mine, amended or rebased",
+          "[app][slow]") {
+    Team team;
+    team.before("git switch -q -c feature && " + expects('a', 3, 33));
+    team.starts_at_once();
+    SECTION("amended, in the same file too") {
+        team.run("echo hello > greet.py && git commit -q --amend --no-edit -a");
+        CHECK(team.rows().empty());
+        team.run("sed -i 's/^assert a(8) == .*/assert a(8) == 80/' tests/a.py && git commit -q "
+                 "--amend --no-edit -a");
+        CHECK(team.rows() == "- tests/a.py:17 1 existing assertion changed or removed");
+    }
+    SECTION("rebased") {
+        team.mate(expects('a', 8, 80));
+        team.run("git fetch -q && git rebase -q origin/main");
+        CHECK(team.rows().empty());
+    }
 }
 
 TEST_CASE("loosened: a rebase of the run's own commits, and its rebased PR", "[app][slow]") {

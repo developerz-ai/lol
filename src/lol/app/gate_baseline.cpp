@@ -293,6 +293,9 @@ private:
     }
 
     [[nodiscard]] bool written_by_the_run(const Commit& c) const {
+        if (c.at == since_ && !before_.empty() && remade_.contains(c.hash)) {
+            return false; // `git commit && lol`: by its date it is as well one of before the start
+        }
         return c.at >= since_ && !before_.contains(c.hash) && c.author == c.committer &&
                (made_.contains(c.hash) || (c.committer == me_ && local_.contains(c.hash)));
     }
@@ -327,13 +330,17 @@ private:
                 !made_.insert(hash).second) {
                 continue;
             }
+            const bool amends = how.starts_with("commit (amend)");
+            if (amends || how.starts_with("rebase") || how.starts_with("cherry-pick")) {
+                remade_.insert(hash);
+            }
             // An amended commit keeps its first date, so it can pass for one from before the
             // start. The run's is what it adds to the one it replaced: that one stands for its
             // parent below.
             const auto replaced = i + 1 < moves.size()
                                       ? moves[i + 1].substr(0, moves[i + 1].find(' '))
                                       : start_.commit;
-            if (how.starts_with("commit (amend)") && is_hash(replaced)) {
+            if (amends && is_hash(replaced)) {
                 amended.insert(hash);
                 made.push_back(std::format("'{} {}'", hash, replaced));
             } else {
@@ -493,20 +500,26 @@ private:
         co_return out;
     }
 
-    // Is `step` what merging a change of the run's comes to? Then GitHub made it of the run's PR,
-    // on top of what others changed in that file meanwhile.
+    // Did GitHub make `step` of the run's PR, on top of what others changed in that file meanwhile?
+    // Then it is a version the run committed once the others' part is taken out again. One merge
+    // for each version the run built on (mostly one), however many it made of it.
     asio::awaitable<bool> landed(std::string_view path, Step step, const ScratchDir& scratch) {
         const auto of_file = origins_.find(path);
         if (of_file == origins_.end()) {
             co_return false;
         }
-        for (const auto& [blob, from] : of_file->second) {
-            if (merged_.contains(blob)) {
-                continue; // what a merge of the run's changes is what it took in
+        std::unordered_set<std::string> tried;
+        for (const auto& from : of_file->second | std::views::values) {
+            if (!tried.insert(from.blob).second) {
+                continue;
             }
-            const Version own{.mode = step.now.mode, .blob = blob};
-            const auto merged = co_await put_together(step.was, from, own, scratch);
-            if (merged && *merged == step.now) {
+            std::optional<Version> own = step.now;
+            if (from != step.was) {
+                own = co_await put_together(step.now, step.was, from, scratch);
+            }
+            const auto* built_on = own && *own != from ? origin(path, *own) : nullptr;
+            // What a merge of the run's changes is what it took in.
+            if (built_on != nullptr && *built_on == from && !merged_.contains(own->blob)) {
                 co_return true;
             }
         }
@@ -543,6 +556,7 @@ private:
     std::unordered_set<std::string> made_;   // commits made in this checkout since the start
     std::unordered_set<std::string> local_;  // commits no remote has
     std::unordered_set<std::string> before_; // commits the start holds, of its own second
+    std::unordered_set<std::string> remade_; // of made_, those that keep another commit's date
     // Per file, each version the run committed → the one it had when the run first touched it.
     std::map<Path, std::map<std::string, Version, std::less<>>, std::less<>> origins_;
     std::unordered_set<std::string> merged_;  // of those versions, the ones a merge made

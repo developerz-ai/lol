@@ -213,6 +213,8 @@ TEST_CASE("diff scan: a program the repository has git run sees no provider key"
     const lol::test::TempDir dir;
     const std::string key = "SPY_PROVIDER_KEY";
     const lol::test::ScopedEnv keyed({{"SPY_PROVIDER_KEY", "k-1"}, {"SPY_OTHER", "o-1"}});
+    // Which of the two it has, no value: the rest is the environment of whoever runs the tests.
+    const std::string spy = R"(echo "${SPY_OTHER+other} ${SPY_PROVIDER_KEY+key}")";
     // The programs last: what the set-up itself runs is not looked at.
     const std::vector<std::string> argv{
         "sh",
@@ -220,8 +222,11 @@ TEST_CASE("diff scan: a program the repository has git run sees no provider key"
         "git init -q && git config user.email t@t && git config user.name t && echo '*.js diff=spy "
         "filter=spy' > .gitattributes && echo a > a.js && git add -A && git commit -qm base && "
         "echo b > a.js && git commit -qam more && echo c > a.js && "
-        "git config diff.spy.textconv 'env >> .git/textconv; cat' && "
-        "git config filter.spy.clean 'env >> .git/clean; cat'"};
+        "git config diff.spy.textconv '" +
+            spy +
+            " >> .git/textconv; cat' && "
+            "git config filter.spy.clean '" +
+            spy + " >> .git/clean; cat'"};
     const auto made = lol::app::run_command(argv, dir.path());
     REQUIRE(made);
     REQUIRE(made->exit == 0);
@@ -241,7 +246,7 @@ TEST_CASE("diff scan: a program the repository has git run sees no provider key"
         INFO(program);
         std::ifstream seen(dir / program);
         const std::string env(std::istreambuf_iterator<char>(seen), {});
-        CHECK(env.contains("SPY_OTHER=o-1")); // it ran, with the rest of lol's own
-        CHECK_FALSE(env.contains(key));
+        CHECK(env.contains("other")); // it ran, with the rest of lol's own
+        CHECK_FALSE(env.contains("key"));
     }
 }

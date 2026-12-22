@@ -596,24 +596,49 @@ TEST_CASE("install.sh names the one chmod for the user's own open dirs, and chan
     const Fixture f;
     // As umask 002 leaves them: 0775.
     constexpr auto k0775 = k0755 | perms::group_write;
-    std::filesystem::create_directories(f.bin);
-    const auto local = f.bin.parent_path();
-    for (const auto& dir : {local, f.bin}) {
+    const auto open_dir = [&](const std::filesystem::path& dir) {
+        std::filesystem::create_directories(dir);
         std::filesystem::permissions(dir, k0775);
-    }
+    };
+    // The command it printed, run as it stands by the user's shell.
+    const auto do_the_fix = [&] {
+        const auto said = f.output();
+        const auto from = said.find("fix: chmod ");
+        const auto to = said.find(" and run this again", from);
+        REQUIRE(from != said.npos);
+        REQUIRE(to != said.npos);
+        return spawn({"/bin/sh", "-c", said.substr(from + 5, to - from - 5)},
+                     {"PATH=/usr/bin:/bin"},
+                     f.tmp.path() / "chmod.log");
+    };
+    const auto local = f.bin.parent_path();
+    open_dir(local);
+    open_dir(f.bin);
     SECTION("all of them in one command; done as it says, the next run installs") {
         CHECK(f.run("/usr/bin:/bin", {"LOL_SKIP_SIGNATURE=1"}) == 1);
         INFO(f.output());
         CHECK(f.output().contains(std::format(
             "fix: chmod go-w {} {} and run this again", f.bin.string(), local.string())));
+        CHECK_FALSE(f.output().contains("$HOME")); // refused as well
         CHECK_FALSE(f.output().contains("downloading"));
         CHECK(mode_of(f.bin) == k0775);
         CHECK(mode_of(local) == k0775);
-        for (const auto& dir : {local, f.bin}) {
-            std::filesystem::permissions(dir, k0755);
-        }
+        CHECK(do_the_fix() == 0);
         REQUIRE(f.run("/usr/bin:/bin", {"LOL_SKIP_SIGNATURE=1"}) == 0);
         CHECK(test::read_file(f.bin / "lol") == test::fake_binary("0.2.0"));
+    }
+    SECTION("names with a space, a quote or a $ too") {
+        const auto tools = f.home / "my tools";
+        const auto bin = tools / "it's a $(bin)";
+        open_dir(tools);
+        open_dir(bin);
+        const std::vector<std::string> env{"LOL_SKIP_SIGNATURE=1",
+                                           "LOL_INSTALL_DIR=" + bin.string()};
+        CHECK(f.run("/usr/bin:/bin", env) == 1);
+        INFO(f.output());
+        CHECK(do_the_fix() == 0);
+        REQUIRE(f.run("/usr/bin:/bin", env) == 0);
+        CHECK(test::read_file(bin / "lol") == test::fake_binary("0.2.0"));
     }
     SECTION("the parent alone") {
         std::filesystem::permissions(f.bin, k0755);
