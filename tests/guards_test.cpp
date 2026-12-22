@@ -256,6 +256,8 @@ TEST_CASE("guards: a commit after an edit runs, and is scanned once it is made",
                                 "touch new.txt; git commit -am x; git log -1 --stat | cat",
                                 "sed -i s/a/b/ f && git commit -qam x 2>&1 | tail -3",
                                 "echo x >> f && git commit -qam x && git pull -q --no-rebase",
+                                // Written after the commit, a file is in none and goes nowhere.
+                                "echo a > f && git add f && git commit -qm x && echo b >> f",
                                 "tr a b <<<x\ngit commit -m y",
                                 "(git add a) && git commit -m y",
                                 "echo K=1 > a && git add a && git commit -m x",

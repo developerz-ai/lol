@@ -90,6 +90,7 @@ constexpr auto kRuns = std::to_array<std::string_view>({
     "git add -A && git commit -m x",
     "make fmt && git commit -am x",
     "sed -i 's/a/b/' src/a.ts && git commit -qam x && git pull",
+    "echo a > a.txt && git add a.txt && git commit -qm x && echo b >> a.txt",
     "git rm old.ts && git commit -m 'chore: x' && git push",
     "git rm --cached .env && git commit -m 'chore: x' && git push",
     "git add -A && git rm -q --cached .env && git commit -m x",

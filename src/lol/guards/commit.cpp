@@ -194,8 +194,9 @@ bool writes_a_file(const std::vector<Redir>& redirects) {
 }
 
 // A step before a commit: one that only reads, one that stages, or anything else (a build, a
-// formatter, a script: they may write what the commit then takes).
-Step step_of(const Parsed& parsed, std::size_t k) {
+// formatter, a script: they may write what the commit then takes). `ahead`: false for a step after
+// it, whose own `>` changes nothing in it.
+Step step_of(const Parsed& parsed, std::size_t k, bool ahead = true) {
     static constexpr std::array<std::string_view, 18> kReads{"echo",
                                                              "printf",
                                                              "true",
@@ -239,7 +240,7 @@ Step step_of(const Parsed& parsed, std::size_t k) {
         w.erase(w.begin());
     }
     const auto i = command_index(w);
-    if (writes_a_file(parsed.redirects[k])) {
+    if (ahead && writes_a_file(parsed.redirects[k])) {
         return Step::unknown;
     }
     // Run ahead of the scan as written, a step must stand by itself (not behind `if`, `then`, nor
@@ -380,7 +381,7 @@ bool may_publish(const Parsed& parsed, std::size_t k) {
                    return a == "-r" || (a.starts_with("--rebase") && a != "--rebase=false");
                });
     }
-    const auto step = step_of(parsed, k);
+    const auto step = step_of(parsed, k, false);
     return step != Step::reads && step != Step::harmless;
 }
 
