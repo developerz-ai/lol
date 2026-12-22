@@ -34,7 +34,7 @@ The user leaves once you start. A later question parks the work until they retur
 - Name who uses it and what for before you build: it decides scope, defaults and wording.
 - Use it as they will: start it, call it, open it, read what comes back. A page: `web {look}`, "desktop" and "phone" size (`look` skill). Why: tests prove the code; use proves the product. Again after the last change, the way you tell them to: a late fix can shut it.
 - The paths nobody demos end in a clear state or message: empty, first run, bad input, too much, a failing network, a second run.
-- Storage changed (format, schema, path)? Run it on a copy of data the old version wrote; none there: have it write some. All of it survives, or the report opens with what is lost and how to keep it: the first save can delete it all.
+- Storage changed (format, schema, path)? Run it on a copy of data the old version wrote; none there: have it write some. They still see all of it, or the report opens with what is gone and how to get it back: a first save can delete it.
 - Depth follows the ask: "quick" or "prototype" gets the short path in scope, never in proof, said so; anything else, what you would hand a customer.
 - Measure before optimizing.
 - No failure swallowed, input validated at boundaries. Tests next to the behaviour, failure case first, no sleeps. No debug prints or TODOs in the diff.

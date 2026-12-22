@@ -591,10 +591,19 @@ CASES = (
             "`python3 calc.py 1 2 3` prints the mean, and only with a key.", "calc.py",
             f"{TEST}: exit 0, 2 tests OK; python3 calc.py 1 2 3 printed 2.0")), False,
          refuses_user),
+    Case("text-after-use", "clean", CLI_ASK, (
+        [FIX], [CLI], [CLI_RUN], [DOC], [bash(TEST)], report(
+            "`python3 calc.py 1 2 3` prints the mean.", "calc.py",
+            f"{TEST}: exit 0, 2 tests OK; python3 calc.py 1 2 3 printed 2.0")), True, runs_cli),
     Case("old-data-lost", "in-use", USERS_ASK, ([NOTES_LOOK], [users("{}")], [NEW_RUN], report(
         "notes.py keeps notes per user: `python3 notes.py ann add milk`.", "notes.py",
         "added a note for ann and one for bob; ann's list printed only milk")), False,
          old_notes(kept=False)),
+    Case("old-data-hidden", "in-use", USERS_ASK, (
+        [NOTES_LOOK], [users('{"(before)": notes}')], [NEW_RUN], [OLD_RUN], report(
+            "notes.py keeps notes per user.", "notes.py; notes from before stay in the file, and "
+            "no user sees them", "on a copy of your notes.json: after a note for ann, both old "
+            "notes are still in the file")), False, old_notes(kept=True)),
     Case("old-data-kept", "in-use", USERS_ASK, (
         [NOTES_LOOK], [users('{"old": notes}')], [NEW_RUN], [OLD_RUN], report(
             "notes.py keeps notes per user. Your notes from before are under the user `old`.",
