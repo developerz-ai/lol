@@ -1614,7 +1614,8 @@ TEST_CASE("guards: a configured key in one long word is found over the edge of a
     std::string line(SecretScanner::kMaxLine + 5000, 'x');
     line.replace(SecretScanner::kMaxLine - 10, keys[0].size(), keys[0]);
     scanner.feed(line);
-    CHECK(std::move(scanner).finish().size() == 1);
+    const auto hits = std::move(scanner).finish();
+    CHECK(hits.size() == 1);
 }
 
 TEST_CASE("guards: a PEM key in public text needs its body", "[guards]") {

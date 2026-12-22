@@ -121,7 +121,7 @@ TEST_CASE("app: join waits for a running task to finish, without asking it to st
 
 TEST_CASE("app: harden_process ignores SIGPIPE and raises the fd limit", "[app]") {
     // Both are put back on every exit: a shard runs many cases in this process.
-    const lol::test::ScopedSignal sigpipe(SIGPIPE);
+    const lol::test::ScopedSignal sigpipe(SIGPIPE, SIG_DFL); // the test binary ignores it
     const lol::test::ScopedRlimit nofile(RLIMIT_NOFILE);
     REQUIRE((sigpipe.ok() && nofile.ok()));
     lol::app::harden_process();

@@ -16,7 +16,6 @@
 #include <boost/json/serialize.hpp>
 
 #include <chrono>
-#include <csignal>
 #include <deque>
 #include <filesystem>
 #include <functional>
@@ -37,14 +36,7 @@ inline std::filesystem::path python3() {
     return tools::find_program("python3");
 }
 
-// lol ignores SIGPIPE process-wide at startup (16 § Sockets); the tests that write to a server
-// they killed need the same, or the write kills the test binary.
-inline void ignore_sigpipe() {
-    (void)std::signal(SIGPIPE, SIG_IGN);
-}
-
 inline tools::mcp::ServerConfig fake_stdio(std::string name, tools::mcp::KeyValues env = {}) {
-    ignore_sigpipe();
     tools::mcp::ServerConfig c;
     c.name = std::move(name);
     c.kind = tools::mcp::Kind::stdio;
