@@ -13,6 +13,7 @@
 #include <chrono>
 #include <format>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -749,18 +750,46 @@ TEST_CASE("run: a question is sent back once, without a rung, and its answer sta
     }
     SECTION("a look it did not take, or something the answer lacks, goes back") {
         const std::string gap = GENERATE(std::string("read src/config.cpp"),
+                                         std::string("read /repo/src/config.cpp"),
                                          std::string("show the value the user asked for"));
         rig.judge_model.respond([&asked, gap](const auto&) {
             ++asked;
             return FakeProvider::Reply(
                 say(std::format(R"({{"verdict":"not_met","gaps":["{}"],"answer":true}})", gap)));
         });
-        rig.commands.record({.agent = "main", .command = "README.md", .tool = "read"});
+        // Another file of that name, one that was not there, and a mere word of it.
+        for (const std::string path : {"tests/config.cpp", "/repo/tests/config.cpp"}) {
+            rig.commands.record({.agent = "main",
+                                 .command = std::format(R"({{"path":"{}"}})", path),
+                                 .tool = "read"});
+        }
+        rig.commands.record({.agent = "main", .command = "cat /repo/oldsrc/config.cpp"});
+        rig.commands.record({.agent = "main",
+                             .command = R"({"path":"src/config.cpp"})",
+                             .exit_code = 1,
+                             .tool = "read"});
+        rig.commands.record(
+            {.agent = "main", .command = R"({"items":["read src/config.cpp"]})", .tool = "todo"});
         (void)drive_rig(rig, "how does lol decide a run is done?");
         CHECK(asked == 2);
     }
     SECTION("another look at what it looked at is no gap") {
-        rig.commands.record({.agent = "main", .command = "run.cpp", .tool = "read"});
+        const std::string gap = GENERATE(std::string("read src/config.cpp again, lines 3-9"),
+                                         std::string("verify `./src/config.cpp:3-9`, once more."),
+                                         std::string("read /repo/src/config.cpp again"),
+                                         std::string("verify that the answer holds"));
+        rig.judge_model.respond([&asked, gap](const auto&) {
+            ++asked;
+            return FakeProvider::Reply(
+                say(std::format(R"({{"verdict":"not_met","gaps":["{}"],"answer":true}})", gap)));
+        });
+        const auto [tool, line] =
+            GENERATE(std::pair{"read", R"({"path":"src/config.cpp","offset":1})"},
+                     std::pair{"read", R"({"path":"/repo/src/config.cpp"})"},
+                     std::pair{"bash", "sed -n '1,9p' ./src/config.cpp"},
+                     std::pair{"bash", "cd /repo && sed -n 1,9p src/config.cpp"});
+        INFO(gap << " after " << line);
+        rig.commands.record({.agent = "main", .command = line, .tool = tool});
         const auto result = drive_rig(rig, "how does lol decide a run is done?");
         CHECK(result.status == RunResult::Status::done);
         CHECK(asked == 1);

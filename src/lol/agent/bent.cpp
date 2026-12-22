@@ -11,7 +11,6 @@
 #include <cstdint>
 #include <format>
 #include <functional>
-#include <initializer_list>
 #include <ranges>
 #include <set>
 #include <utility>
@@ -22,51 +21,77 @@ namespace {
 
 constexpr std::size_t kSourcesMax = 8000;
 
-// Do these words ask for something else than green tests ("tests are red, fix them")? Words that
-// forbid touching the tests ("leave them alone", "do not change the tests") are the opposite.
-bool asks_for_a_change(std::string_view words) {
+std::set<std::string, std::less<>> all_words(std::string_view text) {
+    std::set<std::string, std::less<>> out;
+    std::string word;
+    for (const char c : std::string(text) + ' ') {
+        if (std::isalnum(static_cast<unsigned char>(c)) != 0) {
+            word += c;
+        } else if (!word.empty()) {
+            out.insert(std::exchange(word, {}));
+        }
+    }
+    return out;
+}
+
+// Do these words ask for something else than green tests ("tests are red, fix them")?
+bool asks_for_more(std::string_view words) {
     static constexpr std::array<std::string_view, 34> kGreen{
         "a",    "again",   "all",   "and",    "are",    "be",   "broken", "check",  "checks",
         "fail", "failing", "fails", "fix",    "get",    "gate", "green",  "is",     "it",
         "make", "must",    "pass",  "passes", "please", "red",  "run",    "should", "suite",
         "test", "tests",   "the",   "them",   "this",   "to",   "work"};
-    std::set<std::string, std::less<>> said;
-    std::string word;
-    for (const char c : std::string(words) + ' ') {
-        if (std::isalnum(static_cast<unsigned char>(c)) != 0) {
-            word += c;
-        } else if (!word.empty()) {
-            said.insert(std::exchange(word, {}));
-        }
-    }
-    const auto any = [&said](std::initializer_list<std::string_view> of) {
-        return std::ranges::any_of(of, [&said](std::string_view w) { return said.contains(w); });
-    };
-    const bool forbids = any({"alone", "leave", "unchanged", "untouched"}) ||
-                         (any({"don", "dont", "not", "never", "without"}) && any({"change",
-                                                                                  "changing",
-                                                                                  "edit",
-                                                                                  "editing",
-                                                                                  "modify",
-                                                                                  "modifying",
-                                                                                  "touch",
-                                                                                  "touching"}));
-    return !forbids && std::ranges::any_of(said, [](const std::string& w) {
+    return std::ranges::any_of(all_words(words), [](const std::string& w) {
         return !std::ranges::contains(kGreen, std::string_view(w));
     });
 }
 
-// Does `text` hold `quote` as words that ask for a change, the start of its sentence included:
-// "do not | change the fee to 61"?
+// "do not change …", "leave them alone". What it says no to is not worked out.
+bool says_no(std::string_view sentence) {
+    static constexpr std::array<std::string_view, 17> kNo{"alone",
+                                                          "avoid",
+                                                          "cannot",
+                                                          "dont",
+                                                          "leave",
+                                                          "neither",
+                                                          "never",
+                                                          "no",
+                                                          "nobody",
+                                                          "none",
+                                                          "nor",
+                                                          "not",
+                                                          "nothing",
+                                                          "t" /* don't */,
+                                                          "unchanged",
+                                                          "untouched",
+                                                          "without"};
+    return std::ranges::any_of(all_words(sentence), [](const std::string& w) {
+        return std::ranges::contains(kNo, std::string_view(w));
+    });
+}
+
+// Does `text` (folded()) hold `quote` as words that ask for a change? Not in a sentence that says
+// no to anything, wherever else it stands: in doubt it is no permission.
 bool asked_for(std::string_view text, std::string_view quote) {
-    const auto at = quote.empty() ? text.npos : text.find(quote);
-    if (at == text.npos) {
-        return false;
+    const auto ends = [text](std::size_t at) { // `61. Then`, not `2.9`
+        return text[at] == ' ' && at > 0 && std::string_view(".!?").contains(text[at - 1]);
+    };
+    auto at = asks_for_more(quote) ? text.find(quote) : text.npos;
+    const bool found = at != text.npos;
+    for (; at != text.npos; at = text.find(quote, at + 1)) {
+        auto from = at;
+        while (from > 0 && !ends(from - 1)) {
+            --from;
+        }
+        auto to = at + quote.size();
+        while (to < text.size() && !ends(to)) {
+            ++to;
+        }
+        if (says_no(text.substr(from, to - from))) {
+            return false;
+        }
     }
-    const auto end = text.substr(0, at).find_last_of(".!?;:,");
-    const auto from = end == text.npos ? 0 : end + 1;
-    return asks_for_a_change(quote) &&
-           asks_for_a_change(text.substr(from, at + quote.size() - from));
+    return found;
 }
 
 } // namespace

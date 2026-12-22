@@ -27,8 +27,8 @@ namespace lol::agent {
 bent_question(std::string_view goal, std::string_view sources, std::string_view diff);
 
 // The files whose change nobody asked for: `answer` says so, leaves them out, or names words that
-// neither the goal nor `sources` holds or that only ask for green tests ("fix them")
-// or forbid the change ("leave the tests alone").
+// neither the goal nor `sources` holds, that only ask for green tests ("fix them") or that stand in
+// a sentence with a no in it ("leave the tests alone").
 [[nodiscard]] std::vector<std::string> unasked(std::string_view answer,
                                                const std::vector<std::string>& files,
                                                std::string_view goal,

@@ -29,7 +29,7 @@ namespace lol::agent {
 // reply takes its place only when it is as whole (a report for a report, and no shorter) and still
 // names every file, PR, URL and variable the earlier one named: a word about one gap never
 // replaces the report about the run. An answer given again in other words is delivered once, as
-// the later one has it; a reply in which every word stood before adds nothing.
+// the later one has it; a reply that stands word for word in what was said last adds nothing.
 class Report {
 public:
     static constexpr std::string_view kSince = "\n\nSince then:\n";
@@ -53,7 +53,6 @@ public:
 
 private:
     std::string text_;
-    std::string last_;   // the reply added last: the same one again adds nothing
     bool whole_ = false; // text_ holds a final report
     bool stands_ = false;
 };

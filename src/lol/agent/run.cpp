@@ -198,21 +198,49 @@ bool asks_to_look(std::string_view gap) {
     return std::ranges::contains(kLook, std::string_view(text).substr(0, text.find(' ')));
 }
 
-// Did a call name each file the gap does? `read src/config.cpp` after a look at the README alone
-// is a look not taken yet.
+// The paths and URLs in a text: `src/config.cpp`, not `2.9`; `./` before one and `:12-30` after it
+// left off.
+std::set<std::string_view> paths_in(std::string_view text) {
+    constexpr std::string_view kBetween = " \t\r\n`'\"()[]{}<>,;|=";
+    std::set<std::string_view> out;
+    for (auto from = text.find_first_not_of(kBetween); from != text.npos;
+         from = text.find_first_not_of(kBetween, from)) {
+        auto word = text.substr(from, text.find_first_of(kBetween, from) - from);
+        from += word.size();
+        word = word.substr(0, word.find_last_not_of(".:!?") + 1); // npos + 1 = 0: nothing is left
+        const auto name = word.find_last_not_of("0123456789-:") + 1;
+        word = name < word.size() && word[name] == ':' ? word.substr(0, name) : word;
+        word.remove_prefix(word.starts_with("./") ? 2 : 0);
+        const auto dot = word.rfind('.');
+        if (word.contains('/') || (dot != word.npos && dot + 1 < word.size() &&
+                                   std::isalpha(static_cast<unsigned char>(word[dot + 1])) != 0)) {
+            out.insert(word);
+        }
+    }
+    return out;
+}
+
+// The same file, written from the root of the disk or of the repo?
+bool same_path(std::string_view a, std::string_view b) {
+    const auto within = [](std::string_view whole, std::string_view end) {
+        return whole.starts_with('/') && whole.ends_with(end) &&
+               whole.substr(0, whole.size() - end.size()).ends_with('/');
+    };
+    return a == b || within(a, b) || within(b, a);
+}
+
+// Was each file the gap names looked at? A read of tests/config.cpp is none of src/config.cpp.
 bool looked_there(std::string_view gap, const Evidence& evidence) {
-    return std::ranges::all_of(std::views::split(gap, ' '), [&evidence](auto part) {
-        std::string_view word(part);
-        const auto named = word.find_first_not_of("\"'`(");
-        word.remove_prefix(std::min(named, word.size()));
-        word = word.substr(0, word.find_last_not_of("\"'`),.:;") + 1);
-        word.remove_prefix(word.rfind('/') + 1);
-        const auto dot = word.rfind('.'); // `config.cpp`, not `2.9`
-        const bool file = dot != word.npos && dot + 1 < word.size() &&
-                          std::isalpha(static_cast<unsigned char>(word[dot + 1])) != 0;
-        return !file || std::ranges::any_of(evidence.commands, [word](const auto& c) {
-            return c.command.contains(word);
-        });
+    std::set<std::string_view> seen;
+    for (const auto& c : evidence.commands) {
+        if (c.exit_code == 0 &&
+            (c.tool == "read" || c.tool == "grep" || c.tool == "web" || c.tool == "bash")) {
+            seen.merge(paths_in(c.command));
+        }
+    }
+    return std::ranges::all_of(paths_in(gap), [&seen](std::string_view path) {
+        return std::ranges::any_of(
+            seen, [path](std::string_view other) { return same_path(path, other); });
     });
 }
 

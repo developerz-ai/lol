@@ -7,6 +7,7 @@
 #include <array>
 #include <cctype>
 #include <format>
+#include <ranges>
 #include <utility>
 
 namespace lol::agent {
@@ -93,6 +94,19 @@ std::vector<std::string_view> left_out(std::string_view later, std::string_view 
     return out;
 }
 
+// `. changed: a.cpp. all tests pass. `: one text holds another only from the start of a sentence or
+// line to the end of one, so "All pass" is not in "Not all pass".
+std::string in_sentences(std::string_view text) {
+    std::string out = ". ";
+    for (const auto part : std::views::split(text, '\n')) {
+        const auto line = folded(std::string_view(part));
+        if (const auto end = line.find_last_not_of(" ."); end != line.npos) {
+            out += line.substr(0, end + 1) + ". ";
+        }
+    }
+    return out;
+}
+
 bool blank(std::string_view text) {
     return text.find_first_not_of(" \t\r\n") == text.npos;
 }
@@ -133,24 +147,20 @@ bool ends_with_report(const provider::Message& reply) {
 }
 
 void Report::add(std::string said) {
-    if (blank(said) || said == last_) {
+    if (blank(said)) {
         return;
     }
-    last_ = said;
     const bool report = is_final_report(said);
     const bool as_whole = (report || !whole_) && said.size() >= text_.size();
     if (kept()) {
-        const auto told = words_of(text_);
-        const auto tells = words_of(said);
-        if (!whole_ && !report && said_in(told, tells) >= 60) { // the answer again, as a whole
-            text_ = std::move(said);
+        // What was said before the last word may be what this takes back.
+        const auto since = text_.rfind(kSince);
+        const auto last = std::string_view(text_).substr(since == text_.npos ? 0 : since);
+        if (in_sentences(last).contains(in_sentences(said))) {
             return;
         }
-        // Nothing new, unless it says something else of the same numbers: "#12 is merged now".
-        const bool numbers = std::ranges::any_of(tells, [](const std::string& word) {
-            return word.find_first_of("0123456789") != word.npos;
-        });
-        if (said_in(tells, told) == 100 && (!numbers || folded(text_).contains(folded(said)))) {
+        if (!whole_ && !report && said_in(words_of(text_), words_of(said)) >= 60) {
+            text_ = std::move(said); // the answer again, as a whole
             return;
         }
     }
@@ -177,7 +187,6 @@ void Report::rewrite(std::string said) {
     if (!names.empty()) {
         said += std::format("\nAlso named earlier in the run: {}", names);
     }
-    last_ = said;
     text_ = std::move(said);
     whole_ = true;
 }

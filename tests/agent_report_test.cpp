@@ -8,6 +8,7 @@
 #include <format>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -85,28 +86,44 @@ TEST_CASE("report: an answer given again is delivered once", "[agent][run]") {
     report.stands();
     report.add(std::string(kAgain));
     CHECK(report.text() == kAgain);
-    report.add("One row per model and day: usage_daily.");
+    report.add(
+        "lol.db caches the totals:  table usage_daily, one row per day and model, since v1.1");
     CHECK(report.text() == kAgain);
     report.add("Rows older than 90 days are pruned.");
     CHECK(report.text() ==
           std::format("{}\n\nSince then:\nRows older than 90 days are pruned.", kAgain));
 }
 
-TEST_CASE("report: the same words about other numbers are news", "[agent][run]") {
-    constexpr std::string_view kSwapped = "PR #12 is merged. PR #13 is open.";
-    Report answer;
-    answer.add("PR #12 is open. PR #13 is merged.");
-    answer.stands();
-    answer.add(std::string(kSwapped));
-    CHECK(answer.text() == kSwapped);
+TEST_CASE("report: a correction made of the same words is news, a sentence said again is not",
+          "[agent][run]") {
+    using Pair = std::pair<std::string_view, std::string_view>;
+    for (const auto& [first, then] :
+         {Pair{"PR #12 is open. PR #13 is merged.", "PR #12 is merged. PR #13 is open."},
+          Pair{"The server allows reads, not writes.", "The server allows writes, not reads."},
+          Pair{"Alice can read and Bob cannot.", "Bob can read and Alice cannot."}}) {
+        INFO(then);
+        Report answer;
+        answer.add(std::string(first));
+        answer.stands();
+        answer.add(std::string(then));
+        CHECK(answer.text() == then);
+
+        Report report;
+        report.add(std::format("{}\nChanged: a.cpp\nVerified: make test → 0", first));
+        report.add(std::string(then));
+        CHECK(report.text().ends_with(std::format("Since then:\n{}", then)));
+    }
 
     Report report;
-    report.add("PR #12 is open. PR #13 is merged.\nChanged: a.cpp\nVerified: make test → 0");
-    report.stands();
-    report.add(std::string(kSwapped));
-    CHECK(report.text().ends_with(std::format("Since then:\n{}", kSwapped)));
-    report.add("PR #13 is merged."); // said, word for word
-    CHECK(report.text().ends_with(std::format("Since then:\n{}", kSwapped)));
+    report.add("Not all tests pass. CI is red.\nChanged: a.cpp\nVerified: make test → 1");
+    const auto before = report.text();
+    report.add("CI is red.\nChanged:  a.cpp"); // said, word for word
+    CHECK(report.text() == before);
+    report.add("All tests pass.");
+    CHECK(report.text() == before + "\n\nSince then:\nAll tests pass.");
+    report.add("CI is green.");
+    report.add("CI is red."); // again: what was said last is what stands
+    CHECK(report.text().ends_with("Since then:\nCI is green.\n\nSince then:\nCI is red."));
 }
 
 TEST_CASE("report: until there is one, the last reply counts, byte for byte", "[agent][run]") {
