@@ -179,10 +179,10 @@ TEST_CASE("run facts: looking at another run's PR does not make it this run's", 
 TEST_CASE("run facts: another repo's PR is none of this ledger's", "[app][ledger]") {
     const lol::test::TempDir dir;
     const auto root = std::filesystem::canonical(dir.path()) / "repo";
-    for (const auto* const repo : {".", "vendor", ".claude/worktrees/x", "../other"}) {
+    for (const auto* const repo : {".", "vendor", "app/third", ".claude/worktrees/x", "../other"}) {
         std::filesystem::create_directories(root / repo / ".git");
     }
-    std::filesystem::create_directories(root / "app");
+    std::filesystem::create_directories(root / "third"); // of this one, app/third is not
     const auto known = [&root](std::string_view line, std::string_view said) {
         RunFacts facts{root};
         facts.begin({}, {{.number = 7, .state = "open"}});
@@ -199,6 +199,7 @@ TEST_CASE("run facts: another repo's PR is none of this ledger's", "[app][ledger
                                    "GH_REPO=team/other gh pr create --fill",
                                    "cd ../other && gh pr create --fill",
                                    "cd vendor && gh pr create --fill", // a submodule
+                                   "cd app && cd third && gh pr create --fill",
                                    "cd /elsewhere && gh pr create --fill",
                                    "cd \"$OTHER\" && gh pr create --fill",
                                    "cd && gh pr create --fill"}) {
@@ -220,6 +221,7 @@ TEST_CASE("run facts: another repo's PR is none of this ledger's", "[app][ledger
     for (const auto& line : {std::string{"gh pr merge 7 -s"},
                              std::format("cd {} && gh pr merge 7", root.string()),
                              std::string{"cd app/ && gh pr merge 7 -b https://o.example/notes"},
+                             std::string{"cd app && cd ../third && gh pr merge 7"},
                              std::string{"cd .claude/worktrees/x && gh pr merge 7"}}) {
         CAPTURE(line);
         CHECK(known(line, "") == "merged");

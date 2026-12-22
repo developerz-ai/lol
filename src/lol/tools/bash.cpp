@@ -632,6 +632,9 @@ asio::awaitable<std::string> scan_made(const Unscanned& before, const Ctx& ctx, 
                          ? std::string("git")
                          : std::format("git -C '{}'", before.dir.string());
     const bool aside = tip != "HEAD";
+    // One commit right on what HEAD was: only then is it known which one, and how to undo it.
+    const bool alone =
+        !aside && co_await commit_at(ctx, before.dir, before.env, "HEAD^") == before.head;
     const auto where =
         (aside ? std::format("A rebase stopped over the commit: it is on {}, and `{} rebase "
                              "--abort` brings the branch back to it. ",
@@ -655,28 +658,21 @@ asio::awaitable<std::string> scan_made(const Unscanned& before, const Ctx& ctx, 
         }
         const auto bad = guards::scan_public_text(
             *message, ctx.services.scrubber ? ctx.services.scrubber() : nullptr);
-        const auto anew = aside ? " there" : std::format(" with `{} commit --amend -m '…'`", git);
         co_return bad ? std::format("the message of a commit this call made is public text; {}. "
                                     "{}write it anew{}",
                                     *bad,
                                     where,
-                                    anew)
+                                    alone ? std::format(" with `{} commit --amend -m '…'`", git)
+                                          : std::string())
                       : std::string();
     }
-    if (aside) {
-        co_return guards::secrets_committed(*hits, where + "take that commit back, then ");
-    }
-    std::vector<std::string> count{"git", "rev-list", "--count", "--first-parent"};
-    count.insert(count.end(), range.begin(), range.end());
-    const auto made = co_await git_out(ctx, before.dir, before.env, std::move(count));
-    const auto parent = std::format("HEAD~{}", made ? first_word(*made) : std::string("1"));
-    const bool first = (co_await commit_at(ctx, before.dir, before.env, parent)).empty();
     co_return guards::secrets_committed(
         *hits,
-        std::format("{}take it back with `{} {}`, then ",
-                    where,
-                    git,
-                    first ? std::string("update-ref -d HEAD") : "reset --soft " + parent));
+        where +
+            (alone ? std::format("take it back with `{} {}`, then ",
+                                 git,
+                                 before.head.empty() ? "update-ref -d HEAD" : "reset --soft HEAD~1")
+                   : std::string("take that commit back, then ")));
 }
 
 // The tracked files' staged and unstaged state as one commit (`git stash create`: the stash stack

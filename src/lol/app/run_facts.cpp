@@ -54,7 +54,8 @@ bool scratch(const std::string& path, const std::string& rel) {
 // `cd ../other && gh pr merge 7`: maybe #7 of another repo, or of a submodule. lol's worktrees are
 // of this one.
 bool may_leave(std::string_view line, const fs::path& root) {
-    return std::ranges::any_of(commands_of(line), [&root](const Command& command) {
+    auto dir = root;
+    return std::ranges::any_of(commands_of(line), [&root, &dir](const Command& command) {
         const auto words = words_of(command.text);
         if (words.empty() || words.front() != "cd") {
             return false;
@@ -62,7 +63,8 @@ bool may_leave(std::string_view line, const fs::path& root) {
         if (words.size() != 2 || words[1].find_first_of("~$`-") == 0) {
             return true; // where only the shell knows
         }
-        const auto top = config::repo_root(root / words[1]);
+        dir /= words[1]; // an absolute one stands alone
+        const auto top = config::repo_root(dir);
         return !top || (*top != root && !in_repo(top->string(), root).empty());
     });
 }

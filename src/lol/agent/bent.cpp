@@ -70,29 +70,37 @@ bool says_no(std::string_view sentence) {
     });
 }
 
-// The sentences of a folded() text: those that may ask for a change, and those with a no in them.
-struct Sentences {
+std::vector<std::string_view> sentences(std::string_view text) { // folded()
+    std::vector<std::string_view> out;
+    while (!text.empty()) {
+        auto end = text.find(' ');
+        while (end != text.npos && (end == 0 || !std::string_view(".!?").contains(text[end - 1]))) {
+            end = text.find(' ', end + 1); // `61. Then`, not `2.9`
+        }
+        out.push_back(text.substr(0, end));
+        text.remove_prefix(end == text.npos ? text.size() : end + 1);
+    }
+    return out;
+}
+
+// The user's words: the sentences that may ask for a change, and those with a no in them.
+struct Asked {
     std::string ask;
     std::string deny;
 
-    explicit Sentences(std::string_view text) {
-        while (!text.empty()) {
-            auto end = text.find(' ');
-            while (end != text.npos &&
-                   (end == 0 || !std::string_view(".!?").contains(text[end - 1]))) {
-                end = text.find(' ', end + 1); // `61. Then`, not `2.9`
-            }
-            const auto one = text.substr(0, end == text.npos ? end : end + 1);
+    explicit Asked(std::string_view text) {
+        for (const auto one : sentences(text)) {
             const bool no = says_no(one);
-            (no ? deny : ask) += one;
+            (no ? deny : ask).append(one) += ' ';
             (no ? ask : deny) += '\n'; // what stood apart does not become one quote
-            text.remove_prefix(one.size());
         }
     }
 
     // Words that stand in both are no permission: in doubt it was not asked for.
     [[nodiscard]] bool ask_for(std::string_view quote) const {
-        return ask.contains(quote) && !deny.contains(quote);
+        return ask.contains(quote) && std::ranges::none_of(sentences(quote), [this](auto one) {
+                   return deny.contains(one);
+               });
     }
 };
 
@@ -182,8 +190,8 @@ std::vector<std::string> unasked(std::string_view answer,
                                  const std::vector<std::string>& files,
                                  std::string_view goal,
                                  std::string_view sources) {
-    const Sentences asked_in(folded(goal));
-    const Sentences told_in(folded(sources));
+    const Asked asked_in(folded(goal));
+    const Asked told_in(folded(sources));
     std::vector<std::string> out = files;
     for (const auto& value : json_in(answer)) {
         const auto* changes =

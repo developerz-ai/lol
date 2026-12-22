@@ -7,6 +7,7 @@
 #include <chrono>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <vector>
 
 using namespace lol;
@@ -113,28 +114,33 @@ TEST_CASE("app checks: one that began before it and ends after it brings no pass
     CHECK(r.checks().empty());
 }
 
-TEST_CASE("app checks: a later line stands over one whose checks it all ran again", "[app]") {
+TEST_CASE("app checks: a later pass stands over an older line whose checks are all in it",
+          "[app]") {
     const auto* const older_ends = GENERATE("exit=2 (3 ms)", "exit=0 (3 ms)");
-    const auto* const newer_ends = GENERATE("exit=2 (3 ms)", "exit=0 (3 ms)");
     const bool in_order = GENERATE(true, false);
-    CAPTURE(older_ends, newer_ends, in_order);
+    CAPTURE(older_ends, in_order);
     Rig r;
     const auto older = r.start("bash", {{"command", "git add -A && make test"}});
     r.now += 1s;
     const auto newer = r.start("bash", {{"command", "make build && make test"}});
-    r.end(in_order ? older : newer, in_order ? older_ends : newer_ends);
-    r.end(in_order ? newer : older, in_order ? newer_ends : older_ends);
+    r.end(in_order ? older : newer, in_order ? older_ends : "exit=0 (3 ms)");
+    r.end(in_order ? newer : older, in_order ? "exit=0 (3 ms)" : older_ends);
     REQUIRE(r.checks() == Names{"make build && make test"});
-    CHECK(r.facts.checks().front().exit == (std::string_view{newer_ends}.contains("=2") ? 2 : 0));
+    CHECK(r.facts.checks().front().exit == 0);
 }
 
-TEST_CASE("app checks: a red line stays when only a part of it passes later", "[app]") {
-    const auto* const later_ends = GENERATE("exit=0 (3 ms)", "exit=2 (3 ms)");
+TEST_CASE("app checks: a red line stays until all of its checks pass", "[app]") {
+    const auto [first, later, later_ends] =
+        GENERATE(std::tuple{"make build && make test", "make test", "exit=0 (3 ms)"},
+                 std::tuple{"make build && make test", "make test", "exit=2 (3 ms)"},
+                 // The build may have failed before the test ran.
+                 std::tuple{"make test", "make build && make test", "exit=2 (3 ms)"});
+    CAPTURE(first, later, later_ends);
     Rig r;
-    r.end(r.start("bash", {{"command", "make build && make test"}}), "exit=2 (3 ms)");
+    r.end(r.start("bash", {{"command", first}}), "exit=2 (3 ms)");
     r.now += 1s;
-    r.end(r.start("bash", {{"command", "make test"}}), later_ends);
-    REQUIRE(r.checks() == Names{"make build && make test", "make test"});
+    r.end(r.start("bash", {{"command", later}}), later_ends);
+    REQUIRE(r.checks() == Names{first, later});
     CHECK(r.facts.checks().front().exit == 2);
 }
 

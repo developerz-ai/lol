@@ -52,9 +52,13 @@ bool CheckList::overrules(const Entry& newer, const Entry& older) {
     const auto again = [&newer](const std::string& check) {
         return std::ranges::contains(newer.checks, check);
     };
-    return newer.command == older.command ||
-           (std::ranges::any_of(older.checks, again) &&
-            (std::ranges::all_of(older.checks, again) || (older.exit == 0 && newer.exit != 0)));
+    if (newer.command == older.command) {
+        return true;
+    }
+    if (newer.exit == 0) {
+        return !older.checks.empty() && std::ranges::all_of(older.checks, again);
+    }
+    return older.exit == 0 && std::ranges::any_of(older.checks, again);
 }
 
 bool CheckList::ran(const CheckFact& check, Start start, std::chrono::milliseconds took) {

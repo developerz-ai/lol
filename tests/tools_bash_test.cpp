@@ -1153,8 +1153,9 @@ TEST_CASE("a commit after a reset is read against where the reset went", "[tools
     INFO(made.content);
     CHECK(made.is_error);
     CHECK(made.content.contains("k.txt:1"));
-    REQUIRE_FALSE(run(quoted(made.content, "take it back with `")).is_error);
-    CHECK(revs(h, "HEAD main") == revs(h, "main main"));
+    // It does not stand on what HEAD was: no command is offered that could go one too far.
+    CHECK(made.content.contains("take that commit back"));
+    CHECK_FALSE(made.content.contains("reset --soft"));
 }
 
 TEST_CASE("a message too long to read whole is said to be unread", "[tools][bash]") {

@@ -19,7 +19,7 @@
 ### Removal: yours, not lol's
 lol deletes no worktree. A check made before a deletion cannot say what someone writes there a moment later, and work lost that way is gone; a directory too many costs disk. A merged one is moved out of the way whole (`git worktree move`), and the log of the daily maintenance names each one in the trash and each one that stays in place, with why. What is in it by then, and whether you still want it, is for you to judge.
 
-To remove one, look through it first (`git -C <path> status --ignored`), then `git worktree remove <path>`. Git refuses while a tracked file is changed or an untracked one is there, but **it deletes ignored files, an `.env` too, without asking**. The branch stays until you delete it.
+To remove one, look through it first (`git -C <path> status --ignored -uall` lists every file git does not hold, also those in ignored directories), then `git worktree remove <path>`. Git refuses while a tracked file is changed or an untracked one is there, but **it deletes ignored files, an `.env` too, without asking**. The branch stays until you delete it.
 
 ### Stacked branches
 When a PR merges, every worktree whose branch holds a commit of that PR's own follows it: the PR's last head, or an earlier one (the parent got commits after the child was cut). Not while the parent is still open: each merge into a child is a push and a CI run, and the child's PR shows only its own change until then.
