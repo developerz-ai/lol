@@ -65,6 +65,14 @@ inline constexpr std::string_view kKeptDir = "kept";
 // here-document bodies are data, not commands. What a classifier of commands looks at.
 [[nodiscard]] std::vector<std::vector<std::string>> command_words(std::string_view command);
 
+// The top of the checkout `dir` is in, links resolved; `dir` itself where there is none.
+[[nodiscard]] std::filesystem::path top_of(const std::filesystem::path& dir);
+
+// The checkouts (top_of) that a `git push` in the command may push from, `cwd`'s always among them:
+// a `cd` may not last. Empty: there is none.
+[[nodiscard]] std::vector<std::filesystem::path> pushed_from(std::string_view command,
+                                                             const std::filesystem::path& cwd);
+
 // Does the command create a commit, and from what? The bash tool then scans that diff first.
 enum class CommitScope : std::uint8_t {
     none,   // no `git commit`

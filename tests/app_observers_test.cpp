@@ -2,10 +2,12 @@
 #include "lol/tools/fs.hpp"
 
 #include <fcntl.h>
+#include <poll.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <array>
 #include <chrono>
@@ -41,6 +43,25 @@ provider::UsageRecord spent(std::string model, double usd, bool estimated) {
     record.estimated = estimated;
     return record;
 }
+
+// One of this process's own streams, for as long as this lives.
+class Redirected {
+public:
+    Redirected(int fd, int to) : fd_(fd), was_(::fcntl(fd, F_DUPFD_CLOEXEC, 3)) {
+        static_cast<void>(::dup2(to, fd));
+    }
+
+    Redirected(const Redirected&) = delete;
+    Redirected& operator=(const Redirected&) = delete;
+    Redirected(Redirected&&) = delete;
+    Redirected& operator=(Redirected&&) = delete;
+
+    ~Redirected() { static_cast<void>(::dup2(was_.get(), fd_)); }
+
+private:
+    int fd_;
+    tools::UniqueFd was_;
+};
 
 } // namespace
 
@@ -112,27 +133,44 @@ TEST_CASE("app: output waits for a slow reader, also on a pipe that does not blo
     }
 }
 
-TEST_CASE("app: what two threads print at once comes out one after the other", "[app]") {
-    // Else both find room in the pipe, one fills it, and the other blocks where no stop reaches it.
-    constexpr int kHolds = 4096;
-    Pipe pipe{0};
-    REQUIRE(::fcntl(pipe.in.get(), F_SETPIPE_SZ, kHolds) == kHolds);
-    constexpr std::size_t kLong = 5UZ * kHolds;
-    const std::string first(kLong, 'a');
-    const std::string second(kLong, 'b');
-    std::jthread one([&] { static_cast<void>(write_all(pipe.in.get(), first)); });
-    for (int held = 0; held < kHolds; std::this_thread::sleep_for(1ms)) { // it waits for room
-        REQUIRE(::ioctl(pipe.out.get(), FIONREAD, &held) == 0);
+TEST_CASE("app: stdout and stderr take turns on one pipe, and do not wait for each other on two",
+          "[app]") {
+    // Where both find room in one pipe, one fills it, and the other blocks where no stop reaches.
+    const bool merged = GENERATE(true, false); // `2>&1`
+    CAPTURE(merged);
+    Pipe out{0};
+    Pipe err{0};
+    const int holds = ::fcntl(out.in.get(), F_SETPIPE_SZ, 4096); // a page, whatever its size
+    REQUIRE(holds > 0);
+    const std::string first(5UZ * static_cast<std::size_t>(holds), 'a');
+    const std::string second(merged ? first.size() : 1, 'b');
+    std::string read(merged ? first.size() + second.size() : first.size(), ' ');
+    bool full = false;
+    bool beside = false; // stderr's got through while stdout's waited
+    {
+        // Nothing is checked in here: Catch2 would print into the pipes.
+        const Redirected to_out(STDOUT_FILENO, out.in.get());
+        const Redirected to_err(STDERR_FILENO, merged ? out.in.get() : err.in.get());
+        std::jthread one([&] { static_cast<void>(write_all(STDOUT_FILENO, first)); });
+        const auto until = std::chrono::steady_clock::now() + 10s;
+        for (int held = 0; !full && std::chrono::steady_clock::now() < until;) {
+            std::this_thread::sleep_for(1ms);
+            full = ::ioctl(out.out.get(), FIONREAD, &held) == 0 && held == holds;
+        }
+        std::jthread other([&] { static_cast<void>(write_all(STDERR_FILENO, second)); });
+        pollfd p{.fd = err.out.get(), .events = POLLIN, .revents = 0};
+        beside = ::poll(&p, 1, merged ? 50 : 10'000) == 1; // merged: the time for it to wait too
+        for (std::size_t at = 0; at < read.size();) {
+            const auto n = ::read(out.out.get(), &read.at(at), read.size() - at);
+            if (n <= 0) {
+                break;
+            }
+            at += static_cast<std::size_t>(n);
+        }
     }
-    std::jthread other([&] { static_cast<void>(write_all(pipe.in.get(), second)); });
-    std::this_thread::sleep_for(50ms); // for it to wait as well
-    std::string read(first.size() + second.size(), ' ');
-    for (std::size_t at = 0; at < read.size();) {
-        const auto n = ::read(pipe.out.get(), &read.at(at), read.size() - at);
-        REQUIRE(n > 0);
-        at += static_cast<std::size_t>(n);
-    }
-    CHECK(read == first + second);
+    CHECK(full);
+    CHECK(beside == !merged);
+    CHECK(read == (merged ? first + second : first));
 }
 
 TEST_CASE("app: output into a full disk or a closed pipe fails", "[app]") {

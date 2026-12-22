@@ -127,6 +127,30 @@ std::filesystem::path checkout_of(std::filesystem::path dir) {
     return dir;
 }
 
+std::filesystem::path top_of(const std::filesystem::path& dir) {
+    std::error_code ec;
+    auto real = std::filesystem::weakly_canonical(dir, ec);
+    auto top = checkout_of(real);
+    return top.empty() ? real : top;
+}
+
+std::vector<std::filesystem::path> pushed_from(std::string_view command,
+                                               const std::filesystem::path& cwd) {
+    std::vector<std::filesystem::path> out;
+    auto dir = cwd;
+    for (const auto& w : command_words(command)) {
+        if (const auto to = cd_to(w, dir)) {
+            dir = *to;
+        } else if (const auto g = git_call(w, dir); g && g->sub == "push") {
+            out.push_back(top_of(g->dir));
+        }
+    }
+    if (!out.empty()) {
+        out.push_back(top_of(cwd));
+    }
+    return out;
+}
+
 std::string head_stamp(std::filesystem::path dir) {
     std::error_code ec;
     while (!std::filesystem::exists(dir / ".git", ec)) {

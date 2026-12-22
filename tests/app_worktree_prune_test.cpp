@@ -625,18 +625,13 @@ TEST_CASE("app: a merge the user has open in a stacked worktree is left to the u
 
 TEST_CASE("app: a restack's merge that stops is left open, with what is resolved in it",
           "[app][worktree]") {
-    // Nothing said beforehand that it would: git is too old to, or a commit was made just now.
-    const bool old_git = GENERATE(true, false);
-    CAPTURE(old_git);
-    Stack s(old_git ? "base.txt" : "top.txt");
+    // Nothing said beforehand that it would: a commit was made just now.
+    Stack s("top.txt");
     auto& git = s.p.git;
     const RunCommand racing = [&](std::span<const std::string> argv,
                                   const std::filesystem::path& cwd) {
-        if (old_git && std::ranges::contains(argv, "merge-tree")) {
-            return git.runner()(std::vector<std::string>{"git", "merge-tree", "--unknown"}, cwd);
-        }
         const bool merges = std::ranges::contains(argv, "--no-edit");
-        if (merges && !old_git) {
+        if (merges) {
             s.commit(s.top, "base.txt", "mine\n");
         }
         auto r = git.runner()(argv, cwd);
@@ -651,6 +646,23 @@ TEST_CASE("app: a restack's merge that stops is left open, with what is resolved
     CHECK(slurp(s.top / "base.txt") == "resolved by hand\n"); // failure first: aborted, and gone
     CHECK(git.git(s.top, {"rev-parse", "MERGE_HEAD"}) == s.head + "\n");
     CHECK(stopped.error().message.ends_with("did not finish and is open there"));
+}
+
+TEST_CASE("app: a git that cannot look ahead merges nothing into a stack", "[app][worktree]") {
+    Stack s("top.txt");
+    const auto before = s.p.head(s.top);
+    const RunCommand old_git = [&](std::span<const std::string> argv,
+                                   const std::filesystem::path& cwd) {
+        return std::ranges::contains(argv, "merge-tree")
+                   ? s.p.git.runner()(std::vector<std::string>{"git", "merge-tree", "--unknown"},
+                                      cwd)
+                   : s.p.git.runner()(argv, cwd);
+    };
+    const auto refused = restack_worktree(s.top, "main", {.head = s.head}, old_git);
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error().message.contains("cannot tell beforehand"));
+    CHECK(refused.error().fix.contains(" merge "));
+    CHECK(s.p.head(s.top) == before);
 }
 
 TEST_CASE("app: a base that moves on while a restack looks is merged as it was looked at",

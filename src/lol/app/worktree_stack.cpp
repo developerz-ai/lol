@@ -364,7 +364,17 @@ std::expected<Restacked, Error> restack_worktree(const fs::path& tree,
         const auto fix =
             std::format("git -C {} merge {}{}", shell_word(tree.string()), step.name, then);
         const auto ahead = look_ahead(tree, step.id, run);
-        if (ahead && !ahead->conflicts.empty()) {
+        if (!ahead) {
+            return std::unexpected(Error{
+                .exit = Exit::stopped,
+                .message = std::format("{} not merged into {}: this git cannot tell beforehand "
+                                       "what that would overwrite (2.38 and newer can): {}",
+                                       step.name,
+                                       tree.string(),
+                                       stands),
+                .fix = fix});
+        }
+        if (!ahead->conflicts.empty()) {
             return std::unexpected(Error{.exit = Exit::stopped,
                                          .message = std::format("{} conflicts with {}{}: {}",
                                                                 tree.string(),
@@ -374,7 +384,7 @@ std::expected<Restacked, Error> restack_worktree(const fs::path& tree,
                                          .fix = fix});
         }
         // Looked at right before this merge, in the tree it runs in: the one before changed that.
-        if (auto may = may_merge(tree, base, step, ahead ? ahead->merged : step.id, run); !may) {
+        if (auto may = may_merge(tree, base, step, ahead->merged, run); !may) {
             return std::unexpected(may.error());
         }
         // By its id, and the history names the branch, in git's own words: a commit-msg hook that
