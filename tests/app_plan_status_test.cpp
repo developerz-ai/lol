@@ -4,6 +4,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <atomic>
 #include <fstream>
 #include <latch>
 #include <span>
@@ -185,22 +186,26 @@ TEST_CASE("plan status: an edit of the model's that holds the file is never lost
     lol::tools::PathLocks locks;
     std::latch held{1};
     std::latch go{1};
+    std::atomic<int> written = 0; // Catch2 assertions are for the test's own thread
     std::jthread model([&] {
         const auto lock = locks.lock(path);
         held.count_down();
         go.wait();
         std::string text{kStatus};
         text.replace(text.find("\"the model's words\""), 19, "\"new focus\"");
-        REQUIRE(lol::tools::write_atomic(path, text));
+        written += lol::tools::write_atomic(path, text) ? 1 : 0;
     });
     held.wait();
     std::jthread lol_side([&] {
-        REQUIRE(lol::app::update_plan_status(
-            path, {.evidence = {"make → exit 0"}, .today = "2026-12-18"}, &locks));
+        written += lol::app::update_plan_status(
+                       path, {.evidence = {"make → exit 0"}, .today = "2026-12-18"}, &locks)
+                       ? 1
+                       : 0;
     });
     go.count_down();
     model.join();
     lol_side.join();
+    REQUIRE(written == 2);
     std::stringstream text;
     text << std::ifstream(path).rdbuf();
     CHECK(text.str().contains("current_focus: \"new focus\""));
