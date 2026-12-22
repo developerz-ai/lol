@@ -71,6 +71,8 @@ $ lol -c -p 'GitHub Pages' </dev/null
 ```
 The last command goes on with the same run, your answers in its context. Keep the answers in single quotes: inside double quotes your shell would run a `$(…)` or a backtick in them. With `--json` the questions come as an `ask` event before `done`.
 
+If the run had already committed something, the commits stand under the questions: `Committed before the question, not accepted by anyone yet: 308d3a9.` Look at them before you merge.
+
 ## JSON
 `lol -p --json` prints one JSON object per line while it works, and ends with `done`:
 ```

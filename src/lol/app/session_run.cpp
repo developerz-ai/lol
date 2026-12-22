@@ -20,6 +20,7 @@
 #include <chrono>
 #include <format>
 #include <functional>
+#include <ranges>
 #include <utility>
 
 namespace lol::app {
@@ -28,6 +29,8 @@ namespace fs = std::filesystem;
 namespace asio = boost::asio;
 
 namespace {
+
+constexpr std::size_t kCommitsShown = 5; // under a question
 
 // The answers to `ask` as a compaction pins them: they hold at every one, not only at a hand-over.
 std::vector<std::string> decision_lines(const std::vector<agent::Decision>& decided) {
@@ -121,6 +124,52 @@ asio::awaitable<bool> builds_on(agent::Shell& shell, fs::path cwd, std::string c
     const auto r = co_await shell.run(std::format("git merge-base --is-ancestor {} HEAD", commit),
                                       std::move(cwd));
     co_return r && r->exit_code == 0;
+}
+
+// The commits a run that stops to ask leaves, in a line under its question: they stand on what
+// nobody has confirmed, and the working tree alone does not show them. Not what the run took in (it
+// is older than `began`) or landed (it is on a remote's default branch). Empty: none, or git does
+// not say.
+asio::awaitable<std::string> commits_left(agent::Shell& shell,
+                                          fs::path cwd,
+                                          std::string commit,
+                                          std::chrono::system_clock::time_point began) {
+    if (commit.empty()) {
+        co_return std::string{};
+    }
+    const auto r = co_await shell.run(
+        std::format(
+            "git rev-list --abbrev-commit --since={} {}..HEAD --not --remotes='*/HEAD' "
+            "--remotes='*/main' --remotes='*/master'",
+            std::chrono::duration_cast<std::chrono::seconds>(began.time_since_epoch()).count(),
+            commit),
+        std::move(cwd));
+    if (!r || r->exit_code != 0) {
+        log::warn("commits of the run: git: {}", r ? r->output : r.error());
+        co_return std::string{};
+    }
+    std::string named;
+    std::size_t found = 0;
+    for (const auto part : std::views::split(r->output, '\n')) {
+        const std::string_view hash{part};
+        if (hash.empty() || hash.find_first_not_of("0123456789abcdef") != std::string_view::npos) {
+            continue; // the end, or a warning of git's
+        }
+        if (++found <= kCommitsShown) {
+            named += (found == 1 ? "" : ", ") + std::string{hash};
+        }
+    }
+    if (found == 0) {
+        co_return std::string{};
+    }
+    if (found > kCommitsShown) {
+        named += std::format(" and {} more", found - kCommitsShown);
+    }
+    co_return std::format(
+        "\n\nCommitted before the question, not accepted by anyone yet: {}. Look at "
+        "{} before you merge.",
+        named,
+        found == 1 ? "it" : "them");
 }
 
 // `record`, then `after`. A coroutine of its own: a coroutine lambda that captures may outlive what
@@ -480,6 +529,7 @@ std::string Session::command_model(const std::string& named) {
 }
 
 Outcome Session::run(Work work) {
+    const auto began = std::chrono::system_clock::now();
     reload_at_run_start();
     const auto before_run = unfinished();
     catalog_->begin_run();
@@ -894,10 +944,16 @@ Outcome Session::run(Work work) {
 
     // Last: a lol that dies while git answers must not leave a finished run to be done again.
     if (recorded && !closing) {
+        std::string below;
+        if (needs_input) {
+            below = block_on(commits_left(*shell_, cwd_, before.commit, began));
+        }
         if (const auto rows = block_on(loosened()); !rows.empty()) {
-            const auto section = "\n\nGate loosened by this run:\n" + rows;
-            out.report += section;
-            fanout_.on_text("main", section);
+            below += "\n\nGate loosened by this run:\n" + rows;
+        }
+        if (!below.empty()) {
+            out.report += below;
+            fanout_.on_text("main", below);
             fanout_.finish_text("main");
         }
     }

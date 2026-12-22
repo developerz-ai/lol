@@ -110,6 +110,7 @@ constexpr std::array kShapes{
     "auto staff: model scores cannot be read, so prices stand for strength: {e}"sv,
     "auto staff: no model scores, so prices stand for strength: {e}"sv,
     "session place: {e}"sv,
+    "commits of the run: git: {e}"sv,
     "search key {}: {e}"sv,
     "sessions held: {e}"sv,
     "a signal: stopping the run"sv,
