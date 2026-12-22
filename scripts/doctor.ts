@@ -1,18 +1,8 @@
 // bin/doctor [--prune]: is this checkout and box fit to build lol? Run it after a reboot, a
 // toolchain upgrade, or when a build fails for no reason in the diff. Read-only unless --prune.
 
-import {
-  existsSync,
-  lstatSync,
-  mkdtempSync,
-  readdirSync,
-  readFileSync,
-  renameSync,
-  rmSync,
-  statfsSync,
-  statSync,
-} from 'node:fs';
-import { basename, dirname, join, relative } from 'node:path';
+import { existsSync, lstatSync, readdirSync, readFileSync, statfsSync, statSync } from 'node:fs';
+import { join, relative } from 'node:path';
 import { flagBool, onlyFlags, parseArgs } from './lib/args';
 import { BUILD_LOCK, DEPS_RECORD, dependencySet } from './lib/cmake';
 import { type Runner, run } from './lib/exec';
@@ -20,7 +10,6 @@ import { EXIT, main, ScriptExit, usage } from './lib/exit';
 import { Git } from './lib/git';
 import { LLVM_MAJOR, llvmTool } from './lib/llvm';
 import { tryLock } from './lib/lock';
-import { pruneRuns } from './lib/log';
 import { shq } from './lib/terminal';
 import { cacheDir, KEEP_MS, TidyCache } from './lib/tidy-cache';
 import { pickCxx, vcpkgRoot } from './lib/toolchain';
@@ -39,7 +28,6 @@ that landed on origin/main; disk use under tmp/ and free space.
             worktrees: a clean one only (a dirty one is named and kept), and its branch only when
             the tip is kept elsewhere (origin/main, a remote branch, or the exact head GitHub
             merged); otherwise the branch stays
-            a seat's idle build dir, with its logs of a day ago and older, unless a run holds it
             clang-tidy results unused for 14 days
 
 Exit codes: 0 healthy · 1 something to fix (each FIX line names it) · 75 git is missing`;
@@ -217,48 +205,21 @@ function lastUse(dir: string): number {
   );
 }
 
-/** A seat's build dir: gigabytes that only its agent uses. True when it was removed. */
-function seatDir(
-  r: Report,
-  dir: string,
-  shown: string,
-  prune: boolean,
-  remove: (path: string) => void,
-): boolean {
+/** A seat's build dir: gigabytes that only its agent uses. Named, never removed: nothing says that
+ * what lies in it is only build output. */
+function seatDir(r: Report, dir: string, name: string, size: string): void {
+  const shown = `build/${name} (${size}): a seat's`;
   const idle = Date.now() - lastUse(dir);
   if (idle < SEAT_IDLE_MS) {
-    ok(r, `${shown}: a seat's, last used ${Math.floor(idle / 3_600_000)} h ago`);
-    return false;
-  }
-  const why = `a seat's, not used for ${Math.floor(idle / DAY_MS)} days`;
-  if (!prune) {
-    fix(r, `${shown}: ${why}: bin/doctor --prune`);
-    return false;
+    ok(r, `${shown}, last used ${Math.floor(idle / 3_600_000)} h ago`);
+    return;
   }
   using lock = tryLock(join(dir, BUILD_LOCK));
-  if (lock === undefined) {
-    ok(r, `${shown}: ${why}, but a run holds it: in use`);
-    return false;
-  }
-  // Moved first, into a directory made here: a run that starts now gets a new one, not one that is
-  // being emptied, and nothing but the seat's is deleted. A killed prune leaves it to be named.
-  const removing = mkdtempSync(join(dirname(dir), 'doctor-removing-'));
-  renameSync(dir, join(removing, basename(dir)));
-  remove(removing);
-  note(r, `removed ${shown}: ${why}`);
-  return true;
+  if (lock === undefined) ok(r, `${shown}, and a run holds it: in use`);
+  else fix(r, `${shown}, not used for ${Math.floor(idle / DAY_MS)} days: rm -rf build/${name}`);
 }
 
-const removeTree = (path: string): void => rmSync(path, { recursive: true, force: true });
-
-/** `remove`: how a pruned build dir is deleted; a test's own cuts it short. */
-export async function builds(
-  r: Report,
-  run: Runner,
-  root: string,
-  prune = false,
-  remove = removeTree,
-): Promise<void> {
+export async function builds(r: Report, run: Runner, root: string): Promise<void> {
   r.lines.push('builds');
   const presets = new Set(
     [
@@ -278,16 +239,11 @@ export async function builds(
     if (name === 'vcpkg_installed') continue;
     const dir = join(buildDir, name);
     const size = await du(run, dir);
-    // By its name and by the lock file only our runs leave in one: any other directory is named.
+    // By its name and by the lock file only our runs leave in one.
     const ours = lstatSync(dir).isDirectory() && existsSync(join(dir, BUILD_LOCK));
     const seat = ours ? seatOf(name, presets) : undefined;
     if (seat !== undefined) {
-      const removed = seatDir(r, dir, `build/${name} (${size})`, prune, remove);
-      const others = readdirSync(buildDir).some((n) => n.endsWith(`@${seat}`));
-      if (removed && !others)
-        // Old runs only: a scoped bin/check with no C++ holds no build dir, and may be running.
-        for (const script of ['check', 'test'])
-          pruneRuns(join(root, 'tmp/lol', `${script}@${seat}`));
+      seatDir(r, dir, name, size);
       continue;
     }
     if (!presets.has(name) && !SCRIPT_BUILD_DIRS.includes(name)) {
@@ -558,7 +514,7 @@ export async function doctor(run: Runner, root: string, prune: boolean): Promise
   await vcpkg(r, run, root);
   await ccache(r, run);
   await tidyCache(r, run, cacheDir(), prune);
-  await builds(r, run, root, prune);
+  await builds(r, run, root);
   await locks(r, run, git);
   await worktrees(r, run, git, prune);
   await disk(r, run, root);
