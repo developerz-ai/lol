@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -16,10 +17,10 @@ using Words = std::vector<std::string>;
 // A redirection of a simple command: `2>&1`, `>/dev/null`, `&>log`, `< in`, `<<EOF`, `<<<word`.
 // Operators, never words: `git commit -m x 2>&1` is a commit and nothing else.
 struct Redir {
-    int fd = -1;        // the number before the operator; -1: its default, -2: `&>` (out and err)
-    std::string op;     // > >> >| >& < <> <& << <<- <<<
-    std::string target; // the word after it (a here-document's delimiter)
-    bool expands = false;
+    int fd = -1;          // the number before the operator; -1: its default, -2: `&>` (out and err)
+    std::string op;       // > >> >| >& < <> <& << <<- <<<
+    std::string target;   // the word after it (a here-document's delimiter)
+    bool expands = false; // the shell expands something in the word, or in the here-document
     std::string body{};   // a here-document's lines, its delimiter line included
     bool literal = false; // a here-document with a quoted delimiter
 };
@@ -34,7 +35,6 @@ struct Parsed {
     std::vector<std::vector<Redir>> redirects; // per command
     std::vector<Link> links;                   // per command: what joins it to the next one
     std::string heredocs;                      // every here-document body, one after the other
-    bool heredoc_expands = false;              // one of them has an expansion and a bare delimiter
     bool nested = false; // a subshell or a substitution: a `cd` in it ends with it
     std::vector<std::string_view> sources; // per command: as written, in the text parsed
 
@@ -49,6 +49,19 @@ struct Parsed {
 [[nodiscard]] std::vector<Words> simple_commands(std::string_view text);
 
 [[nodiscard]] std::string_view basename(std::string_view w);
+
+// The here-document command `at` reads as its standard input: its own, or one that `cat` pipes into
+// it. Null: another input, or none.
+[[nodiscard]] const Redir* here_document(const Parsed& parsed, std::size_t at);
+
+// Did a command of the line before `at` write `file`, and with what? No text: only running it
+// tells.
+struct Written {
+    bool here = false;
+    std::optional<std::string> text{};
+};
+
+[[nodiscard]] Written written_before(const Parsed& parsed, std::size_t at, std::string_view file);
 
 // Index of the word that is the command being run (skips keywords, env assignments, wrappers).
 [[nodiscard]] std::size_t command_index(const Words& w);

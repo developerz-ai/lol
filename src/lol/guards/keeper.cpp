@@ -278,7 +278,8 @@ private:
         if (g->sub == "clean") {
             return clean(*g);
         }
-        if (g->sub == "rm" && !has(g->args, "--cached") && !flag(g->args, 'n', "--dry-run")) {
+        if (g->sub == "rm" && !has(options(g->args), "--cached") &&
+            !flag(g->args, 'n', "--dry-run")) {
             return paths(*g, what, operands(g->args));
         }
         return std::nullopt;
@@ -294,13 +295,19 @@ private:
         return std::nullopt;
     }
 
-    static bool has(const Words& args, std::string_view option) {
-        return std::ranges::find(args, option) != args.end();
+    static bool has(std::span<const std::string> args, std::string_view option) {
+        return std::ranges::contains(args, option);
+    }
+
+    // Up to the `--` past which every word is a path.
+    static std::span<const std::string> options(const Words& args) {
+        return std::span(args).first(
+            static_cast<std::size_t>(std::ranges::find(args, "--") - args.begin()));
     }
 
     // `-f` also as one letter of `-fd`, up to a letter that takes the rest as its value (`-sHEAD`).
     static bool flag(const Words& args, char letter, std::string_view name) {
-        return std::ranges::any_of(args, [&](const std::string_view a) {
+        return std::ranges::any_of(options(args), [&](const std::string_view a) {
             return a == name || (a.size() > 1 && a[0] == '-' && a[1] != '-' &&
                                  a.substr(0, a.find_first_of("sebBcC")).contains(letter));
         });
@@ -630,29 +637,57 @@ private:
         return nullptr;
     }
 
+    // Where the program of an `xargs` line stands: past the options and their values.
+    static std::size_t xargs_program(const Words& args) {
+        static constexpr std::array<std::string_view, 6> kWithValue{"--arg-file",
+                                                                    "--delimiter",
+                                                                    "--max-args",
+                                                                    "--max-chars",
+                                                                    "--max-procs",
+                                                                    "--process-slot-var"};
+        std::size_t k = 0;
+        while (k < args.size() && args[k].size() > 1 && args[k].starts_with('-')) {
+            const std::string_view a = args[k++];
+            if (a == "--") {
+                break;
+            }
+            // `-n 1`, `-0n 1`; `-n1` holds its own.
+            const auto value = a.starts_with("--") ? a.npos : a.find_first_of("adEILnPs", 1);
+            k += std::ranges::contains(kWithValue, a) || value == a.size() - 1 ? 1U : 0U;
+        }
+        return k;
+    }
+
     Found xargs(const Words& args, const Words* find_line) {
-        for (std::size_t k = 0; k < args.size(); ++k) {
-            // The program is the first word that is no option, nor a count or a single character.
-            if (args[k].starts_with('-') || args[k].size() < 2 ||
-                std::isdigit(static_cast<unsigned char>(args[k].front())) != 0) {
-                continue;
-            }
-            if (!deleter(args, k)) {
-                return std::nullopt;
-            }
-            // `find … | xargs rm -f`: what find prints is known, as long as rm gets it as it is.
-            const bool as_is =
-                std::all_of(args.begin() + static_cast<std::ptrdiff_t>(k) + 1,
-                            args.end(),
-                            [](const std::string& a) { return a.starts_with('-') || a == "{}"; });
-            if (find_line != nullptr && as_is && basename(args[k]) != "git") {
-                const auto i = command_index(*find_line);
-                return hits(Words(find_line->begin() + static_cast<std::ptrdiff_t>(i) + 1,
-                                  find_line->end()));
-            }
+        const auto k = xargs_program(args);
+        if (k >= args.size() || !deleter(args, k)) {
+            return std::nullopt;
+        }
+        const Words how(args.begin(), args.begin() + static_cast<std::ptrdiff_t>(k));
+        const bool from_file =
+            flag(how, 'a', "--arg-file") || std::ranges::any_of(how, [](const std::string& a) {
+                return a.starts_with("--arg-file=");
+            });
+        // Handed over by the word, `draft notes.txt` is two files.
+        const bool whole = flag(how, '0', "--null") || flag(how, 'd', "--delimiter") ||
+                           flag(how, 'I', "--replace") || flag(how, 'i', "--replace");
+        // `find … | xargs rm -f`: what find prints is known, as long as rm gets it as it is.
+        const auto own = std::span(args).subspan(k + 1);
+        const bool as_is =
+            find_line != nullptr && !from_file && basename(args[k]) != "git" &&
+            (whole || std::ranges::none_of(*find_line,
+                                           [](const std::string& a) {
+                                               return a.find_first_of(" \t\n") != a.npos;
+                                           })) &&
+            std::ranges::all_of(own, [&how](const std::string& a) {
+                return a.starts_with('-') || a == "{}" || has(how, a);
+            });
+        if (!as_is) {
             return unseen("xargs " + args[k]);
         }
-        return std::nullopt;
+        const auto i = command_index(*find_line);
+        return hits(
+            Words(find_line->begin() + static_cast<std::ptrdiff_t>(i) + 1, find_line->end()));
     }
 
     // ---- answers ----

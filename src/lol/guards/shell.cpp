@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <filesystem>
 #include <initializer_list>
 #include <optional>
 #include <ranges>
@@ -305,19 +306,21 @@ Parsed parse_commands(std::string_view text) {
                 i = skip_heredoc_body(text, from, h) - 1;
                 const auto body = text.substr(std::min(from, text.size()), i + 1 - from);
                 out.heredocs += body;
+                bool expands = false;
+                for (std::size_t b = 0; !h.literal && b < body.size(); ++b) {
+                    if (body[b] == '\\') {
+                        ++b;
+                    } else if (expansion_at(body, b)) {
+                        expands = true;
+                    }
+                }
                 // The first here-document of that delimiter still without a body is this one.
                 for (auto& r : out.redirects | std::views::join) {
                     if ((r.op == "<<" || r.op == "<<-") && r.body.empty() &&
                         r.target == h.delimiter) {
                         r.body = std::string(body);
+                        r.expands = expands;
                         break;
-                    }
-                }
-                for (std::size_t b = 0; !h.literal && b < body.size(); ++b) {
-                    if (body[b] == '\\') {
-                        ++b;
-                    } else if (expansion_at(body, b)) {
-                        out.heredoc_expands = true;
                     }
                 }
             }
@@ -392,6 +395,47 @@ std::size_t command_index(const Words& w) {
         ++i;
     }
     return i;
+}
+
+namespace {
+
+bool is_cat(const Words& w) { // with no file of its own
+    const auto i = command_index(w);
+    return i + 1 == w.size() && basename(w[i]) == "cat";
+}
+
+} // namespace
+
+const Redir* here_document(const Parsed& parsed, std::size_t at) {
+    for (const auto& r : parsed.redirects[at] | std::views::reverse) {
+        if (r.op.starts_with('<')) { // the last one counts
+            return r.op == "<<" || r.op == "<<-" ? &r : nullptr;
+        }
+    }
+    return at > 0 && parsed.pipes(at - 1) && is_cat(parsed.commands[at - 1])
+               ? here_document(parsed, at - 1)
+               : nullptr;
+}
+
+Written written_before(const Parsed& parsed, std::size_t at, std::string_view file) {
+    const auto normal = [](std::string_view p) {
+        return std::filesystem::path(p).lexically_normal();
+    };
+    Written out;
+    for (std::size_t k = 0; k < at; ++k) {
+        for (const auto& r : parsed.redirects[k]) {
+            if (!r.op.contains('>') || r.op == ">&" || normal(r.target) != normal(file)) {
+                continue;
+            }
+            const auto* const said =
+                is_cat(parsed.commands[k]) ? here_document(parsed, k) : nullptr;
+            out.here = true;
+            out.text = r.op.contains(">>") || said == nullptr || said->expands
+                           ? std::nullopt
+                           : std::optional(said->body);
+        }
+    }
+    return out;
 }
 
 std::string shell_word(std::string_view w) {

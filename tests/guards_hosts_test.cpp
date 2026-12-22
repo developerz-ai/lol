@@ -31,6 +31,10 @@ TEST_CASE("hosts: what the code calls, in URLs and in constants named for a host
               "const ws = new WebSocket(`wss://Live.Acme.com:8443/${id}`);",
               {"live.acme.com"}},
              {"a.ts", "fetch('https://user:secret@api.example.com/x', o)", {"api.example.com"}},
+             {"a.ts",
+              "fetch('https://john.doe:se;c(r)et,1"
+              "@api.acme.com/x')",
+              {"api.acme.com"}},
              {"a.go",
               R"(	a, b := "http://a.acme.com", "http://b.acme.com")",
               {"a.acme.com", "b.acme.com"}},
@@ -45,6 +49,9 @@ TEST_CASE("hosts: what the code calls, in URLs and in constants named for a host
               R"(<script src="https://cdn.acme.com/chart.js"></script>)",
               {"cdn.acme.com"}},
              {"theme.css", "@import url(https://fonts.acme.com/a.css);", {"fonts.acme.com"}},
+             {"theme.css",
+              "@import url(https://fonts.acme.com);@import url(https://cdn.acme.com);",
+              {"fonts.acme.com", "cdn.acme.com"}},
              {"query.sql", "select http_get('https://api.acme.com')", {"api.acme.com"}}}) {
         INFO(l.file << ": " << l.text);
         CHECK(hosts_in(l.file, l.text) == l.hosts);

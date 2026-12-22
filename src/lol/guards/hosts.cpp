@@ -144,9 +144,12 @@ bool has_labels(std::string_view host) {
 
 // The host at the start of what follows `://`; empty when part of it is only known at run time.
 std::string host_at(std::string_view rest) {
-    const auto authority = rest.substr(0, rest.find_first_of("/?#\"'`\\ \t<>()[],;|"));
-    if (const auto at = authority.rfind('@'); at != authority.npos) {
-        rest.remove_prefix(at + 1); // a name and password: never shown
+    const auto authority = rest.substr(0, rest.find_first_of("/?#\"'`\\ \t<>"));
+    const auto user = authority.substr(0, std::min(authority.rfind('@'), authority.size()));
+    // A password may hold `;` or `)`; without one they end the URL: `url(https://a.com);@import`.
+    if (user.size() < authority.size() &&
+        (user.contains(':') || user.find_first_of("()[],;|") == user.npos)) {
+        rest.remove_prefix(user.size() + 1); // a name and password: never shown
     }
     const auto end =
         static_cast<std::size_t>(std::ranges::find_if_not(rest, host_char) - rest.begin());

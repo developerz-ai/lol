@@ -202,6 +202,47 @@ TEST_CASE("guards: what find prints is known, also through xargs", "[guards]") {
     }
 }
 
+TEST_CASE("guards: after `--` every word is a file, whatever it looks like", "[guards]") {
+    Tree t;
+    const auto theirs = [&t](std::string name, bool untracked) {
+        put(t.dir, name, "x");
+        t.work.files = {{.path = std::move(name), .hash = 1, .untracked = untracked}};
+    };
+    theirs("--staged", false);
+    CHECK(t.refusal("git restore -- --staged").contains("--staged"));
+    CHECK(t.refusal("git restore --staged -- calc.py").empty());
+    theirs("--cached", false);
+    CHECK(t.refusal("git rm -f -- --cached").contains("--cached"));
+    theirs("-n", true);
+    CHECK(t.refusal("git clean -f -- -n").contains("-n"));
+}
+
+TEST_CASE("guards: xargs runs what stands past its options and their values", "[guards]") {
+    const Tree t;
+    for (const auto* refused : {"xargs -a cleanup.txt rm",
+                                "xargs --arg-file cleanup.txt rm -f",
+                                "xargs -0a cleanup.txt -P 4 rm",
+                                "xargs -d '\\n' -n 10 rm < cleanup.txt",
+                                "xargs -E END -- rm < cleanup.txt",
+                                "xargs -I file rm file < cleanup.txt",
+                                "find . -name '*.py' | xargs -d '\\n' rm -f",
+                                // Its input is the file, not what find prints.
+                                "find . -name '*.orig' | xargs -a cleanup.txt rm",
+                                // Handed over by the word: `draft` and `notes.txt`.
+                                "find . -name 'draft notes.txt' | xargs rm"}) {
+        CAPTURE(refused);
+        CHECK(t.refusal(refused).starts_with("refused: "));
+    }
+    for (const auto* runs : {"xargs -a cleanup.txt wc -l",
+                             "find . -name '*.orig' | xargs -d '\\n' -r rm -f",
+                             "find . -name '*.orig' -print0 | xargs -0 -r -n 50 -P 4 rm -f",
+                             "find . -name 'draft notes.txt' -print0 | xargs -0 rm",
+                             "find . -name 'draft notes.txt' | xargs -I{} rm {}"}) {
+        CAPTURE(runs);
+        CHECK(t.refusal(runs).empty());
+    }
+}
+
 TEST_CASE("guards: the refusal names the files and the way that keeps them", "[guards]") {
     const Tree t;
     const auto said = t.refusal("rm -rf calc.py own.txt");

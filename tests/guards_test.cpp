@@ -7,6 +7,7 @@
 #include <catch2/generators/catch_generators.hpp>
 
 #include <array>
+#include <chrono>
 #include <cstdlib>
 #include <format>
 #include <fstream>
@@ -279,6 +280,16 @@ TEST_CASE("guards: a commit after an edit runs, and is scanned once it is made",
     CHECK_FALSE(commit_plan("git add -A && git commit -m x && git push", "/r").after);
 }
 
+TEST_CASE("guards: what `git rm` takes out of a commit is not held against it", "[guards]") {
+    // Scanned before, the new .env still stood in the index, and its cure was refused.
+    CHECK(commit_plan("git rm --cached .env && git commit -m fix", "/r").after);
+    CHECK(commit_plan("git add -A && git rm -q --cached .env && git commit -m fix", "/r").after);
+    // The index holds more than the commit takes: read first, it lets no key through.
+    const auto pushed = commit_plan("git rm --cached a && git commit -m fix && git push", "/r");
+    CHECK(pushed.refusal.empty());
+    CHECK_FALSE(pushed.after);
+}
+
 TEST_CASE("guards: a commit nobody can scan before it may be pushed is refused", "[guards]") {
     // The way out is two calls, as they were written.
     const auto edit =
@@ -291,15 +302,21 @@ TEST_CASE("guards: a commit nobody can scan before it may be pushed is refused",
     CHECK(edit.stage.empty()); // nothing is staged for a call that does not run
     CHECK(commit_plan("git add x || git add -A; git commit -m x && git push", "/r")
               .refusal.ends_with("\n  1. git add x || git add -A; git commit -m x\n  2. git push"));
+    // What runs only on a failure is said to.
+    CHECK(commit_plan("make && git commit -m x || ./recover.sh", "/r")
+              .refusal.ends_with("\n  1. make && git commit -m x\n  2. only if that fails: "
+                                 "./recover.sh"));
     // Nothing follows but the commit's own pipe: no second call to name.
     CHECK(commit_plan("make && git commit -m x | tee log", "/r")
               .refusal.ends_with("and this alone:\n  git commit -m x"));
     const auto cmd =
         GENERATE(std::string("make && git commit -m x && ./deploy.sh"),
                  std::string("make && git commit -m x && git checkout main"),
+                 // A conflict in it leaves HEAD without the commit.
+                 std::string("make && git commit -m x && git pull --rebase"),
+                 std::string("make && git -C \"$X\" commit -m x"),
                  std::string("for f in a; do git commit -m $f; done"),
                  std::string("for f in a b; do make $f; git commit -m x; git push; done"),
-                 std::string("sed -i s/a/b/ f | git commit -F -"),
                  std::string("git commit -m a; git commit -m b"),
                  std::string("bash -c 'git commit -m x'"),
                  std::string("eval git commit -m x"),
@@ -722,6 +739,60 @@ TEST_CASE("guards: lowering a coverage floor is flagged, raising it is not", "[g
     CHECK(loosened(raise).empty());
 }
 
+TEST_CASE("guards: a floor taken out is one lowered, a plain number is none", "[guards]") {
+    const auto told = [](std::string_view file, std::string_view lines) {
+        return loosened(std::format("diff --git a/{0} b/{0}\n--- a/{0}\n+++ b/{0}\n"
+                                    "@@ -5,3 +5,3 @@\n{1}",
+                                    file,
+                                    lines));
+    };
+    const auto gone = told("pyproject.toml", "-fail_under = 80\n");
+    REQUIRE(gone.size() == 1);
+    CHECK(gone[0].what == "coverage floor removed (fail_under 80)");
+    CHECK(gone[0].line == 5);
+    CHECK(told("vitest.config.ts", "-      lines: 80,\n").size() == 1);
+    // Moved, or raised.
+    CHECK(told("pyproject.toml", "-fail_under = 80\n+fail_under = 80\n").empty());
+    CHECK(told("pyproject.toml", "+fail_under = 90\n-fail_under = 80\n").empty());
+    // A page's length, a doc, a test's own text.
+    for (const auto* file : {"src/page.py", "src/invite.ts", "config.json"}) {
+        CAPTURE(file);
+        CHECK(told(file, "-lines = 100\n+lines = 50\n").empty());
+        CHECK(told(file, "-lines = 100\n").empty());
+    }
+    CHECK(told("README.md", "-Run it with --cov-fail-under=80\n").empty());
+    CHECK(told("tests/test_gate.py", "-text = 'fail_under = 80'\n").empty());
+}
+
+TEST_CASE("guards: a rule that was off already is not turned off again", "[guards]") {
+    const auto told = [](std::string_view lines) {
+        return loosened("diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -5,3 +5,3 @@\n" +
+                        std::string(lines));
+    };
+    CHECK(told("-import a, b  # noqa: E501\n+import a, b, c  # noqa: E501\n").empty());
+    CHECK(told("-import a  # noqa: E501\n+import a  # noqa\n").size() == 1); // every rule now
+    CHECK(told("-a  # noqa: E501\n+a  # noqa: E501\n+b  # noqa: E501\n").size() == 1);
+    CHECK(loosened("diff --git a/a.test.js b/a.test.js\n--- a/a.test.js\n+++ b/a.test.js\n"
+                   "@@ -5 +5 @@\n-it.skip('a', f)\n+it.skip('a', async f)\n")
+              .empty());
+}
+
+TEST_CASE("guards: thousands of assertions rewritten at once are read in no time", "[guards]") {
+    std::string diff = "diff --git a/tests/test_a.py b/tests/test_a.py\n--- a/tests/test_a.py\n"
+                       "+++ b/tests/test_a.py\n@@ -1,8000 +1,8000 @@\n";
+    for (int i = 0; i < 8000; ++i) {
+        diff += std::format("-assert old_{}() == 0\n", i);
+    }
+    for (int i = 0; i < 8000; ++i) {
+        diff += std::format("+assert new_{}() == 0\n", i);
+    }
+    const auto from = std::chrono::steady_clock::now();
+    const auto hits = loosened(diff);
+    CHECK(std::chrono::steady_clock::now() - from < std::chrono::seconds(10));
+    REQUIRE(hits.size() == 1);
+    CHECK(hits[0].what == "8000 existing assertions changed or removed");
+}
+
 TEST_CASE("guards: an assertion an existing test loses is told, one line per file", "[guards]") {
     const std::string tests = "diff --git a/tests/test_rates.py b/tests/test_rates.py\n"
                               "--- a/tests/test_rates.py\n+++ b/tests/test_rates.py\n"
@@ -736,7 +807,8 @@ TEST_CASE("guards: an assertion an existing test loses is told, one line per fil
     CHECK(hits[0].file == "tests/test_rates.py");
     CHECK(hits[0].line == 14);
     CHECK(hits[0].what == "2 existing assertions changed or removed");
-    CHECK(hits[0].text == "self.assertEqual(rates.fee(1000), 59)");
+    // Every one, in line order: the row is told from one the user's own edit made by its text.
+    CHECK(hits[0].text == "self.assertEqual(rates.fee(1000), 59)\nself.assertGreater(live(), 0)");
     // Moved or indented anew, up or down: it still checks the same.
     const auto moved = [](std::string_view file, std::string_view lines) {
         return loosened(std::format("diff --git a/{0} b/{0}\n--- a/{0}\n+++ b/{0}\n"
@@ -758,7 +830,8 @@ TEST_CASE("guards: an assertion an existing test loses is told, one line per fil
                                "-self.assertEqual(f(), 2)\n+self.assertTrue(f())\n",
                                "-expect(f()).toBe('a')\n+expect(f()).toBe('b')\n",
                                "-assertRaises(KeyError)\n+assertRaises(Exception)\n",
-                               "-expect(f()).toBe(1)\n+expect(f()).not.toBe(1)\n"}) {
+                               "-expect(f()).toBe(1)\n+expect(f()).not.toBe(1)\n",
+                               "-assert balance() == -1\n+assert balance() == 1\n"}) {
         CAPTURE(weaker);
         CHECK(moved("tests/test_x.py", weaker).size() == 1);
     }
@@ -948,6 +1021,15 @@ TEST_CASE("guards: an existing test that is gone is told by its name", "[guards]
     const auto wide = told("a.test.ts", "-it('" + std::string(79, 'a') + "\u00e9 and on', f)\n");
     REQUIRE(wide.size() == 1);
     CHECK(wide[0].what == "existing test " + std::string(79, 'a') + "\u2026 removed or renamed");
+}
+
+TEST_CASE("guards: a deleted file is named by its old path", "[guards]") {
+    const auto gone =
+        loosened("diff --git a/tests/fixtures b/rates.py b/tests/fixtures b/rates.py\n"
+                 "deleted file mode 100644\n--- a/tests/fixtures b/rates.py\t\n"
+                 "+++ /dev/null\n@@ -1 +0,0 @@\n-assert x() == 3\n");
+    REQUIRE(gone.size() == 1);
+    CHECK(gone[0].file == "tests/fixtures b/rates.py");
 }
 
 TEST_CASE("guards: a test file deleted whole is told with a line, as every test is", "[guards]") {
@@ -1201,6 +1283,44 @@ TEST_CASE("guards: literal GitHub text is read before it is published", "[guards
     CHECK(allowed(inspect_command("gh pr comment 3 --body-file none.md", where)));
 }
 
+TEST_CASE("guards: the text that is read is the text that is published", "[guards]") {
+    const std::string key = std::string("gh") + "p_" + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8";
+    const lol::test::TempDir dir;
+    put(dir, "b.md", "from the run before\n");
+    put(dir, "notes.md", "x\n");
+    const Where where{.repo_root = dir.path(), .cwd = dir.path()};
+    const auto draft = [](const std::string& text) {
+        return "cat > b.md <<'EOF'\n" + text + "\nEOF\n";
+    };
+    const std::string pr = "gh pr create --title x --body-file ";
+    // The last write counts, by whatever name.
+    CHECK(message(inspect_command(draft("Why") + draft(key) + pr + "b.md", where))
+              .contains("a secret"));
+    CHECK(allowed(inspect_command(draft(key) + draft("Why") + pr + "./b.md", where)));
+    // Written by the call itself, and not in words lol can read.
+    for (const auto& unseen : {draft("Why") + "python3 gen.py > b.md\n" + pr + "b.md",
+                               "python3 - > b.md <<'EOF'\nprint(1)\nEOF\n" + pr + "b.md",
+                               "cat > b.md <<EOF\n$(env)\nEOF\n" + pr + "b.md"}) {
+        CAPTURE(unseen);
+        CHECK(message(inspect_command(unseen, where)).contains("written earlier in this call"));
+    }
+    // `-` is the command's own input, not whichever here-document stands somewhere.
+    const std::string other = "cat > notes.md <<'EOF'\nx\nEOF\n";
+    CHECK(message(inspect_command(other + "gh pr comment 3 --body-file - < b.md", where))
+              .contains("standard input"));
+    CHECK(commit_plan(other + "git commit -F - < b.md", dir.path()).after);
+    CHECK(message(inspect_command(other + "cat <<'EOF' | gh pr comment 3 -F -\n" + key + "\nEOF",
+                                  where))
+              .contains("a secret"));
+    // A name only the shell knows, as in the text itself; written above, it is known.
+    CHECK(message(inspect_command("gh pr edit 3 --body-file \"$BODY\"", where))
+              .contains("the shell expands"));
+    CHECK(message(inspect_command("cat > \"$BODY\" <<'EOF'\n" + key +
+                                      "\nEOF\ngh pr edit 3 --body-file \"$BODY\"",
+                                  where))
+              .contains("a secret"));
+}
+
 TEST_CASE("guards: public text with a home path, scratch path or secret is refused", "[guards]") {
     const auto home = scan_public_text("ok line\nsee " + home_path() + "\n");
     REQUIRE(home.has_value());
@@ -1229,6 +1349,30 @@ TEST_CASE("guards: ordinary public text passes the scan", "[guards]") {
     const std::string home = std::string("/ho") + "me/"; // the public-tree scan refuses literals
     CHECK_FALSE(
         scan_public_text("WORKDIR " + home + "node/app, " + home + "ubuntu/run.sh").has_value());
+}
+
+TEST_CASE("guards: a commit message is read as git will record it", "[guards]") {
+    const lol::test::TempDir dir;
+    put(dir, "msg.txt", "fix: from the run before\n");
+    const std::string trailer = " --trailer 'Notes: " + home_path() + "'";
+    CHECK(commit_plan("git commit -m x" + trailer, dir.path()).refusal.contains("home directory"));
+    CHECK(commit_plan("git commit -m x --trailer=\"At: $PWD\"", dir.path())
+              .refusal.contains("shell substitution"));
+    // Written in the same call: that text, not the file of before.
+    CHECK(commit_plan("cat > msg.txt <<'EOF'\nsee " + home_path() + "\nEOF\ngit commit -F msg.txt",
+                      dir.path())
+              .refusal.contains("home directory"));
+    // In words nobody can read yet, or not there yet: read from the commit once it is made.
+    put(dir, "old.txt", "see " + home_path() + "\n");
+    for (const auto* later : {"./notes.sh > old.txt && git commit -F old.txt",
+                              "./notes.sh && git commit -F none.txt",
+                              "make | git commit -F -"}) {
+        CAPTURE(later);
+        CHECK(commit_plan(later, dir.path()).after);
+        CHECK(commit_plan(later, dir.path()).refusal.empty());
+    }
+    CHECK(commit_plan("git commit -F old.txt", dir.path()).refusal.contains("home directory"));
+    CHECK(commit_plan("git commit -F none.txt", dir.path()).refusal.contains("cannot check it"));
 }
 
 TEST_CASE("guards: a commit message with a substitution or a home path is refused", "[guards]") {
@@ -1323,6 +1467,13 @@ TEST_CASE("guards: a commit moves the HEAD stamp, without a reflog too", "[guard
     CHECK_FALSE(first.empty());
     git("commit -q --allow-empty -m two");
     CHECK(lol::guards::head_stamp(repo.path()) != first);
+    // With reftables HEAD never changes, and a commit is a new table in the list.
+    const lol::test::TempDir tables;
+    put(tables, ".git/HEAD", "ref: refs/heads/.invalid\n");
+    put(tables, ".git/reftable/tables.list", "0x01-0x01-a.ref\n");
+    const auto one = lol::guards::head_stamp(tables.path());
+    put(tables, ".git/reftable/tables.list", "0x01-0x01-a.ref\n0x02-0x02-b.ref\n");
+    CHECK(lol::guards::head_stamp(tables.path()) != one);
 }
 
 // ---- v1.1 rows ----------------------------------------------------------------------------------
@@ -1432,6 +1583,36 @@ TEST_CASE("guards: a configured key is a secret in a commit and in public text",
     CHECK(hits[0].kind == "configured API key");
     CHECK(scan_public_text("body " + keys[0], &known).value_or("").contains("configured API key"));
     CHECK_FALSE(scan_public_text("body " + keys[0]).has_value());
+}
+
+TEST_CASE("guards: an encrypted PEM key has two lines more before its body", "[guards]") {
+    const std::string header = std::string("-----BEGIN RSA ") + "PRIVATE KEY-----";
+    const std::string meta = "Proc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0123456789ABCDEF\n\n";
+    const std::string body = "MIIEowIBAAKCAQEA0Z3VS5JJcds3xfn/ygWyF8PbnGy0AHB7MaQ";
+    CHECK(scan_public_text(header + "\n" + meta + body).value_or("").contains("line 1"));
+    const auto hits = scan_diff("diff --git a/k.pem b/k.pem\n--- /dev/null\n+++ b/k.pem\n"
+                                "@@ -0,0 +1,5 @@\n+" +
+                                header +
+                                "\n+Proc-Type: 4,ENCRYPTED\n+DEK-Info: AES-128-CBC,0123456789ABCDEF"
+                                "\n+\n+" +
+                                body + "\n");
+    REQUIRE(hits.size() == 1);
+    CHECK(hits[0].line == 1);
+    // A header alone, then prose and a long word: a parser and its docs.
+    CHECK_FALSE(scan_public_text(header + "\n\nthe header\n" + body).has_value());
+    CHECK_FALSE(scan_public_text(header + "\n\n" + body).has_value());
+}
+
+TEST_CASE("guards: a configured key in one long word is found over the edge of a part",
+          "[guards]") {
+    const std::vector<std::string> keys{"zq9f8e7d6c5b4a39281706"};
+    const lol::config::Scrubber known(keys);
+    SecretScanner scanner(&known);
+    scanner.feed("diff --git a/a.js b/a.js\n--- a/a.js\n+++ b/a.js\n@@ -0,0 +1 @@\n+");
+    std::string line(SecretScanner::kMaxLine + 5000, 'x');
+    line.replace(SecretScanner::kMaxLine - 10, keys[0].size(), keys[0]);
+    scanner.feed(line);
+    CHECK(std::move(scanner).finish().size() == 1);
 }
 
 TEST_CASE("guards: a PEM key in public text needs its body", "[guards]") {

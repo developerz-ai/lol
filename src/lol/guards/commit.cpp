@@ -303,6 +303,7 @@ struct Lead {
     std::filesystem::path dir{};
     bool known = true;     // false: a step may change what is committed, or may not run at all
     bool dir_known = true; // false: nobody can say where the commit runs
+    bool removes = false;  // `git rm`: the commit takes less than the index holds now
 };
 
 // The steps before command `at`. One that stages (or moves) must run whenever the commit does:
@@ -326,6 +327,8 @@ Lead lead_of(const Parsed& parsed, std::size_t at, const std::filesystem::path& 
         const auto step = moves ? Step::harmless : step_of(parsed, k);
         const std::string source(parsed.sources[k]);
         out.known = out.known && step != Step::unknown;
+        const auto g = git_call(w, {});
+        out.removes = out.removes || (g && g->sub == "rm");
         if (!moves && step != Step::stages) {
             conditional = true;
             if (step == Step::reads && parsed.links[k] == Link::and_then) {
@@ -372,7 +375,10 @@ bool may_publish(const Parsed& parsed, std::size_t k) {
     }
     const auto g = git_call(w, {});
     if (g && std::ranges::contains(kGitStays, std::string_view(g->sub))) {
-        return false;
+        // A rebase that stops at a conflict leaves HEAD without the commit.
+        return g->sub == "pull" && std::ranges::any_of(g->args, [](const std::string& a) {
+                   return a == "-r" || (a.starts_with("--rebase") && a != "--rebase=false");
+               });
     }
     const auto step = step_of(parsed, k);
     return step != Step::reads && step != Step::harmless;
@@ -470,20 +476,30 @@ struct CommitMessage {
     std::string unread;   // a -F file that could not be read, and why
 };
 
-// The message command `at` would record: its -m texts and what -F names (a file, or `-` fed by a
-// here-document). Paths and other arguments are not public text.
+// The message command `at` would record: its -m texts, its trailers and what -F names (a file, or
+// `-` fed by a here-document). Paths and other arguments are not public text.
 CommitMessage commit_message(const GitCall& g, const Parsed& parsed, std::size_t at) {
     CommitMessage out;
     const auto& flags = parsed.expands[at];
     const auto first = flags.size() - g.args.size(); // the args are the command's last words
     const auto add_file = [&](std::string_view name, bool expands) {
         if (name == "-") {
-            if (parsed.heredocs.empty()) {
+            const auto* const here = here_document(parsed, at);
+            if (here == nullptr) {
                 out.unread = "`-` is standard input, which lol can read only as a here-document";
                 return;
             }
-            out.text += parsed.heredocs;
-            out.expands = out.expands || parsed.heredoc_expands;
+            out.text += here->body;
+            out.expands = out.expands || here->expands;
+            return;
+        }
+        const auto here = written_before(parsed, at, name);
+        if (here.text) {
+            out.text += *here.text;
+            return;
+        }
+        if (here.here) {
+            out.unread = std::format("the call writes {} first", name); // not the one there now
             return;
         }
         if (expands) {
@@ -511,11 +527,12 @@ CommitMessage commit_message(const GitCall& g, const Parsed& parsed, std::size_t
         char option = 0;
         std::string_view value;
         bool next = false; // the value is the next word
-        if (a.starts_with("--message=") || a.starts_with("--file=")) {
-            option = a[2] == 'm' ? 'm' : 'F';
+        if (a.starts_with("--message=") || a.starts_with("--trailer=") ||
+            a.starts_with("--file=")) {
+            option = a[2] == 'f' ? 'F' : 'm';
             value = a.substr(a.find('=') + 1);
-        } else if (a == "--message" || a == "--file") {
-            option = a[2] == 'm' ? 'm' : 'F';
+        } else if (a == "--message" || a == "--trailer" || a == "--file") {
+            option = a[2] == 'f' ? 'F' : 'm';
             next = true;
         } else if (a.starts_with('-') && !a.starts_with("--")) {
             // A cluster (-am, -m<text>): the first option that takes a value ends it.
@@ -609,6 +626,16 @@ CommitPlan commit_plan(std::string_view command, const std::filesystem::path& cw
                        "`git commit …` alone in its own bash call.";
         return plan;
     }
+    for (auto k = i + 1; k + g->args.size() + 1 < commit.size(); ++k) {
+        if (commit[k - 1] == "-C" && parsed.expands[at][k]) {
+            plan.refusal = std::format(
+                "not run: only the shell knows which repository `git -C {}` means, so lol cannot "
+                "check this commit for secrets. `cd` to it in one bash call, then run plain `git "
+                "commit …` in the next.",
+                commit[k]);
+            return plan;
+        }
+    }
     plan.scope = scope_of(*g);
     plan.dir = g->dir;
     // The message is public text: a substitution in it pastes command output (local paths, env
@@ -621,7 +648,8 @@ CommitPlan commit_plan(std::string_view command, const std::filesystem::path& cw
             "quotes, `git commit -m '…'`, or for many lines `git commit -F - <<'EOF'`.");
         return plan;
     }
-    if (!message.unread.empty()) {
+    const auto look = look_after(parsed, at, lead, looped);
+    if (!message.unread.empty() && (plain || !look.can)) { // else it is read from the commit made
         plan.refusal =
             std::format("not run: the commit message is public text, and lol cannot check it: {}. "
                         "Pass `git commit -F` a literal path to a readable file.",
@@ -632,11 +660,11 @@ CommitPlan commit_plan(std::string_view command, const std::filesystem::path& cw
         plan.refusal = std::format("not run: the commit message is public text; {}", *bad);
         return plan;
     }
-    if (plain) {
+    // Read before it is made, a new .env that `git rm --cached` takes out would be held against it.
+    if (plain && !(lead.removes && look.can)) {
         plan.stage = std::move(lead.stage);
         return plan;
     }
-    const auto look = look_after(parsed, at, lead, looped);
     if (look.can) {
         plan.after = true;
         return plan;
@@ -655,7 +683,10 @@ CommitPlan commit_plan(std::string_view command, const std::filesystem::path& cw
     const auto end_of = [&parsed](std::size_t k) {
         return parsed.sources[k].data() + parsed.sources[k].size();
     };
-    const auto after = written(end_of(last), command.data() + command.size());
+    auto after = written(end_of(last), command.data() + command.size());
+    if (!after.empty() && parsed.links[last] == Link::or_else) {
+        after.insert(0, "only if that fails: ");
+    }
     if (look.but_for_the_rest && !after.empty() && parsed.heredocs.empty() &&
         std::ranges::none_of(commands, opens_block)) {
         plan.refusal = std::format(

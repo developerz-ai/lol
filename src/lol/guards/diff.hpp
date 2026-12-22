@@ -75,16 +75,17 @@ public:
                              : git_path(quoted ? "\"" + std::string(line.substr(b + 4))
                                                : std::string(line.substr(b + 3)));
             have_file_ = true;
-        } else if (line.starts_with("+++ ")) {
+        } else if (line.starts_with("+++ ") || line.starts_with("--- ")) {
+            const bool now = line.front() == '+';
             auto field = line.substr(4);
             if (field.ends_with('\t')) {
                 field.remove_suffix(1); // git ends an unquoted path holding a space with a tab
             }
             auto p = git_path(field);
             if (p == "/dev/null") {
-                file_.deleted = true;
-            } else {
-                if (p.starts_with("b/")) {
+                (now ? file_.deleted : file_.added) = true;
+            } else { // of a deleted file only the old name is there
+                if (p.starts_with(now ? "b/" : "a/")) {
                     p.erase(0, 2);
                 }
                 file_.path = std::move(p);
@@ -92,7 +93,7 @@ public:
             }
         } else if (line.starts_with("deleted file mode")) {
             file_.deleted = true;
-        } else if (line.starts_with("new file mode") || line == "--- /dev/null") {
+        } else if (line.starts_with("new file mode")) {
             file_.added = true;
         } else if (line.starts_with("@@ -")) {
             const auto space = line.find(' ', 4);

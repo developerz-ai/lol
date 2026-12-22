@@ -10,6 +10,7 @@
 #include <bitset>
 #include <cctype>
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <format>
@@ -115,6 +116,20 @@ bool pem_body(std::string_view text) {
     return false;
 }
 
+// A PEM header with no body on its line: a key when the body follows, right away or, encrypted,
+// past `Proc-Type:`, `DEK-Info:` and a blank line.
+struct PemHeader {
+    std::uint64_t line = 0;
+    bool encrypted = false;
+
+    [[nodiscard]] bool goes_on(std::string_view next) {
+        next.remove_prefix(std::min(next.find_first_not_of(" \t\"'"), next.size()));
+        const bool about = next.starts_with("Proc-Type:") || next.starts_with("DEK-Info:");
+        encrypted = encrypted || about;
+        return about || (encrypted && next.find_first_not_of(" \t\r") == next.npos);
+    }
+};
+
 bool env_file(std::string_view path) {
     const auto name = basename(path);
     if (name == ".env") {
@@ -150,7 +165,12 @@ public:
         if (marker != '+') {
             return;
         }
-        if (!first) { // a word cut in two starts none: it was whole in the part before
+        if (!first) {
+            if (known_ != nullptr && known_->holds_literal(text)) {
+                add(reader_.file(), reader_.next_line(), "configured API key");
+            }
+            // By its shape a key starts a word, and a word cut in two starts none: it was whole in
+            // the part before.
             text.remove_prefix(
                 static_cast<std::size_t>(std::ranges::find_if_not(text, word_char) - text.begin()));
         }
@@ -186,11 +206,12 @@ private:
         if (added.kind != '+') {
             return;
         }
-        // A PEM header on the line before: a key when this line is its body.
         if (pem_ && pem_->first == added.file && pem_body(added.text)) {
-            add(added.file, pem_->second, kPemKind);
+            add(added.file, pem_->second.line, kPemKind);
         }
-        pem_.reset();
+        if (pem_ && (pem_->first != added.file || !pem_->second.goes_on(added.text))) {
+            pem_.reset();
+        }
         look_at(added.file, added.line, added.text);
     }
 
@@ -205,7 +226,7 @@ private:
             if (pem_body(text.substr(end))) {
                 add(file, line, kPemKind); // "…-----\nMIIE…" in one string
             } else {
-                pem_.emplace(std::string(file), line);
+                pem_.emplace(std::string(file), PemHeader{.line = line});
             }
         }
     }
@@ -215,7 +236,7 @@ private:
     DiffReader<OnLine, OnFile> reader_;
     std::vector<SecretHit> hits_;
     const config::Scrubber* known_;
-    std::optional<std::pair<std::string, std::uint64_t>> pem_; // file, line of a bare header
+    std::optional<std::pair<std::string, PemHeader>> pem_; // the last one, and its file
 };
 
 SecretScanner::SecretScanner(const config::Scrubber* known) : impl_(std::make_unique<Impl>(known)) {
@@ -385,14 +406,16 @@ scan_text(std::string_view text, const config::Scrubber* known, bool paths_too) 
             "refused: line {} holds a secret ({}); remove it and send again", n, kind);
     };
     std::size_t n = 0;
-    std::size_t pem_line = 0; // a bare PEM header there: a key when this line is its body
+    std::optional<PemHeader> pem;
     for (const auto line : std::views::split(text, '\n')) {
         ++n;
         const std::string_view l(line.begin(), line.end());
-        if (pem_line != 0 && pem_body(l)) {
-            return secret(pem_line, kPemKind);
+        if (pem && pem_body(l)) {
+            return secret(pem->line, kPemKind);
         }
-        pem_line = 0;
+        if (pem && !pem->goes_on(l)) {
+            pem.reset();
+        }
         if (const auto kind = key_shape_in(l)) {
             return secret(n, *kind);
         }
@@ -403,7 +426,7 @@ scan_text(std::string_view text, const config::Scrubber* known, bool paths_too) 
             if (pem_body(l.substr(end))) {
                 return secret(n, kPemKind);
             }
-            pem_line = n;
+            pem = PemHeader{.line = n};
         }
         if (!paths_too) {
             continue;

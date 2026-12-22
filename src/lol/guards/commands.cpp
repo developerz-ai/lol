@@ -236,30 +236,14 @@ std::optional<Redirect> check_poll(const Parsed& parsed, bool background) {
 
 // What a gh command would publish: its title and body, as given or in the file it names.
 struct PublicText {
-    std::string text;   // given in the call itself
-    std::string filed;  // of the file it names
-    std::string unread; // a file or standard input lol cannot read, and why
-    bool from_stdin = false;
+    std::string text;     // given in the call itself
+    std::string filed;    // of the file it names
+    std::string unread;   // a file or standard input lol cannot read, and why
+    bool hidden = false;  // nor could anybody tell before the call runs
     bool expands = false; // the shell would expand something in it
     bool title = false;
     bool body = false;
 };
-
-// The text an earlier command of the call puts into `file`: `cat > body.md <<'EOF'`.
-std::optional<std::string>
-written_before(const Parsed& parsed, std::size_t at, std::string_view file) {
-    for (std::size_t k = 0; k < at; ++k) {
-        const auto& redirects = parsed.redirects[k];
-        const bool here = std::ranges::any_of(
-            redirects, [file](const Redir& r) { return r.op == ">" && r.target == file; });
-        const auto text = std::ranges::find_if(
-            redirects, [](const Redir& r) { return r.op == "<<" || r.op == "<<-"; });
-        if (here && text != redirects.end() && !parsed.heredoc_expands) {
-            return text->body;
-        }
-    }
-    return std::nullopt;
-}
 
 // Reads the title and body flags of one gh command.
 class PublicTextReader {
@@ -342,19 +326,23 @@ private:
         out_.body = true;
         if (file == "-") {
             // Any other standard input (`<<<`, `<`, a pipe) is text lol never sees.
-            if (parsed_.heredocs.empty()) {
-                out_.from_stdin = true;
+            if (const auto* const here = here_document(parsed_, at_)) {
+                add(here->body, here->expands);
+            } else {
+                out_.hidden = true;
                 out_.unread = "`-` is standard input, which lol can read only as a here-document";
             }
-            add(parsed_.heredocs, parsed_.heredoc_expands);
             return;
         }
-        if (expands) {
-            out_.unread = std::format("the shell expands {}", file);
+        const auto here = written_before(parsed_, at_, file);
+        if (here.text) {
+            out_.filed += *here.text;
             return;
         }
-        if (const auto here = written_before(parsed_, at_, file)) {
-            out_.filed += *here;
+        if (here.here || expands) {
+            out_.hidden = expands;
+            out_.unread = here.here ? std::format("{} is written earlier in this call", file)
+                                    : std::format("the shell expands {}", file);
             return;
         }
         const std::filesystem::path p(file);
@@ -420,7 +408,7 @@ std::optional<Redirect> check_gh(const Parsed& parsed, std::size_t at, const Whe
             tool)};
     }
     // A file that is not there may still be written by the call itself; gh tells when it is not.
-    if (!said.unread.empty() && (creates_pr || said.from_stdin || noun == "api")) {
+    if (!said.unread.empty() && (creates_pr || said.hidden || noun == "api")) {
         return Redirect{
             std::format("not run: `{}` puts text on a public page, and lol cannot check "
                         "it: {}. Pass `--body-file` a literal path to a readable "

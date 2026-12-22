@@ -136,7 +136,10 @@ std::string head_stamp(std::filesystem::path dir) {
     if (head.starts_with(kRef)) {
         // A linked worktree keeps its branches in the main checkout's git dir.
         const auto common = read(git / "commondir");
-        stamp += ' ' + read((common.empty() ? git : git / common) / head.substr(kRef.size()));
+        const auto refs = common.empty() ? git : git / common;
+        stamp += ' ' + read(refs / head.substr(kRef.size()));
+        // Reftables: every change of a branch changes the list of tables.
+        stamp += ' ' + tools::read_file(refs / "reftable" / "tables.list").value_or("");
     }
     return stamp;
 }
