@@ -12,7 +12,7 @@ import { jobs } from './lib/toolchain';
 export const HELP = `Usage: bun scripts/shard-run.ts <n> <catch2 binary> <cases> <slow cases>
 Runs the binary's test cases as Catch2 shards, at most n for the [slow] cases, which start first,
 and n for the rest; LOL_JOBS (else the cores) at a time, in the current directory and environment,
-each shard killed after 20 min. Used by bin/check when LOL_TEST_SHARDS=<n> is set.
+each shard killed after 5 min. Used by bin/check when LOL_TEST_SHARDS=<n> is set.
   <cases>       how many cases ctest lists for the binary: fewer run is red
   <slow cases>  how many of them are [slow]
 

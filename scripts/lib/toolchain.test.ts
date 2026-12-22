@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ScriptExit } from './exit';
 import { fakeRunner } from './fake-runner';
-import { ccFor, jobs, needCxx, needVcpkg, pickCxx } from './toolchain';
+import { ccFor, configureLine, jobs, needCxx, needVcpkg, pickCxx } from './toolchain';
 
 test('a $CXX that cannot build the probe is refused with 75, not replaced', async () => {
   const fake = fakeRunner(() => ({ code: 1, stderr: 'fatal error: print: No such file' }));
@@ -72,4 +72,14 @@ test('the C twin of a compiler given as a path is in the same directory, not the
   expect(ccFor('/usr/bin/g++-16')).toBe('/usr/bin/gcc-16');
   expect(ccFor('/usr/lib/llvm-19/bin/clang++')).toBe('/usr/lib/llvm-19/bin/clang');
   expect(ccFor('/opt/g++/bin/clang++-19')).toBe('/opt/g++/bin/clang-19');
+});
+
+test('configureLine: works in a shell without VCPKG_ROOT, and for a seat', () => {
+  expect(configureLine('asan', { VCPKG_ROOT: '/v' })).toBe('cmake --preset asan');
+  expect(configureLine('debug', { HOME: '/h' })).toBe(
+    'VCPKG_ROOT=/h/.cache/lol-vcpkg cmake --preset debug',
+  );
+  expect(configureLine('debug@web', { VCPKG_ROOT: '/v' })).toBe(
+    'LOL_BUILD_SUFFIX=@web cmake --preset debug',
+  );
 });

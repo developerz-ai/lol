@@ -1,0 +1,9 @@
+---
+# What is right in lol's own code and not in its tests:
+# - a fixed seed: a test that fails must fail again with the same numbers.
+# - std::system and popen: a fixture runs a line of its own through sh, with nothing from outside.
+# - clang-analyzer: it walks every branch of every CHECK (236 s for guards_test.cpp, 25 s without),
+#   for what ASan, UBSan, LSan and TSan find in CI in tests that really run.
+InheritParentConfig: true
+Checks: '-bugprone-random-generator-seed,-bugprone-command-processor,-clang-analyzer-*'
+...

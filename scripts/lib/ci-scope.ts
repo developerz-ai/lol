@@ -42,6 +42,7 @@ export const GATE_ENTRY_POINTS = [
   'bin/setup',
   'bin/tidy',
   'ci/apt-tools.sh',
+  'ci/llvm-apt.sh',
   'scripts/check.ts',
   'scripts/check-public-tree.ts',
   'scripts/ci-scope.ts',

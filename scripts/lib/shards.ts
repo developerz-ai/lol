@@ -72,6 +72,9 @@ export function shardsOf(n: number, cases: number, slow: number): Shard[] {
   return [...slices('[slow]', slow), ...slices('~[slow]', cases - slow)];
 }
 
+/** A case (or a section of one) that takes longer is named in the report, of a green shard too. */
+const LONG_CASE_S = 5;
+
 /** A shard's argv: the same cases ctest runs, in declaration order. */
 export const shardArgv = (binary: string, { spec, k, n }: Shard): string[] => [
   binary,
@@ -82,6 +85,8 @@ export const shardArgv = (binary: string, { spec, k, n }: Shard): string[] => [
   String(n),
   '--shard-index',
   String(k),
+  '--min-duration',
+  String(LONG_CASE_S),
 ];
 
 /** How many test cases a Catch2 run's summary says ran: "All tests passed (… in N test cases)" or
@@ -97,9 +102,10 @@ const ALL_SKIPPED = 4;
 /**
  * A shard has no per-case timeout (ctest's is 120 s): a hung case would hold its shard until the
  * gate's step limit. Past this, the shard's process group is killed and the shard is red, its
- * output so far printed, the case it was in last.
+ * output so far printed, the case it was in last. The slowest one takes 154 s (GCC's ASan on a cold
+ * CI machine); a hung one is to be known soon, not after 20 minutes.
  */
-export const SHARD_TIMEOUT_MS = 20 * 60_000;
+export const SHARD_TIMEOUT_MS = 5 * 60_000;
 
 export interface ShardsVerdict {
   /** 1-based numbers of the shards that failed or timed out. */
@@ -139,7 +145,9 @@ export async function runShards(
     const { spec = '' } = shards[k] ?? {};
     report += `--- shard ${k + 1}/${n} (${spec}): ${how} in ${Math.round(r.ms / 1000)}s\n`;
     if (ok) {
-      report += `${r.stdout.trim().split('\n').at(-1) ?? ''}\n`;
+      const lines = r.stdout.trim().split('\n');
+      const long = lines.filter((l) => /^\d+\.\d+ s: /.test(l));
+      report += `${[...long, lines.at(-1) ?? ''].join('\n')}\n`;
     } else {
       failed.push(k + 1);
       report += `${r.stdout}${r.stderr}\n`;

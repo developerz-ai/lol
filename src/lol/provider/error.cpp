@@ -116,14 +116,15 @@ std::optional<std::size_t> image_at(const boost::json::value& root, std::span<co
         if (const auto* o = node->if_object(); o != nullptr && is_image(*o)) {
             break;
         }
-        if (!step.index) {
+        const auto index = step.index;
+        if (!index) {
             const auto* o = node->if_object();
             node = o != nullptr && step.key == "content" ? o->if_contains(step.key) : nullptr;
-        } else if (const auto* a = node->if_array(); a != nullptr && *step.index < a->size()) {
-            for (std::size_t i = 0; i < *step.index; ++i) {
+        } else if (const auto* a = node->if_array(); a != nullptr && *index < a->size()) {
+            for (std::size_t i = 0; i < *index; ++i) {
                 before += count_images((*a)[i]);
             }
-            node = &(*a)[*step.index];
+            node = &(*a)[*index];
         } else {
             node = nullptr;
         }

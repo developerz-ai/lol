@@ -1,26 +1,55 @@
 #!/usr/bin/env bash
 # Installs Ubuntu packages on a CI runner: ci/apt-tools.sh <package>...
+# With LOL_APT_DEBS=<dir>, a directory GitHub's cache holds between runs: the packages in it go in
+# without a mirror; an empty one is filled. Why: the mirrors take 10 s on most days, and once took
+# 14 minutes of a leg whose tests need 5.
 # The runner image lists Microsoft's apt repositories, which lol never installs from and which
 # answer 403 now and then: that fails `apt-get update` for nothing, so they are removed first.
-# Each apt-get step gets 3 tries, 10 s and 30 s apart: the archive mirrors drop requests too.
+# Each step gets 3 tries, 10 s and 30 s apart, and a limit: what a slow mirror has sent by then is
+# kept, and the next try asks another one.
 set -euo pipefail
 (($#)) || { echo "usage: ci/apt-tools.sh <package>..." >&2; exit 64; }
 sources=${APT_SOURCES_DIR:-/etc/apt/sources.list.d}
+mirrors=${APT_MIRRORS:-/etc/apt/apt-mirrors.txt} # GitHub's image: Azure's first, then Ubuntu's
+archives=${APT_ARCHIVES:-/var/cache/apt/archives}
+debs=${LOL_APT_DEBS:-}
+
+if [[ -n $debs ]] && compgen -G "$debs/*.deb" >/dev/null; then
+  # Not dpkg: apt puts them in order, and changes nothing when one is missing. With no package lists
+  # it has these files alone to choose from, so it asks no mirror.
+  none=$(mktemp -d)
+  sudo apt-get -qq install -y --no-install-recommends -o Dir::State::Lists="$none" "$debs"/*.deb \
+    >/dev/null && exit 0
+  echo "apt-tools: the cached packages do not install here, asking the mirrors" >&2
+  rm -f "$debs"/*.deb
+fi
 
 for file in "$sources"/*.list "$sources"/*.sources; do
   [[ -f $file ]] && grep -q 'packages\.microsoft\.com' "$file" && sudo rm -f "$file"
 done
+for package in "$@"; do # an LLVM that Ubuntu 24.04 does not have
+  [[ $package =~ ^clang-tidy-([0-9]+)$ ]] && ((BASH_REMATCH[1] > 20)) &&
+    "$(dirname "$0")/llvm-apt.sh" "${BASH_REMATCH[1]}"
+done
 
-# try <what> <command...>: 3 tries, then fail with what failed.
+# try <seconds> <what> <command...>: 3 tries, then fail with what failed.
 try() {
-  local what=$1 pause
-  shift
+  local limit=$1 what=$2 pause
+  shift 2
   for pause in 10 30 0; do
-    "$@" && return 0
+    sudo timeout "$limit" "$@" && return 0
+    [[ ! -f $mirrors ]] || sudo sed -i '/azure\./d' "$mirrors"
     ((pause)) && sleep "$pause"
   done
   echo "apt-tools: $what failed 3 times" >&2
   return 1
 }
-try "apt-get update" sudo apt-get update -qq
-try "apt-get install" sudo apt-get install -y -qq --no-install-recommends "$@"
+get=(apt-get -qq -o Acquire::Retries=2 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20)
+install=(install -y --no-install-recommends --fix-broken)
+try 90 "apt-get update" "${get[@]}" update
+try 180 "the download" "${get[@]}" "${install[@]}" --download-only "$@"
+if [[ -n $debs ]]; then
+  mkdir -p "$debs"
+  cp "$archives"/*.deb "$debs"/ 2>/dev/null || true # none: the image has them all
+fi
+try 300 "apt-get install" "${get[@]}" "${install[@]}" "$@"

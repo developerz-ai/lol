@@ -736,6 +736,18 @@ std::size_t count_calls(const lol::test::FakeDevTools& d, std::string_view metho
         calls, [method](const auto& c) { return c.at("method").as_string() == method; }));
 }
 
+// The most tabs that were open at once.
+int most_tabs(const lol::test::FakeDevTools& d) {
+    int open = 0;
+    int most = 0;
+    for (const auto& c : d.calls()) {
+        const auto& method = c.at("method").as_string();
+        open += method == "Target.createTarget" ? 1 : method == "Target.closeTarget" ? -1 : 0;
+        most = std::max(most, open);
+    }
+    return most;
+}
+
 } // namespace
 
 TEST_CASE("a blocked page is read through headless Chrome before it is called blocked",
@@ -898,10 +910,10 @@ TEST_CASE("a page still blocked in headless Chrome names a browser MCP",
     f.check_nothing_left();
 }
 
-TEST_CASE("eight pages, some through Chrome, take about the time of the slowest",
+TEST_CASE("eight pages, some through Chrome, are read side by side in one browser",
           "[tools][web][fetch][chrome][concurrency]") {
-    // Each plain request takes 100 ms, each Chrome page 300 ms to load and 500 ms to settle: in
-    // series the four fallbacks alone take 3.2 s; one browser, its tabs side by side, one page.
+    // Each plain request takes 100 ms, each Chrome page 300 ms to load and 500 ms to settle. Told
+    // by the tabs that are open at once, not by the clock: a busy machine takes seconds for this.
     ChromeFixture f({.load_delay = 300ms});
     boost::json::array list;
     for (int i = 0; i < 8; ++i) {
@@ -912,14 +924,12 @@ TEST_CASE("eight pages, some through Chrome, take about the time of the slowest"
                   100ms);
         list.emplace_back(url);
     }
-    const auto start = std::chrono::steady_clock::now();
     const auto r = f.fetch(boost::json::object{{"urls", list}});
-    const auto took = std::chrono::steady_clock::now() - start;
     INFO(r.content);
     REQUIRE_FALSE(r.is_error);
     CHECK(count_calls(f.devtools, "Target.createTarget") == 4);
     CHECK(f.groups.size() == 1); // one browser for the call
-    CHECK(took < 2s);
+    CHECK(most_tabs(f.devtools) > 1);
     f.check_nothing_left();
 }
 

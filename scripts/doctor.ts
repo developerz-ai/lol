@@ -8,11 +8,11 @@ import { BUILD_LOCK, DEPS_RECORD, dependencySet } from './lib/cmake';
 import { type Runner, run } from './lib/exec';
 import { EXIT, main, ScriptExit, usage } from './lib/exit';
 import { Git } from './lib/git';
-import { LLVM_MAJOR, llvmTool } from './lib/llvm';
+import { installLine, llvmTool, majorOf } from './lib/llvm';
 import { tryLock } from './lib/lock';
 import { shq } from './lib/terminal';
 import { cacheDir, KEEP_MS, TidyCache } from './lib/tidy-cache';
-import { pickCxx, vcpkgRoot } from './lib/toolchain';
+import { configureLine, pickCxx, vcpkgRoot } from './lib/toolchain';
 
 export const HELP = `Usage: bin/doctor [--prune]
 
@@ -84,11 +84,11 @@ export async function linters(
         throw error;
       },
     );
-    if (found) ok(r, `${tool} ${LLVM_MAJOR}`);
+    if (found) ok(r, `${tool} ${majorOf(tool)}`);
     else
       fix(
         r,
-        `no ${tool} ${LLVM_MAJOR} (CI's major; bin/check refuses another): sudo apt-get install -y ${tool}-${LLVM_MAJOR}`,
+        `no ${tool} ${majorOf(tool)} (CI's major; bin/check refuses another): ${installLine(tool)}`,
       );
   }
 }
@@ -252,7 +252,7 @@ export async function builds(r: Report, run: Runner, root: string): Promise<void
     }
     const cachePath = join(dir, 'CMakeCache.txt');
     if (!existsSync(cachePath)) {
-      note(r, `build/${name} (${size}) was never configured: cmake --preset ${name}`);
+      note(r, `build/${name} (${size}) was never configured: ${configureLine(name)}`);
       continue;
     }
     const cache = readFileSync(cachePath, 'utf8');
@@ -267,7 +267,7 @@ export async function builds(r: Report, run: Runner, root: string): Promise<void
     const recordPath = join(dir, DEPS_RECORD);
     const recorded = existsSync(recordPath) ? readFileSync(recordPath, 'utf8').trim() : undefined;
     if (gone.length > 0)
-      fix(r, `build/${name}: ${gone.join('; ')}: rm -rf build/${name} && cmake --preset ${name}`);
+      fix(r, `build/${name}: ${gone.join('; ')}: rm -rf build/${name} && ${configureLine(name)}`);
     else if (recorded !== undefined && recorded !== dependencySet(root))
       note(
         r,

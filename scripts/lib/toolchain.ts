@@ -83,6 +83,22 @@ export const vcpkgRoot = (
 ): string => env['VCPKG_ROOT'] ?? join(env['HOME'] ?? '', '.cache', 'lol-vcpkg');
 
 /**
+ * The line that configures build/<name> in a shell: a seat's directory (`debug@<seat>`) by its
+ * preset, and with VCPKG_ROOT where the shell has none, or CMake looks for vcpkg in /scripts.
+ */
+export function configureLine(
+  name: string,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): string {
+  const [preset, seat] = name.split('@');
+  return [
+    ...(env['VCPKG_ROOT'] === undefined ? [`VCPKG_ROOT=${vcpkgRoot(env)}`] : []),
+    ...(seat === undefined ? [] : [`LOL_BUILD_SUFFIX=@${seat}`]),
+    `cmake --preset ${preset}`,
+  ].join(' ');
+}
+
+/**
  * Refuse (exit 75) when vcpkg is not bootstrapped; otherwise export VCPKG_ROOT for every child: the
  * presets read the toolchain file from it, and an unset one points CMake at /scripts/....
  */

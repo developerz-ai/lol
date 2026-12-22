@@ -3,7 +3,16 @@
 // where a wrong line would let a run pass without grading (ci-parity.test.ts holds the legs).
 
 import { afterAll, describe, expect, test } from 'bun:test';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { run } from './lib/exec';
@@ -40,43 +49,88 @@ const step = (body: string, name: string): string =>
 describe('ci/apt-tools.sh (CI11)', () => {
   const script = join(root, 'ci', 'apt-tools.sh');
 
-  async function apt(updateFailures: number) {
-    const sources = mkdtempSync(join(scratch, 'sources-'));
-    writeFileSync(join(sources, 'microsoft-prod.list'), 'deb https://packages.microsoft.com/x y\n');
-    writeFileSync(join(sources, 'azure.sources'), 'URIs: https://packages.microsoft.com/repos\n');
-    writeFileSync(join(sources, 'ubuntu.sources'), 'URIs: http://archive.ubuntu.com/ubuntu\n');
-    const count = join(sources, 'count');
+  const get =
+    'apt-get -qq -o Acquire::Retries=2 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20';
+  const install = `${get} install -y --no-install-recommends --fix-broken`;
+
+  /** `cached`: packages GitHub's cache restored; `broken`: they do not install. */
+  async function apt(o: { updateFailures?: number; cached?: string[]; broken?: boolean } = {}) {
+    const dir = mkdtempSync(join(scratch, 'apt-'));
+    const [sources, archives, debs] = ['sources', 'archives', 'debs'].map((d) => join(dir, d));
+    for (const d of [sources, archives]) mkdirSync(d as string);
+    writeFileSync(`${sources}/microsoft-prod.list`, 'deb https://packages.microsoft.com/x y\n');
+    writeFileSync(`${sources}/azure.sources`, 'URIs: https://packages.microsoft.com/repos\n');
+    writeFileSync(`${sources}/ubuntu.sources`, 'URIs: mirror+file:/etc/apt/apt-mirrors.txt\n');
+    writeFileSync(join(dir, 'mirrors'), 'http://azure.example/ubuntu\nhttps://archive.example\n');
+    if (o.cached !== undefined) {
+      mkdirSync(debs as string);
+      for (const name of o.cached) writeFileSync(`${debs}/${name}`, '');
+    }
+    const count = join(dir, 'count');
     writeFileSync(count, '');
     const f = fakes({
       sudo: 'exec "$@"',
-      'apt-get': `case "$1" in update) echo x >> '${count}'; [ "$(wc -l < '${count}')" -gt ${updateFailures} ] ;; esac`,
+      'apt-get': `case "$*" in
+  *State::Lists*) exit ${o.broken ? 1 : 0} ;;
+  *update) echo x >> '${count}'; [ "$(wc -l < '${count}')" -gt ${o.updateFailures ?? 0} ] ;;
+  *--download-only*) : > '${archives}/clang-19.deb' ;;
+esac`,
       sleep: '',
     });
     const r = await run(['bash', script, 'ninja-build', 'clang-19'], {
-      env: { PATH: `${f.dir}:${process.env['PATH']}`, APT_SOURCES_DIR: sources },
+      env: {
+        PATH: `${f.dir}:${process.env['PATH']}`,
+        APT_SOURCES_DIR: sources,
+        APT_ARCHIVES: archives,
+        APT_MIRRORS: join(dir, 'mirrors'),
+        LOL_APT_DEBS: debs,
+      },
     });
-    const left = (await run(['ls', sources])).stdout.trim().split('\n');
-    return { ...r, calls: f.calls().filter((c) => !c.startsWith('sudo ')), left };
+    return {
+      ...r,
+      calls: f.calls().filter((c) => !c.startsWith('sudo ')),
+      sources: readdirSync(sources as string),
+      debs: existsSync(debs as string) ? readdirSync(debs as string) : [],
+      mirrors: readFileSync(join(dir, 'mirrors'), 'utf8'),
+    };
   }
 
-  test('a Microsoft source lol does not use is removed before the first update', async () => {
-    const r = await apt(0);
+  test('nothing cached: downloaded, kept for the next run, installed', async () => {
+    const r = await apt();
     expect(r.code).toBe(0);
-    expect(r.left).toEqual(['count', 'ubuntu.sources']);
     expect(r.calls).toEqual([
-      'apt-get update -qq',
-      'apt-get install -y -qq --no-install-recommends ninja-build clang-19',
+      `${get} update`,
+      `${install} --download-only ninja-build clang-19`,
+      `${install} ninja-build clang-19`,
     ]);
+    expect(r.debs).toEqual(['clang-19.deb']);
+    expect(r.sources).toEqual(['ubuntu.sources']); // Microsoft's, which lol does not use, are gone
+    expect(r.mirrors).toContain('azure');
   });
 
-  test('a failed update is retried twice, then the step fails', async () => {
-    const twice = await apt(2);
+  test('cached packages go in without a mirror', async () => {
+    const r = await apt({ cached: ['a.deb', 'b.deb'] });
+    expect(r.code).toBe(0);
+    expect(r.calls).toHaveLength(1);
+    expect(r.calls[0]).toMatch(/ -o Dir::State::Lists=\S+ \S+a\.deb \S+b\.deb$/);
+  });
+
+  test('cached packages that do not install are dropped and fetched anew', async () => {
+    const r = await apt({ cached: ['old.deb'], broken: true });
+    expect(r.code).toBe(0);
+    expect(r.calls.at(-1)).toBe(`${install} ninja-build clang-19`);
+    expect(r.debs).toEqual(['clang-19.deb']);
+  });
+
+  test('a failed update is tried twice more, past the first mirror, then the step fails', async () => {
+    const twice = await apt({ updateFailures: 2 });
     expect(twice.code).toBe(0);
-    expect(twice.calls.filter((c) => c.startsWith('apt-get update')).length).toBe(3);
-    const never = await apt(9);
+    expect(twice.calls.filter((c) => c.endsWith(' update'))).toHaveLength(3);
+    expect(twice.mirrors).toBe('https://archive.example\n');
+    const never = await apt({ updateFailures: 9 });
     expect(never.code).not.toBe(0);
-    expect(never.calls.filter((c) => c.startsWith('apt-get update')).length).toBe(3);
-    expect(never.calls.some((c) => c.startsWith('apt-get install'))).toBe(false);
+    expect(never.calls.filter((c) => c.endsWith(' update'))).toHaveLength(3);
+    expect(never.calls.some((c) => c.includes(' install '))).toBe(false);
     expect(never.stderr).toContain('apt-tools: apt-get update failed 3 times');
   });
 

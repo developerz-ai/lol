@@ -1622,6 +1622,15 @@ Result<std::map<std::string, double>> read_json(const std::string& path) {
 
 // ---------- commands ----------
 
+// The number `text` is, all of it; `none` for anything else, which no flag takes.
+template <typename Number>
+Number number(const std::string& text, Number none) {
+    Number out = none;
+    const auto* const end = text.data() + text.size();
+    const auto [at, ec] = std::from_chars(text.data(), end, out);
+    return ec == std::errc{} && at == end ? out : none;
+}
+
 int usage() {
     std::println(stderr,
                  "usage: lol-bench run --lol <path> [--binary <path>] [--only a,b] [--runs N]\n"
@@ -1681,10 +1690,10 @@ int run(std::span<char*> args) {
         o.wrap = split(f->at("wrap"), ' ');
     }
     if (f->contains("runs")) {
-        o.runs = std::atoi(f->at("runs").c_str());
+        o.runs = number(f->at("runs"), 0);
     }
     if (f->contains("slow")) {
-        o.slow = std::atof(f->at("slow").c_str());
+        o.slow = number(f->at("slow"), 0.0);
     }
     if (o.runs < 1 || o.slow <= 0) {
         return usage();
@@ -1756,8 +1765,10 @@ int compare(std::span<char*> args) {
     if (!f || !f->contains("results") || !f->contains("baseline") || !f->contains("budgets")) {
         return usage();
     }
-    const double tolerance =
-        f->contains("tolerance") ? std::atof(f->at("tolerance").c_str()) : 0.20;
+    const double tolerance = f->contains("tolerance") ? number(f->at("tolerance"), -1.0) : 0.20;
+    if (tolerance < 0) {
+        return usage();
+    }
     auto results = read_json(f->at("results"));
     auto baseline = read_json(f->at("baseline"));
     auto budgets = read_json(f->at("budgets"));

@@ -47,17 +47,26 @@ private:
     int fd_;
 };
 
-// LOCK_EX on `fd` now, or within 50 ms: another lol's held() probe takes the lock shared for a
-// moment, and must not make a free session look live. A real holder keeps it longer. errno is the
-// last try's.
+// LOCK_EX on `fd` now or soon: another lol's held() takes the lock shared for a moment, and must
+// not make a free session look live. A shared lock tells the two apart: only a holder refuses it. A
+// holder gets 50 ms to let go; a probe on a busy machine, which may sleep with the lock, 5 s. errno
+// is the last try's.
 bool lock_soon(int fd) {
-    constexpr auto kPatience = std::chrono::milliseconds{50};
-    const auto until = std::chrono::steady_clock::now() + kPatience;
+    using std::chrono::steady_clock;
+    const auto start = steady_clock::now();
     for (;;) {
         if (::flock(fd, LOCK_EX | LOCK_NB) == 0) {
             return true;
         }
-        if (errno != EWOULDBLOCK || std::chrono::steady_clock::now() >= until) {
+        if (errno != EWOULDBLOCK) {
+            return false;
+        }
+        const bool probed = ::flock(fd, LOCK_SH | LOCK_NB) == 0;
+        if (probed) {
+            (void)::flock(fd, LOCK_UN);
+        }
+        if (steady_clock::now() - start >= std::chrono::milliseconds{probed ? 5000 : 50}) {
+            errno = EWOULDBLOCK;
             return false;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds{2});

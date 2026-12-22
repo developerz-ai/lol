@@ -108,15 +108,19 @@ export function preprocessFlags(argv: readonly string[]): string[] {
 const argvOf = (entry: CompileEntry): readonly string[] =>
   entry.arguments ?? words(entry.command ?? '');
 
-/** What CMakeLists.txt gives a GCC and clang refuses to run with (an unknown -W only warns). */
-const GCC_ONLY = '-fno-range-for-ext-temps';
+/**
+ * What a build says and clang-tidy must not hear: an option only GCC has, which clang refuses to
+ * run with (an unknown -W only warns), and -Werror: what is an error stands in .clang-tidy, and a
+ * NOLINT does nothing to an error of the compiler's.
+ */
+const NOT_FOR_TIDY: ReadonlySet<string> = new Set(['-fno-range-for-ext-temps', '-Werror']);
 
 /** The entry as clang-tidy can read it. */
 export function forClang(entry: CompileEntry): CompileEntry {
   const argv = argvOf(entry);
-  if (!argv.includes(GCC_ONLY)) return entry;
+  if (!argv.some((arg) => NOT_FOR_TIDY.has(arg))) return entry;
   const { command: _, ...rest } = entry;
-  return { ...rest, arguments: argv.filter((arg) => arg !== GCC_ONLY) };
+  return { ...rest, arguments: argv.filter((arg) => !NOT_FOR_TIDY.has(arg)) };
 }
 
 /**

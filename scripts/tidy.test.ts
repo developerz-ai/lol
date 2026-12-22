@@ -133,7 +133,7 @@ async function checkout(
   };
   const files = new Map(names.map((n, i) => [`src/lol/${n}`, entries.slice(i, i + 1)]));
   await Bun.sleep(TICK_MS + 20); // older than a timestamp tick, as a checkout is
-  return { grade: () => lint(files, deps), tidied, source, header, deps };
+  return { grade: () => lint(files, deps), files, tidied, source, header, deps };
 }
 
 const flags = (done: readonly Lint[]) => done.map((l) => [l.clean, l.cached]);
@@ -231,6 +231,17 @@ describe('lint', () => {
     const again = { ...entry, command: 'g++ -DONE -o two.o' };
     await lint(new Map([['src/lol/a.cpp', [entry, again]]]), { ...c.deps, run });
     expect(JSON.parse(seen)).toEqual([entry]);
+  });
+
+  test('the largest file is started first, and the answers come in the order asked', async () => {
+    const c = await checkout(['a.cpp', 'b.cpp', 'long_one.cpp'], (file) => ({
+      code: 0,
+      stdout: `${file} read\n`,
+    }));
+    put(c.source('long_one.cpp'), 'int x;\n'.repeat(500));
+    const done = await lint(c.files, { ...c.deps, jobs: 1 });
+    expect(c.tidied[0]).toBe('long_one.cpp');
+    expect(done.map((l) => l.file.slice(8))).toEqual(['a.cpp', 'b.cpp', 'long_one.cpp']);
   });
 
   test('a runner that throws ends the run and leaves no scratch directory', async () => {
@@ -338,7 +349,7 @@ describe('report', () => {
 });
 
 describe('the command line', () => {
-  const which = (name: string) => (name === 'clang-tidy-19' ? '/nowhere/clang-tidy-19' : null);
+  const which = (name: string) => (name === 'clang-tidy-22' ? '/nowhere/clang-tidy-22' : null);
   const exit = async (...argv: string[]): Promise<ScriptExit> => {
     const { run } = fakeRunner(() => undefined);
     const got = await tidy(argv, { root, run, env: {}, which }).catch((e: unknown) => e);
@@ -357,13 +368,43 @@ describe('the command line', () => {
     expect(got.message).toContain('cmake --preset asan');
   });
 
-  test('with a database: no files, or files and --all, is 64; a file it lacks is 2', async () => {
+  test('with a database: no files, or files and --all, is 64; a file it lacks is 75', async () => {
     put(join(root, 'build/debug/compile_commands.json'), '[]');
     expect((await exit()).code).toBe(64);
     expect((await exit('--all', 'src/a.cpp')).code).toBe(64);
     const got = await exit('src/a.cpp');
-    expect(got.code).toBe(2);
+    expect(got.code).toBe(75);
     expect(got.message).toContain('src/a.cpp is not in build/debug/compile_commands.json');
+    expect(got.message).not.toContain('cmake'); // there is no such file
+    put(join(root, 'src/a.cpp'), '');
+    expect((await exit('src/a.cpp')).message).toContain('cmake --preset debug');
+  });
+
+  test('the default build files are made when they are missing or lack a file, once', async () => {
+    const at = join(root, 'src/new.cpp');
+    put(at, '');
+    let made = 0;
+    const lintNew = (argv: string[], holds: string) => {
+      const { run } = fakeRunner(() => undefined);
+      const configure = async (): Promise<void> => {
+        made += 1;
+        const entries = holds === '' ? [] : [{ directory: root, file: holds, command: 'g++' }];
+        put(join(root, 'build/debug/compile_commands.json'), JSON.stringify(entries));
+      };
+      return tidy(argv, { root, run, env: {}, which, configure }).catch((e: unknown) => e);
+    };
+    rmSync(join(root, 'build/debug'), { recursive: true, force: true });
+    const lacking = (await lintNew(['src/new.cpp'], '')) as ScriptExit;
+    expect(made).toBe(1); // it is in no build: said, not tried again
+    expect(lacking.message).toContain('src/new.cpp is not in build/debug');
+    await lintNew(['src/new.cpp'], at);
+    expect(made).toBe(2);
+    await lintNew(['src/new.cpp'], at); // there by now
+    expect(made).toBe(2);
+    await lintNew(['src/gone.cpp'], at); // no such file: nothing a configure would find
+    expect(made).toBe(2);
+    await lintNew(['--preset', 'asan', 'src/new.cpp'], at); // named: somebody else's
+    expect(made).toBe(2);
   });
 
   test('compileEntries: every command of a file, by its path in the repo', () => {

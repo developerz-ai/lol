@@ -28,7 +28,7 @@ import { Git } from './lib/git';
 import type { SlotOptions } from './lib/heavy';
 import { Holds } from './lib/holds';
 import { includers, isTooling, moduleOf } from './lib/includes';
-import { LLVM_MAJOR, llvmTool } from './lib/llvm';
+import { llvmTool, TIDY_MAJOR } from './lib/llvm';
 import { eachLine, Steps } from './lib/log';
 import {
   e2eScope,
@@ -41,7 +41,7 @@ import {
   withEntryPoints,
 } from './lib/scope';
 import { shardCount, splitCtest, UNIT_BINARY } from './lib/shards';
-import { jobs, needCxx, needTools, needVcpkg } from './lib/toolchain';
+import { configureLine, jobs, needCxx, needTools, needVcpkg } from './lib/toolchain';
 
 export const STAGES = [
   'public-tree',
@@ -67,7 +67,7 @@ The full gate's stages, in order (<stages> is a comma list):
                the end-to-end suite
   e2e          the end-to-end suite (ctest e2e/...) on the asan build; alone, it builds only what
                the suite runs
-  tidy         clang-tidy 19 (CI's major, refused otherwise) via bin/tidy over the asan compile
+  tidy         clang-tidy 22 (CI's major, refused otherwise) via bin/tidy over the asan compile
                database, scoped below
   tsan         build the TSan test binaries, run the tests labelled concurrency or e2e, but the
                long soak
@@ -239,7 +239,7 @@ async function asanTests(c: Ctx, env: Readonly<Record<string, string>>): Promise
 /** `buildDirName`: bin/tidy's --preset is a directory under build/, a seat's included. */
 async function runTidy(c: Ctx, buildDirName: string, files: readonly string[]): Promise<void> {
   const argv = ['bin/tidy', '--preset', buildDirName, ...files];
-  const name = `clang-tidy ${LLVM_MAJOR}`;
+  const name = `clang-tidy ${TIDY_MAJOR}`;
   await c.steps.step(name, argv, { cwd: c.root, heavy: true });
   // How much of it came from the cache of clean results.
   let tally: string | undefined;
@@ -433,7 +433,7 @@ export async function scoped(c: Ctx, paths: readonly string[]): Promise<number> 
     const absent = reached.filter((f) => !built.has(f) && !f.startsWith('tests/canary/'));
     if (absent.length > 0)
       throw refuse(
-        `${SCRIPT}: build/${buildName('debug')}/compile_commands.json lacks ${absent.join(' ')}: reconfigure (cmake --preset debug --fresh)`,
+        `${SCRIPT}: build/${buildName('debug')}/compile_commands.json lacks ${absent.join(' ')}: ${configureLine(buildName('debug'))} --fresh`,
       );
     const lint = reached.filter((f) => built.has(f));
     linted = lint.length;

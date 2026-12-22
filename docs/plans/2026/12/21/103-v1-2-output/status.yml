@@ -1,21 +1,24 @@
 plan: 103-v1-2-output
 title: "v1.2: more shipped per run, less to look at"
-status: in_progress
+status: done
 created_by: "claude (opus 5.6), coordinator"
 worked_by: "claude (opus 5.6), coordinator + 20 seats (14 here, 6 on plan 102)"
 owner: developerz-ai
-percent: 95
-current_focus: "the review rounds of PR 145, then the release"
+percent: 100
+current_focus: "shipped as v1.2.0"
 slices:
-  - { file: 01-product.md, status: in_progress, percent: 95 }
+  - { file: 01-product.md, status: done, percent: 100 }
 prs:
-  - { id: 1, slices: [01-product.md], base: main, depends_on: ["102"], gate: "heavy bin/check", number: 145, state: open }
+  - { id: 1, slices: [01-product.md], base: main, depends_on: ["102"], gate: "heavy bin/check", number: 145, state: merged }
 evidence:
+  - "real models, same asks, v1.1.0 against the branch: findings/ab.md. Reports true and complete 15 of 18 against 1 of 16; work committed 12 of 15 against 3 of 13; accounts ask, six runs each: 5 good against 0, one lost note against one lost note and one stranger let in"
+  - "reviews: three independent ones (1 critical, 11 major, 16 minor), then 476 comments of the review bot, all answered"
+  - "on the static build in CI, one run each: first token 12.1 -> 6.5 ms, binary 17.61 -> 15.65 MiB, own RSS 16.8 -> 14.1 MB"
   - "one-file edit loop (touch a .cpp, relink lol_tests, 8 cores): 11.3 s -> 5.3 s with a thin Debug archive (b9f4e1a)"
 works: []
 tried_failed:
   - "ETA from this repo's past runs: 3 of 8 predictions held for time, 1 of 8 for cost, median off by 1.8x on 13 recorded runs; length follows the ask, not the repo"
   - "'Back at the desk' summary: the pulse is at most 10 min old and the report is the last thing on screen"
 deviations: []
-next_step: "merge PR 145, publish v1.2.0, then the status lines of README, CLAUDE.md, docs/README and the roadmap"
+next_step: "v1.3: the judge holds a run to the user's words, not to an item the agent added (R9, R15), and takes a big finished change as finished; judge.md shorter; a command that shows and empties the worktree trash; the two parked patches (failover chains checked at first use, the live area under the Tab menu)"
 last_updated: 2026-12-22

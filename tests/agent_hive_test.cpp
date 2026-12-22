@@ -345,11 +345,14 @@ TEST_CASE("hive: two worktree workers land two PRs at once, each reported as its
 
 namespace {
 
-asio::awaitable<std::string> next_mail(std::shared_ptr<Mailbox> box) {
+// The first mail with `about` in it: another agent's report may be on its way still.
+asio::awaitable<std::string> next_mail(std::shared_ptr<Mailbox> box, std::string about = {}) {
     asio::steady_timer timer(co_await asio::this_coro::executor);
     for (int i = 0; i < 2000; ++i) {
-        if (auto mail = box->drain(); !mail.empty()) {
-            co_return mail.front().text;
+        for (auto& mail : box->drain()) {
+            if (mail.text.contains(about)) {
+                co_return std::move(mail.text);
+            }
         }
         timer.expires_after(5ms);
         co_await timer.async_wait(asio::use_awaitable);
@@ -386,7 +389,7 @@ asio::awaitable<SpawnsAndWorktrees> spawns_and_worktrees(std::shared_ptr<Hive> h
     const auto box = rig.post.join("main");
     o.alone = co_await task(hive, {{"prompt", "solo"}, {"worktree", "solo"}}, "e");
     if (o.alone.result.content.starts_with("started agent ")) {
-        o.alone.result.content = co_await next_mail(box);
+        o.alone.result.content = co_await next_mail(box, "agent worker:solo");
     }
     co_return o;
 }

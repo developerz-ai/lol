@@ -1,14 +1,18 @@
 #include "lol/store/session_lock.hpp"
 
 #include "support/store_fakes.hpp"
+#include <fcntl.h>
+#include <sys/file.h>
 #include <unistd.h>
 
 #include <catch2/catch_test_macros.hpp>
 
 #include <array>
+#include <chrono>
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <thread>
 
 using namespace lol::store;
 using lol::store::test::Child;
@@ -107,6 +111,23 @@ TEST_CASE("session lock: a file that cannot be opened counts as held", "[store]"
     CHECK(SessionLock::held(locks, 7)); // EACCES is a doubt, and a doubt keeps the session
     std::filesystem::permissions(
         path, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write);
+}
+
+TEST_CASE("session lock: a probe that falls asleep with the lock does not make a session look live",
+          "[store]") {
+    const TempDir dir;
+    const auto locks = dir.path() / "locks";
+    lol::store::test::write_file(locks / "1.lock", "0 0\n");
+    const int probe = ::open((locks / "1.lock").c_str(), O_RDONLY | O_CLOEXEC);
+    REQUIRE(probe >= 0);
+    REQUIRE(::flock(probe, LOCK_SH | LOCK_NB) == 0);
+    std::jthread wakes([probe] { // long after a holder would have been given up on
+        std::this_thread::sleep_for(std::chrono::milliseconds{200});
+        ::close(probe);
+    });
+    const auto taken = SessionLock::acquire(locks, 1);
+    INFO((taken ? std::string{} : taken.error().message));
+    CHECK(taken);
 }
 
 TEST_CASE("session lock: another lol's probe never makes a free session look live",

@@ -77,14 +77,18 @@ by_price(StaffPicks picks, const ServedModel& main, std::span<const ServedModel>
     }
     std::vector<Candidate> fit;
     for (const auto& m : served) {
+        if (m.ref == main.ref || !unfit_reason(m.info).empty()) {
+            continue;
+        }
         // A fit model has a price (unfit_reason says so); the check keeps the access local.
-        if (m.ref != main.ref && unfit_reason(m.info).empty() && m.info.pricing) {
+        if (const auto& pricing = m.info.pricing) {
+            const auto price = price_at_mix(*pricing);
             fit.push_back(Candidate{.pick = {.ref = m.ref,
                                              .family = model_family(m.info.id),
                                              .score = {},
-                                             .price = price_at_mix(*m.info.pricing)},
+                                             .price = price},
                                     .info = &m.info,
-                                    .pricing = *m.info.pricing});
+                                    .pricing = *pricing});
         }
     }
     if (fit.empty()) {

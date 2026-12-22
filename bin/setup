@@ -30,14 +30,14 @@ fi
 
 source bin/lib.sh
 pick_cxx || missing+=("g++ 14+ or clang++ 19+${CXX:+ (CXX=$CXX is too old)}")
-# The gate grades format and lint with CI's LLVM major (scripts/lib/llvm.ts), never another one.
+# The gate grades format and lint with CI's LLVM majors (scripts/lib/llvm.ts), never another one.
 # Without them everything else still builds and tests; bin/check refuses (75) until they exist.
-llvm=19
 linters=()
-for tool in clang-format clang-tidy; do
-  if ! command -v "$tool-$llvm" >/dev/null &&
-    ! { command -v "$tool" >/dev/null && "$tool" --version | grep -q "version $llvm\."; }; then
-    linters+=("$tool-$llvm")
+for linter in clang-format-19 clang-tidy-22; do
+  tool=${linter%-*}
+  if ! command -v "$linter" >/dev/null &&
+    ! { command -v "$tool" >/dev/null && "$tool" --version | grep -q "version ${linter##*-}\."; }; then
+    linters+=("$linter")
   fi
 done
 if [[ ${#missing[@]} -gt 0 ]]; then
@@ -98,7 +98,7 @@ for tool in ccache mold; do
   command -v "$tool" >/dev/null || echo "bin/setup: optional $tool not found: builds work, slower" >&2
 done
 if [[ ${#linters[@]} -gt 0 ]]; then
-  echo "bin/setup: note: no ${linters[*]}: bin/test works; bin/check refuses until: sudo apt-get install -y ${linters[*]}" >&2
+  echo "bin/setup: note: no ${linters[*]}: bin/test works; bin/check refuses until: $([[ ${linters[*]} != *tidy* ]] || echo "ci/llvm-apt.sh 22 && sudo apt-get update && ")sudo apt-get install -y ${linters[*]}" >&2
 fi
 if [[ $shell_vcpkg_root != "$vcpkg_root" ]]; then
   echo "bin/setup: add to your shell profile: export VCPKG_ROOT=$vcpkg_root" >&2
