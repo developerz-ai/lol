@@ -969,6 +969,35 @@ TEST_CASE("e2e: an unfinished run goes on after a resume with its goal, list and
     CHECK(judged);
 }
 
+TEST_CASE("e2e: a provider that is down at a resume is waited for, also with a line added",
+          "[e2e]") {
+    // 1: a 400 cuts the run. 2: the provider is down when it is resumed, past the quick tries.
+    const auto state = std::make_shared<std::atomic<int>>(1);
+    const auto failures = std::make_shared<std::atomic<int>>(0);
+    auto r = rig({{Call{"t", "bash", R"({"command":"true"})"}}, {report("done")}},
+                 [=](const HttpRequest& q) -> std::optional<HttpResponse> {
+                     if (q.method != "POST" || assistant_turns(q.body) != 1) {
+                         return std::nullopt;
+                     }
+                     if (*state == 1) {
+                         return error_of(400, "invalid_request_error", "cut");
+                     }
+                     return failures->fetch_add(1) < 5
+                                ? std::optional{error_of(503, "api_error", "busy")}
+                                : std::nullopt;
+                 });
+    r.world.set("LOL_TEST_CLOCK_SPEED=20"); // the backoff between the tries, not its length
+    const auto cut = r.run({"-p", "THE-GOAL"});
+    INFO(show(cut));
+    REQUIRE(cut.exit.code == 2);
+
+    state->store(2);
+    const auto resumed = r.run({"-c", "-p", "--json", "go on"});
+    INFO(show(resumed));
+    CHECK(resumed.exit.code == 0);
+    CHECK(resumed.out.contains(R"({"t":"wait_over","provider":"env.anthropic","answered":true})"));
+}
+
 TEST_CASE("e2e: the judge sees what was read, what was said before and how background work ended",
           "[e2e]") {
     // The command ends once the judge has said to wait for it, never inside the first turn.

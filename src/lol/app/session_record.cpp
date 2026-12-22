@@ -434,8 +434,13 @@ void Session::keep_plan_status() {
 }
 
 void Session::set_unfinished(std::optional<Unfinished> run) {
+    // The same goal, or it with what the user added below ("go on"): still the resumed run.
+    const auto goes_on = [&run](std::string_view goal) {
+        return run && run->goal.starts_with(goal) &&
+               (run->goal.size() == goal.size() || run->goal[goal.size()] == '\n');
+    };
     const std::scoped_lock lock(agent_mutex_);
-    if (resumed_goal_ && (!run || run->goal != *resumed_goal_)) {
+    if (resumed_goal_ && !goes_on(*resumed_goal_)) {
         hub_->stop_waiting_from_start(); // a new goal may name a host that never answered
         resumed_goal_.reset();
     }
