@@ -46,7 +46,7 @@ FindNames::FindNames(std::span<const std::string> args) {
            (args[k] == "--" || args[k].starts_with("-O") ||
             (args[k].size() == 2 && std::string_view("HLPDEXdsx").contains(args[k][1])))) {
         follows_ = follows_ || args[k] == "-L";
-        k += args[k] == "-D" ? 2 : 1;
+        k += args[k] == "-D" ? 2U : 1U;
     }
     for (; k < args.size() && !args[k].starts_with('-') && args[k] != "(" && args[k] != "!" &&
            args[k] != ",";
