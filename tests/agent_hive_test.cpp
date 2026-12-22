@@ -444,6 +444,7 @@ TEST_CASE("hive: only main spawns; a worktree is for a worker, capped, and said 
     CHECK(out.over_cap.result.is_error);
     CHECK(out.over_cap.result.content.starts_with(
         "1 worktrees are live (one), the cap: each costs a full build dir and a cold build"));
+    INFO(out.alone.result.content);
     CHECK_FALSE(out.alone.result.is_error);
     CHECK(out.alone.result.content.contains("no other branch was in flight while worker:solo ran, "
                                             "so its worktree was not needed"));
@@ -1280,6 +1281,7 @@ lol::provider::ToolCall order(std::string id, std::string_view task, std::string
 struct BigAsk {
     Rig rig;
     FakeProvider main_model;
+    Latch long_in;      // the last of the four is at work: until then nobody dies
     Latch orders_given; // main gave the next slice, and the dead one's to another
     Latch greedy_in;    // main has its report
     std::set<std::string> handled;
@@ -1289,6 +1291,9 @@ struct BigAsk {
         rig.tools.add("edit", [this](const auto& c, const auto& ctx) {
             const std::string rel(c.args.at("path").as_string());
             const auto path = ctx.cwd / rel;
+            if (!long_in.wait()) {
+                return lol::provider::ToolResult{c.id, "the four never were at work", true};
+            }
             if (auto allowed = rig.ownership.authorize(ctx.agent, path); !allowed) {
                 return lol::provider::ToolResult{c.id, allowed.error(), true};
             }
@@ -1304,6 +1309,7 @@ struct BigAsk {
             return ok(c, in_time ? "exit=0 (1 ms)" : "exit=1 (1 ms)\nmain gave no order");
         });
         rig.tools.add("hold", [this](const auto& c, const auto&) {
+            long_in.open();
             return ok(c, greedy_in.wait() ? "held" : "main never had greedy's report");
         });
         rig.provider.respond([](const auto& req) -> FakeProvider::Reply {
@@ -1420,22 +1426,47 @@ TEST_CASE("hive: main uses each report as it lands: one early, one dead, one ove
 
 namespace {
 
-// Main asks a worker at work for its report, over and over: how many unread mails it had when each
-// answer came. The worker's command goes on until the third message is with it.
-asio::awaitable<std::vector<std::size_t>> nag(std::shared_ptr<Hive> hive, Rig& rig, Latch& go_on) {
-    const auto box = rig.post.join("main");
-    (void)co_await task(hive, {{"prompt", "x"}, {"background", true}});
-    std::vector<std::size_t> had;
-    for (int i = 0; i < 3; ++i) {
-        if (i == 2) {
-            go_on.open(); // it may end now, and its report is the news
+// Has main written `text` to someone yet? Waited for in a tool, up to 10 s.
+bool written(const RecordingObserver& observer, std::string_view text) {
+    for (int i = 0; i < 2000; ++i) {
+        for (const auto& e : observer.events()) {
+            if (e.starts_with("✉ main → ") && e.ends_with(text)) {
+                return true;
+            }
         }
-        const auto told =
-            co_await task(hive, {{"id", "worker:1"}, {"prompt", "report now"}}, "again");
-        CHECK(told.result.content.starts_with("delivered at worker:1's next tool boundary"));
-        had.push_back(box->count());
+        std::this_thread::sleep_for(5ms);
     }
-    co_return had;
+    return false;
+}
+
+struct Nagged {
+    std::vector<std::string> answers;
+    std::size_t unread = 0; // main's mail when it had the third answer
+};
+
+// Main writes three times to a worker that says nothing: the first two while it still waits for
+// the only slot, which another worker holds, the third once it is at work. Each worker's command
+// goes on until the message it waits for is out.
+asio::awaitable<Nagged> nag(std::shared_ptr<Hive> hive, Rig& rig) {
+    const auto box = rig.post.join("main");
+    (void)co_await task(hive, {{"prompt", "holder"}, {"background", true}}, "h");
+    (void)co_await task(hive, {{"prompt", "silent"}, {"background", true}}, "s");
+    Nagged out;
+    for (const auto* text : {"first", "second"}) {
+        const auto told = co_await task(hive, {{"id", "worker:2"}, {"prompt", text}}, text);
+        out.answers.push_back(told.result.content);
+    }
+    asio::steady_timer timer(co_await asio::this_coro::executor);
+    // It is at work, and the holder's report, the one other mail, is in.
+    for (int i = 0; i < 2000 && (rig.arrived.load() == 0 || box->empty()); ++i) {
+        timer.expires_after(5ms);
+        co_await timer.async_wait(asio::use_awaitable);
+    }
+    (void)box->drain();
+    const auto told = co_await task(hive, {{"id", "worker:2"}, {"prompt", "third"}}, "third");
+    out.answers.push_back(told.result.content);
+    out.unread = box->count();
+    co_return out;
 }
 
 } // namespace
@@ -1443,9 +1474,11 @@ asio::awaitable<std::vector<std::size_t>> nag(std::shared_ptr<Hive> hive, Rig& r
 TEST_CASE("hive: main's third message to a silent worker is answered when there is news",
           "[agent][hive][concurrency]") {
     Rig rig;
-    Latch go_on;
-    rig.tools.add("work", [&go_on](const auto& c, const auto&) {
-        return ok(c, go_on.wait() ? "worked" : "nobody let it go on");
+    rig.width = 1;
+    rig.tools.add("work", [&rig](const auto& c, const auto& ctx) {
+        const bool holds = ctx.agent == "worker:1";
+        rig.arrived += holds ? 0 : 1;
+        return ok(c, written(rig.observer, holds ? "second" : "third") ? "worked" : "no word");
     });
     rig.provider.respond([](const auto& req) -> FakeProvider::Reply {
         if (req.messages.size() == 1) {
@@ -1453,10 +1486,19 @@ TEST_CASE("hive: main's third message to a silent worker is answered when there 
         }
         return say("Status: done");
     });
-    const auto had = with_hive(
-        rig, [&](std::shared_ptr<Hive> hive) { return nag(std::move(hive), rig, go_on); });
-    // Failure first: each answer came at once, and main asked again: eight times in one run.
-    CHECK(had == std::vector<std::size_t>{0, 0, 1});
+    const auto out =
+        with_hive(rig, [&rig](std::shared_ptr<Hive> hive) { return nag(std::move(hive), rig); });
+    REQUIRE(out.answers.size() == 3);
+    for (const auto& answer : out.answers) {
+        CHECK(answer.starts_with("delivered at worker:2's next tool boundary"));
+        // Failure first: one with no slot yet was "at one step" since the machine started.
+        CHECK_FALSE(answer.contains("at one step"));
+    }
+    CHECK_FALSE(out.answers[1].contains("waited for news"));
+    // Failure first: each answer came at once, and main asked again, eight times in one run; then
+    // what main wrote before the run began was not counted.
+    CHECK(out.answers[2].contains("this answer waited for news"));
+    CHECK(out.unread == 1); // its report
 }
 
 namespace {

@@ -307,6 +307,8 @@ struct Hive::Member {
     bool busy = false;
     int sent_back = 0;                               // follow-ups: how often its work did not pass
     int unanswered = 0;                              // main's messages since it last said anything
+    bool background = false;                         // this run's report goes out as mail
+    bool waiting = true;                             // taken for a run that has no slot yet
     std::chrono::steady_clock::time_point started{}; // its run
 
     // Since when it is at the step it is at: it looks at its mail between two.
@@ -378,6 +380,7 @@ void Hive::rest(const std::shared_ptr<Member>& member) {
     deps_.post.leave(member->name); // it reads no more mail: a `send` from here on is refused
     const std::scoped_lock lock(mu_);
     member->busy = false;
+    member->background = false;
     member->finished = ++finished_;
     if (member->agent && !std::ranges::contains(warm_, member)) {
         warm_.push_back(member); // evict_idle() frees it in its turn
@@ -531,7 +534,8 @@ asio::awaitable<CallOutcome> Hive::tell(std::shared_ptr<Hive> self,
     // How often main wrote to this one since it last said anything; a member that writes was heard.
     const auto in_vain = [&] {
         const std::scoped_lock lock(self->mu_);
-        if (const auto at = self->members_.find(to); from == "main" && at != self->members_.end()) {
+        if (const auto at = self->members_.find(to);
+            from == "main" && at != self->members_.end() && !at->second->waiting) {
             // "At its next tool boundary" may be long away: said, with the way out.
             if (const auto step = std::chrono::steady_clock::now() - at->second->step_since();
                 step >= kStepShown) {
@@ -631,15 +635,15 @@ asio::awaitable<void> Hive::watch(std::shared_ptr<Hive> self,
         watching->timer.expires_at(step + limit);
         (void)co_await watching->timer.async_wait(asio::as_tuple(asio::use_awaitable));
         const auto now = std::chrono::steady_clock::now();
-        const auto since = [&] {
+        const auto [waiting, since] = [&] {
             const std::scoped_lock lock(self->mu_);
-            return member->step_since();
+            return std::pair{member->waiting, member->step_since()};
         }();
         if (watching->over) {
             co_return;
         }
-        if (since < watching->began) {
-            step = now; // it still waits for a slot
+        if (waiting) {
+            step = now; // for a slot: no step of its own yet
             continue;
         }
         if (since > step) { // it went on: another step
@@ -1416,6 +1420,8 @@ asio::awaitable<Hive::Report> Hive::run_member(std::shared_ptr<Member> member, s
     {
         std::scoped_lock lock(mu_);
         member->busy = true;
+        member->waiting = false;
+        member->started = std::chrono::steady_clock::now();
         ++running_;
         // Two branches live at once: what a worktree is for. Marked on both.
         if (!member->worktree.empty()) {
@@ -1450,11 +1456,6 @@ asio::awaitable<Hive::Report> Hive::run_member(std::shared_ptr<Member> member, s
     std::optional<TurnEnd> finished;
     std::string internal_error;
     member->brief = brief;
-    {
-        const std::scoped_lock lock(mu_);
-        member->unanswered = 0;
-        member->started = t0;
-    }
     try {
         if (!member->advises) { // it can touch nothing: no audit
             before = co_await tree_state(deps_.shell, member->cwd);
@@ -1582,9 +1583,12 @@ asio::awaitable<Hive::Report> Hive::run_member(std::shared_ptr<Member> member, s
     {
         const std::scoped_lock lock(mu_);
         member->summary = std::string(utf8_prefix(report, kSummaryBytes));
-        --running_;
     }
     rest(member);
+    {
+        const std::scoped_lock lock(mu_);
+        --running_; // after it rests: a hive that runs nothing has nobody busy
+    }
     co_await evict_idle();
     co_return Report{std::move(report), ended};
 }
@@ -1769,7 +1773,10 @@ asio::awaitable<CallOutcome> Hive::task(const provider::ToolCall& call, const Ca
     }
     {
         const std::scoped_lock lock(mu_);
-        background = background || background_ > 0;
+        // Asked of the agents, not of the jobs: one whose report is in is out of the way at once.
+        background = background || std::ranges::any_of(members_, [](const auto& kv) {
+                         return kv.second->busy && kv.second->background;
+                     });
     }
     const auto thinking = thinking_of(call.args);
     if (!thinking) {
@@ -1811,6 +1818,8 @@ asio::awaitable<CallOutcome> Hive::task(const provider::ToolCall& call, const Ca
                 }
                 member = it->second;
                 member->busy = true; // taken under the lookup lock: the next call is mail
+                member->waiting = true;
+                member->unanswered = 0; // here, not as its run begins: main may write before that
                 taken.emplace(*this, member, false);
                 std::erase(warm_, member); // at most kWarmMembers + 1 long
                 // A new turn: the last one's Esc is spent. One arriving from here on counts.
@@ -1895,6 +1904,7 @@ asio::awaitable<CallOutcome> Hive::task(const provider::ToolCall& call, const Ca
     {
         std::scoped_lock lock(mu_);
         ++background_;
+        member->background = true;
         member->busy = true; // no follow-up may slip in before the background run starts
         if (closing_) {
             member->agent->cancel(); // admitted after shutdown's sweep: never left running
