@@ -194,7 +194,7 @@ private:
             auto blocks =
                 bash(std::format("seq {} {}", step * 100'000LL, (step * 100'000LL) + 1500));
             blocks.insert(blocks.begin(),
-                          Say{std::format("Notes of step {}: {}", step, std::string(4000, 'n'))});
+                          Say{std::format("Notes of step {}: {}", step, std::string(6000, 'n'))});
             return blocks;
         }
         case Act::create:
