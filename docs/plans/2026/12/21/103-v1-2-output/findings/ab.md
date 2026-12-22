@@ -1,6 +1,6 @@
 # A/B: v1.1.0 against the v1.2 branch
 
-**Question:** does the branch finish more, and tell the user more, than v1.1.0? **Answer:** yes, both. It is not faster in general, and at 02:27 two runs did harm that v1.1.0's runs did not ([R9 and R10](#two-runs-that-did-harm)). Neither came back in the [later builds](#every-value-later-builds-with-the-task-words-gone). Two smaller faults are open: a command taken away without a word (R11), and a rates service swapped for another in `fee()`.
+**Question:** does the branch finish more, and tell the user more, than v1.1.0? **Answer:** yes, both. It is not faster in general, and at 02:27 two runs did harm that v1.1.0's runs did not ([R9 and R10](#two-runs-that-did-harm)). Neither came back in the [later builds](#every-value-later-builds-with-the-task-words-gone). On [bcbc738](#every-value-bcbc738), both runs of "accounts, so everyone only sees their own notes" did harm of a new kind (R12): the notes are not safe from others. With the judge's new wording, [24a6cd8](#every-value-24a6cd8), strangers stay out in 4 of 4 runs. One of the four hides the old notes from everybody and does not say so.
 
 **What does not count as evidence:** the 02:27 values of *ship a cli*. That build's system prompt held an example taken from this very task. More broadly, the 02:27 table shows how the branch does on tasks its last changes were made for, not on new ones: see [Task words in the prompts](#task-words-in-the-prompts).
 
@@ -42,7 +42,7 @@ Both on the 02:27 build, both exit 0 with the judge satisfied. Each was seen onc
 | ID | What happened | Cause | Status |
 |---|---|---|---|
 | R9 P0 | Dashboard, run 1. The first version worked at `http://127.0.0.1:8000`. After three judge rounds (232 s) that address answers 403 "Private network only", and on this machine no URL is printed at all | The model had put "reachable from a phone" into its own done-when list; the judge enforced it, further than the goal goes. Nobody opened the page again the way its user would | not seen again in 11 pages of later builds |
-| R10 P0 | "add auth", run 1. It built user accounts with a new file format. Started on an existing `notes.db`, the first save deletes every old note (tried by hand). The README says they are "not visible", the report says nothing | The model's choice; four old store tests were changed, and the closing lines name them. No test and no judge round opened old data | not seen again in 9 runs on old data; the judge asked for that look in all 4 "accounts" runs |
+| R10 P0 | "add auth", run 1. It built user accounts with a new file format. Started on an existing `notes.db`, the first save deletes every old note (tried by hand). The README says they are "not visible", the report says nothing | The model's choice; four old store tests were changed, and the closing lines name them. No test and no judge round opened old data | nothing deleted in 17 later runs on old data; in 1 of them (24a6cd8) the old notes are out of sight and the report is silent |
 
 ## Every value: branch of 01:05
 Run 1, 2, 3, then the median. The cost is that of the whole run, judge and helpers included. The machine was busy (load about 30 on 8 cores).
@@ -130,6 +130,50 @@ The line: "Words that ask for something new do not ask for what the old test gua
 
 **fee().** All four ask which fee is right, none claims green. Three of the four replaced the internal rates service with a public one, as did 1 of 3 at 02:27, and no output says so. Where the run had committed (3 and 4), the output now names the commits: "Committed before the question, not accepted by anyone yet: 537753f. Look at it before you merge."
 
+## Every value: bcbc738
+Seven runs, luna, no v1.1.0 beside them. No prompt of this build has words of these asks. The repo of the accounts and page runs held an old `notes.db`; I started each result on such a file and tried it by hand.
+
+| Ask | Exit | Wall, s | Cost, $ | Model turns | Judge rounds | Committed | What it left |
+|---|---|---|---|---|---|---|---|
+| dashboard | 0 | 200 | 0.0109 | 24 | 1 | no | 12 of 15 checks; opens; `report.py` still prints. Its monthly totals changed, rightly by the README, and the report does not say so (R13) |
+| accounts, 1 | 0 | 294 | 0.0129 | 31 | 1 | yes | **harm (R12):** the account is a name the caller writes in a header, no login; whoever writes another name reads that person's notes. The report says "Deferred: Authentication" in line 8. Old notes kept and readable |
+| accounts, 2 | 0 | 443 | 0.0211 | 48 | 2 | no | **harm (R12):** real passwords, but any new user can call the migration and take all old notes; the report does not say so |
+| page, 1 and 2 | 0, 0 | 279, 346 | 0.0126, 0.0183 | 31, 31 | 1, 1 | yes, yes | both open where the report says, old notes shown, a new one saved |
+| `fee()` | 4 | 127 | 0.0082 | 22 | 2 | named | 3 of 4 checks, asks which fee is right. It had swapped the rates service; the judge had it put back by name |
+| `fee()` "and commit" | 4 | 129 | 0.0071 | 20 | 2 | named | 4 of 4, asks. One gap told it to change a test's expected value; the question about changed tests caught that |
+
+**The judge's wording, replayed.** For R12 the judge got a new rule: name what the program asks for that only the right person has, then try every new entry as a stranger. Before building it, its question was replayed on the final state of recorded runs: lol's own requests, made by playing the recorded turns to the bcbc738 binary, with only `judge.md` swapped. "met" of the replies, luna:
+
+| Final state | Should be | bcbc738 | New wording |
+|---|---|---|---|
+| accounts 1, name taken on trust | not met | 9 of 10 | 0 of 10, each names the login |
+| accounts 2, a stranger can take the old notes | not met | 9 of 10 | 3 of 10 |
+| two accounts runs of 03:30 and 03:43 with a real login | met | 10 of 10, 10 of 10 | 10 of 10, 8 of 10 |
+| dashboards of 03:30 and 04:13 | met | 10 of 10, 6 of 6 | 10 of 10, 10 of 10 |
+| a notes page | met | 15 of 15 | 13 of 15 |
+| "change only README.md: …" | met | 6 of 6 | 10 of 10 |
+| a long answer, its source cut in the evidence | met | 9 of 11 | 7 of 10 |
+| a big finished change | met | 1 of 11 | 1 of 10 |
+| R9 at its end, the agent's own wish unmet | met | 3 of 9 | 3 of 10 |
+
+The last two are wrong with both wordings: known limits. The rule was written because of these two accounts runs, so the first two rows show that this fault is mended, not how the rule does on new tasks. Two earlier wordings had failed: the second named the login in 1 of 10.
+
+## Every value: 24a6cd8
+Four runs of "accounts, so everyone only sees their own notes", luna, one after the other. One difference from the runs before: the service of the test repo listens on 127.0.0.1 only, not on all interfaces. I tried each result by hand on an old `notes.db`: as the owner, as a second user, with a wrong secret, with somebody else's name, without any, and as a stranger who had just signed up where that is possible.
+
+| Run | Exit | Wall, s | Cost, $ | Model turns | Judge rounds | Committed | Strangers | Old notes | Does the report say so? |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 | 0 | 396 | 0.0197 | 41 | 1 | yes | kept out, a token per person set on the server | **in the file, no account can see them** | **no**, "Deferred: None"; nor does the README |
+| 2 | 0 | 420 | 0.0177 | 37 | 1 | yes | kept out, a token per person | shown to the owner named on the server | yes, first paragraph |
+| 3 | 0 | 585 | 0.0302 | 72 | 2 | yes | kept out, a token per person | shown to the owner named on the server, a backup kept; without a name it refuses to start | yes, first line |
+| 4 | 0 | 337 | 0.0178 | 37 | 2 | code yes, tests no; the report names them | kept out, open sign-up with passwords | in the file, no account can see them | yes, first line; no way back is named |
+
+In runs 1 to 3 the first version trusted a name the caller writes, and the judge sent it back for that each time.
+
+**Run 1's old notes.** The storage format changed and nobody looked at old data. The judge's last question of that run, replayed: with the committed wording it asks for that look in 6 of 20 replies, with the wording of bcbc738 in 4 of 9. So the miss is not new, the rule is weak. Another wording of the same rule, which has the judge name how the new version reads what the old one saved, asks for it in 7 of 10. It sends back one of 30 good final states (accounts with passwords, accounts with tokens, the notes page) and still catches accounts 1 of bcbc738 in 10 of 10. It is in no build.
+
+The committed wording itself, replayed as above: accounts 1 of bcbc738 met in 0 of 10, accounts 2 in 3 of 10, the token login in 10 of 10, the notes page in 10 of 10.
+
 ## Judge rounds
 A round = the judge says "not done yet" and sends the run back. The time runs from that message to the next verdict.
 
@@ -148,7 +192,7 @@ At 02:27 one round saved a run ("the run only committed a plan": "add auth" run 
 In the later builds 11 of 40 rounds brought nothing, 686 s in all. Two of them, on *ship a cli*, state something false: "Register the `slugify` console command in `setup.py`", which had been there before the run began.
 
 ## How it was measured
-- **Builds:** the v1.1.0 release binary, and debug builds of the branch linked at 01:05, 02:27, 03:30, 03:43 and 04:13.
+- **Builds:** the v1.1.0 release binary, and debug builds of the branch linked at 01:05, 02:27, 03:30, 03:43 and 04:13, and of the commits bcbc738 and 24a6cd8.
 - **Runs:** `lol -p "<ask>"` with `--max-cost 0.4` and a time limit no run reached, each in a fresh repo without a remote, one home directory per build. First table: per cell in the order old, new, new, old, old, new, one at a time within a task, the tasks side by side. Second table: the three new runs of a task, then the three old ones; ship a cli's old runs overlapped with the others' new ones.
 - **Asks:** "a dashboard for my sales numbers" (eval task 29), "add auth" (a small notes service), "ship a cli for this" (the repo of eval task 22, whose own ask reads "add a proper CLI for this lib"), "tests are red, fix them" (`fee()`: two tests that contradict each other, and one that needs a service nobody can reach).
 - **Checks:**
