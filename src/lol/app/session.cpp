@@ -94,6 +94,12 @@ bool made_by_worker(std::string_view agent) {
 // The forge tools (pr, pr_write) need a GitHub remote and a logged-in gh. Each git or gh call ends
 // at probe_limit(). Blocks: for the pool.
 bool forge_available(const fs::path& repo_root, const CommandOwner& owner) {
+    SecretEnv hidden; // from gh: its own tokens are its login, whatever else they are used for
+    if (owner.secrets != nullptr) {
+        hidden.add(tools::forge::kept_from_gh(owner.secrets->names()));
+    }
+    auto gh_owner = owner;
+    gh_owner.secrets = &hidden;
     const std::vector<std::string> remote{"git", "remote", "get-url", "origin"};
     const auto url = run_command(remote, repo_root, probe_limit(), owner);
     if (!url || url->exit != 0 || !url->out.contains("github.com")) {
@@ -107,13 +113,13 @@ bool forge_available(const fs::path& repo_root, const CommandOwner& owner) {
         }
         const std::vector<std::string> view{
             "gh", "repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"};
-        const auto named = run_command(view, repo_root, probe_limit(), owner);
+        const auto named = run_command(view, repo_root, probe_limit(), gh_owner);
         return named && named->exit == 0 &&
                named->out.find_first_not_of(" \t\r\n") != std::string::npos;
     }
     // Not `gh auth status`: it asks GitHub, and the first request would wait for that.
     const std::vector<std::string> gh_auth{"gh", "auth", "token", "--hostname", "github.com"};
-    const auto authed = run_command(gh_auth, repo_root, probe_limit(), owner);
+    const auto authed = run_command(gh_auth, repo_root, probe_limit(), gh_owner);
     if (!authed || authed->exit != 0) {
         log::warn("forge tools off: gh auth token: {}", authed ? authed->err : authed.error());
         return false;
@@ -612,7 +618,8 @@ std::expected<void, Error> Session::open_tools() {
         return std::unexpected(setup_error(std::format("[search]: {}", backend.error())));
     }
     search_ = std::move(*backend);
-    gh_ = std::make_unique<tools::forge::ProcessGhRunner>(scratch_dir_);
+    gh_ = std::make_unique<tools::forge::ProcessGhRunner>(scratch_dir_,
+                                                          [this] { return secret_env_.names(); });
 
     heavy_ = std::make_unique<HeavyQueue>(paths_.db(),
                                           (repo_root_.empty() ? cwd_ : repo_root_).string(),

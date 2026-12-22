@@ -77,6 +77,7 @@ private:
         std::mutex mutex; // a Db is one thread at a time
         std::filesystem::path path;
         std::optional<store::Db> db;
+        bool told = false; // the log knows that a newer lol took lol.db over
     };
 
     class Lease;

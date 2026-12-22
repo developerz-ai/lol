@@ -190,6 +190,10 @@ void quietly(const std::function<void()>& job) {
 BackgroundTasks::Task maintenance_task(store::Paths paths, store::Now now) {
     return [paths = std::move(paths), now = std::move(now)](const std::stop_token& stop) {
         auto db = store::Db::open(paths.db());
+        if (!db && db.error().code == store::Code::newer_schema) {
+            log::info("maintenance: left to the newer lol: {}", db.error().message);
+            return std::string{};
+        }
         if (!db) {
             return db.error().message;
         }

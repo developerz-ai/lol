@@ -334,6 +334,18 @@ TEST_CASE("app: suggest_default goes by the version, and takes no small or speci
     CHECK(suggest_default(Ids{"text-embedding-4", "llama-3"}) == "llama-3");
 }
 
+TEST_CASE("app: suggest_default takes no part of a date for a version", "[app]") {
+    using Ids = std::vector<std::string>;
+    CHECK(suggest_default(Ids{"gpt-5-2025-08-07", "gpt-5.2-pro", "gpt-5"}) == "gpt-5.2-pro");
+    CHECK(suggest_default(Ids{"gpt-4o-2024-11-20", "gpt-4.1", "gpt-4.1-2025-04-14"}) == "gpt-4.1");
+    CHECK(suggest_default(Ids{"claude-opus-4-20250514", "claude-opus-4-1-20250805"}) ==
+          "claude-opus-4-1-20250805");
+    CHECK(suggest_default(Ids{"gpt-6.2-20261224", "gpt-6.2-2026-12-24-preview", "gpt-6.2"}) ==
+          "gpt-6.2");
+    // Only dated ones: the version still decides, not the month.
+    CHECK(suggest_default(Ids{"gpt-5-2025-12-31", "gpt-5.2-2025-02-01"}) == "gpt-5.2-2025-02-01");
+}
+
 TEST_CASE("app: an exact provider/model default wins over a router listing that id", "[app]") {
     TempDir dir;
     const auto file = dir.path() / "config.toml";

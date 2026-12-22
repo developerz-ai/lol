@@ -109,6 +109,26 @@ TEST_CASE("heavy queue: another lol holding lol.db's write lock is a wait, not a
     CHECK(lease.has_value());
 }
 
+TEST_CASE("heavy queue: once a newer lol migrated lol.db, a command runs without a slot", "[app]") {
+    // It was updated while this one works, and this one opens lol.db for its first build only now.
+    const test::TempDir dir;
+    const auto path = dir.path() / "lol.db";
+    const int newer = store::schema_version() + 1;
+    REQUIRE(store::Db::open(path).has_value());
+    SQLite::Database raw(path.string(), SQLite::OPEN_READWRITE);
+    raw.exec(std::format("PRAGMA user_version = {}", newer));
+
+    HeavyQueue queue(path, "/repo", 1, 1);
+    boost::asio::io_context io;
+    const auto first = test::run(io, queue.acquire("make test"));
+    INFO((first.has_value() ? std::string{} : first.error()));
+    REQUIRE(first.has_value());
+    CHECK(test::run(io, queue.acquire("make test")).has_value());
+    CHECK(test::run(io, queue.acquire_small("pytest tests/test_a.py")).has_value());
+    CHECK(raw.execAndGet("PRAGMA user_version").getInt() == newer);
+    CHECK(raw.execAndGet("SELECT COUNT(*) FROM heavy_slots").getInt() == 0);
+}
+
 TEST_CASE("heavy queue: a single test file waits in the small pool, never behind a gate", "[app]") {
     const test::TempDir dir;
     const auto open = [&] {

@@ -1,6 +1,7 @@
 #include "lol/app/tool_services.hpp"
 
 #include "lol/agent/history.hpp"
+#include "lol/app/log.hpp"
 #include "lol/prompt/render.hpp"
 #include "lol/provider/events.hpp"
 #include "lol/store/clock.hpp"
@@ -64,7 +65,8 @@ std::vector<std::string> SkillIndex::names() const {
 
 class HeavyQueue::Lease final : public tools::HeavyLease {
 public:
-    Lease(std::shared_ptr<Ledger> ledger, store::heavy::Slot slot)
+    // Without a slot: the command runs, and counts for nobody.
+    Lease(std::shared_ptr<Ledger> ledger, std::optional<store::heavy::Slot> slot)
         : ledger_(std::move(ledger)), slot_(std::move(slot)) {}
 
     Lease(const Lease&) = delete;
@@ -140,6 +142,14 @@ HeavyQueue::wait_in(std::string_view pool, int slots, std::string label) {
         {
             const std::scoped_lock lock(ledger_->mutex);
             auto db = ledger_->open();
+            if (!db && db.error().code == store::Code::newer_schema) {
+                // lol was updated while this one works. Its queue is not ours to read any more,
+                // and no reason to build nothing until a restart.
+                if (!std::exchange(ledger_->told, true)) {
+                    log::warn("heavy commands run without a slot: {}", db.error().message);
+                }
+                co_return std::make_unique<Lease>(ledger_, std::nullopt);
+            }
             if (!db && !busy(db.error())) {
                 co_return std::unexpected(db.error().message);
             }

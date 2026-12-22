@@ -69,25 +69,29 @@ guards::Loosening unscanned_new_files() {
 // in a screenful, with the count of the rest.
 constexpr std::size_t kLoosenedShown = 40;
 
-// What was already there is matched by file, kind and text, since its line may have moved.
-std::string rows_beyond(const std::vector<guards::Loosening>& before,
-                        const std::vector<guards::Loosening>& after,
-                        std::string_view record) {
+// `rows` without those `known` holds too, matched by file, kind and text, since a line may have
+// moved.
+std::vector<guards::Loosening> beyond(const std::vector<guards::Loosening>& known,
+                                      std::vector<guards::Loosening> rows) {
     const auto key = [](const guards::Loosening& l) {
         return l.file + '\0' + l.what + '\0' + l.text;
     };
-    std::unordered_map<std::string, int> seen; // how often each was there already
-    seen.reserve(before.size());
-    for (const auto& l : before) {
+    std::unordered_map<std::string, int> seen; // how often each is known
+    seen.reserve(known.size());
+    for (const auto& l : known) {
         ++seen[key(l)];
     }
+    std::erase_if(rows, [&](const guards::Loosening& l) {
+        const auto it = seen.find(key(l));
+        return it != seen.end() && it->second-- > 0;
+    });
+    return rows;
+}
+
+std::string shown(const std::vector<guards::Loosening>& rows, std::string_view record) {
     std::string out;
     std::size_t found = 0;
-    for (const auto& l : after) {
-        if (const auto it = seen.find(key(l)); it != seen.end() && it->second > 0) {
-            --it->second;
-            continue;
-        }
+    for (const auto& l : rows) {
         if (++found <= kLoosenedShown) {
             out += l.line == 0 ? std::format("- {}: {}\n", l.file, l.what)
                                : std::format("- {}:{} {}\n", l.file, l.line, l.what);
@@ -136,13 +140,35 @@ loosened_since(ProcessShell& shell, fs::path cwd, std::string commit) {
 
 asio::awaitable<std::string> loosened_rows(ProcessShell& shell,
                                            fs::path cwd,
-                                           std::string commit,
+                                           RunStart start,
                                            std::optional<std::vector<guards::Loosening>> before) {
-    if (!before) {
+    if (!before || start.commit.empty()) {
         co_return std::string{};
     }
-    const auto now = co_await loosened_since(shell, std::move(cwd), commit);
-    co_return now ? rows_beyond(*before, *now, commit) : std::string{};
+    const auto baseline = co_await gate_baseline(shell, cwd, std::move(start));
+    if (!baseline) { // measured from the start, others' merged work would stand here as the run's
+        log::warn("gate check: baseline: {}", baseline.error());
+        co_return std::string{};
+    }
+    auto now = co_await loosened_since(shell, cwd, baseline->tree);
+    if (!now) {
+        co_return std::string{};
+    }
+    if (baseline->commits) { // what a commit holds and the tree does not is what a PR would say
+        auto committed = co_await shell.loosened(baseline->tree, std::move(cwd), "HEAD");
+        if (!committed) {
+            log::warn("gate check: git diff: {}", committed.error());
+            co_return std::string{};
+        }
+        for (auto& l : beyond(*now, beyond(*before, std::move(*committed)))) {
+            l.what += " (in a commit; put back in the working tree only)";
+            now->push_back(std::move(l));
+        }
+    }
+    std::erase_if(*now, [&baseline](const guards::Loosening& l) {
+        return baseline->unknown.contains(l.file);
+    });
+    co_return shown(beyond(*before, std::move(*now)), baseline->tree);
 }
 
 } // namespace lol::app

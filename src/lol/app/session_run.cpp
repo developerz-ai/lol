@@ -725,13 +725,13 @@ Outcome Session::run(Work work) {
             if (refused->paused) {
                 pause(); // the Esc holds for the run that waits, too
             }
-        } else if (refused->paused) {
+        } else if (refused->exit != Exit::budget) {
             append_user(history_, work.prompt); // "the goal" that the next line speaks of
             work.run.model = own_model;
-            work.run.paused = true;
+            work.run.paused = refused->paused; // else the exit cut it short, and lol -c goes on
             set_unfinished(std::move(work.run));
             resumed_ = false;
-            save_end("paused");
+            save_end(refused->paused ? "paused" : "stopped: lol was closed");
         }
         listen_for_news(); // the agent had taken it over
         return std::move(*refused);
@@ -764,8 +764,12 @@ Outcome Session::run(Work work) {
 
     // The checks the run loosened so far (09 § No gate loosening): the judge weighs them, and the
     // report names them.
-    const std::function<asio::awaitable<std::string>()> loosened = [this, &before] {
-        return loosened_rows(*shell_, cwd_, before.commit, before.loosened);
+    const std::function<asio::awaitable<std::string>()> loosened = [this, &before, began] {
+        RunStart start{.commit = before.commit, .at = began};
+        for (const auto& pr : facts_->ledger().entries()) {
+            start.landed.push_back(pr.head_sha);
+        }
+        return loosened_rows(*shell_, cwd_, std::move(start), before.loosened);
     };
     const auto asked = work.prompt;
     auto result = block_on([](Session& s,
@@ -855,11 +859,12 @@ Outcome Session::run(Work work) {
     if (needs_input) {
         out.exit = Exit::input;
         out.asked = asking.pending();
-        out.report = std::format("Needs input: lol stopped to ask.\n{}{}",
-                                 agent::questions_text(out.asked),
-                                 asker_ == nullptr
-                                     ? "Answer and go on: " + cli::next_command(launch_.run, true)
-                                     : "Your next line answers them and goes on.");
+        out.report =
+            std::format("Needs input: lol stopped to ask.\n{}{}",
+                        agent::questions_text(out.asked),
+                        asker_ == nullptr ? "Answer and go on: " +
+                                                cli::next_command(launch_.run, true, session_id_)
+                                          : "Your next line answers them and goes on.");
     }
 
     std::string status = "done";

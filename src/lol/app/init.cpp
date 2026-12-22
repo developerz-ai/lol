@@ -307,9 +307,11 @@ std::span<const Preset> presets() {
 namespace {
 
 // A model's version as its id spells it: "claude-opus-4-8" is {4, 8}, "gpt-6.3-astra" {6, 3}. A
-// number of three digits and more is a date, one before b, k or m a size ("120b", "32k").
+// number of three digits and more is a date, with the month and day behind its year
+// ("gpt-5-2025-08-07" is {5}); one before b, k or m is a size ("120b", "32k").
 std::vector<int> version_of(std::string_view id) {
     std::vector<int> out;
+    bool date = false;
     for (std::size_t at = 0; at < id.size();) {
         const auto from = id.find_first_of("0123456789", at);
         if (from == std::string_view::npos) {
@@ -317,8 +319,9 @@ std::vector<int> version_of(std::string_view id) {
         }
         const auto to = std::min(id.find_first_not_of("0123456789", from), id.size());
         const bool size = to < id.size() && std::string_view{"bkm"}.contains(id[to]);
+        date = to - from == 4 || (date && to - from == 2 && from == at + 1);
         int n = 0;
-        if (to - from < 3 && !size) {
+        if (to - from < 3 && !size && !date) {
             std::from_chars(id.data() + from, id.data() + to, n); // at most two digits: it parses
             out.push_back(n);
         }

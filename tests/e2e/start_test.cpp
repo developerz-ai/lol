@@ -2,6 +2,7 @@
 // goes out, and what they say is folded in when it comes.
 #include "lol/store/db.hpp"
 #include "lol/store/kv.hpp"
+#include "lol/store/sessions.hpp"
 
 #include "support/fake_provider.hpp"
 #include "support/fixture_repo.hpp"
@@ -89,6 +90,28 @@ TEST_CASE("e2e: Esc while the first request waits for git pauses at once and kee
     CHECK(repl.quit());
 }
 
+TEST_CASE("e2e: a line entered just before /exit is there for lol -c", "[e2e]") {
+    Repl repl{answers(1)};
+    const HeldGit git{repl.world(), kStatus};
+    repl.start();
+    repl.type("THE-GOAL");
+    auto db = lol::store::Db::open(repl.world().home() / ".lol" / "lol.db").value();
+    REQUIRE(within(20s, [&] { // its run has begun, and waits for git
+        (void)repl.shows("\x01never\x01", 20ms);
+        const auto session = lol::store::sessions::get(db, 1);
+        return session && session->title == "THE-GOAL";
+    }));
+    CHECK(repl.quit());
+    CHECK(repl.asked().empty());
+    git.release();
+
+    repl.start({"-c"}); // cut short like any run: it goes on by itself
+    CHECK(repl.shows("going on with: THE-GOAL"));
+    REQUIRE(repl.done());
+    CHECK(repl.asked_with("THE-GOAL") > 0);
+    CHECK(repl.quit());
+}
+
 TEST_CASE("e2e: only the first start in a checkout waits for gh's login", "[e2e]") {
     const auto model = answers(1);
     auto provider = FakeProvider::start(model.responder());
@@ -133,6 +156,35 @@ TEST_CASE("e2e: only the first start in a checkout waits for gh's login", "[e2e]
     (void)ask();
     gh.hold();
     CHECK_FALSE(ask());
+}
+
+TEST_CASE("e2e: a provider key in GITHUB_TOKEN is still gh's login; another one gh never sees",
+          "[e2e]") {
+    const auto model = answers(1);
+    auto provider = FakeProvider::start(model.responder());
+    REQUIRE(provider.has_value());
+    auto repo = FixtureRepo::create("calc", {.with_origin = false});
+    REQUIRE(repo.has_value());
+    REQUIRE(repo->git({"remote", "add", "origin", "https://github.com/example/calc.git"}));
+    LolWorld world{(*provider)->base_url()};
+    std::filesystem::create_directories(world.home() / ".lol");
+    std::ofstream(world.home() / ".lol" / "config.toml")
+        << std::format("[hub]\nurl = \"{0}\"\nkey = \"$GITHUB_TOKEN\"\n"
+                       "[other]\nurl = \"{0}\"\nkey = \"$OTHER_KEY\"\n",
+                       (*provider)->base_url());
+    world.set("GITHUB_TOKEN=e2e-hub-key-not-real");
+    world.set("OTHER_KEY=e2e-other-key-not-real");
+    const HeldProgram gh{world,
+                         "gh",
+                         "auth token",
+                         R"([ -n "$GITHUB_TOKEN" ] && [ -z "${OTHER_KEY+set}" ]; exit $?)"};
+    gh.release();
+    const auto ran = world.run(repo->root(), {"-m", "hub/claude-e2e-1", "-p", "hello"});
+    REQUIRE(ran.has_value());
+    INFO(show(*ran));
+    CHECK(ran->exit.code == 0);
+    REQUIRE_FALSE(posts(**provider).empty());
+    CHECK(posts(**provider).front().contains(kOffersPr));
 }
 
 TEST_CASE("e2e: a slow model list holds no first request: its staff joins the run later",

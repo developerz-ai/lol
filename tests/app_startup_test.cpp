@@ -247,6 +247,18 @@ TEST_CASE("app: maintenance runs at start and again 24 h later in the same proce
     CHECK(reports.empty());
 }
 
+TEST_CASE("app: maintenance is a newer lol's once it migrated lol.db", "[app][store]") {
+    const lol::store::test::TempDir dir;
+    const auto paths = lol::store::test::paths_of(dir);
+    REQUIRE(lol::store::Db::open(paths.db()).has_value());
+    SQLite::Database raw(paths.db().string(), SQLite::OPEN_READWRITE);
+    raw.exec(std::format("PRAGMA user_version = {}", lol::store::schema_version() + 1));
+    const lol::store::test::FakeClock clock;
+    // Said on the screen of a run that is none the worse for it, every day it goes on.
+    CHECK(lol::app::maintenance_task(paths, clock.now())(std::stop_token{}).empty());
+    CHECK(raw.execAndGet("SELECT COUNT(*) FROM kv").getInt() == 0); // not even claimed
+}
+
 TEST_CASE("app: exit stops maintenance without waiting for its VACUUM, and gives the day back",
           "[app][store][slow]") {
     const lol::store::test::TempDir dir;

@@ -59,9 +59,10 @@ const Scrubber& no_secrets() {
     return scrubber;
 }
 
-// Closes the process-wide log at the end of a case.
+// Closes the process-wide log at the end of a case, and drops what another case logged before it.
 struct Closer {
-    Closer() = default;
+    Closer() { applog::close(); }
+
     Closer(const Closer&) = delete;
     Closer& operator=(const Closer&) = delete;
     Closer(Closer&&) = delete;
@@ -121,6 +122,7 @@ TEST_CASE("log: keys of two sessions that overlap are redacted whole", "[app]") 
 
 TEST_CASE("log: a process killed right after a line keeps it", "[app]") {
     const lol::test::TempDir dir;
+    const Closer closer;
     const auto logs = (dir / "logs").string();
     const pid_t pid = ::fork();
     REQUIRE(pid >= 0);
@@ -275,6 +277,7 @@ TEST_CASE("log: a line another lol left unfinished does not swallow the next one
 
 TEST_CASE("log: several lols at the limit rotate once and lose nothing", "[app][concurrency]") {
     const lol::test::TempDir dir;
+    const Closer closer;
     fill(dir / "lol.log", kFileBytes - 64);
     constexpr int kProcesses = 8;
     constexpr int kLines = 200;
@@ -404,8 +407,8 @@ TEST_CASE("log: lines held before an open that never comes are never written", "
         const Closer closer;
         applog::warn("setup failed before the log");
     }
-    REQUIRE(applog::open(dir / "logs", no_secrets()));
     const Closer closer;
+    REQUIRE(applog::open(dir / "logs", no_secrets()));
     applog::info("next session");
     const auto lines = lines_of(dir / "logs" / "lol.log");
     REQUIRE(lines.size() == 1);

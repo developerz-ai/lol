@@ -1,5 +1,6 @@
 #pragma once
 
+#include "lol/app/gate_baseline.hpp"
 #include "lol/app/shell.hpp"
 #include "lol/guards/guards.hpp"
 
@@ -20,12 +21,13 @@ namespace lol::app {
 [[nodiscard]] boost::asio::awaitable<std::optional<std::vector<guards::Loosening>>>
 loosened_since(ProcessShell& shell, std::filesystem::path cwd, std::string commit);
 
-// What the tree loosens against `commit` that `before` does not hold, a `- file:line what` row
-// each; empty when it is nothing, or git does not say (nullopt: nor did it then).
+// What the run loosened since `start`, a `- file:line what` row each: not what it took in with a
+// merge, a pull or a rebase (gate_baseline), nor what `before` holds, the tree's own at the start.
+// Empty when it is nothing, or git does not say (nullopt: nor did it then).
 [[nodiscard]] boost::asio::awaitable<std::string>
 loosened_rows(ProcessShell& shell,
               std::filesystem::path cwd,
-              std::string commit,
+              RunStart start,
               std::optional<std::vector<guards::Loosening>> before);
 
 } // namespace lol::app
