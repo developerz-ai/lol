@@ -130,8 +130,11 @@ public:
             const auto r = ::waitpid(pid_, &status, WNOHANG);
             if (r == pid_) {
                 reaped_ = true;
-                // All it left behind: one read takes 4 KiB, and the last words stand at the end.
-                while (pump(std::chrono::steady_clock::now() + std::chrono::milliseconds{50})) {
+                // All it left behind, up to a silence: one read takes 4 KiB, and the last words
+                // stand at the end.
+                constexpr int kSilenceMs = 50;
+                for (pollfd p{.fd = master_, .events = POLLIN, .revents = 0};
+                     ::poll(&p, 1, kSilenceMs) > 0 && take();) {
                 }
                 return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
             }
@@ -152,6 +155,11 @@ private:
         if (::poll(&p, 1, static_cast<int>(left.count())) <= 0) {
             return std::chrono::steady_clock::now() < deadline;
         }
+        return take();
+    }
+
+    // One read of the master; false when the child hung up.
+    bool take() {
         std::array<char, 4096> buf{};
         const auto n = ::read(master_, buf.data(), buf.size());
         if (n <= 0) {

@@ -12,6 +12,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -21,6 +22,7 @@
 #include <format>
 #include <fstream>
 #include <optional>
+#include <span>
 #include <stop_token>
 #include <string>
 #include <thread>
@@ -90,13 +92,15 @@ std::vector<pid_t> children_of(pid_t pid) {
     return out;
 }
 
-// The children of every thread of this process.
-std::vector<pid_t> my_children() {
+// The children of every thread of this process, but for those that are not the test's.
+std::vector<pid_t> my_children(std::span<const pid_t> others = {}) {
     std::vector<pid_t> out;
     for (const auto& task : std::filesystem::directory_iterator("/proc/self/task")) {
         std::ifstream in(task.path() / "children");
         for (pid_t child = 0; in >> child;) {
-            out.push_back(child);
+            if (!std::ranges::contains(others, child)) {
+                out.push_back(child);
+            }
         }
     }
     return out;
@@ -168,6 +172,7 @@ TEST_CASE("run_command: the program starts only once the guard knows its group",
     auto guard = ProcessGuard::start(100ms);
     REQUIRE(guard.has_value());
     DeafGuard deaf{*guard};
+    const auto others = my_children(); // the guard
     std::atomic<int> exit = -1;
     std::jthread command([&] {
         const std::vector<std::string> argv{"sh", "-c", "echo > started"};
@@ -179,8 +184,8 @@ TEST_CASE("run_command: the program starts only once the guard knows its group",
     for (const auto end = std::chrono::steady_clock::now() + 20s;
          child < 0 && std::chrono::steady_clock::now() < end;
          std::this_thread::sleep_for(1ms)) {
-        for (const pid_t pid : my_children()) {
-            child = pid == guard->pid() ? child : pid;
+        for (const pid_t pid : my_children(others)) {
+            child = pid;
         }
     }
     REQUIRE(child > 0);
@@ -256,6 +261,7 @@ TEST_CASE("key command: a kill -9 while it waits for input leaves nothing of it 
     REQUIRE(leftovers.subreaper());
     const lol::app::test::TempDir dir;
     const auto waiting = dir.path() / "waiting";
+    const auto others = my_children();
     const pid_t owner = ::fork();
     REQUIRE(owner >= 0);
     if (owner == 0) {
@@ -294,7 +300,7 @@ TEST_CASE("key command: a kill -9 while it waits for input leaves nothing of it 
     }
     CHECK(gone);
     // The owner's guard ends by itself once the owner is gone; it came to us as an orphan.
-    for (const pid_t orphan : my_children()) {
+    for (const pid_t orphan : my_children(others)) {
         CHECK(reaped_within(orphan, 5s));
     }
 }
