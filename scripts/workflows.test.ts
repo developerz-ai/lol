@@ -293,9 +293,16 @@ describe('ci/release-preflight.sh grades the tag before anything is built (CI15)
     if (r.code !== 0) throw new Error(`git ${args.join(' ')}: ${r.stderr}`);
   };
 
+  /** A run as gh lists it: "<id> <status> <conclusion>", or none at all. */
+  const runs = (text: string): string => {
+    const [id, status, conclusion = ''] = text.split(' ');
+    const other = { event: 'push', headBranch: 'main' };
+    return JSON.stringify(text ? [{ databaseId: Number(id), status, conclusion, ...other }] : []);
+  };
+
   /**
-   * ci: the conclusion gh reports for the commit's push run; published: gh api's answer; musl:
-   * main's release.yml run of the commit, "<id> <status> <conclusion>", empty when it has none.
+   * ci: main's ci.yml run of the commit; published: gh api's answer; musl: its release.yml run.
+   * The fake gh answers as the real one does: the --json fields only, through the --jq filter.
    */
   async function preflight(
     tag: string,
@@ -306,7 +313,12 @@ describe('ci/release-preflight.sh grades the tag before anything is built (CI15)
     const api = { no: 'echo "HTTP 404: Not Found" >&2; exit 1', yes: 'echo "{}"', error: 'exit 1' };
     const f = fakes({
       gh: `case "$1 $2" in
-  "run list") case "$*" in *release.yml*) echo '${musl}' ;; *) echo '${ci}' ;; esac ;;
+  "run list") case "$*" in *release.yml*) runs='${runs(musl)}' ;; *) runs='${runs(ci)}' ;; esac
+    while [ $# -gt 0 ]; do
+      case "$1" in --json) fields=$2 ;; --jq) filter=$2 ;; esac
+      shift
+    done
+    printf '%s' "$runs" | jq -r "map({$fields}) | $filter" ;;
   api*) ${api[published]} ;;
 esac`,
     });
@@ -332,7 +344,7 @@ esac`,
   });
 
   test('a green, annotated, unpublished tag on main passes', async () => {
-    const r = await preflight('v1.2.0', 'success', 'no');
+    const r = await preflight('v1.2.0', '6 completed success', 'no');
     expect(r.stderr).toBe('');
     expect(r.code).toBe(0);
     expect(r.stdout).toContain('release-preflight: v1.2.0 ok');
@@ -340,13 +352,14 @@ esac`,
 
   test('each precondition stops the run with its reason', async () => {
     const cases: [string, string, 'no' | 'yes' | 'error', string][] = [
-      ['v1.2', 'success', 'no', 'not a version'],
-      ['v1.2.1', 'success', 'no', 'not an annotated tag'],
-      ['v1.3.0', 'success', 'no', 'is not on main'],
-      ['v1.2.0', 'failure', 'no', 'ci.yml on'],
-      ['v1.2.0', '', 'no', 'ci.yml on'],
-      ['v1.2.0', 'success', 'yes', 'already published'],
-      ['v1.2.0', 'success', 'error', 'cannot tell whether'],
+      ['v1.2', '6 completed success', 'no', 'not a version'],
+      ['v1.2.1', '6 completed success', 'no', 'not an annotated tag'],
+      ['v1.3.0', '6 completed success', 'no', 'is not on main'],
+      ['v1.2.0', '6 completed failure', 'no', "is 'failure'"],
+      ['v1.2.0', '6 in_progress ', 'no', "is 'in_progress'"],
+      ['v1.2.0', '', 'no', "is 'not run'"],
+      ['v1.2.0', '6 completed success', 'yes', 'already published'],
+      ['v1.2.0', '6 completed success', 'error', 'cannot tell whether'],
     ];
     for (const [tag, conclusion, published, reason] of cases) {
       const r = await preflight(tag, conclusion, published);
@@ -362,21 +375,45 @@ esac`,
 
   test("main's own release build of the commit comes first: its objects make the tag's build short", async () => {
     for (const musl of ['', '7 completed success', '7 completed cancelled'])
-      expect({ musl, code: (await preflight('v1.2.0', 'success', 'no', musl)).code }).toEqual({
+      expect({
         musl,
-        code: 0,
-      });
-    const running = await preflight('v1.2.0', 'success', 'no', '7 in_progress ');
+        code: (await preflight('v1.2.0', '6 completed success', 'no', musl)).code,
+      }).toEqual({ musl, code: 0 });
+    const running = await preflight('v1.2.0', '6 completed success', 'no', '7 in_progress ');
     expect(running.code).toBe(1);
     expect(running.stderr).toContain('gh run watch 7 --exit-status');
-    const red = await preflight('v1.2.0', 'success', 'no', '7 completed failure');
+    const red = await preflight('v1.2.0', '6 completed success', 'no', '7 completed failure');
     expect(red.code).toBe(1);
     expect(red.stderr).toContain('is red: gh run view 7');
   });
 
-  test('release.yml: publish ships the set the previous lol took, and only as it was signed', () => {
-    expect(jobBody(release, 'publish')).toContain('needs: old-update');
-    expect(jobBody(release, 'publish')).toContain('sha256sum -c --strict SHA256SUMS');
+  test('release.yml: publish ships the set the previous lol took, and only as it was signed', async () => {
+    const publish = jobBody(release, 'publish');
+    expect(publish).toContain('needs: old-update');
+    const pick = step(publish, "The first candidate every arch's old lol takes")
+      .replace(/^\s*run: \|\n/, '')
+      .replace(/^ {10}/gm, '');
+    for (const [now, code] of [
+      ['tar', 0],
+      ['changed since', 1],
+    ] as const) {
+      const cwd = mkdtempSync(join(scratch, 'publish-'));
+      mkdirSync(join(cwd, 'passed'));
+      for (const arch of ['x86_64', 'aarch64'])
+        writeFileSync(join(cwd, 'passed', `passed-linux-${arch}`), 'candidates/8\n');
+      mkdirSync(join(cwd, 'candidates', '8'), { recursive: true });
+      writeFileSync(join(cwd, 'candidates', '8', 'lol.gz'), 'gz');
+      writeFileSync(join(cwd, 'candidates', 'lol.tar.gz'), now);
+      const sum = (text: string): string =>
+        new Bun.CryptoHasher('sha256').update(text).digest('hex');
+      writeFileSync(
+        join(cwd, 'candidates', '8', 'SHA256SUMS'),
+        `${sum('gz')}  lol.gz\n${sum('tar')}  lol.tar.gz\n`,
+      );
+      // As GitHub runs a step without a `shell:`.
+      const r = await run(['bash', '-e', '-c', pick], { cwd });
+      expect({ now, code: r.code }).toEqual({ now, code });
+    }
   });
 
   test('release.yml: preflight is the first job of a tag; everything else waits on it', () => {

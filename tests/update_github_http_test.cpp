@@ -212,6 +212,25 @@ TEST_CASE("github http: a GITHUB_TOKEN the API refuses is dropped, not fatal", "
     REQUIRE(http.get(api.url("/repos/o/lol/releases"), kLimit).has_value());
     CHECK(api.requests().size() == 3);
 
+    // A 401 from where the API redirected says nothing about the token, which net left behind.
+    const auto cdn = serving(f.ca, http_response(401, "{}"));
+    const auto cdn_file = cdn.url("/file.gz");
+    const FakeServer redirecting(
+        [&](const Received& got) {
+            return Script{Send{got.target == "/download"
+                                   ? http_response(302, {}, "Location: " + cdn_file + "\r\n")
+                                   : http_response(200, "release")}};
+        },
+        &f.ca);
+    GithubHttp kept(f.options, std::string{"valid"}, redirecting.url(""));
+    const auto download = kept.get(redirecting.url("/download"), kLimit);
+    REQUIRE(!download.has_value());
+    CHECK(download.error().message.ends_with("HTTP 401"));
+    REQUIRE(kept.get(redirecting.url("/repos/o/lol/releases"), kLimit).has_value());
+    const auto asked = redirecting.requests();
+    REQUIRE(asked.size() == 2);
+    CHECK(asked[1].header("Authorization") == "Bearer valid");
+
     // Without a token a 401 is an error like any other: no second try.
     const auto closed = serving(f.ca, http_response(401, "{}"));
     GithubHttp anonymous(f.options, std::nullopt, closed.url(""));

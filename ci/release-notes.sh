@@ -93,7 +93,7 @@ git log --no-merges --format='%s%x1f%b%x1e' "$range" | awk '
         inside = scope != ""
         n = split(scope, names, ",")
         for (i = 1; i <= n; i++) if (!(names[i] in tooling)) inside = 0
-        broken = head ~ /!: $/ || $2 ~ /(^|\n)BREAKING[ -]CHANGE: /
+        broken = subject ~ /^[a-z]+(\([^)]*\))?!: / || $2 ~ /(^|\n)BREAKING[ -]CHANGE: /
         section = "inside"
         if (broken) section = "breaking"
         else if (type == "") section = "other"

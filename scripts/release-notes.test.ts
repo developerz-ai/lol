@@ -93,6 +93,7 @@ beforeAll(async () => {
     'Bump the tool',
     'Revert "feat: shiny"',
   );
+  await release('v1.1.1', 'revert!: restore the old config format', 'revert: a small one');
   for (const n of [1, 2, 3, 4]) await commit(`feat: thing ${n}`, `${FOR_USER}\n- detail ${n}`);
   await release('v1.2.0', 'Something else');
 });
@@ -195,4 +196,10 @@ test('with more than 3 such PRs each is one line: the lists stay readable', asyn
   expect(text).not.toContain('detail');
   expect(text).not.toContain('What changed for you');
   expect(text).toContain('## Other changes\n\n* Something else\n');
+});
+
+test('a breaking subject is Breaking whatever its type', async () => {
+  const text = await notes('v1.1.1');
+  expect(text).toStartWith('## Breaking\n\n* revert!: restore the old config format\n');
+  expect(text).toContain('## Other changes\n\n* revert: a small one\n');
 });

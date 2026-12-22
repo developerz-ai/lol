@@ -520,7 +520,7 @@ TEST_CASE("install.sh refuses a TMPDIR or install dir another user can write, an
     SECTION("a home below an others-writable dir: the fix never names a dir refused as well") {
         const auto home = open / "mine";
         CHECK(f.run("/usr/bin:/bin", {"HOME=" + home.string()}) == 1);
-        CHECK(f.output().contains(std::format("replace files in {} ", open.string())));
+        CHECK(f.output().contains(std::format("replace files in {};", open.string())));
         CHECK(f.output().contains("set LOL_INSTALL_DIR to a directory only you can write"));
         CHECK_FALSE(f.output().contains("$HOME"));
         CHECK(!std::filesystem::exists(home / ".local" / "bin" / "lol"));
@@ -587,32 +587,42 @@ TEST_CASE("install.sh makes a missing install dir the user's alone, whatever the
     CHECK(std::filesystem::exists(f.bin / "lol"));
 }
 
-TEST_CASE("install.sh closes the user's own ~/.local/bin to others, says so, and installs",
+TEST_CASE("install.sh names the one chmod for the user's own open dirs, and changes none itself",
           "[update][slow]") {
     if (!have("curl")) {
         SKIP("needs curl");
     }
     using std::filesystem::perms;
     const Fixture f;
-    // As umask 002 (Ubuntu's default) leaves them: 0775; and once 0777.
+    // As umask 002 leaves them: 0775.
+    constexpr auto k0775 = k0755 | perms::group_write;
     std::filesystem::create_directories(f.bin);
-    const auto extra = GENERATE(perms::none, perms::others_write);
-    for (const auto& dir : {f.bin.parent_path(), f.bin}) {
-        std::filesystem::permissions(dir, k0755 | perms::group_write | extra);
+    const auto local = f.bin.parent_path();
+    for (const auto& dir : {local, f.bin}) {
+        std::filesystem::permissions(dir, k0775);
     }
-    REQUIRE(f.run("/usr/bin:/bin", {"LOL_SKIP_SIGNATURE=1"}) == 0);
-    const auto out = f.output();
-    INFO(out);
-    CHECK(out.contains(
-        std::format("(chmod go-w): {} {}\n", f.bin.string(), f.bin.parent_path().string())));
-    CHECK(out.find("chmod go-w") == out.rfind("chmod go-w")); // one line for both
-    CHECK(mode_of(f.bin) == k0755);
-    CHECK(mode_of(f.bin.parent_path()) == k0755);
-    CHECK(test::read_file(f.bin / "lol") == test::fake_binary("0.2.0"));
-
-    // Nothing left to close, nothing said.
-    REQUIRE(f.run("/usr/bin:/bin", {"LOL_SKIP_SIGNATURE=1"}) == 0);
-    CHECK_FALSE(f.output().contains("chmod"));
+    SECTION("all of them in one command; done as it says, the next run installs") {
+        CHECK(f.run("/usr/bin:/bin", {"LOL_SKIP_SIGNATURE=1"}) == 1);
+        INFO(f.output());
+        CHECK(f.output().contains(std::format(
+            "fix: chmod go-w {} {} and run this again", f.bin.string(), local.string())));
+        CHECK_FALSE(f.output().contains("downloading"));
+        CHECK(mode_of(f.bin) == k0775);
+        CHECK(mode_of(local) == k0775);
+        for (const auto& dir : {local, f.bin}) {
+            std::filesystem::permissions(dir, k0755);
+        }
+        REQUIRE(f.run("/usr/bin:/bin", {"LOL_SKIP_SIGNATURE=1"}) == 0);
+        CHECK(test::read_file(f.bin / "lol") == test::fake_binary("0.2.0"));
+    }
+    SECTION("the parent alone") {
+        std::filesystem::permissions(f.bin, k0755);
+        CHECK(f.run("/usr/bin:/bin", {"LOL_SKIP_SIGNATURE=1"}) == 1);
+        INFO(f.output());
+        CHECK(f.output().contains(
+            std::format("fix: chmod go-w {} and run this again", local.string())));
+        CHECK(mode_of(local) == k0775);
+    }
 }
 
 TEST_CASE("install.sh finds out before the download that it cannot write", "[update][slow]") {

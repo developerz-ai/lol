@@ -103,64 +103,57 @@ uid=$(id -u)
 home=$(cd -P "${HOME:-/nonexistent}" 2>/dev/null && pwd -P) || home=/nonexistent
 in_home() { case $1/ in "$home"/*) ;; *) return 1 ;; esac }
 # Prints the dir's real path (symlinks resolved) when every dir from it up to / is trusted: the
-# caller uses only that path from then on, never the one it was given. Else prints the dir that
-# is not, and fails. A dir of the user's own in $HOME is closed to others on the way, not refused:
-# 0775 is what umask 002 makes. Outside $HOME a group may share it on purpose.
+# caller uses only that path from then on, never the one it was given. Else it prints what is not:
+# exit 1, the user's own dirs that others can write, all of them; exit 2, a dir that is not theirs.
+# It changes no permission: a dir may be shared on purpose, and that is the user's to end.
 trusted_dir() {
-    given=$1 closed='' bad=''
-    real=$(cd -P "$given" 2>/dev/null && pwd -P) || {
-        printf '%s\n' "$given"
-        return 1
+    real=$(cd -P "$1" 2>/dev/null && pwd -P) || {
+        printf '%s\n' "$1"
+        return 2
     }
-    dir=$real
-    while [ -z "$bad" ]; do
+    dir=$real open=''
+    while :; do
         # shellcheck disable=SC2046 # split on purpose: mode, links, uid, ...
         set -- $(ls -ldn "$dir")
+        writable=no
         case $1 in
         ?????????[tT]*) ;;
-        ?????w* | ????????w*)
-            if [ "$3" = "$uid" ] && [ -z "$checked" ] && in_home "$dir" && chmod go-w "$dir" 2>/dev/null; then
-                closed="$closed $dir"
-            else
-                bad=$dir
-            fi
-            ;;
+        ?????w* | ????????w*) writable=yes ;;
         esac
-        case $3 in 0 | "$uid") ;; *) bad=$dir ;; esac
+        if [ "$3" = "$uid" ]; then
+            [ "$writable" = no ] || open="$open $dir"
+        elif [ "$3" != 0 ] || [ "$writable" = yes ]; then
+            printf '%s\n' "$dir"
+            return 2
+        fi
         [ "$dir" != / ] || break
         dir=${dir%/*}
         dir=${dir:-/}
     done
-    [ -z "$closed" ] || say "closed to other users, who could have replaced lol there (chmod go-w):$closed"
-    if [ -n "$bad" ]; then
-        printf '%s\n' "$bad"
+    [ -z "$open" ] || {
+        printf '%s\n' "${open# }"
         return 1
-    fi
-    if [ -n "$closed" ]; then # walked again: until now others could swap a dir under the walk
-        checked=yes
-        trusted_dir "$given"
-        return
-    fi
+    }
     printf '%s\n' "$real"
 }
-# Refuses the dir $1. $2 is the variable that picks another one, $3 a value that would do.
+# Refuses what trusted_dir printed ($2, its exit code is $1). $3 is the variable that picks another
+# dir, $4 a value that would do.
 refuse() {
-    [ -d "$1" ] || die "$1 is not a directory you can enter; nothing was installed"
-    dir=$1 var=$2 example=$3
-    case $home/.local/bin/ in "$dir"/*) example='' ;; esac # it would be refused as well
-    # shellcheck disable=SC2046 # split on purpose: mode, links, uid, ...
-    set -- $(ls -ldn "$dir")
-    fix="chmod go-w $dir, or "
-    [ "$3" = "$uid" ] || fix=''
-    say "another user can replace files in $dir ($1, owner uid $3); nothing was installed"
-    die "fix: ${fix}set $var to a directory only you can write${example:+: $var=$example}"
+    fix="chmod go-w $2 and run this again, or "
+    if [ "$1" -eq 2 ]; then
+        [ -d "$2" ] || die "$2 is not a directory you can enter; nothing was installed"
+        fix=''
+    fi
+    example=$4
+    case $home/.local/bin/ in "${2##* }"/*) example='' ;; esac # it would be refused as well
+    say "another user can replace files in $2; nothing was installed"
+    die "fix: ${fix}set $3 to a directory only you can write${example:+: $3=$example}"
 }
-checked=''
-staging=$(trusted_dir "${TMPDIR:-/tmp}") || refuse "$staging" TMPDIR "\$HOME"
+staging=$(trusted_dir "${TMPDIR:-/tmp}") || refuse $? "$staging" TMPDIR "\$HOME"
 # Made by us, made ours alone: a umask of 002 would leave it group-writable.
 [ -d "$install_dir" ] || (umask 022 && mkdir -p "$install_dir") || die "cannot create $install_dir"
 target=$(trusted_dir "$install_dir") ||
-    refuse "$target" LOL_INSTALL_DIR "\$HOME/.local/bin"
+    refuse $? "$target" LOL_INSTALL_DIR "\$HOME/.local/bin"
 # Before the download, not after it: sudo leaves a ~/.local/bin of root's behind.
 [ -w "$target" ] || {
     fix="run this as root"
