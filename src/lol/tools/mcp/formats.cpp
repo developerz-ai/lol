@@ -219,8 +219,8 @@ json::object codex_server(const toml::table& t, const config::EnvLookup& env) {
     if (const auto* names = t["env_vars"].as_array()) {
         for (const auto& name : *names) {
             if (const auto text = name.value<std::string>()) {
-                if (const auto value = env(*text); value && !vars.contains(*text)) {
-                    vars[*text] = std::string_view(*value);
+                if (env(*text) && !vars.contains(*text)) {
+                    vars[*text] = std::format("${{{}}}", *text); // expand() puts the value in, once
                 }
             }
         }

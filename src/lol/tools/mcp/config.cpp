@@ -218,7 +218,6 @@ EnvLookup with_editor_names(const EnvLookup& env, const std::filesystem::path& r
 
 struct Read {
     ServerConfig server;
-    bool local = false; // Claude Code's local scope beats every file, as it does there
     std::size_t file = 0;
 };
 
@@ -257,19 +256,24 @@ FileContent read_config(std::string_view text,
                 std::format("{}: server {}: {}", source.string(), entry.name, server.error()));
             continue;
         }
-        out.servers.push_back(Read{.server = std::move(*server), .local = entry.local});
+        server->local = entry.local;
+        out.servers.push_back(Read{.server = std::move(*server)});
     }
     return out;
 }
 
-// What a server is, however two agents write it down: the URL, or the command line without npx's
-// `-y` and an `@latest`.
-std::string endpoint(const ServerConfig& c) {
+// What a server is, however two agents write it down: the URL, or the directory and the command
+// line without npx's `-y` and an `@latest`. Empty: unknown, an unset ${VAR}.
+std::string endpoint(const ServerConfig& c, const std::filesystem::path& root) {
     if (c.kind == Kind::http) {
         const auto end = c.url.find_last_not_of('/');
         return c.url.substr(0, end == std::string::npos ? 0 : end + 1);
     }
-    auto out = std::filesystem::path(c.command).filename().string();
+    if (c.command.empty()) {
+        return {};
+    }
+    auto out = (root / c.cwd / "").lexically_normal().string() + '\0' +
+               std::filesystem::path(c.command).filename().string();
     for (std::string_view arg : c.args) {
         if (arg == "-y" || arg == "--yes") {
             continue;
@@ -283,6 +287,11 @@ std::string endpoint(const ServerConfig& c) {
     return out;
 }
 
+// `npx` is `/usr/bin/npx`, but two paths are two programs: one must not get the other's key.
+bool same_program(const ServerConfig& a, const ServerConfig& b) {
+    return a.command == b.command || !a.command.contains('/') || !b.command.contains('/');
+}
+
 KeyValues& credentials(ServerConfig& c) {
     return c.kind == Kind::http ? c.headers : c.env;
 }
@@ -291,9 +300,13 @@ KeyValues& credentials(ServerConfig& c) {
 bool merge(ServerConfig& have, ServerConfig& later) {
     auto& mine = credentials(have);
     auto& theirs = credentials(later);
-    if (later.skip_reason.empty() && (!have.skip_reason.empty() || mine.empty())) {
+    if (later.skip_reason.empty() && !have.skip_reason.empty()) { // it lacks something: the whole
+        later.name = std::move(have.name);
+        have = std::move(later);
+        return true;
+    }
+    if (later.skip_reason.empty() && mine.empty()) {
         mine = std::move(theirs);
-        have.skip_reason.clear();
         return true;
     }
     return !later.skip_reason.empty() || theirs.empty() || theirs == mine;
@@ -316,7 +329,8 @@ ParseResult parse(std::string_view text,
 
 ParseResult load(std::span<const std::filesystem::path> files,
                  const EnvLookup& env,
-                 const std::filesystem::path& root) {
+                 const std::filesystem::path& root,
+                 std::span<const ServerConfig> had) {
     ParseResult out;
     std::vector<Read> found;
     std::set<std::pair<Format, std::string>> off;
@@ -331,17 +345,20 @@ ParseResult load(std::span<const std::filesystem::path> files,
         auto text =
             read_file_upto(file, format == Format::claude_state ? kMaxClaudeState : kMaxFile);
         const auto body = text ? std::move(*text) : std::nullopt;
-        if (!body) {
+        FileContent content;
+        if (body) {
+            content = read_config(*body, file, env, root);
+        } else {
+            content.broken = true;
             problems.push_back(text
                                    ? std::format("{}: too large to be an MCP config", file.string())
                                    : std::move(text.error()));
-            out.unread.push_back(file);
-            continue;
         }
-        auto content = read_config(*body, file, env, root);
         std::ranges::move(content.problems, std::back_inserter(problems));
-        if (content.broken) {
-            out.unread.push_back(file);
+        for (const auto& server : had) {
+            if (content.broken && server.source == file) {
+                content.servers.push_back(Read{.server = server});
+            }
         }
         for (auto& read : content.servers) {
             if (!off.contains({format, read.server.name})) {
@@ -364,15 +381,16 @@ ParseResult load(std::span<const std::filesystem::path> files,
             }
         }
     }
-    std::ranges::stable_partition(found, &Read::local);
+    std::ranges::stable_partition(found, [](const Read& read) { return read.server.local; });
     std::vector<std::pair<std::string, std::size_t>> endpoints; // of out.servers: what, which file
     for (auto& read : found) {
-        auto what = endpoint(read.server);
+        auto what = endpoint(read.server, root);
         bool same = false;
         for (std::size_t i = 0; i < endpoints.size() && !same; ++i) {
             // Two entries of one file are two on purpose.
             same = !what.empty() && endpoints[i].first == what &&
-                   endpoints[i].second != read.file && merge(out.servers[i], read.server);
+                   endpoints[i].second != read.file && same_program(out.servers[i], read.server) &&
+                   merge(out.servers[i], read.server);
         }
         if (same || std::ranges::contains(out.servers, read.server.name, &ServerConfig::name)) {
             continue;

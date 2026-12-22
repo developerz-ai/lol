@@ -5,8 +5,9 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
-#include <chrono>
+#include <ctime>
 #include <format>
+#include <limits>
 #include <stop_token>
 #include <string>
 
@@ -178,6 +179,19 @@ TEST_CASE("tables that only lay a page out are not written as tables", "[tools][
     CHECK(md("<table><tr><td></td><td>a</td><td>b</td></tr><tr><td></td><td></td><td></td></tr>"
              "<tr><td></td><td>1</td><td>2</td></tr></table>") ==
           "| a | b |\n| --- | --- |\n| 1 | 2 |");
+    // nor is what they hide
+    CHECK(md("<table><tr "
+             "hidden><td><pre>no</pre></td></tr><tr><td><pre>yes</pre></td></tr></table>") ==
+          "```\nyes\n```");
+    CHECK(md("<table><tr hidden><td class=\"blob-code\"><span>no</span></td></tr><tr>"
+             "<td class=\"blob-code\"><span>yes</span></td></tr></table>") == "```diff\n yes\n```");
+    // a table with headers is one, code in its cells or not
+    CHECK(md("<table><tr><th>Command</th><th>Effect</th></tr><tr><td><pre>ls -a</pre></td>"
+             "<td>lists</td></tr></table>") ==
+          "| Command | Effect |\n| --- | --- |\n| `ls -a` | lists |");
+    // but a row cannot hold lines
+    CHECK(md("<table><tr><th>Code</th></tr><tr><td><pre>if a:\n  b</pre></td></tr></table>") ==
+          "Code\n\n```\nif a:\n  b\n```");
     // GitHub's review thread: the sign is a class name
     CHECK(md("<table><tr><td class=\"blob-num\" data-line-number=\"7\"></td>"
              "<td class=\"blob-code blob-code-context\">\n   <span>if (x) {</span>\n</td></tr>"
@@ -408,12 +422,13 @@ std::string threads_page(int threads, int depth) {
     return html + "</body></html>";
 }
 
-std::chrono::nanoseconds time_extract(const std::string& html) {
-    auto best = std::chrono::nanoseconds::max();
+// In CPU time: a busy machine counts for nothing.
+std::clock_t time_extract(const std::string& html) {
+    auto best = std::numeric_limits<std::clock_t>::max();
     for (int i = 0; i < 3; ++i) {
-        const auto start = std::chrono::steady_clock::now();
+        const auto start = std::clock();
         const auto page = extract(html, "https://a.example/");
-        best = std::min(best, std::chrono::steady_clock::now() - start);
+        best = std::min(best, std::clock() - start);
         REQUIRE_FALSE(page.markdown.empty());
     }
     return best;
@@ -425,8 +440,8 @@ TEST_CASE("extraction grows with the page, not with its square", "[tools][web][h
     // Four times the depth is four times the page: a pass per node and per vote keeps it linear.
     const auto small = time_extract(threads_page(4, 50));
     const auto large = time_extract(threads_page(4, 200));
-    INFO("small " << small.count() << " ns, large " << large.count() << " ns");
-    CHECK(large < small * 12); // linear is 4 times (8 seen on a busy runner), the square 16
+    INFO("small " << small << ", large " << large);
+    CHECK(large < small * 8); // linear is 4 times, the square 16
 }
 
 TEST_CASE("a stopped extraction returns at once with nothing", "[tools][web][html]") {

@@ -49,6 +49,7 @@ struct Look {
 struct Rendered {
     std::string final_url;
     std::string html; // the DOM after the page's scripts ran
+    int status = 0;   // the page's own answer; 0 = not seen
 };
 
 class Browser {

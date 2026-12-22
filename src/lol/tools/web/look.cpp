@@ -128,6 +128,8 @@ private:
 struct Events {
     Look& look;
     bool loaded = false;
+    std::string frame{}; // the page's own, not an <iframe>'s
+    int page_status = 0; // what the page itself answered, the last time it loaded
     std::unordered_map<std::string, std::string> urls{}; // requests under way: id → URL
     std::chrono::steady_clock::time_point last{};        // when one started or ended, or the load
 
@@ -196,6 +198,9 @@ struct Events {
                 const auto* status = r->if_contains("status");
                 const auto code =
                     status != nullptr && status->is_number() ? status->to_number<int>() : 0;
+                if (str_at(*params, "type") == "Document" && str_at(*params, "frameId") == frame) {
+                    page_status = code;
+                }
                 if (code >= 400) {
                     add(look.failed, std::format("{} {}", code, str_at(*r, "url")));
                 }
@@ -498,6 +503,7 @@ load(Wire& w, Opened& o, const std::string& url, Viewport viewport, bool for_tex
     }
     o.session = std::string(str_at(*attached, "sessionId"));
     o.tab = std::make_shared<Tab>(ex);
+    o.tab->events.frame = o.target; // a tab's main frame has its id
     {
         const std::scoped_lock lock(w.mutex);
         w.tabs.emplace(o.session, o.tab);
@@ -592,6 +598,8 @@ render_in(Wire& w, Opened& o, std::string url) {
     if (out.html.empty()) {
         co_return std::unexpected(std::format("chrome: {} rendered no document", url));
     }
+    const std::scoped_lock lock(w.mutex);
+    out.status = o.tab->events.page_status;
     co_return out;
 }
 

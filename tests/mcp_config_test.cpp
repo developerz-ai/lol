@@ -390,6 +390,7 @@ TEST_CASE("mcp config: one server in two agents' configs is one, by command line
     h.home(".codex/config.toml", R"(
 [mcp_servers.c7]
 command = "/usr/bin/npx"
+cwd = "${workspaceFolder}"
 args = ["@upstash/context7-mcp"]
 [mcp_servers.gh]
 url = "https://gh.example.com/mcp"
@@ -410,6 +411,43 @@ bearer_token_env_var = "TOK"
     CHECK(named(r, "github")->headers == KeyValues{{"Authorization", "Bearer t"}});
     CHECK(named(r, "needs")->skip_reason.empty());
     CHECK(named(r, "needs")->headers == KeyValues{{"A", "literal"}});
+}
+
+TEST_CASE("mcp config: one name and arguments, but another program or directory, is another server",
+          "[tools][mcp]") {
+    Homes h;
+    h.env = {{"KEY", "k"}};
+    h.project(".mcp.json", R"({"mcpServers": {
+        "team": {"command": "/opt/team/server"},
+        "here": {"command": "srv", "cwd": "/a"},
+        "lost": {"command": "run", "cwd": "${SERVER_DIR}"},
+        "x": {"command": "${NOT_SET}"}}})");
+    h.home(".cursor/mcp.json", R"({"mcpServers": {
+        "mine": {"command": "/opt/personal/server", "env": {"K": "secret"}},
+        "there": {"command": "srv", "cwd": "/b"},
+        "found": {"command": "run", "env": {"K": "v"}},
+        "y": {"command": "${NOR_THIS}"}}})");
+    h.home(".codex/config.toml", R"(
+[mcp_servers.plain]
+command = "plain"
+env_vars = ["KEY", "TEMPLATE"]
+)");
+    h.env["TEMPLATE"] = "${REGION}/x"; // a value, not another reference
+    const auto r = h.load();
+    CHECK(r.servers.size() == 8);
+    REQUIRE(named(r, "team") != nullptr);
+    CHECK(named(r, "team")->env.empty()); // the personal server's key is not for the team's
+    CHECK(named(r, "mine") != nullptr);
+    CHECK(named(r, "there") != nullptr);
+    // It cannot start without its directory, so the complete one takes its place, not its parts.
+    REQUIRE(named(r, "lost") != nullptr);
+    CHECK(named(r, "lost")->skip_reason.empty());
+    CHECK(named(r, "lost")->env == KeyValues{{"K", "v"}});
+    CHECK(named(r, "lost")->source.filename() == "mcp.json");
+    CHECK(named(r, "found") == nullptr);
+    REQUIRE(named(r, "plain") != nullptr);
+    CHECK(named(r, "plain")->skip_reason.empty());
+    CHECK(named(r, "plain")->env == KeyValues{{"KEY", "k"}, {"TEMPLATE", "${REGION}/x"}});
 }
 
 TEST_CASE("mcp config: two entries of one file on one command stay two", "[tools][mcp]") {

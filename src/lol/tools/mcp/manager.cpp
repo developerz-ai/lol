@@ -900,24 +900,15 @@ bool Manager::reload_if_changed(FileWatch& watch, const EnvLookup& env) {
     for (const auto& w : watch.paths()) {
         files.push_back(w.path);
     }
-    auto loaded = load(files, env, impl_->options.cwd);
-    const auto rank = [&files](const ServerConfig& c) {
-        return std::ranges::find(files, c.source) - files.begin(); // an earlier file wins a name
-    };
+    std::vector<ServerConfig> had;
+    {
+        const std::scoped_lock lock(impl_->mu);
+        had = impl_->desired;
+    }
+    auto loaded = load(files, env, impl_->options.cwd, had);
     {
         const std::scoped_lock lock(impl_->mu);
         impl_->load_errors = std::move(loaded.errors);
-        for (const auto& had : impl_->desired) {
-            if (!std::ranges::contains(loaded.unread, had.source)) {
-                continue;
-            }
-            const auto same = std::ranges::find(loaded.servers, had.name, &ServerConfig::name);
-            if (same == loaded.servers.end()) {
-                loaded.servers.push_back(had);
-            } else if (rank(had) < rank(*same)) {
-                *same = had;
-            }
-        }
     }
     reconcile(std::move(loaded.servers));
     return true;

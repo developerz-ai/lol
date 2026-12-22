@@ -100,6 +100,33 @@ TEST_CASE("mcp http: a call the user stops is told to the server, which stays up
     CHECK(method_of(http.requests.back()) == "notifications/cancelled");
 }
 
+TEST_CASE("mcp http: closing waits for no server past its deadline", "[tools][mcp]") {
+    boost::asio::io_context io;
+    FakeHttp http;
+    http.replies.push_back(FakeHttp::json_result(init_result(), {{"Mcp-Session-Id", "s"}}));
+    http.replies.push_back(FakeHttp::status(202));
+    http.replies.push_back(FakeHttp::json_result(tools_page("t")));
+    http.replies.push_back(FakeHttp::status(200));
+    Client client(start_http(http, http_config()));
+    REQUIRE(lol::test::run(io, client.handshake(Clock::now() + std::chrono::seconds(5))));
+    http.delay = std::chrono::seconds(4); // it says something now and then: never silent
+    const auto start = Clock::now();
+    SECTION("its own") {
+        lol::test::run(io, client.transport().close(start + std::chrono::milliseconds(50)));
+    }
+    SECTION("that of a second close, while the first still waits") {
+        bool closed = false;
+        boost::asio::co_spawn(io, client.transport().close(), [&closed](const std::exception_ptr&) {
+            closed = true;
+        });
+        REQUIRE(lol::test::run_until(io, [&] { return http.requests.back().method == "DELETE"; }));
+        lol::test::run(io, client.transport().close(Clock::now()));
+        REQUIRE(lol::test::run_until(io, [&] { return closed; }));
+    }
+    CHECK(http.requests.back().method == "DELETE");
+    CHECK(Clock::now() - start < std::chrono::seconds(3));
+}
+
 TEST_CASE("mcp http: a credential echoed by the server never reaches a diagnostic",
           "[tools][mcp]") {
     constexpr std::string_view kToken = "tok-s3cr3t-4242";

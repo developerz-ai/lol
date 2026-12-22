@@ -185,6 +185,30 @@ TEST_CASE("web http: an encoding lol did not ask for is an error that names it",
     CHECK(res.error() == "unsupported Content-Encoding \"br\" (lol decodes gzip and deflate)");
 }
 
+TEST_CASE("web http: codings on lines of their own are one list", "[app][web]") {
+    const auto html = page(5'000);
+    const bool layered = GENERATE(true, false);
+    const FakeServer server([&](const Received&) {
+        const auto once = lol::test::gzip(html);
+        return encoded(layered ? lol::test::gzip(once) : once,
+                       layered ? "gzip\r\nContent-Encoding: gzip"
+                               : "identity\r\nContent-Encoding: gzip",
+                       1000);
+    });
+    boost::asio::io_context ioc;
+    HttpsClient client;
+    NetWebHttp http(client);
+    auto res = run(ioc, http.request(get(server)));
+    if (layered) { // never the page still compressed
+        REQUIRE_FALSE(res.has_value());
+        CHECK(res.error() ==
+              "unsupported Content-Encoding \"gzip, gzip\" (lol decodes gzip and deflate)");
+    } else {
+        REQUIRE(res.has_value());
+        CHECK(res->body == html);
+    }
+}
+
 TEST_CASE("web http: a gzip body cut short is an error, not half a page", "[app][web]") {
     const auto gz = lol::test::gzip(page(20'000));
     const FakeServer server(

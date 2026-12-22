@@ -245,6 +245,9 @@ public:
     void on_notification(NotificationFn fn) override { on_notification_ = std::move(fn); }
 
     boost::asio::awaitable<void> close(Clock::time_point by) override {
+        if (closing_ && by < closing_->expiry()) {
+            closing_->expires_at(by); // closing already: over sooner
+        }
         if (closed_ || session_.empty()) {
             closed_ = true;
             co_return;
@@ -254,10 +257,12 @@ public:
         req.method = "DELETE";
         req.url = config_.url;
         req.headers = base_headers();
-        req.idle_timeout = std::clamp(
-            duration_cast<milliseconds>(by - Clock::now()), milliseconds(1), milliseconds(5'000));
+        const auto limit = std::make_shared<asio::steady_timer>(
+            co_await asio::this_coro::executor, std::min(by, Clock::now() + milliseconds(5'000)));
+        closing_ = limit;
         // Best effort: the server expires the session itself if this does not arrive.
-        (void)co_await http_.request(std::move(req));
+        (void)co_await (http_.request(std::move(req)) || expired(limit));
+        closing_.reset();
         session_.clear();
     }
 
@@ -285,6 +290,12 @@ public:
     [[nodiscard]] bool speaks_first_protocol() const override { return false; }
 
 private:
+    static asio::awaitable<void> expired(std::shared_ptr<asio::steady_timer> limit) {
+        while (Clock::now() < limit->expiry()) { // moving it ends a wait
+            (void)co_await limit->async_wait(asio::as_tuple(asio::use_awaitable));
+        }
+    }
+
     // Diagnostics never carry a response body; text that may (an underlying HTTP error, a
     // server's error message) has every configured credential replaced.
     [[nodiscard]] std::string redact(std::string text) const {
@@ -370,6 +381,7 @@ private:
     std::vector<std::string> secrets_;
     std::string protocol_{kProtocol};
     std::string session_;
+    std::shared_ptr<asio::steady_timer> closing_; // while the DELETE is waited for
     bool expired_ = false;
     std::int64_t next_id_ = 1;
     bool closed_ = false;

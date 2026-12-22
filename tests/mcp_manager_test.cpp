@@ -326,6 +326,43 @@ TEST_CASE("mcp manager: a config saved half way keeps its servers and says where
     CHECK(m.status() == std::vector<std::string>{"both: not connected", "two: not connected"});
 }
 
+TEST_CASE("mcp manager: what a half saved file keeps follows every other rule", "[tools][mcp]") {
+    lol::test::ToolHarness h;
+    auto o = fast_options();
+    o.cwd = h.dir.path();
+    Manager m(h.io.get_executor(), o, nullptr, nullptr);
+    FileWatch watch({{.path = h.dir / ".mcp.json"},
+                     {.path = h.dir / ".claude/settings.json"},
+                     {.path = h.dir / "home/.claude.json"}});
+    const auto reload = [&] {
+        return m.reload_if_changed(watch, process_env()) &&
+               lol::test::run_until(h.io, [&m] { return m.settled(); });
+    };
+    const auto state = [&h](std::string_view entry) {
+        return R"({"projects": {")" + h.dir.path().string() + R"(": {"mcpServers": {)" +
+               std::string(entry) + "}}}}";
+    };
+    put(h.dir,
+        ".mcp.json",
+        R"({"mcpServers": {"db": {"command": "team"}, "no": {"command": "n"}}})");
+    put(h.dir, "home/.claude.json", state(R"("db": {"command": "/nowhere/mine"})"));
+    REQUIRE(reload());
+    SECTION("the user's own server for this project still beats the repo's") {
+        put(h.dir, "home/.claude.json", R"({"projects": )");
+        REQUIRE(reload());
+        const auto why = lol::test::run(h.io, m.call("db", "t", {}));
+        REQUIRE_FALSE(why);
+        CHECK(why.error().contains("/nowhere/mine"));
+    }
+    SECTION("a server turned down meanwhile goes") {
+        put(h.dir, ".mcp.json", R"({"mcpServers": {"db")");
+        put(h.dir, ".claude/settings.json", R"({"disabledMcpjsonServers": ["no"]})");
+        REQUIRE(reload());
+        CHECK_FALSE(has_line(m.status(), "no:"));
+        CHECK(has_line(m.status(), "db: not connected"));
+    }
+}
+
 TEST_CASE("mcp manager: a reload never makes a new server wait for old servers to exit",
           "[tools][mcp][concurrency][slow]") {
     if (lol::test::python3().empty()) {

@@ -37,6 +37,7 @@ struct ServerConfig {
     std::filesystem::path source;
     // Non-empty: the server is not started; this is its `down:` reason (an unset ${VAR}).
     std::string skip_reason;
+    bool local = false; // Claude Code's local scope: beats every file, as it does there
 };
 
 // `${VAR}` and `${VAR:-default}` in one forward pass (no regex: repo-authored text). An unset
@@ -49,7 +50,6 @@ struct ParseResult {
     std::vector<std::string> errors; // in .mcp.json or ~/.lol/mcp.json: "<file>: server x: <why>"
     std::vector<std::string> notes;  // the same in another agent's file, which may hold what lol
                                      // cannot use: for the log
-    std::vector<std::filesystem::path> unread{}; // there, but not a config as a whole (half saved)
 };
 
 // One file's text, in the format its path says; a malformed entry is reported, the rest kept.
@@ -63,9 +63,11 @@ struct ParseResult {
 // line or URL that an earlier file has too is that same server: it gets the later one's env or
 // headers when its own are missing, and only a second account (both set, and different) stays
 // apart. A server switched off in its agent is not one, and hides that agent's own of the name.
+// A file that is no config as a whole (half saved) counts with its servers among `had`.
 [[nodiscard]] ParseResult load(std::span<const std::filesystem::path> files,
                                const EnvLookup& env,
-                               const std::filesystem::path& root = {});
+                               const std::filesystem::path& root = {},
+                               std::span<const ServerConfig> had = {});
 
 // The places of formats.hpp: the project's, then home's.
 [[nodiscard]] std::vector<std::filesystem::path>

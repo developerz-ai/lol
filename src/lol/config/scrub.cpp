@@ -74,7 +74,8 @@ public:
             begin_ = from;
             digit_end_ = 0;
             letter_end_ = 0;
-            for (end_ = from; end_ < text_.size() && in_tail_(text_[end_]); ++end_) {
+            for (end_ = from; end_ < text_.size() && (in_tail_(text_[end_]) || escaped_slash(end_));
+                 ++end_) {
                 if (is_digit(text_[end_])) {
                     digit_end_ = end_ + 1;
                 } else if (is_letter(text_[end_])) {
@@ -91,6 +92,12 @@ public:
     }
 
 private:
+    // JSON may write a value's `/` as `\/`; a chunk may end between the two.
+    [[nodiscard]] bool escaped_slash(std::size_t at) const {
+        return text_[at] == '\\' && in_tail_('/') &&
+               (at + 1 == text_.size() || text_[at + 1] == '/');
+    }
+
     std::string_view text_;
     bool (*in_tail_)(char);
     std::size_t begin_ = std::string_view::npos;

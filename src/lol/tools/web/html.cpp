@@ -920,7 +920,7 @@ private:
         if (boilerplate(n)) {
             return {};
         }
-        if (in(n.tag, kBlock)) {
+        if (in(n.tag, kBlock) && n.tag != "pre") {
             return "\n" + block(n) + "\n";
         }
         if (n.tag == "br") {
@@ -951,7 +951,8 @@ private:
         if (n.tag == "em" || n.tag == "i") {
             return std::format("*{}*", trimmed);
         }
-        if (n.tag == "code" || n.tag == "kbd" || n.tag == "samp" || n.tag == "tt") {
+        if (n.tag == "code" || n.tag == "pre" || n.tag == "kbd" || n.tag == "samp" ||
+            n.tag == "tt") {
             const auto raw = code_text(n);
             // A delimiter longer than any backtick run inside, padded when the code touches one.
             const auto code = collapse(raw);
@@ -1019,16 +1020,27 @@ private:
         return out.empty() ? out : std::format("```diff\n{}```", out);
     }
 
+    // What a row of a Markdown table cannot hold: another table, code of several lines.
+    static bool needs_lines(const Node& n) {
+        if (n.tag == "pre" || n.facts.sample) {
+            const auto code = code_text(n);
+            return code.find('\n', code.find_first_not_of(" \t\r\n")) <
+                   code.find_last_not_of(" \t\r\n");
+        }
+        return n.tag == "table" ||
+               std::ranges::any_of(n.children, [](const auto& c) { return needs_lines(*c); });
+    }
+
     std::string table(const Node& n) {
         std::vector<std::vector<std::string>> rows;
         std::vector<const Node*> trs;
         for (const auto& c : n.children) {
-            if (c->tag == "tr") {
+            if (c->tag == "tr" && !unseen(*c)) {
                 trs.push_back(c.get());
             } else if ((c->tag == "thead" || c->tag == "tbody" || c->tag == "tfoot") &&
                        !unseen(*c)) {
                 for (const auto& r : c->children) {
-                    if (r->tag == "tr") {
+                    if (r->tag == "tr" && !unseen(*r)) {
                         trs.push_back(r.get());
                     }
                 }
@@ -1037,15 +1049,17 @@ private:
         if (auto code = diff(trs); !code.empty()) {
             return code;
         }
-        if (n.facts.holds_code) {
+        const auto has_header = [](const Node* tr) {
+            return std::ranges::any_of(tr->children, [](const auto& c) { return c->tag == "th"; });
+        };
+        if (n.facts.holds_code &&
+            (std::ranges::none_of(trs, has_header) ||
+             std::ranges::any_of(n.children, [](const auto& c) { return needs_lines(*c); }))) {
             return layout(trs);
         }
         std::size_t width = 0;
         bool cut = false;
         for (const auto* tr : trs) {
-            if (unseen(*tr)) {
-                continue;
-            }
             std::vector<std::string> cells;
             for (const auto& td : tr->children) {
                 if ((td->tag != "td" && td->tag != "th") || not_rendered(*td)) {

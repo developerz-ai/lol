@@ -192,9 +192,7 @@ std::string shown_part(std::string_view page,
         cut = page.rfind('\n', limit);
     }
     if (cut == std::string_view::npos || cut < limit / 2) {
-        for (cut = limit; cut > 0 && (static_cast<unsigned char>(page[cut]) & 0xC0U) == 0x80U;) {
-            --cut; // never inside a character
-        }
+        cut = utf8_prefix(page, limit).size(); // never inside a character
     }
     std::string sections;
     std::size_t more = 0;
@@ -210,7 +208,7 @@ std::string shown_part(std::string_view page,
         }
         code = text.starts_with("```") ? !code : code;
         if (at > cut && !code && text.starts_with('#')) {
-            const auto name = std::format("\n  line {}: {}", line, text.substr(0, kSectionName));
+            const auto name = std::format("\n  line {}: {}", line, utf8_prefix(text, kSectionName));
             if (more == 0 && sections.size() + name.size() <= names) {
                 sections += name;
             } else {
@@ -451,20 +449,21 @@ std::string file_url(std::string_view url) {
     constexpr std::string_view kGitHub = "https://github.com/";
     constexpr std::string_view kBlob = "/blob/";
     constexpr std::string_view kGitLabBlob = "/-/blob/";
-    auto at = page.find(kGitLabBlob);
-    if (at != std::string_view::npos) {
-        at += 2;
-    } else if (page.starts_with(kGitHub)) {
+    auto at = std::string_view::npos;
+    if (page.starts_with(kGitHub)) {
         // github.com/<owner>/<repo>/blob/<ref>/<path>: the third part, not a dir called blob.
         const auto repo = page.find('/', kGitHub.size());
         at = repo == std::string_view::npos ? repo : page.find('/', repo + 1);
         if (at == std::string_view::npos || !page.substr(at).starts_with(kBlob)) {
             return {};
         }
+    } else if (at = page.find(kGitLabBlob); at != std::string_view::npos) {
+        at += 2;
     } else {
         return {};
     }
-    return std::format("{}/raw/{}", page.substr(0, at), page.substr(at + kBlob.size()));
+    const auto file = page.substr(at + kBlob.size()); // <ref>/<path>, or it is no file's page
+    return file.contains('/') ? std::format("{}/raw/{}", page.substr(0, at), file) : std::string();
 }
 
 // A challenge the browser did not pass, whatever its size: its title, and hardly any text.
@@ -478,6 +477,7 @@ bool challenge_shown(const Page& page) {
 struct Shown {
     Page page;
     std::string final_url;
+    int status = 0;
 };
 
 asio::awaitable<std::expected<Shown, std::string>> through_chrome(const Request& req,
@@ -496,7 +496,9 @@ asio::awaitable<std::expected<Shown, std::string>> through_chrome(const Request&
     if (looks_blocked(200, "text/html", r->html) || challenge_shown(page)) {
         co_return std::unexpected(std::string("still a challenge page in headless Chrome"));
     }
-    co_return Shown{.page = std::move(page), .final_url = std::move(r->final_url)};
+    co_return Shown{.page = std::move(page),
+                    .final_url = std::move(r->final_url),
+                    .status = r->status != 0 ? r->status : 200};
 }
 
 asio::awaitable<Item> fetch_one(Request req, std::string url, std::size_t index) {
@@ -540,12 +542,16 @@ asio::awaitable<Item> fetch_one(Request req, std::string url, std::size_t index)
     }
     std::string title;
     std::string content;
+    auto where = f.final_url; // of what is shown: Chrome may land elsewhere
+    auto status = f.status;
     std::string ext = "md";
     const bool pdf_body =
         type.find("application/pdf") != std::string::npos || f.body.starts_with("%PDF-");
     if (shown) {
         title = std::move(shown->page.title);
         content = std::move(shown->page.markdown);
+        where = std::move(shown->final_url);
+        status = shown->status;
     } else if (req.raw && (pdf_body || looks_binary(f.body))) {
         // raw: no extraction. A body that is not text is saved and pointed at, never decoded.
         auto bin = save(req.dir, id + (pdf_body ? ".pdf" : ".bin"), f.body);
@@ -586,6 +592,8 @@ asio::awaitable<Item> fetch_one(Request req, std::string url, std::size_t index)
                 r && !r->page.markdown.empty()) {
                 title = r->page.title.empty() ? title : std::move(r->page.title);
                 content = std::move(r->page.markdown);
+                where = std::move(r->final_url);
+                status = r->status;
                 via = "headless Chrome: the page builds itself with JavaScript";
             } else {
                 const auto failed = std::format("headless Chrome could not read it: {}; see it "
@@ -636,7 +644,7 @@ asio::awaitable<Item> fetch_one(Request req, std::string url, std::size_t index)
                 "(question not answered: {}; the page is at {})", answer.error(), saved_note);
         }
     }
-    std::string head = std::format("## {}\nstatus: {}", f.final_url, f.status);
+    std::string head = std::format("## {}\nstatus: {}", where, status);
     if (!via.empty()) {
         head += std::format("\nread by: {}", via);
     }
@@ -653,7 +661,7 @@ asio::awaitable<Item> fetch_one(Request req, std::string url, std::size_t index)
     head += std::format("\nsaved: {}", saved_note);
     // Neither an answer nor a file: the page reached no one.
     co_return Item{.text = std::move(head),
-                   .ok = (shown || f.status < 400) && delivered,
+                   .ok = status < 400 && delivered,
                    .page = std::move(content),
                    .file = saved && req.question.empty() ? *saved : std::filesystem::path{}};
 }

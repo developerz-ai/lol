@@ -54,6 +54,7 @@ struct FakeDevToolsOptions {
     // then its body is empty. Its request is under way all that time, or with `silent` comes last.
     std::chrono::milliseconds data_after{0};
     bool silent = false;
+    int status = 0; // set: the page itself answers with it
     std::string html = "<html><head><title>Shop</title></head><body><main><p>the page as "
                        "the browser rendered it</p></main></body></html>";
 };
@@ -99,9 +100,9 @@ public:
         return calls_;
     }
 
-    // A browser executable in `dir` that writes its argv to dir/argv and its environment to
-    // dir/env, then passes DevTools through;
-    // `exit_now` prints a complaint and exits instead.
+    // A browser executable in `dir` that writes its argv to dir/argv, and to dir/env which of two
+    // variables it was given (the names alone), then passes DevTools through; `exit_now` prints a
+    // complaint and exits instead.
     [[nodiscard]] std::filesystem::path browser(const std::filesystem::path& dir,
                                                 const std::string& name = "chromium",
                                                 bool exit_now = false) const {
@@ -110,7 +111,8 @@ public:
         f << "#!/bin/sh\n";
         f << "for a in \"$@\"; do printf '%s\\n' \"$a\"; done > '" << (dir / "argv").string()
           << "'\n";
-        f << "export -p > '" << (dir / "env").string() << "'\n";
+        f << "echo \"${TEST_PLAIN+TEST_PLAIN} ${TEST_PROVIDER_KEY+TEST_PROVIDER_KEY}\" > '"
+          << (dir / "env").string() << "'\n";
         if (exit_now) {
             f << "echo 'cannot open display' >&2\nexit 1\n";
         } else {
@@ -181,6 +183,14 @@ private:
                      {"exception", {{"description", "TypeError: total is undefined"}}}}}},
                   sid),
             event("Page.loadEventFired", {{"timestamp", 1.0}}, sid)};
+        if (options_.status != 0) { // the main frame has its tab's id
+            events.insert(events.begin(),
+                          event("Network.responseReceived",
+                                {{"type", "Document"},
+                                 {"frameId", "T" + sid.substr(1)},
+                                 {"response", {{"status", options_.status}, {"url", url}}}},
+                                sid));
+        }
         if (!options_.redirect_to.empty()) {
             events.insert(events.begin() + 1,
                           event("Network.requestWillBeSent",

@@ -94,7 +94,11 @@ NetWebHttp::request(tools::web::HttpRequest request) {
     if (length && *length > request.max_body) {
         co_return std::unexpected(too_large); // closing the stream drops the connection
     }
-    const auto coding = net::coding_of(in.header("content-encoding"));
+    std::string codings; // of every such line: a second one names one more layer
+    for (const auto& value : in.headers_named("content-encoding")) {
+        codings.append(codings.empty() ? "" : ", ").append(value);
+    }
+    const auto coding = net::coding_of(codings);
     if (!coding) {
         co_return std::unexpected(describe(coding.error()));
     }

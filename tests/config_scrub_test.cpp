@@ -136,6 +136,8 @@ TEST_CASE("scrub: the signature of a signed URL goes, the rest of the URL stays"
          "https://private-user-images.githubusercontent.com/1/2.png?jwt=" + r()},
         // As HTML and as JSON write the separator.
         {"href=\"/k?a=1&amp;sig=" + base64 + "\"", "href=\"/k?a=1&amp;sig=" + r() + "\""},
+        {R"({"url":"https:\/\/x\/k?sig=aB3\/)" + base64 + "\"}",
+         R"({"url":"https:\/\/x\/k?sig=)" + r() + "\"}"},
         {R"({"url":"https://x/k?a=1\u0026X-Amz-Signature=)" + hex + "\"}",
          R"({"url":"https://x/k?a=1\u0026X-Amz-Signature=)" + r() + "\"}"},
     };

@@ -29,6 +29,7 @@
 #include <exception>
 #include <format>
 #include <functional>
+#include <numeric>
 #include <set>
 #include <utility>
 
@@ -348,14 +349,10 @@ private:
 
     [[nodiscard]] std::vector<std::size_t> in_order() const {
         const auto recent = (Clock::now() - keep_off_).time_since_epoch().count();
-        std::vector<std::size_t> out;
-        for (const bool failed : {false, true}) {
-            for (std::size_t i = 0; i < backends_.size(); ++i) {
-                if ((failed_at_[i] > recent) == failed) {
-                    out.push_back(i);
-                }
-            }
-        }
+        std::vector<std::size_t> out(backends_.size());
+        std::iota(out.begin(), out.end(), 0UZ);
+        // Reads each time once: another search may change it meanwhile.
+        std::ranges::stable_partition(out, [&](std::size_t i) { return failed_at_[i] <= recent; });
         return out;
     }
 

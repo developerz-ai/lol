@@ -481,13 +481,20 @@ TEST_CASE("a file's page on GitHub or GitLab gives the file", "[tools][web][fetc
     f.http.on("https://github.com/o/r/raw/main/src/blob/a.py",
               test::response(200, "a = 1\n", text));
     f.http.on("https://lab.example/g/p/-/raw/main/b.rb", test::response(200, "b = 2\n", text));
+    f.http.on("https://github.com/o/r/raw/main/x/-/blob/y", test::response(200, "a dir called -"));
+    f.http.on("https://site.example/docs/-/blob/start", test::response(200, "<p>no GitLab</p>"));
     f.http.on("https://github.com/o/blob/issues/3", test::response(200, "<p>an issue</p>"));
     f.http.on("https://github.com/o/r/blob/main/gone.py",
               test::response(404, "<p>no such file</p>"));
     const auto r = f.fetch(urls({"https://github.com/o/r/blob/main/src/blob/a.py#L1-L2",
                                  "https://lab.example/g/p/-/blob/main/b.rb?ref_type=heads",
                                  "https://github.com/o/blob/issues/3",
-                                 "https://github.com/o/r/blob/main/gone.py"}));
+                                 "https://github.com/o/r/blob/main/gone.py",
+                                 "https://github.com/o/r/blob/main/x/-/blob/y",
+                                 "https://site.example/docs/-/blob/start"}));
+    CHECK(r.content.contains("a dir called -"));
+    CHECK(r.content.contains("no GitLab"));
+    CHECK(f.http.count("https://site.example/docs/-/raw/start") == 0);
     INFO(r.content);
     CHECK(r.content.find("\n\na = 1\n") != std::string::npos);
     CHECK(r.content.find("\n\nb = 2\n") != std::string::npos);
@@ -752,6 +759,33 @@ TEST_CASE("a page that builds itself with JavaScript is read through headless Ch
           std::string::npos);
     CHECK(r.content.ends_with("the page as the browser rendered it"));
     f.check_nothing_left();
+}
+
+TEST_CASE("a page read through Chrome is named and judged as Chrome found it",
+          "[tools][web][fetch][chrome]") {
+    ChromeFixture f({.status = 404});
+    f.http.on("https://cf.example/", test::response(403, test::web_fixture("blocked_cf.html")));
+    f.http.on("https://app.example/",
+              test::response(200, "<html><body><script src=\"/app.js\"></script></body></html>"));
+    for (const std::string url : {"https://cf.example/", "https://app.example/"}) {
+        const auto r = f.fetch(urls({url}));
+        INFO(r.content);
+        CHECK(r.is_error); // the page behind the challenge does not exist
+        CHECK(r.content.starts_with("## " + url + "cart\nstatus: 404\nread by: headless Chrome"));
+    }
+}
+
+TEST_CASE("a section left out is named in whole characters", "[tools][web][fetch]") {
+    Fixture f;
+    std::string page;
+    while (page.size() < 40'000) {
+        page += "a line of the page\n";
+    }
+    page += "\n# " + std::string(97, 'a') + "é and more\n";
+    f.http.on("https://a.example/", test::response(200, page, {{"Content-Type", "text/markdown"}}));
+    const auto r = f.fetch(urls({"https://a.example/"}));
+    CHECK(r.content.contains("; its sections:\n"));
+    CHECK(simd::valid_utf8(r.content) == r.content);
 }
 
 TEST_CASE("a page that asks for its data after it loaded is read once the data is there",
