@@ -475,8 +475,11 @@ TEST_CASE("app facts: a merge is read from the forms gh takes", "[app]") {
     const std::string six = "\n{\"url\":\"https://github.com/o/r/pull/6\"}";
     CHECK_FALSE(pr_event(shell("gh pr view 6 --json url && gh pr create --fill"),
                          result("exit=1 (9 ms)" + six, true)));
-    CHECK_FALSE(pr_event(shell("cat pr-url.txt; gh pr create --fill"),
-                         result("exit=1 (9 ms)" + six, true)));
+    for (const auto* const line :
+         {"cat pr-url.txt; gh pr create --fill", "tail -1 pr-url.txt; gh pr create --fill"}) {
+        CAPTURE(line);
+        CHECK_FALSE(pr_event(shell(line), result("exit=1 (9 ms)" + six, true)));
+    }
     CHECK_FALSE(pr_event(shell("gh pr view 6 --json url || gh pr create --fill"),
                          result("exit=0 (9 ms)" + six)));
     CHECK_FALSE(pr_event(shell("gh pr view 6 --json url && gh pr create --fill"),

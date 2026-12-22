@@ -1,7 +1,10 @@
 #include "lol/app/run_facts.hpp"
 
+#include "support/temp_dir.hpp"
+
 #include <catch2/catch_test_macros.hpp>
 
+#include <filesystem>
 #include <format>
 #include <set>
 #include <string>
@@ -174,8 +177,14 @@ TEST_CASE("run facts: looking at another run's PR does not make it this run's", 
 }
 
 TEST_CASE("run facts: another repo's PR is none of this ledger's", "[app][ledger]") {
-    const auto known = [](std::string_view line, std::string_view said) {
-        RunFacts facts{"/repo"};
+    const lol::test::TempDir dir;
+    const auto root = std::filesystem::canonical(dir.path()) / "repo";
+    for (const auto* const repo : {".", "vendor", ".claude/worktrees/x", "../other"}) {
+        std::filesystem::create_directories(root / repo / ".git");
+    }
+    std::filesystem::create_directories(root / "app");
+    const auto known = [&root](std::string_view line, std::string_view said) {
+        RunFacts facts{root};
         facts.begin({}, {{.number = 7, .state = "open"}});
         ran(facts,
             "main",
@@ -189,6 +198,7 @@ TEST_CASE("run facts: another repo's PR is none of this ledger's", "[app][ledger
     for (const auto* const line : {"gh pr create --fill -R team/other",
                                    "GH_REPO=team/other gh pr create --fill",
                                    "cd ../other && gh pr create --fill",
+                                   "cd vendor && gh pr create --fill", // a submodule
                                    "cd /elsewhere && gh pr create --fill",
                                    "cd \"$OTHER\" && gh pr create --fill",
                                    "cd && gh pr create --fill"}) {
@@ -207,14 +217,15 @@ TEST_CASE("run facts: another repo's PR is none of this ledger's", "[app][ledger
     CHECK(known("gh api -X PUT repos/team/other/pulls/7/merge", R"({"merged":true})") == "open");
 
     // This repo's, wherever in it the line runs.
-    for (const auto* const line : {"gh pr merge 7 -s",
-                                   "cd /repo && gh pr merge 7",
-                                   "cd app && gh pr merge 7",
-                                   "cd /repo/.claude/worktrees/x && gh pr merge 7"}) {
+    for (const auto& line : {std::string{"gh pr merge 7 -s"},
+                             std::format("cd {} && gh pr merge 7", root.string()),
+                             std::string{"cd app/ && gh pr merge 7 -b https://o.example/notes"},
+                             std::string{"cd .claude/worktrees/x && gh pr merge 7"}}) {
         CAPTURE(line);
         CHECK(known(line, "") == "merged");
     }
-    CHECK(known("cd /repo && git push -u origin x && gh pr create --fill", kNine) == "2 PRs");
+    CHECK(known("git push -u origin x && gh pr create -t x -b https://o.example/1", kNine) ==
+          "2 PRs");
     CHECK(known("cat pr-url.txt; gh pr create --fill || true", kUrl) == "open");
 }
 
@@ -258,6 +269,24 @@ TEST_CASE("run facts: a review whose report says nothing countable is open", "[a
     CHECK(lol::app::review_count("Findings: none").open == 0);
     CHECK(lol::app::pr_named("look at pull/42 please") == 42);
     CHECK(lol::app::pr_named("no number") == 0);
+}
+
+TEST_CASE("run facts: a gate another agent's run overruled goes with no PR", "[app][ledger]") {
+    RunFacts facts{"/repo"};
+    facts.begin({});
+    ran(facts, "main", with_args("1", "bash", {{"command", "bin/check"}}), "exit=0 (3 s)\nok");
+    ran(facts,
+        "worker:a",
+        with_args("2", "bash", {{"command", "bin/check"}}),
+        "exit=1 (3 s)\n1 failed",
+        true);
+    ran(facts,
+        "main",
+        with_args("3", "bash", {{"command", "gh pr create --fill"}}),
+        "exit=0 (1 s)\nhttps://github.com/o/r/pull/12");
+    const auto pr = facts.ledger().find(12).value_or(agent::PrEntry{});
+    CHECK(pr.state == "open");
+    CHECK(pr.gate_cmd.empty());
 }
 
 TEST_CASE("run facts: a PR goes with the gate that ran last, a red one too", "[app][ledger]") {

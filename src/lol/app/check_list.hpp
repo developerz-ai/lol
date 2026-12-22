@@ -39,9 +39,9 @@ public:
         auto operator<=>(const Start&) const = default;
     };
 
-    // The newer start stands, whichever ends last: over the same line, and over a pass of any
-    // check in it when it failed or when nobody knows how it ended. False when `check` is not the
-    // newer one.
+    // The line that started later stands, whichever ends last: over one whose checks it all ran
+    // again, and over a pass of any of them when it did not pass itself. A red `make a && make b`
+    // stays when only `make b` passes later. False when `check` is overruled.
     [[nodiscard]] bool ran(const CheckFact& check, Start start, std::chrono::milliseconds took);
 
     // In the order they ran, without those whose end nobody knows.

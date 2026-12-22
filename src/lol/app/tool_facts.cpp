@@ -284,12 +284,11 @@ std::string_view printed_by(std::string_view result) {
     return row == result.npos ? std::string_view{} : result.substr(row + 1);
 }
 
-// `gh -R o/r pr merge 7`, or a PR by its URL: it may be another repo, whose #7 is not the one of
-// this repo.
+// `gh -R o/r pr merge 7`: it may be another repo, whose #7 is not the one of this repo.
 bool names_repo(std::span<const std::string> words) {
     return std::ranges::any_of(words, [](const std::string& w) {
         return w.starts_with("-R") || w == "--repo" || w.starts_with("--repo=") ||
-               w.starts_with("GH_REPO=") || w.starts_with("https://");
+               w.starts_with("GH_REPO=");
     });
 }
 
@@ -324,7 +323,7 @@ std::vector<PrEvent> gh_events(std::string_view line, std::string_view result) {
         only_creates_tell =
             only_creates_tell &&
             (create || starts(args, {"pr", "merge"}) || starts(args, {"pr", "checks"}) ||
-             starts(words, {"cd"}) || starts(words, {"tail"}) || starts(words, {"git", "add"}) ||
+             starts(words, {"cd"}) || starts(words, {"git", "add"}) ||
              starts(words, {"git", "commit"}) || starts(words, {"git", "push"}));
     }
     const bool each_told = urls.size() == creates;
@@ -405,12 +404,12 @@ std::optional<int> seen_merged(const provider::ToolCall& call, const provider::T
         if (!starts(args, {"pr", "view"})) {
             continue;
         }
-        if (number || names_repo(words)) {
+        const auto named = operands(args.subspan(2), kViewValues);
+        if (number || names_repo(words) || (!named.empty() && named.front().contains("/pull/"))) {
             return std::nullopt; // which of them says so is not known, nor of which repo it is
         }
         state_alone = std::ranges::any_of(
             args, [](const auto& w) { return w.ends_with(".state") && !w.contains(','); });
-        const auto named = operands(args.subspan(2), kViewValues);
         number = named.empty() ? 0 : pr_number(named.front());
     }
     if (!number) {

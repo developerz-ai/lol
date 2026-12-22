@@ -1,5 +1,6 @@
 // The REPL's own commands, `!cmd`, `@path`, `@agent`, Tab and Esc, through a real terminal.
 #include "support/repl.hpp"
+#include <unistd.h>
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -422,6 +423,9 @@ TEST_CASE("e2e: a run that never got to work says why, once", "[e2e]") {
         model.refuses_once(0, why);
     }
     SECTION("its file cannot be read") {
+        if (::geteuid() == 0) {
+            SKIP("root reads through mode 000");
+        }
         line = "fix it as in @notes.txt";
         why = "ermission denied";
     }

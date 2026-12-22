@@ -4,6 +4,7 @@
 #include "lol/agent/history.hpp"
 #include "lol/agent/judge.hpp"
 #include "lol/app/command_line.hpp"
+#include "lol/config/project.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -50,8 +51,8 @@ bool scratch(const std::string& path, const std::string& rel) {
             (path.starts_with("/tmp/") || path.contains("/scratchpad/"))); // $TMPDIR elsewhere
 }
 
-// `cd ../other && gh pr merge 7`: #7 of another repo, unless the directory is known to be in this
-// one.
+// `cd ../other && gh pr merge 7`: maybe #7 of another repo, or of a submodule. lol's worktrees are
+// of this one.
 bool may_leave(std::string_view line, const fs::path& root) {
     return std::ranges::any_of(commands_of(line), [&root](const Command& command) {
         const auto words = words_of(command.text);
@@ -61,9 +62,8 @@ bool may_leave(std::string_view line, const fs::path& root) {
         if (words.size() != 2 || words[1].find_first_of("~$`-") == 0) {
             return true; // where only the shell knows
         }
-        const auto dir = fs::path(words[1]).lexically_normal();
-        const auto rel = dir.is_absolute() ? dir.lexically_relative(root) : dir;
-        return rel.generic_string().starts_with("..");
+        const auto top = config::repo_root(root / words[1]);
+        return !top || (*top != root && !in_repo(top->string(), root).empty());
     });
 }
 
@@ -329,13 +329,15 @@ void RunFacts::note_checks_locked(std::string_view agent,
         if (!checks_.ran(check, start, took)) {
             continue;
         }
-        // A red one counts too: the green one before it is not how the PR stands.
-        auto& gate = gates_[std::string(agent)];
         const auto known = checks_.checks();
-        if (check.exit) {
-            gate = {.cmd = known.back().command, .exit = *check.exit, .fresh = true};
-        } else if (!std::ranges::contains(known, gate.cmd, &CheckList::Check::command)) {
-            gate = {}; // the one it had is in doubt now
+        std::erase_if(gates_, [&known](const auto& gate) { // overruled, whoever ran it
+            return std::ranges::none_of(known, [&gate](const CheckList::Check& c) {
+                return c.command == gate.second.cmd && c.exit == gate.second.exit;
+            });
+        });
+        if (check.exit) { // a red one too: the green one before it is not how the PR stands
+            gates_[std::string(agent)] = {
+                .cmd = known.back().command, .exit = *check.exit, .fresh = true};
         }
     }
 }

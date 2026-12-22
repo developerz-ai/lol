@@ -49,9 +49,12 @@ std::vector<std::string> checks_in(std::string_view line) {
 } // namespace
 
 bool CheckList::overrules(const Entry& newer, const Entry& older) {
+    const auto again = [&newer](const std::string& check) {
+        return std::ranges::contains(newer.checks, check);
+    };
     return newer.command == older.command ||
-           (newer.exit != 0 && older.exit == 0 &&
-            std::ranges::find_first_of(newer.checks, older.checks) != newer.checks.end());
+           (std::ranges::any_of(older.checks, again) &&
+            (std::ranges::all_of(older.checks, again) || (older.exit == 0 && newer.exit != 0)));
 }
 
 bool CheckList::ran(const CheckFact& check, Start start, std::chrono::milliseconds took) {

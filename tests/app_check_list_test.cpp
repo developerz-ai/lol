@@ -113,12 +113,37 @@ TEST_CASE("app checks: one that began before it and ends after it brings no pass
     CHECK(r.checks().empty());
 }
 
+TEST_CASE("app checks: a later line stands over one whose checks it all ran again", "[app]") {
+    const auto* const older_ends = GENERATE("exit=2 (3 ms)", "exit=0 (3 ms)");
+    const auto* const newer_ends = GENERATE("exit=2 (3 ms)", "exit=0 (3 ms)");
+    const bool in_order = GENERATE(true, false);
+    CAPTURE(older_ends, newer_ends, in_order);
+    Rig r;
+    const auto older = r.start("bash", {{"command", "git add -A && make test"}});
+    r.now += 1s;
+    const auto newer = r.start("bash", {{"command", "make build && make test"}});
+    r.end(in_order ? older : newer, in_order ? older_ends : newer_ends);
+    r.end(in_order ? newer : older, in_order ? newer_ends : older_ends);
+    REQUIRE(r.checks() == Names{"make build && make test"});
+    CHECK(r.facts.checks().front().exit == (std::string_view{newer_ends}.contains("=2") ? 2 : 0));
+}
+
+TEST_CASE("app checks: a red line stays when only a part of it passes later", "[app]") {
+    const auto* const later_ends = GENERATE("exit=0 (3 ms)", "exit=2 (3 ms)");
+    Rig r;
+    r.end(r.start("bash", {{"command", "make build && make test"}}), "exit=2 (3 ms)");
+    r.now += 1s;
+    r.end(r.start("bash", {{"command", "make test"}}), later_ends);
+    REQUIRE(r.checks() == Names{"make build && make test", "make test"});
+    CHECK(r.facts.checks().front().exit == 2);
+}
+
 TEST_CASE("app checks: a line that failed takes the older pass of each check in it", "[app]") {
     Rig r;
-    r.bash("make test");
-    r.end(r.start("bash", {{"command", "git add -A && make test"}}), "exit=2 (3 ms)");
-    CHECK(r.checks() == Names{"git add -A && make test"});
-    CHECK(r.facts.checks().front().exit == 2);
+    r.bash("make build && make test");
+    r.now += 1s;
+    r.end(r.start("bash", {{"command", "make test"}}), "exit=2 (3 ms)");
+    CHECK(r.checks() == Names{"make test"});
 }
 
 TEST_CASE("app checks: git and sed change files too, before or after the check on their line",
