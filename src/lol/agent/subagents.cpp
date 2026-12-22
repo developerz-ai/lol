@@ -97,7 +97,9 @@ boost::json::object task_schema() {
                   {"description",
                    "worker (default) | explore | review | plan | advisor (sees the brief alone) | "
                    "a repo role"}}},
-             {"prompt", str},
+             {"prompt",
+              boost::json::object{{"type", "string"},
+                                  {"description", "the brief; only stop goes without"}}},
              {"why",
               boost::json::object{{"type", "string"}, {"description", "what the answer feeds"}}},
              {"files_owned",
@@ -124,7 +126,7 @@ boost::json::object task_schema() {
              {"background",
               boost::json::object{{"type", "boolean"}, {"description", "return at once"}}},
          }},
-        {"required", boost::json::array{"prompt"}},
+        // Nothing is `required`: `stop` takes no prompt, and task() asks for one otherwise.
     };
 }
 
@@ -1757,7 +1759,11 @@ asio::awaitable<CallOutcome> Hive::task(const provider::ToolCall& call, const Ca
     auto prompt = arg_string(call.args, "prompt");
     if (const auto* s = call.args.if_contains("stop");
         s != nullptr && s->is_bool() && s->get_bool()) {
-        const auto stopped = stop(arg_string(call.args, "id"));
+        const auto id = arg_string(call.args, "id");
+        if (id.empty()) {
+            co_return error(call, "task {stop: true} needs the id of the agent to end, or \"all\"");
+        }
+        const auto stopped = stop(id);
         co_return stopped ? CallOutcome{provider::ToolResult{call.id, *stopped}}
                           : error(call, stopped.error());
     }

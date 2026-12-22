@@ -13,7 +13,7 @@
 - Returns only its final message. That message **is** the deliverable: file:line findings, what it changed, what it ran, what it couldn't do.
 - `background: true` → returns an id; the coordinator is woken when it finishes. Many in parallel. **Several tasks in one reply, or one while others are out, go to the background whatever they ask**: main must stay reachable for the user and for each report as it lands; reports arrive one by one, not when the last one ends. Each says who is still out (`finished (still at work: worker:src/net): …`, `finished (nobody else at work): …`), so main gives out the next slice without asking. The answer to a background `task` says that main ends its turn when it has nothing else to do and never polls: a watched worker is no faster, and each look re-sends main's whole context. Words do not stop every model: from the third message in a row to an agent that has said nothing since, the message still goes out at once, but main's answer waits for news (a mail, a line of yours, at most 60 s). A worker that ends without a report (`stopped early`: its model is gone) says what it left in its files; they are free at once, for a follow-up that keeps its context or for another agent. Re-aim a running worker by mail (`task {id}`) rather than a second one.
 - `files_owned` is enforced: a write outside the set fails with "<path> is owned by <agent>, report the collision instead: send {…}", checked where the bytes land, whatever name the tool was called by. Overlap between claims is decided glob against glob, in memory; a glob of more than 256 `{a,b}` alternatives is refused (split it). The one hard guard inside a hive.
-- `task {id, stop: true}` ends an agent now, as an Esc does: its report says what it left, its files are free, and a follow-up goes on with its context. Nothing waits without end for one that hangs: main is told by mail when a background agent has been at one step (a reply, a command) for 15 min, and again each time that doubles; a message to one that has been for 2 min says so too.
+- `task {id, stop: true}` ends an agent now, as an Esc does (no `prompt`: every other call needs one): its report says what it left, its files are free, and a follow-up goes on with its context. Nothing waits without end for one that hangs: main is told by mail when a background agent has been at one step (a reply, a command) for 15 min, and again each time that doubles; a message to one that has been for 2 min says so too.
 - Re-task a live agent with a follow-up (`task {id, prompt}`) instead of spawning a second one on the same paths; it keeps its context.
 
 ## Dynamic, not a roster
@@ -49,7 +49,7 @@ By machine: `clamp(cores / 2 + 2 × heavy slots, 6, 32)` at once; `--width N` ca
 2. Exclusive file set + who else is live on which paths.
 3. Findings as `file:line` + defect + concrete failure scenario.
 4. Permission to drop findings the code contradicts.
-5. No git (no add/commit/branch/stash/push): the coordinator owns git. A worktree worker is the exception, inside its own worktree.
+5. No git that writes (add, commit, branch, stash, checkout, reset, push): the coordinator owns git. Reading it is fine, and is how a review starts: `read {diff}` needs no shell, which explore and review agents do not have. A worktree worker is the exception, inside its own worktree.
 6. No worktrees of its own making, no copies of the repo.
 7. Own tests only, concurrency 1; no "affected" commands that diff the whole tree.
 8. Stop and report a collision; never edit across the line.

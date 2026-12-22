@@ -126,6 +126,25 @@ TEST_CASE("a corrected call keeps the valid optional fields that were sent", "[t
     CHECK(bad.error().find("Try:") == std::string::npos);
 }
 
+TEST_CASE("a corrected call keeps what was sent when the schema requires nothing",
+          "[tools][repair]") {
+    // web, pr, mcp and task: `Try: web {}`, and the good field was said to be invalid.
+    Registry r;
+    REQUIRE(r.add(echo("web", R"({"type":"object","properties":{"queries":{"type":"array",
+        "items":{"type":"string"}},"question":{"type":"string"},"max":{"type":"integer"}}})")));
+    const auto bad = repair(r, "web", json::parse(R"({"queries":["asio"],"max":"many"})"));
+    REQUIRE_FALSE(bad);
+    INFO(bad.error());
+    CHECK(bad.error().contains(R"(Try: web {"queries":["asio"]})"));
+    CHECK_FALSE(bad.error().contains("queries left out"));
+    CHECK_FALSE(bad.error().contains("queries, max left out"));
+    // Nothing of the call is any good: `{}` is valid, and says nothing.
+    const auto none = repair(r, "web", json::parse(R"({"max":"many"})"));
+    REQUIRE_FALSE(none);
+    INFO(none.error());
+    CHECK_FALSE(none.error().contains("Try:"));
+}
+
 TEST_CASE("every Try: is a call that validates and differs from the one sent", "[tools][repair]") {
     // `Try: grep {}` failed again: a suggestion that does not validate is not shown
     const auto r = registry();

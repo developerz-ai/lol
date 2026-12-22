@@ -612,10 +612,12 @@ json::value example_value(const json::value& v, const json::object& schema) {
 json::object example_of(const json::object& schema, const json::object& sent) {
     json::object out;
     const auto* props = schema.if_contains("properties");
-    const auto* req = schema.if_contains("required");
-    if (props == nullptr || !props->is_object() || req == nullptr || !req->is_array()) {
+    if (props == nullptr || !props->is_object()) {
         return out;
     }
+    static const json::array kNoneRequired; // web, pr, mcp, task: what was sent valid still counts
+    const auto* req = schema.if_contains("required");
+    const auto& required = req != nullptr && req->is_array() ? req->get_array() : kNoneRequired;
     const auto& declared = props->get_object();
     std::vector<std::string_view> strays;
     for (const auto& [k, v] : sent) {
@@ -623,7 +625,7 @@ json::object example_of(const json::object& schema, const json::object& sent) {
             strays.push_back(k);
         }
     }
-    for (const auto& r : req->get_array()) {
+    for (const auto& r : required) {
         if (!r.is_string() || !declared.contains(r.get_string())) {
             continue;
         }
@@ -777,16 +779,6 @@ std::string corrected(const Tool& t, std::string_view why, const json::value& se
         }
     }
     auto example = example_of(t.schema, small);
-    // A suggestion that would fail again, is the call that just failed, or holds a text made up
-    // for a field never sent, is no help: then the field list in `why` is the whole answer.
-    // Checked with the big fields as they were sent.
-    auto whole = example;
-    for (const auto k : as_sent) {
-        whole[k] = sent.get_object().at(k);
-    }
-    if (!validate(t.schema, whole) || json::value(whole) == sent || made_up(whole)) {
-        return std::format("{}: {}; you sent {}", t.name, why, shown);
-    }
     // A declared field sent with a bad value is left out of the suggestion: named, so the model
     // does not think it was kept (an unknown field is named in `why` already).
     std::string dropped;
@@ -795,6 +787,18 @@ std::string corrected(const Tool& t, std::string_view why, const json::value& se
             !example.contains(k)) {
             dropped += std::format("{}{}", dropped.empty() ? "" : ", ", std::string_view(k));
         }
+    }
+    // A suggestion that would fail again, is the call that just failed, holds a text made up for a
+    // field never sent, or keeps nothing of what was asked, is no help: then the field list in
+    // `why` is the whole answer.
+    // Checked with the big fields as they were sent.
+    auto whole = example;
+    for (const auto k : as_sent) {
+        whole[k] = sent.get_object().at(k);
+    }
+    if (!validate(t.schema, whole) || json::value(whole) == sent || made_up(whole) ||
+        (whole.empty() && !dropped.empty())) {
+        return std::format("{}: {}; you sent {}", t.name, why, shown);
     }
     std::string rest;
     for (const auto k : as_sent) {

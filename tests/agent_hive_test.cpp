@@ -268,9 +268,11 @@ auto with_hive(Rig& rig, Body body, int threads = 4) {
 
 asio::awaitable<CallOutcome>
 task(const std::shared_ptr<Hive>& hive, boost::json::object args, std::string id = "t1") {
-    auto tool = hive->task_tool();
-    co_return co_await tool.run(call(std::move(id), "task", std::move(args)),
-                                CallContext{"main", {}});
+    // As main's calls go: through its tool set, which checks them against the schema first.
+    FakeTools none;
+    ToolSet tools(none, {hive->task_tool()});
+    co_return co_await tools.call(call(std::move(id), "task", std::move(args)),
+                                  CallContext{"main", {}});
 }
 
 std::string first_text(const lol::provider::Request& req) {
@@ -1535,6 +1537,8 @@ asio::awaitable<std::vector<std::string>> stop_the_stuck(std::shared_ptr<Hive> h
     out.push_back(std::move(last));
     const auto again = co_await task(hive, {{"id", "worker:a"}, {"stop", true}}, "s2");
     out.push_back(again.result.content);
+    const auto whom = co_await task(hive, {{"stop", true}}, "s3");
+    out.push_back(whom.result.content);
     co_return out;
 }
 
@@ -1545,17 +1549,39 @@ TEST_CASE("hive: main hears of an agent stuck at one step, and can stop it",
     Rig rig;
     rig.long_step = 30ms;
     rig.provider.push_hang();
-    // Failure first: main could only write to it, and a run waited for it without end.
+    // Failure first: main could only write to it, and a run waited for it without end; then the
+    // call it was told to make was refused for want of a prompt, and the agent went on.
     const auto out = with_hive(
         rig, [&rig](std::shared_ptr<Hive> hive) { return stop_the_stuck(std::move(hive), rig); });
-    REQUIRE(out.size() == 4);
+    REQUIRE(out.size() == 5);
     CHECK(out[0].starts_with("worker:a is at one step (a reply or a command) for "));
     CHECK(out[0].contains("task {id: \"worker:a\", stop: true} ends it"));
     CHECK(out[1].starts_with("stopping worker:a; its report says what it left"));
     CHECK(out[2].starts_with("stopped early (nobody else at work):\nagent worker:a · "));
     CHECK(out[2].contains("cancelled before it finished"));
     CHECK(out[3] == "worker:a is not running: nothing to stop");
+    CHECK(out[4] == "task {stop: true} needs the id of the agent to end, or \"all\"");
     CHECK(rig.ownership.claim("another", {"a/**"}).has_value()); // its files are free
+}
+
+TEST_CASE("hive: a task with neither a prompt nor a stop is asked for its prompt",
+          "[agent][hive]") {
+    Rig rig;
+    const auto [bare, wrong] = with_hive(
+        rig,
+        [](std::shared_ptr<Hive> hive) -> asio::awaitable<std::pair<CallOutcome, CallOutcome>> {
+            auto first = co_await task(hive, {{"role", "worker"}, {"stop", false}});
+            // A bad field beside a good prompt: the call offered instead still has the prompt.
+            auto second = co_await task(hive, {{"prompt", "fix it"}, {"thinking", "max"}}, "t2");
+            co_return std::pair{std::move(first), std::move(second)};
+        });
+    CHECK(bare.result.is_error);
+    CHECK(bare.result.content == "task needs a prompt: the brief for the agent");
+    INFO(wrong.result.content);
+    CHECK(wrong.result.is_error);
+    CHECK(wrong.result.content.contains("thinking must be one of"));
+    CHECK(wrong.result.content.contains(R"(Try: task {"prompt":"fix it"})"));
+    CHECK(rig.provider.requests().empty());
 }
 
 namespace {
