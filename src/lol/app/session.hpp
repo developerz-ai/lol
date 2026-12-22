@@ -108,8 +108,9 @@ struct Launch {
 struct Outcome {
     Exit exit = Exit::done;
     std::string report;
-    bool paused = false;   // Esc ended the step: the next plain line goes on with the same run
-    std::string blocked{}; // only a person can fix it (payment, a refused key), and what it is
+    bool paused = false; // Esc ended the step: the next plain line goes on with the same run
+    // Only a person can fix it (payment, a refused key, a file it cannot read), and what it is.
+    std::string blocked{};
     std::vector<agent::Question> asked{}; // Exit::input: what the run stopped to ask
 };
 
@@ -314,6 +315,10 @@ public:
     // own, so it gets their whole environment; for the others see harness_owner().
     [[nodiscard]] CommandOwner command_owner();
 
+    // Of what runs for the project (git and its hooks, a worktree's setup, a command file's
+    // `!cmd`): it gets no provider key.
+    [[nodiscard]] CommandOwner harness_owner();
+
     // On a strand of its own: several threads run io_. Where `task` races two waits (`||`,
     // cancel_after), both can end on other threads, and the task resume, while this thread is
     // still setting the race up.
@@ -331,9 +336,6 @@ public:
 private:
     explicit Session(Launch launch);
 
-    // Of what runs for the project (git and its hooks, a worktree's setup, a command file's
-    // `!cmd`): it gets no provider key.
-    [[nodiscard]] CommandOwner harness_owner();
     [[nodiscard]] std::expected<void, Error> open_store();
     [[nodiscard]] std::expected<void, Error> open_config();
     // tools::Services hooks: every process group a tool starts, recorded in lol.db (the next start

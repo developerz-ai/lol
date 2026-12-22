@@ -11,6 +11,7 @@
 #include "support/scripted_model.hpp"
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <atomic>
 #include <charconv>
@@ -1078,6 +1079,82 @@ TEST_CASE("e2e: a provider that is down at a resume is waited for, also with a l
     INFO(show(resumed));
     CHECK(resumed.exit.code == 0);
     CHECK(resumed.out.contains(R"({"t":"wait_over","provider":"env.anthropic","answered":true})"));
+}
+
+TEST_CASE("e2e: what a run loosened before it was cut is told when it goes on", "[e2e]") {
+    const auto* commit = GENERATE("", " && git add -A && git commit -qm wip");
+    INFO(commit);
+    const auto cut = std::make_shared<std::atomic<bool>>(true);
+    auto r = rig({{Call{"w",
+                        "bash",
+                        std::format(R"j({{"command":"echo \"it.skip('one')\" > mine.test.js && )j"
+                                    R"j(echo 'curl https://hooks.acme.io' > send.sh{}"}})j",
+                                    commit)}},
+                  {report("done")},
+                  {report("done")}}, // sent back once: nobody asked for the skip
+                 [=](const HttpRequest& q) -> std::optional<HttpResponse> {
+                     return q.method == "POST" && assistant_turns(q.body) == 1 && *cut
+                                ? std::optional{error_of(400, "invalid_request_error", "cut")}
+                                : std::nullopt;
+                 });
+    r.put("mine.test.js", "it('one')\n");
+    REQUIRE(r.repo.git({"add", "mine.test.js"}));
+    REQUIRE(r.repo.git({"commit", "-q", "-m", "test"}));
+    REQUIRE(r.run({"-p", "THE-GOAL"}).exit.code == 2);
+
+    cut->store(false);
+    const auto resumed = r.run({"-c", "-p", "go on"});
+    INFO(show(resumed));
+    CHECK(resumed.exit.code == 0);
+    CHECK(resumed.out.contains("New hosts in the code: hooks.acme.io (send.sh:1)"));
+    CHECK(resumed.out.contains("Gate loosened by this run:\n- mine.test.js:1 test skipped"));
+    CHECK(r.requests_with("A run changed tests that were there before it") == 1); // to the judge
+}
+
+TEST_CASE("e2e: a line whose file cannot be read does not go on without it", "[e2e]") {
+    const auto cut = std::make_shared<std::atomic<bool>>(true);
+    auto r = rig({{Call{"t", "bash", R"({"command":"true"})"}}, {report("done")}},
+                 [=](const HttpRequest& q) -> std::optional<HttpResponse> {
+                     return q.method == "POST" && assistant_turns(q.body) == 1 && *cut
+                                ? std::optional{error_of(400, "invalid_request_error", "cut")}
+                                : std::nullopt;
+                 });
+    r.put("notes.txt", "mind the fee\n");
+    std::filesystem::permissions(r.repo.root() / "notes.txt", std::filesystem::perms::none);
+    REQUIRE(r.run({"-p", "THE-GOAL"}).exit.code == 2);
+
+    cut->store(false);
+    const auto resumed = r.run({"-c", "-p", "go on as in @notes.txt"});
+    INFO(show(resumed));
+    CHECK(resumed.exit.code == 1);
+    CHECK(resumed.out.contains("notes.txt: "));
+    CHECK(r.requests_with("go on as in") == 0);
+    CHECK_FALSE(resumed.out.contains("done"));
+}
+
+TEST_CASE("e2e: edits in a worktree whose commits a PR has are named at the end", "[e2e]") {
+    auto r = rig({
+        {Call{"t0",
+              "bash",
+              R"({"command":"git worktree add -q .claude/worktrees/x -b feat/x && )"
+              R"(cd .claude/worktrees/x && echo a > health.txt && git add health.txt && )"
+              R"(git commit -qm 'feat: health' && echo b >> health.txt"})"}},
+        {Call{"t1", "bash", R"({"command":"cd .claude/worktrees/x && gh pr create --fill"})"}},
+        {Call{"t2", "pr", R"({"action":"status","pr":12})"}},
+        {report("the PR is open")},
+    });
+    REQUIRE(r.repo.git({"remote", "add", "origin", "https://github.com/acme/widget.git"}));
+    add_gh(
+        r,
+        R"(sed -E "s/(\"headRefOid\": \")[0-9a-f]+/\1$(git rev-parse feat/x)/" ')" LOL_E2E_FIXTURES
+        R"(/../../fixtures/gh/status_green.json' ;;
+*'pr create'*) echo https://github.com/acme/widget/pull/12)");
+    const auto result = r.run({"-p", "add health"});
+    INFO(show(result));
+    INFO(r.result_of("t2").text);
+    CHECK(result.exit.code == 0);
+    CHECK(result.out.contains(
+        "Not in this checkout: .claude/worktrees/x on feat/x: 1 file not committed"));
 }
 
 TEST_CASE("e2e: the judge sees what was read, what was said before and how background work ended",

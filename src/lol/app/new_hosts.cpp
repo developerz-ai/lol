@@ -1,8 +1,6 @@
 #include "lol/app/new_hosts.hpp"
 
-#include "lol/agent/commands.hpp"
 #include "lol/app/log.hpp"
-#include "lol/guards/hosts.hpp"
 #include "lol/tools/fs.hpp"
 
 #include <algorithm>
@@ -12,6 +10,7 @@
 #include <format>
 #include <iterator>
 #include <ranges>
+#include <set>
 #include <string_view>
 #include <system_error>
 #include <utility>
@@ -127,26 +126,68 @@ in_new_files(ProcessShell& shell, fs::path cwd, agent::UserWorkLimits limits) {
     co_return out;
 }
 
+// Finds whole host names, in any case, in a text that comes in pieces.
+class Finder {
+public:
+    explicit Finder(const std::vector<std::string>& hosts) : hosts_(hosts) {}
+
+    void feed(std::string_view chunk) {
+        for (const char c : chunk) {
+            const char low = c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
+            const bool of_a_name = plain(low) || low == '.' || low == '-' || low == '_' ||
+                                   static_cast<unsigned char>(low) >= 0x80;
+            if (!of_a_name) {
+                look_up();
+            } else if (name_.size() <= kLongest) { // a longer one is no host
+                name_ += low;
+            }
+        }
+    }
+
+    [[nodiscard]] std::set<std::string, std::less<>> found() && { return std::move(found_); }
+
+private:
+    static constexpr std::size_t kLongest = 253;
+
+    static bool plain(char c) { return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'); }
+
+    void look_up() {
+        // Without what the sentence put around it.
+        while (!name_.empty() && !plain(name_.back())) {
+            name_.pop_back();
+        }
+        name_.erase(name_.begin(), std::ranges::find_if(name_, plain));
+        if (std::ranges::contains(hosts_, name_)) {
+            found_.insert(name_);
+        }
+        name_.clear();
+    }
+
+    const std::vector<std::string>& hosts_;
+    std::string name_;
+    std::set<std::string, std::less<>> found_;
+};
+
 // Those of `hosts` that a file of `tree` holds, a README or a test too: the repository knew them.
-asio::awaitable<Hosts> known_in(ProcessShell& shell,
-                                fs::path cwd,
-                                std::string tree,
-                                const std::vector<std::string>& hosts) {
-    std::string command = "cd \"$(git rev-parse --show-toplevel)\" && for h in";
+asio::awaitable<std::set<std::string, std::less<>>> known_in(
+    ProcessShell& shell, fs::path cwd, std::string tree, const std::vector<std::string>& hosts) {
+    std::vector<std::string> argv{
+        "sh",
+        "-c",
+        "cd \"$(git rev-parse --show-toplevel)\" && { git grep --no-color "
+        "-hiIF \"$@\"; [ $? -le 1 ]; }", // 1: in no file
+        "sh"};
     for (const auto& host : hosts) {
-        command += " " + agent::shell_quote(host);
+        argv.insert(argv.end(), {"-e", host});
     }
-    command += std::format("; do git grep -qiwIF -e \"$h\" {} && echo \"$h\"; done; true", tree);
-    const auto found = co_await shell.run(std::move(command), std::move(cwd));
-    if (!found || found->exit_code != 0) { // told as new, which a reader can check
-        log::warn("new hosts: git grep: {}", found ? found->output : found.error());
-        co_return Hosts{};
+    argv.push_back(std::move(tree));
+    Finder finder(hosts);
+    const auto ran = co_await shell.stream(
+        std::move(argv), std::move(cwd), [&finder](std::string_view chunk) { finder.feed(chunk); });
+    if (!ran) { // told as new, which a reader can check
+        log::warn("new hosts: git grep: {}", ran.error());
     }
-    Hosts out;
-    for (const auto line : std::views::split(found->output, '\n')) {
-        out.emplace(std::string_view(line));
-    }
-    co_return out;
+    co_return std::move(finder).found();
 }
 
 std::string joined(const std::vector<std::string>& names) {
@@ -188,7 +229,8 @@ asio::awaitable<std::expected<std::string, std::string>> told(ProcessShell& shel
     std::vector<std::string> rows;
     for (std::size_t i = 0; i < change->added.size(); ++i) {
         const auto& use = change->added[i];
-        if (guards::no_stranger(use.host) || before.contains(use.host) ||
+        if (guards::no_stranger(use.host) ||
+            std::ranges::contains(before, use.host, &guards::HostUse::host) ||
             baseline->unknown.contains(use.file) || std::ranges::contains(hosts, use.host)) {
             continue;
         }
@@ -216,9 +258,8 @@ asio::awaitable<std::expected<std::string, std::string>> told(ProcessShell& shel
 
 asio::awaitable<std::optional<Hosts>>
 hosts_since(ProcessShell& shell, fs::path cwd, std::string commit, agent::UserWorkLimits limits) {
-    Hosts out;
     if (commit.empty()) {
-        co_return out;
+        co_return Hosts{};
     }
     auto change = co_await changed(shell, cwd, std::move(commit), {});
     auto fresh = co_await in_new_files(shell, std::move(cwd), limits);
@@ -229,12 +270,8 @@ hosts_since(ProcessShell& shell, fs::path cwd, std::string commit, agent::UserWo
     if (!fresh->whole) { // one not read here could pass for the run's later
         co_return std::nullopt;
     }
-    for (const auto* uses : {&change->added, &fresh->uses}) {
-        for (const auto& use : *uses) {
-            out.insert(use.host);
-        }
-    }
-    co_return out;
+    std::ranges::move(fresh->uses, std::back_inserter(change->added));
+    co_return std::move(change->added);
 }
 
 asio::awaitable<std::string> new_hosts(ProcessShell& shell,

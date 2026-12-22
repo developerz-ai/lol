@@ -33,11 +33,12 @@ class Team {
 public:
     Team() {
         sh(".", "git init -q --bare -b main origin.git && git init -q -b main me");
-        sh("me",
-           "mkdir tests && for f in a b; do for i in 0 1 2 3 4 5 6 7 8 9; do "
-           "printf 'assert %s(%s) == %s\\n\\n' $f $i $i; done > tests/$f.py; done && echo helo > "
-           "greet.py && git add . && git commit -qm base && git remote add origin ../origin.git && "
-           "git push -q -u origin main");
+        before(
+            "mkdir tests && for f in a b; do for i in 0 1 2 3 4 5 6 7 8 9; do "
+            "printf 'assert %s(%s) == %s\\n\\n' $f $i $i; done > tests/$f.py; done && echo helo > "
+            "greet.py && git add . && git commit -qm base && git remote add origin ../origin.git "
+            "&& "
+            "git push -q -u origin main");
         sh(".", "git clone -q origin.git mate");
     }
 
@@ -190,6 +191,15 @@ TEST_CASE("loosened: what the user had changed on the branch before is not the r
     CHECK(team.rows() == "- tests/a.py:11 1 existing assertion changed or removed");
 }
 
+TEST_CASE("loosened: the user's own changes to a file do not hide the run's", "[app][slow]") {
+    Team team;
+    team.run("sed -i 's/a(3) == 3/a(3) == 33/; s/a(5) == 5/a(5) == 55/' tests/a.py");
+    team.starts();
+    CHECK(team.rows().empty());
+    team.run("sed -i 's/== 55/== 5/; s/a(7) == 7/a(7) == 77/' tests/a.py"); // as many as before
+    CHECK(team.rows() == "- tests/a.py:7 2 existing assertions changed or removed");
+}
+
 TEST_CASE("loosened: a conflict settled for either side is no change of the run's", "[app][slow]") {
     Team team;
     team.before("git switch -q -c feature && " + expects('a', 3, 33));
@@ -226,6 +236,41 @@ TEST_CASE("loosened: the run's own change stays told once its PR landed", "[app]
     team.mate(expects('b', 1, 10) + " && " + expects('a', 9, 90));
     team.run("git switch -q main && git pull -q && git branch -D feature");
     CHECK(team.rows() == kOneOfA);
+}
+
+TEST_CASE("loosened: a squashed PR is the run's on top of others' changes to the same file",
+          "[app][slow]") {
+    Team team;
+    team.starts();
+    team.run("git switch -q -c one && " + expects('a', 3, 5) + " && git push -q origin one");
+    std::string rows = kOneOfA;
+    SECTION("a teammate's") {
+        team.mate(expects('a', 8, 80));
+    }
+    SECTION("another PR of the run's") {
+        team.run("git switch -q -c two main && " + expects('a', 9, 99) +
+                 " && git push -q origin two");
+        team.github("git merge -q --squash origin/two && git commit -qm 'two (#2)'");
+        rows = "- tests/a.py:7 2 existing assertions changed or removed";
+    }
+    team.github("git merge -q --squash origin/one && git commit -qm 'one (#1)'");
+    team.run("git switch -q main && git pull -q && git branch -D one");
+    CHECK(team.rows() == rows);
+}
+
+TEST_CASE("loosened: an older commit the run amends is the run's for what it added",
+          "[app][slow]") {
+    Team team;
+    team.before("git switch -q -c feature && " + expects('a', 3, 33));
+    team.starts();
+    const std::string amend = "git commit -q --amend --no-edit -a";
+    team.run("echo hello > greet.py && " + amend);
+    CHECK(team.rows().empty());
+    team.run("sed -i 's/^assert b(3) == .*/assert b(3) == 5/' tests/b.py && " + amend);
+    const std::string kOneOfB = "- tests/b.py:7 1 existing assertion changed or removed";
+    CHECK(team.rows() == kOneOfB);
+    team.run("echo hi > greet.py && " + amend);
+    CHECK(team.rows() == kOneOfB);
 }
 
 TEST_CASE("loosened: a rebase of the run's own commits, and its rebased PR", "[app][slow]") {

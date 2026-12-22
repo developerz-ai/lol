@@ -208,6 +208,7 @@ TEST_CASE("unfinished run: its stored form comes back; broken text is an empty s
                                   .incomplete = "why",
                                   .as_of = 1'797'400'000'123'456'789},
                           .start_commit = "abc123",
+                          .started_at = 1'797'400'000'000'000'001,
                           .stop_commit = "def456",
                           .decided = {{.question = "q?", .answer = "yes", .by_user = true},
                                       {.question = "r", .answer = "no"}},

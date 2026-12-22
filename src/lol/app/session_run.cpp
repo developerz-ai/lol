@@ -422,6 +422,7 @@ Session::record_start(Unfinished& run, std::shared_ptr<PendingGate> gate, GateBe
         found.hosts = co_await hosts_since(git, cwd_, commit);
         found.commit = commit;
     }
+    const bool goes_on = !run.start_commit.empty();
     // What it committed before it stopped is its work, too. Commits since then are not, and a
     // rebase may have dropped the old start: then it counts from here. A run that was closed or
     // killed could not say where it stopped: its start holds while HEAD still builds on it.
@@ -438,8 +439,21 @@ Session::record_start(Unfinished& run, std::shared_ptr<PendingGate> gate, GateBe
         run.user_work = std::move(user_work);
     }
     run.user_work->as_of = as_of;
+    if (goes_on && run.user_work->incomplete.empty()) {
+        // What it changed before it stopped was not there before it.
+        const auto own = [&had = *run.user_work](const auto& what) {
+            return had.find(what.file) == nullptr;
+        };
+        if (found.loosened) {
+            std::erase_if(*found.loosened, own);
+        }
+        if (found.hosts) {
+            std::erase_if(*found.hosts, own);
+        }
+    }
     if (!still_there && !commit.empty()) {
         run.start_commit = std::move(commit);
+        run.started_at = as_of;
     }
     run.stop_commit.clear();
     before = std::move(found);
@@ -491,8 +505,8 @@ Outcome Session::run_input(const std::string& line,
     if (auto open = unfinished();
         open && invocation.kind == agent::Invocation::Kind::goal && invocation.name.empty()) {
         const auto said = agent::attach_files(line, root);
-        if (!said) {
-            return Outcome{.exit = Exit::stopped, .report = said.error()};
+        if (!said) { // blocked: going on by itself would leave out what the user said
+            return Outcome{.exit = Exit::stopped, .report = said.error(), .blocked = said.error()};
         }
         auto prompt = resumed_ ? after_resume(*open, *said) : after_stop(*open, *said);
         // The judge reads the goal, not the conversation: what the user adds belongs to it.
@@ -508,7 +522,8 @@ Outcome Session::run_input(const std::string& line,
                                             scratchpad().string(),
                                             skills_.get()));
     if (!prepared) {
-        return Outcome{.exit = Exit::stopped, .report = prepared.error()};
+        return Outcome{
+            .exit = Exit::stopped, .report = prepared.error(), .blocked = prepared.error()};
     }
     main_tools_.toolbox->state("main")
         .todo.clear(); // the last goal's: compactions would carry it on
@@ -670,6 +685,7 @@ Outcome Session::run(Work work) {
                                   .judged = judged,
                                   .user_work = work.run.user_work,
                                   .start_commit = work.run.start_commit,
+                                  .started_at = work.run.started_at,
                                   .stop_commit = work.run.stop_commit,
                                   .decided = decided(),
                                   .prs = facts_->ledger().entries(),
@@ -824,8 +840,14 @@ Outcome Session::run(Work work) {
 
     // The checks the run loosened so far (09 § No gate loosening): the judge weighs them, and the
     // report names them.
-    const auto run_start = [this, &before, began] {
+    const auto run_start = [this, &before, &work, began] {
         RunStart start{.commit = before.commit, .at = began};
+        if (work.run.started_at != 0) { // what it did before it last stopped counts, too
+            start.commit = work.run.start_commit;
+            start.at = std::chrono::system_clock::time_point{
+                std::chrono::duration_cast<std::chrono::system_clock::duration>(
+                    std::chrono::nanoseconds{work.run.started_at})};
+        }
         for (const auto& pr : facts_->ledger().entries()) {
             start.landed.push_back(pr.head_sha);
         }
@@ -972,6 +994,7 @@ Outcome Session::run(Work work) {
                         .paused = out.paused || out.exit == Exit::budget || needs_input,
                         .user_work = work.run.user_work,
                         .start_commit = work.run.start_commit,
+                        .started_at = work.run.started_at,
                         .decided = decided(),
                         .prs = facts_->ledger().entries(),
                         .begun = begun(),
@@ -991,6 +1014,7 @@ Outcome Session::run(Work work) {
                 left.judged = left.judged || older->judged;
                 left.user_work = older->user_work;
                 left.start_commit = older->start_commit;
+                left.started_at = older->started_at;
                 left.begun = left.begun || older->begun;
                 left.decided.insert(
                     left.decided.begin(), older->decided.begin(), older->decided.end());
@@ -1009,6 +1033,7 @@ Outcome Session::run(Work work) {
             open->user_work = work.run.user_work; // what this one changed is not the user's
             if (!open->stop_commit.empty() && open->stop_commit != before.commit) {
                 open->start_commit = before.commit; // the user committed before the news came
+                open->started_at = work.run.started_at;
             }
         }
         if (!recorded) {
@@ -1029,11 +1054,11 @@ Outcome Session::run(Work work) {
     if (recorded && !closing) {
         std::vector<std::string> lines;
         if (needs_input) {
-            lines.push_back(block_on(commits_left(*shell_, cwd_, before.commit, began)));
+            lines.push_back(block_on(commits_left(run_shell(), cwd_, before.commit, began)));
         }
         if (!out.report.empty()) { // cut short: headless's own account names them
             lines.push_back(
-                block_on(changes_left(*shell_, cwd_, work.run.user_work.value(), needs_input)));
+                block_on(changes_left(run_shell(), cwd_, work.run.user_work.value(), needs_input)));
         }
         lines.push_back(in_columns(block_on(hosts())));
         std::string below;

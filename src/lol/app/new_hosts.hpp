@@ -3,20 +3,20 @@
 #include "lol/agent/user_work.hpp"
 #include "lol/app/gate_baseline.hpp"
 #include "lol/app/shell.hpp"
+#include "lol/guards/hosts.hpp"
 
 #include <boost/asio/awaitable.hpp>
 
 #include <filesystem>
-#include <functional>
 #include <optional>
-#include <set>
 #include <string>
+#include <vector>
 
 // Whom the run's code talks to now that it did not before (03 § Never stops early): a
 // fact for the judge and for whoever reads the report, never a refusal.
 namespace lol::app {
 
-using Hosts = std::set<std::string, std::less<>>;
+using Hosts = std::vector<guards::HostUse>;
 
 // The hosts that what is not committed on top of `commit` names, new files included: at the start
 // of a run, the user's own. nullopt: git does not say, or there are more new files than `limits`

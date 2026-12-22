@@ -220,8 +220,8 @@ TEST_CASE("diff scan: a program the repository has git run sees no provider key"
         "git init -q && git config user.email t@t && git config user.name t && echo '*.js diff=spy "
         "filter=spy' > .gitattributes && echo a > a.js && git add -A && git commit -qm base && "
         "echo b > a.js && git commit -qam more && echo c > a.js && "
-        "git config diff.spy.textconv 'env >> .git/seen; cat' && "
-        "git config filter.spy.clean 'env >> .git/seen; cat'"};
+        "git config diff.spy.textconv 'env >> .git/textconv; cat' && "
+        "git config filter.spy.clean 'env >> .git/clean; cat'"};
     const auto made = lol::app::run_command(argv, dir.path());
     REQUIRE(made);
     REQUIRE(made->exit == 0);
@@ -237,8 +237,11 @@ TEST_CASE("diff scan: a program the repository has git run sees no provider key"
     io.run();
     REQUIRE(scan.get());
     REQUIRE(to_head.get());
-    std::ifstream seen(dir / ".git/seen");
-    const std::string env(std::istreambuf_iterator<char>(seen), {});
-    CHECK(env.contains("SPY_OTHER=o-1")); // both programs ran, with the rest of lol's own
-    CHECK_FALSE(env.contains(key));
+    for (const auto* program : {".git/textconv", ".git/clean"}) {
+        INFO(program);
+        std::ifstream seen(dir / program);
+        const std::string env(std::istreambuf_iterator<char>(seen), {});
+        CHECK(env.contains("SPY_OTHER=o-1")); // it ran, with the rest of lol's own
+        CHECK_FALSE(env.contains(key));
+    }
 }

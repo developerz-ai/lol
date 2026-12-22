@@ -51,6 +51,7 @@ struct Commit {
     std::int64_t at = 0; // when it was written (a rebase keeps that)
     std::string author{};
     std::string committer{};
+    bool merge = false; // with the change at hand: that one it has from no parent
 };
 
 bool is_hash(std::string_view s) {
@@ -130,6 +131,7 @@ private:
         if (w.size() < (2 * parents) + 2) {
             return;
         }
+        commit_.merge = parents > 1;
         was_ = {.mode = std::string(w[0]), .blob = std::string(w[parents + 1])};
         now_ = {.mode = std::string(w[parents]), .blob = std::string(w[(2 * parents) + 1])};
     }
@@ -248,6 +250,7 @@ private:
         Version was;
         Version now;
         bool own = false;
+        bool may_have_landed = false; // since the start, in a file the run changed: see landed()
     };
 
     struct File {
@@ -314,20 +317,37 @@ private:
         const auto entries = co_await lines(
             std::format("git log -g --format='%H %gs' --since={} HEAD 2>/dev/null", since_));
         std::vector<std::string> made; // none where the reflog is off
-        for (const auto& entry : entries.value_or(std::vector<std::string>{})) {
-            const auto hash = entry.substr(0, entry.find(' '));
-            if (is_hash(hash) && made.size() < kOwnCommits &&
-                made_here(std::string_view(entry).substr(hash.size() + 1)) &&
-                made_.insert(hash).second) {
+        std::unordered_set<std::string> amended;
+        const auto moves = entries.value_or(std::vector<std::string>{});
+        for (std::size_t i = 0; i < moves.size(); ++i) {
+            const auto hash = moves[i].substr(0, moves[i].find(' '));
+            const auto how =
+                std::string_view(moves[i]).substr(std::min(hash.size() + 1, moves[i].size()));
+            if (!is_hash(hash) || made.size() == kOwnCommits || !made_here(how) ||
+                !made_.insert(hash).second) {
+                continue;
+            }
+            // An amended commit keeps its first date, so it can pass for one from before the
+            // start. The run's is what it adds to the one it replaced: that one stands for its
+            // parent below.
+            const auto replaced = i + 1 < moves.size()
+                                      ? moves[i + 1].substr(0, moves[i + 1].find(' '))
+                                      : start_.commit;
+            if (how.starts_with("commit (amend)") && is_hash(replaced)) {
+                amended.insert(hash);
+                made.push_back(std::format("'{} {}'", hash, replaced));
+            } else {
                 made.push_back(hash);
             }
         }
-        const OnChange learn =
-            [this](const Commit& c, std::string_view path, const Version& was, const Version& now) {
-                if (written_by_the_run(c)) {
-                    remember(path, was, now);
-                }
-            };
+        const OnChange learn = [this, &amended](const Commit& c,
+                                                std::string_view path,
+                                                const Version& was,
+                                                const Version& now) {
+            if (written_by_the_run(c) || amended.contains(c.hash)) {
+                remember(c, path, was, now);
+            }
+        };
         if (!made.empty()) {
             std::string list = "printf '%s\\n'";
             for (const auto& hash : made | std::views::reverse) {
@@ -363,7 +383,10 @@ private:
     }
 
     // `now` is what the run made of a file; it traces back to the version it first laid hands on.
-    void remember(std::string_view path, const Version& was, const Version& now) {
+    void remember(const Commit& c, std::string_view path, const Version& was, const Version& now) {
+        if (c.merge) {
+            merged_.insert(now.blob);
+        }
         auto& of_file = origins_[Path(path)];
         const auto before = of_file.find(was.blob);
         of_file.insert_or_assign(now.blob, before == of_file.end() ? was : Version(before->second));
@@ -380,16 +403,18 @@ private:
 
     void take(const Commit& c, std::string_view path, const Version& was, const Version& now) {
         if (written_by_the_run(c)) {
-            remember(path, was, now);
+            remember(c, path, was, now);
         }
         const auto* from = origin(path, now);
+        const bool may_have_landed = c.at >= since_ && origins_.contains(path);
         auto& steps = files_[Path(path)].steps;
         if (from != nullptr) {
             steps.push_back({.was = {}, .now = *from, .own = true});
-        } else if (!steps.empty() && !steps.back().own && steps.back().now == was) {
+        } else if (!may_have_landed && !steps.empty() && !steps.back().own &&
+                   !steps.back().may_have_landed && steps.back().now == was) {
             steps.back().now = now; // the usual case: a line of commits on top of each other
         } else {
-            steps.push_back({.was = was, .now = now});
+            steps.push_back({.was = was, .now = now, .may_have_landed = may_have_landed});
         }
     }
 
@@ -422,7 +447,8 @@ private:
             std::optional<Version> now = file.fork;
             for (const auto& step : file.steps) {
                 const auto& was = step.own ? file.fork : step.was;
-                if (was == step.now || *now == step.now) {
+                if (was == step.now || *now == step.now ||
+                    (step.may_have_landed && co_await landed(path, step, *scratch))) {
                     continue;
                 }
                 if (*now == was) {
@@ -467,6 +493,26 @@ private:
         co_return out;
     }
 
+    // Is `step` what merging a change of the run's comes to? Then GitHub made it of the run's PR,
+    // on top of what others changed in that file meanwhile.
+    asio::awaitable<bool> landed(std::string_view path, Step step, const ScratchDir& scratch) {
+        const auto of_file = origins_.find(path);
+        if (of_file == origins_.end()) {
+            co_return false;
+        }
+        for (const auto& [blob, from] : of_file->second) {
+            if (merged_.contains(blob)) {
+                continue; // what a merge of the run's changes is what it took in
+            }
+            const Version own{.mode = step.now.mode, .blob = blob};
+            const auto merged = co_await put_together(step.was, from, own, scratch);
+            if (merged && *merged == step.now) {
+                co_return true;
+            }
+        }
+        co_return false;
+    }
+
     // `was` → `theirs` on top of `ours`, a three-way merge. Where they conflict both stand between
     // conflict markers, and guards::LooseningScanner holds nothing there against the run.
     asio::awaitable<std::optional<Version>>
@@ -499,6 +545,7 @@ private:
     std::unordered_set<std::string> before_; // commits the start holds, of its own second
     // Per file, each version the run committed → the one it had when the run first touched it.
     std::map<Path, std::map<std::string, Version, std::less<>>, std::less<>> origins_;
+    std::unordered_set<std::string> merged_;  // of those versions, the ones a merge made
     std::map<Path, File, std::less<>> files_; // that a commit since the fork changed
     std::size_t merges_ = 0;
 };

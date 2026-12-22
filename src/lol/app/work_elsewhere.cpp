@@ -70,7 +70,7 @@ bool means(const std::string& named, const fs::path& path) {
 
 std::string work_elsewhere(Session& session, const fs::path& here) {
     const RunCommand run = [&session](std::span<const std::string> argv, const fs::path& cwd) {
-        return run_command(argv, cwd, probe_limit(), session.command_owner());
+        return run_command(argv, cwd, probe_limit(), session.harness_owner());
     };
     const auto& tree = session.repo_root();
     if (tree.string().contains("/.claude/worktrees/") && !inside(here, tree)) {
@@ -93,12 +93,18 @@ std::string work_elsewhere(Session& session, const fs::path& here) {
     for (const auto& wt : linked_of(listed->out)) {
         const bool opened =
             std::ranges::any_of(named, [&wt](const std::string& n) { return means(n, wt.path); });
-        // Its PR says where the work is.
-        const bool in_pr = std::ranges::any_of(prs, [&wt](const agent::PrEntry& pr) {
-            return !pr.head_sha.empty() && wt.head.starts_with(pr.head_sha);
-        });
-        if (!opened || in_pr || inside(here, wt.path)) {
+        if (!opened || inside(here, wt.path)) {
             continue;
+        }
+        // Its PR says where the work is, but for what is not committed.
+        if (std::ranges::any_of(prs, [&wt](const agent::PrEntry& pr) {
+                return !pr.head_sha.empty() && wt.head.starts_with(pr.head_sha);
+            })) {
+            const std::array<std::string, 4> status{
+                "git", "status", "--porcelain", "--untracked-files=normal"};
+            if (const auto dirty = run(status, wt.path); !dirty || dirty->out.empty()) {
+                continue;
+            }
         }
         if (const auto left = work_left(wt.path, run)) {
             out += (out.empty() ? "Not in this checkout: " : "; ") + *left;

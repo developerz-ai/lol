@@ -6,6 +6,7 @@
 #include "lol/guards/user_work.hpp"
 #include "lol/tools/state.hpp"
 
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -28,6 +29,7 @@ struct Unfinished {
     // What was uncommitted when it first started, however often it stops; unset until it did.
     std::optional<guards::UserWork> user_work{};
     std::string start_commit{};             // what its changes are measured from
+    std::int64_t started_at = 0;            // when, in ns since the epoch; 0: not known
     std::string stop_commit{};              // HEAD when it stopped; empty: not known
     std::vector<agent::Decision> decided{}; // the picks at its start, kept when it goes on
     std::vector<agent::PrEntry> prs{};      // its PR ledger (09 § 4): a resume goes on with it

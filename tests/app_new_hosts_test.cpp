@@ -168,6 +168,14 @@ TEST_CASE("new hosts: only so many new files are read, since the first change wa
     }
 }
 
+TEST_CASE("new hosts: one that is only a part of a name the repository holds is new", "[app]") {
+    Repo repo;
+    repo.starts();
+    repo.write("a.sh", "curl https://known.dev https://dev.acme.io\n");
+    repo.write("b.sh", "curl https://Stats.Known.dev\n"); // the README's own
+    CHECK(repo.line() == "New hosts in the code: known.dev (a.sh:1), dev.acme.io (a.sh:1)");
+}
+
 TEST_CASE("new hosts: what is no news is not told", "[app]") {
     Repo repo;
     SECTION("a comment, a README") {
