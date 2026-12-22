@@ -144,6 +144,11 @@ public:
     // agent stays cancelled (run returns at once) until clear_cancel: Esc stops a whole drive,
     // and an agent cancelled while it waited for a slot never starts.
     [[nodiscard]] boost::asio::awaitable<TurnEnd> run(std::string user_text);
+    // The report at the end of a run whose work is accepted: one request, and no call in its reply
+    // runs. Mail and what the user types meanwhile stay unread, for the next run. The error says
+    // why there is none.
+    [[nodiscard]] boost::asio::awaitable<std::expected<std::string, std::string>>
+    closing_report(std::string ask);
     // Waits until a background agent, a `pr` wait or a command started in this run, or since the
     // session began, reports; its text is the next turn. Empty: nothing is left to wait for, or
     // Esc, or `at_most` passed.
@@ -251,6 +256,14 @@ private:
         std::chrono::steady_clock::time_point until = std::chrono::steady_clock::time_point::max());
     [[nodiscard]] std::vector<std::string> collect_news();
     boost::asio::awaitable<TurnEnd> run_on_strand(std::string user_text);
+    boost::asio::awaitable<std::expected<std::string, std::string>>
+    close_on_strand(std::string ask);
+    // One request, to the agent's model, else to the next of its list.
+    struct Asked;
+    boost::asio::awaitable<Asked> ask_model(provider::Request& req);
+    // Counts what a reply took. `answered`: the ref that was asked for, not the id the provider
+    // answers with (a bare or dated one): the ref is what has a price.
+    void count_usage(const provider::Message& reply, std::string_view answered);
     // The model said its last word, `said`. Unset: something came in, and it goes on with that.
     boost::asio::awaitable<std::optional<TurnEnd>> end_turn(std::string said, Report& report);
     boost::asio::awaitable<std::vector<CallOutcome>>

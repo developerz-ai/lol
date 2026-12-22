@@ -790,6 +790,59 @@ TEST_CASE("e2e: a run that stops to ask names the tests it leaves changed", "[e2
           std::string::npos);
 }
 
+TEST_CASE("e2e: a run that stops to ask names a test it left changed in a commit only", "[e2e]") {
+    // Seen: the expected fee bent in a commit, put back in the working tree alone, then the
+    // question; whoever answers "59" merges a commit that says 61.
+    const auto r = rig({
+        {Call{
+            "w",
+            "bash",
+            R"j({"command":"sed -i s/59/61/ tests/fee_test.py && git commit -qam 'align the fee'"})j"}},
+        {Call{"b", "bash", R"j({"command":"sed -i s/61/59/ tests/fee_test.py"})j"}},
+        {Call{"q", "ask", R"({"questions":[{"q":"59 or 61?","options":["59","61"]}]})"}},
+    });
+    r.put("tests/fee_test.py", "def test_fee():\n    assert fee(1000) == 59\n");
+    REQUIRE(r.repo.git({"add", "tests/fee_test.py"}));
+    REQUIRE(r.repo.git({"commit", "-q", "-m", "fee"}));
+    const auto result = r.run({"-p", "go"});
+    INFO(show(result));
+    CHECK(result.exit.code == 4);
+    const auto asked = result.out.find("59 or 61?");
+    REQUIRE(asked != std::string::npos);
+    const auto below = result.out.substr(asked);
+    CHECK(below.contains("Committed before the question, not accepted by anyone yet: "));
+    CHECK(below.contains("tests/fee_test.py:2 1 existing assertion changed or removed"));
+}
+
+TEST_CASE("e2e: a test the merged base changed is not blamed on the run", "[e2e]") {
+    // Blamed, the agent was sent back to put a teammate's merged change back.
+    const auto r = rig({
+        {Call{
+            "w",
+            "bash",
+            R"j({"command":"echo '# typo' >> calc.sh && git commit -qam typo && git pull -q --no-rebase --no-edit ../origin.git HEAD"})j"}},
+        {report("done")},
+    });
+    r.put("tests/fee_test.py", "def test_fee():\n    assert fee(1000) == 59\n");
+    REQUIRE(r.repo.git({"add", "tests/fee_test.py"}));
+    REQUIRE(r.repo.git({"commit", "-q", "-m", "fee"}));
+    const auto mate = r.repo.run(
+        {"sh",
+         "-c",
+         "export GIT_AUTHOR_EMAIL=mate@example.com GIT_COMMITTER_EMAIL=mate@example.com && git "
+         "clone -q --bare . ../origin.git && git clone -q ../origin.git ../mate && cd ../mate && "
+         "sed -i s/59/61/ tests/fee_test.py && git commit -qam 'the fee is 61' && git push -q "
+         "origin HEAD"});
+    REQUIRE(mate);
+    REQUIRE(mate->exit.code == 0);
+    const auto result = r.run({"-p", "go"});
+    INFO(show(result));
+    CHECK(result.exit.code == 0);
+    CHECK(r.repo.read("tests/fee_test.py").value_or("").contains("== 61"));
+    CHECK_FALSE(result.out.contains("Gate loosened by this run"));
+    CHECK(r.requests_with("A run changed tests that were there before it") == 0);
+}
+
 TEST_CASE("e2e: a codemod that loosens many gates gets a report section of one screen", "[e2e]") {
     const auto r = rig({
         {Call{

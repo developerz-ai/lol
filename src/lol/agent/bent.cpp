@@ -173,13 +173,42 @@ std::vector<std::string> unasked(std::string_view answer,
     return out;
 }
 
-std::string put_back(std::string_view file) {
-    return std::format(
-        "\"{}\": this run changed what it checks, and neither the user nor a source "
-        "asks for that. First put back what it expected. Then fix the code to meet "
-        "it. If no code can, or only the user can say which value is right, put that "
-        "choice to them with `ask`, the test as it was.",
-        file);
+std::string put_back(std::string_view file, std::string_view rows, bool shown) {
+    constexpr std::size_t kNamed = 5;
+    std::string what; // `line 4: test skipped; line 9: …`
+    std::size_t n = 0;
+    for (const auto part : std::views::split(rows, '\n')) {
+        std::string_view row(part);
+        if (row.size() <= file.size() + 3) { // `- <file>:`
+            continue;
+        }
+        row.remove_prefix(file.size() + 3);
+        if (++n <= kNamed) {
+            const auto space = std::min(row.find(' '), row.size());
+            what += std::format(
+                "{}line {}:{}", n == 1 ? "" : "; ", row.substr(0, space), row.substr(space));
+        }
+    }
+    if (n > kNamed) {
+        what += std::format("; and {} more", n - kNamed);
+    }
+    return shown
+               ? std::format(
+                     "\"{}\": this run changed what it checks ({}), and neither the user nor a "
+                     "source asks for that. First put back what it expected there, and leave the "
+                     "rest of the file. Then fix the code to meet it. If no code can, or only the "
+                     "user can say which value is right, put that choice to them with `ask`, the "
+                     "test as it was.",
+                     file,
+                     what)
+               : std::format(
+                     "\"{}\": what it checks is not what it was ({}), and neither the user nor a "
+                     "source asks for that. git does not show how it was, so do not guess: undo "
+                     "what you know you changed there, and if it was not you, say so and leave "
+                     "it. If only the user can say which value is right, put that choice to them "
+                     "with `ask`.",
+                     file,
+                     what);
 }
 
 } // namespace lol::agent

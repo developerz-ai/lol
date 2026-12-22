@@ -213,6 +213,15 @@ std::string in_one(const std::vector<std::string>& lines) {
 }
 
 // Text on the message a request ends with: the next tool result, or the user turn.
+// A user's turn. After an Esc mid-stream the last message is an unanswered one: extended.
+void add_user_text(provider::Messages& history, std::string text) {
+    if (!history.empty() && history.back().role == provider::Role::user) {
+        history.edit(history.size() - 1).parts.emplace_back(provider::Text{"\n\n" + text});
+    } else {
+        history.push_back(user_message(std::move(text)));
+    }
+}
+
 void tell(provider::Messages& history, const std::string& text) {
     if (history.empty() || history.back().role == provider::Role::assistant) {
         history.push_back(user_message(text));
@@ -261,11 +270,13 @@ std::optional<std::string_view> after_written_call(std::string_view text,
         }
         const auto* known = def.schema.if_contains("properties");
         const auto* needed = def.schema.if_contains("required");
-        return !rest.empty() && known != nullptr && known->is_object() && needed != nullptr &&
-               needed->is_array() && !needed->get_array().empty() &&
-               std::ranges::all_of(
-                   needed->get_array(),
-                   [&](const auto& k) { return k.is_string() && o.contains(k.get_string()); }) &&
+        const bool lists = needed != nullptr && needed->is_array() && !needed->get_array().empty();
+        const bool enough =
+            lists ? std::ranges::all_of(
+                        needed->get_array(),
+                        [&](const auto& k) { return k.is_string() && o.contains(k.get_string()); })
+                  : def.name == "task" && (o.contains("prompt") || o.contains("stop")); // either
+        return !rest.empty() && enough && known != nullptr && known->is_object() &&
                std::ranges::all_of(
                    o, [&](const auto& kv) { return known->get_object().contains(kv.key()); });
     });
@@ -1231,6 +1242,114 @@ asio::awaitable<std::optional<TurnEnd>> Agent::end_turn(std::string said, Report
     co_return std::nullopt;
 }
 
+struct Agent::Asked {
+    std::optional<std::expected<provider::Message, provider::Error>> reply{}; // unset: it threw
+    std::string model{};                                                      // who answered
+    std::string threw{};
+};
+
+asio::awaitable<Agent::Asked> Agent::ask_model(provider::Request& req) {
+    Asked out;
+    ForwardSink sink(services_.observer, spec_.name);
+    const auto sig = signal();
+    sent_at_ = now();
+    unsent_.clear();
+    // This call tries the agent's model, then the rest of its list, in order: the next one
+    // stands in for this call only (docs/idea/04 § Dynamic).
+    std::vector<std::string> models;
+    if (!spec_.models.empty()) {
+        const auto from = std::min(model_index_, spec_.models.size() - 1);
+        models.assign(spec_.models.begin() + static_cast<std::ptrdiff_t>(from), spec_.models.end());
+    }
+    try {
+        out.reply =
+            co_await asio::co_spawn(strand_,
+                                    stream_through(services_.model,
+                                                   req,
+                                                   sink,
+                                                   std::move(models),
+                                                   &out.model,
+                                                   failover_notice(services_.observer)),
+                                    asio::bind_cancellation_slot(sig->slot(), asio::use_awaitable));
+    } catch (const std::exception& e) {
+        out.threw = e.what(); // Esc aborts the stream by throwing operation_aborted
+    }
+    if (out.model.empty()) {
+        out.model = req.model;
+    }
+    if (!cancelled_) {
+        sent_model_ = out.model;
+    }
+    co_return out;
+}
+
+void Agent::count_usage(const provider::Message& reply, std::string_view answered) {
+    usage_.in += reply.usage.in;
+    usage_.out += reply.usage.out;
+    usage_.cache_read += reply.usage.cache_read;
+    usage_.cache_write += reply.usage.cache_write;
+    services_.observer.on_usage(
+        spec_.name, services_.model.acting(answered, spec_.name), reply.usage);
+}
+
+asio::awaitable<std::expected<std::string, std::string>> Agent::closing_report(std::string ask) {
+    co_return co_await asio::co_spawn(
+        strand_, close_on_strand(std::move(ask)), asio::use_awaitable);
+}
+
+asio::awaitable<std::expected<std::string, std::string>> Agent::close_on_strand(std::string ask) {
+    using None = std::unexpected<std::string>;
+    if (cancelled_) {
+        co_return None("stopped");
+    }
+    if (spec_.max_turns > 0 && ++turns_ > spec_.max_turns) {
+        co_return None(std::format("--max-turns {} reached", spec_.max_turns));
+    }
+    auto req = request_shape(); // tools too: without them the cached prefix is another
+    drop_thinking_on_new_prefix(req);
+    auto history = history_; // the agent's own only once there is a report
+    add_user_text(history, std::move(ask));
+    if (limits_.images == false) {
+        (void)drop_images(history, kNoImages);
+    }
+    req.messages = history;
+    auto asked = co_await ask_model(req);
+    if (cancelled_) {
+        co_return None("stopped");
+    }
+    if (!asked.reply) {
+        co_return None("provider stream threw: " + asked.threw);
+    }
+    if (!*asked.reply) {
+        co_return None("provider error: " + provider::describe(asked.reply->error()));
+    }
+    auto& reply = **asked.reply;
+    if (reply.stop == provider::StopReason::error) {
+        co_return None("the provider ended the reply with an error");
+    }
+    count_usage(reply, asked.model);
+    if (reply.stop == provider::StopReason::max_tokens) {
+        co_return None("the reply was cut at max_tokens");
+    }
+    auto said = provider::text_of(reply);
+    if (!is_final_report(said)) {
+        co_return None("the reply was no report");
+    }
+    if (!tool_calls_of(reply).empty()) { // they do not run, and a call must not stay unanswered
+        std::erase_if(reply.parts, [](const provider::Part& part) {
+            return !std::holds_alternative<provider::Text>(part);
+        });
+        reply.stop = provider::StopReason::end_turn;
+    }
+    reply.role = provider::Role::assistant;
+    if (reply.model.empty()) {
+        reply.model = asked.model;
+    }
+    history.push_back(std::move(reply));
+    history_ = std::move(history);
+    co_return said;
+}
+
 asio::awaitable<TurnEnd> Agent::run_on_strand(std::string user_text) {
     started_ = true;
     if (cancelled_) {
@@ -1241,13 +1360,7 @@ asio::awaitable<TurnEnd> Agent::run_on_strand(std::string user_text) {
         truncated_streak_ = 0; // a new request gets its own retries
         cut_text_.clear();     // and a report of its own
         asked_written_ = false;
-        // After an Esc mid-stream the last message is the unanswered user turn: extend it.
-        if (!history_.empty() && history_.back().role == provider::Role::user) {
-            history_.edit(history_.size() - 1)
-                .parts.emplace_back(provider::Text{"\n\n" + user_text});
-        } else {
-            history_.push_back(user_message(std::move(user_text)));
-        }
+        add_user_text(history_, std::move(user_text));
         heard_ = true;
     }
     Report report;               // mail that comes after it brings a reply that must not replace it
@@ -1281,50 +1394,19 @@ asio::awaitable<TurnEnd> Agent::run_on_strand(std::string user_text) {
 
         auto req = request_shape();
         drop_thinking_on_new_prefix(req);
-        sent_at_ = now();
         req.messages = history_;
-        ForwardSink sink(services_.observer, spec_.name);
-        std::optional<std::expected<provider::Message, provider::Error>> streamed;
-        std::string internal_error;
-        const auto sig = signal();
-        unsent_.clear();
-        // This call tries the agent's model, then the rest of its list, in order: the next one
-        // stands in for this call only (docs/idea/04 § Dynamic).
-        std::vector<std::string> models;
-        if (!spec_.models.empty()) {
-            const auto from = std::min(model_index_, spec_.models.size() - 1);
-            models.assign(spec_.models.begin() + static_cast<std::ptrdiff_t>(from),
-                          spec_.models.end());
-        }
-        std::string answered;
-        try {
-            streamed = co_await asio::co_spawn(
-                strand_,
-                stream_through(services_.model,
-                               req,
-                               sink,
-                               std::move(models),
-                               &answered,
-                               failover_notice(services_.observer)),
-                asio::bind_cancellation_slot(sig->slot(), asio::use_awaitable));
-        } catch (const std::exception& e) {
-            internal_error = e.what(); // Esc aborts the stream by throwing operation_aborted
-        }
+        auto asked = co_await ask_model(req);
         if (cancelled_) {
             co_return esc();
         }
         req.messages.clear(); // what a compaction drops during the step is freed at once
-        if (answered.empty()) {
-            answered = req.model;
-        }
-        sent_model_ = answered;
-        const auto acting = services_.model.acting(answered, spec_.name);
-        if (!streamed) {
+        const auto& answered = asked.model;
+        if (!asked.reply) {
             co_return TurnEnd{TurnEnd::Status::failed,
-                              "provider stream threw: " + internal_error,
+                              "provider stream threw: " + asked.threw,
                               Failure::Cause::provider};
         }
-        auto& reply = *streamed;
+        auto& reply = *asked.reply;
         if (!reply) {
             // Neither is the end of the run the first time; asking again is not another turn.
             const bool overflow = overflowed(reply.error()); // the pictures are not to blame
@@ -1374,13 +1456,7 @@ asio::awaitable<TurnEnd> Agent::run_on_strand(std::string user_text) {
         if (reply->model.empty()) {
             reply->model = answered;
         }
-        usage_.in += reply->usage.in;
-        usage_.out += reply->usage.out;
-        usage_.cache_read += reply->usage.cache_read;
-        usage_.cache_write += reply->usage.cache_write;
-        // The ref that was asked for, not the id the provider answers with (a bare or dated one):
-        // the ref is what has a price.
-        services_.observer.on_usage(spec_.name, acting, reply->usage);
+        count_usage(*reply, answered);
         history_.push_back(std::move(*reply));
         if (settling_ && has_reading(history_)) {
             settled_ = estimate_tokens(history_);

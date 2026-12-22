@@ -1,4 +1,5 @@
 #include "lol/agent/ask.hpp"
+#include "lol/agent/history.hpp"
 #include "lol/agent/judge.hpp"
 #include "lol/agent/pr_ledger.hpp"
 #include "lol/agent/run.hpp"
@@ -45,6 +46,8 @@ struct Rig {
     std::function<std::vector<std::string>()> running{};
     std::function<asio::awaitable<std::string>()> loosened{};
     std::vector<std::string> models_after{};
+    Messages history_after{};
+    std::shared_ptr<Mailbox> inbox = std::make_shared<Mailbox>();
     std::function<std::chrono::steady_clock::time_point()> now{};
 
     explicit Rig(std::string text = "make the tests pass") : goal(std::move(text)) {
@@ -65,7 +68,7 @@ struct Rig {
                         observer,
                         dir.path(),
                         dir.path() / "tmp/lol",
-                        nullptr,
+                        inbox,
                         &commands,
                         nullptr,
                         [this] { return goal.pins(); }};
@@ -95,6 +98,7 @@ RunResult drive_rig(Rig& rig, std::string prompt) {
             judging.loosened = r.loosened;
             auto result = co_await drive(agent, r.goal, std::move(p), &judging, r.observer);
             r.models_after = agent.spec().models;
+            r.history_after = agent.history();
             co_return result;
         }(ex, rig, std::move(prompt));
     });
@@ -221,6 +225,56 @@ TEST_CASE("run: when the work changed after the report, the user gets one new re
     }
 }
 
+TEST_CASE("run: the closing report runs no tool and takes no new work", "[agent][run]") {
+    // Seen: a line typed while it was written. The model removed an endpoint, pushed, said "tests
+    // not run", and the run ended met: nobody had judged that work.
+    Rig rig;
+    rig.model.push(say(std::string(kReport)));
+    rig.model.push(say("Rejects NaN.\nChanged: a.cpp\nVerified: make test → 0"));
+    int judged = 0;
+    rig.judge_model.respond([&](const auto&) {
+        if (++judged == 1) {
+            rig.ledger.upsert({.number = 12, .state = "open"});
+            return FakeProvider::Reply(say(verdict(false, {"NaN"})));
+        }
+        return FakeProvider::Reply(say(verdict(true)));
+    });
+    const std::string whole = "NaN is refused.\nChanged: b.cpp\nVerified: make test → 0\n"
+                              "Deferred: none";
+    const auto push = call("x", "bash", {{"command", "git rm -r api/v1 && git push"}});
+    std::string report = whole;
+    Message closing = say(std::string(whole));
+    std::size_t unread = 0;
+    SECTION("what the user types meanwhile waits for the next run") {
+        unread = 1;
+    }
+    SECTION("a call instead of a report does not run, and nothing is lost") {
+        closing = calls({push});
+        report = kReport;
+    }
+    SECTION("nor does one beside the report") {
+        closing.parts.emplace_back(push);
+    }
+    rig.model.respond([&](const auto& req) {
+        if (last_text(req).contains("Write the final report")) {
+            if (unread > 0) {
+                rig.inbox->post({"user", "also drop the legacy /v1 endpoint"});
+            }
+            return FakeProvider::Reply(Message(closing));
+        }
+        return FakeProvider::Reply(say("Dropped /v1; tests not run."));
+    });
+    const auto result = drive_rig(rig, "go");
+    CHECK(result.status == RunResult::Status::met);
+    CHECK(result.report.starts_with(report));
+    CHECK(rig.model.requests().size() == 3);
+    CHECK(rig.commands.size() == 0);
+    CHECK(rig.inbox->count("user") == unread);
+    REQUIRE_FALSE(rig.history_after.empty()); // the next request must be able to go on from it
+    CHECK(lol::agent::tool_calls_of(rig.history_after.back()).empty());
+    CHECK(rig.history_after.back().role == lol::provider::Role::assistant);
+}
+
 TEST_CASE("run: a gap that comes back in other words, with nothing done about it, climbs at once",
           "[agent][run][ladder]") {
     // Seen: two tests that contradict each other. The agent proved it every round, and the judge
@@ -301,6 +355,7 @@ TEST_CASE("run: a judge that never answers defers the run, its work kept", "[age
     CHECK(rig.judge_model.requests().size() == kJudgeTries);
     CHECK(result.report.starts_with(kReport));
     CHECK(result.report.contains("Deferred: the judge gave no verdict (no JSON object"));
+    CHECK_FALSE(result.report.contains("lol -c")); // that may go on with another run
 }
 
 TEST_CASE("run: a provider that fails in the round after the report leaves the report",
@@ -537,6 +592,7 @@ TEST_CASE("run: met with a test bent to fit is asked about once more, once a fil
     rig.shell.on(
         "git diff --no-color --no-ext-diff -U1 abc123 -- ':(top,literal)tests/fee_test.py'",
         0,
+        "diff --git a/tests/fee_test.py b/tests/fee_test.py\n"
         "-    assert fee(1000) == 61\n+    assert fee(1000) == 59\n");
     rig.loosened = [] { return bent_check(); };
     rig.model.respond([](const auto&) { return FakeProvider::Reply(say(std::string(kReport))); });
@@ -556,10 +612,43 @@ TEST_CASE("run: met with a test bent to fit is asked about once more, once a fil
     CHECK(last_text(asked[1]).contains("+    assert fee(1000) == 59"));
     CHECK(last_text(asked[1]).contains(prompt));
     if (rounds == 2) {
-        CHECK(last_text(rig.model.requests()[1])
-                  .contains("- \"tests/fee_test.py\": this run changed what it checks"));
+        const auto told = last_text(rig.model.requests()[1]);
+        CHECK(told.contains("- \"tests/fee_test.py\": this run changed what it checks (line 4: 1 "
+                            "existing assertion changed or removed)"));
+        CHECK(told.contains("First put back"));
         CHECK_FALSE(result.verdicts.at(0).met);
     }
+}
+
+TEST_CASE("run: a bent test whose diff nobody can show is looked at, not put back",
+          "[agent][run][judge]") {
+    // To put back what one cannot see is a guess, and the change may be a teammate's.
+    Rig rig("tests are red, fix them");
+    rig.shell.on("git diff --numstat", 0, std::string("1\t1\trates.py\0", 13));
+    SECTION("git has never had the file") {
+        rig.shell.on("git diff --no-color --no-ext-diff -U1 abc123 --", 0, "");
+    }
+    SECTION("git fails") {
+        rig.shell.on("git diff --no-color --no-ext-diff -U1 abc123 --", 128, "fatal: bad object");
+    }
+    SECTION("only another file shows") {
+        rig.shell.on("git diff --no-color --no-ext-diff -U1 abc123 --",
+                     0,
+                     "diff --git a/tests/tax_test.py b/tests/tax_test.py\n+x\n");
+    }
+    rig.loosened = [] { return bent_check(); };
+    rig.model.respond([](const auto&) { return FakeProvider::Reply(say(std::string(kReport))); });
+    rig.judge_model.respond([](const auto& req) {
+        return FakeProvider::Reply(say(last_text(req).starts_with("A run changed tests")
+                                           ? "{\"changes\":[]}"
+                                           : verdict(true)));
+    });
+    const auto result = drive_rig(rig, "tests are red, fix them");
+    CHECK(result.status == RunResult::Status::met);
+    REQUIRE(rig.model.requests().size() == 2);
+    const auto told = last_text(rig.model.requests()[1]);
+    CHECK(told.contains("line 4: 1 existing assertion changed or removed"));
+    CHECK_FALSE(told.contains("put back"));
 }
 
 TEST_CASE("run: a turn that lol had to stop is no finished run, whatever the judge says",

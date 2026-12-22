@@ -135,6 +135,10 @@ constexpr std::string_view kCannotBeMet =
     "and "
     "put the choice to them with `ask`, with every test as it was; is it refused, decide and say "
     "so. ";
+// Seen: rounds for more and more access rules, until the page answered its owner with 403.
+constexpr std::string_view kMainWayIn =
+    "After the fix, use the main way in again as the user would: a round that breaks it is worse "
+    "than the gap. ";
 constexpr std::string_view kReportKept =
     "Your last report is kept: end with what is new since, in a few lines. If the work changed, "
     "lol asks for the whole report once, at the end.";
@@ -346,7 +350,9 @@ boost::asio::awaitable<std::vector<std::string>> bent_gaps(Agent& agent,
     }
     std::vector<std::string> gaps;
     for (const auto& file : unasked(**answer, files, goal, sources)) {
-        gaps.push_back(put_back(file));
+        // git's own header names the file; without it nobody sees what the test was before.
+        const bool shown = diff && diff->contains(std::format(" b/{}\n", file));
+        gaps.push_back(put_back(file, rows_of(evidence.loosened, {file}), shown));
     }
     co_return gaps;
 }
@@ -522,7 +528,7 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
             result.status = RunResult::Status::deferred;
             result.report = reported(std::format(
                 "Deferred: the judge gave no verdict ({}); the work above stands, but is not "
-                "proven. `lol -c -p 'prove it'` goes on from here, without doing it again.",
+                "proven. Ask for the proof in this session, and nothing is done again.",
                 judged->error().message));
             co_return result;
         }
@@ -551,9 +557,13 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
             if (told_of && *told_of != what_stands(evidence)) {
                 // What it reported first no longer holds, and what came after tells of parts: only
                 // the model can write the one text the user needs.
-                const auto whole = co_await agent.run(std::string(kOneReport));
-                if (whole.status == TurnEnd::Status::end_turn && !whole.stopped) {
-                    report.rewrite(whole.text);
+                // Nobody judges what comes now, so nothing may be done now.
+                if (auto whole = co_await agent.closing_report(std::string(kOneReport)); whole) {
+                    report.rewrite(std::move(*whole));
+                } else if (!agent.cancelled()) {
+                    observer.on_notice(std::format("lol: no closing report ({}); the reports of "
+                                                   "the run stand as they came",
+                                                   whole.error()));
                 }
             }
             result.report = with_all_sections(report.text());
@@ -678,6 +688,7 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
                 prompt = std::move(climb.turn);
                 prompt += kUserWins;
                 prompt += same ? kCannotBeMet : std::string_view{};
+                prompt += kMainWayIn;
                 prompt += kReportKept;
                 continue;
             }

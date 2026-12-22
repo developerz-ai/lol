@@ -260,18 +260,43 @@ TEST_CASE("evidence: a run that never went to the forge asks it nothing", "[agen
     FakeShell shell;
     shell.on("git diff", 0, "");
     shell.on("git status", 0, "");
+    shell.on("command -v gh", 0, "#3 OPEN feat/x \n");
     CommandLog log;
+    const auto states = [&] {
+        return run_co(
+                   [](FakeShell& sh, const TempDir& d, CommandLog& l) -> asio::awaitable<Evidence> {
+                       EvidenceCollector c(sh, d.path(), "abc");
+                       co_return co_await c.collect("done", l, "goal");
+                   },
+                   shell,
+                   dir,
+                   log)
+            .pr_states;
+    };
     log.record({"main", "make test", 0});
-    const auto ev = run_co(
-        [](FakeShell& sh, const TempDir& d, CommandLog& l) -> asio::awaitable<Evidence> {
-            EvidenceCollector c(sh, d.path(), "abc");
-            co_return co_await c.collect("done", l, "goal");
-        },
-        shell,
-        dir,
-        log);
-    CHECK(ev.pr_states == "none: this run opened no PR and pushed nothing");
+    log.record({"main", "git -C ../wt status", 0});
+    CHECK(states() == "none: this run opened no PR and pushed nothing");
     CHECK(std::ranges::none_of(shell.commands(), [](const auto& c) { return c.contains("gh "); }));
+
+    // Seen: a push from a worktree, and the judge was told that nothing was pushed.
+    SECTION("a push with options before it") {
+        log.record({"main", "cd /repo && git -C ../wt --no-pager push -u origin feat/x", 0});
+    }
+    SECTION("one in a shell of its own") {
+        log.record({"main", "bash -c 'git -C ../wt push'", 0});
+    }
+    SECTION("one in the middle of a long line") {
+        log.record({"main",
+                    std::format("echo {0}; git -C ../wt push; echo {0}", std::string(9000, 'x')),
+                    0});
+    }
+    SECTION("one that left the log since") {
+        log.record({"main", "git push", 0});
+        for (std::size_t i = 0; i <= CommandLog::kRecordsKept; ++i) {
+            log.record({"main", std::format("make test{}", i), 0});
+        }
+    }
+    CHECK(states().contains("#3 OPEN feat/x"));
 }
 
 TEST_CASE("bash exit codes come only from the bash result head", "[agent][judge]") {

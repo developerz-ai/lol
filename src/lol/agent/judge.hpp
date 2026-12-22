@@ -96,7 +96,8 @@ public:
     // answer rests on them. Of each kind the newest.
     [[nodiscard]] std::vector<CommandRecord> shown(std::size_t n) const;
     [[nodiscard]] std::size_t size() const;
-    // Did a command go to the forge (`gh …`, `git push`)? Then there may be a PR no tool knows of.
+    // Did a command ever go to the forge (`gh …`, `git -C dir push`)? Then there may be a PR no
+    // tool knows of.
     [[nodiscard]] bool reached_forge() const;
     // Hash of what this request's calls came to, shown or not.
     [[nodiscard]] std::uint64_t facts() const;
@@ -120,6 +121,7 @@ private:
     std::set<std::uint64_t> facts_;     // of this request's records
     std::size_t earlier_ = 0;           // absolute: records before the current request
     std::uint64_t epoch_ = 0;
+    bool forge_ = false;
     std::vector<ProofRecord> proofs_;
 };
 

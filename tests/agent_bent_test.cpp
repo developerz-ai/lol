@@ -23,6 +23,10 @@ std::string says(std::string_view file, bool asked, std::string_view words) {
 
 } // namespace
 
+TEST_CASE("bent: a scan that failed blames nobody", "[agent][judge]") {
+    CHECK(bent_tests("unknown: git: exit 128: - tests/a_test.py:4 test skipped").empty());
+}
+
 TEST_CASE("bent: the test files among what a run loosened", "[agent][judge]") {
     CHECK(bent_tests("- tests/fee_test.py:4 2 existing assertions changed or removed\n"
                      "- tests/fee_test.py:9 test skipped (pytest skip)\n"

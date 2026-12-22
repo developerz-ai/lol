@@ -469,10 +469,16 @@ std::string excerpt(std::string_view tool, std::string_view result) {
 void CommandLog::record(CommandRecord record) {
     const auto fact =
         fact_of(record); // of the whole command: what differs in the middle is another
+    // By the words, wherever they stand (`git -C dir push`, `bash -c '…'`): one too many costs a
+    // look at the forge, one missed tells the judge that nothing was pushed.
+    const bool forge = record.tool.starts_with("bash") &&
+                       (record.command.contains("gh ") ||
+                        (record.command.contains("git") && record.command.contains("push")));
     // No more than the judge is ever shown: a `write` carries a whole file.
     record.command = middle_cut(one_line(record.command), command_max(record.tool));
     std::scoped_lock lock(mu_);
     facts_.insert(fact);
+    forge_ = forge_ || forge;
     record.seq = dropped_ + records_.size() + 1;
     records_.push_back(std::move(record));
     if (records_.size() > kRecordsKept) { // a ring: a run of days stays bounded
@@ -567,10 +573,7 @@ std::uint64_t CommandLog::facts() const {
 
 bool CommandLog::reached_forge() const {
     std::scoped_lock lock(mu_);
-    return std::ranges::any_of(records_, [](const CommandRecord& c) {
-        return c.tool.starts_with("bash") &&
-               (c.command.contains("gh ") || c.command.contains("git push"));
-    });
+    return forge_;
 }
 
 std::size_t CommandLog::size() const {

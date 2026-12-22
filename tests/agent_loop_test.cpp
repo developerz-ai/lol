@@ -2176,6 +2176,22 @@ TEST_CASE("loop: a call written as text is asked for once, and never delivered",
         rig.provider.push(say("done"));
         CHECK(run().text == "done");
     }
+    SECTION("`task` needs neither of its fields, but one of the two") {
+        rig.tools.add("task", [](const auto& c, const auto&) { return ok(c, "started"); });
+        rig.tools.schemas["task"] =
+            boost::json::parse(R"({"type":"object","properties":{"prompt":{"type":"string"},
+                                   "id":{"type":"string"},"stop":{"type":"boolean"}}})")
+                .as_object();
+        const auto [args, call_of] = GENERATE(std::pair{R"({"prompt":"look at a.cpp"})", true},
+                                              std::pair{R"({"id":"w:1","stop":true})", true},
+                                              std::pair{R"({"id":"w:1"})", false},
+                                              std::pair{R"({"prompt":"x","port":80})", false});
+        const auto text = std::format("{}\n\n{}", args, kDone);
+        rig.provider.push(say(std::string(text)));
+        rig.provider.push(say(std::string(kDone)));
+        CHECK(run().text == (call_of ? std::string(kDone) : text));
+        CHECK(rig.provider.requests().size() == (call_of ? 2 : 1));
+    }
     SECTION("an answer that is JSON, or shows some, is an answer") {
         const std::string answer = GENERATE(std::string(R"({"command":"ls"})"),
                                             std::string("{\"port\":8080}\nThat is all."),

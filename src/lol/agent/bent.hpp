@@ -34,7 +34,8 @@ bent_question(std::string_view goal, std::string_view sources, std::string_view 
                                                std::string_view goal,
                                                std::string_view sources);
 
-// The gap for such a file.
-[[nodiscard]] std::string put_back(std::string_view file);
+// The gap for such a file, with its `rows`: only what they name is the run's to undo. `shown`: git
+// has what the test was before. Without that, to put it back would be a guess.
+[[nodiscard]] std::string put_back(std::string_view file, std::string_view rows, bool shown);
 
 } // namespace lol::agent
