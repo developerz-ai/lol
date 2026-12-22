@@ -13,7 +13,9 @@ prs:
 evidence:
   - "one-file edit loop (touch a .cpp, relink lol_tests, 8 cores): 11.3 s -> 5.3 s with a thin Debug archive (b9f4e1a)"
 works: []
-tried_failed: []
+tried_failed:
+  - "ETA from this repo's past runs: 3 of 8 predictions held for time, 1 of 8 for cost, median off by 1.8x on 13 recorded runs; length follows the ask, not the repo"
+  - "'Back at the desk' summary: the pulse is at most 10 min old and the report is the last thing on screen"
 deviations: []
 next_step: "integrate the seats' reports, one commit each"
 last_updated: 2026-12-21
