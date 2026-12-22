@@ -1,10 +1,12 @@
 #include "lol/provider/fuel.hpp"
+#include "lol/provider/provider.hpp"
 
 #include "support/provider_fakes.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 
+#include <format>
 #include <string>
 #include <thread>
 #include <vector>
@@ -185,12 +187,22 @@ TEST_CASE("usage limits: a reset past eight days is no reset", "[provider][fuel]
 }
 
 TEST_CASE("usage limits: an absolute reset is read against the server's Date", "[provider][fuel]") {
-    // The server's clock is ten minutes behind ours: its 13:00 is our 13:10.
-    const auto now = at("2026-12-14T12:00:00Z");
-    CHECK(usage_limit_reset(Error{.status = 429,
-                                  .body = R"({"resetAt":"2026-12-14T13:00:00Z"})",
-                                  .headers = {{"date", "Mon, 14 Dec 2026 11:50:00 GMT"}}},
-                            now) == at("2026-12-14T13:10:00Z"));
+    // The server's clock is ten minutes behind ours: its 13:00 is our 13:10. Failure first: the
+    // Date was dropped from every real error, so only a test that wrote its own had the skew.
+    FakeTransport transport;
+    transport.push(response(
+        429,
+        R"({"resetAt":"2026-12-14T13:00:00Z"})",
+        {{"content-type", "application/json"}, {"Date", "Mon, 14 Dec 2026 11:50:00 GMT"}}));
+    Provider provider(
+        Endpoint{.name = "p", .base_url = "https://llm.example.test/v1", .key = "sk-test-012345"},
+        {.transport = transport});
+    RecordingSink sink;
+    const Request request{.model = "m", .messages = {Message{.parts = {Text{"hi"}}}}};
+    const auto reply = run(provider.stream(request, sink));
+    REQUIRE_FALSE(reply.has_value());
+    CHECK(usage_limit_reset(reply.error(), at("2026-12-14T12:00:00Z")) ==
+          at("2026-12-14T13:10:00Z"));
 }
 
 TEST_CASE("usage limits: only far resets are waits", "[provider][fuel]") {
@@ -199,6 +211,11 @@ TEST_CASE("usage limits: only far resets are waits", "[provider][fuel]") {
         Error{.status = 503, .body = R"({"resetAt":"2026-12-14T13:00:00Z"})"}, now));
     CHECK_FALSE(usage_limit_reset(Error{.status = 429, .headers = {{"retry-after", "5"}}}, now));
     CHECK_FALSE(usage_limit_reset(Error{.status = 429, .body = "usage limit reached"}, now));
+    // An empty balance: no clock fills it, whatever a header says.
+    CHECK_FALSE(usage_limit_reset(Error{.status = 429,
+                                        .body = R"({"error":{"code":"1113"}})",
+                                        .headers = {{"retry-after", "3600"}}},
+                                  now));
 
     CHECK(usage_limit_reset(Error{.status = 429, .headers = {{"retry-after", "3600"}}}, now) ==
           at("2026-12-14T13:00:00Z"));
@@ -265,20 +282,66 @@ TEST_CASE("time parsers: dates SystemTime cannot hold are refused", "[provider][
               now) == std::chrono::milliseconds{3600000});
 }
 
+TEST_CASE("usage limits: z.ai's reset is Beijing time, though it does not say so",
+          "[provider][fuel]") {
+    // Failure first: no reset was read, so a five-hour window was asked again every few minutes.
+    const auto window = fixture("zai/429-window.http");
+    Error error{.kind = ErrorKind::http, .status = 429, .body = window.body};
+    CHECK(usage_limit_reset(error, at("2026-12-14T12:00:00Z")) == at("2026-12-14T13:00:00Z"));
+    error.body = R"({"error":{"code":"1316","message":"Usage limit reached for the past 5 hours. )"
+                 R"(Insufficient balance for extra usage. Resets at 2026-12-14 21:00:00."}})";
+    CHECK(usage_limit_reset(error, at("2026-12-14T12:00:00Z")) == at("2026-12-14T13:00:00Z"));
+}
+
+TEST_CASE("usage limits: a reset is read as it is written, and one lol cannot read is none",
+          "[provider][fuel]") {
+    const auto noon = at("2026-12-14T12:00:00Z");
+    const auto reset = [&](std::string_view when) {
+        const Error error{.kind = ErrorKind::http,
+                          .status = 429,
+                          .body = std::format("Usage limit reached, resets at {}", when)};
+        return usage_limit_reset(error, noon);
+    };
+    const auto one = noon + std::chrono::hours{1};
+    for (const auto* when : {"2026-12-14T13:00:00Z.",
+                             "2026-12-14 13:00:00Z.",
+                             "2026-12-14 13:00:00 UTC",
+                             "2026-12-14 15:00:00+02:00",
+                             "2026-12-14 21:00:00.", // z.ai says no zone and means Beijing
+                             "2026-12-14 21:00:00;"}) {
+        CAPTURE(when);
+        CHECK(reset(when) == one);
+    }
+    for (const auto* when : {"2026-12-14 13:00:00.250Z",
+                             "2026-12-14 13:00:00.25 UTC",
+                             "2026-12-14 15:00:00.250+02:00",
+                             "2026-12-14 21:00:00.250"}) {
+        CAPTURE(when);
+        CHECK(reset(when) == one + milliseconds{250});
+    }
+    // A zone this does not know is no reason to guess one: the retries go on as without a time.
+    for (const auto* when :
+         {"2026-12-14 21:00:00 PST", "2026-12-14 21:00:00 +0800", "2026-12-14 21:00:00+0800"}) {
+        CAPTURE(when);
+        CHECK_FALSE(reset(when).has_value());
+    }
+}
+
 TEST_CASE("fuel gauge", "[provider][fuel]") {
     const auto now = at("2026-12-14T12:00:00Z");
     FuelGauge g;
     CHECK_FALSE(g.reading("x").has_value());
-    CHECK_FALSE(g.exhausted_until("x", now).has_value());
+    CHECK_FALSE(g.exhausted_until("x", "m", now).has_value());
     g.update("x",
              FuelReading{.label = "pool 0/2 ready",
                          .reset_at = now + std::chrono::hours{1},
                          .exhausted = true});
-    CHECK(g.exhausted_until("x", now) == now + std::chrono::hours{1});
-    CHECK_FALSE(g.exhausted_until("x", now + std::chrono::hours{2}).has_value()); // reset passed
-    g.mark_exhausted("y", now + std::chrono::minutes{5});
-    CHECK(must(g.reading("y")).label == "out of fuel");
-    CHECK(g.exhausted_until("y", now) == now + std::chrono::minutes{5});
+    CHECK(g.exhausted_until("x", "m", now) == now + std::chrono::hours{1});
+    CHECK_FALSE(
+        g.exhausted_until("x", "m", now + std::chrono::hours{2}).has_value()); // reset passed
+    g.mark_exhausted("y", "m", now + std::chrono::minutes{5});
+    CHECK(g.exhausted_until("y", "m", now) == now + std::chrono::minutes{5});
+    CHECK_FALSE(g.exhausted_until("y", "other", now).has_value()); // served by other accounts
 }
 
 TEST_CASE("fuel fetches", "[provider][fuel]") {
@@ -315,13 +378,13 @@ TEST_CASE("fuel gauge is safe to share across threads", "[provider][fuel][concur
             const auto name = "p" + std::to_string(t % 2);
             for (int i = 0; i < 500; ++i) {
                 g.update(name, FuelReading{.label = std::to_string(i)});
-                g.mark_exhausted(name, now + std::chrono::seconds{i + 1});
-                (void)g.exhausted_until(name, now);
+                g.mark_exhausted(name, "m", now + std::chrono::seconds{i + 1});
+                (void)g.exhausted_until(name, "m", now);
                 (void)g.reading(name);
             }
         });
     }
     threads.clear(); // joins
-    CHECK(g.exhausted_until("p0", now).has_value());
-    CHECK(g.exhausted_until("p1", now).has_value());
+    CHECK(g.exhausted_until("p0", "m", now).has_value());
+    CHECK(g.exhausted_until("p1", "m", now).has_value());
 }

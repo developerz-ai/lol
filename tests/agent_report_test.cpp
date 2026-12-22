@@ -1,0 +1,183 @@
+#include "lol/agent/history.hpp"
+#include "lol/agent/report.hpp"
+
+#include "support/agent_fakes.hpp"
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <format>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace {
+
+using namespace lol::agent;
+using namespace lol::agent::test;
+
+constexpr std::string_view kWhole =
+    "Search is live.\nChanged: src/api/search.cpp, `docs/search.md`\nVerified: make test → 0\n"
+    "PRs: #12 merged\nDeferred: none\nNext: nothing";
+
+std::string joined(std::initializer_list<std::string_view> replies) {
+    Report report;
+    for (const auto reply : replies) {
+        report.add(std::string(reply));
+    }
+    return report.text();
+}
+
+} // namespace
+
+TEST_CASE("report: a reply after it is joined below, never put in its place", "[agent][run]") {
+    const auto text = joined({kWhole, "err.txt 09:12, out.txt 09:12"});
+    CHECK(text.starts_with(kWhole));
+    CHECK(text.ends_with("Since then:\nerr.txt 09:12, out.txt 09:12"));
+    CHECK(joined({kWhole, "twice", "twice", " \n"}) == joined({kWhole, "twice"}));
+}
+
+TEST_CASE("report: a report about the gap alone does not replace the one about the run",
+          "[agent][run]") {
+    const auto text = joined({kWhole, "Changed: nothing\nVerified: stat err.txt"});
+    CHECK(text.starts_with(kWhole));
+    CHECK(text.contains("Verified: stat err.txt"));
+}
+
+TEST_CASE("report: a later whole report that still names everything takes its place",
+          "[agent][run]") {
+    constexpr std::string_view kLater =
+        "Search is live, with tests.\nChanged: search.cpp, docs/search.md, tests/search_test.cpp\n"
+        "Verified: make test → 0 (14 tests)\nPRs: #12, #13 merged";
+    CHECK(joined({kWhole, kLater}) == kLater);
+}
+
+TEST_CASE("report: what the judge sent back stands, whatever its form", "[agent][run]") {
+    // As a cheap model wrote it on a real run: no `Changed`, no `Verified`.
+    constexpr std::string_view kFree =
+        "All endpoints now need a Bearer token; the service stops if NOTES_TOKEN is unset.\n"
+        "Changes are on feat/bearer-auth, not committed.";
+    const auto after = [&](std::string_view first, std::string_view later) {
+        Report report;
+        report.add(std::string(first));
+        report.stands();
+        report.add(std::string(later));
+        return report.text();
+    };
+    constexpr std::string_view kGap =
+        "Changed: tests/test_auth.py\nVerified: make test → 0 (7 tests). Every route is covered.";
+    CHECK(after(kFree, kGap) == std::format("{}\n\nSince then:\n{}", kFree, kGap));
+    // An answer: a shorter word adds to it, a fuller answer takes its place.
+    CHECK(after("The port is 8080.", "Checked: yes.") == "The port is 8080.\n\nSince then:\n"
+                                                         "Checked: yes.");
+    CHECK(after("The port is 8080.", "The port is 8080, on 127.0.0.1 only.") ==
+          "The port is 8080, on 127.0.0.1 only.");
+    CHECK(after("I look at src/a.cpp next.", kWhole).ends_with(kWhole));
+}
+
+TEST_CASE("report: an answer given again is delivered once", "[agent][run]") {
+    // Seen: one two-line answer, printed three times.
+    constexpr std::string_view kFirst =
+        "The totals are cached in lol.db (table usage_daily), one row a day and model.";
+    constexpr std::string_view kAgain =
+        "lol.db caches the totals: table usage_daily, one row per day and model, since v1.1.";
+    Report report;
+    report.add(std::string(kFirst));
+    report.stands();
+    report.add(std::string(kAgain));
+    CHECK(report.text() == kAgain);
+    report.add(
+        "lol.db caches the totals:  table usage_daily, one row per day and model, since v1.1");
+    CHECK(report.text() == kAgain);
+    report.add("Rows older than 90 days are pruned.");
+    CHECK(report.text() ==
+          std::format("{}\n\nSince then:\nRows older than 90 days are pruned.", kAgain));
+}
+
+TEST_CASE("report: a correction made of the same words is news, a sentence said again is not",
+          "[agent][run]") {
+    using Pair = std::pair<std::string_view, std::string_view>;
+    for (const auto& [first, then] :
+         {Pair{"PR #12 is open. PR #13 is merged.", "PR #12 is merged. PR #13 is open."},
+          Pair{"The server allows reads, not writes.", "The server allows writes, not reads."},
+          Pair{"Alice can read and Bob cannot.", "Bob can read and Alice cannot."},
+          Pair{"Use FEE_MODE.", "Use fee_mode."}}) {
+        INFO(then);
+        Report answer;
+        answer.add(std::string(first));
+        answer.stands();
+        answer.add(std::string(then));
+        CHECK(answer.text() == then);
+
+        Report report;
+        report.add(std::format("{}\nChanged: a.cpp\nVerified: make test → 0", first));
+        report.add(std::string(then));
+        CHECK(report.text().ends_with(std::format("Since then:\n{}", then)));
+    }
+
+    Report report;
+    report.add("Not all tests pass. CI is red.\nChanged: a.cpp\nVerified: make test → 1");
+    const auto before = report.text();
+    report.add("CI is red.\nChanged:  a.cpp"); // said, word for word
+    CHECK(report.text() == before);
+    report.add("All tests pass.");
+    CHECK(report.text() == before + "\n\nSince then:\nAll tests pass.");
+    report.add("CI is green.");
+    report.add("CI is red."); // again: what was said last is what stands
+    CHECK(report.text().ends_with("Since then:\nCI is green.\n\nSince then:\nCI is red."));
+}
+
+TEST_CASE("report: what a later reply no longer names stays", "[agent][run]") {
+    Report report;
+    report.add("PR #12 is open.\nChanged: a.cpp\nVerified: make test → 0");
+    const auto before = report.text();
+    const std::string other =
+        "PR #123 is open, on top of it.\nChanged: a.cpp\nVerified: make test → 0, all 40 tests";
+    report.add(other);
+    CHECK(report.text() == std::format("{}\n\nSince then:\n{}", before, other));
+
+    Report answer;
+    answer.add("The server listens on port 3000, the worker on port 9000.");
+    answer.stands();
+    answer.add("The server listens on port 3000, as you asked: the worker too.");
+    CHECK(answer.text().contains("9000"));
+}
+
+TEST_CASE("report: until there is one, the last reply counts, byte for byte", "[agent][run]") {
+    CHECK(joined({"I look first.", "The port is 8080.\n"}) == "The port is 8080.\n");
+    CHECK(joined({"I look first.", kWhole}) == kWhole);
+}
+
+TEST_CASE("report: a run that stopped in the round after its report gets it back", "[agent][run]") {
+    Messages stopped{user_message("add search"),
+                     calls({call("b1", "bash", {{"command", "make"}})}),
+                     say(std::string(kWhole)),
+                     user_message("Not done yet. Gaps:\n- x\nContinue.")};
+    CHECK(report_before_stop(stopped, "add search").text() == kWhole);
+    CHECK_FALSE(report_before_stop(stopped, "another goal").kept());
+    // The report went out with a last call beside it: the turn went on, unless that only ticked
+    // the list off.
+    auto beside = stopped;
+    beside.edit(2) = calls({call("b2", "bash", {{"command", "git push"}})}, std::string(kWhole));
+    Message pushed;
+    pushed.role = lol::provider::Role::tool;
+    pushed.parts.emplace_back(lol::provider::ToolResult{"b2", "exit=0", false});
+    beside.edit(3) = pushed;
+    CHECK(report_before_stop(beside, "add search").text() == kWhole);
+    beside.edit(2) =
+        calls({call("t1", "todo", {{"items", boost::json::array{}}})}, std::string(kWhole));
+    CHECK_FALSE(report_before_stop(beside, "add search").kept());
+    CHECK_FALSE(report_before_stop({}, "add search").kept());
+
+    auto answered = stopped;
+    answered.edit(2) = say("All endpoints need a token now."); // no report by its form, and judged
+    CHECK(report_before_stop(answered, "add search").text() == "All endpoints need a token now.");
+
+    auto ended = stopped; // that run ended its turn: what comes next is another run
+    ended.push_back(say("done"));
+    CHECK_FALSE(report_before_stop(ended, "add search").kept());
+
+    // A newer request in the same session, stopped before it reported anything.
+    ended.push_back(user_message("add search, but in German"));
+    CHECK_FALSE(report_before_stop(ended, "in German").kept());
+}

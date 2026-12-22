@@ -77,6 +77,37 @@ TEST_CASE("ui status: fuel, parking and compaction", "[ui]") {
     CHECK(status_line(run, 200, Style{}).ends_with("ctx ↻"));
 }
 
+TEST_CASE("ui status: under the flight map the status line repeats nothing", "[ui]") {
+    using V = std::vector<std::string>;
+    auto run = sample_run();
+    const auto rows = run_rows(run, 100, Style{});
+    CHECK(rows ==
+          V{flight_map(run, 100, Style{}),
+            " /goal MCP + web search · opus + glm · 28m · 6/9 done · subs 860k tok · $3.10"});
+    // What a narrow map has no room for is on the status line.
+    CHECK(run_rows(run, 60, Style{}).at(1) ==
+          " 28m · ETA ~40m · PRs 1/4 · 6/9 done · subs 860k tok · $3.10");
+    run.stages.clear();
+    CHECK(run_rows(run, 100, Style{}) == V{status_line(run, 100, Style{})});
+    test::check_golden("run_rows", [&] {
+        std::string out;
+        for (const std::size_t w : {200UZ, 100UZ, 60UZ, 30UZ}) {
+            out += std::format("width {}\n{}", w, test::joined(run_rows(sample_run(), w, Style{})));
+        }
+        return out;
+    }());
+}
+
+TEST_CASE("ui status: a wide estimate is a range, a counted cost is approximate", "[ui]") {
+    auto run = sample_run();
+    run.eta_range = 25min;
+    run.cost.estimated = true;
+    CHECK(status_line(run, 200, Style{}).contains("ETA 15m–1h05m"));
+    CHECK(status_line(run, 200, Style{}).contains("~$3.10"));
+    CHECK(flight_map(run, 200, Style{}).contains("ETA 15m–1h05m"));
+    CHECK(idle_line(run, 200, Style{}).ends_with("~$3.10"));
+}
+
 TEST_CASE("ui status: an idle REPL still shows the model, the session's tokens and cost", "[ui]") {
     RunView idle;
     idle.models = {"opus"};
@@ -108,18 +139,6 @@ TEST_CASE("ui status: progress bar", "[ui]") {
     CHECK(bar(6, 9, 9) == "━━━━━━░░░");
     CHECK(bar(9, 9, 3) == "━━━");
     CHECK(bar(12, 9, 3) == "━━━"); // over-reported progress is clamped
-}
-
-TEST_CASE("ui status: pace ETA is ? until an item finishes, then EWMA × items left", "[ui]") {
-    PaceEta pace;
-    CHECK_FALSE(pace.eta(5).has_value());
-    pace.finished(10min);
-    CHECK(pace.eta(3) == 30min);
-    pace.finished(20min); // 0.3 × 20 + 0.7 × 10 = 13 min
-    CHECK(pace.per_item() == 13min);
-    CHECK(pace.eta(2) == 26min);
-    CHECK(pace.eta(0) == 0s);
-    CHECK(pace.eta(-1) == 0s);
 }
 
 TEST_CASE("ui status: projected cost waits for 20 % progress, then smooths", "[ui]") {

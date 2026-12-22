@@ -334,7 +334,8 @@ TEST_CASE("e2e: lol init takes a pasted key as it is, and never shows it", "[e2e
         auto provider = FakeProvider::start(model.responder());
         REQUIRE(provider.has_value());
         const TempDir cwd{"paste"};
-        const LolWorld world{(*provider)->base_url()};
+        LolWorld world{(*provider)->base_url()};
+        world.set("ANTHROPIC_API_KEY="); // with a key in the environment init asks for none
         auto lol = world.start(cwd.path(), {"init"}, /*pty=*/true);
         REQUIRE(lol.has_value());
         const auto answer = [&lol](std::string_view prompt, std::string_view text) {

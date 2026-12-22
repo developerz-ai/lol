@@ -188,6 +188,7 @@ std::string to_json(const WorkState& state) {
                                 {"judged", run->judged},
                                 {"paused", run->paused},
                                 {"start_commit", run->start_commit},
+                                {"started_at", run->started_at},
                                 {"stop_commit", run->stop_commit},
                                 {"decided", std::move(decided)}};
         if (run->user_work) {
@@ -248,6 +249,9 @@ WorkState work_state_from(std::string_view text) {
                                    .stop_commit = text_at(run, "stop_commit")};
             if (const auto* prs = run.if_contains("prs"); prs != nullptr) {
                 state.run->prs = agent::pr_entries_from(*prs);
+            }
+            if (const auto* at = run.if_contains("started_at"); at != nullptr && at->is_int64()) {
+                state.run->started_at = at->get_int64();
             }
             state.run->begun = flag_at(run, "begun");
             state.run->asked = flag_at(run, "asked");

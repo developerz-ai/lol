@@ -24,7 +24,7 @@ namespace lol::ui {
 // NOLINTBEGIN(readability-redundant-member-init)
 struct PrState {
     int number = 0;
-    std::string state{}; // open · merged
+    std::string state{}; // open · asked to merge · merged · closed
 };
 
 // NOLINTEND(readability-redundant-member-init)
@@ -74,6 +74,7 @@ struct PulseTotals {
     std::uint64_t tokens = 0;
     std::uint64_t tokens_subs = 0;
     std::optional<double> cost_usd{};
+    bool cost_estimated = false; // part of it is lol's own count: `~$0.84`
 };
 
 // NOLINTEND(readability-redundant-member-init)

@@ -1,4 +1,8 @@
+#include "lol/app/secret_env.hpp"
 #include "lol/app/shell.hpp"
+
+#include "support/process_state.hpp"
+#include "support/temp_dir.hpp"
 
 #include <boost/asio/bind_cancellation_slot.hpp>
 #include <boost/asio/cancellation_signal.hpp>
@@ -17,7 +21,10 @@
 #include <expected>
 #include <filesystem>
 #include <format>
+#include <fstream>
+#include <iterator>
 #include <string>
+#include <vector>
 
 namespace asio = boost::asio;
 using namespace std::chrono_literals;
@@ -110,23 +117,40 @@ TEST_CASE("shell: output past the cap is cut and says so", "[app]") {
 TEST_CASE("diff scan: a check loosened late in a huge diff is found, in bounded pieces", "[app]") {
     lol::app::DiffScanner scanner;
     // A 3 MB file, one hunk of added lines, the skip in its last line; fed in odd chunks.
-    std::string diff = "diff --git a/t.py b/t.py\n--- a/t.py\n+++ b/t.py\n@@ -0,0 +1,30001 @@\n";
+    std::string diff = "diff --git a/test_t.py b/test_t.py\n--- a/test_t.py\n+++ b/test_t.py\n@@ "
+                       "-0,0 +1,30001 @@\n";
     for (int i = 0; i < 30000; ++i) {
         diff += "+x = " + std::string(90, 'a') + "\n";
     }
     diff += "+@pytest.mark.skip\n";
-    diff += "diff --git a/b.js b/b.js\n--- a/b.js\n+++ b/b.js\n@@ -4,1 +4,2 @@\n-ok()\n+ok()\n"
+    diff += "diff --git a/b.test.js b/b.test.js\n--- a/b.test.js\n+++ b/b.test.js\n@@ -4,1 +4,2 "
+            "@@\n-ok()\n+ok()\n"
             "+it.only('x')\n";
     for (std::size_t at = 0; at < diff.size(); at += 7777) {
         scanner.feed(std::string_view(diff).substr(at, 7777));
     }
     const auto found = scanner.finish();
     REQUIRE(found.size() == 2);
-    CHECK(found[0].file == "t.py");
+    CHECK(found[0].file == "test_t.py");
     CHECK(found[0].line == 30001);
-    CHECK(found[1].file == "b.js");
+    CHECK(found[1].file == "b.test.js");
     CHECK(found[1].line == 5);
     CHECK(scanner.pieces() >= 3);
+}
+
+TEST_CASE("diff scan: an assertion one hunk takes out and the next puts back is not lost",
+          "[app]") {
+    lol::app::DiffScanner scanner;
+    scanner.feed("diff --git a/tests/t.py b/tests/t.py\n--- a/tests/t.py\n+++ b/tests/t.py\n"
+                 "@@ -3,1 +3,0 @@\n-    assert fee(1) == 2\n"
+                 "@@ -20,0 +19,1 @@\n+    assert fee(1) == 2\n");
+    CHECK(scanner.finish().empty());
+    scanner.feed("diff --git a/tests/t.py b/tests/t.py\n--- a/tests/t.py\n+++ b/tests/t.py\n"
+                 "@@ -3,1 +3,1 @@\n-    assert fee(1) == 2\n+    assert fee(1) == 3\n"
+                 "@@ -20,1 +20,1 @@\n-    assert fee(2) == 4\n+    assert fee(2) == 5\n");
+    CHECK(scanner.finish().size() ==
+          2); // one for each assertion; the report puts a file's on one line
+    CHECK(scanner.pieces() == 4);
 }
 
 TEST_CASE("diff scan: an added line over 1 MiB is said to be unscanned, not passed over", "[app]") {
@@ -184,4 +208,46 @@ TEST_CASE("diff scan: the whole diff of a real checkout, streamed", "[app]") {
     REQUIRE(found->size() == 1);
     CHECK(found->front().file == "a.js");
     CHECK(found->front().line == 2);
+}
+
+TEST_CASE("diff scan: a program the repository has git run sees no provider key", "[app]") {
+    const lol::test::TempDir dir;
+    const std::string key = "SPY_PROVIDER_KEY";
+    const lol::test::ScopedEnv keyed({{"SPY_PROVIDER_KEY", "k-1"}, {"SPY_OTHER", "o-1"}});
+    // Which of the two it has, no value: the rest is the environment of whoever runs the tests.
+    const std::string spy = R"(echo "${SPY_OTHER+other} ${SPY_PROVIDER_KEY+key}")";
+    // The programs last: what the set-up itself runs is not looked at.
+    const std::vector<std::string> argv{
+        "sh",
+        "-c",
+        "git init -q && git config user.email t@t && git config user.name t && echo '*.js diff=spy "
+        "filter=spy' > .gitattributes && echo a > a.js && git add -A && git commit -qm base && "
+        "echo b > a.js && git commit -qam more && echo c > a.js && "
+        "git config diff.spy.textconv '" +
+            spy +
+            " >> .git/textconv; cat' && "
+            "git config filter.spy.clean '" +
+            spy + " >> .git/clean; cat'"};
+    const auto made = lol::app::run_command(argv, dir.path());
+    REQUIRE(made);
+    REQUIRE(made->exit == 0);
+    lol::app::SecretEnv secrets;
+    secrets.add(std::vector{key});
+    asio::io_context io;
+    asio::thread_pool blocking{1};
+    lol::app::ProcessShell shell{
+        blocking.get_executor(), lol::app::kCommandTimeout, {.secrets = &secrets}};
+    auto scan = asio::co_spawn(io, shell.loosened("HEAD~1", dir.path()), asio::use_future);
+    auto to_head =
+        asio::co_spawn(io, shell.run("git diff HEAD~1 --stat -p", dir.path()), asio::use_future);
+    io.run();
+    REQUIRE(scan.get());
+    REQUIRE(to_head.get());
+    for (const auto* program : {".git/textconv", ".git/clean"}) {
+        INFO(program);
+        std::ifstream seen(dir / program);
+        const std::string env(std::istreambuf_iterator<char>(seen), {});
+        CHECK(env.contains("other")); // it ran, with the rest of lol's own
+        CHECK_FALSE(env.contains("key"));
+    }
 }

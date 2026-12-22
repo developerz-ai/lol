@@ -6,6 +6,7 @@
 // pr wait tasks), so that state lives exactly as long as the session.
 
 #include "lol/tools/forge/ci_logs.hpp"
+#include "lol/tools/forge/threads.hpp"
 #include "lol/tools/process.hpp"
 
 #include <boost/asio/awaitable.hpp>
@@ -52,7 +53,8 @@ struct WaitHandle {
 struct RepoInfo {
     std::string name_with_owner;
     std::string default_branch;
-    std::string viewer_permission; // ADMIN, MAINTAIN, WRITE, TRIAGE, READ
+    std::string viewer_permission;    // ADMIN, MAINTAIN, WRITE, TRIAGE, READ
+    std::vector<std::string> methods; // the merge methods it allows, our favourite first
 };
 
 class ForgeState {
@@ -87,6 +89,21 @@ public:
     void note_judged(std::int64_t job, Blame blame);
     [[nodiscard]] std::optional<Blame> judged(std::int64_t job) const;
 
+    // A PR comment shown to an agent of this session, as it read at `updated` (GitHub's
+    // updatedAt): a merge is held for it once, and once more when it was edited. True the first
+    // time.
+    bool note_told(const std::string& comment, const std::string& updated);
+
+    // A PR's conversation as read last, by the PR's url (a session may see more than one
+    // repository); empty before the first read.
+    void note_conversation(const std::string& pr_url, Conversation comments);
+    [[nodiscard]] Conversation conversation(const std::string& pr_url) const;
+
+    // The receipt (receipt.hpp) this session left in the PR's body: empty when it opened the PR
+    // before any check was recorded, nullopt when it never wrote that body.
+    void note_receipt(std::int64_t pr, std::string text);
+    [[nodiscard]] std::optional<std::string> receipt(std::int64_t pr) const;
+
     // The repository facts read in this directory, if any call read them yet.
     void note_repo(const std::filesystem::path& cwd, RepoInfo info);
     [[nodiscard]] std::optional<RepoInfo> repo(const std::filesystem::path& cwd) const;
@@ -115,6 +132,9 @@ private:
     std::map<std::pair<std::int64_t, std::string>, std::chrono::system_clock::time_point> seen_;
     std::map<std::int64_t, Rerun> reran_; // claimed or done: never requested a second time
     std::map<std::int64_t, Blame> judged_;
+    std::set<std::pair<std::string, std::string>> told_; // comment id, its updatedAt
+    std::map<std::string, Conversation> conversations_;
+    std::map<std::int64_t, std::string> receipts_;
     std::map<std::filesystem::path, RepoInfo> repos_; // by cwd: its remote names the repository
     std::vector<std::shared_ptr<WaitHandle>> waits_;
 };
@@ -149,12 +169,19 @@ struct RateLimit {
 
 [[nodiscard]] std::optional<RateLimit> rate_limited(const GhOutput& out);
 
+// What lol keeps from a gh it starts: `secret_names` without gh's own tokens (GH_TOKEN,
+// GITHUB_TOKEN), which it gets even where a provider's key is the same variable.
+[[nodiscard]] std::vector<std::string> kept_from_gh(std::vector<std::string> secret_names);
+
 // The real runner: `gh` on PATH via run_command (own process group, stdin /dev/null, killed on
 // cancel or after the deadline). stdin_data goes through a temp file and `--input`.
 class ProcessGhRunner final : public GhRunner {
 public:
+    // `secret_env`: the env variables that hold a provider's key, asked before each run; gh gets
+    // none of kept_from_gh().
     explicit ProcessGhRunner(
         std::filesystem::path scratch_dir,
+        std::function<std::vector<std::string>()> secret_env = {},
         std::chrono::milliseconds deadline = std::chrono::milliseconds(120'000),
         SpawnHooks hooks = {});
     ProcessGhRunner(const ProcessGhRunner&) = delete;
@@ -170,6 +197,7 @@ public:
 
 private:
     std::filesystem::path scratch_dir_;
+    std::function<std::vector<std::string>()> secret_env_;
     std::chrono::milliseconds deadline_;
     SpawnHooks hooks_;
 };
@@ -181,6 +209,10 @@ private:
 // naming the command and an excerpt (gh printed a page, not data).
 [[nodiscard]] boost::asio::awaitable<std::expected<boost::json::value, std::string>>
 run_json(GhRunner& gh, std::vector<std::string> args, const std::filesystem::path& cwd);
+
+// A partial answer (GraphQL errors beside data) is an error for whoever would conclude from what is
+// missing in it: no thread list is not "no open threads", no text is not "empty".
+[[nodiscard]] std::expected<void, std::string> refuse_partial(const boost::json::value& response);
 
 // Same, keeping stdout as text (logs, URLs).
 [[nodiscard]] boost::asio::awaitable<std::expected<std::string, std::string>>
@@ -199,6 +231,9 @@ run_raw(GhRunner& gh, std::string path, const std::filesystem::path& cwd);
 // call per session and directory).
 [[nodiscard]] boost::asio::awaitable<std::expected<RepoInfo, std::string>>
 repo_info(GhRunner& gh, const std::filesystem::path& cwd);
+
+// The arguments of one GraphQL call about pull request `pr` of the repository in the cwd.
+[[nodiscard]] std::vector<std::string> pr_query(std::string_view query, std::int64_t pr);
 
 // The PR the tool targets: `pr` when given, else the current branch's PR (`gh pr view`).
 [[nodiscard]] boost::asio::awaitable<std::expected<std::int64_t, std::string>>

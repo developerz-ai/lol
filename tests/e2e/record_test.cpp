@@ -1,5 +1,6 @@
 // The first request waits for no git, and nothing the user has not committed is lost for it: what
 // they save while the model thinks is theirs too (contracts § 4).
+#include "support/held_git.hpp"
 #include "support/repl.hpp"
 #include "support/requests.hpp"
 #include "support/scripted_model.hpp"
@@ -29,38 +30,6 @@ Call bash(std::string id, std::string_view command) {
 void put(const std::filesystem::path& path) {
     std::ofstream(path, std::ios::binary) << kMine;
 }
-
-// A `git`, first on PATH. While hold() is on, a call whose arguments hold `what` waits.
-class HeldGit {
-public:
-    HeldGit(LolWorld& world, std::string_view what, std::string_view then = "exec /usr/bin/git")
-        : dir_(world.home() / "held-git") {
-        std::filesystem::create_directories(dir_);
-        std::ofstream(dir_ / "git")
-            << std::format("#!/bin/sh\n"
-                           "case \" $* \" in *' {1} '*)\n"
-                           "  if [ -e '{0}/hold' ]; then touch '{0}/held'; fi\n"
-                           "  while [ -e '{0}/hold' ]; do sleep 0.02; done\n"
-                           "  {2} \"$@\" ;;\n"
-                           "esac\n"
-                           "exec /usr/bin/git \"$@\"\n",
-                           dir_.string(),
-                           what,
-                           then);
-        std::filesystem::permissions(dir_ / "git", std::filesystem::perms::owner_all);
-        world.path_first(dir_);
-        hold();
-    }
-
-    void hold() const { std::ofstream(dir_ / "hold") << ""; }
-
-    void release() const { std::filesystem::remove(dir_ / "hold"); }
-
-    [[nodiscard]] bool held() const { return std::filesystem::exists(dir_ / "held"); }
-
-private:
-    std::filesystem::path dir_;
-};
 
 constexpr std::string_view kGateDiff = "--no-ext-diff";
 constexpr std::string_view kUserStatus = "--no-optional-locks";

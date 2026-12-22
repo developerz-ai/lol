@@ -3,8 +3,10 @@
 // Fuel: how much a provider has left (docs/idea/02-providers-and-profiles.md § Fuel).
 // Readings come from a gateway's provider listing, OpenRouter's key endpoint,
 // and any response's rate-limit headers. A usage-limit notice (a 429 whose reset is far away, or
-// a body saying the account limit is hit) is an account condition: the provider is exhausted until
-// the stated reset, and the router parks instead of burning retries.
+// a body saying the account limit is hit) is an account condition: the model is out of fuel at that
+// provider until the stated reset, and the router parks instead of burning retries. Only that
+// model: behind a gateway another one is served by other accounts, and a vendor limits its models
+// apart (a week of Opus).
 
 #include "lol/net/https_client.hpp"
 #include "lol/provider/endpoint.hpp"
@@ -21,6 +23,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace lol::provider {
 
@@ -67,20 +70,23 @@ reading_from_rate_limit_headers(std::span<const net::Header> headers, SystemTime
 
 // --- shared state -------------------------------------------------------------------------------
 
-// Latest reading per provider name. Shared by every agent and subagent, so it locks.
+// Latest reading per provider name, and which models are out of fuel. Shared by every agent and
+// subagent, so it locks.
 class FuelGauge {
 public:
     void update(std::string_view provider, FuelReading reading);
-    void mark_exhausted(std::string_view provider, SystemTime until);
+    void mark_exhausted(std::string_view provider, std::string_view model, SystemTime until);
 
     [[nodiscard]] std::optional<FuelReading> reading(std::string_view provider) const;
-    // The reset time while the provider is exhausted and the reset is still ahead.
-    [[nodiscard]] std::optional<SystemTime> exhausted_until(std::string_view provider,
-                                                            SystemTime now) const;
+    // The reset time while the model, or all the provider has (a gateway without an account), is
+    // out of fuel and the reset is still ahead.
+    [[nodiscard]] std::optional<SystemTime>
+    exhausted_until(std::string_view provider, std::string_view model, SystemTime now) const;
 
 private:
     mutable std::mutex mutex_;
     std::map<std::string, FuelReading, std::less<>> readings_{};
+    std::map<std::pair<std::string, std::string>, SystemTime> spent_{}; // {provider, model} → reset
 };
 
 // --- fetches ------------------------------------------------------------------------------------

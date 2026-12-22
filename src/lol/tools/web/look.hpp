@@ -1,7 +1,7 @@
 #pragma once
 
-// The machine's Chrome or Chromium, headless, driven over the DevTools protocol on a loopback
-// websocket (decision 018). One Browser is one process with its own temp profile, owned here: its
+// The machine's Chrome or Chromium, headless, driven over the DevTools protocol on a pair of pipes
+// (decision 018). One Browser is one process with its own temp profile, owned here: its
 // own process group, the tree killed and the profile removed when the Browser goes. Pages open in
 // tabs side by side (at most kTabs at once), each with a limit. Two uses:
 // - web {urls, look}: a page as text (title, an outline of roles and names, console errors, failed
@@ -49,6 +49,7 @@ struct Look {
 struct Rendered {
     std::string final_url;
     std::string html; // the DOM after the page's scripts ran
+    int status = 0;   // the page's own answer; 0 = not seen
 };
 
 class Browser {
@@ -60,6 +61,7 @@ public:
         std::filesystem::path exe;
         std::filesystem::path profile_dir; // created here, removed when the Browser goes
         SpawnHooks hooks{};
+        std::vector<std::string> secret_env{};             // env variables the browser does not get
         std::chrono::milliseconds page_limit = kPageLimit; // one page: load, read, picture
     };
 

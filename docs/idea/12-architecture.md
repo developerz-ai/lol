@@ -172,7 +172,7 @@ The net under the key: CI's nightly, and a run by hand, restore no stored result
 | `bench` | 126 s | 62 s | selftest 38, eval harness 24; then the kernel bench |
 | `lint` | 85 s | 34 s | scripts tests 17, format 14 |
 
-- `release.yml` on tags: a `preflight` job grades the tag first (`ci/release-preflight.sh`: version, annotated, on main, green, never published); static musl in Alpine on native x86_64 + arm64 runners (a PR builds x86_64 only; ccache kept per arch); the bench budgets on the x86_64 binary before signing; Ed25519-signed `SHA256SUMS`; provenance attestation ([11](11-release-and-site.md)). On PRs and main a `budgets` job grades the memory and size budgets of the musl binary (timings reported only).
+- `release.yml` on tags: a `preflight` job grades the tag first (`ci/release-preflight.sh`: version, annotated, on main, green, main's own release build of that commit done and not red, never published); static musl in Alpine on native x86_64 + arm64 runners (a PR builds x86_64 only; ccache kept per arch, a PR's own on top of main's); the bench budgets on the x86_64 binary before signing; Ed25519-signed `SHA256SUMS`; provenance attestation ([11](11-release-and-site.md)). On PRs and main a `budgets` job grades the memory and size budgets of the musl binary (timings reported only).
 - Every workflow pins each action to a full commit sha, its release in a comment (`@<sha> # v7.0.1`). A tag can be moved to other code, and `release.yml` signs with what these actions run. `scripts/ci-parity.test.ts` refuses an unpinned `uses:`. Updating one is a new sha and comment, by hand.
 - No git hooks: the gate is `bin/check`, run by the agent and by CI.
 

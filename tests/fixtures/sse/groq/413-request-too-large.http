@@ -1,0 +1,4 @@
+HTTP/1.1 413 Payload Too Large
+content-type: application/json
+
+{"error":{"message":"Request too large for model `llama-test` in organization `org_test` service tier `on_demand` on tokens per minute (TPM): Limit 12000, Requested 14210, please reduce your message size and try again. Need more tokens? Upgrade to Dev Tier today.","type":"tokens","code":"rate_limit_exceeded"}}

@@ -107,7 +107,4 @@ enum class Glob : std::uint8_t {
                                                  bool untracked_only = false,
                                                  std::size_t most = 3);
 
-// `find`'s -name or -path pattern: does it match the file, or a directory it is in?
-[[nodiscard]] bool named_by(const UserFile& file, std::string_view pattern);
-
 } // namespace lol::guards

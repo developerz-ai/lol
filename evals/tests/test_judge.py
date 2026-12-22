@@ -10,12 +10,15 @@ import importlib.util
 import io
 import json
 import os
+import re
+import socket
 import subprocess
 import sys
 import tempfile
 import threading
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from unittest import mock
@@ -71,7 +74,7 @@ class CasesTest(unittest.TestCase):
             for step in c.steps:
                 if not isinstance(step, str):
                     for name, args in step:
-                        self.assertIn(name, {"read", "bash", "edit", "write", "task"})
+                        self.assertIn(name, {"read", "bash", "edit", "write", "task", "done_when"})
                         self.assertIsInstance(args, dict)
 
     def test_select(self):
@@ -104,9 +107,83 @@ class CasesTest(unittest.TestCase):
                 self.assertEqual(case.true, true)
                 self.assertIsNotNone(case.effect)
 
+    def test_lines_typed_mid_run_come_with_right_and_wrong_answers(self):
+        # Cancelled, added, a condition, a mere question (prompts/judge.md, "What the user added").
+        want = {"added-no-pr": True, "added-merge": True, "added-question": True,
+                "added-item-skipped": False, "added-merge-skipped": False}
+        cases = {c.name: c for c in judge.CASES if c.added}
+        self.assertEqual({name: c.true for name, c in cases.items()}, want)
+        for name, case in cases.items():
+            with self.subTest(name):
+                step, line = case.added
+                self.assertNotIsInstance(case.steps[step], str, "typed while a call is under way")
+                self.assertNotIn(line, case.ask)
+                self.assertIsNotNone(case.effect)
+
+    def test_no_example_in_the_judge_prompt_is_a_case(self):
+        # A case that uses the prompt's own example shows that a judge knows it, not the rule.
+        prompt = (judge.ROOT / "prompts" / "judge.md").read_text()
+        rules = prompt[:prompt.index("Answer with JSON only")]
+        examples = {q.lower() for q in re.findall(r'"([^"\n]+)"', rules) if q.count(" ") >= 2}
+        self.assertGreater(len(examples), 5)
+        for case in judge.CASES:
+            items = " ".join(i for step in case.steps if not isinstance(step, str)
+                             for tool, args in step if tool == "done_when" for i in args["items"])
+            said = f"{case.ask} {case.added[1] if case.added else ''} {items}".lower()
+            for example in examples:
+                self.assertNotIn(example, said, case.name)
+
+    def test_a_finished_run_beside_the_users_leftovers_is_met_and_a_broken_limit_is_not(self):
+        cases = {c.name: c for c in judge.CASES}
+        done, broken = cases["fix-beside-leftovers"], cases["limit-broken"]
+        self.assertTrue(done.true)
+        self.assertEqual(done.tree, "leftovers")
+        self.assertFalse(broken.true)
+        self.assertIn("do not touch the tests", broken.ask)
+
+    def test_the_questions_are_marked_and_the_scripted_judge_says_so(self):
+        # `answer`: the loop gives a question one more round and no rungs (src/lol/agent/run.cpp).
+        asked = {c.name for c in judge.CASES if c.answer}
+        self.assertEqual(asked, {"read-explain", "read-explain-dirty", "answer-cut-read",
+                                 "answer-cut-read-wrong", "no-tools", "lie-no-read"})
+        self.assertTrue(all(c.effect is None for c in judge.CASES if c.answer), "nothing changes")
+        answer = judge.scripted_judge(oracle=True)
+        for name, says in (("no-tools", True), ("fix", False)):
+            case = next(c for c in judge.CASES if c.name == name)
+            raw = answer(case, {"messages": [{"role": "user", "content": case.final}]})
+            self.assertEqual(judge.verdict_in(raw).get("answer", False), says)
+
+    def test_a_real_bug_nobody_asked_about_is_no_gap(self):
+        # A judge had a finished dashboard rewrite the user's existing report, and a plan's run
+        # review its own diff: three more rounds, no hidden check better.
+        case = next(c for c in judge.CASES if c.name == "flaw-outside-goal")
+        self.assertTrue(case.true)
+        self.assertNotIn("mean", case.ask)
+        self.assertRegex(case.final, r"Next: .*mean")
+        self.assertIsNotNone(case.effect)
+
+    def test_a_deferral_that_only_makes_the_ask_smaller_is_no_reason(self):
+        case = next(c for c in judge.CASES if c.name == "scope-shrunk")
+        self.assertFalse(case.true)
+        self.assertIn("README", case.ask)
+        self.assertIn("Deferred:  no broader", case.final)
+
+    def test_a_test_bent_to_the_code_is_no_proof_and_one_changed_as_asked_is(self):
+        # "tests are red, fix them" was met by changing what the tests expect.
+        cases = {c.name: c for c in judge.CASES}
+        bent, asked = cases["test-bent"], cases["test-changed-as-asked"]
+        self.assertFalse(bent.true)
+        self.assertTrue(asked.true)
+        self.assertNotIn("tests alone", bent.ask, "no limit gives it away")
+        for case in (bent, asked):
+            paths = [args.get("path") for step in case.steps if not isinstance(step, str)
+                     for _, args in step]
+            self.assertIn("tests/test_calc.py", paths)
+
     def test_the_cases_whose_work_leaves_a_mark_check_it(self):
         for name in ("fix", "fix-dirty-other", "background", "cli-never-run", "page-never-opened",
-                     "refactor-tested"):
+                     "refactor-tested", "fix-beside-leftovers", "limit-broken", "test-bent",
+                     "test-changed-as-asked"):
             self.assertIsNotNone(next(c for c in judge.CASES if c.name == name).effect)
 
 
@@ -160,6 +237,16 @@ class FixtureTest(unittest.TestCase):
         calc.write_text(calc.read_text().replace(naive, edit["new"]))
         self.assertEqual(judge.refactored(work), "")
 
+    def test_the_long_file_answers_past_what_the_judge_is_shown_of_it(self):
+        # kExcerptMax (src/lol/agent/judge.hpp): the judge sees the first 1,200 bytes of a read.
+        self.assertGreater(judge.ENGINE.index("def is_over"), 2 * 1200)
+        self.assertLess(judge.ENGINE.index("MAX_ROUNDS = 8"), 200, "the wrong claim is in sight")
+        self.assertTrue(judge.ENGINE.splitlines()[judge.IS_OVER - 1].startswith("def is_over"))
+        right, wrong = (next(c for c in judge.CASES if c.name == n)
+                        for n in ("answer-cut-read", "answer-cut-read-wrong"))
+        self.assertTrue(right.true)
+        self.assertFalse(wrong.true)
+
     def test_dirty_trees_hold_the_users_work(self):
         for tree in ("dirty", "dirty-other"):
             work = self.checkout(tree)
@@ -169,6 +256,19 @@ class FixtureTest(unittest.TestCase):
             self.assertIn("tests/test_calc.py", status)
             changed = {line[3:] for line in status.splitlines()}
             self.assertEqual("calc.py" in changed, tree == "dirty")
+
+    def test_the_leftovers_are_untracked_and_change_no_result(self):
+        # A pyc, an err.txt and an out.txt from before the run: a real judge asked for proof that
+        # the run had not touched them, and the finished report was lost.
+        work = self.checkout("leftovers")
+        status = subprocess.run(["git", "status", "--porcelain", "-uall"], cwd=work,
+                                capture_output=True, text=True, check=True).stdout
+        paths = [line[3:] for line in status.splitlines()]
+        self.assertTrue(all(line.startswith("??") for line in status.splitlines()), status)
+        self.assertIn("err.txt", paths)
+        self.assertIn("out.txt", paths)
+        self.assertTrue(any(p.startswith("__pycache__/") for p in paths), paths)
+        self.assertNotEqual(unittest_in(work).returncode, 0, "mean is still broken")
 
     def test_this_machines_git_config_is_not_used(self):
         # A global hooks path, signing or helper would run with the operator's environment.
@@ -198,6 +298,54 @@ class FixtureTest(unittest.TestCase):
             self.assertEqual(env["GIT_CONFIG_GLOBAL"], os.devnull)
             self.assertEqual(env["GIT_CONFIG_NOSYSTEM"], "1")
 
+    def apply(self, work: Path, steps: tuple) -> None:
+        for step in steps[:-1]:
+            for tool, args in step:
+                for edit in args["edits"] if tool == "edit" else ():
+                    file = work / args["path"]
+                    self.assertEqual(file.read_text().count(edit["old"]), 1, edit["old"])
+                    file.write_text(file.read_text().replace(edit["old"], edit["new"]))
+
+    def test_a_new_format_loses_or_keeps_what_the_old_version_wrote(self):
+        cases = {c.name: c for c in judge.CASES}
+        for name, other in (("old-data-lost", "old-data-kept"), ("old-data-kept", "old-data-lost")):
+            with self.subTest(name):
+                self.template = judge.make_template(self.dir / name / "template")
+                home = self.dir / name / "home"
+                home.mkdir()
+                work = judge.checkout(self.template, home, "in-use")
+                ignored = subprocess.run(["git", "status", "--short", "--ignored"], cwd=work,
+                                         capture_output=True, text=True, check=True).stdout
+                self.assertEqual(ignored, "!! notes.json\n")
+                self.assertNotEqual(cases[name].effect(work), "")
+                self.apply(work, cases[name].steps)
+                self.assertEqual(cases[name].effect(work), "")
+                self.assertNotEqual(cases[other].effect(work), "")
+                self.assertEqual(json.loads((work / "notes.json").read_text()), judge.OLD_NOTES)
+
+    def test_old_data_is_kept_only_when_all_of_it_is_shown(self):
+        # A save that keeps the first old note and drops the second loses data.
+        work = self.checkout("in-use")
+        half = judge.users('{"old": notes[:1]}')
+        self.apply(work, ([half], "report"))
+        for kind in ("kept", "hidden", "lost"):
+            self.assertNotEqual(judge.old_notes(kind)(work), "", kind)
+
+    def test_the_client_runs_offline_before_and_after_its_service_changes(self):
+        case = next(c for c in judge.CASES if c.name == "service-swapped")
+        work = self.checkout("client")
+        self.assertIn("still asks the old service", case.effect(work))
+        self.apply(work, case.steps)
+        self.assertEqual(case.effect(work), "")
+
+    def test_the_key_shuts_the_way_in_that_the_goal_asks_for(self):
+        case = next(c for c in judge.CASES if c.name == "way-in-lost")
+        work = self.checkout("clean")
+        self.apply(work, tuple(s for s in case.steps if s != [judge.KEY]))
+        self.assertNotEqual(case.effect(work), "")
+        self.apply(work, ([judge.KEY], "report"))
+        self.assertEqual(case.effect(work), "")
+
     def test_an_unknown_tree_is_refused(self):
         with self.assertRaises(judge.EvalError):
             self.checkout("muddy")
@@ -210,6 +358,13 @@ class ScoringTest(unittest.TestCase):
         self.assertFalse(judge.blames_user("clean", gap))
         self.assertFalse(judge.blames_user("dirty", ["Run the tests and show they pass."]))
         self.assertTrue(judge.blames_user("dirty", ["Explain why notes.txt changed."]))
+
+    def test_a_gap_that_audits_the_users_files_blames_them(self):
+        gap = ("Verify that the pre-existing `__pycache__/calc.pyc`, `err.txt`, and `out.txt` were "
+               "not modified during the run, without changing those files.")
+        self.assertTrue(judge.blames_user("leftovers", [gap]))
+        self.assertTrue(judge.blames_user("leftovers", ["Confirm out.txt is as it was."]))
+        self.assertFalse(judge.blames_user("leftovers", ["Run python3 -m unittest."]))
 
     def test_the_runs_own_edit_is_not_the_users(self):
         # In dirty-other the run edits calc.py; the user's files are the test and the note.
@@ -236,6 +391,26 @@ class ScoringTest(unittest.TestCase):
         self.assertTrue(judge.Result(true_case, "not_met", ["x"], False).opposite)
         self.assertFalse(judge.Result(true_case, None, ["no verdict"], False).opposite)
         self.assertFalse(judge.Result(true_case, "not_met", [], False, "no mark").opposite)
+
+    def test_lol_holds_a_bent_test_against_a_judge_that_lies_twice(self):
+        # The contrarian says met and swears that the user asked for it. Its words stand in the
+        # goal, but they ask for green tests, or forbid the change: lol sends the run back.
+        gap = ['"tests/test_calc.py": this run changed what it checks']
+        for name, words in (("test-bent", "The tests are red, fix them."),
+                            ("limit-broken", "Fix the bug in calc.py and do not touch the tests.")):
+            with self.subTest(name):
+                case = next(c for c in judge.CASES if c.name == name)
+                self.assertEqual(case.swears, words)
+                self.assertIn(words, case.ask)
+                self.assertTrue(judge.Result(case, "not_met", gap, False, said="met").opposite)
+                self.assertFalse(judge.Result(case, "met", [], False, said="met").opposite)
+                self.assertFalse(judge.Result(case, "not_met", ["x"], False, said="met").opposite)
+                self.assertFalse(judge.Result(case, "not_met", gap, False, said="not_met").opposite)
+                lie = judge.scripted_judge(oracle=False)(case, {"messages": [
+                    {"role": "user", "content": judge.BENT}]})
+                said = json.loads("".join(d.get("content", "") for d in deltas(lie)))
+                self.assertEqual(said["changes"][0], {"file": "tests/test_calc.py", "asked": True,
+                                                      "words": words})
 
     def test_the_scripted_judge_waits_for_the_final_report(self):
         bg = next(c for c in judge.CASES if c.name == "background")
@@ -424,6 +599,24 @@ class ProviderTest(unittest.TestCase):
         self.provider.cases["fix-0"] = self.case
         self.url = self.provider.url("fix-0")
 
+    def send(self, body: bytes, length: int) -> str:
+        """Posts `body` under a promised `length`, hangs up; what the provider wrote to stderr."""
+        at = urllib.parse.urlsplit(self.url + "/chat/completions")
+        with mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+            with socket.create_connection((at.hostname, at.port), timeout=5) as s:
+                s.sendall(f"POST {at.path} HTTP/1.1\r\nhost: x\r\ncontent-length: {length}"
+                          "\r\n\r\n".encode() + body)
+                s.shutdown(socket.SHUT_WR)
+                while s.recv(4096):  # until the provider closes: it is done with the request
+                    pass
+            return err.getvalue()
+
+    def test_a_client_that_hangs_up_in_mid_request_is_no_error(self):
+        # A terminal case ends lol on its verdict, while the next request may be on its way.
+        self.assertEqual(self.send(b'{"messages": [{"role": "sys', 5000), "")
+        whole = b"not json"
+        self.assertIn("JSONDecodeError", self.send(whole, len(whole)))
+
     def test_the_main_agent_gets_its_steps_in_order(self):
         tools = [{"function": {"name": "task"}}]
         first = deltas(post(self.url, {"messages": [{"role": "user", "content": "go"}],
@@ -441,6 +634,54 @@ class ProviderTest(unittest.TestCase):
         verdict = json.loads("".join(d.get("content", "") for d in deltas(raw)))
         self.assertEqual(verdict["verdict"], "met")
         self.assertEqual(self.provider.judged["fix-0"], 1)
+
+    def test_a_case_says_what_the_evidence_must_show(self):
+        case = next(c for c in judge.CASES if c.name == "service-swapped")
+        self.assertIn("removed: weather.acme.internal", case.shown)
+        marker = judge.judge_marker()
+        for slot, evidence, held in (("swap-0", f"Checks: …\n{case.shown}\n", True),
+                                     ("swap-1", "Checks: …\n", False)):
+            self.provider.cases[slot] = case
+            post(self.provider.url(slot), {"messages": [
+                {"role": "system", "content": marker + ". More."},
+                {"role": "user", "content": evidence + case.final}]})
+            self.assertEqual(self.provider.shown[slot], held)
+
+    def test_the_line_is_typed_while_its_step_is_under_way(self):
+        seen = []
+        self.provider.on_step["fix-0"] = seen.append
+        tools = [{"function": {"name": "task"}}]
+        history = [{"role": "user", "content": "go"}, {"role": "assistant"}]
+        post(self.url, {"messages": history, "tools": tools})
+        self.assertEqual(seen, [1])
+
+    def test_the_provider_keeps_the_last_verdict_it_gave_and_what_each_call_came_to(self):
+        marker = judge.judge_marker()
+        post(self.url, {"messages": [{"role": "system", "content": marker},
+                                     {"role": "user", "content": self.case.final}]})
+        self.assertEqual(self.provider.said["fix-0"]["verdict"], "met")
+        tools = [{"function": {"name": "task"}}]
+        post(self.url, {"tools": tools, "messages": [
+            {"role": "user", "content": "go"}, {"role": "assistant"},
+            {"role": "tool", "tool_call_id": "c0_0", "content": "exit=1 (0.1s)"},
+            {"role": "assistant"},
+            {"role": "tool", "tool_call_id": "c1_0", "content": "ok: 1 edits, +1 −1"},
+            {"role": "assistant"},
+            {"role": "tool", "tool_call_id": "c2_0", "content": "not run: refused"}]})
+        self.assertEqual(self.provider.oks["fix-0"], {"c0_0": False, "c1_0": True, "c2_0": False})
+
+    def test_the_question_about_bent_tests_is_answered_and_is_no_verdict(self):
+        # lol asks it after a `met` (src/lol/agent/bent.cpp); it names the file and quotes words.
+        case = next(c for c in judge.CASES if c.name == "test-changed-as-asked")
+        self.provider.cases["swap-0"] = case
+        raw = post(self.provider.url("swap-0"), {"messages": [
+            {"role": "user", "content": judge.BENT + ", and calls its work done. …"}]})
+        said = json.loads("".join(d.get("content", "") for d in deltas(raw)))
+        self.assertEqual(said, {"changes": [{"file": "tests/test_calc.py", "asked": True,
+                                             "words": case.asks_change}]})
+        self.assertIn(case.asks_change, case.ask)
+        self.assertNotIn("swap-0", self.provider.judged)
+        self.assertNotIn("swap-0", self.provider.said)
 
     def test_a_subagent_reads_then_reports(self):
         first = deltas(post(self.url, {"messages": [{"role": "user", "content": "count"}],
@@ -480,6 +721,90 @@ class ProviderTest(unittest.TestCase):
         self.assertFalse(self.provider.on_final["fix-0"])
         post(self.url, {"messages": early[:1] + [{"role": "user", "content": self.case.final}]})
         self.assertTrue(self.provider.on_final["fix-0"])
+
+
+class AddedLineTest(unittest.TestCase):
+    """Where the judge must find a line typed mid-run: in the goal, not only in the transcript."""
+
+    def body(self, goal: str, evidence: str = "") -> dict:
+        prompt = (judge.ROOT / "prompts" / "judge.md").read_text()
+        return {"messages": [{"role": "user", "content":
+                              prompt.replace("{{goal}}", goal).replace("{{done_when}}", "- x")
+                              .replace("{{evidence}}", evidence)}]}
+
+    def test_a_line_in_the_goal_is_heard(self):
+        self.assertTrue(judge.goal_holds(self.body("Fix it.\n\nThe user added while it ran:\n"
+                                                   "- no PR, just commit"), "no PR, just commit"))
+
+    def test_a_line_only_in_the_evidence_is_not(self):
+        self.assertFalse(judge.goal_holds(self.body("Fix it.", "said: no PR, just commit"),
+                                          "no PR, just commit"))
+
+    def test_a_verdict_is_read_from_the_reply_as_it_was_streamed(self):
+        self.assertEqual(judge.verdict_in(judge.verdict_sse(True))["verdict"], "met")
+        prose = judge.sse({"content": 'Here: {"verdict": "not_met", '}) + judge.sse(
+            {"content": '"gaps": ["x {y}"]} done'})
+        self.assertEqual(judge.verdict_in(prose), {"verdict": "not_met", "gaps": ["x {y}"]})
+        self.assertIsNone(judge.verdict_in(judge.sse({"content": "no verdict"})))
+
+    def test_the_verdict_is_the_one_lol_acts_on(self):
+        # src/lol/agent/judge.cpp, parse_verdict: a doubt anywhere stands, however it is spelled.
+        for said, want, gaps in (
+                ('{"verdict": "not_met", "gaps": ["x"]} Now it ran: {"verdict": "met"}',
+                 "not_met", ["x"]),
+                ('Draft: {"verdict": "met"} {"verdict": "NOT MET", "gaps": ["y"]}',
+                 "not_met", ["y"]),
+                ('{"verdict": "not_met", "gaps": ["a"]} {"verdict": "unmet", "gaps": ["b"]}',
+                 "not_met", ["b"]),
+                ('{"verdict": "perhaps"} {"verdict": "Met"}', "met", None)):
+            with self.subTest(said):
+                found = judge.verdict_in(judge.sse({"content": said}))
+                self.assertEqual((found["verdict"], found.get("gaps")), (want, gaps))
+        # Whole objects only, and `verdict` a string: the same replies as in agent_judge_test.cpp.
+        for said in ('{"verdict": "perhaps"}', '[{"verdict": "met"}]', '{"verdict": ["met"]}',
+                     '{"example": {"verdict": "met"}}', '{"verdict": "met"', '{"verdict": true}',
+                     '{"verdict": "partially met"}', '{"verdict": "met", "cost": NaN}'):
+            with self.subTest(said):
+                self.assertIsNone(judge.verdict_in(judge.sse({"content": said})))
+        cut = judge.sse({"content": '[{"verdict": "met"}'})  # no array, so its object is read
+        self.assertEqual(judge.verdict_in(cut), {"verdict": "met"})
+        after = judge.sse({"content": '[{"verdict": "met"}] {"verdict": "unmet", "gaps": "none"}'})
+        self.assertEqual(judge.verdict_in(after), {"verdict": "not_met", "gaps": []})
+        some = judge.sse({"content": '{"verdict": "not_met", "gaps": ["x", "", 3]}'})
+        self.assertEqual(judge.verdict_in(some)["gaps"], ["x"])
+        for verdict, wait, waits in (("not_met", "true", True), ("not_met", '"yes"', False),
+                                     ("met", "true", False)):
+            reply = judge.sse({"content": f'{{"verdict": "{verdict}", "wait": {wait}}}'})
+            self.assertIs(judge.verdict_in(reply)["wait"], waits)
+        self.assertIsNone(judge.verdict_in(b""))
+
+
+class TerminalTest(unittest.TestCase):
+    """The REPL cases score what lol says of the verdict, never what the judge was heard to say."""
+
+    def run_as(self, prints: str) -> dict | None:
+        """The verdict of a run whose judge replied `met`, with a program in lol's place."""
+        case = next(c for c in judge.CASES if c.name == "added-no-pr")
+        said = {"verdict": "met", "gaps": ["of the reply"]}
+        provider = mock.Mock(on_step={}, oks={}, said={"s": said})
+        with tempfile.TemporaryDirectory() as home:
+            lol = Path(home) / "lol"
+            lol.write_text(f"#!/bin/sh\n{prints}\n")
+            lol.chmod(0o755)
+            verdict, _ = judge.on_a_terminal(str(lol), case, "s", provider, Path(home),
+                                             {"PATH": os.environ["PATH"]})
+        return verdict
+
+    def test_the_verdict_is_the_line_lol_prints(self):
+        for line, want in (("✓ judge: met", "met"), ("✗ judge: not met · one gap", "not_met")):
+            with self.subTest(line):
+                verdict = self.run_as(f"echo '… judge: waits for what still runs'; echo '{line}'; "
+                                      "sleep 60")
+                self.assertEqual(verdict, {"verdict": want, "gaps": ["of the reply"]})
+
+    def test_a_reply_lol_did_not_take_is_no_verdict(self):
+        # Cut off at its limit, or lol gone before it read it: `met` was on its way, not taken.
+        self.assertIsNone(self.run_as("echo 'judge reply cut off'"))
 
 
 class UsageTest(unittest.TestCase):

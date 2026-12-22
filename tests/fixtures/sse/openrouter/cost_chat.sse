@@ -1,0 +1,8 @@
+data: {"id":"gen-1","object":"chat.completion.chunk","created":1765713600,"model":"z-ai/glm-test","provider":"Z.AI","choices":[{"index":0,"delta":{"role":"assistant","content":"Done."},"finish_reason":null}]}
+
+data: {"id":"gen-1","object":"chat.completion.chunk","created":1765713600,"model":"z-ai/glm-test","provider":"Z.AI","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+
+data: {"id":"gen-1","object":"chat.completion.chunk","created":1765713600,"model":"z-ai/glm-test","provider":"Z.AI","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}],"usage":{"prompt_tokens":9490,"completion_tokens":210,"total_tokens":9700,"cost":0.003576,"is_byok":false,"prompt_tokens_details":{"cached_tokens":8960},"cost_details":{"upstream_inference_cost":null,"upstream_inference_prompt_cost":0.002652,"upstream_inference_completions_cost":0.000924},"completion_tokens_details":{"reasoning_tokens":150}}}
+
+data: [DONE]
+

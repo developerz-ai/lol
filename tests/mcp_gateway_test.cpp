@@ -51,7 +51,7 @@ struct Gate {
 
     explicit Gate(std::vector<ServerConfig> servers, Tier tier = Tier::main)
         : tool(gateway_tool(m, tier)) {
-        m.start(std::move(servers));
+        m.reconcile(std::move(servers));
         REQUIRE(lol::test::run_until(h.io, [this] { return m.settled(); }));
     }
 

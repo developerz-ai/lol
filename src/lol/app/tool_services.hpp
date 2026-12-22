@@ -17,6 +17,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -50,14 +51,16 @@ private:
 // command still holds may outlive the gate.
 class HeavyQueue final : public tools::HeavyGate {
 public:
-    // `db`: a connection of its own. `slots`: how many heavy commands this machine runs at once;
-    // `small_slots`: how many single-file test runs, in a pool of their own. `retry`: between two
-    // looks at the queue (tests pass less).
-    HeavyQueue(store::Db db,
+    // `db`: lol.db, opened on a connection of its own by the first heavy command. `slots`: how many
+    // heavy commands this machine runs at once; `small_slots`: how many single-file test runs, in a
+    // pool of their own. `retry`: between two looks at the queue; `busy_wait`: for another
+    // process's lock on lol.db (tests pass less of both).
+    HeavyQueue(std::filesystem::path db,
                std::string repo,
                int slots,
                int small_slots,
-               std::chrono::milliseconds retry = std::chrono::seconds{2});
+               std::chrono::milliseconds retry = std::chrono::seconds{2},
+               std::chrono::milliseconds busy_wait = store::Db::kBusyWait);
 
     [[nodiscard]] boost::asio::awaitable<
         std::expected<std::unique_ptr<tools::HeavyLease>, std::string>>
@@ -73,10 +76,17 @@ private:
     wait_in(std::string_view pool, int slots, std::string label);
 
     struct Ledger {
-        explicit Ledger(store::Db d) : db(std::move(d)) {}
+        Ledger(std::filesystem::path p, std::chrono::milliseconds wait)
+            : path(std::move(p)), busy_wait(wait) {}
+
+        // The connection, opened at the first call. With `mutex` held.
+        [[nodiscard]] std::expected<store::Db*, store::Error> open();
 
         std::mutex mutex; // a Db is one thread at a time
-        store::Db db;
+        std::filesystem::path path;
+        std::chrono::milliseconds busy_wait;
+        std::optional<store::Db> db;
+        bool told = false; // the log knows that a newer lol took lol.db over
     };
 
     class Lease;

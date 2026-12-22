@@ -24,8 +24,9 @@ inline constexpr std::string_view kGithubApiOrigin = "https://api.github.com";
 
 // update::Http over net::HttpsClient: each get() runs one request on a private io_context.
 // Requests to `api_origin` carry the GitHub API headers and, when set, `token` (GITHUB_TOKEN,
-// for the rate limit). Nothing else gets the token: release assets redirect to a CDN, and
-// net strips every credential-bearing header on a cross-origin redirect.
+// for the rate limit); a token the API refuses (401) is dropped and the request sent without one.
+// Nothing else gets the token: release assets redirect to a CDN, and net strips every
+// credential-bearing header on a cross-origin redirect.
 class GithubHttp final : public Http {
 public:
     // `idle_timeout`: no bytes for this long fails the request (net::Request::idle_timeout).

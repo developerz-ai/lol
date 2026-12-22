@@ -3,7 +3,7 @@
 #include "lol/agent/failover.hpp"
 #include "lol/agent/ports.hpp"
 #include "lol/agent/pr_ledger.hpp"
-#include "lol/provider/message.hpp"
+#include "lol/provider/messages.hpp"
 #include "lol/provider/request.hpp"
 #include "lol/tools/state.hpp"
 
@@ -44,6 +44,8 @@ inline constexpr std::size_t kElideAfterTurns = 10;
 inline constexpr std::int64_t kHandOverTokens = 50'000;
 // A summary cut at the output limit is asked again once, each section at most this many lines.
 inline constexpr int kConciseSectionLines = 8;
+// A summary may take this many tokens in the smallest window: less holds no goal and next step.
+inline constexpr std::int64_t kSummaryFloor = 1'000;
 // The shares below are of the compaction threshold, not of the window, so on a big window they
 // still come before the compaction they lead up to.
 // After a compaction the history should sit below this share of the threshold (in %): above it,
@@ -57,13 +59,22 @@ inline constexpr std::int64_t kEarlyElidePercent = 50;
 compact_threshold(const CompactPolicy& policy, std::int64_t window, std::int64_t max_output);
 
 // History size in tokens: the last reported usage plus ~4 bytes/token for what came after.
-[[nodiscard]] std::int64_t estimate_tokens(std::span<const provider::Message> history);
+[[nodiscard]] std::int64_t estimate_tokens(const provider::Messages& history);
+
+// Does a reply in it say what the provider counted? Not right after a summary: then
+// estimate_tokens() knows nothing of the system prompt and the tools.
+[[nodiscard]] bool has_reading(const provider::Messages& history);
+
+// What the provider counted for the last request it answered, over what `prefix` tokens of system
+// prompt and tools and the bytes of the messages come to: dense text (JSON, code, CJK) is more
+// tokens than bytes / 4. Between 1 and 3; 1 without a reading.
+[[nodiscard]] double token_density(const provider::Messages& history, std::int64_t prefix);
 
 // Step 1, no model call: tool results older than the last `keep_turns` assistant turns become
 // `[elided: <tool> <first line>]`. Returns how many were elided. When any were, the last usage
 // reading is kept less the bytes taken out (the provider's count stays the base: call arguments
 // and text are in it, not in the bytes), and every older one is dropped.
-std::size_t elide_old_tool_output(std::vector<provider::Message>& history,
+std::size_t elide_old_tool_output(provider::Messages& history,
                                   std::size_t keep_turns = kElideAfterTurns);
 
 // Early, cache-friendly elision (from kEarlyElidePercent of the threshold): a `read` result that a
@@ -71,8 +82,9 @@ std::size_t elide_old_tool_output(std::vector<provider::Message>& history,
 // its path made stale later is dropped. Applied only when it saves at least `min_tokens`, so the
 // cached prefix changes in rare batches, never a little every step. Returns the tokens saved
 // (0 = nothing changed); when any were, usage readings change as for elide_old_tool_output.
+// Neither elision takes a result that a line of repeat.hpp, in a message it keeps, points at.
 // Scratch comes from `arena` (the turn's): it runs before each request past 50 %.
-std::int64_t elide_superseded_reads(std::vector<provider::Message>& history,
+std::int64_t elide_superseded_reads(provider::Messages& history,
                                     std::int64_t min_tokens,
                                     std::pmr::memory_resource& arena);
 
@@ -102,7 +114,7 @@ struct Pins {
     }
 
     [[nodiscard]] std::string render() const;
-    // The goal as the judge reads it: the user's lines first, saying that they win.
+    // The goal as the judge reads it, then the lines the user typed meanwhile, which win over it.
     [[nodiscard]] std::string goal_with_user_lines() const;
 };
 
@@ -190,7 +202,7 @@ public:
     // cache read; on another model nothing of it is cached, so no cache mark is sent.
     // `on_switch`: told when another model of the list stands in (failover_notice).
     [[nodiscard]] boost::asio::awaitable<std::expected<void, Failure>>
-    summarise(std::vector<provider::Message>& history,
+    summarise(provider::Messages& history,
               const provider::Request& like,
               const Pins& pins,
               std::int64_t keep = kKeepVerbatimTokens,
@@ -198,7 +210,7 @@ public:
 
     // Between runs, with no agent: only the system prompt is known.
     [[nodiscard]] boost::asio::awaitable<std::expected<void, Failure>>
-    summarise(std::vector<provider::Message>& history,
+    summarise(provider::Messages& history,
               std::string_view system,
               const Pins& pins,
               std::int64_t keep = kKeepVerbatimTokens);
@@ -216,19 +228,19 @@ private:
 
 // When no summary could be written: history = a note saying why + pins + the last `keep` tokens
 // verbatim. Compaction never ends a run; the plan, status.yml and git log hold what is dropped.
-void pin_without_summary(std::vector<provider::Message>& history,
+void pin_without_summary(provider::Messages& history,
                          const Pins& pins,
                          std::int64_t keep,
                          std::string_view why);
 
 // The tokens from the last reply on: what it asked for, the results and the mail with them. No
 // request has carried those to the model yet, so as a `keep` this loses nothing unread.
-[[nodiscard]] std::int64_t last_exchange_tokens(std::span<const provider::Message> history);
+[[nodiscard]] std::int64_t last_exchange_tokens(const provider::Messages& history);
 
 // Index of the first message kept verbatim: the tail worth at most `budget` tokens, starting at
 // a user message that is not a bare tool result or at an assistant message, so no tool call is
 // split from its result. history.size() = nothing fits.
-[[nodiscard]] std::size_t verbatim_tail_start(std::span<const provider::Message> history,
+[[nodiscard]] std::size_t verbatim_tail_start(const provider::Messages& history,
                                               std::int64_t budget = kKeepVerbatimTokens);
 
 } // namespace lol::agent

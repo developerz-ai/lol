@@ -1,0 +1,14 @@
+data: {"id":"gen-1","object":"chat.completion.chunk","created":1765713600,"model":"openai/gpt-test","choices":[{"index":0,"delta":{"role":"assistant","content":"","reasoning":"Plan: ","reasoning_details":[{"type":"reasoning.summary","summary":"Plan: ","format":"openai-responses-v1","index":0}]},"finish_reason":null}],"provider":"OpenAI"}
+
+data: {"id":"gen-1","object":"chat.completion.chunk","created":1765713600,"model":"openai/gpt-test","choices":[{"index":0,"delta":{"content":"","reasoning":"read it.","reasoning_details":[{"type":"reasoning.summary","summary":"read it.","format":"openai-responses-v1","index":0}]},"finish_reason":null}],"provider":"OpenAI"}
+
+data: {"id":"gen-1","object":"chat.completion.chunk","created":1765713600,"model":"openai/gpt-test","choices":[{"index":0,"delta":{"content":"","tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read","arguments":"{\"path\":\"a\"}"}}]},"finish_reason":null}],"provider":"OpenAI"}
+
+data: {"id":"gen-1","object":"chat.completion.chunk","created":1765713600,"model":"openai/gpt-test","choices":[{"index":0,"delta":{"content":"","reasoning_details":[{"type":"reasoning.encrypted","data":"gAAAAB","id":"rs_1","format":"openai-responses-v1","index":1}]},"finish_reason":null}],"provider":"OpenAI"}
+
+data: {"id":"gen-1","object":"chat.completion.chunk","created":1765713600,"model":"openai/gpt-test","choices":[{"index":0,"delta":{"content":""},"finish_reason":"tool_calls"}],"provider":"OpenAI"}
+
+data: {"id":"gen-1","object":"chat.completion.chunk","created":1765713600,"model":"openai/gpt-test","provider":"OpenAI","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":8,"total_tokens":18}}
+
+data: [DONE]
+

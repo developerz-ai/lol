@@ -59,7 +59,7 @@ TEST_CASE("heavy queue: one command at a time per slot; Esc leaves the queue", "
         REQUIRE(db.has_value());
         return std::move(*db);
     };
-    HeavyQueue queue(open(), "/repo", 1, 1);
+    HeavyQueue queue(dir.path() / "lol.db", "/repo", 1, 1);
     auto ledger = open();
     boost::asio::io_context io;
     auto first = test::run(io, queue.acquire("a"));
@@ -96,7 +96,8 @@ TEST_CASE("heavy queue: another lol holding lol.db's write lock is a wait, not a
         REQUIRE(db.has_value());
         return std::move(*db);
     };
-    HeavyQueue queue(open(), "/repo", 1, 1, std::chrono::milliseconds{10});
+    HeavyQueue queue(
+        dir.path() / "lol.db", "/repo", 1, 1, std::chrono::milliseconds{10}, kBusyWait);
     auto other = open();
     other.raw().exec("BEGIN IMMEDIATE"); // past several busy waits
     boost::asio::io_context io;
@@ -111,6 +112,26 @@ TEST_CASE("heavy queue: another lol holding lol.db's write lock is a wait, not a
     CHECK(lease.has_value());
 }
 
+TEST_CASE("heavy queue: once a newer lol migrated lol.db, a command runs without a slot", "[app]") {
+    // It was updated while this one works, and this one opens lol.db for its first build only now.
+    const test::TempDir dir;
+    const auto path = dir.path() / "lol.db";
+    const int newer = store::schema_version() + 1;
+    REQUIRE(store::Db::open(path).has_value());
+    SQLite::Database raw(path.string(), SQLite::OPEN_READWRITE);
+    raw.exec(std::format("PRAGMA user_version = {}", newer));
+
+    HeavyQueue queue(path, "/repo", 1, 1);
+    boost::asio::io_context io;
+    const auto first = test::run(io, queue.acquire("make test"));
+    INFO((first.has_value() ? std::string{} : first.error()));
+    REQUIRE(first.has_value());
+    CHECK(test::run(io, queue.acquire("make test")).has_value());
+    CHECK(test::run(io, queue.acquire_small("pytest tests/test_a.py")).has_value());
+    CHECK(raw.execAndGet("PRAGMA user_version").getInt() == newer);
+    CHECK(raw.execAndGet("SELECT COUNT(*) FROM heavy_slots").getInt() == 0);
+}
+
 TEST_CASE("heavy queue: a single test file waits in the small pool, never behind a gate", "[app]") {
     const test::TempDir dir;
     const auto open = [&] {
@@ -118,7 +139,7 @@ TEST_CASE("heavy queue: a single test file waits in the small pool, never behind
         REQUIRE(db.has_value());
         return std::move(*db);
     };
-    HeavyQueue queue(open(), "/repo", 1, 1, std::chrono::milliseconds{10});
+    HeavyQueue queue(dir.path() / "lol.db", "/repo", 1, 1, std::chrono::milliseconds{10});
     auto ledger = open();
     boost::asio::io_context io;
     auto gate = test::run(io, queue.acquire("bin/check"));
@@ -187,6 +208,7 @@ TEST_CASE("unfinished run: its stored form comes back; broken text is an empty s
                                   .incomplete = "why",
                                   .as_of = 1'797'400'000'123'456'789},
                           .start_commit = "abc123",
+                          .started_at = 1'797'400'000'000'000'001,
                           .stop_commit = "def456",
                           .decided = {{.question = "q?", .answer = "yes", .by_user = true},
                                       {.question = "r", .answer = "no"}},

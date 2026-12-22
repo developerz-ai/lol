@@ -14,14 +14,17 @@
 #include "lol/app/auto_staff.hpp"
 #include "lol/app/error.hpp"
 #include "lol/app/guard.hpp"
+#include "lol/app/io_context.hpp"
 #include "lol/app/kv_cache.hpp"
 #include "lol/app/list_refresher.hpp"
 #include "lol/app/live_scrubber.hpp"
 #include "lol/app/model_hub.hpp"
 #include "lol/app/models.hpp"
+#include "lol/app/new_hosts.hpp"
 #include "lol/app/observers.hpp"
 #include "lol/app/pulser.hpp"
 #include "lol/app/run_facts.hpp"
+#include "lol/app/secret_env.hpp"
 #include "lol/app/shell.hpp"
 #include "lol/app/staffed_model.hpp"
 #include "lol/app/startup.hpp"
@@ -64,6 +67,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <expected>
 #include <filesystem>
 #include <functional>
@@ -72,6 +76,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <span>
 #include <stop_token>
 #include <string>
@@ -103,8 +108,9 @@ struct Launch {
 struct Outcome {
     Exit exit = Exit::done;
     std::string report;
-    bool paused = false;   // Esc ended the step: the next plain line goes on with the same run
-    std::string blocked{}; // only a person can fix it (payment, a refused key), and what it is
+    bool paused = false; // Esc ended the step: the next plain line goes on with the same run
+    // Only a person can fix it (payment, a refused key, a file it cannot read), and what it is.
+    std::string blocked{};
     std::vector<agent::Question> asked{}; // Exit::input: what the run stopped to ask
 };
 
@@ -112,6 +118,10 @@ struct Outcome {
 // the tools (built-ins + MCP), the agent and its judge, compactor and hive. Everything here is
 // owned by the session and released in reverse order; the io threads stop before anything they
 // touch is destroyed.
+//
+// Four files define it: session.cpp opens and ends it, session_record.cpp is its row in lol.db
+// (resume, saves), session_staff.cpp its models, its prompt and what is read again, and
+// session_run.cpp a run.
 class Session {
 public:
     // Opens everything a run needs; an Error carries the exit code (2 for setup problems).
@@ -205,7 +215,8 @@ public:
     [[nodiscard]] std::optional<std::int64_t> compact_at() const;
 
     // One line per MCP server. Any thread.
-    [[nodiscard]] std::vector<std::string> mcp_status() const { return mcp_->status(); }
+    // `/mcp`: the servers as their files say now, not as of the last step.
+    [[nodiscard]] std::vector<std::string> mcp_status();
 
     // Main's checklist. Between runs.
     [[nodiscard]] const std::vector<tools::TodoItem>& todo() {
@@ -297,11 +308,19 @@ public:
     // --max-cost was reached, by any agent.
     [[nodiscard]] bool over_budget() const { return over_budget_; }
 
+    // Whether lol.db has how the last run ended; tried again when it did not fit then.
+    [[nodiscard]] bool keep_end();
+
     // Ends the background tasks: the daily maintenance stops at once, a VACUUM in flight too.
     void finish_background();
 
-    // Of every command this session runs itself, the REPL's `!cmd` included.
+    // Of every command this session runs itself, the REPL's `!cmd` included. That one is the user's
+    // own, so it gets their whole environment; for the others see harness_owner().
     [[nodiscard]] CommandOwner command_owner();
+
+    // Of what runs for the project (git and its hooks, a worktree's setup, a command file's
+    // `!cmd`): it gets no provider key.
+    [[nodiscard]] CommandOwner harness_owner();
 
     // On a strand of its own: several threads run io_. Where `task` races two waits (`||`,
     // cancel_after), both can end on other threads, and the task resume, while this thread is
@@ -327,6 +346,11 @@ private:
     std::uint64_t on_spawn(pid_t pgid, std::string_view cmd) noexcept;
     void on_exit(std::uint64_t token) noexcept;
     void probe_repo();
+    // Whether pr and pr_write work here (forge_available), and lol.db told for the next start.
+    [[nodiscard]] bool ask_forge();
+    // What the start asked git and gh, in before the first request; the prompt waits for neither.
+    // False: an Esc or the exit ended the wait, and the run it was for does not start.
+    [[nodiscard]] bool settle_probes();
     [[nodiscard]] std::expected<void, Error> open_net();
     [[nodiscard]] std::expected<void, Error> choose_models();
     [[nodiscard]] std::expected<void, Error> open_tools();
@@ -335,12 +359,17 @@ private:
     make_search();
     [[nodiscard]] std::expected<void, Error> open_agent(agent::Observer* ui);
 
+    // Who works beside main in a run.
+    struct Helpers {
+        std::unique_ptr<agent::Judge> judge;
+        std::unique_ptr<agent::Compactor> compactor;
+    };
+
     // What is built for one staff, and rebuilt when /model or set_models changes it.
     struct Crew {
         std::string system;
         agent::Environment env; // what `system` was rendered with
-        std::unique_ptr<agent::Judge> judge;
-        std::unique_ptr<agent::Compactor> compactor;
+        Helpers helpers;
     };
 
     // One run, ready to go: what the model is told, and what the judge holds it to.
@@ -371,12 +400,18 @@ private:
     void news();
     void listen_for_news();
 
+    [[nodiscard]] std::expected<Helpers, Error> make_helpers();
     [[nodiscard]] std::expected<Crew, Error> crew_for(const agent::Staff& staff, std::string brief);
-    // The system prompt for `project` with the environment of the one in use, keys scrubbed.
+    // What the system prompt says of the checkout and of `staff`: the start's own look at git the
+    // first time, a new one after.
+    [[nodiscard]] agent::Environment environment_for(const agent::Staff& staff, std::string brief);
+    // Builds system_ when the start, which does not wait for git, has left it empty.
+    [[nodiscard]] std::expected<void, Error> ready_system();
     // The session's scratchpad, a new directory; none (logged) when lol-<uid> is not ours.
     void open_scratchpad();
     // Its path; empty when there is none.
     [[nodiscard]] std::filesystem::path scratchpad() const;
+    // The system prompt for `project` with the environment of the one in use, keys scrubbed.
     [[nodiscard]] std::expected<std::string, Error> system_for(const agent::ProjectContext& project,
                                                                const agent::Environment& env) const;
 
@@ -397,6 +432,20 @@ private:
     // Before each model request of main, off its strand: MCP config, and instruction files edited
     // during the run as reminders.
     void at_main_step();
+    // The MCP servers again when a file that names them changed. With step_mutex_ held.
+    void reload_mcp();
+    // Two lols in one checkout take each other's changes for their own, and one's `git switch`
+    // moves the other's branch: main and the user are told of each run another lol has open here,
+    // once a run. The later of the two is told to move out. At main's step, step_mutex_ held.
+    void tell_of_others();
+    // Auto staff's picks for the base main model, asked for once: as the session opens, so that the
+    // lists come in while the user types, else when a run wants them.
+    void ask_picks();
+    // Those picks, once they are there. `wait`: a moment for them, once per question.
+    [[nodiscard]] std::optional<agent::StaffPicks> take_picks(bool wait);
+    // At main's steps: picks that came after its run began go to the roles they are for, and main
+    // is told who does what. False: none came.
+    bool adopt_late_picks();
     // Moves the session to `staff`: the next run and the agents it spawns use it. Background
     // agents already running finish on what they started with.
     void install(Crew crew, agent::Staff staff);
@@ -425,7 +474,7 @@ private:
     // A resumed session goes on with its own model, unless -m names one.
     [[nodiscard]] std::expected<void, Error> resume_model(const std::string& model);
     static boost::asio::awaitable<std::expected<void, std::string>>
-    compact_history(Session& s, std::vector<provider::Message>& history);
+    compact_history(Session& s, provider::Messages& history);
     void start_background();
     // The first line typed names the session in the `-r` picker.
     void title_session(std::string_view line);
@@ -440,15 +489,9 @@ private:
     // under db_mutex_). `work` (work_json()) goes into the same transaction: a crash never leaves
     // a todo or done-when call in the transcript without what it set.
     // So does `status`, when given. False = nothing was saved, and the log says why.
-    bool save_messages(const std::vector<provider::Message>& history,
+    bool save_messages(const provider::Messages& history,
                        const std::optional<std::string>& work = {},
                        std::string_view status = {});
-
-    // A context that can let go of its coroutines before it goes itself.
-    struct Io : boost::asio::io_context { // not final: asio derives from it
-
-        void drop_pending() { shutdown(); }
-    };
 
     // lol.db is one thread at a time; usage arrives from io threads. Declared before everything
     // that locks it (spawned_, db_, the tools, the MCP servers), so it is destroyed after them: a
@@ -461,13 +504,14 @@ private:
     std::filesystem::path repo_root_; // empty outside a git repo
     std::filesystem::path scratch_dir_;
 
-    // Declared first, so it closes last: its pipe ends after every member that spawns is gone.
-    std::optional<ProcessGuard> guard_;
+    // Before any member that starts a thread, as the guard is a fork; and so it closes last: its
+    // pipe ends after every member that spawns is gone.
     std::string guard_error_;
+    std::optional<ProcessGuard> guard_;
     std::string home_error_; // why ~/.lol stays open to others; logged once the log is open
 
     // Threads first in, last out of use: stopped in the destructor before members go.
-    Io io_;
+    IoContext io_;
     boost::asio::executor_work_guard<boost::asio::io_context::executor_type> work_;
     // Disk, git, walks, index builds and scans (12-architecture): one thread a core, at least the
     // three processes repo_probe_ runs side by side at start, at most 8.
@@ -500,6 +544,7 @@ private:
     LiveScrubber scrubber_;
     std::mutex keys_mutex_; // two renewals publish their snapshots of the keys in order
     std::string search_key_;
+    SecretEnv secret_env_; // the env names of all of them
 
     std::unique_ptr<net::HttpsClient> http_client_;
     std::unique_ptr<provider::NetTransport> transport_;
@@ -546,6 +591,7 @@ private:
     struct GateBefore {
         std::string commit;                                       // what it was compared with
         std::optional<std::vector<guards::Loosening>> loosened{}; // nullopt: git did not answer
+        std::optional<Hosts> hosts{};                             // the user's own uncommitted ones
     };
 
     // What `/compact` must not lose, with no run in flight.
@@ -587,6 +633,8 @@ private:
     };
 
     RepoProbe repo_probe_;
+    std::atomic<bool> forge_{false};   // main and its agents are offered pr and pr_write
+    std::optional<bool> forge_before_; // the answer at the last start here; nullopt: never asked
 
     prompt::Library library_;
     agent::imports::Roots roots_;
@@ -606,7 +654,12 @@ private:
     std::unique_ptr<agent::StaffBoard> staff_board_;
     std::optional<agent::StaffPicks> resumed_picks_;
     std::unique_ptr<AutoStaff> auto_staff_;
-    std::unique_ptr<StaffedModel> staffed_; // every agent's way to the hub
+    std::future<agent::StaffPicks> picking_; // under step_mutex_, and so is:
+    std::string picking_for_;                // its main model
+    std::chrono::milliseconds picks_wait_{}; // what is left of the wait for them
+    bool looked_for_others_ = false;         // in this run; under step_mutex_, and so is:
+    std::set<std::int64_t> told_of_;         // the other lols' sessions
+    std::unique_ptr<StaffedModel> staffed_;  // every agent's way to the hub
     std::unique_ptr<agent::PostOffice> post_;
     std::unique_ptr<agent::Ownership> ownership_;
     std::vector<std::unique_ptr<agent::Compactor>> compactors_; // the last is in use; a background
@@ -616,11 +669,11 @@ private:
     std::optional<tools::UniqueFd> worktree_hold_; // lol -w: its worktree, held live
     std::unique_ptr<GitWorktrees> worktrees_; // null outside git; outlives hive_, which uses it
     std::shared_ptr<agent::Hive> hive_;       // set once, in open_agent
-    std::string system_;
+    std::string system_;                      // empty until the first run (ready_system)
     std::shared_ptr<agent::Mailbox> inbox_;
     // The conversation so far; each run builds a fresh Agent (its Goal and done_when are per
     // run) and restores this into it.
-    std::vector<provider::Message> history_;
+    provider::Messages history_;
     // Guards agent_ for cancel() from the UI thread, and main_model_ once the session is open.
     mutable std::mutex agent_mutex_;
     std::function<void()> stop_compacting_; // set while compact_now() waits

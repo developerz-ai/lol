@@ -148,8 +148,6 @@ private:
     boost::asio::awaitable<void> list_once(const ModelRef& ref);
     // A gateway's GET /v1/providers into the fuel gauge; a failure is logged, never fatal.
     boost::asio::awaitable<void> read_pool(const provider::Endpoint& endpoint);
-    // A context-overflow error states the real window: remembered for the model.
-    boost::asio::awaitable<void> learn(const ModelRef& ref, const provider::Error& error);
 
     // The providers, the chains over them and their generation, published as one: a request
     // reads one snapshot, never providers of one config and chains of another.
@@ -190,6 +188,9 @@ private:
     // the provider (each dialect) goes on with the new key.
     [[nodiscard]] bool
     renew_key(const std::string& provider_name, const std::string& refused, const Route& route);
+    // A context-overflow error states the real window: remembered for the model, unless a reload
+    // retired `route` meanwhile: then the answer was to the old key or URL.
+    void learn(const ModelRef& ref, const provider::Error& error, const Route& route);
     // One provider::Provider per (provider, dialect), under mutex_.
     std::shared_ptr<provider::Provider> live(provider::Endpoint endpoint);
 

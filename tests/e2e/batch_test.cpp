@@ -92,7 +92,7 @@ TEST_CASE("e2e: one batch reads, greps and runs a command, all back in one turn"
     INFO(answer);
     CHECK(answer.starts_with("[1 read]\n1: "));
     CHECK(answer.contains("\n\n[2 grep]\n"));
-    CHECK(answer.contains("calc.sh:4:"));
+    CHECK(answer.contains("calc.sh\n4:"));
     CHECK(answer.contains("\n\n[3 bash]\nexit=0"));
     CHECK(answer.contains("from-bash"));
     CHECK(r.main_requests() == 2); // the batch's turn and the report: no round trip per call

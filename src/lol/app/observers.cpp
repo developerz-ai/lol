@@ -7,15 +7,21 @@
 #include "lol/ui/text.hpp"
 
 #include <poll.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <boost/json/value.hpp>
+#include <climits>
 
 #include <algorithm>
-#include <cstdio>
+#include <array>
+#include <atomic>
+#include <cerrno>
+#include <cstddef>
 #include <ctime>
 #include <format>
 #include <functional>
+#include <mutex>
 #include <utility>
 #include <vector>
 
@@ -187,6 +193,7 @@ Ledger::Ledger(std::optional<double> max_cost_usd,
 void Ledger::add(Totals& totals, bool& unpriced, const provider::UsageRecord& record) {
     const auto& u = record.usage;
     totals.tokens += u.in + u.out + u.cache_read + u.cache_write;
+    totals.estimated = totals.estimated || record.estimated;
     unpriced = unpriced || !record.cost_usd;
     totals.cost_usd =
         unpriced ? std::nullopt
@@ -221,7 +228,7 @@ std::string Ledger::by_model() const {
             "{}{} {}",
             out.empty() ? "models: " : " · ",
             name,
-            spent.cost_usd ? ui::show::money(*spent.cost_usd)
+            spent.cost_usd ? (spent.estimated ? "~" : "") + ui::show::money(*spent.cost_usd)
                            : ui::show::tokens(static_cast<std::uint64_t>(spent.tokens)) + " tok");
     }
     if (failovers > 0) {
@@ -360,10 +367,69 @@ void JsonObserver::on_notice(std::string_view text) {
     events_.notice(text);
 }
 
-void tell_stderr(std::string_view text) noexcept {
-    if (std::fwrite(text.data(), 1, text.size(), stderr) != text.size()) {
-        std::clearerr(stderr); // nobody is left to tell
+namespace {
+
+// NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables): the process has one stop
+std::atomic<int> g_stop_fd = -1;
+
+bool same_file(int a, int b) noexcept {
+    struct stat one{};
+    struct stat other{};
+    return ::fstat(a, &one) == 0 && ::fstat(b, &other) == 0 && one.st_dev == other.st_dev &&
+           one.st_ino == other.st_ino;
+}
+
+} // namespace
+
+void give_up_after(int stop_fd) noexcept {
+    g_stop_fd = stop_fd;
+}
+
+bool write_all(int fd, std::string_view text) noexcept {
+    constexpr int kStallMs = 2000;
+    // One at a time where both go to one pipe (`2>&1`): room that two threads saw one can take.
+    static std::array<std::mutex, 2> mutexes;
+    const bool apart = fd == STDERR_FILENO && !same_file(STDOUT_FILENO, STDERR_FILENO);
+    const std::scoped_lock lock(mutexes.at(apart ? 1 : 0));
+    static std::array<bool, 2> given_up{}; // stdout, stderr
+    bool of_this_call = false;
+    auto& gone = fd == STDOUT_FILENO   ? given_up[0]
+                 : fd == STDERR_FILENO ? given_up[1]
+                                       : of_this_call;
+    bool stopped = false;
+    while (!text.empty()) {
+        if (gone) {
+            return false;
+        }
+        std::array<pollfd, 2> on{
+            {{.fd = fd, .events = POLLOUT, .revents = 0},
+             {.fd = stopped ? -1 : g_stop_fd.load(), .events = POLLIN, .revents = 0}}};
+        const int ready = ::poll(on.data(), on.size(), stopped ? kStallMs : -1);
+        if (ready < 0 && errno != EINTR) {
+            return false;
+        }
+        if (ready == 0) {
+            gone = true;
+        }
+        if (ready <= 0) {
+            continue;
+        }
+        if (on[0].revents == 0) { // the signal, and no room
+            stopped = true;
+            continue;
+        }
+        // At most what a pipe that has room takes without blocking.
+        const auto n = ::write(fd, text.data(), std::min<std::size_t>(text.size(), PIPE_BUF));
+        if (n < 0 && errno != EINTR && errno != EAGAIN) {
+            return false;
+        }
+        text.remove_prefix(n < 0 ? 0 : static_cast<std::size_t>(n));
     }
+    return true;
+}
+
+void tell_stderr(std::string_view text) noexcept {
+    static_cast<void>(write_all(STDERR_FILENO, text)); // else nobody is left to tell
 }
 
 bool stdout_widowed() noexcept {
@@ -375,15 +441,52 @@ std::string for_fd(int fd, std::string_view text) {
     return ::isatty(fd) != 0 ? ui::text::sanitize(text) : std::string{text};
 }
 
-void StderrObserver::on_park(std::chrono::system_clock::time_point until) {
-    const auto at = std::chrono::system_clock::to_time_t(until);
+namespace {
+
+std::tm local_time(std::chrono::system_clock::time_point t) {
+    const auto at = std::chrono::system_clock::to_time_t(t);
     std::tm local{};
-    if (::localtime_r(&at, &local) == nullptr) {
-        tell_stderr("lol: ⏸ rate limited; resumes by itself\n");
-        return;
+    ::localtime_r(&at, &local);
+    return local;
+}
+
+} // namespace
+
+std::string until_text(std::chrono::system_clock::time_point until,
+                       std::chrono::system_clock::time_point now) {
+    const auto wait = std::chrono::ceil<std::chrono::seconds>(until - now);
+    auto at = ui::show::clock_hm(until);
+    if (wait < std::chrono::hours{1}) {
+        return at;
     }
-    tell_stderr(
-        std::format("lol: ⏸ rate limited; resumes {:02}:{:02}\n", local.tm_hour, local.tm_min));
+    const auto today = local_time(now);
+    // Noon of the next day: 24 h later is another day's date when the clocks change.
+    auto next = today;
+    next.tm_mday += 1;
+    next.tm_hour = 12;
+    next.tm_isdst = -1;
+    (void)::mktime(&next); // brings day, month and year in order
+    const auto day = local_time(until);
+    const auto same_day = [&day](const std::tm& other) {
+        return day.tm_yday == other.tm_yday && day.tm_year == other.tm_year;
+    };
+    if (same_day(next)) {
+        at = "tomorrow " + at;
+    } else if (!same_day(today)) {
+        std::array<char, 16> date{};
+        const auto n = std::strftime(date.data(), date.size(), "%b %e", &day);
+        at = std::format("{} {}", std::string_view{date.data(), n}, at);
+    }
+    return std::format("{} ({})", at, ui::show::duration(wait));
+}
+
+void StderrObserver::on_park(std::chrono::system_clock::time_point until) {
+    const auto now = std::chrono::system_clock::now();
+    tell_stderr(std::format("lol: ⏸ rate limited; resumes {} by itself\n", until_text(until, now)));
+    if (until - now >= std::chrono::hours{1}) { // longer than anyone waits for it unasked
+        tell_stderr("lol: to go on now, stop it and run the command it prints with another model: "
+                    "-m <ref> (lol models lists them)\n");
+    }
 }
 
 void StderrObserver::on_wait(std::string_view provider,

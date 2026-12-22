@@ -6,6 +6,7 @@
 #include "lol/guards/user_work.hpp"
 
 #include <boost/asio/awaitable.hpp>
+#include <boost/json/value.hpp>
 
 #include <cstdint>
 #include <deque>
@@ -33,6 +34,7 @@ struct Verdict {
     // Not met, and the goal needs the result of something that still runs; unset: the judge did not
     // say.
     std::optional<bool> wait{};
+    bool answer = false; // the goal asks for an answer only, says the judge
 
     // Which call proved which done-when item: `"proved": [{"item": 1, "call": 37}]`, the item by
     // its number in the list (or its text), the call by its `#n` in the evidence.
@@ -48,6 +50,9 @@ struct Verdict {
 
 // The judge's JSON, tolerant of prose or a code fence around it.
 [[nodiscard]] std::expected<Verdict, std::string> parse_verdict(std::string_view text);
+// Every whole JSON object and array in an answer, in order. Prose around them may hold braces of
+// its own; what is nested in one is no value of its own.
+[[nodiscard]] std::vector<boost::json::value> json_in(std::string_view text);
 
 // One tool call of the run and what came back: a fact the judge can hold a claim against.
 struct CommandRecord {
@@ -91,10 +96,16 @@ public:
     // answer rests on them. Of each kind the newest.
     [[nodiscard]] std::vector<CommandRecord> shown(std::size_t n) const;
     [[nodiscard]] std::size_t size() const;
+    // Did a command ever go to the forge (`gh …`, `git -C dir push`)? Then there may be a PR no
+    // tool knows of.
+    [[nodiscard]] bool reached_forge() const;
     // Hash of what this request's calls came to, shown or not.
     [[nodiscard]] std::uint64_t facts() const;
     // What was recorded so far belongs to earlier requests of the session.
     void begin_request();
+    // The change epoch when the current request began: a read of it with a later one came after a
+    // change.
+    [[nodiscard]] std::uint64_t began() const;
     // How many of the records are from before the current request.
     [[nodiscard]] std::size_t earlier() const;
     // The call `#seq` proved `item`: kept until another call proves it. `not_kept` when that call
@@ -113,6 +124,8 @@ private:
     std::set<std::uint64_t> facts_;     // of this request's records
     std::size_t earlier_ = 0;           // absolute: records before the current request
     std::uint64_t epoch_ = 0;
+    std::uint64_t began_ = 0; // epoch_ at begin_request()
+    bool forge_ = false;
     std::vector<ProofRecord> proofs_;
 };
 
@@ -138,13 +151,18 @@ struct Evidence {
     std::vector<std::string> running;  // background commands and agents, at work or ended; what one
                                        // printed from its second line on
     std::uint64_t epoch = 0;           // the log's change epoch at collection
+    std::uint64_t began = 0;           // and when the request began (CommandLog::began)
     std::uint64_t diff_hash = 0;       // of the full diff: a new attempt the stat cannot show
     std::vector<ProofRecord> proofs{}; // CommandLog::proofs()
+    std::vector<std::string> sent_back{}; // the gaps of the rounds before, for the judge alone
+    std::string loosened{};               // rows of what the change did to the checks that grade it
+    std::string hosts{};                  // `New hosts in the code: …`, or empty
     std::string size{};   // files, lines, test share, and the rest by directory past the top
     std::string ledger{}; // this run's PRs as its own tools saw them (ledger_line)
 
     [[nodiscard]] std::string render() const;
-    // Over everything but the final text and what was said before: a new fact, or none.
+    // Over everything but the final text, what was said before and what was sent back: a new fact,
+    // or none.
     [[nodiscard]] std::uint64_t fingerprint() const;
     // Over the work alone: the change (its content included) and the proofs. What only ran or
     // printed (a server's new output, a check run again) leaves it as it was.
@@ -227,12 +245,21 @@ public:
     [[nodiscard]] boost::asio::awaitable<Evidence>
     collect(std::string final_text, const CommandLog& log, std::string_view goal);
 
+    // Those of these files (from the checkout's top) that were there when the run started, in its
+    // start commit or uncommitted. All of them when git does not say.
+    [[nodiscard]] boost::asio::awaitable<std::vector<std::string>>
+    there_before(std::vector<std::string> files);
+
+    // What the run changed in these files (from the checkout's top), a few KB of it at most.
+    [[nodiscard]] boost::asio::awaitable<std::string> diff_of(std::vector<std::string> files);
+
     // The run's own PRs: the judge asks about exactly these.
     // Without one (or while it is empty) it lists the user's newest PRs.
     void use_ledger(const PrLedger* ledger) { ledger_ = ledger; }
 
 private:
-    [[nodiscard]] boost::asio::awaitable<std::string> pr_states(const std::vector<PrEntry>& prs);
+    [[nodiscard]] boost::asio::awaitable<std::string> pr_states(const std::vector<PrEntry>& prs,
+                                                                const CommandLog& log);
     // `hash` with the blob id of each path (root-relative, under `top`), by `git hash-object`
     // through the shell: the content is read on its pool, never on the agent's strand.
     [[nodiscard]] boost::asio::awaitable<std::uint64_t> blob_hash(
@@ -257,6 +284,9 @@ pr_state_lines(std::string_view graphql_answer);
 // A plan dir named in the goal (`docs/plans/…/101-x/` or a file inside it) → its status.yml.
 [[nodiscard]] std::optional<std::filesystem::path> plan_status_in(std::string_view goal,
                                                                   const std::filesystem::path& cwd);
+
+// What one verdict may take at first, thinking included.
+inline constexpr std::int64_t kJudgeReply = 8192;
 
 class Judge {
 public:
@@ -290,18 +320,34 @@ public:
           const Evidence& evidence,
           OnSwitch on_switch = {});
 
+    // One question of its own, answered in text.
+    [[nodiscard]] boost::asio::awaitable<std::expected<std::string, Failure>>
+    ask(std::string question, OnSwitch on_switch = {});
+
+    // How many replies in a row were cut at their limit. A model that reasons can spend all of it
+    // before the first word: from the first cut on it is asked not to, with twice the room each
+    // time, for the rest of the run. The same request again would only be paid twice.
+    [[nodiscard]] int cuts() const { return cuts_; }
+
     // The session's secret (Sessions::secret): the judge's requests carry it as agent `judge`.
     void set_session(std::string secret) { session_ = std::move(secret); }
 
 private:
+    boost::asio::awaitable<std::expected<std::string, Failure>> answer(std::string text,
+                                                                       OnSwitch on_switch);
+
     Model& provider_;
     std::function<std::vector<std::string>()> model_;
     std::string prompt_;
     Redact redact_;
     std::string session_;
+    int cuts_ = 0;
+    bool plain_ = false;              // no reasoning any more
+    std::int64_t room_ = kJudgeReply; // of a reply
 };
 
 // `Not done yet. Gaps:\n- …\nContinue.` (contracts § 4)
+inline constexpr std::string_view kGapsHead = "Not done yet. Gaps:\n";
 [[nodiscard]] std::string gaps_turn(const std::vector<std::string>& gaps);
 
 // What a run ends with when a verdict's gaps brought no new fact: asking again would cost a round
@@ -310,7 +356,7 @@ private:
 
 // What the user and the agent said so far, the newest of it, without tool calls: a question about
 // the conversation can only be judged by it.
-[[nodiscard]] std::string said_before(std::span<const provider::Message> history);
+[[nodiscard]] std::string said_before(const provider::Messages& history);
 
 // The escalation ladder: each judge round without progress climbs one rung; progress resets
 // it; no progress after rung 4 stops the thread with what was tried.

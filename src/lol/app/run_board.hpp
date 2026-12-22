@@ -1,8 +1,10 @@
 #pragma once
 
 #include "lol/agent/ports.hpp"
+#include "lol/app/eta.hpp"
 #include "lol/app/observers.hpp"
 #include "lol/app/run_facts.hpp"
+#include "lol/app/tool_facts.hpp"
 #include "lol/provider/message.hpp"
 #include "lol/tools/state.hpp"
 #include "lol/ui/checklist.hpp"
@@ -69,10 +71,10 @@ public:
     // Subagents in the order they started; with `main`, the main agent first (the Ctrl-T table).
     [[nodiscard]] std::vector<ui::AgentRow> rows(bool main = false) const;
     [[nodiscard]] ui::PulseSnapshot pulse_state() const;
-    // The pace estimate: items left × the time a finished one took. Unset until one finished.
+    // How long the open items take at the pace of the finished ones; unset without evidence.
     [[nodiscard]] std::optional<std::chrono::seconds> pace() const;
-    // The pulse's estimate replaces the pace from now on.
-    void set_eta(std::optional<std::chrono::seconds> eta);
+    // The pulse's estimate, ± `range`, stands in for the pace until its time is up.
+    void set_eta(std::chrono::seconds eta, std::optional<std::chrono::seconds> range = {});
     // The done report: what this run used, changed, checked and left open.
     [[nodiscard]] ui::Report report(std::string outcome, const Ledger::Totals& spent) const;
     // The last tool calls, newest last (Ctrl-O).
@@ -128,17 +130,14 @@ private:
         std::vector<tools::TodoItem> todo;
         bool todo_news = false; // made, or a PR of it finished, since it was last printed
         std::vector<std::pair<std::string, std::chrono::seconds>> finished; // items, with time
-        ui::PaceEta pace;
+        Eta eta;
         ui::CostProjection projection;
         std::vector<std::string> done_when;
         std::vector<std::string> gaps;
         bool met = false;
-        std::vector<ui::PrState> prs;
-        std::vector<std::pair<std::string, File>> files;               // in the order first changed
-        std::vector<std::string> checks;                               // run since the last change
-        bool spec = false;                                             // wrote docs/idea/
-        std::optional<std::pair<TimePoint, std::chrono::seconds>> eta; // when said, what
-        std::int64_t main_context = 0; // tokens main's last request carried
+        std::vector<std::pair<std::string, File>> files; // in the order first changed
+        bool spec = false;                               // wrote docs/idea/
+        std::int64_t main_context = 0;                   // tokens main's last request carried
     };
 
     [[nodiscard]] std::chrono::seconds elapsed_locked() const;
@@ -148,7 +147,7 @@ private:
     [[nodiscard]] std::uint64_t subs_tokens_locked() const;
     Agent& agent_locked(std::string_view name);
     void set_todo_locked(const provider::ToolCall& call);
-    void set_pr_locked(int number, bool merged);
+    [[nodiscard]] std::vector<ui::PrState> prs() const;
     void forget_calls_locked(std::string_view agent);
     void note_file_locked(std::string path, int added, int removed);
 

@@ -9,8 +9,10 @@
 #include <boost/asio/as_tuple.hpp>
 #include <boost/asio/cancel_after.hpp>
 #include <boost/asio/co_spawn.hpp>
+#include <boost/asio/error.hpp>
 #include <boost/asio/this_coro.hpp>
 #include <boost/asio/use_awaitable.hpp>
+#include <boost/system/system_error.hpp>
 
 #include <algorithm>
 #include <array>
@@ -214,7 +216,7 @@ void ModelHub::reconfigure(std::vector<config::Provider> providers,
     auto next = std::make_shared<const HubConfig>(HubConfig{.providers = std::move(providers),
                                                             .fallbacks = std::move(chains),
                                                             .generation = config_->generation + 1});
-    // Changed or gone: its connections, key and list are of the old entry.
+    // Changed or gone: its connections, key, list and learned limits are of the old entry.
     std::set<std::string, std::less<>> changed;
     for (const auto& old : config_->providers) {
         if (std::ranges::find(next->providers, old) == next->providers.end()) {
@@ -245,6 +247,7 @@ void ModelHub::reconfigure(std::vector<config::Provider> providers,
             ++it;
         }
     }
+    std::erase_if(learned_, [&](const auto& limit) { return touched(limit.first); });
     for (const auto& name : changed) {
         resolved_keys_.erase(name);
         if (const auto it = listed_.find(name); it != listed_.end()) {
@@ -386,11 +389,11 @@ ModelHub::listing(std::string_view provider_name) {
     if (listed && !deps_.gauge.reading(provider_name) &&
         std::ranges::any_of(listed->models,
                             [](const provider::ModelInfo& m) { return !m.billing.empty(); })) {
-        const auto [failed] = co_await asio::co_spawn(
-            co_await asio::this_coro::executor,
-            read_pool(*ep),
-            asio::as_tuple(asio::cancel_after(deps_.pool_wait, asio::use_awaitable)));
-        if (failed) {
+        try {
+            co_await asio::co_spawn(co_await asio::this_coro::executor,
+                                    read_pool(*ep),
+                                    asio::cancel_after(deps_.pool_wait, asio::use_awaitable));
+        } catch (const std::exception&) { // the wait ended; read_pool() logs its own failures
             log::warn("{}: no pool status within {} s",
                       provider_name,
                       std::chrono::duration<double>(deps_.pool_wait).count());
@@ -598,9 +601,10 @@ ModelHub::stream(const provider::Request& request, provider::EventSink& sink) {
             sink.on_restart();
             gap = kCutGaps.at(cuts++);
         } else if (provider::is_retryable(error) && request.wait_out_outages) {
-            // A 429 is the host answering: the URL and the network work, so it is waited out
-            // (free tiers send it all the time).
-            if (!known_to_work(*ref) && error.status != 429) {
+            // A limit is the host answering: the URL and the network work, so it is waited out. A
+            // 429 (free tiers send it all the time), or a 403, which is_retryable() takes only for
+            // a plan's window that is used up.
+            if (!known_to_work(*ref) && error.status != 429 && error.status != 403) {
                 const auto configured = find(ref->provider);
                 error.message = std::format(
                     "no reply yet from {}, so lol does not wait for it (check the URL and the "
@@ -780,25 +784,42 @@ ModelHub::ask(const ModelRef& ref, const provider::Request& request, provider::E
         }
     }
     if (!reply) {
-        co_await learn(failed(reply.error()), reply.error());
+        // Esc ends a turn by an exception; as a provider's error it would be told, or tried again.
+        if ((co_await asio::this_coro::cancellation_state).cancelled() !=
+            asio::cancellation_type::none) {
+            throw boost::system::system_error(asio::error::operation_aborted);
+        }
+        learn(failed(reply.error()), reply.error(), *route);
     }
     co_return reply;
 }
 
-asio::awaitable<void> ModelHub::learn(const ModelRef& ref, const provider::Error& error) {
+void ModelHub::learn(const ModelRef& ref, const provider::Error& error, const Route& route) {
+    if (const auto rate = provider::rate_size_from_error(error)) {
+        // The key's limit bounds this run, and no other: another tier lifts it.
+        const auto window = known_limits(ref.str()).window;
+        const std::scoped_lock lock(mutex_);
+        if (route.generation == config_->generation) {
+            learned_.insert_or_assign(ref.str(), window > 0 ? std::min(window, *rate) : *rate);
+        }
+        return;
+    }
     if (error.status != 400 && error.status != 413) {
-        co_return;
+        return;
     }
     const auto window = provider::context_limit_from_error(error.body);
     if (!window) {
-        co_return;
+        return;
     }
-    {
-        const std::scoped_lock lock(mutex_);
-        learned_.insert_or_assign(ref.str(), *window);
+    const std::scoped_lock lock(mutex_);
+    if (route.generation != config_->generation) {
+        return;
     }
-    if (auto ep = co_await endpoint(ref.provider, ref.model)) {
-        deps_.catalog.learn_context(*ep, ref.model, *window);
+    learned_.insert_or_assign(ref.str(), *window);
+    const auto asked =
+        std::ranges::find(route.providers, ref.provider, [](const auto& p) { return p->name(); });
+    if (asked != route.providers.end()) {
+        deps_.catalog.learn_context((*asked)->endpoint(), ref.model, *window);
     }
 }
 

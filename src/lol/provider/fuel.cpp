@@ -134,17 +134,37 @@ std::optional<SystemTime> reset_in_json(const boost::json::value& v) {
     return std::nullopt;
 }
 
-// Plain-text notices: "… session limit · resets at 2026-12-14T13:00:00Z".
+// Plain-text notices: "… session limit · resets at 2026-12-14T13:00:00Z", with a "T" or a space, a
+// fraction, an offset or "UTC" after it. z.ai says no zone ("Your limit will reset at 2026-08-01
+// 10:03:40") and means its own, UTC+8; words lol cannot read behind a time are no such notice.
 std::optional<SystemTime> reset_in_text(std::string_view body) {
-    for (auto pos = body.find("resets"); pos != std::string_view::npos;
-         pos = body.find("resets", pos + 1)) {
+    constexpr std::string_view kWord = "eset"; // of "reset", "Resets"
+    constexpr std::string_view kDay = "2026-08-01 ";
+    constexpr std::string_view kStamp = "2026-08-01 10:03:40";
+    constexpr std::size_t kNear = 40;
+    for (auto pos = body.find(kWord); pos != std::string_view::npos;
+         pos = body.find(kWord, pos + 1)) {
         const auto rest = body.substr(pos);
-        for (std::size_t i = 0; i + 20 <= rest.size() && i < 40; ++i) {
-            if (std::isdigit(static_cast<unsigned char>(rest[i])) != 0) {
-                const auto end = rest.find_first_of(" \"',)\n", i);
-                if (auto t = parse_rfc3339(rest.substr(i, end - i))) {
-                    return t;
+        for (std::size_t i = 0; i + kStamp.size() <= rest.size() && i < kNear; ++i) {
+            if (std::isdigit(static_cast<unsigned char>(rest[i])) == 0) {
+                continue;
+            }
+            // Everything a time is written with, whatever comes after it, less a full stop.
+            const auto end = rest.find_first_not_of("0123456789:.+-Zz", i + kDay.size());
+            auto stamp = rest.substr(i, end - i);
+            stamp = stamp.substr(0, stamp.find_last_of("0123456789Zz") + 1);
+            const auto after = rest.substr(i + stamp.size());
+            const bool zoned = stamp.find_first_of("Zz+-", kStamp.size()) != stamp.npos ||
+                               after.starts_with(" UTC") || after.starts_with(" GMT");
+            std::string time{stamp};
+            if (!zoned && rest[i + kDay.size() - 1] == ' ') {
+                if (after.starts_with(' ')) {
+                    continue;
                 }
+                time += "+08:00";
+            }
+            if (auto t = parse_rfc3339(time)) {
+                return t;
             }
         }
     }
@@ -477,8 +497,12 @@ std::optional<FuelReading> reading_from_router_providers(std::string_view body) 
 }
 
 std::optional<SystemTime> usage_limit_reset(const Error& error, SystemTime now) {
-    if (error.status != 429 && error.status != 402 && error.status != 529) { // 529: overloaded
+    if ((error.status != 429 && error.status != 402 && error.status != 529) || // 529: overloaded
+        over_rate_size(error)) {
         return std::nullopt;
+    }
+    if (error.status != 402 && out_of_credit(error)) {
+        return std::nullopt; // the vendor's words for an empty balance: no clock fills it
     }
     // Every source is checked: a short Retry-After (retry in 5 s) can sit next to a body that
     // says the account's quota resets in an hour, and the quota is what decides.
@@ -519,14 +543,11 @@ void FuelGauge::update(std::string_view provider, FuelReading reading) {
     readings_.insert_or_assign(std::string{provider}, std::move(reading));
 }
 
-void FuelGauge::mark_exhausted(std::string_view provider, SystemTime until) {
+void FuelGauge::mark_exhausted(std::string_view provider,
+                               std::string_view model,
+                               SystemTime until) {
     const std::scoped_lock lock(mutex_);
-    auto& r = readings_[std::string{provider}];
-    r.exhausted = true;
-    r.reset_at = until;
-    if (r.label.empty()) {
-        r.label = "out of fuel";
-    }
+    spent_.insert_or_assign({std::string{provider}, std::string{model}}, until);
 }
 
 std::optional<FuelReading> FuelGauge::reading(std::string_view provider) const {
@@ -536,17 +557,19 @@ std::optional<FuelReading> FuelGauge::reading(std::string_view provider) const {
 }
 
 std::optional<SystemTime> FuelGauge::exhausted_until(std::string_view provider,
+                                                     std::string_view model,
                                                      SystemTime now) const {
     const std::scoped_lock lock(mutex_);
-    const auto it = readings_.find(provider);
-    if (it == readings_.end() || !it->second.exhausted) {
-        return std::nullopt;
+    std::optional<SystemTime> until{};
+    if (const auto it = spent_.find({std::string{provider}, std::string{model}});
+        it != spent_.end()) {
+        until = it->second;
     }
-    const auto& reset = it->second.reset_at;
-    if (!reset || *reset <= now) {
-        return std::nullopt;
+    if (const auto it = readings_.find(provider);
+        it != readings_.end() && it->second.exhausted && it->second.reset_at) {
+        until = std::max(until, it->second.reset_at); // none is before every time
     }
-    return reset;
+    return until && *until > now ? until : std::nullopt;
 }
 
 boost::asio::awaitable<std::expected<std::optional<FuelReading>, Error>>

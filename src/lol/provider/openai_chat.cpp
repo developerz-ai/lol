@@ -1,13 +1,14 @@
 // OpenAI Chat Completions: POST {base}/chat/completions (base includes /v1), Bearer auth.
 // The baseline every OpenAI-compatible endpoint speaks; quirks (quirks.hpp) cover the
-// differences. Caching is automatic upstream; Claude models behind OpenRouter get Anthropic-style
-// cache_control blocks.
+// differences. Caching is automatic upstream, but for the models cached_by_mark(): those get
+// Anthropic-style cache_control blocks where the host passes them on.
 
 #include "lol/provider/dialect.hpp"
 #include "lol/provider/dialect_util.hpp"
 #include "lol/provider/json_util.hpp"
 
 #include <algorithm>
+#include <format>
 #include <iterator>
 #include <ranges>
 #include <string>
@@ -35,6 +36,16 @@ boost::json::value user_content(const Message& m) {
         }
     }
     return parts;
+}
+
+// A user or tool message with something to mark.
+bool takes_mark(const boost::json::value& v) {
+    const auto& m = v.as_object();
+    const auto role = json::string_at(m, "role");
+    const auto* content = m.if_contains("content");
+    return (role == "user" || role == "tool") && content != nullptr &&
+           ((content->is_string() && !content->as_string().empty()) ||
+            (content->is_array() && !content->as_array().empty()));
 }
 
 // Turns `content` into typed parts with cache_control on the last one.
@@ -78,8 +89,7 @@ public:
 
 private:
     boost::json::array messages() {
-        const bool cache =
-            request_.cache && q_.claude_cache_control && detail::is_claude(request_.model);
+        const bool cache = request_.cache && q_.cache_marks && cached_by_mark(request_.model);
         boost::json::array out{};
         if (!request_.system.empty() || !request_.system_tail.empty()) {
             const auto role = q_.developer_role ? "developer" : "system";
@@ -108,18 +118,19 @@ private:
         flush_images(out);
         if (cache) {
             // The newest turn that carries content: in a tool loop that is a tool result, so the
-            // mark moves with every step instead of staying on the first user message.
-            const auto last =
-                std::ranges::find_if(out | std::views::reverse, [](const boost::json::value& v) {
-                    const auto& m = v.as_object();
-                    const auto role = json::string_at(m, "role");
-                    const auto* content = m.if_contains("content");
-                    return (role == "user" || role == "tool") && content != nullptr &&
-                           ((content->is_string() && !content->as_string().empty()) ||
-                            (content->is_array() && !content->as_array().empty()));
+            // mark moves with every step instead of staying on the first user message. And where
+            // the request before this one had it: a step of many calls would push that entry out
+            // of the 20 blocks a vendor looks back from a mark.
+            const auto newest = std::ranges::find_if(out | std::views::reverse, takes_mark);
+            const auto answer =
+                std::ranges::find(newest, out.rend(), "assistant", [](const boost::json::value& v) {
+                    return json::string_at(v.as_object(), "role");
                 });
-            if (last != out.rend()) {
-                mark_cached(last->as_object());
+            const auto before = std::ranges::find_if(answer, out.rend(), takes_mark);
+            for (const auto& at : {newest, before}) {
+                if (at != out.rend()) {
+                    mark_cached(at->as_object());
+                }
             }
         }
         return out;
@@ -147,7 +158,9 @@ private:
     void append_assistant(boost::json::array& out, const Message& m) {
         boost::json::object msg{{"role", "assistant"}};
         boost::json::array calls{};
+        const bool replays = q_.replay_reasoning && replays_thinking(m, endpoint_);
         std::string reasoning{};
+        boost::json::array details{};
         for (const auto& part : m.parts) {
             if (const auto* call = std::get_if<ToolCall>(&part)) {
                 calls.push_back(
@@ -156,9 +169,13 @@ private:
                      {"function",
                       {{"name", call->name}, {"arguments", detail::args_text(*call)}}}});
                 names_.push_back({call->id, call->name});
-            } else if (const auto* th = std::get_if<Thinking>(&part);
-                       th != nullptr && !th->redacted) {
-                reasoning += th->text;
+            } else if (const auto* th = std::get_if<Thinking>(&part); th != nullptr && replays) {
+                if (!th->redacted) {
+                    reasoning += th->text;
+                }
+                if (q_.reasoning_details) {
+                    append_details(details, *th);
+                }
             }
         }
         const auto text = text_of(m);
@@ -172,10 +189,34 @@ private:
         if (!calls.empty()) {
             msg["tool_calls"] = std::move(calls);
         }
-        if (q_.replay_reasoning && replays_thinking(m, endpoint_) && !reasoning.empty()) {
+        if (!details.empty()) {
+            msg["reasoning_details"] = std::move(details); // the text is in it
+        } else if (!reasoning.empty() && !detail::is_claude(request_.model)) {
+            // Claude reads none of its own thinking without the signature, which is in details.
             msg["reasoning_content"] = reasoning;
+        } else if (q_.reasoning_on_every_turn && !thinking_off()) {
+            // Another model's turn, or one without any: the vendor refuses a history where the
+            // field is missing or empty, and a space is the least it takes.
+            msg["reasoning_content"] = " ";
         }
         out.push_back(std::move(msg));
+    }
+
+    static void append_details(boost::json::array& details, const Thinking& thinking) {
+        if (detail::signature_of(thinking) != detail::Signature::details) {
+            return;
+        }
+        boost::system::error_code ec{};
+        const auto kept = boost::json::parse(thinking.signature, ec);
+        if (const auto* items = ec ? nullptr : kept.if_array()) {
+            details.insert(details.end(), items->begin(), items->end());
+        }
+    }
+
+    // Only the thinking object says "off" (add_reasoning); elsewhere the model may think.
+    [[nodiscard]] bool thinking_off() const {
+        return q_.thinking == ThinkingFormat::thinking_object &&
+               request_.reasoning == Reasoning::off;
     }
 
     // Chat has no image in a tool message: images tools returned follow as one user turn, after
@@ -231,7 +272,7 @@ private:
     }
 
     void add_reasoning(boost::json::object& body) const {
-        const auto level = detail::effort(request_.reasoning);
+        const auto level = detail::effort(request_.reasoning, q_.efforts);
         switch (q_.thinking) {
         case ThinkingFormat::openai:
             if (!level.empty()) {
@@ -243,12 +284,21 @@ private:
                 body["reasoning"] = {{"effort", level}};
             }
             break;
-        case ThinkingFormat::thinking_object:
+        case ThinkingFormat::thinking_object: {
             // These models think by default: say so either way, so "off" really saves tokens.
-            body["thinking"] = {{"type", level.empty() ? "disabled" : "enabled"}};
-            break;
-        case ThinkingFormat::qwen:
+            boost::json::object thinking{{"type", thinking_off() ? "disabled" : "enabled"}};
+            if (q_.keep_thinking && !thinking_off()) {
+                // Else GLM before 5.4 drops the reasoning of past turns, and with it the cache.
+                thinking["clear_thinking"] = false;
+            }
+            body["thinking"] = std::move(thinking);
             if (!level.empty()) {
+                body["reasoning_effort"] = level; // unsaid, it is the dearest
+            }
+            break;
+        }
+        case ThinkingFormat::qwen:
+            if (request_.reasoning != Reasoning::off) {
                 body["enable_thinking"] = true;
             }
             break;
@@ -268,13 +318,20 @@ StopReason map_finish(std::string_view reason) {
     if (reason == "tool_calls" || reason == "function_call") {
         return StopReason::tool_use;
     }
-    if (reason == "length") {
+    if (reason == "length" || reason == "model_context_window_exceeded") {
         return StopReason::max_tokens;
     }
-    if (reason == "content_filter") {
+    if (reason == "content_filter" || reason == "sensitive") {
         return StopReason::refusal;
     }
     return StopReason::end_turn;
+}
+
+// A finish that is none: the vendor's side failed mid-reply. What came is half a reply, never the
+// model's last word (OpenRouter; z.ai; DeepSeek).
+bool broke_off(std::string_view reason) {
+    return reason == "error" || reason == "network_error" ||
+           reason == "insufficient_system_resource" || reason == "aborted";
 }
 
 // prompt_tokens counts cached input too; split it so Usage::in means uncached input everywhere.
@@ -297,7 +354,8 @@ Usage usage_of(const boost::json::object& u) {
     return Usage{.in = prompt - cached - written,
                  .out = count_at(u, "completion_tokens"),
                  .cache_read = cached,
-                 .cache_write = written};
+                 .cache_write = written,
+                 .cost_usd = detail::billed_usd(u)};
 }
 
 class ChatDecoder final : public Decoder {
@@ -315,26 +373,18 @@ public:
             return;
         }
         if (const auto* error = json::object_at(*o, "error")) {
-            // An HTTP status as the code (OpenRouter), else the code word, which is the more
-            // precise ("context_length_exceeded" beside "invalid_request_error"), else the type.
-            const auto code = json::int_at(*error, "code");
-            int status = 0;
-            if (code && *code >= 400 && *code < 600) {
-                status = static_cast<int>(*code);
-            } else {
-                status = detail::status_for_error_type(json::string_at(*error, "code"));
-                if (status == 400) { // a code nobody listed: the type may say more
-                    status = detail::status_for_error_type(json::string_at(*error, "type"));
-                }
-            }
-            out.on_event(ProviderError{status, data});
+            out.on_event(ProviderError{detail::status_of_error(*error), data});
+            return;
+        }
+        if (const auto status = detail::base_resp_status(*o)) {
+            out.on_event(ProviderError{*status, data});
             return;
         }
         if (const auto* choices = json::array_at(*o, "choices"); choices != nullptr) {
             for (const auto& c : *choices) {
                 if (const auto* choice = c.if_object();
                     choice != nullptr && json::int_at(*choice, "index").value_or(0) == 0) {
-                    on_choice(*choice, out);
+                    on_choice(*choice, data.size(), out);
                 }
             }
         }
@@ -349,7 +399,7 @@ public:
     [[nodiscard]] bool done() const override { return done_; }
 
 private:
-    void on_choice(const boost::json::object& choice, EventSink& out) {
+    void on_choice(const boost::json::object& choice, std::size_t bytes, EventSink& out) {
         if (const auto* delta = json::object_at(choice, "delta")) {
             // vLLM / z.ai / DeepSeek / Moonshot say reasoning_content; OpenRouter says reasoning.
             auto thinking = json::string_at(*delta, "reasoning_content");
@@ -358,6 +408,9 @@ private:
             }
             if (!thinking.empty()) {
                 out.on_event(ThinkingDelta{.text = thinking});
+            }
+            if (const auto* details = json::array_at(*delta, "reasoning_details")) {
+                keep_details(*details, bytes);
             }
             if (const auto text = json::string_at(*delta, "content"); !text.empty()) {
                 out.on_event(TextDelta{text});
@@ -390,7 +443,17 @@ private:
                 }
             }
         }
-        if (const auto reason = json::string_at(choice, "finish_reason"); !reason.empty()) {
+        if (const auto* error = json::object_at(choice, "error")) { // OpenRouter, mid-reply
+            out.on_event(
+                ProviderError{detail::status_of_error(*error),
+                              boost::json::serialize(boost::json::object{{"error", *error}})});
+            return;
+        }
+        if (const auto reason = json::string_at(choice, "finish_reason"); broke_off(reason)) {
+            const auto said = std::format("the provider broke the reply off ({})", reason);
+            out.on_event(ProviderError{
+                502, boost::json::serialize(boost::json::object{{"error", {{"message", said}}}})});
+        } else if (!reason.empty()) {
             // Some endpoints say "stop" after tool calls; then the calls decide. "length" or
             // "content_filter" win over calls: those calls were cut off.
             auto stop = map_finish(reason);
@@ -400,7 +463,52 @@ private:
                 stop = StopReason::refusal;
             }
             close_calls(out);
+            if (!details_.empty()) {
+                // Whole now: sent back as it came, it is what the model behind OpenRouter goes on
+                // thinking from (GPT's encrypted reasoning, Gemini's thought signature).
+                const auto kept = boost::json::serialize(std::exchange(details_, {}));
+                out.on_event(ThinkingDelta{.signature = kept});
+            }
             out.on_event(Stop{stop});
+        }
+    }
+
+    // One reasoning comes in many pieces: the pieces of a block are joined, as in the reply that
+    // is not streamed. What only the last piece knows (the signature) wins.
+    void keep_details(const boost::json::array& pieces, std::size_t bytes) {
+        constexpr std::size_t kMost = std::size_t{8} << 20U;
+        details_bytes_ += bytes;
+        if (details_bytes_ > kMost) { // a stream without end: the reply goes on without them
+            details_ = {};
+            return;
+        }
+        for (const auto& v : pieces) {
+            const auto* piece = v.if_object();
+            if (piece == nullptr) {
+                continue;
+            }
+            auto* last = details_.empty() ? nullptr : details_.back().if_object();
+            const auto differs = [&](std::string_view key) -> std::optional<bool> {
+                const auto* a = last->if_contains(key);
+                const auto* b = piece->if_contains(key);
+                const bool said = a != nullptr && b != nullptr && !a->is_null() && !b->is_null();
+                return said ? std::optional{*a != *b} : std::nullopt;
+            };
+            // Blocks are told apart by their index, and by their id where there is none.
+            if (last == nullptr || differs("type") == true ||
+                differs("index").or_else([&] { return differs("id"); }) == true ||
+                json::string_at(*piece, "type") == "reasoning.encrypted") {
+                details_.emplace_back(*piece);
+                continue;
+            }
+            for (const auto& [key, value] : *piece) {
+                auto& kept = (*last)[key];
+                if (kept.is_string() && value.is_string() && (key == "text" || key == "summary")) {
+                    kept.as_string().append(value.as_string());
+                } else if (!value.is_null()) {
+                    kept = value;
+                }
+            }
         }
     }
 
@@ -455,6 +563,8 @@ private:
     bool done_ = false;
 
     std::vector<Call> calls_{};
+    boost::json::array details_{};  // `reasoning_details` so far, joined block by block
+    std::size_t details_bytes_ = 0; // of the events they came in
 };
 
 } // namespace

@@ -185,6 +185,60 @@ TEST_CASE("app: init presets fill the url and an empty key means the usual env v
     CHECK(saved_default == "openrouter/glm-5.4");
 }
 
+TEST_CASE("app: init with a key in the shell asks for no provider: two Enters", "[app]") {
+    TempDir dir;
+    const auto file = dir.path() / "config.toml";
+    const std::vector<lol::config::Provider> env{{.name = "env.openrouter",
+                                                  .profile = "env",
+                                                  .url = "https://openrouter.ai/api/v1",
+                                                  .key = "$OPENROUTER_API_KEY"}};
+    std::string saved_default;
+    const auto save = [&](std::string_view ref) -> std::expected<void, std::string> {
+        saved_default = ref;
+        return {};
+    };
+    User user{.answers = {"", ""}, .prompts = {}, .said = {}, .secrets = 0};
+    REQUIRE(run_init(file, user.io(), fake_catalog(), save, {}, env).has_value());
+    CHECK(user.heard("✓ $OPENROUTER_API_KEY: 3 models"));
+    CHECK(user.secrets == 0);
+    CHECK(saved_default == "env.openrouter/claude-opus-5-5");
+    CHECK_FALSE(std::filesystem::exists(file)); // the shell has it all
+
+    // One more, beside it: only that one is written.
+    User more{.answers = {"y", "7", "mar", "https://m.example", "good-key", "", ""},
+              .prompts = {},
+              .said = {},
+              .secrets = 0};
+    REQUIRE(run_init(file, more.io(), fake_catalog(), save, {}, env).has_value());
+    const auto cfg = lol::config::load(file);
+    REQUIRE(cfg.has_value());
+    REQUIRE(cfg->providers.size() == 1);
+    CHECK(cfg->providers[0].name == "mar");
+}
+
+TEST_CASE("app: init with a key in the shell that does not work says so and asks", "[app]") {
+    TempDir dir;
+    const auto file = dir.path() / "config.toml";
+    const std::vector<lol::config::Provider> env{{.name = "env.openai",
+                                                  .profile = "env",
+                                                  .url = "https://api.openai.com/v1",
+                                                  .key = "bad-key"}};
+    User user{.answers = {"7", "mar", "https://m.example", "good-key", "", ""},
+              .prompts = {},
+              .said = {},
+              .secrets = 0};
+    REQUIRE(run_init(
+                file,
+                user.io(),
+                fake_catalog(),
+                [](std::string_view) -> std::expected<void, std::string> { return {}; },
+                {},
+                env)
+                .has_value());
+    CHECK(user.heard("401 unauthorized"));
+    CHECK(user.heard("✓ mar: 3 models"));
+}
+
 TEST_CASE("app: re-running init shows providers and can delete one", "[app]") {
     TempDir dir;
     const auto file = dir.path() / "config.toml";
@@ -258,6 +312,42 @@ TEST_CASE("app: suggest_default prefers the strongest coding family, newest firs
     CHECK(suggest_default(std::vector<std::string>{
               "llama-3", "glm-5.4", "claude-opus-5-1", "claude-opus-5-5"}) == "claude-opus-5-5");
     CHECK(suggest_default(std::vector<std::string>{"llama-3", "mistral"}) == "llama-3");
+}
+
+TEST_CASE("app: suggest_default goes by the version, and takes no small or special model",
+          "[app]") {
+    using Ids = std::vector<std::string>;
+    // Seen with only an OpenAI key: the first run started on gpt-5-nano.
+    CHECK(suggest_default(Ids{"gpt-6.3-astra", "gpt-6.2-sol", "gpt-5-nano"}) == "gpt-6.3-astra");
+    CHECK(suggest_default(Ids{"text-embedding-4", "whisper-2", "gpt-6.2-mini", "gpt-6.1"}) ==
+          "gpt-6.1");
+    CHECK(suggest_default(Ids{"glm-5.9", "glm-5.10", "glm-5.10-air"}) == "glm-5.10");
+    CHECK(suggest_default(Ids{"gpt-oss-120b", "gpt-6.1", "gpt-4-32k", "gpt-4-1106-preview"}) ==
+          "gpt-6.1");
+    // The same model, pinned to a date or on another rate: the plain id.
+    CHECK(suggest_default(Ids{"claude-opus-4-8-20261101", "claude-opus-4-8", "claude-opus-4-6"}) ==
+          "claude-opus-4-8");
+    CHECK(suggest_default(Ids{"z-ai/glm-5.1:free", "z-ai/glm-5.1"}) == "z-ai/glm-5.1");
+    // A small one of a strong family is still behind another family's model for work.
+    CHECK(suggest_default(Ids{"gpt-6.3-nano", "kimi-k3"}) == "kimi-k3");
+    CHECK(suggest_default(Ids{"gpt-6.3-nano", "gpt-6.3-mini"}) == "gpt-6.3-mini");
+    CHECK(suggest_default(Ids{"text-embedding-4", "llama-3"}) == "llama-3");
+    // Nor before a model for work of no family lol knows, and another trade comes last of all.
+    CHECK(suggest_default(Ids{"gpt-4o-mini-tts", "llama-3"}) == "llama-3");
+    CHECK(suggest_default(Ids{"gpt-4o-mini-tts", "whisper-2", "phi-5-mini"}) == "phi-5-mini");
+    CHECK(suggest_default(Ids{"gemini-3-flash", "gemini-3-pro"}) == "gemini-3-pro");
+}
+
+TEST_CASE("app: suggest_default takes no part of a date for a version", "[app]") {
+    using Ids = std::vector<std::string>;
+    CHECK(suggest_default(Ids{"gpt-5-2025-08-07", "gpt-5.2-pro", "gpt-5"}) == "gpt-5.2-pro");
+    CHECK(suggest_default(Ids{"gpt-4o-2024-11-20", "gpt-4.1", "gpt-4.1-2025-04-14"}) == "gpt-4.1");
+    CHECK(suggest_default(Ids{"claude-opus-4-20250514", "claude-opus-4-1-20250805"}) ==
+          "claude-opus-4-1-20250805");
+    CHECK(suggest_default(Ids{"gpt-6.2-20261224", "gpt-6.2-2026-12-24-preview", "gpt-6.2"}) ==
+          "gpt-6.2");
+    // Only dated ones: the version still decides, not the month.
+    CHECK(suggest_default(Ids{"gpt-5-2025-12-31", "gpt-5.2-2025-02-01"}) == "gpt-5.2-2025-02-01");
 }
 
 TEST_CASE("app: an exact provider/model default wins over a router listing that id", "[app]") {

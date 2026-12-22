@@ -82,6 +82,85 @@ TEST_CASE("scrub: common key shapes are redacted", "[config][scrub]") {
                  " KEY-----\nMIIEow") == "x " + r());
 }
 
+TEST_CASE("scrub: ordinary URLs and what looks like a signature stay as they are",
+          "[config][scrub]") {
+    const std::string digits(40, '7'); // an id, however long, is not the 64 hex digits of S3
+    const std::vector<std::string> ordinary{
+        "https://github.com/o/r/pull/12/files?w=1&diff=split#r1234567890",
+        "https://example.com/search?q=sig&page=2&token=abc&signature=none",
+        "https://docs.example.com/api?sig=short1&Signature=RS256&jwt=eyJ0",
+        "https://www.example.com/search?q=a&sig2=0123456789abcdefABCDEF0123456789abcdefABCDEF",
+        "https://s3.example.com/b/k?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Expires=300",
+        "https://s3.example.com/b/k?X-Amz-Date=20260101T000000Z&X-Amz-SignedHeaders=host",
+        "?X-Amz-Signature=<signature>&X-Amz-Signature={sig}&sig=$SIG",
+        "?sig=" + digits + "&Signature=" + digits,
+        "?X-Amz-Signature=" + std::string(65, 'a'),
+        // Not a parameter: a header, a config line, code.
+        "Signature=0123456789abcdef0123456789abcdef; design=0123456789abcdef0123456789abcdef",
+        "sig=0123456789abcdef0123456789abcdef0123456789abcdef",
+        "https://cdn.example.com/app.js?v=0123456789abcdef0123456789abcdef01234567",
+        "https://raw.githubusercontent.com/o/r/main/README.md?token=main",
+    };
+    for (const auto& text : ordinary) {
+        CHECK(redact(text) == text);
+    }
+}
+
+TEST_CASE("scrub: the signature of a signed URL goes, the rest of the URL stays",
+          "[config][scrub]") {
+    const std::string hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const std::string base64 = "aB3%2Bcd4EF%2Fgh56ij78KL90mnopQRstuvWX12yz34ABc%3D";
+
+    struct Case {
+        std::string url;
+        std::string clean;
+    };
+
+    const std::vector<Case> cases{
+        {"GET https://b.s3.amazonaws.com/k.zip?X-Amz-Expires=300&X-Amz-Security-Token=IQoJb3%2F" +
+             hex + "&X-Amz-Signature=" + hex + "&x-id=GetObject 200",
+         "GET https://b.s3.amazonaws.com/k.zip?X-Amz-Expires=300&X-Amz-Security-Token=" + r() +
+             "&X-Amz-Signature=" + r() + "&x-id=GetObject 200"},
+        {"/k?x-amz-signature=" + hex, "/k?x-amz-signature=" + r()},
+        {"/k?X-Amz-Signature=" + std::string(64, '7') + "&a=1",
+         "/k?X-Amz-Signature=" + r() + "&a=1"},
+        {"/k?X-Amz-Signature=" + std::string(64, 'f'), "/k?X-Amz-Signature=" + r()},
+        {"\"https://storage.googleapis.com/b/o?X-Goog-Signature=" + hex + hex + "\"",
+         "\"https://storage.googleapis.com/b/o?X-Goog-Signature=" + r() + "\""},
+        {"https://acct.blob.core.windows.net/c/log.txt?sv=2025-01-05&se=2026-01-01&sig=" + base64 +
+             "&sp=r",
+         "https://acct.blob.core.windows.net/c/log.txt?sv=2025-01-05&se=2026-01-01&sig=" + r() +
+             "&sp=r"},
+        {"https://d1.cloudfront.net/v.mp4?Expires=1700000000&Signature=Abc1~" + hex +
+             "__&Key-Pair-Id=K2",
+         "https://d1.cloudfront.net/v.mp4?Expires=1700000000&Signature=" + r() + "&Key-Pair-Id=K2"},
+        {"<https://raw.githubusercontent.com/o/r/main/a.md?token=GHSAT0AAAAAAB1C2D3E4F5G6H7J8K9>",
+         "<https://raw.githubusercontent.com/o/r/main/a.md?token=" + r() + ">"},
+        {"https://private-user-images.githubusercontent.com/1/2.png?jwt=eyJhbGciOi.eyJpc3Mi." + hex,
+         "https://private-user-images.githubusercontent.com/1/2.png?jwt=" + r()},
+        // As HTML and as JSON write the separator.
+        {"href=\"/k?a=1&amp;sig=" + base64 + "\"", "href=\"/k?a=1&amp;sig=" + r() + "\""},
+        {R"({"url":"https:\/\/x\/k?sig=aB3\/)" + base64 + "\"}",
+         R"({"url":"https:\/\/x\/k?sig=)" + r() + "\"}"},
+        {R"({"url":"https://x/k?a=1\u0026X-Amz-Signature=)" + hex + "\"}",
+         R"({"url":"https://x/k?a=1\u0026X-Amz-Signature=)" + r() + "\"}"},
+    };
+    const Scrubber scrubber{std::vector<std::string>{}};
+    for (const auto& c : cases) {
+        CHECK(scrubber.scrub(c.url) == c.clean);
+        // However a stream cuts it.
+        for (const std::size_t chunk : {1UZ, 7UZ, 31UZ}) {
+            ScrubStream stream{scrubber};
+            std::string out;
+            for (std::size_t at = 0; at < c.url.size(); at += chunk) {
+                out += stream.push(std::string_view{c.url}.substr(at, chunk));
+            }
+            out += stream.finish();
+            CHECK(out == c.clean);
+        }
+    }
+}
+
 TEST_CASE("scrub: no configured key survives any input (property)", "[config][scrub]") {
     std::mt19937_64 rng{20261214};
     const std::string alphabet = "abcdefghijklmnopqrstuvwxyzABCDEF0123456789-_ \n\"'=:/.";
@@ -284,11 +363,11 @@ TEST_CASE("scrub: a stream keeps word boundaries across chunks", "[config][scrub
     // The hold keeps the last longest_pattern() - 1 bytes, so "ta" is emitted by the first push
     // and "sk-" starts the next drain: the emitted 'a' must still count as the word before it.
     const std::string head = "ta";
-    const std::string held = "sk-managem";
+    const std::string held = "sk-management-system-v2-ov";
     REQUIRE(held.size() == scrubber.longest_pattern() - 1);
     std::string out = stream.push(head + held);
     CHECK(out == head);
-    out += stream.push("ent-system-v2-overview-0123456789");
+    out += stream.push("erview-0123456789");
     out += stream.finish();
     CHECK(out == "task-management-system-v2-overview-0123456789");
 }

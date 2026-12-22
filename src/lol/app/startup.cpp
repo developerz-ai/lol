@@ -7,6 +7,7 @@
 #include "lol/store/db.hpp"
 #include "lol/store/maintenance.hpp"
 #include "lol/store/sessions.hpp"
+#include "lol/tools/fs.hpp"
 
 #include <sched.h>
 #include <sys/resource.h>
@@ -23,6 +24,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <csignal>
+#include <cstdlib>
 #include <exception>
 #include <expected>
 #include <filesystem>
@@ -43,6 +45,45 @@ void harden_process() {
         // Best effort by design: the soft limit stays as it was when the kernel refuses.
         (void)::setrlimit(RLIMIT_NOFILE, &limit);
     }
+}
+
+std::optional<std::string> head_branch(const fs::path& root) {
+    // NOLINTNEXTLINE(concurrency-mt-unsafe): lol never calls setenv
+    if (std::getenv("GIT_DIR") != nullptr) {
+        return std::nullopt;
+    }
+    constexpr std::size_t kLongest = 8192; // both files hold one line: a path, a ref or an id
+    const auto line_of = [](const fs::path& file) -> std::optional<std::string> {
+        auto text = tools::read_file(file, kLongest);
+        if (!text) {
+            return std::nullopt;
+        }
+        text->resize(std::min(text->find('\n'), text->size()));
+        return std::move(*text);
+    };
+    fs::path dir = root / ".git";
+    std::error_code ec;
+    if (fs::is_regular_file(dir, ec)) { // a linked worktree, a submodule
+        constexpr std::string_view kDir = "gitdir: ";
+        const auto line = line_of(dir);
+        if (!line || !line->starts_with(kDir)) {
+            return std::nullopt;
+        }
+        dir = root / line->substr(kDir.size()); // an absolute one replaces root
+    }
+    const auto head = line_of(dir / "HEAD");
+    if (!head) {
+        return std::nullopt;
+    }
+    constexpr std::string_view kBranch = "ref: refs/heads/";
+    if (head->starts_with(kBranch)) {
+        auto name = head->substr(kBranch.size());
+        // What a repository whose refs are no files (reftable) keeps in HEAD.
+        return name == ".invalid" ? std::nullopt : std::optional{std::move(name)};
+    }
+    constexpr std::string_view kHex = "0123456789abcdef";
+    const bool commit = head->size() >= 40 && head->find_first_not_of(kHex) == std::string::npos;
+    return commit ? std::optional{std::string{}} : std::nullopt;
 }
 
 BackgroundTasks::BackgroundTasks(Report report) : report_(std::move(report)) {
@@ -69,22 +110,25 @@ void BackgroundTasks::start(std::string name, Task task) {
                 .periodic = false});
 }
 
-void BackgroundTasks::start_periodic(std::string name, std::chrono::milliseconds every, Task task) {
+void BackgroundTasks::start_periodic(std::string name,
+                                     std::chrono::milliseconds every,
+                                     Task task,
+                                     std::chrono::milliseconds first) {
     const std::scoped_lock lock(mutex_);
     threads_.push_back(Running{
-        .thread = std::jthread([this, every, name = std::move(name), task = std::move(task)](
+        .thread = std::jthread([this, every, first, name = std::move(name), task = std::move(task)](
                                    const std::stop_token& stop) {
             std::mutex mutex;
             std::condition_variable_any wait;
-            for (;;) {
+            const auto stopped_in = [&](std::chrono::milliseconds pause) {
+                std::unique_lock held(mutex);
+                return wait.wait_for(held, stop, pause, [] { return false; }) ||
+                       stop.stop_requested();
+            };
+            for (auto pause = first; !stopped_in(pause); pause = every) {
                 const auto error = task(stop);
                 if (!error.empty() && !stop.stop_requested()) {
                     report_(name, error);
-                }
-                std::unique_lock held(mutex);
-                if (wait.wait_for(held, stop, every, [] { return false; }) ||
-                    stop.stop_requested()) {
-                    return;
                 }
             }
         }),
@@ -131,10 +175,25 @@ bool run_at_low_priority() {
     return cpu && io;
 }
 
+namespace {
+
+// `job` goes last in line for the CPU and the disk.
+void quietly(const std::function<void()>& job) {
+    std::jthread([&job] {
+        (void)run_at_low_priority(); // a refusal only costs the user some CPU share
+        job();
+    }).join();
+}
+
+} // namespace
+
 BackgroundTasks::Task maintenance_task(store::Paths paths, store::Now now) {
     return [paths = std::move(paths), now = std::move(now)](const std::stop_token& stop) {
-        (void)run_at_low_priority(); // a refusal only costs the user some CPU share
         auto db = store::Db::open(paths.db());
+        if (!db && db.error().code == store::Code::newer_schema) {
+            log::info("maintenance: left to the newer lol: {}", db.error().message);
+            return std::string{};
+        }
         if (!db) {
             return db.error().message;
         }
@@ -147,7 +206,7 @@ BackgroundTasks::Task maintenance_task(store::Paths paths, store::Now now) {
             return std::string{}; // another lol ran it in the last 24 h
         }
         std::string errors;
-        for (const auto& job : maintenance.run(stop)) {
+        for (const auto& job : maintenance.run(stop, quietly)) {
             // A stop is lol exiting: nothing to tell.
             if (job.error && job.error->code != store::Code::interrupted) {
                 errors += std::format("{}: {}; ", job.job, job.error->message);
@@ -156,7 +215,7 @@ BackgroundTasks::Task maintenance_task(store::Paths paths, store::Now now) {
             }
         }
         if (!stop.stop_requested()) {
-            errors += prune_merged_worktrees(*db, paths, stop);
+            quietly([&] { errors += prune_merged_worktrees(*db, paths, stop); }); // reads lol.db
         }
         if (stop.stop_requested()) {
             // Cut short (a `-p` run that ended first): the next start runs the day's jobs, not

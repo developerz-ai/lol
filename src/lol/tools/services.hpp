@@ -44,12 +44,24 @@ struct BashOptions {
     // What silence is measured with (JobSpec::clock).
     std::function<std::chrono::steady_clock::time_point()> clock = std::chrono::steady_clock::now;
     std::chrono::milliseconds foreground_window{
-        600'000};                                      // then moved to the background, not killed
+        600'000}; // then moved to the background, not killed
+    // A light foreground command quiet for this long that listens on a port is a server: it moves
+    // to the background at once instead of being waited for until the silence kills it.
+    std::chrono::milliseconds server_check{10'000};
     std::chrono::milliseconds fast_fail_window{1'000}; // background: checked this long for a crash
     std::chrono::milliseconds kill_grace{2'000};       // SIGTERM → this → SIGKILL
     std::chrono::milliseconds pipe_drain{2'000}; // after exit, how long a pipe holder may keep it
     bool external_heavy = false; // `heavy` on PATH: prefix commands instead of using the ledger
     std::vector<std::string> gate_commands{}; // the repo's gate commands (CLAUDE.md "Commands")
+};
+
+// One check of this run (a test, a build, the repo's gate), as lol recorded it, not as a model
+// tells it. The body of a PR lol opens ends with them (contracts § 3b, the receipt).
+struct CheckRecord {
+    std::string command{}; // as a public page may show it: no key, no home path
+    int exit = 0;
+    std::chrono::milliseconds took{0};
+    bool stale = false; // a file changed after it started
 };
 
 struct Services {
@@ -74,6 +86,9 @@ struct Services {
     std::function<std::shared_ptr<const guards::UserWork>()> user_work{};
     // The live one: configured keys are secrets in a commit or PR too. Empty = none configured.
     std::function<const config::Scrubber*()> scrubber{};
+    // The run's checks, the newest of each command, the full gate first. Empty = nobody records
+    // them, and a PR says nothing about checks.
+    std::function<std::vector<CheckRecord>()> checks{};
     boost::asio::any_io_executor blocking{}; // the blocking pool (12-architecture): walks, index
                                              // builds, scans; empty = run inline on the caller
 };

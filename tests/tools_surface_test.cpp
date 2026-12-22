@@ -295,7 +295,7 @@ TEST_CASE("tool_surface: the MCP gateway's definition never depends on the manag
               R"([{"name":"t","description":"d","inputSchema":{"type":"object"}}])");
     mcp::Manager empty(io.get_executor(), mcp::ManagerOptions{}, nullptr, nullptr);
     mcp::Manager other(io.get_executor(), mcp::ManagerOptions{}, &cache, nullptr);
-    other.start({server});
+    other.reconcile({server});
     REQUIRE(lol::test::run_until(io, [&other] { return other.settled(); }));
     REQUIRE(other.status() == std::vector<std::string>{"fake: not connected (1 cached tools)"});
     Registry a;

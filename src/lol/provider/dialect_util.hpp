@@ -3,6 +3,7 @@
 // Helpers shared by the three dialect .cpp files. Internal to src/lol/provider.
 
 #include "lol/provider/dialect.hpp"
+#include "lol/provider/json_util.hpp"
 #include "lol/provider/session_key.hpp"
 #include "lol/simd/utf8.hpp"
 
@@ -10,11 +11,14 @@
 #include <boost/json/parse.hpp>
 #include <boost/json/serialize.hpp>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -70,6 +74,36 @@ inline void malformed(std::string_view data, EventSink& out) {
         break;
     }
     return "";
+}
+
+// The same in the words the model takes (Quirks::efforts); empty also when it takes no level.
+[[nodiscard]] inline std::string_view effort(Reasoning reasoning, Efforts efforts) {
+    if (efforts == Efforts::none) {
+        return "";
+    }
+    if (efforts == Efforts::low_high && reasoning == Reasoning::medium) {
+        return "high";
+    }
+    return effort(reasoning);
+}
+
+// A thinking part's signature is whatever its producer needs back unchanged: an Anthropic
+// signature, OpenRouter's `reasoning_details` (a JSON array) or an OpenAI reasoning item (a JSON
+// object). Empty: plain text, signed by nobody.
+enum class Signature : std::uint8_t { none, anthropic, details, item };
+
+[[nodiscard]] inline Signature signature_of(const Thinking& thinking) {
+    if (thinking.signature.empty()) {
+        return Signature::none;
+    }
+    switch (thinking.signature.front()) {
+    case '[':
+        return Signature::details;
+    case '{':
+        return Signature::item;
+    default:
+        return Signature::anthropic;
+    }
 }
 
 [[nodiscard]] inline std::string data_url(const Image& image) {
@@ -211,6 +245,77 @@ add_data_policy(boost::json::object& body, const Endpoint& endpoint, const Reque
         }
     }
     return 400;
+}
+
+// The status an error object stands for, in a stream or in a 200 that is none: an HTTP status as
+// its code (OpenRouter), else the code word, which is the more precise ("context_length_exceeded"
+// beside "invalid_request_error"), else the type.
+[[nodiscard]] inline int status_of_error(const boost::json::object& error) {
+    const auto code = json::int_at(error, "code");
+    if (code && *code >= 400 && *code < 600) {
+        return static_cast<int>(*code);
+    }
+    const auto status = status_for_error_type(json::string_at(error, "code"));
+    return status != 400 ? status : status_for_error_type(json::string_at(error, "type"));
+}
+
+// What the server says it charged for the call, in USD: OpenRouter's `usage.cost`, the same field
+// in every format (openrouter.ai/docs, Usage Accounting; a credit is a dollar). With the user's own
+// upstream key it is OpenRouter's fee alone, and what the upstream took stands beside it. nullopt
+// when a part is not said; a 0 is said, and is the cost.
+[[nodiscard]] inline std::optional<double> billed_usd(const boost::json::object& usage) {
+    const auto cost = json::number_at(usage, "cost");
+    if (!cost || !std::isfinite(*cost) || *cost < 0) {
+        return std::nullopt;
+    }
+    const auto* details = json::object_at(usage, "cost_details");
+    const auto upstream =
+        details != nullptr ? json::number_at(*details, "upstream_inference_cost") : std::nullopt;
+    const auto* flag = usage.if_contains("is_byok");
+    // Without the flag an upstream part above the whole can only stand beside it.
+    const bool own_key =
+        flag != nullptr && flag->is_bool() ? flag->get_bool() : upstream.value_or(0) > *cost;
+    if (own_key && (!upstream || !std::isfinite(*upstream) || *upstream <= 0)) {
+        return std::nullopt;
+    }
+    return own_key ? *cost + *upstream : *cost;
+}
+
+// MiniMax says what went wrong beside the reply, with HTTP 200: `base_resp: {status_code}`, 0 when
+// all is well. nullopt: no error said that way.
+[[nodiscard]] inline std::optional<int> base_resp_status(const boost::json::object& body) {
+    struct Kind {
+        std::int64_t code;
+        int status;
+    };
+
+    static constexpr std::array<Kind, 18> kKinds{{
+        {.code = 1002, .status = 429}, // rate limit; the next eight are limits too
+        {.code = 1039, .status = 429},
+        {.code = 1041, .status = 429},
+        {.code = 1045, .status = 429},
+        {.code = 2045, .status = 429},
+        {.code = 2046, .status = 429},
+        {.code = 2047, .status = 429},
+        {.code = 2056, .status = 429}, // the plan's five hours are spent
+        {.code = 2062, .status = 429},
+        {.code = 1004, .status = 401}, // the key
+        {.code = 2049, .status = 401},
+        {.code = 1008, .status = 402}, // balance, credit
+        {.code = 2053, .status = 402},
+        {.code = 2067, .status = 402},
+        {.code = 1026, .status = 400}, // refused content, a bad parameter
+        {.code = 2013, .status = 400},
+        {.code = 2022, .status = 404}, // no such model, or not in the plan
+        {.code = 2061, .status = 404},
+    }};
+    const auto* said = json::object_at(body, "base_resp");
+    const auto code = said != nullptr ? json::int_at(*said, "status_code").value_or(0) : 0;
+    if (code == 0) {
+        return std::nullopt;
+    }
+    const auto* kind = std::ranges::find(kKinds, code, &Kind::code);
+    return kind != kKinds.end() ? kind->status : 500; // "please retry your requests later"
 }
 
 } // namespace lol::provider::detail

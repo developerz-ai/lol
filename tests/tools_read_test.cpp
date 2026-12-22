@@ -93,6 +93,23 @@ TEST_CASE("read: offset and limit page, with the next offset", "[tools][read]") 
     CHECK(has(read(h, "p.txt", 50).content, "past the end: the file has 10 lines"));
 }
 
+TEST_CASE("read: a negative offset counts from the end", "[tools][read]") {
+    // TS13: `offset: -20`, for the end of a log, showed its first page and did not say so.
+    ToolHarness h;
+    put(h.dir, "p.txt", "l1\nl2\nl3\nl4");
+    CHECK(read(h, "p.txt", -2).content == "3: l3\n4: l4");
+    CHECK(read(h, "p.txt", -3, 1).content == "2: l2\n… more lines follow; continue with offset=3");
+    CHECK(read(h, "p.txt", -50).content == "1: l1\n2: l2\n3: l3\n4: l4"); // shorter than asked
+    put(h.dir, "empty.txt", "");
+    CHECK(read(h, "empty.txt", -5).content == "(empty file)");
+    std::string big; // paged through the mapping
+    for (int i = 1; i <= 200'000; ++i) {
+        big += "line " + std::to_string(i) + "\n";
+    }
+    put(h.dir, "big.log", big);
+    CHECK(read(h, "big.log", -1).content == "200000: line 200000");
+}
+
 TEST_CASE("read: long lines are cut", "[tools][read]") {
     ToolHarness h;
     put(h.dir, "min.js", std::string(5000, 'x'));

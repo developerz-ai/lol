@@ -17,10 +17,14 @@ constexpr std::size_t kGoalMin = 10;    // a goal cut below this says nothing: d
 constexpr std::size_t kBuildCells = 9;  // the flight map's bar
 constexpr std::size_t kNarrowCells = 4; // the bar when the row is tight
 
+// What the flight map and the status line can both say.
+enum class Fact : std::uint8_t { own, eta, prs, tokens, cost, fuel };
+
 // A status field and how much it matters when the row is too narrow (0 = keep longest).
 struct Field {
     std::string text;
     int priority;
+    Fact fact = Fact::own;
 };
 
 std::string join(const std::vector<Field>& fields, const Style& style) {
@@ -73,13 +77,13 @@ std::string tokens_text(const RunView& run) {
     return out;
 }
 
-// The money field: `$3.10`, approximate `~$3.10 → ~$7`; empty when the price is unknown.
-std::string cost_text(const Cost& cost, bool approximate) {
+// The money field: `$3.10`, on the map `~$3.10 → ~$7`; empty when the price is unknown.
+std::string cost_text(const Cost& cost, bool on_map) {
     if (!cost.usd) {
         return {};
     }
-    std::string out = (approximate ? "~" : "") + show::money(*cost.usd);
-    if (approximate && cost.projected_usd) {
+    std::string out = (on_map || cost.estimated ? "~" : "") + show::money(*cost.usd);
+    if (on_map && cost.projected_usd) {
         out += " → ~" + show::money_short(*cost.projected_usd);
     }
     return out;
@@ -97,9 +101,9 @@ std::string fuel_text(const RunView& run) {
     return run.resumes_at.empty() ? run.fuel : "⏸ resumes " + run.resumes_at;
 }
 
-void add(std::vector<Field>& fields, std::string text, int priority) {
+void add(std::vector<Field>& fields, std::string text, int priority, Fact fact = Fact::own) {
     if (!text.empty()) {
-        fields.push_back({std::move(text), priority});
+        fields.push_back({std::move(text), priority, fact});
     }
 }
 
@@ -137,32 +141,32 @@ std::string stages_text(const std::vector<Stage>& stages,
     return out;
 }
 
-} // namespace
-
-std::string bar(int done, int total, std::size_t cells) {
-    if (total <= 0 || cells == 0) {
-        return text::repeat("░", cells);
-    }
-    const auto clamped = std::clamp(done, 0, total);
-    const auto filled = static_cast<std::size_t>(
-        std::lround(static_cast<double>(clamped) * static_cast<double>(cells) / total));
-    return text::repeat("━", filled) + text::repeat("░", cells - filled);
-}
-
-std::string status_line(const RunView& run, std::size_t width, const Style& style) {
+// The status line, without what the row above it has `told`.
+std::string status_row(const RunView& run,
+                       const std::vector<Field>& told,
+                       std::size_t width,
+                       const Style& style) {
+    const auto is_told = [&told](Fact fact) {
+        return std::ranges::contains(told, fact, &Field::fact);
+    };
     std::vector<Field> fields;
     add(fields, models_text(run.models), 6);
     add(fields, show::duration(run.elapsed), 4);
-    add(fields, "ETA " + show::eta(run.eta), 1);
-    add(fields, prs_text(run), 2);
+    add(fields, "ETA " + show::eta(run.eta, run.eta_range), 1, Fact::eta);
+    add(fields, prs_text(run), 2, Fact::prs);
     if (run.total > 0) {
         add(fields, std::format("{}/{} done", run.done, run.total), 3);
     }
-    add(fields, tokens_text(run), 0);
-    add(fields, cost_text(run.cost, false), 5);
-    if (!run.resumes_at.empty() || !run.waits_for.empty()) {
-        add(fields, fuel_text(run), 0);
+    if (!is_told(Fact::tokens)) {
+        add(fields, tokens_text(run), 0);
+    } else if (run.tokens_subs > 0) {
+        add(fields, "subs " + show::tokens(run.tokens_subs) + " tok", 5);
     }
+    add(fields, cost_text(run.cost, false), 5, Fact::cost);
+    if (!run.resumes_at.empty() || !run.waits_for.empty()) {
+        add(fields, fuel_text(run), 0, Fact::fuel);
+    }
+    std::erase_if(fields, [&](const Field& f) { return f.fact != Fact::own && is_told(f.fact); });
     if (run.compacting) {
         add(fields, "ctx ↻", 1);
     }
@@ -179,6 +183,65 @@ std::string status_line(const RunView& run, std::size_t width, const Style& styl
         return text::truncate(text::strip_ansi(line), width);
     }
     return line;
+}
+
+struct MapRow {
+    std::string line;
+    std::vector<Field> told;
+};
+
+MapRow map_row(const RunView& run, std::size_t width, const Style& style) {
+    std::vector<Field> right;
+    add(right, "ETA " + show::eta(run.eta, run.eta_range), 0, Fact::eta);
+    add(right, prs_text(run), 1, Fact::prs);
+    add(right, show::tokens(run.tokens) + " tok", 0, Fact::tokens);
+    add(right, cost_text(run.cost, true), 3, Fact::cost);
+    add(right, fuel_text(run), 2, Fact::fuel);
+
+    for (const auto& [link, cells] : {std::pair{std::string_view{" ── "}, kBuildCells},
+                                      std::pair{std::string_view{" ─ "}, kNarrowCells}}) {
+        const auto left = stages_text(run.stages, link, cells, style);
+        const auto left_w = text::width(left);
+        constexpr std::size_t kGap = 3;
+        if (1 + left_w + kGap >= width) {
+            continue;
+        }
+        auto fields = right;
+        drop_to_fit(fields, width - 1 - left_w - kGap);
+        if (1 + left_w + kGap + joined_width(fields) <= width) {
+            auto line = " " + left + std::string(kGap, ' ') + join(fields, style);
+            return {.line = std::move(line), .told = std::move(fields)};
+        }
+    }
+    const auto left = stages_text(run.stages, " ─ ", kNarrowCells, style);
+    if (1 + text::width(left) <= width) {
+        return {.line = " " + left, .told = {}};
+    }
+    return {.line = text::truncate(" " + text::strip_ansi(left), width), .told = {}};
+}
+
+} // namespace
+
+std::string bar(int done, int total, std::size_t cells) {
+    if (total <= 0 || cells == 0) {
+        return text::repeat("░", cells);
+    }
+    const auto clamped = std::clamp(done, 0, total);
+    const auto filled = static_cast<std::size_t>(
+        std::lround(static_cast<double>(clamped) * static_cast<double>(cells) / total));
+    return text::repeat("━", filled) + text::repeat("░", cells - filled);
+}
+
+std::string status_line(const RunView& run, std::size_t width, const Style& style) {
+    return status_row(run, {}, width, style);
+}
+
+std::vector<std::string> run_rows(const RunView& run, std::size_t width, const Style& style) {
+    if (run.stages.empty()) {
+        return {status_line(run, width, style)};
+    }
+    auto [map, told] = map_row(run, width, style);
+    return {std::move(map), status_row(run, told, width, style)};
 }
 
 std::string idle_line(const RunView& run, std::size_t width, const Style& style) {
@@ -202,35 +265,7 @@ std::string idle_line(const RunView& run, std::size_t width, const Style& style)
 }
 
 std::string flight_map(const RunView& run, std::size_t width, const Style& style) {
-    if (run.stages.empty()) {
-        return {};
-    }
-    std::vector<Field> right;
-    add(right, "ETA " + show::eta(run.eta), 0);
-    add(right, prs_text(run), 1);
-    add(right, show::tokens(run.tokens) + " tok", 0);
-    add(right, cost_text(run.cost, true), 3);
-    add(right, fuel_text(run), 2);
-
-    for (const auto& [link, cells] : {std::pair{std::string_view{" ── "}, kBuildCells},
-                                      std::pair{std::string_view{" ─ "}, kNarrowCells}}) {
-        const auto left = stages_text(run.stages, link, cells, style);
-        const auto left_w = text::width(left);
-        constexpr std::size_t kGap = 3;
-        if (1 + left_w + kGap >= width) {
-            continue;
-        }
-        auto fields = right;
-        drop_to_fit(fields, width - 1 - left_w - kGap);
-        if (1 + left_w + kGap + joined_width(fields) <= width) {
-            return " " + left + std::string(kGap, ' ') + join(fields, style);
-        }
-    }
-    const auto left = stages_text(run.stages, " ─ ", kNarrowCells, style);
-    if (1 + text::width(left) <= width) {
-        return " " + left;
-    }
-    return text::truncate(" " + text::strip_ansi(left), width);
+    return run.stages.empty() ? std::string{} : map_row(run, width, style).line;
 }
 
 std::string paused_line(std::string_view goal, std::size_t width, const Style& style) {
@@ -245,25 +280,6 @@ std::string paused_line(std::string_view goal, std::size_t width, const Style& s
         return text::truncate(text::strip_ansi(line) + std::string{kHint}, width);
     }
     return line + style.paint(Tone::dim, kHint);
-}
-
-void PaceEta::finished(std::chrono::seconds took) {
-    const auto s = static_cast<double>(std::max<std::int64_t>(took.count(), 0));
-    ewma_seconds_ = ewma_seconds_ ? (kAlpha * s) + ((1 - kAlpha) * *ewma_seconds_) : s;
-}
-
-std::optional<std::chrono::seconds> PaceEta::per_item() const {
-    if (!ewma_seconds_) {
-        return std::nullopt;
-    }
-    return std::chrono::seconds{std::llround(*ewma_seconds_)};
-}
-
-std::optional<std::chrono::seconds> PaceEta::eta(int items_left) const {
-    if (!ewma_seconds_) {
-        return std::nullopt;
-    }
-    return std::chrono::seconds{std::llround(*ewma_seconds_ * std::max(items_left, 0))};
 }
 
 void CostProjection::update(double usd_so_far, double progress) {

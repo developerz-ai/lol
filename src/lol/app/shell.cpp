@@ -1,5 +1,6 @@
 #include "lol/app/shell.hpp"
 
+#include "lol/app/secret_env.hpp"
 #include "lol/tools/process.hpp"
 
 #include <boost/asio/co_spawn.hpp>
@@ -70,25 +71,42 @@ ProcessShell::run(std::string command, std::filesystem::path cwd) {
         .exit_code = ran->exit, .output = ran->out + ran->err, .truncated = ran->truncated};
 }
 
-boost::asio::awaitable<Scan> ProcessShell::loosened(std::string commit, std::filesystem::path cwd) {
+boost::asio::awaitable<Scan>
+ProcessShell::loosened(std::string commit, std::filesystem::path cwd, std::string to) {
+    // Named first: GCC 14 cannot compile a braced list with temporaries inside a co_await.
+    std::vector<std::string> argv{
+        "git", "diff", "-U0", "--no-color", "--no-ext-diff", "--no-renames", std::move(commit)};
+    if (!to.empty()) {
+        argv.push_back(std::move(to));
+    }
+    DiffScanner scanner;
+    const auto ran = co_await stream(std::move(argv),
+                                     std::move(cwd),
+                                     [&scanner](std::string_view chunk) { scanner.feed(chunk); });
+    if (!ran) {
+        co_return std::unexpected(ran.error());
+    }
+    co_return scanner.finish();
+}
+
+boost::asio::awaitable<std::expected<void, std::string>>
+ProcessShell::stream(std::vector<std::string> argv,
+                     std::filesystem::path cwd,
+                     std::function<void(std::string_view)> on_out) {
     // Asynchronous on the caller's executor: no pool thread is held while git writes, and the
     // caller's cancellation kills it.
+    const auto what = argv.at(0) + " " + argv.at(1);
+    // Without the provider keys: a repository can have git run a program (textconv, a filter).
+    tools::ChildEnv env;
+    if (owner_.secrets != nullptr) {
+        env.strip = owner_.secrets->names();
+    }
     tools::SpawnSpec spec{
-        .argv = {"git",
-                 "diff",
-                 "-U0",
-                 "--no-color",
-                 "--no-ext-diff",
-                 "--no-renames",
-                 std::move(commit)},
-        .cwd = std::move(cwd),
-        .env = tools::child_environment({}),
-    };
-    DiffScanner scanner;
+        .argv = std::move(argv), .cwd = std::move(cwd), .env = tools::child_environment(env)};
     auto ran = co_await tools::stream_command(
         std::move(spec),
-        [&scanner](std::string_view chunk) { // the stream ends before this frame does
-            scanner.feed(chunk);
+        [&on_out](std::string_view chunk) { // the stream ends before this frame does
+            on_out(chunk);
             return true;
         },
         kScanSilence);
@@ -96,9 +114,9 @@ boost::asio::awaitable<Scan> ProcessShell::loosened(std::string commit, std::fil
         co_return std::unexpected(ran.error());
     }
     if (ran->exit_code != 0) {
-        co_return std::unexpected(std::format("git diff: exit {}: {}", ran->exit_code, ran->err));
+        co_return std::unexpected(std::format("{}: exit {}: {}", what, ran->exit_code, ran->err));
     }
-    co_return scanner.finish();
+    co_return std::expected<void, std::string>{};
 }
 
 // ---- diff scanner ----------------------------------------------------------------------------
@@ -192,7 +210,7 @@ void DiffScanner::flush() {
     piece_.append(body_);
     body_.clear();
     ++pieces_;
-    std::ranges::move(guards::loosened(piece_), std::back_inserter(out_));
+    scan_.feed(piece_);
 }
 
 std::vector<guards::Loosening> DiffScanner::finish() {
@@ -204,7 +222,9 @@ std::vector<guards::Loosening> DiffScanner::finish() {
         partial_.clear();
     }
     flush();
-    return std::exchange(out_, {});
+    auto found = scan_.finish();
+    std::ranges::move(std::exchange(out_, {}), std::back_inserter(found));
+    return found;
 }
 
 } // namespace lol::app

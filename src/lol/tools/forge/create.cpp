@@ -2,44 +2,24 @@
 
 #include "lol/guards/guards.hpp"
 #include "lol/tools/builtin.hpp"
+#include "lol/tools/forge/body_file.hpp"
 #include "lol/tools/forge/common.hpp"
-#include "lol/tools/fs.hpp"
+#include "lol/tools/forge/receipt.hpp"
 #include "lol/tools/services.hpp"
 
-#include <unistd.h>
-
-#include <atomic>
 #include <charconv>
+#include <cstdint>
 #include <format>
-#include <system_error>
+#include <string>
+#include <string_view>
 #include <utility>
+#include <vector>
 
 namespace lol::tools::forge {
 
 namespace asio = boost::asio;
 
 namespace {
-
-// The --body-file; removed on every exit path.
-class TempBody {
-public:
-    explicit TempBody(std::filesystem::path p) : path_(std::move(p)) {}
-
-    TempBody(const TempBody&) = delete;
-    TempBody& operator=(const TempBody&) = delete;
-    TempBody(TempBody&&) = delete;
-    TempBody& operator=(TempBody&&) = delete;
-
-    ~TempBody() {
-        std::error_code ec; // our own temp file; a failed unlink changes nothing for the PR
-        std::filesystem::remove(path_, ec);
-    }
-
-    [[nodiscard]] const std::filesystem::path& path() const noexcept { return path_; }
-
-private:
-    std::filesystem::path path_;
-};
 
 std::string pr_url(std::string_view out) {
     std::string_view found;
@@ -75,21 +55,15 @@ asio::awaitable<ToolResult> pr_create_action(const Args& args, Ctx& ctx) {
                                             known)) {
         co_return fail(std::format("not posted (title is line 1, the body follows): {}", *bad));
     }
-    const auto dir = ctx.scratch_dir / "gh";
-    std::error_code ec;
-    std::filesystem::create_directories(dir, ec);
-    if (ec) {
-        co_return fail(std::format("{}: {}", dir.string(), ec.message()));
-    }
-    // Never named by the call id: some providers number ids per answer, and subagents share the
-    // scratch dir, so two calls could write one file and post each other's text.
-    static std::atomic<unsigned> seq{0};
-    const TempBody body(dir / std::format("pr-body-{}-{}.md", ::getpid(), ++seq));
-    if (auto w = write_private(body.path(), opt_str(args, "body")); !w) {
-        co_return fail(w.error());
+    const auto receipt = render_receipt(
+        ctx.services.checks ? ctx.services.checks() : std::vector<CheckRecord>{}, known);
+    const auto body =
+        BodyFile::write(ctx.scratch_dir, with_receipt(opt_str(args, "body"), receipt));
+    if (!body) {
+        co_return fail(body.error());
     }
     std::vector<std::string> argv{
-        "pr", "create", "--title", opt_str(args, "title"), "--body-file", body.path().string()};
+        "pr", "create", "--title", opt_str(args, "title"), "--body-file", body->path().string()};
     if (const auto base = opt_str(args, "base"); !base.empty()) {
         argv.insert(argv.end(), {"--base", base});
     }
@@ -99,13 +73,31 @@ asio::awaitable<ToolResult> pr_create_action(const Args& args, Ctx& ctx) {
     }
     auto out = co_await run_text(*gh, std::move(argv), ctx.cwd);
     if (!out) {
-        co_return fail(out.error());
+        const auto& why = out.error();
+        // gh prints the open PR's url on a line of its own.
+        if (const auto open = pr_url(why); why.contains("already exists") && !open.empty()) {
+            const auto n = number_of(open);
+            co_return fail(std::format(
+                "not created: this branch has an open PR, #{} {}; what you push is in it. next: pr "
+                "{{action: \"wait\", pr: {}}}; to change its text: `gh pr edit {} --title '…' "
+                "--body-file <file>`",
+                n,
+                open,
+                n,
+                n));
+        }
+        co_return fail(why.contains("must first push")
+                           ? why + "\nnext: `git push -u origin HEAD`, then create it again"
+                           : why);
     }
     const auto url = pr_url(*out);
     if (url.empty()) {
         co_return fail(std::format("gh pr create printed no PR url: {}", out->substr(0, 200)));
     }
     const auto n = number_of(url);
+    if (n != 0) {
+        gh->state().note_receipt(n, receipt);
+    }
     co_return ok(std::format(
         "created PR #{} {}{}\nnext: pr {{action: \"wait\"}} wakes you when checks finish",
         n == 0 ? std::string("?") : std::to_string(n),

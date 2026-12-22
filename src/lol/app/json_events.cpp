@@ -29,13 +29,6 @@ JsonEvents::JsonEvents(Write write, Scrub scrub)
     : write_(std::move(write)), scrub_(std::move(scrub)) {
 }
 
-JsonEvents::Write JsonEvents::to(std::FILE* stream) {
-    return [stream](std::string_view line) {
-        const bool whole = std::fwrite(line.data(), 1, line.size(), stream) == line.size();
-        return std::fflush(stream) == 0 && whole;
-    };
-}
-
 std::string JsonEvents::clean(std::string_view s) const {
     return simd::valid_utf8(scrub_(s));
 }
@@ -118,13 +111,18 @@ void JsonEvents::usage(const Usage& u) {
 }
 
 void JsonEvents::status(const Status& s) {
-    emit({{"t", "status"},
-          {"tokens", s.tokens},
-          {"tokens_subs", s.tokens_subs},
-          {"cost_usd", number_or_null(s.cost_usd)},
-          {"eta_s", number_or_null(s.eta_s)},
-          {"prs", json::array{s.prs_merged, s.prs_opened}},
-          {"progress", json::array{s.done_items, s.total_items}}});
+    json::object event{{"t", "status"},
+                       {"tokens", s.tokens},
+                       {"tokens_subs", s.tokens_subs},
+                       {"cost_usd", number_or_null(s.cost_usd)},
+                       {"eta_s", number_or_null(s.eta_s)},
+                       {"eta_range_s", number_or_null(s.eta_range_s)},
+                       {"prs", json::array{s.prs_merged, s.prs_opened}},
+                       {"progress", json::array{s.done_items, s.total_items}}};
+    if (s.cost_estimated) {
+        event["cost_estimated"] = true;
+    }
+    emit(std::move(event));
 }
 
 json::array JsonEvents::strings(const std::vector<std::string>& items) const {
@@ -196,8 +194,12 @@ void JsonEvents::ask(const std::vector<Question>& questions, std::string_view co
     emit({{"t", "ask"}, {"questions", std::move(list)}, {"continue", clean(continue_with)}});
 }
 
-void JsonEvents::done(int exit, std::string_view report) {
-    emit({{"t", "done"}, {"exit", exit}, {"report", clean(report)}});
+void JsonEvents::done(int exit, std::string_view report, std::string_view continue_with) {
+    json::object event{{"t", "done"}, {"exit", exit}, {"report", clean(report)}};
+    if (!continue_with.empty()) {
+        event["continue"] = clean(continue_with);
+    }
+    emit(std::move(event));
 }
 
 } // namespace lol::app

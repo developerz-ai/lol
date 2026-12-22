@@ -1,13 +1,18 @@
+#include "lol/agent/claims.hpp"
 #include "lol/agent/compact.hpp"
 #include "lol/agent/history.hpp"
 #include "lol/agent/subagents.hpp"
+#include "lol/agent/tree_audit.hpp"
 #include "lol/tools/workers.hpp"
 
 #include "support/agent_fakes.hpp"
+#include <fcntl.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include <boost/asio/bind_cancellation_slot.hpp>
 #include <boost/asio/deferred.hpp>
+#include <boost/asio/detached.hpp>
 #include <boost/asio/experimental/parallel_group.hpp>
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/post.hpp>
@@ -55,7 +60,7 @@ public:
 };
 
 // The task's first line (after `TASK=`, when it has one) names what each scripted agent does.
-std::string task_of(std::span<const lol::provider::Message> messages) {
+std::string task_of(const lol::provider::Messages& messages) {
     auto first = text_of(messages.front());
     auto at = first.find("TASK=");
     at = at == std::string::npos ? 0 : at + 5;
@@ -77,6 +82,7 @@ struct Hive_ {
     RecordingObserver observer;
     TempDir dir;
     Resolver resolver;
+    const ModelResolver* models = nullptr; // what a spawn's names are matched by; null = resolver
     imports::RoleCatalog roles;
     PostOffice post{observer};
     Ownership ownership{dir.path()};
@@ -115,7 +121,7 @@ struct Hive_ {
                                      post,
                                      ownership,
                                      staff,
-                                     resolver,
+                                     models != nullptr ? *models : resolver,
                                      roles,
                                      dir.path(),
                                      dir.path() / "tmp/lol",
@@ -952,8 +958,24 @@ TEST_CASE("task: background agents report by mail; agents mail each other",
     REQUIRE(mail.size() == 2);
     CHECK(mail[0].from == "explore:auth");
     CHECK(mail[0].text == "bug is in retry.cpp:88");
-    CHECK(mail[1].text.starts_with("finished:\nagent explore:auth · "));
+    CHECK(mail[1].text.starts_with("finished (nobody else at work):\nagent explore:auth · "));
     CHECK(mail[1].text.ends_with("auth mapped"));
+    // Taken apart for the screen; what it wrote to main on its way is no report.
+    const auto shown = report_mail(mail[1].text).value_or(ReportMail{});
+    CHECK(shown.finished);
+    CHECK(shown.cost.contains(" tok · "));
+    CHECK(shown.gist == "auth mapped");
+    CHECK_FALSE(report_mail(mail[0].text).has_value());
+    const auto died =
+        report_mail("stopped early (nobody else at work):\nagent worker:a · 9 tok · 1s"
+                    "\nfailed: the model is gone\n\nlol: it changed nothing")
+            .value_or(ReportMail{});
+    CHECK_FALSE(died.finished);
+    CHECK(died.gist == "failed: the model is gone");
+    const auto done = report_mail("finished (nobody else at work):\nagent review:1 · 9 tok · 1s\n"
+                                  "Status: done\n\nChanged: a.cpp — x")
+                          .value_or(ReportMail{});
+    CHECK(done.gist == "Changed: a.cpp — x");
     CHECK(h.observer.saw("✉ explore:auth → main: bug is in retry.cpp:88"));
 }
 
@@ -1026,6 +1048,179 @@ TEST_CASE("task: two tasks in one reply go to the background; the fast report is
     CHECK(mail[0].from == "worker:fast");
     CHECK(mail[1].from == "worker:slow");
     CHECK(mail[1].text.ends_with("slow done after fast"));
+}
+
+TEST_CASE("task: one more agent beside others at work goes to the background",
+          "[agent][subagents][concurrency]") {
+    Hive_ h;
+    h.provider.push_hang();
+    const auto out = with_hive(h, [](std::shared_ptr<Hive> hive) -> asio::awaitable<std::string> {
+        co_await task(hive, {{"prompt", "long"}, {"background", true}}, "a");
+        // Failure first: main waited on this one, deaf to the other's report and to the user.
+        auto second = co_await task(hive, {{"prompt", "short"}, {"background", false}}, "b");
+        hive->cancel_all();
+        co_return second.result.content;
+    });
+    CHECK(out.starts_with("started agent worker:2 in the background"));
+    // What main does next is decided here: told to write to it, a model polled for 28 turns.
+    CHECK(out.contains("With nothing else of yours to do, end your turn: the run goes on"));
+}
+
+namespace {
+
+// `opus` is known only once the providers' lists were read, which find() does.
+class ListedLater final : public ModelResolver {
+public:
+    std::expected<std::string, std::string> resolve(std::string_view ref) const override {
+        if (ref == "opus" && listed_ > 0) {
+            return "router/claude-opus";
+        }
+        if (ref == "opsu" && served_) {
+            return "router/opsu";
+        }
+        return std::unexpected("no model matches");
+    }
+
+    asio::awaitable<std::expected<std::string, std::string>> find(std::string ref) const override {
+        ++listed_;
+        co_return resolve(ref);
+    }
+
+    [[nodiscard]] int listed() const { return listed_; }
+
+    void serve_opsu() { served_ = true; } // a provider was added, and its list read
+
+private:
+    mutable std::atomic<int> listed_{0};
+    std::atomic<bool> served_{false};
+};
+
+} // namespace
+
+TEST_CASE("task: a role file's loosely written model is matched as /model does, or said once",
+          "[agent][subagents]") {
+    Hive_ h;
+    ListedLater names;
+    h.models = &names;
+    const auto role = [](std::string name, std::string model) {
+        return imports::RoleDef{.name = name,
+                                .description = {},
+                                .model = std::move(model),
+                                .tools = {},
+                                .body = {},
+                                .path = std::format(".claude/agents/{}.md", name)};
+    };
+    h.roles.roles = {role("fixer", "opus"), role("typo", "opsu"), role("same", "inherit")};
+    h.provider.respond([](const auto&) { return FakeProvider::Reply(say("Status: done")); });
+    const auto run = [](std::shared_ptr<Hive> hive, ListedLater& known) -> asio::awaitable<int> {
+        for (const auto* name : {"fixer", "typo", "typo", "same"}) {
+            (void)co_await task(hive, {{"role", name}, {"prompt", "x"}});
+        }
+        known.serve_opsu();
+        (void)co_await task(hive, {{"role", "typo"}, {"prompt", "x"}});
+        co_return 0;
+    };
+    (void)with_hive(h, [&](std::shared_ptr<Hive> hive) { return run(std::move(hive), names); });
+    const auto asked = h.provider.requests();
+    REQUIRE(asked.size() == 5);
+    CHECK(asked[0].model == "router/claude-opus"); // failure first: it ran on the staff's worker
+    CHECK(asked[1].model.starts_with("worker-"));
+    CHECK(asked[3].model.starts_with("worker-"));
+    CHECK(asked[4].model == "router/opsu"); // failure first: one miss, and never looked up again
+    REQUIRE(h.observer.notices.size() == 1);
+    CHECK(h.observer.notices[0].starts_with(
+        ".claude/agents/typo.md: model \"opsu\" matches nothing served here: worker-"));
+    CHECK(names.listed() == 2); // the lists are not read again for a name already told about
+}
+
+TEST_CASE("audit: a file lol itself prints into is nobody's change", "[agent][subagents]") {
+    TempDir dir;
+    const auto err = dir.path() / "err.txt";
+    std::ofstream(dir.path() / "new.txt") << "a worker's\n";
+    FakeShell shell;
+    shell.on("git rev-parse --show-toplevel", 0, dir.path().string() + "\n");
+    shell.on("git status --porcelain", 0, porcelain_z({"?? err.txt", "?? new.txt"}));
+
+    // `lol -p … 2> err.txt`, for as long as this lives.
+    struct Stderr {
+        int before = ::dup(2);
+
+        explicit Stderr(const fs::path& file) {
+            const int fd = ::open(file.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
+            REQUIRE(before >= 0);
+            REQUIRE(fd >= 0);
+            ::dup2(fd, 2);
+            ::close(fd);
+        }
+
+        Stderr(const Stderr&) = delete;
+        Stderr& operator=(const Stderr&) = delete;
+        Stderr(Stderr&&) = delete;
+        Stderr& operator=(Stderr&&) = delete;
+
+        ~Stderr() {
+            if (before >= 0) {
+                ::dup2(before, 2);
+                ::close(before);
+            }
+        }
+    };
+
+    const auto state = [&] {
+        const Stderr redirected(err);
+        return run_async([&](auto) { return tree_state(shell, dir.path()); });
+    }();
+    CHECK(state.files.contains("new.txt"));
+    CHECK_FALSE(state.files.contains("err.txt"));
+}
+
+TEST_CASE("audit: a patch to the index alone is a change, in a checkout of any name",
+          "[agent][subagents]") {
+    const lol::test::TempDir dir;
+    const auto repo = dir.path() / "project ";
+    fs::create_directories(repo);
+    RealShell shell;
+    const auto git = [&](const std::string& command) {
+        const auto ran = run_async([&](auto) { return shell.run(command, repo); });
+        REQUIRE(ran.has_value());
+        INFO(command << ": " << ran->output);
+        REQUIRE(ran->exit_code == 0);
+    };
+    const auto seen = [&] { return run_async([&](auto) { return tree_state(shell, repo); }); };
+    git("git init -q && echo one > a.txt && echo one > b.txt && git add . && git -c user.name=a "
+        "-c user.email=a commit -qm a && echo two > a.txt && git add a.txt && echo mine > b.txt");
+    auto before = seen();
+    CHECK(before.top == fs::canonical(repo));
+    CHECK(before.files.size() == 2);
+    const auto changed = [&] {
+        const Ownership ownership(repo);
+        const auto after = seen();
+        const auto changes = run_async([&](auto) {
+            return changes_between(shell, ownership, "worker", false, before, after, 0);
+        });
+        std::vector<std::string> out;
+        for (const auto& each : changes.outside) {
+            out.push_back(each.path);
+        }
+        return out;
+    };
+    CHECK(changed().empty());
+    git("git add b.txt"); // the bytes of the tree
+    CHECK(changed().empty());
+    git("git update-index --cacheinfo 100644,$(echo three | git hash-object -w --stdin),a.txt");
+    CHECK(changed() == std::vector<std::string>{"a.txt"});
+    // What is staged alone is gone with its entry, unless it was committed.
+    git("git reset -q --hard && echo two > a.txt && git add a.txt && echo one > a.txt");
+    before = seen();
+    CHECK(changed().empty());
+    git("git reset -q");
+    CHECK(changed() == std::vector<std::string>{"a.txt"});
+    git("echo two > a.txt && git add a.txt && echo three > a.txt");
+    before = seen();
+    git("git restore --staged a.txt"); // the tree's own edit stays
+    CHECK(changed() == std::vector<std::string>{"a.txt"});
+    git("git add a.txt"); // the bytes of the tree
+    CHECK(changed().empty());
 }
 
 TEST_CASE("task: files a command changed outside the set are reported", "[agent][subagents]") {
@@ -1466,11 +1661,12 @@ TEST_CASE("task: an edit through a claimed symlinked directory is inside the set
 
 namespace {
 
-// Width 1: a foreground task queues behind a hanging background one, then its caller's Esc fires.
-asio::awaitable<CallOutcome> cancel_while_queued(std::shared_ptr<Hive> hive,
-                                                 FakeProvider& provider) {
-    co_await task(hive, {{"prompt", "first"}, {"background", true}}, "a");
+// Width 1: a foreground task queues behind a hanging one, then its caller's Esc fires. Whether the
+// queued one still had an inbox after it comes back too.
+asio::awaitable<std::pair<CallOutcome, bool>>
+cancel_while_queued(std::shared_ptr<Hive> hive, FakeProvider& provider, PostOffice& post) {
     auto ex = co_await asio::this_coro::executor;
+    asio::co_spawn(ex, task(hive, {{"prompt", "first"}}, "a"), asio::detached);
     asio::steady_timer timer(ex);
     for (int i = 0; i < 1000 && provider.requests().empty(); ++i) { // first holds the slot
         timer.expires_after(5ms);
@@ -1491,12 +1687,17 @@ asio::awaitable<CallOutcome> cancel_while_queued(std::shared_ptr<Hive> hive,
     } catch (const boost::system::system_error&) {
         out.result = lol::provider::ToolResult{"b", "cancelled before it started", true};
     }
+    const bool reachable = post.box("worker:2") != nullptr;
     // The first still holds the only slot: a third task must wait, not ask the model.
     co_await task(hive, {{"prompt", "third"}, {"background", true}}, "c");
     timer.expires_after(100ms);
     co_await timer.async_wait(asio::use_awaitable);
     hive->cancel_all(); // let the first one end, so shutdown returns
-    co_return out;
+    for (int i = 0; i < 1000 && hive->running() > 0; ++i) {
+        timer.expires_after(5ms);
+        co_await timer.async_wait(asio::use_awaitable);
+    }
+    co_return std::pair{std::move(out), reachable};
 }
 
 // Shutdown has begun; a background task admitted after it must start cancelled, or the second
@@ -1593,9 +1794,10 @@ TEST_CASE("task: Esc on a task waiting for a slot never runs it nor frees anothe
     h.width = 1;
     h.provider.push_hang();
     h.provider.push(say("second ran"));
-    auto out = with_hive(h, [&h](std::shared_ptr<Hive> hive) {
-        return cancel_while_queued(std::move(hive), h.provider);
+    const auto [out, reachable] = with_hive(h, [&h](std::shared_ptr<Hive> hive) {
+        return cancel_while_queued(std::move(hive), h.provider, h.post);
     });
+    CHECK_FALSE(reachable); // mail to it would be "delivered" and read by nobody
     CHECK(out.result.is_error);
     CHECK(out.result.content.ends_with("cancelled before it started"));
     CHECK(h.provider.requests().size() == 1); // neither queued task ever asked the model

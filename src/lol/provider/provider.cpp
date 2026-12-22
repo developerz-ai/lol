@@ -2,6 +2,7 @@
 
 #include "lol/net/sse.hpp"
 #include "lol/provider/dialect_util.hpp"
+#include "lol/provider/estimate.hpp"
 #include "lol/provider/json_util.hpp"
 
 #include <boost/json/parse.hpp>
@@ -43,16 +44,105 @@ std::size_t payload_bytes(const StreamEvent& event) {
     return 0;
 }
 
+// A reply that would not end by itself: a model caught in a loop (GPT: blanks for ever in a call's
+// arguments), or one behind a server that does not pass max_tokens on. Nothing of it shows while
+// it streams, for minutes, and all of it is billed.
+class Runaway {
+public:
+    explicit Runaway(std::int64_t max_tokens)
+        : most_(std::max(max_tokens, kFewestTokens) * 5 / 4) {}
+
+    // One more event. True: what follows it is worth no wait.
+    [[nodiscard]] bool after(const StreamEvent& event) {
+        const auto* args = std::get_if<ToolCallArgsDelta>(&event);
+        std::string_view piece = args != nullptr ? args->json_fragment : std::string_view{};
+        if (const auto* text = std::get_if<TextDelta>(&event)) {
+            piece = text->text;
+        } else if (const auto* thinking = std::get_if<ThinkingDelta>(&event)) {
+            piece = thinking->text;
+        }
+        if (piece.empty()) {
+            return false;
+        }
+        ++pieces_;
+        bytes_ += static_cast<std::int64_t>(piece.size());
+        const Arguments* call = nullptr;
+        if (args != nullptr) {
+            auto& read = calls_.try_emplace(std::string{args->id}).first->second;
+            std::ranges::for_each(piece, [&read](char c) { read.next(c); });
+            call = &read;
+        }
+        // A string of the arguments may be a file's text, blanks or one letter for kilobytes: how
+        // much came is the only measure there.
+        if (call != nullptr && call->in_string) {
+            same_ = 0;
+        } else if (piece == last_) {
+            ++same_;
+        } else {
+            last_ = piece;
+            same_ = 1;
+        }
+        return same_ > kSamePieces || (call != nullptr && call->blanks > kBlanks) ||
+               tokens() > most_;
+    }
+
+    // One more event of the server. True: as many in a row as a whole reply has said nothing lol
+    // reads (thinking under a name it does not know).
+    [[nodiscard]] bool after_event() {
+        silent_ = std::exchange(heard_, pieces_) == pieces_ ? silent_ + 1 : 0;
+        return silent_ > most_;
+    }
+
+private:
+    // Where the arguments of one call are: calls may come side by side, piece by piece.
+    struct Arguments {
+        bool in_string = false;
+        bool escaped = false;   // after a backslash in it
+        std::size_t blanks = 0; // in a row, outside of a string
+
+        void next(char c) {
+            if (in_string) {
+                in_string = escaped || c != '"';
+                escaped = !escaped && c == '\\';
+            } else {
+                in_string = c == '"';
+                blanks = c == ' ' || c == '\t' || c == '\r' || c == '\n' ? blanks + 1 : 0;
+            }
+        }
+    };
+
+    // The tokens there are at least: a piece is one or more, unless the server sends letters.
+    [[nodiscard]] std::int64_t tokens() const {
+        return std::max(std::min(pieces_, bytes_ / 4), bytes_ / 8);
+    }
+
+    static constexpr std::int64_t kFewestTokens = 16384; // some limits do not count the thinking
+    static constexpr std::int64_t kSamePieces = 2000;
+    static constexpr std::size_t kBlanks = 2048;
+
+    std::int64_t most_;
+    std::int64_t pieces_ = 0;
+    std::int64_t bytes_ = 0;
+    std::int64_t same_ = 0;
+    std::int64_t silent_ = 0;
+    std::int64_t heard_ = 0;                   // pieces_ at the event before
+    std::map<std::string, Arguments> calls_{}; // by id
+    std::string last_{};
+};
+
 // Forwards to the caller and the assembler, and remembers what the router must know: whether
-// output started, the first in-stream error, and whether the turn outgrew kMaxTurnBytes (then
-// nothing more is forwarded and reading stops).
+// output started, the first in-stream error, and whether the turn outgrew kMaxTurnBytes or would
+// not end (then nothing more is forwarded and reading stops).
 class TurnSink final : public EventSink {
 public:
-    TurnSink(EventSink& caller, Assembler& assembler, const Endpoint& endpoint)
-        : caller_(caller), assembler_(assembler), endpoint_(endpoint) {}
+    TurnSink(EventSink& caller,
+             Assembler& assembler,
+             const Endpoint& endpoint,
+             std::int64_t max_tokens)
+        : caller_(caller), assembler_(assembler), endpoint_(endpoint), runaway_(max_tokens) {}
 
     void on_event(const StreamEvent& event) override {
-        if (over_budget_) {
+        if (over_budget_ || endless_) {
             return;
         }
         bytes_ += payload_bytes(event);
@@ -74,8 +164,27 @@ public:
             }
             return;
         }
+        if (const auto* e = std::get_if<UsageEvent>(&event);
+            e != nullptr && !endpoint_.quirks.billed_cost) {
+            // `cost` of a server whose unit is not known: points, cents, its own account's price.
+            auto plain = *e;
+            plain.usage.cost_usd.reset();
+            caller_.on_event(plain);
+            assembler_.on_event(plain);
+            return;
+        }
         caller_.on_event(event);
         assembler_.on_event(event);
+        if (runaway_.after(event)) {
+            end();
+        }
+    }
+
+    // After each event of the server, whatever the decoder made of it.
+    void note_event() {
+        if (!endless_ && runaway_.after_event()) {
+            end();
+        }
     }
 
     [[nodiscard]] bool output_started() const { return output_started_; }
@@ -84,58 +193,29 @@ public:
 
     [[nodiscard]] bool over_budget() const { return over_budget_; }
 
+    [[nodiscard]] bool endless() const { return endless_; }
+
     [[nodiscard]] const std::optional<std::pair<int, std::string>>& error() const { return error_; }
 
 private:
+    // Ended here as max_tokens ends a reply.
+    void end() {
+        endless_ = true;
+        const StreamEvent stop = Stop{StopReason::max_tokens};
+        caller_.on_event(stop);
+        assembler_.on_event(stop);
+    }
+
     EventSink& caller_;
     Assembler& assembler_;
     const Endpoint& endpoint_;
     bool output_started_ = false;
     bool over_budget_ = false;
+    bool endless_ = false;
+    Runaway runaway_;
     std::size_t bytes_ = 0;
     std::optional<std::pair<int, std::string>> error_{};
 };
-
-// Tokens of `bytes` of text, on the high side: English runs at four bytes a token, code at three.
-std::int64_t tokens_in(std::size_t bytes) {
-    return static_cast<std::int64_t>(bytes / 3) + 1;
-}
-
-std::int64_t tokens_in(const Request& request) {
-    constexpr std::int64_t kPicture = 2000; // what one costs, however many bytes it has
-    std::size_t bytes = request.system.size() + request.system_tail.size();
-    std::int64_t pictures = 0;
-    for (const auto& tool : request.tools) {
-        bytes +=
-            tool.name.size() + tool.description.size() + boost::json::serialize(tool.schema).size();
-    }
-    for (const auto& message : request.messages) {
-        for (const auto& part : message.parts) {
-            if (const auto* text = std::get_if<Text>(&part)) {
-                bytes += text->text.size();
-            } else if (const auto* thinking = std::get_if<Thinking>(&part)) {
-                bytes += thinking->text.size();
-            } else if (const auto* call = std::get_if<ToolCall>(&part)) {
-                bytes += call->name.size() + boost::json::serialize(call->args).size();
-            } else if (const auto* result = std::get_if<ToolResult>(&part)) {
-                bytes += result->content.size();
-            } else {
-                ++pictures;
-            }
-        }
-    }
-    return tokens_in(bytes) + (pictures * kPicture);
-}
-
-// A reply cut off: the provider may bill what it read and wrote, and says little or nothing.
-Usage at_most(const Usage& reported, const Request& request, std::size_t received) {
-    auto most = reported;
-    if (reported.in + reported.cache_read + reported.cache_write == 0) {
-        most.in = tokens_in(request);
-    }
-    most.out = std::max(reported.out, tokens_in(received));
-    return most;
-}
 
 bool is_2xx(unsigned status) {
     return status >= 200 && status < 300;
@@ -163,23 +243,14 @@ void not_a_stream(std::string_view head,
     boost::system::error_code ec{};
     const auto json = boost::json::parse(head, ec);
     const auto* o = ec ? nullptr : json.if_object();
+    auto status = o != nullptr ? detail::base_resp_status(*o) : std::nullopt;
     if (const auto* e = o != nullptr ? o->if_contains("error") : nullptr; e != nullptr) {
-        int status = 0;
-        if (const auto* inner = e->if_object()) {
-            const auto code = json::int_at(*inner, "code");
-            if (code && *code >= 400 && *code < 600) {
-                status = static_cast<int>(*code);
-            } else {
-                status = detail::status_for_error_type(json::string_at(*inner, "code"));
-                if (status == 400) {
-                    status = detail::status_for_error_type(json::string_at(*inner, "type"));
-                }
-            }
-        } else {
-            status = 400;
-        }
+        const auto* inner = e->if_object();
+        status = inner != nullptr ? detail::status_of_error(*inner) : 400;
+    }
+    if (status) {
         error.kind = ErrorKind::stream;
-        error.status = status;
+        error.status = *status;
         error.message = "error in a 200 reply";
         error.body = redact(std::string{head}, endpoint);
         return;
@@ -193,7 +264,7 @@ void not_a_stream(std::string_view head,
 } // namespace
 
 std::string quirks_cache_key(std::string_view host, std::string_view model) {
-    return std::format("quirks:v2:{}:{}", host, model);
+    return std::format("quirks:v3:{}:{}", host, model);
 }
 
 namespace {
@@ -229,10 +300,11 @@ Provider::Learned& Provider::learned_for(std::string_view model) {
     if (const auto it = learned_.find(model); it != learned_.end()) {
         return it->second;
     }
-    Learned learned{.quirks = endpoint_.quirks};
+    const auto host = host_of(endpoint_.base_url);
+    Learned learned{.quirks = quirks_for_model(endpoint_.quirks, host, model)};
     if (deps_.cache != nullptr) {
         // What a week-old 400 taught may no longer hold: the host's defaults come back.
-        const auto cached = deps_.cache->get(quirks_cache_key(host_of(endpoint_.base_url), model));
+        const auto cached = deps_.cache->get(quirks_cache_key(host, model));
         boost::system::error_code ec{};
         const auto json = cached ? boost::json::parse(*cached, ec) : boost::json::value{};
         const auto* o = cached && !ec ? json.if_object() : nullptr;
@@ -240,8 +312,7 @@ Provider::Learned& Provider::learned_for(std::string_view model) {
         const auto age = at ? now() - SystemTime{std::chrono::seconds{*at}} : kLearnedLife;
         if (o != nullptr && age < kLearnedLife) {
             if (const auto* quirks = o->if_contains("quirks")) {
-                learned.quirks =
-                    quirks_from_json(*quirks, endpoint_.quirks).value_or(learned.quirks);
+                learned.quirks = quirks_from_json(*quirks, learned.quirks).value_or(learned.quirks);
             }
             const auto form = json::string_at(*o, "thinking");
             if (form == kAdaptive || form == kBudget) {
@@ -309,9 +380,11 @@ bool Provider::learn(std::string_view body,
 
 boost::asio::awaitable<std::expected<Message, Error>> Provider::stream(const Request& request,
                                                                        EventSink& sink) {
-    // Learning is the only re-send: the first 400 that names a parameter flips its flag, or (in
-    // the Anthropic format) names the other thinking form.
-    constexpr int kAttempts = 2;
+    // Learning is the only re-send: a 400 that names a parameter flips its flag, or (in the
+    // Anthropic format) names the other thinking form. In the OpenAI formats twice, as one vendor
+    // can ask for two things in turn (its reasoning back, then on every turn); the thinking form
+    // flips once, or two that refuse each other's would be asked in turn.
+    const int attempts = dialect_ == Dialect::anthropic ? 2 : 3;
     for (int attempt = 1;; ++attempt) {
         const Endpoint endpoint = endpoint_for(request.model);
         Error base{.provider = name_, .model = request.model};
@@ -323,7 +396,7 @@ boost::asio::awaitable<std::expected<Message, Error>> Provider::stream(const Req
         net::SseParser parser(&arena);
         auto decoder = make_decoder(dialect_);
         Assembler assembler{};
-        TurnSink turn(sink, assembler, endpoint);
+        TurnSink turn(sink, assembler, endpoint, request.max_tokens);
         std::optional<std::string> parse_error{};
         bool any_event = false;
         std::string head{}; // the body's start while no event came: what a 200 that is no SSE said
@@ -345,6 +418,10 @@ boost::asio::awaitable<std::expected<Message, Error>> Provider::stream(const Req
                     // nothing more is read, so a failing read cannot cost a whole reply.
                     return false;
                 }
+                turn.note_event();
+                if (turn.endless()) {
+                    return false;
+                }
             }
         };
 
@@ -357,19 +434,38 @@ boost::asio::awaitable<std::expected<Message, Error>> Provider::stream(const Req
                 parser.feed(bytes);
                 return drain([&] { return parser.next(); });
             });
+        if (turn.endless()) {
+            Message message = assembler.take();
+            message.model = request.model;
+            message.provider = name_;
+            // Its last count never came: the router estimates the output, and the cost.
+            message.usage.out = 0;
+            message.usage.cost_usd.reset();
+            co_return message;
+        }
         const bool whole = decoder->done() && assembler.stopped() && !turn.error();
 
-        const auto note_output = [&] {
+        const auto note_output = [&](bool billed) {
             base.output_started = turn.output_started();
             base.usage = assembler.usage();
-            if (base.output_started) {
-                base.at_most = at_most(base.usage, request, turn.bytes());
+            if (!assembler.stopped()) {
+                base.usage.cost_usd.reset(); // said before the reply ended, it is no bill
+            }
+            if (base.output_started || billed) {
+                const auto counted = estimate_usage(request, turn.bytes(), base.usage);
+                base.likely = counted.likely;
+                base.at_most = counted.most;
             }
         };
         if (!response && !whole) {
             base.kind = kind_of(response.error().code);
             base.message = response.error().message;
-            note_output();
+            // An Esc or a timeout stops the wait, not the bill: the server had the request and may
+            // have thought all the while. A reset before any byte took nothing: not counted, or
+            // the retries of an outage would spend the cap.
+            const auto code = response.error().code;
+            note_output(response.error().sent &&
+                        (code == net::Code::cancelled || code == net::Code::timeout));
             co_return std::unexpected(std::move(base));
         }
         if (!response) { // failed after the reply was whole: it is kept, not paid for again
@@ -381,6 +477,9 @@ boost::asio::awaitable<std::expected<Message, Error>> Provider::stream(const Req
         if (deps_.gauge != nullptr && deps_.clock != nullptr) {
             if (auto reading =
                     reading_from_rate_limit_headers(response->headers, deps_.clock->now())) {
+                // A reading, no verdict: behind a gateway the next call goes to another account,
+                // and anywhere else a 429 says when to come back.
+                reading->exhausted = false;
                 deps_.gauge->update(name_, std::move(*reading));
             }
         }
@@ -392,7 +491,7 @@ boost::asio::awaitable<std::expected<Message, Error>> Provider::stream(const Req
                 // about a parameter lol sent, never about one it merely mentions, and a refusal
                 // that names a picture's place names it in what was sent.
                 const auto sent = encode(endpoint, request).body;
-                if (base.status == 400 && attempt < kAttempts &&
+                if (base.status == 400 && attempt < attempts &&
                     learn(response->body, sent, endpoint, request)) {
                     continue;
                 }
@@ -404,7 +503,7 @@ boost::asio::awaitable<std::expected<Message, Error>> Provider::stream(const Req
         }
         if (turn.over_budget()) {
             base.kind = ErrorKind::stream;
-            note_output();
+            note_output(true);
             base.message = std::format("turn output over {} MiB", kMaxTurnBytes >> 20U);
             co_return std::unexpected(std::move(base));
         }
@@ -423,7 +522,7 @@ boost::asio::awaitable<std::expected<Message, Error>> Provider::stream(const Req
             }
             decoder->finish(turn);
         }
-        note_output();
+        note_output(false);
         // Read before the headers move into the error: a 200 that is no stream names its type.
         const std::string content_type =
             any_event ? std::string{}

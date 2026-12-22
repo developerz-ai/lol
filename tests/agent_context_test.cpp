@@ -344,6 +344,15 @@ TEST_CASE("system prompt: the environment is the volatile tail, the rest a stabl
     CHECK(plain.tail.empty());
 }
 
+TEST_CASE("environment: where the user is, only when it is known to matter", "[agent][context]") {
+    Environment env;
+    env.staff = "main: m";
+    CHECK_FALSE(env.render().contains("- user:"));
+    env.user = "away (`lol -p`): `ask` ends the run";
+    CHECK(env.render().contains("- staff: main: m\n- user: away (`lol -p`): `ask` ends the run\n"
+                                "- git: "));
+}
+
 TEST_CASE("system prompt: the scratchpad and its rule are in the volatile environment block",
           "[agent][context][prompt]") {
     Environment env;

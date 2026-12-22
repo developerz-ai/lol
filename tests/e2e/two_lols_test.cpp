@@ -1,0 +1,100 @@
+// Two lols in one checkout: each is told of the other, so that neither commits the other's files or
+// switches the branch under it. Seen on v1.1.0: the first one's commit held the second's work.
+#include "support/fake_provider.hpp"
+#include "support/fixture_repo.hpp"
+#include "support/lol.hpp"
+#include "support/repl.hpp"
+#include "support/requests.hpp"
+#include "support/scripted_model.hpp"
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <chrono>
+#include <filesystem>
+#include <format>
+#include <fstream>
+#include <string>
+#include <string_view>
+#include <vector>
+
+using namespace lol::e2e;
+using namespace std::chrono_literals;
+
+namespace {
+
+constexpr std::string_view kToTheLater = "Another lol is at work in this checkout";
+constexpr std::string_view kToTheEarlier = "Another lol began to work in this checkout";
+
+ScriptedModel waits_at(const Gate& gate) {
+    ScriptedModel model{"claude-e2e-1"};
+    model.main({{Call{"t0", "bash", gate.bash()}}, {Say{report("ANSWERED")}}});
+    model.judge({ScriptedModel::met()});
+    return model;
+}
+
+std::vector<std::string> posts(const FakeProvider& provider) {
+    std::vector<std::string> out;
+    for (const auto& r : provider.requests()) {
+        if (r.method == "POST") {
+            out.push_back(r.body);
+        }
+    }
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("e2e: two lols at work in one checkout are told of each other", "[e2e]") {
+    auto repo = FixtureRepo::create("calc", {.with_origin = false});
+    REQUIRE(repo.has_value());
+    const Gate one{repo->root(), "one"};
+    const Gate two{repo->root(), "two"};
+    const auto first_model = waits_at(one);
+    const auto second_model = waits_at(two);
+    auto first = FakeProvider::start(first_model.responder());
+    auto second = FakeProvider::start(second_model.responder());
+    REQUIRE(first.has_value());
+    REQUIRE(second.has_value());
+    LolWorld world{(*first)->base_url()};
+    std::filesystem::create_directories(world.home() / ".lol");
+    std::ofstream(world.home() / ".lol" / "config.toml")
+        << std::format("[one]\nurl = \"{}\"\nkey = \"KEY-ONE-0123456789\"\n"
+                       "[two]\nurl = \"{}\"\nkey = \"KEY-TWO-0123456789\"\n",
+                       (*first)->base_url(),
+                       (*second)->base_url());
+    const auto there = [](const std::filesystem::path& file) {
+        return within(60s, [&] { return std::filesystem::exists(file); });
+    };
+
+    auto a = world.start(repo->root(), {"-m", "one/claude-e2e-1", "-p", "GOAL-ALPHA"}, false);
+    REQUIRE(a.has_value());
+    REQUIRE(there(one.reached()));
+    auto b = world.start(repo->root(), {"-m", "two/claude-e2e-1", "-p", "GOAL-BETA"}, false);
+    REQUIRE(b.has_value());
+    REQUIRE(there(two.reached()));
+
+    const auto to_b = posts(**second);
+    REQUIRE_FALSE(to_b.empty());
+    CHECK(to_b.front().contains(kToTheLater));
+    CHECK_FALSE(to_b.front().contains("GOAL-ALPHA")); // two providers: that is not for this one
+    CHECK_FALSE(posts(**first).front().contains("Another lol")); // it was alone then
+
+    one.open();
+    CHECK(a->wait(60s).has_value());
+    const auto to_a = posts(**first);
+    REQUIRE(to_a.size() >= 2);
+    CHECK(to_a[1].contains(kToTheEarlier));
+    CHECK_FALSE(to_a[1].contains("GOAL-BETA"));
+    two.open();
+    CHECK(b->wait(60s).has_value());
+    INFO(b->out() << b->err());
+    CHECK((b->out() + b->err()).contains("another lol works in this checkout"));
+    CHECK((b->out() + b->err()).contains("GOAL-ALPHA")); // the user is told what it works on
+
+    // Both have ended: the next one is alone.
+    const auto before = posts(**first).size();
+    auto c = world.start(repo->root(), {"-m", "one/claude-e2e-1", "-p", "GOAL-GAMMA"}, false);
+    REQUIRE(c.has_value());
+    REQUIRE(within(60s, [&] { return posts(**first).size() > before; }));
+    CHECK_FALSE(posts(**first)[before].contains("Another lol"));
+}

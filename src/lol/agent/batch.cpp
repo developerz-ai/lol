@@ -51,6 +51,9 @@ const boost::json::value* first_of(const boost::json::object& o,
     return nullptr;
 }
 
+// `tool_uses`: as GPT models know it, from the tool they call multi_tool_use.parallel.
+constexpr std::initializer_list<std::string_view> kCalls{"calls", "tool_uses"};
+
 std::expected<boost::json::array, std::string> calls_of(const provider::ToolCall& batch) {
     boost::json::value calls;
     if (!batch.raw_args.empty()) { // arguments that did not parse as an object
@@ -60,10 +63,10 @@ std::expected<boost::json::array, std::string> calls_of(const provider::ToolCall
         if (ec || !parsed.is_object()) {
             return std::unexpected(std::format("batch: arguments are no JSON object; {}", kShape));
         }
-        if (const auto* v = parsed.get_object().if_contains("calls")) {
+        if (const auto* v = first_of(parsed.get_object(), kCalls)) {
             calls = unquoted(*v);
         }
-    } else if (const auto* v = batch.args.if_contains("calls")) {
+    } else if (const auto* v = first_of(batch.args, kCalls)) {
         calls = unquoted(*v);
     }
     if (!calls.is_array() || calls.get_array().empty()) {
@@ -81,9 +84,10 @@ std::expected<boost::json::array, std::string> calls_of(const provider::ToolCall
 } // namespace
 
 bool is_batch(std::string_view name) {
-    return std::ranges::equal(name, std::string_view{"batch"}, [](char a, char b) {
-        return std::tolower(static_cast<unsigned char>(a)) == b;
-    });
+    return name == "multi_tool_use.parallel" ||
+           std::ranges::equal(name, std::string_view{"batch"}, [](char a, char b) {
+               return std::tolower(static_cast<unsigned char>(a)) == b;
+           });
 }
 
 std::expected<std::vector<provider::ToolCall>, std::string>
@@ -97,14 +101,19 @@ open_batch(const provider::ToolCall& batch) {
     for (std::size_t i = 0; i < calls->size(); ++i) {
         const auto item = unquoted((*calls)[i]);
         const auto n = i + 1;
-        const auto* tool =
-            item.is_object() ? first_of(item.get_object(), {"tool", "name"}) : nullptr;
+        const auto* tool = item.is_object()
+                               ? first_of(item.get_object(), {"tool", "name", "recipient_name"})
+                               : nullptr;
         if (tool == nullptr || !tool->is_string() || tool->get_string().empty()) {
             return std::unexpected(
                 std::format("batch: call {} names no tool, so none ran; {}", n, kShape));
         }
+        // GPT models are trained on `functions.read`.
+        std::string_view name = tool->get_string();
+        constexpr std::string_view kNamespace = "functions.";
+        name.remove_prefix(name.starts_with(kNamespace) ? kNamespace.size() : 0);
         provider::ToolCall call{.id = std::format("{}#{}", batch.id, n),
-                                .name = std::string(tool->get_string()),
+                                .name = std::string(name),
                                 .args = {},
                                 .raw_args = {}};
         if (is_batch(call.name)) {

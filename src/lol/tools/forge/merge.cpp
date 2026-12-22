@@ -1,19 +1,24 @@
-// pr_write merge (contracts § 3b): checks the PR's status right before every merge and merges only
-// that green head (--match-head-commit), so neither a push nor a regressed check or thread between
-// the check and the merge can land. Green is CI green and every thread resolved: no review is
-// waited for (decision 007). When GitHub still refuses for a branch rule that is no check and no
-// thread (a required review nobody can give), the merge is retried as an admin, and only by one;
-// never on a base with a merge queue, which it would jump. What GitHub says after a failed call
-// decides: merged at the green head is merged. The head branch is deleted on GitHub in a call of
-// its own, so the user's checkout never moves, and only while its tip is the merged head.
-// A head the base branch has moved past is updated, not merged: its checks never ran on top of
-// the new commits.
+// pr_write merge (contracts § 3b): reads the PR's status and the base's tip right before every
+// attempt (gate) and merges only that green head (--match-head-commit): GitHub refuses a push that
+// lands in between, and what it refused once is never tried another way on an old look. Green is CI
+// green and every thread resolved: no review is waited for (decision 007). When GitHub still
+// refuses for a branch rule that is no check and no thread (a required review nobody can give), the
+// merge is retried as an admin, and only by one; never on a base with a merge queue, which it would
+// jump. What GitHub says after a failed call decides: merged at the green head is merged. The head
+// branch is deleted on GitHub in a call of its own, so the user's checkout never moves, and only
+// while its tip is the merged head. A head the base branch has moved past is updated, not merged:
+// its checks never ran on top of the new commits. What a person of the repository wrote on the PR
+// without an answer is shown once in place of the merge: GitHub keeps no state that says it was
+// read.
 
 #include "lol/tools/builtin.hpp"
 #include "lol/tools/forge/common.hpp"
+#include "lol/tools/forge/receipt.hpp"
 #include "lol/tools/services.hpp"
 
+#include <algorithm>
 #include <charconv>
+#include <cstdint>
 #include <expected>
 #include <filesystem>
 #include <format>
@@ -70,21 +75,60 @@ std::string first_line(std::string_view text) {
     return std::string(trim(text.substr(0, text.find('\n'))));
 }
 
-// Does the gh login hold the ADMIN role on the repository? Else why it may not merge past a rule.
-// The role is read once per session (repo_info).
-asio::awaitable<std::expected<void, std::string>> is_admin(GhRunner& gh,
-                                                           const std::filesystem::path& cwd) {
-    auto repo = co_await repo_info(gh, cwd);
-    if (!repo) {
-        co_return std::unexpected(
-            std::format("the permission could not be read: {}", repo.error()));
+// GitHub refused the method itself ("Squash merges are not allowed on this repository."), not the
+// PR.
+bool refuses_method(std::string_view error) {
+    return error.contains("merges are not allowed") || error.contains("commits are not allowed");
+}
+
+// The PR as the gate saw it last.
+struct Look {
+    Status status;
+    std::string text;
+};
+
+// One attempt to merge the head the gate just saw. A base with a merge queue then is left to the
+// queue, which picks the method and builds on the tip itself: gh refuses a method there.
+asio::awaitable<std::expected<std::string, std::string>> attempt(GhRunner& gh,
+                                                                 const Look& look,
+                                                                 const std::string& method,
+                                                                 bool admin,
+                                                                 const std::filesystem::path& cwd) {
+    const auto& f = look.status.facts;
+    // Never --delete-branch: gh would then also delete the local branch and switch the user's
+    // checkout; the remote branch goes in a call of its own once GitHub says merged.
+    std::vector<std::string> argv{"pr", "merge", std::to_string(f.number)};
+    if (!f.merge_queue) {
+        argv.push_back("--" + method);
     }
-    const auto& role = repo->viewer_permission;
-    if (role != "ADMIN") {
-        co_return std::unexpected(std::format(
-            "the gh login is {}, not ADMIN", role.empty() ? std::string("of unknown role") : role));
+    argv.insert(argv.end(), {"--match-head-commit", f.head_sha});
+    if (admin) {
+        argv.emplace_back("--admin");
     }
-    co_return std::expected<void, std::string>{};
+    co_return co_await run_text(gh, std::move(argv), cwd);
+}
+
+// The methods the repository allows in the place of `method`, our favourite first; empty when it
+// allows that one or names none.
+asio::awaitable<std::vector<std::string>>
+instead_of(GhRunner& gh, const std::string& method, const std::filesystem::path& cwd) {
+    const auto repo = co_await repo_info(gh, cwd);
+    if (!repo || std::ranges::contains(repo->methods, method)) {
+        co_return std::vector<std::string>();
+    }
+    co_return repo->methods;
+}
+
+// Comments on the PR that nobody answered and no agent of this session has been shown as they read
+// now: said once, in place of the merge. Empty when there is none.
+std::string unread_comments(ForgeState& state, const PrFacts& f) {
+    std::string out;
+    for (const auto& u : f.unanswered) {
+        if (state.note_told(u.id, u.updated)) {
+            out += std::format("\n- {} {}: {}", u.id, u.author, u.said);
+        }
+    }
+    return out;
 }
 
 // The PR as GitHub has it now: state, head, merge commit, url.
@@ -141,6 +185,101 @@ delete_head(GhRunner& gh, const PrFacts& f, const std::filesystem::path& cwd) {
     co_return std::format("branch kept: {}", first_line(gone.error()));
 }
 
+// A merge asked for twice, or somebody (the merge queue) was faster.
+asio::awaitable<ToolResult>
+merged_before(GhRunner& gh, std::int64_t pr, const PrFacts& f, const Ctx& ctx) {
+    const auto done = co_await read_back(gh, pr, ctx.cwd);
+    const auto merge_sha = done ? str_at(*done, {"mergeCommit", "oid"}) : std::string();
+    std::string receipt;
+    // One whose body this session never wrote may be an old PR: these checks say nothing about it.
+    if (gh.state().receipt(pr)) {
+        receipt = co_await refresh_receipt(gh, pr, ctx);
+    }
+    co_return ok(std::format("PR #{} merged: merge sha {} (head {} before this call)\n{}{}",
+                             pr,
+                             merge_sha.empty() ? "unknown" : merge_sha,
+                             f.head_sha,
+                             f.url,
+                             receipt));
+}
+
+// What every attempt to merge goes through, right before it: the PR as GitHub has it now is green,
+// still at the head of the look before (when there was one), holds the base's tip, and nobody's
+// words wait to be read. The result that ends the merge here; nullopt: try it. `refused`: what
+// GitHub said to the attempt before.
+asio::awaitable<std::optional<ToolResult>>
+gate(GhRunner& gh, std::int64_t pr, Look& look, const std::string& refused, const Ctx& ctx) {
+    const auto stop = [&refused](std::string why) {
+        return fail(refused.empty()
+                        ? std::move(why)
+                        : std::format("{}\nGitHub refused the attempt before: {}", why, refused));
+    };
+    const auto head = look.status.facts.head_sha;
+    auto s = co_await fetch_status(gh, pr, ctx.cwd);
+    if (!s) {
+        co_return stop(std::format("not merged: {}", s.error()));
+    }
+    look.text = (co_await settle_status(gh, *s, ctx.cwd)).text;
+    look.status = std::move(*s);
+    const auto& f = look.status.facts;
+    const auto verdict = look.status.decision.verdict;
+    if (f.state == "MERGED") {
+        co_return co_await merged_before(gh, pr, f, ctx);
+    }
+    // Behind the base with nothing else in the way: updating it is what is left to do.
+    const bool behind_only = verdict == Verdict::unmergeable && f.merge_state == "BEHIND" &&
+                             !f.draft && f.mergeable == "MERGEABLE";
+    if (f.state != "OPEN" || (verdict != Verdict::green && !behind_only)) {
+        co_return stop(std::format("not merged: PR #{} is not green\n{}", pr, look.text));
+    }
+    if (!head.empty() && f.head_sha != head) {
+        co_return stop(std::format("not merged: the head moved from {} to {} meanwhile\n{}",
+                                   head.substr(0, 9),
+                                   f.head_sha.substr(0, 9),
+                                   look.text));
+    }
+    if (const auto unread = unread_comments(gh.state(), f); !unread.empty()) {
+        co_return stop(std::format(
+            "not merged yet: people wrote on #{0} and nobody answered:{1}\nDo what they ask or say "
+            "why not, with pr_write {{action: \"reply\", pr: {0}, replies: [{{thread_id, body}}]}} "
+            "(all of it: pr {{action: \"threads\", pr: {0}}}). What asks for nothing needs no "
+            "answer: merge again, this is said once",
+            pr,
+            unread));
+    }
+    // Green checks on a head the base moved past never ran on top of the base's new commits: two
+    // PRs green alone can break it together. A merge queue builds on the tip itself.
+    if (f.merge_queue) {
+        co_return std::nullopt;
+    }
+    const auto behind = co_await behind_base(gh, f, ctx.cwd);
+    if (!behind) {
+        co_return stop(std::format("not merged: {}\n{}", behind.error(), look.text));
+    }
+    if (*behind == 0) {
+        co_return std::nullopt;
+    }
+    const auto why =
+        std::format("{} has {} commit(s) that head {} lacks: its checks never ran on top of them",
+                    f.base_ref,
+                    *behind,
+                    f.head_sha.substr(0, 9));
+    std::vector<std::string> update{"pr", "update-branch", std::to_string(pr)};
+    if (auto updated = co_await run_text(gh, std::move(update), ctx.cwd); !updated) {
+        co_return stop(std::format("not merged: {}, and updating the branch failed: {}. Merge {} "
+                                   "into the branch, resolve, push, then pr {{action: \"wait\", "
+                                   "pr: {}}} and merge again",
+                                   why,
+                                   updated.error(),
+                                   f.base_ref,
+                                   pr));
+    }
+    co_return stop(std::format("not merged: {}. Updated the branch to include them, so its checks "
+                               "run again: pr {{action: \"wait\", pr: {}}}, then merge again",
+                               why,
+                               pr));
+}
+
 } // namespace
 
 asio::awaitable<ToolResult> pr_merge_action(const Args& args, Ctx& ctx) {
@@ -149,59 +288,42 @@ asio::awaitable<ToolResult> pr_merge_action(const Args& args, Ctx& ctx) {
     if (!pr) {
         co_return fail(pr.error());
     }
-    auto s = co_await fetch_status(*gh, *pr, ctx.cwd);
-    if (!s) {
-        co_return fail(std::format("not merged: {}", s.error()));
+    Look look;
+    std::string refused; // what GitHub said to the last attempt
+    if (auto end = co_await gate(*gh, *pr, look, refused, ctx)) {
+        co_return std::move(*end);
     }
-    const auto block = (co_await settle_status(*gh, *s, ctx.cwd)).text;
-    const auto sha = s->facts.head_sha;
-    if (s->facts.state != "OPEN" || s->decision.verdict != Verdict::green) {
-        co_return fail(std::format("not merged: PR #{} is not green\n{}", *pr, block));
-    }
-    // Green checks on a head the base moved past never ran on top of the base's new commits: two
-    // PRs green alone can break it together. A merge queue builds on the tip itself.
-    if (!s->facts.merge_queue) {
-        const auto behind = co_await behind_base(*gh, s->facts, ctx.cwd);
-        if (!behind) {
-            co_return fail(std::format("not merged: {}\n{}", behind.error(), block));
-        }
-        if (*behind > 0) {
-            const auto why = std::format(
-                "{} has {} commit(s) that head {} lacks: its checks never ran on top of them",
-                s->facts.base_ref,
-                *behind,
-                sha.substr(0, 9));
-            std::vector<std::string> update{"pr", "update-branch", std::to_string(*pr)};
-            if (auto updated = co_await run_text(*gh, std::move(update), ctx.cwd); !updated) {
-                co_return fail(std::format("not merged: {}, and updating the branch failed: {}. "
-                                           "Merge {} into the branch, resolve, push, then "
-                                           "pr {{action: \"wait\"}} and merge again",
-                                           why,
-                                           updated.error(),
-                                           s->facts.base_ref));
-            }
-            co_return fail(std::format("not merged: {}. Updated the branch to include them, so "
-                                       "its checks run again: pr {{action: \"wait\"}}, then merge "
-                                       "again",
-                                       why));
-        }
-    }
-    // A merge queue picks the method and builds on the tip itself: gh refuses a method there, and
-    // an admin merge would jump the queue.
-    const bool queue = s->facts.merge_queue;
+    const auto sha = look.status.facts.head_sha;
     std::string method = opt_str(args, "method");
-    if (method.empty()) {
+    const bool asked = !method.empty();
+    if (!asked) {
         method = "squash";
     }
-    const auto via = queue ? std::string("the merge queue") : method;
-    // Never --delete-branch: gh would then also delete the local branch and switch the user's
-    // checkout; the remote branch goes in a call of its own once GitHub says merged.
-    std::vector<std::string> argv{"pr", "merge", std::to_string(*pr)};
-    if (!queue) {
-        argv.push_back("--" + method);
+    auto merged = co_await attempt(*gh, look, method, false, ctx.cwd);
+    if (!merged && !look.status.facts.merge_queue && refuses_method(merged.error())) {
+        const auto allowed = co_await instead_of(*gh, method, ctx.cwd);
+        if (!allowed.empty() && asked) { // never swapped behind the caller's back
+            std::string names;
+            for (const auto& m : allowed) {
+                names += (names.empty() ? "" : " or ") + m;
+            }
+            co_return fail(std::format("not merged: {}. This repository allows {}: merge again "
+                                       "with that `method`\n{}",
+                                       merged.error(),
+                                       names,
+                                       look.text));
+        }
+        if (!allowed.empty()) {
+            refused = merged.error();
+            if (auto end = co_await gate(*gh, *pr, look, refused, ctx)) {
+                co_return std::move(*end);
+            }
+            method = allowed.front();
+            merged = co_await attempt(*gh, look, method, false, ctx.cwd);
+        }
     }
-    argv.insert(argv.end(), {"--match-head-commit", sha});
-    auto merged = co_await run_text(*gh, argv, ctx.cwd);
+    const bool queue = look.status.facts.merge_queue; // at the attempt just made
+    const auto via = queue ? std::string("the merge queue") : method;
     std::string admin; // the rule merged past, when it took an admin
     std::optional<json::value> view;
     std::string after; // what gh said about a merge GitHub did make
@@ -215,34 +337,54 @@ asio::awaitable<ToolResult> pr_merge_action(const Args& args, Ctx& ctx) {
         }
     }
     if (!merged && !view) {
-        // Read fresh: only a head still green (every check passed, nothing pending, no open thread,
-        // no change requested) and still the same may go past a rule, never anything else.
-        auto now_status = co_await fetch_status(*gh, *pr, ctx.cwd);
-        if (!now_status) {
-            co_return fail(std::format(
-                "not merged: {}\nstatus unavailable: {}", merged.error(), now_status.error()));
+        // Only a head still green (every check passed, nothing pending, no open thread, no change
+        // requested) may go past a rule, never anything else.
+        refused = merged.error();
+        if (auto end = co_await gate(*gh, *pr, look, refused, ctx)) {
+            co_return std::move(*end);
         }
-        const auto now = (co_await settle_status(*gh, *now_status, ctx.cwd)).text;
-        const auto& d = now_status->decision;
-        if (queue || d.verdict != Verdict::green || now_status->facts.head_sha != sha ||
-            now_status->facts.state != "OPEN") {
-            co_return fail(std::format("not merged: {}\n{}", merged.error(), now));
+        const auto& d = look.status.decision;
+        // An admin merge would jump a merge queue; one that is new here gets its own attempt.
+        if (look.status.facts.merge_queue && !queue) {
+            co_return fail(std::format("not merged: {}\n{} has a merge queue now: merge again to "
+                                       "hand the PR to it\n{}",
+                                       refused,
+                                       look.status.facts.base_ref,
+                                       look.text));
+        }
+        if (queue || d.verdict != Verdict::green || refuses_method(refused)) {
+            co_return fail(std::format("not merged: {}\n{}", refused, look.text));
         }
         const auto rule =
-            d.rule.empty() ? std::format("a branch rule ({})", first_line(merged.error())) : d.rule;
-        auto may = co_await is_admin(*gh, ctx.cwd);
-        if (!may) {
-            co_return fail(
-                std::format("blocked: needs admin: GitHub still holds {} against a green "
-                            "head ({}). Report the block; nothing else to try\n{}",
-                            rule,
-                            may.error(),
-                            now));
+            d.rule.empty() ? std::format("a branch rule ({})", first_line(refused)) : d.rule;
+        // The role is read once per session.
+        const auto repo = co_await repo_info(*gh, ctx.cwd);
+        const auto role = repo ? repo->viewer_permission : std::string();
+        if (role != "ADMIN") { // a person takes it from here: with the checks as they are now
+            (void)co_await refresh_receipt(*gh, *pr, ctx);
         }
-        argv.emplace_back("--admin");
-        if (auto forced = co_await run_text(*gh, std::move(argv), ctx.cwd); !forced) {
-            co_return fail(
-                std::format("not merged: {}; as an admin too: {}\n{}", rule, forced.error(), now));
+        if (role == "READ" || role == "TRIAGE") {
+            co_return fail(std::format("blocked: the gh login may not merge here ({} on {}). #{} "
+                                       "is ready: report that a maintainer has to merge it; "
+                                       "nothing else to try\n{}",
+                                       role,
+                                       repo->name_with_owner,
+                                       *pr,
+                                       look.text));
+        }
+        if (role != "ADMIN") {
+            co_return fail(std::format(
+                "blocked: needs admin: GitHub still holds {} against a green head ({}). Report the "
+                "block; nothing else to try\n{}",
+                rule,
+                !repo          ? "the permission could not be read: " + repo.error()
+                : role.empty() ? std::string("the gh login is of unknown role, not ADMIN")
+                               : std::format("the gh login is {}, not ADMIN", role),
+                look.text));
+        }
+        if (auto forced = co_await attempt(*gh, look, method, true, ctx.cwd); !forced) {
+            co_return fail(std::format(
+                "not merged: {}; as an admin too: {}\n{}", rule, forced.error(), look.text));
         }
         admin = rule;
     }
@@ -267,25 +409,30 @@ asio::awaitable<ToolResult> pr_merge_action(const Args& args, Ctx& ctx) {
     if (state != "MERGED") {
         // A merge queue (or auto-merge) took it: nothing is merged and the branch still exists.
         co_return ok(std::format("PR #{} queued to merge{} (state {}) at head {} via {}; not "
-                                 "merged yet, branch kept until it lands\n{}",
+                                 "merged yet, branch kept until it lands. next: pr {{action: "
+                                 "\"wait\", pr: {}}} wakes you when it merged or was dropped\n{}",
                                  *pr,
                                  waived,
                                  state.empty() ? "unknown" : state,
                                  sha,
                                  via,
+                                 *pr,
                                  str_at(*view, {"url"})));
     }
-    const auto branch = co_await delete_head(*gh, s->facts, ctx.cwd);
-    co_return ok(std::format(
-        "PR #{} merged{}: merge sha {} (head {} via {}); {}\n{}{}",
-        *pr,
-        waived,
-        merge_sha.empty() ? "pending" : merge_sha,
-        sha,
-        via,
-        branch,
-        str_at(*view, {"url"}),
-        after.empty() ? std::string() : std::format("\ngh failed after the merge: {}", after)));
+    // Only now: an edit before the merge starts the checks again that run on an edited PR.
+    const auto receipt = co_await refresh_receipt(*gh, *pr, ctx);
+    const auto branch = co_await delete_head(*gh, look.status.facts, ctx.cwd);
+    co_return ok(std::format("PR #{} merged{}: merge sha {} (head {} via {}); {}\n{}{}{}",
+                             *pr,
+                             waived,
+                             merge_sha.empty() ? "pending" : merge_sha,
+                             sha,
+                             via,
+                             branch,
+                             str_at(*view, {"url"}),
+                             after.empty() ? std::string()
+                                           : std::format("\ngh failed after the merge: {}", after),
+                             receipt));
 }
 
 } // namespace lol::tools::forge

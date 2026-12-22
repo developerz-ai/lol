@@ -7,6 +7,8 @@
 // size, or Adler-32); bytes after the last member that start no other are dropped, as browsers do.
 // Beast's zlib port: lol has no zlib dependency.
 
+#include "lol/net/error.hpp"
+
 #include <boost/beast/zlib/inflate_stream.hpp>
 
 #include <cstddef>
@@ -15,24 +17,25 @@
 #include <string>
 #include <string_view>
 
-namespace lol::tools::web {
+namespace lol::net {
 
 enum class Coding : std::uint8_t { identity, gzip, deflate };
 
 // The coding a Content-Encoding header names; an empty header is identity. Anything lol does not
 // advertise (br, zstd, stacked codings) is an error that names it.
-[[nodiscard]] std::expected<Coding, std::string> coding_of(std::string_view content_encoding);
+[[nodiscard]] std::expected<Coding, Error> coding_of(std::string_view content_encoding);
 
 class BodyDecoder {
 public:
     explicit BodyDecoder(Coding coding) : coding_(coding) {}
 
-    // Appends what `in` decodes to onto `out`; an error once `out` would pass `max`.
-    [[nodiscard]] std::expected<void, std::string>
+    // Appends what `in` decodes to onto `out`; Code::too_large once `out` would pass `max`,
+    // Code::protocol when the bytes are not what the coding says.
+    [[nodiscard]] std::expected<void, Error>
     write(std::string_view in, std::string& out, std::size_t max);
 
     // The body ended: an error unless the compressed stream ended with it.
-    [[nodiscard]] std::expected<void, std::string> finish(std::string& out, std::size_t max);
+    [[nodiscard]] std::expected<void, Error> finish(std::string& out, std::size_t max);
 
 private:
     // header → body → trailer → done; done → header when another gzip member follows, else rest.
@@ -40,14 +43,14 @@ private:
 
     // Where the deflate stream starts in a member's first bytes, npos until they are whole; sets
     // trailer_.
-    std::expected<std::size_t, std::string> header_end(std::string_view head);
+    std::expected<std::size_t, Error> header_end(std::string_view head);
     void begin_member();
     // How many bytes of `in` the stream took; when it ended (stage trailer), the rest follow it.
-    std::expected<std::size_t, std::string> inflate(std::string_view in,
-                                                    std::string& out,
-                                                    std::size_t max,
-                                                    boost::beast::zlib::Flush flush);
-    std::expected<void, std::string> check_trailer();
+    std::expected<std::size_t, Error> inflate(std::string_view in,
+                                              std::string& out,
+                                              std::size_t max,
+                                              boost::beast::zlib::Flush flush);
+    std::expected<void, Error> check_trailer();
     [[nodiscard]] std::string_view name() const noexcept;
 
     Coding coding_;
@@ -62,4 +65,4 @@ private:
     boost::beast::zlib::z_params zs_;
 };
 
-} // namespace lol::tools::web
+} // namespace lol::net

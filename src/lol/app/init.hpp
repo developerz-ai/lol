@@ -44,16 +44,20 @@ using ListModels =
 // forgets it.
 using SaveDefault = std::function<std::expected<void, std::string>(std::string_view ref)>;
 
-// The model offered as the default: the strongest coding family listed, else the first.
+// The model offered as the default: the newest of the strongest coding family listed, never a small
+// or special-purpose one (mini, embedding, audio, `:free`) while there is another; else the first.
 [[nodiscard]] std::string suggest_default(std::span<const std::string> models);
 
 // Runs the flow against `config_file`. On success the config is saved and the default stored.
 // `current_default` is forgotten when the flow removed its provider and no new one was picked.
+// `from_env`: the providers whose key is already in the environment. With one that answers and no
+// config yet there is nothing left to type but Enter, and no config is written.
 [[nodiscard]] std::expected<void, Error> run_init(const std::filesystem::path& config_file,
                                                   const InitIo& io,
                                                   const ListModels& list_models,
                                                   const SaveDefault& save_default,
-                                                  std::string_view current_default = {});
+                                                  std::string_view current_default = {},
+                                                  std::span<const config::Provider> from_env = {});
 
 // The real terminal: prompts on stderr, input from stdin, echo off for secrets.
 [[nodiscard]] InitIo terminal_io();

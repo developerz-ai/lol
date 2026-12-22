@@ -4,8 +4,10 @@
 #include <boost/json/serialize.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 using namespace lol;
@@ -25,6 +27,13 @@ provider::ToolResult result(std::string text, bool error = false) {
     return {.call_id = "c1", .content = std::move(text), .is_error = error};
 }
 
+// The one PR a call opened or merged.
+std::optional<PrEvent> pr_event(const provider::ToolCall& c, const provider::ToolResult& r) {
+    const auto events = pr_events(c, r);
+    CHECK(events.size() <= 1);
+    return events.empty() ? std::nullopt : std::optional{events.front()};
+}
+
 } // namespace
 
 TEST_CASE("app facts: what is no PR, edit or check is not reported as one", "[app]") {
@@ -38,9 +47,9 @@ TEST_CASE("app facts: what is no PR, edit or check is not reported as one", "[ap
     CHECK_FALSE(pr_event(call("pr_write", R"({"action":"merge"})"),
                          result("PR #12 queued to merge (state OPEN) at head abc")));
     CHECK_FALSE(edit_fact(call("edit", R"({"path":"a"})"), result("old matches 2 places", true)));
-    CHECK_FALSE(check_fact(bash("cat test/x.sh"), result("exit=0 (3 ms)")));
-    CHECK_FALSE(check_fact(bash("ls"), result("exit=0 (3 ms)")));
-    CHECK_FALSE(check_fact(bash("make test"), result("task t1 started (pgid 9)")));
+    CHECK(check_facts(bash("cat test/x.sh"), result("exit=0 (3 ms)")).empty());
+    CHECK(check_facts(bash("ls"), result("exit=0 (3 ms)")).empty());
+    CHECK(check_facts(bash("make test"), result("task t1 started (pgid 9)")).empty());
     // The exit code is another command's.
     const auto green = result("exit=0 (3 ms)");
     for (const auto* const masked : {"make test || true",
@@ -49,7 +58,9 @@ TEST_CASE("app facts: what is no PR, edit or check is not reported as one", "[ap
                                      "make test & echo started",
                                      "make test\\ntrue"}) {
         INFO(masked);
-        CHECK_FALSE(check_fact(bash(masked), green));
+        for (const auto& check : check_facts(bash(masked), green)) {
+            CHECK_FALSE(check.exit.has_value());
+        }
     }
     CHECK_FALSE(pr_event(bash("gh pr merge 7 || gh pr view 7"), green));
     CHECK_FALSE(pr_event(bash("gh pr merge 7; gh pr view 7"), green));
@@ -71,13 +82,6 @@ TEST_CASE("app facts: PRs from pr_write and from gh in bash", "[app]") {
     CHECK(pr_event(call("bash", R"({"command":"git push && gh pr create --fill"})"),
                    result("exit=0 (900 ms)\nhttps://github.com/o/r/pull/7\n")) ==
           PrEvent{.number = 7});
-    CHECK(pr_event(call("bash", R"({"command":"gh pr merge 7 --squash"})"),
-                   result("exit=0 (9 ms)")) == PrEvent{.number = 7, .merged = true});
-    CHECK(pr_event(call("bash", R"({"command":"cd a && GH_HOST=h gh pr merge 7"})"),
-                   result("exit=0 (9 ms)")) == PrEvent{.number = 7, .merged = true});
-    // The command names none.
-    CHECK(pr_event(call("bash", R"({"command":"gh pr merge --squash"})"),
-                   result("exit=0 (9 ms)")) == PrEvent{.number = 0, .merged = true});
 }
 
 TEST_CASE("app facts: tool lines", "[app]") {
@@ -91,20 +95,23 @@ TEST_CASE("app facts: tool lines", "[app]") {
     CHECK(tool_line_of(bash, red).note == "(exit 2)");
     CHECK(tool_line_of(bash, red).output.contains("boom"));
     CHECK(worth_showing(bash, red));
-    const auto merged =
+    // What it did is GitHub's to say: the line says what was asked.
+    const auto merge =
         tool_line_of(call("bash", R"({"command":"gh pr merge 7"})"), result("exit=0 (9 ms)"));
-    CHECK(merged.name == "PR");
-    CHECK(merged.summary == "#7 merged");
-    CHECK(check_fact(call("bash", R"({"command":"cd app && make test"})"), red) ==
-          "cd app && make test (exit 2)"); // which one failed, when two directories have one
+    CHECK(merge.name == "bash");
+    CHECK(merge.summary == "gh pr merge 7");
+    // Which one failed, when two directories have one.
+    CHECK(check_facts(call("bash", R"({"command":"cd app && make test"})"), red) ==
+          std::vector<CheckFact>{{"cd app && make test", 2}});
     for (const auto* const own : {"make test 2>&1",
                                   "make test &> out.log",
                                   "make test ARGS='a|b;c'",
                                   "make test ARGS=a\\\\;b",
                                   "make test\\n"}) {
         INFO(own);
-        CHECK(check_fact(call("bash", R"({"command":")" + std::string{own} + "\"}"),
-                         result("exit=0 (3 ms)")));
+        CHECK(check_facts(call("bash", R"({"command":")" + std::string{own} + "\"}"),
+                          result("exit=0 (3 ms)"))
+                  .size() == 1);
     }
 }
 
@@ -216,6 +223,9 @@ TEST_CASE("app facts: the line names what was taken away, wherever it stands in 
     CHECK(tool_line_of(shell("git push && rm -rf w && gh pr create --fill"),
                        result("exit=0 (9 ms)\nhttps://github.com/o/r/pull/7"))
               .summary == "#7 opened · rm -rf w");
+    CHECK(tool_line_of(shell("gh pr create --head a --fill && gh pr merge --squash"),
+                       result("exit=0 (9 ms)\nhttps://github.com/o/r/pull/7"))
+              .summary == "#7 opened · gh pr merge --squash");
 }
 
 TEST_CASE("app facts: what runs another command hides no deletion", "[app]") {
@@ -301,4 +311,284 @@ TEST_CASE("app facts: looking around does not begin the work, a first change doe
         INFO(change.name << " " << boost::json::serialize(change.args));
         CHECK(changes_something(change));
     }
+}
+
+TEST_CASE("app facts: a check whose exit code the shell line still tells is reported", "[app]") {
+    struct Case {
+        std::string_view line;
+        std::string_view result;
+        std::vector<CheckFact> facts;
+    };
+
+    for (const auto& c : {
+             // The last list of a line is the one its exit code is of.
+             Case{"cd app\nmake test", "exit=0 (3 ms)", {{"cd app && make test", 0}}},
+             Case{"export CI=1; make test 2>&1", "exit=2 (3 ms)\nboom", {{"make test", 2}}},
+             Case{"[ -d b ] || mkdir b; make test", "exit=0 (3 ms)", {{"make test", 0}}},
+             Case{"cd a && make build &&\n  make test  # both", // a line that goes on
+                  "exit=0 (3 ms)",
+                  {{"cd a && make build && make test", 0}}},
+             // Not the message before it: the check has to stay in the 80 columns.
+             Case{"git add -A && git commit -m 'a long message, as they are' && make test",
+                  "exit=0 (3 ms)",
+                  {{"make test", 0}}},
+             // Had it been over at `exit`, the line would have ended 1.
+             Case{"cd app || exit 1; make test", "exit=0 (3 ms)", {{"cd app && make test", 0}}},
+             Case{"[ -d b ] || exit 1\nmake test", "exit=0 (3 ms)", {{"make test", 0}}},
+             Case{"make test && exit 0", "exit=0 (3 ms)", {{"make test", 0}}},
+             Case{"exec 2>&1; make test", "exit=0 (3 ms)", {{"make test", 0}}},
+             Case{"cd app || exit 1; make test", "exit=2 (3 ms)", {{"cd app && make test", 2}}},
+             // A `cd` that fails says so: here none did.
+             Case{"cd app; make test", "exit=0 (3 ms)\nok", {{"cd app && make test", 0}}},
+             // The bash tool tells the codes of a pipe (15 § 3).
+             Case{"make test 2>&1 | tail -20",
+                  "exit=0 (3 ms)\n1 failed\n[exit codes of the pipe: 2 0]",
+                  {{"make test", 2}}},
+             Case{"make build && make test 2>&1 | grep -v ok | tail -5",
+                  "exit=0 (3 ms)\n[exit codes of the pipe: 0 1 0]",
+                  {{"make build && make test", 0}}},
+             // The pipe's own exit code, when the line asked for it.
+             Case{"set -o pipefail; make test | tee log", "exit=0 (3 ms)", {{"make test", 0}}},
+             // A shell of its own: `set` and `cd` in it end with it.
+             Case{"(set -e; true); make test; echo done", "exit=0 (3 ms)", {{"make test", {}}}},
+             // What a `( … )` sets is of it alone, and it begins with what the line has set.
+             Case{"set -o pipefail; (set +o pipefail; make test | tee log)",
+                  "exit=0 (3 ms)",
+                  {{"make test", {}}}},
+             Case{"(set -o pipefail; make test | tee log)", "exit=0 (3 ms)", {{"make test", 0}}},
+             Case{"((set -o pipefail; true); make test | tee log)",
+                  "exit=0 (3 ms)",
+                  {{"make test", {}}}},
+             Case{"(set -o pipefail; true) && make test | tee log",
+                  "exit=0 (3 ms)",
+                  {{"make test", {}}}},
+             Case{"(set -o pipefail; make test | tee log) | tail",
+                  "exit=0 (3 ms)",
+                  {{"make test", {}}}},
+             Case{"set -o pipefail; (true) && make test | tee log",
+                  "exit=0 (3 ms)",
+                  {{"make test", 0}}},
+             Case{"set -e; (set +e; make test; echo done)", "exit=0 (3 ms)", {{"make test", {}}}},
+             Case{"(set -e; make build; make test)",
+                  "exit=0 (3 ms)",
+                  {{"make build && make test", 0}}},
+             Case{"(set -e; make test); echo done", "exit=0 (3 ms)", {{"make test", {}}}},
+             // `set -e` stops nothing in a `( … )` that an `&&` follows.
+             Case{"set -e; (make build; make test) && echo ok",
+                  "exit=0 (3 ms)",
+                  {{"make test", 0}, {"make build", {}}}},
+             // The pipe hides how the whole `( … )` ended.
+             Case{"(make build && make test) | tail -5",
+                  "exit=0 (3 ms)",
+                  {{"make build && make test", {}}}},
+             Case{"set -o pipefail; (make build && make test) | tail -5",
+                  "exit=0 (3 ms)",
+                  {{"make build && make test", 0}}},
+             Case{"(cd a; (cd b; make lint); make test)",
+                  "exit=0 (3 ms)",
+                  {{"cd a/b && make lint", {}}, {"cd a && make test", 0}}},
+             Case{"cd \"$D\" && cd .. && make test",
+                  "exit=0 (3 ms)",
+                  {{"cd $D/.. && make test", 0}}},
+             Case{"(cd web && npm test) && (cd api && npm test) && make lint",
+                  "exit=0 (3 ms)",
+                  {{"cd web && npm test", 0}, {"cd api && npm test", 0}, {"make lint", 0}}},
+             Case{"cd web && npm test && cd ../api && npm test",
+                  "exit=2 (3 ms)",
+                  {{"cd web && npm test && cd api && npm test", 2}}}, // one of them
+             Case{"cd app && cd lib && make test",
+                  "exit=0 (3 ms)",
+                  {{"cd app/lib && make test", 0}}},
+             Case{"cd app/ && cd .. && make test", "exit=0 (3 ms)", {{"make test", 0}}},
+             Case{"set -euo pipefail\nmake build\nmake test 2>&1 | tail -3",
+                  "exit=0 (3 ms)",
+                  {{"make build && make test", 0}}},
+             // It goes on when what stands before an `&&` fails: only the last one is known.
+             Case{"set -e; make test && echo passed; make lint",
+                  "exit=0 (3 ms)",
+                  {{"make lint", 0}, {"make test", {}}}},
+             Case{"set -e; make test && echo passed; make lint",
+                  "exit=2 (3 ms)",
+                  {{"make test && echo passed && make lint", 2}}},
+             // Printed by the line itself.
+             Case{"make test > /tmp/log 2>&1; echo \"exit: $?\"; tail -3 /tmp/log",
+                  "exit=0 (3 ms)\nexit: 1\n3 failed",
+                  {{"make test", 1}}},
+             Case{"make test 2>&1 | tail -5; echo \"tests=${PIPESTATUS[0]}\"",
+                  "exit=0 (3 ms)\nok\ntests=0",
+                  {{"make test", 0}}},
+             Case{"make lint; echo \"exit $?\"; make test; echo \"exit $?\"",
+                  "exit=0 (3 ms)\nexit 0\nexit 2",
+                  {{"make lint", 0}, {"make test", 2}}},
+             Case{"make test; echo $?", "exit=0 (3 ms)\nok\n1", {{"make test", 1}}},
+             Case{"make test > log 2>&1; rc=$?; tail -3 log; exit $rc",
+                  "exit=2 (3 ms)\nboom",
+                  {{"make test", 2}}},
+             Case{"make test | tail -3; rc=${PIPESTATUS[0]}; echo \"rc=$rc\"",
+                  "exit=0 (3 ms)\nok\nrc=0",
+                  {{"make test", 0}}},
+         }) {
+        CAPTURE(c.line);
+        CHECK(check_facts(shell(c.line), result(std::string{c.result})) == c.facts);
+    }
+}
+
+TEST_CASE("app facts: a check whose exit code the shell line hides has none", "[app]") {
+    for (const auto& [line, said] : std::vector<std::pair<std::string_view, std::string_view>>{
+             {"make test || echo FAILED", "exit=0 (3 ms)"},
+             {"true || make test", "exit=0 (3 ms)"}, // it never ran
+             {"if make test; then echo ok; fi", "exit=0 (3 ms)"},
+             {"! make test", "exit=0 (3 ms)"},
+             {"make test & wait", "exit=0 (3 ms)"},
+             {"exit 0; make test", "exit=0 (3 ms)"}, // the line was over before it
+             {"exit\nmake test", "exit=0 (3 ms)"},
+             {"exec true; make test", "exit=0 (3 ms)"},
+             {"set -e; exit 0; make test", "exit=0 (3 ms)"},
+             {"[ -f a ] || exit 0; make test", "exit=0 (3 ms)"}, // it may have been
+             {"if [ -f a ]; then exit 0; fi; make test", "exit=0 (3 ms)"},
+             {"exit 0; make test 2>&1 | tail -5", "exit=0 (3 ms)"},
+             {"cd app || exit 1; make test", "exit=1 (3 ms)"},
+             {"[ -f a ] || exit 1; make test", "exit=1 (3 ms)"},
+             {"cd app; make test",
+              "exit=0 (3 ms)\nbash: line 1: cd: app: No such file or directory"},
+             {"cd app; make test", "exit=0 (3 ms)\nsh: 1: cd: can't cd to app"},
+             {"cd app 2>/dev/null; make test", "exit=0 (3 ms)"},
+             {"make test 2>&1 | tail -5", "exit=0 (3 ms)\n[exit codes of the pipe: 0 0 0]"},
+             {"make test 2>&1 | tail -5; ls", "exit=0 (3 ms)\n[exit codes of the pipe: 0 0]"},
+             {"make build && make test | tail -5", "exit=1 (3 ms)"},    // which one is not known
+             {"set -o pipefail; make test | tee log", "exit=2 (3 ms)"}, // it may be tee's
+             {"set -o pipefail; set +o pipefail; make test | tail", "exit=0 (3 ms)"},
+             // The program prints the same line: which one is the shell's is not known.
+             {"make test; echo \"exit $?\"; ls", "exit=0 (3 ms)\nexit 0\nexit 1"},
+             {"make test; echo \"exit $?\"", "exit=0 (3 ms)\n[output cut]"},
+             {"make test; echo \"exit $?\" >> log", "exit=0 (3 ms)\nexit 0"},
+             {"make test; echo $?; ls", "exit=0 (3 ms)\n0\na"},
+         }) {
+        CAPTURE(line, said);
+        for (const auto& check : check_facts(shell(line), result(std::string{said}))) {
+            CHECK_FALSE(check.exit.has_value());
+        }
+    }
+}
+
+TEST_CASE("app facts: a PR is opened by the URL that gh prints for it", "[app]") {
+    const std::string seven = "\nhttps://github.com/o/r/pull/7";
+    for (const auto& [line, said] : std::vector<std::pair<std::string_view, std::string>>{
+             {"gh pr create --fill", "exit=0 (9 ms)" + seven},
+             {"cat notes.md && gh pr create --fill", "exit=0 (9 ms)\nsee #6" + seven},
+             // GitHub answers a push with a /pull/ link of its own.
+             {"git push -u origin feat/x && gh pr create --fill",
+              "exit=0 (9 ms)\nremote: Create a pull request for 'feat/x' on GitHub by visiting:\n"
+              "remote:   https://github.com/o/r/pull/new/feat/x" +
+                  seven},
+             // What came after it on the line failed.
+             {"git push -u origin x && gh pr create --fill && gh pr checks --watch",
+              "exit=1 (9 s)" + seven + "\nbuild\tfail"}}) {
+        CAPTURE(line);
+        CHECK(pr_event(shell(line), result(said)) == PrEvent{.number = 7});
+    }
+    for (const auto& [line, said] : std::vector<std::pair<std::string_view, std::string>>{
+             // It was there before: gh names it, and nothing was opened.
+             {"gh pr create --fill && gh pr checks --watch",
+              "exit=1 (9 ms)\na pull request for branch \"x\" into branch \"main\" already "
+              "exists:" +
+                  seven},
+             // The URL is another command's: the create failed, or never ran.
+             {"gh pr view 7 --json url -q .url && gh pr create --fill", "exit=1 (9 ms)" + seven},
+             {"gh pr view 7 --json url -q .url || gh pr create --fill", "exit=0 (9 ms)" + seven},
+             {"cat pr-url.txt; gh pr create --fill", "exit=1 (9 ms)" + seven},
+             {"tail -1 pr-url.txt; gh pr create --fill", "exit=1 (9 ms)" + seven},
+             {"git commit -m 'as in PR 7' && gh pr create --fill",
+              "exit=1 (9 ms)\n[x 1a2b3c4] as in https://github.com/o/r/pull/7\nno commits"},
+             // Which one is it?
+             {"gh pr view 6 --json url -q .url && gh pr create --fill",
+              "exit=0 (9 ms)\nhttps://github.com/o/r/pull/6" + seven},
+             {"gh -R o/other pr create --fill", "exit=0 (9 ms)" + seven}}) {
+        CAPTURE(line);
+        CHECK_FALSE(pr_event(shell(line), result(said)));
+    }
+}
+
+TEST_CASE("app facts: no shell line proves a merge", "[app]") {
+    for (const auto& [line, said] : std::vector<std::pair<std::string_view, std::string_view>>{
+             {"gh pr merge 7 --squash", ""},
+             {"gh pr create --fill && gh pr merge 7", ""},
+             {"gh pr view 7 --json state -q .state", "\nMERGED"},
+             {"gh pr view 7 --json number,state", "\n{\"number\":7,\"state\":\"MERGED\"}"},
+             {"gh api -X PUT repos/o/r/pulls/7/merge", "\n{\"merged\":true}"}}) {
+        CAPTURE(line);
+        CHECK_FALSE(pr_event(shell(line), result("exit=0 (9 ms)" + std::string{said})));
+    }
+    using Numbers = std::vector<int>;
+    const auto done = result("exit=0 (9 ms)");
+    for (const auto* const line : {"gh pr merge --squash --delete-branch 7",
+                                   "gh pr merge '#7' -s",
+                                   "gh pr merge 7 --auto --squash",
+                                   "gh pr merge -t 'feat: 12 more' -b '' 7 --squash",
+                                   "GH_TOKEN=\"$(cat t)\" gh pr merge 7",
+                                   "timeout 60 gh pr merge 7 --squash",
+                                   "cd a\ngh pr merge 7 --squash"}) {
+        CAPTURE(line);
+        CHECK(merges_asked(shell(line), done) == Numbers{7});
+    }
+    for (const auto* const line : {"NOTE=\"gh pr merge 7\" true",
+                                   "exit 0; gh pr merge 7",
+                                   "gh pr merge 7 --disable-auto",
+                                   "gh pr merge 7 --squash | tail -3", // it may have failed
+                                   "true || gh pr merge 7 || true",
+                                   "gh pr merge --help",
+                                   "gh pr merge --squash", // of the branch: which one is a guess
+                                   "gh pr merge feat/x --squash",
+                                   "gh pr merge \"$PR\" --squash",
+                                   "gh -R o/r pr merge 7",
+                                   "gh pr merge -R o/r 7 -d",
+                                   "gh pr merge https://github.com/o/r/pull/7 --squash"}) {
+        CAPTURE(line);
+        CHECK(merges_asked(shell(line), done).empty());
+    }
+    CHECK(merges_asked(shell("gh pr merge 7"), result("exit=1 (9 ms)\nnot mergeable")).empty());
+}
+
+TEST_CASE("app facts: a dry run of edit changes nothing", "[app]") {
+    const auto dry = call("edit", R"({"path":"a","dry_run":true,"edits":[{"old":"x","new":"y"}]})");
+    const auto plan = result("+1 −1 in a, as a dry run");
+    CHECK_FALSE(edit_fact(dry, plan));
+    CHECK(diff_of(dry, plan).empty());
+    CHECK_FALSE(changes_something(dry));
+}
+
+TEST_CASE("app facts: the worktrees a command line opens", "[app]") {
+    using Paths = std::vector<std::string>;
+    CHECK(opened_trees(shell("git worktree add .claude/worktrees/x -b feat/x")) ==
+          Paths{".claude/worktrees/x"});
+    CHECK(opened_trees(shell("cd /r && git -C . worktree add -b feat/x --quiet ../x main && ls")) ==
+          Paths{"../x"});
+    CHECK(opened_trees(shell("git worktree add --detach 'a b' HEAD; git worktree add c")) ==
+          Paths{"a b", "c"});
+    CHECK(opened_trees(shell("git worktree list; echo git worktree add x")).empty());
+    CHECK(opened_trees(shell("git worktree add")).empty());
+}
+
+TEST_CASE("app facts: a check that failed behind a pipe shows as failed", "[app]") {
+    const auto piped = call("bash", R"({"command":"make test 2>&1 | tail -5"})");
+    const auto red = result("exit=0 (4 s)\nboom\n[exit codes of the pipe: 2 0]");
+    CHECK(worth_showing(piped, red));
+    CHECK_FALSE(tool_line_of(piped, red).ok);
+    CHECK(tool_line_of(piped, red).note == "(exit 2)");
+    // Output without a last newline, and a log named after a cut.
+    for (const auto* const said :
+         {"boom[exit codes of the pipe: 2 0]",
+          "boom\n[exit codes of the pipe: 2 0]\nfull output: /tmp/x.log",
+          "[exit codes of the pipe: 0 0]\n[exit codes of the pipe: 2 0]"}) {
+        CAPTURE(said);
+        CHECK(tool_line_of(piped, result(std::string{"exit=0 (4 s)\n"} + said)).note == "(exit 2)");
+    }
+    // A PR on the same line does not hide it.
+    const auto both = tool_line_of(shell("make test; echo \"exit $?\"; gh pr create --fill"),
+                                   result("exit=0 (4 s)\nexit 2\nhttps://github.com/o/r/pull/7"));
+    CHECK_FALSE(both.ok);
+    CHECK(both.summary == "#7 opened · make test (exit 2)");
+    const auto green = result("exit=0 (4 s)\nok\n[exit codes of the pipe: 0 0]");
+    CHECK_FALSE(worth_showing(piped, green));
+    CHECK(tool_line_of(piped, green).ok);
 }

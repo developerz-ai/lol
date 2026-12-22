@@ -52,14 +52,15 @@ int main(int argc, char** argv) {
     const std::vector<std::string_view> args(argv + 1, argv + argc);
     const auto command = lol::cli::parse(args);
     if (!command) {
-        std::println(stderr, "lol: {}", command.error().message);
+        lol::app::tell_stderr(std::format("lol: {}\n", command.error().message));
         return 2;
     }
     std::error_code ec;
     const auto cwd = std::filesystem::current_path(ec);
     // A bug report is for when lol does not start, so it needs none.
     if (ec && !std::holds_alternative<lol::cli::Bug>(*command)) {
-        std::println(stderr, "lol: cannot read the working directory: {}", ec.message());
+        lol::app::tell_stderr(
+            std::format("lol: cannot read the working directory: {}\n", ec.message()));
         return 2;
     }
     const auto stopped = lol::app::code(lol::app::Exit::stopped);
@@ -84,7 +85,8 @@ int main(int argc, char** argv) {
         if (lol::app::stdout_widowed()) {
             return lol::app::kClosedPipe;
         }
-        std::println(stderr, "lol: {}", e.what());
+        // Not std::println: it throws when stderr is full as well, and then nothing catches it.
+        lol::app::tell_stderr(std::format("lol: {}\n", e.what()));
         return stopped;
     } catch (const std::exception& e) {
         // A bug: said with the way to report it, never an abort that leaves a core dump.

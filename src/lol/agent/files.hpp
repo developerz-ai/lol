@@ -55,6 +55,11 @@ create_private_unique(const std::filesystem::path& root,
 [[nodiscard]] std::expected<void, std::string> write_text(const std::filesystem::path& path,
                                                           std::string_view content);
 
+// `s` without the leading and trailing characters that are in `chars`.
+[[nodiscard]] std::string_view trim_chars(std::string_view s, std::string_view chars);
+// The next `sep`-separated piece of `rest`, which moves past it; views into the caller's text.
+[[nodiscard]] std::string_view next_piece(std::string_view& rest, char sep);
+
 // FNV-1a 64: stable across runs and platforms, for dedup and progress fingerprints.
 [[nodiscard]] std::uint64_t fnv1a(std::string_view data,
                                   std::uint64_t seed = 14695981039346656037ULL);

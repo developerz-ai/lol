@@ -10,6 +10,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstdlib>
@@ -81,12 +82,14 @@ TEST_CASE("keys: concurrent resolves run a command once", "[config][keys][concur
     FakeRunner runner;
     runner.on("pass show mar", "s3cret");
     KeyResolver keys{FakeEnv{}.lookup(), runner.runner()};
+    std::atomic<int> right = 0; // Catch2 assertions are for the test's own thread
     std::vector<std::jthread> threads;
     threads.reserve(8);
     for (int i = 0; i < 8; ++i) {
-        threads.emplace_back([&] { CHECK(keys.resolve("!pass show mar").value() == "s3cret"); });
+        threads.emplace_back([&] { right += keys.resolve("!pass show mar") == "s3cret" ? 1 : 0; });
     }
     threads.clear();
+    CHECK(right == 8);
     CHECK(runner.runs() == 1);
 }
 

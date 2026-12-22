@@ -246,11 +246,12 @@ std::expected<Command, ParseError> parse(std::span<const std::string_view> args)
                 }
                 run.resume = "pick";
             } else {
-                auto n = positive<int>(arg, index);
+                const bool by_id = index.starts_with(kSessionId);
+                auto n = positive<std::int64_t>(arg, index.substr(by_id ? kSessionId.size() : 0));
                 if (!n) {
                     return std::unexpected(n.error());
                 }
-                run.resume = std::to_string(*n);
+                run.resume = (by_id ? std::string{kSessionId} : "") + std::to_string(*n);
             }
         } else if (arg == "-w" || arg == "--worktree") {
             auto v = value();
@@ -295,6 +296,28 @@ std::expected<Command, ParseError> parse(std::span<const std::string_view> args)
     return run;
 }
 
+std::string next_command(const Run& run, bool answers, std::int64_t session) {
+    if (session <= 0) {
+        return {};
+    }
+    auto out = std::format("lol -p --resume={}{}", kSessionId, session);
+    out += run.json ? " --json" : "";
+    if (!run.worktree.empty()) {
+        // A name with a blank or a quote in it is no git branch: the shell needs no quotes here.
+        out += " -w " + run.worktree;
+    }
+    if (run.max_cost_usd) {
+        out += std::format(" --max-cost {}", *run.max_cost_usd);
+    }
+    if (run.max_turns) {
+        out += std::format(" --max-turns {}", *run.max_turns);
+    }
+    if (run.width) {
+        out += std::format(" --width {}", *run.width);
+    }
+    return out + (answers ? " -- '<answers>'" : ""); // an answer can start with a `-`
+}
+
 std::string_view help_text(std::string_view topic) {
     if (const auto* sub = subcommand(topic)) {
         return sub->help;
@@ -303,10 +326,11 @@ std::string_view help_text(std::string_view topic) {
 
   lol [prompt]            REPL in this dir (prompt sent first if given)
   lol -p | --print "…"    headless: run to done, print the report, exit
-  lol -c | --continue      continue the last session here
-  lol -r | --resume [n]    resume a session kept here (the week's, then the latest 4)
-  lol -m | --model <ref>   model: alias | profile/provider/model
-  lol -w | --worktree <n>  run in worktree .claude/worktrees/<n>
+  lol -c | --continue     continue the last session here
+  lol -r | --resume [n]   resume a session kept here (the week's, then the latest 4)
+  lol --resume=id:<n>     resume exactly session <n>, as a stopped run prints it
+  lol -m | --model <ref>  model: alias | profile/provider/model
+  lol -w | --worktree <n> run in worktree .claude/worktrees/<n>
   lol --json              with -p: JSON event stream
   lol --max-cost <usd>    stop at this spend (off unless passed)
   lol --max-turns <n>     stop after n model turns (off unless passed)
@@ -315,13 +339,13 @@ std::string_view help_text(std::string_view topic) {
   lol models [profile]    list models each provider serves
   lol update [--pre]      self-update from GitHub Releases (--pre: include pre-releases)
   lol bug [text]          write a bug report for a GitHub issue (sends nothing)
-  lol -- <prompt…>         everything after -- is the prompt, including flags
-  lol -v | --version       version
-  lol -h | --help          this help
+  lol -- <prompt…>        everything after -- is the prompt, including flags
+  lol -v | --version      version
+  lol -h | --help         this help
   lol <subcommand> -h     help for init, models, update or bug
 
 Exit codes of -p: 0 done · 1 stopped · 2 config or provider · 3 budget ·
-  4 needs input: it stopped to ask; answer with lol -c -p '<answers>'
+  4 needs input: it stopped to ask; answer with the command it prints
 
 In the REPL: /planx  /feature  /init  /resume  /model
 )";

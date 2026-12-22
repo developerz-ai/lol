@@ -43,6 +43,18 @@ std::size_t escape_len(std::string_view s) noexcept {
     return end > 1 && end < s.size() && s[end] >= '0' && s[end] <= '~' ? end + 1 : 1;
 }
 
+// `s` as text::sanitize() has it, but for the characters that reorder text: those stay.
+std::string sanitized(std::string_view s) {
+    std::string out;
+    while (!s.empty()) {
+        const auto at = std::min(text::find_reordering(s), s.size());
+        out += text::sanitize(s.substr(0, at));
+        out += s.substr(at, 3);
+        s.remove_prefix(std::min(at + 3, s.size()));
+    }
+    return out;
+}
+
 std::size_t line_count(std::string_view text) noexcept {
     const auto breaks = static_cast<std::size_t>(std::ranges::count(text, '\n'));
     return breaks + (text.empty() || text.ends_with('\n') ? 0 : 1);
@@ -61,7 +73,7 @@ std::string clean_paste(std::string_view bytes) {
             while (end < bytes.size() && static_cast<unsigned char>(bytes[end]) >= 0x80) {
                 ++end;
             }
-            out += text::sanitize(bytes.substr(i, end - i));
+            out += sanitized(bytes.substr(i, end - i));
             i = end;
             continue;
         }
@@ -120,7 +132,7 @@ bool shows_whole(std::string_view text) noexcept {
     constexpr std::size_t kLines = 10;
     constexpr std::size_t kBytes = 1000;
     return text.size() <= kBytes && line_count(text) <= kLines && !text.contains('\t') &&
-           !text.contains(kMarkStart);
+           !text.contains(kMarkStart) && text::find_reordering(text) == std::string_view::npos;
 }
 
 } // namespace lol::ui

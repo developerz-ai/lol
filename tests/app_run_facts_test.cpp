@@ -1,9 +1,16 @@
 #include "lol/app/run_facts.hpp"
 
+#include "support/temp_dir.hpp"
+
 #include <catch2/catch_test_macros.hpp>
 
+#include <filesystem>
+#include <format>
+#include <set>
 #include <string>
+#include <string_view>
 #include <utility>
+#include <vector>
 
 using namespace lol;
 using lol::app::RunFacts;
@@ -20,6 +27,11 @@ provider::ToolCall call(std::string id, std::string name) {
 
 provider::ToolResult result(std::string id, bool error = false) {
     return {.call_id = std::move(id), .content = "r", .is_error = error};
+}
+
+// A background agent's report, as its mail carries it.
+std::string report(std::string_view agent, std::string_view said) {
+    return std::format("finished (nobody else at work):\nagent {} · 9 tok · 1s\n{}", agent, said);
 }
 
 } // namespace
@@ -141,7 +153,9 @@ TEST_CASE("run facts: a background reviewer's mail is its review; a sha in the b
         "started agent review:2 in the background; its report arrives as mail.");
     facts.on_mail("someone", "main", "Findings: 0");
     CHECK(facts.ledger().entries()[0].reviews.empty());
-    facts.on_mail("review:2", "main", "All good. No findings.");
+    facts.on_mail("review:2", "main", "is src/a.cpp generated?"); // no review yet
+    CHECK(facts.ledger().entries()[0].reviews.empty());
+    facts.on_mail("review:2", "main", report("review:2", "All good. No findings."));
     const auto pr = facts.ledger().entries()[0];
     REQUIRE(pr.reviews.size() == 1);
     CHECK(pr.reviews[0].head_sha == "0aaaaaa");
@@ -163,6 +177,63 @@ TEST_CASE("run facts: looking at another run's PR does not make it this run's", 
     CHECK(merged.empty());
 }
 
+TEST_CASE("run facts: another repo's PR is none of this ledger's", "[app][ledger]") {
+    const lol::test::TempDir dir;
+    const auto root = std::filesystem::canonical(dir.path()) / "repo";
+    for (const auto* const repo : {".", "vendor", "app/third", ".claude/worktrees/x", "../other"}) {
+        std::filesystem::create_directories(root / repo / ".git");
+    }
+    std::filesystem::create_directories(root / "third"); // of this one, app/third is not
+    const auto known = [&root](std::string_view line, std::string_view said) {
+        RunFacts facts{root};
+        facts.begin({}, {{.number = 7, .state = "open"}});
+        ran(facts,
+            "main",
+            with_args("1", "bash", {{"command", line}}),
+            std::format("exit=0 (1 s)\n{}", said));
+        const auto prs = facts.ledger().entries();
+        return prs.size() == 1 ? prs.front().state : std::format("{} PRs", prs.size());
+    };
+    constexpr std::string_view kUrl = "https://github.com/team/other/pull/7";
+    constexpr std::string_view kNine = "https://github.com/team/other/pull/9";
+    for (const auto* const line : {"gh pr create --fill -R team/other",
+                                   "GH_REPO=team/other gh pr create --fill",
+                                   "cd ../other && gh pr create --fill",
+                                   "cd vendor && gh pr create --fill", // a submodule
+                                   "cd app && cd third && gh pr create --fill",
+                                   "cd /elsewhere && gh pr create --fill",
+                                   "cd \"$OTHER\" && gh pr create --fill",
+                                   "cd && gh pr create --fill"}) {
+        CAPTURE(line);
+        CHECK(known(line, kNine) == "open"); // #9 is not in it
+    }
+    for (const auto* const line : {"gh pr merge 7 -R team/other",
+                                   "gh pr merge https://github.com/team/other/pull/7 -s",
+                                   "(cd app && ls); cd ../other && gh pr merge 7",
+                                   "cd ../other && gh pr merge 7"}) {
+        CAPTURE(line);
+        CHECK(known(line, "") == "open");
+    }
+    CHECK(known("gh pr view https://github.com/team/other/pull/7 --json number,state",
+                R"({"number":7,"state":"MERGED"})") == "open");
+    CHECK(known("cd ../other && gh pr view 7 --json state", R"({"state":"MERGED"})") == "open");
+    CHECK(known("gh api -X PUT repos/team/other/pulls/7/merge", R"({"merged":true})") == "open");
+
+    // This repo's, wherever in it the line runs.
+    for (const auto& line : {std::string{"gh pr merge 7 -s"},
+                             std::format("cd {} && gh pr merge 7", root.string()),
+                             std::string{"cd app/ && gh pr merge 7 -b https://o.example/notes"},
+                             std::string{"cd app && cd ../third && gh pr merge 7"},
+                             std::string{"cd .claude/worktrees/x && gh pr merge 7"}}) {
+        CAPTURE(line);
+        CHECK(known(line, "") == "asked to merge"); // a merge queue exits 0, too
+    }
+    CHECK(known("gh pr merge -s", "") == "open"); // of the branch: which one is a guess
+    CHECK(known("git push -u origin x && gh pr create -t x -b https://o.example/1", kNine) ==
+          "2 PRs");
+    CHECK(known("cat pr-url.txt; gh pr create --fill || true", kUrl) == "open");
+}
+
 TEST_CASE("run facts: a review is of the head it started on, not of a later push",
           "[app][ledger]") {
     RunFacts facts{"/repo"};
@@ -173,10 +244,27 @@ TEST_CASE("run facts: a review is of the head it started on, not of a later push
             "1", "task", {{"role", "review"}, {"prompt", "Review PR 7"}, {"background", true}}),
         "started agent review:3 in the background; its report arrives as mail.");
     facts.ledger().upsert({.number = 7, .head_sha = "2222222bbbb"}); // pushed meanwhile
-    facts.on_mail("review:3", "main", "No findings.");
+    facts.on_mail("review:3", "main", report("review:3", "No findings."));
     const auto pr = facts.ledger().entries()[0];
     REQUIRE(pr.reviews.size() == 1);
     CHECK(pr.reviews[0].head_sha == "1111111aaaa");
+}
+
+TEST_CASE("run facts: the worktrees a run works in, until the next run", "[app]") {
+    RunFacts facts{"/repo"};
+    ran(facts,
+        "main",
+        with_args("1", "bash", {{"command", "git worktree add ../x -b x && make test"}}),
+        "exit=2 (3 s)"); // the tests failed: the worktree is there
+    ran(facts,
+        "main",
+        with_args(
+            "2", "write", {{"path", "/repo/.claude/worktrees/y/src/a.cpp"}, {"content", "a"}}),
+        "wrote 1 lines");
+    ran(facts, "main", with_args("3", "read", {{"path", ".claude/worktrees/z/a"}}), "1 a");
+    CHECK(facts.trees() == std::set<std::string>{"../x", ".claude/worktrees/y"});
+    facts.begin({});
+    CHECK(facts.trees().empty());
 }
 
 TEST_CASE("run facts: a review whose report says nothing countable is open", "[app][ledger]") {
@@ -186,4 +274,91 @@ TEST_CASE("run facts: a review whose report says nothing countable is open", "[a
     CHECK(lol::app::review_count("Findings: none").open == 0);
     CHECK(lol::app::pr_named("look at pull/42 please") == 42);
     CHECK(lol::app::pr_named("no number") == 0);
+}
+
+TEST_CASE("run facts: a merge asked for in the shell is one once GitHub says so", "[app][ledger]") {
+    RunFacts facts{"/repo"};
+    facts.begin({});
+    std::vector<int> merged;
+    facts.ledger().set_on_merged([&](const agent::PrEntry& e) { merged.push_back(e.number); });
+    ran(facts, "main", with_args("1", "bash", {{"command", "gh pr merge 7 -s"}}), "exit=0 (1 s)");
+    const auto state = [&facts] { return facts.ledger().find(7).value_or(agent::PrEntry{}).state; };
+    CHECK(state() == "asked to merge");
+    ran(facts,
+        "main",
+        with_args("2", "bash", {{"command", "gh pr view 7 --json state"}}),
+        "exit=0 (1 s)\n{\"state\":\"MERGED\"}"); // a title can say that, too
+    CHECK(state() == "asked to merge");
+    CHECK(merged.empty());
+    const auto look = [&facts](std::string_view shown) {
+        ran(facts,
+            "main",
+            with_args("3", "pr", {{"pr", 7}}),
+            std::format("verdict: x\npr: #7 ({}) https://x/pull/7\nhead: abc", shown));
+    };
+    look("OPEN"); // queued
+    CHECK(state() == "open");
+    look("MERGED");
+    CHECK(state() == "merged");
+    CHECK(merged == std::vector<int>{7});
+}
+
+TEST_CASE("run facts: a PR goes with no gate that is of older files", "[app][ledger]") {
+    RunFacts facts{"/repo"};
+    facts.begin({});
+    facts.on_agent("worker:x", "worker", agent::AgentPhase::start, "m", {".claude/worktrees/x"});
+    const auto gate_of = [&facts](std::string_view agent, int number) {
+        ran(facts,
+            agent,
+            with_args("p", "bash", {{"command", "gh pr create --fill"}}),
+            std::format("exit=0 (1 s)\nhttps://github.com/o/r/pull/{}", number));
+        return facts.ledger().find(number).value_or(agent::PrEntry{}).gate_cmd;
+    };
+    const auto check = with_args("1", "bash", {{"command", "bin/check"}});
+    const auto edit = with_args("2", "write", {{"path", "src/a.cpp"}, {"content", "a"}});
+    ran(facts, "main", check, "exit=0 (3 s)");
+    ran(facts, "worker:x", check, "exit=0 (3 s)");
+    ran(facts, "main", edit, "wrote 1 lines");
+    CHECK(gate_of("main", 12).empty());
+    CHECK(gate_of("worker:x", 13) == "cd .claude/worktrees/x && bin/check"); // its own files
+}
+
+TEST_CASE("run facts: a gate that another agent overruled goes as it stands now", "[app][ledger]") {
+    RunFacts facts{"/repo"};
+    facts.begin({});
+    ran(facts, "main", with_args("1", "bash", {{"command", "bin/check"}}), "exit=0 (3 s)\nok");
+    ran(facts,
+        "worker:a",
+        with_args("2", "bash", {{"command", "bin/check"}}),
+        "exit=1 (3 s)\n1 failed",
+        true);
+    ran(facts,
+        "main",
+        with_args("3", "bash", {{"command", "gh pr create --fill"}}),
+        "exit=0 (1 s)\nhttps://github.com/o/r/pull/12");
+    const auto pr = facts.ledger().find(12).value_or(agent::PrEntry{});
+    CHECK(pr.state == "open");
+    CHECK(pr.gate_cmd == "bin/check");
+    CHECK(pr.gate_exit == 1); // in the same checkout: not the 0 main saw
+}
+
+TEST_CASE("run facts: a PR goes with the gate that ran last, a red one too", "[app][ledger]") {
+    RunFacts facts{"/repo"};
+    facts.begin({});
+    ran(facts, "main", with_args("1", "bash", {{"command", "bin/check"}}), "exit=0 (3 s)\nok");
+    ran(facts,
+        "main",
+        with_args("2", "bash", {{"command", "bin/check 2>&1 | tail -5"}}),
+        "exit=0 (3 s)\n1 failed\n[exit codes of the pipe: 1 0]");
+    // Opened, though what followed on the line failed.
+    ran(facts,
+        "main",
+        with_args("3", "bash", {{"command", "gh pr create --fill && gh pr checks --watch"}}),
+        "exit=1 (9 s)\nhttps://github.com/o/r/pull/12\nbuild\tfail",
+        true);
+    const auto pr = facts.ledger().find(12).value_or(agent::PrEntry{});
+    CHECK(pr.number == 12);
+    CHECK(pr.state == "open");
+    CHECK(pr.gate_cmd == "bin/check");
+    CHECK(pr.gate_exit == 1);
 }

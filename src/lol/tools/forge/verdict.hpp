@@ -3,6 +3,8 @@
 // The PR verdict (contracts § 3b): one word the agent acts on, decided by a pure function over the
 // facts one GraphQL call gathered. Table-tested in tests/forge_verdict_test.cpp.
 
+#include "lol/tools/forge/threads.hpp"
+
 #include <boost/json/value.hpp>
 
 #include <chrono>
@@ -12,6 +14,7 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -23,12 +26,12 @@ using TimePoint = std::chrono::system_clock::time_point;
 
 enum class Verdict : std::uint8_t {
     green,       // every check passed, mergeable, no open threads
-    pending,     // checks still running (or GitHub still computing mergeability)
+    pending,     // checks still running, in the merge queue, or GitHub computing mergeability
     failing,     // a check failed: fix the code
     infra,       // every failed job recorded zero steps: never ran; re-run once, no fix attempt
     threads,     // unresolved review threads
     unmergeable, // conflicts, behind, blocked by rules, draft
-    stalled,     // no checks for 15 min, or pending for more than 2 h
+    stalled,     // no checks for 15 min, pending for more than 2 h, or a workflow nobody allowed
     billing,     // a check annotation names a billing/account lock: a money stop
     no_ci,       // no check on the head, and the repository has no CI to give one: never green
 };
@@ -50,6 +53,7 @@ struct Check {
     std::int64_t workflow_id = 0; // its workflow's databaseId: display names can repeat
     std::string app;              // slug of the GitHub App that posted it, also of a status context
     std::string title;            // its own summary line ("Review rate limited")
+    std::string link;             // where its details are, when they are not on GitHub Actions
     std::string workflow;         // the workflow of its run, when Actions ran it
     std::string event;            // what started that run: push, pull_request, …
 };
@@ -58,6 +62,18 @@ struct Check {
 // earlier one: only the newest per name, workflow, event and app stays. The rollup can hold both.
 // Two jobs of one workflow run that share a name both stay: GitHub names no attempt.
 void drop_superseded(std::vector<Check>& checks);
+
+// A person of the repository commented on the PR, outside its threads, and nobody answered yet.
+struct Unanswered {
+    std::string id;      // pr_write reply answers it by this
+    std::string updated; // GitHub's updatedAt: an edit is something new to read
+    std::string author;
+    std::string said; // its first line, cut
+};
+
+// Those among `comments` (answers marked: threads.hpp); never the PR author's own.
+[[nodiscard]] std::vector<Unanswered> unanswered_of(std::span<const ConversationComment> comments,
+                                                    std::string_view opener);
 
 struct PrFacts {
     // Ordered by alignment, the ints and bools last, so the struct carries no padding to speak of.
@@ -79,7 +95,13 @@ struct PrFacts {
     std::vector<std::string> bots_here; // every bot that reviewed or commented on the PR
     std::vector<std::pair<std::string, std::string>> refusals; // bot → how it said it will not
     std::set<std::string> outside;                             // who said something outside threads
-    std::vector<std::string> changed; // the paths it changes; empty when not all were read
+    std::vector<Unanswered> unanswered;                        // of the whole conversation
+    std::vector<std::string> changes_by; // whose latest review requests changes
+    std::vector<std::string> unapproved; // workflows that wait for a maintainer to allow them
+    std::string dropped; // the merge queue's last drop, in words; empty: none, or an earlier head's
+    std::optional<TimePoint> queued_at; // in the merge queue since then
+    std::string queue_state;            // its entry there: "position 2, awaiting_checks"
+    std::vector<std::string> changed;   // the paths it changes; empty when not all were read
     std::string
         files_cursor; // non-empty: `changed` holds a first page; fetch_status pages the rest
     // The check names the base branch requires (branch protection and rulesets). Read only when
@@ -90,6 +112,7 @@ struct PrFacts {
     int review_rounds = 0;    // heads of this PR that bots reviewed
     bool cross_repo = false;  // the head branch lives in another repository (a fork)
     bool merge_queue = false; // the base has a merge queue: it builds on the base's tip itself
+    bool queued = false;      // this PR is in it
     bool draft = false;
     bool checks_incomplete = false; // more contexts than the first page held (fetch_status pages)
     // Read only for a head with no check at all: the repository has no workflow, no check app

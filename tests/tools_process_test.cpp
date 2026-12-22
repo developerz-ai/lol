@@ -166,13 +166,14 @@ TEST_CASE("the user's git config from the environment is kept, lol's added after
                                     {"GIT_CONFIG_VALUE_0", "*"}};
     const auto env = child_environment({});
     auto has = [&](std::string_view kv) { return std::ranges::find(env, kv) != env.end(); };
-    CHECK(has("GIT_CONFIG_COUNT=3"));
+    CHECK(has("GIT_CONFIG_COUNT=4"));
     CHECK(has("GIT_CONFIG_KEY_0=safe.directory"));
     CHECK(has("GIT_CONFIG_VALUE_0=*"));
     CHECK(has("GIT_CONFIG_KEY_1=core.pager"));
     CHECK(has("GIT_CONFIG_VALUE_1=cat"));
     CHECK(has("GIT_CONFIG_KEY_2=core.editor"));
     CHECK(has("GIT_CONFIG_VALUE_2=true"));
+    CHECK(has("GIT_CONFIG_KEY_3=push.autoSetupRemote")); // the first push of a new branch
 }
 
 TEST_CASE("the user's choice of git config files reaches the command", "[tools][process]") {
@@ -192,7 +193,7 @@ TEST_CASE("a broken GIT_CONFIG_COUNT in the environment is replaced by lol's own
           "[tools][process]") {
     const lol::test::ScopedEnv vars{{"GIT_CONFIG_COUNT", "many"}};
     const auto env = child_environment({});
-    CHECK(std::ranges::find(env, std::string("GIT_CONFIG_COUNT=2")) != env.end());
+    CHECK(std::ranges::find(env, std::string("GIT_CONFIG_COUNT=3")) != env.end());
 }
 
 TEST_CASE("a GIT_CONFIG_COUNT whose entries are missing is replaced by lol's own",
@@ -206,7 +207,7 @@ TEST_CASE("a GIT_CONFIG_COUNT whose entries are missing is replaced by lol's own
     ::unsetenv("GIT_CONFIG_VALUE_1"); // NOLINT(concurrency-mt-unsafe): one thread here
     const auto env = child_environment({});
     auto has = [&](std::string_view kv) { return std::ranges::find(env, kv) != env.end(); };
-    CHECK(has("GIT_CONFIG_COUNT=2"));
+    CHECK(has("GIT_CONFIG_COUNT=3"));
     CHECK(has("GIT_CONFIG_KEY_0=core.pager"));
     CHECK(has("GIT_CONFIG_KEY_1=core.editor"));
     CHECK(has("GIT_CONFIG_VALUE_1=true"));

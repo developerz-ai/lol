@@ -97,22 +97,37 @@ struct Alias {
 constexpr std::array kToolAliases{
     Alias{"shell", "bash"},
     Alias{"run_shell_command", "bash"},
+    Alias{"run_terminal_cmd", "bash"},
+    Alias{"execute_command", "bash"},
+    Alias{"exec_command", "bash"},
     Alias{"read_file", "read"},
     Alias{"view", "read"},
     Alias{"ls", "read"}, // a directory reads as its listing
+    Alias{"list_dir", "read"},
+    Alias{"list_directory", "read"},
+    Alias{"grep_search", "grep"},
+    Alias{"search_file_content", "grep"},
     Alias{"str_replace", "edit"},
     Alias{"replace", "edit"},
+    Alias{"search_replace", "edit"},
     Alias{"MultiEdit", "edit"},
     Alias{"write_file", "write"},
+    Alias{"create_file", "write"},
     Alias{"WebFetch", "web"},
     Alias{"WebSearch", "web"},
     Alias{"TodoWrite", "todo"},
+    Alias{"update_plan", "todo"},
 };
 
 // Argument names from the same harnesses; applied only when the schema lacks the alias itself.
 constexpr std::array kArgAliases{
     Alias{"file_path", "path"},
     Alias{"filePath", "path"},
+    Alias{"absolute_path", "path"},
+    Alias{"target_file", "path"},
+    Alias{"dir_path", "path"},
+    Alias{"directory", "path"},
+    Alias{"cmd", "command"},
     Alias{"old_string", "old"},
     Alias{"oldString", "old"},
     Alias{"old_str", "old"},
@@ -122,15 +137,24 @@ constexpr std::array kArgAliases{
     Alias{"replace_all", "all"},
     Alias{"replaceAll", "all"},
     Alias{"run_in_background", "background"},
+    Alias{"is_background", "background"},
+    Alias{"explanation", "description"},
     Alias{"-i", "case_insensitive"},
     Alias{"-C", "context"},
+    Alias{"-A", "context"}, // the wider of the two when -B is there too
+    Alias{"-B", "context"},
+    Alias{"include", "glob"},
     Alias{"head_limit", "max"},
+    Alias{"max_results", "max"},
+    Alias{"limit", "max"},
     Alias{"start_line", "offset"},
     Alias{"url", "urls"},
     Alias{"query", "queries"},
     Alias{"prompt", "question"},
     Alias{"skill", "name"},
     Alias{"todos", "items"},
+    Alias{"plan", "items"},
+    Alias{"step", "text"},
     Alias{"content", "text"},
     Alias{"subagent_type", "role"},
 };
@@ -153,6 +177,9 @@ constexpr std::array kDroppedArgs{
     Dropped{"timeout",
             "silence_ms",
             "no wall-clock limit: a command is killed only after silence_ms without output"},
+    Dropped{"output_mode", "case_insensitive", "the matching lines are always given, by file"},
+    Dropped{"-n", "case_insensitive", "lines are always numbered"},
+    Dropped{"multiline", "case_insensitive", "a match never crosses a line break"},
 };
 
 std::string fold(std::string_view s, bool drop_separators) {
@@ -243,6 +270,11 @@ json::object coerce_object(json::object obj, const json::object& schema) {
     }
     const auto& p = props->get_object();
     for (const auto& a : kArgAliases) {
+        if (!p.contains(a.from) && p.contains(a.to) && obj.contains(a.from) && a.to == "context" &&
+            obj.contains(a.to) && obj[a.from].is_int64() && obj[a.to].is_int64()) {
+            obj[a.to] = std::max(obj[a.from].get_int64(), obj[a.to].get_int64());
+            obj.erase(a.from);
+        }
         if (!p.contains(a.from) && p.contains(a.to) && obj.contains(a.from) &&
             !obj.contains(a.to)) {
             // take the value out first: inserting a.to may grow obj and move every element
@@ -333,9 +365,14 @@ json::value coerce(json::value v, const json::object& schema) {
     if (v.is_array()) {
         if (const auto* items = schema.if_contains("items");
             items != nullptr && items->is_object()) {
+            const bool texts = type_of(items->get_object()) == "string";
             json::array out;
             for (auto& e : v.get_array()) {
-                out.push_back(coerce(e, items->get_object()));
+                // A list of texts sent in the todo list's shape ({"text": …}): the text is meant.
+                const auto* o = texts ? e.if_object() : nullptr;
+                const auto* text = o == nullptr ? nullptr : o->if_contains("text");
+                out.push_back(
+                    text != nullptr && text->is_string() ? *text : coerce(e, items->get_object()));
             }
             return out;
         }
@@ -575,10 +612,12 @@ json::value example_value(const json::value& v, const json::object& schema) {
 json::object example_of(const json::object& schema, const json::object& sent) {
     json::object out;
     const auto* props = schema.if_contains("properties");
-    const auto* req = schema.if_contains("required");
-    if (props == nullptr || !props->is_object() || req == nullptr || !req->is_array()) {
+    if (props == nullptr || !props->is_object()) {
         return out;
     }
+    static const json::array kNoneRequired; // web, pr, mcp, task: what was sent valid still counts
+    const auto* req = schema.if_contains("required");
+    const auto& required = req != nullptr && req->is_array() ? req->get_array() : kNoneRequired;
     const auto& declared = props->get_object();
     std::vector<std::string_view> strays;
     for (const auto& [k, v] : sent) {
@@ -586,7 +625,7 @@ json::object example_of(const json::object& schema, const json::object& sent) {
             strays.push_back(k);
         }
     }
-    for (const auto& r : req->get_array()) {
+    for (const auto& r : required) {
         if (!r.is_string() || !declared.contains(r.get_string())) {
             continue;
         }
@@ -740,16 +779,6 @@ std::string corrected(const Tool& t, std::string_view why, const json::value& se
         }
     }
     auto example = example_of(t.schema, small);
-    // A suggestion that would fail again, is the call that just failed, or holds a text made up
-    // for a field never sent, is no help: then the field list in `why` is the whole answer.
-    // Checked with the big fields as they were sent.
-    auto whole = example;
-    for (const auto k : as_sent) {
-        whole[k] = sent.get_object().at(k);
-    }
-    if (!validate(t.schema, whole) || json::value(whole) == sent || made_up(whole)) {
-        return std::format("{}: {}; you sent {}", t.name, why, shown);
-    }
     // A declared field sent with a bad value is left out of the suggestion: named, so the model
     // does not think it was kept (an unknown field is named in `why` already).
     std::string dropped;
@@ -758,6 +787,18 @@ std::string corrected(const Tool& t, std::string_view why, const json::value& se
             !example.contains(k)) {
             dropped += std::format("{}{}", dropped.empty() ? "" : ", ", std::string_view(k));
         }
+    }
+    // A suggestion that would fail again, is the call that just failed, holds a text made up for a
+    // field never sent, or keeps nothing of what was asked, is no help: then the field list in
+    // `why` is the whole answer.
+    // Checked with the big fields as they were sent.
+    auto whole = example;
+    for (const auto k : as_sent) {
+        whole[k] = sent.get_object().at(k);
+    }
+    if (!validate(t.schema, whole) || json::value(whole) == sent || made_up(whole) ||
+        (whole.empty() && !dropped.empty())) {
+        return std::format("{}: {}; you sent {}", t.name, why, shown);
     }
     std::string rest;
     for (const auto k : as_sent) {

@@ -51,6 +51,7 @@ namespace lol::agent::test {
 namespace asio = boost::asio;
 namespace fs = std::filesystem;
 using provider::Message;
+using provider::Messages;
 
 // ---- message builders ------------------------------------------------------------------------
 
@@ -135,7 +136,7 @@ inline provider::Error fake_error(int status, std::string body) {
 struct Recorded {
     std::string model;
     std::string system;
-    std::vector<Message> messages;
+    Messages messages; // shared with the request: shows if the loop ever changed one it sent
     std::vector<std::string> tools;
     bool wait_out_outages = true;
     std::string session_secret{};
@@ -147,7 +148,7 @@ struct Recorded {
 };
 
 // The text the model was just told: the last message's text and tool results.
-inline std::string last_text(std::span<const Message> messages) {
+inline std::string last_text(const Messages& messages) {
     if (messages.empty()) {
         return {};
     }
@@ -171,7 +172,7 @@ inline std::string last_text(const Recorded& rec) {
     return last_text(rec.messages);
 }
 
-inline std::string all_text(std::span<const Message> messages) {
+inline std::string all_text(const Messages& messages) {
     std::string out;
     for (const auto& m : messages) {
         for (const auto& p : m.parts) {
@@ -245,7 +246,7 @@ public:
             std::scoped_lock lock(mu_);
             Recorded rec{.model = req.model,
                          .system = req.system,
-                         .messages = {req.messages.begin(), req.messages.end()},
+                         .messages = req.messages,
                          .tools = {},
                          .wait_out_outages = req.wait_out_outages,
                          .session_secret = req.session_secret,
@@ -317,6 +318,7 @@ public:
         tools_[name] = Entry{std::move(h), parallel, delay};
     }
 
+    std::map<std::string, boost::json::object> schemas{}; // of a tool; else any object
     std::shared_ptr<tools::Reminders> news{}; // what background work reports, when a test has any
 
     // `from` runs as `to`, as the executor's name repair does (`Edit`, `str_replace` → `edit`).
@@ -324,6 +326,8 @@ public:
 
     std::function<void(std::string_view)> on_step{}; // begin_step, when a test watches it
     std::atomic<std::int64_t> last_window{0};        // the window the last call came with
+    // Of a tool's calls, how long each stood in a queue (CallOutcome::waited).
+    std::map<std::string, std::chrono::steady_clock::duration, std::less<>> waited{};
 
     asio::awaitable<void> begin_step(std::string_view agent) override {
         if (on_step) {
@@ -347,8 +351,12 @@ public:
     std::vector<provider::ToolDef> defs() const override {
         std::vector<provider::ToolDef> out;
         for (const auto& [name, e] : tools_) {
-            out.push_back(
-                provider::ToolDef{name, "fake " + name, boost::json::object{{"type", "object"}}});
+            const auto schema = schemas.find(name);
+            out.push_back(provider::ToolDef{name,
+                                            "fake " + name,
+                                            schema != schemas.end()
+                                                ? schema->second
+                                                : boost::json::object{{"type", "object"}}});
         }
         return out;
     }
@@ -387,7 +395,12 @@ public:
         }
         auto r = it->second.handler(c, ctx);
         --in_flight_;
-        co_return CallOutcome{.result = std::move(r), .tool = ran};
+        const auto queued = waited.find(ran);
+        co_return CallOutcome{.result = std::move(r),
+                              .tool = ran,
+                              .waited = queued == waited.end()
+                                            ? std::chrono::steady_clock::duration{}
+                                            : queued->second};
     }
 
     void begin_turn(std::string_view agent) override {

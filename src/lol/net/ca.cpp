@@ -1,6 +1,8 @@
 #include "lol/net/ca.hpp"
 
+#include <algorithm>
 #include <array>
+#include <cctype>
 #include <filesystem>
 #include <ranges>
 #include <string_view>
@@ -17,6 +19,19 @@ constexpr std::array<std::string_view, 5> kBundles = {
     "/etc/ssl/cert.pem",                                 // Alpine, BSD, macOS
     "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", // RHEL ca-trust
 };
+
+constexpr std::array<std::string_view, 2> kHashedDirs = {
+    "/etc/ssl/certs",                                // Debian, Ubuntu, Alpine, Arch, openSUSE
+    "/etc/pki/ca-trust/extracted/pem/directory-hash" // Fedora, RHEL
+};
+
+// `<8 hex digits>.0`: what OpenSSL opens for a subject.
+bool is_hash_name(std::string_view name) {
+    constexpr std::size_t kHash = 8;
+    return name.size() == kHash + 2 && name.ends_with(".0") &&
+           std::ranges::all_of(name.substr(0, kHash),
+                               [](unsigned char c) { return std::isxdigit(c) != 0; });
+}
 
 } // namespace
 
@@ -51,6 +66,32 @@ find_ca_bundle(const std::string& configured, const EnvLookup& env, const PathPr
         }
     }
     return std::nullopt;
+}
+
+bool names_ca(const EnvLookup& env) {
+    return std::ranges::any_of(std::array{"SSL_CERT_FILE", "SSL_CERT_DIR"}, [&](const char* name) {
+        const char* value = env(name);
+        return value != nullptr && *value != '\0';
+    });
+}
+
+std::optional<std::string> find_ca_dir(const std::function<bool(const std::string& dir)>& hashed) {
+    for (const std::string_view candidate : kHashedDirs) {
+        if (std::string dir(candidate); hashed(dir)) {
+            return dir;
+        }
+    }
+    return std::nullopt;
+}
+
+bool holds_hashed_certificates(const std::string& dir) {
+    std::error_code ec;
+    for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        if (is_hash_name(it->path().filename().string())) {
+            return true;
+        }
+    }
+    return false; // unreadable, or none in it: the bundle answers
 }
 
 bool path_exists(const std::string& path, bool dir) {

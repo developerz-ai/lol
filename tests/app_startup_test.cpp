@@ -25,15 +25,44 @@
 #include <csignal>
 #include <filesystem>
 #include <format>
+#include <fstream>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
 
 using lol::app::BackgroundTasks;
 using namespace std::chrono_literals;
+
+TEST_CASE("app: the checked-out branch is read without a git process", "[app]") {
+    using lol::app::head_branch;
+    const lol::test::TempDir d;
+    const auto put = [&](const std::string& rel, std::string_view text) {
+        std::filesystem::create_directories((d.path() / rel).parent_path());
+        std::ofstream(d.path() / rel) << text;
+    };
+    CHECK(head_branch(d.path()) == std::nullopt); // no .git
+
+    put("main/.git/HEAD", "ref: refs/heads/feat/v1-2\n");
+    CHECK(head_branch(d.path() / "main") == "feat/v1-2");
+
+    // A linked worktree's own HEAD, by an absolute and by a relative gitdir.
+    put("main/.git/worktrees/w/HEAD", "ref: refs/heads/lol/w\n");
+    put("abs/.git", "gitdir: " + (d.path() / "main/.git/worktrees/w").string() + "\n");
+    put("rel/.git", "gitdir: ../main/.git/worktrees/w\n");
+    CHECK(head_branch(d.path() / "abs") == "lol/w");
+    CHECK(head_branch(d.path() / "rel") == "lol/w");
+
+    put("detached/.git/HEAD", std::string(40, 'a') + "\n");
+    CHECK(head_branch(d.path() / "detached") == "");
+    put("reftable/.git/HEAD", "ref: refs/heads/.invalid\n");
+    CHECK(head_branch(d.path() / "reftable") == std::nullopt);
+    put("odd/.git/HEAD", "ref: refs/remotes/origin/main\n");
+    CHECK(head_branch(d.path() / "odd") == std::nullopt);
+}
 
 TEST_CASE("app: a failing background task is reported once, with its name", "[app]") {
     std::mutex m;
@@ -92,7 +121,7 @@ TEST_CASE("app: join waits for a running task to finish, without asking it to st
 
 TEST_CASE("app: harden_process ignores SIGPIPE and raises the fd limit", "[app]") {
     // Both are put back on every exit: a shard runs many cases in this process.
-    const lol::test::ScopedSignal sigpipe(SIGPIPE);
+    const lol::test::ScopedSignal sigpipe(SIGPIPE, SIG_DFL); // the test binary ignores it
     const lol::test::ScopedRlimit nofile(RLIMIT_NOFILE);
     REQUIRE((sigpipe.ok() && nofile.ok()));
     lol::app::harden_process();
@@ -152,6 +181,22 @@ TEST_CASE("app: join stops a periodic task in its wait at once", "[app][concurre
     CHECK(rounds == 1);
 }
 
+TEST_CASE("app: a periodic task that waits before its first round has not run when join stops it",
+          "[app][concurrency]") {
+    std::atomic<int> rounds{0};
+    BackgroundTasks tasks([](std::string_view, std::string_view) {});
+    tasks.start_periodic(
+        "maintenance",
+        std::chrono::hours{24},
+        [&](const std::stop_token&) {
+            ++rounds;
+            return std::string{};
+        },
+        std::chrono::hours{24});
+    tasks.join();
+    CHECK(rounds == 0);
+}
+
 TEST_CASE("app: run_at_low_priority lowers the thread, and only it", "[app]") {
     int policy = -1;
     int nice = 0;
@@ -201,6 +246,18 @@ TEST_CASE("app: maintenance runs at start and again 24 h later in the same proce
     }
     const std::scoped_lock lock(m);
     CHECK(reports.empty());
+}
+
+TEST_CASE("app: maintenance is a newer lol's once it migrated lol.db", "[app][store]") {
+    const lol::store::test::TempDir dir;
+    const auto paths = lol::store::test::paths_of(dir);
+    REQUIRE(lol::store::Db::open(paths.db()).has_value());
+    SQLite::Database raw(paths.db().string(), SQLite::OPEN_READWRITE);
+    raw.exec(std::format("PRAGMA user_version = {}", lol::store::schema_version() + 1));
+    const lol::store::test::FakeClock clock;
+    // Said on the screen of a run that is none the worse for it, every day it goes on.
+    CHECK(lol::app::maintenance_task(paths, clock.now())(std::stop_token{}).empty());
+    CHECK(raw.execAndGet("SELECT COUNT(*) FROM kv").getInt() == 0); // not even claimed
 }
 
 TEST_CASE("app: exit stops maintenance without waiting for its VACUUM, and gives the day back",

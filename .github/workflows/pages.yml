@@ -11,6 +11,8 @@ on:
       - 'docs/idea/**'
       - 'install.sh'
       - 'README.md'
+      - 'bench/baseline.json'
+      - 'bench/budgets.json'
       - '.github/workflows/pages.yml'
   pull_request:
     paths:
@@ -19,6 +21,8 @@ on:
       - 'docs/idea/**'
       - 'install.sh'
       - 'README.md'
+      - 'bench/baseline.json'
+      - 'bench/budgets.json'
       - '.github/workflows/pages.yml'
   release:
     types: [published]

@@ -123,7 +123,9 @@ asio::awaitable<agent::StaffPicks> AutoStaff::pick(std::string main_ref) {
         const auto index = co_await asio::co_spawn(
             here, scores(), asio::cancel_after(kFirstUse, asio::use_awaitable));
         // Without Epoch's index, pick_staff falls back to prices.
-        co_return agent::pick_staff(main_ref, served, index ? *index : provider::ScoreIndex{});
+        auto picks = agent::pick_staff(main_ref, served, index ? *index : provider::ScoreIndex{});
+        log::info("auto staff: picked: plan {}, worker {}", picks.plan, picks.worker);
+        co_return picks;
     } catch (const std::exception& e) { // a list or the index took too long, or Esc
         log::warn("auto staff: every role runs on main: {}", e.what());
     }

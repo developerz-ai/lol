@@ -1,0 +1,18 @@
+event: message_start
+data: {"type":"message_start","message":{"id":"gen-1","type":"message","role":"assistant","model":"z-ai/glm-test","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":0,"output_tokens":0}}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Done."}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"input_tokens":530,"output_tokens":210,"cache_read_input_tokens":8960,"cache_creation_input_tokens":0,"cost":0.003576,"is_byok":false,"cost_details":{"upstream_inference_cost":null,"upstream_inference_prompt_cost":0.002652,"upstream_inference_completions_cost":0.000924}}}
+
+event: message_stop
+data: {"type":"message_stop"}
+

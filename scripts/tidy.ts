@@ -27,6 +27,7 @@ import {
   Files,
   type Fingerprint,
   fingerprint,
+  forClang,
   KEEP_MS,
   type KeyInputs,
   rerooted,
@@ -168,7 +169,9 @@ export async function lint(
   const places = { root: d.root, build: d.build, scratch };
   // clang-tidy reads this copy, not the build dir's: the commands it runs are the ones in the key,
   // whatever a cmake beside us rewrites meanwhile.
-  const commands = new Map([...files].map(([file, all]) => [file, distinctCommands(all)]));
+  const commands = new Map(
+    [...files].map(([file, all]) => [file, distinctCommands(all.map(forClang))]),
+  );
   writeFileSync(
     join(scratch, 'compile_commands.json'),
     JSON.stringify([...commands.values()].flat()),

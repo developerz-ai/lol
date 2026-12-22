@@ -1,6 +1,6 @@
 # Ring buffers in practice
 
-A **ring buffer** keeps the *last* N items in fixed memory, which is exactly what a build log tail needs. See [the queues post](https://blog.example/posts/queues) and [the spec](https://example.org/spec#ring).
+A **ring buffer** keeps the *last* N items in fixed memory, which is exactly what a build log tail needs. See [the queues post](/posts/queues) and [the spec](https://example.org/spec#ring).
 
 ## Why the tail
 
@@ -25,4 +25,4 @@ tail.push_back(line);
 | 50 KB | cheap |
 | 2 GB \| log | 58 KB |
 
-Inline `push_back` and an image: ![ring diagram](https://blog.example/img/ring.png)
+Inline `push_back` and an image: ![ring diagram](/img/ring.png)

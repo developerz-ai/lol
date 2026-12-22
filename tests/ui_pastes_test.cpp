@@ -44,6 +44,20 @@ TEST_CASE("ui pastes: only a whole mark of a real paste stands for its text", "[
     CHECK(pastes.expand(second) == "about " + mark);
 }
 
+TEST_CASE("ui pastes: characters that reorder text are sent as pasted, and never shown", "[ui]") {
+    // A translated string: isolates around what is filled in. Losing them would damage the file.
+    const std::string line = "welcome = שלום \u2068{ $user }\u2069 日本";
+    CHECK(clean_paste(line) == line);
+    CHECK(clean_paste("rm \u202a\u202egpj\u202c") == "rm \u202a\u202egpj\u202c");
+    CHECK(clean_paste("\u2068\xc2\x9b\u2069\xe2\x81") == "\u2068\ufffd\u2069\ufffd\ufffd");
+    CHECK_FALSE(shows_whole(line));
+    CHECK(shows_whole("שלום\u200f 日本 “…” ─"));
+    Pastes pastes;
+    const auto mark = pastes.keep(line);
+    CHECK(mark == "[pasted #1: 29 characters]");
+    CHECK(pastes.expand("fix " + mark) == "fix " + line);
+}
+
 TEST_CASE("ui pastes: a few lines show whole, a long one or a long line as its mark", "[ui]") {
     CHECK(shows_whole("a\nb\nc\nd\ne\nf\ng"));
     CHECK(shows_whole("1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n"));

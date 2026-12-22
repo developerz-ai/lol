@@ -1,15 +1,16 @@
 #include "lol/tools/mcp/config.hpp"
 
 #include "lol/tools/fs.hpp"
+#include "lol/tools/mcp/formats.hpp"
 #include "lol/tools/state.hpp"
 
-#include <boost/json/error.hpp>
-#include <boost/json/parser.hpp>
 #include <boost/json/value.hpp>
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdlib>
 #include <format>
+#include <set>
 #include <utility>
 
 namespace lol::tools::mcp {
@@ -70,7 +71,7 @@ expand_field(const json::value& v, const EnvLookup& env, std::string& missing) {
         if (missing.empty()) {
             missing = r.error();
         }
-        return std::string();
+        return std::string(v.get_string()); // as written: no value equals it
     }
     return *r;
 }
@@ -138,9 +139,9 @@ std::expected<ServerConfig, std::string> parse_server(std::string_view name,
             return std::unexpected(std::string(R"(needs "command" (stdio) or "url" (http))"));
         }
         auto command = expand_field(*cmd, env, missing);
-        // An unset ${VAR} empties the command but is not malformed: the server is kept and shown
-        // down with the variable to export, so a same-named global server cannot take its place.
-        if (!command || (command->empty() && missing.empty())) {
+        // An unset ${VAR} is not malformed: the server is kept and shown down with the variable to
+        // export, so a same-named global server cannot take its place.
+        if (!command || command->empty()) {
             return std::unexpected(std::string("command must be a non-empty string"));
         }
         c.command = std::move(*command);
@@ -161,81 +162,203 @@ std::expected<ServerConfig, std::string> parse_server(std::string_view name,
             return std::unexpected(e.error());
         }
         c.env = std::move(*e);
+        if (const auto* cwd = o.if_contains("cwd"); cwd != nullptr) {
+            auto dir = expand_field(*cwd, env, missing);
+            if (!dir) {
+                return std::unexpected("cwd " + dir.error());
+            }
+            c.cwd = std::move(*dir);
+        }
     } else {
         return std::unexpected(std::format("unknown type \"{}\"", type));
     }
-    if (!missing.empty()) {
+    if (missing.starts_with("env:")) { // ${env:TOKEN}
+        missing.erase(0, std::string_view("env:").size());
+    }
+    if (missing.contains(':')) { // ${input:token}, ${command:x}, {file:p}
+        c.skip_reason = std::format("only its own editor or agent can fill in {} (fix: put the "
+                                    "server in .mcp.json, with an env variable there)",
+                                    missing);
+    } else if (!missing.empty()) {
         c.skip_reason = std::format("missing env {} (fix: export {}=…)", missing, missing);
     }
     return c;
 }
 
-} // namespace
+// A config file is a few KB; ~/.claude.json also holds every project's history.
+constexpr std::size_t kMaxFile = 1024UZ * 1024;
+constexpr std::size_t kMaxClaudeState = 64UZ * 1024 * 1024;
 
-ParseResult
-parse(std::string_view json_text, const std::filesystem::path& source, const EnvLookup& env) {
-    ParseResult out;
-    boost::system::error_code ec;
-    json::parser parser;
-    const auto read = parser.write_some(json_text.data(), json_text.size(), ec);
-    if (!ec && read < json_text.size()) {
-        ec = json::error::extra_data;
+bool lols_own(const std::filesystem::path& file) {
+    return file.filename() == ".mcp.json" ||
+           (file.filename() == "mcp.json" && file.parent_path().filename() == ".lol");
+}
+
+// `env` with the names Cursor and VS Code put in `${…}`.
+EnvLookup with_editor_names(const EnvLookup& env, const std::filesystem::path& root) {
+    return [&env, &root](std::string_view name) -> std::optional<std::string> {
+        if (name.starts_with("env:")) {
+            return env(name.substr(4));
+        }
+        if (name == "workspaceFolder" && !root.empty()) {
+            return root.string();
+        }
+        if (name == "workspaceFolderBasename" && !root.empty()) {
+            return root.filename().string();
+        }
+        if (name == "userHome") {
+            return env("HOME");
+        }
+        if (name == "pathSeparator" || name == "/") {
+            return "/";
+        }
+        return env(name);
+    };
+}
+
+// nullopt: no config as a whole.
+std::optional<ConfigFile> read_config(std::string_view text,
+                                      const std::filesystem::path& source,
+                                      const EnvLookup& env,
+                                      const std::filesystem::path& root,
+                                      std::vector<std::string>& problems) {
+    auto entries = entries_of(text, format_of(source), source, root, env);
+    if (!entries) {
+        problems.push_back(std::move(entries.error()));
+        return std::nullopt;
     }
-    if (ec) {
-        // file:line:column, as compilers name a place: an editor opens it there.
-        const auto before = json_text.substr(0, std::min(read, json_text.size()));
-        const auto line = std::ranges::count(before, '\n') + 1;
-        const auto column = before.size() - (before.rfind('\n') + 1) + 1; // npos + 1 is 0
-        out.errors.push_back(
-            std::format("{}:{}:{}: not JSON: {}", source.string(), line, column, ec.message()));
-        return out;
-    }
-    const auto doc = parser.release();
-    if (!doc.is_object()) {
-        out.errors.push_back(std::format("{}: must be a JSON object", source.string()));
-        return out;
-    }
-    const auto* servers = doc.get_object().if_contains("mcpServers");
-    if (servers == nullptr) {
-        return out;
-    }
-    if (!servers->is_object()) {
-        out.errors.push_back(std::format("{}: mcpServers must be an object", source.string()));
-        return out;
-    }
-    for (const auto& [name, v] : servers->get_object()) {
-        auto c = parse_server(name, v, source, env);
-        if (!c) {
-            out.errors.push_back(std::format(
-                "{}: server {}: {}", source.string(), std::string_view(name), c.error()));
+    ConfigFile out;
+    const auto names = with_editor_names(env, root);
+    for (auto& entry : *entries) {
+        if (entry.turned_down) {
+            out.turned_down.push_back(std::move(entry.name));
             continue;
         }
-        out.servers.push_back(std::move(*c));
+        if (entry.off) {
+            out.off.push_back(std::move(entry.name));
+            continue;
+        }
+        auto server = parse_server(entry.name, entry.server, source, names);
+        if (!server) {
+            problems.push_back(
+                std::format("{}: server {}: {}", source.string(), entry.name, server.error()));
+            continue;
+        }
+        server->local = entry.local;
+        out.servers.push_back(std::move(*server));
     }
     return out;
 }
 
-ParseResult load(std::span<const std::filesystem::path> files, const EnvLookup& env) {
+// Whether two agents' entries are one server, whatever they call it: every byte that says where it
+// is. Nothing looser, not `/mcp/` for `/mcp` nor `.` for no directory: the one may get the other's
+// credentials, and a key sent to the wrong place costs more than a server listed twice.
+bool same_server(const ServerConfig& a, const ServerConfig& b) {
+    using Pair = KeyValues::value_type;
+    return a.kind == b.kind && a.url == b.url && a.command == b.command && a.args == b.args &&
+           a.cwd.native() == b.cwd.native() &&
+           std::ranges::equal(a.env, b.env, {}, &Pair::first, &Pair::first);
+}
+
+KeyValues& credentials(ServerConfig& c) {
+    return c.kind == Kind::http ? c.headers : c.env;
+}
+
+// `later` is the server `have` already is. true: merged; false: a second account on it.
+bool merge(ServerConfig& have, ServerConfig& later) {
+    auto& mine = credentials(have);
+    auto& theirs = credentials(later);
+    if (later.skip_reason.empty() && !have.skip_reason.empty()) { // it lacks something: the whole
+        later.name = std::move(have.name);
+        have = std::move(later);
+        return true;
+    }
+    if (later.skip_reason.empty() && mine.empty()) {
+        mine = std::move(theirs);
+        return true;
+    }
+    return !later.skip_reason.empty() || theirs.empty() || theirs == mine;
+}
+
+} // namespace
+
+ParseResult parse(std::string_view text,
+                  const std::filesystem::path& source,
+                  const EnvLookup& env,
+                  const std::filesystem::path& root) {
     ParseResult out;
-    for (const auto& f : files) {
+    if (auto file =
+            read_config(text, source, env, root, lols_own(source) ? out.errors : out.notes)) {
+        out.servers = std::move(file->servers);
+    }
+    return out;
+}
+
+ParseResult load(std::span<const std::filesystem::path> files,
+                 const EnvLookup& env,
+                 const std::filesystem::path& root,
+                 const ConfigFiles& last) {
+    ParseResult out;
+    std::vector<ServerConfig> found;
+    std::set<std::pair<Format, std::string>> off;
+    for (const auto& file : files) {
         std::error_code ec;
-        if (!std::filesystem::is_regular_file(f, ec)) {
+        if (!std::filesystem::is_regular_file(file, ec)) {
             continue;
         }
-        auto text = read_file(f);
-        if (!text) {
-            out.errors.push_back(text.error());
-            continue;
+        auto& problems = lols_own(file) ? out.errors : out.notes;
+        const auto format = format_of(file);
+        auto text =
+            read_file_upto(file, format == Format::claude_state ? kMaxClaudeState : kMaxFile);
+        const auto body = text ? std::move(*text) : std::nullopt;
+        std::optional<ConfigFile> content;
+        if (body) {
+            content = read_config(*body, file, env, root, problems);
+        } else {
+            problems.push_back(text
+                                   ? std::format("{}: too large to be an MCP config", file.string())
+                                   : std::move(text.error()));
         }
-        auto one = parse(*text, f, env);
-        out.errors.insert(out.errors.end(), one.errors.begin(), one.errors.end());
-        for (auto& s : one.servers) {
-            const bool shadowed = std::ranges::any_of(
-                out.servers, [&s](const ServerConfig& have) { return have.name == s.name; });
-            if (!shadowed) {
-                out.servers.push_back(std::move(s));
+        if (!content) {
+            const auto before = last.find(file);
+            if (before == last.end()) {
+                continue;
+            }
+            content = before->second;
+        }
+        out.files.emplace(file, *content);
+        for (auto& server : content->servers) {
+            if (!off.contains({format, server.name})) {
+                found.push_back(std::move(server));
             }
         }
+        for (auto& name : content->off) {
+            off.emplace(format, std::move(name));
+        }
+        for (const auto& name : content->turned_down) {
+            const auto theirs = [&](const ServerConfig& server) {
+                return server.name == name && server.source.filename() == ".mcp.json";
+            };
+            if (std::erase_if(found, theirs) > 0) {
+                out.notes.push_back(std::format("{}: server {}: turned down in Claude Code ({})",
+                                                (root / ".mcp.json").string(),
+                                                name,
+                                                file.string()));
+            }
+        }
+    }
+    std::ranges::stable_partition(found, &ServerConfig::local);
+    for (auto& server : found) {
+        bool same = false;
+        for (auto& have : out.servers) {
+            // Two entries of one file are two on purpose.
+            same = same || (have.source != server.source && same_server(have, server) &&
+                            merge(have, server));
+        }
+        if (same || std::ranges::contains(out.servers, server.name, &ServerConfig::name)) {
+            continue;
+        }
+        out.servers.push_back(std::move(server));
     }
     return out;
 }
@@ -243,13 +366,16 @@ ParseResult load(std::span<const std::filesystem::path> files, const EnvLookup& 
 std::vector<std::filesystem::path> default_files(const std::filesystem::path& project_root,
                                                  const std::filesystem::path& home) {
     std::vector<std::filesystem::path> out;
-    if (!project_root.empty()) {
-        out.push_back(project_root / ".mcp.json");
-    }
-    if (!home.empty()) {
-        out.push_back(home / ".lol" / "mcp.json");
-        out.push_back(home / ".claude.json");
-    }
+    const auto add = [&out](const std::filesystem::path& dir, const std::vector<Place>& places) {
+        for (const auto& place : places) {
+            // Once, when home is the project.
+            if (auto file = dir / place.path; !dir.empty() && !std::ranges::contains(out, file)) {
+                out.push_back(std::move(file));
+            }
+        }
+    };
+    add(project_root, project_places());
+    add(home, home_places());
     return out;
 }
 
@@ -277,6 +403,9 @@ std::string config_hash(const ServerConfig& c) {
         mix(acc, k);
     }
     mix(acc, c.url);
+    if (!c.cwd.empty()) {
+        mix(acc, "cwd:" + c.cwd.string());
+    }
     return std::format("{:016x}", hash_bytes(acc));
 }
 

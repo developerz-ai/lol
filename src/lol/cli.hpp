@@ -34,8 +34,10 @@ struct Bug {
 // The REPL (`lol [prompt]`) and headless runs (`lol -p prompt`) share one shape.
 struct Run {
     std::string prompt;
-    std::string model;  // -m: alias | profile/provider/model; empty = the persistent default
-    std::string resume; // -c: "last"; -r: "pick", or a positive session index
+    std::string model; // -m: alias | profile/provider/model; empty = the persistent default
+    // -c: "last"; -r: "pick", or "2" for the 2nd latest session here; --resume=id:83: "id:83",
+    // exactly that one.
+    std::string resume;
     std::string worktree;
     // Caps for scripts that want them; off unless passed (docs/idea/03-agent-loop.md).
     std::optional<double> max_cost_usd;
@@ -55,6 +57,16 @@ struct ParseError {
 };
 
 [[nodiscard]] std::expected<Command, ParseError> parse(std::span<const std::string_view> args);
+
+// What stands before a session's own number in `--resume=id:83`.
+inline constexpr std::string_view kSessionId = "id:";
+
+// The command that goes on with a headless run started as `run`, with the caps and the worktree it
+// had: `lol -p --resume=id:83 --max-cost 5`. It names the run's own session, whatever ran since.
+// `answers`: it stopped to ask, and its answers go in the place of `<answers>`. The model is the
+// session's, so it is not named. Empty without a session (0): it was never saved, and any
+// other command would go on with another run.
+[[nodiscard]] std::string next_command(const Run& run, bool answers, std::int64_t session);
 
 // The help for `topic` (a subcommand name), or for the whole CLI when it is empty or unknown.
 [[nodiscard]] std::string_view help_text(std::string_view topic = {});

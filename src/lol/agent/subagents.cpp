@@ -1,17 +1,23 @@
 #include "lol/agent/subagents.hpp"
 
 #include "lol/agent/ask.hpp"
+#include "lol/agent/claims.hpp"
 #include "lol/agent/files.hpp"
 #include "lol/agent/history.hpp"
 #include "lol/agent/judge.hpp"
+#include "lol/agent/tree_audit.hpp"
 #include "lol/prompt/render.hpp"
 #include "lol/store/heavy.hpp"
 #include "lol/tools/fs.hpp"
 
 #include <boost/asio/as_tuple.hpp>
+#include <boost/asio/bind_cancellation_slot.hpp>
+#include <boost/asio/cancellation_signal.hpp>
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/detached.hpp>
+#include <boost/asio/steady_timer.hpp>
 #include <boost/asio/strand.hpp>
+#include <boost/asio/this_coro.hpp>
 #include <boost/asio/use_awaitable.hpp>
 #include <boost/json.hpp>
 
@@ -24,7 +30,9 @@
 #include <iterator>
 #include <optional>
 #include <set>
+#include <span>
 #include <thread>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 
@@ -47,6 +55,18 @@ constexpr std::string_view kPlanFiles = "docs/plans/**";
 
 bool read_only_role(std::string_view role) {
     return role == "explore" || role == "review" || role == "advisor";
+}
+
+// Two spellings of one commit: one is a prefix of the other, of at least 7 digits.
+bool same_commit(std::string_view a, std::string_view b) {
+    const auto n = std::min(a.size(), b.size());
+    return n >= 7 && a.substr(0, n) == b.substr(0, n);
+}
+
+// `id` first, whatever stands behind it.
+void lead_with(std::vector<std::string>& models, const std::string& id) {
+    std::erase(models, id);
+    models.insert(models.begin(), id);
 }
 
 // What an advisor is given in place of the tools: none. Its answer comes from the brief.
@@ -78,9 +98,11 @@ boost::json::object task_schema() {
               boost::json::object{
                   {"type", "string"},
                   {"description",
-                   "worker (default) | explore | review | plan | advisor (no tools, no repo: "
-                   "advice from the brief alone) | a repo role"}}},
-             {"prompt", str},
+                   "worker (default) | explore | review | plan | advisor (sees the brief alone) | "
+                   "a repo role"}}},
+             {"prompt",
+              boost::json::object{{"type", "string"},
+                                  {"description", "the brief; only stop goes without"}}},
              {"why",
               boost::json::object{{"type", "string"}, {"description", "what the answer feeds"}}},
              {"files_owned",
@@ -101,11 +123,13 @@ boost::json::object task_schema() {
               boost::json::object{
                   {"type", "string"},
                   {"description", "its own branch lol/<name>, for a second PR in flight"}}},
-             {"background",
+             {"stop",
               boost::json::object{{"type", "boolean"},
-                                  {"description", "return at once; the report comes as mail"}}},
+                                  {"description", "with id: end it now, it keeps its context"}}},
+             {"background",
+              boost::json::object{{"type", "boolean"}, {"description", "return at once"}}},
          }},
-        {"required", boost::json::array{"prompt"}},
+        // Nothing is `required`: `stop` takes no prompt, and task() asks for one otherwise.
     };
 }
 
@@ -136,7 +160,7 @@ thinking_of(const boost::json::object& args) {
     return std::unexpected(std::string{"thinking must be one of: off, low, medium, high"});
 }
 
-std::string join(const std::vector<std::string>& items, std::string_view sep) {
+std::string join(std::span<const std::string> items, std::string_view sep) {
     std::string out;
     for (const auto& i : items) {
         if (!out.empty()) {
@@ -145,6 +169,14 @@ std::string join(const std::vector<std::string>& items, std::string_view sep) {
         out += i;
     }
     return out;
+}
+
+// The first kAuditPaths of `items`, then how many more.
+std::string some_of(const std::vector<std::string>& items) {
+    const auto shown = std::min(items.size(), kAuditPaths);
+    const auto more = items.size() - shown;
+    return join(std::span(items).first(shown), ", ") +
+           (more == 0 ? std::string{} : std::format(" and {} more", more));
 }
 
 CallOutcome error(const provider::ToolCall& call, std::string text) {
@@ -163,22 +195,26 @@ std::string format_duration(std::chrono::steady_clock::duration d) {
 
 namespace {
 
-std::string_view trim_chars(std::string_view s, std::string_view chars) {
-    while (!s.empty() && chars.contains(s.front())) {
-        s.remove_prefix(1);
+// The skills a member is offered: main's, less lol's own workflows that spawn agents, own git or
+// talk to the user, which its prompt forbids. A repo's skill of such a name stays, and so does
+// `planx` for a planner, whose brief loads it.
+std::string member_skills(std::span<const imports::SkillDef> skills, bool plans) {
+    static constexpr std::array<std::string_view, 6> kForMain{
+        "deep-dive", "feature", "hive", "init", "planx", "status-report"};
+    const auto index = imports::render_skill_index(skills);
+    std::string out;
+    for (std::string_view rest = index; !rest.empty();) {
+        const auto line = next_piece(rest, '\n');
+        const auto name = trim_chars(line.substr(0, line.find(':')), "- ");
+        const bool of_repo = std::ranges::any_of(
+            skills, [&](const imports::SkillDef& s) { return s.name == name && !s.builtin; });
+        if (std::ranges::contains(kForMain, name) && !of_repo && !(plans && name == "planx")) {
+            continue;
+        }
+        out += line;
+        out += '\n';
     }
-    while (!s.empty() && chars.contains(s.back())) {
-        s.remove_suffix(1);
-    }
-    return s;
-}
-
-// The next `sep`-separated piece of `rest`, which moves past it; views into the caller's text.
-std::string_view next_piece(std::string_view& rest, char sep) {
-    const auto end = rest.find(sep);
-    const auto piece = rest.substr(0, end);
-    rest.remove_prefix(end == std::string_view::npos ? rest.size() : end + 1);
-    return piece;
+    return out;
 }
 
 // The literal directories of a glob: `src/net/**` → `src/net`.
@@ -239,139 +275,6 @@ std::string file_slug(std::string_view name) {
     return out;
 }
 
-// One line of a final report, trimmed.
-std::string_view status_line(std::string_view report) {
-    while (!report.empty()) {
-        if (auto line = trim_chars(next_piece(report, '\n'), " \t\r");
-            line.starts_with("Status:")) {
-            return line;
-        }
-    }
-    return {};
-}
-
-// The `Ran:` entries of a report: `<command> → <result>`, one per line or `;`-separated.
-std::vector<std::pair<std::string, std::string>> ran_claims(std::string_view report) {
-    std::vector<std::pair<std::string, std::string>> out;
-    bool in_ran = false;
-    for (auto rest = report; !rest.empty();) {
-        auto line = trim_chars(next_piece(rest, '\n'), " \t\r");
-        if (line.starts_with("Ran:")) {
-            in_ran = true;
-            line.remove_prefix(4);
-        } else if (in_ran) {
-            // The report's next field: `Assumed:`, `Not done:`, `Collisions:`.
-            const auto colon = line.find(':');
-            const bool field = colon != std::string_view::npos && colon > 0 && colon < 12 &&
-                               std::isupper(static_cast<unsigned char>(line.front())) != 0;
-            if (line.empty() || line.starts_with("```") || field) {
-                in_ran = false;
-                continue;
-            }
-        } else {
-            continue;
-        }
-        for (auto items = line; !items.empty();) {
-            auto item = next_piece(items, ';');
-            auto arrow = item.find("→");
-            auto width = std::string_view{"→"}.size();
-            if (arrow == std::string_view::npos) {
-                arrow = item.find("->");
-                width = 2;
-            }
-            if (arrow == std::string_view::npos) {
-                continue;
-            }
-            auto cmd = trim_chars(item.substr(0, arrow), " \t`-*");
-            std::string result;
-            for (const char c : item.substr(arrow + width)) {
-                result += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-            }
-            if (!cmd.empty()) {
-                out.emplace_back(std::string(cmd), std::move(result));
-            }
-        }
-    }
-    return out;
-}
-
-// Does a `Ran:` result say the command passed? A zero count of failures (`12 passed, 0 failed`,
-// `0 errors`) says so; any other mention of a failure or an error does not.
-bool claims_pass(std::string_view result) {
-    std::string rest(result);
-    bool zero_failures = false;
-    for (const std::string_view zero :
-         {"0 failed", "0 failures", "0 failure", "0 errors", "0 error"}) {
-        for (auto at = rest.find(zero); at != std::string::npos; at = rest.find(zero, at + 1)) {
-            if (at == 0 || std::isdigit(static_cast<unsigned char>(rest[at - 1])) == 0) {
-                rest.replace(at, zero.size(), " ");
-                zero_failures = true;
-            }
-        }
-    }
-    if (rest.contains("fail") || rest.contains("error")) {
-        return false;
-    }
-    return zero_failures || std::ranges::any_of(
-                                std::array<std::string_view, 6>{
-                                    "pass", "ok", "exit 0", "exit=0", "green", "succeed"},
-                                [&](std::string_view w) { return rest.contains(w); });
-}
-
-// The words of a plain command (no quotes, see ran_exactly), without the wrappers that do not
-// change what it runs (`heavy`, `time`, `nice`, `env`, `VAR=value`).
-std::vector<std::string_view> command_words(std::string_view command) {
-    std::vector<std::string_view> words;
-    for (auto rest = command; !rest.empty();) {
-        if (auto word = next_piece(rest, ' '); !word.empty()) {
-            words.push_back(word);
-        }
-    }
-    auto first = words.begin();
-    while (first != words.end() && (*first == "heavy" || *first == "time" || *first == "nice" ||
-                                    *first == "env" || *first == "command" || *first == "exec" ||
-                                    (first->contains('=') && !first->starts_with('-')))) {
-        ++first;
-    }
-    return {first, words.end()};
-}
-
-// Is a bash call's recorded line, and so its exit, the claimed command's own? The shell is not
-// parsed: only a plain line counts, the claimed command word for word, optionally after `cd <dir>
-// &&` steps and wrappers (heavy, env), optionally ending in `2>&1`. A quote, `#`, `;`, `|`, `<`,
-// `>`, a lone `&`, `$` or a backtick anywhere makes it no evidence: the worker can run the
-// command plainly.
-bool ran_exactly(std::string_view recorded, std::string_view claimed) {
-    const auto want = command_words(claimed);
-    auto line = trim_chars(recorded, " \t");
-    if (constexpr std::string_view kMerged = " 2>&1"; line.ends_with(kMerged)) {
-        line = trim_chars(line.substr(0, line.size() - kMerged.size()), " \t");
-    }
-    if (want.empty() || line.find_first_of("'\"`#;|<>$\\\n\r") != std::string_view::npos) {
-        return false;
-    }
-    std::vector<std::string_view> steps;
-    for (auto rest = line;;) {
-        const auto at = rest.find('&');
-        if (at == std::string_view::npos) {
-            steps.push_back(rest);
-            break;
-        }
-        if (rest.substr(at, 2) != "&&") {
-            return false; // a background `&`: its exit is not waited for
-        }
-        steps.push_back(rest.substr(0, at));
-        rest.remove_prefix(at + 2);
-    }
-    for (std::size_t i = 0; i + 1 < steps.size(); ++i) {
-        const auto words = command_words(steps[i]);
-        if (words.size() != 2 || words[0] != "cd") {
-            return false; // only `cd <dir>` may come first
-        }
-    }
-    return std::ranges::equal(command_words(steps.back()), want);
-}
-
 } // namespace
 
 std::size_t max_worktrees(int heavy_slots) {
@@ -394,23 +297,34 @@ struct Hive::Member {
     std::string system; // prompts/subagent.md, rendered at its spawn
     fs::path cwd;
     std::string worktree;       // its PR's worktree; empty = it runs in the checkout
-    bool beside = false;        // another worktree member ran while it did: its worktree was needed
     std::shared_ptr<void> hold; // its worktree's live marker, for as long as the member exists
-    bool read_only = false;
-    bool plans = false;
-    bool advises = false; // `advisor`: no tools, no repo, no audit; its brief is all it has
     std::shared_ptr<const imports::RoleDef> role_def; // null = a built-in role
     std::unique_ptr<ToolSet> tools;
     std::unique_ptr<Agent> agent; // null while evicted
     std::shared_ptr<Mailbox> inbox;
     std::string summary; // its last report, short: what stays of an evicted member
     fs::path saved;      // its history while evicted
-    std::shared_ptr<const std::string> parked; // that history until its file is complete
+    std::shared_ptr<const std::string> parked;       // that history until its file is complete
+    int sent_back = 0;                               // follow-ups: how often its work did not pass
+    int unanswered = 0;                              // main's messages since it last said anything
+    std::chrono::steady_clock::time_point started{}; // its run
+
+    // Since when it is at the step it is at: it looks at its mail between two.
+    [[nodiscard]] std::chrono::steady_clock::time_point step_since() const {
+        return inbox ? std::max(started, inbox->looked_at()) : started;
+    }
+
+    asio::cancellation_signal leave_line; // a background run's wait for a slot; on its strand
+    std::uint64_t finished = 0; // when its last run ended (Hive::finished_): the oldest go first
+    bool beside = false;        // another worktree member ran while it did: its worktree was needed
+    bool read_only = false;
+    bool plans = false;
+    bool advises = false; // `advisor`: no tools, no repo, no audit; its brief is all it has
     bool busy = false;
-    int sent_back = 0;             // follow-ups: how often its work did not pass
-    bool cancel_requested = false; // Esc before the agent existed: honoured once it does
+    bool background = false;       // this run's report goes out as mail
+    bool waiting = true;           // taken for a run that has no slot yet
+    bool cancel_requested = false; // before the agent existed, or while it waited for a slot
     bool restacking = false;       // idle, its base being merged in: no follow-up meanwhile
-    std::uint64_t finished = 0;    // when its last run ended (Hive::finished_): the oldest go first
 };
 
 namespace {
@@ -451,8 +365,7 @@ Hive::Unstarted::~Unstarted() {
         return; // handed over, or moved
     }
     if (!fresh_) {
-        std::scoped_lock lock(hive_->mu_);
-        member_->busy = false;
+        hive_->rest(member_);
         return;
     }
     if (!member_->files.empty()) {
@@ -466,6 +379,21 @@ Hive::Unstarted::~Unstarted() {
     }
 }
 
+void Hive::rest(const std::shared_ptr<Member>& member) {
+    if (!member->files.empty()) {
+        deps_.ownership.release(member->name);
+    }
+    deps_.post.leave(member->name); // it reads no more mail: a `send` from here on is refused
+    const std::scoped_lock lock(mu_);
+    member->busy = false;
+    member->waiting = false;
+    member->background = false;
+    member->finished = ++finished_;
+    if (member->agent && !std::ranges::contains(warm_, member)) {
+        warm_.push_back(member); // evict_idle() frees it in its turn
+    }
+}
+
 std::shared_ptr<Hive> Hive::create(asio::any_io_executor executor, HiveDeps deps, HiveSetup setup) {
     return std::shared_ptr<Hive>(new Hive(std::move(executor), std::move(deps), std::move(setup)));
 }
@@ -475,7 +403,7 @@ Hive::Hive(asio::any_io_executor executor, HiveDeps deps, HiveSetup setup)
     , deps_(std::move(deps))
     , setup_(by_machine(std::move(setup)))
     , gate_(executor, std::max<std::size_t>(1, setup_.width))
-    , done_(executor, 64)
+    , done_(executor, 1)
     , roles_(std::make_shared<const imports::RoleCatalog>(std::move(deps_.roles))) {
 }
 
@@ -533,16 +461,29 @@ std::shared_ptr<const imports::RoleCatalog> Hive::roles() {
     return roles_;
 }
 
+void Hive::cancel_locked(const std::shared_ptr<Member>& member) {
+    if (member->agent) {
+        member->agent->cancel();
+    }
+    if (member->agent && !member->waiting) {
+        return;
+    }
+    member->cancel_requested = true;
+    if (!member->files.empty()) {
+        deps_.ownership.release(member->name); // it has changed nothing: free now
+    }
+    if (member->background) { // in line for a slot, which may be long in coming: it leaves the line
+        asio::post(member->agent->strand(), [self = shared_from_this(), member] {
+            member->leave_line.emit(asio::cancellation_type::terminal);
+        });
+    }
+}
+
 void Hive::cancel_all() {
     std::scoped_lock lock(mu_);
     for (const auto& [name, m] : members_) {
-        if (!m->busy) { // busy includes queued for a slot and mid-spawn
-            continue;
-        }
-        if (m->agent) {
-            m->agent->cancel();
-        } else {
-            m->cancel_requested = true;
+        if (m->busy) { // busy includes queued for a slot and mid-spawn
+            cancel_locked(m);
         }
     }
 }
@@ -553,16 +494,16 @@ asio::awaitable<void> Hive::shutdown() {
         closing_ = true; // a background task admitted from here on starts cancelled
     }
     cancel_all();
-    std::size_t pending = 0;
-    {
-        std::scoped_lock lock(mu_);
-        pending = background_started_;
-        background_started_ = 0;
+    const auto pending = [this] {
+        const std::scoped_lock lock(mu_);
+        return background_ > 0;
+    };
+    while (pending()) {
+        if (auto [cancelled] = co_await done_.async_receive(asio::as_tuple(asio::use_awaitable));
+            cancelled) {
+            co_return;
+        }
     }
-    for (std::size_t i = 0; i < pending; ++i) {
-        co_await done_.async_receive(asio::as_tuple(asio::use_awaitable));
-    }
-    co_await discard_unused_worktrees();
 }
 
 LocalTool Hive::send_tool(std::string sender) {
@@ -593,19 +534,66 @@ LocalTool Hive::send_tool(std::string sender) {
             return ready(error(
                 call, "send needs {\"to\": \"main\" | \"<agent>\" | \"all\", \"text\": \"…\"}"));
         }
-        auto sent = self->deps_.post.send(sender, to, text);
-        return ready(sent ? CallOutcome{provider::ToolResult{call.id, *sent}}
-                          : error(call, sent.error()));
+        return tell(std::move(self), call.id, sender, std::move(to), std::move(text));
     };
     return t;
+}
+
+asio::awaitable<CallOutcome> Hive::tell(std::shared_ptr<Hive> self,
+                                        std::string call,
+                                        std::string from,
+                                        std::string to,
+                                        std::string text) {
+    const auto box = self->deps_.post.box(from);
+    auto sent = self->deps_.post.send(from, to, text);
+    if (!sent) {
+        co_return CallOutcome{provider::ToolResult{call, sent.error(), true}};
+    }
+    // How often main wrote to this one since it last said anything; a member that writes was heard.
+    const auto in_vain = [&] {
+        const std::scoped_lock lock(self->mu_);
+        if (const auto at = self->members_.find(to);
+            from == "main" && at != self->members_.end() && !at->second->waiting) {
+            // "At its next tool boundary" may be long away: said, with the way out.
+            if (const auto step = std::chrono::steady_clock::now() - at->second->step_since();
+                step >= kStepShown) {
+                *sent +=
+                    std::format(". It is at one step (a reply or a command) for {}; task {{id: "
+                                "\"{}\", stop: true}} ends it",
+                                format_duration(step),
+                                to);
+            }
+        }
+        if (const auto me = self->members_.find(from); me != self->members_.end()) {
+            me->second->unanswered = 0;
+        }
+        const auto it = self->members_.find(to);
+        return from == "main" && it != self->members_.end() ? ++it->second->unanswered : 0;
+    }();
+    if (in_vain <= kFreeMessages || !box || !box->empty()) { // mail it has not read yet is news
+        co_return CallOutcome{provider::ToolResult{call, *sent}};
+    }
+    // It has the message; main has nothing to go on before it hears something. Told in words that
+    // the report comes by itself, a model asked eight times in a row, a turn of both each time.
+    asio::steady_timer pause(co_await asio::this_coro::executor);
+    const auto until = std::chrono::steady_clock::now() + kNewsWait;
+    while (box->empty() && std::chrono::steady_clock::now() < until) {
+        pause.expires_after(std::chrono::milliseconds{100});
+        co_await pause.async_wait(asio::use_awaitable); // an Esc ends it
+    }
+    co_return CallOutcome{provider::ToolResult{
+        call,
+        std::format("{}. It is at work and reports by itself: this answer waited for news",
+                    *sent)}};
 }
 
 LocalTool Hive::task_tool() {
     LocalTool t;
     t.def.name = "task";
     t.def.description =
-        "Run an agent; its final report is the result. Two or more in one reply run in the "
-        "background, each report arriving as mail. id: a follow-up to an agent you started. A "
+        "Run an agent; its final report is the result. Two or more in one reply, or one while "
+        "others run, go to the background: each report arrives as mail. id: a follow-up to an "
+        "agent you started. A "
         "worker edits only files_owned or its worktree; explore and review read, and may own "
         "one report file.";
     t.def.schema = task_schema();
@@ -627,20 +615,123 @@ asio::awaitable<CallOutcome> Hive::task_holding(std::shared_ptr<Hive> self,
     co_return co_await self->task(call, ctx);
 }
 
+void Hive::background_ended() {
+    {
+        const std::scoped_lock lock(mu_);
+        if (--background_ > 0 || !closing_) {
+            return;
+        }
+    }
+    done_.try_send(boost::system::error_code{}); // shutdown() waits for the last one
+}
+
+std::string Hive::still_at_work() const {
+    const std::scoped_lock lock(mu_);
+    std::string names;
+    for (const auto& [name, m] : members_) {
+        if (m->busy) {
+            names += names.empty() ? name : ", " + name;
+        }
+    }
+    return names.empty() ? std::string("nobody else at work") : "still at work: " + names;
+}
+
+struct Hive::Watch {
+    asio::steady_timer timer;
+    std::chrono::steady_clock::time_point began = std::chrono::steady_clock::now();
+    bool over = false;
+
+    explicit Watch(const asio::any_io_executor& ex) : timer(ex) {}
+};
+
+asio::awaitable<void> Hive::watch(std::shared_ptr<Hive> self,
+                                  std::shared_ptr<Member> member,
+                                  std::string parent,
+                                  std::shared_ptr<Watch> watching) {
+    auto limit = self->setup_.long_step;
+    for (auto step = watching->began; !watching->over;) {
+        // Every long_step at least: one that went on after a warning may hang at its next step.
+        watching->timer.expires_at(
+            std::min(step + limit, std::chrono::steady_clock::now() + self->setup_.long_step));
+        (void)co_await watching->timer.async_wait(asio::as_tuple(asio::use_awaitable));
+        const auto now = std::chrono::steady_clock::now();
+        const auto [waiting, since] = [&] {
+            const std::scoped_lock lock(self->mu_);
+            return std::pair{member->waiting, member->step_since()};
+        }();
+        if (watching->over) {
+            co_return;
+        }
+        if (waiting) {
+            step = now; // for a slot: no step of its own yet
+            continue;
+        }
+        if (since > step) { // it went on: another step
+            step = since;
+            limit = self->setup_.long_step;
+            continue;
+        }
+        if (now < step + limit) {
+            continue; // the same step, told about already
+        }
+        if (!self->deps_.post.send(
+                "lol",
+                parent,
+                std::format("{0} is at one step (a reply or a command) for {1}. A long build or a "
+                            "queue is fine; if nothing it does should take that long, task {{id: "
+                            "\"{0}\", stop: true}} ends it",
+                            member->name,
+                            format_duration(now - step)))) {
+            co_return; // nobody to tell
+        }
+        limit *= 2;
+    }
+}
+
+std::expected<std::string, std::string> Hive::stop(const std::string& id) {
+    if (id == "all") {
+        cancel_all();
+        return "stopping every agent; each report says what it left";
+    }
+    const std::scoped_lock lock(mu_);
+    const auto it = members_.find(id);
+    if (it == members_.end() || !it->second->busy) {
+        return std::unexpected(std::format("{} is not running: nothing to stop", id));
+    }
+    cancel_locked(it->second);
+    return std::format(
+        "stopping {0}; its report says what it left, and task {{id: \"{0}\", prompt}} "
+        "goes on from there",
+        id);
+}
+
 asio::awaitable<void> Hive::run_background(std::shared_ptr<Hive> self,
                                            std::shared_ptr<Member> member,
                                            std::string brief,
                                            std::string parent,
                                            std::shared_ptr<void> held) {
-    auto report = co_await self->run_member(member, std::move(brief));
-    auto sent = self->deps_.post.send(member->name, parent, "finished:\n" + report.text);
-    if (!sent) {
+    // Both on the member's strand: `over` is set and the timer cancelled where it waits.
+    const auto watching = std::make_shared<Watch>(member->agent->strand());
+    asio::co_spawn(member->agent->strand(), watch(self, member, parent, watching), asio::detached);
+    const auto report = co_await self->run_member(member, std::move(brief));
+    watching->over = true;
+    watching->timer.cancel();
+    // Who is still out, so main knows without asking what it can give the next slice to, or that
+    // every report is in.
+    const auto text = std::format("{} ({}):\n{}",
+                                  report.ok ? "finished" : "stopped early",
+                                  self->still_at_work(),
+                                  report.text);
+    if (!self->deps_.post.send(member->name, parent, text)) {
         // The parent left (its run ended): the report still reaches the session log.
-        self->deps_.observer.on_mail(member->name, parent, "undelivered: " + report.text);
+        self->deps_.observer.on_mail(member->name, parent, "undelivered: " + text);
+    }
+    {
+        const std::scoped_lock lock(self->mu_);
+        --self->unreported_;
     }
     held.reset(); // the report is in the parent's box: nothing more to wait for
-    co_await self->done_.async_send(boost::system::error_code{},
-                                    asio::as_tuple(asio::use_awaitable));
+    self->background_ended();
 }
 
 std::optional<std::string> Hive::worktree_refusal_locked(std::string_view worktree,
@@ -688,90 +779,6 @@ std::string Hive::unique_name_locked(std::string_view role, std::string label) {
             return name;
         }
     }
-}
-
-namespace {
-
-// A one-line command output without its trailing newline.
-std::string_view trim_line(std::string_view s) {
-    while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ')) {
-        s.remove_suffix(1);
-    }
-    return s;
-}
-
-// Splits NUL-terminated fields (git -z output).
-std::vector<std::string_view> nul_fields(std::string_view text) {
-    std::vector<std::string_view> out;
-    while (!text.empty()) {
-        auto field = text.substr(0, text.find('\0'));
-        text.remove_prefix(std::min(text.size(), field.size() + 1));
-        out.push_back(field);
-    }
-    return out;
-}
-
-} // namespace
-
-asio::awaitable<Hive::TreeState> Hive::tree_state(fs::path cwd) {
-    TreeState out;
-    // Porcelain paths are relative to the checkout's root, wherever the member runs from.
-    auto top = co_await deps_.shell.run("git rev-parse --show-toplevel", cwd);
-    out.top = top && top->exit_code == 0 ? fs::path(std::string(trim_line(top->output))) : cwd;
-    auto head = co_await deps_.shell.run("git rev-parse --verify -q HEAD", out.top);
-    out.head = head && head->exit_code == 0 ? std::string(trim_line(head->output)) : std::string{};
-    // -z: raw pathnames (no quoting of tabs or non-ASCII); a rename or copy, flagged in either
-    // column, is `XY to\0from\0`, and both sides count.
-    auto r = co_await deps_.shell.run("git status --porcelain -z --untracked-files=all", out.top);
-    if (!r || r->exit_code != 0) {
-        co_return out;
-    }
-    const auto fields = nul_fields(r->output);
-    for (std::size_t i = 0; i < fields.size(); ++i) {
-        const auto record = fields[i];
-        if (record.size() < 4) {
-            continue;
-        }
-        std::vector<std::string_view> paths{record.substr(3)};
-        const bool moved =
-            record[0] == 'R' || record[0] == 'C' || record[1] == 'R' || record[1] == 'C';
-        if (moved && i + 1 < fields.size()) {
-            paths.push_back(fields[++i]);
-        }
-        for (auto path : paths) {
-            out.files.emplace(path, entry_fingerprint(out.top / path));
-        }
-    }
-    co_return out;
-}
-
-asio::awaitable<std::vector<std::string>> Hive::committed_between(const TreeState& before,
-                                                                  const TreeState& after) {
-    std::vector<std::string> out;
-    if (after.head.empty() || before.head == after.head) {
-        co_return out;
-    }
-    auto from = before.head;
-    if (from.empty()) {
-        // The worker made the repo's first commit: everything in it is new. The empty tree's id
-        // depends on the object format, so git names it.
-        auto empty = co_await deps_.shell.run("git hash-object -t tree /dev/null", after.top);
-        if (!empty || empty->exit_code != 0) {
-            co_return out;
-        }
-        from = std::string(trim_line(empty->output));
-    }
-    // --no-renames: a rename out of an unowned path shows both its sides.
-    auto r = co_await deps_.shell.run(
-        std::format("git diff --no-renames --name-only -z {} {}", from, after.head), after.top);
-    if (r && r->exit_code == 0) {
-        for (auto f : nul_fields(r->output)) {
-            if (!f.empty()) {
-                out.emplace_back(f);
-            }
-        }
-    }
-    co_return out;
 }
 
 asio::awaitable<Environment> Hive::environment() {
@@ -1059,6 +1066,35 @@ asio::awaitable<void> Hive::evict_idle() {
     }
 }
 
+asio::awaitable<void> Hive::use_role_model(const imports::RoleDef& role,
+                                           std::vector<std::string>& models) {
+    // `inherit` is Claude Code's word for none of its own.
+    if (role.model.empty() || role.model == "inherit") {
+        co_return;
+    }
+    const auto asked = std::format("{}: model \"{}\"", role.path, role.model);
+    bool missed = false;
+    {
+        const std::scoped_lock lock(mu_);
+        missed = unmatched_.contains(asked);
+    }
+    // Missed before: matched against the lists as they are now, not read again for each spawn.
+    const auto id =
+        missed ? deps_.resolver.resolve(role.model) : co_await deps_.resolver.find(role.model);
+    if (id) {
+        lead_with(models, *id);
+        co_return;
+    }
+    {
+        const std::scoped_lock lock(mu_);
+        if (!unmatched_.insert(asked).second) {
+            co_return;
+        }
+    }
+    deps_.observer.on_notice(
+        std::format("{} matches nothing served here: {} runs it", asked, models.front()));
+}
+
 asio::awaitable<std::expected<Hive::Unstarted, std::string>>
 Hive::spawn(const boost::json::object& args) {
     auto role = arg_string(args, "role");
@@ -1137,6 +1173,10 @@ Hive::spawn(const boost::json::object& args) {
         if (deps_.worktrees == nullptr) {
             co_return std::unexpected("worktrees are not available in this session");
         }
+        if (setup_.scrub && setup_.scrub(worktree) != worktree) {
+            co_return std::unexpected("the worktree name holds a key: it would be published as the "
+                                      "name of its branch; pick another");
+        }
         // Checked and reserved under one lock: parallel spawns never pass the cap together, nor
         // open one worktree twice. The reservation ends with this spawn; by then the member is
         // live (busy) itself, or the spawn failed.
@@ -1186,19 +1226,14 @@ Hive::spawn(const boost::json::object& args) {
     member->models = deps_.staff.models_for(advises              ? std::string_view("plan")
                                             : read_only || plans ? std::string_view(role)
                                                                  : "worker");
-    auto pick = arg_string(args, "model");
-    if (pick.empty() && role_def != nullptr) {
-        pick = role_def->model;
-    }
-    if (!pick.empty()) {
+    if (const auto pick = arg_string(args, "model"); !pick.empty()) {
         auto id = deps_.resolver.resolve(pick);
-        if (id) {
-            std::erase(member->models, *id);
-            member->models.insert(member->models.begin(), *id);
-        } else if (!arg_string(args, "model").empty()) {
+        if (!id) {
             co_return std::unexpected(std::format("model {}: {}", pick, id.error()));
         }
-        // An unknown vendor id in a repo role file falls back to the staff (docs/idea/08).
+        lead_with(member->models, *id);
+    } else if (role_def != nullptr) {
+        co_await use_role_model(*role_def, member->models);
     }
 
     // Named by role and what it holds: its worktree (its PR), its files, or what it looks into.
@@ -1266,7 +1301,7 @@ Hive::spawn(const boost::json::object& args) {
     {
         const std::scoped_lock lock(mu_); // use() may change them meanwhile
         instructions = setup_.instructions ? setup_.instructions->render() : std::string{};
-        skills = imports::render_skill_index(setup_.skills);
+        skills = member_skills(setup_.skills, plans);
     }
     if (instructions.empty()) {
         instructions = "(none found)";
@@ -1302,21 +1337,28 @@ Hive::spawn(const boost::json::object& args) {
     co_return held;
 }
 
-asio::awaitable<std::string> Hive::pr_report(const Member& member, std::string body) {
+asio::awaitable<std::string> Hive::head_of(fs::path tree) {
+    const auto head = co_await deps_.shell.run("git rev-parse --verify -q HEAD", std::move(tree));
+    co_return head && head->exit_code == 0 ? std::string(trim_chars(head->output, " \r\n"))
+                                           : std::string{};
+}
+
+asio::awaitable<std::string> Hive::pr_report(std::shared_ptr<Member> member, std::string body) {
     if (deps_.ledger == nullptr) {
         co_return body;
     }
-    auto head = co_await deps_.shell.run("git rev-parse --verify -q HEAD", member.cwd);
-    if (!head || head->exit_code != 0) {
-        co_return body;
-    }
-    const auto sha = std::string(trim_line(head->output));
+    const auto sha = co_await head_of(member->cwd);
     std::string prs;
+    bool landed = false;
     for (const auto& e : deps_.ledger->entries()) {
-        if (e.head_sha.size() >= 7 && sha.size() >= 7 &&
-            (sha.starts_with(e.head_sha) || e.head_sha.starts_with(sha))) {
+        if (same_commit(sha, e.head_sha)) {
             prs += std::format("{}PR {}", prs.empty() ? "" : "\n", ledger_line(e));
+            landed = landed || e.state == "merged";
         }
+    }
+    if (landed) {
+        const std::scoped_lock lock(mu_);
+        member->hold.reset();
     }
     if (prs.empty()) {
         co_return body; // no PR of its head: what it says is all there is
@@ -1328,30 +1370,15 @@ asio::awaitable<std::string> Hive::pr_report(const Member& member, std::string b
     }
     // Done: its status line, and what lol itself noted (an audit, an unbacked claim), stay.
     const auto notes = body.find("\n\nlol: ");
-    co_return std::format("{}{}{}",
-                          prs,
-                          status.empty() ? "" : "\n" + std::string(status),
-                          notes == std::string::npos ? std::string{} : body.substr(notes));
+    co_return std::format(
+        "{}\n{}{}", prs, status, notes == std::string::npos ? std::string{} : body.substr(notes));
 }
 
-std::string Hive::unbacked_claims(const Member& member, std::string_view report) const {
+std::string Hive::unbacked(const Member& member, std::string_view report) const {
     if (deps_.commands == nullptr) {
         return {};
     }
-    const auto records = deps_.commands->last(kClaimRecords);
-    std::vector<std::string> unbacked;
-    for (const auto& [cmd, result] : ran_claims(report)) {
-        if (!claims_pass(result)) {
-            continue;
-        }
-        const bool backed = std::ranges::any_of(records, [&](const CommandRecord& r) {
-            return r.agent == member.name && r.tool == "bash" && r.exit_code == 0 &&
-                   ran_exactly(r.command, cmd);
-        });
-        if (!backed) {
-            unbacked.push_back(std::format("`{}`", cmd));
-        }
-    }
+    const auto unbacked = unbacked_claims(report, member.name, deps_.commands->last(kClaimRecords));
     if (unbacked.empty()) {
         return {};
     }
@@ -1362,18 +1389,71 @@ std::string Hive::unbacked_claims(const Member& member, std::string_view report)
                        join(unbacked, ", "));
 }
 
+std::uint64_t Hive::last_call() const {
+    const auto last =
+        deps_.commands != nullptr ? deps_.commands->last(1) : std::vector<CommandRecord>{};
+    return last.empty() ? 0 : last.back().seq;
+}
+
+bool Hive::ran_commands(std::string_view agent, std::uint64_t since) const {
+    if (deps_.commands == nullptr) {
+        return true;
+    }
+    // Tools that write nowhere, or only where the agent's claim lets them.
+    static constexpr std::array<std::string_view, 11> kNoCommand{
+        "read", "grep", "glob", "edit", "write", "todo", "send", "skill", "web", "ask", "pr"};
+    const auto records = deps_.commands->last(CommandLog::kRecordsKept);
+    if (!records.empty() && records.front().seq > since + 1) {
+        return true; // its first calls are off the log: not known
+    }
+    return std::ranges::any_of(records, [&](const CommandRecord& r) {
+        return r.seq > since && r.agent == agent && !std::ranges::contains(kNoCommand, r.tool);
+    });
+}
+
+bool Hive::first_told(const std::string& path, std::uint64_t bytes) {
+    const std::scoped_lock lock(mu_);
+    auto [it, fresh] = told_.try_emplace(path, bytes);
+    return fresh || std::exchange(it->second, bytes) != bytes;
+}
+
+std::string Hive::close_mail(const Member& member) {
+    deps_.post.leave(member.name);
+    std::string out;
+    for (const auto& m : member.inbox ? member.inbox->drain() : std::vector<Mail>{}) {
+        out += out.empty() ? std::format("\n\nlol: mail {} never read:", member.name) : "";
+        out += std::format("\n- from {}: {}", m.from, m.text);
+    }
+    return out;
+}
+
 asio::awaitable<Hive::Report> Hive::run_member(std::shared_ptr<Member> member, std::string brief) {
     auto& gate = gate_;
-    auto [queued] =
-        co_await gate.async_send(boost::system::error_code{}, asio::as_tuple(asio::use_awaitable));
+    const auto not_started = [&](const std::string& why) {
+        auto text = std::format("agent {} {}{}", member->name, why, close_mail(*member));
+        rest(member);
+        return Report{std::move(text), false};
+    };
+    const std::string kDropped = "cancelled before it started";
+    const auto dropped = [&] {
+        const std::scoped_lock lock(mu_);
+        return member->cancel_requested;
+    };
+    if (dropped()) {
+        co_return not_started(kDropped);
+    }
+    boost::system::error_code queued;
+    if (member->background) { // nobody awaits it: a stop ends its wait
+        std::tie(queued) = co_await gate.async_send(
+            boost::system::error_code{},
+            asio::bind_cancellation_slot(member->leave_line.slot(),
+                                         asio::as_tuple(asio::use_awaitable)));
+    } else {
+        std::tie(queued) = co_await gate.async_send(boost::system::error_code{},
+                                                    asio::as_tuple(asio::use_awaitable));
+    }
     if (queued) {
-        // Esc while it waited for a slot: it holds none, so it must not give one back.
-        if (!member->files.empty()) {
-            deps_.ownership.release(member->name);
-        }
-        std::scoped_lock lock(mu_);
-        member->busy = false;
-        co_return Report{std::format("agent {} cancelled before it started", member->name), false};
+        co_return not_started(kDropped); // it holds no slot, so it gives none back
     }
 
     struct Slot {
@@ -1391,9 +1471,14 @@ asio::awaitable<Hive::Report> Hive::run_member(std::shared_ptr<Member> member, s
         }
     } slot{gate};
 
+    if (dropped()) { // just as its turn came: its files may be another's by now
+        co_return not_started(kDropped);
+    }
     {
         std::scoped_lock lock(mu_);
         member->busy = true;
+        member->waiting = false;
+        member->started = std::chrono::steady_clock::now();
         ++running_;
         // Two branches live at once: what a worktree is for. Marked on both.
         if (!member->worktree.empty()) {
@@ -1408,11 +1493,10 @@ asio::awaitable<Hive::Report> Hive::run_member(std::shared_ptr<Member> member, s
     if (!member->files.empty()) {
         // Re-claim on a follow-up; a fresh spawn already holds it.
         if (auto claimed = deps_.ownership.claim(member->name, member->files); !claimed) {
-            std::scoped_lock lock(mu_);
-            member->busy = false;
+            auto report = not_started("could not start: " + claimed.error());
+            const std::scoped_lock lock(mu_);
             --running_;
-            co_return Report{
-                std::format("agent {} could not start: {}", member->name, claimed.error()), false};
+            co_return report;
         }
     }
     deps_.post.attach(member->name, member->inbox);
@@ -1423,13 +1507,14 @@ asio::awaitable<Hive::Report> Hive::run_member(std::shared_ptr<Member> member, s
     const auto t0 = std::chrono::steady_clock::now();
     const auto usage_before = member->agent->usage();
     const auto writes_before = deps_.ownership.writes();
+    const auto calls_before = last_call();
 
     std::optional<TurnEnd> finished;
     std::string internal_error;
     member->brief = brief;
     try {
         if (!member->advises) { // it can touch nothing: no audit
-            before = co_await tree_state(member->cwd);
+            before = co_await tree_state(deps_.shell, member->cwd);
         }
         finished = co_await asio::co_spawn(
             member->agent->strand(), member->agent->run(std::move(brief)), asio::use_awaitable);
@@ -1443,10 +1528,10 @@ asio::awaitable<Hive::Report> Hive::run_member(std::shared_ptr<Member> member, s
     co_await asio::this_coro::reset_cancellation_state(asio::disable_cancellation());
     // It reads no more mail: a `send` from here on is refused, not "delivered" into a box nobody
     // reads, and what came after its last tool call goes into its report.
-    deps_.post.leave(member->name);
-    const auto unread = member->inbox ? member->inbox->drain() : std::vector<Mail>{};
+    const auto unread = close_mail(*member);
     std::string body;
-    if (finished ? finished->status == TurnEnd::Status::cancelled : cancelled) {
+    const bool stopped = finished ? finished->status == TurnEnd::Status::cancelled : cancelled;
+    if (stopped) {
         body = "cancelled before it finished";
     } else if (!finished) {
         body = std::format("failed: internal error: {}", internal_error);
@@ -1457,79 +1542,69 @@ asio::awaitable<Hive::Report> Hive::run_member(std::shared_ptr<Member> member, s
     }
     const bool ended = finished && finished->status == TurnEnd::Status::end_turn;
     if (ended && !member->read_only) {
-        body += unbacked_claims(*member, body);
+        body += unbacked(*member, body);
     }
-    if (!unread.empty()) {
-        body += std::format("\n\nlol: mail {} never read:", member->name);
-        for (const auto& m : unread) {
-            body += std::format("\n- from {}: {}", m.from, m.text);
-        }
-    }
+    body += unread;
 
-    // Diff the tree against the set and report, not block (05 § Limits). A path dirty before
-    // counts when its content changed; one that became clean counts too, and so do commits.
-    const auto after = member->advises ? TreeState{} : co_await tree_state(member->cwd);
+    // Diff the tree against the set and report, not block (05 § Limits).
+    const auto after =
+        member->advises ? TreeState{} : co_await tree_state(deps_.shell, member->cwd);
     if (!before) {
         before = after; // stopped before it ran (or advised): nothing to blame it for
     }
-    auto blamed = [&](std::string_view p) {
-        const auto abs = after.top / std::string(p);
-        // The live claim decides, as it did for each write: aliases resolve the same way.
-        if (!member->files.empty() && deps_.ownership.check_write(member->name, abs)) {
-            return false;
-        }
-        // Another agent's edit tool wrote it during this run and it still holds the bytes that
-        // edit left: theirs. Changed since (a formatter, a generator), or written by a command:
-        // whoever ran it, this one.
-        const auto w = deps_.ownership.last_write(abs, writes_before);
-        return !w || w->agent == member->name || w->landed != entry_fingerprint(abs);
-    };
-    // A path dirty before that still holds the same bytes changed nothing: main committed it (it
-    // owns git), whatever HEAD did meanwhile.
-    const auto same_bytes = [&](std::string_view p) {
-        const auto was = before->files.find(p);
-        return was != before->files.end() &&
-               was->second == entry_fingerprint(after.top / std::string(p));
-    };
-    std::set<std::string, std::less<>> outside;
-    for (const auto& [p, hash] : after.files) {
-        auto was = before->files.find(p);
-        if ((was == before->files.end() || was->second != hash) && blamed(p)) {
-            outside.insert(p);
-        }
+    auto changes = co_await changes_between(deps_.shell,
+                                            deps_.ownership,
+                                            member->name,
+                                            !member->files.empty(),
+                                            *before,
+                                            after,
+                                            writes_before);
+    if (!ran_commands(member->name, calls_before)) {
+        changes.outside.clear(); // its edits were held to its set, and it ran nothing else
     }
-    for (const auto& [p, hash] : before->files) {
-        if (!after.files.contains(p) && !same_bytes(p) && blamed(p)) {
-            outside.insert(p);
-        }
-    }
-    for (const auto& p : co_await committed_between(*before, after)) {
-        if (!same_bytes(p) && blamed(p)) {
-            outside.insert(p);
-        }
-    }
-    if (!outside.empty()) {
-        // One in another live agent's set says whose it is: theirs to check, not this one's.
+    if (!changes.outside.empty()) {
+        // One in another live agent's set says whose it is, and that agent hears of it at once:
+        // it would edit on from what it read before.
         std::vector<std::string> named;
-        for (const auto& p : outside) {
-            if (named.size() == kAuditPaths) {
-                break;
+        std::map<std::string, std::vector<std::string>, std::less<>> theirs;
+        for (const auto& [path, owner] : changes.outside) {
+            named.push_back(owner ? std::format("{} (in {}'s set)", path, *owner) : path);
+            if (owner && first_told(path, entry_fingerprint(after.top / path))) {
+                theirs[*owner].push_back(path);
             }
-            const auto owner = deps_.ownership.owner_of(after.top / p);
-            named.push_back(
-                owner && *owner != member->name ? std::format("{} (in {}'s set)", p, *owner) : p);
         }
-        auto more = outside.size() > kAuditPaths
-                        ? std::format(" and {} more", outside.size() - kAuditPaths)
-                        : std::string{};
         body += std::format("\n\nlol: files changed outside {}'s set while it ran, not by "
-                            "another agent's edit: {}{}",
+                            "another agent's edit: {}",
                             member->name,
-                            join(named, ", "),
-                            more);
+                            some_of(named));
+        for (const auto& [owner, paths] : theirs) {
+            const auto text =
+                std::format("a command changed files in your set while {} ran: {}. If "
+                            "it was none of yours, read them again before you go on",
+                            member->name,
+                            some_of(paths));
+            if (!deps_.post.send("lol", owner, text)) {
+                // It has just stopped: the report above names the files all the same.
+                deps_.observer.on_mail("lol", owner, "undelivered: " + text);
+            }
+        }
+    }
+    if (!ended && !(stopped && changes.inside.empty())) {
+        // It died in the middle of its slice: what it left is there, and nobody is on it.
+        body += "\n\nlol: ";
+        if (!member->files.empty()) {
+            body += changes.inside.empty()
+                        ? std::string("it changed nothing in its files; they are free again. ")
+                        : std::format("it left changes, maybe half done, in {}; its files are free "
+                                      "again. ",
+                                      some_of(changes.inside));
+        }
+        body += std::format("task {{id: \"{}\", prompt}} goes on with all it knows, or give the "
+                            "slice to another",
+                            member->name);
     }
     if (ended && !member->worktree.empty()) {
-        body = co_await pr_report(*member, std::move(body));
+        body = co_await pr_report(member, std::move(body));
         bool alone = false;
         {
             std::scoped_lock lock(mu_);
@@ -1541,9 +1616,6 @@ asio::awaitable<Hive::Report> Hive::run_member(std::shared_ptr<Member> member, s
                                 "second build dir and a cold build",
                                 member->name);
         }
-    }
-    if (!member->files.empty()) {
-        deps_.ownership.release(member->name);
     }
     const auto& u = member->agent->usage();
     auto tokens = (u.in - usage_before.in) + (u.out - usage_before.out) +
@@ -1559,12 +1631,13 @@ asio::awaitable<Hive::Report> Hive::run_member(std::shared_ptr<Member> member, s
                               format_duration(std::chrono::steady_clock::now() - t0),
                               body);
     {
-        std::scoped_lock lock(mu_);
+        const std::scoped_lock lock(mu_);
         member->summary = std::string(utf8_prefix(report, kSummaryBytes));
-        member->busy = false;
-        member->finished = ++finished_;
-        warm_.push_back(member);
-        --running_;
+    }
+    rest(member);
+    {
+        const std::scoped_lock lock(mu_);
+        --running_; // after it rests: a hive that runs nothing has nobody busy
     }
     co_await evict_idle();
     co_return Report{std::move(report), ended};
@@ -1592,50 +1665,67 @@ void Hive::merged(PrEntry entry) {
         if (closing_ || deps_.worktrees == nullptr || entry.head_sha.empty()) {
             return;
         }
-        ++background_started_; // shutdown waits for it
+        ++background_; // shutdown waits for it
     }
-    asio::co_spawn(executor_, restack_all(shared_from_this(), std::move(entry)), asio::detached);
+    // As of this merge: two branches built on a PR that landed before share its commits, and that
+    // makes no stack. One that lands while this job waits for its turn landed after.
+    Worktrees::MergedPr pr{.head = entry.head_sha, .landed_before = {}};
+    for (const auto& e :
+         deps_.ledger != nullptr ? deps_.ledger->entries() : std::vector<PrEntry>{}) {
+        if (e.number != entry.number && e.state == "merged" && !e.head_sha.empty()) {
+            pr.landed_before.push_back(e.head_sha);
+        }
+    }
+    asio::co_spawn(executor_,
+                   restack_all(shared_from_this(), std::move(entry), std::move(pr)),
+                   asio::detached);
 }
 
-asio::awaitable<void> Hive::restack_all(std::shared_ptr<Hive> self, PrEntry entry) {
+asio::awaitable<void>
+Hive::restack_all(std::shared_ptr<Hive> self, PrEntry entry, Worktrees::MergedPr merged) {
     // Whatever happens below, shutdown() is told this job is over: it waits for exactly as many.
     try {
-        co_await self->restack_each(entry);
+        co_await self->restack_each(entry, merged);
     } catch (const std::exception& e) {
         self->deps_.observer.on_notice(std::format(
             "#{} merged; following it in the worktrees failed: {}", entry.number, e.what()));
     }
-    co_await self->done_.async_send(boost::system::error_code{},
-                                    asio::as_tuple(asio::use_awaitable));
+    self->background_ended();
 }
 
-asio::awaitable<void> Hive::restack_each(const PrEntry& entry) {
+asio::awaitable<void> Hive::restack_each(const PrEntry& entry, const Worktrees::MergedPr& merged) {
+    // Each worktree once, with who hears of it: the worker at work in it, else the last one there.
     struct Tree {
         std::shared_ptr<Member> member;
-        std::string name;
-        fs::path path;
         bool busy = false;
     };
 
-    // An idle one is held (restacking) from the snapshot until its merge is done: no follow-up
-    // starts editing the branch while git merges into it.
-    std::vector<Tree> trees;
+    // An idle one is held (restacking) from the snapshot until its merge is done: nobody starts
+    // editing the branch while git merges into it.
+    std::map<std::string, Tree, std::less<>> trees;
     {
         std::scoped_lock lock(mu_);
         for (const auto& [name, m] : members_) {
-            if (!m->worktree.empty()) {
-                const bool held = m->busy || m->restacking; // another merge's restack has it
-                trees.push_back(Tree{m, name, m->cwd, held});
-                m->restacking = m->restacking || !held;
+            if (m->worktree.empty()) {
+                continue;
             }
+            const bool held = m->busy || m->restacking; // another merge's restack has it
+            if (auto& t = trees[m->worktree];
+                !t.member || std::pair{held, m->finished} > std::pair{t.busy, t.member->finished}) {
+                t = Tree{m, held};
+            }
+        }
+        for (auto& [worktree, t] : trees) {
+            t.busy = t.busy || opening_.contains(worktree); // a worker is on its way there
+            t.member->restacking = t.member->restacking || !t.busy;
         }
     }
 
     struct Release {
         Hive& hive;
-        std::vector<Tree>& trees;
+        std::map<std::string, Tree, std::less<>>& trees;
 
-        Release(Hive& h, std::vector<Tree>& t) : hive(h), trees(t) {}
+        Release(Hive& h, std::map<std::string, Tree, std::less<>>& t) : hive(h), trees(t) {}
 
         Release(const Release&) = delete;
         Release& operator=(const Release&) = delete;
@@ -1644,7 +1734,7 @@ asio::awaitable<void> Hive::restack_each(const PrEntry& entry) {
 
         ~Release() {
             std::scoped_lock lock(hive.mu_);
-            for (auto& t : trees) {
+            for (auto& [worktree, t] : trees) {
                 if (!t.busy) {
                     t.member->restacking = false;
                 }
@@ -1652,18 +1742,29 @@ asio::awaitable<void> Hive::restack_each(const PrEntry& entry) {
         }
     } release{*this, trees};
 
-    for (const auto& t : trees) {
+    for (const auto& [worktree, t] : trees) {
+        const auto& name = t.member->name;
         std::string text;
         if (t.busy) {
             // Never merged under a worker mid-edit: it merges at a point of its own choosing.
-            text = std::format("#{} merged into {}: if your branch is built on it, merge "
-                               "origin/{} into it at a clean point (all committed), then push",
+            text = std::format("#{} merged into {}: if your branch is built on it, merge first "
+                               "its last head {} (yours may have an earlier one), then origin/{}, "
+                               "at a clean point (all committed), then push",
                                entry.number,
                                entry.base,
+                               entry.head_sha,
                                entry.base);
         } else {
-            auto done = co_await deps_.worktrees->restack(t.path, entry.base, entry.head_sha);
+            auto done = co_await deps_.worktrees->restack(t.member->cwd, entry.base, merged);
             if (done && done->starts_with("not stacked")) {
+                if (same_commit(co_await head_of(t.member->cwd), entry.head_sha)) {
+                    const std::scoped_lock lock(mu_);
+                    for (const auto& [n, m] : members_) {
+                        if (m->worktree == worktree) {
+                            m->hold.reset(); // its own PR landed: pruning may have the worktree
+                        }
+                    }
+                }
                 continue;
             }
             text = done ? std::format("#{} merged into {}: your branch has {}; push it",
@@ -1675,56 +1776,38 @@ asio::awaitable<void> Hive::restack_each(const PrEntry& entry) {
                                       entry.base,
                                       done.error());
         }
-        if (!deps_.post.send("lol", t.name, text) &&
-            !deps_.post.send("lol", "main", std::format("{}: {}", t.name, text))) {
-            deps_.observer.on_notice(std::format("{}: {}", t.name, text));
-        }
-    }
-}
-
-asio::awaitable<void> Hive::discard_unused_worktrees() {
-    if (deps_.worktrees == nullptr) {
-        co_return;
-    }
-    // A worker that committed nothing left its worktree as it found it: it goes with its branch,
-    // or such worktrees pile up and count toward the cap. Its hold is let go first: the removal
-    // checks that nobody else holds it.
-    std::vector<std::pair<std::string, fs::path>> idle;
-    {
-        std::scoped_lock lock(mu_);
-        for (const auto& [name, m] : members_) {
-            if (!m->busy && !m->restacking && m->hold) {
-                m->hold.reset();
-                idle.emplace_back(name, m->cwd);
-            }
-        }
-    }
-    for (auto& [name, path] : idle) {
-        if (auto gone = co_await deps_.worktrees->discard(path); !gone) {
-            continue; // it holds work, or someone is in it: kept, as pruning would
-        }
-        std::scoped_lock lock(mu_);
-        if (auto it = members_.find(name); it != members_.end()) {
-            if (!it->second->saved.empty()) {
-                remove_file(it->second->saved);
-            }
-            std::erase(warm_, it->second);
-            members_.erase(it);
+        if (!deps_.post.send("lol", name, text) &&
+            !deps_.post.send("lol", "main", std::format("{}: {}", name, text))) {
+            deps_.observer.on_notice(std::format("{}: {}", name, text));
         }
     }
 }
 
 asio::awaitable<CallOutcome> Hive::task(const provider::ToolCall& call, const CallContext& ctx) {
     auto prompt = arg_string(call.args, "prompt");
+    if (const auto* s = call.args.if_contains("stop");
+        s != nullptr && s->is_bool() && s->get_bool()) {
+        const auto id = arg_string(call.args, "id");
+        if (id.empty()) {
+            co_return error(call, "task {stop: true} needs the id of the agent to end, or \"all\"");
+        }
+        const auto stopped = stop(id);
+        co_return stopped ? CallOutcome{provider::ToolResult{call.id, *stopped}}
+                          : error(call, stopped.error());
+    }
     if (prompt.empty()) {
         co_return error(call, "task needs a prompt: the brief for the agent");
     }
-    // Two or more in one reply go to the background whatever they ask: main stays reachable,
-    // and each report wakes it as it lands instead of the fast one waiting for the slowest.
-    const bool several = ctx.same_tool >= 2;
-    bool background = several;
+    // Two or more in one reply, or one while others are out, go to the background whatever they
+    // ask: main stays reachable, and each report wakes it as it lands instead of waiting for the
+    // slowest.
+    bool background = ctx.same_tool >= 2;
     if (const auto* b = call.args.if_contains("background"); b != nullptr && b->is_bool()) {
         background = background || b->get_bool();
+    }
+    {
+        const std::scoped_lock lock(mu_);
+        background = background || unreported_ > 0;
     }
     const auto thinking = thinking_of(call.args);
     if (!thinking) {
@@ -1766,6 +1849,8 @@ asio::awaitable<CallOutcome> Hive::task(const provider::ToolCall& call, const Ca
                 }
                 member = it->second;
                 member->busy = true; // taken under the lookup lock: the next call is mail
+                member->waiting = true;
+                member->unanswered = 0; // here, not as its run begins: main may write before that
                 taken.emplace(*this, member, false);
                 std::erase(warm_, member); // at most kWarmMembers + 1 long
                 // A new turn: the last one's Esc is spent. One arriving from here on counts.
@@ -1788,11 +1873,26 @@ asio::awaitable<CallOutcome> Hive::task(const provider::ToolCall& call, const Ca
             }
         }
         if (running) { // read at its next tool boundary
-            auto sent = deps_.post.send(ctx.agent, id, prompt);
-            co_return sent ? CallOutcome{provider::ToolResult{call.id, *sent}}
-                           : error(call, sent.error());
+            co_return co_await tell(
+                shared_from_this(), call.id, std::string(ctx.agent), id, prompt);
         }
         brief = prompt; // it keeps its context; the follow-up is just the next user turn
+        if (!member->worktree.empty() && !member->hold) {
+            // Its PR landed and its worktree was let go: joined again, or made fresh if it is gone.
+            auto opened = co_await deps_.worktrees->open(member->worktree);
+            if (!opened) {
+                co_return error(call,
+                                std::format("worktree {}: {}", member->worktree, opened.error()));
+            }
+            {
+                const std::scoped_lock lock(mu_);
+                member->hold = std::move(opened->hold);
+            }
+            brief = std::format("lol: your PR landed, so your worktree was let go; it is open "
+                                "again on lol/{}, maybe a fresh branch: look at it first.\n\n{}",
+                                member->worktree,
+                                prompt);
+        }
         // Per call: a follow-up without `thinking` is back on the tier and role default.
         member->thinking = *thinking;
         member->agent->use_thinking(*thinking); // between its runs: it is not busy
@@ -1834,7 +1934,9 @@ asio::awaitable<CallOutcome> Hive::task(const provider::ToolCall& call, const Ca
     }
     {
         std::scoped_lock lock(mu_);
-        ++background_started_;
+        ++background_;
+        ++unreported_;
+        member->background = true;
         member->busy = true; // no follow-up may slip in before the background run starts
         if (closing_) {
             member->agent->cancel(); // admitted after shutdown's sweep: never left running
@@ -1849,11 +1951,15 @@ asio::awaitable<CallOutcome> Hive::task(const provider::ToolCall& call, const Ca
         asio::detached);
     co_return CallOutcome{provider::ToolResult{
         call.id,
-        std::format("{}started agent {} in the background; its report arrives as mail. Write to "
-                    "it with task {{id: \"{}\", prompt}}.",
-                    ignored,
-                    member->name,
-                    member->name)}};
+        // Read right when main decides what to do next: a model that is not told so here watches
+        // its workers, a turn a look.
+        std::format(
+            "{}started agent {} in the background. Its report wakes you: never poll it, ask "
+            "for it or read its files meanwhile. With nothing else of yours to do, end your "
+            "turn: the run goes on. New facts for it: task {{id: \"{}\", prompt}}.",
+            ignored,
+            member->name,
+            member->name)}};
 }
 
 } // namespace lol::agent

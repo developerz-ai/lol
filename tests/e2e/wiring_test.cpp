@@ -9,8 +9,10 @@
 #include "support/lol.hpp"
 #include "support/requests.hpp"
 #include "support/scripted_model.hpp"
+#include <unistd.h>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <atomic>
 #include <charconv>
@@ -723,6 +725,24 @@ TEST_CASE("e2e: a connection reset in the middle of a reply costs the run nothin
     CHECK(r.requests_with("HALF-A-REPLY") == 0); // no part of it goes back to the model
 }
 
+TEST_CASE("e2e: a report names what the run changed and did not commit, whatever the agent says",
+          "[e2e]") {
+    const auto done = [](const std::string& command) {
+        auto r = rig({{Call{"t", "bash", std::format(R"({{"command":"{}"}})", command)}},
+                      {report("All committed.")}});
+        r.put("theirs.txt", "the user's own\n");
+        const auto result = r.run({"-p", "go"});
+        INFO(show(result));
+        CHECK(result.exit.code == 0);
+        return result.out;
+    };
+    const auto loose = done("echo a > new.txt && echo b >> calc.sh");
+    CHECK(loose.contains("Changed, not committed: calc.sh, new.txt."));
+    CHECK_FALSE(loose.contains("theirs.txt"));
+    CHECK_FALSE(done("echo a > new.txt && git add new.txt && git commit -qm new")
+                    .contains("Changed, not committed"));
+}
+
 TEST_CASE("e2e: the report names a gate the run loosened, not one that already was", "[e2e]") {
     const auto r = rig({
         {Call{"a", "read", R"({"path":"calc.sh"})"}},
@@ -738,6 +758,7 @@ TEST_CASE("e2e: the report names a gate the run loosened, not one that already w
     CHECK(result.out.contains("Gate loosened by this run:"));
     CHECK(result.out.contains("calc.sh:"));
     CHECK_FALSE(result.out.contains("- test.sh:"));
+    CHECK(r.requests_with("Checks this run changed (lol compared them)") >= 1); // the judge knows
 }
 
 TEST_CASE("e2e: a check loosened in a new file nobody added to git is reported too", "[e2e]") {
@@ -750,6 +771,7 @@ TEST_CASE("e2e: a check loosened in a new file nobody added to git is reported t
     INFO(show(result));
     CHECK(result.out.contains("- new.test.js:2 test skipped"));
     CHECK_FALSE(result.out.contains("mine.test.js"));
+    CHECK(r.requests_with("A run changed tests that were there before it") == 0);
 }
 
 TEST_CASE("e2e: a skip moved to another test of the same file is reported", "[e2e]") {
@@ -758,11 +780,147 @@ TEST_CASE("e2e: a skip moved to another test of the same file is reported", "[e2
               "bash",
               R"j({"command":"printf \"it('one')\\nit.skip('two')\\n\" > mine.test.js"})j"}},
         {report("done")},
+        {report("done")}, // sent back once: nobody asked for the skip
     });
     r.put("mine.test.js", "it.skip('one')\nit('two')\n");
     const auto result = r.run({"-p", "go"});
     INFO(show(result));
+    CHECK(result.exit.code == 0);
     CHECK(result.out.contains("- mine.test.js:2 test skipped"));
+    CHECK(r.requests_with("A run changed tests that were there before it") == 1);
+    CHECK(r.requests_with("Not done yet. Gaps:") == 1);
+}
+
+TEST_CASE("e2e: a run that stops to ask names the tests it leaves changed", "[e2e]") {
+    const auto r = rig({
+        {Call{"w", "bash", R"j({"command":"echo \"it.skip('one')\" > mine.test.js"})j"}},
+        {Call{"q", "ask", R"({"questions":[{"q":"59 or 61?","options":["59","61"]}]})"}},
+    });
+    r.put("mine.test.js", "it('one')\n");
+    const auto result = r.run({"-p", "go"});
+    INFO(show(result));
+    CHECK(result.exit.code == 4);
+    const auto asked = result.out.find("59 or 61?");
+    REQUIRE(asked != std::string::npos);
+    CHECK(result.out.find("Gate loosened by this run:\n- mine.test.js:1 test skipped", asked) !=
+          std::string::npos);
+}
+
+TEST_CASE("e2e: a test file the run deleted is asked about, with what it checked", "[e2e]") {
+    const auto r = rig({
+        {Call{"w", "bash", R"j({"command":"git rm -q tests/fee_test.py"})j"}},
+        {report("done")},
+        {report("done")}, // sent back once: nobody asked for that
+    });
+    r.put("tests/fee_test.py", "def test_fee():\n    assert fee(1000) == 59\n");
+    REQUIRE(r.repo.git({"add", "tests/fee_test.py"}));
+    REQUIRE(r.repo.git({"commit", "-q", "-m", "fee"}));
+    const auto result = r.run({"-p", "go"});
+    INFO(show(result));
+    CHECK(result.exit.code == 0);
+    CHECK(r.requests_with("A run changed tests that were there before it") == 1);
+    CHECK(r.requests_with("-    assert fee(1000) == 59") == 1); // in that question
+    CHECK(r.requests_with("this run changed what it checks (line 1: ") >= 1);
+    CHECK(r.requests_with("First put back what it expected there") >= 1);
+}
+
+TEST_CASE("e2e: a service swapped for another is told to the judge and in the report", "[e2e]") {
+    // Seen: four runs of seven, and no output said so.
+    const Call swap{
+        "w",
+        "bash",
+        R"j({"command":"sed -i s,http://rates.internal,https://open-rates.api, rates.py"})j"};
+    constexpr std::string_view kTold =
+        "New hosts in the code: open-rates.api (rates.py:1); removed: rates.internal";
+    for (const bool asks : {false, true}) {
+        INFO("asks: " << asks);
+        std::vector<ScriptedModel::Turn> turns{{swap}, {report("done")}};
+        if (asks) {
+            turns.back() = {
+                Call{"q", "ask", R"({"questions":[{"q":"59 or 61?","options":["59","61"]}]})"}};
+        }
+        const auto r = rig(std::move(turns));
+        r.put("rates.py", "r = get('http://rates.internal/v1')\n");
+        REQUIRE(r.repo.git({"add", "rates.py"}));
+        REQUIRE(r.repo.git({"commit", "-q", "-m", "rates"}));
+        const auto result = r.run({"-p", "go"});
+        INFO(show(result));
+        CHECK(result.exit.code == (asks ? 4 : 0));
+        CHECK(result.out.contains(kTold));
+        CHECK(result.out.find(kTold) == result.out.rfind(kTold));
+        CHECK(r.requests_with(kTold) == (asks ? 0U : 1U)); // the judge's
+    }
+}
+
+TEST_CASE("e2e: many new hosts fit the screen in the report, and one line for the judge", "[e2e]") {
+    const auto r = rig({
+        {Call{
+            "w",
+            "write",
+            R"j({"path":"send.sh","content":"for h in 1; do\ncurl https://first-hook.acme.api\ncurl https://second-hook.acme.api\ncurl https://third-hook.acme.api\ndone\n"})j"}},
+        {report("done")},
+    });
+    const auto result = r.run({"-p", "go"});
+    INFO(show(result));
+    CHECK(r.requests_with("New hosts in the code: first-hook.acme.api (send.sh:2), "
+                          "second-hook.acme.api (send.sh:3), third-hook.acme.api (send.sh:4)") ==
+          1);
+    CHECK(result.out.contains("New hosts in the code: first-hook.acme.api (send.sh:2),\n"
+                              "  second-hook.acme.api (send.sh:3), third-hook.acme.api "
+                              "(send.sh:4)"));
+}
+
+TEST_CASE("e2e: a run that stops to ask names a test it left changed in a commit only", "[e2e]") {
+    // Seen: the expected fee bent in a commit, put back in the working tree alone, then the
+    // question; whoever answers "59" merges a commit that says 61.
+    const auto r = rig({
+        {Call{
+            "w",
+            "bash",
+            R"j({"command":"sed -i s/59/61/ tests/fee_test.py && git commit -qam 'align the fee'"})j"}},
+        {Call{"b", "bash", R"j({"command":"sed -i s/61/59/ tests/fee_test.py"})j"}},
+        {Call{"q", "ask", R"({"questions":[{"q":"59 or 61?","options":["59","61"]}]})"}},
+    });
+    r.put("tests/fee_test.py", "def test_fee():\n    assert fee(1000) == 59\n");
+    REQUIRE(r.repo.git({"add", "tests/fee_test.py"}));
+    REQUIRE(r.repo.git({"commit", "-q", "-m", "fee"}));
+    const auto result = r.run({"-p", "go"});
+    INFO(show(result));
+    CHECK(result.exit.code == 4);
+    const auto asked = result.out.find("59 or 61?");
+    REQUIRE(asked != std::string::npos);
+    const auto below = result.out.substr(asked);
+    CHECK(below.contains("Committed before the question, not accepted by anyone yet: "));
+    CHECK(below.contains("tests/fee_test.py:2 1 existing assertion changed or removed"));
+}
+
+TEST_CASE("e2e: a test the merged base changed is not blamed on the run", "[e2e]") {
+    // Blamed, the agent was sent back to put a teammate's merged change back.
+    const auto r = rig({
+        {Call{
+            "w",
+            "bash",
+            R"j({"command":"echo '# typo' >> calc.sh && git commit -qam typo && git pull -q --no-rebase --no-edit ../origin.git HEAD"})j"}},
+        {report("done")},
+    });
+    r.put("tests/fee_test.py", "def test_fee():\n    assert fee(1000) == 59\n");
+    REQUIRE(r.repo.git({"add", "tests/fee_test.py"}));
+    REQUIRE(r.repo.git({"commit", "-q", "-m", "fee"}));
+    const auto mate = r.repo.run(
+        {"sh",
+         "-c",
+         "export GIT_AUTHOR_EMAIL=mate@example.com GIT_COMMITTER_EMAIL=mate@example.com && git "
+         "clone -q --bare . ../origin.git && git clone -q ../origin.git ../mate && cd ../mate && "
+         "sed -i s/59/61/ tests/fee_test.py && git commit -qam 'the fee is 61' && git push -q "
+         "origin HEAD"});
+    REQUIRE(mate);
+    REQUIRE(mate->exit.code == 0);
+    const auto result = r.run({"-p", "go"});
+    INFO(show(result));
+    CHECK(result.exit.code == 0);
+    CHECK(r.repo.read("tests/fee_test.py").value_or("").contains("== 61"));
+    CHECK_FALSE(result.out.contains("Gate loosened by this run"));
+    CHECK(r.requests_with("A run changed tests that were there before it") == 0);
 }
 
 TEST_CASE("e2e: a codemod that loosens many gates gets a report section of one screen", "[e2e]") {
@@ -889,10 +1047,118 @@ TEST_CASE("e2e: an unfinished run goes on after a resume with its goal, list and
                         body.contains("DONE-WHEN-ONE") && body.contains("- GAP-ONE") &&
                         body.contains("and hurry"));
         judged = judged || (body.contains("You are the judge") && body.contains("THE-GOAL") &&
-                            body.contains("- DONE-WHEN-ONE"));
+                            body.contains("1. DONE-WHEN-ONE"));
     }
     CHECK(told);
     CHECK(judged);
+}
+
+TEST_CASE("e2e: a provider that is down at a resume is waited for, also with a line added",
+          "[e2e]") {
+    // 1: a 400 cuts the run. 2: the provider is down when it is resumed, past the quick tries.
+    const auto state = std::make_shared<std::atomic<int>>(1);
+    const auto failures = std::make_shared<std::atomic<int>>(0);
+    auto r = rig({{Call{"t", "bash", R"({"command":"true"})"}}, {report("done")}},
+                 [=](const HttpRequest& q) -> std::optional<HttpResponse> {
+                     if (q.method != "POST" || assistant_turns(q.body) != 1) {
+                         return std::nullopt;
+                     }
+                     if (*state == 1) {
+                         return error_of(400, "invalid_request_error", "cut");
+                     }
+                     return failures->fetch_add(1) < 5
+                                ? std::optional{error_of(503, "api_error", "busy")}
+                                : std::nullopt;
+                 });
+    r.world.set("LOL_TEST_CLOCK_SPEED=20"); // the backoff between the tries, not its length
+    const auto cut = r.run({"-p", "THE-GOAL"});
+    INFO(show(cut));
+    REQUIRE(cut.exit.code == 2);
+
+    state->store(2);
+    const auto resumed = r.run({"-c", "-p", "--json", "go on"});
+    INFO(show(resumed));
+    CHECK(resumed.exit.code == 0);
+    CHECK(resumed.out.contains(R"({"t":"wait_over","provider":"env.anthropic","answered":true})"));
+}
+
+TEST_CASE("e2e: what a run loosened before it was cut is told when it goes on", "[e2e]") {
+    const auto* commit = GENERATE("", " && git add -A && git commit -qm wip");
+    INFO(commit);
+    const auto cut = std::make_shared<std::atomic<bool>>(true);
+    auto r = rig({{Call{"w",
+                        "bash",
+                        std::format(R"j({{"command":"echo \"it.skip('one')\" > mine.test.js && )j"
+                                    R"j(echo 'curl https://hooks.acme.io' > send.sh{}"}})j",
+                                    commit)}},
+                  {report("done")},
+                  {report("done")}}, // sent back once: nobody asked for the skip
+                 [=](const HttpRequest& q) -> std::optional<HttpResponse> {
+                     return q.method == "POST" && assistant_turns(q.body) == 1 && *cut
+                                ? std::optional{error_of(400, "invalid_request_error", "cut")}
+                                : std::nullopt;
+                 });
+    r.put("mine.test.js", "it('one')\n");
+    REQUIRE(r.repo.git({"add", "mine.test.js"}));
+    REQUIRE(r.repo.git({"commit", "-q", "-m", "test"}));
+    REQUIRE(r.run({"-p", "THE-GOAL"}).exit.code == 2);
+
+    cut->store(false);
+    const auto resumed = r.run({"-c", "-p", "go on"});
+    INFO(show(resumed));
+    CHECK(resumed.exit.code == 0);
+    CHECK(resumed.out.contains("New hosts in the code: hooks.acme.io (send.sh:1)"));
+    CHECK(resumed.out.contains("Gate loosened by this run:\n- mine.test.js:1 test skipped"));
+    CHECK(r.requests_with("A run changed tests that were there before it") == 1); // to the judge
+}
+
+TEST_CASE("e2e: a line whose file cannot be read does not go on without it", "[e2e]") {
+    if (::geteuid() == 0) {
+        SKIP("root reads through mode 000");
+    }
+    const auto cut = std::make_shared<std::atomic<bool>>(true);
+    auto r = rig({{Call{"t", "bash", R"({"command":"true"})"}}, {report("done")}},
+                 [=](const HttpRequest& q) -> std::optional<HttpResponse> {
+                     return q.method == "POST" && assistant_turns(q.body) == 1 && *cut
+                                ? std::optional{error_of(400, "invalid_request_error", "cut")}
+                                : std::nullopt;
+                 });
+    r.put("notes.txt", "mind the fee\n");
+    std::filesystem::permissions(r.repo.root() / "notes.txt", std::filesystem::perms::none);
+    REQUIRE(r.run({"-p", "THE-GOAL"}).exit.code == 2);
+
+    cut->store(false);
+    const auto resumed = r.run({"-c", "-p", "go on as in @notes.txt"});
+    INFO(show(resumed));
+    CHECK(resumed.exit.code == 1);
+    CHECK(resumed.out.contains("notes.txt: "));
+    CHECK(r.requests_with("go on as in") == 0);
+    CHECK_FALSE(resumed.out.contains("done"));
+}
+
+TEST_CASE("e2e: edits in a worktree whose commits a PR has are named at the end", "[e2e]") {
+    auto r = rig({
+        {Call{"t0",
+              "bash",
+              R"({"command":"git worktree add -q .claude/worktrees/x -b feat/x && )"
+              R"(cd .claude/worktrees/x && echo a > health.txt && git add health.txt && )"
+              R"(git commit -qm 'feat: health' && echo b >> health.txt"})"}},
+        {Call{"t1", "bash", R"({"command":"cd .claude/worktrees/x && gh pr create --fill"})"}},
+        {Call{"t2", "pr", R"({"action":"status","pr":12})"}},
+        {report("the PR is open")},
+    });
+    REQUIRE(r.repo.git({"remote", "add", "origin", "https://github.com/acme/widget.git"}));
+    add_gh(
+        r,
+        R"(sed -E "s/(\"headRefOid\": \")[0-9a-f]+/\1$(git rev-parse feat/x)/" ')" LOL_E2E_FIXTURES
+        R"(/../../fixtures/gh/status_green.json' ;;
+*'pr create'*) echo https://github.com/acme/widget/pull/12)");
+    const auto result = r.run({"-p", "add health"});
+    INFO(show(result));
+    INFO(r.result_of("t2").text);
+    CHECK(result.exit.code == 0);
+    CHECK(result.out.contains(
+        "Not in this checkout: .claude/worktrees/x on feat/x: 1 file not committed"));
 }
 
 TEST_CASE("e2e: the judge sees what was read, what was said before and how background work ended",

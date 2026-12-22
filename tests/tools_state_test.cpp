@@ -9,11 +9,13 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <format>
 #include <optional>
+#include <string>
 #include <thread>
 #include <utility>
 
@@ -195,19 +197,31 @@ TEST_CASE("note_disk_changes: names the lol agent that wrote the file", "[tools]
     CHECK_FALSE(writer_of(a, lol::test::must(stamp_of(a))));
 }
 
-TEST_CASE("note_disk_changes: past 20 changed paths the rest are one reminder", "[tools][state]") {
+TEST_CASE("note_disk_changes: files changed by one hand share one reminder", "[tools][state]") {
+    // A formatter over 20 files put 20 reminders of 230 bytes into the next result, alike but for
+    // the path.
     lol::test::TempDir dir;
     AgentState agent;
-    for (int i = 0; i < 25; ++i) {
-        const auto p = put(dir, std::format("f{}.txt", i), "a\n");
+    for (int i = 0; i < 50; ++i) {
+        const auto p = put(dir, std::format("f{:02}.txt", i), "a\n");
         set_mtime(p, kLongAgo);
         agent.files.record(p, "a\n", FileOp::read);
-        put(dir, std::format("f{}.txt", i), "bb\n");
+        put(dir, std::format("f{:02}.txt", i), "bb\n");
     }
+    const auto theirs = dir / "f07.txt";
+    note_writer(theirs, "reviewer-2", lol::test::must(stamp_of(theirs)));
+    std::filesystem::remove(dir / "f08.txt");
     note_disk_changes(agent);
-    const auto said = agent.reminders->drain();
-    REQUIRE(said.size() == 21);
-    CHECK(said.back().starts_with("5 more files you read or wrote changed on disk"));
+    auto said = agent.reminders->drain();
+    REQUIRE(said.size() == 3);
+    std::ranges::sort(said);
+    CHECK(said[0].starts_with(theirs.string() + " changed on disk since you read it (by agent "
+                                                "reviewer-2): "));
+    CHECK(said[1].starts_with((dir / "f08.txt").string() + " was deleted since you read it"));
+    CHECK(said[2].starts_with("48 files changed on disk since you read them (by the user, another "
+                              "agent or a command): "));
+    CHECK(said[2].ends_with("\n  … and 8 more"));
+    CHECK(std::ranges::count(said[2], '\n') == 41);
 }
 
 TEST_CASE("reminders drain once and wake on push", "[tools][state]") {

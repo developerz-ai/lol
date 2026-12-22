@@ -1,8 +1,8 @@
 #include "lol/app/title.hpp"
 
 #include "lol/ui/format.hpp"
+#include "lol/ui/text.hpp"
 
-#include <chrono>
 #include <format>
 
 namespace lol::app {
@@ -35,8 +35,8 @@ std::string title_text(const TitleState& s) {
             out += std::format(" {}%", *s.percent);
         }
     }
-    if (s.eta_s) {
-        out += " · " + ui::show::eta(std::chrono::seconds{*s.eta_s});
+    if (s.eta) {
+        out += " · " + ui::show::eta(s.eta, s.eta_range);
     }
     if (s.prs_open > 0) {
         out += std::format(" · {} PR{}", s.prs_open, s.prs_open == 1 ? "" : "s");
@@ -45,6 +45,11 @@ std::string title_text(const TitleState& s) {
         out += " · ~" + ui::show::money_short(*s.cost_usd);
     }
     return out;
+}
+
+std::string end_signal(const TitleState& state) {
+    const bool waits = state.state == RunState::asking || state.state == RunState::blocked;
+    return std::format("\x1b]2;{}\a{}", ui::text::sanitize(title_text(state)), waits ? "\a" : "");
 }
 
 bool rings_bell(RunState from, RunState to) {

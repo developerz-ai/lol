@@ -1,6 +1,12 @@
 // OpenAI Responses: POST {base}/responses, Bearer auth, stateless (store: false).
-// Reasoning is not replayed: the Responses API needs its own encrypted reasoning items for that,
-// which a stateless client would have to round-trip; a fresh turn reasons again instead.
+// Caching is automatic, on the prefix of `input`. The system prompt goes there as the first
+// developer message, never as `instructions`: from GPT-6.2 on those are appended after the input
+// and billed in full on every request.
+// Reasoning items go back as they came, so a tool loop goes on from its own thinking and its prefix
+// stays the one that was cached. A stateless request gets each with its `encrypted_content`,
+// unasked: `include: ["reasoning.encrypted_content"]` is a legacy value the API accepts and does
+// not need (developers.openai.com/api/docs/guides/reasoning, 2026-12-22). OpenAI drops an item the
+// model of the day cannot read; that is no error.
 
 #include "lol/provider/dialect.hpp"
 #include "lol/provider/dialect_util.hpp"
@@ -29,33 +35,65 @@ boost::json::array input_content(const Message& m) {
     return content;
 }
 
-void append_input(boost::json::array& input, const Message& m, bool developer_role) {
+std::string_view system_role(const Endpoint& endpoint) {
+    return endpoint.quirks.developer_role ? "developer" : "system";
+}
+
+void append_system(boost::json::array& input, std::string_view role, std::string_view text) {
+    if (!text.empty()) {
+        input.push_back(
+            {{"role", role},
+             {"content", boost::json::array{{{"type", "input_text"}, {"text", text}}}}});
+    }
+}
+
+// The turn's output items in the order they came: reasoning belongs before what it led to.
+void append_assistant(boost::json::array& input, const Message& m, const Endpoint& endpoint) {
+    const bool replays = replays_thinking(m, endpoint);
+    boost::json::array reasoning{}; // held until the item it led to: alone it is a 400
+    const auto led_to = [&](boost::json::object item) {
+        input.insert(input.end(), reasoning.begin(), reasoning.end());
+        reasoning.clear();
+        input.push_back(std::move(item));
+    };
+    for (const auto& part : m.parts) {
+        if (const auto* thinking = std::get_if<Thinking>(&part)) {
+            if (replays && detail::signature_of(*thinking) == detail::Signature::item) {
+                boost::system::error_code ec{};
+                if (auto item = boost::json::parse(thinking->signature, ec); !ec) {
+                    reasoning.push_back(std::move(item));
+                }
+            }
+        } else if (const auto* text = std::get_if<Text>(&part)) {
+            if (!text->text.empty()) {
+                // Plain string content: an output_text item would also need its annotations.
+                led_to({{"role", "assistant"}, {"content", text->text}});
+            }
+        } else if (const auto* call = std::get_if<ToolCall>(&part)) {
+            led_to({{"type", "function_call"},
+                    {"call_id", call->id},
+                    {"name", call->name},
+                    {"arguments", detail::args_text(*call)}});
+        }
+    }
+}
+
+void append_input(boost::json::array& input, const Message& m, const Endpoint& endpoint) {
     switch (m.role) {
     case Role::system:
     case Role::user: {
         auto content = input_content(m);
         if (!content.empty()) {
-            const auto* system_role = developer_role ? "developer" : "system";
-            input.push_back({{"role", m.role == Role::system ? system_role : "user"},
-                             {"content", std::move(content)}});
+            input.push_back(
+                {{"role",
+                  m.role == Role::system ? system_role(endpoint) : std::string_view{"user"}},
+                 {"content", std::move(content)}});
         }
         return;
     }
-    case Role::assistant: {
-        if (const auto text = text_of(m); !text.empty()) {
-            // Plain string content: an output_text item would also need its annotations.
-            input.push_back({{"role", "assistant"}, {"content", text}});
-        }
-        for (const auto& part : m.parts) {
-            if (const auto* call = std::get_if<ToolCall>(&part)) {
-                input.push_back({{"type", "function_call"},
-                                 {"call_id", call->id},
-                                 {"name", call->name},
-                                 {"arguments", detail::args_text(*call)}});
-            }
-        }
+    case Role::assistant:
+        append_assistant(input, m, endpoint);
         return;
-    }
     case Role::tool: {
         boost::json::array images{};
         for (const auto& part : m.parts) {
@@ -82,12 +120,11 @@ net::Request encode_openai_responses(const Endpoint& endpoint, const Request& re
                              {"stream", true},
                              {"store", false},
                              {"max_output_tokens", request.max_tokens}};
-    if (!request.system.empty() || !request.system_tail.empty()) {
-        body["instructions"] = detail::whole_system(request);
-    }
     boost::json::array input{};
+    append_system(input, system_role(endpoint), request.system);
+    append_system(input, system_role(endpoint), request.system_tail);
     for (const auto& m : request.messages) {
-        append_input(input, m, endpoint.quirks.developer_role);
+        append_input(input, m, endpoint);
     }
     body["input"] = std::move(input);
     if (!request.tools.empty()) {
@@ -103,7 +140,7 @@ net::Request encode_openai_responses(const Endpoint& endpoint, const Request& re
         }
         body["tools"] = std::move(tools);
     }
-    if (const auto level = detail::effort(request.reasoning);
+    if (const auto level = detail::effort(request.reasoning, endpoint.quirks.efforts);
         !level.empty() && endpoint.quirks.thinking != ThinkingFormat::none) {
         body["reasoning"] = {{"effort", level}, {"summary", "auto"}};
     }
@@ -129,10 +166,16 @@ std::int64_t count_at(const boost::json::object& o, std::string_view key) {
 Usage usage_of(const boost::json::object& u) {
     const auto input = count_at(u, "input_tokens");
     std::int64_t cached = 0;
+    std::int64_t written = 0; // billed above the input price from GPT-5.6 on
     if (const auto* details = json::object_at(u, "input_tokens_details")) {
         cached = std::min(input, count_at(*details, "cached_tokens"));
+        written = std::min(input - cached, count_at(*details, "cache_write_tokens"));
     }
-    return Usage{.in = input - cached, .out = count_at(u, "output_tokens"), .cache_read = cached};
+    return Usage{.in = input - cached - written,
+                 .out = count_at(u, "output_tokens"),
+                 .cache_read = cached,
+                 .cache_write = written,
+                 .cost_usd = detail::billed_usd(u)};
 }
 
 class ResponsesDecoder final : public Decoder {
@@ -150,7 +193,8 @@ public:
             out.on_event(TextDelta{json::string_at(*o, "delta")});
         } else if (type == "response.reasoning_summary_text.delta" ||
                    type == "response.reasoning_text.delta") {
-            out.on_event(ThinkingDelta{.text = json::string_at(*o, "delta")});
+            out.on_event(ThinkingDelta{.text = json::string_at(*o, "delta"),
+                                       .block_start = !std::exchange(reasoning_open_, true)});
         } else if (type == "response.output_item.added") {
             if (const auto* item = json::object_at(*o, "item");
                 item != nullptr && json::string_at(*item, "type") == "function_call") {
@@ -170,9 +214,12 @@ public:
                 close_with(*call, json::string_at(*o, "arguments"), out);
             }
         } else if (type == "response.output_item.done") {
+            const auto* item = json::object_at(*o, "item");
+            if (item != nullptr && json::string_at(*item, "type") == "reasoning") {
+                keep_reasoning(*item, out);
+            }
             // Some servers put the arguments only in the finished item.
-            if (const auto* item = json::object_at(*o, "item");
-                item != nullptr && json::string_at(*item, "type") == "function_call") {
+            if (item != nullptr && json::string_at(*item, "type") == "function_call") {
                 if (auto* call = find(json::string_at(*item, "id")); call != nullptr) {
                     const auto arguments = json::string_at(*item, "arguments");
                     if (!call->closed) {
@@ -212,6 +259,23 @@ public:
     }
 
 private:
+    // The finished item is what goes back: its summary was streamed, its encrypted content is
+    // only here. Without that there is nothing the API could read it by (store: false).
+    void keep_reasoning(const boost::json::object& item, EventSink& out) {
+        const bool streamed = std::exchange(reasoning_open_, false);
+        if (json::string_at(item, "encrypted_content").empty()) {
+            return;
+        }
+        boost::json::object kept{{"type", "reasoning"}};
+        for (const auto* key : {"id", "summary", "encrypted_content"}) {
+            if (const auto* value = item.if_contains(key)) {
+                kept[key] = *value;
+            }
+        }
+        const auto text = boost::json::serialize(kept);
+        out.on_event(ThinkingDelta{.signature = text, .block_start = !streamed});
+    }
+
     struct Call {
         std::string item_id{};
         std::string call_id{};
@@ -337,6 +401,7 @@ private:
     std::unordered_map<std::string, std::size_t, IdHash, std::equal_to<>> by_item_{};
     bool refused_ = false;
     bool done_ = false;
+    bool reasoning_open_ = false; // the summary of a reasoning item is streaming
 };
 
 } // namespace

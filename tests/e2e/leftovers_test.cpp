@@ -159,10 +159,13 @@ std::string read_log(const LolWorld& world) {
     return {std::istreambuf_iterator<char>(in), {}};
 }
 
+// The server is a child of what lol starts, as npx starts node: a signal to the first alone, or its
+// death with lol, leaves the second.
 void write_mcp_json(const FixtureRepo& repo) {
     std::ofstream out(repo.root() / ".mcp.json");
-    out << std::format(R"({{"mcpServers":{{"fake":{{"command":"{}","args":["--linger"]}}}}}})",
-                       LOL_E2E_FAKE_MCP);
+    out << std::format(
+        R"({{"mcpServers":{{"fake":{{"command":"sh","args":["-c","\"$0\" --linger; :","{}"]}}}}}})",
+        LOL_E2E_FAKE_MCP);
 }
 
 // This world's scratchpads, in the real /tmp (never $TMPDIR), named by its home's hash: another

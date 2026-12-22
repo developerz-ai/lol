@@ -103,6 +103,12 @@ endif()
 if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
   target_compile_options(lol_options INTERFACE -Wno-mismatched-new-delete)
 endif()
+# From 15 on GCC keeps the temporaries of `for (x : f(g()))` until the loop ends (P2718). The oldest
+# compiler lol is built with, CI's GCC 14, does not: a loop that needs it reads freed memory there,
+# and no test on a newer GCC would say so.
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 15)
+  target_compile_options(lol_options INTERFACE -fno-range-for-ext-temps)
+endif()
 
 include(cmake/speed.cmake) # ccache across worktrees, mold or lld, split DWARF
 

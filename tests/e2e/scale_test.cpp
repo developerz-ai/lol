@@ -32,7 +32,7 @@ namespace {
 
 constexpr auto kModel = "claude-scale-1";
 constexpr int kPrs = 3;
-constexpr int kWindow = 24'000; // tokens: the big outputs below fill it every few steps
+constexpr int kWindow = 24'000; // tokens: the big steps below fill it every few steps
 constexpr int kBigSteps = 8;    // per PR
 constexpr std::string_view kJudgeMarker = "You are the judge of an autonomous engineering run";
 constexpr std::string_view kCompactMarker = "Summarise this session so an agent";
@@ -189,8 +189,14 @@ private:
                 "git checkout -q -b pr{0} && sh tools/codemod.sh {0} && git add -A", pr));
         case Act::commit: // alone in its call: lol scans what it commits
             return bash(std::format("git commit -qm 'codemod {}'", pr));
-        case Act::big:
-            return bash(std::format("seq {} {}", step * 100'000LL, (step * 100'000LL) + 1500));
+        case Act::big: {
+            // Old output goes by elision alone; what the model said stays until a summary.
+            auto blocks =
+                bash(std::format("seq {} {}", step * 100'000LL, (step * 100'000LL) + 1500));
+            blocks.insert(blocks.begin(),
+                          Say{std::format("Notes of step {}: {}", step, std::string(6000, 'n'))});
+            return blocks;
+        }
         case Act::create:
             return {Call{id,
                          "pr_write",

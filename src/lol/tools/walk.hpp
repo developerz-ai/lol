@@ -260,7 +260,8 @@ class RgCollector {
 public:
     RgCollector(std::size_t max, int context, std::function<bool(std::string_view path)> keep);
 
-    // Any slicing of the output; false once nothing more is wanted.
+    // Any slicing of the output; false once nothing more is wanted. A record too long to hold is
+    // left out, and its file named in the findings.
     bool feed(std::string_view chunk);
     [[nodiscard]] GrepFindings finish() &&;
 
@@ -271,6 +272,9 @@ private:
     int context_;
     std::function<bool(std::string_view)> keep_;
     std::string partial_;
+    bool too_long_ = false; // inside a record that is left out
+    std::string current_;   // the file rg is at
+    std::vector<std::string> notes_;
     std::vector<FileHits> files_; // rg prints each file's lines together: the last one grows
     std::size_t kept_ = 0;
     bool more_ = false;
@@ -292,9 +296,9 @@ struct Site {
 };
 
 [[nodiscard]] GrepFindings findings_at(std::span<const Site> sites, const GrepQuery& query);
-// `path:line:text` for matches, `path-line-text` for context, `--` between context groups; at most
-// `max` match lines, then "N+ matches, the first N shown; …" and `next_call`, the call that gets
-// more.
+// By file, in path order: the path, then `line:text` for a match and `line-text` for context, `--`
+// between context groups, an empty line before the next file; at most `max` match lines, then "N+
+// matches: the first N in path order are shown …" and `next_call`, the call that gets more.
 [[nodiscard]] std::string
 render_grep(GrepFindings findings, std::size_t max, std::string_view next_call = {});
 

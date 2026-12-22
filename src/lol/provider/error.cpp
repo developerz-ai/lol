@@ -4,6 +4,7 @@
 
 #include <boost/json/parse.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cctype>
 #include <format>
@@ -194,10 +195,36 @@ ErrorKind kind_of(net::Code code) {
 
 namespace {
 
-// The wait it takes is not stated: an answer that says when the quota is back is
-// usage_limit_reset's (fuel.hpp).
-bool out_of_credit(const Error& error) {
-    return error.status == 402 || error.body.contains("insufficient_quota");
+// How a vendor says that a balance or a plan is spent when it does not answer 402, from its own
+// docs and live replies. With the status it comes with: a 4xx may quote the request's words.
+struct Spent {
+    int status = 0;
+    std::string_view said{};
+};
+
+constexpr std::array<Spent, 15> kSpent{{
+    {.status = 400, .said = "credit balance is too low"},    // Anthropic
+    {.status = 400, .said = "blocked_api_access"},           // Groq: a spending limit
+    {.status = 403, .said = "Key limit exceeded"},           // OpenRouter: the key's own cap
+    {.status = 429, .said = "exceeded_current_quota_error"}, // Kimi
+    {.status = 429, .said = "billing_hard_limit_reached"},   // OpenAI, to the last 429 word
+    {.status = 429, .said = "credit_balance_exhausted"},
+    {.status = 429, .said = "organization_spend_limit_exceeded"},
+    {.status = 429, .said = "project_spend_limit_exceeded"},
+    {.status = 429, .said = "account_deactivated"},
+    {.status = 429, .said = "\"1113\""}, // z.ai: insufficient balance or no resource package
+    {.status = 429, .said = "\"1309\""}, // z.ai: the coding plan has expired
+    {.status = 429, .said = "\"1311\""}, // z.ai: the plan does not include the model
+    {.status = 429, .said = "\"1313\""}, // z.ai: limited until the user asks for access back
+    {.status = 429, .said = "\"1314\""}, // z.ai: the enterprise package has expired
+    {.status = 429, .said = "\"1315\""}, // z.ai: a key for another product
+}};
+
+// A plan's window (five hours, a week) that a clock fills again, told as a refusal without a time:
+// Kimi's coding plans send a 403 or a 429, "You've reached your 5-hour usage limit. …".
+bool window_spent(const Error& error) {
+    return (error.status == 403 || error.status == 429) && error.body.contains("reached your") &&
+           error.body.contains("usage limit");
 }
 
 bool gateway_refuses(const Error& error) {
@@ -212,8 +239,14 @@ bool passes_by_itself(const Error& error) {
         return true;
     case ErrorKind::http:
     case ErrorKind::stream:
-        if (out_of_credit(error) || error.status == 501 || error.status == 505 ||
-            gateway_refuses(error)) {
+        if (gateway_refuses(error)) {
+            return false;
+        }
+        if (window_spent(error)) {
+            return true;
+        }
+        if (out_of_credit(error) || over_rate_size(error) || error.status == 501 ||
+            error.status == 505) {
             return false;
         }
         return error.status == 408 || error.status == 429 ||
@@ -228,6 +261,22 @@ bool passes_by_itself(const Error& error) {
 }
 
 } // namespace
+
+// When the quota is back is usage_limit_reset's to say (fuel.hpp); the router asks it first.
+bool out_of_credit(const Error& error) {
+    if (window_spent(error)) {
+        return false;
+    }
+    return error.status == 402 || error.body.contains("insufficient_quota") ||
+           std::ranges::any_of(kSpent, [&](const Spent& spent) {
+               return error.status == spent.status && error.body.contains(spent.said);
+           });
+}
+
+bool over_rate_size(const Error& error) {
+    return (error.status == 413 || error.status == 429) &&
+           error.body.contains("Request too large") && error.body.contains("tokens per min");
+}
 
 bool is_retryable(const Error& error) {
     return !error.output_started && passes_by_itself(error);

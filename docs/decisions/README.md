@@ -10,7 +10,7 @@ One record per one-way door. Format: context · decision · consequences · date
 | [004](004-claude-dir-is-home.md) | `.claude/` is the project dir; `~/.lol/lol.db` is the user state |
 | [005](005-linux-first.md) | Linux first; macOS after v1 |
 | [006](006-site-generator.md) | The Pages site is a dependency-free Bun script, not an Ultimate app |
-| [007](007-admin-merge-opt-in.md) | lol merges when CI is green and every review thread and comment is answered and resolved, no approval required; `--admin` only past a remaining rule (a required approval) and only for an admin user, never past a red or pending check or an open thread |
+| [007](007-admin-merge-opt-in.md) | lol merges when CI is green and every review thread is answered and resolved, no approval required; `--admin` only past a remaining rule (a required approval) and only for an admin user, never past a red or pending check or an open thread |
 | [008](008-dev-scripts-in-bun.md) | The bin/ scripts' logic is Bun TypeScript (scripts/), tested and type-checked; bin/ stays thin |
 | [009](009-few-parameterized-tools.md) | Few parameterized tools split by effect (`pr`/`pr_write`, `web`, a 4-tool MCP gateway) behind a byte budget |
 | [010](010-no-undo.md) | No `/undo` and no copies of edited files: git, branches and PRs protect the work |
@@ -24,3 +24,4 @@ One record per one-way door. Format: context · decision · consequences · date
 | [018](018-look-on-web.md) | `look` is a param of `web`, with the machine's browser: the outline first, then the picture |
 | [019](019-until-on-bash.md) | `until` on `bash`: a command that says it is ready wakes the agent |
 | [020](020-session-retention.md) | Sessions kept: every one used in the last 7 days, then the latest 4 per repo |
+| [021](021-stop-an-agent.md) | `task {id, stop: true}`: main can end one agent; its files are free and it can be followed up |

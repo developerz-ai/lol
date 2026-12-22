@@ -47,14 +47,16 @@ public:
 
     // Creates or joins `<repo>/.claude/worktrees/<name>` on `lol/<name>`.
     virtual boost::asio::awaitable<std::expected<Lease, std::string>> open(std::string name) = 0;
-    // The PR whose head was `merged_head` merged into `base`: when `tree`'s branch is stacked on
-    // it, `base` is merged in. One line saying what it did.
+
+    struct MergedPr {
+        std::string head;                         // as it merged
+        std::vector<std::string> landed_before{}; // heads of the run's PRs that merged earlier
+    };
+
+    // `merged` landed on `base`: when `tree`'s branch is stacked on it, on its head or an earlier
+    // one, `base` is merged in. One line saying what it did.
     virtual boost::asio::awaitable<std::expected<std::string, std::string>>
-    restack(std::filesystem::path tree, std::string base, std::string merged_head) = 0;
-    // A worktree its worker left as it found it (clean, no commit of its own) is removed with its
-    // branch; why it stays otherwise. The caller has let go of its hold first.
-    virtual boost::asio::awaitable<std::expected<void, std::string>>
-    discard(std::filesystem::path tree) = 0;
+    restack(std::filesystem::path tree, std::string base, MergedPr merged) = 0;
 };
 
 // 0: the machine decides (machine_width()); `--width N` caps it instead.
@@ -72,6 +74,12 @@ inline constexpr std::size_t kIdleMembers = 64;
 inline constexpr std::size_t kSummaryBytes = 600;
 // A report's "passed" claims are checked against this many of the session's latest commands.
 inline constexpr std::size_t kClaimRecords = 512;
+// Main may write this often to an agent it has heard nothing from; from the next one on its answer
+// waits for news (a mail, the user's line), at most kNewsWait. The message itself never waits.
+inline constexpr int kFreeMessages = 2;
+inline constexpr std::chrono::seconds kNewsWait{60};
+// Main's message to an agent that is at one step for longer than this says so.
+inline constexpr std::chrono::minutes kStepShown{2};
 // "Changed outside the set" names at most this many paths, then counts the rest.
 inline constexpr std::size_t kAuditPaths = 20;
 
@@ -108,6 +116,9 @@ struct HiveSetup {
     // Asked at each spawn: the roles read again when their files changed, else nullopt (08 § When
     // a change takes effect). Empty = the roles the hive began with, for good.
     std::function<std::optional<imports::RoleCatalog>()> fresh_roles{};
+    // A background agent at one step (a reply, a command) for this long: main hears of it, and
+    // again each time that doubled, so a run never waits without end for one that hangs.
+    std::chrono::milliseconds long_step{std::chrono::minutes{15}};
     // Masks the keys lol knows in a member's system prompt (its instructions may name one).
     // Empty = as rendered.
     std::function<std::string(std::string_view)> scrub{};
@@ -188,11 +199,12 @@ private:
     static boost::asio::awaitable<CallOutcome> task_holding(std::shared_ptr<Hive> self,
                                                             const provider::ToolCall& call,
                                                             const CallContext& ctx);
-    static boost::asio::awaitable<void> restack_all(std::shared_ptr<Hive> self, PrEntry entry);
-    // At shutdown: each idle member's worktree that it left as it found it goes, with its branch.
-    boost::asio::awaitable<void> discard_unused_worktrees();
-    // Idle worktree members get the merged base merged in; busy ones are told to do it.
-    boost::asio::awaitable<void> restack_each(const PrEntry& entry);
+    static boost::asio::awaitable<void>
+    restack_all(std::shared_ptr<Hive> self, PrEntry entry, Worktrees::MergedPr merged);
+    // A worktree nobody is at work in gets the merged base merged in; else its worker is told to
+    // do it.
+    boost::asio::awaitable<void> restack_each(const PrEntry& entry,
+                                              const Worktrees::MergedPr& merged);
 
     // A worktree's place under the cap while its spawn runs; given back in the destructor.
     class Reservation {
@@ -233,6 +245,35 @@ private:
         bool fresh_;
     };
 
+    // Ends what `member` does, as an Esc does; one that still waits for a slot leaves the line and
+    // lets its files go. Under mu_.
+    void cancel_locked(const std::shared_ptr<Member>& member);
+    // `task {id, stop}`: ends what it does now, as an Esc does; its report says what it left.
+    [[nodiscard]] std::expected<std::string, std::string> stop(const std::string& id);
+    // Mails `parent` while `member` is at one step for longer than HiveSetup::long_step, until
+    // `over`, which ends it. On the member's strand, as what sets `over` and cancels it.
+    struct Watch;
+    static boost::asio::awaitable<void> watch(std::shared_ptr<Hive> self,
+                                              std::shared_ptr<Member> member,
+                                              std::string parent,
+                                              std::shared_ptr<Watch> watching);
+    // `from`'s message to `to`, and what `from` hears of it: `call`'s answer. `self` keeps the hive
+    // alive meanwhile.
+    static boost::asio::awaitable<CallOutcome> tell(std::shared_ptr<Hive> self,
+                                                    std::string call,
+                                                    std::string from,
+                                                    std::string to,
+                                                    std::string text);
+    // Refuses more mail for `member`; what it never read, as lines for its report.
+    [[nodiscard]] std::string close_mail(const Member& member);
+    // A member that stops, however it got there: its files are free, its mail is refused, and its
+    // agent is freed in its turn.
+    void rest(const std::shared_ptr<Member>& member);
+    // One background job is over; the last one lets shutdown() go on.
+    void background_ended();
+    // "still at work: a, b", for the head of a report.
+    [[nodiscard]] std::string still_at_work() const;
+
     static boost::asio::awaitable<void> run_background(std::shared_ptr<Hive> self,
                                                        std::shared_ptr<Member> member,
                                                        std::string brief,
@@ -248,10 +289,19 @@ private:
     // Keeps kWarmMembers finished agents in memory; the others save their history and go.
     boost::asio::awaitable<void> evict_idle();
     [[nodiscard]] boost::asio::awaitable<Environment> environment();
-    // What main gets from a worktree worker: its PR's ledger line, not its story.
-    boost::asio::awaitable<std::string> pr_report(const Member& member, std::string body);
+    // What main gets from a worktree worker: its PR's ledger line, not its story. Once that PR has
+    // landed its worktree is let go: a run of many PRs does not keep every build dir to its end.
+    boost::asio::awaitable<std::string> pr_report(std::shared_ptr<Member> member, std::string body);
+    // The commit checked out in `tree`; empty when there is none.
+    boost::asio::awaitable<std::string> head_of(std::filesystem::path tree);
     // A worker's "Ran: … → pass" that no run of its own backs.
-    [[nodiscard]] std::string unbacked_claims(const Member& member, std::string_view report) const;
+    [[nodiscard]] std::string unbacked(const Member& member, std::string_view report) const;
+    // The command log's newest entry, and whether `agent` ran anything since that can write past
+    // its claim (a command; not known counts).
+    [[nodiscard]] std::uint64_t last_call() const;
+    [[nodiscard]] bool ran_commands(std::string_view agent, std::uint64_t since) const;
+    // A change in someone's set is told to its owner once, however many agents' audits see it.
+    bool first_told(const std::string& path, std::uint64_t bytes);
 
     // The report, and whether the agent completed its turn (a refusal to start, a failure or a
     // cancellation is a tool error to the caller).
@@ -265,21 +315,13 @@ private:
 
     boost::asio::awaitable<Report> run_member(std::shared_ptr<Member> member, std::string brief);
 
-    // The checkout as the post-run audit sees it: its root, HEAD, and every dirty or untracked
-    // path (root-relative, git status -z) → content hash (0 = gone).
-    struct TreeState {
-        std::filesystem::path top;
-        std::string head;
-        std::map<std::string, std::uint64_t, std::less<>> files;
-    };
-
-    boost::asio::awaitable<TreeState> tree_state(std::filesystem::path cwd);
-    // Paths committed between two HEADs (git diff --name-only -z).
     // The roles now: fresh_roles asked first, and its answer published, under roles_mutex_: two
     // spawns at once both see an edit only one of them read.
     [[nodiscard]] std::shared_ptr<const imports::RoleCatalog> roles();
-    boost::asio::awaitable<std::vector<std::string>> committed_between(const TreeState& before,
-                                                                       const TreeState& after);
+    // A role file's own `model:`, matched as /model matches one, put before `models`; one that
+    // matches nothing is said once, in one line, and the staff's stay.
+    boost::asio::awaitable<void> use_role_model(const imports::RoleDef& role,
+                                                std::vector<std::string>& models);
     // Why a worker may not make `worktree` live now (one worker per worktree, the cap); nullopt =
     // it may. `self`: the member asking again (a follow-up), not counted. Under mu_.
     [[nodiscard]] std::optional<std::string> worktree_refusal_locked(std::string_view worktree,
@@ -294,14 +336,17 @@ private:
     Done done_;
     mutable std::mutex mu_;
     std::map<std::string, std::shared_ptr<Member>, std::less<>> members_;
-    std::size_t background_started_ = 0;
-    bool closing_ = false; // shutdown began: no new background work runs uncancelled
+    std::size_t background_ = 0; // background jobs not over yet
+    std::size_t unreported_ = 0; // background runs whose report is not posted yet
+    bool closing_ = false;       // shutdown began: no new background work runs uncancelled
     std::size_t running_ = 0;
     // Finished members whose agent is in memory, oldest first: past kWarmMembers the oldest go.
     std::deque<std::shared_ptr<Member>> warm_;
-    std::uint64_t spills_ = 0;                   // names each saved history's file
-    std::uint64_t finished_ = 0;                 // orders members by when their last run ended
-    std::set<std::string, std::less<>> opening_; // worktrees whose spawn is under way
+    std::uint64_t spills_ = 0;                     // names each saved history's file
+    std::uint64_t finished_ = 0;                   // orders members by when their last run ended
+    std::set<std::string, std::less<>> opening_;   // worktrees whose spawn is under way
+    std::set<std::string, std::less<>> unmatched_; // role files' models nothing matched: said once
+    std::map<std::string, std::uint64_t, std::less<>> told_; // changed path → its bytes when told
     std::optional<Environment> env_;
     std::mutex roles_mutex_;
     std::shared_ptr<const imports::RoleCatalog> roles_; // under roles_mutex_; a member holds its

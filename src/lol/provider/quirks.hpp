@@ -1,9 +1,9 @@
 #pragma once
 
 // OpenAI-compat endpoint quirks (docs/idea/15-contracts.md § 2; flag list after pi, research
-// coding-agents.md § 4). Defaults come from the base URL host; a 400 that names a parameter
-// lol sent flips the matching flag, and the learned set is cached per host and model for a week.
-// No config.
+// coding-agents.md § 4). Defaults come from the base URL host and, behind a gateway, from the
+// vendor of the model it is asked for; a 400 that names a parameter lol sent flips the matching
+// flag, and the learned set is cached per host and model for a week. No config.
 
 #include <boost/json/value.hpp>
 
@@ -20,13 +20,22 @@ enum class ThinkingFormat : std::uint8_t {
     none,            // never send a reasoning parameter
     openai,          // "reasoning_effort": "high"
     openrouter,      // "reasoning": {"effort": "high"}
-    thinking_object, // "thinking": {"type": "enabled"} (z.ai, DeepSeek)
+    thinking_object, // "thinking": {"type": "enabled"} + "reasoning_effort" (z.ai, DeepSeek)
     qwen,            // "enable_thinking": true (DashScope)
+};
+
+// The effort words a model takes; lol asks for low, medium or high. A level it does not know is a
+// 400, and one it is not told is its own default, the dearest there is (z.ai and Kimi: max).
+enum class Efforts : std::uint8_t {
+    low_medium_high, // as asked
+    low_high,        // no medium: it goes as high (z.ai, DeepSeek, Kimi: low, high, max)
+    none,            // takes no level
 };
 
 struct Quirks {
     MaxTokensField max_tokens_field = MaxTokensField::max_tokens;
     ThinkingFormat thinking = ThinkingFormat::openai;
+    Efforts efforts = Efforts::low_medium_high;
     bool developer_role = false;              // system prompt as role "developer"
     bool usage_in_streaming = true;           // stream_options.include_usage
     bool non_null_assistant_content = false;  // "" instead of null on tool-call-only turns
@@ -35,10 +44,14 @@ struct Quirks {
     bool assistant_after_tool_result = false; // a bridge assistant turn before a user turn
     bool mid_convo_system = true;             // else system turns in history become user turns
     bool replay_reasoning = false;            // reasoning_content on assistant turns
+    bool reasoning_on_every_turn = false;     // " " where a turn has no reasoning to send back
+    bool reasoning_details = false;           // OpenRouter's signed reasoning, sent back as it came
+    bool keep_thinking = false;               // thinking.clear_thinking: false (z.ai)
     bool prompt_cache_key = false;            // prompt_cache_key = the session key
-    bool claude_cache_control = false;        // cache_control blocks for Claude models
+    bool cache_marks = false;                 // cache_control blocks for a model cached_by_mark()
     bool require_parameters = false;          // OpenRouter provider.require_parameters
-    bool cache_ttl = true;                    // Anthropic format: `ttl: "1h"` on cache marks
+    bool billed_cost = false; // usage.cost is what the call cost, in USD (OpenRouter)
+    bool cache_ttl = true;    // Anthropic format: `ttl: "1h"` on cache marks
 
     bool operator==(const Quirks&) const = default;
 };
@@ -65,11 +78,22 @@ enum class ThinkingForm : std::uint8_t {
 // dashscope, api.openai.com, localhost → vLLM/Ollama); anything else gets the generic set.
 [[nodiscard]] Quirks quirks_for_host(std::string_view host);
 
+// `quirks` (the host's) as `model` needs them. A host lol does not know is a gateway: what counts
+// is the vendor that serves the model behind it, and only the model's name says who that is. A
+// known host keeps its own set.
+[[nodiscard]] Quirks quirks_for_model(Quirks quirks, std::string_view host, std::string_view model);
+
+// The vendor caches this model's prompt where a `cache_control` block says so (Claude, and Qwen,
+// whose automatic cache promises no hit). Every other vendor caches the prefix by itself: marks
+// would buy nothing (OpenAI, z.ai, DeepSeek, Kimi, MiniMax), and Gemini pays to store each one.
+[[nodiscard]] bool cached_by_mark(std::string_view model);
+
 // Flips the flag a 400 body names as unsupported, or turns on what the body asks for:
-// reasoning_content back, tools beside a tool history, a name on tool results, an assistant turn
-// after tool results. A refusal counts only for a parameter `sent` (the request body that got the
-// 400) holds: a 400 that merely mentions one lol did not send teaches nothing. Returns true when
-// something changed, so the caller may retry once with the new set.
+// reasoning_content back (and on every turn, when it was sent already), tools beside a tool
+// history, a name on tool results, an assistant turn after tool results. A refusal counts only for
+// a parameter `sent` (the request body that got the 400) holds: a 400 that merely mentions one lol
+// did not send teaches nothing. Returns true when something changed, so the caller may retry once
+// with the new set.
 [[nodiscard]] bool learn_from_400(std::string_view body, std::string_view sent, Quirks& quirks);
 
 [[nodiscard]] boost::json::value to_json(const Quirks& quirks);

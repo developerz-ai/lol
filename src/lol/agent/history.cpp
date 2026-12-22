@@ -3,6 +3,7 @@
 #include <boost/json/serialize.hpp>
 
 #include <algorithm>
+#include <cctype>
 
 namespace lol::agent {
 
@@ -81,8 +82,65 @@ bool drop_images(provider::Message& message, std::string_view note) {
     return true;
 }
 
+bool drop_images(provider::Messages& messages, std::size_t at, std::string_view note) {
+    return std::ranges::any_of(
+               messages[at].parts,
+               [](const auto& p) { return std::holds_alternative<provider::Image>(p); }) &&
+           drop_images(messages.edit(at), note);
+}
+
+bool drop_images(provider::Messages& messages, std::string_view note) {
+    bool dropped = false;
+    for (std::size_t i = 0; i < messages.size(); ++i) {
+        dropped = drop_images(messages, i, note) || dropped;
+    }
+    return dropped;
+}
+
 std::string_view first_line(std::string_view text, std::size_t max) {
     return utf8_prefix(text.substr(0, text.find('\n')), max);
+}
+
+std::string folded(std::string_view text) {
+    std::string out;
+    for (const char c : text) {
+        const auto u = static_cast<unsigned char>(c);
+        if (std::isspace(u) == 0) {
+            out += static_cast<char>(std::tolower(u));
+        } else if (!out.empty() && out.back() != ' ') {
+            out += ' ';
+        }
+    }
+    return out;
+}
+
+std::set<std::string> words_of(std::string_view text) {
+    std::set<std::string> out;
+    std::string word;
+    bool number = false;
+    for (const char c : folded(text) + ' ') {
+        const auto u = static_cast<unsigned char>(c);
+        if (std::isalnum(u) != 0 || c == '_' || u >= 0x80) {
+            word += c;
+            number = number || std::isdigit(u) != 0;
+            continue;
+        }
+        if (number || word.size() > 2) {
+            out.insert(word);
+        }
+        word.clear();
+        number = false;
+    }
+    return out;
+}
+
+std::size_t said_in(const std::set<std::string>& part, const std::set<std::string>& whole) {
+    if (part.empty()) {
+        return 100;
+    }
+    const auto shared = std::ranges::count_if(
+        part, [&whole](const std::string& word) { return whole.contains(word); });
+    return static_cast<std::size_t>(shared) * 100 / part.size();
 }
 
 bool append_to_last_result(provider::Message& message, std::string_view text) {
@@ -96,12 +154,15 @@ bool append_to_last_result(provider::Message& message, std::string_view text) {
     return false;
 }
 
-std::size_t strip_thinking_from(std::vector<provider::Message>& history, std::size_t from) {
+std::size_t strip_thinking_from(provider::Messages& history, std::size_t from) {
+    constexpr auto kThinking = [](const provider::Part& p) {
+        return std::holds_alternative<provider::Thinking>(p);
+    };
     std::size_t dropped = 0;
     for (auto i = from; i < history.size(); ++i) {
-        dropped += std::erase_if(history[i].parts, [](const provider::Part& p) {
-            return std::holds_alternative<provider::Thinking>(p);
-        });
+        if (std::ranges::any_of(history[i].parts, kThinking)) {
+            dropped += std::erase_if(history.edit(i).parts, kThinking);
+        }
     }
     return dropped;
 }

@@ -353,6 +353,13 @@ void Job::keep_log() {
     asio::post(strand_, [self = shared_from_this()] { self->output_.start_spill(); });
 }
 
+void Job::allow_silence() {
+    asio::post(strand_, [self = shared_from_this()] {
+        self->spec_.silence = {};
+        self->watch_timer_.cancel();
+    });
+}
+
 std::expected<void, std::string> TaskTable::adopt(std::string id,
                                                   std::shared_ptr<Job> job,
                                                   std::string description,

@@ -108,6 +108,17 @@ export function preprocessFlags(argv: readonly string[]): string[] {
 const argvOf = (entry: CompileEntry): readonly string[] =>
   entry.arguments ?? words(entry.command ?? '');
 
+/** What CMakeLists.txt gives a GCC and clang refuses to run with (an unknown -W only warns). */
+const GCC_ONLY = '-fno-range-for-ext-temps';
+
+/** The entry as clang-tidy can read it. */
+export function forClang(entry: CompileEntry): CompileEntry {
+  const argv = argvOf(entry);
+  if (!argv.includes(GCC_ONLY)) return entry;
+  const { command: _, ...rest } = entry;
+  return { ...rest, arguments: argv.filter((arg) => arg !== GCC_ONLY) };
+}
+
 /**
  * One entry per way the file is compiled. A source that several targets share (the fuzz corpora's
  * replay_main.cpp: 13) has an entry in each, which differ only in the object they write, and

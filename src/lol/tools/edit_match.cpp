@@ -1,13 +1,19 @@
 #include "lol/tools/edit_match.hpp"
 
 #include "lol/tools/fs.hpp"
+#include "lol/tools/result.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cctype>
 #include <charconv>
+#include <cstdint>
+#include <expected>
 #include <format>
+#include <functional>
 #include <map>
+#include <optional>
+#include <span>
 #include <system_error>
 #include <unordered_map>
 #include <utility>
@@ -17,6 +23,7 @@ namespace lol::tools::edit {
 namespace {
 
 constexpr std::size_t kHintLines = 12;
+constexpr std::size_t kHintLineChars = 400;     // of one line shown in a hint
 constexpr std::size_t kMaxLineOccurrences = 64; // a line seen more often votes for nothing
 constexpr std::size_t kMaxVoteWork = 1UZ << 20; // occurrence visits per miss hint
 
@@ -435,17 +442,102 @@ std::size_t count_lines(std::string_view s) noexcept {
     return static_cast<std::size_t>(std::ranges::count(s, '\n')) + (s.back() == '\n' ? 0 : 1);
 }
 
-std::string miss_hint(std::string_view text, std::string_view old, std::string_view new_text) {
-    // `new` in the file proves the edit landed only when it is no part of `old` (a deletion's
-    // `new` is in the file whether or not it was applied) and it is there once.
-    if (!new_text.empty() && old.find(new_text) == std::string_view::npos) {
-        if (const auto hit = find(text, new_text); hit && hit->spans.size() == 1) {
-            return std::format("already applied: `new` is in the file at line {} and `old` is "
-                               "not; nothing to do",
-                               line_of(text, hit->spans.front().begin));
+namespace {
+
+// How much a line says about where it stands: `}` nothing, a call or a sentence a lot.
+std::size_t telling(std::string_view line) {
+    return static_cast<std::size_t>(std::ranges::count_if(line, [](char c) {
+        return std::isalnum(static_cast<unsigned char>(c)) != 0 ||
+               static_cast<unsigned char>(c) >= 0x80U;
+    }));
+}
+
+// The file line most like `want` with whitespace left out: a typo, a changed argument, or only a
+// part of the line quoted. Judged by the pairs of neighbouring characters they share, so one pass
+// over the file is enough. nullopt when none is close.
+class LineLike {
+public:
+    LineLike() : last_seen_(kPairs, 0) {}
+
+    std::optional<std::size_t>
+    find(std::string_view text, std::span<const Line> lines, std::string_view want) {
+        std::vector<bool> wanted(kPairs, false);
+        std::size_t distinct = 0;
+        each_pair(want, [&](std::size_t pair) {
+            distinct += wanted[pair] ? 0UZ : 1UZ;
+            wanted[pair] = true;
+        });
+        constexpr std::size_t kFewest = 6; // shorter ones are like too much
+        if (distinct < kFewest) {
+            return std::nullopt;
+        }
+        const auto longest = 8 * want.size() + 200;
+        constexpr double kClose = 0.6;
+        double best = 0;
+        std::optional<std::size_t> at;
+        for (std::size_t i = 0; i < lines.size(); ++i) {
+            const auto line = text.substr(lines[i].begin, lines[i].end - lines[i].begin);
+            if (line.size() > longest || line.size() < want.size() / 3) {
+                continue;
+            }
+            ++round_;
+            std::size_t shared = 0;
+            std::size_t total = 0;
+            each_pair(line, [&](std::size_t pair) {
+                if (last_seen_[pair] == round_) {
+                    return;
+                }
+                last_seen_[pair] = round_;
+                ++total;
+                shared += wanted[pair] ? 1UZ : 0UZ;
+            });
+            // Most of `want` must be there; of such lines, the one with the least else in it.
+            const auto there = static_cast<double>(shared) / static_cast<double>(distinct);
+            const auto alike =
+                2 * static_cast<double>(shared) / static_cast<double>(distinct + total);
+            if (there >= kClose && there + alike > best) {
+                best = there + alike;
+                at = i;
+            }
+        }
+        return at;
+    }
+
+private:
+    static constexpr std::size_t kPairs = 1UZ << 16U;
+
+    template <typename F>
+    static void each_pair(std::string_view s, F&& on_pair) {
+        std::optional<unsigned char> last;
+        for (const char c : s) {
+            if (is_space(c)) {
+                continue;
+            }
+            const auto byte = static_cast<unsigned char>(c);
+            if (last) {
+                on_pair((static_cast<std::size_t>(*last) << 8U) | byte);
+            }
+            last = byte;
         }
     }
-    const auto lines = split_lines(text);
+
+    std::vector<std::uint32_t> last_seen_; // the round a pair was last counted in
+    std::uint32_t round_ = 0;
+};
+
+// Where `old` was most likely meant to go: the line of the file its first line falls on (before
+// the file's start when that part of `old` is not there). Every line of `old` found in the file
+// votes, weighted by how much it says and how rare it is; its longest lines that are nowhere vote
+// for the line most like them.
+struct Region {
+    std::optional<std::ptrdiff_t> at{};
+    bool too_common = false; // some line of `old` is in the file, too often to say where
+};
+
+Region region_of(std::string_view text,
+                 std::span<const Line> lines,
+                 std::string_view old,
+                 std::span<const Line> old_lines) {
     std::unordered_map<std::string, std::vector<std::size_t>> where;
     for (std::size_t i = 0; i < lines.size(); ++i) {
         auto n = collapse(text.substr(lines[i].begin, lines[i].end - lines[i].begin));
@@ -453,11 +545,10 @@ std::string miss_hint(std::string_view text, std::string_view old, std::string_v
             where[std::move(n)].push_back(i);
         }
     }
-    // A line that occurs everywhere says nothing about where `old` was meant to go, and voting
-    // with it costs lines × occurrences: such lines are skipped, and the total work is bounded.
+    Region out;
+    constexpr std::size_t kUnit = 1024; // a vote is telling · kUnit / occurrences
     std::map<std::ptrdiff_t, std::size_t> votes;
-    const auto old_lines = split_lines(old);
-    bool too_common = false;
+    std::vector<std::size_t> absent; // lines of `old` the file does not have
     std::size_t work = 0;
     for (std::size_t j = 0; j < old_lines.size() && work < kMaxVoteWork; ++j) {
         const auto n =
@@ -465,41 +556,243 @@ std::string miss_hint(std::string_view text, std::string_view old, std::string_v
         if (n.empty()) {
             continue;
         }
-        if (const auto it = where.find(n); it != where.end()) {
-            if (it->second.size() > kMaxLineOccurrences) {
-                too_common = true;
-                continue;
-            }
-            work += it->second.size();
+        const auto it = where.find(n);
+        if (it == where.end()) {
+            absent.push_back(j);
+            continue;
+        }
+        // A line that occurs everywhere says nothing about where `old` was meant to go, and voting
+        // with it costs lines × occurrences: such lines are skipped, and the work is bounded.
+        if (it->second.size() > kMaxLineOccurrences) {
+            out.too_common = true;
+            continue;
+        }
+        work += it->second.size();
+        if (const auto weight = telling(n) * kUnit / it->second.size(); weight > 0) {
             for (const auto i : it->second) {
-                ++votes[static_cast<std::ptrdiff_t>(i) - static_cast<std::ptrdiff_t>(j)];
+                votes[static_cast<std::ptrdiff_t>(i) - static_cast<std::ptrdiff_t>(j)] += weight;
             }
         }
     }
-    if (votes.empty()) {
+    constexpr std::size_t kTries = 3;
+    std::ranges::stable_sort(absent, std::greater{}, [&](std::size_t j) {
+        return old_lines[j].end - old_lines[j].begin;
+    });
+    absent.resize(std::min(absent.size(), kTries));
+    LineLike like;
+    for (const auto j : absent) {
+        const auto want = old.substr(old_lines[j].begin, old_lines[j].end - old_lines[j].begin);
+        if (const auto i = like.find(text, lines, want)) {
+            // Half a vote: like it, not it.
+            votes[static_cast<std::ptrdiff_t>(*i) - static_cast<std::ptrdiff_t>(j)] +=
+                telling(want) * kUnit / 2;
+        }
+    }
+    if (!votes.empty()) {
+        out.at = std::ranges::max_element(votes, {}, [](const auto& v) { return v.second; })->first;
+    }
+    return out;
+}
+
+} // namespace
+
+std::string miss_hint(std::string_view text, std::string_view old, std::string_view new_text) {
+    const auto lines = split_lines(text);
+    const auto old_lines = split_lines(old);
+    const auto [region, too_common] = region_of(text, lines, old, old_lines);
+    const auto line_text = [&](std::size_t i) {
+        return text.substr(lines[i].begin, lines[i].end - lines[i].begin);
+    };
+    const auto shown = [&](std::size_t i) {
+        const auto line = line_text(i);
+        const auto head = utf8_prefix(line, kHintLineChars);
+        return std::format("{}: {}{}\n", i + 1, head, head.size() < line.size() ? " …" : "");
+    };
+    // `new` in the file proves the edit landed only when it is no part of `old` (a deletion's
+    // `new` is in the file whether or not it was applied), it is there once, and `old` does not
+    // point somewhere else.
+    std::string elsewhere;
+    if (!new_text.empty() && old.find(new_text) == std::string_view::npos) {
+        if (const auto hit = find(text, new_text); hit && hit->spans.size() == 1) {
+            const auto first = line_of(text, hit->spans.front().begin);
+            const auto last = first + std::max<std::size_t>(count_lines(new_text), 1) - 1;
+            const auto from = region.value_or(static_cast<std::ptrdiff_t>(first) - 1) + 1;
+            const auto to = from + static_cast<std::ptrdiff_t>(old_lines.size()) - 1;
+            if (from <= static_cast<std::ptrdiff_t>(last) &&
+                static_cast<std::ptrdiff_t>(first) <= to) {
+                return std::format("already applied: `new` is in the file at line {} and `old` is "
+                                   "not; nothing to do",
+                                   first);
+            }
+            elsewhere = std::format("(`new` is in the file at line {}, another place)\n", first);
+        }
+    }
+    if (!region) {
         return too_common ? "`old` not found, and its lines are too common in the file to "
                             "locate a region; read the file again around the place you mean"
                           : "`old` not found, and none of its lines occur in the file; read the "
                             "file again";
     }
-    const auto best = std::ranges::max_element(votes, [](const auto& a, const auto& b) {
-                          return a.second < b.second;
-                      })->first;
-    const auto center = best + static_cast<std::ptrdiff_t>(old_lines.size() / 2);
-    const auto start = static_cast<std::size_t>(
-        std::clamp<std::ptrdiff_t>(center - static_cast<std::ptrdiff_t>(kHintLines / 2),
-                                   0,
-                                   static_cast<std::ptrdiff_t>(lines.size()) - 1));
-    const auto end = std::min(lines.size(), start + kHintLines);
+    // The lines around what differs, not the whole region: the rest of `old` is right.
+    const auto differs = [&](std::size_t j) {
+        const auto i = *region + static_cast<std::ptrdiff_t>(j);
+        return i < 0 || i >= static_cast<std::ptrdiff_t>(lines.size()) ||
+               collapse(line_text(static_cast<std::size_t>(i))) !=
+                   collapse(old.substr(old_lines[j].begin, old_lines[j].end - old_lines[j].begin));
+    };
+    std::size_t first = 0;
+    while (first + 1 < old_lines.size() && !differs(first)) {
+        ++first;
+    }
+    std::size_t last = old_lines.size() - 1;
+    while (last > first && !differs(last)) {
+        --last;
+    }
+    constexpr std::ptrdiff_t kAround = 2;
+    const auto clamped = [&](std::ptrdiff_t i) {
+        return static_cast<std::size_t>(
+            std::clamp<std::ptrdiff_t>(i, 0, static_cast<std::ptrdiff_t>(lines.size()) - 1));
+    };
+    const auto start = clamped(*region + static_cast<std::ptrdiff_t>(first) - kAround);
+    const auto end = std::min(clamped(*region + static_cast<std::ptrdiff_t>(last) + kAround) + 1,
+                              start + kHintLines);
     std::string out = std::format(
-        "`old` not found; the closest region is lines {}-{} (fix `old` to match it exactly):\n",
-        start + 1,
-        end);
+        "`old` not found; the closest region is lines {}-{}, different from line {} on (fix `old` "
+        "to match it exactly):\n{}",
+        clamped(*region) + 1,
+        clamped(*region + static_cast<std::ptrdiff_t>(old_lines.size()) - 1) + 1,
+        clamped(*region + static_cast<std::ptrdiff_t>(first)) + 1,
+        elsewhere);
     for (std::size_t i = start; i < end; ++i) {
-        out += std::format(
-            "{}: {}\n", i + 1, text.substr(lines[i].begin, lines[i].end - lines[i].begin));
+        out += shown(i);
     }
     out.pop_back();
+    return out;
+}
+
+namespace {
+
+constexpr std::string_view kReadMark = ": "; // read's `N: text`
+constexpr std::string_view kGrepMark = ":";  // grep's `N:text`
+
+// A line as it is shown with its number, without its line break.
+struct ShownLine {
+    std::uint64_t number = 0;
+    std::string_view text;
+};
+
+std::optional<ShownLine> shown_line(std::string_view line, std::string_view mark) {
+    ShownLine out;
+    const auto [end, ec] = std::from_chars(line.data(), line.data() + line.size(), out.number);
+    if (ec != std::errc() || out.number == 0) {
+        return std::nullopt;
+    }
+    line.remove_prefix(static_cast<std::size_t>(end - line.data()));
+    if (line.starts_with(mark)) {
+        out.text = line.substr(mark.size());
+        return out;
+    }
+    // an empty line whose trailing space was dropped
+    return line == ":" ? std::optional(out) : std::nullopt;
+}
+
+std::string_view text_of(std::string_view s, const Line& l) {
+    return s.substr(l.begin, l.end - l.begin);
+}
+
+// An `old` read as lines shown with their numbers.
+struct ShownText {
+    std::string_view mark;
+    std::string text; // without the numbers
+    std::uint64_t first = 0;
+    std::uint64_t last = 0;
+};
+
+// nullopt unless every line has one, each one more than the last, as the lines of a file have.
+std::optional<ShownText> shown_text(std::string_view s, std::string_view mark) {
+    ShownText out{.mark = mark, .text = {}};
+    for (const auto& l : split_lines(s)) {
+        const auto line = shown_line(text_of(s, l), mark);
+        if (!line || (out.last != 0 && line->number != out.last + 1)) {
+            return std::nullopt;
+        }
+        out.first = out.last == 0 ? line->number : out.first;
+        out.last = line->number;
+        out.text += line->text;
+        out.text += s.substr(l.end, l.next - l.end);
+    }
+    return out.last == 0 ? std::nullopt : std::optional(std::move(out));
+}
+
+// Whether a line of `text` starts with a number itself, so that `404: Gone` may be a line of it
+// with a typo and not its line 404.
+bool has_numbers_of_its_own(std::string_view text, std::string_view mark) {
+    return std::ranges::any_of(split_lines(text), [&](const Line& l) {
+        return shown_line(text_of(text, l), mark).has_value();
+    });
+}
+
+} // namespace
+
+std::expected<std::optional<Unnumbered>, std::string>
+find_unnumbered(std::string_view text, std::string_view old, std::string_view replacement) {
+    struct Reading {
+        ShownText shown;
+        Match match;
+        bool elsewhere = false; // not at the line the number names
+
+        [[nodiscard]] auto rank() const { return std::pair(match.rung, elsewhere); }
+    };
+
+    // Both ways to read it, the stricter match wins, then the one at the line the number names:
+    // grep's `2:    x` read as `N: text` is one space short.
+    std::optional<Reading> best;
+    bool either = false; // nothing tells the two apart
+    for (const auto mark : {kReadMark, kGrepMark}) {
+        auto as = shown_text(old, mark);
+        auto found = as ? find(text, as->text) : std::nullopt;
+        if (!as || !found) {
+            continue;
+        }
+        std::erase_if(found->spans, [&](const Span& s) { return !starts_line(text, s.begin); });
+        if (found->spans.empty()) {
+            continue;
+        }
+        const bool elsewhere =
+            std::ranges::none_of(found->spans, [&text, first = as->first](const Span& s) {
+                return line_of(text, s.begin) == first;
+            });
+        Reading reading{
+            .shown = std::move(*as), .match = std::move(*found), .elsewhere = elsewhere};
+        either = best && best->rank() == reading.rank();
+        if (!best || reading.rank() < best->rank()) {
+            best = std::move(reading);
+        }
+    }
+    if (!best || either || (best->elsewhere && has_numbers_of_its_own(text, best->shown.mark))) {
+        return std::nullopt;
+    }
+    const auto shown = std::move(best->shown);
+    Unnumbered out{.match = std::move(best->match), .old = shown.text, .replacement = {}};
+    std::size_t n = 0;
+    for (const auto& l : split_lines(replacement)) {
+        ++n;
+        const auto line = text_of(replacement, l);
+        const auto numbered = shown_line(line, shown.mark);
+        if (numbered && numbered->number >= shown.first && numbered->number <= shown.last) {
+            out.replacement += numbered->text;
+        } else if (shown_line(line, kGrepMark)) {
+            return std::unexpected(std::format(
+                "`old` is there only without its line numbers, and line {} of `new` starts with "
+                "what may be one more or the text: `{}`. Nothing was changed; send `old` and `new` "
+                "without line numbers",
+                n,
+                utf8_prefix(line, kHintLineChars)));
+        } else {
+            out.replacement += line;
+        }
+        out.replacement += replacement.substr(l.end, l.next - l.end);
+    }
     return out;
 }
 
@@ -721,6 +1014,28 @@ std::size_t pasted_read_prefix(std::string_view content) {
         last = v.value_or(0);
         if (run >= 3) {
             return start;
+        }
+    }
+    return 0;
+}
+
+std::size_t pasted_line_of(std::string_view content, std::string_view old) {
+    const auto had = split_lines(old);
+    std::size_t n = 0;
+    for (const auto& l : split_lines(content)) {
+        ++n;
+        const auto shown = shown_line(text_of(content, l), kReadMark);
+        if (!shown || shown->number > had.size()) {
+            continue;
+        }
+        const auto text = rstrip(shown->text); // a CR is no part of it
+        if (text.empty() || text != rstrip(text_of(old, had[shown->number - 1]))) {
+            continue;
+        }
+        const auto as_sent = rstrip(text_of(content, l));
+        if (std::ranges::none_of(
+                had, [&](const Line& h) { return rstrip(text_of(old, h)) == as_sent; })) {
+            return n; // else the file holds it just so: a line of its own
         }
     }
     return 0;

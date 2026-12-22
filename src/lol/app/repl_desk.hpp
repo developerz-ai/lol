@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <deque>
 #include <expected>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -50,6 +51,7 @@ public:
         cli::Run flags;
         OpenSession open;
         std::function<void(ui::CompletionSource)> completions;
+        std::filesystem::path launched_in; // where the user stands; `lol -w` works elsewhere
     };
 
     explicit ReplDesk(Deps deps);
@@ -97,6 +99,8 @@ public:
     void wait_tick(const std::stop_token& stop);
 
 private:
+    // lol's own; asks nobody, reads nothing.
+    [[nodiscard]] static std::vector<std::string> own_commands();
     // Every command there is, sorted: what Tab offers and /help lists.
     [[nodiscard]] std::vector<std::string> commands() const;
 
@@ -205,6 +209,7 @@ private:
     cli::Run flags_;
     OpenSession open_;
     std::function<void(ui::CompletionSource)> completions_;
+    std::filesystem::path launched_in_;
     std::unique_ptr<Next> next_;
     bool quit_ = false; // /exit: the REPL thread's own, like next_
 

@@ -75,6 +75,23 @@ TEST_CASE("write: refuses pasted read prefixes", "[tools][write]") {
     CHECK(has(r.content, "strip the line numbers"));
 }
 
+TEST_CASE("write: refuses a file's own lines with their numbers, however few", "[tools][write]") {
+    // Three in a row were refused; a line added without a number broke the row, and the numbers
+    // were written.
+    ToolHarness h;
+    REQUIRE_FALSE(write(h, "a.txt", "one\ntwo\n").is_error);
+    auto r = write(h, "a.txt", "1: one\nnew\n2: two\n");
+    INFO(r.content);
+    CHECK(r.is_error);
+    CHECK(has(r.content, "strip the line numbers"));
+    CHECK(slurp(h.dir, "a.txt") == "one\ntwo\n");
+    CHECK(write(h, "a.txt", "changed\n2: two\n").is_error);
+    // Numbers of its own stay: a map of codes, new or over an old one.
+    REQUIRE_FALSE(write(h, "codes.yml", "1: one\nx: 0\n2: two\n").is_error);
+    REQUIRE_FALSE(write(h, "codes.yml", "1: one\nx: 0\n2: two\n3: three\n").is_error);
+    CHECK(slurp(h.dir, "codes.yml") == "1: one\nx: 0\n2: two\n3: three\n");
+}
+
 TEST_CASE("write: refuses .git and lockfiles", "[tools][write]") {
     ToolHarness h;
     CHECK(has(write(h, ".git/config", "x").content, ".git/"));
@@ -200,6 +217,32 @@ TEST_CASE("write: a scratch file at the repo root is redirected to tmp/lol", "[t
     CHECK_FALSE(r.is_error);
     CHECK_FALSE(std::filesystem::exists(h.dir / "debug.log"));
     CHECK(has(r.content, "tmp/lol"));
+}
+
+TEST_CASE("write: a path asked for again is meant, and is not redirected twice", "[tools][write]") {
+    // The model wrote a file the user had asked for, was redirected, wrote it again, was redirected
+    // again, and then moved it with bash.
+    ToolHarness h;
+    h.repo_root = h.dir.path();
+    const auto first = write(h, "debug.log", "trace\n");
+    CHECK(has(first.content, "write it to " + (h.dir / "debug.log").string() + " again"));
+    CHECK_FALSE(std::filesystem::exists(h.dir / "debug.log"));
+    const auto second = write(h, "debug.log", "trace\n");
+    CHECK_FALSE(second.is_error);
+    CHECK(slurp(h.dir, "debug.log") == "trace\n");
+    CHECK(has(second.content, "wrote 1 lines to " + (h.dir / "debug.log").string()));
+}
+
+TEST_CASE("write: a refused write does not make the next one a second request", "[tools][write]") {
+    // The refusal never said that the file would go to scratch, so the repeated call asked for it
+    // at the root no more than the first.
+    ToolHarness h;
+    h.repo_root = h.dir.path();
+    CHECK(write(h, "debug.log", "a\n// ... rest of code\n").is_error);
+    const auto r = write(h, "debug.log", "a\n");
+    CHECK_FALSE(r.is_error);
+    CHECK(has(r.content, "tmp/lol"));
+    CHECK_FALSE(std::filesystem::exists(h.dir / "debug.log"));
 }
 
 TEST_CASE("write: no temp files left behind", "[tools][write]") {
