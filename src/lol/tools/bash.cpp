@@ -632,9 +632,12 @@ asio::awaitable<std::string> scan_made(const Unscanned& before, const Ctx& ctx, 
                          ? std::string("git")
                          : std::format("git -C '{}'", before.dir.string());
     const bool aside = tip != "HEAD";
-    // One commit right on what HEAD was: only then is it known which one, and how to undo it.
-    const bool alone =
-        !aside && co_await commit_at(ctx, before.dir, before.env, "HEAD^") == before.head;
+    // One commit right on what HEAD was, and HEAD moved for it alone (no `git switch -c` since):
+    // only then is it known which one, and how to undo it.
+    bool alone = !aside;
+    for (const auto* const was : {"HEAD^", "HEAD@{1}"}) {
+        alone = alone && co_await commit_at(ctx, before.dir, before.env, was) == before.head;
+    }
     const auto where =
         (aside ? std::format("A rebase stopped over the commit: it is on {}, and `{} rebase "
                              "--abort` brings the branch back to it. ",

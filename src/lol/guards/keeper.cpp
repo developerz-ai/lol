@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <charconv>
 #include <cstddef>
 #include <cstdlib>
 #include <expected>
@@ -19,7 +20,6 @@
 #include <optional>
 #include <ranges>
 #include <span>
-#include <sstream>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -562,43 +562,9 @@ private:
         return from.empty() ? Words{"."} : from;
     }
 
-    // By the word, xargs makes two files of `./calc.py old.orig`: is one of them the user's? Every
-    // name with a blank below the starts is taken apart as xargs does it, up to kWalked names.
-    Found taken_apart(std::string_view what, const Words& args) {
-        constexpr int kWalked = 50'000;
-        namespace fs = std::filesystem;
-        int walked = 0;
-        for (const auto& start : work_.files.empty() ? Words{} : starts_of(args)) {
-            std::error_code ec;
-            const auto top = dir_ / start;
-            for (fs::recursive_directory_iterator
-                     at(top, fs::directory_options::skip_permission_denied, ec),
-                 end;
-                 !ec && at != end && walked < kWalked;
-                 at.increment(ec), ++walked) {
-                const auto name = at->path().native().substr(top.native().size());
-                if (at->path().filename() == ".git") {
-                    at.disable_recursion_pending();
-                }
-                if (name.find_first_of(" \t\n") == std::string::npos) {
-                    continue;
-                }
-                std::istringstream words(start + name);
-                for (std::string word; words >> word;) {
-                    if (auto refused = target(what, word, Glob::pathspec)) {
-                        return refused;
-                    }
-                }
-            }
-        }
-        return std::nullopt;
-    }
-
-    // What `find <args>` prints, lost.
-    Found hits(const Words& args) {
-        const auto from = starts_of(args);
-        // The names each alternative (`-o`) asks for; one that names none may be anything. Their
-        // brackets are not read: that can only take in more.
+    // The names each alternative (`-o`) of `find <args>` asks for; one that names none may be
+    // anything. Their brackets are not read: that can only take in more.
+    static std::vector<Words> names_in(const Words& args) {
         std::vector<Words> names(1);
         for (std::size_t k = 0; k < args.size(); ++k) {
             if (args[k] == "-o" || args[k] == "-or") {
@@ -612,6 +578,84 @@ private:
         if (has(args, "!") || has(args, "-not")) {
             names.assign(1, {}); // what the names leave out
         }
+        return names;
+    }
+
+    static bool asked_by(const std::vector<Words>& names, const UserFile& file) {
+        return std::ranges::any_of(names, [&file](const Words& all) {
+            return std::ranges::all_of(all,
+                                       [&file](const auto& name) { return named_by(file, name); });
+        });
+    }
+
+    // The arguments a plain xargs makes of a line: cut at blanks, quotes and backslashes taken off.
+    static Words handed_over(std::string_view line) {
+        Words out;
+        std::string word;
+        bool in_word = false;
+        char quote = '\0';
+        for (std::size_t k = 0; k <= line.size(); ++k) {
+            const char c = k < line.size() ? line[k] : '\n';
+            if (quote != '\0' ? c == quote : c == '\'' || c == '"') {
+                quote = quote == '\0' ? c : '\0';
+                in_word = true;
+            } else if (quote == '\0' && (c == ' ' || c == '\t' || c == '\n')) {
+                if (std::exchange(in_word, false)) {
+                    out.push_back(std::exchange(word, {}));
+                }
+            } else {
+                k += quote == '\0' && c == '\\' && k + 1 < line.size() ? 1U : 0U;
+                word += k < line.size() ? line[k] : c;
+                in_word = true;
+            }
+        }
+        return out;
+    }
+
+    // `./calc.py old.orig` is two files to a plain xargs: is one of them the user's? Asked of each
+    // name `find <args>` may print that xargs would take apart, up to kWalked names.
+    Found taken_apart(std::string_view what, const Words& args) {
+        constexpr int kWalked = 50'000;
+        namespace fs = std::filesystem;
+        const auto names = names_in(args);
+        int deep = std::numeric_limits<int>::max();
+        if (const auto at = std::ranges::find(args, "-maxdepth"); args.end() - at > 1) {
+            const auto& most = *(at + 1);
+            (void)std::from_chars(most.data(), most.data() + most.size(), deep);
+        }
+        int walked = 0;
+        for (const auto& start : work_.files.empty() ? Words{} : starts_of(args)) {
+            std::error_code ec;
+            const auto top = dir_ / start;
+            for (fs::recursive_directory_iterator
+                     at(top, fs::directory_options::skip_permission_denied, ec),
+                 end;
+                 !ec && at != end && walked < kWalked;
+                 at.increment(ec), ++walked) {
+                if (at.depth() + 1 >= deep || at->path().filename() == ".git") {
+                    at.disable_recursion_pending();
+                }
+                const auto name = at->path().native().substr(top.native().size());
+                if (name.find_first_of(" \t\n'\"\\") == std::string::npos ||
+                    !asked_by(
+                        names,
+                        {.path = at->path().lexically_relative(work_.root).generic_string()})) {
+                    continue;
+                }
+                for (const auto& word : handed_over(start + name)) {
+                    if (auto refused = target(what, word, Glob::pathspec)) {
+                        return refused;
+                    }
+                }
+            }
+        }
+        return std::nullopt;
+    }
+
+    // What `find <args>` prints, lost.
+    Found hits(const Words& args) {
+        const auto from = starts_of(args);
+        const auto names = names_in(args);
         for (const auto& start : from) {
             if (start.find_first_of("$`") != std::string::npos) {
                 return unseen("find");
@@ -623,13 +667,9 @@ private:
                 continue;
             }
             UserWork found{.root = work_.root, .files = {}, .incomplete = {}};
-            std::ranges::copy_if(
-                work_.files, std::back_inserter(found.files), [&names](const UserFile& file) {
-                    return std::ranges::any_of(names, [&file](const Words& all) {
-                        return std::ranges::all_of(
-                            all, [&file](const std::string& n) { return named_by(file, n); });
-                    });
-                });
+            std::ranges::copy_if(work_.files,
+                                 std::back_inserter(found.files),
+                                 [&names](const UserFile& file) { return asked_by(names, file); });
             if (auto refused =
                     refuse("find", lost_with(found, dir_, start, Glob::shell, false, most()))) {
                 return refused;

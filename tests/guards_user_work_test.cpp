@@ -207,11 +207,19 @@ TEST_CASE("guards: a name with a blank is two files to a plain xargs", "[guards]
     const std::string plain = "find . -name '*.orig' | xargs rm -f";
     put(t.dir, "sub/old notes.orig", "x");
     CHECK(t.refusal(plain).empty()); // `./sub/old` and `notes.orig` are nobody's
-    const auto name = GENERATE("calc.py old.orig", "sub/draft calc.py old.orig");
+    put(t.dir, "calc.py old.txt", "x");
+    CHECK(t.refusal(plain).empty()); // find does not print it
+    const auto* const name = GENERATE("calc.py old.orig",
+                                      "sub/draft calc.py old.orig",
+                                      "sub/draft 'calc.py' old.orig",
+                                      "sub/draft c\\alc.py old.orig",
+                                      "sub/draft \"calc.py\" old.orig");
+    CAPTURE(name);
     put(t.dir, name, "x");
     CHECK(t.refusal(plain).contains("calc.py"));
-    CHECK(t.refusal("find sub -name '*.orig' | xargs rm -f").empty() ==
-          !std::string_view(name).starts_with("sub/"));
+    const bool below = std::string_view(name).starts_with("sub/");
+    CHECK(t.refusal("find sub -name '*.orig' | xargs rm -f").empty() == !below);
+    CHECK(t.refusal("find . -maxdepth 1 -name '*.orig' | xargs rm -f").empty() == below);
     CHECK(t.refusal("find . -name '*.orig' -print0 | xargs -0 rm -f").empty());
 }
 

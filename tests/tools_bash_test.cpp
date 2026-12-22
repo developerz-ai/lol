@@ -1069,6 +1069,13 @@ TEST_CASE("an edit and its commit in one call run, and a key it committed is tol
     CHECK_FALSE(keyed.content.contains(key));
     REQUIRE_FALSE(run(quoted(keyed.content, "take it back with `")).is_error);
     CHECK(revs(h, "HEAD") == tip);
+    // On another branch by then: a reset there would leave the commit on the first one.
+    const auto moved = run("echo x >> c.txt; " + id + " commit -qam keyed && git switch -c topic");
+    INFO(moved.content);
+    CHECK(moved.is_error);
+    CHECK(moved.content.contains("take that commit back"));
+    REQUIRE_FALSE(run("git switch -q - && git reset -q --soft HEAD~1").is_error);
+    CHECK(revs(h, "HEAD") == tip);
     REQUIRE_FALSE(run("git restore --staged --worktree c.txt").is_error);
     CHECK_FALSE(log().contains("keyed"));
     // What could have pushed it by then does not run at all.

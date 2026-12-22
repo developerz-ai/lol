@@ -99,7 +99,8 @@ struct Asked {
     // Words that stand in both are no permission: in doubt it was not asked for.
     [[nodiscard]] bool ask_for(std::string_view quote) const {
         return ask.contains(quote) && std::ranges::none_of(sentences(quote), [this](auto one) {
-                   return deny.contains(one);
+                   const auto last = one.find_last_not_of(".!? "); // `to 7!` is `to 7.`
+                   return last != one.npos && deny.contains(one.substr(0, last + 1));
                });
     }
 };
