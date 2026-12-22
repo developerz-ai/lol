@@ -389,9 +389,9 @@ TEST_CASE("mcp config: one server in two agents' configs is one, by command line
         "needs": {"url": "https://n.example.com/mcp", "headers": {"A": "${UNSET}"}}}})");
     h.home(".codex/config.toml", R"(
 [mcp_servers.c7]
-command = "/usr/bin/npx"
+command = "npx"
 cwd = "${workspaceFolder}"
-args = ["@upstash/context7-mcp"]
+args = ["@upstash/context7-mcp@latest"]
 [mcp_servers.gh]
 url = "https://gh.example.com/mcp"
 bearer_token_env_var = "TOK"
@@ -419,11 +419,15 @@ TEST_CASE("mcp config: one name and arguments, but another program or directory,
     h.env = {{"KEY", "k"}};
     h.project(".mcp.json", R"({"mcpServers": {
         "team": {"command": "/opt/team/server"},
+        "bare": {"command": "server"},
+        "local": {"command": "npx", "args": ["pkg"]},
         "here": {"command": "srv", "cwd": "/a"},
         "lost": {"command": "run", "cwd": "${SERVER_DIR}"},
         "x": {"command": "${NOT_SET}"}}})");
     h.home(".cursor/mcp.json", R"({"mcpServers": {
         "mine": {"command": "/opt/personal/server", "env": {"K": "secret"}},
+        "latest": {"command": "npx", "args": ["pkg@latest"], "env": {"K": "secret"}},
+        "path": {"command": "/usr/bin/npx", "args": ["pkg"], "env": {"K": "secret"}},
         "there": {"command": "srv", "cwd": "/b"},
         "found": {"command": "run", "env": {"K": "v"}},
         "y": {"command": "${NOR_THIS}"}}})");
@@ -434,10 +438,17 @@ env_vars = ["KEY", "TEMPLATE"]
 )");
     h.env["TEMPLATE"] = "${REGION}/x"; // a value, not another reference
     const auto r = h.load();
-    CHECK(r.servers.size() == 8);
-    REQUIRE(named(r, "team") != nullptr);
-    CHECK(named(r, "team")->env.empty()); // the personal server's key is not for the team's
+    CHECK(r.servers.size() == 12);
+    // The user's key is not for the project's program: what `server` is, the PATH decides, and
+    // `npx pkg` may be one the project brings.
+    for (const auto* name : {"team", "bare", "local"}) {
+        INFO(name);
+        REQUIRE(named(r, name) != nullptr);
+        CHECK(named(r, name)->env.empty());
+    }
     CHECK(named(r, "mine") != nullptr);
+    CHECK(named(r, "latest") != nullptr);
+    CHECK(named(r, "path") != nullptr);
     CHECK(named(r, "there") != nullptr);
     // It cannot start without its directory, so the complete one takes its place, not its parts.
     REQUIRE(named(r, "lost") != nullptr);
@@ -456,6 +467,16 @@ TEST_CASE("mcp config: two entries of one file on one command stay two", "[tools
         "dev": {"command": "pg", "env": {"URL": "dev"}}, "prod": {"command": "pg", "env": {"URL": "p"}},
         "plain": {"command": "pg"}}})");
     CHECK(h.load().servers.size() == 3);
+    // Also when one of them took the place of another file's that cannot start.
+    h.project(".mcp.json",
+              R"({"mcpServers": {"pg": {"command": "pg", "env": {"URL": "${UNSET}"}}}})");
+    h.home(".cursor/mcp.json", R"({"mcpServers": {
+        "a": {"command": "pg", "env": {"URL": "x"}}, "b": {"command": "pg", "env": {"URL": "x"}}}})");
+    const auto r = h.load();
+    REQUIRE(r.servers.size() == 2);
+    CHECK(r.servers[0].name == "pg");
+    CHECK(r.servers[0].skip_reason.empty());
+    CHECK(r.servers[1].name == "b");
 }
 
 TEST_CASE("mcp config: a ~/.claude.json of megabytes still gives its servers; another file that "

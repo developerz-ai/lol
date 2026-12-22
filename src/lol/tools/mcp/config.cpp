@@ -216,13 +216,8 @@ EnvLookup with_editor_names(const EnvLookup& env, const std::filesystem::path& r
     };
 }
 
-struct Read {
-    ServerConfig server;
-    std::size_t file = 0;
-};
-
 struct FileContent {
-    std::vector<Read> servers;
+    std::vector<ServerConfig> servers;
     std::vector<std::string> off;         // names switched off
     std::vector<std::string> turned_down; // names of .mcp.json servers, in Claude Code
     std::vector<std::string> problems;
@@ -257,13 +252,15 @@ FileContent read_config(std::string_view text,
             continue;
         }
         server->local = entry.local;
-        out.servers.push_back(Read{.server = std::move(*server)});
+        out.servers.push_back(std::move(*server));
     }
     return out;
 }
 
-// What a server is, however two agents write it down: the URL, or the directory and the command
-// line without npx's `-y` and an `@latest`. Empty: unknown, an unset ${VAR}.
+// What a server is, whatever two agents call it: the URL, or the directory and the command line as
+// written (npx's `-y` aside: it answers a question of npx). Nothing looser: a server gets the
+// credentials of its equal, and `/usr/bin/x` need not be the `x` on the PATH, nor `npx pkg`, which
+// takes the project's own first, `npx pkg@latest`. Empty: unknown, an unset ${VAR}.
 std::string endpoint(const ServerConfig& c, const std::filesystem::path& root) {
     if (c.kind == Kind::http) {
         const auto end = c.url.find_last_not_of('/');
@@ -272,24 +269,13 @@ std::string endpoint(const ServerConfig& c, const std::filesystem::path& root) {
     if (c.command.empty()) {
         return {};
     }
-    auto out = (root / c.cwd / "").lexically_normal().string() + '\0' +
-               std::filesystem::path(c.command).filename().string();
-    for (std::string_view arg : c.args) {
-        if (arg == "-y" || arg == "--yes") {
-            continue;
+    auto out = (root / c.cwd / "").lexically_normal().string() + '\0' + c.command;
+    for (const auto& arg : c.args) {
+        if (c.command != "npx" || (arg != "-y" && arg != "--yes")) {
+            out += '\0' + arg;
         }
-        if (arg.ends_with("@latest")) {
-            arg.remove_suffix(std::string_view("@latest").size());
-        }
-        out.push_back('\0');
-        out += arg;
     }
     return out;
-}
-
-// `npx` is `/usr/bin/npx`, but two paths are two programs: one must not get the other's key.
-bool same_program(const ServerConfig& a, const ServerConfig& b) {
-    return a.command == b.command || !a.command.contains('/') || !b.command.contains('/');
 }
 
 KeyValues& credentials(ServerConfig& c) {
@@ -321,9 +307,7 @@ ParseResult parse(std::string_view text,
     ParseResult out;
     auto content = read_config(text, source, env, root);
     (lols_own(source) ? out.errors : out.notes) = std::move(content.problems);
-    for (auto& read : content.servers) {
-        out.servers.push_back(std::move(read.server));
-    }
+    out.servers = std::move(content.servers);
     return out;
 }
 
@@ -332,10 +316,9 @@ ParseResult load(std::span<const std::filesystem::path> files,
                  const std::filesystem::path& root,
                  std::span<const ServerConfig> had) {
     ParseResult out;
-    std::vector<Read> found;
+    std::vector<ServerConfig> found;
     std::set<std::pair<Format, std::string>> off;
-    for (std::size_t i = 0; i < files.size(); ++i) {
-        const auto& file = files[i];
+    for (const auto& file : files) {
         std::error_code ec;
         if (!std::filesystem::is_regular_file(file, ec)) {
             continue;
@@ -357,21 +340,20 @@ ParseResult load(std::span<const std::filesystem::path> files,
         std::ranges::move(content.problems, std::back_inserter(problems));
         for (const auto& server : had) {
             if (content.broken && server.source == file) {
-                content.servers.push_back(Read{.server = server});
+                content.servers.push_back(server);
             }
         }
-        for (auto& read : content.servers) {
-            if (!off.contains({format, read.server.name})) {
-                read.file = i;
-                found.push_back(std::move(read));
+        for (auto& server : content.servers) {
+            if (!off.contains({format, server.name})) {
+                found.push_back(std::move(server));
             }
         }
         for (auto& name : content.off) {
             off.emplace(format, std::move(name));
         }
         for (const auto& name : content.turned_down) {
-            const auto theirs = [&](const Read& read) {
-                return read.server.name == name && read.server.source.filename() == ".mcp.json";
+            const auto theirs = [&](const ServerConfig& server) {
+                return server.name == name && server.source.filename() == ".mcp.json";
             };
             if (std::erase_if(found, theirs) > 0) {
                 out.notes.push_back(std::format("{}: server {}: turned down in Claude Code ({})",
@@ -381,22 +363,21 @@ ParseResult load(std::span<const std::filesystem::path> files,
             }
         }
     }
-    std::ranges::stable_partition(found, [](const Read& read) { return read.server.local; });
-    std::vector<std::pair<std::string, std::size_t>> endpoints; // of out.servers: what, which file
-    for (auto& read : found) {
-        auto what = endpoint(read.server, root);
+    std::ranges::stable_partition(found, &ServerConfig::local);
+    std::vector<std::string> endpoints; // of out.servers
+    for (auto& server : found) {
+        auto what = endpoint(server, root);
         bool same = false;
         for (std::size_t i = 0; i < endpoints.size() && !same; ++i) {
             // Two entries of one file are two on purpose.
-            same = !what.empty() && endpoints[i].first == what &&
-                   endpoints[i].second != read.file && same_program(out.servers[i], read.server) &&
-                   merge(out.servers[i], read.server);
+            same = !what.empty() && endpoints[i] == what &&
+                   out.servers[i].source != server.source && merge(out.servers[i], server);
         }
-        if (same || std::ranges::contains(out.servers, read.server.name, &ServerConfig::name)) {
+        if (same || std::ranges::contains(out.servers, server.name, &ServerConfig::name)) {
             continue;
         }
-        endpoints.emplace_back(std::move(what), read.file);
-        out.servers.push_back(std::move(read.server));
+        endpoints.push_back(std::move(what));
+        out.servers.push_back(std::move(server));
     }
     return out;
 }

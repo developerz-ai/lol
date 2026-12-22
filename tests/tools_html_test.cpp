@@ -189,6 +189,12 @@ TEST_CASE("tables that only lay a page out are not written as tables", "[tools][
     CHECK(md("<table><tr><th>Command</th><th>Effect</th></tr><tr><td><pre>ls -a</pre></td>"
              "<td>lists</td></tr></table>") ==
           "| Command | Effect |\n| --- | --- |\n| `ls -a` | lists |");
+    // whatever hides in it
+    const std::string hidden = "<pre>a\nb</pre>";
+    CHECK(md("<table><tr><th>Command</th><th>Effect</th></tr><tr hidden><td>" + hidden +
+             "</td></tr><tr><td><pre>ls -a</pre></td><td>lists<div hidden>" + hidden +
+             "</div></td></tr></table>") ==
+          "| Command | Effect |\n| --- | --- |\n| `ls -a` | lists |");
     // but a row cannot hold lines
     CHECK(md("<table><tr><th>Code</th></tr><tr><td><pre>if a:\n  b</pre></td></tr></table>") ==
           "Code\n\n```\nif a:\n  b\n```");

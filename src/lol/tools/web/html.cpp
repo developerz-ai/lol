@@ -1020,15 +1020,22 @@ private:
         return out.empty() ? out : std::format("```diff\n{}```", out);
     }
 
-    // What a row of a Markdown table cannot hold: another table, code of several lines.
-    static bool needs_lines(const Node& n) {
+    // How many lines the longest code block that `n` shows has, 2 for more than one; 0 without one.
+    // A table counts as 2: neither fits a row.
+    static int code_lines(const Node& n) {
+        if (unseen(n)) {
+            return 0;
+        }
         if (n.tag == "pre" || n.facts.sample) {
             const auto code = code_text(n);
-            return code.find('\n', code.find_first_not_of(" \t\r\n")) <
-                   code.find_last_not_of(" \t\r\n");
+            const auto end = code.find_last_not_of(" \t\r\n");
+            return code.find('\n', code.find_first_not_of(" \t\r\n")) < end ? 2 : 1;
         }
-        return n.tag == "table" ||
-               std::ranges::any_of(n.children, [](const auto& c) { return needs_lines(*c); });
+        int most = n.tag == "table" ? 2 : 0;
+        for (const auto& c : n.children) {
+            most = most > 1 ? most : std::max(most, code_lines(*c));
+        }
+        return most;
     }
 
     std::string table(const Node& n) {
@@ -1049,13 +1056,18 @@ private:
         if (auto code = diff(trs); !code.empty()) {
             return code;
         }
-        const auto has_header = [](const Node* tr) {
-            return std::ranges::any_of(tr->children, [](const auto& c) { return c->tag == "th"; });
-        };
-        if (n.facts.holds_code &&
-            (std::ranges::none_of(trs, has_header) ||
-             std::ranges::any_of(n.children, [](const auto& c) { return needs_lines(*c); }))) {
-            return layout(trs);
+        if (n.facts.holds_code) {
+            int lines = 0;
+            bool headers = false;
+            for (const auto* tr : trs) {
+                lines = std::max(lines, code_lines(*tr));
+                headers = headers || std::ranges::any_of(tr->children, [](const auto& c) {
+                              return c->tag == "th" && !unseen(*c);
+                          });
+            }
+            if (lines > 1 || (lines == 1 && !headers)) {
+                return layout(trs);
+            }
         }
         std::size_t width = 0;
         bool cut = false;
