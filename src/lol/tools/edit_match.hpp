@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <expected>
 #include <filesystem>
 #include <optional>
 #include <string>
@@ -64,8 +65,18 @@ keep_typography(std::string_view matched, std::string_view old, std::string_view
 [[nodiscard]] std::optional<std::string> xml_unescape(std::string_view s);
 
 // `old` pasted with the line numbers it was shown with (read's `N: text`, grep's `N:text`, every
-// line, counting up by one), without them. nullopt when it carries none.
-[[nodiscard]] std::optional<std::string> without_line_numbers(std::string_view s);
+// line, counting up by one) and found without them, and `new` without the same numbers.
+struct Unnumbered {
+    Match match;
+    std::string old;
+    std::string replacement;
+};
+
+// For an `old` that is not in the text as it is: text that starts with a number of its own is never
+// touched. nullopt: it carries no line numbers, or is not there without them either. An error: a
+// line of `new` starts with what may be a line number or the text; it is named, not guessed at.
+[[nodiscard]] std::expected<std::optional<Unnumbered>, std::string>
+find_unnumbered(std::string_view text, std::string_view old, std::string_view replacement);
 
 // Why an edit missed, phrased as the next move: "already applied" when `new_text` is where `old`
 // was meant to go (or nothing says where that is), else the numbered lines (at most 12) around
@@ -130,5 +141,9 @@ private:
 // A run of >= 3 lines carrying the read tool's `N: ` prefix (pasted read output). 1-based line of
 // the run's start, or 0.
 [[nodiscard]] std::size_t pasted_read_prefix(std::string_view content);
+
+// The first line of `content` (1-based) that is line N of `old` as read shows it, `N: text`; 0:
+// none.
+[[nodiscard]] std::size_t pasted_line_of(std::string_view content, std::string_view old);
 
 } // namespace lol::tools::edit

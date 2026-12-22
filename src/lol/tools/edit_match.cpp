@@ -8,6 +8,7 @@
 #include <cctype>
 #include <charconv>
 #include <cstdint>
+#include <expected>
 #include <format>
 #include <functional>
 #include <map>
@@ -669,39 +670,120 @@ std::string miss_hint(std::string_view text, std::string_view old, std::string_v
     return out;
 }
 
-std::optional<std::string> without_line_numbers(std::string_view s) {
-    // read's `N: text` first; then grep's `N:text`.
-    for (const auto mark : {std::string_view(": "), std::string_view(":")}) {
-        std::string out;
-        std::uint64_t last = 0;
-        bool all = !s.empty();
-        for (const auto& l : split_lines(s)) {
-            auto line = s.substr(l.begin, l.next - l.begin);
-            std::uint64_t n = 0;
-            const auto [end, ec] = std::from_chars(line.data(), line.data() + line.size(), n);
-            const auto digits = static_cast<std::size_t>(end - line.data());
-            // The lines of a file in order: each number one more than the last.
-            if (ec != std::errc() || (last != 0 && n != last + 1)) {
-                all = false;
-                break;
-            }
-            line.remove_prefix(digits);
-            if (line.starts_with(mark)) {
-                line.remove_prefix(mark.size());
-            } else if (line == ":" || line == ":\n") {
-                line.remove_prefix(1); // an empty line whose trailing space was dropped
-            } else {
-                all = false;
-                break;
-            }
-            last = n;
-            out += line;
+namespace {
+
+constexpr std::string_view kReadMark = ": "; // read's `N: text`
+constexpr std::string_view kGrepMark = ":";  // grep's `N:text`
+
+// A line as it is shown with its number, without its line break.
+struct ShownLine {
+    std::uint64_t number = 0;
+    std::string_view text;
+};
+
+std::optional<ShownLine> shown_line(std::string_view line, std::string_view mark) {
+    ShownLine out;
+    const auto [end, ec] = std::from_chars(line.data(), line.data() + line.size(), out.number);
+    if (ec != std::errc() || out.number == 0) {
+        return std::nullopt;
+    }
+    line.remove_prefix(static_cast<std::size_t>(end - line.data()));
+    if (line.starts_with(mark)) {
+        out.text = line.substr(mark.size());
+        return out;
+    }
+    // an empty line whose trailing space was dropped
+    return line == ":" ? std::optional(out) : std::nullopt;
+}
+
+std::string_view text_of(std::string_view s, const Line& l) {
+    return s.substr(l.begin, l.end - l.begin);
+}
+
+// An `old` read as lines shown with their numbers.
+struct ShownText {
+    std::string_view mark;
+    std::string text; // without the numbers
+    std::uint64_t first = 0;
+    std::uint64_t last = 0;
+};
+
+// nullopt unless every line has one, each one more than the last, as the lines of a file have.
+std::optional<ShownText> shown_text(std::string_view s, std::string_view mark) {
+    ShownText out{.mark = mark, .text = {}};
+    for (const auto& l : split_lines(s)) {
+        const auto line = shown_line(text_of(s, l), mark);
+        if (!line || (out.last != 0 && line->number != out.last + 1)) {
+            return std::nullopt;
         }
-        if (all) {
-            return out;
+        out.first = out.last == 0 ? line->number : out.first;
+        out.last = line->number;
+        out.text += line->text;
+        out.text += s.substr(l.end, l.next - l.end);
+    }
+    return out.last == 0 ? std::nullopt : std::optional(std::move(out));
+}
+
+// Whether a line of `text` starts with a number itself, so that `404: Gone` may be a line of it
+// with a typo and not its line 404.
+bool has_numbers_of_its_own(std::string_view text, std::string_view mark) {
+    return std::ranges::any_of(split_lines(text), [&](const Line& l) {
+        return shown_line(text_of(text, l), mark).has_value();
+    });
+}
+
+} // namespace
+
+std::expected<std::optional<Unnumbered>, std::string>
+find_unnumbered(std::string_view text, std::string_view old, std::string_view replacement) {
+    std::optional<ShownText> shown;
+    std::optional<Match> match;
+    // Both ways to read it, the stricter match wins: grep's `2:    x` read as `N: text` is one
+    // space short.
+    for (const auto mark : {kReadMark, kGrepMark}) {
+        auto as = shown_text(old, mark);
+        auto found = as ? find(text, as->text) : std::nullopt;
+        // A number stands before a whole line, so what follows it starts one.
+        if (found &&
+            std::ranges::any_of(
+                found->spans,
+                [&](const Span& s) { return s.begin == 0 || text[s.begin - 1] == '\n'; }) &&
+            (!match || found->rung < match->rung)) {
+            shown = std::move(as);
+            match = std::move(found);
         }
     }
-    return std::nullopt;
+    if (!shown || !match) {
+        return std::nullopt;
+    }
+    const bool where_it_says =
+        std::ranges::any_of(match->spans, [&text, first = shown->first](const Span& s) {
+            return line_of(text, s.begin) == first;
+        });
+    if (!where_it_says && has_numbers_of_its_own(text, shown->mark)) {
+        return std::nullopt;
+    }
+    Unnumbered out{.match = std::move(*match), .old = std::move(shown->text), .replacement = {}};
+    std::size_t n = 0;
+    for (const auto& l : split_lines(replacement)) {
+        ++n;
+        const auto line = text_of(replacement, l);
+        const auto numbered = shown_line(line, shown->mark);
+        if (numbered && numbered->number >= shown->first && numbered->number <= shown->last) {
+            out.replacement += numbered->text;
+        } else if (shown_line(line, kGrepMark)) {
+            return std::unexpected(std::format(
+                "`old` is there only without its line numbers, and line {} of `new` starts with "
+                "what may be one more or the text: `{}`. Nothing was changed; send `old` and `new` "
+                "without line numbers",
+                n,
+                utf8_prefix(line, kHintLineChars)));
+        } else {
+            out.replacement += line;
+        }
+        out.replacement += replacement.substr(l.end, l.next - l.end);
+    }
+    return out;
 }
 
 Conventions conventions_of(std::string_view raw) noexcept {
@@ -922,6 +1004,28 @@ std::size_t pasted_read_prefix(std::string_view content) {
         last = v.value_or(0);
         if (run >= 3) {
             return start;
+        }
+    }
+    return 0;
+}
+
+std::size_t pasted_line_of(std::string_view content, std::string_view old) {
+    const auto had = split_lines(old);
+    std::size_t n = 0;
+    for (const auto& l : split_lines(content)) {
+        ++n;
+        const auto shown = shown_line(text_of(content, l), kReadMark);
+        if (!shown || shown->number > had.size()) {
+            continue;
+        }
+        const auto text = rstrip(shown->text); // a CR is no part of it
+        if (text.empty() || text != rstrip(text_of(old, had[shown->number - 1]))) {
+            continue;
+        }
+        const auto as_sent = rstrip(text_of(content, l));
+        if (std::ranges::none_of(
+                had, [&](const Line& h) { return rstrip(text_of(old, h)) == as_sent; })) {
+            return n; // else the file holds it just so: a line of its own
         }
     }
     return 0;

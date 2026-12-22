@@ -83,8 +83,9 @@ std::expected<WriteDone, std::string> write_locked(PathLocks& locks,
         }
         old = std::move(*head);
     }
-    if (const auto line = edit::pasted_read_prefix(content);
-        line != 0 && edit::pasted_read_prefix(old) == 0) {
+    // Three numbers in a row in a file that has none, or a line of this very file with its number.
+    const auto row = edit::pasted_read_prefix(old) == 0 ? edit::pasted_read_prefix(content) : 0;
+    if (const auto line = row != 0 ? row : edit::pasted_line_of(content, old); line != 0) {
         return std::unexpected(std::format(
             "{}: lines from {} carry the read tool's `N: ` prefix; strip the line numbers",
             path.string(),

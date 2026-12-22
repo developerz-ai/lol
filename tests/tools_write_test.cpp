@@ -68,6 +68,23 @@ TEST_CASE("write: refuses pasted read prefixes", "[tools][write]") {
     CHECK(has(r.content, "strip the line numbers"));
 }
 
+TEST_CASE("write: refuses a file's own lines with their numbers, however few", "[tools][write]") {
+    // Three in a row were refused; a line added without a number broke the row, and the numbers
+    // were written.
+    ToolHarness h;
+    REQUIRE_FALSE(write(h, "a.txt", "one\ntwo\n").is_error);
+    auto r = write(h, "a.txt", "1: one\nnew\n2: two\n");
+    INFO(r.content);
+    CHECK(r.is_error);
+    CHECK(has(r.content, "strip the line numbers"));
+    CHECK(slurp(h.dir, "a.txt") == "one\ntwo\n");
+    CHECK(write(h, "a.txt", "changed\n2: two\n").is_error);
+    // Numbers of its own stay: a map of codes, new or over an old one.
+    REQUIRE_FALSE(write(h, "codes.yml", "1: one\nx: 0\n2: two\n").is_error);
+    REQUIRE_FALSE(write(h, "codes.yml", "1: one\nx: 0\n2: two\n3: three\n").is_error);
+    CHECK(slurp(h.dir, "codes.yml") == "1: one\nx: 0\n2: two\n3: three\n");
+}
+
 TEST_CASE("write: refuses .git and lockfiles", "[tools][write]") {
     ToolHarness h;
     CHECK(has(write(h, ".git/config", "x").content, ".git/"));

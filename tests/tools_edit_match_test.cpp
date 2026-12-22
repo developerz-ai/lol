@@ -193,13 +193,28 @@ TEST_CASE("miss_hint: a very long line is cut", "[tools][edit_match]") {
     CHECK(miss_hint(text, "let a = 1;\nlet b = 2;\n", "y").size() < 1000);
 }
 
-TEST_CASE("without_line_numbers", "[tools][edit_match]") {
-    CHECK(must(without_line_numbers("9: a\n10:   b\n11:\n12: ")) == "a\n  b\n\n");
-    CHECK(must(without_line_numbers("7:a\n8:\tb\n")) == "a\n\tb\n");
-    CHECK_FALSE(without_line_numbers("200: OK\n404: Not found\n").has_value()); // not in order
-    CHECK_FALSE(without_line_numbers("1: a\nb\n").has_value());
-    CHECK_FALSE(without_line_numbers("a: 1").has_value());
-    CHECK_FALSE(without_line_numbers("").has_value());
+TEST_CASE("find_unnumbered", "[tools][edit_match]") {
+    const auto old_of = [](std::string_view text, std::string_view old) {
+        const auto found = find_unnumbered(text, old, "new").value();
+        return found ? found->old : std::string("<none>");
+    };
+    CHECK(old_of("a\n  b\n\n\nc\n", "9: a\n10:   b\n11:\n12: ") == "a\n  b\n\n");
+    CHECK(old_of("a\n\tb\n", "7:a\n8:\tb\n") == "a\n\tb\n");
+    CHECK(old_of("OK\nNot found\n", "200: OK\n404: Not found\n") == "<none>"); // not in order
+    CHECK(old_of("a\nb\n", "1: a\nb\n") == "<none>");
+    CHECK(old_of("a\n", "a: 1") == "<none>");
+    CHECK(old_of("a\n", "") == "<none>");
+    CHECK(old_of("a\n", "0: a") == "<none>");  // no line has that number
+    CHECK(old_of("ba\n", "1: a") == "<none>"); // a line is shown from its start
+    // A file with numbers of its own: only on the line the number names.
+    CHECK(old_of("a\n7: b\n", "7: a") == "<none>");
+    CHECK(old_of("a\n7: b\n", "2: 7: b") == "7: b");
+
+    // Lines moved, added and left out: each loses the number it had.
+    const auto moved = find_unnumbered("a\nb\nc\n", "1: a\n2: b\n3: c\n", "3: c\nx: 1\n1: a\n");
+    REQUIRE(moved);
+    CHECK(must(*moved).replacement == "c\nx: 1\na\n");
+    CHECK_FALSE(find_unnumbered("a\nb\n", "1: a\n2: b", "1: a\n2: b\n3: c"));
 }
 
 TEST_CASE("miss_hint: nothing in common says to re-read", "[tools][edit_match]") {
@@ -290,6 +305,14 @@ TEST_CASE("keep_typography: the file's curly quotes stay around the change",
     // A change that touches a quote takes the model's spelling for that part only.
     CHECK(keep_typography(file, "const s = \"hello\" + 'x';", "const s = 'hi' + 'x';") ==
           "const s = 'hi' + \u2018x\u2019;");
+}
+
+TEST_CASE("pasted_line_of", "[tools][edit_match]") {
+    CHECK(pasted_line_of("x\n2: b\n", "a\r\nb\r\n") == 2);
+    CHECK(pasted_line_of("1: b\n2: a\n9: c\n", "a\nb\n") == 0);
+    CHECK(pasted_line_of("2:\n", "a\n\n") == 0); // an empty line proves nothing
+    // The file's own line, kept: it only looks like line 1.
+    CHECK(pasted_line_of("OK\nx\n1: OK\n", "OK\n1: OK\n") == 0);
 }
 
 TEST_CASE("pasted_read_prefix", "[tools][edit_match]") {

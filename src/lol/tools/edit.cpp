@@ -209,18 +209,24 @@ std::expected<std::vector<Planned>, std::string> plan_one(std::string_view text,
     }
     if (!match) {
         // Copied with the line numbers read and grep show.
-        if (auto bare = edit::without_line_numbers(old)) {
-            if (auto m = edit::find(text, *bare)) {
-                match = std::move(m);
-                old = std::move(*bare);
-                replacement = edit::without_line_numbers(replacement).value_or(replacement);
-                notes.push_back(std::format("edit {}: matched without its line numbers", n));
-            }
+        auto found = edit::find_unnumbered(text, old, replacement);
+        if (!found) {
+            return std::unexpected(std::format("edit {}: {}", n, found.error()));
+        }
+        if (std::optional<edit::Unnumbered>& bare = *found) {
+            match = std::move(bare->match);
+            old = std::move(bare->old);
+            replacement = std::move(bare->replacement);
+            notes.push_back(std::format("edit {}: matched without its line numbers", n));
         }
     }
     if (!match) {
         return std::unexpected(
             std::format("edit {}: {}", n, edit::miss_hint(text, old, replacement)));
+    }
+    if (old == replacement) { // once unescaped or without line numbers
+        notes.push_back(no_op(n));
+        return planned;
     }
     if (match->spans.size() > 1 && !s.all) {
         return std::unexpected(std::format("edit {}: old matches {} places (lines {}); add "

@@ -861,6 +861,86 @@ TEST_CASE("edit: an old copied with its line numbers matches without them", "[to
     CHECK(slurp(h.dir, "codes.yml") == "201: OK\nOK\n");
 }
 
+TEST_CASE("edit: no line number of a pasted `new` ever reaches the file", "[tools][edit]") {
+    // `new` lost its numbers only when every line had one: a line added without one between them
+    // wrote `1: int a = 1;` into the file, and the tool said ok.
+    ToolHarness h;
+    const std::string was = "int a = 1;\nint b = 2;\n";
+    const auto p = put(h.dir, "a.cpp", was);
+    read_it(h, p);
+    const std::string old = "1: int a = 1;\n2: int b = 2;";
+    auto r = h.call(lol::tools::edit_tool(),
+                    one_edit(p, old, "1: int a = 1;\nint x = 3;\n2: int b = 2;"));
+    INFO(r.content);
+    CHECK_FALSE(r.is_error);
+    CHECK(slurp(h.dir, "a.cpp") == "int a = 1;\nint x = 3;\nint b = 2;\n");
+    // A number `old` does not have may be a number or the text: refused, the line named.
+    (void)put(h.dir, "a.cpp", was);
+    read_it(h, p);
+    for (const std::string_view with : {"1: int a = 1;\n3: int c = 3;", // counted on
+                                        "int a = 1;\n30: int c = 3;",
+                                        "1: int a = 1;\n2:int b = 4;"}) { // grep's form
+        r = h.call(lol::tools::edit_tool(), one_edit(p, old, with));
+        INFO(with << " → " << r.content);
+        CHECK(r.is_error);
+        CHECK(has(r.content, "line 2 of `new`"));
+        CHECK(slurp(h.dir, "a.cpp") == was);
+    }
+}
+
+TEST_CASE("edit: text that starts with a number of its own is kept as it is", "[tools][edit]") {
+    ToolHarness h;
+    const auto p = put(h.dir, "codes.yml", "200: OK\n404: Not found\nGone\n");
+    read_it(h, p);
+    // `old` matched as it was: nothing is stripped or refused, whatever `new` looks like.
+    auto r = h.call(lol::tools::edit_tool(),
+                    one_edit(p, "404: Not found", "404: Missing\nx: 1\n405: No"));
+    INFO(r.content);
+    REQUIRE_FALSE(r.is_error);
+    CHECK(slurp(h.dir, "codes.yml") == "200: OK\n404: Missing\nx: 1\n405: No\nGone\n");
+    // Pasted with its line number too: that one goes, the file's own stays.
+    r = h.call(lol::tools::edit_tool(), one_edit(p, "1: 200: OK", "1: 201: Created"));
+    INFO(r.content);
+    REQUIRE_FALSE(r.is_error);
+    CHECK(slurp(h.dir, "codes.yml").starts_with("201: Created\n404: Missing\n"));
+    // Pasted only in `old`: whose number `202` is cannot be told.
+    r = h.call(lol::tools::edit_tool(), one_edit(p, "1: 201: Created", "202: Accepted"));
+    CHECK(r.is_error);
+    CHECK(has(r.content, "line 1 of `new`"));
+    // A mistyped key is no line number: `Gone` is on line 5.
+    r = h.call(lol::tools::edit_tool(), one_edit(p, "410: Gone", "410: Away"));
+    INFO(r.content);
+    CHECK(r.is_error);
+    CHECK(slurp(h.dir, "codes.yml") == "201: Created\n404: Missing\nx: 1\n405: No\nGone\n");
+}
+
+TEST_CASE("edit: an indented line pasted as grep shows it keeps its indentation", "[tools][edit]") {
+    // `2:    return a` read as `N: text` is one space short: it matched inside the line, and a
+    // `new` without a number went in one space too deep.
+    ToolHarness h;
+    const auto p = put(h.dir, "a.py", "def f():\n    return a\n    pass\n");
+    read_it(h, p);
+    auto r = h.call(lol::tools::edit_tool(), one_edit(p, "2:    return a", "    return b"));
+    INFO(r.content);
+    CHECK_FALSE(r.is_error);
+    CHECK(slurp(h.dir, "a.py") == "def f():\n    return b\n    pass\n");
+    r = h.call(lol::tools::edit_tool(),
+               one_edit(p, "2:    return b\n3:    pass", "    return c\n    pass"));
+    INFO(r.content);
+    CHECK_FALSE(r.is_error);
+    CHECK(slurp(h.dir, "a.py") == "def f():\n    return c\n    pass\n");
+}
+
+TEST_CASE("edit: an old and new that differ only by line numbers change nothing", "[tools][edit]") {
+    ToolHarness h;
+    const auto p = put(h.dir, "a.py", "x = 1\ny = 2\n");
+    read_it(h, p);
+    const auto r = h.call(lol::tools::edit_tool(), one_edit(p, "1: x = 1", "x = 1"));
+    INFO(r.content);
+    CHECK(r.is_error);
+    CHECK(has(r.content, "nothing to change"));
+}
+
 TEST_CASE("edit: an edit that changes nothing is skipped, the others go in", "[tools][edit]") {
     // One `old` == `new` in a list refused the good edits beside it, twice in one real run; both
     // times the model then rewrote the whole file.
