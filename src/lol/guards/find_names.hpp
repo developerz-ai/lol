@@ -4,41 +4,46 @@
 #include <limits>
 #include <span>
 #include <string>
-#include <string_view>
 #include <vector>
 
 namespace lol::guards {
 
-// What `find <args>` may print, told from its words. Tests that are not read (`-newer`, `-size`,
-// brackets, …) only take away from it: in doubt a path is printed.
+// What `find <args>`, run in `dir`, may print, told from its words and from what is there now.
+// Tests that are not read (`-newer`, `-size`, brackets, …) only take away from it: in doubt a
+// path is printed.
 class FindNames {
 public:
-    explicit FindNames(std::span<const std::string> args);
+    struct Start {
+        std::string as{};            // as find prints it
+        std::filesystem::path top{}; // where that is; only a last link is not followed
+    };
 
-    [[nodiscard]] const std::vector<std::string>& starts() const { return starts_; }
+    FindNames(std::span<const std::string> args, const std::filesystem::path& dir);
+
+    // False: only the shell knows where it starts.
+    [[nodiscard]] bool known() const { return known_; }
+
+    [[nodiscard]] const std::vector<Start>& starts() const { return starts_; }
 
     // -L: a path may lead through any link.
     [[nodiscard]] bool follows() const { return follows_; }
 
     [[nodiscard]] int deepest() const { return deepest_; }
 
+    // Has it a -delete that takes files, not empty directories alone?
+    [[nodiscard]] bool deletes() const { return deletes_; }
+
+    // Is all it prints a path a line (or a NUL), as it found them?
+    [[nodiscard]] bool prints_paths() const { return prints_paths_; }
+
     // May this path be printed, spelled as find does it: `./a/b` from `.`? With `spelled` false
     // only its last name is known to be right.
     [[nodiscard]] bool may_print(const std::filesystem::path& path, bool spelled = true) const;
 
-    // May find print `file`, or a directory it is in, from `start`? That lies at `top`, without
-    // links; where it is not spelled(), `top` is a directory above everything of interest.
-    [[nodiscard]] bool may_take(const std::string& start,
-                                const std::filesystem::path& top,
-                                const std::filesystem::path& file) const;
-
-    // Is what find prints known to begin with this start? Not when the shell makes other words of
-    // it, nor behind a link.
-    [[nodiscard]] bool spelled(const std::string& start) const {
-        return !follows_ && start.find_first_of(kGlob) == std::string::npos;
-    }
-
-    static constexpr std::string_view kGlob = "*?[{~";
+    // May it print `file`, or a directory that one is in? Both are absolute and without links;
+    // nothing above `root` counts when any link may lead to the file.
+    [[nodiscard]] bool may_take(const std::filesystem::path& file,
+                                const std::filesystem::path& root) const;
 
 private:
     struct Name {
@@ -46,8 +51,15 @@ private:
         std::string pattern{};
     };
 
-    std::vector<std::string> starts_;
+    void start(const std::string& word, const std::filesystem::path& dir);
+    void read(std::span<const std::string> args);
+
+    std::vector<Start> starts_;
+    bool known_ = true;
+    bool enters_ = false; // -H: a start that is a link
     bool follows_ = false;
+    bool deletes_ = false;
+    bool prints_paths_ = true;
     int deepest_ = std::numeric_limits<int>::max();
     std::vector<std::vector<Name>> either_{{}}; // one of these, each with all of its names
 };

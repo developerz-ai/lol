@@ -105,20 +105,18 @@ struct Asked {
     }
 
 private:
-    // As whole words: `to 7` is not in `to 70`, nor in `to 7.5`.
+    // As whole words, what stands between blanks but for the punctuation at its edges: `to 7` is
+    // not in `to 70`, `to 7,000` or `to 7.5`, and `a.py` not in `a.py.bak`.
     static bool holds(std::string_view text, std::string_view words) {
-        const auto is = [text](std::size_t at, int (*kind)(int)) {
-            return at < text.size() && kind(static_cast<unsigned char>(text[at])) != 0;
+        const auto no_letter = [](std::string_view edge) {
+            return std::ranges::none_of(edge, [](unsigned char c) { return std::isalnum(c) != 0; });
         };
         for (auto at = words.empty() ? text.npos : text.find(words); at != text.npos;
              at = text.find(words, at + 1)) {
-            const auto end = at + words.size();
-            const bool starts_within = at > 0 && is(at - 1, std::isalnum) && is(at, std::isalnum);
-            const bool ends_within = is(end - 1, std::isalnum) &&
-                                     (is(end, std::isalnum) ||
-                                      (is(end - 1, std::isdigit) && text.substr(end, 1) == "." &&
-                                       is(end + 1, std::isdigit)));
-            if (!starts_within && !ends_within) {
+            const auto before = text.substr(0, at);
+            const auto after = text.substr(at + words.size());
+            if (no_letter(before.substr(before.find_last_of(" \n") + 1)) &&
+                no_letter(after.substr(0, after.find_first_of(" \n")))) {
                 return true;
             }
         }

@@ -1,32 +1,59 @@
 #include "lol/guards/find_names.hpp"
 
+#include "support/tools_fakes.hpp"
+
 #include <catch2/catch_test_macros.hpp>
 
+#include <filesystem>
 #include <string>
 #include <vector>
 
 namespace {
 
 using lol::guards::FindNames;
+using lol::test::put;
 using Words = std::vector<std::string>;
 
 bool prints(const Words& args, const char* path) {
-    return FindNames(args).may_print(path);
+    return FindNames(args, "/r").may_print(path);
+}
+
+bool takes(const Words& args, const std::filesystem::path& dir, const std::filesystem::path& file) {
+    return FindNames(args, dir).may_take(file, dir);
+}
+
+Words starts(const Words& args, const std::filesystem::path& dir = "/r") {
+    Words out;
+    const FindNames find(args, dir);
+    for (const auto& start : find.starts()) {
+        out.push_back(start.as);
+    }
+    return out;
 }
 
 } // namespace
 
 TEST_CASE("find names: where it starts, past the options that stand before", "[guards]") {
-    CHECK(FindNames(Words{}).starts() == Words{"."});
-    CHECK(FindNames(Words{"-name", "x"}).starts() == Words{"."});
-    CHECK(FindNames(Words{"a", "b/", "(", "-name", "x", ")"}).starts() == Words{"a", "b/"});
-    const FindNames follows(Words{"-L", "-D", "tree", "-O3", "--", "src", "-type", "f"});
-    CHECK(follows.starts() == Words{"src"});
-    CHECK(follows.follows());
-    CHECK_FALSE(follows.spelled("src"));
-    CHECK(FindNames(Words{".", "-follow"}).follows());
-    CHECK_FALSE(FindNames(Words{"*/src"}).spelled("*/src"));
-    CHECK(FindNames(Words{"-E", "src"}).spelled("src"));
+    CHECK(starts({}) == Words{"."});
+    CHECK(starts({"-name", "x"}) == Words{"."});
+    CHECK(starts({"a", "b/", "(", "-name", "x", ")"}) == Words{"a", "b/"});
+    CHECK(starts({"{a,b}/c"}) == Words{"a/c", "b/c"});
+    const Words options{"-L", "-D", "tree", "-O3", "--", "src", "-type", "f"};
+    CHECK(starts(options) == Words{"src"});
+    CHECK(FindNames(options, "/r").follows());
+    CHECK(FindNames(Words{".", "-follow"}, "/r").follows());
+    CHECK_FALSE(FindNames(Words{"$dir", "-name", "x"}, "/r").known());
+    CHECK_FALSE(FindNames(Words{"-files0-from", "x"}, "/r").known());
+}
+
+TEST_CASE("find names: a start with a glob is what the shell makes of it", "[guards]") {
+    const lol::test::TempDir dir;
+    const auto top = std::filesystem::canonical(dir.path());
+    put(dir, "one/a.py", "");
+    put(dir, "two/a.py", "");
+    CHECK(starts({"*"}, top) == Words{"*", "one", "two"});
+    CHECK(takes({"o*", "-name", "*.py"}, top, top / "one/a.py"));
+    CHECK_FALSE(takes({"o*", "-name", "*.py"}, top, top / "two/a.py"));
 }
 
 TEST_CASE("find names: every way to a path counts", "[guards]") {
@@ -49,18 +76,44 @@ TEST_CASE("find names: -name is held against the last name, -path against all of
     CHECK_FALSE(prints({".", "-name", "a"}, "./a/b.py"));
     CHECK(prints({".", "-path", "*a*py"}, "./a/b.py"));
     CHECK_FALSE(prints({".", "-path", "b.py"}, "./b.py"));
-    CHECK(FindNames(Words{"*", "-path", "x/*"}).may_print("b.py", false));
-    CHECK_FALSE(FindNames(Words{"*", "-name", "*.o"}).may_print("b.py", false));
 }
 
 TEST_CASE("find names: a file is taken with a directory it is in, as deep as find goes",
           "[guards]") {
-    const FindNames caches(Words{"src", "-name", "__pycache__"});
-    CHECK(caches.may_take("src", "/r/src", "/r/src/a/__pycache__/x.pyc"));
-    CHECK_FALSE(caches.may_take("src", "/r/src", "/r/src/a/x.py"));
-    CHECK_FALSE(caches.may_take("src", "/r/src", "/r/lib/__pycache__/x.pyc"));
-    const FindNames shallow(Words{"src", "-maxdepth", "1", "-name", "*.py"});
-    CHECK(shallow.may_take("src", "/r/src", "/r/src/x.py"));
-    CHECK_FALSE(shallow.may_take("src", "/r/src", "/r/src/a/x.py"));
-    CHECK(FindNames(Words{"src", "-name", "src"}).may_take("src", "/r/src", "/r/src/x.py"));
+    const Words caches{"src", "-name", "__pycache__"};
+    CHECK(takes(caches, "/r", "/r/src/a/__pycache__/x.pyc"));
+    CHECK_FALSE(takes(caches, "/r", "/r/src/a/x.py"));
+    CHECK_FALSE(takes(caches, "/r", "/r/lib/__pycache__/x.pyc"));
+    const Words shallow{"src", "-maxdepth", "1", "-name", "*.py"};
+    CHECK(takes(shallow, "/r", "/r/src/x.py"));
+    CHECK_FALSE(takes(shallow, "/r", "/r/src/a/x.py"));
+    CHECK(takes({"src", "-name", "src"}, "/r", "/r/src/x.py"));
+}
+
+TEST_CASE("find names: a start that is a link is entered with -H, -L or a last slash", "[guards]") {
+    const lol::test::TempDir dir;
+    const auto top = std::filesystem::canonical(dir.path());
+    put(dir, "src/x.py", "");
+    std::filesystem::create_directory_symlink("src", top / "link");
+    const auto file = top / "src/x.py";
+    CHECK_FALSE(takes({"link", "-name", "*.py"}, top, file));
+    CHECK(takes({"link", "-name", "link"}, top, top / "link"));
+    CHECK(takes({"link/", "-name", "*.py"}, top, file));
+    CHECK(takes({"-H", "link", "-path", "link/*.py"}, top, file));
+    CHECK(takes({"-L", ".", "-path", "./link/*.py"}, top, file));
+    CHECK_FALSE(takes({"-L", ".", "-name", "*.o"}, top, file));
+}
+
+TEST_CASE("find names: what it deletes, and whether it prints plain paths", "[guards]") {
+    const auto deletes = [](const Words& args) { return FindNames(args, "/r").deletes(); };
+    CHECK(deletes({".", "-name", "x", "-delete"}));
+    CHECK(deletes({".", "-delete", "-type", "d"}));
+    CHECK(deletes({".", "-type", "d", "-print", ",", "-name", "x", "-delete"}));
+    CHECK_FALSE(deletes({".", "-type", "d", "-empty", "-delete"}));
+    CHECK_FALSE(deletes({".", "-name", "x"}));
+    const auto plain = [](const Words& args) { return FindNames(args, "/r").prints_paths(); };
+    CHECK(plain({".", "-name", "x", "-print0"}));
+    CHECK(plain({".", "-printf", "%p\\n"}));
+    CHECK_FALSE(plain({".", "-printf", "%f\\n"}));
+    CHECK_FALSE(plain({".", "-exec", "basename", "{}", ";"}));
 }

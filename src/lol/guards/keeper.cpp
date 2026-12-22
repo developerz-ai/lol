@@ -1,9 +1,10 @@
 #include "lol/guards/keeper.hpp"
 
+#include "lol/guards/expand.hpp"
 #include "lol/guards/find_names.hpp"
 #include "lol/guards/git.hpp"
 #include "lol/guards/shell.hpp"
-#include "lol/tools/walk.hpp"
+#include "lol/guards/xargs_line.hpp"
 
 #include <algorithm>
 #include <array>
@@ -20,6 +21,7 @@
 #include <optional>
 #include <ranges>
 #include <span>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -57,30 +59,32 @@ private:
                     int depth) {
         std::vector<std::filesystem::path> dirs{cwd}; // where the next command may run
         for (std::size_t at = 0; at < parsed.commands.size(); ++at) {
-            const auto& w = parsed.commands[at];
-            const auto i = command_index(w);
-            if (i >= w.size()) {
+            const auto& line = parsed.commands[at];
+            const auto i = program_at(line);
+            if (i >= line.size()) {
                 continue;
             }
-            const auto name = basename(w[i]);
+            const Words w(line.begin() + static_cast<std::ptrdiff_t>(i), line.end());
+            const auto name = basename(w.front());
             if (name == "cd" || name == "pushd") {
-                change_dir(parsed, w, i, dirs);
+                change_dir(parsed, w, dirs);
                 continue;
             }
-            const Words args(w.begin() + static_cast<std::ptrdiff_t>(i) + 1, w.end());
+            const Words args(w.begin() + 1, w.end());
             for (const auto& dir : dirs) {
-                dir_ = dir;
+                // The shell remembers the links it came through, the kernel does not.
+                dir_ = std::filesystem::weakly_canonical(dir, ignored_);
                 if (auto refused = nested(name, args, depth)) {
                     return refused;
                 }
                 // `rm $(…)`: the words come from another command.
                 const bool spliced =
-                    std::ranges::any_of(std::views::iota(i, w.size()), [&](std::size_t k) {
+                    std::ranges::any_of(std::views::iota(i, line.size()), [&](std::size_t k) {
                         return parsed.expands[at][k] &&
-                               w[k].find_first_of("$`") == std::string::npos;
+                               line[k].find_first_of("$`") == std::string::npos;
                     });
                 if (name == "xargs") {
-                    if (auto refused = xargs(args, found_by(parsed, at))) {
+                    if (auto refused = xargs(args, fed_by(parsed, at))) {
                         return refused;
                     }
                 } else if (auto refused = one(command, name, w, args, spliced)) {
@@ -88,7 +92,7 @@ private:
                 }
                 // `git show HEAD:x > x` puts back what was committed: a revert by another name.
                 // Any other `>` writes the file as the run means to, like the write tool.
-                const auto g = git_call(w, dir_);
+                const auto g = git_in(w);
                 if (g && (g->sub == "show" || g->sub == "cat-file")) {
                     if (auto refused =
                             written_over(command, "git " + g->sub + " >", parsed.redirects[at])) {
@@ -199,22 +203,92 @@ private:
         return splits ? std::nullopt : std::optional(std::move(out));
     }
 
-    static void change_dir(const Parsed& parsed,
-                           const Words& w,
-                           std::size_t i,
-                           std::vector<std::filesystem::path>& dirs) {
-        const Words cd{"cd", i + 1 < w.size() ? w[i + 1] : std::string{}};
-        if (!literal_cd(cd)) {
+    void
+    change_dir(const Parsed& parsed, const Words& w, std::vector<std::filesystem::path>& dirs) {
+        dir_ = dirs.back();
+        const auto to = w.size() == 2 ? spelled_out(w[1]) : std::nullopt;
+        if (!to || to->size() != 1 || !literal_cd({"cd", to->front()})) {
             return; // unknown: what follows is still checked against where it was
         }
-        const std::filesystem::path to(cd[1]);
-        auto dir = (to.is_absolute() ? to : dirs.back() / to).lexically_normal();
+        auto dir = (dirs.back() / to->front()).lexically_normal();
         std::error_code ec;
         // A subshell's cd ends with it, and one that fails goes nowhere: then both count.
         if (!parsed.nested && std::filesystem::is_directory(dir, ec)) {
             dirs.clear();
         }
         dirs.push_back(std::move(dir));
+    }
+
+    // The git command this is, if any; where `-C` hides its directory, it may be the user's.
+    [[nodiscard]] std::optional<GitCall> git_in(Words w) const {
+        bool hidden = false;
+        for (std::size_t k = 1; k + 1 < w.size() && basename(w.front()) == "git"; ++k) {
+            if (w[k] == "-C") {
+                const auto to = spelled_out(w[++k]);
+                hidden = hidden || !to || to->empty();
+                w[k] = hidden ? w[k] : to->front();
+            } else if (!w[k].starts_with('-')) {
+                break;
+            }
+        }
+        auto g = git_call(w, dir_);
+        if (g && hidden) {
+            g->dir = work_.root;
+        }
+        return g;
+    }
+
+    // Where the program stands: past `if` and `do`, assignments, and `sudo -n`, `timeout 5` or
+    // `nice -n 5` with their options.
+    static std::size_t program_at(std::span<const std::string> w) {
+        struct Wrapper {
+            std::string_view name;
+            std::string_view with_value; // the letters of options with one
+            std::size_t operands = 0;
+        };
+
+        static constexpr std::array<Wrapper, 14> kWrappers{{{"sudo", "ughpCrtTDRU"},
+                                                            {"doas", "uC"},
+                                                            {"env", "uC"},
+                                                            {"nice", "n"},
+                                                            {"ionice", "cnpPu"},
+                                                            {"timeout", "ks", 1},
+                                                            {"stdbuf", "ioe"},
+                                                            {"setsid", ""},
+                                                            {"nohup", ""},
+                                                            {"time", "fo"},
+                                                            {"command", ""},
+                                                            {"builtin", ""},
+                                                            {"exec", "a"},
+                                                            {"busybox", ""}}};
+        static constexpr std::array<std::string_view, 9> kKeywords{
+            "if", "while", "until", "do", "then", "else", "elif", "{", "!"};
+        static constexpr std::array<std::string_view, 6> kLongWithValue{
+            "--signal", "--kill-after", "--user", "--group", "--chdir", "--adjustment"};
+        std::size_t i = 0;
+        while (i < w.size()) {
+            if (is_assignment(w[i]) || std::ranges::contains(kKeywords, w[i])) {
+                ++i;
+                continue;
+            }
+            const auto* const wrapper =
+                std::ranges::find(kWrappers, basename(w[i]), &Wrapper::name);
+            if (wrapper == kWrappers.end()) {
+                break;
+            }
+            for (++i; i < w.size() && w[i].size() > 1 && w[i].starts_with('-');) {
+                const std::string_view a = w[i++];
+                if (a == "--") {
+                    break;
+                }
+                i += (a.size() == 2 && wrapper->with_value.contains(a[1])) ||
+                             std::ranges::contains(kLongWithValue, a)
+                         ? 1U
+                         : 0U;
+            }
+            i += wrapper->operands;
+        }
+        return std::min(i, w.size());
     }
 
     // `bash -c '…'`, `bash -lc '…'`, `eval …`.
@@ -256,7 +330,7 @@ private:
         if (name == "find") {
             return find(args);
         }
-        const auto g = git_call(w, dir_);
+        const auto g = git_in(w);
         if (!g) {
             return std::nullopt;
         }
@@ -318,10 +392,17 @@ private:
     static Words operands(const Words& args, std::span<const std::string_view> with_value = {}) {
         Words out;
         bool all = false;
+        // `-e`, `--exclude`, and `-e` as the last letter of `-fde`.
+        const auto takes_next = [&](std::string_view a) {
+            return std::ranges::any_of(with_value, [&](std::string_view option) {
+                return a == option || (option.size() == 2 && a.size() > 2 && a[0] == '-' &&
+                                       a[1] != '-' && a.back() == option[1]);
+            });
+        };
         for (std::size_t k = 0; k < args.size(); ++k) {
             if (!all && args[k] == "--") {
                 all = true;
-            } else if (!all && std::ranges::find(with_value, args[k]) != with_value.end()) {
+            } else if (!all && takes_next(args[k])) {
                 ++k;
             } else if (all || !args[k].starts_with('-')) {
                 out.push_back(args[k]);
@@ -344,25 +425,69 @@ private:
                 !under(fixed, work_.root)) {
                 return std::nullopt;
             }
-            const auto paths = expanded(word);
-            if (!paths) {
-                return unseen(what);
+        }
+        const auto paths = spelled_out(word);
+        return !paths ? unseen(what) : first_of(*paths, [&](const std::string& p) {
+            return target(what, p, Glob::shell);
+        });
+    }
+
+    // The paths a word stands for: its variables, `~` and braces, and of the files a glob finds
+    // those that its pattern alone would miss. nullopt: only the shell knows.
+    [[nodiscard]] std::optional<Words> spelled_out(const std::string& word) const {
+        const auto values =
+            word.contains('$') || word.contains('`') ? expanded(word) : std::optional(Words{word});
+        if (!values) {
+            return std::nullopt;
+        }
+        Words out;
+        for (const auto& value : *values) {
+            const auto each = unfolded(value);
+            if (!each) {
+                return std::nullopt;
             }
-            return first_of(*paths, [&](const std::string& p) {
-                // `"$dir/x"` without `dir`: only an empty word is no path at all.
-                return p.empty() ? std::nullopt : target(what, p, Glob::shell);
-            });
+            for (const auto& path : *each) {
+                if (path.empty()) {
+                    continue; // `"$dir"` without `dir` is no path at all
+                }
+                for (const auto& found : globbed(path, dir_)) {
+                    if (found == path || hides(found)) {
+                        out.push_back(found);
+                    }
+                    // `rm $f` without quotes, and those are gone here: a blank in it parts it.
+                    if (value != word && found.find_first_of(" \t\n") != found.npos) {
+                        std::ranges::move(by_blanks(found), std::back_inserter(out));
+                    }
+                }
+            }
         }
-        auto path = word;
-        if (path == "~" || path.starts_with("~/")) {
-            const char* home = std::getenv("HOME"); // NOLINT(concurrency-mt-unsafe): never set here
-            path = (home == nullptr ? "" : home) + path.substr(1);
+        return out;
+    }
+
+    static Words by_blanks(const std::string& text) {
+        Words out;
+        std::istringstream words(text);
+        for (std::string word; words >> word;) {
+            out.push_back(word);
         }
-        const auto each = tools::search::expand_braces(path);
-        if (!each) {
-            return unseen(what);
+        return out;
+    }
+
+    // Does this path lead through a link, or into a directory recorded as a whole?
+    [[nodiscard]] bool hides(const std::string& path) const {
+        namespace fs = std::filesystem;
+        const auto at = (dir_ / path).lexically_normal();
+        std::error_code ec;
+        const auto parent = at.parent_path(); // of `link/` it is `link`
+        const auto [known, fresh] = through_.try_emplace(parent.string(), false);
+        if (fresh) {
+            known->second = fs::weakly_canonical(parent, ec) != parent;
         }
-        return first_of(*each, [&](const std::string& p) { return target(what, p, Glob::shell); });
+        return known->second || under(at, where_.scratch / kKeptDir) ||
+               std::ranges::any_of(work_.files, [&](const UserFile& file) {
+                   return file.path.ends_with('/') &&
+                          under(at, (work_.root / file.path).parent_path());
+               });
     }
 
     // `d=$(mktemp -d); …; rm -rf "$d"`
@@ -386,23 +511,27 @@ private:
                  bool spares_kept = false) {
         // git restore, checkout and rm touch no untracked file, and a clean without -x no ignored
         // one: kept/ is both (tmp/lol is in .git/info/exclude).
-        if (const auto kept = where_.scratch / kKeptDir; !where_.scratch.empty() && !spares_kept) {
+        if (!where_.scratch.empty() && !spares_kept) {
             // What was moved there is the user's, also in a tree that was clean.
             const UserWork moved{
                 .root = std::filesystem::weakly_canonical(where_.scratch, ignored_),
                 .files = {{.path = std::format("{}/", kKeptDir), .hash = {}, .untracked = true}},
                 .incomplete = {}};
             if (!lost_with(moved, dir_, path, glob).empty()) {
-                return Redirect{std::format(
-                    "refused: {} holds files of the user's that were moved there instead of "
-                    "deleted; nothing else has a copy. Delete the rest of the scratch dir by name.",
-                    kept.string())};
+                return only_copies();
             }
         }
         if (!work_.incomplete.empty() && lols_own(dir_ / path)) {
             return std::nullopt;
         }
         return refuse(what, lost_with(work_, dir_, path, glob, untracked_only, most()));
+    }
+
+    [[nodiscard]] Redirect only_copies() const {
+        return Redirect{std::format(
+            "refused: {} holds files of the user's that were moved there instead of deleted; "
+            "nothing else has a copy. Delete the rest of the scratch dir by name.",
+            (where_.scratch / kKeptDir).string())};
     }
 
     // Scratch and worktrees hold what agents made, not what the user had lying there.
@@ -421,15 +550,15 @@ private:
             })) {
             return unseen(what);
         }
-        const auto dir = std::exchange(dir_, g.dir);
+        const auto dir = std::exchange(dir_, std::filesystem::weakly_canonical(g.dir, ignored_));
         auto refused = first_of(specs, [&](const std::string& spec) -> Found {
             if (spec == ":/" || spec == ":") {
                 return whole_tree(g, what, false);
             }
-            if (spec.starts_with(':') || spec.find_first_of("$`") != std::string::npos) {
-                return unseen(what);
-            }
-            return target(what, spec, Glob::pathspec, false, true);
+            const auto each = spec.starts_with(':') ? std::nullopt : spelled_out(spec);
+            return !each ? unseen(what) : first_of(*each, [&](const std::string& p) {
+                return target(what, p, Glob::pathspec, false, true);
+            });
         });
         dir_ = dir;
         return refused;
@@ -488,13 +617,28 @@ private:
         if (flag(g.args, 'n', "--dry-run")) {
             return std::nullopt;
         }
-        auto specs = operands(g.args, kWithValue);
+        const auto dir = std::exchange(dir_, std::filesystem::weakly_canonical(g.dir, ignored_));
+        Words specs;
+        for (const auto& word : operands(g.args, kWithValue)) {
+            const auto each = spelled_out(word);
+            if (!each) {
+                specs.assign(1, "."); // it may be all of it
+                break;
+            }
+            specs.insert(specs.end(), each->begin(), each->end());
+        }
+        auto refused = clean_paths(g, std::move(specs));
+        dir_ = dir;
+        return refused;
+    }
+
+    Found clean_paths(const GitCall& g, Words specs) {
         const bool ignored = flag(g.args, 'x', "-x") || flag(g.args, 'X', "-X");
         if (specs.empty()) {
             specs.emplace_back(".");
         }
         for (const auto& spec : specs) {
-            const auto path = (g.dir / spec).lexically_normal();
+            const auto path = (dir_ / spec).lexically_normal();
             if (ignored && !other_checkout(g) && under(work_.root, path)) {
                 return Redirect{
                     "refused: `git clean -x` also deletes the ignored files git has no copy of, "
@@ -531,208 +675,234 @@ private:
     // ---- programs that delete what they find ----
 
     Found find(const Words& args) {
-        const auto deletes = [&args] {
-            // -delete takes a directory only when it is empty.
-            const auto type = std::ranges::find(args, "-type");
-            const bool directories = type != args.end() && type + 1 != args.end() &&
-                                     *(type + 1) == "d" && !has(args, "-o") && !has(args, "-or") &&
-                                     !has(args, "!") && !has(args, "-not");
-            if (has(args, "-delete") && !directories) {
-                return true;
+        const FindNames found(args, dir_);
+        bool takes = found.deletes();
+        for (std::size_t k = 0; k < args.size(); ++k) {
+            if (args[k] != "-exec" && args[k] != "-execdir") {
+                continue;
             }
-            for (std::size_t k = 0; k + 1 < args.size(); ++k) {
-                if ((args[k] == "-exec" || args[k] == "-execdir") && deleter(args, k + 1)) {
-                    return true;
-                }
+            const auto rest = std::span(args).subspan(k + 1);
+            const auto end = std::ranges::find_if(
+                rest, [](const std::string& a) { return a == ";" || a == "\\;" || a == "+"; });
+            const auto run = runs(std::span(rest.begin(), end));
+            if (run.hidden) {
+                return unseen("find");
             }
-            return false;
-        };
-        return deletes() ? hits(FindNames(args)) : std::nullopt;
-    }
-
-    // The arguments a plain xargs makes of a line: cut at blanks, quotes and backslashes taken off.
-    static Words handed_over(std::string_view line) {
-        Words out;
-        std::string word;
-        bool in_word = false;
-        char quote = '\0';
-        for (std::size_t k = 0; k <= line.size(); ++k) {
-            const char c = k < line.size() ? line[k] : '\n';
-            if (quote != '\0' ? c == quote : c == '\'' || c == '"') {
-                quote = quote == '\0' ? c : '\0';
-                in_word = true;
-            } else if (quote == '\0' && (c == ' ' || c == '\t' || c == '\n')) {
-                if (std::exchange(in_word, false)) {
-                    out.push_back(std::exchange(word, {}));
-                }
-            } else {
-                k += quote == '\0' && c == '\\' && k + 1 < line.size() ? 1U : 0U;
-                word += k < line.size() ? line[k] : c;
-                in_word = true;
+            if (!run.takes) {
+                continue;
             }
-        }
-        return out;
-    }
-
-    // `./calc.py old.orig` is two files to a plain xargs: is one of them the user's? Asked of each
-    // name find may print that xargs would take apart, up to kWalked names.
-    Found taken_apart(std::string_view what, const FindNames& found) {
-        constexpr int kWalked = 50'000;
-        namespace fs = std::filesystem;
-        const auto how = fs::directory_options::skip_permission_denied |
-                         (found.follows() ? fs::directory_options::follow_directory_symlink
-                                          : fs::directory_options::none);
-        int walked = 0;
-        for (auto start : work_.files.empty() ? Words{} : found.starts()) {
-            const bool spelled = found.spelled(start);
-            if (const auto glob = start.find_first_of(FindNames::kGlob); glob != start.npos) {
-                start.resize(start.rfind('/', glob) + 1); // the last directory that is known
-            }
-            std::error_code ec;
-            const auto top = start.empty() ? dir_ / "" : dir_ / start;
-            for (fs::recursive_directory_iterator at(top, how, ec), end;
-                 !ec && at != end && walked < kWalked;
-                 at.increment(ec), ++walked) {
-                if ((spelled && at.depth() + 1 >= found.deepest()) ||
-                    at->path().filename() == ".git") {
-                    at.disable_recursion_pending();
-                }
-                const auto name = start + at->path().native().substr(top.native().size());
-                if (name.find_first_of(" \t\n'\"\\") == std::string::npos ||
-                    !found.may_print(name, spelled)) {
-                    continue;
-                }
-                for (const auto& word : handed_over(name)) {
-                    if (auto refused = target(what, word, Glob::pathspec)) {
+            takes = true;
+            const bool git = basename(run.words.front()) == "git";
+            for (const auto& start : git ? found.starts() : std::vector<FindNames::Start>{}) {
+                std::error_code ec;
+                if (std::filesystem::is_symlink(start.top, ec) && found.may_print(start.as)) {
+                    // rm takes the link, git goes where it leads.
+                    const auto to = std::filesystem::weakly_canonical(start.top, ec);
+                    if (auto refused = target("find", to, Glob::pathspec, false, true)) {
                         return refused;
                     }
                 }
             }
         }
-        return std::nullopt;
+        return takes ? hits(found) : std::nullopt;
+    }
+
+    // Those of `files`, told from `root`, that find prints, or a directory they are in.
+    [[nodiscard]] Words
+    taken(const FindNames& find, const std::filesystem::path& root, const Words& files) const {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        const auto top = fs::weakly_canonical(root, ec);
+        Words out;
+        for (const auto& file : files) {
+            if (out.size() == most()) {
+                break;
+            }
+            const auto path = top / file;
+            if (fs::symlink_status(file.ends_with('/') ? path.parent_path() : path, ec).type() ==
+                fs::file_type::not_found) {
+                continue;
+            }
+            bool lost = find.may_take(path, top);
+            if (!lost && file.ends_with('/')) { // a whole directory: what is in it is not listed
+                int walked = 0;
+                for (fs::recursive_directory_iterator
+                         at(path, fs::directory_options::skip_permission_denied, ec),
+                     end;
+                     !lost && !ec && at != end;
+                     at.increment(ec)) {
+                    lost = ++walked > kWalked || find.may_take(at->path(), top);
+                }
+            }
+            if (lost) {
+                out.push_back(file);
+            }
+        }
+        return out;
     }
 
     // What find prints, lost.
     Found hits(const FindNames& find) {
-        namespace fs = std::filesystem;
-        if (std::ranges::any_of(find.starts(), [](const std::string& start) {
-                return start.find_first_of("$`") != std::string::npos;
-            })) {
+        if (!find.known()) {
             return unseen("find");
         }
-        // Through links it may get anywhere.
-        for (const auto& start : find.follows() ? Words{work_.root.string()} : find.starts()) {
-            if (!work_.incomplete.empty()) {
-                if (auto refused = target("find", start, Glob::shell)) {
+        if (!where_.scratch.empty() &&
+            !taken(find, where_.scratch, {std::format("{}/", kKeptDir)}).empty()) {
+            return only_copies();
+        }
+        if (!work_.incomplete.empty()) {
+            for (const auto& start : find.starts()) {
+                if (auto refused =
+                        target("find", find.follows() ? work_.root : start.top, Glob::pathspec)) {
                     return refused;
                 }
+            }
+            return std::nullopt;
+        }
+        Words files;
+        std::ranges::transform(work_.files, std::back_inserter(files), &UserFile::path);
+        return refuse("find", taken(find, work_.root, files));
+    }
+
+    // `./calc.py old.orig` is two files to a plain xargs: is one of them the user's? Asked of each
+    // name find may print that xargs would take apart, up to kWalked names.
+    Found taken_apart(std::string_view what, const FindNames& found, const XargsLine& how) {
+        namespace fs = std::filesystem;
+        const auto options = fs::directory_options::skip_permission_denied |
+                             (found.follows() ? fs::directory_options::follow_directory_symlink
+                                              : fs::directory_options::none);
+        const auto apart = std::string(how.cuts) + (how.quotes ? "'\"\\" : "");
+        const auto check = [&](const std::string& name) {
+            return name.find_first_of(apart) == name.npos || !found.may_print(name)
+                       ? std::nullopt
+                       : first_of(how.words_of(name), [&](const std::string& word) {
+                             return target(what, word, Glob::pathspec);
+                         });
+        };
+        int walked = 0;
+        for (const auto& start :
+             work_.files.empty() ? std::vector<FindNames::Start>{} : found.starts()) {
+            if (auto refused = check(start.as)) {
+                return refused;
+            }
+            std::error_code ec;
+            if (fs::is_symlink(start.top, ec) && !found.follows()) {
                 continue;
             }
-            const auto root = fs::weakly_canonical(work_.root, ignored_);
-            const auto top =
-                find.spelled(start) ? fs::weakly_canonical(dir_ / start, ignored_) : root;
-            UserWork taken{.root = work_.root, .files = {}, .incomplete = {}};
-            std::ranges::copy_if(
-                work_.files, std::back_inserter(taken.files), [&](const UserFile& file) {
-                    return find.may_take(start, top, root / file.path);
-                });
-            if (auto refused =
-                    refuse("find", lost_with(taken, dir_, start, Glob::shell, false, most()))) {
-                return refused;
+            for (fs::recursive_directory_iterator at(start.top, options, ec), end;
+                 !ec && at != end && walked < kWalked;
+                 at.increment(ec), ++walked) {
+                if (at.depth() + 1 >= found.deepest() || at->path().filename() == ".git") {
+                    at.disable_recursion_pending();
+                }
+                const auto below = at->path().native().substr(start.top.native().size());
+                if (auto refused =
+                        check(start.as + (start.as.ends_with('/') ? below.substr(1) : below))) {
+                    return refused;
+                }
             }
         }
         return std::nullopt;
     }
 
-    // The program at args[k] deletes or reverts what it is handed.
-    static bool deleter(const Words& args, std::size_t k) {
-        while (k < args.size() && args[k].starts_with('-')) {
-            ++k;
+    // What `find -exec` or xargs runs.
+    struct Runs {
+        Words words{};       // from the program on
+        bool takes = false;  // it deletes or reverts what it is handed, and nothing else
+        bool hidden = false; // it does, but to more or other files than it is handed
+    };
+
+    static Runs runs(std::span<const std::string> args) {
+        static constexpr std::array<std::string_view, 4> kTakes{
+            "checkout", "restore", "clean", "rm"};
+        const Words all(args.begin(), args.end());
+        Runs out{.words =
+                     Words(all.begin() + static_cast<std::ptrdiff_t>(program_at(all)), all.end())};
+        if (out.words.empty()) {
+            return out;
         }
-        if (k >= args.size()) {
-            return false;
+        const auto name = basename(out.words.front());
+        const bool git = name == "git" && std::ranges::any_of(kTakes, [&](std::string_view sub) {
+                             return has(out.words, sub);
+                         });
+        if (git || name == "rm" || name == "unlink" || name == "shred") {
+            // Past the program, and git's subcommand, a word that is no option is a file.
+            const auto files = operands(out.words) | std::views::drop(git ? 2 : 1);
+            out.takes = std::ranges::all_of(files, handed);
+            out.hidden = !out.takes;
+        } else if (name == "sh" || name == "bash" || name == "dash" || name == "zsh") {
+            for (const auto& script : out.words | std::views::drop(1)) { // `-c 'rm "$1"' _ {}`
+                for (const auto& w : parse_commands(script).commands) {
+                    const auto inner = runs(w);
+                    out.takes = out.takes || inner.takes;
+                    out.hidden = out.hidden || inner.hidden;
+                }
+            }
         }
-        const auto name = basename(args[k]);
-        if (name == "git") {
-            return has(args, "checkout") || has(args, "restore") || has(args, "clean") ||
-                   has(args, "rm");
-        }
-        return name == "rm" || name == "unlink" || name == "shred";
+        return out;
     }
 
-    // The arguments of the `find` whose output feeds command `at`, straight or through a filter
-    // that only drops or orders lines; null for anything else.
-    static const Words* found_by(const Parsed& parsed, std::size_t at) {
-        static constexpr std::array<std::string_view, 5> kFilters{
-            "grep", "sort", "head", "tail", "uniq"};
+    // `{}`, or how a script names what it is handed.
+    static bool handed(std::string_view word) {
+        static constexpr std::array<std::string_view, 5> kHanded{"{}", "$0", "$1", "$@", "$*"};
+        return std::ranges::contains(kHanded, word);
+    }
+
+    // The `find` whose output feeds an xargs, straight or through filters that only drop or order
+    // lines.
+    struct Fed {
+        const Words* find = nullptr; // null for anything else
+        bool by_lines = false;       // a filter cuts at each newline, also one in a name
+    };
+
+    static Fed fed_by(const Parsed& parsed, std::size_t at) {
+        Fed out;
         while (at > 0 && parsed.pipes(at - 1)) {
             const auto& w = parsed.commands[--at];
             const auto i = command_index(w);
             if (i < w.size() && basename(w[i]) == "find" &&
                 !std::ranges::contains(parsed.expands[at], true)) {
-                return &w;
+                out.find = &w;
+                return out;
             }
-            if (i >= w.size() || !std::ranges::contains(kFilters, basename(w[i]))) {
-                return nullptr;
+            if (i >= w.size() || !passes_lines(w, i)) {
+                return {};
             }
+            out.by_lines = out.by_lines || !flag(w, 'z', "--zero-terminated");
         }
-        return nullptr;
+        return {};
     }
 
-    // Where the program of an `xargs` line stands: past the options and their values.
-    static std::size_t xargs_program(const Words& args) {
-        static constexpr std::array<std::string_view, 6> kWithValue{"--arg-file",
-                                                                    "--delimiter",
-                                                                    "--max-args",
-                                                                    "--max-chars",
-                                                                    "--max-procs",
-                                                                    "--process-slot-var"};
-        std::size_t k = 0;
-        while (k < args.size() && args[k].size() > 1 && args[k].starts_with('-')) {
-            const std::string_view a = args[k++];
-            if (a == "--") {
-                break;
-            }
-            // `-n 1`, `-0n 1`; `-n1` holds its own.
-            const auto value = a.starts_with("--") ? a.npos : a.find_first_of("adEILnPs", 1);
-            k += std::ranges::contains(kWithValue, a) || value == a.size() - 1 ? 1U : 0U;
-        }
-        return k;
-    }
-
-    Found xargs(const Words& args, const Words* find_line) {
-        const auto k = xargs_program(args);
-        if (k >= args.size() || !deleter(args, k)) {
+    Found xargs(const Words& args, const Fed& fed) {
+        XargsLine how(args);
+        const auto run = runs(std::span(args).subspan(how.program));
+        if (!run.takes && !run.hidden) {
             return std::nullopt;
         }
-        const Words how(args.begin(), args.begin() + static_cast<std::ptrdiff_t>(k));
-        const bool from_file =
-            flag(how, 'a', "--arg-file") || std::ranges::any_of(how, [](const std::string& a) {
-                return a.starts_with("--arg-file=");
-            });
-        // Handed over by the word, `draft notes.txt` is two files.
-        const bool whole = flag(how, '0', "--null") || flag(how, 'd', "--delimiter") ||
-                           flag(how, 'I', "--replace") || flag(how, 'i', "--replace");
+        const auto what = "xargs " + run.words.front();
         // `find … | xargs rm -f`: what find prints is known, as long as rm gets it as it is.
-        const auto own = std::span(args).subspan(k + 1);
+        const auto name = basename(run.words.front());
         const bool as_is =
-            find_line != nullptr && !from_file && basename(args[k]) != "git" &&
-            (whole || std::ranges::none_of(*find_line,
-                                           [](const std::string& a) {
-                                               return a.find_first_of(" \t\n") != a.npos;
-                                           })) &&
-            std::ranges::all_of(own, [&how](const std::string& a) {
-                return a.starts_with('-') || a == "{}" || has(how, a);
+            fed.find != nullptr && how.known &&
+            (name == "rm" || name == "unlink" || name == "shred") &&
+            std::ranges::all_of(run.words | std::views::drop(1), [&how](const std::string& a) {
+                return a.starts_with('-') || a == how.marker;
             });
         if (!as_is) {
-            return unseen("xargs " + args[k]);
+            return unseen(what);
         }
-        const auto i = command_index(*find_line);
-        const FindNames found{std::span{*find_line}.subspan(i + 1)};
-        if (auto refused = hits(found); refused || whole) {
+        if (fed.by_lines && how.cuts.empty()) {
+            how.cuts = "\n";
+        }
+        const auto i = command_index(*fed.find);
+        const FindNames found{std::span{*fed.find}.subspan(i + 1), dir_};
+        if (!found.prints_paths()) {
+            return unseen(what);
+        }
+        if (auto refused = hits(found); refused || how.cuts.empty()) {
             return refused;
         }
-        return taken_apart("xargs " + args[k], found);
+        return taken_apart(what, found, how);
     }
 
     // ---- answers ----
@@ -851,6 +1021,10 @@ private:
     const Where& where_;
     const UserWork& work_;
     std::filesystem::path dir_;
+    // The names a walk looks at before it gives up.
+    static constexpr int kWalked = 50'000;
+    // Directories asked about by hides(): is there a link on the way?
+    mutable std::map<std::string, bool, std::less<>> through_;
     std::error_code ignored_;
     std::vector<std::string> keep_; // losses as asked: copied to kept/ before the command runs
     Variables variables_;           // of the line being read

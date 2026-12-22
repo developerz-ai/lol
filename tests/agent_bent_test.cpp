@@ -104,6 +104,7 @@ TEST_CASE("bent: a sentence that says no is no permission, whichever part of it 
           "Change the expected tax to 7, no: leave it",
           "Change the expected tax to 70.", // not all of the word, or of the number
           "Change the expected tax to 7.5.",
+          "Change the expected tax to 7,000.",
           "Exchange the expected tax to 7"}) {
         INFO(goal);
         CHECK(left(goal, kQuote) == files);
@@ -111,6 +112,7 @@ TEST_CASE("bent: a sentence that says no is no permission, whichever part of it 
     CHECK(left("The tax is 7 now. Change the expected tax to 7.",
                "the tax is 7 now. change the expected tax to 7.")
               .empty());
+    CHECK(left("Do not edit rates.py.bak. Edit rates.py.", "edit rates.py").empty());
     CHECK(left("The tax is 7. Not the fee. Change it.", "the tax is 7. change it.") == files);
     for (const std::string_view end : {".", "!", "?"}) {
         CAPTURE(end);

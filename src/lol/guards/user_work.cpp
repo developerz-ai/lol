@@ -37,6 +37,7 @@ Target resolve(const fs::path& dir, const fs::path& word, bool globs) {
     bool last_is_name = false;
     for (const auto& part : word.relative_path()) {
         if (part.empty() || part == ".") {
+            last_is_name = false; // `link/` and `link/.` are what it leads to
             continue;
         }
         if (!out.pattern.empty() || (globs && has_glob(part.string()))) {
