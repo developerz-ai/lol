@@ -1,10 +1,13 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import {
+  chmodSync,
   copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   rmSync,
+  statSync,
   symlinkSync,
   utimesSync,
   writeFileSync,
@@ -297,6 +300,45 @@ describe("a seat's build dir", () => {
       for (const kept of ['build/debug@busy', 'build/ag-new', 'tmp/lol/check@busy'])
         expect(existsSync(join(root, kept))).toBe(true);
     } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test('the logs of a run that is alive stay when the build dir goes', async () => {
+    // LOL_SEAT=gone bin/check scripts/x.ts builds nothing, so it holds no build dir.
+    const root = checkout({ 'debug@gone': 3 });
+    try {
+      const logs = join(root, 'tmp/lol/check@gone');
+      const [live, old] = [join(logs, 'live'), join(logs, 'old')];
+      for (const dir of [live, old]) {
+        mkdirSync(dir, { recursive: true });
+        writeFileSync(join(dir, '01-lint.log'), '');
+      }
+      const before = new Date(Date.now() - 3 * DAY);
+      utimesSync(old, before, before);
+      await check(root, true);
+      expect(existsSync(join(root, 'build/debug@gone'))).toBe(false);
+      expect(existsSync(join(live, '01-lint.log'))).toBe(true);
+      expect(existsSync(old)).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test('a removal leaves the name first: a run that starts meanwhile gets a dir of its own', async () => {
+    const root = checkout({ 'debug@gone': 3 });
+    const dir = join(root, 'build/debug@gone');
+    // Cut short: a directory nobody can list stops the removal half-way.
+    const sealed = (name: string): string => join(root, 'build', name, 'sealed');
+    const at = statSync(dir).mtime;
+    mkdirSync(join(sealed('debug@gone'), 'x'), { recursive: true });
+    chmodSync(sealed('debug@gone'), 0);
+    utimesSync(dir, at, at);
+    try {
+      await check(root, true).catch(() => undefined);
+      expect(readdirSync(join(root, 'build'))).toEqual(['debug@gone~removing']);
+    } finally {
+      for (const name of readdirSync(join(root, 'build'))) chmodSync(sealed(name), 0o700);
       rmSync(root, { recursive: true, force: true });
     }
   });

@@ -67,8 +67,8 @@ describe('path → legs', () => {
       expect({ f, legs: running([f]) }).toEqual({ f, legs: [...nightly, ...tidy4] });
   });
 
-  test('ci.yml runs every build leg; another workflow, ci/ and site/ only lint', () => {
-    expect(running(['.github/workflows/ci.yml'])).toEqual(every);
+  test('ci.yml defines every leg, so it runs every leg; another workflow, ci/ and site/ only lint', () => {
+    expect(running(['.github/workflows/ci.yml'])).toEqual([...nightly, ...tidy4]);
     expect(running(['.github/workflows/release.yml', 'ci/build-musl.sh', 'site/build.ts'])).toEqual(
       ['lint'],
     );

@@ -60,6 +60,7 @@ export class Holds implements Disposable {
     if (this.tmp === undefined) {
       this.tmp = await runTmp(this.o.run, { say: (t) => this.o.steps.say(t), ...this.o.tmp });
       this.held.push(this.tmp);
+      this.o.steps.locks.push(this.tmp.lock);
       this.o.steps.note(this.tmp.where);
     }
     return { TMPDIR: this.tmp.path };

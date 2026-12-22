@@ -92,8 +92,8 @@ function world(name: string, preset = 'debug'): World {
     const deps = argv[argv.indexOf('-MF') + 1] ?? '';
     writeFileSync(deps, `a.o: \\\n  ${[...read, ...(extra.headers ?? [])].join(' \\\n  ')}\n`);
     const text = read.map((f) => `# 1 "${f}"\n${readFileSync(f, 'utf8').replace(/ *\/\/.*/g, '')}`);
+    writeFileSync(argv[argv.lastIndexOf('-o') + 1] ?? '', text.join('') + (extra.text ?? ''));
     return {
-      stdout: text.join('') + (extra.text ?? ''),
       stderr: `-cc1 -fdebug-compilation-dir=${build} -dependency-file ${deps}\n${extra.driver ?? ''}`,
     };
   });
@@ -147,7 +147,10 @@ async function changed(change: () => void): Promise<boolean> {
 
 describe('the key changes with every input of the verdict', () => {
   test('a NOLINT comment removed from the source: the preprocessed text is the same', async () => {
-    const text = async () => (await w.run(['clang++', '-MF', join(top, 'd')])).stdout;
+    const text = async (): Promise<string> => {
+      await w.run(['clang++', '-MF', join(top, 'd'), '-o', join(top, 'i')]);
+      return readFileSync(join(top, 'i'), 'utf8');
+    };
     const before = await text();
     expect(
       await changed(() => put(join(w.dir, 'src/lol/net/a.cpp'), SOURCE.replace(' // NOLINT', ''))),
@@ -165,6 +168,11 @@ describe('the key changes with every input of the verdict', () => {
 
   test('the preprocessed text, every file being the same (__has_include, a predefined macro)', async () => {
     expect(await changed(() => w.also({ text: 'int only_when_found;\n' }))).toBe(true);
+  });
+
+  test('a last line without a newline', async () => {
+    w.also({ text: 'int x;' });
+    expect(await changed(() => w.also({ text: 'int y;' }))).toBe(true);
   });
 
   test("what the driver made of the command and the machine (its GCC, Clang's config file)", async () => {
@@ -295,10 +303,55 @@ describe('what is not in the key cannot reach clang-tidy, or cannot matter', () 
     expect(await key(world('tests/lol'))).not.toBe(await key(matched));
   });
 
-  test("the path patterns are .clang-tidy's: change its filter, then PATTERN_DIRS", () => {
-    const rules = readFileSync(join(import.meta.dir, '../../.clang-tidy'), 'utf8');
-    expect(rules).toContain("\nHeaderFilterRegex: '.*/(src/lol|tests)/.*'\n");
-    expect(rules).not.toContain('ExcludeHeaderFilterRegex');
+  const everywhere = (worlds: readonly World[], rules: string): void => {
+    for (const { dir } of worlds) put(join(dir, '.clang-tidy'), rules);
+  };
+
+  test("lol's own .clang-tidy: two checkouts share results", async () => {
+    const two = world('two');
+    everywhere([w, two], readFileSync(join(import.meta.dir, '../../.clang-tidy'), 'utf8'));
+    expect(await key(two)).toBe(await key(w));
+  });
+
+  test.each([
+    `HeaderFilterRegex: '^${top}/one/'`,
+    "HeaderFilterRegex: 'one'",
+    "ExcludeHeaderFilterRegex: '.*/two/.*'",
+    `CheckOptions:\n  - { key: x.IgnoreHeaders, value: 'one' }`,
+  ])('a filter that may match on the checkout itself (%s): each has its own', async (rule) => {
+    const two = world('two');
+    everywhere([w, two], `Checks: bugprone-*\n${rule}\n`);
+    expect(await key(two)).not.toBe(await key(w));
+    expect(await key(w)).toBe(await key(w));
+  });
+
+  test('a unit that can read its own path (__FILE__, a define): each checkout has its own', async () => {
+    const names = (at: World, path: string) =>
+      at.also({ text: `static_assert(sizeof("${path}/a.cpp") < 40);\n` });
+    const [two, seat] = [world('two'), world('one', 'debug@seat')];
+    names(two, two.dir);
+    names(w, w.dir);
+    names(seat, seat.dir);
+    expect(await key(two)).not.toBe(await key(w));
+    expect(await key(seat)).toBe(await key(w)); // the same path: one checkout, two build dirs
+    names(w, w.inputs.places.build);
+    names(seat, seat.inputs.places.build);
+    expect(await key(seat)).not.toBe(await key(w));
+  });
+
+  test('std::source_location in a file of ours reads the path too; in a vendor header it does not', async () => {
+    const two = world('two');
+    const call = 'constexpr auto here = std::source_location::current();\n';
+    for (const at of [w, two]) at.also({ text: `# 9 "${vendor}/include/v.hpp" 2\n${call}` });
+    expect(await key(two)).toBe(await key(w));
+    for (const at of [w, two]) at.also({ text: `# 9 "${at.dir}/src/a.hpp" 2\n${call}` });
+    expect(await key(two)).not.toBe(await key(w));
+  });
+
+  test('a text longer than one read, paths across the seams: still one key', async () => {
+    const two = world('two/with/a/longer/path');
+    for (const at of [w, two]) at.also({ text: `# 1 "${at.dir}/a.hpp" 2\n`.repeat(100_000) });
+    expect(await key(two)).toBe(await key(w));
   });
 });
 
@@ -341,6 +394,25 @@ describe('drifted: the result is kept only when clang-tidy read what the key is 
     put(join(w.dir, 'src/lol/net/a.hpp'), 'int g(); // ours\n');
     await settle();
     expect(drifted(before, headers(), w.dir, files)).toContain('changed meanwhile');
+  });
+
+  test('a .clang-tidy edited while clang-tidy read it, then restored', async () => {
+    const rules = join(w.dir, '.clang-tidy');
+    const text = readFileSync(rules, 'utf8');
+    await settle();
+    const before = await print(w);
+    put(rules, 'Checks: "-*"\n');
+    put(rules, text);
+    await settle();
+    expect(drifted(before, headers(), w.dir, new Files())).toContain('changed meanwhile');
+  });
+
+  test('a .clang-tidy written a moment ago could change again unseen', async () => {
+    await settle();
+    put(join(w.dir, '.clang-tidy'), 'Checks: bugprone-*\n');
+    const before = await print(w);
+    await settle();
+    expect(drifted(before, headers(), w.dir, new Files())).toContain('changed meanwhile');
   });
 
   test('a file deleted, a .clang-tidy that appeared, a clang-tidy that was upgraded', async () => {

@@ -169,8 +169,6 @@ export interface StepsOptions {
 }
 
 export interface StepOptions extends Pick<RunOptions, 'cwd' | 'env' | 'timeoutMs'> {
-  /** Writes in a build dir: the command keeps the run's locks on them too (Steps.locks). */
-  readonly builds?: boolean;
   /** Queue the command through `heavy` (builds, test suites). */
   readonly heavy?: boolean;
   /**
@@ -186,8 +184,8 @@ const TIMED_OUT = 124;
 
 export class Steps {
   readonly logs: string;
-  /** The build dirs' locks this run holds (Holds). A build that outlives a killed run holds them
-   * until it ends, so a rerun never puts a second ninja beside it. */
+  /** What this run holds (Holds): its build dirs, its TMPDIR. Every step holds them too, so one
+   * that outlives a killed run keeps its directories from the next run until it ends. */
   readonly locks: Lock[] = [];
   private readonly name: string;
   private readonly env: Readonly<Record<string, string | undefined>>;
@@ -255,7 +253,7 @@ export class Steps {
       ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
       ...(options.env === undefined ? {} : { env: options.env }),
       ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
-      ...(options.builds === true ? { fds: this.locks.map((l) => l.fd) } : {}),
+      fds: this.locks.map((l) => l.fd),
       logFile: log,
       tee: this.verbose,
     });

@@ -1,13 +1,13 @@
 plan: 102-fast-ci-and-dev
 title: "fast CI and dev loop: fakes instead of waits, ASan e2e once, a tidy cache"
-status: done # but the merge of PR 144
+status: in_progress
 created_by: "claude (opus 5.5), coordinator + one test hunter"
 worked_by: "claude (opus 5.6), coordinator + 6 seats"
 owner: developerz-ai
-percent: 100
-current_focus: "the merge of PR 144"
+percent: 95
+current_focus: "the review round and the merge of PR 144, then the two timings under next"
 slices:
-  - { file: 01-fast-ci-and-dev.md, status: done, percent: 100 }
+  - { file: 01-fast-ci-and-dev.md, status: in_progress, percent: 95 }
 prs:
   - { id: 1, slices: [01-fast-ci-and-dev.md], base: main, depends_on: ["#140"], gate: "heavy bin/check", number: 144, state: open }
 evidence:

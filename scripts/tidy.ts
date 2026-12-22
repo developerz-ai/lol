@@ -277,8 +277,9 @@ async function selfTestIn(
   // cache that cannot work here only costs time: said, not red.
   const proved = 'a planted src/ error stays red, the vendor finding is dropped';
   writeFileSync(join(tmp, '.clang-tidy'), `Checks: '${checks}'\nWarningsAsErrors: '*'\n`);
-  const command = `clang++ -std=c++23 -c ${canary}`;
-  const files = new Map([['src/canary.cpp', [{ directory: tmp, file: canary, command }]]]);
+  // Words, not a command line: a TMPDIR may hold a space.
+  const args = ['clang++', '-std=c++23', '-c', canary];
+  const files = new Map([['src/canary.cpp', [{ directory: tmp, file: canary, arguments: args }]]]);
   const deps = { ...d, root: tmp, build: join(tmp, 'build'), cache: new TidyCache(`${tmp}/cache`) };
   const grade = async (): Promise<Lint | undefined> => (await lint(files, deps))[0];
   writeFileSync(canary, `${PLANTED} // NOLINT\n${CALLER}`);

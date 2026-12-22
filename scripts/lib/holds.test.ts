@@ -1,13 +1,15 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { BUILD_LOCK, build } from './cmake';
+import { BUILD_LOCK } from './cmake';
+import { run } from './exec';
 import { fakeRunner } from './fake-runner';
 import { heavyWrap } from './heavy';
 import { Holds } from './holds';
 import { holderOf, tryLock } from './lock';
 import { Steps } from './log';
+import { runTmp } from './run-tmp';
 
 let root: string;
 beforeEach(() => {
@@ -58,7 +60,7 @@ test('every build dir first, then one slot of the queue; all given back at the e
   expect(env['ULTIMATE_HEAVY_HOLD']).toBeUndefined();
 });
 
-test('the build gets the locks of the build dirs, a step that only reads them does not', async () => {
+test('every step keeps the locks of the run: its build dirs, then its TMPDIR', async () => {
   const fds: Record<string, number | undefined> = {};
   const fake = fakeRunner(() => ({}));
   const steps = new Steps({
@@ -67,14 +69,56 @@ test('the build gets the locks of the build dirs, a step that only reads them do
     env: {},
     write: () => undefined,
     run: (argv, options) => {
-      fds[argv.includes('cmake') ? 'build' : 'tests'] = options?.fds?.length;
+      fds[argv.at(-1) ?? ''] = options?.fds?.length;
       return fake.run(argv, options);
     },
   });
   const env = { ULTIMATE_HEAVY_HOLD: '/slot' };
-  using holds = new Holds({ script: 'bin/t', root, run: fake.run, steps, env });
+  using holds = new Holds({
+    script: 'bin/t',
+    root,
+    run: fake.run,
+    steps,
+    env,
+    tmp: { disk: root },
+  });
+  await steps.step('lint', ['lint']);
   await holds.build('tsan', 'asan');
-  await build(steps, root, 'asan');
-  await steps.step('tests', ['ctest']);
-  expect(fds).toEqual({ build: 2, tests: undefined });
+  await steps.step('build', ['build']);
+  await steps.step('tests', ['tests'], { env: await holds.testEnv() });
+  expect(fds).toEqual({ lint: 0, build: 2, tests: 3 });
+});
+
+test('the TMPDIR of a killed run stays as long as its tests run', async () => {
+  const tmp = { tmpfs: join(root, 'none'), disk: root, needMib: 0 };
+  const said = join(root, 'said');
+  const script = join(root, 'check.ts');
+  const lib = (name: string): string => join(import.meta.dir, `${name}.ts`);
+  const tests = 'echo "$$ $TMPDIR" > "$0.tmp" && mv "$0.tmp" "$0"; exec sleep 60';
+  writeFileSync(
+    script,
+    `import { run } from '${lib('exec')}';
+import { Holds } from '${lib('holds')}';
+import { Steps } from '${lib('log')}';
+const root = ${JSON.stringify(root)};
+const steps = new Steps({ script: 'bin/t', root, run, env: {} });
+using holds = new Holds({ script: 'bin/t', root, run, steps, env: {}, tmp: ${JSON.stringify(tmp)} });
+await steps.step('tests', ['sh', '-c', ${JSON.stringify(tests)}, ${JSON.stringify(said)}], { env: await holds.testEnv() });
+`,
+  );
+  const killed = Bun.spawn(['bun', script], { stderr: 'ignore' });
+  while (!existsSync(said)) await Bun.sleep(5);
+  const [pid = '', path = ''] = readFileSync(said, 'utf8').trim().split(' ');
+  try {
+    killed.kill('SIGKILL');
+    await killed.exited;
+    using _next = await runTmp(run, tmp);
+    expect(existsSync(path)).toBe(true);
+  } finally {
+    process.kill(Number(pid), 'SIGKILL');
+  }
+  while (existsSync(path)) {
+    using _later = await runTmp(run, tmp);
+    await Bun.sleep(5);
+  }
 });

@@ -302,6 +302,31 @@ describe('lockBuild', () => {
     expect(await bad.exited).toBe(64);
   });
 
+  test('take_build never keeps the lock of a directory that was pruned while it waited', async () => {
+    const lib = join(import.meta.dir, '..', '..', 'bin', 'lib.sh');
+    const dir = join(root, 'build', 'debug');
+    const doctor = await lockBuild(steps, root, 'debug', 'bin/doctor', queueing);
+    // Holds the build dir until its stdin closes, as bin/dev does for as long as it runs.
+    const dev = Bun.spawn(
+      ['bash', '-c', 'source "$1" && take_build debug && echo locked && cat', 'bin/dev', lib],
+      {
+        cwd: root,
+        env: { ...process.env, ULTIMATE_HEAVY_HOLD: undefined, LOL_SEAT: undefined },
+        stdin: 'pipe',
+        stdout: 'pipe',
+        stderr: 'pipe',
+      },
+    );
+    await dev.stderr.getReader().read(); // it waits
+    rmSync(dir, { recursive: true });
+    doctor[Symbol.dispose]();
+    await dev.stdout.getReader().read(); // it has a lock: the one the next run asks for?
+    const next = tryLock(join(dir, BUILD_LOCK));
+    dev.stdin.end();
+    await dev.exited;
+    expect(next).toBeUndefined();
+  });
+
   test('Ctrl-C ends the wait', async () => {
     using _held = await lockBuild(steps, root, 'debug', 'bin/test', queueing);
     const stop = new AbortController();

@@ -25,6 +25,7 @@ import {
 import { type Runner, run } from './lib/exec';
 import { EXIT, main, red, refuse, usage } from './lib/exit';
 import { Git } from './lib/git';
+import type { SlotOptions } from './lib/heavy';
 import { Holds } from './lib/holds';
 import { includers, isTooling, moduleOf } from './lib/includes';
 import { LLVM_MAJOR, llvmTool } from './lib/llvm';
@@ -137,6 +138,8 @@ export interface Ctx {
   readonly steps: Steps;
   readonly git: Git;
   readonly env: Record<string, string | undefined>;
+  /** The machine's queue; a test's fake. */
+  readonly queue?: Partial<SlotOptions>;
 }
 
 async function scriptsStage(c: Ctx): Promise<void> {
@@ -301,7 +304,8 @@ export async function full(c: Ctx, stages: readonly Stage[]): Promise<number> {
     });
   }
   if (has('scripts')) await scriptsStage(c);
-  if (cxxStages)
+  // bench builds nothing, but both its steps fill the machine: it takes the run's slot too.
+  if (cxxStages || has('bench'))
     await holds.build(...(asanBuild ? ['asan'] : []), ...(has('tsan') ? ['tsan'] : []));
   if (asanBuild) await configure(c.steps, c.root, 'asan', cxx, true);
   if (has('asan')) {

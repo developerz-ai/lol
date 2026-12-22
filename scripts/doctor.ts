@@ -6,6 +6,8 @@ import {
   lstatSync,
   readdirSync,
   readFileSync,
+  renameSync,
+  rmdirSync,
   rmSync,
   statfsSync,
   statSync,
@@ -18,6 +20,7 @@ import { EXIT, main, ScriptExit, usage } from './lib/exit';
 import { Git } from './lib/git';
 import { LLVM_MAJOR, llvmTool } from './lib/llvm';
 import { tryLock } from './lib/lock';
+import { pruneRuns } from './lib/log';
 import { shq } from './lib/terminal';
 import { cacheDir, KEEP_MS, TidyCache } from './lib/tidy-cache';
 import { pickCxx, vcpkgRoot } from './lib/toolchain';
@@ -233,9 +236,21 @@ function seatDir(r: Report, dir: string, shown: string, prune: boolean): boolean
     ok(r, `${shown}: ${why}, but a run holds it: in use`);
     return false;
   }
-  rmSync(dir, { recursive: true, force: true });
+  // Renamed first: a run that starts now gets a new directory, not one that is being emptied.
+  const removing = `${dir}~removing`;
+  rmSync(removing, { recursive: true, force: true });
+  renameSync(dir, removing);
+  rmSync(removing, { recursive: true, force: true });
   note(r, `removed ${shown}: ${why}`);
   return true;
+}
+
+/** A gone seat's logs, run by run: a scoped bin/check with no C++ holds no build dir, and may run. */
+function seatLogs(dir: string): void {
+  pruneRuns(dir);
+  if (!existsSync(dir) || readdirSync(dir).some((name) => name !== 'last')) return;
+  rmSync(join(dir, 'last'), { force: true });
+  rmdirSync(dir);
 }
 
 export async function builds(r: Report, run: Runner, root: string, prune = false): Promise<void> {
@@ -264,7 +279,7 @@ export async function builds(r: Report, run: Runner, root: string, prune = false
       const others = readdirSync(buildDir).some((n) => n.endsWith(`@${seat}`));
       if (removed && !others)
         for (const script of ['check', 'test'])
-          rmSync(join(root, 'tmp/lol', `${script}@${seat}`), { recursive: true, force: true });
+          seatLogs(join(root, 'tmp/lol', `${script}@${seat}`));
       continue;
     }
     if (!presets.has(name) && !SCRIPT_BUILD_DIRS.includes(name)) {

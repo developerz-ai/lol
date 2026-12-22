@@ -88,17 +88,23 @@ take_build() {
     fi
     export LOL_BUILD_SUFFIX=${LOL_SEAT:+@$LOL_SEAT}
     build_dir=build/$1$LOL_BUILD_SUFFIX
-    mkdir -p "$build_dir"
-    exec 9>>"$build_dir/.lol-lock"
-    if ! flock -n 9; then
-        # Never wait inside a heavy slot: the holder may be waiting for one, and neither would move.
-        if [[ -n ${ULTIMATE_HEAVY_HOLD:-} ]]; then
-            echo "$lol_script: $build_dir is in use by another run, which may still wait for a heavy slot, and this run already holds one: run it without \`heavy\`, or with LOL_SEAT=<name> for a build dir of its own" >&2
-            exit 75
+    local said=
+    while :; do
+        mkdir -p "$build_dir"
+        exec 9>>"$build_dir/.lol-lock"
+        if ! flock -n 9; then
+            # Never wait inside a heavy slot: the holder may be waiting for one, and neither would move.
+            if [[ -n ${ULTIMATE_HEAVY_HOLD:-} ]]; then
+                echo "$lol_script: $build_dir is in use by another run, which may still wait for a heavy slot, and this run already holds one: run it without \`heavy\`, or with LOL_SEAT=<name> for a build dir of its own" >&2
+                exit 75
+            fi
+            if [[ -z $said ]]; then echo "$lol_script: waiting for another run to leave $build_dir (LOL_SEAT=<name> builds apart)" >&2; fi
+            said=1
+            flock 9
         fi
-        echo "$lol_script: waiting for another run to leave $build_dir (LOL_SEAT=<name> builds apart)" >&2
-        flock 9
-    fi
+        # bin/doctor may have pruned the directory since it was opened: then this is nobody's lock.
+        if [[ /dev/fd/9 -ef $build_dir/.lol-lock ]]; then break; fi
+    done
 }
 
 # configure <preset>: configure $build_dir (take_build) when it has no build files, and from scratch

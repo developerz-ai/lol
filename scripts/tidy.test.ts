@@ -13,7 +13,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import type { ScriptExit } from './lib/exit';
 import { type FakeReply, fakeRunner, type Handler } from './lib/fake-runner';
-import { Files, TICK_MS, TidyCache } from './lib/tidy-cache';
+import { Files, TICK_MS, TidyCache, words } from './lib/tidy-cache';
 import {
   compileEntries,
   filter,
@@ -108,7 +108,8 @@ async function checkout(
     if (deps !== -1) {
       const file = argv.find((a) => a.endsWith('.cpp')) ?? '';
       writeFileSync(argv[deps + 1] ?? '', `x: ${file} ${header}\n`);
-      return { stdout: 'text' };
+      writeFileSync(argv[argv.lastIndexOf('-o') + 1] ?? '', 'text\n');
+      return {};
     }
     const file = (argv.at(-1) ?? '').replace('src/lol/', '');
     tidied.push(file);
@@ -262,6 +263,29 @@ describe('the self-test', () => {
 
   test('a cache that cannot work here is said, never red', async () => {
     expect(await selfTest({ ...deps, run: fakeRunner(honest).run })).toBe(true);
+  });
+
+  test('a TMPDIR with a space: the planted file is still found', async () => {
+    const saved = process.env['TMPDIR'];
+    process.env['TMPDIR'] = join(root, 'a b');
+    mkdirSync(join(root, 'a b'));
+    // Like clang-tidy: the file is the one the database's command names.
+    const asked = fakeRunner((argv, options) => {
+      const at = argv.indexOf('-p');
+      if (at !== -1) {
+        const db = readFileSync(join(argv[at + 1] ?? '', 'compile_commands.json'), 'utf8');
+        const [entry] = JSON.parse(db) as { command?: string; arguments?: string[] }[];
+        const named = (entry?.arguments ?? words(entry?.command ?? '')).at(-1) ?? '';
+        if (!existsSync(named)) return { code: 1, stdout: `error: no such file: '${named}'\n` };
+      }
+      return honest(argv, options);
+    });
+    try {
+      expect(await selfTest({ ...deps, run: asked.run })).toBe(true);
+    } finally {
+      if (saved === undefined) delete process.env['TMPDIR'];
+      else process.env['TMPDIR'] = saved;
+    }
   });
 
   test('a clang-tidy that finds nothing is red', async () => {

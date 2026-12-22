@@ -187,6 +187,27 @@ describe('full', () => {
     }
   });
 
+  test('bench alone queues once, for both its steps', async () => {
+    const heavy = join(sandbox, 'fake-heavy');
+    writeFileSync(heavy, '#!/bin/sh\nshift 2\nULTIMATE_HEAVY_HOLD=/slot "$@"\n', { mode: 0o755 });
+    const slots: Record<string, string | undefined> = {};
+    const env: Record<string, string | undefined> = { LOL_LOGS: logs };
+    const { c } = ctx((argv) => {
+      slots[argv.at(-1) ?? ''] = env['ULTIMATE_HEAVY_HOLD'];
+      return {};
+    });
+    const steps = new Steps({
+      script: 'bin/check',
+      root: sandbox,
+      run: c.run,
+      env,
+      write: () => {},
+    });
+    const queue = { heavy, which: () => heavy };
+    expect(await full({ ...c, root: sandbox, steps, env, queue }, ['bench'])).toBe(EXIT.ok);
+    expect(slots).toMatchObject({ 'bench/selftest': '/slot', 'scripts/eval-tests.ts': '/slot' });
+  });
+
   test('the stages selected, in order, and 0', async () => {
     const { c, calls } = ctx(everyStep);
     expect(await full(c, ['public-tree'])).toBe(EXIT.ok);

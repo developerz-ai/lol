@@ -180,7 +180,11 @@ export async function ctestStep(
       if (m === null) continue;
       const again = await run(
         ['ctest', '--preset', preset, '--output-on-failure', '-I', `0,0,0,${m[1]}`],
-        { cwd: root, ...(options.env === undefined ? {} : { env: options.env }) },
+        {
+          cwd: root,
+          fds: steps.locks.map((l) => l.fd),
+          ...(options.env === undefined ? {} : { env: options.env }),
+        },
       );
       const verdict = `${m[2]}: ${again.code === 0 ? 'passes alone: flaky' : 'fails alone too'}`;
       steps.say(verdict);

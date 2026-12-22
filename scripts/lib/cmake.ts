@@ -222,7 +222,6 @@ export async function configure(
       cwd: root,
       env: { CXX: cxx, CC: cc },
       heavy: true,
-      builds: true,
       limitMs: CONFIGURE_LIMIT_MS,
     },
   );
@@ -241,7 +240,6 @@ export async function build(
   await steps.step(name, ['cmake', '--build', '--preset', preset, ...target, '--', '-k', '0'], {
     cwd: root,
     heavy: true,
-    builds: true,
     limitMs: BUILD_LIMIT_MS,
   });
 }

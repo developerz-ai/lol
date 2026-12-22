@@ -178,47 +178,83 @@ export class Files {
 /** Read in the directory of every file, then its parents'. (.clang-tidy-ignore: LLVM 20 and on.) */
 const RULE_FILES = ['.clang-tidy', '.clang-tidy-ignore'];
 
+/** lol's own path pattern: what it can match on in a checkout's path is in PATTERN_DIRS. */
+const KNOWN_FILTER = "HeaderFilterRegex: '.*/(src/lol|tests)/.*'";
+
 /**
- * The rule files that govern `dir`: the nearest first, up to /, because `InheritParentConfig` (or
- * an empty nearest one) goes on to the next. By content, a repeat counted once: a worktree sits
- * under the main checkout, whose .clang-tidy above its own identical one changes nothing.
+ * True when a rule file may hold a path pattern other than KNOWN_FILTER (another header filter, an
+ * option that takes headers, anything with a slash): it may match on the checkout's own path.
  */
-function rulesFor(dir: string, files: Files, known: Map<string, readonly string[]>) {
-  const before = known.get(dir);
-  if (before !== undefined) return before;
-  const up = dirname(dir);
-  const above = up === dir ? [] : rulesFor(up, files, known);
-  const mine = RULE_FILES.flatMap((name) => {
-    const found = files.look(join(dir, name));
-    return found === undefined ? [] : [`${name}:${found.hash}`];
-  });
-  const repeat = mine.every((m, i) => m === above[i]);
-  const rules: readonly string[] = repeat ? above : [...mine, ...above];
-  known.set(dir, rules);
-  return rules;
+const patterned = (name: string, text: string): boolean =>
+  name !== '.clang-tidy' ||
+  text.split('\n').some((l) => l !== KNOWN_FILTER && !/^\s*#/.test(l) && /header|\//i.test(l));
+
+/** The rule files that govern a snapshot's files, each as it was when the snapshot looked. */
+class Rules {
+  readonly stamps: string[] = [];
+  settled = true;
+  patterned = false;
+  private readonly known = new Map<string, readonly string[]>();
+
+  constructor(private readonly files: Files) {}
+
+  /**
+   * Those of `dir`: the nearest first, up to /, because `InheritParentConfig` (or an empty nearest
+   * one) goes on to the next. By content, a repeat counted once: a worktree sits under the main
+   * checkout, whose .clang-tidy above its own identical one changes nothing.
+   */
+  of(dir: string): readonly string[] {
+    const before = this.known.get(dir);
+    if (before !== undefined) return before;
+    const up = dirname(dir);
+    const above = up === dir ? [] : this.of(up);
+    const mine = RULE_FILES.flatMap((name) => this.read(dir, name));
+    const repeat = mine.every((m, i) => m === above[i]);
+    const rules = repeat ? above : [...mine, ...above];
+    this.known.set(dir, rules);
+    return rules;
+  }
+
+  private read(dir: string, name: string): string[] {
+    const path = join(dir, name);
+    const found = this.files.look(path);
+    if (found === undefined) return [];
+    this.stamps.push(`${path} ${found.stamp}`);
+    this.settled &&= found.settled;
+    this.patterned ||= patterned(name, readFileSync(path, 'utf8'));
+    return [`${name}:${found.hash}`];
+  }
 }
 
 interface Snapshot {
   /** Per file: its path, its content, the rules that govern it. */
   readonly rows: readonly (readonly [string, string, string])[];
+  /** Of every file and every rule file: one edited and put back has the same content, not this. */
   readonly stamps: readonly string[];
   readonly settled: boolean;
+  /** A rule file may match on the checkout's own path. */
+  readonly patterned: boolean;
 }
 
 /** undefined: one of them is gone. */
 function snapshot(paths: readonly string[], files: Files): Snapshot | undefined {
-  const known = new Map<string, readonly string[]>();
+  const rules = new Rules(files);
   const rows: [string, string, string][] = [];
   const stamps: string[] = [];
   let settled = true;
   for (const path of paths) {
     const found = files.look(path);
     if (found === undefined) return undefined;
-    rows.push([path, found.hash, rulesFor(dirname(path), files, known).join(' ')]);
+    rows.push([path, found.hash, rules.of(dirname(path)).join(' ')]);
     stamps.push(found.stamp);
     settled &&= found.settled;
   }
-  return { rows, stamps, settled };
+  return {
+    rows,
+    stamps: [...stamps, ...rules.stamps],
+    settled: settled && rules.settled,
+    patterned: rules.patterned,
+  };
 }
 
 // ---- the key --------------------------------------------------------------------------------
@@ -251,11 +287,54 @@ export interface Places {
 }
 
 /**
- * The directory names a path pattern matches on: src/lol and tests in .clang-tidy's
- * HeaderFilterRegex (tidy-cache.test.ts holds the two together), include in bin/tidy's third-party
- * filter. A checkout under a directory so named (~/src/lol) is judged by its own path.
+ * The directory names a known path pattern matches on: src/lol and tests in KNOWN_FILTER, include
+ * in bin/tidy's third-party filter. A checkout under a directory so named (~/src/lol) is judged by
+ * its own path.
  */
 const PATTERN_DIRS = /\/(src|tests|include)(\/|$)/;
+
+const MARKER = /^# \d+ "/;
+const LOCATION = /source_location|__builtin_FILE/;
+
+/**
+ * A preprocessed text's hash, without this checkout's own paths, and which of those the code can
+ * read (`sizeof(__FILE__)` may decide a static_assert): one that stands outside a line marker, or
+ * both when a file of ours asks for its source_location, which names no path in the text. Read in
+ * pieces: a unit expands to 10 MB, and every worker has one.
+ */
+function digest(path: string, places: Places): { hash: string; reads: ReadonlySet<string> } {
+  const hash = new Bun.CryptoHasher('sha256');
+  const reads = new Set<string>();
+  let ours = false;
+  const take = (lines: string): void => {
+    const text = unrooted(lines, places);
+    hash.update(text);
+    for (const line of text.split('\n')) {
+      if (MARKER.test(line)) ours = line.includes('"\0');
+      else {
+        if (line.includes('\0root')) reads.add(places.root);
+        if (line.includes('\0build')) reads.add(places.build);
+        if (ours && LOCATION.test(line)) reads.add(places.root).add(places.build);
+      }
+    }
+  };
+  const decoder = new TextDecoder();
+  const buffer = new Uint8Array(1 << 20);
+  const fd = openSync(path, 'r');
+  try {
+    let rest = '';
+    for (let n = readSync(fd, buffer); n > 0; n = readSync(fd, buffer)) {
+      rest += decoder.decode(buffer.subarray(0, n), { stream: true });
+      const whole = rest.lastIndexOf('\n') + 1; // no path crosses a line
+      take(rest.slice(0, whole));
+      rest = rest.slice(whole);
+    }
+    take(rest + decoder.decode());
+  } finally {
+    closeSync(fd);
+  }
+  return { hash: hash.digest('hex'), reads };
+}
 
 export interface KeyInputs {
   /** clang-tidy itself and the LLVM libraries it loads. */
@@ -309,13 +388,15 @@ export class Uncacheable {
  *            checks without changing `--version`, and the version is in the bytes.
  *   judge    the scripts that turn its output into clean or red.
  *   env      ENV_IN_KEY; nothing else reaches the process (tidyEnv).
- *   place    the checkout's and the build dir's own path, only when a path pattern could match on
- *            it (PATTERN_DIRS); otherwise they are left out, also of the text's __FILE__ strings
- *            (no check reads their value), so worktrees share results.
+ *   place    the checkout's and the build dir's own path, when it can decide: a path pattern could
+ *            match on it (PATTERN_DIRS, `patterned`), or the code can read it (digest). Otherwise
+ *            they are left out, so worktrees share results: lol's sources do, its tests (Catch2
+ *            puts __FILE__ in every case) only between the build dirs of one checkout.
  *
  * Not in the key: .clang-format (`FormatStyle: file` formats fixes, never a finding), libc and
  * libstdc++'s own .so (they run the tool, they do not decide), the clock (clang-tidy has no time
- * limit; __DATE__ is in the text), the number of jobs.
+ * limit; __DATE__ is in the text), the number of jobs, and a .clang-tidy that did not exist before
+ * a run and does not after it (nothing in this repo writes one).
  */
 export async function fingerprint(
   i: KeyInputs,
@@ -324,20 +405,26 @@ export async function fingerprint(
 ): Promise<Fingerprint | Uncacheable> {
   if (i.tool.length === 0) return new Uncacheable('which clang-tidy runs cannot be told');
   const units: { text: string; driver: string }[] = [];
+  const own = new Set<string>();
   const read: string[] = [];
   for (const entry of i.entries) {
     const argv = argvOf(entry);
     const flags = preprocessFlags(argv);
-    const deps = join(i.places.scratch, `${crypto.randomUUID()}.d`);
+    const out = join(i.places.scratch, crypto.randomUUID());
+    const [text, deps] = [`${out}.i`, `${out}.d`];
     // The outputs of this run last, so no flag of the compile wins over them.
     const command = [i.preprocessor, ...flags, '-Wno-unknown-warning-option'];
-    command.push('-D__clang_analyzer__', '-E', '-v', '-MD', '-MF', deps, '-o', '-');
+    // -MT: the default target is the output's name, escaped as in no other place of the -v output.
+    command.push('-D__clang_analyzer__', '-E', '-v', '-MD', '-MT', 'unit', '-MF', deps, '-o', text);
     const pre = await run(command, { cwd: entry.directory, env: tidyEnv(i.env) });
-    if (pre.code !== 0 || !existsSync(deps))
+    if (pre.code !== 0 || !existsSync(deps) || !existsSync(text))
       return new Uncacheable(`the preprocessor failed (exit ${pre.code})`);
-    // The temp name of this run's dependency file is not the driver's doing.
-    const driver = unrooted(pre.stderr.replaceAll(deps, ''), i.places);
-    units.push({ text: sha256(unrooted(pre.stdout, i.places)), driver: sha256(driver) });
+    // The temp names of this run's own files are not the driver's doing.
+    const driver = unrooted(pre.stderr.replaceAll(out, ''), i.places);
+    const { hash, reads } = digest(text, i.places);
+    units.push({ text: hash, driver: sha256(driver) });
+    for (const path of reads) own.add(path);
+    rmSync(text);
     const at = (path: string): string => resolve(entry.directory, path);
     read.push(...depfilePaths(readFileSync(deps, 'utf8')).map(at));
     rmSync(deps);
@@ -361,7 +448,9 @@ export async function fingerprint(
     tool: now.rows.slice(paths.length).map(([, hash]) => hash),
     judge: i.judge,
     env: ENV_IN_KEY.map((name) => i.env[name] ?? null),
-    place: [i.places.root, i.places.build].filter((p) => PATTERN_DIRS.test(p)),
+    place: [i.places.root, i.places.build].filter(
+      (p) => now.patterned || PATTERN_DIRS.test(p) || own.has(p),
+    ),
   };
   return {
     key: sha256(JSON.stringify(inputs)),

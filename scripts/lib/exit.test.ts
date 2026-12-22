@@ -1,5 +1,5 @@
 import { afterAll, expect, test } from 'bun:test';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, mkdtempSync, openSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -58,4 +58,20 @@ test('a reader that left does not keep the script or change its exit code', asyn
   );
   expect(await new Response(child.stdout).text()).toMatch(/^(out|err) x+\n$/);
   expect(await child.exited).toBe(1);
+});
+
+test('Ctrl-C ends a script whose reader stopped reading: 130', async () => {
+  const mark = join(root, 'stuck');
+  const fifo = join(root, 'fifo');
+  Bun.spawnSync(['mkfifo', fifo]);
+  const unread = openSync(fifo, 'r+'); // open, so no EPIPE, and never read
+  const child = Bun.spawn(['bun', script, mark], { stdout: unread, stderr: unread });
+  try {
+    while (!existsSync(mark)) await Bun.sleep(5);
+    child.kill('SIGINT');
+    expect(await Promise.race([child.exited, Bun.sleep(4000).then(() => 'stuck')])).toBe(130);
+  } finally {
+    child.kill('SIGKILL');
+    closeSync(unread);
+  }
 });

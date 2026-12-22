@@ -30,11 +30,12 @@ const TESTS = /^tests\//;
 
 /**
  * The scripts the build legs themselves run (bin/check and what it starts, bin/setup, bin/tidy,
- * ci/apt-tools.sh, which installs every leg's tools):
+ * ci/apt-tools.sh, which installs every leg's tools) and the workflow that defines the legs:
  * a change there can break a leg, so it runs every leg. Other scripts (pr-*, doctor, integrate,
  * …) are graded by the lint leg's scripts stage alone.
  */
 export const GATE_ENTRY_POINTS = [
+  '.github/workflows/ci.yml',
   'bin/check',
   'bin/check-public-tree',
   'bin/lib.sh',
