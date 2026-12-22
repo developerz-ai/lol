@@ -474,7 +474,7 @@ bool runs_before(const Parsed& parsed, std::size_t k, std::size_t at) {
 
 Written written_before(const Parsed& parsed, std::size_t at, std::string_view file) {
     const auto wanted = std::filesystem::path(file).lexically_normal();
-    const auto moves = [&parsed](const Words& w) {
+    const auto moves = [](const Words& w) {
         const auto i = command_index(w);
         return i < w.size() && (w[i] == "cd" || w[i] == "pushd" || w[i] == "popd");
     };
