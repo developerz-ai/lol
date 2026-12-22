@@ -13,6 +13,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -249,6 +250,31 @@ TEST_CASE("toolbox: a tool with nothing to work on is not offered, but still ans
     configured = true;
     CHECK(running.defs().size() == 1);
     CHECK(agent::ToolSet(box, {}).defs().size() == 2);
+}
+
+TEST_CASE("toolbox: the time a call stood in the heavy queue reaches the loop", "[app]") {
+    test::ToolHarness h;
+    tools::Registry registry;
+    REQUIRE(registry.add(
+        {.name = "slow",
+         .description = "waits its turn",
+         .schema = {{"type", "object"}, {"properties", json::object{}}},
+         .run = [](const tools::Args&, tools::Ctx&) -> boost::asio::awaitable<tools::ToolResult> {
+             auto result = tools::ok("built");
+             result.waited = std::chrono::seconds{90};
+             co_return result;
+         }}));
+    tools::LocalExecutor executor{registry};
+    app::RegistryToolbox box{registry, executor, h.services, {{}, h.dir.path(), "s"}};
+    provider::ToolCall call;
+    call.id = "c";
+    call.name = "slow";
+    agent::CallContext ctx;
+    ctx.agent = "main";
+    ctx.cwd = h.cwd;
+    const auto outcome = test::run(h.io, box.call(call, ctx));
+    CHECK(outcome.result.content == "built");
+    CHECK(outcome.waited == std::chrono::seconds{90}); // the watchdog leaves it out
 }
 
 TEST_CASE("toolbox: a write by any name outside the agent's files is refused", "[app][owner]") {
