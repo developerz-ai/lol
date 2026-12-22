@@ -22,10 +22,13 @@ add_dependencies(lol_e2e_tests lol lol_e2e_fake_mcp)
 set(LOL_E2E_REPOS ${CMAKE_CURRENT_BINARY_DIR}/repos)
 file(GLOB_RECURSE LOL_E2E_REPO_FILES CONFIGURE_DEPENDS
   ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/busy/* ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/calc/*)
+# The list is an input of its own, written only when it changes: a deletion makes no file newer.
+file(GENERATE OUTPUT ${LOL_E2E_REPOS}.list CONTENT "${LOL_E2E_REPO_FILES}")
 add_custom_command(OUTPUT ${LOL_E2E_REPOS}/made
   COMMAND ${CMAKE_COMMAND} -DFIXTURES=${CMAKE_CURRENT_SOURCE_DIR}/fixtures "-DNAMES=busy|calc"
           -DOUT=${LOL_E2E_REPOS} -P ${CMAKE_CURRENT_SOURCE_DIR}/fixture_repos.cmake
-  DEPENDS ${LOL_E2E_REPO_FILES} ${CMAKE_CURRENT_SOURCE_DIR}/fixture_repos.cmake
+  DEPENDS ${LOL_E2E_REPO_FILES} ${LOL_E2E_REPOS}.list
+          ${CMAKE_CURRENT_SOURCE_DIR}/fixture_repos.cmake
   COMMENT "Fixture repos of the end-to-end tests" VERBATIM)
 add_custom_target(lol_e2e_repos DEPENDS ${LOL_E2E_REPOS}/made)
 add_dependencies(lol_e2e_tests lol_e2e_repos)

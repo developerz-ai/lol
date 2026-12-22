@@ -65,21 +65,24 @@ bool sent_as_one(const Repl& repl, std::string_view text) {
 }
 
 // The start mark of a paste in two halves, as a slow line brings it. The pause is what is tested:
-// longer than lol once waited for the rest of a key (300 ms), shorter than the 1 s it waits now. A
-// machine too busy to keep it under that begins again: a half lol has given up on does nothing.
+// longer than lol once waited for the rest of a key (300 ms), shorter than the 1 s it waits now.
+// Whether a busy machine kept it under that is known once lol has read both halves; if not, it
+// begins again on an empty prompt.
 void begin_slow_paste(Repl& repl) {
     using Clock = std::chrono::steady_clock;
     for (int tries = 0; tries < 10; ++tries) {
         const auto began = Clock::now();
         repl.press_alone("\x1b[20");
         std::this_thread::sleep_for(400ms);
-        if (Clock::now() - began < 900ms) {
-            repl.press_alone("0~");
+        repl.press_alone("0~");
+        if (Clock::now() - began < 1s) {
             return;
         }
-        std::this_thread::sleep_for(1500ms);
+        repl.press_alone("\x1b[201~");      // if lol took it for a paste, that ends here
+        std::this_thread::sleep_for(100ms); // what comes right behind an end mark is pasted too
+        repl.press_alone("\x15");           // Ctrl-U: if not, "0~" was typed
     }
-    FAIL("this machine is too busy: no pause of 400 ms stayed under 900 ms");
+    FAIL("this machine is too busy: no pause of 400 ms stayed under 1 s");
 }
 
 } // namespace
