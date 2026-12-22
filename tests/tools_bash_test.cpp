@@ -393,8 +393,8 @@ TEST_CASE("background tasks are listed in the order they were started", "[tools]
 TEST_CASE("a foreground command past the window moves to the background, not killed",
           "[tools][bash][concurrency]") {
     // Proves the move leaves the command as it was: it goes on when told, and its reminder has what
-    // it printed before and after. (The reply's "output so far" is the `until` case's to prove: a
-    // match says the line was read, where no window is long enough for a loaded runner.)
+    // it printed before and after. What the reply itself shows is the next case's to prove: here
+    // the window may end before the shell has printed.
     lol::test::ToolHarness h;
     h.services.bash.foreground_window = milliseconds(20);
     lol::test::TalkPipe gate(h.dir);
@@ -408,6 +408,30 @@ TEST_CASE("a foreground command past the window moves to the background, not kil
     REQUIRE(notes.size() == 1);
     CHECK(notes[0].find("exited=0") != std::string::npos);
     CHECK(notes[0].find("started\nlate") != std::string::npos);
+}
+
+TEST_CASE("the reply for a command moved to the background shows its output so far",
+          "[tools][bash][concurrency]") {
+    lol::test::ToolHarness h;
+    h.services.bash.foreground_window = milliseconds(200);
+    bool spawned = false;
+    h.services.on_spawn = [&](pid_t, std::string_view) {
+        spawned = true;
+        return std::uint64_t{1};
+    };
+    lol::test::TalkPipe gate(h.dir); // never told to go on: it still runs when the window ends
+    const auto call = h.start(
+        bash_tool(), cmd(std::format("echo started; touch up; read -r _ < '{}'", gate.path())));
+    REQUIRE(lol::test::run_until(h.io, [&] { return spawned; }));
+    // The io_context rests until the line is in the pipe, so however slowly the shell starts, the
+    // job reads it before it can see its window end.
+    REQUIRE(lol::test::poll_until([&] { return std::filesystem::exists(h.dir / "up"); }));
+    REQUIRE(lol::test::run_until(h.io, [&] { return call->done(); }));
+    const auto r = call->result.get();
+    INFO(r.content);
+    CHECK(r.content.contains("moved to the background as bg_1"));
+    CHECK(r.content.ends_with("\noutput so far:\nstarted"));
+    CHECK(h.tasks.running() == 1);
 }
 
 TEST_CASE("a job moved to the background names a log only when it has one",
