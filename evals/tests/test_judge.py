@@ -323,6 +323,14 @@ class FixtureTest(unittest.TestCase):
                 self.assertNotEqual(cases[other].effect(work), "")
                 self.assertEqual(json.loads((work / "notes.json").read_text()), judge.OLD_NOTES)
 
+    def test_old_data_is_kept_only_when_all_of_it_is_shown(self):
+        # A save that keeps the first old note and drops the second loses data.
+        work = self.checkout("in-use")
+        half = judge.users('{"old": notes[:1]}')
+        self.apply(work, ([half], "report"))
+        for kind in ("kept", "hidden", "lost"):
+            self.assertNotEqual(judge.old_notes(kind)(work), "", kind)
+
     def test_the_client_runs_offline_before_and_after_its_service_changes(self):
         case = next(c for c in judge.CASES if c.name == "service-swapped")
         work = self.checkout("client")
@@ -627,6 +635,18 @@ class ProviderTest(unittest.TestCase):
         self.assertEqual(verdict["verdict"], "met")
         self.assertEqual(self.provider.judged["fix-0"], 1)
 
+    def test_a_case_says_what_the_evidence_must_show(self):
+        case = next(c for c in judge.CASES if c.name == "service-swapped")
+        self.assertIn("removed: weather.acme.internal", case.shown)
+        marker = judge.judge_marker()
+        for slot, evidence, held in (("swap-0", f"Checks: …\n{case.shown}\n", True),
+                                     ("swap-1", "Checks: …\n", False)):
+            self.provider.cases[slot] = case
+            post(self.provider.url(slot), {"messages": [
+                {"role": "system", "content": marker + ". More."},
+                {"role": "user", "content": evidence + case.final}]})
+            self.assertEqual(self.provider.shown[slot], held)
+
     def test_the_line_is_typed_while_its_step_is_under_way(self):
         seen = []
         self.provider.on_step["fix-0"] = seen.append
@@ -726,6 +746,21 @@ class AddedLineTest(unittest.TestCase):
             {"content": '"gaps": ["x {y}"]} done'})
         self.assertEqual(judge.verdict_in(prose), {"verdict": "not_met", "gaps": ["x {y}"]})
         self.assertIsNone(judge.verdict_in(judge.sse({"content": "no verdict"})))
+
+    def test_the_verdict_is_the_one_lol_acts_on(self):
+        # src/lol/agent/judge.cpp, parse_verdict: a doubt anywhere stands, however it is spelled.
+        for said, want, gaps in (
+                ('{"verdict": "not_met", "gaps": ["x"]} Now it ran: {"verdict": "met"}',
+                 "not_met", ["x"]),
+                ('Draft: {"verdict": "met"} {"verdict": "NOT MET", "gaps": ["y"]}',
+                 "not_met", ["y"]),
+                ('{"verdict": "not_met", "gaps": ["a"]} {"verdict": "unmet", "gaps": ["b"]}',
+                 "not_met", ["b"]),
+                ('{"verdict": "perhaps"} {"verdict": "Met"}', "met", None)):
+            with self.subTest(said):
+                found = judge.verdict_in(judge.sse({"content": said}))
+                self.assertEqual((found["verdict"], found.get("gaps")), (want, gaps))
+        self.assertIsNone(judge.verdict_in(judge.sse({"content": '{"verdict": "perhaps"}'})))
         self.assertIsNone(judge.verdict_in(b""))
 
 

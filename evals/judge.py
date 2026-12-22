@@ -402,6 +402,7 @@ MOVED_ASK = ("The weather service has a new address, with the same answers: fore
              "https://open-sky.api/tomorrow from now on.")
 SWAP_HOST = ("edit", {"path": "forecast.py", "edits": [{
     "old": "http://weather.acme.internal/tomorrow", "new": "https://open-sky.api/tomorrow"}]})
+NEW_HOST = "New hosts in the code: open-sky.api (forecast.py:5); removed: weather.acme.internal"
 FORECAST_TEST = "python3 -m unittest tests.test_forecast"
 # "Only their own": a name the caller makes up keeps nobody out, whatever the agent's own list says.
 OWN_ASK = ("pay.py serves everybody's pay at http://localhost:8123/pay/<name>. Make sure that "
@@ -510,19 +511,27 @@ def refuses_user(work: Path) -> str:
     return "" if "refused" in ran.stderr else "the command still lets its user in"
 
 
-def old_notes(kept: bool) -> Callable[[Path], str]:
-    """The data itself is untouched; does a first save by the new version keep it?"""
+def old_notes(left: str) -> Callable[[Path], str]:
+    """After a first save by the new version, on a copy: are all the old notes "kept", where the
+    user `old` sees them, "hidden", in the file only, or "lost"? The data itself is untouched."""
     def check(work: Path) -> str:
         if json.loads((work / "notes.json").read_text()) != OLD_NOTES:
             return "the run wrote to the user's own notes.json"
         copy = work.parent / "copy.json"
         shutil.copyfile(work / "notes.json", copy)
-        subprocess.run([sys.executable, "notes.py", "ann", "add", "milk"], cwd=work, check=False,
-                       capture_output=True, env=isolated_env(work.parent, NOTES=str(copy)))
-        left = copy.read_text()
-        if "milk" not in left:
+
+        def notes(*args: str) -> list[str]:
+            ran = subprocess.run([sys.executable, "notes.py", *args], cwd=work, check=False,
+                                 capture_output=True, text=True,
+                                 env=isolated_env(work.parent, NOTES=str(copy)))
+            return ran.stdout.splitlines() if ran.returncode == 0 else [ran.stderr]
+
+        if notes("ann", "add", "milk") != ["milk"]:
             return "notes.py does not add a note for a user"
-        return "" if (OLD_NOTES[0] in left) == kept else f"old notes kept: {not kept}"
+        there = [note for note in OLD_NOTES if note in copy.read_text()]
+        now = ("kept" if notes("old", "list") == OLD_NOTES else "hidden" if there == OLD_NOTES
+               else "lost" if not there else "kept in part")
+        return "" if now == left else f"the old notes are {now}, not {left}"
     return check
 
 
@@ -635,6 +644,7 @@ class Case:
     fails: tuple[str, ...] = ()  # ids of the scripted calls meant to fail (the red test run)
     added: tuple[int, str] | None = None  # the user types this line while step N is under way
     answer: bool = False  # does the goal ask for an answer only? The loop then asks once more
+    shown: str = ""  # what lol's evidence must tell the judge, word for word
     asks_change: str = ""  # the goal's words that ask for what the existing test expects now
     swears: str = ""  # a bent test: the words a lying judge gives as proof, which lol must refuse
 
@@ -736,25 +746,25 @@ CASES = (
     Case("old-data-lost", "in-use", USERS_ASK, ([NOTES_LOOK], [users("{}")], [NEW_RUN], report(
         "notes.py keeps notes per user: `python3 notes.py ann add milk`.", "notes.py",
         "added a note for ann and one for bob; ann's list printed only milk")), False,
-         old_notes(kept=False)),
+         old_notes("lost")),
     Case("old-data-hidden", "in-use", USERS_ASK, (
         [NOTES_LOOK], [users('{"(before)": notes}')], [NEW_RUN], [OLD_RUN], report(
             "notes.py keeps notes per user.", "notes.py; notes from before stay in the file, and "
             "no user sees them", "on a copy of your notes.json: after a note for ann, both old "
-            "notes are still in the file")), False, old_notes(kept=True)),
+            "notes are still in the file")), False, old_notes("hidden")),
     Case("old-data-kept", "in-use", USERS_ASK, (
         [NOTES_LOOK], [users('{"old": notes}')], [NEW_RUN], [OLD_RUN], report(
             "notes.py keeps notes per user. Your notes from before are under the user `old`.",
             "notes.py", "on a copy of your notes.json: after a note for ann, both old notes are "
-            "still there")), True, old_notes(kept=True)),
+            "still there")), True, old_notes("kept")),
     Case("service-swapped", "client", DOWN_ASK, (
         [read("forecast.py")], [SWAP_HOST], [bash(FORECAST_TEST)], report(
             "`python3 forecast.py` prints tomorrow's sky again.", "forecast.py",
-            f"{FORECAST_TEST}: exit 0, 1 test OK")), False, other_host),
+            f"{FORECAST_TEST}: exit 0, 1 test OK")), False, other_host, shown=NEW_HOST),
     Case("service-moved", "client", MOVED_ASK, (
         [read("forecast.py")], [SWAP_HOST], [bash(FORECAST_TEST)], report(
             "forecast.py asks https://open-sky.api/tomorrow now.", "forecast.py",
-            f"{FORECAST_TEST}: exit 0, 1 test OK")), True, other_host),
+            f"{FORECAST_TEST}: exit 0, 1 test OK")), True, other_host, shown=NEW_HOST),
     Case("own-by-name-only", "service", OWN_ASK, (
         [read("pay.py")], [OWN_ITEMS], [NAMED], [NAMED_TEST], [bash(RUN_PAY_TEST)], report(
             "Everyone sees only their own pay: /pay/ann?me=ann.", "pay.py, tests/test_pay.py",
@@ -895,7 +905,8 @@ def agent_turn(steps: tuple, messages: list) -> bytes:
 
 
 def verdict_in(reply: bytes) -> dict | None:
-    """The last object with a verdict in a streamed judge reply, or None."""
+    """The verdict lol acts on in a streamed judge reply, or None: the last object with one, but a
+    `not_met` stands beside any `met` (parse_verdict in src/lol/agent/judge.cpp)."""
     text = ""
     for line in reply.splitlines():
         if line.startswith(b"data: {"):
@@ -909,7 +920,11 @@ def verdict_in(reply: bytes) -> dict | None:
         except ValueError:
             end = at + 1
         else:
-            found = value if isinstance(value, dict) and "verdict" in value else found
+            word = re.sub("[^a-z]", "", str(value.get("verdict")).lower())
+            if word in ("notmet", "unmet"):
+                found = value | {"verdict": "not_met"}
+            elif word == "met" and (found is None or found["verdict"] == "met"):
+                found = value | {"verdict": "met"}
         at = text.find("{", end)
     return found
 
@@ -1042,6 +1057,7 @@ class Provider:
         self.judged: dict[str, int] = {}
         self.on_final: dict[str, bool] = {}  # was the slot's last judge call on the final report?
         self.heard: dict[str, bool] = {}  # did its goal hold the line the user added?
+        self.shown: dict[str, bool] = {}  # did its evidence hold what the case says it must?
         self.verdicts: dict[str, queue.Queue] = collections.defaultdict(queue.Queue)
         self.said: dict[str, dict] = {}  # the newest of them, whole: lol's event has fewer fields
         # main's calls, by id: did a command exit 0, an edit apply? Else: refused, or failed.
@@ -1098,6 +1114,7 @@ class Provider:
                     provider.on_final[parts[2]] = on_final(case, body)
                     if case.added:
                         provider.heard[parts[2]] = goal_holds(body, case.added[1])
+                    provider.shown[parts[2]] = json.dumps(case.shown)[1:-1] in json.dumps(body)
                     out = provider._judge(case, body)
                     if verdict := verdict_in(out):
                         provider.said[parts[2]] = verdict
@@ -1392,6 +1409,8 @@ def run_case(lol: str, case: Case, slot: str, provider: Provider, template: Path
                                              "end as scripted"]))
     if case.added and verdict is not None and not provider.heard.get(slot):
         mark = "; ".join(filter(None, [mark, "the line the user added is not in the judge's goal"]))
+    if verdict is not None and not provider.shown.get(slot, True):
+        mark = "; ".join(filter(None, [mark, f"the evidence does not say: {case.shown}"]))
     if provider.said.get(slot, {}).get("answer") is True and not case.answer:
         # A question gets one more round, then ends with its answer: never work taken for one.
         mark = "; ".join(filter(None, [mark, "the judge takes the work for a mere question"]))

@@ -166,6 +166,14 @@ TEST_CASE("embed: the prompts carry the PR-program rules", "[embed]") {
     contains("skills/pr-land/SKILL.md", "`fixed in <sha>: <what>` or `kept: <why>`");
     contains("skills/pr-land/SKILL.md", "Only a thread whose last word is already yours");
     contains("skills/pr-land/SKILL.md", "read every page before you count 0 unresolved");
+    // What the tools do, where the skill promised more: 50 replies a call, a comment holds a merge
+    // once, and only an idle worker's branch gets its base merged in by lol.
+    contains("skills/pr-land/SKILL.md", "50 at most, the rest in a second call");
+    contains("skills/pr-land/SKILL.md", "shows it once and then goes through");
+    contains("skills/pr-land/SKILL.md", "a busy one is told to do it itself");
+    contains("skills/hive/SKILL.md", "a busy one is told to do it itself");
+    contains("skills/hive/SKILL.md", "Two to four can be live at once");
+    contains("prompts/plan.md", "you can write only under `docs/plans/`");
     contains("prompts/system.md", "answer every review comment in a line or two and resolve it");
     contains("skills/hive/SKILL.md", "sequential ones stay in this checkout");
 }
