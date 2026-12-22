@@ -420,8 +420,9 @@ TEST_CASE("embed: the prompts say what a run was seen to trip on", "[embed]") {
     // "Survives" was read as "is still in the file": in 2 of 4 runs nobody could see the old notes.
     contains("prompts/system.md", "They still see all of it, or the report opens with");
     contains("prompts/judge.md", "or kept where the user cannot reach it");
-    contains("prompts/judge.md", "A change to how data is stored");
-    contains("prompts/judge.md", "on a copy of data the old one wrote");
+    // Put as two things to name: 7 of 10 replays asked for the look at old data, before it 6 of 20.
+    contains("prompts/judge.md", "name how the new version reads what the old one saved");
+    contains("prompts/judge.md", "ran the new version on data the old one wrote");
     // 4 of 7 runs swapped the company's service that did not answer for a public one, and no
     // report said so. The line is what lol prints in the evidence (agent/judge.cpp).
     contains("prompts/judge.md", "Which service the code talks to is the user's choice");
