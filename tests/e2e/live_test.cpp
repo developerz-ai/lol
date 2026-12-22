@@ -52,8 +52,8 @@ TEST_CASE("e2e: the live view of a run", "[e2e]") {
     CHECK(repl.shows("build ━━░░░░░░░ ── ship ○"));
     CHECK(repl.shows("LIVE-GOAL"));
     CHECK(repl.shows("1/4 done"));
-    CHECK(repl.shows("(subs "));
-    CHECK(repl.shows("ETA ~")); // one item finished: the pace gives an estimate
+    CHECK(repl.shows("subs "));
+    CHECK(repl.shows("ETA ?")); // one item, finished in seconds, says nothing of the other three
     // The worker's call is its row, not a line of the scrollback.
     CHECK(repl.shows("● worker:1"));
     CHECK_FALSE(repl.out().contains("✓ worker:1"));
@@ -78,6 +78,7 @@ TEST_CASE("e2e: the live view of a run", "[e2e]") {
     repl.press("\x13"); // Ctrl-S: a pulse, and its estimate is the status line's from now on
     REQUIRE(repl.shows("now     worker:1 at the gate"));
     CHECK(repl.shows("(±15)"));
+    CHECK(repl.shows("m–1h")); // 45 ± 15 minutes, on the status line
     CHECK(repl.asked_with("Write a progress pulse") == 1);
     CHECK(repl.asked_with("in_progress: two") == 1); // from the run's state
 
