@@ -148,8 +148,14 @@ TEST_CASE("app screen: the run's report shows whole when main's last words are n
         s.out.on_judge(met);
         s.out.end_run(report);
         CHECK(count(s, "src/auth.cpp") == 2);
-        s.out.end_run("stopped: lol is exiting"); // the next run never spoke: its end says why
-        CHECK(count(s, "lol is exiting") == 0);
+    }
+    {
+        Scrollback s; // it ended before main's first word
+        s.out.end_run("The provider refused the key.\nNext: set another one, then `lol -c`");
+        CHECK(count(s, "refused the key") == 1);
+        CHECK(count(s, "Next: set another one") == 1);
+        s.out.end_run(); // and one that has no report
+        CHECK(count(s, "refused the key") == 1);
     }
     Scrollback s;
     s.out.on_text("main", report);

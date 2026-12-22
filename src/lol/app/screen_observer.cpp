@@ -43,7 +43,6 @@ void ScreenObserver::on_text(std::string_view agent, std::string_view delta) {
         said_.clear();
     }
     said_ += delta;
-    spoke_ = true;
     const auto lines = markdown_.feed(delta);
     // Only what can fill the preview's rows: the whole open block, at each delta, is O(n²).
     const std::vector<std::string> preview{std::string{
@@ -222,7 +221,7 @@ void ScreenObserver::end_run(std::string_view report) {
     // The last reply is on the screen already, and is the report, or how it starts, most of the
     // time; what lol adds at the report's end came after the verdict. After a judge round the last
     // reply can be the answer to a gap: then the report shows whole.
-    auto rest = std::exchange(spoke_, false) ? trimmed(report) : std::string_view{};
+    auto rest = trimmed(report);
     if (const auto& start = judged.empty() ? said : judged;
         !start.empty() && rest.starts_with(start)) {
         rest.remove_prefix(start.size());

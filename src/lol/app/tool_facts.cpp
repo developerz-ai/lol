@@ -257,11 +257,8 @@ std::vector<std::string_view> operands(std::span<const std::string> words,
     return out;
 }
 
-// `7`, `#7` or its URL; 0 for a branch, or for what only the shell knows.
+// `7` or `#7`; 0 for a branch, a URL, or for what only the shell knows.
 int pr_number(std::string_view operand) {
-    if (const auto n = number_after(operand, "/pull/"); n > 0) {
-        return n;
-    }
     operand.remove_prefix(operand.starts_with('#') ? 1 : 0);
     int n = 0;
     const auto [at, ec] = std::from_chars(operand.data(), operand.data() + operand.size(), n);
@@ -287,10 +284,12 @@ std::string_view printed_by(std::string_view result) {
     return row == result.npos ? std::string_view{} : result.substr(row + 1);
 }
 
-// `gh -R o/r pr merge 7`: it may be another repo, whose #7 is not the one of this repo.
+// `gh -R o/r pr merge 7`, or a PR by its URL: it may be another repo, whose #7 is not the one of
+// this repo.
 bool names_repo(std::span<const std::string> words) {
     return std::ranges::any_of(words, [](const std::string& w) {
-        return w.starts_with("-R") || w == "--repo" || w.starts_with("--repo=");
+        return w.starts_with("-R") || w == "--repo" || w.starts_with("--repo=") ||
+               w.starts_with("GH_REPO=") || w.starts_with("https://");
     });
 }
 
@@ -310,20 +309,25 @@ std::vector<PrEvent> gh_events(std::string_view line, std::string_view result) {
     }
     const auto commands = commands_of(line);
     const LineExits exits(commands, *exit, printed_by(result));
-    // Each `gh pr create` prints the URL of its PR. One URL too many or too few, and which is whose
-    // is not known. A branch that has a PR gets no second one: gh fails, and names the first.
+    // A `gh pr create` that worked printed the URL of its PR. With another URL beside it, which is
+    // whose is not known.
     const auto urls = pull_urls(result);
     std::size_t creates = 0;
-    bool others = false; // that may print a PR's URL too: `gh pr view 6 --json url || gh pr create`
+    // `gh pr create && gh pr checks --watch` that ended red: nothing else on the line prints a PR's
+    // URL, so one that is there tells that the create worked. Unless it names the PR in its way.
+    bool only_creates_tell = !result.contains("already exists");
     for (const auto& command : commands) {
         const auto words = words_of(command.text);
         const auto args = told(words, "gh");
         const bool create = starts(args, {"pr", "create"});
         creates += create ? 1U : 0U;
-        others = others || !(args.empty() || create || starts(args, {"pr", "merge"}) ||
-                             starts(args, {"pr", "checks"}));
+        only_creates_tell =
+            only_creates_tell &&
+            (create || starts(args, {"pr", "merge"}) || starts(args, {"pr", "checks"}) ||
+             starts(words, {"cd"}) || starts(words, {"tail"}) || starts(words, {"git", "add"}) ||
+             starts(words, {"git", "commit"}) || starts(words, {"git", "push"}));
     }
-    const bool each_told = urls.size() == creates && !result.contains("already exists");
+    const bool each_told = urls.size() == creates;
     std::vector<PrEvent> out;
     std::size_t nth = 0;
     bool lost = false; // which PR the branch here has is not known
@@ -333,9 +337,10 @@ std::vector<PrEvent> gh_events(std::string_view line, std::string_view result) {
         lost = lost || starts(words, {"cd"}) || switches(words);
         if (starts(args, {"pr", "create"})) {
             const auto url = nth++;
-            lost = !each_told || (others && exits.of(i) != 0);
-            if (!lost) {
-                out.push_back({.number = urls[url]});
+            const bool opened = each_told && (only_creates_tell || exits.of(i) == 0);
+            lost = !opened || names_repo(words);
+            if (opened) {
+                out.push_back({.number = lost ? 0 : urls[url]});
             }
         } else if (starts(args, {"pr", "merge"})) {
             if (has_any(args, {"--auto", "--disable-auto", "--help", "-h"}) || exits.of(i) != 0) {
@@ -351,13 +356,11 @@ std::vector<PrEvent> gh_events(std::string_view line, std::string_view result) {
                 out.pop_back();
             }
             out.push_back(merge);
-        } else if (starts(args, {"api"}) && result.contains(R"("merged":true)")) {
-            for (const std::string_view path : args) {
-                if (const auto at = path.find("/pulls/");
-                    at != path.npos && path.ends_with("/merge")) {
-                    out.push_back({.number = number_after(path, "/pulls/"), .merged = true});
-                }
-            }
+        } else if (starts(args, {"api"}) && result.contains(R"("merged":true)") &&
+                   std::ranges::any_of(args, [](const std::string& path) {
+                       return path.contains("/pulls/") && path.ends_with("/merge");
+                   })) {
+            out.push_back({.merged = true}); // its path names a repo
         }
     }
     return out;
@@ -603,7 +606,7 @@ std::vector<CheckFact> check_facts(const provider::ToolCall& call,
         }
         const auto tell = [&](const std::string& name, std::optional<int> ended) {
             const auto whole = where.empty() ? name : where + " && " + name;
-            out.push_back({.command = std::string{agent::first_line(whole, 80)}, .exit = ended});
+            out.push_back({.command = whole, .exit = ended});
         };
         if (code) {
             tell(*code == 0 ? checks : all, code);
@@ -657,7 +660,8 @@ ui::ToolLine tool_line_of(const provider::ToolCall& call, const provider::ToolRe
         }
         line.summary += ran.empty() ? "" : " · " + ran;
         if (red) {
-            line.summary += std::format(" · {} (exit {})", red->command, red->exit.value_or(0));
+            line.summary += std::format(
+                " · {} (exit {})", agent::first_line(red->command, 80), red->exit.value_or(0));
         }
         return line;
     }

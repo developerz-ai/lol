@@ -428,7 +428,6 @@ TEST_CASE("app facts: a merge is read from the forms gh takes", "[app]") {
     const auto merged = PrEvent{.number = 7, .merged = true};
     for (const auto* const line : {"gh pr merge --squash --delete-branch 7",
                                    "gh pr merge '#7' -s",
-                                   "gh pr merge https://github.com/o/r/pull/7 --squash",
                                    "gh pr merge -t 'feat: 12 more' -b '' 7 --squash",
                                    "GH_TOKEN=\"$(cat t)\" gh pr merge 7",
                                    "timeout 60 gh pr merge 7 --squash",
@@ -440,11 +439,16 @@ TEST_CASE("app facts: a merge is read from the forms gh takes", "[app]") {
                    result("exit=0 (9 ms)\nhttps://github.com/o/r/pull/7")) == merged);
     CHECK(pr_event(shell("gh api -X PUT repos/o/r/pulls/7/merge -f merge_method=squash"),
                    result("exit=0 (9 ms)\n{\"sha\":\"a\",\"merged\":true,\"message\":\"m\"}")) ==
-          merged);
+          PrEvent{.merged = true});
     // Opened, and what came after it on the line failed.
-    CHECK(pr_event(shell("gh pr create --fill && gh pr checks --watch"),
+    CHECK(pr_event(shell("git push -u origin x && gh pr create --fill && gh pr checks --watch"),
                    result("exit=1 (9 s)\nhttps://github.com/o/r/pull/7\nbuild\tfail", true)) ==
           PrEvent{.number = 7});
+    CHECK_FALSE(
+        pr_event(shell("gh pr create --fill && gh pr checks --watch"),
+                 result("exit=1 (9 s)\na pull request for branch \"x\" into branch \"main\" "
+                        "already exists:\nhttps://github.com/o/r/pull/7",
+                        true)));
 
     for (const auto& [line, said] : std::vector<std::pair<std::string_view, std::string_view>>{
              {"NOTE=\"gh pr merge 7\" true", ""},
@@ -471,6 +475,8 @@ TEST_CASE("app facts: a merge is read from the forms gh takes", "[app]") {
     const std::string six = "\n{\"url\":\"https://github.com/o/r/pull/6\"}";
     CHECK_FALSE(pr_event(shell("gh pr view 6 --json url && gh pr create --fill"),
                          result("exit=1 (9 ms)" + six, true)));
+    CHECK_FALSE(pr_event(shell("cat pr-url.txt; gh pr create --fill"),
+                         result("exit=1 (9 ms)" + six, true)));
     CHECK_FALSE(pr_event(shell("gh pr view 6 --json url || gh pr create --fill"),
                          result("exit=0 (9 ms)" + six)));
     CHECK_FALSE(pr_event(shell("gh pr view 6 --json url && gh pr create --fill"),
@@ -484,7 +490,9 @@ TEST_CASE("app facts: a merge is read from the forms gh takes", "[app]") {
         CHECK(pr_events(shell(line), result("exit=0 (9 ms)\nhttps://github.com/o/r/pull/7")) ==
               std::vector<PrEvent>{{.number = 7}, {.merged = true}});
     }
-    for (const auto* const line : {"gh -R o/r pr merge 7", "gh pr merge -R o/r 7 -d"}) {
+    for (const auto* const line : {"gh -R o/r pr merge 7",
+                                   "gh pr merge -R o/r 7 -d",
+                                   "gh pr merge https://github.com/o/r/pull/7 --squash"}) {
         CAPTURE(line);
         CHECK(pr_event(shell(line), done) == PrEvent{.merged = true});
     }

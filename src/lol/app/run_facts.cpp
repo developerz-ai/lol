@@ -3,6 +3,7 @@
 #include "lol/agent/claims.hpp"
 #include "lol/agent/history.hpp"
 #include "lol/agent/judge.hpp"
+#include "lol/app/command_line.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -47,6 +48,23 @@ bool scratch(const std::string& path, const std::string& rel) {
     return rel.starts_with("tmp/") ||
            (rel.starts_with("../") &&
             (path.starts_with("/tmp/") || path.contains("/scratchpad/"))); // $TMPDIR elsewhere
+}
+
+// `cd ../other && gh pr merge 7`: #7 of another repo, unless the directory is known to be in this
+// one.
+bool may_leave(std::string_view line, const fs::path& root) {
+    return std::ranges::any_of(commands_of(line), [&root](const Command& command) {
+        const auto words = words_of(command.text);
+        if (words.empty() || words.front() != "cd") {
+            return false;
+        }
+        if (words.size() != 2 || words[1].find_first_of("~$`-") == 0) {
+            return true; // where only the shell knows
+        }
+        const auto dir = fs::path(words[1]).lexically_normal();
+        const auto rel = dir.is_absolute() ? dir.lexically_relative(root) : dir;
+        return rel.generic_string().starts_with("..");
+    });
 }
 
 // `cd /repo/app && make test` → `cd app && make test`: a check is named from the repo's root, and
@@ -297,26 +315,27 @@ void RunFacts::note_trees_locked(std::string_view agent,
 void RunFacts::note_checks_locked(std::string_view agent,
                                   const Pending& pending,
                                   const provider::ToolResult& result) {
-    auto started = pending.changes;
+    CheckList::Start start{.changes = pending.changes, .at = pending.at};
     const auto change = tree_change(pending.call);
     if (const auto edit = edit_fact(pending.call, result);
         change != TreeChange::none || (edit && !is_scratch(edit->path))) {
         checks_.changed();
         // `git pull && make test` checked what the pull brought.
-        started += change == TreeChange::before_checks ? 1U : 0U;
+        start.changes += change == TreeChange::before_checks ? 1U : 0U;
     }
     const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(clock_() - pending.at);
     for (auto& check : check_facts(pending.call, result)) {
         check.command = from_root(std::move(check.command), root_);
-        if (!checks_.ran(check, started, took)) {
+        if (!checks_.ran(check, start, took)) {
             continue;
         }
         // A red one counts too: the green one before it is not how the PR stands.
         auto& gate = gates_[std::string(agent)];
+        const auto known = checks_.checks();
         if (check.exit) {
-            gate = {.cmd = check.command, .exit = *check.exit, .fresh = true};
-        } else if (gate.cmd == check.command) {
-            gate = {};
+            gate = {.cmd = known.back().command, .exit = *check.exit, .fresh = true};
+        } else if (!std::ranges::contains(known, gate.cmd, &CheckList::Check::command)) {
+            gate = {}; // the one it had is in doubt now
         }
     }
 }
@@ -347,6 +366,9 @@ std::vector<PrEvent> RunFacts::prs_of_locked(std::string_view agent,
                                              const provider::ToolResult& result) {
     if (changes_branch(call)) {
         branch_prs_.erase(std::string{agent});
+    }
+    if (may_leave(text_arg(call, "command"), root_)) {
+        return {};
     }
     auto prs = pr_events(call, result);
     for (auto& pr : prs) {

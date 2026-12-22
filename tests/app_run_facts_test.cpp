@@ -173,6 +173,51 @@ TEST_CASE("run facts: looking at another run's PR does not make it this run's", 
     CHECK(merged.empty());
 }
 
+TEST_CASE("run facts: another repo's PR is none of this ledger's", "[app][ledger]") {
+    const auto known = [](std::string_view line, std::string_view said) {
+        RunFacts facts{"/repo"};
+        facts.begin({}, {{.number = 7, .state = "open"}});
+        ran(facts,
+            "main",
+            with_args("1", "bash", {{"command", line}}),
+            std::format("exit=0 (1 s)\n{}", said));
+        const auto prs = facts.ledger().entries();
+        return prs.size() == 1 ? prs.front().state : std::format("{} PRs", prs.size());
+    };
+    constexpr std::string_view kUrl = "https://github.com/team/other/pull/7";
+    constexpr std::string_view kNine = "https://github.com/team/other/pull/9";
+    for (const auto* const line : {"gh pr create --fill -R team/other",
+                                   "GH_REPO=team/other gh pr create --fill",
+                                   "cd ../other && gh pr create --fill",
+                                   "cd /elsewhere && gh pr create --fill",
+                                   "cd \"$OTHER\" && gh pr create --fill",
+                                   "cd && gh pr create --fill"}) {
+        CAPTURE(line);
+        CHECK(known(line, kNine) == "open"); // #9 is not in it
+    }
+    for (const auto* const line : {"gh pr merge 7 -R team/other",
+                                   "gh pr merge https://github.com/team/other/pull/7 -s",
+                                   "cd ../other && gh pr merge 7"}) {
+        CAPTURE(line);
+        CHECK(known(line, "") == "open");
+    }
+    CHECK(known("gh pr view https://github.com/team/other/pull/7 --json number,state",
+                R"({"number":7,"state":"MERGED"})") == "open");
+    CHECK(known("cd ../other && gh pr view 7 --json state", R"({"state":"MERGED"})") == "open");
+    CHECK(known("gh api -X PUT repos/team/other/pulls/7/merge", R"({"merged":true})") == "open");
+
+    // This repo's, wherever in it the line runs.
+    for (const auto* const line : {"gh pr merge 7 -s",
+                                   "cd /repo && gh pr merge 7",
+                                   "cd app && gh pr merge 7",
+                                   "cd /repo/.claude/worktrees/x && gh pr merge 7"}) {
+        CAPTURE(line);
+        CHECK(known(line, "") == "merged");
+    }
+    CHECK(known("cd /repo && git push -u origin x && gh pr create --fill", kNine) == "2 PRs");
+    CHECK(known("cat pr-url.txt; gh pr create --fill || true", kUrl) == "open");
+}
+
 TEST_CASE("run facts: a review is of the head it started on, not of a later push",
           "[app][ledger]") {
     RunFacts facts{"/repo"};

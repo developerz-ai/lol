@@ -7,6 +7,7 @@
 #include <format>
 #include <fstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 using namespace lol::e2e;
@@ -410,6 +411,37 @@ TEST_CASE("e2e: /goal replaces a paused run", "[e2e]") {
         }
     }
     CHECK(repl.quit());
+}
+
+TEST_CASE("e2e: a run that never got to work says why, once", "[e2e]") {
+    ScriptedModel model{kModel};
+    model.main({{Say{report("fine")}}});
+    std::string line = "fix it";
+    std::string why = "no such plan for this key";
+    SECTION("the provider refused its first request") {
+        model.refuses_once(0, why);
+    }
+    SECTION("its file cannot be read") {
+        line = "fix it as in @notes.txt";
+        why = "ermission denied";
+    }
+    Repl repl{model};
+    std::ofstream(repl.root() / "notes.txt") << "mind the fee\n";
+    std::filesystem::permissions(repl.root() / "notes.txt", std::filesystem::perms::none);
+    repl.start();
+    repl.mark();
+    repl.type(line);
+    REQUIRE(repl.shows(why));
+    REQUIRE(repl.quit());
+    auto shown = repl.since();
+    constexpr std::string_view kTitle = "\x1b]2;"; // it names the reason, too
+    for (auto at = shown.find(kTitle); at != std::string::npos; at = shown.find(kTitle)) {
+        shown.erase(at, shown.find('\a', at) - at + 1);
+    }
+    INFO(shown);
+    const auto at = shown.find(why);
+    REQUIRE(at != std::string::npos);
+    CHECK(shown.find(why, at + 1) == std::string::npos);
 }
 
 TEST_CASE("e2e: quitting while paused keeps the run; lol -c waits for a line", "[e2e]") {

@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -31,21 +32,31 @@ public:
     // How often they have: what a call remembers when it starts.
     [[nodiscard]] std::uint64_t changes() const { return changes_; }
 
-    // False when what is known of the same check is of newer files: that stands. One whose end
-    // nobody knows takes the older result away.
-    [[nodiscard]] bool
-    ran(const CheckFact& check, std::uint64_t started, std::chrono::milliseconds took);
+    struct Start {
+        std::uint64_t changes = 0; // changes() then
+        std::chrono::steady_clock::time_point at{};
 
-    // In the order they ran.
+        auto operator<=>(const Start&) const = default;
+    };
+
+    // The newer start stands, whichever ends last: over the same line, and over a pass of any
+    // check in it when it failed or when nobody knows how it ended. False when `check` is not the
+    // newer one.
+    [[nodiscard]] bool ran(const CheckFact& check, Start start, std::chrono::milliseconds took);
+
+    // In the order they ran, without those whose end nobody knows.
     [[nodiscard]] std::vector<Check> checks() const;
 
 private:
     struct Entry {
         std::string command;
-        int exit = 0;
-        std::uint64_t started = 0; // changes() then
+        std::optional<int> exit{};
+        std::vector<std::string> checks{}; // in `command`: `make a && make b` is of two
+        Start start{};
         std::chrono::milliseconds took{};
     };
+
+    [[nodiscard]] static bool overrules(const Entry& newer, const Entry& older);
 
     std::vector<Entry> entries_;
     std::uint64_t changes_ = 0;

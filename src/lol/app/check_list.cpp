@@ -1,6 +1,9 @@
 #include "lol/app/check_list.hpp"
 
+#include "lol/agent/history.hpp"
 #include "lol/app/bug_report.hpp"
+#include "lol/app/command_line.hpp"
+#include "lol/tools/heavy.hpp"
 
 #include <algorithm>
 #include <iterator>
@@ -12,6 +15,7 @@ namespace lol::app {
 namespace {
 
 constexpr std::size_t kKept = 50; // commands: a run of days stays bounded
+constexpr std::size_t kNameLength = 80;
 
 // Whether `line` runs `command`: `bin/check src` does run `bin/check`, `bin/check-it` does not.
 bool runs(std::string_view line, std::string_view command) {
@@ -27,20 +31,44 @@ bool runs(std::string_view line, std::string_view command) {
     return false;
 }
 
+// The checks in `line`, each with the `cd` it runs behind: elsewhere it is another check.
+std::vector<std::string> checks_in(std::string_view line) {
+    std::vector<std::string> out;
+    std::string where;
+    for (const auto& command : commands_of(line)) {
+        const auto text = one_line(command.text);
+        if (text.starts_with("cd ")) {
+            where = text + " && ";
+        } else if (tools::is_heavy(command.text, {})) {
+            out.push_back(where + text);
+        }
+    }
+    return out;
+}
+
 } // namespace
 
-bool CheckList::ran(const CheckFact& check, std::uint64_t started, std::chrono::milliseconds took) {
-    const auto known = std::ranges::find(entries_, check.command, &Entry::command);
-    if (known != entries_.end()) {
-        if (known->started > started) {
-            return false;
-        }
-        entries_.erase(known);
+bool CheckList::overrules(const Entry& newer, const Entry& older) {
+    return newer.command == older.command ||
+           (newer.exit != 0 && older.exit == 0 &&
+            std::ranges::find_first_of(newer.checks, older.checks) != newer.checks.end());
+}
+
+bool CheckList::ran(const CheckFact& check, Start start, std::chrono::milliseconds took) {
+    Entry fresh{.command = check.command,
+                .exit = check.exit,
+                .checks = checks_in(check.command),
+                .start = start,
+                .took = took};
+    if (std::ranges::any_of(entries_, [&fresh](const Entry& e) {
+            return e.start > fresh.start && overrules(e, fresh);
+        })) {
+        return false;
     }
-    if (check.exit) {
-        entries_.push_back(
-            {.command = check.command, .exit = *check.exit, .started = started, .took = took});
-    }
+    std::erase_if(entries_, [&fresh](const Entry& e) {
+        return e.start <= fresh.start && overrules(fresh, e);
+    });
+    entries_.push_back(std::move(fresh));
     if (entries_.size() > kKept) {
         entries_.erase(entries_.begin());
     }
@@ -51,8 +79,12 @@ std::vector<CheckList::Check> CheckList::checks() const {
     std::vector<Check> out;
     out.reserve(entries_.size());
     for (const auto& e : entries_) {
-        out.push_back(
-            {.command = e.command, .exit = e.exit, .took = e.took, .stale = e.started < changes_});
+        if (e.exit) {
+            out.push_back({.command = std::string{agent::first_line(e.command, kNameLength)},
+                           .exit = *e.exit,
+                           .took = e.took,
+                           .stale = e.start.changes < changes_});
+        }
     }
     return out;
 }

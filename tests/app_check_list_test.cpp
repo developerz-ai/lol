@@ -2,6 +2,7 @@
 #include "lol/app/run_facts.hpp"
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <chrono>
 #include <string>
@@ -82,11 +83,42 @@ TEST_CASE("app checks: the result of the newer files stands, whichever check end
 
 TEST_CASE("app checks: a check run again with an end nobody knows is no longer told as passed",
           "[app]") {
+    for (const auto* const again : {"make test || true",
+                                    "make test && make build || true", // each of them is in doubt
+                                    "cd /repo && make test || true"}) {
+        CAPTURE(again);
+        Rig r;
+        r.bash("make test");
+        r.bash("make fmt && make test");
+        r.bash("make lint");
+        r.bash("cd app && make test"); // another one
+        r.bash(again);
+        CHECK(r.checks() == Names{"make lint", "cd app && make test"});
+        r.bash("make test");
+        CHECK(r.checks() == Names{"make lint", "cd app && make test", "make test"});
+    }
+}
+
+TEST_CASE("app checks: one that began before it and ends after it brings no pass back", "[app]") {
+    const auto* const edit = GENERATE("", "src/a.cpp");
+    CAPTURE(edit);
+    Rig r;
+    const auto slow = r.start("bash", {{"command", "make test"}});
+    if (*edit != '\0') {
+        r.write(edit);
+    }
+    r.now += 1s;
+    r.bash("make test && make build || true");
+    r.end(slow);
+    CHECK(r.checks().empty());
+}
+
+TEST_CASE("app checks: a line that failed takes the older pass of each check in it", "[app]") {
     Rig r;
     r.bash("make test");
-    r.bash("make lint");
-    r.bash("make test || true");
-    CHECK(r.checks() == Names{"make lint"});
+    r.end(r.start("bash", {{"command", "git add -A && make test"}}), "exit=2 (3 ms)");
+    CHECK(r.checks() == Names{"git add -A && make test"});
+    CHECK(r.facts.checks().front().exit == 2);
 }
 
 TEST_CASE("app checks: git and sed change files too, before or after the check on their line",

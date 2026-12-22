@@ -69,7 +69,6 @@ private:
     std::string said_;    // by main in its last reply that said anything, or the parts of a cut one
     bool called_ = false; // a call came after it: what main says next is another reply
     std::string judged_;  // the reply the judge read last
-    bool spoke_ = false;  // main said something in this run
     std::map<std::pair<std::string, std::string>, provider::ToolCall> calls_; // by agent and id
 };
 

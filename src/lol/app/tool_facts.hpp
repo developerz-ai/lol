@@ -36,7 +36,7 @@ namespace lol::app {
                                  const provider::ToolResult& result);
 
 struct PrEvent {
-    int number = 0; // 0: the command did not say which
+    int number = 0; // 0: the command did not say which, or of which repo
     bool merged = false;
     bool of_branch = false; // `gh pr merge` that names none: the PR of the branch checked out
 

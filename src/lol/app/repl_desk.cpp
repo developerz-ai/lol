@@ -579,8 +579,12 @@ void ReplDesk::say_end(const Job& job, const Outcome& outcome) {
         return; // there was nothing to hear
     }
     if (outcome.exit != Exit::done && report.tokens == 0 && report.changed.empty()) {
-        // Nothing ran, so there is nothing to report but why.
-        say(why.empty() ? "stopped before it started" : why);
+        // Nothing ran, so there is nothing to report but why. A run that is over has said it.
+        if (why.empty()) {
+            say("stopped before it started");
+        } else if (outcome.exit != Exit::stopped || session_.unfinished()) {
+            say(why);
+        }
         return;
     }
     auto full = report;
