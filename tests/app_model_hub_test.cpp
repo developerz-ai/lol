@@ -575,6 +575,37 @@ TEST_CASE("hub: what a key may send in a minute bounds this run, and is no model
     CHECK(hub.known_limits(kSmall).window == 200'000);
 }
 
+TEST_CASE("hub: the window an overflow states is kept for the endpoint that said it",
+          "[app][provider]") {
+    Rig r;
+    auto hub = r.hub(false);
+    constexpr auto kModel = "openrouter/z-ai/glm-5.3";
+    constexpr std::string_view kMoved = "https://eu.openrouter.ai/api/v1";
+    const auto listed = run(hub.limits(kModel)).window;
+    const auto kept = [&r](std::string_view url) {
+        return r.kv.values.contains("context:v2:openrouter:" + provider::endpoint_identity(url));
+    };
+
+    // The endpoint moves while the request is under way: the answer is not about the new one.
+    r.net.script.emplace_back(provider::testing::fixture("moonshot/400-overflow.http"));
+    r.net.on_stream = [&hub, kMoved] {
+        hub.reconfigure({config::Provider{.name = "openrouter",
+                                          .profile = "",
+                                          .url = std::string{kMoved},
+                                          .key = "not-a-key"}},
+                        {});
+    };
+    REQUIRE_FALSE(ask(hub, kModel).has_value());
+    CHECK(run(hub.limits(kModel)).window == listed);
+    CHECK_FALSE(kept(kMoved));
+
+    r.net.script.emplace_back(provider::testing::fixture("moonshot/400-overflow.http"));
+    REQUIRE_FALSE(ask(hub, kModel).has_value());
+    CHECK(hub.known_limits(kModel).window == 262'144);
+    CHECK(kept(kMoved));
+    CHECK_FALSE(kept(kBase));
+}
+
 TEST_CASE("hub: a connection reset after the reply had started is a cut, not the end",
           "[app][provider]") {
     Rig r;

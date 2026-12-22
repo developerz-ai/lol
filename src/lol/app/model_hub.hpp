@@ -189,9 +189,8 @@ private:
     [[nodiscard]] bool
     renew_key(const std::string& provider_name, const std::string& refused, const Route& route);
     // A context-overflow error states the real window: remembered for the model, unless a reload
-    // retired `route` meanwhile: then the answer was to the old key.
-    boost::asio::awaitable<void>
-    learn(const ModelRef& ref, const provider::Error& error, const Route& route);
+    // retired `route` meanwhile: then the answer was to the old key or URL.
+    void learn(const ModelRef& ref, const provider::Error& error, const Route& route);
     // One provider::Provider per (provider, dialect), under mutex_.
     std::shared_ptr<provider::Provider> live(provider::Endpoint endpoint);
 

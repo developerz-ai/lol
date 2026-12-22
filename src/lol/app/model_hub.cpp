@@ -9,8 +9,10 @@
 #include <boost/asio/as_tuple.hpp>
 #include <boost/asio/cancel_after.hpp>
 #include <boost/asio/co_spawn.hpp>
+#include <boost/asio/error.hpp>
 #include <boost/asio/this_coro.hpp>
 #include <boost/asio/use_awaitable.hpp>
+#include <boost/system/system_error.hpp>
 
 #include <algorithm>
 #include <array>
@@ -781,13 +783,17 @@ ModelHub::ask(const ModelRef& ref, const provider::Request& request, provider::E
         }
     }
     if (!reply) {
-        co_await learn(failed(reply.error()), reply.error(), *route);
+        // Esc ends a turn by an exception; as a provider's error it would be told, or tried again.
+        if ((co_await asio::this_coro::cancellation_state).cancelled() !=
+            asio::cancellation_type::none) {
+            throw boost::system::system_error(asio::error::operation_aborted);
+        }
+        learn(failed(reply.error()), reply.error(), *route);
     }
     co_return reply;
 }
 
-asio::awaitable<void>
-ModelHub::learn(const ModelRef& ref, const provider::Error& error, const Route& route) {
+void ModelHub::learn(const ModelRef& ref, const provider::Error& error, const Route& route) {
     if (const auto rate = provider::rate_size_from_error(error)) {
         // The key's limit bounds this run, and no other: another tier lifts it.
         const auto window = known_limits(ref.str()).window;
@@ -795,24 +801,24 @@ ModelHub::learn(const ModelRef& ref, const provider::Error& error, const Route& 
         if (route.generation == config_->generation) {
             learned_.insert_or_assign(ref.str(), window > 0 ? std::min(window, *rate) : *rate);
         }
-        co_return;
+        return;
     }
     if (error.status != 400 && error.status != 413) {
-        co_return;
+        return;
     }
     const auto window = provider::context_limit_from_error(error.body);
     if (!window) {
-        co_return;
+        return;
     }
-    {
-        const std::scoped_lock lock(mutex_);
-        if (route.generation != config_->generation) {
-            co_return;
-        }
-        learned_.insert_or_assign(ref.str(), *window);
+    const std::scoped_lock lock(mutex_);
+    if (route.generation != config_->generation) {
+        return;
     }
-    if (auto ep = co_await endpoint(ref.provider, ref.model)) {
-        deps_.catalog.learn_context(*ep, ref.model, *window);
+    learned_.insert_or_assign(ref.str(), *window);
+    const auto asked =
+        std::ranges::find(route.providers, ref.provider, [](const auto& p) { return p->name(); });
+    if (asked != route.providers.end()) {
+        deps_.catalog.learn_context((*asked)->endpoint(), ref.model, *window);
     }
 }
 
