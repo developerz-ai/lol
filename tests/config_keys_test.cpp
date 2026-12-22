@@ -163,10 +163,16 @@ TEST_CASE("keys: a command that hangs times out and its whole group is killed", 
     }
     REQUIRE(helper > 0);
     CHECK(exits_soon(helper));
-    // Closes stdout, then outlives the deadline.
-    const auto silent = lol::config::shell_runner({}, 200ms)("exec >/dev/null; sleep 8");
-    REQUIRE_FALSE(silent.has_value());
-    CHECK_THAT(silent.error().message, ContainsSubstring("did not finish"));
+    // Closes stdout, then outlives the deadline. The marker says that it had closed it by then; a
+    // shell too slow for that gets more time, as above.
+    const auto closed = dir.path() / "closed";
+    for (auto deadline = 200ms; !std::filesystem::exists(closed) && deadline <= 5s; deadline *= 5) {
+        const auto silent = lol::config::shell_runner({}, deadline)(
+            std::format("exec >/dev/null; : > '{}'; sleep 8", closed.string()));
+        REQUIRE_FALSE(silent.has_value());
+        CHECK_THAT(silent.error().message, ContainsSubstring("did not finish"));
+    }
+    CHECK(std::filesystem::exists(closed));
 }
 
 TEST_CASE("keys: a background helper neither blocks the key nor outlives it", "[config][keys]") {

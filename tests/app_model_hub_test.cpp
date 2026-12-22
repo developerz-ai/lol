@@ -249,7 +249,8 @@ TEST_CASE("hub: a gateway's slow pool status does not hold up its model list", "
         const auto models = run(hub.models("openrouter"));
         REQUIRE(models.has_value());
         CHECK_FALSE(models->empty());
-        CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds{10});
+        // Between the wait given here and the product's 2 s: it is this one that ended.
+        CHECK(std::chrono::steady_clock::now() - start < std::chrono::milliseconds{1500});
         CHECK(asked_pool() == before + 1); // the status that hangs was asked, and not waited out
     }
 }
@@ -340,7 +341,8 @@ TEST_CASE("hub: a list that never comes does not fail the turn", "[app][provider
     auto hub = r.hub(false);
     const auto start = std::chrono::steady_clock::now();
     REQUIRE(ask(hub, "openrouter/z-ai/glm-5.3").has_value());
-    CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds{20});
+    // Between the wait given here and the product's 5 s: it is this one that ended.
+    CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds{4});
     REQUIRE(r.usage.records.size() == 1);
     CHECK_FALSE(r.usage.records[0].cost_usd.has_value());
 }
