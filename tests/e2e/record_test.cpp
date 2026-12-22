@@ -48,7 +48,7 @@ public:
                            what,
                            then);
         std::filesystem::permissions(dir_ / "git", std::filesystem::perms::owner_all);
-        world.set("PATH=" + dir_.string() + ":/usr/bin:/bin");
+        world.path_first(dir_);
         hold();
     }
 
@@ -212,11 +212,9 @@ TEST_CASE("e2e: a second request in the REPL records again, and a line typed mea
     repl.mark();
     const auto before = repl.asked().size();
     repl.type("look again");
-    REQUIRE(within(20s, [&] {
-        (void)repl.shows("\x01never\x01", 20ms);
-        return repl.asked().size() > before;
-    }));
+    REQUIRE(repl.reads_until(20s, [&] { return repl.asked().size() > before; }));
     repl.type("TYPED-MEANWHILE");
+    REQUIRE(repl.shows("⧗ queued  TYPED-MEANWHILE"));
     git.release();
     REQUIRE(repl.done());
     CHECK(std::filesystem::exists(repl.root() / "later.txt"));
@@ -252,12 +250,9 @@ TEST_CASE("e2e: a line typed while lol records that asks for a deletion is heard
     git.hold();
     const auto before = repl.asked().size();
     repl.type("look around");
-    REQUIRE(within(20s, [&] {
-        (void)repl.shows("\x01never\x01", 20ms);
-        return repl.asked().size() > before;
-    }));
+    REQUIRE(repl.reads_until(20s, [&] { return repl.asked().size() > before; }));
     repl.type("delete later.txt too"); // the `rm` waits for the record meanwhile
-    REQUIRE(repl.shows("delete later.txt too"));
+    REQUIRE(repl.shows("⧗ queued  delete later.txt too")); // on the prompt it is not sent yet
     git.release();
     REQUIRE(repl.done());
     CHECK_FALSE(std::filesystem::exists(repl.root() / "later.txt"));
@@ -283,10 +278,7 @@ TEST_CASE("e2e: with a background command running, the run records before it ask
     repl.type("next");
     REQUIRE(within(20s, [&] { return git.held(); }));
     // What the command writes from now on is the run's: nothing may go out before the record.
-    CHECK_FALSE(within(1s, [&] {
-        (void)repl.shows("\x01never\x01", 20ms);
-        return repl.asked().size() > before;
-    }));
+    CHECK_FALSE(repl.reads_until(1s, [&] { return repl.asked().size() > before; }));
     git.release();
     REQUIRE(repl.done());
     CHECK(repl.asked().size() > before);

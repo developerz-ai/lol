@@ -154,6 +154,7 @@ TEST_CASE("the environment is non-interactive and free of provider keys", "[tool
     CHECK(has("GIT_TERMINAL_PROMPT=0"));
     CHECK(has("PAGER=cat"));
     CHECK(has("NO_COLOR=1"));
+    CHECK(has("PYTHONUNBUFFERED=1"));
     CHECK(has("LOL_AGENT=1"));
     CHECK(has("LOL_TOOL_CALL_ID=c1"));
 }
@@ -226,8 +227,8 @@ TEST_CASE("kill_tree takes down grandchildren and leaves no zombie", "[tools][pr
     auto c = Child::spawn(io.get_executor(), sh("trap '' TERM; sleep 30 & sleep 30 & wait"));
     REQUIRE(c);
     const pid_t pgid = (*c)->pid();
-    std::this_thread::sleep_for(milliseconds(100));
-    CHECK(group_members(pgid).size() >= 2);
+    // the shell and both sleeps: they started after the trap was set
+    REQUIRE(lol::test::poll_until([&] { return group_members(pgid).size() == 3; }));
     const auto outcome = lol::test::run(io, (*c)->kill_tree(milliseconds(200)));
     CHECK(outcome == KillOutcome::killed);
     CHECK(gone(pgid));
@@ -243,8 +244,7 @@ TEST_CASE("the destructor kills an unreaped child's whole group", "[tools][proce
         REQUIRE(c);
         pgid = (*c)->pid();
         (*c)->set_grace(milliseconds(200));
-        std::this_thread::sleep_for(milliseconds(100));
-        REQUIRE_FALSE(group_members(pgid).empty());
+        REQUIRE(lol::test::poll_until([&] { return group_members(pgid).size() == 3; }));
     }
     CHECK(gone(pgid));
     CHECK(zombie_children().empty());

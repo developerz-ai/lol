@@ -18,7 +18,9 @@
 #include <csignal>
 #include <format>
 #include <future>
+#include <thread>
 #include <utility>
+#include <vector>
 
 namespace lol::tools {
 
@@ -73,7 +75,7 @@ Job::Job(Strand strand, std::unique_ptr<Child> child, JobSpec spec)
                                     .novelty_window = 256,
                                     .always_spill = spec_.log_always,
                                     .fresh_log = true})
-    , started_(steady_clock::now())
+    , started_(spec_.clock())
     , last_output_(started_)
     , drain_signal_(strand_)
     , watch_timer_(strand_) {
@@ -124,7 +126,7 @@ asio::awaitable<void> Job::read_loop() {
         auto [ec, n] = co_await child_->out().async_read_some(asio::buffer(buf),
                                                               asio::as_tuple(asio::use_awaitable));
         if (n > 0 && output_.feed(std::string_view(buf.data(), n))) {
-            last_output_ = steady_clock::now();
+            last_output_ = spec_.clock();
         }
         if (ec) {
             break; // EOF, or the pipe closed by supervise after the drain window
@@ -149,7 +151,7 @@ asio::awaitable<void> Job::watch_silence() {
         if (spec_.silence.count() <= 0) {
             break; // `until` matched: no silence kill from here on
         }
-        if (steady_clock::now() - last_output_ >= spec_.silence) {
+        if (spec_.clock() - last_output_ >= spec_.silence) {
             co_await do_kill(std::format("silence {} s without new output",
                                          std::chrono::duration<double>(spec_.silence).count()));
         }
@@ -256,7 +258,7 @@ void Job::settle() {
     result_.exit_code = child_->exit_code().value_or(128);
     result_.term_signal = child_->term_signal();
     result_.killed_by_lol = child_->killed_by_us() && !result_.kill_reason.empty();
-    result_.elapsed = duration_cast<milliseconds>(steady_clock::now() - started_);
+    result_.elapsed = duration_cast<milliseconds>(spec_.clock() - started_);
     result_.cwd = child_->reported_cwd();
     output_.finish();
     spec_.heavy.reset(); // the slot is free the moment the command is done
@@ -437,8 +439,18 @@ void TaskTable::kill_all() noexcept {
         const std::scoped_lock lock(mutex_);
         tasks.swap(tasks_);
     }
+    // Side by side: each may take its whole grace to end, and the exit waits for the slowest, not
+    // for the sum.
+    std::vector<std::jthread> ladders;
     for (auto& [id, e] : tasks) {
-        e.job->kill_sync("session exit");
+        if (e.job->settled()) {
+            continue;
+        }
+        try {
+            ladders.emplace_back([job = e.job.get()] { job->kill_sync("session exit"); });
+        } catch (const std::exception&) { // no thread or memory to spare: this one in turn
+            e.job->kill_sync("session exit");
+        }
     }
 }
 

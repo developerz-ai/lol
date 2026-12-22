@@ -4,15 +4,15 @@
 #include "lol/tools/services.hpp"
 #include "lol/tools/tasks.hpp"
 
-#include "e2e/support/fifo_gate.hpp"
 #include "support/tools_fakes.hpp"
-#include <sys/stat.h>
+#include "support/tools_small_fakes.hpp"
 #include <unistd.h>
 
 #include <boost/asio/bind_cancellation_slot.hpp>
 #include <boost/asio/cancellation_signal.hpp>
 #include <boost/asio/co_spawn.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <charconv>
 #include <chrono>
@@ -20,8 +20,10 @@
 #include <expected>
 #include <filesystem>
 #include <format>
+#include <functional>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -67,6 +69,40 @@ bool all_dead(const std::vector<pid_t>& pids) {
         std::this_thread::sleep_for(milliseconds(10));
     }
     return false;
+}
+
+// The silence window of the cases on a fake clock: the shortest a call may ask for, so the job's
+// watchdog looks every 25 ms. The clock is declared before the harness, whose jobs read it.
+constexpr milliseconds kQuiet(100);
+
+// A silence of many windows, over several looks of the job's watchdog, for a job that must outlive
+// it: a kill that was due came at the first look, and the job was gone after the kill's first poll.
+// The clock moves on at every step: output read after one step alone would start the silence anew.
+void long_silence(lol::test::ToolHarness& h, lol::test::FakeSteadyClock& clock) {
+    (void)lol::test::run_until(
+        h.io,
+        [&clock] {
+            clock.advance(kQuiet);
+            return false;
+        },
+        3 * kQuiet);
+}
+
+// Starts a call whose command prints, then does `touch up`. The io_context rests from the spawn
+// until then, with the output in the pipe: however slowly the shell starts, the job reads it before
+// it can see one of its windows end.
+std::unique_ptr<lol::test::ToolHarness::Running> start_printed(lol::test::ToolHarness& h,
+                                                               boost::json::object args) {
+    bool spawned = false;
+    h.services.on_spawn = [&spawned](pid_t, std::string_view) {
+        spawned = true;
+        return std::uint64_t{1};
+    };
+    auto call = h.start(bash_tool(), std::move(args));
+    REQUIRE(lol::test::run_until(h.io, [&] { return spawned; }));
+    h.services.on_spawn = nullptr;
+    REQUIRE(lol::test::poll_until([&] { return std::filesystem::exists(h.dir / "up"); }));
+    return call;
 }
 
 } // namespace
@@ -139,13 +175,22 @@ TEST_CASE("cd persists across calls", "[tools][bash]") {
 }
 
 TEST_CASE("silence kills the command and its grandchildren", "[tools][bash]") {
+    // Proves process hygiene on real processes. The clock stands still until both pids are printed
+    // (300 ms, 2 s and 5 s of real silence each killed the shells first on a loaded runner).
+    lol::test::FakeSteadyClock clock;
     lol::test::ToolHarness h;
-    auto args = cmd("sleep 30 & echo pid=$!; sh -c 'echo pid=$$; sleep 30'");
-    // Silence counts from the start: the window must cover the shells starting and printing
-    // their pids (300 ms, then 2 s killed them first on a loaded runner, leaving no pid to check).
-    // The kill itself is proven by its reason and the dead pids, not by a stopwatch.
-    args["silence_ms"] = 5000;
-    auto r = h.call(bash_tool(), args);
+    h.services.bash.clock = clock.fn();
+    auto args = cmd("sleep 30 & echo pid=$!; sh -c 'echo pid=$$; touch up; sleep 30'");
+    args["silence_ms"] = 100;
+    const auto call = h.start(bash_tool(), args);
+    REQUIRE(lol::test::run_until(h.io, [&] { return std::filesystem::exists(h.dir / "up"); }));
+    REQUIRE_FALSE(call->done());
+    // Again at each look: output read after one step starts the silence anew.
+    REQUIRE(lol::test::run_until(h.io, [&] {
+        clock.advance(milliseconds(100));
+        return call->done();
+    }));
+    const auto r = call->result.get();
     CHECK(r.is_error);
     CHECK(r.content.find("[killed by lol: silence") != std::string::npos);
     const auto pids = pids_in(r.content);
@@ -165,41 +210,64 @@ TEST_CASE("a command printing the same line forever counts as silent", "[tools][
     CHECK(r.content.find("silence") != std::string::npos);
 }
 
-TEST_CASE("progress dots without a newline are not silence", "[tools][bash]") {
-    lol::test::ToolHarness h;
-    // A test runner printing one dot per test: 30 dots 100 ms apart against a 500 ms window.
-    put(h.dir, "dots.sh", "for i in $(seq 1 30); do printf .; sleep 0.1; done; echo; echo ok\n");
-    auto args = cmd("bash dots.sh");
-    args["silence_ms"] = 500;
-    auto r = h.call(bash_tool(), args);
-    INFO(r.content);
-    CHECK_FALSE(r.is_error);
-    CHECK(r.content.find(std::string(30, '.')) != std::string::npos);
-}
+TEST_CASE("only new output ends a silence: progress does, a spinner or a repeated line does not",
+          "[tools][bash]") {
+    // Proves what the watchdog of a job counts as output, piece by piece through a real pipe. The
+    // clock moves 0.9 of the window after each piece, and the watchdog looks before the next one:
+    // two pieces in a row that are not progress are a kill, six that are never add up to one.
+    struct Row {
+        std::string_view name;
+        std::function<std::string(int)> piece;
+        bool killed;
+    };
 
-TEST_CASE("a backspace spinner alone is still silence", "[tools][bash]") {
+    const auto row = GENERATE(
+        Row{.name = "progress dots without a newline",
+            .piece = [](int) { return std::string("."); },
+            .killed = false},
+        Row{.name = "steady new lines",
+            .piece = [](int i) { return std::format("step {}\n", i); },
+            .killed = false},
+        Row{.name = "a backspace spinner",
+            .piece = [](int i) { return std::string(1, "|/-\\"[i % 4]) + "\b"; },
+            .killed = true},
+        Row{.name = "the same line", .piece = [](int) { return "waiting\n"; }, .killed = true});
+    CAPTURE(row.name);
+    constexpr milliseconds kWindow(100);
+    lol::test::FakeSteadyClock clock;
     lol::test::ToolHarness h;
-    put(h.dir,
-        "spin.sh",
-        "printf 'working '; while true; do for c in '|' / - '\\'; do printf '%s\\b' \"$c\"; "
-        "sleep 0.02; done; done\n");
-    auto args = cmd("bash spin.sh");
-    args["silence_ms"] = 300;
-    auto r = h.call(bash_tool(), args);
-    INFO(r.content);
-    CHECK(r.content.find("[killed by lol: silence") != std::string::npos);
-}
-
-TEST_CASE("steady new output is never killed by silence", "[tools][bash]") {
-    lol::test::ToolHarness h;
-    // Gaps of 50 ms against a 2 s silence: a loaded CI box must not turn this into a kill.
-    put(h.dir, "steady.sh", "for i in $(seq 1 12); do echo step $i; sleep 0.05; done\n");
-    auto args = cmd("bash steady.sh");
-    args["silence_ms"] = 2000;
-    auto r = h.call(bash_tool(), args);
-    INFO(r.content);
-    CHECK_FALSE(r.is_error);
-    CHECK(r.content.find("step 12") != std::string::npos);
+    lol::test::TalkPipe talk(h.dir);
+    const auto started = Job::start(
+        h.io.get_executor(),
+        JobSpec{.spawn = SpawnSpec{.argv = {"cat", talk.path()}, .env = child_environment({})},
+                .log = h.dir / "job.log",
+                .silence = kWindow,
+                .clock = clock.fn()});
+    REQUIRE(started);
+    const auto& job = *started;
+    std::string said;
+    for (int i = 0; i < 6 && !job->settled(); ++i) {
+        const auto piece = row.piece(i);
+        said += piece;
+        REQUIRE(talk.say(piece));
+        REQUIRE(lol::test::run_until(
+            h.io, [&] { return job->output().raw_bytes() == said.size() || job->settled(); }));
+        clock.advance(kWindow * 9 / 10);
+        const auto looks = clock.reads();
+        REQUIRE(
+            lol::test::run_until(h.io, [&] { return clock.reads() > looks || job->settled(); }));
+        h.io.run_for(milliseconds(1)); // a kill it decided on is under way
+        h.io.restart();
+    }
+    talk.close();
+    REQUIRE(lol::test::run_until(h.io, [&] { return job->settled(); }));
+    INFO(render_job(*job));
+    CHECK(job->result().killed_by_lol == row.killed);
+    CHECK(job->result().kill_reason.starts_with("silence") == row.killed);
+    if (!row.killed) {
+        CHECK(job->result().exit_code == 0);
+        CHECK(job->output().raw_bytes() == said.size());
+    }
 }
 
 TEST_CASE("output is truncated to the tail with the full log saved", "[tools][bash]") {
@@ -277,15 +345,18 @@ TEST_CASE("cancelling a foreground call leaves no process of it alive",
 TEST_CASE("background returns a task id and a reminder wakes the agent on exit",
           "[tools][bash][concurrency]") {
     lol::test::ToolHarness h;
-    h.services.bash.fast_fail_window = milliseconds(100);
+    h.services.bash.fast_fail_window = milliseconds(1);
     int wakes = 0;
     h.agent.reminders->on_push([&] { ++wakes; });
-    auto args = cmd("sleep 0.4; echo finished-ok");
+    lol::test::TalkPipe gate(h.dir); // it ends when told, long after the window
+    auto args = cmd(std::format("read -r _ < '{}'; echo finished-ok", gate.path()));
     args["background"] = true;
     args["description"] = "short job";
     auto r = h.call(bash_tool(), args);
     CHECK_FALSE(r.is_error);
     CHECK(r.content.starts_with("task bg_1 started"));
+    CHECK(wakes == 0);
+    REQUIRE(gate.say("\n"));
     REQUIRE(lol::test::run_until(h.io, [&] { return wakes > 0; }));
     const auto notes = h.agent.reminders->drain();
     REQUIRE(notes.size() == 1);
@@ -323,7 +394,7 @@ TEST_CASE("a background command without a description goes by how it starts", "[
 
 TEST_CASE("background tasks are listed in the order they were started", "[tools][bash]") {
     lol::test::ToolHarness h;
-    h.services.bash.fast_fail_window = milliseconds(50);
+    h.services.bash.fast_fail_window = milliseconds(1);
     for (int i = 0; i < 11; ++i) {
         auto args = cmd("sleep 30");
         args["background"] = true;
@@ -338,29 +409,37 @@ TEST_CASE("background tasks are listed in the order they were started", "[tools]
 
 TEST_CASE("a foreground command past the window moves to the background, not killed",
           "[tools][bash][concurrency]") {
+    // Proves the move leaves the command as it was: it goes on when told, and its reminder has what
+    // it printed before and after. What the reply itself shows is the next case's to prove: here
+    // the window may end before the shell has printed.
     lol::test::ToolHarness h;
-    // The window has to cover the shell starting and printing; the command then waits on a
-    // fifo the test releases once it is in the background. (200 ms and `sleep 0.6` missed
-    // "started" on a loaded CI runner.)
-    h.services.bash.foreground_window = milliseconds(3000);
-    const auto fifo = std::filesystem::temp_directory_path() /
-                      std::format("lol-bash-fg-{}-{}",
-                                  ::getpid(),
-                                  std::chrono::steady_clock::now().time_since_epoch().count());
-    std::filesystem::remove(fifo);
-    REQUIRE(::mkfifo(fifo.c_str(), 0600) == 0);
-    auto r =
-        h.call(bash_tool(),
-               cmd(std::format("echo started; cat '{}' >/dev/null; echo late", fifo.string())));
+    h.services.bash.foreground_window = milliseconds(20);
+    lol::test::TalkPipe gate(h.dir);
+    const auto r = h.call(
+        bash_tool(), cmd(std::format("echo started; read -r _ < '{}'; echo late", gate.path())));
     CHECK(r.content.find("moved to the background as bg_1") != std::string::npos);
-    CHECK(r.content.find("started") != std::string::npos);
     REQUIRE(h.tasks.running() == 1);
-    REQUIRE(lol::test::release_fifo(fifo));
+    REQUIRE(gate.say("\n"));
     REQUIRE(lol::test::run_until(h.io, [&] { return h.tasks.running() == 0; }));
-    std::filesystem::remove(fifo);
     const auto notes = h.agent.reminders->drain();
     REQUIRE(notes.size() == 1);
-    CHECK(notes[0].find("late") != std::string::npos);
+    CHECK(notes[0].find("exited=0") != std::string::npos);
+    CHECK(notes[0].find("started\nlate") != std::string::npos);
+}
+
+TEST_CASE("the reply for a command moved to the background shows its output so far",
+          "[tools][bash][concurrency]") {
+    lol::test::ToolHarness h;
+    h.services.bash.foreground_window = milliseconds(200);
+    lol::test::TalkPipe gate(h.dir); // never told to go on: it still runs when the window ends
+    const auto call =
+        start_printed(h, cmd(std::format("echo started; touch up; read -r _ < '{}'", gate.path())));
+    REQUIRE(lol::test::run_until(h.io, [&] { return call->done(); }));
+    const auto r = call->result.get();
+    INFO(r.content);
+    CHECK(r.content.contains("moved to the background as bg_1"));
+    CHECK(r.content.ends_with("\noutput so far:\nstarted"));
+    CHECK(h.tasks.running() == 1);
 }
 
 TEST_CASE("a job moved to the background names a log only when it has one",
@@ -368,17 +447,24 @@ TEST_CASE("a job moved to the background names a log only when it has one",
     lol::test::ToolHarness h;
     h.services.bash.foreground_window = milliseconds(200);
     h.services.bash.fast_fail_window = milliseconds(200);
-    const auto note_of = [&h](boost::json::object args) {
-        const auto r = h.call(bash_tool(), std::move(args));
+    lol::test::TalkPipe gate(h.dir); // the command ends after the move
+    const auto then = [&gate](std::string_view script) {
+        return cmd(std::format("{}; touch up; read -r _ < '{}'; echo late", script, gate.path()));
+    };
+    const auto note_of = [&](boost::json::object args) {
+        const auto call = start_printed(h, std::move(args));
+        REQUIRE(lol::test::run_until(h.io, [&] { return call->done(); }));
+        const auto r = call->result.get();
         REQUIRE_FALSE(r.is_error);
         REQUIRE(h.tasks.running() == 1);
+        REQUIRE(gate.say("\n"));
         REQUIRE(lol::test::run_until(h.io, [&] { return h.tasks.running() == 0; }));
         const auto notes = h.agent.reminders->drain();
         REQUIRE(notes.size() == 1);
         return std::pair{r.content, notes[0]};
     };
     SECTION("text: the log holds what came before the move too") {
-        const auto note = note_of(cmd("echo early; sleep 0.6; echo late")).second;
+        const auto note = note_of(then("echo early")).second;
         const auto at = note.find("full output: ");
         REQUIRE(at != std::string::npos);
         const auto log = read_file(note.substr(at + std::string_view("full output: ").size()));
@@ -386,12 +472,12 @@ TEST_CASE("a job moved to the background names a log only when it has one",
         CHECK(*log == "early\nlate\n");
     }
     SECTION("binary: no log is named") {
-        const auto note = note_of(cmd("printf 'a\\0b'; sleep 0.6")).second;
+        const auto note = note_of(then("printf 'a\\0b'")).second;
         CHECK(note.contains("no log: the output is binary"));
         CHECK_FALSE(note.contains(".log"));
     }
     SECTION("binary, started in the background") {
-        auto args = cmd("printf 'a\\0b'; sleep 0.6");
+        auto args = then("printf 'a\\0b'");
         args["background"] = true;
         const auto [reply, note] = note_of(std::move(args));
         CHECK(reply.contains("no log: the output is binary"));
@@ -401,28 +487,35 @@ TEST_CASE("a job moved to the background names a log only when it has one",
 
 TEST_CASE("a quiet background server outlives the silence window", "[tools][bash][concurrency]") {
     // A dev server logs nothing between requests: in the background that is not a hang.
+    lol::test::FakeSteadyClock clock;
     lol::test::ToolHarness h;
-    h.services.bash.default_silence = milliseconds(200);
-    h.services.bash.fast_fail_window = milliseconds(50);
+    h.services.bash.clock = clock.fn();
+    h.services.bash.default_silence = kQuiet;
+    h.services.bash.fast_fail_window = milliseconds(1);
     auto args = cmd("echo up; sleep 30");
     args["background"] = true;
     auto r = h.call(bash_tool(), args);
     REQUIRE(r.content.starts_with("task bg_1 started"));
-    (void)lol::test::run_until(h.io, [] { return false; }, milliseconds(800));
+    long_silence(h, clock);
     CHECK(h.tasks.running() == 1);
     CHECK(h.agent.reminders->drain().empty());
 }
 
 TEST_CASE("a background command given silence_ms is still killed for silence",
           "[tools][bash][concurrency]") {
+    lol::test::FakeSteadyClock clock;
     lol::test::ToolHarness h;
-    h.services.bash.fast_fail_window = milliseconds(50);
+    h.services.bash.clock = clock.fn();
+    h.services.bash.fast_fail_window = milliseconds(1);
     auto args = cmd("echo up; sleep 30");
     args["background"] = true;
-    args["silence_ms"] = 200;
+    args["silence_ms"] = kQuiet.count();
     auto r = h.call(bash_tool(), args);
     REQUIRE(r.content.starts_with("task bg_1 started"));
-    REQUIRE(lol::test::run_until(h.io, [&] { return h.tasks.running() == 0; }));
+    REQUIRE(lol::test::run_until(h.io, [&] {
+        clock.advance(kQuiet); // again: output read after one step starts the silence anew
+        return h.tasks.running() == 0;
+    }));
     const auto notes = h.agent.reminders->drain();
     REQUIRE(notes.size() == 1);
     CHECK(notes[0].find("[killed by lol: silence") != std::string::npos);
@@ -472,8 +565,10 @@ TEST_CASE("each session's background tasks log to their own files", "[tools][bas
 
 TEST_CASE("until returns at the ready line and leaves the command running",
           "[tools][bash][concurrency]") {
+    lol::test::FakeSteadyClock clock; // still until the match, however slowly the shell starts
     lol::test::ToolHarness h;
-    h.services.bash.default_silence = milliseconds(2000);
+    h.services.bash.clock = clock.fn();
+    h.services.bash.default_silence = kQuiet;
     auto args = cmd("echo booting; echo 'Listening on 8080'; sleep 30");
     args["until"] = R"(Listening on \d+)";
     auto r = h.call(bash_tool(), args);
@@ -482,8 +577,26 @@ TEST_CASE("until returns at the ready line and leaves the command running",
     CHECK(r.content.starts_with("matched: Listening on 8080\nstill running as bg_1"));
     CHECK(r.content.find("booting") != std::string::npos);
     // a ready server that goes quiet is not killed for silence
-    (void)lol::test::run_until(h.io, [] { return false; }, milliseconds(3000));
+    long_silence(h, clock);
     CHECK(h.tasks.running() == 1);
+}
+
+TEST_CASE("until sees the ready line of a Python server when it is printed",
+          "[tools][bash][concurrency]") {
+    // Python buffers what it prints into a pipe: the line stayed in the server, the call waited
+    // out 120 s of silence and killed it.
+    if (find_program("python3").empty()) {
+        SKIP("python3 is not installed");
+    }
+    lol::test::ToolHarness h;
+    put(h.dir, "serve.py", "import time\nprint('Serving on 8000')\ntime.sleep(60)\n");
+    auto args = cmd("python3 serve.py");
+    args["until"] = "Serving on";
+    const auto call = h.start(bash_tool(), args);
+    REQUIRE(lol::test::run_until(h.io, [&] { return call->done(); }, std::chrono::seconds(30)));
+    const auto r = call->result.get();
+    INFO(r.content);
+    CHECK(r.content.starts_with("matched: Serving on 8000\nstill running as bg_1"));
 }
 
 TEST_CASE("until that never matches says so when the command ends", "[tools][bash]") {
@@ -498,13 +611,16 @@ TEST_CASE("until that never matches says so when the command ends", "[tools][bas
 TEST_CASE("until on a background task wakes the agent with the line",
           "[tools][bash][concurrency]") {
     lol::test::ToolHarness h;
-    h.services.bash.fast_fail_window = milliseconds(50);
-    auto args = cmd("sleep 0.3; echo 'compiled: ready now'; sleep 30");
+    h.services.bash.fast_fail_window = milliseconds(1);
+    lol::test::TalkPipe gate(h.dir); // ready only after the call returned
+    auto args =
+        cmd(std::format("read -r _ < '{}'; echo 'compiled: ready now'; sleep 30", gate.path()));
     args["background"] = true;
     args["until"] = "ready";
     auto r = h.call(bash_tool(), args);
     REQUIRE(r.content.starts_with("task bg_1 started"));
     CHECK(r.content.find("when a line matches `until`") != std::string::npos);
+    REQUIRE(gate.say("\n"));
     std::vector<std::string> notes;
     REQUIRE(lol::test::run_until(h.io, [&] {
         for (auto& n : h.agent.reminders->drain()) {
@@ -520,13 +636,16 @@ TEST_CASE("until that matches after the call moved to the background still wakes
           "[tools][bash][concurrency]") {
     // The ready line came after the foreground window: only the exit was ever reported.
     lol::test::ToolHarness h;
-    h.services.bash.foreground_window = milliseconds(200);
-    auto args = cmd("sleep 0.6; echo 'Listening on 8080'; sleep 30");
+    h.services.bash.foreground_window = milliseconds(20);
+    lol::test::TalkPipe gate(h.dir);
+    auto args =
+        cmd(std::format("read -r _ < '{}'; echo 'Listening on 8080'; sleep 30", gate.path()));
     args["until"] = R"(Listening on \d+)";
     auto r = h.call(bash_tool(), args);
     INFO(r.content);
     REQUIRE(r.content.find("moved to the background as bg_1") != std::string::npos);
     CHECK(r.content.find("when a line matches `until`") != std::string::npos);
+    REQUIRE(gate.say("\n"));
     std::vector<std::string> notes;
     REQUIRE(lol::test::run_until(h.io, [&] {
         for (auto& n : h.agent.reminders->drain()) {
@@ -541,30 +660,42 @@ TEST_CASE("until that matches after the call moved to the background still wakes
 TEST_CASE("until keeps an explicit silence_ms after the match", "[tools][bash][concurrency]") {
     // Decision 019: a background task is killed for silence only when silence_ms is given, and
     // `until` does not change that; the match used to lift the given limit.
+    lol::test::FakeSteadyClock clock;
     lol::test::ToolHarness h;
-    h.services.bash.fast_fail_window = milliseconds(50);
+    h.services.bash.clock = clock.fn();
+    h.services.bash.fast_fail_window = milliseconds(1);
     auto args = cmd("echo ready; sleep 30");
     args["background"] = true;
     args["until"] = "ready";
-    args["silence_ms"] = 300;
+    args["silence_ms"] = kQuiet.count();
     auto r = h.call(bash_tool(), args);
     REQUIRE(r.content.starts_with("task bg_1 started"));
-    REQUIRE(lol::test::run_until(h.io, [&] { return h.tasks.running() == 0; }));
-    bool killed = false;
-    for (const auto& n : h.agent.reminders->drain()) {
-        killed = killed || n.find("[killed by lol: silence") != std::string::npos;
-    }
-    CHECK(killed);
+    std::string notes;
+    const auto noted = [&](std::string_view what) {
+        for (const auto& n : h.agent.reminders->drain()) {
+            notes += n;
+        }
+        return notes.contains(what);
+    };
+    REQUIRE(lol::test::run_until(h.io, [&] { return noted("matched: ready"); }));
+    clock.advance(kQuiet);
+    CHECK(lol::test::run_until(h.io, [&] { return noted("[killed by lol: silence"); }));
 }
 
 TEST_CASE("until never matches a line over 64 KiB, at a piece's end or anywhere", "[tools][bash]") {
     // A 64 KiB piece ending in READY matched `READY$`, then `READY\z`, though the line went on.
+    // The pause makes the piece's end the end of what was read; the three run side by side.
     lol::test::ToolHarness h;
+    std::vector<std::unique_ptr<lol::test::ToolHarness::Running>> calls;
     for (const auto* until : {"READY$", "READY\\z", "READY"}) {
         auto args = cmd("printf '%065531d' 0; printf 'READY'; sleep 0.2; echo ' later'");
         args["until"] = until;
-        const auto r = h.call(bash_tool(), args);
-        INFO(until << ": " << r.content.substr(0, 200));
+        calls.push_back(h.start(bash_tool(), args));
+    }
+    for (const auto& call : calls) {
+        REQUIRE(lol::test::run_until(h.io, [&] { return call->done(); }));
+        const auto r = call->result.get();
+        INFO(call->args.at("until") << ": " << r.content.substr(0, 200));
         CHECK(r.content.ends_with("[until never matched]"));
     }
 }
@@ -587,7 +718,7 @@ TEST_CASE("until refuses a broken or runaway regex before running anything", "[t
 TEST_CASE("a foreground command moved to the background at the task cap keeps running",
           "[tools][bash][concurrency]") {
     lol::test::ToolHarness h;
-    h.services.bash.fast_fail_window = milliseconds(50);
+    h.services.bash.fast_fail_window = milliseconds(1);
     for (int i = 0; i < 16; ++i) {
         auto args = cmd("sleep 30");
         args["background"] = true;
@@ -596,11 +727,49 @@ TEST_CASE("a foreground command moved to the background at the task cap keeps ru
     auto refused = cmd("sleep 30");
     refused["background"] = true;
     CHECK(h.call(bash_tool(), refused).content.find("(the cap)") != std::string::npos);
-    h.services.bash.foreground_window = milliseconds(300);
+    h.services.bash.foreground_window = milliseconds(20);
     const auto r = h.call(bash_tool(), cmd("sleep 30"));
     INFO(r.content);
     CHECK(r.content.find("moved to the background as") != std::string::npos);
     CHECK(h.tasks.running() == 17);
+}
+
+TEST_CASE("session exit stops its background tasks side by side, not one after the other",
+          "[tools][bash][concurrency]") {
+    // Three servers that each take their grace to end made the exit wait for the sum. No
+    // stopwatch: on SIGTERM each waits for the other two to have got theirs, so one that is
+    // stopped alone never ends by itself and dies of SIGKILL after its grace.
+    const lol::test::TempDir seen;
+    {
+        lol::test::ToolHarness h;
+        h.services.bash.fast_fail_window = milliseconds(1);
+        h.services.bash.kill_grace = std::chrono::seconds(10); // waited out only when red
+        put(h.dir,
+            "serve.sh",
+            std::format("cd '{}'\n"
+                        "trap 'touch \"term.$1\"\n"
+                        "until [ -e term.1 ] && [ -e term.2 ] && [ -e term.3 ]; do sleep 0.01; "
+                        "done\n"
+                        "touch \"clean.$1\"; exit 0' TERM\n"
+                        "touch \"up.$1\"\n"
+                        "while :; do sleep 0.01; done\n",
+                        seen.path().string()));
+        for (int i = 1; i <= 3; ++i) {
+            auto args = cmd(std::format("exec bash serve.sh {}", i));
+            args["background"] = true;
+            const auto r = h.call(bash_tool(), args);
+            INFO(r.content);
+            REQUIRE(r.content.starts_with("task bg_"));
+        }
+        REQUIRE(lol::test::run_until(h.io, [&] {
+            return std::filesystem::exists(seen / "up.1") &&
+                   std::filesystem::exists(seen / "up.2") && std::filesystem::exists(seen / "up.3");
+        }));
+    }
+    CHECK(std::filesystem::exists(seen / "clean.1"));
+    CHECK(std::filesystem::exists(seen / "clean.2"));
+    CHECK(std::filesystem::exists(seen / "clean.3"));
+    CHECK(zombie_children().empty());
 }
 
 TEST_CASE("session exit kills every background task", "[tools][bash][concurrency]") {
@@ -875,18 +1044,19 @@ TEST_CASE("a staged diff over 8 MiB is scanned whole, not refused", "[tools][bas
     lol::test::ToolHarness h;
     const std::string id = "-c user.name=t -c user.email=t@example.com";
     REQUIRE_FALSE(h.call(bash_tool(), cmd("git init -q")).is_error);
-    // 10 MiB of text, the key on its last line: the old 8 MiB cap refused before reading it
-    REQUIRE_FALSE(h.call(bash_tool(),
-                         cmd("for i in $(seq 1 200000); do "
-                             "echo \"line $i of filler text to make a large commit ok\"; done > "
-                             "big.txt && echo 'K=sk-or-v1-a83b5c71d9e24f6a8b0c2d4e6f80a1b3' >> "
-                             "big.txt && git add big.txt && test $(stat -c %s big.txt) -gt "
-                             "8388608"))
-                      .is_error);
+    // Just past 8 MiB of text, the key on its last line: the old 8 MiB cap refused before reading
+    // it
+    REQUIRE_FALSE(
+        h.call(bash_tool(),
+               cmd("seq -f 'line %.0f of filler text to make a large commit ok' 1 162000 > "
+                   "big.txt && echo 'K=sk-or-v1-a83b5c71d9e24f6a8b0c2d4e6f80a1b3' >> "
+                   "big.txt && git add big.txt && test $(stat -c %s big.txt) -gt "
+                   "8388608"))
+            .is_error);
     const auto r = h.call(bash_tool(), cmd("git " + id + " commit -qm big"));
     INFO(r.content.substr(0, 400));
     CHECK(r.is_error);
-    CHECK(r.content.find("big.txt:200001") != std::string::npos);
+    CHECK(r.content.find("big.txt:162001") != std::string::npos);
     CHECK(r.content.find("too large") == std::string::npos);
     // the fix stages and commits
     REQUIRE_FALSE(h.call(bash_tool(), cmd("sed -i '$d' big.txt && git add big.txt")).is_error);

@@ -129,8 +129,8 @@ TEST_CASE("edit: a result of any size is streamed to disk, never built whole", "
 TEST_CASE("edit: a file over 5 MiB takes exact matches through the mapping", "[tools][edit]") {
     ToolHarness h;
     std::string text;
-    for (int i = 0; i < 600'000; ++i) {
-        text += std::format("row {}\r\n", i);
+    for (int i = 0; i < 460'000; ++i) {
+        text += "row " + std::to_string(i) + "\r\n";
     }
     REQUIRE(text.size() > lol::tools::kInMemoryEditBytes);
     const auto p = put(h.dir, "big.csv", text);
@@ -157,13 +157,18 @@ TEST_CASE("edit: a file over 5 MiB takes exact matches through the mapping", "[t
     // all:true over every match, and the file is fresh for this agent after.
     r = h.call(lol::tools::edit_tool(), one_edit(p, "row ", "r", true));
     REQUIRE_FALSE(r.is_error);
-    CHECK(r.content == "ok: 599999 edits, +599999 −599999");
+    CHECK(r.content == "ok: 459999 edits, +459999 −459999");
     CHECK(h.agent.files.check_fresh(p).has_value());
 }
 
-TEST_CASE("edit paths: a codemod across 2,000 files in one call", "[tools][edit]") {
+TEST_CASE("edit paths: a codemod across more files than may be open, in one call",
+          "[tools][edit]") {
+    // Proves one call edits every file of a glob, a dry run first. The limit on open files stands
+    // in for a codemod of thousands: a batch that kept each file open would fail here.
     ToolHarness h;
-    for (int i = 0; i < 2000; ++i) {
+    const lol::test::ScopedRlimit open_files(RLIMIT_NOFILE, 128);
+    REQUIRE(open_files.ok());
+    for (int i = 0; i < 200; ++i) {
         put(h.dir,
             std::format("src/m{}/f{}.cpp", i % 40, i),
             "#include \"old/api.hpp\"\nold::call();\n");
@@ -177,15 +182,15 @@ TEST_CASE("edit paths: a codemod across 2,000 files in one call", "[tools][edit]
     auto r = h.call(lol::tools::edit_tool(), args);
     REQUIRE_FALSE(r.is_error);
     CHECK(r.content.starts_with(
-        "dry run: 4000 replacements in 2000 files, +4000 −4000; nothing written"));
+        "dry run: 400 replacements in 200 files, +400 −400; nothing written"));
     CHECK(has(r.content, "\n  src/m0/f0.cpp: 2"));
     CHECK(has(r.content, "The same call without dry_run applies it"));
     CHECK(slurp(h.dir, "src/m0/f0.cpp") == "#include \"old/api.hpp\"\nold::call();\n");
     args.erase("dry_run");
     r = h.call(lol::tools::edit_tool(), args);
     REQUIRE_FALSE(r.is_error);
-    CHECK(r.content.starts_with("ok: 4000 replacements in 2000 files"));
-    CHECK(has(r.content, "… and 1980 more files"));
+    CHECK(r.content.starts_with("ok: 400 replacements in 200 files"));
+    CHECK(has(r.content, "… and 180 more files"));
     CHECK(slurp(h.dir, "src/m7/f7.cpp") == "#include \"neu/api.hpp\"\nneu::call();\n");
     CHECK(slurp(h.dir, "src/notes.md") == "old::call();\n");
     CHECK(h.agent.files.seen(h.dir / "src/m7/f7.cpp"));
@@ -523,20 +528,23 @@ TEST_CASE("edit: a regex capture's CR and new's line break make one CRLF", "[too
 }
 
 TEST_CASE("edit: one replacement budget holds across every edit of a file", "[tools][edit]") {
-    // Each loose edit's count started at zero: three 22 MiB replacements in one call, each under
-    // the cap, held 66 MiB past the 64 MiB a file's plan may hold. Two match on the typographic
-    // rung, one on the whitespace rung: no exact match among them.
+    // Each loose edit's count started at zero: replacements each under the 64 MiB a file's plan may
+    // hold went past it together. An exact match takes 62 MiB, a typographic one 1.5, a whitespace
+    // one 1.5: only all three together are over, so each rung must count into the one budget.
     ToolHarness h;
-    const auto p = put(h.dir, "a.txt", "x = \u2018a\u2019\ny = \u2018b\u2019\n    if (c)  {\n");
+    const auto p = put(h.dir, "a.txt", "x = 1;\ny = \u2018b\u2019\n    if (c)  {\n");
     read_it(h, p);
-    const std::string big(22UZ * 1024 * 1024, 'z');
+    constexpr std::size_t kHalfMiB = 512UZ * 1024;
     json::array edits;
-    for (const auto* old : {"x = 'a'", "y = 'b'", "if (c) {"}) {
-        edits.push_back(json::object{{"old", old}, {"new", big}});
+    for (const auto& [old, size] : {std::pair{"x = 1;", 124 * kHalfMiB},
+                                    std::pair{"y = 'b'", 3 * kHalfMiB},
+                                    std::pair{"if (c) {", 3 * kHalfMiB}}) {
+        edits.push_back(json::object{{"old", old}, {"new", std::string(size, 'z')}});
     }
     const auto r = h.call(lol::tools::edit_tool(),
                           json::object{{"path", p.string()}, {"edits", edits}, {"dry_run", true}});
     CHECK(r.is_error);
+    CHECK(has(r.content, "edit 3: more than"));
     CHECK(has(r.content, "MiB of replacement text"));
 }
 

@@ -7,7 +7,7 @@ import { isTooling } from './includes';
 import { tidyScope } from './scope';
 import type { Leg } from './workflow';
 
-/** The leg that grades prose and the scripts (public-tree, scripts stages): it runs on every change. */
+/** The leg of the public-tree, format and scripts stages: it runs on every change. */
 export const LINT_LEG = 'lint';
 /** The leg of bench/selftest, the eval harness and the kernel bench. */
 export const BENCH_LEG = 'bench';
@@ -30,11 +30,12 @@ const TESTS = /^tests\//;
 
 /**
  * The scripts the build legs themselves run (bin/check and what it starts, bin/setup, bin/tidy,
- * ci/apt-tools.sh, which installs every leg's tools):
+ * ci/apt-tools.sh, which installs every leg's tools) and the workflow that defines the legs:
  * a change there can break a leg, so it runs every leg. Other scripts (pr-*, doctor, integrate,
  * …) are graded by the lint leg's scripts stage alone.
  */
 export const GATE_ENTRY_POINTS = [
+  '.github/workflows/ci.yml',
   'bin/check',
   'bin/check-public-tree',
   'bin/lib.sh',
@@ -45,8 +46,10 @@ export const GATE_ENTRY_POINTS = [
   'scripts/check-public-tree.ts',
   'scripts/ci-scope.ts',
   'scripts/deps.ts',
+  'scripts/eval-tests.ts',
   'scripts/lib/llvm.ts',
   'scripts/shard-run.ts',
+  'scripts/tidy.ts',
 ] as const;
 
 /** Every .ts the entry points import, transitively (relative imports), entry points included. */
@@ -151,6 +154,7 @@ export function ciScope(legs: readonly Leg[], i: ScopeInputs): CiScope {
         why: `${tidyFiles} file(s) to lint in ${shards} leg(s)`,
       };
     }
+    if (leg.nightly) return { leg, runs: false, why: 'the nightly and a run by hand only' };
     if (build === undefined)
       return {
         leg,

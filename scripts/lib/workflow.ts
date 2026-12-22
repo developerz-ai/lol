@@ -10,10 +10,12 @@ export interface Leg {
   readonly args: readonly string[];
   /** LOL_TIDY_SHARD, "1/1" when the leg has none. */
   readonly shard: string;
+  /** `nightly: true`: not on a PR or a push to main (scripts/lib/ci-scope.ts). */
+  readonly nightly: boolean;
 }
 
 const LEG = /^\s+- \{ (.*) \}\s*$/;
-const PAIR = /(name|cc|cxx|args|shard): ("[^"]*"|[^,]*)/g;
+const PAIR = /(name|cc|cxx|args|shard|nightly): ("[^"]*"|[^,]*)/g;
 
 export function parseLegs(workflow: string): Leg[] {
   const legs: Leg[] = [];
@@ -31,6 +33,7 @@ export function parseLegs(workflow: string): Leg[] {
       cxx: fields.get('cxx') ?? '',
       args: args === '' ? [] : args.split(/\s+/),
       shard: fields.get('shard') ?? '1/1',
+      nightly: fields.get('nightly') === 'true',
     });
   }
   return legs;

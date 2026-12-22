@@ -677,6 +677,7 @@ asio::awaitable<ToolResult> run_bash(const Args& args, Ctx& ctx) {
         .log_always = background,
         .silence_after_match = args.contains("silence_ms"),
         .silence = silence,
+        .clock = svc.bash.clock,
         .until = std::move(until),
         .grace = svc.bash.kill_grace,
         .pipe_drain = svc.bash.pipe_drain,

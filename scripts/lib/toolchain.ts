@@ -35,9 +35,10 @@ export async function cxxOk(run: Runner, cxx: string): Promise<boolean> {
   return result.code === 0;
 }
 
-/** The C compiler that pairs with a C++ one (g++-14 → gcc-14, clang++-19 → clang-19). */
+/** The C compiler that pairs with a C++ one, given as a name or a path (g++-14 → gcc-14,
+ * /usr/bin/clang++-19 → /usr/bin/clang-19). */
 export const ccFor = (cxx: string): string =>
-  cxx.replace(/^g\+\+/, 'gcc').replace(/^clang\+\+/, 'clang');
+  cxx.replace(/(^|\/)g\+\+(?=[^/]*$)/, '$1gcc').replace(/(^|\/)clang\+\+(?=[^/]*$)/, '$1clang');
 
 /** $CXX when it is capable, else the first capable candidate; undefined when none is. */
 export async function pickCxx(
@@ -71,7 +72,9 @@ export async function needCxx(
 
 /** Refuse (exit 75) naming every missing tool. */
 export function needTools(script: string, tools: readonly string[]): void {
-  const missing = tools.filter((t) => Bun.which(t) === null);
+  // The PATH a child would get: Bun.which alone reads the one this process started with.
+  const PATH = process.env['PATH'] ?? '';
+  const missing = tools.filter((t) => Bun.which(t, { PATH }) === null);
   if (missing.length > 0) throw refuse(`${script}: missing ${missing.join(' ')}: run bin/setup`);
 }
 

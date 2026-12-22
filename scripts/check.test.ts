@@ -1,23 +1,42 @@
 // bin/check's two entry points over a fake runner: which steps a scoped run takes for the paths
 // it is given, what the full gate runs per stage, and the exit codes they end with.
 
-import { afterAll, describe, expect, test } from 'bun:test';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
+import { cpSync, existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { type Ctx, clangNote, full, scoped, stagesFrom, TSAN_LABELS } from './check';
+import { type Ctx, clangNote, full, type Stage, scoped, stagesFrom, TSAN_LABELS } from './check';
 import { EXIT, type ScriptExit } from './lib/exit';
 import { fakeRunner, type Handler } from './lib/fake-runner';
 import { Git } from './lib/git';
 import { Steps } from './lib/log';
 
-const root = join(import.meta.dir, '..');
+const repo = join(import.meta.dir, '..');
 const logs = mkdtempSync(join(tmpdir(), 'lol-check-test-'));
 afterAll(() => rmSync(logs, { recursive: true, force: true }));
 
-function ctx(handler: Handler, env: Record<string, string> = {}) {
+// A checkout of its own with a toolchain that is there: the lint leg, which runs these tests, has
+// no ninja and no vcpkg; and a run of this checkout may hold its build dirs' locks.
+const sandbox = mkdtempSync(join(tmpdir(), 'lol-check-root-'));
+const real = { PATH: process.env['PATH'], VCPKG_ROOT: process.env['VCPKG_ROOT'] };
+beforeAll(() => {
+  cpSync(join(repo, 'CMakePresets.json'), join(sandbox, 'CMakePresets.json'));
+  for (const tool of ['vcpkg', 'cmake', 'ninja', 'python3'])
+    writeFileSync(join(sandbox, tool), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  process.env['PATH'] = `${sandbox}:${real.PATH}`;
+  process.env['VCPKG_ROOT'] = sandbox;
+});
+afterAll(() => {
+  process.env['PATH'] = real.PATH;
+  if (real.VCPKG_ROOT === undefined) delete process.env['VCPKG_ROOT'];
+  else process.env['VCPKG_ROOT'] = real.VCPKG_ROOT;
+  rmSync(sandbox, { recursive: true, force: true });
+});
+
+function ctx(handler: Handler, env: Record<string, string> = {}, root = repo) {
   const fake = fakeRunner(handler);
-  const quiet = { LOL_LOGS: logs, ...env };
+  // A held slot: the same commands on a box with `heavy` and on one without.
+  const quiet = { LOL_LOGS: logs, ULTIMATE_HEAVY_HOLD: '/x', ...env };
   const c: Ctx = {
     root,
     run: fake.run,
@@ -37,7 +56,7 @@ describe('stagesFrom', () => {
   });
   test('--only and --skip keep the gate order', () => {
     expect(stagesFrom('tidy,format', undefined)).toEqual(['format', 'tidy']);
-    expect(stagesFrom(undefined, 'asan,tidy,tsan,bench')).toEqual([
+    expect(stagesFrom(undefined, 'asan,e2e,tidy,tsan,bench')).toEqual([
       'public-tree',
       'format',
       'scripts',
@@ -84,9 +103,9 @@ describe('scoped', () => {
       argv[0] === 'git' && argv.includes('--diff-filter=D')
         ? { stdout: 'src/lol/net/gone.hpp\0' }
         : everyStep(argv, {});
-    const { c, calls } = ctx(gone);
+    const { c, calls } = ctx(gone, {}, sandbox);
     // A deleted header: no format step, but its module's rule still holds.
-    await scoped(c, ['src/lol/net/gone.hpp']).catch(() => undefined);
+    await scoped(c, [join(sandbox, 'src/lol/net/gone.hpp')]).catch(() => undefined);
     const steps = names(calls).filter((n) => !n.startsWith('git '));
     expect(steps.slice(0, 2)).toEqual(['bin/check-public-tree', 'bun scripts/deps.ts']);
   });
@@ -101,6 +120,94 @@ describe('scoped', () => {
 });
 
 describe('full', () => {
+  const listing = JSON.stringify({
+    tests: [
+      { name: 'net: a', command: ['/b/lol_tests', 'net: a'] },
+      {
+        name: 'net: b',
+        command: ['/b/lol_tests', 'net: b'],
+        properties: [{ name: 'LABELS', value: ['net', 'slow'] }],
+      },
+      { name: 'canary', command: ['/b/canary'] },
+      { name: 'e2e/one', command: ['/b/lol_e2e_tests', 'one'] },
+    ],
+  });
+
+  /** The steps the stages run after the toolchain probe, each as one line, with its TMPDIR. */
+  async function stepsOf(stages: Stage[], env: Record<string, string> = {}, red = '') {
+    const ran: { line: string; tmp: string | undefined; tmpThere: boolean }[] = [];
+    const answer: Handler = (argv, o) => {
+      const line = argv.join(' ').replace(/^timeout -k 30s \d+s /, '');
+      if (line.includes('--show-only')) return { stdout: listing };
+      if (!/^(cmake|ctest|bun|bench|bin)\b/.test(line)) return {};
+      const tmp = o.env?.['TMPDIR'];
+      ran.push({ line, tmp, tmpThere: tmp !== undefined && existsSync(tmp) });
+      return red !== '' && line.includes(red) ? { code: 1 } : {};
+    };
+    const held = { CXX: 'g++-14', LOL_JOBS: '1' };
+    const { c } = ctx(answer, { ...held, ...env }, sandbox);
+    const code = await full(c, stages).catch((e: ScriptExit) => e.code);
+    return { code, ran, lines: ran.map((r) => r.line) };
+  }
+
+  test('asan builds everything and leaves the e2e suite to its own stage, on the same build', async () => {
+    const { code, lines } = await stepsOf(['asan', 'e2e']);
+    expect(code).toBe(EXIT.ok);
+    expect(lines).toEqual([
+      'cmake --preset asan --log-level=WARNING',
+      'cmake --build --preset asan -- -k 0',
+      'ctest --preset asan -j 1 -E ^e2e/ --no-tests=error',
+      'ctest --preset asan -j 1 -R ^e2e/ -E _NOT_BUILT$ --no-tests=error',
+    ]);
+  });
+
+  test('e2e alone (the nightly gcc leg) builds only what the suite runs', async () => {
+    const { lines } = await stepsOf(['e2e']);
+    expect(lines[1]).toBe('cmake --build --preset asan --target lol lol_e2e_tests -- -k 0');
+    expect(lines).toHaveLength(3);
+  });
+
+  test('with shards: the unit cases go to the shard runner, the rest to ctest, no e2e case', async () => {
+    const { lines } = await stepsOf(['asan'], { LOL_TEST_SHARDS: '12' });
+    expect(lines[2]).toMatch(/scripts\/shard-run.ts 12 \/b\/lol_tests 2 1$/);
+    expect(lines[3]).toBe('ctest --preset asan -j 1 -I 0,0,0,3');
+  });
+
+  test("the tests' TMPDIR is there while they run and gone after, red or green", async () => {
+    for (const red of ['', '-R ^e2e/']) {
+      const { code, ran } = await stepsOf(['asan', 'e2e'], {}, red);
+      expect(code).toBe(red === '' ? EXIT.ok : EXIT.red);
+      const tests = ran.filter((r) => r.line.startsWith('ctest'));
+      expect(tests.every((t) => t.tmpThere)).toBe(true);
+      expect(new Set(tests.map((t) => t.tmp)).size).toBe(1); // one directory per run
+      expect(existsSync(tests[0]?.tmp ?? '')).toBe(false);
+      expect(ran.filter((r) => r.line.startsWith('cmake')).every((r) => r.tmp === undefined)).toBe(
+        true,
+      );
+    }
+  });
+
+  test('bench alone queues once, for both its steps', async () => {
+    const heavy = join(sandbox, 'fake-heavy');
+    writeFileSync(heavy, '#!/bin/sh\nshift 2\nULTIMATE_HEAVY_HOLD=/slot "$@"\n', { mode: 0o755 });
+    const slots: Record<string, string | undefined> = {};
+    const env: Record<string, string | undefined> = { LOL_LOGS: logs };
+    const { c } = ctx((argv) => {
+      slots[argv.at(-1) ?? ''] = env['ULTIMATE_HEAVY_HOLD'];
+      return {};
+    });
+    const steps = new Steps({
+      script: 'bin/check',
+      root: sandbox,
+      run: c.run,
+      env,
+      write: () => {},
+    });
+    const queue = { heavy, which: () => heavy };
+    expect(await full({ ...c, root: sandbox, steps, env, queue }, ['bench'])).toBe(EXIT.ok);
+    expect(slots).toMatchObject({ 'bench/selftest': '/slot', 'scripts/eval-tests.ts': '/slot' });
+  });
+
   test('the stages selected, in order, and 0', async () => {
     const { c, calls } = ctx(everyStep);
     expect(await full(c, ['public-tree'])).toBe(EXIT.ok);
@@ -118,24 +225,24 @@ describe('full', () => {
   });
 });
 
-test('the tsan stage selects the [concurrency] and e2e labels', () => {
-  expect(TSAN_LABELS.split('|').sort()).toEqual(['concurrency', 'e2e']);
+test('the tsan stage selects the [concurrency] and e2e labels, without the long soak', () => {
+  expect(TSAN_LABELS.join(' ')).toBe('-L concurrency|e2e -LE ^soak$');
 });
 
 test('a Clang build says in the summary that the GCC-only warnings are graded elsewhere', async () => {
   const said: string[] = [];
   const fake = fakeRunner(() => ({}));
   const c: Ctx = {
-    root,
+    root: repo,
     run: fake.run,
     steps: new Steps({
       script: 'bin/check',
-      root,
+      root: repo,
       run: fake.run,
       env: { LOL_LOGS: logs },
       write: (t) => said.push(t),
     }),
-    git: new Git(fake.run, root),
+    git: new Git(fake.run, repo),
     env: {},
   };
   clangNote(c, 'clang++-19');

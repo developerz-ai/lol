@@ -1,10 +1,23 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { builds, doctor, linters } from './doctor';
+import { builds, ccache, doctor, linters, tidyCache } from './doctor';
+import { BUILD_LOCK } from './lib/cmake';
 import { type Runner, run } from './lib/exec';
+import { fakeRunner } from './lib/fake-runner';
+import { tryLock } from './lib/lock';
 import { shq } from './lib/terminal';
+import { TidyCache } from './lib/tidy-cache';
 
 // A throwaway repo with an origin: every worktree state doctor tells apart. gh is absent (its
 // auth check fails), so only git decides; HOME and vcpkg point into the temp dir.
@@ -237,6 +250,120 @@ describe('build dirs', () => {
       expect(text).toContain('configured for another dependency set');
     } finally {
       rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("a seat's build dir", () => {
+  const DAY = 86_400_000;
+  /** A checkout with these build dirs, each last built `days` ago. */
+  const checkout = (dirs: Readonly<Record<string, number>>): string => {
+    const root = mkdtempSync(join(tmpdir(), 'lol-doctor-seats-'));
+    copyFileSync(join(import.meta.dir, '..', 'CMakePresets.json'), join(root, 'CMakePresets.json'));
+    writeFileSync(join(root, 'vcpkg.json'), '{"name":"lol"}\n');
+    for (const [name, days] of Object.entries(dirs)) {
+      const dir = join(root, 'build', name);
+      mkdirSync(dir, { recursive: true });
+      const at = new Date(Date.now() - days * DAY);
+      const files = ['CMakeCache.txt', '.ninja_log', BUILD_LOCK];
+      for (const file of files) writeFileSync(join(dir, file), '');
+      for (const path of [...files.map((file) => join(dir, file)), dir]) utimesSync(path, at, at);
+    }
+    return root;
+  };
+  const check = async (root: string) => {
+    const r = { lines: [] as string[], fixes: 0 };
+    await builds(r, run, root);
+    return { text: r.lines.join('\n'), fixes: r.fixes };
+  };
+
+  test('one in use is ok; one idle for two days is named with the command that removes it', async () => {
+    const root = checkout({ 'debug@busy': 0, 'debug@gone': 3 });
+    try {
+      const { text, fixes } = await check(root);
+      expect(fixes).toBe(1);
+      expect(text).toMatch(/ok {4}build\/debug@busy .*a seat's, last used 0 h ago/);
+      expect(text).toMatch(/FIX {3}build\/debug@gone .*3 days: rm -rf build\/debug@gone/);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test('one that a run holds is in use, however old its files look', async () => {
+    const root = checkout({ 'debug@slow': 9 });
+    try {
+      using lock = tryLock(join(root, 'build/debug@slow', BUILD_LOCK));
+      expect(lock).toBeDefined();
+      const before = new Date(Date.now() - 9 * DAY);
+      utimesSync(join(root, 'build/debug@slow', BUILD_LOCK), before, before);
+      const { text, fixes } = await check(root);
+      expect(fixes).toBe(0);
+      expect(text).toMatch(/ok {4}build\/debug@slow .*in use/);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("a directory without our runs' lock, an unknown preset's or a symlink is no seat's", async () => {
+    const root = checkout({ 'ag-notes': 9, 'debug@notes': 9, 'other@ui': 9 });
+    try {
+      rmSync(join(root, 'build/debug@notes', BUILD_LOCK));
+      symlinkSync(join(root, 'build/other@ui'), join(root, 'build/debug@link'));
+      const { text } = await check(root);
+      for (const name of ['ag-notes', 'debug@notes', 'other@ui', 'debug@link'])
+        expect(text).toMatch(new RegExp(`build/${name} .*is not a preset's build dir`));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('the caches', () => {
+  const stats = (sizeKiB: number, maxKiB: number, cleanups: number): Runner =>
+    fakeRunner(() => ({
+      stdout: `cache_miss\t9\ncache_size_kibibyte\t${sizeKiB}\ncleanups_performed\t${cleanups}\nmax_cache_size_kibibyte\t${maxKiB}\n`,
+    })).run;
+  const ccacheLines = async (runner: Runner): Promise<string> => {
+    const r = { lines: [] as string[], fixes: 0 };
+    await ccache(r, runner, () => '/usr/bin/ccache');
+    expect(r.fixes).toBe(0); // the size is the user's call
+    return r.lines.join('\n');
+  };
+
+  test('a full ccache that evicts is a note with the line that grows it', async () => {
+    const gib = 1024 * 1024;
+    expect(await ccacheLines(stats(5.04 * gib, 5 * gib, 7538))).toMatch(
+      /note .*5\.0 of 5\.0 GiB.*7538 cleanups.*ccache -M 20G/,
+    );
+    expect(await ccacheLines(stats(20 * gib, 20 * gib, 3))).toContain('ccache -M 40G');
+  });
+
+  test('room left, no limit, or an old ccache that does not say its limit: no note', async () => {
+    const gib = 1024 * 1024;
+    expect(await ccacheLines(stats(3 * gib, 5 * gib, 7538))).not.toContain('-M');
+    expect(await ccacheLines(stats(30 * gib, 0, 7538))).not.toContain('-M');
+  });
+
+  test('clang-tidy results unused for 14 days are noted, and removed by --prune', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'lol-doctor-tidy-'));
+    try {
+      const cache = new TidyCache(join(dir, 'lol-tidy'));
+      const [used, old] = ['ab'.padEnd(64, '0'), 'cd'.padEnd(64, '0')];
+      for (const key of [used, old]) cache.put(key, { log: '', dropped: 0 });
+      const then = new Date(Date.now() - 15 * 86_400_000);
+      utimesSync(join(cache.dir, 'cd', old.slice(2)), then, then);
+      const lines = async (prune: boolean): Promise<string> => {
+        const r = { lines: [] as string[], fixes: 0 };
+        await tidyCache(r, run, cache.dir, prune);
+        expect(r.fixes).toBe(0);
+        return r.lines.join('\n');
+      };
+      expect(await lines(false)).toMatch(/2 clean results.*\n.*1 .*bin\/doctor --prune/);
+      expect(await lines(true)).toContain('removed 1');
+      expect(cache.get(used)).toBeDefined();
+      expect(cache.get(old)).toBeUndefined();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

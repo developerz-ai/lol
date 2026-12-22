@@ -84,12 +84,15 @@ TEST_CASE("executor: reads of one step run side by side on the pool, results in 
     lol::test::ToolHarness h;
     // Twelve files: each timing reads six of its own, so neither finds the other's line index
     // cached; both read from the page cache, which writing them just filled.
-    for (int i = 0; i < 12; ++i) {
+    for (int i = 0; i < 6; ++i) {
+        const auto name = std::format("file {} line ", i);
         std::string text;
-        for (int line = 0; line < 200'000; ++line) {
-            text += std::format("file {} line {}\n", i % 6, line);
+        for (int line = 0; line < 80'000; ++line) {
+            text += name + std::to_string(line) + '\n';
         }
+        REQUIRE(text.size() > kMapAboveBytes); // read through a mapping, on the pool
         lol::test::put(h.dir, std::format("f{}.txt", i), text);
+        lol::test::put(h.dir, std::format("f{}.txt", i + 6), text);
     }
     Registry registry;
     REQUIRE(register_builtins(registry, BuiltinOptions{}));

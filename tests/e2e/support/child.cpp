@@ -217,6 +217,22 @@ void Child::pump(std::chrono::milliseconds budget) {
     }
 }
 
+bool Child::read_until(std::chrono::milliseconds limit, const std::function<bool()>& done) {
+    constexpr std::chrono::milliseconds kLook{20};
+    const auto deadline = Clock::now() + limit;
+    while (!done()) {
+        if (Clock::now() >= deadline) {
+            return false;
+        }
+        if (out_fd_ < 0 && err_fd_ < 0) { // its output has ended: only the wait is left
+            (void)::poll(nullptr, 0, static_cast<int>(kLook.count()));
+        } else {
+            pump(kLook); // back at once when it wrote something
+        }
+    }
+    return true;
+}
+
 bool Child::try_reap(int options) {
     if (exit_ || pid_ < 0) {
         return exit_.has_value();
@@ -292,6 +308,21 @@ bool Child::write(std::string_view bytes) {
 bool Child::raw_terminal() const {
     termios t{};
     return in_fd_ >= 0 && ::tcgetattr(in_fd_, &t) == 0 && (t.c_lflag & IEXTEN) == 0;
+}
+
+bool Child::input_read() const {
+    // The child's side of the terminal, opened for this question only: held open, it would hide
+    // that the child is gone.
+    int keys = ::ioctl(in_fd_, TIOCGPTPEER, O_RDWR | O_NOCTTY | O_CLOEXEC);
+    if (keys < 0) {
+        return false;
+    }
+    // poll(2), not FIONREAD: a write returns before the kernel has handed its bytes to the other
+    // side, and poll waits for that before it says that there is nothing to read.
+    pollfd unread{.fd = keys, .events = POLLIN, .revents = 0};
+    const bool none = ::poll(&unread, 1, 0) == 0;
+    close_fd(keys);
+    return none;
 }
 
 bool Child::cooked_terminal() const {

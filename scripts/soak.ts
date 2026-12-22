@@ -1,31 +1,37 @@
 // bin/soak: the long soak, run by hand. The e2e soak test with many more steps: a run of days on a
 // clock 2000 times faster, through outages, cut replies, a usage limit, compactions and a kill -9.
-// CI runs the same test with 300 steps; this one has no ctest timeout.
+// Then the scale test at full size. CI runs the same two smaller (90 steps, 20k lines a PR); these
+// have no ctest timeout.
 
 import { join } from 'node:path';
 import { flagString, onlyFlags, parseArgs } from './lib/args';
-import { build, configure } from './lib/cmake';
+import { build, buildDir, configure, useSeat } from './lib/cmake';
 import { run } from './lib/exec';
 import { EXIT, main, usage } from './lib/exit';
+import { Holds } from './lib/holds';
 import { Steps } from './lib/log';
 import { needCxx, needTools, needVcpkg } from './lib/toolchain';
 
 export const HELP = `Usage: bin/soak [--steps N] [--preset debug|release]
-  --steps N    steps of the run, 300 to 1000000 (default 3000; CI runs 300)
+  --steps N    steps of the run, 300 to 1000000 (default 3000; CI runs 90)
   --preset p   the build to soak (default debug; release for RSS figures closer to a user's)
 
-Builds the preset, then runs the e2e test tagged [soak] with LOL_SOAK_STEPS=N. It asserts that
-every step ran once, nothing was forgotten across compactions, and that RSS, open fds and lol.db
-stop growing. Output: one summary line plus the test's own figures (steps, compactions, outages,
-RSS and fds early → late, lol.db size); full log in tmp/lol/soak/last/.
+Builds the preset, then runs two e2e tests:
+  [soak]    LOL_SOAK_STEPS=N: every step ran once, nothing was forgotten across compactions, and
+            RSS, open fds and lol.db stop growing
+  [scale]   LOL_SCALE_LINES=100000: three PRs of 100k changed lines each reach met (CI: 20k)
+Output: one summary line plus the tests' own figures (steps, compactions, outages, RSS and fds
+early → late, lol.db size; PRs, lines); full log in tmp/lol/soak/last/. LOL_SEAT=<name> builds in
+build/<preset>@<name>, as in bin/test.
 
 Exit codes: 0 pass · 64 bad usage · 75 a tool, vcpkg or a C++23 compiler is missing · 1 red`;
 
 const SCRIPT = 'bin/soak';
 const PRESETS = ['debug', 'release'];
-// Fewer steps make too few requests for every fault: the usage limit comes at request 211.
+// The gate's 90 steps show that every fault is survived; whether memory stays flat takes longer.
 const MIN_STEPS = 300;
 const MAX_STEPS = 1_000_000;
+const SCALE_LINES = '100000';
 
 /** The validated options, or undefined for help; throws exit 64 on a bad value. */
 export function soakOptions(
@@ -45,9 +51,10 @@ export function soakOptions(
   return { steps, preset };
 }
 
-/** The test's one line of figures (its WARN), without the prefix; undefined when absent. */
+/** The tests' lines of figures (their WARNs, one each); undefined when there is none. */
 export function figures(log: string): string | undefined {
-  return /^\s*soak: (.+)$/m.exec(log)?.[1];
+  const lines = [...log.matchAll(/^\s*((?:soak|scale): .+)$/gm)].map((m) => m[1]);
+  return lines.length > 0 ? lines.join(' · ') : undefined;
 }
 
 if (import.meta.main) {
@@ -62,13 +69,19 @@ if (import.meta.main) {
     needTools(SCRIPT, ['cmake', 'ninja']);
     needVcpkg(SCRIPT);
     const cxx = await needCxx(run, SCRIPT);
-    const out = new Steps({ script: SCRIPT, root, run });
+    const out = new Steps({ script: `${SCRIPT}${useSeat(SCRIPT)}`, root, run });
+    using holds = new Holds({ script: SCRIPT, root, run, steps: out });
+    await holds.build(preset);
     await configure(out, root, preset, cxx);
     await build(out, root, preset, ['lol_e2e_tests']);
-    const binary = join(root, 'build', preset, 'tests', 'e2e', 'lol_e2e_tests');
-    await out.step('soak', [binary, '[soak]'], {
+    const binary = join(buildDir(root, preset), 'tests', 'e2e', 'lol_e2e_tests');
+    await out.step('soak', [binary, '[soak],[scale]'], {
       cwd: root,
-      env: { LOL_SOAK_STEPS: String(steps) },
+      env: {
+        ...(await holds.testEnv()),
+        LOL_SOAK_STEPS: String(steps),
+        LOL_SCALE_LINES: SCALE_LINES,
+      },
       heavy: true,
     });
     const log = await Bun.file(out.logFor('soak') ?? '').text();

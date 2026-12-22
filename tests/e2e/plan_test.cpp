@@ -13,7 +13,6 @@
 #include <algorithm>
 #include <chrono>
 #include <cstddef>
-#include <cstdlib>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -171,8 +170,7 @@ struct Rig {
                "*) echo 'Logged in to github.com as e2e' ;;\n"
                "esac\n";
         std::filesystem::permissions(bin / "gh", std::filesystem::perms::owner_all);
-        const char* path = std::getenv("PATH"); // NOLINT(concurrency-mt-unsafe): no session yet
-        world.set(std::format("PATH={}:{}", bin.string(), path ? path : "/usr/bin:/bin"));
+        world.path_first(bin);
         return world;
     }
 

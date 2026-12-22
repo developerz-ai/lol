@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <expected>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -211,11 +212,19 @@ resolve_dirs(const std::filesystem::path& p);
 [[nodiscard]] std::expected<std::filesystem::path, std::string>
 write_target(const std::filesystem::path& p);
 
+// Flushes the whole file system `fd` is on, or every one for -1: how a write into a directory that
+// cannot be opened is made durable. As the syscalls: 0, or -1 with errno set.
+using SyncFs = std::function<int(int fd)>;
+[[nodiscard]] int sync_file_system(int fd) noexcept;
+
 // temp file in the same dir (O_EXCL|O_CLOEXEC) → mode of the old file → write → fsync → rename →
 // fsync the directory. A symlink chain is written through to its final target (created when the
-// link dangles); a file with more than one hard link is refused, unchanged.
-[[nodiscard]] std::expected<void, std::string> write_atomic(const std::filesystem::path& p,
-                                                            std::string_view content);
+// link dangles); a file with more than one hard link is refused, unchanged. `sync_fs`: a test's
+// own, so a case does not wait for every dirty page on the disk.
+[[nodiscard]] std::expected<void, std::string>
+write_atomic(const std::filesystem::path& p,
+             std::string_view content,
+             const SyncFs& sync_fs = sync_file_system);
 
 // The same for what lol itself saves (command output, pages, request bodies): always 0600.
 [[nodiscard]] std::expected<void, std::string> write_private(const std::filesystem::path& p,

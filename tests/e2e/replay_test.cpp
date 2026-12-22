@@ -46,8 +46,6 @@
 #include <SQLiteCpp/Statement.h>
 #include <boost/json.hpp>
 #include <catch2/catch_test_macros.hpp>
-#include <catch2/generators/catch_generators.hpp>
-#include <catch2/generators/catch_generators_range.hpp>
 
 #include <algorithm>
 #include <cstddef>
@@ -55,29 +53,21 @@
 #include <format>
 #include <fstream>
 #include <iterator>
+#include <ranges>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
+
+#ifndef LOL_E2E_REPLAYS
+#error "LOL_E2E_REPLAYS must list the files in fixtures/replays (set by CMake)"
+#endif
 
 using namespace lol::e2e;
 namespace json = boost::json;
 
 namespace {
-
-std::filesystem::path replays_dir() {
-    return fixtures_dir() / "replays";
-}
-
-std::vector<std::string> replay_names() {
-    std::vector<std::string> names;
-    for (const auto& entry : std::filesystem::directory_iterator(replays_dir())) {
-        if (entry.path().extension() == ".json") {
-            names.push_back(entry.path().filename().string());
-        }
-    }
-    std::ranges::sort(names);
-    return names;
-}
 
 std::string bytes(const json::value& v) {
     if (v.is_string()) {
@@ -227,110 +217,138 @@ void check_file(const FixtureRepo& repo, const std::string& rel, const json::obj
     }
 }
 
-} // namespace
+// Plays fixtures/replays/<name> to its recorded end.
+void play(const std::string& name) {
+    std::ifstream in(fixtures_dir() / "replays" / name, std::ios::binary);
+    const std::string text(std::istreambuf_iterator<char>(in), {});
+    const auto replay = json::parse(text).as_object();
+    INFO(name << ": " << replay.at("why").as_string());
 
-TEST_CASE("e2e: every replay in fixtures/replays reaches its recorded end", "[e2e][replay]") {
-    const auto names = replay_names();
-    REQUIRE(names.size() >= 10);
-    const auto name = GENERATE_COPY(Catch::Generators::from_range(names));
-    DYNAMIC_SECTION(name) {
-        std::ifstream in(replays_dir() / name, std::ios::binary);
-        const std::string text(std::istreambuf_iterator<char>(in), {});
-        const auto replay = json::parse(text).as_object();
-        INFO(name << ": " << replay.at("why").as_string());
+    auto model = script(replay);
+    auto provider = FakeProvider::start(model.responder());
+    REQUIRE(provider.has_value());
+    auto repo = FixtureRepo::create(replay.at("fixture").as_string(), {.with_origin = false});
+    REQUIRE(repo.has_value());
+    if (const auto* files = replay.if_contains("files")) {
+        for (const auto& [rel, content] : files->as_object()) {
+            write_file(inside(repo->root(), rel), bytes(content));
+        }
+        REQUIRE(repo->git({"add", "-A"}).has_value());
+        REQUIRE(repo->git({"commit", "-q", "-m", "replay files"}).has_value());
+    }
+    if (const auto* branch = replay.if_contains("branch")) {
+        REQUIRE(repo->git({"checkout", "-q", "-b", bytes(*branch)}).has_value());
+    }
+    LolWorld world{(*provider)->base_url()};
+    std::vector<std::string> args;
+    if (const auto* given = replay.if_contains("args")) {
+        for (const auto& a : given->as_array()) {
+            args.push_back(bytes(a));
+        }
+    } else {
+        args = {"-p", bytes(replay.at("ask"))};
+    }
+    const auto* stdin_data = replay.if_contains("stdin");
+    const auto result =
+        world.run(repo->root(), args, stdin_data ? bytes(*stdin_data) : std::string{});
+    REQUIRE(result.has_value());
+    INFO(show(*result));
+    INFO("strict refusals:\n" << (*provider)->refusals_text());
+    INFO("script misses:\n" << model.misses_text());
 
-        auto model = script(replay);
-        auto provider = FakeProvider::start(model.responder());
-        REQUIRE(provider.has_value());
-        auto repo = FixtureRepo::create(replay.at("fixture").as_string(), {.with_origin = false});
-        REQUIRE(repo.has_value());
-        if (const auto* files = replay.if_contains("files")) {
-            for (const auto& [rel, content] : files->as_object()) {
-                write_file(inside(repo->root(), rel), bytes(content));
-            }
-            REQUIRE(repo->git({"add", "-A"}).has_value());
-            REQUIRE(repo->git({"commit", "-q", "-m", "replay files"}).has_value());
-        }
-        if (const auto* branch = replay.if_contains("branch")) {
-            REQUIRE(repo->git({"checkout", "-q", "-b", bytes(*branch)}).has_value());
-        }
-        LolWorld world{(*provider)->base_url()};
-        std::vector<std::string> args;
-        if (const auto* given = replay.if_contains("args")) {
-            for (const auto& a : given->as_array()) {
-                args.push_back(bytes(a));
-            }
-        } else {
-            args = {"-p", bytes(replay.at("ask"))};
-        }
-        const auto* stdin_data = replay.if_contains("stdin");
-        const auto result =
-            world.run(repo->root(), args, stdin_data ? bytes(*stdin_data) : std::string{});
-        REQUIRE(result.has_value());
-        INFO(show(*result));
-        INFO("strict refusals:\n" << (*provider)->refusals_text());
-        INFO("script misses:\n" << model.misses_text());
-
-        const auto& expect = replay.at("expect").as_object();
-        CHECK((*provider)->refusals().empty());
-        CHECK(model.misses().empty());
-        CHECK(model.main_served() == replay.at("main").as_array().size());
-        CHECK(result->exit.code == expect.at("exit").as_int64());
-        if (const auto* files = expect.if_contains("files")) {
-            for (const auto& [rel, want] : files->as_object()) {
-                check_file(*repo, std::string{rel}, want.as_object());
-            }
-        }
-        const auto requests = (*provider)->requests();
-        if (const auto* calls = expect.if_contains("calls")) {
-            for (const auto& [id, want] : calls->as_object()) {
-                INFO("call " << std::string_view{id});
-                const auto sent = sent_tool_result(requests, id);
-                REQUIRE(sent.has_value());
-                const auto got = sent.value_or(SentToolResult{});
-                INFO(got.text);
-                CHECK(got.is_error == !want.as_object().at("ok").as_bool());
-                if (const auto* contains = want.as_object().if_contains("contains")) {
-                    CHECK(got.text.contains(bytes(*contains)));
-                }
-            }
-        }
-        if (const auto* stdout_has = expect.if_contains("stdout")) {
-            for (const auto& s : stdout_has->as_array()) {
-                CHECK(result->out.contains(bytes(s)));
-            }
-        }
-        if (const auto* want = expect.if_contains("request")) {
-            const auto first = std::ranges::find_if(requests, [](const HttpRequest& r) {
-                return lol::test::strict::wire_of(r.method, r.target).has_value();
-            });
-            REQUIRE(first != requests.end());
-            INFO("first model call: " << first->body);
-            CHECK(holds(json::parse(first->body), *want));
-        }
-        const auto rows = stored(world);
-        for (const auto& row : rows) {
-            INFO("stored: " << row);
-            CHECK(lol::test::strict::detail::bad_utf8_at(row) == std::string_view::npos);
-        }
-        if (const auto* stored_has = expect.if_contains("stored")) {
-            for (const auto& s : stored_has->as_array()) {
-                const auto want = bytes(s);
-                INFO("stored text: " << want);
-                CHECK(
-                    std::ranges::any_of(rows, [&](const auto& row) { return row.contains(want); }));
-            }
-        }
-        std::size_t sent_bytes = 0;
-        for (const auto& r : requests) {
-            sent_bytes += r.method == "POST" ? r.body.size() : 0;
-        }
-        INFO("bytes sent to the model: " << sent_bytes);
-        if (const auto* recorded = expect.if_contains("bytes_sent")) {
-            const auto ceiling = static_cast<std::size_t>(recorded->as_int64()) * 6 / 5;
-            CHECK(sent_bytes <= ceiling);
-        } else {
-            FAIL_CHECK(std::format("no bytes_sent: record {} as the replay's", sent_bytes));
+    const auto& expect = replay.at("expect").as_object();
+    CHECK((*provider)->refusals().empty());
+    CHECK(model.misses().empty());
+    CHECK(model.main_served() == replay.at("main").as_array().size());
+    CHECK(result->exit.code == expect.at("exit").as_int64());
+    if (const auto* files = expect.if_contains("files")) {
+        for (const auto& [rel, want] : files->as_object()) {
+            check_file(*repo, std::string{rel}, want.as_object());
         }
     }
+    const auto requests = (*provider)->requests();
+    if (const auto* calls = expect.if_contains("calls")) {
+        for (const auto& [id, want] : calls->as_object()) {
+            INFO("call " << std::string_view{id});
+            const auto sent = sent_tool_result(requests, id);
+            REQUIRE(sent.has_value());
+            const auto got = sent.value_or(SentToolResult{});
+            INFO(got.text);
+            CHECK(got.is_error == !want.as_object().at("ok").as_bool());
+            if (const auto* contains = want.as_object().if_contains("contains")) {
+                CHECK(got.text.contains(bytes(*contains)));
+            }
+        }
+    }
+    if (const auto* stdout_has = expect.if_contains("stdout")) {
+        for (const auto& s : stdout_has->as_array()) {
+            CHECK(result->out.contains(bytes(s)));
+        }
+    }
+    if (const auto* want = expect.if_contains("request")) {
+        const auto first = std::ranges::find_if(requests, [](const HttpRequest& r) {
+            return lol::test::strict::wire_of(r.method, r.target).has_value();
+        });
+        REQUIRE(first != requests.end());
+        INFO("first model call: " << first->body);
+        CHECK(holds(json::parse(first->body), *want));
+    }
+    const auto rows = stored(world);
+    for (const auto& row : rows) {
+        INFO("stored: " << row);
+        CHECK(lol::test::strict::detail::bad_utf8_at(row) == std::string_view::npos);
+    }
+    if (const auto* stored_has = expect.if_contains("stored")) {
+        for (const auto& s : stored_has->as_array()) {
+            const auto want = bytes(s);
+            INFO("stored text: " << want);
+            CHECK(std::ranges::any_of(rows, [&](const auto& row) { return row.contains(want); }));
+        }
+    }
+    std::size_t sent_bytes = 0;
+    for (const auto& r : requests) {
+        sent_bytes += r.method == "POST" ? r.body.size() : 0;
+    }
+    INFO("bytes sent to the model: " << sent_bytes);
+    if (const auto* recorded = expect.if_contains("bytes_sent")) {
+        const auto ceiling = static_cast<std::size_t>(recorded->as_int64()) * 6 / 5;
+        CHECK(sent_bytes <= ceiling);
+    } else {
+        FAIL_CHECK(std::format("no bytes_sent: record {} as the replay's", sent_bytes));
+    }
+}
+
+class Replay final : public Catch::ITestInvoker {
+public:
+    explicit Replay(std::string name) : name_(std::move(name)) {}
+
+    void invoke() const override { play(name_); }
+
+private:
+    std::string name_;
+};
+
+// A test case per file, as TEST_CASE makes one per block: ctest runs them side by side, and names
+// the one that is red. The names come from the build, which globs the directory.
+int register_replays() {
+    int count = 0;
+    for (const auto part : std::views::split(std::string_view{LOL_E2E_REPLAYS}, ',')) {
+        const std::string name{std::string_view{part}};
+        const auto title =
+            std::format("e2e: replay {}", std::filesystem::path{name}.stem().string());
+        const Catch::AutoReg registered{Catch::Detail::make_unique<Replay>(name),
+                                        CATCH_INTERNAL_LINEINFO,
+                                        Catch::StringRef{},
+                                        Catch::NameAndTags{title, "[e2e][replay]"}};
+        ++count;
+    }
+    return count;
+}
+
+const int kReplays = register_replays(); // NOLINT(cert-err58-cpp): out of memory at start ends it
+
+} // namespace
+
+TEST_CASE("e2e: the recorded replays are test cases of their own", "[e2e][replay]") {
+    CHECK(kReplays >= 10);
 }

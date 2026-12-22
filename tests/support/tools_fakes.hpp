@@ -13,6 +13,9 @@
 
 #include "support/process_state.hpp"
 #include "support/temp_dir.hpp"
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/io_context.hpp>
@@ -25,10 +28,12 @@
 #include <fstream>
 #include <future>
 #include <initializer_list>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -72,6 +77,17 @@ T run(boost::asio::io_context& io, boost::asio::awaitable<T> aw) {
     return fut.get();
 }
 
+// Waits for what another thread does, with no io_context to run: returns pred(), at the latest
+// after `cap` (the way out of a red run, never the expected wait).
+template <typename Pred>
+bool poll_until(Pred pred, std::chrono::milliseconds cap = std::chrono::seconds(30)) {
+    const auto end = std::chrono::steady_clock::now() + cap;
+    while (!pred() && std::chrono::steady_clock::now() < end) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return pred();
+}
+
 // Runs the io_context until pred() holds or the deadline passes; returns pred().
 template <typename Pred>
 bool run_until(boost::asio::io_context& io,
@@ -80,11 +96,39 @@ bool run_until(boost::asio::io_context& io,
     const auto end = std::chrono::steady_clock::now() + deadline;
     io.restart();
     while (!pred() && std::chrono::steady_clock::now() < end) {
-        io.run_for(std::chrono::milliseconds(20));
+        io.run_one_for(std::chrono::milliseconds(20)); // one handler, then pred() again
         io.restart();
     }
     return pred();
 }
+
+// A fifo in `dir` the test writes and a command reads (`read -r _ < '<path>'`, `cat '<path>'`): the
+// test decides when the command goes on, not a sleep racing a loaded machine. The test holds it
+// open both ways, so the command's open never blocks and nothing said is lost before it reads; it
+// sees end of file once the test closed it (close only what the command has opened).
+class TalkPipe {
+public:
+    explicit TalkPipe(const TempDir& dir, std::string_view name = "talk") : path_(dir / name) {
+        if (::mkfifo(path_.c_str(), 0600) != 0) {
+            throw std::runtime_error("mkfifo failed: " + path_.string());
+        }
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg)
+        fd_ = tools::UniqueFd(::open(path_.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC));
+    }
+
+    [[nodiscard]] std::string path() const { return path_.string(); }
+
+    // False when it was not taken whole (closed, or over the pipe's 64 KiB with no reader).
+    [[nodiscard]] bool say(std::string_view text) {
+        return ::write(fd_.get(), text.data(), text.size()) == static_cast<ssize_t>(text.size());
+    }
+
+    void close() { fd_ = tools::UniqueFd(); }
+
+private:
+    std::filesystem::path path_;
+    tools::UniqueFd fd_;
+};
 
 struct ToolHarness {
     boost::asio::io_context io;
@@ -117,6 +161,24 @@ struct ToolHarness {
         auto c = ctx();
         auto r = run(io, tool.run(args, c));
         cwd = c.cwd;
+        return r;
+    }
+
+    // A call left running: the test runs `io` until it is done, and may act meanwhile.
+    struct Running {
+        tools::Ctx ctx;
+        boost::json::object args;
+        std::future<tools::ToolResult> result;
+
+        [[nodiscard]] bool done() const {
+            return result.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+        }
+    };
+
+    std::unique_ptr<Running> start(const tools::Tool& tool, boost::json::object args) {
+        auto r =
+            std::make_unique<Running>(Running{.ctx = ctx(), .args = std::move(args), .result = {}});
+        r->result = boost::asio::co_spawn(io, tool.run(r->args, r->ctx), boost::asio::use_future);
         return r;
     }
 

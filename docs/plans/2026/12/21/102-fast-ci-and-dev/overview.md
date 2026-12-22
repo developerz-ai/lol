@@ -12,7 +12,7 @@
 |---|---|---|---|
 | Typical code PR, wall | 399-511 s, median 444 s (7.4 min, before #140); long pole now gcc-14: ~37 s setup + 238-321 s `bin/check`, of it e2e 140-219 s | ≤ 4.5 min | D1, D2, D3, D5 |
 | Big-change PR (#140), wall | 19.5 min: tidy legs 909-1150 s (scope = all because CMake changed) | ~10 min (then bound by the 593 s cold ASan build) | D4 |
-| Nightly | 21.7-31.1 min (tidy 907-1363 s per leg) | ≤ 10 min warm | D4 |
+| Nightly | 21.7-31.1 min (tidy 907-1363 s per leg) | ≤ 10 min warm, given up on 2026-12-22: its tidy legs read no cache (17-25 min) | D4 |
 | `bin/test` | 62-66 s | ~35 s | D3, D5, D7 |
 | `bin/check <one .cpp>` rerun | 54 s (tidy 34 s) | ~20 s | D4 |
 | one `.cpp` edit → `lol_tests` | 16.8 s (archive 8.3 s) | ~10 s | D6 |
@@ -65,7 +65,7 @@
 ## Done when
 
 - A small code PR (≤ 5 ccache misses) is green in ≤ 4.5 min wall, median of 3 runs; each leg's `bin/check` ≤ 3.5 min.
-- The nightly is ≤ 10 min with warm vcpkg; a CMake-only PR's tidy legs ≤ 3 min each.
+- The nightly lints every file without the tidy cache, so a wrong clean in it lives a day at most (17-25 min a leg); a CMake-only PR's tidy legs ≤ 3 min each.
 - On an idle 8-core box: `bin/test` ≤ 35 s; `bin/check <one .cpp>` rerun ≤ 20 s; one `.cpp` edit → `lol_tests` relinked ≤ 10 s.
 - No gate case over 10 s but the soak; the walk and paste cases 50× green under `ctest -j16` load.
 - `docs/idea/12` and `00` § Limits carry the measured numbers (met or not).

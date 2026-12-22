@@ -1,9 +1,12 @@
 // The gate's unit tests as Catch2 shards: a few processes of lol_tests, each running a slice of
-// its test cases, instead of one ctest process per TEST_CASE (1,600 of them, each paying the
+// its test cases, instead of one ctest process per TEST_CASE (2,400 of them, each paying the
 // sanitizer runtime's start). Opt in with LOL_TEST_SHARDS=<n>; ctest keeps one entry per test
-// case, so `ctest -R <name>` selects exactly as before. Everything that is not a lol_tests case
-// (e2e, canaries, the binary's own checks) still runs through ctest.
+// case, so `ctest -R <name>` selects exactly as before. The [slow] cases are sliced apart and start
+// first: a long case that starts last ends the step alone. Everything that is not a lol_tests case
+// (canaries, the binary's own checks) still runs through ctest; the end-to-end suite is a stage of
+// its own.
 
+import { E2E_CASES } from './ctest';
 import type { Runner, RunResult } from './exec';
 
 /** The binary the shards run: every tests/*_test.cpp in one Catch2 program (CMakeLists.txt). */
@@ -17,7 +20,9 @@ export function shardCount(text: string | undefined): number | undefined {
 }
 
 interface ShownTest {
+  readonly name?: string;
   readonly command?: readonly string[];
+  readonly properties?: readonly { readonly name: string; readonly value: unknown }[];
 }
 
 export interface CtestSplit {
@@ -25,7 +30,9 @@ export interface CtestSplit {
   readonly binary: string | undefined;
   /** How many ctest entries the shards replace. */
   readonly unitCases: number;
-  /** 1-based ctest numbers of everything else, for `ctest -I 0,0,0,<n>,…`. */
+  /** How many of those are labelled slow (Catch2's [slow]). */
+  readonly slowCases: number;
+  /** 1-based ctest numbers of everything else but the e2e suite, for `ctest -I 0,0,0,<n>,…`. */
   readonly others: number[];
 }
 
@@ -34,22 +41,41 @@ export function splitCtest(json: string): CtestSplit {
   const tests = (JSON.parse(json) as { tests?: ShownTest[] }).tests ?? [];
   let binary: string | undefined;
   let unitCases = 0;
+  let slowCases = 0;
   const others: number[] = [];
+  const e2e = new RegExp(E2E_CASES);
   tests.forEach((t, i) => {
     const exe = t.command?.[0];
     if (exe !== undefined && exe.split('/').at(-1) === UNIT_BINARY) {
       binary = exe;
       unitCases += 1;
-    } else {
+      const labels = t.properties?.find((p) => p.name === 'LABELS')?.value;
+      if (Array.isArray(labels) && labels.includes('slow')) slowCases += 1;
+    } else if (!e2e.test(t.name ?? '')) {
       others.push(i + 1);
     }
   });
-  return { binary, unitCases, others };
+  return { binary, unitCases, slowCases, others };
 }
 
-/** The argv of shard k (0-based) of n: the same cases ctest runs, in declaration order. */
-export const shardArgv = (binary: string, k: number, n: number): string[] => [
+/** One process: shard k (0-based) of the n slices of the cases `spec` selects. */
+export interface Shard {
+  readonly spec: string;
+  readonly k: number;
+  readonly n: number;
+}
+
+/** The shards of a binary with `cases` cases, `slow` of them [slow]: those first, n at most each. */
+export function shardsOf(n: number, cases: number, slow: number): Shard[] {
+  const slices = (spec: string, count: number): Shard[] =>
+    Array.from({ length: Math.min(n, count) }, (_, k) => ({ spec, k, n: Math.min(n, count) }));
+  return [...slices('[slow]', slow), ...slices('~[slow]', cases - slow)];
+}
+
+/** A shard's argv: the same cases ctest runs, in declaration order. */
+export const shardArgv = (binary: string, { spec, k, n }: Shard): string[] => [
   binary,
+  spec,
   '--order',
   'decl',
   '--shard-count',
@@ -84,23 +110,24 @@ export interface ShardsVerdict {
   readonly report: string;
 }
 
-/** Runs the n shards of `binary`, `slots` at a time, each bounded by `timeoutMs`. */
+/** Runs `shards` of `binary` in order, `slots` at a time, each bounded by `timeoutMs`. */
 export async function runShards(
   run: Runner,
   binary: string,
-  n: number,
+  shards: readonly Shard[],
   timeoutMs = SHARD_TIMEOUT_MS,
-  slots = n,
+  slots = shards.length,
 ): Promise<ShardsVerdict> {
+  const n = shards.length;
   // A pool of `slots`: more, smaller shards than cores even out (one long shard no longer ends last
   // alone), and never more processes than cores at once.
   const results: RunResult[] = new Array(n);
   let next = 0;
   const worker = async (): Promise<void> => {
-    while (next < n) {
-      const k = next;
+    for (let shard = shards[next]; shard !== undefined; shard = shards[next]) {
+      const at = next;
       next += 1;
-      results[k] = await run(shardArgv(binary, k, n), { timeoutMs });
+      results[at] = await run(shardArgv(binary, shard), { timeoutMs });
     }
   };
   await Promise.all(Array.from({ length: Math.max(1, Math.min(slots, n)) }, worker));
@@ -109,7 +136,8 @@ export async function runShards(
   results.forEach((r, k) => {
     const ok = !r.timedOut && (r.code === 0 || r.code === ALL_SKIPPED);
     const how = r.timedOut ? `timed out after ${Math.round(timeoutMs / 1000)}s` : `exit ${r.code}`;
-    report += `--- shard ${k + 1}/${n}: ${how} in ${Math.round(r.ms / 1000)}s\n`;
+    const { spec = '' } = shards[k] ?? {};
+    report += `--- shard ${k + 1}/${n} (${spec}): ${how} in ${Math.round(r.ms / 1000)}s\n`;
     if (ok) {
       report += `${r.stdout.trim().split('\n').at(-1) ?? ''}\n`;
     } else {

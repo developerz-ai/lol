@@ -7,7 +7,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { run } from './lib/exec';
-import { jobBody, jobIds } from './lib/workflow';
+import { jobBody, jobIds, parseLegs } from './lib/workflow';
 
 const root = join(import.meta.dir, '..');
 const read = (path: string): string => readFileSync(join(root, path), 'utf8');
@@ -167,7 +167,7 @@ describe('ci.yml: the legs come from the scope (CI5, CI24-CI27)', () => {
   });
 
   test('the lint leg grades prose and scripts on every change, without vcpkg (CI5)', () => {
-    expect(ci).toMatch(/- \{ name: lint, .*args: "--only public-tree,scripts" \}/);
+    expect(ci).toMatch(/- \{ name: lint, .*args: "--only public-tree,format,scripts" \}/);
     expect(jobIds(ci)).not.toContain('public-tree');
     const build = jobBody(ci, 'build');
     expect(build).toContain(`VCPKG_LEG: ${expr("matrix.name != 'lint'")}`);
@@ -197,6 +197,80 @@ describe('the vcpkg clone is cached by baseline (CI10, issue #127)', () => {
     expect(musl).toContain('timeout 300 "$@"');
     expect(step(jobBody(release, 'build'), 'Restore vcpkg clone')).toContain('.vcpkg-root');
   });
+});
+
+describe("clang-tidy's results are cached per leg (CI4)", () => {
+  const build = jobBody(ci, 'build');
+  const shards = parseLegs(ci).filter((l) => l.name.startsWith('tidy-'));
+
+  test('the nightly and a run by hand read no stored result: a wrong one is gone in a day', () => {
+    expect(build).toContain(
+      `TIDY_READS: ${expr("startsWith(matrix.name, 'tidy') && github.event_name != 'schedule' && github.event_name != 'workflow_dispatch'")}`,
+    );
+    // Every restore into the cache, whatever its name; and what such a run finds is saved.
+    const restores = build
+      .split(/\n\s+- (?=name:|uses:)/)
+      .filter((s) => s.includes('actions/cache/restore') && s.includes('lol-tidy'));
+    expect(restores.length).toBe(shards.length + 1);
+    for (const s of restores) expect(s).toContain("if: env.TIDY_READS == 'true'");
+    for (const name of ['Count new clang-tidy results', 'Save clang-tidy results'])
+      expect(step(build, name)).toContain("if: always() && env.TIDY_LEG == 'true'");
+  });
+
+  test("each tidy leg restores every shard's results of main, then its own branch's", () => {
+    for (const { name } of shards) {
+      const k = name.replace('tidy-', '');
+      const restore = step(build, `Restore main's clang-tidy results (${k})`);
+      expect(restore).toContain(`restore-keys: ${name}-main- `);
+    }
+    expect(build.match(/Restore main's clang-tidy results/g)?.length).toBe(shards.length);
+    expect(step(build, "Restore this branch's clang-tidy results")).toContain(
+      `restore-keys: ${expr('env.TIDY_KEY')}-`,
+    );
+  });
+
+  test('a red leg saves its clean files; the key is new in every run', () => {
+    const save = step(build, 'Save clang-tidy results');
+    expect(save).toContain('if: always() && ');
+    // cache-prune.yml's lineage: the key without a trailing run of 40 or more hex digits.
+    const key = /key: (.*)$/m.exec(save)?.[1] ?? '';
+    const filled = key
+      .replace(expr('env.TIDY_KEY'), 'tidy-1-pr12')
+      .replace(expr('github.sha'), 'a'.repeat(40))
+      .replace(expr('github.run_id'), '50898140719')
+      .replace(expr('github.run_attempt'), '1');
+    expect(filled).toMatch(/^tidy-1-pr12-[0-9a-f]{40,}$/);
+  });
+
+  /** The step's `new=<n>`, with `added` results made since the restore. */
+  async function counted(added: readonly string[]): Promise<string> {
+    const body = step(build, 'Count new clang-tidy results').split('run: |')[1] ?? '';
+    const home = mkdtempSync(join(scratch, 'tidy-'));
+    const cache = join(home, '.cache', 'lol-tidy');
+    mkdirSync(cache, { recursive: true });
+    writeFileSync(join(cache, 'old'), '');
+    writeFileSync(join(home, 'tidy-restored'), `${join(cache, 'old')}\n`);
+    for (const name of added) writeFileSync(join(cache, name), '');
+    const out = join(home, 'out');
+    const env = { HOME: home, RUNNER_TEMP: home, GITHUB_OUTPUT: out };
+    const r = await run(['bash', '-e', '-c', body], { env });
+    expect(r.stderr).toBe('');
+    return readFileSync(out, 'utf8').trim();
+  }
+
+  test('nothing new, nothing saved', async () => {
+    expect(await counted([])).toBe('new=0');
+    expect(await counted(['a', 'b'])).toBe('new=2');
+  });
+});
+
+test("the nightly gcc e2e leg reads gcc-14's ccache and never saves a part of it as the whole", () => {
+  const build = jobBody(ci, 'build');
+  expect(build).toContain(
+    `CCACHE_LEG: ${expr("matrix.name == 'gcc-14-e2e' && 'gcc-14' || matrix.name")}`,
+  );
+  expect(step(build, 'Restore ccache')).toContain(`ccache-${expr('env.CCACHE_LEG')}-`);
+  expect(step(build, 'Save ccache')).toContain('env.CCACHE_LEG == matrix.name');
 });
 
 describe('ci/release-preflight.sh grades the tag before anything is built (CI15)', () => {
@@ -364,6 +438,18 @@ describe('caches (CI16)', () => {
       { id: 13, key: `vcpkg-clang-19-${hash('c')}`, ref: 'refs/pull/6/merge', createdAt: at(1) },
     ];
     expect(await pruned(caches, [6])).toEqual([1, 2, 3, 6, 8, 10, 12]);
+  });
+
+  test('of the clang-tidy results the newest entry of each leg and branch stays', async () => {
+    const key = (lineage: string, c: string, run: string): string => `${lineage}-${sha(c)}${run}`;
+    const caches = [
+      { id: 1, key: key('tidy-1-main', 'a', '508981407191'), ref: main, createdAt: at(1) },
+      { id: 2, key: key('tidy-1-main', 'b', '509182013661'), ref: main, createdAt: at(2) },
+      { id: 3, key: key('tidy-2-main', 'a', '508981407191'), ref: main, createdAt: at(1) },
+      { id: 4, key: key('tidy-1-pr6', 'c', '1'), ref: 'refs/pull/6/merge', createdAt: at(1) },
+      { id: 5, key: key('tidy-1-pr6', 'c', '2'), ref: 'refs/pull/6/merge', createdAt: at(2) },
+    ];
+    expect(await pruned(caches, [6])).toEqual([1, 4]);
   });
 
   test('a tag run saves no cache nothing else can restore', () => {
