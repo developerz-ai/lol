@@ -87,6 +87,19 @@ std::filesystem::path git_dir(const std::filesystem::path& root) {
     return gd.is_absolute() ? gd : root / gd;
 }
 
+std::string first_line(const std::filesystem::path& path) {
+    std::ifstream in(path);
+    std::string line;
+    std::getline(in, line);
+    return line;
+}
+
+// Where the branches are: a linked worktree keeps them in the main checkout's git dir.
+std::filesystem::path common_dir(const std::filesystem::path& git) {
+    const auto common = first_line(git / "commondir");
+    return common.empty() ? git : git / common;
+}
+
 } // namespace
 
 std::string read_head_branch(const std::filesystem::path& repo_root) {
@@ -127,11 +140,12 @@ std::filesystem::path checkout_of(std::filesystem::path dir) {
     return dir;
 }
 
-std::filesystem::path top_of(const std::filesystem::path& dir) {
+std::filesystem::path repo_of(const std::filesystem::path& dir) {
     std::error_code ec;
     auto real = std::filesystem::weakly_canonical(dir, ec);
-    auto top = checkout_of(real);
-    return top.empty() ? real : top;
+    const auto top = checkout_of(real);
+    const auto git = top.empty() ? top : git_dir(top);
+    return git.empty() ? real : std::filesystem::weakly_canonical(common_dir(git), ec);
 }
 
 std::vector<std::filesystem::path> pushed_from(std::string_view command,
@@ -142,11 +156,11 @@ std::vector<std::filesystem::path> pushed_from(std::string_view command,
         if (const auto to = cd_to(w, dir)) {
             dir = *to;
         } else if (const auto g = git_call(w, dir); g && g->sub == "push") {
-            out.push_back(top_of(g->dir));
+            out.push_back(repo_of(g->dir));
         }
     }
     if (!out.empty()) {
-        out.push_back(top_of(cwd));
+        out.push_back(repo_of(cwd));
     }
     return out;
 }
@@ -163,20 +177,12 @@ std::string head_stamp(std::filesystem::path dir) {
     const auto size = std::filesystem::file_size(git / "logs" / "HEAD", ec);
     std::string stamp = ec ? std::string{} : std::to_string(size);
     // Without a reflog (core.logAllRefUpdates off): HEAD and the commit of the branch it names.
-    const auto read = [](const std::filesystem::path& path) {
-        std::ifstream in(path);
-        std::string line;
-        std::getline(in, line);
-        return line;
-    };
-    const auto head = read(git / "HEAD");
+    const auto head = first_line(git / "HEAD");
     constexpr std::string_view kRef = "ref: ";
     stamp += ' ' + head;
     if (head.starts_with(kRef)) {
-        // A linked worktree keeps its branches in the main checkout's git dir.
-        const auto common = read(git / "commondir");
-        const auto refs = common.empty() ? git : git / common;
-        stamp += ' ' + read(refs / head.substr(kRef.size()));
+        const auto refs = common_dir(git);
+        stamp += ' ' + first_line(refs / head.substr(kRef.size()));
         // Reftables: every change of a branch changes the list of tables.
         stamp += ' ' + tools::read_file(refs / "reftable" / "tables.list").value_or("");
     }

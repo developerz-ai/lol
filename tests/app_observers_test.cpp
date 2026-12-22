@@ -161,12 +161,17 @@ TEST_CASE("app: stdout and stderr take turns on one pipe, and do not wait for ea
         pollfd p{.fd = err.out.get(), .events = POLLIN, .revents = 0};
         beside = ::poll(&p, 1, merged ? 50 : 10'000) == 1; // merged: the time for it to wait too
         for (std::size_t at = 0; at < read.size();) {
+            pollfd more{.fd = out.out.get(), .events = POLLIN, .revents = 0};
+            if (::poll(&more, 1, 10'000) != 1) {
+                break; // a writer gave up early: what is missing stays blank below
+            }
             const auto n = ::read(out.out.get(), &read.at(at), read.size() - at);
             if (n <= 0) {
                 break;
             }
             at += static_cast<std::size_t>(n);
         }
+        out.out = tools::UniqueFd{}; // whoever still writes ends, and can be joined
     }
     CHECK(full);
     CHECK(beside == !merged);

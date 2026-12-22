@@ -1258,21 +1258,23 @@ TEST_CASE("what a call commits unread does not get beside a push that still runs
     const auto bash = bash_tool();
     REQUIRE_FALSE(h.call(bash, cmd("git init -q -b main && echo a > a && git add a")).is_error);
     REQUIRE_FALSE(h.call(bash, cmd(id + " commit -qm base && mkdir sub")).is_error);
-    REQUIRE_FALSE(h.call(bash, cmd("git worktree add -q wt")).is_error);
+    REQUIRE_FALSE(h.call(bash, cmd("git worktree add -q wt && git init -q other")).is_error);
     lol::test::TalkPipe gate(h.dir);
     const auto pushes = h.start(
         bash, cmd(std::format("echo > up; read -r _ < '{}'; git push -q . main:out", gate.path())));
     REQUIRE(lol::test::run_until(h.io, [&] { return std::filesystem::exists(h.dir / "up"); }));
     const auto unread = cmd("printf b > a; " + id + " commit -qam made");
-    for (const auto& elsewhere :
-         {std::string(), std::string("cd sub && "), std::string("cd wt && ")}) {
+    for (const auto& elsewhere : {std::string(),
+                                  std::string("cd sub && "),
+                                  std::string("cd wt && "), // its branches are the same ones
+                                  std::string("cd other && ")}) {
         const auto refused =
             h.call(bash, cmd(elsewhere + "printf b > b; git add b; " + id + " commit -qam made"));
         INFO(refused.content);
-        CHECK(refused.content.contains("still runs here with a `git push` in it") ==
-              (elsewhere != "cd wt && ")); // a checkout of its own
+        CHECK(refused.content.contains("still runs with a `git push` in it") ==
+              (elsewhere != "cd other && ")); // a repository of its own
     }
-    CHECK_FALSE(h.call(bash, cmd("printf c > a")).is_error);
+    CHECK_FALSE(h.call(bash, cmd("cd .. && printf c > a")).is_error);
     CHECK_FALSE(h.call(bash, cmd(id + " commit -qam own")).is_error); // read before it is made
     REQUIRE(gate.say("\n"));
     REQUIRE(lol::test::run_until(h.io, [&] { return pushes->done(); }));

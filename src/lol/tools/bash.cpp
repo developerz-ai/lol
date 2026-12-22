@@ -796,7 +796,7 @@ struct Owed {
     std::string task;
     std::weak_ptr<Job> job{};
     std::vector<Unscanned> places;
-    std::vector<std::filesystem::path> in; // the checkouts of these (guards::top_of)
+    std::vector<std::filesystem::path> in; // the repositories of these (guards::repo_of)
     bool over = false; // the call itself does not look any more: whoever calls bash next does
     bool told = false; // what was found
 };
@@ -816,8 +816,9 @@ struct OwedList {
 
     std::vector<Push> pushes; // that may still run
 
-    // Why a call must not start now, with the mutex held: in one checkout a push could take along
-    // what the other call commits before lol has read it. Empty: it may.
+    // Why a call must not start now, with the mutex held: in one repository, whichever worktree
+    // each is in, a push could take along what the other call commits before lol has read it.
+    // Empty: it may.
     std::string in_the_way(const std::vector<std::filesystem::path>& pushes_from,
                            const std::vector<std::filesystem::path>& commits_in) {
         const auto meets = [](const auto& some, const auto& others) {
@@ -825,9 +826,10 @@ struct OwedList {
         };
         for (const auto& call : calls) {
             if (meets(call.in, pushes_from)) {
-                return std::format("not run: {} commits in this checkout meanwhile, and lol reads "
-                                   "that first. Push again.",
-                                   call.task);
+                return std::format(
+                    "not run: {} commits in this repository meanwhile, and lol reads "
+                    "that first. Push again.",
+                    call.task);
             }
         }
         std::erase_if(pushes, [](const Push& p) {
@@ -836,7 +838,7 @@ struct OwedList {
         });
         for (const auto& push : pushes) {
             if (meets(push.from, commits_in)) {
-                return std::format("not run: {} still runs here with a `git push` in it, which "
+                return std::format("not run: {} still runs with a `git push` in it, which "
                                    "could take along what this call commits before lol has read "
                                    "it. Commit in a call of its own (`git add … && git commit …`: "
                                    "lol reads that first), or once it has ended.",
@@ -1244,7 +1246,7 @@ asio::awaitable<ToolResult> run_bash(const Args& args, Ctx& ctx, std::shared_ptr
     };
     Owed made{.task = id, .places = std::move(unscanned), .in = {}};
     for (const auto& place : made.places) {
-        made.in.push_back(guards::top_of(place.dir));
+        made.in.push_back(guards::repo_of(place.dir));
     }
     auto from = guards::pushed_from(command, ctx.cwd);
     // Nobody sees the list while the command runs and is not in it.
