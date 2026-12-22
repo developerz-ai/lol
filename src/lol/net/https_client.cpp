@@ -1364,6 +1364,7 @@ asio::awaitable<std::expected<Stream, Error>> HttpsClient::open(Request request)
     }
     const Method original = request.method;
     for (unsigned redirects = 0;; ++redirects) {
+        // An error's `sent` is this hop's: a server that answered with a redirect did no work.
         auto stream = co_await impl_->open_once(impl_, *url, request);
         if (!stream) {
             co_return stream;
@@ -1471,8 +1472,13 @@ asio::awaitable<std::expected<Response, Error>> HttpsClient::request(Request req
     };
     Response response{
         .status = stream->status(), .headers = stream->headers(), .body = {}, .url = stream->url()};
-    const auto coding = decodes ? coding_of(response.header("content-encoding").value_or(""))
-                                : std::expected<Coding, Error>{Coding::identity};
+    std::string codings; // of every such line: a second one names one more layer
+    for (const auto& h : response.headers) {
+        if (decodes && iequals(h.name, "content-encoding")) {
+            codings.append(codings.empty() ? "" : ", ").append(h.value);
+        }
+    }
+    const auto coding = coding_of(codings);
     if (!coding) {
         co_return failed(coding.error());
     }
@@ -1481,6 +1487,7 @@ asio::awaitable<std::expected<Response, Error>> HttpsClient::request(Request req
         response.body.reserve(static_cast<std::size_t>(*length));
     }
     BodyDecoder decoder(*coding);
+    std::size_t wire = 0; // the decoder caps only what the body decodes to
     for (;;) {
         auto chunk = co_await stream->read();
         if (!chunk) {
@@ -1489,6 +1496,11 @@ asio::awaitable<std::expected<Response, Error>> HttpsClient::request(Request req
         if (chunk->empty()) {
             break;
         }
+        wire += chunk->size();
+        if (wire > limit) {
+            co_return failed(
+                make_error(Code::too_large, std::format("response body over {} bytes", limit)));
+        }
         if (auto ok = decoder.write({chunk->data(), chunk->size()}, response.body, limit); !ok) {
             co_return failed(std::move(ok.error()));
         }
@@ -1496,8 +1508,9 @@ asio::awaitable<std::expected<Response, Error>> HttpsClient::request(Request req
     if (auto ok = decoder.finish(response.body, limit); !ok) {
         co_return failed(std::move(ok.error()));
     }
-    if (*coding != Coding::identity) {
-        // The body is decoded: its coding and its length on the wire no longer describe it.
+    if (*coding != Coding::identity && wire > 0) {
+        // The body is decoded: its coding and its length on the wire no longer describe it. With no
+        // body (HEAD, 304) they still say what a GET would bring.
         std::erase_if(response.headers, [](const Header& h) {
             return iequals(h.name, "content-encoding") || iequals(h.name, "content-length");
         });

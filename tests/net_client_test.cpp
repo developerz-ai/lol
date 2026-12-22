@@ -447,6 +447,25 @@ TEST_CASE("client: a compressed body that is broken or too large is an error", "
         REQUIRE_FALSE(res.has_value());
         CHECK(res.error().code == Code::too_large);
     }
+    SECTION("over the cap on the wire, in bytes after the gzip data") {
+        packed += std::string(5000, 'z');
+        const FakeServer server(
+            [&](const Received&) { return ok(packed, "Content-Encoding: gzip\r\n"); });
+        HttpsClient client(ClientOptions{.max_body = 5000});
+        auto res = run(ioc, client.request({.url = server.url()}));
+        REQUIRE_FALSE(res.has_value());
+        CHECK(res.error().code == Code::too_large);
+    }
+    SECTION("two layers, named on a line each") {
+        const FakeServer server([&](const Received&) {
+            return ok(lol::test::gzip(packed),
+                      "Content-Encoding: gzip\r\nContent-Encoding: gzip\r\n");
+        });
+        HttpsClient client;
+        auto res = run(ioc, client.request({.url = server.url()}));
+        REQUIRE_FALSE(res.has_value());
+        CHECK(res.error().code == Code::protocol);
+    }
     SECTION("a coding nobody asked for") {
         const FakeServer server(
             [](const Received&) { return ok("x", "Content-Encoding: br\r\n"); });
@@ -687,14 +706,16 @@ TEST_CASE("client: request() caps the body at max_body", "[net][client]") {
 
 TEST_CASE("client: HEAD reads no body", "[net][client]") {
     const FakeServer server([](const Received&) {
-        return Script{Send{"HTTP/1.1 200 OK\r\nContent-Length: 42\r\n\r\n"}};
+        return Script{
+            Send{"HTTP/1.1 200 OK\r\nContent-Length: 42\r\nContent-Encoding: gzip\r\n\r\n"}};
     });
     asio::io_context ioc;
     HttpsClient client;
     auto res = run(ioc, client.request({.method = Method::head, .url = server.url()}));
     REQUIRE(res.has_value());
     CHECK(res->body.empty());
-    CHECK(res->header("content-length") == "42");
+    CHECK(res->header("content-length") == "42"); // both describe what a GET would bring
+    CHECK(res->header("content-encoding") == "gzip");
 }
 
 TEST_CASE("client: sequential requests reuse one keep-alive connection", "[net][client][pool]") {
