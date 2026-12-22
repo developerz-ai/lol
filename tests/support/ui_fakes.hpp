@@ -185,8 +185,8 @@ private:
             std::size_t from = 0;
             do {
                 auto to = std::min(from + cols, line.size());
-                if (to < line.size() && line[to].empty()) {
-                    --to; // no wide character is cut in two
+                if (to < line.size() && line[to].empty()) { // no wide character is cut in two
+                    to = to > from + 1 ? to - 1 : to + 1;   // wider than the row, it has it alone
                 }
                 Row next{.cells = {line.begin() + static_cast<std::ptrdiff_t>(from),
                                    line.begin() + static_cast<std::ptrdiff_t>(to)},

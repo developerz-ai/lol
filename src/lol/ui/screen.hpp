@@ -153,7 +153,7 @@ private:
     // move, by scrolling and insert-line. redraw() when the live area's shape changed.
     [[nodiscard]] std::expected<void, Error> update(std::span<const std::string> committed);
     [[nodiscard]] std::expected<void, Error> paint_locked();
-    [[nodiscard]] std::expected<void, Error> resize_locked(Size size);
+    [[nodiscard]] std::expected<void, Error> relayout_locked();
     void after_resize(Size old, Size size);
     [[nodiscard]] std::size_t cursor_row() const;
     [[nodiscard]] std::expected<void, Error> emit(const std::string& bytes);

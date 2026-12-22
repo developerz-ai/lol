@@ -481,20 +481,22 @@ bool Screen::fits_input(std::string_view input) const {
 
 std::expected<void, Error> Screen::resize(Size size) {
     const std::scoped_lock lock{mutex_};
-    return resize_locked(size);
+    if (open_) {
+        after_resize(options_.size, size);
+    }
+    options_.size = size;
+    if (input_active_) { // a narrower row holds less of it
+        block_rows_ = std::max(block_rows_, input_rows(input_).size());
+    }
+    return relayout_locked();
 }
 
 std::expected<void, Error> Screen::relayout() {
     const std::scoped_lock lock{mutex_};
-    return resize_locked(options_.size);
+    return relayout_locked();
 }
 
-std::expected<void, Error> Screen::resize_locked(Size size) {
-    const auto old = options_.size;
-    if (open_) {
-        after_resize(old, size);
-    }
-    options_.size = size;
+std::expected<void, Error> Screen::relayout_locked() {
     return open_ ? redraw({}, input_active_ ? Cursor::keep : Cursor::end)
                  : std::expected<void, Error>{};
 }
@@ -507,9 +509,10 @@ std::expected<void, Error> Screen::resize_locked(Size size) {
 void Screen::after_resize(Size old, Size size) {
     auto drawn = live_rows(drawn_preview_, drawn_block_, drawn_frame_);
     const auto input = drawn_preview_.size() + 1; // its first row, with an editor
+    const auto cursor =
+        std::min(input_active_ ? drawn_block_top_ + cursor_row() : drawn.size(), drawn.size() - 1);
     if (size.rows < old.rows) {
-        const auto cursor = input_active_ ? drawn_block_top_ + cursor_row() : drawn.size() - 1;
-        const auto under = blank_below_ + drawn.size() - 1 - std::min(cursor, drawn.size() - 1);
+        const auto under = blank_below_ + drawn.size() - 1 - cursor;
         const auto dropped = std::min(old.rows - size.rows, under);
         const auto blank = std::min(blank_below_, dropped);
         blank_below_ -= blank;
@@ -522,8 +525,10 @@ void Screen::after_resize(Size old, Size size) {
         if (i + 1 == input) {
             drawn_block_top_ = drawn_height_ - 1; // the last row of the rule over the input
         }
+        if (i == cursor) {
+            cursor_down_ = drawn_height_ - 1;
+        }
     }
-    cursor_down_ = input_active_ ? drawn_block_top_ + cursor_row() : drawn_height_ - 1;
 }
 
 // The cursor's row in the prompt block, counted from its rule: the editor's business, which is

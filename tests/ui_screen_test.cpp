@@ -414,6 +414,49 @@ TEST_CASE("ui screen: a narrower window leaves no old rule behind", "[ui]") {
     }
 }
 
+TEST_CASE("ui screen: a narrower window makes room for all rows of the input", "[ui]") {
+    test::VtSink sink{12, 40};
+    Screen screen{sink, opts(12, 40)};
+    REQUIRE(screen.open(1));
+    screen.set_frame({"status"});
+    REQUIRE(screen.print(V{"1", "2", "3", "4"}));
+    REQUIRE(screen.begin_input());
+    sink.vt().feed("❯ abcdefghijklmnopqrstuvwxyz");
+    REQUIRE(screen.input_changed("abcdefghijklmnopqrstuvwxyz"));
+
+    sink.vt().resize(12, 20);
+    REQUIRE(screen.resize({12, 20}));
+    CHECK(sink.vt().transcript() ==
+          V{"1", "2", "3", "4", rule(20), "❯ abcdefghijklmnopqr", "stuvwxyz", rule(20), "status"});
+    CHECK(sink.vt().row(sink.vt().cursor_row()) == "stuvwxyz");
+    CHECK(sink.vt().cursor_col() == 8);
+}
+
+TEST_CASE("ui screen: Ctrl-L takes no text away, wherever the cursor is in the input", "[ui]") {
+    test::VtSink sink{10, 20};
+    Screen screen{sink, opts(10, 20)};
+    REQUIRE(screen.open(1));
+    screen.set_frame({"status"});
+    REQUIRE(screen.print(V{"one", "two"}));
+    REQUIRE(screen.begin_input());
+    REQUIRE(screen.input_changed("abcdefghijklmnopqrstuvwxyz"));
+    const auto shown = sink.vt().transcript();
+    for (const std::size_t row : {3UZ, 4UZ}) { // the input's first and its last
+        sink.vt().move_to(row, 5);
+        REQUIRE(screen.relayout());
+        CHECK(sink.vt().transcript() == shown);
+        CHECK(sink.vt().cursor_row() == row);
+        CHECK(sink.vt().cursor_col() == 5);
+    }
+}
+
+TEST_CASE("ui screen: the fake terminal takes a character wider than its window", "[ui]") {
+    test::Vt vt{2, 4};
+    vt.feed("a界b");
+    vt.resize(4, 1);
+    CHECK(vt.screen() == V{"a", "界", "b", ""});
+}
+
 TEST_CASE("ui screen: a lower window loses no text and keeps the prompt under the cursor", "[ui]") {
     test::VtSink sink{12, 20};
     Screen screen{sink, opts(12, 20)};
