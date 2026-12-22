@@ -205,13 +205,15 @@ asio::awaitable<std::string> commits_left(agent::Shell& shell,
         std::format("\nLook at {} before you merge.", hashes.size() == 1 ? "it" : "them");
 }
 
-// The files such a run changed and did not commit, for the line after it. Not what the user `had`
-// uncommitted and the run left as it was. Empty: none.
-asio::awaitable<std::string> changes_left(agent::Shell& shell, fs::path cwd, guards::UserWork had) {
+// The files a run changed and did not commit, for a line under its report. Not what the user `had`
+// uncommitted and the run left as it was. Empty: none. When git does not say, only a run that
+// `asks` tells that: under every report outside a repository it would be noise.
+asio::awaitable<std::string>
+changes_left(agent::Shell& shell, fs::path cwd, guards::UserWork had, bool asks) {
     constexpr std::string_view kFact = "Changed, not committed";
     const auto now = co_await agent::record_user_work(shell, std::move(cwd));
     if (const auto& why = had.incomplete.empty() ? now.incomplete : had.incomplete; !why.empty()) {
-        co_return std::format("{}: unknown ({}).", kFact, why);
+        co_return asks ? std::format("{}: unknown ({}).", kFact, why) : std::string{};
     }
     const agent::OwnOutput own; // `lol -p … > out.txt`
     std::vector<std::string> files;
@@ -1028,7 +1030,10 @@ Outcome Session::run(Work work) {
         std::vector<std::string> lines;
         if (needs_input) {
             lines.push_back(block_on(commits_left(*shell_, cwd_, before.commit, began)));
-            lines.push_back(block_on(changes_left(*shell_, cwd_, work.run.user_work.value())));
+        }
+        if (!out.report.empty()) { // cut short: headless's own account names them
+            lines.push_back(
+                block_on(changes_left(*shell_, cwd_, work.run.user_work.value(), needs_input)));
         }
         lines.push_back(in_columns(block_on(hosts())));
         std::string below;
@@ -1041,7 +1046,7 @@ Outcome Session::run(Work work) {
             below += "\n\nGate loosened by this run:\n" + rows;
         }
         if (!below.empty()) {
-            out.report += below;
+            out.report += out.report.empty() ? below.substr(below.find_first_not_of('\n')) : below;
             fanout_.on_text("main", below);
             fanout_.finish_text("main");
         }

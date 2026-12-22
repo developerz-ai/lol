@@ -77,6 +77,7 @@ Committed before the question, not accepted by anyone yet: 308d3a9.
 Look at it before you merge.
 Changed, not committed: rates.py, tests/fee_test.py.
 ```
+The last line stands under every report, also when the run is done.
 
 ## JSON
 `lol -p --json` prints one JSON object per line while it works, and ends with `done`:

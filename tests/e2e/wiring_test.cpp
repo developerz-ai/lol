@@ -723,6 +723,24 @@ TEST_CASE("e2e: a connection reset in the middle of a reply costs the run nothin
     CHECK(r.requests_with("HALF-A-REPLY") == 0); // no part of it goes back to the model
 }
 
+TEST_CASE("e2e: a report names what the run changed and did not commit, whatever the agent says",
+          "[e2e]") {
+    const auto done = [](const std::string& command) {
+        auto r = rig({{Call{"t", "bash", std::format(R"({{"command":"{}"}})", command)}},
+                      {report("All committed.")}});
+        r.put("theirs.txt", "the user's own\n");
+        const auto result = r.run({"-p", "go"});
+        INFO(show(result));
+        CHECK(result.exit.code == 0);
+        return result.out;
+    };
+    const auto loose = done("echo a > new.txt && echo b >> calc.sh");
+    CHECK(loose.contains("Changed, not committed: calc.sh, new.txt."));
+    CHECK_FALSE(loose.contains("theirs.txt"));
+    CHECK_FALSE(done("echo a > new.txt && git add new.txt && git commit -qm new")
+                    .contains("Changed, not committed"));
+}
+
 TEST_CASE("e2e: the report names a gate the run loosened, not one that already was", "[e2e]") {
     const auto r = rig({
         {Call{"a", "read", R"({"path":"calc.sh"})"}},
