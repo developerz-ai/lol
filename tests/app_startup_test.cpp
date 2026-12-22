@@ -31,6 +31,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 using lol::app::BackgroundTasks;
@@ -261,6 +262,8 @@ TEST_CASE("app: maintenance is a newer lol's once it migrated lol.db", "[app][st
 
 TEST_CASE("app: exit stops maintenance without waiting for its VACUUM, and gives the day back",
           "[app][store][slow]") {
+    // Proves: a lol that exits while the day's maintenance runs neither waits for the VACUUM nor
+    // counts the day as done.
     const lol::store::test::TempDir dir;
     const auto paths = lol::store::test::paths_of(dir);
     const auto free_share = [](lol::store::Db& db) {
@@ -269,17 +272,19 @@ TEST_CASE("app: exit stops maintenance without waiting for its VACUUM, and gives
                static_cast<double>(db.raw().execAndGet("PRAGMA page_count").getInt64());
     };
     {
-        // ~64 MiB kept and as much freed: a VACUUM that rewrites 64 MiB.
+        // 48 MiB kept, 24 MiB freed: a file worth a VACUUM (over 64 MiB), and a VACUUM that
+        // rewrites 48 MiB. Filled without a WAL and its fsyncs, which only cost time here.
         auto db = lol::store::Db::open(paths.db()).value();
+        REQUIRE(db.exec("PRAGMA journal_mode = DELETE; PRAGMA synchronous = OFF"));
         REQUIRE(db.exec("CREATE TABLE kept (b BLOB); CREATE TABLE junk (b BLOB)"));
-        for (const auto* table : {"kept", "junk"}) {
+        for (const auto& [table, mib] : {std::pair{"kept", 48}, std::pair{"junk", 24}}) {
             REQUIRE(db.exec(std::format(
-                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 16000)"
-                " INSERT INTO {} SELECT randomblob(4096) FROM n",
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {})"
+                " INSERT INTO {} SELECT zeroblob(1048576) FROM n",
+                mib,
                 table)));
         }
         REQUIRE(db.exec("DROP TABLE junk"));
-        REQUIRE(db.exec("PRAGMA wal_checkpoint(TRUNCATE)"));
         REQUIRE(free_share(db) > 0.25);
     }
     // The claim asks the clock first: from then on the round is under way.
@@ -306,7 +311,7 @@ TEST_CASE("app: exit stops maintenance without waiting for its VACUUM, and gives
     CHECK(free_share(db) > 0.25);
     CHECK(took < 2s);
     CHECK(db.raw().execAndGet("PRAGMA integrity_check").getString() == "ok");
-    CHECK(db.raw().execAndGet("SELECT COUNT(*) FROM kept").getInt() == 16000);
+    CHECK(db.raw().execAndGet("SELECT COUNT(*) FROM kept").getInt() == 48);
     // The day's run was cut short: the next start runs it, not the one 24 h from now.
     lol::store::Maintenance next(db, paths, lol::store::system_now());
     CHECK(next.claim().value());

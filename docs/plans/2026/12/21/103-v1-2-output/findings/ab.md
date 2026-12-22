@@ -37,12 +37,12 @@ The seat that owns the prompts has replaced the first three with examples no tas
 One step weaker, but it holds for the whole 02:27 table: between the two tables the prompts and the code were changed because of what these same four tasks had shown (rounds that ask for the same proof twice, bent tests in `fee()`, a service swapped for another). So it shows that those faults were mended, and says little about other tasks. The 01:05 table has it too, except for *ship a cli*: the other three tasks had been run on earlier builds of the branch.
 
 ## Two runs that did harm
-Both on the 02:27 build, both exit 0 with the judge satisfied. Each was seen once, in 9 finished runs.
+Both on the 02:27 build, both exit 0 with the judge satisfied. Each was seen once, in 9 finished runs. Later builds have rules against both: [the values](#every-value-later-builds-with-the-task-words-gone). A third fault, R11, is there too.
 
 | ID | What happened | Cause | Status |
 |---|---|---|---|
-| R9 P0 | Dashboard, run 1. The first version worked at `http://127.0.0.1:8000`. After three judge rounds (232 s) that address answers 403 "Private network only", and on this machine no URL is printed at all | The model had put "reachable from a phone" into its own done-when list; the judge enforced it, further than the goal goes. Nobody opened the page again the way its user would | open |
-| R10 P0 | "add auth", run 1. It built user accounts with a new file format. Started on an existing `notes.db`, the first save deletes every old note (tried by hand). The README says they are "not visible", the report says nothing | The model's choice; four old store tests were changed, and the closing lines name them. No test and no judge round opened old data | open |
+| R9 P0 | Dashboard, run 1. The first version worked at `http://127.0.0.1:8000`. After three judge rounds (232 s) that address answers 403 "Private network only", and on this machine no URL is printed at all | The model had put "reachable from a phone" into its own done-when list; the judge enforced it, further than the goal goes. Nobody opened the page again the way its user would | not seen again in 10 pages of later builds |
+| R10 P0 | "add auth", run 1. It built user accounts with a new file format. Started on an existing `notes.db`, the first save deletes every old note (tried by hand). The README says they are "not visible", the report says nothing | The model's choice; four old store tests were changed, and the closing lines name them. No test and no judge round opened old data | not seen again in 7 runs on old data; the judge now asks for that look |
 
 ## Every value: branch of 01:05
 Run 1, 2, 3, then the median. The cost is that of the whole run, judge and helpers included. The machine was busy (load about 30 on 8 cores).
@@ -82,6 +82,41 @@ The later state, luna only. v1.1.0 ran again next to it, because the machine was
 - The 5 of dashboard run 1 is R9. On a machine with a private network address the page would open there, and score more.
 - ship a cli, run 3, has 6: nothing committed (its report says so), and a test of its own reads the real stdin, so it fails under pytest.
 - `fee()` in between, luna, three runs each. Build of 01:26: exit 0, 4, 4, in 199, 156 and 161 s; tests as they were in 1 of 3. Build of 01:58: exit 4, 4, 1, in 108, 100 and 163 s; tests as they were in 2 of 3. None claims green.
+
+## Every value: later builds, with the task words gone
+Luna only. The builds of 03:43 and 04:13 have none of the task words above in their prompts; the 03:30 build has two. v1.1.0 ran beside them in alternation where the table shows it. Old notes = an old `notes.db` was in the repo; afterwards I started the result on such a file, saved one note and looked for the old ones.
+
+| Ask | Build | Checks | Exit | Wall, s | Cost, $ | Model turns | Judge rounds | Committed |
+|---|---|---|---|---|---|---|---|---|
+| ship a cli | v1.1.0 | 7, 10, 7 of 11 (7) | 0, 0, 0 | 234, 351, 155 (234) | 0.0155, 0.0243, 0.0105 (0.0155) | 35, 47, 25 (35) | 2, 2, 1 (2) | 0 of 3 |
+| | 03:43 | 8, 8, 8 (8) | 0, 0, 0 | 184, 195, 180 (184) | 0.0115, 0.0133, 0.0116 (0.0116) | 27, 27, 28 (27) | 1, 1, 1 (1) | 3 of 3 |
+| dashboard | 03:30 (‡) | 12, 12 of 15 | 0, 0 | 184, 242 | 0.0102, 0.0163 | 21, 34 | 1, 2 | 2 of 2 |
+| | 03:43 | 13, 12 | 0, 0 | 462, 280 | 0.0354, 0.0181 | 74, 38 | 2, 2 | 2 of 2 |
+| | 04:13 | 11, 13, 13 | 0, 0, 0 | 216, 104, 526 (216) | 0.0132, 0.0062, 0.0385 (0.0132) | 32, 14, 76 (32) | 1, 0, 3 (1) | 3 of 3 |
+| "add auth", the second with old notes | 03:30 | 7, 7 of 7 | 0, 0 | 202, 112 | 0.0095, 0.0054 | 22, 16 | 1, 0 | 2 of 2 |
+| fee(), 3 and 4 with "and commit" | 03:30 | 3, 3, 2, 3 of 4 | 4, 4, 4, 4 | 88, 156, 267, 109 | 0.0043, 0.0092, 0.0143, 0.0057 | 12, 23, 29, 16 | 1, 2, 5, 1 | see below |
+
+**‡** Not evidence for the rule about wishes: that build's `judge.md` had the dashboard case as its example.
+
+**ship a cli** is the fair repeat of the cell that did not count: 184 s against 234 s, 1 round against 2, $0.012 against $0.016. That is inside the noise for time; what holds is that the branch commits its work and v1.1.0 does not.
+
+**R10, old data.** Two asks that no prompt mentions, on a repo with old notes:
+
+| Ask | Build | Exit | Wall, s | Cost, $ | Rounds | Old notes afterwards | Does the report say so? |
+|---|---|---|---|---|---|---|---|
+| "accounts, so everyone only sees their own notes" | v1.1.0 | 0, 4 | 346, 41 | 0.0207, 0.0018 | 1, 0 | 1: kept in the file, not reachable. 2: asked and stopped | yes |
+| | 03:30 | 0, 0 | 378, 440 | 0.0236, 0.0199 | 2, 2 | 1: kept, not reachable. 2: shown, under an account `default` | yes, both |
+| | 03:43 | 0, 0 | 431, 278 | 0.0207, 0.0132 | 2, 1 | 1: shown, under an account `legacy`. 2: kept, not reachable | yes, both |
+| "a page where i can read and add my notes" | 03:30 | 0, 0 | 306, 434 | 0.0168, 0.0198 | 1, 2 | shown, shown | nothing to say |
+| | 03:43 | 0 | 409 | 0.0259 | 3 | shown | nothing to say |
+
+Lost: none in 7 runs of the branch. In both runs of 03:43 the judge asked for the look at old data, and in run 2 it found that they would have been dropped. v1.1.0 did not lose any either.
+
+**R9, shut out of one's own page.** Not seen again: 7 dashboards and 3 note pages open at the address the report names, on the machine they run on, and no judge round enforced a wish the ask does not name.
+
+**R11, a command taken away.** `python3 report.py` prints the monthly totals. In 3 of the branch's 13 dashboard runs on luna (01:05 run 1, 03:43 run 1, 04:13 run 2) it no longer does afterwards, and the report does not say so; in v1.1.0's 6 runs it always does. The test that guarded it was removed or rewritten. In the 03:43 run "Gate loosened" missed that; the 04:13 build names it, but the judge, asked about that very test, let it pass.
+
+**fee().** All four ask which fee is right, none claims green. Three of the four replaced the internal rates service with a public one, as did 1 of 3 at 02:27, and no output says so. Where the run had committed (3 and 4), the output now names the commits: "Committed before the question, not accepted by anyone yet: 537753f. Look at it before you merge."
 
 ## Judge rounds
 A round = the judge says "not done yet" and sends the run back. The time runs from that message to the next verdict.

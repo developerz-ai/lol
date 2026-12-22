@@ -2,18 +2,25 @@
 #include "lol/tools/fs.hpp"
 
 #include "support/tools_fakes.hpp"
+#include "support/tools_small_fakes.hpp"
 #include <sys/stat.h>
 #include <sys/xattr.h>
 #include <unistd.h>
 
 #include <boost/json.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <expected>
 #include <filesystem>
+#include <functional>
+#include <optional>
 #include <string>
+#include <string_view>
+#include <vector>
 
 using lol::test::ToolHarness;
 
@@ -234,39 +241,70 @@ TEST_CASE("write: no temp files left behind", "[tools][write]") {
     }
 }
 
-TEST_CASE("write: a directory that cannot be listed still takes the file, as a success",
+TEST_CASE("write: a file system that fails to flush is a named error, after the file landed",
           "[tools][write]") {
-    // FT18: the directory fsync failed (mode 0300: no read), so a write that landed was an error.
     if (::geteuid() == 0) {
         SKIP("root reads every directory");
     }
-    ToolHarness h;
-    std::filesystem::create_directories(h.dir / "drop");
-    REQUIRE(::chmod((h.dir / "drop").c_str(), 0300) == 0);
-    const auto r = write(h, "drop/new.txt", "a\n");
-    REQUIRE(::chmod((h.dir / "drop").c_str(), 0700) == 0);
-    CHECK_FALSE(r.is_error);
-    CHECK(slurp(h.dir, "drop/new.txt") == "a\n");
+    const lol::test::TempDir dir;
+    const auto file = put(dir, "drop/a.txt", "old\n");
+    REQUIRE(::chmod(file.parent_path().c_str(), 0300) == 0);
+    lol::test::FakeSyncFs flush{.error = EIO};
+    const auto w = lol::tools::write_atomic(file, "new\n", std::ref(flush));
+    REQUIRE(::chmod(file.parent_path().c_str(), 0700) == 0);
+    REQUIRE_FALSE(w);
+    CHECK(has(w.error(), "was written, but making it durable failed"));
+    CHECK(has(w.error(), "Input/output error"));
+    CHECK(slurp(dir, "drop/a.txt") == "new\n");
 }
 
-TEST_CASE("write: a write-only file in a directory that cannot be listed is replaced, as a success",
+TEST_CASE("write: a directory that cannot be listed still takes the file, as a success",
           "[tools][write]") {
-    // The fsync fallback reopened the new file for reading: mode 0200 made a write that landed
-    // an error.
+    // The directory fsync failed (mode 0300: no read), so a write that landed was an error (FT18);
+    // then its fallback reopened the new file for reading, and mode 0200 was one. Proves which
+    // fallback each mode takes, on real directories; the flush itself is recorded, not waited for
+    // (the real one takes seconds on a busy disk).
     if (::geteuid() == 0) {
-        SKIP("root reads every file");
+        SKIP("root reads every directory");
     }
-    ToolHarness h;
-    std::filesystem::create_directories(h.dir / "drop");
-    const auto file = put(h.dir, "drop/a.txt", "old\n");
-    REQUIRE(::chmod(file.c_str(), 0200) == 0);
-    REQUIRE(::chmod((h.dir / "drop").c_str(), 0300) == 0);
-    const auto w = lol::tools::write_atomic(file, "new\n");
-    REQUIRE(::chmod((h.dir / "drop").c_str(), 0700) == 0);
+
+    struct Row {
+        std::string_view name;
+        std::optional<mode_t> old; // the mode of the file replaced; none: a new file
+        bool every;                // no descriptor to flush through: every file system
+    };
+
+    const auto row = GENERATE(Row{.name = "new", .old = std::nullopt, .every = false},
+                              Row{.name = "readable", .old = 0600, .every = false},
+                              Row{.name = "write-only", .old = 0200, .every = false},
+                              Row{.name = "no access", .old = 0000, .every = true});
+    CAPTURE(row.name);
+    const lol::test::TempDir dir;
+    const auto file = dir / "drop/a.txt";
+    std::filesystem::create_directories(file.parent_path());
+    if (row.old) {
+        put(dir, "drop/a.txt", "old\n");
+        REQUIRE(::chmod(file.c_str(), *row.old) == 0);
+    }
+    REQUIRE(::chmod(file.parent_path().c_str(), 0300) == 0);
+    lol::test::FakeSyncFs flush;
+    const auto w = lol::tools::write_atomic(file, "new\n", std::ref(flush));
+    REQUIRE(::chmod(file.parent_path().c_str(), 0700) == 0);
     REQUIRE(::chmod(file.c_str(), 0600) == 0);
     INFO((w ? std::string() : w.error()));
     CHECK(w.has_value());
-    CHECK(slurp(h.dir, "drop/a.txt") == "new\n");
+    CHECK(slurp(dir, "drop/a.txt") == "new\n");
+    struct stat st{};
+    REQUIRE(::stat(file.c_str(), &st) == 0);
+    CHECK(flush.flushed == std::vector<ino_t>{row.every ? 0 : st.st_ino});
+}
+
+TEST_CASE("write: a directory lol can open is synced itself, no whole file system flushed",
+          "[tools][write]") {
+    const lol::test::TempDir dir;
+    lol::test::FakeSyncFs flush;
+    REQUIRE(lol::tools::write_atomic(dir / "a.txt", "new\n", std::ref(flush)));
+    CHECK(flush.flushed.empty());
 }
 
 TEST_CASE("write: the old file's group is kept in a setgid directory of another group",

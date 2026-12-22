@@ -291,6 +291,10 @@ TEST_CASE("e2e: @agent text reaches that agent and not main", "[e2e]") {
     const Gate here{repl.root(), "agent"};
     repl.start({"go"});
     REQUIRE(repl.reaches(here));
+    // Tab learns the agents right after their first paint: by the second one it has them.
+    REQUIRE(repl.shows("● worker:1"));
+    repl.mark();
+    REQUIRE(repl.shows("● worker:1"));
     repl.mark();
     repl.press("@wor\t"); // Tab knows the live agents
     REQUIRE(repl.shows("@worker:1 "));
@@ -316,6 +320,7 @@ TEST_CASE("e2e: Tab completes commands and paths", "[e2e]") {
     std::filesystem::create_directories(repl.root() / ".claude" / "commands");
     std::ofstream(repl.root() / ".claude" / "commands" / "held.md") << "Say hello.\n";
     repl.start();
+    REQUIRE(repl.shows("0 tok")); // the status line's first paint: Tab has its names by then
     repl.press("/usa\t");
     REQUIRE(repl.shows("/usage"));
     repl.press("\r");

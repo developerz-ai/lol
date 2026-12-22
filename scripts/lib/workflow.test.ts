@@ -12,6 +12,7 @@ jobs:
         include:
           - { name: gcc-14, cc: gcc-14, cxx: g++-14, args: "--skip tidy" }
           - { name: tidy-2, cc: clang-19, cxx: clang++-19, args: "--only tidy", shard: 2/4 }
+          - { name: late, cc: gcc-14, cxx: g++-14, args: "--only e2e", nightly: true }
   check:
     steps: []
 `;
@@ -20,10 +21,13 @@ test('a line that is not a leg is ignored', () => {
   expect(parseLegs('  - { uses: x }\n')).toEqual([]);
 });
 
-test('legs with their compiler, args and shard', () => {
+test('legs with their compiler, args, shard and whether they are nightly', () => {
+  const gcc = { cc: 'gcc-14', cxx: 'g++-14' };
+  const clang = { cc: 'clang-19', cxx: 'clang++-19' };
   expect(parseLegs(yaml)).toEqual([
-    { name: 'gcc-14', cc: 'gcc-14', cxx: 'g++-14', args: ['--skip', 'tidy'], shard: '1/1' },
-    { name: 'tidy-2', cc: 'clang-19', cxx: 'clang++-19', args: ['--only', 'tidy'], shard: '2/4' },
+    { name: 'gcc-14', ...gcc, args: ['--skip', 'tidy'], shard: '1/1', nightly: false },
+    { name: 'tidy-2', ...clang, args: ['--only', 'tidy'], shard: '2/4', nightly: false },
+    { name: 'late', ...gcc, args: ['--only', 'e2e'], shard: '1/1', nightly: true },
   ]);
 });
 

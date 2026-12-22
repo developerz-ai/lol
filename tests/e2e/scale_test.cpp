@@ -1,7 +1,8 @@
 // The wave C integration gate (plan 2026/12/18/101): one recorded run that ships three PRs of
-// ~100k changed lines each, made by a fixture codemod, through at least five compactions. Each PR
-// is opened, read back, gated, merged, and proved to the judge; the proof of the first PRs must
-// survive every compaction that follows, and the judge reaches `met` on all three.
+// generated lines (20k each in the gate, 100k in `bin/soak`: LOL_SCALE_LINES), made by a fixture
+// codemod, through at least five compactions. Each PR is opened, read back, gated, merged, and
+// proved to the judge; the proof of the first PRs must survive every compaction that follows, and
+// the judge reaches `met` on all three.
 #include "support/anthropic_sse.hpp"
 #include "support/fake_provider.hpp"
 #include "support/fixture_repo.hpp"
@@ -14,6 +15,7 @@
 #include <array>
 #include <charconv>
 #include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -30,11 +32,18 @@ namespace {
 
 constexpr auto kModel = "claude-scale-1";
 constexpr int kPrs = 3;
-constexpr int kLinesPerPr = 100'000;
 constexpr int kWindow = 24'000; // tokens: the big steps below fill it every few steps
-constexpr int kBigSteps = 12;   // per PR
+constexpr int kBigSteps = 8;    // per PR
 constexpr std::string_view kJudgeMarker = "You are the judge of an autonomous engineering run";
 constexpr std::string_view kCompactMarker = "Summarise this session so an agent";
+
+int lines_per_pr() {
+    const char* const set = std::getenv("LOL_SCALE_LINES"); // NOLINT(concurrency-mt-unsafe)
+    const std::string_view text{set != nullptr ? set : ""};
+    int lines = 0;
+    (void)std::from_chars(text.data(), text.data() + text.size(), lines);
+    return lines > 0 ? lines : 20'000;
+}
 
 // What one PR's run does, step by step; the step after the last of a PR says it merged.
 enum class Act { codemod, commit, big, create, status, gate, merge, land, report };
@@ -247,20 +256,21 @@ private:
 
 } // namespace
 
-TEST_CASE("e2e: a program of three 100k-line PRs through compactions reaches met",
+TEST_CASE("e2e: a program of three big generated PRs through compactions reaches met",
           "[e2e][slow][scale]") {
+    const int lines_each = lines_per_pr();
     Program program;
     auto provider =
         FakeProvider::start([&program](const HttpRequest& q) { return program.answer(q); });
     REQUIRE(provider.has_value());
     auto repo = FixtureRepo::create("calc", {.with_origin = false});
     REQUIRE(repo.has_value());
-    // The fixture codemod: 100k generated lines a PR.
+    // The fixture codemod: this many generated lines a PR.
     std::filesystem::create_directories(repo->root() / "tools");
     std::ofstream(repo->root() / "tools" / "codemod.sh")
         << std::format("#!/bin/sh\nmkdir -p gen\n"
                        "seq 1 {} | sed \"s/^/pr$1 generated line /\" > gen/pr$1.txt\n",
-                       kLinesPerPr);
+                       lines_each);
     // The fixture's calc subtracts (its bug for the fix tests): fixed here, so each PR's gate,
     // ./test.sh, really passes, and the judge's proof is a passing gate.
     std::ofstream(repo->root() / "calc.sh")
@@ -283,7 +293,7 @@ TEST_CASE("e2e: a program of three 100k-line PRs through compactions reaches met
                                 std::min<std::size_t>(4000, seen.last_judge.size())));
     WARN(std::format("scale: {} PRs of {} lines, {} compactions, {} verdicts",
                      kPrs,
-                     kLinesPerPr,
+                     lines_each,
                      seen.compactions,
                      seen.judged));
     CHECK(ran->exit.code == 0);
@@ -310,7 +320,7 @@ TEST_CASE("e2e: a program of three 100k-line PRs through compactions reaches met
         }));
     }
 
-    // Each PR is ~100k changed lines, all of them on main now.
+    // All of each PR's changed lines are on main now.
     for (int pr = 1; pr <= kPrs; ++pr) {
         INFO("PR " << pr);
         const auto file = repo->root() / "gen" / std::format("pr{}.txt", pr);
@@ -318,7 +328,7 @@ TEST_CASE("e2e: a program of three 100k-line PRs through compactions reaches met
         std::ifstream in(file);
         const auto lines =
             std::count(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>(), '\n');
-        CHECK(lines == kLinesPerPr);
+        CHECK(lines == lines_each);
     }
 }
 

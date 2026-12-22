@@ -29,10 +29,6 @@ namespace asio = boost::asio;
 
 namespace {
 
-constexpr auto kListWait = std::chrono::seconds{5};
-// How long a model list waits for a gateway's pool status, which only the status line shows.
-constexpr auto kPoolWait = std::chrono::seconds{2};
-
 // Before a reply that was cut off is asked again. One more cut in a row ends the call: each costs
 // tokens, and what cuts every long reply would never let one through.
 constexpr std::array<std::chrono::milliseconds, 5> kCutGaps{std::chrono::seconds{2},
@@ -385,7 +381,7 @@ ModelHub::listing(std::string_view provider_name) {
         deps_.on_stale(std::string{provider_name});
     }
     // A gateway: how many of its accounts are ready. Read once, and not for longer than
-    // kPoolWait: a slow status endpoint must not hold up the list, cached or not. An outage reads
+    // pool_wait: a slow status endpoint must not hold up the list, cached or not. An outage reads
     // it again (stream()).
     if (listed && !deps_.gauge.reading(provider_name) &&
         std::ranges::any_of(listed->models,
@@ -393,9 +389,11 @@ ModelHub::listing(std::string_view provider_name) {
         try {
             co_await asio::co_spawn(co_await asio::this_coro::executor,
                                     read_pool(*ep),
-                                    asio::cancel_after(kPoolWait, asio::use_awaitable));
+                                    asio::cancel_after(deps_.pool_wait, asio::use_awaitable));
         } catch (const std::exception&) { // the wait ended; read_pool() logs its own failures
-            log::warn("{}: no pool status within {} s", provider_name, kPoolWait.count());
+            log::warn("{}: no pool status within {} s",
+                      provider_name,
+                      std::chrono::duration<double>(deps_.pool_wait).count());
         }
     }
     co_return listed;
@@ -830,14 +828,15 @@ asio::awaitable<void> ModelHub::list_once(const ModelRef& ref) {
         if (!busy) {
             break;
         }
-        // No longer than its kListWait. When an Esc stopped it, this one asks.
+        // No longer than its list_wait. When an Esc stopped it, this one asks.
         (void)co_await busy->async_receive(asio::as_tuple(asio::use_awaitable));
     }
     std::exception_ptr stopped;
     try {
-        auto listed = co_await asio::co_spawn(co_await asio::this_coro::executor,
-                                              models(ref.provider),
-                                              asio::cancel_after(kListWait, asio::use_awaitable));
+        auto listed =
+            co_await asio::co_spawn(co_await asio::this_coro::executor,
+                                    models(ref.provider),
+                                    asio::cancel_after(deps_.list_wait, asio::use_awaitable));
         if (!listed) {
             log::warn("prices and limits of {}: {}", ref.str(), listed.error().message);
         }

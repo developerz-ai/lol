@@ -244,15 +244,20 @@ TEST_CASE("a damaged lol.db is named, and the fix moves its WAL with it", "[stor
     CHECK(Db::open(path));
 }
 
-TEST_CASE("a lol.db that stays busy is named, and says to wait", "[store][concurrency][slow]") {
+TEST_CASE("a lol.db that stays busy is named, and says to wait", "[store][concurrency]") {
+    // Proves: a lock held past the busy wait is waited for that long, then a busy error that names
+    // the file and says what to do. The wait is an option of open(): 100 ms here, not 5 s.
+    constexpr std::chrono::milliseconds kWait{100};
     const TempDir dir;
     const auto path = dir.path() / "lol.db";
     REQUIRE(Db::open(path));
-    // Another process holds an exclusive lock past busy_timeout: even reading the version waits.
+    // Another process holds an exclusive lock past the busy wait: even reading the version waits.
     SQLite::Database holder(path.string(), SQLite::OPEN_READWRITE);
     holder.exec("PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE");
     holder.exec("CREATE TABLE hold (x)"); // takes the lock now
-    auto db = Db::open(path);
+    const auto started = std::chrono::steady_clock::now();
+    auto db = Db::open(path, kWait);
+    CHECK(std::chrono::steady_clock::now() - started >= kWait); // not refused at once
     REQUIRE_FALSE(db);
     CHECK(db.error().code == Code::busy);
     CHECK(db.error().message.contains(path.string()));

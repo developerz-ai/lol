@@ -5,6 +5,7 @@
 #include <chrono>
 #include <expected>
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -53,6 +54,11 @@ public:
                                        std::chrono::milliseconds timeout,
                                        std::size_t times = 1);
 
+    // Reads output until `done` holds or `limit` passed; its last answer. For what shows up
+    // elsewhere (a file, a request): a child nobody reads blocks once its pipe is full.
+    [[nodiscard]] bool read_until(std::chrono::milliseconds limit,
+                                  const std::function<bool()>& done);
+
     // Reads all output and reaps the child. Empty when the timeout passed first (the child is
     // left running; the destructor kills it).
     [[nodiscard]] std::optional<Exit> wait(std::chrono::milliseconds timeout);
@@ -63,6 +69,9 @@ public:
     // Pty mode: the child reads keys itself now, all of them (lol echoes nothing from its start, so
     // that says nothing). What is typed before that can be dropped when it switches.
     [[nodiscard]] bool raw_terminal() const;
+
+    // Pty mode: the child has read every key written so far.
+    [[nodiscard]] bool input_read() const;
 
     // Pty mode: the terminal edits and echoes lines, as a shell gets it.
     [[nodiscard]] bool cooked_terminal() const;

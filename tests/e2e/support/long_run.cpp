@@ -1,6 +1,5 @@
 #include "long_run.hpp"
 
-#include <cstdlib>
 #include <format>
 #include <fstream>
 #include <string>
@@ -42,8 +41,7 @@ std::filesystem::path with_fake_gh(LolWorld& world) {
         log.string(),
         count.string());
     std::filesystem::permissions(bin / "gh", std::filesystem::perms::owner_all);
-    const char* path = std::getenv("PATH"); // NOLINT(concurrency-mt-unsafe): before any thread
-    world.set(std::format("PATH={}:{}", bin.string(), path != nullptr ? path : "/usr/bin:/bin"));
+    world.path_first(bin);
     return log;
 }
 

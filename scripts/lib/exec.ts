@@ -10,6 +10,8 @@ export interface RunOptions {
   /** Added to (or, with a value of undefined, removed from) the inherited environment. */
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly input?: string;
+  /** Descriptors of ours the command gets too, as 3, 4, …: a lock it must hold if we are killed. */
+  readonly fds?: readonly number[];
   /**
    * The command's whole process group is killed (SIGTERM, then SIGKILL 5 s later) past this; the
    * result has timedOut and code 124.
@@ -103,9 +105,12 @@ export const run: Runner = async (argv, options = {}) => {
   const proc = Bun.spawn([...argv], {
     cwd: options.cwd ?? process.cwd(),
     env,
-    stdin: options.input === undefined ? 'ignore' : new TextEncoder().encode(options.input),
-    stdout: 'pipe',
-    stderr: 'pipe',
+    stdio: [
+      options.input === undefined ? 'ignore' : new TextEncoder().encode(options.input),
+      'pipe',
+      'pipe',
+      ...(options.fds ?? []),
+    ],
     // Its own process group, so a kill reaches the grandchildren that hold the pipes too.
     detached: true,
   });

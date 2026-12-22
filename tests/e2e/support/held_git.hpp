@@ -33,7 +33,7 @@ public:
                                              then,
                                              program);
         std::filesystem::permissions(script, std::filesystem::perms::owner_all);
-        world.set("PATH=" + dir_.string() + ":/usr/bin:/bin");
+        world.path_first(dir_);
         hold();
     }
 

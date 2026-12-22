@@ -11,7 +11,6 @@
 #include <memory>
 #include <string>
 #include <string_view>
-#include <thread>
 
 using namespace lol::e2e;
 using namespace std::chrono_literals;
@@ -64,12 +63,15 @@ std::size_t count(std::string_view text, std::string_view needle) {
     return n;
 }
 
-// Types `line` until `effect` has shown up `times` times. The editor flushes what was typed before
-// it took the terminal back, and a run that is winding down refuses /model: both just need the
-// line again.
+// The run is over: until then lol refuses /model.
+bool idle(Child& lol) {
+    return lol.wait_for_output("\x1b]2;✓ lol", 30s);
+}
+
+// Types `line` until `effect` has shown up `times` times: what was typed before the editor took the
+// terminal back can be lost, and just needs the line again.
 bool enter(Child& lol, std::string_view line, std::string_view effect, std::size_t times = 1) {
     for (int i = 0; i < 6; ++i) {
-        std::this_thread::sleep_for(300ms);
         if (!lol.write(std::string{line} + "\r")) {
             return false;
         }
@@ -100,6 +102,7 @@ TEST_CASE("e2e: /model opens the picker, switches the session and becomes the de
     // Nothing saved yet: the first model listed.
     CHECK(ran_on(**provider, 0, "BEFORE-SWITCH", "claude-e2e-one"));
 
+    REQUIRE(idle(*lol));
     // Esc keeps the model.
     const bool listed = enter(*lol, "/model", "claude-e2e-two");
     INFO(lol->out());
@@ -192,6 +195,7 @@ TEST_CASE("e2e: set_models for the main agent says it waits, then the next messa
     CHECK_FALSE(answer.is_error);
     CHECK(answer.text.contains("the main agent stays on env.anthropic/claude-e2e-one"));
     CHECK(answer.text.contains("the change applies from their next message"));
+    REQUIRE(idle(*lol));
 
     const auto before = (*provider)->requests().size();
     const bool second = enter(*lol, "NEXT-MESSAGE go on", "second answer");

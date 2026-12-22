@@ -93,8 +93,15 @@ describe('a merge takes its PR verdict only for the very tree the PR graded', ()
 });
 
 const legs: Leg[] = [
-  { name: 'lint', cc: 'c', cxx: 'c++', args: ['--only', 'public-tree,scripts'], shard: '1/1' },
-  { name: 'gcc-14', cc: 'g', cxx: 'g++', args: ['--only', 'asan'], shard: '1/1' },
+  {
+    name: 'lint',
+    cc: 'c',
+    cxx: 'c++',
+    args: ['--only', 'public-tree,scripts'],
+    shard: '1/1',
+    nightly: false,
+  },
+  { name: 'gcc-14', cc: 'g', cxx: 'g++', args: ['--only', 'asan'], shard: '1/1', nightly: false },
 ];
 
 test('an error of its own runs every leg (fails closed), and says so', async () => {

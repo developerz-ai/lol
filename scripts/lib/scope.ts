@@ -1,6 +1,7 @@
 // What a change asks the gate to check: the clang-tidy scope (and its CI shards) and the tests
 // `bin/test --changed` runs. Pure: the callers read git and the tree.
 
+import { createHash } from 'node:crypto';
 import { includers, isTooling, moduleOf } from './includes';
 
 /** A change here reaches every translation unit's checks or flags: tidy everything. */
@@ -58,9 +59,13 @@ export function parseShard(text: string): [number, number] | undefined {
   return k >= 1 && k <= n ? [k, n] : undefined;
 }
 
-/** The k-th of n interleaved slices: every file is in exactly one shard. */
-export const shardOf = <T>(items: readonly T[], k: number, n: number): T[] =>
-  items.filter((_, i) => i % n === k - 1);
+/**
+ * The k-th of n slices, by a hash of the path: every file is in exactly one, and stays in it when
+ * others come and go. By position in the list, one new file moved nearly all of them to another
+ * leg, whose clang-tidy cache had never seen them.
+ */
+export const shardOf = (files: readonly string[], k: number, n: number): string[] =>
+  files.filter((f) => createHash('sha256').update(f).digest().readUInt32BE() % n === k - 1);
 
 export type TestScope =
   | { readonly kind: 'none' }
@@ -118,14 +123,14 @@ export function e2eScope(
 /**
  * The targets a run's ctest arguments need built, so nothing ungraded is built:
  *   module labels only (--changed) → lol_tests, which holds every labelled case;
- *   the fast tests → also lol (version_flag, unknown_flag_fails) and the kernel bench (its
- *     summary self-test), not the e2e binaries the selection leaves out;
+ *   the fast tests → also lol (version_flag, unknown_flag_fails), not the binaries of the cases
+ *     the selection leaves out (the e2e suite, the kernel bench's summary);
  *   ctest arguments of the caller's → everything (undefined): any test may be picked.
  */
 export function targetsFor(ctestArgs: readonly string[], userArgs: boolean): string[] | undefined {
   if (userArgs) return undefined;
   if (ctestArgs.includes('-L')) return ['lol_tests'];
-  return ['lol_tests', 'lol', 'lol_bench_kernels'];
+  return ['lol_tests', 'lol'];
 }
 
 /** The executables whose own translation unit lol_tests never compiles. */

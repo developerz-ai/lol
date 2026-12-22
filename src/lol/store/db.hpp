@@ -41,7 +41,13 @@ private:
 // time; other threads and processes open their own (WAL lets them read while one writes).
 class Db {
 public:
-    [[nodiscard]] static Result<Db> open(const std::filesystem::path& path);
+    // How long a statement (and open() itself) waits for another process's lock before it is
+    // Code::busy.
+    static constexpr std::chrono::milliseconds kBusyWait{5000};
+
+    // `busy_wait`: a test of what comes after the wait passes less.
+    [[nodiscard]] static Result<Db> open(const std::filesystem::path& path,
+                                         std::chrono::milliseconds busy_wait = kBusyWait);
 
     // For a look at a lol.db that may be in any state: changes nothing (no migration, no new file),
     // works on a full disk, and waits at most `wait` for another process. Reads only.

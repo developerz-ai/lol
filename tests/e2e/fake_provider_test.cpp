@@ -1,7 +1,10 @@
 // The harness's own contract: a fake provider that keeps a closed connection open would make a
 // client waiting for EOF hang until teardown.
+#include "support/child.hpp"
 #include "support/fake_provider.hpp"
+#include "support/repl.hpp"
 #include "support/requests.hpp"
+#include "support/temp_dir.hpp"
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <poll.h>
@@ -12,6 +15,7 @@
 
 #include <array>
 #include <chrono>
+#include <filesystem>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -100,6 +104,28 @@ TEST_CASE("e2e: the fake provider keeps a keep-alive socket for the next request
     CHECK(conn.read_to_eof(response, std::chrono::seconds{2}));
     REQUIRE((*provider)->requests().size() == 2);
     CHECK((*provider)->requests()[1].target == "/b");
+}
+
+TEST_CASE("e2e: a test can tell when a child has read its keys", "[e2e]") {
+    const TempDir dir{"keys"};
+    const Gate gate{dir.path(), "read"};
+    auto child = Child::spawn(
+        {.argv = {"/bin/sh",
+                  "-c",
+                  "stty raw -echo; " + gate.command("dd bs=4 count=1; echo took; read -r more")},
+         .cwd = dir.path(),
+         .env = inherited_env(),
+         .stdin_data = {},
+         .pty = true});
+    REQUIRE(child.has_value());
+    REQUIRE(child->read_until(std::chrono::seconds{60},
+                              [&] { return std::filesystem::exists(gate.reached()); }));
+    CHECK(child->input_read()); // nothing was typed
+    REQUIRE(child->write("abcd"));
+    CHECK_FALSE(child->input_read()); // at once, while the kernel still hands them over
+    gate.open();
+    REQUIRE(child->wait_for_output("took", std::chrono::seconds{60}));
+    CHECK(child->input_read());
 }
 
 TEST_CASE("e2e: sent_tool_result finds the result lol sent for one call, and only that one",

@@ -122,7 +122,7 @@ bool wait_until_busy(const std::filesystem::path& ready_dir, std::chrono::second
         if (busy_from_markers(ready_markers(ready_dir))) {
             return true;
         }
-        std::this_thread::sleep_for(100ms);
+        std::this_thread::sleep_for(20ms);
     }
     return false;
 }
@@ -135,7 +135,7 @@ bool wait_for_procs(pid_t lol, std::chrono::seconds timeout, Pred done) {
         if (done(alive_in(lol))) {
             return true;
         }
-        std::this_thread::sleep_for(100ms);
+        std::this_thread::sleep_for(20ms);
     }
     return false;
 }
@@ -290,8 +290,13 @@ TEST_CASE("e2e: Esc then /exit leaves no process, zombie or lock behind", "[e2e]
     REQUIRE(exit.has_value());
     CHECK(exit.value_or(Exit{}).code == 0); // Exit{} is -1: fails when missing
 
-    std::this_thread::sleep_until(deadline);
-    reaper.reap_orphans(lol->pid());
+    while (std::chrono::steady_clock::now() < deadline) { // what is gone does not come back
+        reaper.reap_orphans(lol->pid());
+        if (run_members(lol->pid()).empty()) {
+            break;
+        }
+        std::this_thread::sleep_for(20ms);
+    }
     check_nothing_left(*lol, world, *repo, pad);
 }
 

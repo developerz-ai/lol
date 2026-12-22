@@ -312,6 +312,12 @@ void woken_run_asks(bool open) {
     repl.start({"a bigger goal"});
     REQUIRE(repl.shows(open ? "no such thing" : "STARTED"));
     REQUIRE(repl.reaches(here));
+    if (!open) {
+        // The report shows before the judge has answered: news that comes in between belongs to the
+        // run, which then asks on the screen. Only a run that is over is woken.
+        REQUIRE(repl.done());
+        repl.mark();
+    }
     here.open();
     REQUIRE(repl.shows("Needs input: lol stopped to ask."));
     CHECK(repl.shows("Your next line answers them and goes on."));

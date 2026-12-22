@@ -92,7 +92,8 @@ read_fd(int fd, const std::filesystem::path& p, std::size_t max_bytes) {
 // neither way open (mode 0000) leaves sync(2). A file system that takes no fsync of a directory
 // (EINVAL) keeps no state to flush. None of these turns a write that landed into an error.
 std::expected<void, std::string> sync_dir(const std::filesystem::path& dir,
-                                          const std::filesystem::path& inside) {
+                                          const std::filesystem::path& inside,
+                                          const SyncFs& sync_fs = sync_file_system) {
     const UniqueFd fd(::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
     if (!fd) {
         if (errno != EACCES && errno != EPERM) {
@@ -106,11 +107,9 @@ std::expected<void, std::string> sync_dir(const std::filesystem::path& dir,
             if (errno != EACCES && errno != EPERM) {
                 return std::unexpected(sys_error(inside, "open"));
             }
-            ::sync();
-            return {};
         }
-        const UniqueFd file(raw);
-        if (::syncfs(file.get()) != 0) {
+        const UniqueFd file(raw); // -1: every file system
+        if (sync_fs(raw) != 0) {
             return std::unexpected(sys_error(dir, "syncfs"));
         }
         return {};
@@ -144,6 +143,14 @@ std::string temp_name(const std::filesystem::path& target) {
 }
 
 } // namespace
+
+int sync_file_system(int fd) noexcept {
+    if (fd < 0) {
+        ::sync();
+        return 0;
+    }
+    return ::syncfs(fd);
+}
 
 UniqueFd& UniqueFd::operator=(UniqueFd&& other) noexcept {
     if (this != &other) {
@@ -419,13 +426,14 @@ std::expected<Staged, std::string> stage_file(const std::filesystem::path& p,
     return Staged{.target = target, .tmp = std::move(tmp), .hash = *hash};
 }
 
-std::expected<void, std::string> install(const Staged& staged) {
+std::expected<void, std::string> install(const Staged& staged,
+                                         const SyncFs& sync_fs = sync_file_system) {
     TempGuard guard(staged.tmp);
     if (::rename(staged.tmp.c_str(), staged.target.c_str()) != 0) {
         return std::unexpected(sys_error(staged.target, "rename"));
     }
     guard.armed = false;
-    if (auto synced = sync_dir(staged.target.parent_path(), staged.target); !synced) {
+    if (auto synced = sync_dir(staged.target.parent_path(), staged.target, sync_fs); !synced) {
         return std::unexpected(std::format("{} was written, but making it durable failed: {}",
                                            staged.target.string(),
                                            synced.error()));
@@ -526,20 +534,22 @@ Fill spliced(const ByteSource& source, std::span<const Splice> splices) {
     };
 }
 
-std::expected<void, std::string>
-replace_file(const std::filesystem::path& p, std::string_view content, std::optional<mode_t> only) {
+std::expected<void, std::string> replace_file(const std::filesystem::path& p,
+                                              std::string_view content,
+                                              std::optional<mode_t> only,
+                                              const SyncFs& sync_fs = sync_file_system) {
     auto staged = stage_file(p, only, whole(content));
     if (!staged) {
         return std::unexpected(staged.error());
     }
-    return install(*staged);
+    return install(*staged, sync_fs);
 }
 
 } // namespace
 
-std::expected<void, std::string> write_atomic(const std::filesystem::path& p,
-                                              std::string_view content) {
-    return replace_file(p, content, std::nullopt);
+std::expected<void, std::string>
+write_atomic(const std::filesystem::path& p, std::string_view content, const SyncFs& sync_fs) {
+    return replace_file(p, content, std::nullopt, sync_fs);
 }
 
 std::expected<void, std::string> write_private(const std::filesystem::path& p,

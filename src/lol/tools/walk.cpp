@@ -628,7 +628,7 @@ private:
     }
 
     // A helper's loop: list until every directory is done or the walk stops.
-    // A helper lists ahead of the emitter only while fewer than kWalkAhead entries wait to be
+    // A helper lists ahead of the emitter only while at most `ahead` entries wait to be
     // emitted: a slow callback (a big file scanned) must not let the helpers hold the whole tree.
     void work(std::size_t self) {
         while (!stopping()) {
@@ -636,9 +636,14 @@ private:
                 continue;
             }
             std::unique_lock lock(idle_m_);
-            idle_.wait(lock, [this] {
-                return stopping() || pending_.load() == 0 ||
-                       (queued_.load() > 0 && !too_far_ahead());
+            bool counted = false;
+            idle_.wait(lock, [&] {
+                const bool far = too_far_ahead();
+                const bool go = stopping() || pending_.load() == 0 || (queued_.load() > 0 && !far);
+                if (!go && far && opt_.held_back != nullptr && !std::exchange(counted, true)) {
+                    opt_.held_back->fetch_add(1);
+                }
+                return go;
             });
             if (pending_.load() == 0) {
                 return;
@@ -646,12 +651,12 @@ private:
         }
     }
 
-    [[nodiscard]] bool too_far_ahead() const noexcept { return held_.load() > kWalkAhead; }
+    [[nodiscard]] bool too_far_ahead() const noexcept { return held_.load() > opt_.ahead; }
 
     // `n` listed entries were emitted and freed: a helper held back may list again.
     void release(std::size_t n) {
         const auto before = held_.fetch_sub(n);
-        if (before > kWalkAhead && before - n <= kWalkAhead) {
+        if (before > opt_.ahead && before - n <= opt_.ahead) {
             wake();
         }
     }

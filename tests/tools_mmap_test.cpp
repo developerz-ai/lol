@@ -37,11 +37,12 @@ namespace {
 
 // A line of `width` bytes per number: "000042xxxx…\n".
 std::string numbered_lines(std::size_t from, std::size_t count, std::size_t width = 64) {
-    std::string out;
-    for (std::size_t i = from; i < from + count; ++i) {
-        auto line = std::format("{:06}", i);
-        line.resize(width - 1, 'x');
-        out += line + '\n';
+    std::string out(count * width, 'x');
+    for (std::size_t i = 0; i < count; ++i) { // no std::format: a case asks for 3.2 M lines
+        const auto digits = std::to_string(from + i);
+        const auto padded = std::string(6 - std::min<std::size_t>(digits.size(), 6), '0') + digits;
+        out.replace(i * width, padded.size(), padded);
+        out[((i + 1) * width) - 1] = '\n';
     }
     return out;
 }

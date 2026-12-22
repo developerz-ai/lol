@@ -1,4 +1,7 @@
 import { describe, expect, test } from 'bun:test';
+import { join } from 'node:path';
+import { run } from './exec';
+import { Git } from './git';
 import { e2eScope, parseShard, shardOf, testScope, tidyScope, tidyScopeKind } from './scope';
 
 const sources = new Map([
@@ -81,6 +84,21 @@ describe('shards', () => {
     const shards = [1, 2, 3, 4].map((k) => shardOf(files, k, 4));
     expect(shards.flat().sort()).toEqual([...files].sort());
     expect(parseShard('2/4')).toEqual([2, 4]);
+  });
+
+  test('a new file moves no other one: each shard keeps the cache it has', () => {
+    const files = Array.from({ length: 40 }, (_, i) => `src/lol/m${i}.cpp`);
+    for (const k of [1, 2, 3, 4]) {
+      const grown = shardOf(['src/lol/a_new_one.cpp', ...files], k, 4);
+      expect(grown.filter((f) => files.includes(f))).toEqual(shardOf(files, k, 4));
+    }
+  });
+
+  test("no shard of this tree's sources is far over its share", async () => {
+    const root = join(import.meta.dir, '../..');
+    const files = await new Git(run, root).paths(['ls-files', '--', 'src/*.cpp', 'tests/*.cpp']);
+    for (const k of [1, 2, 3, 4])
+      expect(shardOf(files, k, 4).length).toBeLessThan((files.length / 4) * 1.25);
   });
 });
 

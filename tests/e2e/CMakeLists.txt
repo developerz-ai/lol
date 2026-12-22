@@ -17,8 +17,31 @@ target_compile_definitions(lol_e2e_tests PRIVATE
   LOL_E2E_FAKE_MCP="$<TARGET_FILE:lol_e2e_fake_mcp>"
   LOL_E2E_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
 add_dependencies(lol_e2e_tests lol lol_e2e_fake_mcp)
-catch_discover_tests(lol_e2e_tests DISCOVERY_MODE PRE_TEST ADD_TAGS_AS_LABELS
-  TEST_PREFIX "e2e/" PROPERTIES TIMEOUT 300)
+
+# The fixture repos, with their commit: made here once, copied by each test.
+set(LOL_E2E_REPOS ${CMAKE_CURRENT_BINARY_DIR}/repos)
+file(GLOB_RECURSE LOL_E2E_REPO_FILES CONFIGURE_DEPENDS
+  ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/busy/* ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/calc/*)
+# The list is an input of its own, written only when it changes: a deletion makes no file newer.
+file(GENERATE OUTPUT ${LOL_E2E_REPOS}.list CONTENT "${LOL_E2E_REPO_FILES}")
+add_custom_command(OUTPUT ${LOL_E2E_REPOS}/made
+  COMMAND ${CMAKE_COMMAND} -DFIXTURES=${CMAKE_CURRENT_SOURCE_DIR}/fixtures "-DNAMES=busy|calc"
+          -DOUT=${LOL_E2E_REPOS} -P ${CMAKE_CURRENT_SOURCE_DIR}/fixture_repos.cmake
+  DEPENDS ${LOL_E2E_REPO_FILES} ${LOL_E2E_REPOS}.list
+          ${CMAKE_CURRENT_SOURCE_DIR}/fixture_repos.cmake
+  COMMENT "Fixture repos of the end-to-end tests" VERBATIM)
+add_custom_target(lol_e2e_repos DEPENDS ${LOL_E2E_REPOS}/made)
+add_dependencies(lol_e2e_tests lol_e2e_repos)
+target_compile_definitions(lol_e2e_tests PRIVATE LOL_E2E_REPOS="${LOL_E2E_REPOS}")
+
+# One test case per replay (replay_test.cpp registers these names), so they run side by side.
+file(GLOB LOL_E2E_REPLAYS CONFIGURE_DEPENDS RELATIVE ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/replays
+  ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/replays/*.json)
+list(JOIN LOL_E2E_REPLAYS "," LOL_E2E_REPLAYS)
+set_source_files_properties(replay_test.cpp PROPERTIES
+  COMPILE_DEFINITIONS "LOL_E2E_REPLAYS=\"${LOL_E2E_REPLAYS}\"")
+
+lol_discover_tests(lol_e2e_tests TEST_PREFIX "e2e/" TIMEOUT 300)
 
 # The judge suite's dry run (evals/judge.py): this lol, a scripted judge, no model. An oracle
 # judge must pass every case and a contrarian none, so the suite's fixture, scripted agents and
@@ -27,4 +50,5 @@ find_package(Python3 REQUIRED COMPONENTS Interpreter)
 add_test(NAME e2e/evals_judge_dry_run
   COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_SOURCE_DIR}/evals/judge.py --dry-run
           --lol $<TARGET_FILE:lol>)
-set_tests_properties(e2e/evals_judge_dry_run PROPERTIES LABELS "e2e;slow;evals" TIMEOUT 600)
+set_tests_properties(e2e/evals_judge_dry_run PROPERTIES LABELS "e2e;slow;evals" TIMEOUT 600
+  COST 100)

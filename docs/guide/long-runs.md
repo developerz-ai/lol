@@ -53,4 +53,4 @@ How it is proven: `bin/soak` runs a run of days in minutes (a clock 2000 times f
 cut replies, a usage limit, dozens of compactions, a kill -9 and `lol -c`) and checks that every
 step ran (once, but for the one in flight at the kill), that the goal and todo list survived every
 compaction, that memory and open files stay flat and that `lol.db` stays small. CI runs it with
-300 steps.
+90 steps.

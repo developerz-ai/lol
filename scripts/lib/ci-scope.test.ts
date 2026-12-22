@@ -26,12 +26,15 @@ const running = (changed: readonly string[] | undefined, event?: string): string
     .legs.filter((c) => c.runs)
     .map((c) => (c.leg.name.startsWith('tidy') ? `${c.leg.name}@${c.leg.shard}` : c.leg.name));
 
+/** What a code change runs; the nightly adds the legs marked so in ci.yml. */
 const every = ['lint', 'gcc-14', 'clang-19', 'bench', 'tsan'];
+const nightly = ['lint', 'gcc-14', 'gcc-14-e2e', 'clang-19', 'bench', 'tsan'];
 const tidy4 = ['tidy-1@1/4', 'tidy-2@2/4', 'tidy-3@3/4', 'tidy-4@4/4'];
 
 describe('path → legs', () => {
   test('the workflow has the legs this table assumes', () => {
-    expect(legs.map((l) => l.name)).toEqual([...every, 'tidy-1', 'tidy-2', 'tidy-3', 'tidy-4']);
+    expect(legs.map((l) => l.name)).toEqual([...nightly, 'tidy-1', 'tidy-2', 'tidy-3', 'tidy-4']);
+    expect(legs.filter((l) => l.nightly).map((l) => l.name)).toEqual(['gcc-14-e2e']);
   });
 
   test('a Markdown-only change builds nothing: lint alone', () => {
@@ -53,21 +56,26 @@ describe('path → legs', () => {
 
   test("scripts outside the gate are the lint leg's; the gate's own scripts run every leg", () => {
     expect(running(['scripts/pr-wait.ts', 'bin/pr-wait', 'package.json'])).toEqual(['lint']);
-    expect(running(['scripts/check.ts'])).toEqual([...every, ...tidy4]);
-    expect(running(['scripts/lib/cmake.ts'])).toEqual([...every, ...tidy4]); // imported by check.ts
-    expect(running(['bin/tidy'])).toEqual([...every, ...tidy4]);
-    expect(running(['scripts/ci-scope.ts'])).toEqual([...every, ...tidy4]);
+    for (const f of [
+      'scripts/check.ts',
+      'scripts/lib/cmake.ts', // imported by check.ts
+      'scripts/eval-tests.ts',
+      'scripts/tidy.ts',
+      'bin/tidy',
+      'scripts/ci-scope.ts',
+    ])
+      expect({ f, legs: running([f]) }).toEqual({ f, legs: [...nightly, ...tidy4] });
   });
 
-  test('ci.yml runs every build leg; another workflow, ci/ and site/ only lint', () => {
-    expect(running(['.github/workflows/ci.yml'])).toEqual(every);
+  test('ci.yml defines every leg, so it runs every leg; another workflow, ci/ and site/ only lint', () => {
+    expect(running(['.github/workflows/ci.yml'])).toEqual([...nightly, ...tidy4]);
     expect(running(['.github/workflows/release.yml', 'ci/build-musl.sh', 'site/build.ts'])).toEqual(
       ['lint'],
     );
   });
 
   test('ci/apt-tools.sh installs every leg its tools: it runs every leg', () => {
-    expect(running(['ci/apt-tools.sh'])).toEqual([...every, ...tidy4]);
+    expect(running(['ci/apt-tools.sh'])).toEqual([...nightly, ...tidy4]);
   });
 
   test('C++ tests only: no bench; their files are linted', () => {
@@ -93,9 +101,15 @@ describe('path → legs', () => {
   });
 
   test('no base, the nightly, a run by hand: every leg, tidy in four', () => {
-    expect(running(undefined)).toEqual([...every, ...tidy4]);
-    expect(running(['README.md'], 'schedule')).toEqual([...every, ...tidy4]);
-    expect(running(['README.md'], 'workflow_dispatch')).toEqual([...every, ...tidy4]);
+    expect(running(undefined)).toEqual([...nightly, ...tidy4]);
+    expect(running(['README.md'], 'schedule')).toEqual([...nightly, ...tidy4]);
+    expect(running(['README.md'], 'workflow_dispatch')).toEqual([...nightly, ...tidy4]);
+  });
+
+  test('a code change leaves the nightly leg out, and --list says why', () => {
+    const leg = scope(['src/lol/net/a.cpp']).legs.find((c) => c.leg.name === 'gcc-14-e2e');
+    expect(leg?.runs).toBe(false);
+    expect(leg?.why).toBe('the nightly and a run by hand only');
   });
 
   test('a skipped leg says why', () => {
@@ -119,7 +133,7 @@ test("the matrix JSON is CI's include list: args one string, shard always set", 
     name: 'lint',
     cc: 'clang-19',
     cxx: 'clang++-19',
-    args: '--only public-tree,scripts',
+    args: '--only public-tree,format,scripts',
     shard: '1/1',
   });
   expect(json.at(-1)?.['shard']).toBe('1/1');

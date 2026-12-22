@@ -76,7 +76,7 @@ export const planFor = (leg: Leg, cxx = leg.cxx, cc = leg.cc): Plan => ({
 });
 
 /** Stages that build no C++: a leg of only these (lint) needs no compiler of its own. */
-const NO_CXX = new Set(['public-tree', 'scripts']);
+const NO_CXX = new Set(['public-tree', 'format', 'scripts']);
 
 /** Whether a leg compiles: anything but `--only` with stages that build nothing. */
 export const needsCompiler = (leg: Leg): boolean =>

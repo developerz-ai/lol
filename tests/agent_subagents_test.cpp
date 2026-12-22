@@ -1653,10 +1653,14 @@ asio::awaitable<bool> admit_after_shutdown(std::shared_ptr<Hive> hive) {
 
 namespace {
 
-// A model whose first limits() answer takes long: an Esc lands while a spawn asks it.
-class SlowLimits final : public Model {
+// A model whose first limits() answer never comes: on_asked, once that ask is waiting, is where an
+// Esc lands. Every later ask (an agent's own, before its first request) is answered at once. For a
+// run on one thread.
+class HungLimits final : public Model {
 public:
-    explicit SlowLimits(Model& inner) : inner_(inner) {}
+    explicit HungLimits(Model& inner) : inner_(inner) {}
+
+    std::function<void()> on_asked{};
 
     asio::awaitable<std::expected<lol::provider::Message, lol::provider::Error>>
     stream(const lol::provider::Request& req, lol::provider::EventSink& sink) override {
@@ -1664,24 +1668,26 @@ public:
     }
 
     asio::awaitable<ModelLimits> limits(std::string /*model*/) override {
-        if (!asked_.exchange(true)) {
-            asio::steady_timer timer(co_await asio::this_coro::executor, 10s);
-            co_await timer.async_wait(asio::use_awaitable);
+        if (!std::exchange(asked_, true)) {
+            const auto ex = co_await asio::this_coro::executor;
+            asio::steady_timer never(ex, 1h);
+            asio::post(ex, on_asked); // runs once this waits: there is one thread
+            co_await never.async_wait(asio::use_awaitable);
         }
         co_return ModelLimits{};
     }
 
 private:
     Model& inner_;
-    std::atomic<bool> asked_{false};
+    bool asked_ = false;
 };
 
 // Esc while the spawn asks for the model's limits, then the same files again.
-asio::awaitable<std::pair<bool, CallOutcome>> esc_mid_spawn(std::shared_ptr<Hive> hive) {
+asio::awaitable<std::pair<bool, CallOutcome>> esc_mid_spawn(std::shared_ptr<Hive> hive,
+                                                            HungLimits& model) {
     auto ex = co_await asio::this_coro::executor;
     asio::cancellation_signal esc;
-    asio::steady_timer timer(ex, 50ms);
-    timer.async_wait([&esc](auto) { esc.emit(asio::cancellation_type::terminal); });
+    model.on_asked = [&esc] { esc.emit(asio::cancellation_type::terminal); };
     auto tool = hive->task_tool();
     bool aborted = false;
     try {
@@ -1708,12 +1714,14 @@ asio::awaitable<std::pair<bool, CallOutcome>> esc_mid_spawn(std::shared_ptr<Hive
 
 TEST_CASE("task: Esc during a spawn leaves no ghost holding its name and files",
           "[agent][subagents][concurrency]") {
+    // Proves: a spawn cut while it waits for the model's limits gives its name and files back, so
+    // the same task starts again under the same name.
     Hive_ h;
     h.provider.respond([](const auto&) { return FakeProvider::Reply(say("Status: done")); });
-    SlowLimits slow(h.provider);
-    h.model = &slow;
-    auto [aborted, again] =
-        with_hive(h, [](std::shared_ptr<Hive> hive) { return esc_mid_spawn(std::move(hive)); });
+    HungLimits hung(h.provider);
+    h.model = &hung;
+    auto [aborted, again] = with_hive(
+        h, [&hung](std::shared_ptr<Hive> hive) { return esc_mid_spawn(std::move(hive), hung); }, 1);
     CHECK(aborted);
     INFO(again.result.content);
     CHECK_FALSE(again.result.is_error);

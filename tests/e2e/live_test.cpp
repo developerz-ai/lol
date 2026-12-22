@@ -136,9 +136,9 @@ TEST_CASE("e2e: the queue shows under the prompt and ↑ takes the last line bac
     repl.type("LINE-TWO");
     REQUIRE(repl.shows("⧗ queued  LINE-TWO"));
     repl.mark();
-    repl.press("\x1b[A"); // ↑: back on the prompt
-    REQUIRE(repl.shows("LINE-TWO"));
-    repl.esc(); // drop it
+    repl.press("\x1b[A");              // ↑: back on the prompt
+    REQUIRE(repl.shows("❯ LINE-TWO")); // the queue's row says LINE-TWO as well
+    repl.esc();                        // drop it
     here.open();
     REQUIRE(repl.shows("judge: met"));
     CHECK(repl.asked_with("LINE-ONE") > 0);
@@ -173,10 +173,7 @@ TEST_CASE("e2e: -p writes its pulses to stderr, and stdout stays the report", "[
     const Gate here{world.root(), "step"};
     auto child = world.world().start(world.root(), {"-p", "go"}, /*pty=*/false);
     REQUIRE(child.has_value());
-    const bool pulsed = within(60s, [&] {
-        (void)child->wait_for_output("\x01never\x01", 50ms);
-        return child->err().contains("PULSE-DONE");
-    });
+    const bool pulsed = child->read_until(60s, [&] { return child->err().contains("PULSE-DONE"); });
     here.open();
     const auto exit = child->wait(60s);
     INFO(child->err());
@@ -201,10 +198,7 @@ TEST_CASE("e2e: -p goes on when its stderr takes nothing", "[e2e]") {
          .env = world.world().env(),
          .stdin_data = {}});
     REQUIRE(child.has_value());
-    CHECK(within(60s, [&] {
-        (void)child->wait_for_output("\x01never\x01", 50ms);
-        return world.asked_with("Write a progress pulse") > 0;
-    }));
+    CHECK(child->read_until(60s, [&] { return world.asked_with("Write a progress pulse") > 0; }));
     (void)child->wait_for_output("\x01never\x01", 1s); // the pulse is written meanwhile
     here.open();
     CHECK(child->wait(60s).transform([](const auto& e) { return e.code; }) == 0);

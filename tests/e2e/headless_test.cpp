@@ -17,7 +17,6 @@
 #include <chrono>
 #include <cmath>
 #include <csignal>
-#include <cstdlib>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -474,11 +473,6 @@ bool first_request_lists(const FakeProvider& provider, std::string_view tool) {
     return false;
 }
 
-std::string path_with(const std::filesystem::path& bin) {
-    const char* path = std::getenv("PATH"); // NOLINT(concurrency-mt-unsafe): tests never setenv
-    return std::format("PATH={}:{}", bin.string(), path ? path : "/usr/bin:/bin");
-}
-
 } // namespace
 
 TEST_CASE("e2e: forge tools stay off without a GitHub remote", "[e2e]") {
@@ -487,7 +481,7 @@ TEST_CASE("e2e: forge tools stay off without a GitHub remote", "[e2e]") {
                      "nothing.\nNext: nothing."}}});
     model.judge({ScriptedModel::met()});
     auto r = rig(std::move(model));
-    r.world.set(path_with(fake_gh(r.world.home())));
+    r.world.path_first(fake_gh(r.world.home()));
     const auto result = r.world.run(r.repo.root(), {"-p", "look around"});
     REQUIRE(result.has_value());
     INFO(show(*result));
@@ -504,7 +498,7 @@ TEST_CASE("e2e: forge tools are offered with a GitHub remote and gh logged in", 
     model.judge({ScriptedModel::met()});
     auto r = rig(std::move(model));
     REQUIRE(r.repo.git({"remote", "add", "origin", "https://github.com/example/calc.git"}));
-    r.world.set(path_with(fake_gh(r.world.home())));
+    r.world.path_first(fake_gh(r.world.home()));
     const auto result = r.world.run(r.repo.root(), {"-p", "look around"});
     REQUIRE(result.has_value());
     INFO(show(*result));
@@ -606,7 +600,7 @@ void shadow(Rig& r, std::string_view name, std::string_view body) {
     std::ofstream(bin / name) << "#!/bin/sh\n"
                               << body << "\nPATH=${PATH#*:} exec " << name << " \"$@\"\n";
     std::filesystem::permissions(bin / name, std::filesystem::perms::owner_all);
-    r.world.set(path_with(bin));
+    r.world.path_first(bin);
 }
 
 // The time since `file` was written: how long ago a shadowed program started to hang.

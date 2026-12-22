@@ -19,7 +19,6 @@
 #include <memory>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <vector>
 
 using namespace lol::e2e;
@@ -192,46 +191,29 @@ TEST_CASE("e2e: what follows a /compact is there after a resume", "[e2e]") {
                                        "run.\nDeferred: nothing.\nNext: nothing."}};
     model.main(std::vector<ScriptedModel::Turn>(8, turn));
     model.judge({ScriptedModel::met()});
-    auto provider = FakeProvider::start(model.responder());
-    REQUIRE(provider.has_value());
-    auto repo = FixtureRepo::create("calc", {.with_origin = false});
-    REQUIRE(repo.has_value());
-    const LolWorld world{(*provider)->base_url()};
-
-    auto lol = world.start(repo->root(), {}, /*pty=*/true);
-    REQUIRE(lol.has_value());
-    REQUIRE(lol->wait_for_output("❯", 60s, 2));
-    std::size_t runs = 0;
-    const auto say = [&](std::string_view line) {
-        REQUIRE(lol->write(std::string{line} + "\r"));
-        const bool met = lol->wait_for_output("judge: met", 30s, ++runs);
-        INFO(lol->out());
-        REQUIRE(met);
-        std::this_thread::sleep_for(500ms); // the run winds down; /compact wants it idle
+    Repl repl{model};
+    repl.start();
+    const auto say = [&repl](std::string_view line) {
+        repl.mark();
+        repl.type(line);
+        REQUIRE(repl.done()); // /compact wants it idle
     };
     say("FIRST-LINE go");
     say("SECOND-LINE go");
     say("THIRD-LINE go");
-    REQUIRE(lol->write("/compact\r"));
-    const bool compacted = lol->wait_for_output("compacted", 30s);
-    INFO(lol->out());
-    REQUIRE(compacted);
-    std::this_thread::sleep_for(500ms);
+    repl.mark();
+    repl.type("/compact");
+    REQUIRE(repl.shows("compacted"));
     say("AFTER-COMPACT go");
-    REQUIRE(quit(*lol).has_value());
+    REQUIRE(repl.quit());
 
-    const auto before = (*provider)->requests().size();
-    const auto resumed = world.run(repo->root(), {"-c", "-p", "RESUMED go"});
+    const auto resumed = repl.world().run(repl.root(), {"-c", "-p", "RESUMED go"});
     REQUIRE(resumed.has_value());
     INFO(show(*resumed));
-    bool whole = false;
-    const auto requests = (*provider)->requests();
-    for (std::size_t i = before; i < requests.size(); ++i) {
-        const auto& body = requests[i].body;
-        whole = whole || (body.contains("RESUMED go") && body.contains("AFTER-COMPACT go") &&
-                          body.contains("Summary of the session so far"));
-    }
-    CHECK(whole);
+    CHECK(std::ranges::any_of(repl.asked(), [](const std::string& body) {
+        return body.contains("RESUMED go") && body.contains("AFTER-COMPACT go") &&
+               body.contains("Summary of the session so far");
+    }));
 }
 
 TEST_CASE("e2e: a line that joined an unanswered one is there after a resume", "[e2e]") {

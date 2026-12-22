@@ -40,12 +40,16 @@ jobs:
     env:
       # Every leg, one flow map per line: scripts/ci-scope.ts picks from these, and bin/ci runs one
       # exactly (scripts/lib/workflow.ts reads the lines). Together they run every bin/check stage
-      # once; asan, whose verdict depends on the compiler, on both. lint needs no compiler and no
-      # vcpkg: it grades prose and scripts on every change, docs-only ones too.
+      # once; asan, whose verdict depends on the compiler, on both. The end-to-end suite runs under
+      # ASan on Clang alone (GCC's is 1.75x slower on it, and tsan runs the suite too); the release
+      # compiler grades it every night. lint needs no compiler and no vcpkg: it grades prose,
+      # scripts and formatting on every change, docs-only ones too; format is here and not before
+      # asan, where one unformatted line once cost the leg its whole verdict.
       LEGS: |
-        - { name: lint, cc: clang-19, cxx: clang++-19, args: "--only public-tree,scripts" }
+        - { name: lint, cc: clang-19, cxx: clang++-19, args: "--only public-tree,format,scripts" }
         - { name: gcc-14, cc: gcc-14, cxx: g++-14, args: "--only asan" }
-        - { name: clang-19, cc: clang-19, cxx: clang++-19, args: "--only format,asan" }
+        - { name: gcc-14-e2e, cc: gcc-14, cxx: g++-14, args: "--only e2e", nightly: true }
+        - { name: clang-19, cc: clang-19, cxx: clang++-19, args: "--only asan,e2e" }
         - { name: bench, cc: clang-19, cxx: clang++-19, args: "--only bench" }
         - { name: tsan, cc: clang-19, cxx: clang++-19, args: "--only tsan" }
         - { name: tidy-1, cc: clang-19, cxx: clang++-19, args: "--only tidy", shard: 1/4 }
@@ -97,10 +101,10 @@ jobs:
       # A push to main compares with the tip before it (every commit it carries); with fetch-depth 2
       # an older tip is not in the clone, and then everything is linted (scripts/lib/git.ts).
       LOL_PUSH_BEFORE: ${{ github.event.before }}
-      # The asan stage runs lol_tests as 12 Catch2 shards, 4 at a time (a runner's cores), not one
-      # ctest process per test case: scripts/lib/shards.ts. 12 small shards end together where 4
-      # fixed ones ended at 21, 49, 68 and 68 s (est. -16 s on clang-19 and gcc-14). The rest (e2e,
-      # canaries) still goes through ctest.
+      # The asan stage runs lol_tests as Catch2 shards, 4 at a time (a runner's cores), not one
+      # ctest process per test case: scripts/lib/shards.ts. 12 of the [slow] cases first, then 12 of
+      # the others: small shards end together where 4 fixed ones ended at 21, 49, 68 and 68 s. The
+      # rest (canaries, corpora) still goes through ctest.
       LOL_TEST_SHARDS: 12
       # vcpkg's clone (bin/setup), its binary archives and ccache all live in their defaults under
       # ~/.cache; actions/cache paths may not contain "..", so nothing sits beside the workspace.
@@ -109,10 +113,19 @@ jobs:
       VCPKG_LEG: ${{ matrix.name != 'lint' }}
       # A tidy leg compiles nothing, so it neither restores nor saves ccache.
       COMPILES: ${{ matrix.name != 'lint' && !startsWith(matrix.name, 'tidy') }}
+      TIDY_LEG: ${{ startsWith(matrix.name, 'tidy') }}
+      # The nightly and a run by hand restore no clang-tidy result: they check every file and save
+      # what they find as main's newest, so a result that was wrongly stored lives a day at most.
+      # Not a flag of bin/tidy: each leg holds all four legs' results, and one that only read none
+      # would save the others' again. The price: tidy legs of 17-25 min.
+      TIDY_READS: ${{ startsWith(matrix.name, 'tidy') && github.event_name != 'schedule' && github.event_name != 'workflow_dispatch' }}
+      # gcc-14-e2e builds a part of what gcc-14 builds: it reads that leg's ccache and saves none.
+      CCACHE_LEG: ${{ matrix.name == 'gcc-14-e2e' && 'gcc-14' || matrix.name }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { fetch-depth: 2 } # the tidy scope diffs the PR merge commit against its first parent
-      # ccache-<leg>-<vcpkg.json>-<pr N or branch>: one lineage per PR and leg.
+      # ccache-<leg>-<vcpkg.json>-<pr N or branch> and tidy-<k>-<pr N or branch>: one lineage per PR
+      # and leg.
       - name: Cache keys
         id: keys
         env:
@@ -121,7 +134,8 @@ jobs:
         run: |
           echo "deps=$DEPS" >> "$GITHUB_OUTPUT"
           echo "baseline=$(jq -r '."builtin-baseline"' vcpkg.json)" >> "$GITHUB_OUTPUT"
-          echo "CCACHE_KEY=ccache-${{ matrix.name }}-$DEPS-${OWNER//\//-}" >> "$GITHUB_ENV"
+          echo "CCACHE_KEY=ccache-$CCACHE_LEG-$DEPS-${OWNER//\//-}" >> "$GITHUB_ENV"
+          echo "TIDY_KEY=${{ matrix.name }}-${OWNER//\//-}" >> "$GITHUB_ENV"
       # The bin/ scripts are Bun TypeScript (scripts/); bun.lock pins their dev tools.
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
@@ -133,12 +147,12 @@ jobs:
         run: |
           build="ninja-build ccache mold"
           case "$LEG" in
-            lint) command -v shellcheck >/dev/null && exit 0; packages="shellcheck" ;;
-            gcc-14) packages="$build" ;;
+            lint) packages="clang-format-19 shellcheck" ;;
+            gcc-14*) packages="$build" ;;
             tidy-*) packages="$build clang-19 clang-tidy-19" ;;
             tsan) packages="$build clang-19 libclang-rt-19-dev llvm-19" ;;
-            # clang-19: format and asan; bench: the kernel bench's LTO link needs llvm-19.
-            *) packages="$build clang-19 libclang-rt-19-dev clang-format-19 llvm-19" ;;
+            # clang-19: asan and e2e; bench: the kernel bench's LTO link needs llvm-19.
+            *) packages="$build clang-19 libclang-rt-19-dev llvm-19" ;;
           esac
           # shellcheck disable=SC2086 # a word list
           ci/apt-tools.sh $packages
@@ -185,8 +199,39 @@ jobs:
           key: ${{ env.CCACHE_KEY }}-${{ github.sha }}
           restore-keys: |
             ${{ env.CCACHE_KEY }}-
-            ccache-${{ matrix.name }}-${{ steps.keys.outputs.deps }}-main-
-            ccache-${{ matrix.name }}-
+            ccache-${{ env.CCACHE_LEG }}-${{ steps.keys.outputs.deps }}-main-
+            ccache-${{ env.CCACHE_LEG }}-
+      # clang-tidy's clean results (bin/tidy): files named by the hash of all they depend on, so
+      # any number of restores merge into one directory and only the hash decides a hit. All four of
+      # main's, whichever leg this is: a small PR's one leg has files from each. Then this PR's own.
+      - name: Restore main's clang-tidy results (1)
+        if: env.TIDY_READS == 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: { path: ~/.cache/lol-tidy, key: tidy-1-main-newest, restore-keys: tidy-1-main- }
+      - name: Restore main's clang-tidy results (2)
+        if: env.TIDY_READS == 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: { path: ~/.cache/lol-tidy, key: tidy-2-main-newest, restore-keys: tidy-2-main- }
+      - name: Restore main's clang-tidy results (3)
+        if: env.TIDY_READS == 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: { path: ~/.cache/lol-tidy, key: tidy-3-main-newest, restore-keys: tidy-3-main- }
+      - name: Restore main's clang-tidy results (4)
+        if: env.TIDY_READS == 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: { path: ~/.cache/lol-tidy, key: tidy-4-main-newest, restore-keys: tidy-4-main- }
+      - name: Restore this branch's clang-tidy results
+        if: env.TIDY_READS == 'true' && github.ref_name != 'main'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/lol-tidy
+          key: ${{ env.TIDY_KEY }}-newest
+          restore-keys: ${{ env.TIDY_KEY }}-
+      - name: List the clang-tidy results restored
+        if: env.TIDY_LEG == 'true'
+        run: |
+          mkdir -p ~/.cache/lol-tidy
+          find ~/.cache/lol-tidy -type f | sort > "$RUNNER_TEMP/tidy-restored"
       - if: env.VCPKG_LEG == 'true'
         run: bin/setup
       - if: env.COMPILES == 'true'
@@ -236,6 +281,10 @@ jobs:
               [[ -f $log ]] || continue
               echo "- $(basename "$log" .log | sed 's/^[0-9]*-//'): $(grep -oE '[0-9]+% tests passed.*|shard-run: .*' "$log" | tail -n 1)"
             done
+            for log in tmp/lol/check/last/*clang-tidy*.log; do
+              [[ -f $log ]] || continue
+              echo "- clang-tidy: $(grep -oE '[0-9]+ cached, [0-9]+ tidied' "$log" | tail -n 1)"
+            done
             # A red case reruns alone once: "passes alone: flaky" is still red, never retried green.
             if [[ -s tmp/lol/check/last/reruns.txt ]]; then
               echo "- red cases rerun alone:"
@@ -260,6 +309,21 @@ jobs:
             !~/.cache/lol-vcpkg/packages
             !~/.cache/lol-vcpkg/downloads
           key: vcpkg-clone-${{ steps.keys.outputs.baseline }}
+      # A red leg's clean files are clean: saved too, when there is a new one. The run's id follows
+      # the sha as more hex digits, because a cache key is written once and the nightly must not find
+      # its commit's key taken by the push; cache-prune.yml keeps the newest of each lineage.
+      - name: Count new clang-tidy results
+        id: tidy-new
+        if: always() && env.TIDY_LEG == 'true'
+        run: |
+          new=$(find ~/.cache/lol-tidy -type f | sort | comm -13 "$RUNNER_TEMP/tidy-restored" - | wc -l)
+          echo "new=$new" >> "$GITHUB_OUTPUT"
+      - name: Save clang-tidy results
+        if: always() && env.TIDY_LEG == 'true' && steps.tidy-new.outputs.new > 0
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/lol-tidy
+          key: ${{ env.TIDY_KEY }}-${{ github.sha }}${{ github.run_id }}${{ github.run_attempt }}
       # Saved only when this run compiled something new: a rerun or a docs-only change saves nothing.
       - name: Count ccache misses
         id: ccache-misses
@@ -271,7 +335,9 @@ jobs:
         if: env.COMPILES == 'true' && steps.ccache-misses.outputs.misses != '0'
         run: ccache --evict-older-than "$(($(date +%s) - CCACHE_START))s"
       - name: Save ccache
-        if: always() && env.COMPILES == 'true' && steps.ccache-misses.outputs.misses != '0'
+        if: >-
+          always() && env.COMPILES == 'true' && env.CCACHE_LEG == matrix.name &&
+          steps.ccache-misses.outputs.misses != '0'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ccache

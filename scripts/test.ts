@@ -4,11 +4,12 @@
 import { availableParallelism } from 'node:os';
 import { join } from 'node:path';
 import { refuseNearMiss } from './lib/args';
-import { build, configure } from './lib/cmake';
+import { build, configure, useSeat } from './lib/cmake';
 import { ctestArgs, ctestStep, e2eSelection, needTestedLabels } from './lib/ctest';
 import { run } from './lib/exec';
 import { EXIT, main } from './lib/exit';
 import { Git } from './lib/git';
+import { Holds } from './lib/holds';
 import { ctestResult, Steps } from './lib/log';
 import { e2eScope, FAST, targetsFor, testScope } from './lib/scope';
 import { jobs, needCxx, needTools, needVcpkg } from './lib/toolchain';
@@ -21,15 +22,22 @@ export const HELP = `Usage: bin/test [--changed] [ctest args]
                a change no test can see (docs, bin/, scripts/) builds nothing; a changed
                tests/e2e/*_test.cpp builds lol_e2e_tests and runs that file's cases (every e2e
                case but the slow ones when the e2e harness or fixtures changed)
-Builds only what the run grades: lol_tests for module labels; lol_tests, lol and the kernel bench
-for the fast tests; everything when you pass ctest args. A selection that matches nothing, or a
-module label no test carries, is red: a change is never green untested.
+Builds only what the run grades: lol_tests for module labels; lol_tests and lol for the fast tests;
+everything when you pass ctest args. A selection that matches nothing, or a module label no test
+carries, is red: a change is never green untested.
   ctest args   passed through, e.g. bin/test -R embed · bin/test -L concurrency
+
+The tests' TMPDIR is a directory of this run's own, on /dev/shm when it is writable, runs programs
+and has 2 GiB free, else in the system temp dir; the summary line says which. It is removed when
+the run ends, red or green.
+Several agents in one checkout: LOL_SEAT=<name> builds in build/debug@<name> and logs under
+tmp/lol/test@<name>/, so no two of them share a build dir. Without it, a second run in the same
+build dir waits for the first.
 
 Output: one summary line with each step's time and the ccache hit rate; on failure the error lines.
 Full logs in tmp/lol/test/last/ (one dir per run; LOL_VERBOSE=1 streams them).
 
-Exit codes: 0 pass · 64 bad usage (a near miss of --changed) · 75 a tool, vcpkg or a C++23 compiler is missing · other: build or test failure`;
+Exit codes: 0 pass · 64 bad usage (a near miss of --changed, a bad LOL_SEAT) · 75 a tool, vcpkg or a C++23 compiler is missing · other: build or test failure`;
 
 const SCRIPT = 'bin/test';
 
@@ -55,7 +63,8 @@ if (import.meta.main) {
     const { changed, ctest: argv } = testArgs(process.argv.slice(2));
     const root = join(import.meta.dir, '..');
     needTools(SCRIPT, ['cmake', 'ninja', 'git']);
-    const steps = new Steps({ script: SCRIPT, root, run });
+    const steps = new Steps({ script: `${SCRIPT}${useSeat(SCRIPT)}`, root, run });
+    using holds = new Holds({ script: SCRIPT, root, run, steps });
 
     // The scope comes first: a change no test can see builds nothing.
     let select: string[] = [];
@@ -96,6 +105,7 @@ if (import.meta.main) {
     needVcpkg(SCRIPT);
     const cxx = await needCxx(run, SCRIPT);
     await steps.markCcache();
+    await holds.build('debug');
     await configure(steps, root, 'debug', cxx);
     await build(steps, root, 'debug', targets ?? []);
     const ctest = (picked: readonly string[]): string[] => [
@@ -109,19 +119,16 @@ if (import.meta.main) {
     const passed: string[] = [];
     if (fast) {
       await needTestedLabels(run, root, 'debug', labels, SCRIPT, [...FAST, ...argv]);
-      await ctestStep(steps, run, root, 'debug', 'tests', ctest(chosen), {
-        cwd: root,
-        heavy: true,
-      });
+      const options = { cwd: root, env: await holds.testEnv(), heavy: true };
+      await ctestStep(steps, run, root, 'debug', 'tests', ctest(chosen), options);
       passed.push((await ctestResult(steps.logFor('tests') ?? '')).passed);
     }
     const e2eSelect = await e2eSelection(run, root, 'debug', e2e, SCRIPT);
     if (e2e.length > 0 && e2eSelect !== undefined) {
       // An empty intersection with the caller's filters is red (--no-tests=error).
-      await ctestStep(steps, run, root, 'debug', 'e2e tests', ctest(e2eArgs(e2eSelect, argv)), {
-        cwd: root,
-        heavy: true,
-      });
+      const options = { cwd: root, env: await holds.testEnv(), heavy: true };
+      const picked = ctest(e2eArgs(e2eSelect, argv));
+      await ctestStep(steps, run, root, 'debug', 'e2e tests', picked, options);
       passed.push(`e2e ${(await ctestResult(steps.logFor('e2e tests') ?? '')).passed}`);
     }
     await steps.summary('green', passed.join(' · '));

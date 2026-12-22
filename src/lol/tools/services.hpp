@@ -41,6 +41,8 @@ class GhRunner;
 
 struct BashOptions {
     std::chrono::milliseconds default_silence{120'000};
+    // What silence is measured with (JobSpec::clock).
+    std::function<std::chrono::steady_clock::time_point()> clock = std::chrono::steady_clock::now;
     std::chrono::milliseconds foreground_window{
         600'000}; // then moved to the background, not killed
     // A light foreground command quiet for this long that listens on a port is a server: it moves

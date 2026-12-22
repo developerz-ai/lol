@@ -14,6 +14,7 @@
 #include <boost/asio/awaitable.hpp>
 #include <boost/asio/experimental/concurrent_channel.hpp>
 
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -62,6 +63,10 @@ struct HubDeps {
     // Uniform in [0, 1): spreads the retry waits of a hive that failed together. Empty: a fresh
     // random number each time; tests pass a constant.
     std::function<double()> roll{};
+    // How long a turn waits for a list it has no price from yet, and a list for a gateway's pool
+    // status, which only the status line shows. Tests of what comes after pass less.
+    std::chrono::milliseconds list_wait{std::chrono::seconds{5}};
+    std::chrono::milliseconds pool_wait{std::chrono::seconds{2}};
 };
 
 // Every configured provider, connected on first use: key resolved, dialect probed (cached in
