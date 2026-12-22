@@ -2,7 +2,7 @@
 name: review
 description: Review a diff or PR for real defects. Use for "review", "check this PR".
 ---
-1. Get the diff (`git diff <base>...`, `gh pr diff N`). Read the changed files in full, not just hunks, plus their callers.
+1. Get the diff: `read {diff: "<base>...HEAD"}` lists the files, with `path` one file's hunks, and needs no shell; `diff: "HEAD"` for work not committed yet. A PR that is not checked out, with a shell: `gh pr diff N`. Read the changed files in full, not just hunks, plus their callers.
 2. Look for: wrong behaviour, unhandled errors, races, data loss, security holes, broken contracts/callers, missing tests for changed behaviour, gate loosening.
 3. Each finding: file:line · defect · concrete failure scenario (inputs → wrong outcome) · fix. Verify each against the code; drop what you can't make fail.
 4. No style nits unless they hide a bug. Rank by severity.

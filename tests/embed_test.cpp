@@ -116,7 +116,11 @@ TEST_CASE("embed: the prompts carry the big-vague-ask and ignore-hygiene rules",
     contains("prompts/system.md", "each with the command whose output showed it is there");
     contains("prompts/subagent.md", "Never ask the user: you have no `ask`");
     // system.md leaves these out of the briefs because the wrapper puts them in every one.
-    contains("prompts/subagent.md", "No git commands, no spawning agents");
+    contains("prompts/subagent.md",
+             "No git that writes (add, commit, stash, checkout, reset, push)");
+    contains("prompts/subagent.md", "no spawning agents, no worktrees, no copies of the repo");
+    // A review agent has no shell: `read {diff}` is how it gets its diff.
+    contains("skills/review/SKILL.md", "`read {diff: \"<base>...HEAD\"}`");
     contains("prompts/subagent.md", "at concurrency 1");
     contains("prompts/subagent.md", "stop and report the collision");
 }
@@ -372,6 +376,18 @@ TEST_CASE("embed: the prompts say what a run was seen to trip on", "[embed]") {
     contains("prompts/judge.md", "a command the user named must run");
     contains("prompts/judge.md", "Another form of a proof that exists");
     contains("prompts/system.md", "what must be true for the user");
+    // "Reachable from a phone", an item the agent wrote itself, was held for three rounds: the
+    // dashboard then answered its owner's own browser with 403, and the verdict was met.
+    contains("prompts/system.md", "nor a wish beyond the ask");
+    contains("prompts/system.md", "a late fix can shut it");
+    contains("prompts/judge.md", "is the agent's own wish");
+    contains("prompts/judge.md", "or a done-when item the goal needs and no call proves");
+    contains("prompts/judge.md", "newer than the last change to it");
+    // "add auth" with a new file format: the first save deleted every note the user had.
+    contains("prompts/system.md", "Run it on a copy of data the old version wrote");
+    contains("prompts/system.md", "the report opens with what is lost and how to keep it");
+    contains("prompts/judge.md", "A change to how data is stored");
+    contains("prompts/judge.md", "on a copy of data the old one wrote");
     // Three finished runs of nine still left a loose diff: as an item, the judge holds it.
     contains("prompts/system.md", "Either is the last item of your done-when list");
     // A line typed mid-run: said where the judge reads what the goal is, before any rule.
