@@ -4,7 +4,7 @@
 // Why a script and not a framework: docs/decisions/006-site-generator.md
 import { copyFileSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, posix } from "node:path";
-import { esc } from "./html";
+import { esc, foreignMd, isSafeLink, unesc } from "./html";
 import { type Recording, screenHtml } from "./run";
 
 export const SITE = "https://developerz-ai.github.io/lol/";
@@ -88,10 +88,7 @@ export const renderMd = (md: string, section = IDEA, pages: Pages = new Map()) =
 };
 
 const plain = (html: string) =>
-  html
-    .replace(/<\/(?:td|th|li|p|pre|h[1-6])>/g, " ")
-    .replace(/<[^>]*>/g, "")
-    .replace(/&(lt|gt|quot|amp|#39);/g, (_, e: string) => ({ lt: "<", gt: ">", quot: '"', amp: "&", "#39": "'" })[e] as string)
+  unesc(html.replace(/<\/(?:td|th|li|p|pre|h[1-6])>/g, " ").replace(/<[^>]*>/g, ""))
     .replace(/\s+/g, " ")
     .trim();
 
@@ -207,12 +204,14 @@ export function landing(template: string, status: string, values: Record<string,
 
 // A release's notes start at any heading level; on the page they stand under the release's h2.
 const notes = (md: string) =>
-  Bun.markdown.html(md, { tagFilter: true }).replace(/<(\/?)h([1-5])>/g, (_, end: string, level: string) => `<${end}h${Math.max(3, Number(level) + 1)}>`);
+  foreignMd(md).replace(/<(\/?)h([1-5])>/g, (_, end: string, level: string) => `<${end}h${Math.max(3, Number(level) + 1)}>`);
 
 export function changelog(releases: Release[] | null): string {
   if (releases === null) return `<h1>Changelog</h1><p>Offline build: releases were not fetched. See <a href="${REPO}/releases">GitHub releases</a>.</p>`;
   const shown = releases.filter((r) => !r.draft);
   if (shown.length === 0) return `<h1>Changelog</h1><p>No releases yet.</p>`;
+  const bad = shown.find((r) => !isSafeLink(r.html_url));
+  if (bad) throw new Error(`release ${bad.tag_name}: its address is no web address: ${bad.html_url}`);
   const items = shown.map((r) => `<article><h2 id="${esc(r.tag_name)}"><a href="${esc(r.html_url)}">${esc(r.name || r.tag_name)}</a></h2>
 <p class="muted"><time datetime="${esc(r.published_at)}">${esc(r.published_at.slice(0, 10))}</time></p>${notes(r.body ?? "")}</article>`);
   return `<h1>Changelog</h1>\n${items.join("\n")}`;

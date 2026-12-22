@@ -17,11 +17,17 @@ These only break in a major version (2.0), never in a 1.x update ([decision 014]
 Free to change in any release: the prompts, the tools the model is given, the screen (status line, panel, messages), and which model a role picks by default. A script that wants a stable surface reads `--json` and the exit code, not the transcript.
 
 ## From 1.1 to 1.2
-Nothing to change on your side.
+Your config, your sessions and your repos' `.claude/` are kept. Three things can touch what you have set up:
+
+- **1.1 cannot open `lol.db` any more** once 1.2 has: it stops with `… has schema v6, this lol knows up to v5`. Update every copy of lol that shares your `~/.lol`. A 1.1 that is open at that moment can go on.
+- **Your project's commands no longer see your provider keys.** That is new for the `!` lines of your command files and for the setup command that `lol -w` runs; the commands of the agent never saw them. If one of them calls a provider itself, give it the key under another name, or in a file it reads.
+- **A second lol in the same checkout** is told to make a worktree of its own before its first change, so its work is on a branch under `.claude/worktrees/`, not in your checkout. Both runs say that the other is there. `lol -w <name>` lets you name the worktree yourself.
+
+What is new:
 
 - **The report is the last word.** On the screen, in `lol -p` and in the `done` event stands the same report, whole. What the agent says after it goes below, under `Since then:`. Line breaks stay line breaks, code and diffs have colours.
 - **A run that stops tells you how to go on**: `next: lol -c -p …` on stderr, `continue` in the `done` event. One that was cut short reports what lol measured until then ([Scripts](scripts.md#when-it-needs-you)).
-- **`verified` says when it is old**: a check that ran before the last edit is marked `before the last change`. A changed or removed assertion in a test stands under `Gate loosened by this run`.
+- **`verified` says when it is old**: a check that ran before the last edit is marked `before the last change`. A check behind a pipe (`make test | tail`) counts now, with its own exit code. A changed or removed assertion in a test stands under `Gate loosened by this run`.
 - **Pull requests carry their proof**: a folded table of the checks lol ran, their results and times, as lol recorded them ([Reviews and CI](reviews-and-ci.md)). Comments outside review threads are answered too.
 - **The cost is never blank because of one reply**: what no provider counted is estimated, and shown as `~$1.23`.
 - **The MCP servers of your other agents** work here too: Codex, opencode, Cursor, Gemini CLI and VS Code, beside Claude Code's ([Project setup](project-setup.md#mcp-servers)).

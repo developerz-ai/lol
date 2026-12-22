@@ -198,11 +198,58 @@ describe("changelog", () => {
     expect(html).toContain("<h3>Fixes</h3>");
     expect(html).toContain("<h4>Small ones</h4>");
   });
-  test("release notes are rendered with raw script tags filtered", () => {
-    const html = changelog([rel({ body: "- first\n\n<script>alert(1)</script>" })]);
-    expect(html).toContain("<li>first</li>");
+  test("release notes keep their text, lists, code and links", () => {
+    const html = changelog([rel({ body: "- first `a<b>`\n- [web](https://a.example/?b=1&c=2), [http](http://a.example), [mail](mailto:me@a.example), [page](guide/start.html#x)" })]);
+    expect(html).toContain("<li>first <code>a&lt;b&gt;</code></li>");
     expect(html).toContain("2027-01-02");
-    expect(html).not.toContain("<script>");
+    for (const to of ["https://a.example/?b=1&amp;c=2", "http://a.example", "mailto:me@a.example", "guide/start.html#x"]) expect(html).toContain(`<a href="${to}">`);
+  });
+  // A release's notes repeat the bodies of PRs, and this site hands out the install command.
+  const hostile = [
+    "<script>alert(1)</script>",
+    "<img src=x onerror=alert(1)>",
+    "text <ImG/sRc=x oNeRrOr=alert(1)> text",
+    "<svg onload=alert(1)>",
+    "<details open ontoggle=alert(1)>\n\n**x**\n\n</details>",
+    "- [ ] <iframe srcdoc='<script>alert(1)</script>'>",
+    "| a |\n|---|\n| <b onmouseover=alert(1)>x</b> |",
+    "<!-- --><style>*{display:none}</style>",
+    '<a href="javascript:alert(1)">x</a>',
+    "[x](javascript:alert(1))",
+    "[x](JaVaScRiPt:alert(1))",
+    "[x](java&#115;cript:alert(1))",
+    "[x](javascript&colon;alert(1))",
+    "[x](&#x6A;avascript:alert(1))",
+    "[x][r]\n\n[r]: javascript:alert(1)",
+    "[r]\n\n[r]: <javascript:alert(1)> 'title'",
+    "<javascript:alert(1)>",
+    "[x](data:text/html;base64,PHNjcmlwdD4=)",
+    "[x](vbscript:alert(1))",
+    "![x](javascript:alert(1))",
+    "![x](https://a.example/pixel.png)",
+    '[x](https://a.example "t\\" onmouseover=alert(1) y=")',
+    '[x](https://a.example/"onmouseover="alert(1))',
+    '```"><img/src=x/onerror=alert(1)>\nx\n```',
+  ];
+  test.each(hostile)("release notes can only be text: %j", (body) => {
+    const page = changelog([rel({ name: body, tag_name: body, body })]);
+    let seen = 0;
+    new HTMLRewriter()
+      .on("*", {
+        element(el) {
+          seen++;
+          expect(el.tagName).toMatch(/^(h[1-6]|a|p|article|time|ul|ol|li|pre|code|em|strong|input|table|thead|tbody|tr|th|td|br)$/);
+          for (const [name, value] of el.attributes) {
+            expect(name).toMatch(/^(href|title|class|id|datetime|type|checked|disabled)$/);
+            if (name === "href") expect(["https:", "http:", "mailto:"]).toContain(new URL(value.replace(/&#?\w+;/g, ""), SITE).protocol);
+          }
+        },
+      })
+      .transform(page);
+    expect(seen).toBeGreaterThan(4);
+  });
+  test("a release whose own link is no web address is an error", () => {
+    expect(() => changelog([rel({ html_url: "javascript:alert(1)" })])).toThrow("javascript:");
   });
 });
 
