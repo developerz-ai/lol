@@ -355,15 +355,7 @@ public:
             log::warn("a signal will not stop this run: {}", failed.message());
             return;
         }
-        asio::dispatch(state_->signalled.get_executor(), [state = state_] {
-            state->signalled.async_wait(asio::posix::descriptor_base::wait_read,
-                                        [state](const boost::system::error_code& ec) {
-                                            if (!ec && !state->over) {
-                                                log::info("a signal: stopping the run");
-                                                state->session.cancel();
-                                            }
-                                        });
-        });
+        asio::dispatch(state_->signalled.get_executor(), [state = state_] { listen(state); });
     }
 
     Stopper(const Stopper&) = delete;
@@ -387,7 +379,24 @@ private:
         asio::posix::stream_descriptor signalled;
         Session& session;
         std::atomic<bool> over = false;
+        bool told = false; // the session, on the strand
     };
+
+    // On a busy machine the wait can end with nothing to read: the reactor hands a new descriptor
+    // an event of the one that had its slot before. Only a signal stops the run. Asked after the
+    // next wait has begun, so that one that comes in between is not missed.
+    static void listen(const std::shared_ptr<State>& state) {
+        state->signalled.async_wait(asio::posix::descriptor_base::wait_read,
+                                    [state](const boost::system::error_code& ec) {
+                                        if (!ec) {
+                                            listen(state);
+                                        }
+                                    });
+        if (g_stopped_at != 0 && !state->over && !std::exchange(state->told, true)) {
+            log::info("a signal: stopping the run");
+            state->session.cancel();
+        }
+    }
 
     std::shared_ptr<State> state_;
 };

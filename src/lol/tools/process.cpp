@@ -408,17 +408,13 @@ asio::awaitable<int> Child::wait() {
         if (ec) {
             throw boost::system::system_error(ec); // cancelled: the owner's destructor kills
         }
-    } else {
-        asio::steady_timer t(executor_);
-        while (!try_reap()) {
-            t.expires_after(kPoll);
-            co_await t.async_wait(asio::use_awaitable);
-        }
-        (void)group_gone();
-        co_return exit_code_.value_or(128); // try_reap() set it (128: status lost)
     }
+    // Polled without a pidfd, and when the wait above ended before the child did: on a busy machine
+    // the reactor can hand a new descriptor an event of the one that had its slot before.
+    asio::steady_timer t(executor_);
     while (!try_reap()) {
-        std::this_thread::yield();
+        t.expires_after(kPoll);
+        co_await t.async_wait(asio::use_awaitable);
     }
     (void)group_gone();
     co_return exit_code_.value_or(128); // try_reap() set it (128: status lost)
