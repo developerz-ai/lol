@@ -233,6 +233,9 @@ TEST_CASE("guards: xargs runs what stands past its options and their values", "[
         CAPTURE(refused);
         CHECK(t.refusal(refused).starts_with("refused: "));
     }
+    // A file of the run's beside one of the user's: by the word, it is that one first.
+    put(t.dir, "calc.py old.orig", "x");
+    CHECK(t.refusal("find . -name '*.orig' | xargs rm -f").contains("calc.py"));
     for (const auto* runs : {"xargs -a cleanup.txt wc -l",
                              "find . -name '*.orig' | xargs -d '\\n' -r rm -f",
                              "find . -name '*.orig' -print0 | xargs -0 -r -n 50 -P 4 rm -f",

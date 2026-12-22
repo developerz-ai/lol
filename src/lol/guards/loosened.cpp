@@ -312,12 +312,17 @@ struct Expectation {
     std::set<std::string, std::less<>> calls{}; // the functions of the project it names
     std::size_t literals = 0;
 
-    // One literal is a coincidence in a file with many checks: then what they call must meet, too.
-    // With two or more, a function was renamed.
-    [[nodiscard]] bool same(const Expectation& other) const {
-        return literals > 1 || calls.empty() || other.calls.empty() ||
-               std::ranges::any_of(calls,
-                                   [&other](const auto& c) { return other.calls.contains(c); });
+    // Of one that calls this, or with "" of one that calls nothing.
+    [[nodiscard]] std::string key(std::string_view call) const {
+        return std::format("{}\n{}", asks, call);
+    }
+
+    [[nodiscard]] std::string key_of_all() const {
+        auto all = key("=");
+        for (const auto& c : calls) {
+            all.append(c).push_back(' ');
+        }
+        return all;
     }
 };
 
@@ -397,6 +402,19 @@ std::string_view trimmed(std::string_view line) {
                : line.substr(from, line.find_last_not_of(" \t\r") - from + 1);
 }
 
+// A directive as written, through its first string: `# noqa: E501`, `.skip('adds`,
+// `@pytest.mark.skip(reason='flaky`. The string names the test or says why; a callback after it
+// does neither.
+std::string directive(std::string_view text) {
+    const auto open = text.find_first_of("\"'`");
+    if (open == std::string_view::npos) {
+        return std::string(trimmed(text));
+    }
+    std::string out(text.substr(0, text.find(text[open], open + 1)));
+    out[open] = '\'';
+    return out;
+}
+
 } // namespace
 
 class LooseningScanner::Impl {
@@ -425,13 +443,13 @@ private:
         double value = 0;
         std::uint64_t line = 0;
         std::string text;
-        bool still_there = false; // under any number
     };
 
     struct Gone { // a line the file lost
         std::uint64_t line = 0;
         std::string text;
         Expectation expects{}; // of an assertion
+        bool back = false;     // that a new one stands for
     };
 
     void line(const DiffLine& dl) {
@@ -447,25 +465,26 @@ private:
             return;
         }
         names(dl, text);
-        if (dl.kind == '-') {
-            if (auto c = has_floors_ ? coverage_floor(file_, dl.text) : std::nullopt) {
-                floors_[c->first] = {.value = c->second,
-                                     .line = dl.line,
-                                     .text = std::string(text),
-                                     .still_there = floors_come_.contains(c->first)};
-            }
-            if (auto was = off_by(dl.text)) {
-                off_.insert(std::move(was->second));
-            }
-            if (checks) {
-                lost(dl.line, text);
-            }
-            return;
+        const bool gone = dl.kind == '-';
+        if (const auto c = has_floors_ ? coverage_floor(file_, dl.text) : std::nullopt) {
+            (gone ? floors_ : floors_come_)[c->first].push_back(
+                {.value = c->second, .line = dl.line, .text = std::string(text)});
         }
-        if (checks) {
-            gained(text);
+        if (auto off = off_by(dl.text); off && gone) {
+            off_.insert(std::move(off->second));
+        } else if (off) {
+            off_come_.emplace_back(std::move(off->second),
+                                   Loosening{.file = file_,
+                                             .line = dl.line,
+                                             .what = std::string(off->first),
+                                             .text = std::string(text)});
         }
-        added(dl, text);
+        if (checks && gone) {
+            gone_.push_back(
+                {.line = dl.line, .text = std::string(text), .expects = expectation(text)});
+        } else if (checks) {
+            come_.push_back(expectation(text));
+        }
     }
 
     // A test by its name, wherever in the file it stands and whatever it checks.
@@ -503,47 +522,7 @@ private:
         return inside || conflicts_ > 0;
     }
 
-    // Of those that ask the same, one that is the same check. Generated files hold thousands, so
-    // only the first hundred are looked at.
-    template <class Map, class Of>
-    static auto find_same(Map& in, const Expectation& asks, Of of) {
-        auto [at, end] = in.equal_range(asks.asks);
-        for (int left = 100; at != end && left > 0; ++at, --left) {
-            if (of(at->second).same(asks)) {
-                return at;
-            }
-        }
-        return in.end();
-    }
-
-    // The same check moved, indented anew or reached another way, up or down the file, is not lost.
-    void lost(std::uint64_t line, std::string_view text) {
-        auto asks = expectation(text);
-        const auto back =
-            find_same(come_, asks, [](const Expectation& e) -> const auto& { return e; });
-        if (back != come_.end()) {
-            come_.erase(back);
-        } else {
-            auto key = asks.asks;
-            gone_.emplace(
-                std::move(key),
-                Gone{.line = line, .text = std::string(text), .expects = std::move(asks)});
-        }
-    }
-
-    void gained(std::string_view text) {
-        auto asks = expectation(text);
-        const auto was =
-            find_same(gone_, asks, [](const Gone& g) -> const auto& { return g.expects; });
-        if (was != gone_.end()) {
-            gone_.erase(was);
-        } else {
-            auto key = asks.asks;
-            come_.emplace(std::move(key), std::move(asks));
-        }
-    }
-
-    // The marker in `text`, and what it turns off, as written: `# noqa: E501`.
+    // What a marker in `text` does, and the directive it stands in.
     [[nodiscard]] std::optional<std::pair<std::string_view, std::string>>
     off_by(std::string_view text) const {
         static constexpr std::array<Marker, 28> kMarkers{{
@@ -579,38 +558,10 @@ private:
         }};
         for (const auto& mk : kMarkers) {
             if ((in_tests_ || !mk.tests) && contains_marker(text, mk.needle)) {
-                return std::pair{
-                    mk.what,
-                    std::string(mk.tests ? mk.needle : trimmed(text.substr(text.find(mk.needle))))};
+                return std::pair{mk.what, directive(text.substr(text.find(mk.needle)))};
             }
         }
         return std::nullopt;
-    }
-
-    void added(const DiffLine& dl, std::string_view text) {
-        if (const auto now = off_by(dl.text)) {
-            if (const auto was = off_.find(now->second); was != off_.end()) {
-                off_.erase(was); // off already: the line around it changed
-            } else {
-                add(dl.line, std::string(now->first), text);
-            }
-        }
-        if (auto c = has_floors_ ? coverage_floor(file_, dl.text) : std::nullopt) {
-            floors_come_.insert(c->first);
-            const auto was = floors_.find(c->first);
-            if (was == floors_.end()) {
-                return;
-            }
-            was->second.still_there = true;
-            if (c->second < was->second.value) {
-                add(dl.line,
-                    std::format("coverage floor lowered ({} {} → {})",
-                                c->first,
-                                was->second.value,
-                                c->second),
-                    text);
-            }
-        }
     }
 
     // In a file that is gone, git counts from 0; a row with no line is no test's
@@ -648,32 +599,97 @@ private:
             gone.front().second->text);
     }
 
+    // The same check moved, indented anew or reached another way is not lost. First comes the one
+    // that calls the same, then one that calls any of it: one literal is a coincidence in a file
+    // with many checks. With two or more, a function was renamed.
+    void tell_gone_checks() {
+        std::multimap<std::string, Gone*> by;
+        for (auto& gone : gone_) {
+            const auto& was = gone.expects;
+            by.emplace(was.asks, &gone);
+            by.emplace(was.key_of_all(), &gone);
+            for (const auto& call : was.calls) {
+                by.emplace(was.key(call), &gone);
+            }
+            if (was.calls.empty()) {
+                by.emplace(was.key(""), &gone);
+            }
+        }
+        const auto take = [&by](const std::string& key) {
+            for (auto [at, end] = by.equal_range(key); at != end; at = by.erase(at)) {
+                if (!std::exchange(at->second->back, true)) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        std::erase_if(come_, [&take](const Expectation& now) { return take(now.key_of_all()); });
+        for (const auto& now : come_) {
+            if (now.literals > 1 || now.calls.empty()) {
+                take(now.asks);
+            } else if (std::ranges::none_of(
+                           now.calls, [&](const auto& call) { return take(now.key(call)); })) {
+                take(now.key(""));
+            }
+        }
+        std::erase_if(gone_, [](const Gone& gone) { return gone.back; });
+        if (gone_.empty()) {
+            return;
+        }
+        std::string all; // of them: a row is known from before by its text (app::loosened_rows)
+        for (const auto& gone : gone_) {
+            all += (all.empty() ? "" : "\n") + gone.text;
+        }
+        add(line_of(gone_.front()),
+            std::format("{} existing assertion{} changed or removed",
+                        gone_.size(),
+                        gone_.size() == 1 ? "" : "s"),
+            all);
+    }
+
+    // A file may hold several floors under one key: each became the one nearest to where it stood.
+    void tell_floors() {
+        for (const auto& [key, gone] : floors_) {
+            auto& come = floors_come_[key];
+            for (const auto& was : gone) {
+                const auto now = std::ranges::min_element(come, {}, [&was](const Floor& f) {
+                    return std::max(f.line, was.line) - std::min(f.line, was.line);
+                });
+                if (now == come.end()) {
+                    add(line_of(was),
+                        std::format("coverage floor removed ({} {})", key, was.value),
+                        was.text);
+                    continue;
+                }
+                if (now->value < was.value) {
+                    add(now->line,
+                        std::format(
+                            "coverage floor lowered ({} {} → {})", key, was.value, now->value),
+                        now->text);
+                }
+                come.erase(now);
+            }
+        }
+    }
+
+    // Off before, wherever in the file, is not turned off again.
+    void tell_off() {
+        for (auto& [directive, row] : off_come_) {
+            if (off_.extract(directive).empty()) {
+                out_.push_back(std::move(row));
+            }
+        }
+    }
+
+    // Only now: what the file gained may stand before what it lost, or far behind it.
     void end_file() {
+        tell_off();
+        tell_floors();
         if (!tests_gone_.empty() && !added_) {
             tell_gone_tests();
         }
-        if (!gone_.empty() && !added_) {
-            std::vector<const Gone*> gone;
-            for (const auto& each : gone_ | std::views::values) {
-                gone.push_back(&each);
-            }
-            std::ranges::sort(gone, {}, &Gone::line);
-            std::string all; // of them: a row is known from before by its text (app::loosened_rows)
-            for (const auto* each : gone) {
-                all += (all.empty() ? "" : "\n") + each->text;
-            }
-            add(line_of(*gone.front()),
-                std::format("{} existing assertion{} changed or removed",
-                            gone.size(),
-                            gone.size() == 1 ? "" : "s"),
-                all);
-        }
-        for (const auto& [key, floor] : floors_) {
-            if (!floor.still_there) {
-                add(line_of(floor),
-                    std::format("coverage floor removed ({} {})", key, floor.value),
-                    floor.text);
-            }
+        if (!added_) {
+            tell_gone_checks();
         }
         gone_.clear();
         come_.clear();
@@ -683,6 +699,7 @@ private:
         floors_.clear();
         floors_come_.clear();
         off_.clear();
+        off_come_.clear();
         conflicts_ = 0;
         added_ = false;
     }
@@ -695,14 +712,15 @@ private:
     std::vector<Loosening> out_;
     std::string file_; // the file being read, and what it had so far
     bool added_ = false;
-    bool in_tests_ = false;                        // it is a test file
-    int conflicts_ = 0;                            // removed `<<<<<<<` not closed yet
-    bool has_floors_ = false;                      // a number there can be a coverage floor
-    std::map<std::string, Floor> floors_;          // removed: key → old coverage floor
-    std::set<std::string> floors_come_;            // the keys of those added
-    std::multiset<std::string> off_;               // removed: what markers turned off
-    std::multimap<std::string, Gone> gone_;        // assertions it lost, by what they ask
-    std::multimap<std::string, Expectation> come_; // the ones it gained
+    bool in_tests_ = false;                            // it is a test file
+    int conflicts_ = 0;                                // removed `<<<<<<<` not closed yet
+    bool has_floors_ = false;                          // a number there can be a coverage floor
+    std::map<std::string, std::vector<Floor>> floors_; // coverage floors it lost, by key
+    std::map<std::string, std::vector<Floor>> floors_come_;    // the ones it gained
+    std::multiset<std::string> off_;                           // directives it lost
+    std::vector<std::pair<std::string, Loosening>> off_come_;  // what to tell of those it gained
+    std::vector<Gone> gone_;                                   // assertions it lost
+    std::vector<Expectation> come_;                            // the ones it gained
     std::multimap<std::string, Gone, std::less<>> tests_gone_; // tests it lost, by name
     std::multiset<std::string, std::less<>> tests_come_;
     char announced_ = ' '; // the kind of the line above, when that says a test follows

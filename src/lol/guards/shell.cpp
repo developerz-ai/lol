@@ -5,10 +5,13 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cstddef>
+#include <cstdlib>
 #include <filesystem>
 #include <initializer_list>
 #include <optional>
 #include <ranges>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -192,8 +195,8 @@ Parsed parse_commands(std::string_view text) {
         }
         end_command(Link::next);
     };
-    // An operator at text[i]: the word before it is its fd when it is a bare number (`2>`).
-    auto redirect = [&](std::string op, std::size_t& i) {
+    // The word before an operator is its fd when it is a bare number (`2>`).
+    auto take_fd = [&] {
         int fd = -1;
         if (in_word && !quoted && !expanding && !word.empty() && word.size() < 4 &&
             std::ranges::all_of(word, [](char c) { return c >= '0' && c <= '9'; })) {
@@ -201,6 +204,10 @@ Parsed parse_commands(std::string_view text) {
             word.clear();
             in_word = false;
         }
+        return fd;
+    };
+    auto redirect = [&](std::string op, std::size_t& i) { // at text[i]
+        const int fd = take_fd();
         end_word();
         i += op.size() - 1;
         to = Redir{.fd = op.starts_with('&') ? -2 : fd, .op = std::move(op), .target = {}};
@@ -279,8 +286,9 @@ Parsed parse_commands(std::string_view text) {
             } else if (at("<<<")) {
                 redirect("<<<", i); // a here-string: its word is data on this line
             } else if (auto h = heredoc_at(text, i)) {
+                const int fd = take_fd();
                 end_word();
-                redirs.push_back(Redir{.fd = -1,
+                redirs.push_back(Redir{.fd = fd,
                                        .op = h->strip_tabs ? "<<-" : "<<",
                                        .target = h->delimiter,
                                        .expands = false,
@@ -408,7 +416,7 @@ bool is_cat(const Words& w) { // with no file of its own
 
 const Redir* here_document(const Parsed& parsed, std::size_t at) {
     for (const auto& r : parsed.redirects[at] | std::views::reverse) {
-        if (r.op.starts_with('<')) { // the last one counts
+        if (r.op.starts_with('<') && r.fd <= 0) { // the last one counts
             return r.op == "<<" || r.op == "<<-" ? &r : nullptr;
         }
     }
@@ -417,25 +425,113 @@ const Redir* here_document(const Parsed& parsed, std::size_t at) {
                : nullptr;
 }
 
+namespace {
+
+// What command `k` prints when the line itself says it: a here-document through `cat`, or the words
+// of `echo` and `printf`.
+std::optional<std::string> printed(const Parsed& parsed, std::size_t k) {
+    const auto& w = parsed.commands[k];
+    const auto i = command_index(w);
+    if (i >= w.size() || w[i] == ":") {
+        return std::string(); // `> notes.md`
+    }
+    if ((w[i] == "echo" || w[i] == "printf") && !std::ranges::contains(parsed.expands[k], true)) {
+        std::string said;
+        for (const auto& word : std::span(w).subspan(i + 1)) {
+            said += word + " ";
+        }
+        return said + "\n";
+    }
+    const auto* const here = is_cat(w) ? here_document(parsed, k) : nullptr;
+    return here == nullptr || here->expands ? std::nullopt : std::optional(here->body);
+}
+
+// Has command `k` run whenever `at` does? Not behind a condition: `test -f x && cat > x`.
+bool runs_before(const Parsed& parsed, std::size_t k, std::size_t at) {
+    if (parsed.links[k] == Link::background ||
+        std::ranges::any_of(std::span(parsed.commands).first(k + 1), opens_block)) {
+        return false;
+    }
+    bool conditional = false;
+    for (auto j = k;
+         j > 0 && parsed.links[j - 1] != Link::next && parsed.links[j - 1] != Link::background;
+         --j) {
+        const auto& w = parsed.commands[j - 1];
+        const auto i = command_index(w);
+        if (parsed.links[j - 1] == Link::or_else) {
+            return false;
+        }
+        conditional = conditional || (parsed.links[j - 1] == Link::and_then && !literal_cd(w) &&
+                                      (i >= w.size() || w[i] != "mkdir"));
+    }
+    return !conditional ||
+           std::all_of(parsed.links.begin() + static_cast<std::ptrdiff_t>(k),
+                       parsed.links.begin() + static_cast<std::ptrdiff_t>(at),
+                       [](Link l) { return l == Link::and_then || l == Link::pipe; });
+}
+
+} // namespace
+
 Written written_before(const Parsed& parsed, std::size_t at, std::string_view file) {
-    const auto normal = [](std::string_view p) {
-        return std::filesystem::path(p).lexically_normal();
+    const auto wanted = std::filesystem::path(file).lexically_normal();
+    const auto moves = [&parsed](const Words& w) {
+        const auto i = command_index(w);
+        return i < w.size() && (w[i] == "cd" || w[i] == "pushd" || w[i] == "popd");
     };
     Written out;
     for (std::size_t k = 0; k < at; ++k) {
+        // By then the same name may be another file: past a `cd`, or out of a subshell with one.
+        const auto from = parsed.nested ? 0 : k;
+        const bool moved =
+            std::ranges::any_of(std::span(parsed.commands).subspan(from, at - from), moves);
         for (const auto& r : parsed.redirects[k]) {
-            if (!r.op.contains('>') || r.op == ">&" || normal(r.target) != normal(file)) {
+            if (!r.op.contains('>')) {
                 continue;
             }
-            const auto* const said =
-                is_cat(parsed.commands[k]) ? here_document(parsed, k) : nullptr;
-            out.here = true;
-            out.text = r.op.contains(">>") || said == nullptr || said->expands
-                           ? std::nullopt
-                           : std::optional(said->body);
+            const auto target = std::filesystem::path(r.target).lexically_normal();
+            const bool same = target == wanted && (!moved || wanted.is_absolute());
+            if (!same && ((!moved && target.is_absolute() == wanted.is_absolute()) ||
+                          target.filename() != wanted.filename())) {
+                continue;
+            }
+            if (same && !r.op.contains(">>") && runs_before(parsed, k, at)) {
+                out = {.sure = true};
+            }
+            const auto text = r.fd == -1 || r.fd == 1 ? printed(parsed, k) : std::nullopt;
+            out.text += text.value_or("");
+            out.unseen = out.unseen || !text;
         }
     }
     return out;
+}
+
+std::filesystem::path home_path(std::string_view word) {
+    if (word != "~" && !word.starts_with("~/")) {
+        return word;
+    }
+    const char* const home = std::getenv("HOME"); // NOLINT(concurrency-mt-unsafe): never set here
+    return std::filesystem::path(home == nullptr ? "" : home) /
+           word.substr(std::min<std::size_t>(word.size(), 2));
+}
+
+bool opens_block(const Words& w) {
+    static constexpr std::array<std::string_view, 16> kKeywords{"for",
+                                                                "while",
+                                                                "until",
+                                                                "if",
+                                                                "then",
+                                                                "else",
+                                                                "elif",
+                                                                "fi",
+                                                                "case",
+                                                                "esac",
+                                                                "do",
+                                                                "done",
+                                                                "{",
+                                                                "}",
+                                                                "select",
+                                                                "function"};
+    return !w.empty() && std::ranges::contains(kKeywords, std::string_view(w[0]));
 }
 
 std::string shell_word(std::string_view w) {

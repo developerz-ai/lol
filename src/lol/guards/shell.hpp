@@ -5,7 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <optional>
+#include <filesystem>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -54,14 +54,20 @@ struct Parsed {
 // it. Null: another input, or none.
 [[nodiscard]] const Redir* here_document(const Parsed& parsed, std::size_t at);
 
-// Did a command of the line before `at` write `file`, and with what? No text: only running it
-// tells.
+// What the commands before `at` may have put into the file that `at` calls `file`.
 struct Written {
-    bool here = false;
-    std::optional<std::string> text{};
+    std::string text{};  // every text it may hold by then
+    bool unseen = false; // or one that only running the line tells
+    bool sure = false;   // what it held before the line is gone
 };
 
 [[nodiscard]] Written written_before(const Parsed& parsed, std::size_t at, std::string_view file);
+
+// `~/x` under the home directory; any other word as it is.
+[[nodiscard]] std::filesystem::path home_path(std::string_view word);
+
+// `if`, `do`, `{`: what stands behind it may run or not.
+[[nodiscard]] bool opens_block(const Words& w);
 
 // Index of the word that is the command being run (skips keywords, env assignments, wrappers).
 [[nodiscard]] std::size_t command_index(const Words& w);

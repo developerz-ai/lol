@@ -18,6 +18,7 @@
 #include <map>
 #include <optional>
 #include <ranges>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -637,6 +638,31 @@ private:
         return nullptr;
     }
 
+    // By the word, xargs hands `./notes.txt old.orig` to rm as two files: is the first of them,
+    // beside a file of the user's, theirs?
+    Found cut_short(std::string_view what) {
+        std::set<std::filesystem::path> dirs;
+        for (const auto& file : work_.files) {
+            const auto path = work_.root / file.path;
+            dirs.insert((path.filename().empty() ? path.parent_path() : path).parent_path());
+        }
+        for (const auto& dir : dirs) {
+            std::error_code ec;
+            for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end;
+                 it.increment(ec)) {
+                const auto name = it->path().filename().string();
+                const auto blank = name.find_first_of(" \t\n");
+                if (blank == std::string::npos || blank == 0) {
+                    continue;
+                }
+                if (auto refused = target(what, dir / name.substr(0, blank), Glob::pathspec)) {
+                    return refused;
+                }
+            }
+        }
+        return std::nullopt;
+    }
+
     // Where the program of an `xargs` line stands: past the options and their values.
     static std::size_t xargs_program(const Words& args) {
         static constexpr std::array<std::string_view, 6> kWithValue{"--arg-file",
@@ -684,6 +710,9 @@ private:
             });
         if (!as_is) {
             return unseen("xargs " + args[k]);
+        }
+        if (auto refused = whole ? std::nullopt : cut_short("xargs " + args[k])) {
+            return refused;
         }
         const auto i = command_index(*find_line);
         return hits(

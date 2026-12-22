@@ -239,7 +239,6 @@ struct PublicText {
     std::string text;     // given in the call itself
     std::string filed;    // of the file it names
     std::string unread;   // a file or standard input lol cannot read, and why
-    bool hidden = false;  // nor could anybody tell before the call runs
     bool expands = false; // the shell would expand something in it
     bool title = false;
     bool body = false;
@@ -248,8 +247,8 @@ struct PublicText {
 // Reads the title and body flags of one gh command.
 class PublicTextReader {
 public:
-    PublicTextReader(const Parsed& parsed, std::size_t at, const Where& where)
-        : parsed_(parsed), at_(at), words_(parsed.commands[at]), where_(where) {}
+    PublicTextReader(const Parsed& parsed, std::size_t at, std::span<const Where> places)
+        : parsed_(parsed), at_(at), words_(parsed.commands[at]), places_(places) {}
 
     // `flags` carry text, `files` name a file with it; the words from `from` on.
     PublicText options(std::size_t from,
@@ -329,42 +328,47 @@ private:
             if (const auto* const here = here_document(parsed_, at_)) {
                 add(here->body, here->expands);
             } else {
-                out_.hidden = true;
                 out_.unread = "`-` is standard input, which lol can read only as a here-document";
             }
             return;
         }
-        const auto here = written_before(parsed_, at_, file);
-        if (here.text) {
-            out_.filed += *here.text;
+        const auto now = written_before(parsed_, at_, file);
+        out_.filed += now.text;
+        if (now.unseen || (expands && !now.sure)) {
+            out_.unread = now.unseen ? std::format("{} is written earlier in this call", file)
+                                     : std::format("the shell expands {}", file);
             return;
         }
-        if (here.here || expands) {
-            out_.hidden = expands;
-            out_.unread = here.here ? std::format("{} is written earlier in this call", file)
-                                    : std::format("the shell expands {}", file);
+        if (now.sure) {
             return;
         }
-        const std::filesystem::path p(file);
-        auto text = tools::read_file(p.is_absolute() ? p : where_.cwd / p);
-        if (!text) {
-            out_.unread = std::format("lol could not read {} ({})", file, text.error());
-            return;
+        std::string why;
+        bool found = !now.text.empty();
+        for (const auto& place : places_) {
+            if (const auto text = tools::read_file(place.cwd / home_path(file))) {
+                found = true;
+                out_.filed += *text + "\n";
+            } else {
+                why = text.error();
+            }
         }
-        out_.filed += *text + "\n";
+        if (!found) {
+            out_.unread = std::format("lol could not read {} ({})", file, why);
+        }
     }
 
     const Parsed& parsed_;
     std::size_t at_;
     const Words& words_;
-    const Where& where_;
+    std::span<const Where> places_; // where the command may run
     PublicText out_;
 };
 
 // GitHub text written through a shell: `gh pr create --body "…$(…)…"` expands substitutions and
 // variables inside double quotes, so command output (local paths, env values) lands in a public
 // page. Text the shell leaves alone is read here first, like the text pr_write is given.
-std::optional<Redirect> check_gh(const Parsed& parsed, std::size_t at, const Where& where) {
+std::optional<Redirect>
+check_gh(const Parsed& parsed, std::size_t at, std::span<const Where> places) {
     static constexpr std::array<std::string_view, 4> kText{"--title", "-t", "--body", "-b"};
     static constexpr std::array<std::string_view, 2> kFile{"--body-file", "-F"};
     static constexpr std::array<std::string_view, 2> kComment{"--comment", "-c"};
@@ -381,7 +385,7 @@ std::optional<Redirect> check_gh(const Parsed& parsed, std::size_t at, const Whe
         return std::nullopt;
     }
     const bool page = noun == "pr" || noun == "issue";
-    PublicTextReader reader(parsed, at, where);
+    PublicTextReader reader(parsed, at, places);
     PublicText said;
     if (page && (verb == "create" || verb == "edit" || verb == "comment" || verb == "review")) {
         said = reader.options(i + 3, kText, kFile);
@@ -407,8 +411,7 @@ std::optional<Redirect> check_gh(const Parsed& parsed, std::size_t at, const Whe
             command,
             tool)};
     }
-    // A file that is not there may still be written by the call itself; gh tells when it is not.
-    if (!said.unread.empty() && (creates_pr || said.hidden || noun == "api")) {
+    if (!said.unread.empty()) {
         return Redirect{
             std::format("not run: `{}` puts text on a public page, and lol cannot check "
                         "it: {}. Pass `--body-file` a literal path to a readable "
@@ -471,6 +474,9 @@ Verdict inspect_one(std::string_view command, const Where& start, int depth) {
             wheres = std::move(next);
             continue;
         }
+        if (auto r = check_gh(parsed, at, wheres)) {
+            return *r;
+        }
         for (const auto& where : wheres) {
             if (depth < 3 && i + 2 < w.size()) {
                 const auto shell = basename(w[i]);
@@ -479,9 +485,6 @@ Verdict inspect_one(std::string_view command, const Where& start, int depth) {
                         return v;
                     }
                 }
-            }
-            if (auto r = check_gh(parsed, at, where)) {
-                return *r;
             }
             const auto g = git_call(w, where.cwd);
             if (!g) {

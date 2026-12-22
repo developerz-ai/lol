@@ -255,7 +255,7 @@ TEST_CASE("guards: a commit after an edit runs, and is scanned once it is made",
                                 "make fmt && git add -A && git commit -m 'feat(x): y'",
                                 "touch new.txt; git commit -am x; git log -1 --stat | cat",
                                 "sed -i s/a/b/ f && git commit -qam x 2>&1 | tail -3",
-                                "echo x >> f && git commit -qam x && git pull -q --no-rebase",
+                                "echo x >> f && git commit -qam x && git pull -q --rebase",
                                 // Written after the commit, a file is in none and goes nowhere.
                                 "echo a > f && git add f && git commit -qm x && echo b >> f",
                                 "tr a b <<<x\ngit commit -m y",
@@ -314,8 +314,6 @@ TEST_CASE("guards: a commit nobody can scan before it may be pushed is refused",
     const auto cmd =
         GENERATE(std::string("make && git commit -m x && ./deploy.sh"),
                  std::string("make && git commit -m x && git checkout main"),
-                 // A conflict in it leaves HEAD without the commit.
-                 std::string("make && git commit -m x && git pull --rebase"),
                  std::string("make && git -C \"$X\" commit -m x"),
                  std::string("for f in a; do git commit -m $f; done"),
                  std::string("for f in a b; do make $f; git commit -m x; git push; done"),
@@ -365,8 +363,6 @@ TEST_CASE("guards: git add and a commit in one call: staged first, then scanned"
               .stage = "git add a b"},
           Row{.command = "git reset -q; git add a; git add b; git commit -m x; git log -1",
               .stage = "git reset -q && git add a && git add b"},
-          Row{.command = "git add -A && git reset -q .env && git commit -m x",
-              .stage = "git add -A && git reset -q .env"},
           // Run twice, it would take back two commits.
           Row{.command = "git reset --soft HEAD~1 && git add a && git commit -m x",
               .stage = "git add a"},
@@ -406,6 +402,36 @@ TEST_CASE("guards: git add and a commit in one call: staged first, then scanned"
         CHECK(plan.stage == row.stage);
         CHECK(plan.dir == row.dir);
         CHECK(plan.scope != CommitScope::none);
+    }
+}
+
+TEST_CASE("guards: only a reset of the index runs ahead of the scan", "[guards]") {
+    const lol::test::TempDir dir;
+    put(dir, ".env", "A=1\n");
+    const auto stage = [&dir](std::string_view reset) {
+        const auto plan =
+            commit_plan(std::format("git add -A && {} && git commit -m x", reset), dir.path());
+        CHECK(plan.refusal.empty());
+        CHECK_FALSE(plan.after);
+        return plan.stage;
+    };
+    for (const auto* index : {"git reset -q",
+                              "git reset HEAD",
+                              "git reset -q .env",
+                              "git reset -q -- gone.txt",
+                              "git reset main -- .env",
+                              "git reset HEAD~1 a b"}) {
+        CAPTURE(index);
+        CHECK(stage(index) == std::format("git add -A && {}", index));
+    }
+    // These move the branch: once is enough, when the call itself runs.
+    for (const auto* branch : {"git reset --soft main",
+                               "git reset main",
+                               "git reset -q origin/main",
+                               "git reset --soft HEAD~1",
+                               "git reset @{u}"}) {
+        CAPTURE(branch);
+        CHECK(stage(branch) == "git add -A");
     }
 }
 
@@ -762,6 +788,24 @@ TEST_CASE("guards: a floor taken out is one lowered, a plain number is none", "[
         CHECK(told(file, "-lines = 100\n+lines = 50\n").empty());
         CHECK(told(file, "-lines = 100\n").empty());
     }
+    // Moved up the file and lowered on the way; the lines stand in the diff the other way round.
+    const auto up = loosened("diff --git a/pyproject.toml b/pyproject.toml\n--- a/pyproject.toml\n"
+                             "+++ b/pyproject.toml\n@@ -2,0 +3 @@\n+fail_under = 75\n"
+                             "@@ -40 +40,0 @@\n-fail_under = 90\n");
+    REQUIRE(up.size() == 1);
+    CHECK(up[0].what == "coverage floor lowered (fail_under 90 → 75)");
+    CHECK(up[0].line == 3);
+    // One of two under the same key: each is held against the one that stands where it stood.
+    const auto two = [](int first, int second) {
+        return loosened(std::format("diff --git a/jest.config.js b/jest.config.js\n"
+                                    "--- a/jest.config.js\n+++ b/jest.config.js\n"
+                                    "@@ -4,0 +5 @@\n+  lines: {},\n"
+                                    "@@ -20 +21 @@\n-  lines: 80,\n+  lines: {},\n",
+                                    first,
+                                    second));
+    };
+    CHECK(two(50, 85).empty());
+    CHECK(two(90, 75).size() == 1);
     CHECK(told("README.md", "-Run it with --cov-fail-under=80\n").empty());
     CHECK(told("tests/test_gate.py", "-text = 'fail_under = 80'\n").empty());
 }
@@ -777,6 +821,74 @@ TEST_CASE("guards: a rule that was off already is not turned off again", "[guard
     CHECK(loosened("diff --git a/a.test.js b/a.test.js\n--- a/a.test.js\n+++ b/a.test.js\n"
                    "@@ -5 +5 @@\n-it.skip('a', f)\n+it.skip('a', async f)\n")
               .empty());
+}
+
+TEST_CASE("guards: a skip is known by the test it names, or by its reason", "[guards]") {
+    const auto told = [](std::string_view file, std::string_view lines) {
+        return loosened(
+            std::format("diff --git a/{0} b/{0}\n--- a/{0}\n+++ b/{0}\n{1}", file, lines));
+    };
+    const auto skips = [&told](std::string_view file, std::string_view lines) {
+        return std::ranges::count_if(told(file, lines), [](const auto& l) {
+            return l.what.starts_with("test") && l.what.contains("skipped");
+        });
+    };
+    // Another test is off now, also when the first one runs again.
+    CHECK(skips("a.test.js", "@@ -5 +5 @@\n-it.skip('old', f)\n+it.skip('new', f)\n") == 1);
+    const auto other = told("a.test.js",
+                            "@@ -5,2 +5,2 @@\n-it.skip('a', f)\n-it('b', f)\n"
+                            "+it('a', f)\n+it.skip('b', f)\n");
+    REQUIRE(other.size() == 1);
+    CHECK(other[0].line == 6);
+    CHECK(other[0].text == "it.skip('b', f)");
+    CHECK(skips("test_a.py",
+                "@@ -5 +4,0 @@\n-"
+                "@pytest.mark.skip(reason='flaky')\n"
+                "@@ -20,0 +20 @@\n+"
+                "@pytest.mark.skip(reason='broken')\n") == 1);
+    // The condition widened.
+    CHECK(skips("test_a.py",
+                "@@ -5 +5 @@\n-"
+                "@pytest.mark.skipif(win, reason='x')\n"
+                "+"
+                "@pytest.mark.skipif(True, reason='x')\n") == 1);
+    // The same one: moved up or down, in other quotes, with another callback.
+    CHECK(told("a.test.js", "@@ -2,0 +3 @@\n+it.skip('a', f)\n@@ -9 +10,0 @@\n-it.skip('a', f)\n")
+              .empty());
+    CHECK(told("test_a.py",
+               "@@ -5 +4,0 @@\n-"
+               "@pytest.mark.skip(reason='flaky')\n"
+               "@@ -20,0 +20 @@\n+    @pytest.mark.skip(reason='flaky')\n")
+              .empty());
+    CHECK(told("a.test.js",
+               "@@ -5 +5 @@\n-describe.skip('a', () => {\n+  describe.skip(\"a\", async () => {\n")
+              .empty());
+    CHECK(told("a.test.js", "@@ -5 +5 @@\n-xit('a', f)\n+xit('a', async f)\n").empty());
+}
+
+TEST_CASE("guards: many assertions that ask the same are the same ones in any order", "[guards]") {
+    static constexpr int kMany = 300;
+    const auto told = [](std::string_view was, std::string_view now) {
+        std::string diff = std::format("diff --git a/test_a.py b/test_a.py\n--- a/test_a.py\n"
+                                       "+++ b/test_a.py\n@@ -1,{0} +1,{0} @@\n",
+                                       kMany);
+        for (int i = 0; i < kMany; ++i) {
+            diff += std::vformat(was, std::make_format_args(i));
+        }
+        for (int i = kMany; i-- > 0;) {
+            diff += std::vformat(now, std::make_format_args(i));
+        }
+        return loosened(diff);
+    };
+    CHECK(told("-assert f_{}() == 0\n", "+assert f_{}() == 0\n").empty());
+    CHECK(told("-assert f_{}() == 0\n", "+assert asyncio.run(f_{}()) == 0\n").empty());
+    // Which one is gone is told by what it calls, not by a call that others share.
+    const auto one =
+        loosened("diff --git a/test_a.py b/test_a.py\n--- a/test_a.py\n"
+                 "+++ b/test_a.py\n@@ -1,2 +1 @@\n-assert count(closed()) == 0\n"
+                 "-assert count(open_ones()) == 0\n+  assert count(open_ones()) == 0\n");
+    REQUIRE(one.size() == 1);
+    CHECK(one[0].text == "assert count(closed()) == 0");
 }
 
 TEST_CASE("guards: thousands of assertions rewritten at once are read in no time", "[guards]") {
@@ -1232,14 +1344,11 @@ TEST_CASE("guards: the gh refusal names the exact pr_write action", "[guards]") 
 TEST_CASE("guards: gh reads and file-fed issue text are fine", "[guards]") {
     const auto cmd = GENERATE(std::string("gh pr view 3"),
                               std::string("gh pr edit 3 --add-label bug --title 'fix: `x`'"),
-                              std::string("gh pr edit 3 --body-file tmp/lol/pr.md"),
-                              std::string("gh pr comment 3 --body-file tmp/lol/c.md"),
                               std::string("gh pr comment 3 -F - <<'EOF'\nuse `x`\nEOF"),
                               std::string("gh pr review 3 --approve"),
                               std::string(R"x(gh pr edit "$PR" --add-label bug)x"),
                               std::string("gh pr list --state open"),
                               std::string("gh run view 7 --log-failed"),
-                              std::string("gh issue create --title t --body-file tmp/lol/issue.md"),
                               std::string("gh api repos/o/r/pulls/3"),
                               // Literal text: nothing in it is expanded, and it is read first.
                               std::string("gh pr comment 3 --body 'Done in `abc1234`, see $X'"),
@@ -1282,7 +1391,8 @@ TEST_CASE("guards: literal GitHub text is read before it is published", "[guards
     put(dir, "c.md", "token " + key + "\n");
     const Where where{.repo_root = dir.path(), .cwd = dir.path()};
     CHECK(message(inspect_command("gh pr comment 3 --body-file c.md", where)).contains("a secret"));
-    CHECK(allowed(inspect_command("gh pr comment 3 --body-file none.md", where)));
+    CHECK(message(inspect_command("gh pr comment 3 --body-file none.md", where))
+              .contains("could not read"));
 }
 
 TEST_CASE("guards: the text that is read is the text that is published", "[guards]") {
@@ -1306,6 +1416,15 @@ TEST_CASE("guards: the text that is read is the text that is published", "[guard
         CAPTURE(unseen);
         CHECK(message(inspect_command(unseen, where)).contains("written earlier in this call"));
     }
+    // For every command that publishes, not the PR's own text alone.
+    for (const auto* gh : {"gh pr edit 3 --body-file b.md",
+                           "gh pr comment 3 -F b.md",
+                           "gh issue create -t x --body-file b.md",
+                           "gh api repos/o/r/issues/3/comments -F body=@./b.md"}) {
+        CAPTURE(gh);
+        CHECK(message(inspect_command(std::string("python3 gen.py > b.md && ") + gh, where))
+                  .contains("written earlier in this call"));
+    }
     // `-` is the command's own input, not whichever here-document stands somewhere.
     const std::string other = "cat > notes.md <<'EOF'\nx\nEOF\n";
     CHECK(message(inspect_command(other + "gh pr comment 3 --body-file - < b.md", where))
@@ -1321,6 +1440,45 @@ TEST_CASE("guards: the text that is read is the text that is published", "[guard
                                       "\nEOF\ngh pr edit 3 --body-file \"$BODY\"",
                                   where))
               .contains("a secret"));
+}
+
+TEST_CASE("guards: every text a body file may hold by then is read", "[guards]") {
+    const std::string key = std::string("gh") + "p_" + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8";
+    const lol::test::TempDir dir;
+    put(dir, "b.md", "token " + key + "\n");
+    put(dir, "sub/b.md", "token " + key + "\n");
+    put(dir, "clean/b.md", "x\n");
+    const Where where{.repo_root = dir.path(), .cwd = dir.path()};
+    const auto told = [&where](const std::string& command) {
+        return message(inspect_command(command, where));
+    };
+    const auto draft = [](const std::string& text) { return " <<'EOF'\n" + text + "\nEOF\n"; };
+    const std::string pr = "gh pr create --title x --body-file ";
+    // Not written, the file of before is what goes out.
+    CHECK(told("test -n \"$CI\" && cat > b.md" + draft("Why") + pr + "b.md").contains("a secret"));
+    CHECK(told("test -f b.md || cat > b.md" + draft("Why") + pr + "b.md").contains("a secret"));
+    CHECK(told("if make; then\ncat > b.md" + draft("Why") + "fi\n" + pr + "b.md")
+              .contains("a secret"));
+    CHECK(told("true || cat > b.md <<'EOF' && " + pr + "b.md\nWhy\nEOF").contains("a secret"));
+    // Written for sure, it is gone.
+    CHECK(told("cat > b.md" + draft("Why") + pr + "b.md").empty());
+    CHECK(told("mkdir -p x && cat > b.md" + draft("Why") + pr + "b.md").empty());
+    // The same name in another directory is another file.
+    CHECK(told("cat > b.md" + draft("Why") + "cd sub && " + pr + "b.md").contains("a secret"));
+    CHECK(
+        told("(cd clean && cat > b.md" + draft("Why") + ")\n" + pr + "b.md").contains("a secret"));
+    CHECK(
+        told("cat > clean/b.md" + draft(key) + "cd clean && " + pr + "b.md").contains("a secret"));
+    CHECK(told("cat > b.md" + draft("Why") + "cd clean && " + pr + "b.md").empty());
+    // What is added counts with what was there.
+    CHECK(told("cat >> clean/b.md" + draft(key) + pr + "clean/b.md").contains("a secret"));
+    CHECK(told("echo done >> b.md; " + pr + "b.md").contains("a secret"));
+    CHECK(
+        told("printf 'token " + key + "' > clean/b.md; " + pr + "clean/b.md").contains("a secret"));
+    // A here-document on another descriptor is not what `-` reads.
+    CHECK(told("gh pr comment 3 --body-file - 3<<'EOF' < b.md\nx\nEOF").contains("standard input"));
+    CHECK(told("gh pr comment 3 --body-file - < b.md 3<<'EOF'\nx\nEOF").contains("standard input"));
+    CHECK(told("gh pr comment 3 --body-file - 0<<'EOF'\nx\nEOF").empty());
 }
 
 TEST_CASE("guards: public text with a home path, scratch path or secret is refused", "[guards]") {

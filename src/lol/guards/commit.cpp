@@ -12,10 +12,12 @@
 #include <cstdlib>
 #include <filesystem>
 #include <format>
+#include <iterator>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <vector>
 
 namespace lol::guards {
@@ -277,15 +279,12 @@ Step step_of(const Parsed& parsed, std::size_t k, bool ahead = true) {
         return Step::harmless;
     }
     // Unstages: part of what is committed, so run ahead of the scan too (`git add -A && git reset
-    // .env`), but not where a second run would go back one commit more (`HEAD~1`).
+    // .env`).
     if (g->sub == "reset") {
         if (has("--hard") || has("--merge") || has("--keep") || has("-p") || has("--patch")) {
             return Step::unknown;
         }
-        const bool relative = std::ranges::any_of(g->args, [](const std::string& a) {
-            return a.find_first_of("~^@") != std::string::npos;
-        });
-        return relative || staged != Step::stages ? Step::harmless : staged;
+        return staged == Step::stages ? staged : Step::harmless;
     }
     if (g->sub == "restore") {
         const bool index_only =
@@ -296,6 +295,18 @@ Step step_of(const Parsed& parsed, std::size_t k, bool ahead = true) {
     const bool branches = (g->sub == "switch" && (has("-c") || has("--create"))) ||
                           (g->sub == "checkout" && has("-b"));
     return branches && g->args.size() == 2 ? Step::harmless : Step::unknown;
+}
+
+// `git reset main` moves the branch, `git reset .env` only takes a file out of the index: a word
+// alone that names no file is a commit.
+bool moves_head(const GitCall& g) {
+    Words named;
+    std::ranges::copy_if(g.args, std::back_inserter(named), [](const std::string& a) {
+        return !a.starts_with('-') || a == "--";
+    });
+    std::error_code ec;
+    return g.sub == "reset" && named.size() == 1 && named[0] != "HEAD" && named[0] != "--" &&
+           !std::filesystem::exists(g.dir / named[0], ec);
 }
 
 // What must run before the scan, so that the index holds what the commit takes.
@@ -325,10 +336,13 @@ Lead lead_of(const Parsed& parsed, std::size_t at, const std::filesystem::path& 
         either = either || before == Link::or_else;
         const auto& w = parsed.commands[k];
         const bool moves = literal_cd(w);
-        const auto step = moves ? Step::harmless : step_of(parsed, k);
+        const auto g = git_call(w, out.dir);
+        auto step = moves ? Step::harmless : step_of(parsed, k);
+        if (step == Step::stages && g && moves_head(*g)) {
+            step = Step::harmless; // ahead of the call it would move the branch for good
+        }
         const std::string source(parsed.sources[k]);
         out.known = out.known && step != Step::unknown;
-        const auto g = git_call(w, {});
         out.removes = out.removes || (g && g->sub == "rm");
         if (!moves && step != Step::stages) {
             conditional = true;
@@ -376,10 +390,7 @@ bool may_publish(const Parsed& parsed, std::size_t k) {
     }
     const auto g = git_call(w, {});
     if (g && std::ranges::contains(kGitStays, std::string_view(g->sub))) {
-        // A rebase that stops at a conflict leaves HEAD without the commit.
-        return g->sub == "pull" && std::ranges::any_of(g->args, [](const std::string& a) {
-                   return a == "-r" || (a.starts_with("--rebase") && a != "--rebase=false");
-               });
+        return false;
     }
     const auto step = step_of(parsed, k, false);
     return step != Step::reads && step != Step::harmless;
@@ -417,26 +428,6 @@ Look look_after(const Parsed& parsed, std::size_t at, const Lead& lead, bool loo
     out.can = known && !rest;
     out.but_for_the_rest = known && rest && !looped && !parsed.nested;
     return out;
-}
-
-bool opens_block(const Words& w) {
-    static constexpr std::array<std::string_view, 16> kKeywords{"for",
-                                                                "while",
-                                                                "until",
-                                                                "if",
-                                                                "then",
-                                                                "else",
-                                                                "elif",
-                                                                "fi",
-                                                                "case",
-                                                                "esac",
-                                                                "do",
-                                                                "done",
-                                                                "{",
-                                                                "}",
-                                                                "select",
-                                                                "function"};
-    return !w.empty() && std::ranges::contains(kKeywords, std::string_view(w[0]));
 }
 
 // Loops, conditionals, pipes and subshells make a split unreliable.
@@ -494,12 +485,12 @@ CommitMessage commit_message(const GitCall& g, const Parsed& parsed, std::size_t
             out.expands = out.expands || here->expands;
             return;
         }
-        const auto here = written_before(parsed, at, name);
-        if (here.text) {
-            out.text += *here.text;
+        const auto now = written_before(parsed, at, name);
+        out.text += now.text;
+        if (now.sure && !now.unseen) {
             return;
         }
-        if (here.here) {
+        if (now.unseen || !now.text.empty()) {
             out.unread = std::format("the call writes {} first", name); // not the one there now
             return;
         }
@@ -507,13 +498,7 @@ CommitMessage commit_message(const GitCall& g, const Parsed& parsed, std::size_t
             out.unread = std::format("{} is expanded by the shell", name);
             return;
         }
-        std::filesystem::path p(name);
-        if (name.starts_with("~/")) {
-            // NOLINTNEXTLINE(concurrency-mt-unsafe): lol never calls setenv after startup
-            const char* home = std::getenv("HOME");
-            p = std::filesystem::path(home == nullptr ? "" : home) / name.substr(2);
-        }
-        auto text = tools::read_file(p.is_absolute() ? p : g.dir / p);
+        auto text = tools::read_file(g.dir / home_path(name));
         if (!text) {
             out.unread = text.error();
             return;

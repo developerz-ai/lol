@@ -596,8 +596,14 @@ asio::awaitable<std::string> scan_made(const Unscanned& before, const Ctx& ctx) 
         co_return std::string();
     }
     // Each commit against its first parent: a key that a later one takes out again is in the
-    // history all the same. By date too: a pull or a switch in the call brings older ones along.
-    std::vector<std::string> range{"HEAD"};
+    // history all the same. By date too: a pull or a switch in the call brings older ones along. A
+    // pull that rebases and stops at a conflict leaves the commit on ORIG_HEAD alone.
+    std::vector<std::string> rebasing{"git", "rev-parse", "-q", "--verify", "REBASE_HEAD"};
+    std::vector<std::string> tips{"HEAD"};
+    if (co_await git_out(ctx, before.dir, before.env, std::move(rebasing))) {
+        tips.emplace_back("ORIG_HEAD");
+    }
+    std::vector<std::string> range;
     if (!before.head.empty()) {
         range.push_back("^" + before.head);
     }
@@ -617,6 +623,7 @@ asio::awaitable<std::string> scan_made(const Unscanned& before, const Ctx& ctx) 
                                   "--no-ext-diff",
                                   "--no-textconv",
                                   "--format="};
+    argv.insert(argv.end(), tips.begin(), tips.end());
     argv.insert(argv.end(), range.begin(), range.end());
     const auto hits = co_await scan_diff_of(std::move(argv), before.dir, ctx, before.env);
     if (!hits) {
@@ -631,10 +638,14 @@ asio::awaitable<std::string> scan_made(const Unscanned& before, const Ctx& ctx) 
                          : std::format("git -C '{}'", before.dir.string());
     if (hits->empty()) {
         // The message as it was recorded: the call may have written the file `-F` names.
+        constexpr std::size_t kLongest = 1UZ << 20U;
         std::vector<std::string> said{"git", "log", "--first-parent", "--format=%B"};
+        said.insert(said.end(), tips.begin(), tips.end());
         said.insert(said.end(), range.begin(), range.end());
-        const auto message =
-            co_await git_out(ctx, before.dir, before.env, std::move(said), 1UZ << 20U);
+        auto message = co_await git_out(ctx, before.dir, before.env, std::move(said), kLongest);
+        if (message && message->size() >= kLongest) { // the rest was dropped
+            message = std::unexpected(std::string("it is longer than 1 MiB"));
+        }
         if (!message) {
             co_return std::format("lol could not check the message of what this call committed "
                                   "({}): read `git log` before you push it",
@@ -649,14 +660,22 @@ asio::awaitable<std::string> scan_made(const Unscanned& before, const Ctx& ctx) 
                                     git)
                       : std::string();
     }
-    std::vector<std::string> count{"git", "rev-list", "--count", "--first-parent"};
-    count.insert(count.end(), range.begin(), range.end());
-    const auto made = co_await git_out(ctx, before.dir, before.env, std::move(count));
-    const auto to = std::format("HEAD~{}", made ? first_word(*made) : std::string("1"));
-    std::vector<std::string> parent{"git", "rev-parse", "-q", "--verify", to};
+    std::string tip;
+    std::string made = "0";
+    for (std::size_t k = 0; k < tips.size() && made == "0"; ++k) {
+        tip = tips[k];
+        std::vector<std::string> count{"git", "rev-list", "--count", "--first-parent", tip};
+        count.insert(count.end(), range.begin(), range.end());
+        made = first_word(
+            (co_await git_out(ctx, before.dir, before.env, std::move(count))).value_or("1"));
+    }
+    std::vector<std::string> parent{
+        "git", "rev-parse", "-q", "--verify", std::format("{}~{}", tip, made)};
     const bool first = !co_await git_out(ctx, before.dir, before.env, std::move(parent));
     co_return guards::secrets_committed(
-        *hits, git + (first ? std::string(" update-ref -d HEAD") : " reset --soft " + to));
+        *hits,
+        (tip == "HEAD" ? "" : git + " rebase --abort && ") + git +
+            (first ? std::string(" update-ref -d HEAD") : " reset --soft HEAD~" + made));
 }
 
 // The tracked files' staged and unstaged state as one commit (`git stash create`: the stash stack
