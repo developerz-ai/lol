@@ -416,6 +416,22 @@ std::string measured(RunBoard& board, const std::string& outcome, const Ledger::
     return out;
 }
 
+// The command that goes on with the run; empty when nothing is left to do, or nothing to do it in.
+std::string next_step(const cli::Run& run, Session& session, const Outcome& outcome) {
+    const bool asks = !outcome.asked.empty();
+    if (asks || session.unfinished()) {
+        return cli::next_command(run, asks, session.id());
+    }
+    // Stopped with nothing unfinished, after a model was asked: the judge gave no verdict. The work
+    // stands, and only its proof is owed.
+    if (outcome.exit == Exit::stopped && !outcome.paused && session.ledger().totals().tokens > 0) {
+        if (const auto command = cli::next_command(run, false, session.id()); !command.empty()) {
+            return command + " 'prove it'";
+        }
+    }
+    return {};
+}
+
 // What to run next, on stderr for a script and for who reads its log. The questions on stdout end
 // with it, so a terminal that shows both does not get it twice.
 void say_next(std::string_view next, bool asks) {
@@ -615,9 +631,7 @@ int run_headless(const cli::Run& run, const std::filesystem::path& cwd) {
     (*session)->finish_background();
     bool delivered = true;
     const bool asks = !outcome.asked.empty();
-    const auto next = asks || (*session)->unfinished()
-                          ? cli::next_command(run, asks, (*session)->id())
-                          : std::string{};
+    const auto next = next_step(run, **session, outcome);
     if (run.json) {
         if (!outcome.asked.empty()) {
             std::vector<JsonEvents::Question> questions;

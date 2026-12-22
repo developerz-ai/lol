@@ -135,6 +135,26 @@ TEST_CASE("e2e: the printed command goes on with its own run, not with a later o
     CHECK_FALSE(sent.contains("GOAL-BETA"));
 }
 
+TEST_CASE("e2e: a run the judge gave no verdict on says how to have it proven", "[e2e]") {
+    ScriptedModel model{kModel};
+    model.main({{Say{report("BUILT")}}});
+    model.judge({"no verdict in here"});
+    const auto r = rig(model);
+    const auto ran = r.world.run(r.repo.root(), {"-p", "--json", "--max-turns", "40", "GOAL"});
+    REQUIRE(ran.has_value());
+    INFO(show(*ran));
+    CHECK(ran->exit.code == 1);
+    constexpr std::string_view kNext = "lol -p --resume=id:1 --json --max-turns 40 'prove it'";
+    const auto done = last(ran->out, "done");
+    REQUIRE(done.contains("continue"));
+    CHECK(done.at("continue").as_string() == kNext);
+    CHECK(ran->err.contains(std::format("next: {}\n", kNext)));
+
+    model.main({{Say{report("BUILT")}}, {Say{report("PROVEN")}}});
+    model.judge({ScriptedModel::met()});
+    CHECK(as_printed(r, line_after(ran->err, "next: "), "").exit.code == 0);
+}
+
 TEST_CASE("e2e: a session's number resumes nothing in another project, nor one that is gone",
           "[e2e]") {
     const auto r = asking();
