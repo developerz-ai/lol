@@ -19,6 +19,7 @@
 #include <csignal>
 #include <format>
 #include <functional>
+#include <future>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -123,6 +124,10 @@ TEST_CASE("stream_command has no deadline, only a silence window; stderr alone i
     auto silent = stream("echo start; exec cat " + quiet.path(), ignore, milliseconds(300));
     io.run_for(std::chrono::seconds(60));                      // returns once all of it is done
     CHECK(std::chrono::steady_clock::now() - start > kWindow); // longer than the window, not killed
+    // A child nobody killed is still running here: a get() on it would block for ever.
+    for (const auto* each : {&on_stdout, &on_stderr, &silent}) {
+        REQUIRE(each->wait_for(std::chrono::seconds(0)) == std::future_status::ready);
+    }
 
     constexpr std::string_view kTen = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n";
     const auto talked = on_stdout.get();

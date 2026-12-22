@@ -88,6 +88,23 @@ void long_silence(lol::test::ToolHarness& h, lol::test::FakeSteadyClock& clock) 
         3 * kQuiet);
 }
 
+// Starts a call whose command prints, then does `touch up`. The io_context rests from the spawn
+// until then, with the output in the pipe: however slowly the shell starts, the job reads it before
+// it can see one of its windows end.
+std::unique_ptr<lol::test::ToolHarness::Running> start_printed(lol::test::ToolHarness& h,
+                                                               boost::json::object args) {
+    bool spawned = false;
+    h.services.on_spawn = [&spawned](pid_t, std::string_view) {
+        spawned = true;
+        return std::uint64_t{1};
+    };
+    auto call = h.start(bash_tool(), std::move(args));
+    REQUIRE(lol::test::run_until(h.io, [&] { return spawned; }));
+    h.services.on_spawn = nullptr;
+    REQUIRE(lol::test::poll_until([&] { return std::filesystem::exists(h.dir / "up"); }));
+    return call;
+}
+
 } // namespace
 
 TEST_CASE("bash refuses an empty command", "[tools][bash]") {
@@ -414,18 +431,9 @@ TEST_CASE("the reply for a command moved to the background shows its output so f
           "[tools][bash][concurrency]") {
     lol::test::ToolHarness h;
     h.services.bash.foreground_window = milliseconds(200);
-    bool spawned = false;
-    h.services.on_spawn = [&](pid_t, std::string_view) {
-        spawned = true;
-        return std::uint64_t{1};
-    };
     lol::test::TalkPipe gate(h.dir); // never told to go on: it still runs when the window ends
-    const auto call = h.start(
-        bash_tool(), cmd(std::format("echo started; touch up; read -r _ < '{}'", gate.path())));
-    REQUIRE(lol::test::run_until(h.io, [&] { return spawned; }));
-    // The io_context rests until the line is in the pipe, so however slowly the shell starts, the
-    // job reads it before it can see its window end.
-    REQUIRE(lol::test::poll_until([&] { return std::filesystem::exists(h.dir / "up"); }));
+    const auto call =
+        start_printed(h, cmd(std::format("echo started; touch up; read -r _ < '{}'", gate.path())));
     REQUIRE(lol::test::run_until(h.io, [&] { return call->done(); }));
     const auto r = call->result.get();
     INFO(r.content);
@@ -437,14 +445,16 @@ TEST_CASE("the reply for a command moved to the background shows its output so f
 TEST_CASE("a job moved to the background names a log only when it has one",
           "[tools][bash][concurrency]") {
     lol::test::ToolHarness h;
-    h.services.bash.foreground_window = milliseconds(20);
-    h.services.bash.fast_fail_window = milliseconds(300); // binary output is read within it
-    lol::test::TalkPipe gate(h.dir);                      // the command ends after the move
+    h.services.bash.foreground_window = milliseconds(200);
+    h.services.bash.fast_fail_window = milliseconds(200);
+    lol::test::TalkPipe gate(h.dir); // the command ends after the move
     const auto then = [&gate](std::string_view script) {
-        return cmd(std::format("{}; read -r _ < '{}'; echo late", script, gate.path()));
+        return cmd(std::format("{}; touch up; read -r _ < '{}'; echo late", script, gate.path()));
     };
     const auto note_of = [&](boost::json::object args) {
-        const auto r = h.call(bash_tool(), std::move(args));
+        const auto call = start_printed(h, std::move(args));
+        REQUIRE(lol::test::run_until(h.io, [&] { return call->done(); }));
+        const auto r = call->result.get();
         REQUIRE_FALSE(r.is_error);
         REQUIRE(h.tasks.running() == 1);
         REQUIRE(gate.say("\n"));
