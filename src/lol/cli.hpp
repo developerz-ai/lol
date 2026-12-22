@@ -35,7 +35,7 @@ struct Bug {
 struct Run {
     std::string prompt;
     std::string model;  // -m: alias | profile/provider/model; empty = the persistent default
-    std::string resume; // -c: "last"; -r: "pick", or "1".."4" for the Nth latest session here
+    std::string resume; // -c: "last"; -r: "pick", or a positive session index
     std::string worktree;
     // Caps for scripts that want them; off unless passed (docs/idea/03-agent-loop.md).
     std::optional<double> max_cost_usd;

@@ -157,20 +157,11 @@ TEST_CASE("cli: caps are off unless passed, and must be positive numbers", "[cli
 
 TEST_CASE("cli: help lists every flag the parser takes", "[cli]") {
     const auto help = lol::cli::help_text();
-    for (const auto* flag : {"-p",
-                             "-c",
-                             "-r",
-                             "-m",
-                             "-w",
-                             "--json",
-                             "--max-cost",
-                             "--max-turns",
-                             "--width",
-                             "init",
-                             "models",
-                             "update",
-                             "--pre",
-                             "-v"}) {
+    for (const auto* flag :
+         {"-p",         "-c",          "-r",         "-m",        "-w",      "--json",
+          "--max-cost", "--max-turns", "--width",    "init",      "models",  "update",
+          "--pre",      "-v",          "--version",  "--help",    "--print", "--continue",
+          "--resume",   "--model",     "--worktree", "-- <prompt"}) {
         INFO(flag);
         CHECK(help.find(flag) != std::string_view::npos);
     }

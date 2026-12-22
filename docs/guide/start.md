@@ -40,7 +40,16 @@ key ['-' none] >
 ```
 The key is not shown while you type. Enter takes what the brackets show: for a preset its usual variable (`key [$DEEPSEEK_API_KEY] >`), for a provider you replace the key it has (`key [keep current] >`), else none. `-` means no key, for a server that needs none, a local one or a free gateway: lol then sends no key at all. Instead of the key itself you can enter `$MY_KEY` (an environment variable) or `!pass show my-key` (a command that prints it). Run `lol init` again to add, replace or delete a provider; the file it replaces stays as `config.toml.bak`.
 
-`lol init -h` says what it does; every subcommand (`init`, `models`, `update`, `bug`) has its own `-h`.
+`lol init -h` says what it does; every subcommand (`init`, `models`, `update`, `bug`) has its own `-h`. The long forms are `--help`, `--version`, `--print`, `--continue`, `--resume`, `--model`, and `--worktree`; they mean `-h`, `-v`, `-p`, `-c`, `-r`, `-m`, and `-w`.
+```bash
+lol --help
+lol --version
+lol --print "fix the empty list crash"
+lol --continue
+lol --resume
+lol --model work/model-name "fix the empty list crash"
+lol --worktree fix-empty-list "fix the empty list crash"
+```
 
 `~/.lol` holds your keys, sessions and logs. lol creates it closed to other users of the machine, and closes an older one that is open.
 
