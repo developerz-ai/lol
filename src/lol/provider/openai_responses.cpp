@@ -172,7 +172,8 @@ Usage usage_of(const boost::json::object& u) {
     return Usage{.in = input - cached - written,
                  .out = count_at(u, "output_tokens"),
                  .cache_read = cached,
-                 .cache_write = written};
+                 .cache_write = written,
+                 .cost_usd = detail::billed_usd(u)};
 }
 
 class ResponsesDecoder final : public Decoder {

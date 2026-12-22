@@ -242,3 +242,144 @@ TEST_CASE("one-shot requests carry no cache mark in any dialect", "[provider][ca
         CHECK_FALSE(encode(endpoint_of(v), judge).body.contains("cache_control"));
     }
 }
+
+namespace {
+
+// A Chat reply as `v`'s server streams it, decoded: what the history of a real run holds.
+Message decoded(const Vendor& v, std::string_view thought, std::string_view text, int calls) {
+    static int next_call = 0;
+    const bool openrouter = std::string_view{v.provider} == "openrouter";
+    auto decoder = make_decoder(Dialect::openai_chat);
+    Assembler assembler;
+    const auto send = [&](boost::json::object delta, const char* finish) {
+        boost::json::object choice{{"index", 0}, {"delta", std::move(delta)}};
+        if (finish != nullptr) {
+            choice["finish_reason"] = finish;
+        }
+        boost::json::array choices;
+        choices.push_back(std::move(choice));
+        decoder->on_event(
+            "", boost::json::serialize(boost::json::object{{"choices", choices}}), assembler);
+    };
+    // In two pieces, as tokens come.
+    for (const auto piece :
+         {thought.substr(0, thought.size() / 2), thought.substr(thought.size() / 2)}) {
+        if (piece.empty()) {
+            continue;
+        }
+        if (!openrouter) {
+            send({{"reasoning_content", piece}}, nullptr);
+            continue;
+        }
+        boost::json::object detail{
+            {"type", "reasoning.text"}, {"text", piece}, {"format", "unknown"}, {"index", 0}};
+        boost::json::array details;
+        details.push_back(std::move(detail));
+        send({{"reasoning", piece}, {"reasoning_details", details}}, nullptr);
+    }
+    if (!text.empty()) {
+        send({{"content", text}}, nullptr);
+    }
+    for (int i = 0; i < calls; ++i) {
+        const boost::json::object function{
+            {"name", "read"}, {"arguments", std::format(R"({{"path": "f{}.cpp"}})", i)}};
+        boost::json::array list;
+        list.push_back(boost::json::object{
+            {"index", i}, {"id", std::format("call_{}", next_call++)}, {"function", function}});
+        send({{"tool_calls", list}}, nullptr);
+    }
+    send({}, calls > 0 ? "tool_calls" : "stop");
+    auto reply = assembler.take();
+    reply.provider = v.provider;
+    reply.model = v.model;
+    return reply;
+}
+
+Message answered(const Message& reply) {
+    Message results{.role = Role::tool};
+    for (const auto& part : reply.parts) {
+        if (const auto* call = std::get_if<ToolCall>(&part)) {
+            results.parts.emplace_back(ToolResult{.call_id = call->id, .content = "int f();\n"});
+        }
+    }
+    return results;
+}
+
+// The request's bytes up to where its list of messages ends.
+std::string up_to_its_end(const Endpoint& endpoint, const Request& request) {
+    const auto body = encode(endpoint, request).body;
+    const auto messages = boost::json::serialize(boost::json::parse(body).at("messages"));
+    const auto at = body.find(messages);
+    REQUIRE(at != std::string::npos);
+    return body.substr(0, at + messages.size() - 1);
+}
+
+} // namespace
+
+TEST_CASE("each step of a DeepSeek and a GLM loop starts with the bytes of the one before",
+          "[provider][cache]") {
+    // Steps with 0 cached were seen live once reasoning went back. The vendor caches a prefix, so
+    // a byte that moved would be ours to answer for; none does, and the host is OpenRouter's pick.
+    const auto v = GENERATE(
+        Vendor{"openrouter",
+               "https://openrouter.ai/api/v1",
+               Dialect::openai_chat,
+               "deepseek/deepseek-v4.1-flash",
+               false},
+        Vendor{"openrouter",
+               "https://openrouter.ai/api/v1",
+               Dialect::openai_chat,
+               "z-ai/glm-5.3-flash",
+               false},
+        Vendor{"ds", "https://api.deepseek.com", Dialect::openai_chat, "deepseek-flash", false},
+        Vendor{"mar", "https://router.example.com", Dialect::openai_chat, "deepseek-flash", false},
+        Vendor{"zai", "https://api.z.ai/api/paas/v4", Dialect::openai_chat, "glm-5.3", false},
+        Vendor{"mar", "https://router.example.com", Dialect::openai_chat, "glm-5.3", false});
+    CAPTURE(v.base, v.model);
+    const auto endpoint = endpoint_of(v);
+    Request request{.model = v.model,
+                    .system = "You are lol.",
+                    .system_tail = "Today is Monday.",
+                    .messages = {Message{.role = Role::user, .parts = {Text{"fix the bug"}}}},
+                    .tools = {ToolDef{.name = "read",
+                                      .description = "Read a file",
+                                      .schema = {{"type", "object"}}}},
+                    .max_tokens = 32000,
+                    .reasoning = Reasoning::medium,
+                    .agent = "main",
+                    .session_secret = "s3cret"};
+
+    struct Step {
+        const char* thought;
+        const char* text;
+        int calls;
+    };
+
+    auto before = up_to_its_end(endpoint, request);
+    for (const auto& step : {Step{"Look at the file first.", "Reading it.", 1},
+                             Step{"", "", 1}, // no reasoning: " " where the vendor wants the field
+                             Step{"Two more, \"quoted\" and \u00e9.", "", 2},
+                             Step{"", "Now the test.", 1},
+                             Step{"It fails for a reason.", "", 1}}) {
+        CAPTURE(step.thought, step.text);
+        const auto reply = decoded(v, step.thought, step.text, step.calls);
+        request.messages.push_back(reply);
+        request.messages.push_back(answered(reply));
+        const auto now = up_to_its_end(endpoint, request);
+        REQUIRE(now.starts_with(before));
+        REQUIRE(now.size() > before.size());
+        before = now;
+    }
+    // The reasoning is in it: this is no loop that merely drops what would differ.
+    CHECK(before.contains("It fails for a reason."));
+
+    // `lol -c`: the stored history sends the same bytes.
+    auto resumed = request;
+    resumed.messages.clear();
+    for (const auto& message : request.messages) {
+        const auto stored = message_from_json(to_json(message));
+        REQUIRE(stored.has_value());
+        resumed.messages.push_back(*stored);
+    }
+    CHECK(up_to_its_end(endpoint, resumed) == before);
+}

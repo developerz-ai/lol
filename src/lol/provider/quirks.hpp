@@ -50,7 +50,8 @@ struct Quirks {
     bool prompt_cache_key = false;            // prompt_cache_key = the session key
     bool cache_marks = false;                 // cache_control blocks for a model cached_by_mark()
     bool require_parameters = false;          // OpenRouter provider.require_parameters
-    bool cache_ttl = true;                    // Anthropic format: `ttl: "1h"` on cache marks
+    bool billed_cost = false; // usage.cost is what the call cost, in USD (OpenRouter)
+    bool cache_ttl = true;    // Anthropic format: `ttl: "1h"` on cache marks
 
     bool operator==(const Quirks&) const = default;
 };

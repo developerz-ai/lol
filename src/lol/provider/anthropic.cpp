@@ -241,7 +241,8 @@ Usage usage_of(const boost::json::object& u) {
                  .cache_write_hour =
                      creation != nullptr
                          ? json::int_at(*creation, "ephemeral_1h_input_tokens").value_or(0)
-                         : 0};
+                         : 0,
+                 .cost_usd = detail::billed_usd(u)};
 }
 
 class AnthropicDecoder final : public Decoder {

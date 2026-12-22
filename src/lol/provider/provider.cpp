@@ -145,6 +145,15 @@ public:
             }
             return;
         }
+        if (const auto* e = std::get_if<UsageEvent>(&event);
+            e != nullptr && !endpoint_.quirks.billed_cost) {
+            // `cost` of a server whose unit is not known: points, cents, its own account's price.
+            auto plain = *e;
+            plain.usage.cost_usd.reset();
+            caller_.on_event(plain);
+            assembler_.on_event(plain);
+            return;
+        }
         caller_.on_event(event);
         assembler_.on_event(event);
         if (runaway_.after(event)) {

@@ -20,7 +20,7 @@ struct BoolField {
     bool Quirks::* member;
 };
 
-constexpr std::array<BoolField, 15> kBoolFields{{
+constexpr std::array<BoolField, 16> kBoolFields{{
     {"developer_role", &Quirks::developer_role},
     {"usage_in_streaming", &Quirks::usage_in_streaming},
     {"non_null_assistant_content", &Quirks::non_null_assistant_content},
@@ -35,6 +35,7 @@ constexpr std::array<BoolField, 15> kBoolFields{{
     {"prompt_cache_key", &Quirks::prompt_cache_key},
     {"cache_marks", &Quirks::cache_marks},
     {"require_parameters", &Quirks::require_parameters},
+    {"billed_cost", &Quirks::billed_cost},
     {"cache_ttl", &Quirks::cache_ttl},
 }};
 
@@ -290,6 +291,7 @@ Quirks quirks_for_host(std::string_view host) {
         q.reasoning_details = true;
         q.cache_marks = true;
         q.require_parameters = true;
+        q.billed_cost = true;
     } else if (host_is(host, "z.ai") || host_is(host, "bigmodel.cn")) {
         q.thinking = ThinkingFormat::thinking_object;
         q.efforts = Efforts::low_high;

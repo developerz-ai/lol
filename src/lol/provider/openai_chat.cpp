@@ -354,7 +354,8 @@ Usage usage_of(const boost::json::object& u) {
     return Usage{.in = prompt - cached - written,
                  .out = count_at(u, "completion_tokens"),
                  .cache_read = cached,
-                 .cache_write = written};
+                 .cache_write = written,
+                 .cost_usd = detail::billed_usd(u)};
 }
 
 class ChatDecoder final : public Decoder {

@@ -90,9 +90,10 @@ struct RouterDeps {
     std::function<boost::asio::awaitable<std::vector<Target>>()> fallbacks{};
 };
 
-// Cost of one call from per-million prices; nullopt when the call used a token class (cache read
-// or write) whose price is unknown. Never of several calls summed: the size of the one prompt
-// decides whether the list's long-prompt prices apply (Pricing::at).
+// Cost of one call: what the server says it charged (Usage::cost_usd), else from per-million
+// prices; nullopt when the call used a token class (cache read or write) whose price is unknown.
+// Never of several calls summed: the size of the one prompt decides whether the list's long-prompt
+// prices apply (Pricing::at).
 [[nodiscard]] std::optional<double> cost_of(const Usage& usage, const Pricing& list);
 
 // The same, with a cache price the list leaves out taken at its upper bound: a cached token read

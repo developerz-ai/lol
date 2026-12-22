@@ -70,6 +70,10 @@ struct Usage {
     // Of cache_write, the tokens written to the one-hour cache: priced at twice the input price,
     // not the five-minute 1.25 times.
     std::int64_t cache_write_hour = 0;
+    // What the server says it charged for the call, in USD, where one says so
+    // (Quirks::billed_cost): it beats any list price. A sum has it only when both sides do; it is
+    // not stored with the message, the usage table has the cost.
+    std::optional<double> cost_usd{};
 
     bool operator==(const Usage&) const = default;
 
@@ -79,6 +83,8 @@ struct Usage {
         cache_read += other.cache_read;
         cache_write += other.cache_write;
         cache_write_hour += other.cache_write_hour;
+        cost_usd =
+            cost_usd && other.cost_usd ? std::optional{*cost_usd + *other.cost_usd} : std::nullopt;
         return *this;
     }
 };

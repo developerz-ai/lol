@@ -46,6 +46,9 @@ UsageRecord record_of(const Target& target, const Request& request, const Usage&
 } // namespace
 
 double cost_ceiling(const Usage& usage, const Pricing& list) {
+    if (usage.cost_usd) {
+        return *usage.cost_usd;
+    }
     const auto pricing = list.at(usage.in + usage.cache_read + usage.cache_write);
     // An hour-long write costs twice the input price, whatever the five-minute price is.
     const auto hour = std::clamp(usage.cache_write_hour, std::int64_t{0}, usage.cache_write);
@@ -59,6 +62,9 @@ double cost_ceiling(const Usage& usage, const Pricing& list) {
 }
 
 std::optional<double> cost_of(const Usage& usage, const Pricing& list) {
+    if (usage.cost_usd) {
+        return usage.cost_usd;
+    }
     const auto pricing = list.at(usage.in + usage.cache_read + usage.cache_write);
     // Hour-long writes are priced from the input price alone (cost_ceiling).
     const auto hour = std::clamp(usage.cache_write_hour, std::int64_t{0}, usage.cache_write);
@@ -107,7 +113,10 @@ void Router::report_usage(const Target& target, const Request& request, const Us
         return;
     }
     auto record = record_of(target, request, usage);
-    if (deps_.catalog != nullptr) {
+    if (usage.cost_usd) { // the bill itself, for the cap too; no list needed
+        record.cost_usd = usage.cost_usd;
+        record.ceiling_usd = usage.cost_usd;
+    } else if (deps_.catalog != nullptr) {
         if (const auto price = deps_.catalog->run_price(target.provider->name(), target.model)) {
             record.cost_usd = cost_of(usage, price->shown);
             if (!record.cost_usd) { // a cache price the list leaves out, at its upper bound
@@ -127,6 +136,10 @@ void Router::report_estimate(const Target& target,
         return;
     }
     auto& likely = estimate.likely;
+    if (likely.cost_usd) { // cut after its last event: nothing is left to estimate
+        report_usage(target, request, likely);
+        return;
+    }
     if (likely.cache_read + likely.cache_write == 0) {
         likely.cache_read = std::min(likely.in, likely_cached(target, request));
         likely.in -= likely.cache_read;

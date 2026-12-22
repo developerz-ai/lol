@@ -167,6 +167,8 @@ TEST_CASE("host defaults", "[provider][quirks]") {
     CHECK(openrouter.require_parameters);
     CHECK(openrouter.cache_marks);
     CHECK(openrouter.reasoning_details);
+    CHECK(openrouter.billed_cost);
+    CHECK_FALSE(generic.billed_cost); // `cost` elsewhere is in a unit nobody documented
 
     for (const auto* host : {"api.z.ai", "open.bigmodel.cn", "api.deepseek.com"}) {
         CAPTURE(host);

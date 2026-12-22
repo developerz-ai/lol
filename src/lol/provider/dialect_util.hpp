@@ -15,6 +15,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -256,6 +257,29 @@ add_data_policy(boost::json::object& body, const Endpoint& endpoint, const Reque
     }
     const auto status = status_for_error_type(json::string_at(error, "code"));
     return status != 400 ? status : status_for_error_type(json::string_at(error, "type"));
+}
+
+// What the server says it charged for the call, in USD: OpenRouter's `usage.cost`, the same field
+// in every format (openrouter.ai/docs, Usage Accounting; a credit is a dollar). With the user's own
+// upstream key it is OpenRouter's fee alone, and what the upstream took stands beside it. nullopt
+// when a part is not said, and for a 0: a reply is no gift because its price is not known yet.
+[[nodiscard]] inline std::optional<double> billed_usd(const boost::json::object& usage) {
+    const auto cost = json::number_at(usage, "cost");
+    if (!cost || !std::isfinite(*cost) || *cost < 0) {
+        return std::nullopt;
+    }
+    const auto* details = json::object_at(usage, "cost_details");
+    const auto upstream =
+        details != nullptr ? json::number_at(*details, "upstream_inference_cost") : std::nullopt;
+    const auto* flag = usage.if_contains("is_byok");
+    // Without the flag an upstream part above the whole can only stand beside it.
+    const bool own_key =
+        flag != nullptr && flag->is_bool() ? flag->get_bool() : upstream.value_or(0) > *cost;
+    if (own_key && (!upstream || !std::isfinite(*upstream) || *upstream <= 0)) {
+        return std::nullopt;
+    }
+    const auto total = own_key ? *cost + *upstream : *cost;
+    return total > 0 ? std::optional{total} : std::nullopt;
 }
 
 // MiniMax says what went wrong beside the reply, with HTTP 200: `base_resp: {status_code}`, 0 when

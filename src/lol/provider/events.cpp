@@ -26,6 +26,9 @@ void merge_usage(Usage& into, const Usage& reading) {
     keep(into.cache_read, reading.cache_read);
     keep(into.cache_write, reading.cache_write);
     keep(into.cache_write_hour, reading.cache_write_hour);
+    if (reading.cost_usd) {
+        into.cost_usd = reading.cost_usd;
+    }
 }
 
 // The newest thinking that has no signature yet; nullptr when there is none.
