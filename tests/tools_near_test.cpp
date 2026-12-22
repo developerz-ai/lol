@@ -53,6 +53,10 @@ TEST_CASE("near: a glob is taken as the search under its root means it", "[tools
     CHECK(meant(".") == "**");
     CHECK(meant("*.ts,*.tsx") == "{*.ts,*.tsx}");
     CHECK(meant("*.ts, *.tsx") == "{*.ts,*.tsx}");
+    CHECK(meant("my notes.md, b.ts") == "{my notes.md,b.ts}");
+    CHECK(meant("report, final.txt") == "report, final.txt"); // one name with a comma in it
+    (void)put(t, "src/a.b, c.d", "x");
+    CHECK(meant("a.b, c.d") == "a.b, c.d"); // so is this one: it is there
     for (const std::string_view same :
          {"", "*.ts", "api/*.ts", "**/*.{ts,tsx}", "a.ts", "other/x.ts", "/api/*.ts"}) {
         CHECK(meant(same) == same);

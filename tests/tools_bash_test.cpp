@@ -910,6 +910,68 @@ TEST_CASE("`git add` and the commit of it run in one call", "[tools][bash]") {
     CHECK(h.call(bash_tool(), cmd("git show --stat HEAD")).content.contains("sub/a.txt"));
 }
 
+TEST_CASE("a condition ahead of `git add` still holds when the call itself runs", "[tools][bash]") {
+    // Staged for the scan in the index itself, the call found a clean tree and committed nothing.
+    lol::test::ToolHarness h;
+    const std::string id = "git -c user.name=t -c user.email=t@example.com";
+    const auto run = [&h](const std::string& line) { return h.call(bash_tool(), cmd(line)); };
+    REQUIRE_FALSE(run("git init -q && echo a > a.txt").is_error);
+    REQUIRE_FALSE(run("git add a.txt && " + id + " commit -qm base").is_error);
+    REQUIRE_FALSE(run("echo b >> a.txt").is_error);
+    const auto r = run("! git diff --quiet && git add -A && " + id + " commit -qm fix");
+    INFO(r.content);
+    CHECK_FALSE(r.is_error);
+    CHECK(run("git log --format=%s").content.contains("fix"));
+    CHECK(run("git status --porcelain").content.starts_with("exit=0"));
+    CHECK(run("ls .git").content.find(".lol-") == std::string::npos); // the copy is gone
+}
+
+TEST_CASE("a commit message the call wrote itself is checked once it is recorded",
+          "[tools][bash]") {
+    // `-F msg.txt` is read before the call runs: what the call then writes there was never seen.
+    lol::test::ToolHarness h;
+    const std::string key = std::string("sk-or-v1-") + "a83b5c71d9e24f6a8b0c2d4e6f80a1b3";
+    const std::string id = "git -c user.name=t -c user.email=t@example.com";
+    const auto run = [&h](const std::string& line) { return h.call(bash_tool(), cmd(line)); };
+    REQUIRE_FALSE(
+        run("mkdir app && cd app && git init -q && echo a > a.txt && echo ok > ../msg.txt")
+            .is_error);
+    REQUIRE_FALSE(run("git add a.txt && " + id + " commit -qm base").is_error);
+    const auto r = run("echo b >> a.txt && echo 'use " + key + "' > ../msg.txt && " + id +
+                       " commit -qa -F ../msg.txt");
+    INFO(r.content);
+    CHECK(r.is_error);
+    CHECK(r.content.contains("the message of a commit this call made"));
+    CHECK(r.content.contains("git commit --amend"));
+    CHECK_FALSE(r.content.contains(key));
+    REQUIRE_FALSE(run("echo ok > ../msg.txt").is_error);
+    const auto good =
+        run("echo c >> a.txt && echo 'fix: c' > ../msg.txt && " + id + " commit -qa -F ../msg.txt");
+    INFO(good.content);
+    CHECK_FALSE(good.is_error);
+}
+
+TEST_CASE("the way back from a key committed in another checkout names that checkout",
+          "[tools][bash]") {
+    lol::test::ToolHarness h;
+    const std::string key = std::string("sk-or-v1-") + "a83b5c71d9e24f6a8b0c2d4e6f80a1b3";
+    const std::string id = "git -c user.name=t -c user.email=t@example.com";
+    REQUIRE_FALSE(h.call(bash_tool(),
+                         cmd("mkdir mine theirs && cd theirs && git init -q && echo a > c.txt && "
+                             "git add c.txt && " +
+                             id + " commit -qm base; cd .."))
+                      .is_error);
+    h.repo_root = h.cwd = h.dir / "mine";
+    const auto r = h.call(
+        bash_tool(),
+        cmd("cd ../theirs && echo 'K=" + key + "' >> c.txt && " + id + " commit -qam keyed"));
+    INFO(r.content);
+    CHECK(r.is_error);
+    CHECK(h.cwd == h.dir / "mine"); // where a bare `git reset` would run
+    CHECK(r.content.contains("take it back with `git -C '" + (h.dir / "theirs").string() +
+                             "' reset --soft HEAD~1`"));
+}
+
 TEST_CASE("a commit whose staging was cut or failed is refused, not scanned without it",
           "[tools][bash]") {
     // A slow clean filter (LFS, a big tree): cut, the index lacks the key the commit would take.
@@ -1062,6 +1124,7 @@ TEST_CASE("a key staged in the same call as its commit is refused, no commit mad
     CHECK(r.is_error);
     CHECK(r.content.contains("key.txt:1"));
     CHECK(h.call(bash_tool(), cmd("git rev-parse -q --verify HEAD")).is_error);
+    CHECK(h.call(bash_tool(), cmd("git status --porcelain")).content.contains("?? key.txt"));
 }
 
 TEST_CASE("a commit after a `cd` to a missing directory is refused, not run where it is",

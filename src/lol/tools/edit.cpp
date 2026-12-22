@@ -240,7 +240,7 @@ std::expected<std::vector<Planned>, std::string> plan_one(std::string_view text,
     // occurrence overlapping it still makes `old` ambiguous.
     // The same holds on a looser rung: search again just past the first hit, at any rung no
     // looser than the one that matched.
-    if (match->spans.size() == 1 && !s.all) {
+    if (match->spans.size() == 1 && (!s.all || !basis.known)) {
         const auto first = match->spans.front().begin;
         std::optional<std::size_t> again;
         if (match->rung == edit::Rung::exact) {
@@ -700,7 +700,7 @@ std::expected<EditDone, std::string> edit_mapped(const std::filesystem::path& sc
         const auto& old = owned.emplace_back(edit::with_endings(s.old, big->crlf));
         const auto& with = owned.emplace_back(edit::with_endings(s.replacement, big->crlf));
         std::vector<std::uint64_t> hits;
-        if (s.all) {
+        if (s.all && big->basis.known) {
             auto all = literal_hits(file, old);
             if (!all) {
                 return std::unexpected(all.error());
@@ -719,6 +719,12 @@ std::expected<EditDone, std::string> edit_mapped(const std::filesystem::path& sc
                     return std::unexpected(again.error());
                 }
                 if (*again != MappedFile::npos) {
+                    if (!big->basis.known) {
+                        return std::unexpected(
+                            std::format("edit {}: only a unique exact match may edit this file: {}",
+                                        n,
+                                        big->basis.why));
+                    }
                     auto index = line_index(file);
                     if (!index) {
                         return std::unexpected(index.error());
@@ -749,10 +755,6 @@ std::expected<EditDone, std::string> edit_mapped(const std::filesystem::path& sc
                             near->empty() ? "" : "; ",
                             *near,
                             kInMemoryEditBytes));
-        }
-        if (!big->basis.known && hits.size() > 1) {
-            return std::unexpected(std::format(
-                "edit {}: only a unique exact match may edit this file: {}", n, big->basis.why));
         }
         for (const auto at : hits) {
             tagged.push_back(
@@ -1257,11 +1259,17 @@ replace_files(PathLocks& locks, const ReplaceJob& job, const std::stop_token& st
     std::size_t removed = 0;
     std::size_t binary = 0;
     std::vector<std::size_t> per_rule(job.rules.size()); // matches of each edit, every file
+    std::vector<std::size_t> skipped(job.rules.size());  // those in files lol never rewrites
     for (const auto& f : job.files) {
         if (stop.stop_requested()) {
             return std::unexpected(std::string("cancelled; no file was changed"));
         }
-        auto planned = plan_file(f.path, f.seen, job.rules, per_rule);
+        const bool writable = f.refused.empty();
+        auto planned = plan_file(f.path, f.seen, job.rules, writable ? per_rule : skipped);
+        if (!planned && !writable) { // what stops a write there stops nothing
+            left_out.add("left out: " + f.refused);
+            continue;
+        }
         if (!planned) {
             return std::unexpected(planned.error());
         }
@@ -1291,7 +1299,7 @@ replace_files(PathLocks& locks, const ReplaceJob& job, const std::stop_token& st
         if (p.splices.empty()) {
             continue;
         }
-        if (!f.refused.empty()) {
+        if (!writable) {
             left_out.add(std::format("left out, {} matches: {}", p.splices.size(), f.refused));
             continue;
         }
@@ -1321,7 +1329,10 @@ replace_files(PathLocks& locks, const ReplaceJob& job, const std::stop_token& st
     auto list = changed.text("files");
     for (std::size_t i = 0; i < per_rule.size(); ++i) {
         if (per_rule[i] == 0) {
-            list += std::format("\nedit {} matched nothing in any file; check its old", i + 1);
+            list += std::format("\nedit {} matched {}",
+                                i + 1,
+                                skipped[i] == 0 ? "nothing in any file; check its old"
+                                                : "only in files left out");
         }
     }
     list += rest;

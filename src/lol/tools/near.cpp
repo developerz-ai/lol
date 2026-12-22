@@ -4,6 +4,8 @@
 #include <array>
 #include <cctype>
 #include <format>
+#include <optional>
+#include <ranges>
 #include <system_error>
 #include <tuple>
 
@@ -149,16 +151,38 @@ std::optional<std::filesystem::path> nearest_path(const std::filesystem::path& m
     return out;
 }
 
+namespace {
+
+// `*.ts, src/a.cpp` as `{*.ts,src/a.cpp}`: a comma separates where a glob or a file stands on
+// each side of it, and is part of the name in `report, final.txt`.
+std::optional<std::string> comma_list(std::string_view body) {
+    std::string out;
+    for (const auto each : std::views::split(body, ',')) {
+        std::string_view part(each);
+        part.remove_prefix(std::min(part.find_first_not_of(' '), part.size()));
+        part = part.substr(0, part.find_last_not_of(' ') + 1);
+        if (part.find_first_of("*?[/.") == std::string_view::npos) {
+            return std::nullopt;
+        }
+        out += std::format("{}{}", out.empty() ? "" : ",", part);
+    }
+    return std::format("{{{}}}", out);
+}
+
+} // namespace
+
 std::string meant_glob(std::string_view glob,
                        const std::filesystem::path& root,
                        const std::filesystem::path& cwd) {
     const std::string_view sign = glob.substr(0, glob.starts_with('!') ? 1 : 0);
     std::string body(glob.substr(sign.size()));
-    if (body.find('{') == std::string::npos && body.find(',') != std::string::npos) {
-        std::erase(body, ' ');
-        return std::format("{}{{{}}}", sign, body);
-    }
     std::error_code ec;
+    if (body.find('{') == std::string::npos && body.find(',') != std::string::npos &&
+        !std::filesystem::exists(root / body, ec)) {
+        if (const auto list = comma_list(body)) {
+            return std::format("{}{}", sign, *list);
+        }
+    }
     const auto under = root.lexically_relative(cwd).generic_string();
     if (!under.empty() && under != "." && !under.starts_with("..") &&
         body.starts_with(under + "/") && !std::filesystem::exists(root / under, ec)) {

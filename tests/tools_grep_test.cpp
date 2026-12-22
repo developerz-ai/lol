@@ -722,6 +722,7 @@ TEST_CASE("grep: a text file with a stray NUL is searched, a binary one is not, 
         h.dir, "app.log", "needle early\n" + log + std::string("cut\0here\n", 9) + "needle\n");
     (void)put(h.dir, "data.bin", std::string("\0\1", 2) + "needle\n");
     (void)put(h.dir, "pics.png/note.txt", "needle\n"); // a directory named like a picture
+    (void)put(h.dir, "shot.PNG", "needle\n");
     (void)put(h.dir, "x.so", "needle\n");
     with_each_engine([&](bool with_rg) {
         auto r = h.call(grep_tool(), {{"pattern", "needle"}});

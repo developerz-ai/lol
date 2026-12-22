@@ -327,24 +327,30 @@ TEST_CASE("FileBatch: a batch still at work keeps its files through a sweep", "[
     CHECK(slurp(dir, "a.txt") == "A2");
 }
 
-TEST_CASE("FileBatch: a journal has only lol's own temp files deleted", "[tools][mmap]") {
-    // The scratch dir lies in the checkout: a journal there may have come with the repo.
+TEST_CASE("FileBatch: a journal that came with a checkout has nothing deleted", "[tools][mmap]") {
+    // The scratch dir lies in the checkout, and a file there has whatever its author wrote.
     TempDir dir;
     const TempDir scratch;
-    const auto precious = put(dir, "precious.txt", "P");
-    const auto hidden = put(dir, ".env.lol-local", "P");
-    const auto temp = put(dir, ".a.txt.lol-0123abcd", "half");
-    const auto last = put(dir, ".b.txt.lol-0123abcd", "its name was cut short");
-    std::string names;
-    for (const auto& p : {precious, hidden, temp, dir / ".gone.lol-0123abcd"}) {
-        names += p.string() + '\0';
-    }
-    (void)put(scratch, "batch/.batch.lol-00000000.journal", names + last.string());
-    (void)put(scratch, "batch/notes.txt", names); // no journal
+    const auto temp = put(dir, ".a.txt.lol-0123abcd", "another lol is at work on it");
+    const auto journal = put(scratch, "batch/.batch.lol-00000000.journal", temp.string() + '\0');
     FileBatch::sweep(FileBatch::journals(scratch.path()));
-    CHECK(names_in(dir.path()) ==
-          std::vector<std::string>{".b.txt.lol-0123abcd", ".env.lol-local", "precious.txt"});
-    CHECK(names_in(scratch / "batch") == std::vector<std::string>{"notes.txt"});
+    CHECK(std::filesystem::exists(temp));
+    CHECK(std::filesystem::exists(journal));
+    // Nor has a copy of a real one: it names its own inode.
+    const auto journals = FileBatch::journals(dir / "other");
+    in_a_killed_process([&] {
+        FileBatch batch(journals);
+        const auto a = dir / "a.txt";
+        if (batch.stage(a, ByteSource{.bytes = "A"}, {}, stamp_of(a))) {
+            die_as_killed();
+        }
+    });
+    const auto left = names_in(dir.path()).size();
+    std::filesystem::copy(journals, scratch / "batch", std::filesystem::copy_options::recursive);
+    FileBatch::sweep(FileBatch::journals(scratch.path()));
+    CHECK(names_in(dir.path()).size() == left);
+    FileBatch::sweep(journals);
+    CHECK(names_in(dir.path()).size() == left - 1);
 }
 
 TEST_CASE("FileBatch: many files are synced as one and all go in, nothing left beside them",

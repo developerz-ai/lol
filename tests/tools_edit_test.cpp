@@ -272,6 +272,46 @@ TEST_CASE("edit paths: a lockfile among the files is left out and named", "[tool
     CHECK(r.is_error);
 }
 
+TEST_CASE("edit: `all` on a file that changed takes no hit that overlaps another",
+          "[tools][edit]") {
+    // One span was counted for `ana` in `banana`, so the rule of the single match let it through.
+    ToolHarness h;
+    for (const std::string& pad : {std::string(), std::string(6UZ * 1024 * 1024, '\n')}) {
+        const auto p = put(h.dir, "a.txt", "banan\n" + pad);
+        read_it(h, p);
+        (void)put(h.dir, "a.txt", "banana\n" + pad);
+        const auto r = h.call(lol::tools::edit_tool(), one_edit(p, "ana", "x", true));
+        INFO(r.content);
+        CHECK(r.is_error);
+        CHECK(slurp(h.dir, "a.txt").starts_with("banana\n"));
+    }
+}
+
+TEST_CASE("edit paths: a lockfile's matches count for nothing but the note", "[tools][edit]") {
+    ToolHarness h;
+    const auto change = [&h](std::string_view second) {
+        put(h.dir, "package.json", "foo\n");
+        put(h.dir, "package-lock.json", "foobar baz\n");
+        return h.call(lol::tools::edit_tool(),
+                      {{"paths", "*.json"},
+                       {"edits",
+                        json::array{json::object{{"old", "foo"}, {"new", "x"}},
+                                    json::object{{"old", second}, {"new", "y"}}}}});
+    };
+    // Two edits that overlap there refused the call: nothing is written there.
+    auto r = change("oob");
+    INFO(r.content);
+    CHECK_FALSE(r.is_error);
+    CHECK(slurp(h.dir, "package.json") == "x\n");
+    CHECK(slurp(h.dir, "package-lock.json") == "foobar baz\n");
+    CHECK(r.content.contains("left out"));
+    // An edit that matched there alone was not applied anywhere, and nothing said so.
+    r = change("baz");
+    INFO(r.content);
+    CHECK_FALSE(r.is_error);
+    CHECK(r.content.contains("edit 2 matched only in files left out"));
+}
+
 TEST_CASE("edit paths: a comma list or a directory is taken as meant", "[tools][edit]") {
     // Both matched no file, a round trip each; grep and glob take them the same way.
     ToolHarness h;

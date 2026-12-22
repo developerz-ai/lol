@@ -743,12 +743,11 @@ find_unnumbered(std::string_view text, std::string_view old, std::string_view re
     for (const auto mark : {kReadMark, kGrepMark}) {
         auto as = shown_text(old, mark);
         auto found = as ? find(text, as->text) : std::nullopt;
-        // A number stands before a whole line, so what follows it starts one.
-        if (found &&
-            std::ranges::any_of(
-                found->spans,
-                [&](const Span& s) { return s.begin == 0 || text[s.begin - 1] == '\n'; }) &&
-            (!match || found->rung < match->rung)) {
+        if (found) { // a number stands before a whole line, so what follows it starts one
+            std::erase_if(found->spans,
+                          [&](const Span& s) { return s.begin != 0 && text[s.begin - 1] != '\n'; });
+        }
+        if (found && !found->spans.empty() && (!match || found->rung < match->rung)) {
             shown = std::move(as);
             match = std::move(found);
         }

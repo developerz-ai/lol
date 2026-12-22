@@ -206,6 +206,9 @@ TEST_CASE("find_unnumbered", "[tools][edit_match]") {
     CHECK(old_of("a\n", "") == "<none>");
     CHECK(old_of("a\n", "0: a") == "<none>");  // no line has that number
     CHECK(old_of("ba\n", "1: a") == "<none>"); // a line is shown from its start
+    const auto whole_line = find_unnumbered("run()\nrerun()\n", "1: run()", "go()");
+    REQUIRE(whole_line);
+    CHECK(must(*whole_line).match.spans.size() == 1); // so `all` does not reach into `rerun()`
     // A file with numbers of its own: only on the line the number names.
     CHECK(old_of("a\n7: b\n", "7: a") == "<none>");
     CHECK(old_of("a\n7: b\n", "2: 7: b") == "7: b");

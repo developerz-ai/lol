@@ -15,7 +15,7 @@
 - One call does what took hundreds of steps; its cost is the bytes of the three parameters on every step (reported in the PR that adds them, held by `tests/tools_surface_test.cpp`).
 - The single-file mode, its matching ladder and its uniqueness rule are unchanged.
 - An interrupted commit (lol killed between two renames) can leave part of the batch in: the window is the renames alone, after every byte is staged and synced.
-- An interrupted batch leaves no file of its own behind (amended 2026-12-21): the names of the hidden temp files and backups go to a journal in lol's scratch (`batch/`) before each is made. The journal is locked while its lol lives; the next edit or the next start deletes what an unlocked one names, and only names of lol's own temp form. Nothing is rolled back: the files may have been worked on since.
+- An interrupted batch leaves no file of its own behind (amended 2026-12-21): the names of the hidden temp files and backups go to a journal in lol's scratch (`batch/`) before each is made. The journal is locked while its lol lives; the next edit or the next start deletes what an unlocked one names, and only names of lol's own temp form. A journal starts with its own inode number: one that came with a checkout, or a copy, has nothing deleted. Nothing is rolled back: the files may have been worked on since.
 - From 16 files on, one `syncfs` per file system replaces an `fsync` per file (30.6 s → 0.6 s for 3,000 files on a busy ext4 disk), and one more the `fsync` of each directory after the renames. Same guarantee, every byte on disk before the first rename, on kernels that report write errors from it (5.8 and later); older ones keep the `fsync` per file.
 
 2026-12-18

@@ -41,9 +41,10 @@ TEST_CASE("small output is returned whole and never touches disk", "[tools][outp
     CHECK_FALSE(std::filesystem::exists(dir / "x.log"));
 }
 
-TEST_CASE("a signed URL in a command's output is redacted where it is shown or stored",
+TEST_CASE("the scrubber finds a signed URL in a command's output, however it was cut",
           "[tools][output]") {
     // Whoever has the URL has what it opens: `gh run download`, `aws s3 presign`, a curl trace.
+    // (The full log on disk stays as the command wrote it, for the user alone: mode 0600.)
     std::string signature;
     for (int i = 0; i < 32; ++i) {
         signature += "0a";

@@ -15,11 +15,14 @@
 #include "lol/tools/walk.hpp"
 #include "lol/tools/workers.hpp"
 
+#include <unistd.h>
+
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/use_awaitable.hpp>
 #include <boost/regex.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <expected>
 #include <filesystem>
@@ -27,6 +30,7 @@
 #include <functional>
 #include <initializer_list>
 #include <memory>
+#include <optional>
 #include <span>
 #include <stop_token>
 #include <string>
@@ -339,19 +343,20 @@ std::string first_word(std::string_view out) {
     return std::string(out.substr(0, out.find_first_of(" \n")));
 }
 
-// A git command's stdout (its first 4 KiB), or why it failed.
+// A git command's stdout (its first `max_out` bytes), or why it failed.
 asio::awaitable<std::expected<std::string, std::string>>
 git_out(const Ctx& ctx,
         const std::filesystem::path& root,
         const std::vector<std::string>& env,
-        std::vector<std::string> argv) {
+        std::vector<std::string> argv,
+        std::size_t max_out = 4096) {
     const auto what = std::format("git {}", argv.at(1));
     auto run = co_await run_command(
         SpawnSpec{.argv = std::move(argv),
                   .cwd = root,
                   .env = env,
                   .hooks = {.on_spawn = ctx.services.on_spawn, .on_exit = ctx.services.on_exit}},
-        4096,
+        max_out,
         kGitDeadline);
     if (!run) {
         co_return std::unexpected(std::format("{}: {}", what, run.error()));
@@ -394,8 +399,43 @@ scan_diff_of(std::vector<std::string> argv,
     co_return std::move(scanner).finish();
 }
 
-// The call's own `git add` (plan.stage), run first so the index holds what it commits; run again
-// with the line, it changes nothing. One that failed or was cut leaves out files the line may still
+// A copy of git's index, for what runs ahead of the call: the call itself must find the index as
+// it was (`! git diff --quiet && git add -A && git commit` has nothing to commit after its own
+// `git add`), and so must whoever is told that it did not run. Deleted with its owner.
+class IndexCopy {
+public:
+    explicit IndexCopy(const std::filesystem::path& index) {
+        static std::atomic<unsigned> made{0};
+        path_ = std::format("{}.lol-{}-{}", index.string(), ::getpid(), ++made);
+        std::filesystem::copy_file(index, path_, failed_);
+        if (failed_ == std::errc::no_such_file_or_directory) {
+            failed_.clear(); // nothing was ever staged: git starts an empty one there
+        }
+    }
+
+    IndexCopy(const IndexCopy&) = delete;
+    IndexCopy& operator=(const IndexCopy&) = delete;
+    IndexCopy(IndexCopy&&) = delete;
+    IndexCopy& operator=(IndexCopy&&) = delete;
+
+    ~IndexCopy() {
+        std::error_code gone;
+        std::filesystem::remove(path_, gone);
+        std::filesystem::remove(path_.string() + ".lock", gone); // of a git that was cut
+    }
+
+    [[nodiscard]] const std::filesystem::path& path() const noexcept { return path_; }
+
+    // Without what is staged already, the scan would miss it.
+    [[nodiscard]] const std::error_code& failed() const noexcept { return failed_; }
+
+private:
+    std::filesystem::path path_;
+    std::error_code failed_;
+};
+
+// The call's own `git add` (plan.stage), run first on a copy of the index (in `env`), so that it
+// holds what the call commits. One that failed or was cut leaves out files the line may still
 // stage, which the scan then never sees: a refusal.
 asio::awaitable<std::optional<std::string>>
 stage_first(const guards::CommitPlan& plan, const Ctx& ctx, std::vector<std::string> env) {
@@ -450,7 +490,7 @@ scan_commit(const guards::CommitPlan& plan, const Ctx& ctx, std::vector<std::str
     env.emplace_back("LC_ALL=C");
     env.emplace_back("GIT_OPTIONAL_LOCKS=0");
     SpawnSpec probe{
-        .argv = {"git", "rev-parse", "--is-inside-work-tree"},
+        .argv = {"git", "rev-parse", "--is-inside-work-tree", "--git-path", "index"},
         .cwd = plan.dir,
         .env = env,
         .hooks = {.on_spawn = ctx.services.on_spawn, .on_exit = ctx.services.on_exit},
@@ -458,6 +498,17 @@ scan_commit(const guards::CommitPlan& plan, const Ctx& ctx, std::vector<std::str
     auto inside = co_await run_command(std::move(probe), 4096, kGitDeadline);
     if (inside && inside->exit_code != 0) {
         co_return std::nullopt; // not a repository: `git commit` fails on its own
+    }
+    std::optional<IndexCopy> copy;
+    if (inside && !plan.stage.empty()) {
+        const auto index = inside->out.substr(inside->out.find('\n') + 1);
+        copy.emplace(plan.dir / index.substr(0, index.find('\n')));
+        if (copy->failed()) {
+            co_return std::format("not run: the commit could not be checked for secrets first "
+                                  "(git's index: {})",
+                                  copy->failed().message());
+        }
+        env.push_back("GIT_INDEX_FILE=" + copy->path().string());
     }
     if (auto refusal = co_await stage_first(plan, ctx, env)) {
         co_return refusal;
@@ -487,7 +538,7 @@ scan_commit(const guards::CommitPlan& plan, const Ctx& ctx, std::vector<std::str
     }
     const auto verdict = guards::secrets_verdict(hits);
     if (const auto* r = std::get_if<guards::Redirect>(&verdict)) {
-        co_return r->message;
+        co_return r->message + (copy ? "\nNothing of the call ran, its `git add` included." : "");
     }
     co_return std::nullopt;
 }
@@ -573,8 +624,30 @@ asio::awaitable<std::string> scan_made(const Unscanned& before, const Ctx& ctx) 
                               "`git show` before you push it",
                               hits.error());
     }
+    // A session that is back in its own checkout by now would reset that one.
+    std::error_code ec;
+    const auto git = std::filesystem::equivalent(before.dir, ctx.cwd, ec)
+                         ? std::string("git")
+                         : std::format("git -C '{}'", before.dir.string());
     if (hits->empty()) {
-        co_return std::string();
+        // The message as it was recorded: the call may have written the file `-F` names.
+        std::vector<std::string> said{"git", "log", "--first-parent", "--format=%B"};
+        said.insert(said.end(), range.begin(), range.end());
+        const auto message =
+            co_await git_out(ctx, before.dir, before.env, std::move(said), 1UZ << 20U);
+        if (!message) {
+            co_return std::format("lol could not check the message of what this call committed "
+                                  "({}): read `git log` before you push it",
+                                  message.error());
+        }
+        const auto bad = guards::scan_public_text(
+            *message, ctx.services.scrubber ? ctx.services.scrubber() : nullptr);
+        co_return bad ? std::format("the message of a commit this call made is public text; {}. "
+                                    "Nothing was pushed: write it anew first with `{} commit "
+                                    "--amend -m '…'`",
+                                    *bad,
+                                    git)
+                      : std::string();
     }
     std::vector<std::string> count{"git", "rev-list", "--count", "--first-parent"};
     count.insert(count.end(), range.begin(), range.end());
@@ -583,7 +656,7 @@ asio::awaitable<std::string> scan_made(const Unscanned& before, const Ctx& ctx) 
     std::vector<std::string> parent{"git", "rev-parse", "-q", "--verify", to};
     const bool first = !co_await git_out(ctx, before.dir, before.env, std::move(parent));
     co_return guards::secrets_committed(
-        *hits, first ? std::string("git update-ref -d HEAD") : "git reset --soft " + to);
+        *hits, git + (first ? std::string(" update-ref -d HEAD") : " reset --soft " + to));
 }
 
 // The tracked files' staged and unstaged state as one commit (`git stash create`: the stash stack

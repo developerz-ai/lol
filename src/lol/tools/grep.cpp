@@ -997,8 +997,9 @@ grep_rg(const search::GrepQuery& q, const std::filesystem::path& rg, const Ctx& 
             if (one_file) {
                 return true; // a named file is searched whatever the glob
             }
+            // by name again: rg's type takes `.png`, not `.PNG`
             return filter.keep(abs.lexically_relative(q.root).generic_string()) &&
-                   !search::holds_binary(abs);
+                   !search::named_binary(path) && !search::holds_binary(abs);
         };
     auto findings = co_await rg_findings(argv, q, keep, ctx);
     if (findings && findings->more && !one_file) {

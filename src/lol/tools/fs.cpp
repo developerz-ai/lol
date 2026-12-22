@@ -584,6 +584,12 @@ bool lock_journal(int fd) {
            S_ISREG(st.st_mode) && st.st_uid == ::geteuid();
 }
 
+// What a journal starts with: its own inode, which no file that came with a checkout can know.
+std::string journal_mark(int fd) {
+    struct stat st{};
+    return ::fstat(fd, &st) == 0 ? std::to_string(st.st_ino) + '\0' : std::string();
+}
+
 // syncfs tells of a failed write since Linux 5.8: before it, only an fsync per file does.
 bool syncfs_reports_errors() {
     static const bool reports = [] {
@@ -673,6 +679,10 @@ void FileBatch::sweep(const std::filesystem::path& journal_dir) {
         if (!names) {
             continue; // unreadable now: the next sweep tries again
         }
+        const auto mark = journal_mark(fd.get());
+        if (mark.empty() || (!names->empty() && !names->starts_with(mark))) {
+            continue; // no journal of lol's: it proves nothing about the files it names
+        }
         for (std::string_view rest = *names; !rest.empty();) {
             const auto nul = rest.find('\0');
             if (nul == std::string_view::npos) {
@@ -702,7 +712,8 @@ void FileBatch::note(std::string_view names) {
             if (!fd) {
                 break;
             }
-            if (lock_journal(fd.get())) {
+            if (lock_journal(fd.get()) &&
+                write_all(fd.get(), journal_mark(fd.get()), journal_path_)) {
                 journal_ = std::move(fd);
             } else {
                 (void)::unlink(journal_path_.c_str()); // never locked: no sweep would trust it
