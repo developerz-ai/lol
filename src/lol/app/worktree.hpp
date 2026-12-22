@@ -116,7 +116,8 @@ struct PruneReport {
 
 // Moves every worktree under `<repo_root>/.claude/worktrees/` that is safe to lose to the trash.
 // lol deletes no worktree: what is in the trash is reported as kept, with the command that removes
-// it. No check made beforehand can tell what someone writes there a moment later. Safe =
+// it or, when that would lose something, with what. No check made beforehand can tell what someone
+// writes there a moment later. Safe =
 // all of: on a branch whose head is merged (reachable from the base, so every commit is on the
 // remote, or the head of a PR the forge merged), no commit made on no branch, no live session lock
 // and no process seen working inside it, and `git status --porcelain --ignored` showing nothing
@@ -136,8 +137,8 @@ using MergedPr = agent::Worktrees::MergedPr;
 // base (the remote's `origin/<base>` after a fetch, else the local branch) is merged into it, so
 // its PR shows only its own change; on an earlier head, what the PR got since is merged first. A
 // merge, never a rebase: the branch is pushed, and a rewrite would need a force-push. A conflict
-// leaves the tree as it was, and the error names the files; a tree with uncommitted changes, or a
-// merge of its own open, is left alone.
+// is never left in the tree and no commit is ever taken back; the error names the files. A tree
+// with uncommitted changes, or a merge of its own open, is left alone.
 [[nodiscard]] std::expected<Restacked, Error> restack_worktree(const std::filesystem::path& tree,
                                                                std::string_view base,
                                                                const MergedPr& merged,

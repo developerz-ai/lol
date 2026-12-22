@@ -226,6 +226,43 @@ TEST_CASE("app: a merged worktree holding only build output goes to the trash, n
     CHECK(left.contains("-squashed"));
 }
 
+TEST_CASE("app: no removal command is given for a worktree that holds something git would delete",
+          "[app][worktree]") {
+    Pruning p;
+    const auto open = [&p](const std::string& name) {
+        auto wt = ensure_worktree(p.root, name, p.git.runner(), p.git.runner());
+        REQUIRE(wt.has_value());
+        return wt->path;
+    };
+    // Never committed to, each with something only it has. Git removes both without a word.
+    const auto env = open("env");
+    write_file(env / ".env", "TOKEN=only-here\n");
+    const auto stray = open("stray");
+    p.git.git(stray, {"checkout", "-q", "--detach"});
+    write_file(stray / "idea.txt", "an experiment\n");
+    p.git.git(stray, {"add", "-A"});
+    p.git.git(stray, {"commit", "-q", "-m", "idea"});
+    p.git.git(stray, {"checkout", "-q", "lol/stray"});
+    const auto unused = open("unused");
+    // In the trash, and an `.env` saved there since.
+    const auto done = p.worktree("done");
+    p.land(done);
+    const auto first = p.prune();
+    REQUIRE(first.quarantined.size() == 1);
+    const auto trashed = first.quarantined.front();
+    write_file(trashed / ".env", "TOKEN=only-there\n");
+
+    const auto r = p.prune();
+    CHECK(p.kept_why(r, env) == "ignored .env would be lost");
+    CHECK(p.kept_why(r, stray).contains("is on no branch"));
+    CHECK(p.kept_why(r, trashed).contains("ignored .env would be lost"));
+    for (const auto& wt : {env, stray, trashed}) {
+        INFO(p.kept_why(r, wt));
+        CHECK_FALSE(p.kept_why(r, wt).contains("worktree remove"));
+    }
+    CHECK(p.kept_why(r, unused).contains("worktree remove"));
+}
+
 TEST_CASE("app: a commit made while a prune looks around keeps its worktree", "[app][worktree]") {
     Pruning p;
     const auto done = p.worktree("done");
@@ -502,7 +539,7 @@ TEST_CASE("app: a base that starts tracking a file the stack ignores is not merg
 
     const auto refused = restack_worktree(top, "main", {.head = merged_head}, p.git.runner());
     REQUIRE_FALSE(refused.has_value());
-    CHECK(refused.error().message.contains("ignored out/"));
+    CHECK(refused.error().message.contains("ignored out where main now tracks a file"));
     CHECK(slurp(top / "out/settings.json") == "the stack's own, ignored\n");
 }
 
@@ -519,7 +556,7 @@ TEST_CASE("app: a base that starts tracking a file where the stack has an ignore
     const auto refused = restack_worktree(s.top, "main", {.head = s.head}, s.p.git.runner());
     CHECK(slurp(s.top / "out/kept/notes.txt") == "the stack's own, ignored\n");
     REQUIRE_FALSE(refused.has_value());
-    CHECK(refused.error().message.contains("ignored out"));
+    CHECK(refused.error().message.contains("ignored out where main now tracks a file"));
 }
 
 TEST_CASE("app: a merge the user has open in a stacked worktree is left to the user",
@@ -558,6 +595,50 @@ TEST_CASE("app: a commit made while a restack runs outlives its rollback", "[app
     CHECK(git.git(s.top, {"status", "--porcelain"}).empty());
 }
 
+TEST_CASE("app: a base that starts a directory where the stack has an ignored file is not merged "
+          "over it",
+          "[app][worktree]") {
+    Stack s("top.txt");
+    write_file(s.top / ".env", "TOKEN=the-only-copy\n"); // ignored here
+    write_file(s.p.root / ".env/settings.json", "main's\n");
+    s.p.git.git(s.p.root, {"add", "-f", ".env/settings.json"});
+    s.p.git.git(s.p.root, {"commit", "-q", "-m", "settings"});
+    s.p.git.git(s.p.root, {"push", "-q", "origin", "main"});
+    // Failure first: git put the directory where the file was.
+    const auto refused = restack_worktree(s.top, "main", {.head = s.head}, s.p.git.runner());
+    CHECK(slurp(s.top / ".env") == "TOKEN=the-only-copy\n");
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error().message.contains("ignored .env where main now tracks a file"));
+}
+
+TEST_CASE("app: a commit made between a restack's two merges is never reset away",
+          "[app][worktree]") {
+    Stack s("top.txt");
+    auto& git = s.p.git;
+    s.commit(
+        s.p.root, "top.txt", "main's own\n"); // the PR's head merges cleanly, the base does not
+    git.git(s.p.root, {"push", "-q", "origin", "main"});
+    std::string mine;
+    const RunCommand racing = [&](std::span<const std::string> argv,
+                                  const std::filesystem::path& cwd) {
+        auto r = git.runner()(argv, cwd);
+        if (mine.empty() && std::ranges::contains(argv, "--no-edit")) { // the first merge is made
+            s.commit(s.top, "mine.txt", "mine\n");
+            mine = s.p.head(s.top);
+        }
+        return r;
+    };
+    const auto done = restack_worktree(s.top, "main", {.head = s.head}, racing);
+    REQUIRE_FALSE(done.has_value());
+    INFO(done.error().message);
+    REQUIRE_FALSE(mine.empty());
+    CHECK(s.p.head(s.top) == mine); // failure first: the branch went back past it
+    CHECK(slurp(s.top / "mine.txt") == "mine\n");
+    CHECK(git.git(s.top, {"status", "--porcelain"}).empty());
+    CHECK(done.error().message.contains(" in top.txt: "));
+    CHECK(done.error().fix.ends_with("merge refs/remotes/origin/main")); // the first one is in
+}
+
 TEST_CASE("app: a base that renames a tracked file onto one the stack ignores is not merged",
           "[app][worktree]") {
     Pruning p;
@@ -584,7 +665,7 @@ TEST_CASE("app: a base that renames a tracked file onto one the stack ignores is
 
     const auto refused = restack_worktree(top, "main", {.head = merged_head}, p.git.runner());
     REQUIRE_FALSE(refused.has_value());
-    CHECK(refused.error().message.contains("ignored .env"));
+    CHECK(refused.error().message.contains("ignored .env where main now tracks a file"));
     CHECK(slurp(top / ".env") == "TOKEN=the-only-copy\n");
 }
 
@@ -644,7 +725,7 @@ TEST_CASE("app: a worktree never committed to is not merged, only cut from the b
     CHECK(r.quarantined.empty());
     CHECK(p.kept_why(r, fresh->path)
               .starts_with("lol/fresh has no commits of its own yet: work not started is not "
-                           "merged. Unused? Remove it: git -C "));
+                           "merged. Nothing in it would be lost as it is now; "));
     CHECK(std::filesystem::exists(fresh->path));
 }
 
