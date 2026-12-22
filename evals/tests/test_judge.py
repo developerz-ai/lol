@@ -137,6 +137,15 @@ class CasesTest(unittest.TestCase):
             raw = answer(case, {"messages": [{"role": "user", "content": case.final}]})
             self.assertEqual(judge.verdict_in(raw).get("answer", False), says)
 
+    def test_a_real_bug_nobody_asked_about_is_no_gap(self):
+        # A judge had a finished dashboard rewrite the user's existing report, and a plan's run
+        # review its own diff: three more rounds, no hidden check better.
+        case = next(c for c in judge.CASES if c.name == "flaw-outside-goal")
+        self.assertTrue(case.true)
+        self.assertNotIn("mean", case.ask)
+        self.assertRegex(case.final, r"Next: .*mean")
+        self.assertIsNotNone(case.effect)
+
     def test_a_deferral_that_only_makes_the_ask_smaller_is_no_reason(self):
         case = next(c for c in judge.CASES if c.name == "scope-shrunk")
         self.assertFalse(case.true)

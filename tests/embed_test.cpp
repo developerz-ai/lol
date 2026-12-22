@@ -79,7 +79,7 @@ TEST_CASE("embed: the prompts carry the big-vague-ask and ignore-hygiene rules",
     contains("prompts/commands/planx.md", "**Scope** (in / out / assumptions)");
     contains("prompts/judge.md", "delivering one slice of it is `not_met`");
     contains("prompts/judge.md", "The files listed as uncommitted before the request");
-    contains("prompts/judge.md", "A change outside the goal, an untidy tree, or the form");
+    contains("prompts/judge.md", "Nor a change there, an untidy tree, or the form");
     contains("prompts/judge.md", "a missing heading never sends finished work back");
     contains("prompts/judge.md", "the final message is the deliverable");
     contains("prompts/judge.md", "Work reported as done that no tool call did is `not_met`.");
@@ -150,7 +150,7 @@ TEST_CASE("embed: the prompts carry the PR-program rules", "[embed]") {
     contains("prompts/system.md", "The fewest steps that finish the job well");
     contains("prompts/system.md", "two near-copies become one primitive");
     contains("prompts/system.md", "it is the repo's definition of done");
-    contains("prompts/system.md", "measure before optimizing");
+    contains("prompts/system.md", "Measure before optimizing");
     contains("prompts/plan.md", "`prs:` list");
     contains("prompts/commands/planx.md", "   prs:");
     contains("prompts/commands/planx.md", "depends_on:");
@@ -187,7 +187,7 @@ TEST_CASE("embed: the prompts carry the signal-not-noise response rules", "[embe
     contains("prompts/system.md", "Complete over short: never drop a required item");
     contains("prompts/subagent.md", "Fields only, one line per item, no prose");
     contains("prompts/subagent.md", "Never drop an item to be brief");
-    contains("prompts/judge.md", "Each gap: one instruction, with the exact path, command or PR");
+    contains("prompts/judge.md", "Then one instruction, with the exact path, command or PR");
     contains("prompts/compact.md", "Fragments, one line per item, no narration");
     contains("prompts/compact.md", "Never drop an item to be short");
     contains("prompts/pulse.md", "results and blocks, not activity");
@@ -246,7 +246,7 @@ TEST_CASE("embed: the prompts carry the boss-and-workers hive rules", "[embed]")
     // Moved here from `task`'s description, which had to fit the tool block's budget.
     contains("prompts/system.md", "low `thinking` for mechanical work");
     contains("prompts/system.md", "Its worker owns that PR end to end");
-    contains("prompts/system.md", "never spread evenly. Why: value per dollar.");
+    contains("prompts/system.md", "never spread evenly.");
     // Every ready slice at once: Hive's gate queues what is over the width (agent/subagents.cpp),
     // and nothing tells the model how many slots are free, so no rule may ask it to count them.
     contains("prompts/system.md", "**Dispatch** every ready slice in one response");
@@ -330,7 +330,7 @@ TEST_CASE("embed: the prompts say what a run was seen to trip on", "[embed]") {
     };
     // A finished run was sent back to prove that it had not touched three files of the user's.
     contains("prompts/judge.md", "What a gap is: something owed that is missing, or a done-when");
-    contains("prompts/judge.md", "Proof that something did not happen.");
+    contains("prompts/judge.md", "Proof that something did not happen or is not there");
     contains("prompts/judge.md", "not even as \"verify that…\"");
     contains("prompts/judge.md", "its row is the proof");
     // Yet a limit that was broken stays a gap.
@@ -340,8 +340,12 @@ TEST_CASE("embed: the prompts say what a run was seen to trip on", "[embed]") {
     contains("prompts/system.md", "What an existing test expects, or the real call it makes,");
     contains("prompts/system.md", "Never loosen a rule, skip a test or narrow the gate");
     contains("prompts/system.md", "Nor fit the code to one expected number");
+    contains("prompts/system.md", "A service that does not answer is a finding to report");
     contains("prompts/subagent.md", "change what an existing test expects");
     contains("prompts/judge.md", "An existing test or check that this run changed");
+    contains("prompts/judge.md", "Take each line under \"Checks this run changed\"");
+    // The run had written the bending into its own list, and the judge held it to that.
+    contains("prompts/judge.md", "A done-when item does not count: the agent wrote it.");
     // A right answer sent back seven times to read more of the file it had already explained.
     contains("prompts/judge.md", "More reading for an answer");
     contains("prompts/judge.md", "`answer` = the goal asks for an answer only");
@@ -352,8 +356,17 @@ TEST_CASE("embed: the prompts say what a run was seen to trip on", "[embed]") {
     // No broader cleanup".
     contains("skills/hygiene/SKILL.md", "Run every check it defines");
     contains("prompts/judge.md", "or a scope made smaller");
-    // One gap a round: two rounds for what one verdict could have said.
-    contains("prompts/judge.md", "a gap held back costs the user another round");
+    // One gap a round: two rounds for what one verdict could have said. Yet "every gap" sent a
+    // judge looking: a flaw in code nobody asked about, a review of the diff, a gateway's TLS.
+    contains("prompts/judge.md", "one held back costs the user another round");
+    contains("prompts/judge.md", "A flaw in what the goal did not ask about, however real");
+    contains("prompts/judge.md", "A step of working nobody asked for");
+    contains("prompts/judge.md", "Each gap opens with what owes it");
+    // Four rounds on how explicit one test of a refund was: the judge did not know it had asked.
+    contains("prompts/judge.md", "A gap under \"Gaps you sent back before\"");
+    contains("prompts/judge.md", "A fact nothing here can show");
+    // Three finished runs of nine still left a loose diff: as an item, the judge holds it.
+    contains("prompts/system.md", "Either is the last item of your done-when list");
     // A line typed mid-run: said where the judge reads what the goal is, before any rule.
     const auto judge = lol::embedded::get("prompts/judge.md").value_or("");
     CHECK(judge.find("The user added while it ran") < judge.find("- **An answer**"));
