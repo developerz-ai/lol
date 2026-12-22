@@ -70,6 +70,25 @@ TEST_CASE("app checks: a check is old once a file changed after it started", "[a
     CHECK(r.checks().empty());
 }
 
+TEST_CASE("app checks: the result of the newer files stands, whichever check ends last", "[app]") {
+    Rig r;
+    const auto slow = r.start("bash", {{"command", "make test"}});
+    r.write("src/a.cpp");
+    r.end(r.start("bash", {{"command", "make test"}}), "exit=2 (3 ms)");
+    r.end(slow);
+    REQUIRE(r.checks() == Names{"make test"});
+    CHECK(r.facts.checks().front().exit == 2);
+}
+
+TEST_CASE("app checks: a check run again with an end nobody knows is no longer told as passed",
+          "[app]") {
+    Rig r;
+    r.bash("make test");
+    r.bash("make lint");
+    r.bash("make test || true");
+    CHECK(r.checks() == Names{"make lint"});
+}
+
 TEST_CASE("app checks: git and sed change files too, before or after the check on their line",
           "[app]") {
     for (const auto* const line : {"git merge origin/main",
@@ -77,6 +96,9 @@ TEST_CASE("app checks: git and sed change files too, before or after the check o
                                    "git checkout main",
                                    "git reset --hard HEAD~1",
                                    "git restore src/a.cpp",
+                                   "git restore --staged --worktree src/a.cpp",
+                                   "git rm -q src/a.cpp",
+                                   "git mv src/a.cpp src/b.cpp",
                                    "sed -i 's/a/b/' src/a.cpp",
                                    "patch -p1 < fix.diff"}) {
         CAPTURE(line);
@@ -113,7 +135,7 @@ TEST_CASE("app checks: a check is named from the repo's root", "[app]") {
     r.bash("cd /other && make test");
     CHECK(r.checks() == Names{"make test",
                               "cd app && make test",
-                              "make build",
+                              "cd .claude/worktrees/x && make build", // another tree
                               "cd app && make lint",
                               "cd /other && make test"});
 }

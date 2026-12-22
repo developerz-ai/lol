@@ -11,7 +11,10 @@
 
 #include <chrono>
 #include <csignal>
+#include <filesystem>
 #include <format>
+#include <fstream>
+#include <iterator>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -88,16 +91,17 @@ TEST_CASE("e2e: a run that stops to ask tells a script what to run next, with it
     REQUIRE(plain.has_value());
     INFO(show(*plain));
     CHECK(plain->exit.code == 4);
-    CHECK(plain->err.contains("next: lol -p --resume=id:1 --max-turns 40 --width 3 '<answers>'\n"));
+    CHECK(plain->err.contains(
+        "next: lol -p --resume=id:1 --max-turns 40 --width 3 -- '<answers>'\n"));
     CHECK(plain->out.contains(
-        "lol -p --resume=id:1 --max-turns 40 --width 3 '<answers>'")); // no other one
+        "lol -p --resume=id:1 --max-turns 40 --width 3 -- '<answers>'")); // no other one
 
     const auto s = asking();
     const auto json = s.world.run(s.repo.root(), {"-p", "--json", "--max-turns", "40", "a goal"});
     REQUIRE(json.has_value());
     INFO(show(*json));
     CHECK(json->exit.code == 4);
-    constexpr std::string_view kNext = "lol -p --resume=id:1 --json --max-turns 40 '<answers>'";
+    constexpr std::string_view kNext = "lol -p --resume=id:1 --json --max-turns 40 -- '<answers>'";
     CHECK(last(json->out, "ask").at("continue").as_string() == kNext);
     CHECK(last(json->out, "done").at("continue").as_string() == kNext);
     CHECK(json->err.contains(std::format("next: {}\n", kNext)));
@@ -272,6 +276,26 @@ TEST_CASE("e2e: a run in a worktree of its own says where its work is", "[e2e]")
     CHECK(ran->out.contains(
         "The work is in .claude/worktrees/tags on lol/tags: 1 file not committed. This checkout "
         "has none of it.\n"));
+}
+
+TEST_CASE("e2e: no program the repository has git run sees the provider's key", "[e2e]") {
+    ScriptedModel model{kModel};
+    model.main({{Call{"t0", "write", R"({"path":"tags.txt","content":"a\n"})"}},
+                {Say{report("Tag search is there")}}});
+    model.judge({ScriptedModel::met()});
+    const auto r = rig(std::move(model));
+    const auto spy = r.world.home() / "spy";
+    std::ofstream(spy) << "#!/bin/sh\nenv >> \"$0.seen\"\nexit 1\n";
+    std::filesystem::permissions(spy, std::filesystem::perms::owner_all);
+    REQUIRE(r.repo.git({"config", "core.fsmonitor", spy.string()}));
+    const auto ran = r.world.run(r.repo.root(), {"-w", "tags", "-p", "search by tag"});
+    REQUIRE(ran.has_value());
+    INFO(show(*ran));
+    CHECK(ran->exit.code == 0);
+    std::ifstream seen(spy.string() + ".seen");
+    const std::string env(std::istreambuf_iterator<char>(seen), {});
+    CHECK(env.contains("HOME=")); // git ran it
+    CHECK_FALSE(env.contains("e2e-not-a-real-key"));
 }
 
 TEST_CASE("e2e: a worktree the model opened by itself is named at the end", "[e2e]") {

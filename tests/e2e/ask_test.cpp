@@ -253,7 +253,7 @@ TEST_CASE("e2e: lol -p stops to ask with exit 4, and -c -p goes on with the answ
                             "   options: no, use the router (recommended) · yes\n"
                             "   why: workers cost a third\n"
                             "2. Page style?\n"));
-    CHECK(ran->out.contains("Answer and go on: lol -p --resume=id:1 '<answers>'"));
+    CHECK(ran->out.contains("Answer and go on: lol -p --resume=id:1 -- '<answers>'"));
     CHECK(model.judge_calls() == 0); // never judged: the answers come first
     CHECK(world.asked_with("Pay for a plan?: no, use the router") == 0); // nothing was guessed
 
@@ -369,7 +369,7 @@ TEST_CASE("e2e: lol -p --json sends the questions as an ask event before done", 
     REQUIRE(events.size() >= 2);
     const auto& ask = events[events.size() - 2];
     CHECK(ask.at("t").as_string() == "ask");
-    CHECK(ask.at("continue").as_string() == "lol -p --resume=id:1 --json '<answers>'");
+    CHECK(ask.at("continue").as_string() == "lol -p --resume=id:1 --json -- '<answers>'");
     REQUIRE(ask.at("questions").as_array().size() == 2);
     CHECK(ask.at("questions").as_array()[0].at("q").as_string() == "Pay for a plan?");
     CHECK(ask.at("questions").as_array()[0].at("why").as_string() == "workers cost a third");

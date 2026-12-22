@@ -23,6 +23,16 @@
 
 namespace lol::app {
 
+namespace {
+
+// Without the blanks and empty lines around it.
+std::string_view trimmed(std::string_view text) {
+    text = text.substr(0, text.find_last_not_of("\n ") + 1);
+    return text.substr(std::min(text.find_first_not_of("\n "), text.size()));
+}
+
+} // namespace
+
 void ScreenObserver::on_text(std::string_view agent, std::string_view delta) {
     if (agent != "main") {
         return;
@@ -33,6 +43,7 @@ void ScreenObserver::on_text(std::string_view agent, std::string_view delta) {
         said_.clear();
     }
     said_ += delta;
+    spoke_ = true;
     const auto lines = markdown_.feed(delta);
     // Only what can fill the preview's rows: the whole open block, at each delta, is O(n²).
     const std::vector<std::string> preview{std::string{
@@ -203,17 +214,24 @@ void ScreenObserver::end_run(std::string_view report) {
     const std::scoped_lock lock(mutex_);
     flush_text();
     show_stopped("main");
+    const auto words = [](std::string& of) {
+        return std::string{trimmed(ui::text::sanitize(std::exchange(of, {})))};
+    };
+    const auto judged = words(judged_);
+    const auto said = words(said_);
     // The last reply is on the screen already, and is the report, or how it starts, most of the
-    // time. After a judge round it can be the answer to a gap: then the report shows whole.
-    const auto last = said_.empty() ? std::exchange(judged_, {}) : std::exchange(said_, {});
-    judged_.clear();
-    const auto start = ui::text::sanitize(last);
-    if (!report.empty() &&
-        !report.starts_with(start.substr(0, start.find_last_not_of("\n ") + 1))) {
-        auto lines = markdown_.feed(report);
-        std::ranges::move(markdown_.finish(), std::back_inserter(lines));
-        print(lines);
+    // time; what lol adds at the report's end came after the verdict. After a judge round the last
+    // reply can be the answer to a gap: then the report shows whole.
+    auto rest = std::exchange(spoke_, false) ? trimmed(report) : std::string_view{};
+    if (const auto& start = judged.empty() ? said : judged;
+        !start.empty() && rest.starts_with(start)) {
+        rest.remove_prefix(start.size());
+        rest.remove_suffix(!judged.empty() && rest.ends_with(said) ? said.size() : 0);
+        rest = trimmed(rest);
     }
+    auto lines = markdown_.feed(rest);
+    std::ranges::move(markdown_.finish(), std::back_inserter(lines));
+    print(lines);
 }
 
 void ScreenObserver::say_all(const std::vector<std::string>& lines) {

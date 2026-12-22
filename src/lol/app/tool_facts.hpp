@@ -81,14 +81,13 @@ struct EditFact {
 
 // One of the checks a run is verified by (a test, a build, a gate), and how it ended.
 struct CheckFact {
-    std::string command; // `cd app && make test`, without where its output went
-    int exit = 0;
+    std::string command;       // `cd app && make test`, without where its output went
+    std::optional<int> exit{}; // unset: the shell line hides it (`make test || true`)
 
     bool operator==(const CheckFact&) const = default;
 };
 
-// The checks `call` ran, in order. One whose exit code the shell line hides (`make test || true`)
-// is left out: nobody knows how it ended.
+// The checks `call` ran, or may have run, in order.
 [[nodiscard]] std::vector<CheckFact> check_facts(const provider::ToolCall& call,
                                                  const provider::ToolResult& result);
 

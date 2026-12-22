@@ -41,8 +41,8 @@ std::expected<Child, std::string> with_keys_waiting(Repl& repl, std::string_view
 TEST_CASE("e2e: a line entered before lol took the terminal is sent, and the next one kept",
           "[e2e]") {
     ScriptedModel model{"claude-e2e-1"};
-    model.main({{Say{report("BUILT")}}});
-    model.judge({ScriptedModel::met()});
+    model.main({{Say{report("BUILT")}}, {Say{report("BUILT-ON")}}});
+    model.judge({ScriptedModel::met(), ScriptedModel::met()});
     Repl repl{model};
     auto child = with_keys_waiting(repl, "FIRST-LINE fix it\rSECOND-LI");
     REQUIRE(child.has_value());
@@ -52,7 +52,8 @@ TEST_CASE("e2e: a line entered before lol took the terminal is sent, and the nex
     CHECK(repl.asked_with("FIRST-LINE fix it") > 0);
     CHECK(repl.asked_with("SECOND-LI") == 0); // still on the prompt: nobody sent it
     REQUIRE(child->write("NE\r"));
-    CHECK(child->wait_for_output("❯ SECOND-LINE", 60s));
+    CHECK(child->wait_for_output("BUILT-ON", 60s));
+    CHECK(repl.asked_with("SECOND-LINE") > 0);
 }
 
 TEST_CASE("e2e: a Tab typed before the prompt completes", "[e2e]") {

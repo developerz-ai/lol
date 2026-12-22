@@ -75,11 +75,6 @@ bool all_digits(std::string_view word) {
     return !word.empty() && std::ranges::all_of(word, [](char c) { return c >= '0' && c <= '9'; });
 }
 
-// `id:83`: a session by its own number, not by its place in the list.
-bool names_session(std::string_view word) {
-    return word.starts_with(kSessionId) && all_digits(word.substr(kSessionId.size()));
-}
-
 // Text from argv is the user's: bytes that are not UTF-8 (a Latin-1 terminal) become U+FFFD here,
 // so no request and no stored message ever carries them; `notice` says so once.
 std::string valid_text(std::string_view text, std::string& notice) {
@@ -242,8 +237,7 @@ std::expected<Command, ParseError> parse(std::span<const std::string_view> args)
             std::string_view index;
             if (attached) {
                 index = *attached;
-            } else if (i + 1 < args.size() &&
-                       (all_digits(args[i + 1]) || names_session(args[i + 1]))) {
+            } else if (i + 1 < args.size() && all_digits(args[i + 1])) {
                 index = args[++i];
             }
             if (index.empty()) {
@@ -321,7 +315,7 @@ std::string next_command(const Run& run, bool answers, std::int64_t session) {
     if (run.width) {
         out += std::format(" --width {}", *run.width);
     }
-    return out + (answers ? " '<answers>'" : "");
+    return out + (answers ? " -- '<answers>'" : ""); // an answer can start with a `-`
 }
 
 std::string_view help_text(std::string_view topic) {

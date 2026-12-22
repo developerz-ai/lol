@@ -135,8 +135,21 @@ TEST_CASE("app screen: the run's report shows whole when main's last words are n
         Scrollback s; // the usual end: nothing is said twice
         s.out.on_text("main", report);
         s.out.on_judge(met);
-        s.out.end_run(report + "\nNext: not stated");
+        s.out.on_text("main", "\n\nChanged, not committed: a.txt.");
+        s.out.end_run(report + "\nNext: not stated\n\nChanged, not committed: a.txt.");
         CHECK(count(s, "src/auth.cpp") == 1);
+        CHECK(count(s, "not committed: a.txt") == 1);
+        CHECK(count(s, "Next: not stated") == 1); // what the screen did not have
+    }
+    {
+        Scrollback s; // the last reply said nothing: the report is of an earlier one
+        s.out.on_text("main", report);
+        s.out.on_judge({});
+        s.out.on_judge(met);
+        s.out.end_run(report);
+        CHECK(count(s, "src/auth.cpp") == 2);
+        s.out.end_run("stopped: lol is exiting"); // the next run never spoke: its end says why
+        CHECK(count(s, "lol is exiting") == 0);
     }
     Scrollback s;
     s.out.on_text("main", report);

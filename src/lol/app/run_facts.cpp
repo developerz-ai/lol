@@ -50,7 +50,7 @@ bool scratch(const std::string& path, const std::string& rel) {
 }
 
 // `cd /repo/app && make test` → `cd app && make test`: a check is named from the repo's root, and
-// one that ran there without its `cd`.
+// one that ran there without its `cd`. A worktree is another tree, and keeps its path.
 std::string from_root(std::string command, const fs::path& root) {
     constexpr std::string_view kCd = "cd ";
     constexpr std::string_view kAnd = " && ";
@@ -62,7 +62,7 @@ std::string from_root(std::string command, const fs::path& root) {
     if (!dir.starts_with('/')) {
         return command;
     }
-    const auto rel = in_repo(dir, root);
+    const auto rel = fs::path(dir).lexically_normal().lexically_relative(root).generic_string();
     if (rel.starts_with("..")) {
         return command;
     }
@@ -308,9 +308,16 @@ void RunFacts::note_checks_locked(std::string_view agent,
     const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(clock_() - pending.at);
     for (auto& check : check_facts(pending.call, result)) {
         check.command = from_root(std::move(check.command), root_);
+        if (!checks_.ran(check, started, took)) {
+            continue;
+        }
         // A red one counts too: the green one before it is not how the PR stands.
-        gates_[std::string(agent)] = {.cmd = check.command, .exit = check.exit, .fresh = true};
-        checks_.ran(std::move(check), started, took);
+        auto& gate = gates_[std::string(agent)];
+        if (check.exit) {
+            gate = {.cmd = check.command, .exit = *check.exit, .fresh = true};
+        } else if (gate.cmd == check.command) {
+            gate = {};
+        }
     }
 }
 

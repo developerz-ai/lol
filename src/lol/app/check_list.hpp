@@ -31,14 +31,18 @@ public:
     // How often they have: what a call remembers when it starts.
     [[nodiscard]] std::uint64_t changes() const { return changes_; }
 
-    void ran(CheckFact check, std::uint64_t started, std::chrono::milliseconds took);
+    // False when what is known of the same check is of newer files: that stands. One whose end
+    // nobody knows takes the older result away.
+    [[nodiscard]] bool
+    ran(const CheckFact& check, std::uint64_t started, std::chrono::milliseconds took);
 
     // In the order they ran.
     [[nodiscard]] std::vector<Check> checks() const;
 
 private:
     struct Entry {
-        CheckFact fact;
+        std::string command;
+        int exit = 0;
         std::uint64_t started = 0; // changes() then
         std::chrono::milliseconds took{};
     };

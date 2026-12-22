@@ -349,7 +349,7 @@ LineExits::LineExits(std::span<const Command> commands, int exit, std::string_vi
         return;
     }
     if (auto& last = lists_.back();
-        commands_.back().then == Then::end && !(exit == 0 && may_end_before_last())) {
+        commands_.back().then == Then::end && !may_end_before_last(exit)) {
         tell(last, exit);
         const auto from = pipe_first(last.last - 1);
         if (auto codes = pipe_codes(output); codes.size() == last.last - from && codes.size() > 1) {
@@ -360,10 +360,10 @@ LineExits::LineExits(std::span<const Command> commands, int exit, std::string_vi
     read_printed(exit, output);
 }
 
-bool LineExits::may_end_before_last() const {
+bool LineExits::may_end_before_last(int code) const {
     static constexpr std::array<std::string_view, 4> kBefore{"then", "do", "else", "{"};
-    return std::ranges::any_of(commands_.first(commands_.size() - 1), [](const Command& command) {
-        const auto all = words_of(command.text);
+    return std::ranges::any_of(commands_.first(commands_.size() - 1), [code](const Command& c) {
+        const auto all = words_of(c.text);
         std::span<const std::string> words = all;
         while (!words.empty() && std::ranges::contains(kBefore, words.front())) {
             words = words.subspan(1);
@@ -373,7 +373,7 @@ bool LineExits::may_end_before_last() const {
         }
         const auto after = words.subspan(1);
         if (words.front() == "exit") { // with another code written, the line would have ended so
-            return after.empty() || number(after.front()).value_or(0) == 0;
+            return after.empty() || number(after.front()).value_or(code) == code;
         }
         // `exec make` runs in the shell's place; `exec 2>&1` only turns its output.
         return words.front() == "exec" && !after.empty() &&
@@ -403,6 +403,7 @@ void LineExits::split() {
     const bool straight = !starts_with_any({"if", "while", "until", "case"});
     bool errexit = false;
     bool pipefail = false;
+    bool chain = false; // an `&&` since the last `;`
     List list;
     for (std::size_t i = 0; i < commands_.size(); ++i) {
         const bool sets = !words[i].empty() && words[i][0] == "set";
@@ -419,9 +420,14 @@ void LineExits::split() {
         const auto then = commands_[i].then;
         const bool joined = then == Then::if_ok || then == Then::pipe ||
                             (then == Then::next && errexit && straight);
+        chain = chain || then == Then::if_ok;
         if (joined && !sets) {
+            if (then == Then::next && std::exchange(chain, false)) {
+                list.skipped = i + 1;
+            }
             continue;
         }
+        chain = false;
         list.last = i + 1;
         lists_.push_back(list);
         list = {.first = i + 1, .pipefail = pipefail, .after_other = then == Then::if_failed};
@@ -547,7 +553,8 @@ std::optional<int> LineExits::of(std::size_t i) const {
     } else if (!piped || list->pipefail) {
         code = i < last_pipe ? list->before : list->exit;
     }
-    const bool may_not_have_run = list->after_other && pipe_first(i) == list->first;
+    const bool may_not_have_run =
+        i < list->skipped || (list->after_other && pipe_first(i) == list->first);
     return may_not_have_run && code == 0 ? std::nullopt : code;
 }
 

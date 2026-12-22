@@ -67,13 +67,15 @@ private:
         std::vector<int> pipe{};     // of the commands of its last pipe, from the first one on
         bool pipefail = false;       // a pipe's code is that of the command that failed in it
         bool after_other = false;    // behind `||`: its first pipe may not have run
+        std::size_t skipped = 0;     // up to here a 0 says nothing: `set -e; a && b; c` goes on
+                                     // when `a` fails
     };
 
     [[nodiscard]] std::size_t pipe_first(std::size_t i) const;
     void split();
-    // An `exit` or an `exec` in it can have ended the line, with the 0 it ended with, before its
-    // last command: `exit 0; make test`.
-    [[nodiscard]] bool may_end_before_last() const;
+    // An `exit` or an `exec` in it can have ended the line, with the `code` it ended with, before
+    // its last command: `exit 0; make test`, `[ -f a ] || exit 1; make test`.
+    [[nodiscard]] bool may_end_before_last(int code) const;
     void tell(List& list, int code) const;
     void read_printed(int exit, std::string_view output);
 

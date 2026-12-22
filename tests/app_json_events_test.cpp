@@ -265,10 +265,10 @@ TEST_CASE("app: a run that stopped to ask sends its questions and how to answer 
     Sink s;
     s.events.ask({{.q = "Which host?", .options = {"Pages", "Netlify"}, .why = "the deploy job"},
                   {.q = "Key sk-secret?", .options = {"a", "b"}}},
-                 "lol -p --resume=id:8 '<answers>'");
+                 "lol -p --resume=id:8 -- '<answers>'");
     const auto e = s.last();
     CHECK(e.at("t").as_string() == "ask");
-    CHECK(e.at("continue").as_string() == "lol -p --resume=id:8 '<answers>'");
+    CHECK(e.at("continue").as_string() == "lol -p --resume=id:8 -- '<answers>'");
     const auto& questions = e.at("questions").as_array();
     REQUIRE(questions.size() == 2);
     CHECK(questions[0].at("q").as_string() == "Which host?");

@@ -287,57 +287,65 @@ std::string_view printed_by(std::string_view result) {
     return row == result.npos ? std::string_view{} : result.substr(row + 1);
 }
 
-// A merge that fails says why, and one that works prints nothing (gh, without a terminal): so in
-// `gh pr merge 7 2>&1 | tail -3` and `gh pr merge 7 || true` silence tells what the exit code
-// hides.
-bool merged_silently(std::span<const Command> commands, std::size_t i, std::string_view result) {
-    const auto then = commands[i].then;
-    const auto words = words_of(commands[i].text);
-    return agent::bash_exit_code(result) == 0 && printed_by(result).empty() &&
-           (then == Then::pipe || then == Then::if_failed) &&
-           std::ranges::none_of(words,
-                                [](const auto& w) { return w.contains('>') && w != "2>&1"; }) &&
-           std::ranges::all_of(commands.subspan(i + 1), [](const Command& c) {
-               const auto after = words_of(c.text);
-               static constexpr std::array<std::string_view, 6> kSaysNothing{
-                   "tail", "head", "cat", "tee", "true", ":"};
-               return !after.empty() && std::ranges::contains(kSaysNothing, after[0]);
-           });
+// `gh -R o/r pr merge 7`: it may be another repo, whose #7 is not the one of this repo.
+bool names_repo(std::span<const std::string> words) {
+    return std::ranges::any_of(words, [](const std::string& w) {
+        return w.starts_with("-R") || w == "--repo" || w.starts_with("--repo=");
+    });
+}
+
+// Another branch may be checked out after it.
+bool switches(std::span<const std::string> words) {
+    const auto git = told(words, "git");
+    return starts(git, {"checkout"}) || starts(git, {"switch"}) ||
+           starts(told(words, "gh"), {"pr", "checkout"});
 }
 
 std::vector<PrEvent> gh_events(std::string_view line, std::string_view result) {
-    static constexpr std::array<std::string_view, 9> kMergeValues{
-        "-b", "--body", "-F", "--body-file", "-t", "--subject", "-A", "-R", "--match-head-commit"};
+    static constexpr std::array<std::string_view, 8> kMergeValues{
+        "-b", "--body", "-F", "--body-file", "-t", "--subject", "-A", "--match-head-commit"};
     const auto exit = agent::bash_exit_code(result);
     if (!exit) {
         return {};
     }
     const auto commands = commands_of(line);
     const LineExits exits(commands, *exit, printed_by(result));
-    std::vector<int> urls;
-    // A branch that has a PR gets no second one: gh fails, and names the one there is.
-    if (!result.contains("already exists")) {
-        urls = pull_urls(result);
+    // Each `gh pr create` prints the URL of its PR. One URL too many or too few, and which is whose
+    // is not known. A branch that has a PR gets no second one: gh fails, and names the first.
+    const auto urls = pull_urls(result);
+    std::size_t creates = 0;
+    bool others = false; // that may print a PR's URL too: `gh pr view 6 --json url || gh pr create`
+    for (const auto& command : commands) {
+        const auto words = words_of(command.text);
+        const auto args = told(words, "gh");
+        const bool create = starts(args, {"pr", "create"});
+        creates += create ? 1U : 0U;
+        others = others || !(args.empty() || create || starts(args, {"pr", "merge"}) ||
+                             starts(args, {"pr", "checks"}));
     }
+    const bool each_told = urls.size() == creates && !result.contains("already exists");
     std::vector<PrEvent> out;
+    std::size_t nth = 0;
+    bool lost = false; // which PR the branch here has is not known
     for (std::size_t i = 0; i < commands.size(); ++i) {
         const auto words = words_of(commands[i].text);
         const auto args = told(words, "gh");
+        lost = lost || starts(words, {"cd"}) || switches(words);
         if (starts(args, {"pr", "create"})) {
-            const auto nth = static_cast<std::size_t>(
-                std::ranges::count(out, false, &PrEvent::merged)); // each prints its own
-            if (nth < urls.size()) {
-                out.push_back({.number = urls[nth]});
+            const auto url = nth++;
+            lost = !each_told || (others && exits.of(i) != 0);
+            if (!lost) {
+                out.push_back({.number = urls[url]});
             }
         } else if (starts(args, {"pr", "merge"})) {
-            if (has_any(args, {"--auto", "--disable-auto", "--help", "-h"}) ||
-                (exits.of(i) != 0 && !merged_silently(commands, i, result))) {
+            if (has_any(args, {"--auto", "--disable-auto", "--help", "-h"}) || exits.of(i) != 0) {
                 continue;
             }
             const auto named = operands(args.subspan(2), kMergeValues);
-            PrEvent merge{.number = named.empty() ? 0 : pr_number(named.front()),
+            const bool elsewhere = names_repo(words);
+            PrEvent merge{.number = named.empty() || elsewhere ? 0 : pr_number(named.front()),
                           .merged = true,
-                          .of_branch = named.empty()};
+                          .of_branch = named.empty() && !elsewhere && !lost};
             if (merge.of_branch && !out.empty() && !out.back().merged) {
                 merge = {.number = out.back().number, .merged = true}; // opened just before
                 out.pop_back();
@@ -383,9 +391,10 @@ std::optional<int> seen_merged(const provider::ToolCall& call, const provider::T
     if (call.name != "bash") {
         return std::nullopt;
     }
-    static constexpr std::array<std::string_view, 7> kViewValues{
-        "--json", "-q", "--jq", "-t", "--template", "-R", "--repo"};
+    static constexpr std::array<std::string_view, 5> kViewValues{
+        "--json", "-q", "--jq", "-t", "--template"};
     std::optional<int> number;
+    bool state_alone = false; // `-q .state`: a bare `MERGED` is the state, and no title
     const auto line = arg(call, "command");
     for (const auto& command : commands_of(line)) {
         const auto words = words_of(command.text);
@@ -393,9 +402,11 @@ std::optional<int> seen_merged(const provider::ToolCall& call, const provider::T
         if (!starts(args, {"pr", "view"})) {
             continue;
         }
-        if (number) {
-            return std::nullopt; // which of them says so is not known
+        if (number || names_repo(words)) {
+            return std::nullopt; // which of them says so is not known, nor of which repo it is
         }
+        state_alone = std::ranges::any_of(
+            args, [](const auto& w) { return w.ends_with(".state") && !w.contains(','); });
         const auto named = operands(args.subspan(2), kViewValues);
         number = named.empty() ? 0 : pr_number(named.front());
     }
@@ -408,7 +419,7 @@ std::optional<int> seen_merged(const provider::ToolCall& call, const provider::T
     }
     const bool merged = said.contains(R"("state":"MERGED")") || said.contains("state:\tMERGED") ||
                         said.contains(R"("mergedAt":"2)") ||
-                        std::format("\n{}\n", said).contains("\nMERGED\n");
+                        (state_alone && std::format("\n{}\n", said).contains("\nMERGED\n"));
     return merged && *number > 0 ? number : std::nullopt;
 }
 
@@ -435,12 +446,8 @@ std::vector<std::string> opened_trees(const provider::ToolCall& call) {
 
 bool changes_branch(const provider::ToolCall& call) {
     const auto line = call.name == "bash" ? arg(call, "command") : std::string{};
-    return std::ranges::any_of(commands_of(line), [](const Command& command) {
-        const auto words = words_of(command.text);
-        const auto git = told(words, "git");
-        return starts(git, {"checkout"}) || starts(git, {"switch"}) ||
-               starts(told(words, "gh"), {"pr", "checkout"});
-    });
+    return std::ranges::any_of(
+        commands_of(line), [](const Command& command) { return switches(words_of(command.text)); });
 }
 
 namespace {
@@ -456,8 +463,9 @@ bool changes_files(std::span<const std::string> words) {
         const auto args = git.subspan(1);
         static constexpr std::array<std::string_view, 9> kChange{
             "merge", "pull", "rebase", "cherry-pick", "revert", "apply", "am", "stash", "clean"};
-        return std::ranges::contains(kChange, verb) ||
-               (verb == "restore" && !has_any(args, {"--staged", "-S"})) ||
+        return std::ranges::contains(kChange, verb) || verb == "rm" || verb == "mv" ||
+               (verb == "restore" &&
+                (!has_any(args, {"--staged", "-S"}) || has_any(args, {"--worktree", "-W"}))) ||
                (verb == "reset" && has_any(args, {"--hard", "--merge", "--keep"})) ||
                ((verb == "checkout" || verb == "switch") &&
                 !has_any(args, {"-b", "-B", "-c", "-C", "--orphan"}));
@@ -562,10 +570,13 @@ std::vector<CheckFact> check_facts(const provider::ToolCall& call,
     const LineExits exits(commands, *exit, printed_by(result.content));
     std::vector<CheckFact> out;
     std::string where; // the `cd` it runs behind: the same check elsewhere is another check
+    // Behind a `cd` that failed it ran here, or not at all: the shell says so, if it may.
+    bool lost = printed_by(result.content).contains(": cd: ");
     for (std::size_t i = 0; i < commands.size();) {
         const auto [first, last] = exits.list_of(i);
         std::optional<int> code;
         std::string checks; // what is known to have run, by name
+        std::string hidden; // whose end is not known
         std::string all;    // when something failed, any part of it may have
         const auto add = [](std::string& to, std::string_view what) {
             to += (to.empty() ? "" : " && ") + std::string{what};
@@ -575,6 +586,7 @@ std::vector<CheckFact> check_facts(const provider::ToolCall& call,
             const bool in_pipe = i > first && commands[i - 1].then == Then::pipe;
             if (text.starts_with("cd ")) {
                 where = text;
+                lost = lost || text.contains('>');
                 continue;
             }
             if (!tools::is_heavy(commands[i].text, {})) {
@@ -585,15 +597,19 @@ std::vector<CheckFact> check_facts(const provider::ToolCall& call,
             }
             const auto name = without_redirects(text);
             add(all, name);
-            if (const auto of = exits.of(i)) {
-                add(checks, name);
-                code = code.value_or(0) == 0 ? of : code;
-            }
+            const auto of = where.empty() || !lost ? exits.of(i) : std::nullopt;
+            add(of ? checks : hidden, name);
+            code = code.value_or(0) == 0 && of ? of : code;
         }
+        const auto tell = [&](const std::string& name, std::optional<int> ended) {
+            const auto whole = where.empty() ? name : where + " && " + name;
+            out.push_back({.command = std::string{agent::first_line(whole, 80)}, .exit = ended});
+        };
         if (code) {
-            auto name = *code == 0 ? checks : all;
-            name = where.empty() ? name : where + " && " + name;
-            out.push_back({.command = std::string{agent::first_line(name, 80)}, .exit = *code});
+            tell(*code == 0 ? checks : all, code);
+        }
+        if (!hidden.empty() && code.value_or(0) == 0) {
+            tell(hidden, std::nullopt);
         }
     }
     return out;
@@ -601,14 +617,15 @@ std::vector<CheckFact> check_facts(const provider::ToolCall& call,
 
 namespace {
 
-// The exit code of a check that failed behind a command that worked: `make test | tail -5` ends 0.
-std::optional<int> hidden_red(const provider::ToolCall& call, const provider::ToolResult& result) {
+// A check that failed behind a command that worked: `make test | tail -5` ends 0.
+std::optional<CheckFact> hidden_red(const provider::ToolCall& call,
+                                    const provider::ToolResult& result) {
     if (result.is_error) {
         return std::nullopt;
     }
-    for (const auto& check : check_facts(call, result)) {
-        if (check.exit != 0) {
-            return check.exit;
+    for (auto& check : check_facts(call, result)) {
+        if (check.exit.value_or(0) != 0) {
+            return std::move(check);
         }
     }
     return std::nullopt;
@@ -631,7 +648,6 @@ ui::ToolLine tool_line_of(const provider::ToolCall& call, const provider::ToolRe
         }
     }
     if (!prs.empty()) {
-        line.ok = !result.is_error;
         line.name = "PR";
         line.summary.clear();
         for (const auto& pr : prs) {
@@ -640,6 +656,9 @@ ui::ToolLine tool_line_of(const provider::ToolCall& call, const provider::ToolRe
                             (pr.merged ? "merged" : "opened");
         }
         line.summary += ran.empty() ? "" : " · " + ran;
+        if (red) {
+            line.summary += std::format(" · {} (exit {})", red->command, red->exit.value_or(0));
+        }
         return line;
     }
     if (!ran.empty() && line.ok) {
@@ -653,7 +672,7 @@ ui::ToolLine tool_line_of(const provider::ToolCall& call, const provider::ToolRe
             line.note += std::format(" −{}", edit->removed);
         }
     } else if (red) {
-        line.note = std::format("(exit {})", *red);
+        line.note = std::format("(exit {})", red->exit.value_or(0));
     } else if (const auto exit = agent::bash_exit_code(result.content);
                call.name == "bash" && exit.value_or(0) != 0) {
         line.note = std::format("(exit {})", *exit);

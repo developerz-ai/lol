@@ -29,22 +29,30 @@ bool runs(std::string_view line, std::string_view command) {
 
 } // namespace
 
-void CheckList::ran(CheckFact check, std::uint64_t started, std::chrono::milliseconds took) {
-    std::erase_if(entries_, [&](const Entry& e) { return e.fact.command == check.command; });
-    entries_.push_back({.fact = std::move(check), .started = started, .took = took});
+bool CheckList::ran(const CheckFact& check, std::uint64_t started, std::chrono::milliseconds took) {
+    const auto known = std::ranges::find(entries_, check.command, &Entry::command);
+    if (known != entries_.end()) {
+        if (known->started > started) {
+            return false;
+        }
+        entries_.erase(known);
+    }
+    if (check.exit) {
+        entries_.push_back(
+            {.command = check.command, .exit = *check.exit, .started = started, .took = took});
+    }
     if (entries_.size() > kKept) {
         entries_.erase(entries_.begin());
     }
+    return true;
 }
 
 std::vector<CheckList::Check> CheckList::checks() const {
     std::vector<Check> out;
     out.reserve(entries_.size());
     for (const auto& e : entries_) {
-        out.push_back({.command = e.fact.command,
-                       .exit = e.fact.exit,
-                       .took = e.took,
-                       .stale = e.started < changes_});
+        out.push_back(
+            {.command = e.command, .exit = e.exit, .took = e.took, .stale = e.started < changes_});
     }
     return out;
 }
