@@ -247,36 +247,81 @@ TEST_CASE("guards: commands after a here-document are still checked", "[guards]"
 // ---- a commit runs alone
 // -------------------------------------------------------------------------
 
-TEST_CASE("guards: what may change a commit before it is refused with the split", "[guards]") {
-    const auto built = commit_plan("make fmt && git add -A && git commit -m 'feat: x'", "/r");
-    CHECK(built.refusal.find("1. make fmt && git add -A") != std::string::npos);
-    CHECK(built.refusal.find("2. git commit -m 'feat: x'") != std::string::npos);
-    CHECK(built.stage.empty()); // nothing is staged for a call that does not run
-    const auto edit = commit_plan("touch new.txt; git commit -am x; git push", "/r");
-    CHECK(edit.refusal.find("2. git commit -am x") != std::string::npos);
-    CHECK(edit.refusal.find("3. git push") != std::string::npos);
-    const auto cmd = GENERATE(std::string("tr a b <<<x\ngit commit -m y"),
-                              std::string("(git add a) && git commit -m y"),
-                              std::string("for f in a; do git commit -m $f; done"),
-                              std::string("sed -i s/a/b/ f | git commit -F -"),
-                              std::string("git commit -m a; git commit -m b"),
-                              std::string("bash -c 'git commit -m x'"),
-                              std::string("eval git commit -m x"),
-                              std::string("ls | xargs git commit -m x"),
-                              std::string("echo K=1 > a && git add a && git commit -m x"),
-                              std::string("git add \"$f\" && git commit -m x"),
-                              std::string("git add -p && git commit -m x"),
-                              std::string("if git add a; then git commit -m x; fi"),
-                              std::string("git checkout main -- a && git commit -m x"),
-                              std::string("while true; do git commit -m x; git add a; done"),
-                              std::string("export GIT_DIR=/tmp/g; git commit -m x"),
-                              std::string("cd $HOME && git commit -m x"),
-                              std::string("GIT_INDEX_FILE=/tmp/i git commit -m x"),
-                              std::string("git --git-dir=/tmp/g commit -m x"));
+TEST_CASE("guards: a commit after an edit runs, and is scanned once it is made", "[guards]") {
+    // What it takes is known too late for a scan first; refusing the most common one-liner there
+    // is would cost a turn each time.
+    for (const auto* command : {"sed -i s/a/b/ f && git commit -qam 'fix: x'",
+                                "make fmt && git add -A && git commit -m 'feat(x): y'",
+                                "touch new.txt; git commit -am x; git log -1 --stat | cat",
+                                "sed -i s/a/b/ f && git commit -qam x 2>&1 | tail -3",
+                                "echo x >> f && git commit -qam x && git pull -q --no-rebase",
+                                "tr a b <<<x\ngit commit -m y",
+                                "(git add a) && git commit -m y",
+                                "echo K=1 > a && git add a && git commit -m x",
+                                "git add \"$f\" && git commit -m x",
+                                "if git add a; then git commit -m x; fi",
+                                "git checkout main -- a && git commit -m x",
+                                "for f in a b; do git add $f; git commit -m x; done",
+                                // Stages or not, as the shell finds; nothing is staged ahead of it.
+                                "git diff --cached --quiet && git add -A; git commit -m x",
+                                "git diff --cached --quiet && git add -A\ngit commit -m x",
+                                "git add x || git add -A; git commit -m x",
+                                "git add x || git add -A && git commit -m x",
+                                "echo a | git add --pathspec-from-file=- && git commit -m x"}) {
+        CAPTURE(command);
+        const auto plan = commit_plan(command, "/r");
+        CHECK(plan.refusal.empty());
+        CHECK(plan.after);
+        CHECK(plan.stage.empty());
+        CHECK(plan.dir == "/r");
+    }
+    CHECK(commit_plan("cd sub && make && git commit -am x", "/r").dir == "/r/sub");
+    CHECK_FALSE(commit_plan("git add -A && git commit -m x && git push", "/r").after);
+}
+
+TEST_CASE("guards: a commit nobody can scan before it may be pushed is refused", "[guards]") {
+    // The way out is two calls, as they were written.
+    const auto edit =
+        commit_plan("touch new.txt; git commit -am 'fix(x): y' | tail -1; git push && "
+                    "gh pr create --fill",
+                    "/r");
+    CHECK(edit.refusal.ends_with("\n  1. touch new.txt; git commit -am 'fix(x): y' | tail -1\n  2. "
+                                 "git push && gh pr create --fill"));
+    CHECK_FALSE(edit.after);
+    CHECK(edit.stage.empty()); // nothing is staged for a call that does not run
+    CHECK(commit_plan("git add x || git add -A; git commit -m x && git push", "/r")
+              .refusal.ends_with("\n  1. git add x || git add -A; git commit -m x\n  2. git push"));
+    // Nothing follows but the commit's own pipe: no second call to name.
+    CHECK(commit_plan("make && git commit -m x | tee log", "/r")
+              .refusal.ends_with("and this alone:\n  git commit -m x"));
+    const auto cmd =
+        GENERATE(std::string("make && git commit -m x && ./deploy.sh"),
+                 std::string("make && git commit -m x && git checkout main"),
+                 std::string("for f in a; do git commit -m $f; done"),
+                 std::string("for f in a b; do make $f; git commit -m x; git push; done"),
+                 std::string("sed -i s/a/b/ f | git commit -F -"),
+                 std::string("git commit -m a; git commit -m b"),
+                 std::string("bash -c 'git commit -m x'"),
+                 std::string("eval git commit -m x"),
+                 std::string("ls | xargs git commit -m x"),
+                 std::string("while true; do git commit -m x; git push; done"),
+                 // Where it commits is anybody's guess.
+                 std::string("cd $HOME && git commit -m x"),
+                 std::string("(cd sub && make && git commit -m x)"),
+                 std::string("test -d sub && cd sub; git commit -m x"),
+                 std::string("true || cd sub; git commit -m x"),
+                 std::string("cd sub & git commit -m x"),
+                 std::string("git add a & git commit -m x"),
+                 std::string("make && GIT_COMMITTER_DATE=@1 git commit -m x"),
+                 std::string("export GIT_DIR=/tmp/g; git commit -m x"),
+                 std::string("GIT_INDEX_FILE=/tmp/i git commit -m x"),
+                 std::string("git --git-dir=/tmp/g commit -m x"));
     INFO(cmd);
     const auto plan = commit_plan(cmd, "/r");
     CHECK(plan.scope != CommitScope::none);
     CHECK_FALSE(plan.refusal.empty());
+    CHECK_FALSE(plan.after);
+    CHECK(plan.stage.empty());
 }
 
 TEST_CASE("guards: git add and a commit in one call: staged first, then scanned", "[guards]") {
@@ -296,13 +341,13 @@ TEST_CASE("guards: git add and a commit in one call: staged first, then scanned"
               .dir = "/r/sub"},
           Row{.command = "git diff --check && git status --short && git add a && git diff "
                          "--cached --check && git commit -m x",
-              .stage = "git add a"},
+              .stage = "git diff --check && git status --short && git add a"},
           Row{.command = "git switch -c feat/x && git add a b && git commit -m x",
               .stage = "git add a b"},
           Row{.command = "git reset -q; git add a; git add b; git commit -m x; git log -1",
-              .stage = "git reset -q; git add a; git add b"},
+              .stage = "git reset -q && git add a && git add b"},
           Row{.command = "git add -A && git reset -q .env && git commit -m x",
-              .stage = "git add -A; git reset -q .env"},
+              .stage = "git add -A && git reset -q .env"},
           // Run twice, it would take back two commits.
           Row{.command = "git reset --soft HEAD~1 && git add a && git commit -m x",
               .stage = "git add a"},
@@ -312,6 +357,18 @@ TEST_CASE("guards: git add and a commit in one call: staged first, then scanned"
           Row{.command = "git -C sub add a && git -C sub commit -m x",
               .stage = "git -C sub add a",
               .dir = "/r/sub"},
+          // Staged whenever the commit runs: what may skip it skips the commit, too.
+          Row{.command = "test -f a && git add a && git commit -m x",
+              .stage = "test -f a && git add a"},
+          Row{.command = "cd sub || exit 1; git add a; git commit -m x",
+              .stage = "cd sub && git add a",
+              .dir = "/r/sub"},
+          Row{.command = "git add a && git diff --cached --quiet || git commit -m x",
+              .stage = "git add a"},
+          Row{.command = "git status --short; git diff --check; git add a; git commit -m x",
+              .stage = "git add a"},
+          Row{.command = "git status | head -5 && git add -v a | tail -1 && git commit -m x",
+              .stage = "git add -v a"},
           // Nothing to stage: what follows a commit, and what only reads, changes nothing in it.
           Row{.command = "git commit -m x && git push", .stage = ""},
           Row{.command = "git commit --amend --no-edit && git push --force-with-lease",
@@ -359,14 +416,13 @@ TEST_CASE("guards: a redirection is an operator, never a word of the commit", "[
         CHECK(plan.scope == CommitScope::staged);
         CHECK(plan.refusal.empty());
     }
-    const auto split = commit_plan("make && git commit -m 'fix: x' 2>&1", "/r");
-    CHECK(split.refusal.contains("1. make"));
-    CHECK(split.refusal.contains("2. git commit -m 'fix: x' 2>&1"));
+    const auto split = commit_plan("make && git commit -m 'fix: x' 2>&1; git push", "/r");
+    CHECK(split.refusal.contains("1. make && git commit -m 'fix: x' 2>&1\n"));
+    CHECK(split.refusal.contains("2. git push"));
     CHECK_FALSE(split.refusal.contains("'2>'"));
-    const auto kept = commit_plan("make >build.log 2>&1 && git commit -m x", "/r");
-    CHECK(kept.refusal.contains("1. make >build.log 2>&1"));
+    CHECK(commit_plan("make >build.log 2>&1 && git commit -m x", "/r").after);
     const auto said = commit_plan("cd $HOME && git commit -m x", "/r");
-    CHECK(said.refusal.contains("1. cd \"$HOME\"")); // still expands where it is run
+    CHECK(said.refusal.contains("1. cd $HOME\n  2. git commit -m x"));
 }
 
 TEST_CASE("guards: a commit's own output may go through a pipe, its input may not", "[guards]") {
@@ -374,7 +430,7 @@ TEST_CASE("guards: a commit's own output may go through a pipe, its input may no
     CHECK(tail.scope == CommitScope::staged);
     CHECK(tail.refusal.empty());
     const auto fed = commit_plan("ls a | git commit --pathspec-from-file=- -m x", "/r");
-    CHECK_FALSE(fed.refusal.empty());
+    CHECK(fed.after);
     // Everyday output plumbing elsewhere is no business of the guards.
     for (const auto* runs : {"make 2>&1 | tail -20",
                              "npm test >/dev/null 2>&1 && echo ok",
@@ -615,13 +671,41 @@ TEST_CASE("guards: loosened gates are flagged with file:line", "[guards]") {
                               Row{"#[ignore]", "#[ignore]"},
                               Row{"    SKIP(\"needs network\");", "SKIP"});
     INFO(row.line);
-    const auto l = loosened(diff_adding("src/x.ts", row.line));
+    const auto l = loosened(diff_adding("src/x.test.ts", row.line));
     REQUIRE(l.size() == 1);
-    CHECK(l[0].file == "src/x.ts");
+    CHECK(l[0].file == "src/x.test.ts");
     CHECK(l[0].line == 2);
     CHECK(l[0].what.find(row.what) != std::string::npos);
     CHECK(row.line.ends_with(l[0].text)); // trimmed: tells two of a kind apart
     CHECK_FALSE(l[0].text.starts_with(' '));
+}
+
+TEST_CASE("guards: what skips a test is one only in a test file", "[guards]") {
+    for (const auto* page : {"  const rows = await users.find({}).skip(page * 20).limit(20);",
+                             "exit(xit(3));",
+                             "SKIP(chars);"}) {
+        CAPTURE(page);
+        CHECK(loosened(diff_adding("api/list.js", page)).empty());
+        CHECK(loosened(diff_adding("api/latest.js", page)).empty());
+        CHECK(loosened(diff_adding("testimonials/special.js", page)).empty());
+    }
+    // A lint rule is off wherever it stands, and Rust tests stand beside the code.
+    CHECK(loosened(diff_adding("api/list.js", "// eslint-disable-line")).size() == 1);
+    CHECK(loosened(diff_adding("src/lib.rs", "#[ignore]")).size() == 1);
+    for (const auto* file : {"tests/a.js",
+                             "a.spec.ts",
+                             "a_test.go",
+                             "__tests__/a.js",
+                             "Tests/CalcTests.swift",
+                             "src/CalcTest.java",
+                             "test/calc.bats",
+                             "cypress/e2e/login.cy.ts",
+                             "spec/a_spec.rb",
+                             "testdata/a.js",
+                             "conftest.py"}) {
+        CAPTURE(file);
+        CHECK(loosened(diff_adding(file, "it.skip('x')")).size() == 1);
+    }
 }
 
 TEST_CASE("guards: lowering a coverage floor is flagged, raising it is not", "[guards]") {
@@ -682,6 +766,215 @@ TEST_CASE("guards: an assertion an existing test loses is told, one line per fil
     CHECK(moved("src/latest.c", "-assert(x)\n+assert(y)\n").empty());
 }
 
+TEST_CASE("guards: an expectation is one in every test library", "[guards]") {
+    struct Row {
+        std::string_view file;
+        std::string_view was;
+        std::string_view now;
+    };
+
+    for (const auto& row : {
+             Row{"tax_test.go",
+                 "t.Fatalf(\"Tax(100) = %d, want 19\", got)",
+                 "t.Fatalf(\"Tax(100) = %d, want 21\", got)"},
+             Row{"tax_test.go", "t.Errorf(\"want 19\")", "t.Logf(\"want 19\")"},
+             Row{"tax_test.go",
+                 "if got := Tax(100); got != 19 {",
+                 "if got := Tax(100); got != 21 {"},
+             Row{"tax_test.go", "require.Equal(t, 19, Tax(100))", "require.Equal(t, 21, Tax(100))"},
+             Row{"tax_test.go", "assert.NoError(t, err)", ""},
+             Row{"tax_test.go", "Expect(tax(100)).To(Equal(19))", "Expect(tax(100)).To(Equal(21))"},
+             Row{"tests/tax_test.cpp", "CHECK_FALSE(late(x));", "CHECK(late(x));"},
+             Row{"tests/tax_test.cpp", "REQUIRE_FALSE(late(x));", ""},
+             Row{"tests/tax_test.cpp",
+                 "REQUIRE_THAT(s, Equals(\"a\"));",
+                 "REQUIRE_THAT(s, Equals(\"b\"));"},
+             Row{"tests/tax_test.cpp", "BOOST_CHECK_EQUAL(tax(1), 19);", "BOOST_CHECK(tax(1));"},
+             Row{"tests/tax.bats", "[ \"$status\" -eq 0 ]", "[ \"$status\" -eq 1 ]"},
+             Row{"tests/tax.bats", "[[ \"$output\" == 19 ]]", ""},
+             Row{"tests/test_tax.sh", "! test -e out", "test -e out"},
+             Row{"Tests/TaxTests.swift",
+                 "XCTAssertEqual(tax(100), 19)",
+                 "XCTAssertEqual(tax(100), 21)"},
+             Row{"Tests/TaxTests.swift", "#expect(tax(100) == 19)", "#expect(tax(100) == 21)"},
+             Row{"src/test/TaxTest.java", "assertThat(tax(100)).isEqualTo(19);", ""},
+             Row{"src/test/TaxTest.kt", "tax(100) shouldBe 19", "tax(100) shouldBe 21"},
+             Row{"src/test/TaxTest.java", "verify(mailer).send(\"a\");", ""},
+             Row{"TaxTests.cs", "tax.Should().Be(19);", "tax.Should().Be(21);"},
+             Row{"spec/tax_spec.rb",
+                 "expect(tax(100)).to eq(19)",
+                 "expect(tax(100)).not_to eq(19)"},
+             Row{"test/tax_test.rb", "_(tax(100)).must_equal 19", "_(tax(100)).must_equal 21"},
+             Row{"test/tax_test.exs", "refute late?(x)", ""},
+             Row{"tests/tax.rs", "assert_eq!(tax(100), 19);", "assert_eq!(tax(100), 21);"},
+             Row{"tests/test_tax.py",
+                 "with pytest.raises(KeyError):",
+                 "with pytest.raises(Exception):"},
+             Row{"test/tax.test.js", "t.is(tax(100), 19)", "t.truthy(tax(100))"},
+             Row{"tests/TaxTest.php",
+                 "$this->assertSame(19, tax(100));",
+                 "$this->assertSame(21, tax(100));"},
+         }) {
+        CAPTURE(row.file, row.was, row.now);
+        const auto diff = [&row](std::string_view now) {
+            return std::format(
+                "diff --git a/{0} b/{0}\n--- a/{0}\n+++ b/{0}\n@@ -1 +1 @@\n-{1}\n+{2}\n",
+                row.file,
+                row.was,
+                now);
+        };
+        const auto told = loosened(diff(row.now));
+        REQUIRE(told.size() == 1);
+        CHECK(told[0].what == "1 existing assertion changed or removed");
+        CHECK(loosened(diff("  " + std::string(row.was))).empty()); // indented anew
+    }
+    // What stands beside them in the same files asks for nothing.
+    for (const auto& row : {Row{"tax_test.go", "if err != nil {", ""},
+                            Row{"tests/a.test.js", "const fs = require('fs')", ""},
+                            Row{"tests/tax.bats", "run tax 100", "run tax 200"},
+                            Row{"tests/a.test.js", "describe('should add', () => {", ""}}) {
+        CAPTURE(row.file, row.was);
+        CHECK(
+            loosened(std::format(
+                         "diff --git a/{0} b/{0}\n--- a/{0}\n+++ b/{0}\n@@ -1 +1 @@\n-{1}\n+{2}\n",
+                         row.file,
+                         row.was,
+                         row.now))
+                .empty());
+    }
+}
+
+TEST_CASE("guards: a check of something else is not the one that is gone", "[guards]") {
+    const auto told = [](std::string_view was, std::string_view now) {
+        return loosened(std::format("diff --git a/tests/test_report.py b/tests/test_report.py\n"
+                                    "--- a/tests/test_report.py\n+++ b/tests/test_report.py\n"
+                                    "@@ -9 +9 @@\n-        {}\n+        {}\n",
+                                    was,
+                                    now))
+            .size();
+    };
+    // Seen: what the command prints went unchecked, since some new assertion ended in the same 3.
+    CHECK(told("self.assertEqual(len(out.getvalue().splitlines()), 3)",
+               "self.assertEqual(len(report.load_sales()), 3)") == 1);
+    CHECK(told("assert total(rows) == 3", "assert months(rows) == 3") == 1);
+    // Reached another way, it still is.
+    CHECK(told("self.assertEqual(len(load_sales()), 3)",
+               "self.assertEqual(len(report.load_sales(path)), 3)") == 0);
+    CHECK(told("assert f() == 2", "assert asyncio.run(f()) == 2") == 0);
+    CHECK(told("assert total == 3", "assert total(rows) == 3") == 0);
+    // A function renamed: the same input still gives the same answer.
+    CHECK(told("assert fee(1000) == 59", "assert compute_fee(1000) == 59") == 0);
+}
+
+TEST_CASE("guards: an existing test that is gone is told by its name", "[guards]") {
+    const auto told = [](std::string_view file, std::string_view lines) {
+        return loosened(std::format("diff --git a/{0} b/{0}\n--- a/{0}\n+++ b/{0}\n"
+                                    "@@ -5,9 +5,9 @@\n{1}",
+                                    file,
+                                    lines));
+    };
+    // Every assertion it held still stands somewhere in the file: only the name says it.
+    const auto seen = told("tests/test_report.py",
+                           "-    def test_one_line_per_month(self):\n"
+                           "-        self.assertEqual(len(self.printed()), 3)\n"
+                           "+    def test_page(self):\n"
+                           "+        self.assertEqual(len(self.printed()), 3)\n");
+    REQUIRE(seen.size() == 1);
+    CHECK(seen[0].what == "existing test test_one_line_per_month removed or renamed");
+    CHECK(seen[0].line == 5);
+    CHECK(seen[0].text == "def test_one_line_per_month(self):");
+
+    struct Row {
+        std::string_view file;
+        std::string_view was;
+        std::string_view name;
+    };
+
+    for (const auto& row : {
+             Row{"test_a.py", "-async def test_fee(self):\n", "test_fee"},
+             Row{"a.test.ts", "-  it('adds: 2 and 3', async () => {\n", "adds: 2 and 3"},
+             Row{"a.test.ts", "-test.concurrent(\"adds\", () => {\n", "adds"},
+             Row{"a.test.ts", "-it.each([['a', 1]])('adds %s', (a) => {\n", "adds %s"},
+             Row{"a_test.go", "-func TestFee(t *testing.T) {\n", "TestFee"},
+             Row{"a_test.go", "-func (s *Suite) TestFee() {\n", "TestFee"},
+             Row{"tests/a_test.cpp", "-TEST_CASE(\"adds\", \"[a]\") {\n", "adds"},
+             Row{"tests/a_test.cpp", "-TEST_F(Calc, Adds) {\n", "Calc, Adds"},
+             Row{"spec/a_spec.rb", "-  it \"adds\" do\n", "adds"},
+             Row{"test/a_test.exs", "-  test \"adds\", %{a: a} do\n", "adds"},
+             Row{"tests/a.bats", "-@test \"adds\" {\n", "adds"},
+             Row{"tests/test_a.sh", "-test_adds() {\n", "test_adds"},
+             Row{"tests/ATest.php", "-    public function testAdds(): void\n", "testAdds"},
+             Row{"src/test/ATest.java", "-    @Test\n-    void adds() {\n", "adds"},
+             Row{"src/test/ATest.java",
+                 "-    @Test\n-    @DisplayName(\"x\")\n-    public void adds() {\n",
+                 "adds"},
+             Row{"src/test/ATest.kt", "-    @Test fun `adds two`() {\n", "adds two"},
+             Row{"ATests.cs", "-    [Fact]\n-    public async Task Adds()\n", "Adds"},
+             Row{"Tests/ATests.swift", "-    @Test(\"sums\") func adds() {\n", "adds"},
+             // Rust's unit tests stand in the source file.
+             Row{"src/lib.rs", "-    #[test]\n-    fn adds() {\n", "adds"},
+         }) {
+        CAPTURE(row.file, row.was);
+        const auto gone = told(row.file, row.was);
+        REQUIRE(gone.size() == 1);
+        CHECK(gone[0].what == std::format("existing test {} removed or renamed", row.name));
+        // Moved or edited, it is still there under its name; and a new one takes nothing away.
+        std::string still(row.was);
+        std::ranges::replace(still, '-', '+');
+        CHECK(told(row.file, std::string(row.was) + still).empty());
+        CHECK(told(row.file, still + std::string(row.was)).empty());
+        CHECK(told(row.file, still).empty());
+    }
+    // One line per file, however many went.
+    const auto many = told("test_a.py",
+                           "-def test_a():\n-def test_b():\n-def test_c():\n-def test_d():\n"
+                           "-def test_e():\n+def test_c():\n");
+    REQUIRE(many.size() == 1);
+    CHECK(many[0].what == "4 existing tests removed or renamed: test_a, test_b, test_d and 1 more");
+    // No tests: helpers, data, a shell's own `test`, and code that is not in a test file.
+    for (const auto& row : {Row{"tests/test_a.py", "-def make_rows():\n", ""},
+                            Row{"tests/a.test.js", "-const it = 'a'\n", ""},
+                            Row{"tests/test_a.py", "-    it prints \"a\" and stops\n", ""},
+                            Row{"tests/a.test.js", "-it = 'a'\n", ""},
+                            Row{"tests/a.test.js", "-describe('a', () => {\n", ""},
+                            Row{"tests/test_a.sh", "-if test \"$x\"; then\n", ""},
+                            Row{"src/test/ATest.java", "-    void helper() {\n", ""},
+                            Row{"src/lib.rs", "-fn test_connection() {\n", ""},
+                            Row{"src/app.py", "-def test_connection():\n", ""}}) {
+        CAPTURE(row.file, row.was);
+        CHECK(told(row.file, row.was).empty());
+    }
+    // A name of any length stays one short line, cut between characters.
+    const auto wide = told("a.test.ts", "-it('" + std::string(79, 'a') + "\u00e9 and on', f)\n");
+    REQUIRE(wide.size() == 1);
+    CHECK(wide[0].what == "existing test " + std::string(79, 'a') + "\u2026 removed or renamed");
+}
+
+TEST_CASE("guards: a test file deleted whole is told with a line, as every test is", "[guards]") {
+    // Without one the row reads as no test's, and nobody asks whether the user wanted it gone.
+    const auto gone =
+        loosened("diff --git a/tests/test_x.py b/tests/test_x.py\ndeleted file mode 100644\n"
+                 "--- a/tests/test_x.py\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-def test_x():\n"
+                 "-    assert x() == 3\n");
+    REQUIRE(gone.size() == 2);
+    CHECK(gone[0].what == "existing test test_x removed or renamed");
+    CHECK(gone[0].line == 1);
+    CHECK(gone[1].what == "1 existing assertion changed or removed");
+    CHECK(gone[1].line == 1);
+}
+
+TEST_CASE("guards: a settled conflict in the diff's old side takes nothing away", "[guards]") {
+    const std::string head = "diff --git a/tests/t.py b/tests/t.py\n--- a/tests/t.py\n"
+                             "+++ b/tests/t.py\n@@ -1,9 +1,2 @@\n";
+    CHECK(loosened(head + "-<<<<<<< ours\n-assert a() == 1\n-=======\n assert a() == 2\n"
+                          "->>>>>>> theirs\n")
+              .empty());
+    const auto after = loosened(head + "-<<<<<<< ours\n-assert a() == 1\n->>>>>>> theirs\n"
+                                       "-assert b() == 1\n");
+    REQUIRE(after.size() == 1);
+    CHECK(after[0].text == "assert b() == 1");
+}
+
 TEST_CASE("guards: a diff read hunk by hunk tells the same as the whole", "[guards]") {
     const std::string head = "diff --git a/tests/test_x.py b/tests/test_x.py\n"
                              "--- a/tests/test_x.py\n+++ b/tests/test_x.py\n";
@@ -701,9 +994,10 @@ TEST_CASE("guards: a diff read hunk by hunk tells the same as the whole", "[guar
 }
 
 TEST_CASE("guards: removing a skip or an ordinary change is not loosening", "[guards]") {
-    const std::string diff = "diff --git a/t.py b/t.py\n--- a/t.py\n+++ b/t.py\n@@ -1,2 +1,2 @@\n"
-                             "-"
-                             "@pytest.mark.skip\n+def test_ok():\n";
+    const std::string diff =
+        "diff --git a/test_t.py b/test_t.py\n--- a/test_t.py\n+++ b/test_t.py\n@@ -1,2 +1,2 @@\n"
+        "-"
+        "@pytest.mark.skip\n+def test_ok():\n";
     CHECK(loosened(diff).empty());
 }
 
