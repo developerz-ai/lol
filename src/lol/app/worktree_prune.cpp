@@ -33,7 +33,6 @@ using worktrees::git;
 using worktrees::git_ok;
 using worktrees::main_checkout;
 using worktrees::read_if_exists;
-using worktrees::shell_word;
 using worktrees::trim;
 
 namespace {
@@ -260,7 +259,7 @@ std::expected<std::vector<std::string>, Error> unwatched_files(const fs::path& t
 }
 
 // What removing the worktree at `tree` would lose: the first changed, untracked or ignored path
-// nothing proves made again; nullopt = nothing.
+// nothing says is made again; nullopt = none found.
 std::expected<std::optional<std::string>, Error>
 lost_with(const fs::path& repo_root, const fs::path& tree, const RunCommand& run) {
     // -z: raw paths; --ignored: what git ignores is listed too, each ignored dir once; untracked
@@ -350,30 +349,7 @@ stray_commit(const fs::path& tree, const std::string& branch, const RunCommand& 
                              sha.substr(0, 12))};
 }
 
-// What removing `wt` would lose: a commit on no branch, or a file; nullopt = nothing.
-std::expected<std::optional<std::string>, Error>
-lost_by_removal(const fs::path& root, const Listed& wt, const RunCommand& run) {
-    if (auto stray = stray_commit(wt.path, wt.branch, run); !stray || stray->has_value()) {
-        return stray;
-    }
-    return lost_with(root, wt.path, run);
-}
-
-// How the user removes `wt`. Only for one lost_by_removal() found nothing in: git refuses while a
-// tracked file is changed or an untracked one is there, but it deletes ignored files unasked.
-std::string removal_advice(const fs::path& root, const Listed& wt) {
-    const auto git_root = "git -C " + shell_word(root.string());
-    auto line = std::format("{} worktree remove {}", git_root, shell_word(wt.path.string()));
-    if (wt.branch.starts_with("lol/")) { // any other is the user's own
-        line += std::format(" && {} branch -d {}", git_root, shell_word(wt.branch));
-    }
-    return std::format(
-        "Nothing in it would be lost as it is now; git deletes ignored files without "
-        "asking, so look again if it was used since. Remove it: {}",
-        line);
-}
-
-// Why `wt` must stay; nullopt = nothing in it is lost by removing it. `cwds`: process_cwds().
+// Why `wt` must stay; nullopt = it may go to the trash. `cwds`: process_cwds().
 std::expected<std::optional<std::string>, Error> keep_reason(const fs::path& repo_root,
                                                              const Listed& wt,
                                                              const std::optional<std::string>& base,
@@ -402,16 +378,14 @@ std::expected<std::optional<std::string>, Error> keep_reason(const fs::path& rep
         return std::optional<std::string>{
             std::format("{} is not merged{}", wt.branch, base ? " into " + *base : "")};
     }
-    if (auto lost = lost_by_removal(repo_root, wt, run); !lost || lost->has_value()) {
-        return lost;
-    }
     if (!forge && !worktrees::has_own_commits(wt.path, wt.branch, run)) {
-        return std::optional<std::string>{
-            std::format("{} has no commits of its own yet: work not started is not merged. {}",
-                        wt.branch,
-                        removal_advice(repo_root, wt))};
+        return std::optional<std::string>{std::format(
+            "{} has no commits of its own yet: work not started is not merged", wt.branch)};
     }
-    return std::optional<std::string>{};
+    if (auto stray = stray_commit(wt.path, wt.branch, run); !stray || stray->has_value()) {
+        return stray;
+    }
+    return lost_with(repo_root, wt.path, run);
 }
 
 // Why git will neither move nor remove `tree` unforced: a submodule checked out in it. nullopt
@@ -532,12 +506,9 @@ prune_worktrees(const fs::path& repo_root, const PruneOptions& options, const Ru
     };
     for (const auto& wt : *listed) {
         if (wt.path.parent_path() == at.trash) {
-            const auto lost = lost_by_removal(root, wt, run);
-            const auto what = lost ? lost->value_or("") : lost.error().message;
             keep(wt.path,
-                 "it is in the trash, and lol deletes no worktree. " +
-                     (what.empty() ? removal_advice(root, wt)
-                                   : std::format("Look at it before you do: {}", what)));
+                 "it is in the trash; lol deletes no worktree. Look through it, then remove it "
+                 "yourself");
             continue;
         }
         const auto rel = wt.path.lexically_relative(home);

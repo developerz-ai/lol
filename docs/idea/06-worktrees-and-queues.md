@@ -16,18 +16,16 @@
 
 `.claude/worktrees/` is added to `.gitignore` by `/init`.
 
-### Removal: yours, never lol's
-lol deletes no worktree, no file in one, and no branch in the trash. A check made before a deletion cannot say what someone writes there a moment later, and what is lost then is work nobody can give back; a directory too many costs disk. So a merged worktree is only moved out of the way (git's own `worktree move`, whole, git's record of it too). The daily maintenance looks again at each one in the trash, and at each one nobody ever committed to (it stays in place), and names it in the log:
-- Something in it would be lost (an ignored file nothing makes again, a change, a commit on no branch): the log says what, and gives no command.
-- Nothing would be lost as it is then: the line that removes it, `git -C <repo> worktree remove <it> && git -C <repo> branch -d <its lol/ branch>`.
+### Removal: yours, not lol's
+lol deletes no worktree. A check made before a deletion cannot say what someone writes there a moment later, and work lost that way is gone; a directory too many costs disk. A merged one is moved out of the way whole (`git worktree move`), and the log of the daily maintenance names each one in the trash and each one that stays in place, with why. What is in it by then, and whether you still want it, is for you to judge.
 
-**Git does not protect ignored files.** `git worktree remove` refuses while a tracked file is changed or an untracked one is there, but it deletes an ignored `.env` without a word. If the worktree was used since the log line, look first: `git -C <it> status --ignored`. `branch -d` refuses while git finds the branch's commits nowhere else (a squash merge: `-D` once you have looked).
+To remove one, look through it first (`git -C <path> status --ignored`), then `git worktree remove <path>`. Git refuses while a tracked file is changed or an untracked one is there, but **it deletes ignored files, an `.env` too, without asking**. The branch stays until you delete it.
 
 ### Stacked branches
 When a PR merges, every worktree whose branch holds a commit of that PR's own follows it: the PR's last head, or an earlier one (the parent got commits after the child was cut). Not while the parent is still open: each merge into a child is a push and a CI run, and the child's PR shows only its own change until then.
 - The base is merged in, never rebased. On an earlier head the PR's last head is merged first: a squashed base alone would show the parent's later commits as a conflict nobody made. A head only the forge has (its update button) is fetched.
 - Two branches cut from a PR that landed before, or from the base, are no stack: nothing is merged.
-- Not merged: over uncommitted changes or a merge that is still open, onto a base that tracks something where the worktree has an ignored file or directory, or on a conflict. The worker, else main, is told which files and the command. Nothing is ever taken back: when the PR's last head merged and the base then conflicts, the branch keeps that first merge (it needs it anyway), because a reset would also drop a commit somebody made meanwhile.
+- Not merged: over uncommitted changes or a merge that is still open, onto a base that tracks something where the worktree has an ignored file or directory, or on a conflict. The worker, else main, is told which files and the command. lol takes back no merge it made: when the PR's last head merged and the base then conflicts, the branch keeps that first merge (it needs it anyway), because a reset would also drop a commit somebody made meanwhile.
 
 ## Queues
 ### 1. Message queue (the REPL)

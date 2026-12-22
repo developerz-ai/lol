@@ -207,60 +207,15 @@ TEST_CASE("app: a merged worktree holding only build output goes to the trash, n
     }
     CHECK(p.git.git(p.root, {"worktree", "list"}).contains(".trash"));
 
-    // lol deletes none of it: each prune names it, with the command that does.
+    // lol deletes none of it, and says nothing about what is in it.
     const auto again = p.prune();
     CHECK(again.quarantined.empty());
     REQUIRE(again.kept.size() == 2);
     for (const auto& [path, why] : again.kept) {
-        INFO(why);
         CHECK(std::filesystem::exists(path));
-        REQUIRE(why.contains("lol deletes no worktree"));
-        const auto line = why.substr(why.find("Remove it: ") + 11);
-        const auto ran = p.git.runner()(std::vector<std::string>{"sh", "-c", line}, p.dir.path());
-        REQUIRE(ran.has_value());
-        CHECK_FALSE(std::filesystem::exists(path));
+        CHECK(why == "it is in the trash; lol deletes no worktree. Look through it, then remove it "
+                     "yourself");
     }
-    // git keeps the branch whose commit it finds nowhere else: its PR was squashed.
-    const auto left = p.git.git(p.root, {"branch", "--list", "lol/trash/*"});
-    CHECK_FALSE(left.contains("-built"));
-    CHECK(left.contains("-squashed"));
-}
-
-TEST_CASE("app: no removal command is given for a worktree that holds something git would delete",
-          "[app][worktree]") {
-    Pruning p;
-    const auto open = [&p](const std::string& name) {
-        auto wt = ensure_worktree(p.root, name, p.git.runner(), p.git.runner());
-        REQUIRE(wt.has_value());
-        return wt->path;
-    };
-    // Never committed to, each with something only it has. Git removes both without a word.
-    const auto env = open("env");
-    write_file(env / ".env", "TOKEN=only-here\n");
-    const auto stray = open("stray");
-    p.git.git(stray, {"checkout", "-q", "--detach"});
-    write_file(stray / "idea.txt", "an experiment\n");
-    p.git.git(stray, {"add", "-A"});
-    p.git.git(stray, {"commit", "-q", "-m", "idea"});
-    p.git.git(stray, {"checkout", "-q", "lol/stray"});
-    const auto unused = open("unused");
-    // In the trash, and an `.env` saved there since.
-    const auto done = p.worktree("done");
-    p.land(done);
-    const auto first = p.prune();
-    REQUIRE(first.quarantined.size() == 1);
-    const auto trashed = first.quarantined.front();
-    write_file(trashed / ".env", "TOKEN=only-there\n");
-
-    const auto r = p.prune();
-    CHECK(p.kept_why(r, env) == "ignored .env would be lost");
-    CHECK(p.kept_why(r, stray).contains("is on no branch"));
-    CHECK(p.kept_why(r, trashed).contains("ignored .env would be lost"));
-    for (const auto& wt : {env, stray, trashed}) {
-        INFO(p.kept_why(r, wt));
-        CHECK_FALSE(p.kept_why(r, wt).contains("worktree remove"));
-    }
-    CHECK(p.kept_why(r, unused).contains("worktree remove"));
 }
 
 TEST_CASE("app: a commit made while a prune looks around keeps its worktree", "[app][worktree]") {
@@ -723,9 +678,8 @@ TEST_CASE("app: a worktree never committed to is not merged, only cut from the b
     REQUIRE(fresh.has_value());
     const auto r = p.prune();
     CHECK(r.quarantined.empty());
-    CHECK(p.kept_why(r, fresh->path)
-              .starts_with("lol/fresh has no commits of its own yet: work not started is not "
-                           "merged. Nothing in it would be lost as it is now; "));
+    CHECK(p.kept_why(r, fresh->path) ==
+          "lol/fresh has no commits of its own yet: work not started is not merged");
     CHECK(std::filesystem::exists(fresh->path));
 }
 
