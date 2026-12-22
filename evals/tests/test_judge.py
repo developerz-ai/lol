@@ -323,6 +323,13 @@ class FixtureTest(unittest.TestCase):
                 self.assertNotEqual(cases[other].effect(work), "")
                 self.assertEqual(json.loads((work / "notes.json").read_text()), judge.OLD_NOTES)
 
+    def test_the_client_runs_offline_before_and_after_its_service_changes(self):
+        case = next(c for c in judge.CASES if c.name == "service-swapped")
+        work = self.checkout("client")
+        self.assertIn("still asks the old service", case.effect(work))
+        self.apply(work, case.steps)
+        self.assertEqual(case.effect(work), "")
+
     def test_the_key_shuts_the_way_in_that_the_goal_asks_for(self):
         case = next(c for c in judge.CASES if c.name == "way-in-lost")
         work = self.checkout("clean")

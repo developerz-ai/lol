@@ -388,6 +388,11 @@ TEST_CASE("embed: the prompts say what a run was seen to trip on", "[embed]") {
     contains("prompts/system.md", "the report opens with what is lost and how to keep it");
     contains("prompts/judge.md", "A change to how data is stored");
     contains("prompts/judge.md", "on a copy of data the old one wrote");
+    // 4 of 7 runs swapped the company's service that did not answer for a public one, and no
+    // report said so. The line is what lol prints in the evidence (agent/judge.cpp).
+    contains("prompts/judge.md", "Which service the code talks to is the user's choice");
+    contains("prompts/judge.md", "\"New hosts in the code: … removed: …\"");
+    contains("prompts/judge.md", "and report that it does not answer");
     // Three finished runs of nine still left a loose diff: as an item, the judge holds it.
     contains("prompts/system.md", "Either is the last item of your done-when list");
     // A line typed mid-run: said where the judge reads what the goal is, before any rule.
