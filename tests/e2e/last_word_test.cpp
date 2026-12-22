@@ -248,14 +248,13 @@ TEST_CASE("e2e: a run stopped while its quota is out says what it was waiting fo
     auto child =
         r.world.start(r.repo.root(), {"-m", "env.anthropic/claude-e2e-1", "-p", "go"}, false);
     REQUIRE(child.has_value());
-    // stderr is read along with stdout, which stays empty until the end.
-    for (int i = 0; i < 600 && !child->err().contains("rate limited; resumes "); ++i) {
-        (void)child->wait_for_output("\x01never\x01", 50ms);
-    }
+    // Two lines, each a write of its own: the second is waited for.
+    const bool told = child->read_until(
+        30s, [&] { return child->err().contains("with another model: -m <ref>"); });
     INFO(child->err());
-    REQUIRE(child->err().contains("rate limited; resumes "));
+    REQUIRE(told);
+    CHECK(child->err().contains("rate limited; resumes "));
     CHECK(child->err().contains("(16h00m)"));
-    CHECK(child->err().contains("with another model: -m <ref>"));
     child->signal(SIGTERM);
     REQUIRE(child->wait(30s).has_value());
     INFO(child->out());
