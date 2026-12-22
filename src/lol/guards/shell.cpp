@@ -578,6 +578,19 @@ std::filesystem::path home_path(std::string_view word) {
            word.substr(std::min<std::size_t>(word.size(), 2));
 }
 
+std::optional<std::filesystem::path> named_dir(std::string_view word,
+                                               const std::filesystem::path& from) {
+    if (word.empty() || word.find_first_of("$*?[`") != std::string_view::npos) {
+        return std::nullopt;
+    }
+    auto path = home_path(word);
+    std::error_code ec;
+    if (word.starts_with('~') && (path == word || std::filesystem::exists(from / word, ec))) {
+        return std::nullopt;
+    }
+    return path;
+}
+
 bool opens_block(const Words& w) {
     static constexpr std::array<std::string_view, 16> kKeywords{"for",
                                                                 "while",
@@ -666,11 +679,8 @@ cd_path(const Words& w, const std::filesystem::path& from, const std::filesystem
 
 std::optional<std::filesystem::path> cd_to(const Words& w, const std::filesystem::path& from) {
     const auto word = cd_target(w);
-    if (!word || word->empty() || word->starts_with('-') ||
-        word->find_first_of("$*?[`") != std::string::npos) {
-        return std::nullopt;
-    }
-    return cd_path(w, from, home_path(*word));
+    const auto to = word && !word->starts_with('-') ? named_dir(*word, from) : std::nullopt;
+    return to ? std::optional(cd_path(w, from, *to)) : std::nullopt;
 }
 
 bool literal_cd(const Words& w) {

@@ -341,6 +341,7 @@ Lead lead_of(const Parsed& parsed, std::size_t at, const std::filesystem::path& 
         }
         const std::string source(parsed.sources[k]);
         out.known = out.known && step != Step::unknown;
+        out.dir_known = out.dir_known && (moves || (w.front() != "cd" && w.front() != "pushd"));
         out.removes = out.removes || (g && g->sub == "rm");
         if (!moves && step != Step::stages) {
             conditional = true;
@@ -615,15 +616,11 @@ CommitPlan commit_plan(std::string_view command,
                        "`git commit …` alone in its own bash call.";
         return plan;
     }
-    for (auto k = i + 1; k + g->args.size() + 1 < commit.size(); ++k) {
-        if (commit[k - 1] == "-C" && parsed.expands[at][k]) {
-            plan.refusal = std::format(
-                "not run: only the shell knows which repository `git -C {}` means, so lol cannot "
-                "check this commit for secrets. `cd` to it in one bash call, then run plain `git "
-                "commit …` in the next.",
-                commit[k]);
-            return plan;
-        }
+    if (!g->dir_known) {
+        plan.refusal = "not run: only the shell knows which repository this `git -C` means, so lol "
+                       "cannot check the commit for secrets. `cd` to it in one bash call, then run "
+                       "plain `git commit …` in the next.";
+        return plan;
     }
     plan.scope = scope_of(*g);
     plan.dir = g->dir;

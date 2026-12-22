@@ -37,11 +37,13 @@ std::optional<GitCall> git_call(const Words& w, const std::filesystem::path& cwd
     if (i >= w.size() || basename(w[i]) != "git") {
         return std::nullopt;
     }
-    GitCall g{.dir = cwd, .sub = {}, .args = {}};
+    GitCall g{.dir = cwd, .dir_known = true, .sub = {}, .args = {}};
     for (++i; i < w.size(); ++i) {
         const auto& a = w[i];
         if (a == "-C" && i + 1 < w.size()) {
-            g.dir = kernel_path(g.dir / home_path(w[++i]));
+            const auto to = named_dir(w[++i], g.dir);
+            g.dir_known = g.dir_known && to;
+            g.dir = kernel_path(g.dir / to.value_or(w[i]));
         } else if ((a == "-c" || a == "--git-dir" || a == "--work-tree" || a == "--namespace") &&
                    i + 1 < w.size()) {
             ++i;
@@ -191,9 +193,9 @@ std::vector<std::filesystem::path> pushed_from(std::string_view command,
             if (!g || g->sub != "push") {
                 break;
             }
-            known = known && !g->dir.native().contains('$') && !g->dir.native().contains('`') &&
-                    std::ranges::none_of(
-                        w, [](const std::string& a) { return a.starts_with("--git-dir"); });
+            known = known && g->dir_known && std::ranges::none_of(w, [](const std::string& a) {
+                        return a.starts_with("--git-dir");
+                    });
             out.push_back(repo_of(g->dir));
         }
     }

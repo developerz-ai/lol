@@ -386,7 +386,8 @@ TEST_CASE("cancelling a foreground call leaves no process of it alive",
         h.io, [&] { return leftovers().empty() && zombie_children().empty(); }, milliseconds(5000));
     CHECK(leftovers().empty());
     CHECK(group_members(pgid).empty());
-    CHECK(zombie_children().empty());
+    // The last of them may have become this process's child, to be reaped, only just now.
+    CHECK(lol::test::run_until(h.io, [] { return zombie_children().empty(); }));
 }
 
 TEST_CASE("background returns a task id and a reminder wakes the agent on exit",

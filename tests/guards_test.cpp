@@ -1817,6 +1817,7 @@ TEST_CASE("guards: a push is from the repository git finds, or from any", "[guar
     git_in(dir, "clone -q --bare . inner.git"); // it has no `.git`, and lies in one that has
     git_in(dir, "-C inner.git worktree add -q ../wt -b side");
     put(dir, "sub/.git/config", ""); // git takes it for no repository, and looks further up
+    put(dir, "~/wt/a", "");          // so a `~` may be this one, in quotes, or the home directory
     const auto& root = dir.path();
     const auto outer = repo_of(root);
     const auto inner = repo_of(root / "wt");
@@ -1831,12 +1832,24 @@ TEST_CASE("guards: a push is from the repository git finds, or from any", "[guar
     CHECK(pushed_from("git push", root) == Dirs{outer});
     CHECK(pushed_from("git -C wt push", root) == Dirs{inner});
     CHECK(pushed_from("cd inner.git && git push --all", root) == Dirs{outer, inner});
+    // As the shell expands it, where nothing else can be meant.
+    const char* const home = std::getenv("HOME"); // NOLINT(concurrency-mt-unsafe)
+    REQUIRE(home != nullptr);
+    const auto at_home = repo_of(std::filesystem::path(home) / "x");
+    CHECK(pushed_from("git -C ~/x push", root) == Dirs{at_home});
+    CHECK(commit_plan("git -C ~/x commit -m a", root).dir == std::filesystem::path(home) / "x");
+    CHECK(commit_plan("git -C ~/wt commit -m a", root).refusal.contains("only the shell knows"));
+    CHECK_FALSE(commit_plan("cd ~/wt && git commit -m a", root).refusal.empty());
     for (const std::string& moved : {std::string("cd \"$d\" && git push"),
                                      std::string("cd sub && cd ../wt && git push"),
                                      std::string("cd - && git push"),
                                      std::string("popd; git push"),
                                      std::string("eval \"cd wt\"; git push"),
                                      std::string("git -C \"$d\" push"),
+                                     std::string("git -C \"$d/..\" push"), // no `$d` is left of it
+                                     std::string("git -C '~/wt' push"),
+                                     std::string("git -C ~root push"),
+                                     std::string("cd '~/wt' && git push"),
                                      std::string("git --git-dir=inner.git push"),
                                      std::string("git --git-dir inner.git push"),
                                      std::string("GIT_DIR=inner.git git push"),

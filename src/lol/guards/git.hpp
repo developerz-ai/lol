@@ -14,6 +14,7 @@ namespace lol::guards {
 
 struct GitCall {
     std::filesystem::path dir; // after -C
+    bool dir_known = true;     // false: only the shell can tell what a -C names
     std::string sub;
     Words args;
 };

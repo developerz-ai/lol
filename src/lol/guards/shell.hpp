@@ -89,6 +89,12 @@ cd_path(const Words& w, const std::filesystem::path& from, const std::filesystem
 // `~/x` under the home directory; any other word as it is.
 [[nodiscard]] std::filesystem::path home_path(std::string_view word);
 
+// The directory that `word` names for a program started in `from`. Nothing where only the shell can
+// tell: a variable, a glob, another user's home, or `~` beside a directory of that very name (in
+// quotes it means that one, and the words here have lost theirs).
+[[nodiscard]] std::optional<std::filesystem::path> named_dir(std::string_view word,
+                                                             const std::filesystem::path& from);
+
 // `if`, `do`, `{`: what stands behind it may run or not.
 [[nodiscard]] bool opens_block(const Words& w);
 
