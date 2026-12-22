@@ -7,6 +7,7 @@
 #include <boost/asio/cancellation_signal.hpp>
 #include <boost/asio/strand.hpp>
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <expected>
@@ -47,6 +48,11 @@ public:
     [[nodiscard]] bool
     start(std::string model_ref, ui::PulseSnapshot state, std::optional<std::chrono::seconds> pace);
 
+    // The model thought its tokens away twice in a row: the timer asks for no more, as each one is
+    // paid in full. Who asks for a pulse (`/status`) still gets a try, and one that works resets
+    // it.
+    [[nodiscard]] bool hopeless() const;
+
     // Drops the call in flight, if any: `done` is not called for it. Waits for it to end.
     void cancel();
 
@@ -59,6 +65,7 @@ private:
     std::condition_variable ended_;
     bool running_ = false;
     bool dropped_ = false;
+    std::atomic<int> cut_ = 0; // replies in a row that ended at the limit without a pulse
     // strand_ only. Shared: the emit cancel() posts may run after this is gone.
     std::shared_ptr<boost::asio::cancellation_signal> signal_ =
         std::make_shared<boost::asio::cancellation_signal>();

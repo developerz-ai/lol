@@ -1,0 +1,198 @@
+// How a headless run ends: what it did, and what to run next, for a script and for a person who
+// is at another window by then.
+#include "support/fake_provider.hpp"
+#include "support/fixture_repo.hpp"
+#include "support/lol.hpp"
+#include "support/repl.hpp"
+#include "support/scripted_model.hpp"
+
+#include <boost/json/parse.hpp>
+#include <catch2/catch_test_macros.hpp>
+
+#include <chrono>
+#include <csignal>
+#include <format>
+#include <memory>
+#include <string>
+#include <string_view>
+
+using namespace lol::e2e;
+using namespace std::chrono_literals;
+
+namespace {
+
+constexpr const char* kModel = "claude-e2e-1";
+constexpr const char* kTwo =
+    R"({"questions":[{"q":"Pay for a plan?","options":["no","yes"]},{"q":"Page style?","options":["match","bold"]}]})";
+
+struct Rig {
+    ScriptedModel model;
+    std::unique_ptr<FakeProvider> provider;
+    FixtureRepo repo;
+    LolWorld world;
+};
+
+Rig rig(ScriptedModel model, Responder responder = {}) {
+    auto provider = FakeProvider::start(responder ? std::move(responder) : model.responder());
+    REQUIRE(provider.has_value());
+    auto repo = FixtureRepo::create("calc", {.with_origin = false});
+    REQUIRE(repo.has_value());
+    const auto url = (*provider)->base_url();
+    return Rig{.model = std::move(model),
+               .provider = std::move(*provider),
+               .repo = std::move(*repo),
+               .world = LolWorld{url}};
+}
+
+Rig asking() {
+    ScriptedModel model{kModel};
+    model.main({{Call{"t0", "ask", kTwo}}});
+    return rig(std::move(model));
+}
+
+// The event of type `t` that came last in a --json stream.
+boost::json::object last(std::string_view stream, std::string_view t) {
+    const auto at = stream.rfind(std::format(R"({{"t":"{}")", t));
+    REQUIRE(at != std::string_view::npos);
+    return boost::json::parse(stream.substr(at, stream.find('\n', at) - at)).as_object();
+}
+
+} // namespace
+
+TEST_CASE("e2e: a run that stops to ask tells a script what to run next, with its caps", "[e2e]") {
+    const auto r = asking();
+    const auto plain =
+        r.world.run(r.repo.root(), {"-p", "--max-turns", "40", "--width", "3", "a bigger goal"});
+    REQUIRE(plain.has_value());
+    INFO(show(*plain));
+    CHECK(plain->exit.code == 4);
+    CHECK(plain->err.contains("next: lol -c -p --max-turns 40 --width 3 '<answers>'\n"));
+    CHECK(plain->out.contains("lol -c -p --max-turns 40 --width 3 '<answers>'")); // no other one
+
+    const auto s = asking();
+    const auto json = s.world.run(s.repo.root(), {"-p", "--json", "--max-turns", "40", "a goal"});
+    REQUIRE(json.has_value());
+    INFO(show(*json));
+    CHECK(json->exit.code == 4);
+    constexpr std::string_view kNext = "lol -c -p --json --max-turns 40 '<answers>'";
+    CHECK(last(json->out, "ask").at("continue").as_string() == kNext);
+    CHECK(last(json->out, "done").at("continue").as_string() == kNext);
+    CHECK(json->err.contains(std::format("next: {}\n", kNext)));
+}
+
+TEST_CASE("e2e: a run that stops to ask on a terminal rings, and its title says so", "[e2e]") {
+    const auto r = asking();
+    auto child = r.world.start(r.repo.root(), {"-p", "a bigger goal"}, /*pty=*/true);
+    REQUIRE(child.has_value());
+    const auto exit = child->wait(60s);
+    REQUIRE(exit.has_value());
+    INFO(child->out());
+    CHECK(exit.value_or(Exit{}).code == 4); // Exit{} is -1: fails when missing
+    CHECK(child->out().contains("\x1b]2;? lol · "));
+    CHECK(child->out().contains("2 questions\a\a"));
+    CHECK_FALSE(child->out().contains("next: ")); // the questions end with it
+}
+
+TEST_CASE("e2e: a finished run asks for nothing: no bell and nothing to run next", "[e2e]") {
+    ScriptedModel model{kModel};
+    model.main({{Say{report("BUILT")}}});
+    model.judge({ScriptedModel::met()});
+    const auto r = rig(std::move(model));
+    auto child = r.world.start(r.repo.root(), {"-p", "a goal"}, /*pty=*/true);
+    REQUIRE(child.has_value());
+    REQUIRE(child->wait(60s).has_value());
+    INFO(child->out());
+    CHECK(child->out().contains("\x1b]2;✓ lol · "));
+    CHECK_FALSE(child->out().contains("\a\a"));
+    CHECK_FALSE(child->out().contains("next: "));
+}
+
+TEST_CASE("e2e: `timeout` signals twice: the run still reports what it did, and how to go on",
+          "[e2e]") {
+    ScriptedModel model{kModel};
+    model.main({{Call{"t0", "write", R"({"path":"new.txt","content":"a\n"})"}},
+                {Call{"t1", "bash", R"({"command":"sleep 60"})"}}});
+    const auto r = rig(std::move(model));
+    auto child = r.world.start(r.repo.root(), {"-p", "--json", "wait a minute"}, /*pty=*/false);
+    REQUIRE(child.has_value());
+    REQUIRE(child->wait_for_output(R"("id":"t1")", 60s));
+    child->signal(SIGTERM);
+    child->signal(SIGTERM);
+    const auto exit = child->wait(30s);
+    REQUIRE(exit.has_value());
+    INFO(child->out());
+    INFO(child->err());
+    CHECK(exit.value_or(Exit{}).code == 1); // Exit{} is -1: fails when missing
+    const auto done = last(child->out(), "done");
+    const std::string report{done.at("report").as_string()};
+    CHECK(report.starts_with("stopped by SIGTERM · "));
+    CHECK(report.contains("changed   new.txt"));
+    CHECK(done.at("continue").as_string() == "lol -c -p --json");
+    CHECK(child->err().contains("next: lol -c -p --json\n"));
+}
+
+TEST_CASE("e2e: a run stopped while its quota is out says what it was waiting for", "[e2e]") {
+    const auto r = rig(ScriptedModel{kModel}, [](const HttpRequest& q) {
+        const bool list = q.method != "POST";
+        const auto reset = std::chrono::floor<std::chrono::seconds>(
+            std::chrono::system_clock::now() + std::chrono::hours{16} + 59s);
+        const auto why = std::format("session limit reached, resets at {:%FT%TZ}", reset);
+        return HttpResponse{
+            .status = list ? 404 : 429,
+            .content_type = "application/json",
+            .body = std::format(R"({{"type":"error","error":{{"type":"{}","message":"{}"}}}})",
+                                list ? "not_found_error" : "rate_limit_error",
+                                list ? "no list" : why),
+            .event_gap = {}};
+    });
+    auto child =
+        r.world.start(r.repo.root(), {"-m", "env.anthropic/claude-e2e-1", "-p", "go"}, false);
+    REQUIRE(child.has_value());
+    // stderr is read along with stdout, which stays empty until the end.
+    for (int i = 0; i < 600 && !child->err().contains("rate limited; resumes "); ++i) {
+        (void)child->wait_for_output("\x01never\x01", 50ms);
+    }
+    INFO(child->err());
+    REQUIRE(child->err().contains("rate limited; resumes "));
+    CHECK(child->err().contains("(16h00m)"));
+    CHECK(child->err().contains("lol -c -p -m <ref>"));
+    child->signal(SIGTERM);
+    REQUIRE(child->wait(30s).has_value());
+    INFO(child->out());
+    CHECK(child->out().starts_with("stopped by SIGTERM · "));
+    CHECK(child->out().contains("waiting   out of quota until "));
+}
+
+TEST_CASE("e2e: a run in a worktree of its own says where its work is", "[e2e]") {
+    ScriptedModel model{kModel};
+    model.main({{Call{"t0", "write", R"({"path":"tags.txt","content":"a\n"})"}},
+                {Say{report("Tag search is there")}}});
+    model.judge({ScriptedModel::met()});
+    const auto r = rig(std::move(model));
+    const auto ran = r.world.run(r.repo.root(), {"-w", "tags", "-p", "search by tag"});
+    REQUIRE(ran.has_value());
+    INFO(show(*ran));
+    CHECK(ran->exit.code == 0);
+    CHECK(ran->out.contains(
+        "The work is in .claude/worktrees/tags on lol/tags: 1 file not committed. This checkout "
+        "has none of it.\n"));
+}
+
+TEST_CASE("e2e: a worktree the model opened by itself is named at the end", "[e2e]") {
+    ScriptedModel model{kModel};
+    model.main({{Call{"t0",
+                      "bash",
+                      R"({"command":"git worktree add -q .claude/worktrees/x -b feat/x && )"
+                      R"(cd .claude/worktrees/x && echo a > health.txt && )"
+                      R"(git add health.txt"})"}},
+                {Call{"t1", "bash", R"({"command":"git commit -qm 'feat: health'"})"}},
+                {Say{report("Health is there")}}});
+    model.judge({ScriptedModel::met()});
+    const auto r = rig(std::move(model));
+    const auto ran = r.world.run(r.repo.root(), {"-p", "add health"});
+    REQUIRE(ran.has_value());
+    INFO(show(*ran));
+    CHECK(ran->exit.code == 0);
+    CHECK(
+        ran->out.contains("Not in this checkout: .claude/worktrees/x on feat/x: 1 commit not in "));
+}

@@ -1,8 +1,8 @@
 #include "lol/app/run_facts.hpp"
 
+#include "lol/agent/claims.hpp"
 #include "lol/agent/history.hpp"
 #include "lol/agent/judge.hpp"
-#include "lol/app/tool_facts.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -44,7 +44,30 @@ std::string plan_dir(const std::string& path) {
 }
 
 bool scratch(const std::string& path, const std::string& rel) {
-    return rel.starts_with("tmp/") || (rel.starts_with("../") && path.starts_with("/tmp/"));
+    return rel.starts_with("tmp/") ||
+           (rel.starts_with("../") &&
+            (path.starts_with("/tmp/") || path.contains("/scratchpad/"))); // $TMPDIR elsewhere
+}
+
+// `cd /repo/app && make test` → `cd app && make test`: a check is named from the repo's root, and
+// one that ran there without its `cd`.
+std::string from_root(std::string command, const fs::path& root) {
+    constexpr std::string_view kCd = "cd ";
+    constexpr std::string_view kAnd = " && ";
+    const auto end = command.find(kAnd);
+    if (!command.starts_with(kCd) || end == std::string::npos) {
+        return command;
+    }
+    const auto dir = command.substr(kCd.size(), end - kCd.size());
+    if (!dir.starts_with('/')) {
+        return command;
+    }
+    const auto rel = in_repo(dir, root);
+    if (rel.starts_with("..")) {
+        return command;
+    }
+    return (rel.empty() || rel == "." ? std::string{} : std::format("cd {} && ", rel)) +
+           command.substr(end + kAnd.size());
 }
 
 std::string text_arg(const provider::ToolCall& call, std::string_view key) {
@@ -170,6 +193,16 @@ void RunFacts::begin(PlanProgress from, std::vector<agent::PrEntry> prs) {
     begun_ = false;
     // main has none in flight now; an agent in the background works on into this run.
     std::erase_if(calls_, [](const auto& entry) { return entry.first.first == "main"; });
+    branch_prs_.erase("main"); // the user may have checked out another one since
+    checks_ = {};
+    trees_.clear();
+    for (auto& [key, pending] : calls_) {
+        pending.changes = 0; // counted from here
+    }
+}
+
+bool RunFacts::is_scratch(const std::string& path) const {
+    return scratch(path, in_repo(path, root_));
 }
 
 PlanProgress RunFacts::plan() const {
@@ -204,7 +237,8 @@ bool RunFacts::work_begun() const {
 
 void RunFacts::on_tool(std::string_view agent, const provider::ToolCall& call) {
     const std::scoped_lock lock(mutex_);
-    calls_.insert_or_assign({std::string{agent}, call.id}, call);
+    calls_.insert_or_assign({std::string{agent}, call.id},
+                            Pending{.call = call, .changes = checks_.changes(), .at = clock_()});
     // A review whose brief names no sha inspects the head the PR has now, not the one it has
     // when the report comes: a push meanwhile makes it a review of an older head.
     if (call.name == "task" && text_arg(call, "role") == "review") {
@@ -225,46 +259,110 @@ void RunFacts::on_tool_result(std::string_view agent, const provider::ToolResult
         if (node.empty()) {
             return;
         }
-        learned = ledger_facts_locked(agent, node.mapped(), result);
+        const auto& call = node.mapped().call;
+        note_checks_locked(agent, node.mapped(), result);
+        note_trees_locked(agent, call, result);
+        const auto prs = prs_of_locked(agent, call, result);
+        learned = ledger_facts_locked(agent, call, result, prs);
         review_heads_.erase({std::string{agent}, result.call_id});
-        note_result_locked(agent, node.mapped(), result);
+        note_result_locked(agent, call, result, prs);
     }
     for (const auto& entry : learned) {
         ledger_.upsert(entry);
     }
 }
 
+std::set<std::string> RunFacts::trees() const {
+    const std::scoped_lock lock(mutex_);
+    return trees_;
+}
+
+void RunFacts::note_trees_locked(std::string_view agent,
+                                 const provider::ToolCall& call,
+                                 const provider::ToolResult& result) {
+    for (auto& path : opened_trees(call)) {
+        trees_.insert(std::move(path));
+    }
+    constexpr std::string_view kTrees = ".claude/worktrees/";
+    if (const auto edit = edit_fact(call, result); edit && agent == "main") {
+        const std::string_view path = edit->path;
+        const auto at = path.find(kTrees);
+        const auto end = at == path.npos ? at : path.find('/', at + kTrees.size());
+        if (end != path.npos) {
+            trees_.emplace(path.substr(at, end - at));
+        }
+    }
+}
+
+void RunFacts::note_checks_locked(std::string_view agent,
+                                  const Pending& pending,
+                                  const provider::ToolResult& result) {
+    auto started = pending.changes;
+    const auto change = tree_change(pending.call);
+    if (const auto edit = edit_fact(pending.call, result);
+        change != TreeChange::none || (edit && !is_scratch(edit->path))) {
+        checks_.changed();
+        // `git pull && make test` checked what the pull brought.
+        started += change == TreeChange::before_checks ? 1U : 0U;
+    }
+    const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(clock_() - pending.at);
+    for (auto& check : check_facts(pending.call, result)) {
+        check.command = from_root(std::move(check.command), root_);
+        // A red one counts too: the green one before it is not how the PR stands.
+        gates_[std::string(agent)] = {.cmd = check.command, .exit = check.exit, .fresh = true};
+        checks_.ran(std::move(check), started, took);
+    }
+}
+
+std::vector<CheckList::Check> RunFacts::checks() const {
+    const std::scoped_lock lock(mutex_);
+    return checks_.checks();
+}
+
 void RunFacts::note_result_locked(std::string_view agent,
                                   const provider::ToolCall& call,
-                                  const provider::ToolResult& result) {
+                                  const provider::ToolResult& result,
+                                  const std::vector<PrEvent>& prs) {
     commands_ += call.name == "bash" ? 1U : 0U;
     begun_ = begun_ || (agent == "main" && !result.is_error && changes_something(call));
     if (const auto edit = edit_fact(call, result)) {
         note_file_locked(edit->path, call.name == "write");
     }
-    if (const auto pr = pr_event(call, result)) {
-        note_pr_locked(pr->number, pr->merged);
+    for (const auto& pr : prs) {
+        note_pr_locked(pr.number, pr.merged);
     }
+}
+
+// The PRs a call opened or merged, or a look says are merged. A merge that names none is of the
+// branch checked out: its PR is known when this agent opened it and has not left the branch since.
+std::vector<PrEvent> RunFacts::prs_of_locked(std::string_view agent,
+                                             const provider::ToolCall& call,
+                                             const provider::ToolResult& result) {
+    if (changes_branch(call)) {
+        branch_prs_.erase(std::string{agent});
+    }
+    auto prs = pr_events(call, result);
+    for (auto& pr : prs) {
+        if (!pr.merged) {
+            branch_prs_.insert_or_assign(std::string{agent}, pr.number);
+        } else if (const auto it = branch_prs_.find(agent);
+                   pr.of_branch && it != branch_prs_.end()) {
+            pr.number = it->second;
+        }
+    }
+    std::erase_if(prs, [](const PrEvent& pr) { return pr.number == 0; }); // which one is a guess
+    if (const auto merged = seen_merged(call, result); merged && ledger_.find(*merged)) {
+        prs.push_back({.number = *merged, .merged = true});
+    }
+    return prs;
 }
 
 std::vector<agent::PrEntry> RunFacts::ledger_facts_locked(std::string_view agent,
                                                           const provider::ToolCall& call,
-                                                          const provider::ToolResult& result) {
+                                                          const provider::ToolResult& result,
+                                                          const std::vector<PrEvent>& prs) {
     std::vector<agent::PrEntry> out;
-    if (result.is_error) {
-        return out;
-    }
     const std::string_view said = result.content;
-    if (call.name == "bash") {
-        if (check_fact(call, result)) {
-            if (const auto exit = agent::bash_exit_code(said)) {
-                gates_[std::string(agent)] = {
-                    .cmd = std::string(agent::first_line(text_arg(call, "command"), 200)),
-                    .exit = *exit,
-                    .fresh = true};
-            }
-        }
-    }
     // The agent's newest check goes with the PR it opens or reads next.
     const auto with_gate = [&](agent::PrEntry entry) {
         if (const auto it = gates_.find(agent); it != gates_.end() && it->second.fresh) {
@@ -274,7 +372,16 @@ std::vector<agent::PrEntry> RunFacts::ledger_facts_locked(std::string_view agent
         }
         return entry;
     };
-    if (call.name == "pr_write" && said.starts_with("created PR #")) {
+    if (call.name == "bash") {
+        for (const auto& pr : prs) {
+            out.push_back(
+                pr.merged
+                    ? agent::PrEntry{.number = pr.number, .state = "merged", .merged_at = now_iso()}
+                    : with_gate({.number = pr.number, .state = "open"}));
+        }
+    } else if (result.is_error) {
+        return out;
+    } else if (call.name == "pr_write" && said.starts_with("created PR #")) {
         out.push_back(with_gate({.number = number_after(said, "PR #"),
                                  .base = text_arg(call, "base"),
                                  .state = "open"}));
@@ -294,11 +401,6 @@ std::vector<agent::PrEntry> RunFacts::ledger_facts_locked(std::string_view agent
         if (auto entry = agent::pr_entry_of_status(said); entry && ledger_.find(entry->number)) {
             out.push_back(with_gate(std::move(*entry)));
         }
-    } else if (const auto pr = pr_event(call, result); pr && pr->number > 0) {
-        out.push_back(
-            pr->merged
-                ? agent::PrEntry{.number = pr->number, .state = "merged", .merged_at = now_iso()}
-                : with_gate({.number = pr->number, .state = "open"}));
     } else if (call.name == "task" && text_arg(call, "role") == "review") {
         const auto brief = text_arg(call, "prompt");
         Review review{
@@ -338,6 +440,9 @@ std::optional<agent::PrEntry> RunFacts::reviewed(const Review& review,
 }
 
 void RunFacts::on_mail(std::string_view from, std::string_view /*to*/, std::string_view text) {
+    if (!agent::report_mail(text)) {
+        return; // a word from the middle of a review is not the review
+    }
     std::optional<agent::PrEntry> entry;
     {
         const std::scoped_lock lock(mutex_);

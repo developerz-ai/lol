@@ -363,7 +363,7 @@ TEST_CASE("e2e: lol -p --json sends the questions as an ask event before done", 
     REQUIRE(events.size() >= 2);
     const auto& ask = events[events.size() - 2];
     CHECK(ask.at("t").as_string() == "ask");
-    CHECK(ask.at("continue").as_string() == "lol -c -p '<answers>'");
+    CHECK(ask.at("continue").as_string() == "lol -c -p --json '<answers>'");
     REQUIRE(ask.at("questions").as_array().size() == 2);
     CHECK(ask.at("questions").as_array()[0].at("q").as_string() == "Pay for a plan?");
     CHECK(ask.at("questions").as_array()[0].at("why").as_string() == "workers cost a third");

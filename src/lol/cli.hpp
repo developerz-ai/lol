@@ -56,6 +56,11 @@ struct ParseError {
 
 [[nodiscard]] std::expected<Command, ParseError> parse(std::span<const std::string_view> args);
 
+// The command that goes on with a headless run started as `run`, with the caps and the worktree it
+// had: `lol -c -p --max-cost 5`. `answers`: it stopped to ask, and its answers go in the place of
+// `<answers>`. The model is the session's, so it is not named.
+[[nodiscard]] std::string next_command(const Run& run, bool answers);
+
 // The help for `topic` (a subcommand name), or for the whole CLI when it is empty or unknown.
 [[nodiscard]] std::string_view help_text(std::string_view topic = {});
 

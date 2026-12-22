@@ -4,8 +4,10 @@
 #include <boost/json/serialize.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 using namespace lol;
@@ -25,6 +27,13 @@ provider::ToolResult result(std::string text, bool error = false) {
     return {.call_id = "c1", .content = std::move(text), .is_error = error};
 }
 
+// The one PR a call opened or merged.
+std::optional<PrEvent> pr_event(const provider::ToolCall& c, const provider::ToolResult& r) {
+    const auto events = pr_events(c, r);
+    CHECK(events.size() <= 1);
+    return events.empty() ? std::nullopt : std::optional{events.front()};
+}
+
 } // namespace
 
 TEST_CASE("app facts: what is no PR, edit or check is not reported as one", "[app]") {
@@ -38,9 +47,9 @@ TEST_CASE("app facts: what is no PR, edit or check is not reported as one", "[ap
     CHECK_FALSE(pr_event(call("pr_write", R"({"action":"merge"})"),
                          result("PR #12 queued to merge (state OPEN) at head abc")));
     CHECK_FALSE(edit_fact(call("edit", R"({"path":"a"})"), result("old matches 2 places", true)));
-    CHECK_FALSE(check_fact(bash("cat test/x.sh"), result("exit=0 (3 ms)")));
-    CHECK_FALSE(check_fact(bash("ls"), result("exit=0 (3 ms)")));
-    CHECK_FALSE(check_fact(bash("make test"), result("task t1 started (pgid 9)")));
+    CHECK(check_facts(bash("cat test/x.sh"), result("exit=0 (3 ms)")).empty());
+    CHECK(check_facts(bash("ls"), result("exit=0 (3 ms)")).empty());
+    CHECK(check_facts(bash("make test"), result("task t1 started (pgid 9)")).empty());
     // The exit code is another command's.
     const auto green = result("exit=0 (3 ms)");
     for (const auto* const masked : {"make test || true",
@@ -49,7 +58,7 @@ TEST_CASE("app facts: what is no PR, edit or check is not reported as one", "[ap
                                      "make test & echo started",
                                      "make test\\ntrue"}) {
         INFO(masked);
-        CHECK_FALSE(check_fact(bash(masked), green));
+        CHECK(check_facts(bash(masked), green).empty());
     }
     CHECK_FALSE(pr_event(bash("gh pr merge 7 || gh pr view 7"), green));
     CHECK_FALSE(pr_event(bash("gh pr merge 7; gh pr view 7"), green));
@@ -75,9 +84,10 @@ TEST_CASE("app facts: PRs from pr_write and from gh in bash", "[app]") {
                    result("exit=0 (9 ms)")) == PrEvent{.number = 7, .merged = true});
     CHECK(pr_event(call("bash", R"({"command":"cd a && GH_HOST=h gh pr merge 7"})"),
                    result("exit=0 (9 ms)")) == PrEvent{.number = 7, .merged = true});
-    // The command names none.
-    CHECK(pr_event(call("bash", R"({"command":"gh pr merge --squash"})"),
-                   result("exit=0 (9 ms)")) == PrEvent{.number = 0, .merged = true});
+    // The command names none: it is the one of the branch checked out.
+    CHECK(
+        pr_event(call("bash", R"({"command":"gh pr merge --squash"})"), result("exit=0 (9 ms)")) ==
+        PrEvent{.number = 0, .merged = true, .of_branch = true});
 }
 
 TEST_CASE("app facts: tool lines", "[app]") {
@@ -95,16 +105,18 @@ TEST_CASE("app facts: tool lines", "[app]") {
         tool_line_of(call("bash", R"({"command":"gh pr merge 7"})"), result("exit=0 (9 ms)"));
     CHECK(merged.name == "PR");
     CHECK(merged.summary == "#7 merged");
-    CHECK(check_fact(call("bash", R"({"command":"cd app && make test"})"), red) ==
-          "cd app && make test (exit 2)"); // which one failed, when two directories have one
+    // Which one failed, when two directories have one.
+    CHECK(check_facts(call("bash", R"({"command":"cd app && make test"})"), red) ==
+          std::vector<CheckFact>{{"cd app && make test", 2}});
     for (const auto* const own : {"make test 2>&1",
                                   "make test &> out.log",
                                   "make test ARGS='a|b;c'",
                                   "make test ARGS=a\\\\;b",
                                   "make test\\n"}) {
         INFO(own);
-        CHECK(check_fact(call("bash", R"({"command":")" + std::string{own} + "\"}"),
-                         result("exit=0 (3 ms)")));
+        CHECK(check_facts(call("bash", R"({"command":")" + std::string{own} + "\"}"),
+                          result("exit=0 (3 ms)"))
+                  .size() == 1);
     }
 }
 
@@ -301,4 +313,189 @@ TEST_CASE("app facts: looking around does not begin the work, a first change doe
         INFO(change.name << " " << boost::json::serialize(change.args));
         CHECK(changes_something(change));
     }
+}
+
+TEST_CASE("app facts: a check whose exit code the shell line still tells is reported", "[app]") {
+    struct Case {
+        std::string_view line;
+        std::string_view result;
+        std::vector<CheckFact> facts;
+    };
+
+    for (const auto& c : {
+             // The last list of a line is the one its exit code is of.
+             Case{"cd app\nmake test", "exit=0 (3 ms)", {{"cd app && make test", 0}}},
+             Case{"export CI=1; make test 2>&1", "exit=2 (3 ms)\nboom", {{"make test", 2}}},
+             Case{"[ -d b ] || mkdir b; make test", "exit=0 (3 ms)", {{"make test", 0}}},
+             Case{"cd a && make build &&\n  make test  # both", // a line that goes on
+                  "exit=0 (3 ms)",
+                  {{"cd a && make build && make test", 0}}},
+             // Not the message before it: the check has to stay in the 80 columns.
+             Case{"git add -A && git commit -m 'a long message, as they are' && make test",
+                  "exit=0 (3 ms)",
+                  {{"make test", 0}}},
+             // The bash tool tells the codes of a pipe (15 § 3).
+             Case{"make test 2>&1 | tail -20",
+                  "exit=0 (3 ms)\n1 failed\n[exit codes of the pipe: 2 0]",
+                  {{"make test", 2}}},
+             Case{"make build && make test 2>&1 | grep -v ok | tail -5",
+                  "exit=0 (3 ms)\n[exit codes of the pipe: 0 1 0]",
+                  {{"make build && make test", 0}}},
+             // The pipe's own exit code, when the line asked for it.
+             Case{"set -o pipefail; make test | tee log", "exit=2 (3 ms)", {{"make test", 2}}},
+             Case{"set -euo pipefail\nmake build\nmake test 2>&1 | tail -3",
+                  "exit=0 (3 ms)",
+                  {{"make build && make test", 0}}},
+             // Printed by the line itself.
+             Case{"make test > /tmp/log 2>&1; echo \"exit: $?\"; tail -3 /tmp/log",
+                  "exit=0 (3 ms)\nexit: 1\n3 failed",
+                  {{"make test", 1}}},
+             Case{"make test 2>&1 | tail -5; echo \"tests=${PIPESTATUS[0]}\"",
+                  "exit=0 (3 ms)\nok\ntests=0",
+                  {{"make test", 0}}},
+             Case{"make lint; echo \"exit $?\"; make test; echo \"exit $?\"",
+                  "exit=0 (3 ms)\nexit 0\nexit 2",
+                  {{"make lint", 0}, {"make test", 2}}},
+             Case{"make test; echo $?", "exit=0 (3 ms)\nok\n1", {{"make test", 1}}},
+             Case{"make test > log 2>&1; rc=$?; tail -3 log; exit $rc",
+                  "exit=2 (3 ms)\nboom",
+                  {{"make test", 2}}},
+             Case{"make test | tail -3; rc=${PIPESTATUS[0]}; echo \"rc=$rc\"",
+                  "exit=0 (3 ms)\nok\nrc=0",
+                  {{"make test", 0}}},
+         }) {
+        CAPTURE(c.line);
+        CHECK(check_facts(shell(c.line), result(std::string{c.result})) == c.facts);
+    }
+}
+
+TEST_CASE("app facts: a check whose exit code the shell line hides is left out", "[app]") {
+    for (const auto& [line, said] : std::vector<std::pair<std::string_view, std::string_view>>{
+             {"make test || echo FAILED", "exit=0 (3 ms)"},
+             {"true || make test", "exit=0 (3 ms)"}, // it never ran
+             {"if make test; then echo ok; fi", "exit=0 (3 ms)"},
+             {"! make test", "exit=0 (3 ms)"},
+             {"make test & wait", "exit=0 (3 ms)"},
+             {"make test 2>&1 | tail -5", "exit=0 (3 ms)\n[exit codes of the pipe: 0 0 0]"},
+             {"make test 2>&1 | tail -5; ls", "exit=0 (3 ms)\n[exit codes of the pipe: 0 0]"},
+             {"make build && make test | tail -5", "exit=1 (3 ms)"}, // which one is not known
+             {"set -o pipefail; set +o pipefail; make test | tail", "exit=0 (3 ms)"},
+             // The program prints the same line: which one is the shell's is not known.
+             {"make test; echo \"exit $?\"; ls", "exit=0 (3 ms)\nexit 0\nexit 1"},
+             {"make test; echo \"exit $?\"", "exit=0 (3 ms)\n[output cut]"},
+             {"make test; echo \"exit $?\" >> log", "exit=0 (3 ms)\nexit 0"},
+             {"make test; echo $?; ls", "exit=0 (3 ms)\n0\na"},
+         }) {
+        CAPTURE(line, said);
+        CHECK(check_facts(shell(line), result(std::string{said})).empty());
+    }
+}
+
+TEST_CASE("app facts: a merge is read from the forms gh takes", "[app]") {
+    const auto done = result("exit=0 (9 ms)");
+    const auto merged = PrEvent{.number = 7, .merged = true};
+    for (const auto* const line : {"gh pr merge --squash --delete-branch 7",
+                                   "gh pr merge '#7' -s",
+                                   "gh pr merge https://github.com/o/r/pull/7 --squash",
+                                   "gh pr merge -t 'feat: 12 more' -b '' 7 --squash",
+                                   "gh -R o/r pr merge 7",
+                                   "gh pr merge -R o/r 7 -d",
+                                   "GH_TOKEN=\"$(cat t)\" gh pr merge 7",
+                                   "timeout 60 gh pr merge 7 --squash",
+                                   "cd a\ngh pr merge 7 --squash",
+                                   // It says why when it fails: silence is a merge.
+                                   "gh pr merge 7 --squash 2>&1 | tail -3",
+                                   "gh pr merge 7 --squash || true"}) {
+        CAPTURE(line);
+        CHECK(pr_event(shell(line), done) == merged);
+    }
+    CHECK(pr_event(shell("gh pr create --fill && gh pr merge --squash"),
+                   result("exit=0 (9 ms)\nhttps://github.com/o/r/pull/7")) == merged);
+    CHECK(pr_event(shell("gh api -X PUT repos/o/r/pulls/7/merge -f merge_method=squash"),
+                   result("exit=0 (9 ms)\n{\"sha\":\"a\",\"merged\":true,\"message\":\"m\"}")) ==
+          merged);
+    // Opened, and what came after it on the line failed.
+    CHECK(pr_event(shell("gh pr create --fill && gh pr checks --watch"),
+                   result("exit=1 (9 s)\nhttps://github.com/o/r/pull/7\nbuild\tfail", true)) ==
+          PrEvent{.number = 7});
+
+    for (const auto& [line, said] : std::vector<std::pair<std::string_view, std::string_view>>{
+             {"NOTE=\"gh pr merge 7\" true", ""},
+             {"NOTE=\"x gh pr merge 7\" true", ""},
+             {"gh pr merge 7 --disable-auto", ""},
+             {"gh pr merge 7 --squash 2>&1 | tail -3", "\nX Pull request #7 is not mergeable"},
+             {"gh pr merge 7 --squash 2>/dev/null | cat", ""},
+             {"gh pr merge 7 --squash 2>/dev/null || true", ""},
+             {"gh pr merge --help", "\nMerge a pull request"},
+             {"gh api repos/o/r/pulls/7/merge", ""}}) {
+        CAPTURE(line);
+        CHECK_FALSE(pr_event(shell(line), result("exit=0 (9 ms)" + std::string{said})));
+    }
+    // GitHub answers a push with a /pull/ link of its own.
+    CHECK(pr_event(shell("git push -u origin feat/x && gh pr create --fill"),
+                   result("exit=0 (9 ms)\nremote: Create a pull request for 'feat/x' on GitHub by "
+                          "visiting:\nremote:   https://github.com/o/r/pull/new/feat/x\n"
+                          "https://github.com/o/r/pull/7")) == PrEvent{.number = 7});
+    CHECK(pr_events(shell("gh pr merge 6 -s && gh pr create --fill"),
+                    result("exit=0 (9 ms)\nhttps://github.com/o/r/pull/7")) ==
+          std::vector<PrEvent>{{.number = 6, .merged = true}, {.number = 7}});
+    // A branch or a variable names one that is not known here.
+    CHECK(pr_event(shell("gh pr merge feat/x --squash"), done) == PrEvent{.merged = true});
+    CHECK(pr_event(shell("gh pr merge \"$PR\" --squash"), done) == PrEvent{.merged = true});
+    // It was there before: gh names it, and nothing was opened.
+    CHECK_FALSE(pr_event(
+        shell("gh pr create --fill"),
+        result("exit=1 (9 ms)\na pull request for branch \"x\" into branch \"main\" already "
+               "exists:\nhttps://github.com/o/r/pull/7",
+               true)));
+}
+
+TEST_CASE("app facts: a look at a PR that says merged is a fact about it", "[app]") {
+    CHECK(seen_merged(shell("gh pr view 7 --json state -q .state"),
+                      result("exit=0 (9 ms)\nMERGED")) == 7);
+    CHECK(seen_merged(shell("gh pr merge 7 --squash --auto; gh pr view 7 --json number,state"),
+                      result("exit=0 (9 ms)\n{\"number\":7,\"state\":\"MERGED\"}")) == 7);
+    CHECK(seen_merged(shell("gh pr view"),
+                      result("exit=0 (9 ms)\ntitle:\tx\nstate:\tMERGED\nnumber:\t7\n")) == 7);
+    CHECK(seen_merged(call("pr", R"({"pr":7})"),
+                      result("verdict: merged\npr: #7 (MERGED) https://x/pull/7\nhead: abc")) == 7);
+
+    CHECK_FALSE(seen_merged(shell("gh pr view 7 --json state"),
+                            result("exit=0 (9 ms)\n{\"state\":\"OPEN\"}")));
+    CHECK_FALSE(seen_merged(shell("gh pr view 7; gh pr view 8"),
+                            result("exit=0 (9 ms)\nMERGED\nOPEN"))); // which one
+    CHECK_FALSE(seen_merged(shell("gh pr view 7"),
+                            result("exit=0 (9 ms)\ntitle:\tMERGED states\nstate:\tOPEN")));
+    CHECK_FALSE(seen_merged(shell("grep MERGED log"), result("exit=0 (9 ms)\nMERGED")));
+}
+
+TEST_CASE("app facts: the worktrees a command line opens", "[app]") {
+    using Paths = std::vector<std::string>;
+    CHECK(opened_trees(shell("git worktree add .claude/worktrees/x -b feat/x")) ==
+          Paths{".claude/worktrees/x"});
+    CHECK(opened_trees(shell("cd /r && git -C . worktree add -b feat/x --quiet ../x main && ls")) ==
+          Paths{"../x"});
+    CHECK(opened_trees(shell("git worktree add --detach 'a b' HEAD; git worktree add c")) ==
+          Paths{"a b", "c"});
+    CHECK(opened_trees(shell("git worktree list; echo git worktree add x")).empty());
+    CHECK(opened_trees(shell("git worktree add")).empty());
+}
+
+TEST_CASE("app facts: a check that failed behind a pipe shows as failed", "[app]") {
+    const auto piped = call("bash", R"({"command":"make test 2>&1 | tail -5"})");
+    const auto red = result("exit=0 (4 s)\nboom\n[exit codes of the pipe: 2 0]");
+    CHECK(worth_showing(piped, red));
+    CHECK_FALSE(tool_line_of(piped, red).ok);
+    CHECK(tool_line_of(piped, red).note == "(exit 2)");
+    // Output without a last newline, and a log named after a cut.
+    for (const auto* const said :
+         {"boom[exit codes of the pipe: 2 0]",
+          "boom\n[exit codes of the pipe: 2 0]\nfull output: /tmp/x.log",
+          "[exit codes of the pipe: 0 0]\n[exit codes of the pipe: 2 0]"}) {
+        CAPTURE(said);
+        CHECK(tool_line_of(piped, result(std::string{"exit=0 (4 s)\n"} + said)).note == "(exit 2)");
+    }
+    const auto green = result("exit=0 (4 s)\nok\n[exit codes of the pipe: 0 0]");
+    CHECK_FALSE(worth_showing(piped, green));
+    CHECK(tool_line_of(piped, green).ok);
 }

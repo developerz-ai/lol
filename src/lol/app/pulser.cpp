@@ -10,6 +10,7 @@
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/post.hpp>
 
+#include <atomic>
 #include <charconv>
 #include <cstdlib>
 #include <exception>
@@ -24,7 +25,8 @@ namespace asio = boost::asio;
 
 namespace {
 
-constexpr int kMaxTokens = 4096; // four lines, with room for a model that thinks first
+constexpr int kMaxTokens = 4096; // four lines, with room for a model that cannot but think
+constexpr int kCutsInARow = 2;   // then this model does not fit a pulse in there
 
 using Reply = std::expected<ui::Pulse, std::string>;
 
@@ -32,12 +34,15 @@ asio::awaitable<Reply> write_pulse(agent::Model& model,
                                    std::string session_secret,
                                    std::string model_ref,
                                    std::string prompt,
-                                   std::optional<std::chrono::seconds> pace) {
+                                   std::optional<std::chrono::seconds> pace,
+                                   std::atomic<int>& cut) {
     const std::vector<provider::Message> messages{agent::user_message(std::move(prompt))};
     provider::Request req;
     req.model = std::move(model_ref);
     req.messages = messages;
     req.max_tokens = kMaxTokens;
+    req.reasoning = provider::Reasoning::off; // it retells a state: nothing to think about
+    req.reasoning_chosen = true;
     req.agent = "pulse";
     req.session_secret = std::move(session_secret);
     req.cache = false; // nothing reads a cache written for one pulse
@@ -47,6 +52,12 @@ asio::awaitable<Reply> write_pulse(agent::Model& model,
         co_return std::unexpected(provider::describe(reply.error()));
     }
     auto pulse = ui::parse_pulse(provider::text_of(*reply));
+    if (reply->stop != provider::StopReason::max_tokens) {
+        cut = 0;
+    } else if (!pulse) {
+        ++cut;
+        co_return std::unexpected("the model spent all its tokens before it wrote one");
+    }
     if (!pulse) {
         co_return std::unexpected(std::move(pulse.error().message));
     }
@@ -119,24 +130,31 @@ bool Pulser::start(std::string model_ref,
         running_ = true;
         dropped_ = false;
         if (prompt) { // posted under the lock: a cancel() comes after it on the strand
-            asio::post(
-                strand_,
-                [this,
-                 model_ref = std::move(model_ref),
-                 prompt = std::move(*prompt),
-                 pace,
-                 finish = std::move(finish)]() mutable {
-                    asio::co_spawn(
-                        strand_,
-                        write_pulse(
-                            model_, session_secret_, std::move(model_ref), std::move(prompt), pace),
-                        asio::bind_cancellation_slot(signal_->slot(), std::move(finish)));
-                });
+            asio::post(strand_,
+                       [this,
+                        model_ref = std::move(model_ref),
+                        prompt = std::move(*prompt),
+                        pace,
+                        finish = std::move(finish)]() mutable {
+                           asio::co_spawn(
+                               strand_,
+                               write_pulse(model_,
+                                           session_secret_,
+                                           std::move(model_ref),
+                                           std::move(prompt),
+                                           pace,
+                                           cut_),
+                               asio::bind_cancellation_slot(signal_->slot(), std::move(finish)));
+                       });
             return true;
         }
     }
     finish(nullptr, std::unexpected(std::move(prompt.error())));
     return true;
+}
+
+bool Pulser::hopeless() const {
+    return cut_ >= kCutsInARow;
 }
 
 void Pulser::cancel() {

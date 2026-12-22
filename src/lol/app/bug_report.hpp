@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -30,6 +31,10 @@ struct BugReport {
     std::string markdown;
     std::string link; // to a new issue, with a title and a short body
 };
+
+// `home`, and any `/home/<name>` or `/Users/<name>`, as `~` wherever it is in `text`: the name is
+// the user's, and what this goes into is public.
+[[nodiscard]] std::string without_homes(std::string text, std::string_view home);
 
 // Never fails: what cannot be read is said in the report.
 [[nodiscard]] BugReport make_bug_report(const BugInput& input);

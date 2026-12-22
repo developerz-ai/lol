@@ -1,0 +1,532 @@
+#include "lol/app/command_line.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <charconv>
+#include <initializer_list>
+#include <set>
+#include <utility>
+
+namespace lol::app {
+
+namespace {
+
+// The delimiter of the here-document that `rest` opens (`<<EOF`, `<<-'EOF'`); empty for none.
+std::string_view heredoc(std::string_view rest) {
+    if (!rest.starts_with("<<") || rest.starts_with("<<<")) {
+        return {};
+    }
+    rest.remove_prefix(rest.starts_with("<<-") ? 3 : 2);
+    rest.remove_prefix(std::min(rest.find_first_not_of(" \t\\\"'"), rest.size()));
+    return rest.substr(0, rest.find_first_of(" \t\n\\\"';&|<>()"));
+}
+
+// Where the here-document whose body starts at `at` ends: the newline after its last line. npos
+// when nothing closes it, as it is none then: `$((a << b))`.
+std::size_t heredoc_end(std::string_view line, std::size_t at, std::string_view delimiter) {
+    while (at < line.size()) {
+        const auto end = std::min(line.find('\n', at), line.size());
+        auto row = line.substr(at, end - at);
+        row.remove_prefix(std::min(row.find_first_not_of('\t'), row.size()));
+        if (row == delimiter) {
+            return end;
+        }
+        at = end + 1;
+    }
+    return std::string_view::npos;
+}
+
+// Drops what can stand before a command: blanks, `(`, and a line that goes on (`\` and a newline).
+void skip_blank(std::string_view& command) {
+    for (;;) {
+        command.remove_prefix(std::min(command.find_first_not_of(" \t\n("), command.size()));
+        if (!command.starts_with("\\\n")) {
+            return;
+        }
+        command.remove_prefix(2);
+    }
+}
+
+// `nest`: a `"$(…` is a shell of its own, part of its word. Off when its parentheses never close
+// (`${x%(*}` opens one): the line is read again without it.
+std::vector<Command> commands_of(std::string_view line, bool nest) {
+    while (!line.empty() && std::string_view{" \t\n"}.contains(line.back())) {
+        line.remove_suffix(1);
+    }
+    std::vector<Command> out;
+    std::size_t begin = 0;
+    const auto cut = [&](std::size_t end, Then then) {
+        auto command = line.substr(begin, end - begin);
+        skip_blank(command);
+        if (!command.empty()) {
+            out.push_back({.text = command, .then = then});
+        } else if (!out.empty() && out.back().then == Then::next) {
+            out.back().then = then; // `a # why`, `a;`: what follows comes only now
+        }
+    };
+    char quote = 0;
+    // The open parentheses of each `"$(…` this is in: a shell of its own, part of that word.
+    std::vector<int> nested;
+    std::string_view document; // a here-document whose body starts on the next line
+    std::set<std::string_view> unclosed;
+    for (std::size_t i = 0; i < line.size(); ++i) {
+        const char c = line[i];
+        const char next = i + 1 < line.size() ? line[i + 1] : '\0';
+        if (c == '\\' && quote != '\'') {
+            ++i;
+        } else if (nest && quote == '"' && c == '$' && next == '(') {
+            nested.push_back(0);
+            quote = 0;
+            ++i;
+        } else if (quote != 0) {
+            quote = c == quote ? '\0' : quote;
+        } else if (c == '"' || c == '\'') {
+            quote = c;
+        } else if (c == '#' && (i == 0 || std::string_view{" \t\n;&|("}.contains(line[i - 1]))) {
+            // A comment: an apostrophe in it quotes nothing.
+            const auto end = std::min(line.find('\n', i), line.size());
+            if (nested.empty()) {
+                cut(i, Then::next);
+                begin = end;
+            }
+            i = end - 1;
+        } else if (c == '<' && next == '<') {
+            const auto opened = heredoc(line.substr(i));
+            document = opened.empty() ? document : opened; // `<<<` is none, and ends none
+            i += opened.empty() ? 2U : 1U;
+        } else if (c == '\n' && !document.empty()) {
+            const auto delimiter = std::exchange(document, {});
+            // One that nothing closes is looked for once, however often it comes.
+            const auto end = unclosed.contains(delimiter) ? std::string_view::npos
+                                                          : heredoc_end(line, i + 1, delimiter);
+            if (end == std::string_view::npos) {
+                unclosed.insert(delimiter);
+                --i; // no here-document: the newline counts as one
+                continue;
+            }
+            if (nested.empty()) {
+                cut(i, Then::next);
+                begin = std::min(end + 1, line.size());
+            }
+            i = end;
+        } else if (!nested.empty()) {
+            if (c == '(') {
+                ++nested.back();
+            } else if (c == ')' && nested.back()-- == 0) {
+                nested.pop_back();
+                quote = '"';
+            }
+        } else if (c == '&' && (next == '>' || (i > 0 && line[i - 1] == '>'))) {
+            continue; // `&>file`, `2>&1`
+        } else if (std::string_view{";|&\n"}.contains(c)) {
+            const bool twice = next == c && (c == '&' || c == '|');
+            cut(i,
+                c == '&'   ? (twice ? Then::if_ok : Then::background)
+                : c == '|' ? (twice ? Then::if_failed : Then::pipe)
+                           : Then::next);
+            i += twice || (c == '|' && next == '&') ? 1U : 0U; // `|&` is a pipe too
+            begin = i + 1;
+        }
+    }
+    if (!nested.empty()) {
+        return commands_of(line, false);
+    }
+    cut(line.size(), Then::end);
+    return out;
+}
+
+// The number that is all of `text`.
+std::optional<int> number(std::string_view text) {
+    int n = 0;
+    const auto [at, ec] = std::from_chars(text.data(), text.data() + text.size(), n);
+    return ec == std::errc{} && at == text.data() + text.size() && !text.empty() ? std::optional{n}
+                                                                                 : std::nullopt;
+}
+
+std::vector<std::string_view> rows_of(std::string_view text) {
+    std::vector<std::string_view> out;
+    while (!text.empty()) {
+        const auto end = std::min(text.find('\n'), text.size());
+        out.push_back(text.substr(0, end));
+        text.remove_prefix(std::min(end + 1, text.size()));
+    }
+    return out;
+}
+
+// What the bash tool says of a pipe that hides a check's exit code (15 § 3): the last one in
+// `output`, as a program can print such a row too. Behind output without a last newline it stands
+// on that output's row.
+std::vector<int> pipe_codes(std::string_view output) {
+    constexpr std::string_view kSaid = "[exit codes of the pipe: ";
+    const auto at = output.rfind(kSaid);
+    if (at == output.npos) {
+        return {};
+    }
+    output.remove_prefix(at + kSaid.size());
+    const auto end = output.find_first_of("]\n");
+    if (end == output.npos || output[end] != ']') {
+        return {};
+    }
+    std::vector<int> out;
+    for (const auto& word : words_of(output.substr(0, end))) {
+        out.push_back(number(word).value_or(-1));
+    }
+    return out;
+}
+
+constexpr std::string_view kStatus = "$?";
+constexpr std::string_view kPiped = "${PIPESTATUS[0]}";
+
+// An `echo` that prints an exit code: the text around it.
+struct Echo {
+    std::string before;
+    std::string after;
+
+    bool operator==(const Echo&) const = default;
+};
+
+// `echo "exit: $?"`, where `code` is how the line writes the exit code.
+std::optional<Echo> echo_of(std::span<const std::string> words, std::string_view code) {
+    if (words.empty() || words.front() != "echo") {
+        return std::nullopt;
+    }
+    std::string text;
+    for (const auto& word : words.subspan(1)) {
+        if (word == ">&2" || word == "1>&2" || (text.empty() && word == "-e")) {
+            continue;
+        }
+        if (word.contains('>')) {
+            return std::nullopt; // it goes to a file
+        }
+        text += (text.empty() ? "" : " ") + word;
+    }
+    const auto at = text.find(code);
+    if (at == std::string::npos) {
+        return std::nullopt;
+    }
+    Echo out{.before = text.substr(0, at), .after = text.substr(at + code.size())};
+    // Anything else the shell fills in, or a longer name, is a text not known here.
+    const bool plain = out.before.find_first_of("$`") == std::string::npos &&
+                       out.after.find_first_of("$`") == std::string::npos;
+    const bool whole =
+        !code.starts_with('$') || code == kStatus || code.ends_with('}') || out.after.empty() ||
+        (std::isalnum(static_cast<unsigned char>(out.after[0])) == 0 && out.after[0] != '_');
+    return plain && whole ? std::optional{std::move(out)} : std::nullopt;
+}
+
+std::optional<int> printed(const Echo& echo, std::string_view row) {
+    if (row.size() <= echo.before.size() + echo.after.size() || !row.starts_with(echo.before) ||
+        !row.ends_with(echo.after)) {
+        return std::nullopt;
+    }
+    return number(
+        row.substr(echo.before.size(), row.size() - echo.before.size() - echo.after.size()));
+}
+
+} // namespace
+
+std::vector<Command> commands_of(std::string_view line) {
+    return commands_of(line, true);
+}
+
+Words words_of(std::string_view command) {
+    Words out;
+    std::string word;
+    bool open = false;
+    char quote = 0;
+    for (std::size_t i = 0; i < command.size(); ++i) {
+        const char c = command[i];
+        if (c == '\\' && quote != '\'' && i + 1 < command.size()) {
+            if (command[++i] != '\n') { // else the line goes on
+                word += command[i];
+                open = true;
+            }
+        } else if (quote != 0) {
+            if (c == quote) {
+                quote = 0;
+            } else {
+                word += c;
+            }
+        } else if (c == '"' || c == '\'') {
+            quote = c;
+            open = true;
+        } else if (std::string_view{" \t\r\n()"}.contains(c)) {
+            if (open) {
+                out.push_back(std::exchange(word, {}));
+            }
+            open = false;
+        } else {
+            word += c;
+            open = true;
+        }
+    }
+    if (open) {
+        out.push_back(std::move(word));
+    }
+    return out;
+}
+
+std::span<const std::string> program_of(std::span<const std::string> words) {
+    // What runs another command, with the letters of its options that take a value: the words after
+    // them are that command.
+    struct Runner {
+        std::string_view name;
+        std::string_view with_value;
+    };
+
+    static constexpr std::array<Runner, 17> kRunners{{{"sudo", "ugpCh"},
+                                                      {"env", "uC"},
+                                                      {"command", ""},
+                                                      {"exec", "a"},
+                                                      {"nohup", ""},
+                                                      {"nice", "n"},
+                                                      {"time", "fo"},
+                                                      {"timeout", "ks"},
+                                                      {"xargs", "InPLsdEa"},
+                                                      {"heavy", ""},
+                                                      {"then", ""},
+                                                      {"do", ""},
+                                                      {"else", ""},
+                                                      {"if", ""},
+                                                      {"while", ""},
+                                                      {"!", ""},
+                                                      {"{", ""}}};
+    const Runner* runner = nullptr;
+    while (!words.empty()) {
+        const std::string_view word = words.front();
+        std::size_t skip = 1;
+        if (const auto found = std::ranges::find(kRunners, word, &Runner::name);
+            found != kRunners.end()) {
+            runner = &*found;
+        } else if (runner != nullptr && word.starts_with('-')) {
+            skip = word.size() == 2 && runner->with_value.contains(word[1]) ? 2 : 1;
+        } else if (!(word.contains('=') &&
+                     !word.starts_with('-')) && // `A=1 rm`
+                                                // The value of a long option (`--max-procs 4`) or a
+                                                // duration (`timeout 5m`).
+                   !(runner != nullptr &&
+                     word.find_first_of("0123456789") == (word.starts_with('.') ? 1U : 0U) &&
+                     word.find_first_not_of("0123456789.smhd") == word.npos)) {
+            break;
+        }
+        words = words.subspan(std::min(skip, words.size()));
+    }
+    return words;
+}
+
+std::string one_line(std::string_view command) {
+    command = command.substr(0, command.find_last_not_of(" \t\n)") + 1);
+    std::string out;
+    for (std::size_t at = 0; at < command.size();) {
+        const auto end = std::min(command.find('\n', at), command.size());
+        const auto row = command.substr(at, end - at);
+        if (end == command.size() || !row.ends_with('\\')) {
+            out += row;
+            return out + (end == command.size() ? "" : " …");
+        }
+        out += row.substr(0, row.size() - 1); // it goes on
+        while (out.ends_with(' ')) {
+            out.pop_back();
+        }
+        out += ' ';
+        at = std::min(command.find_first_not_of(" \t", end + 1), command.size());
+    }
+    return out;
+}
+
+std::size_t LineExits::pipe_first(std::size_t i) const {
+    while (i > 0 && commands_[i - 1].then == Then::pipe) {
+        --i;
+    }
+    return i;
+}
+
+LineExits::LineExits(std::span<const Command> commands, int exit, std::string_view output)
+    : commands_(commands) {
+    split();
+    if (lists_.empty()) {
+        return;
+    }
+    if (auto& last = lists_.back(); commands_.back().then == Then::end) {
+        tell(last, exit);
+        const auto from = pipe_first(last.last - 1);
+        if (auto codes = pipe_codes(output); codes.size() == last.last - from && codes.size() > 1) {
+            last.pipe = std::move(codes);
+            last.before = 0; // the pipe ran
+        }
+    }
+    read_printed(exit, output);
+}
+
+// `list` ended with `code`, as `$?` has it.
+void LineExits::tell(List& list, int code) const {
+    list.exit = code;
+    // A code above 0 behind a pipe may be the pipe's last command's: `a && b | grep x`.
+    const bool piped = pipe_first(list.last - 1) != list.last - 1;
+    list.before = !piped || list.pipefail || code == 0 ? std::optional{code} : std::nullopt;
+}
+
+void LineExits::split() {
+    std::vector<Words> words;
+    words.reserve(commands_.size());
+    for (const auto& c : commands_) {
+        words.push_back(words_of(c.text));
+    }
+    const auto starts_with_any = [&](std::initializer_list<std::string_view> any) {
+        return std::ranges::any_of(
+            words, [&](const Words& w) { return !w.empty() && std::ranges::contains(any, w[0]); });
+    };
+    // `set -e` stops at no command of a condition, nor in a branch that is not taken.
+    const bool straight = !starts_with_any({"if", "while", "until", "case"});
+    bool errexit = false;
+    bool pipefail = false;
+    List list;
+    for (std::size_t i = 0; i < commands_.size(); ++i) {
+        const bool sets = !words[i].empty() && words[i][0] == "set";
+        for (const auto& w : sets ? words[i] : Words{}) {
+            const bool on = w.starts_with('-');
+            if ((on || w.starts_with('+')) && w.contains('e')) {
+                errexit = on;
+            }
+            if (w == "pipefail") {
+                pipefail = std::ranges::none_of(words[i],
+                                                [](const auto& o) { return o.starts_with('+'); });
+            }
+        }
+        const auto then = commands_[i].then;
+        const bool joined = then == Then::if_ok || then == Then::pipe ||
+                            (then == Then::next && errexit && straight);
+        if (joined && !sets) {
+            continue;
+        }
+        list.last = i + 1;
+        lists_.push_back(list);
+        list = {.first = i + 1, .pipefail = pipefail, .after_other = then == Then::if_failed};
+    }
+    if (list.first < commands_.size()) { // it ends in an `&&` or a pipe that leads nowhere
+        list.last = commands_.size();
+        lists_.push_back(list);
+    }
+}
+
+// `x; echo "exit $?"` and `x; rc=$?; …; echo "rc=$rc"`: the line prints the code of its list `x`.
+void LineExits::read_printed(int exit, std::string_view output) {
+    struct Asked {
+        List* list;
+        Echo echo;
+        bool piped; // `${PIPESTATUS[0]}`: of the first command of its pipe
+        bool ends_line;
+    };
+
+    std::vector<Asked> asked;
+    const auto learn = [this](const Asked& a, int code) {
+        if (!a.piped) {
+            tell(*a.list, code);
+            return;
+        }
+        a.list->pipe = {code};
+        a.list->before = code == 0 ? std::optional{0} : std::nullopt;
+    };
+    for (std::size_t k = 0; k + 1 < lists_.size(); ++k) {
+        auto& list = lists_[k];
+        if (commands_[list.last - 1].then != Then::next) {
+            continue;
+        }
+        const auto reader = lists_[k + 1].first;
+        const auto words = words_of(commands_[reader].text);
+        for (const auto code : {kStatus, kPiped}) {
+            Asked a{.list = &list,
+                    .echo = {},
+                    .piped = code == kPiped,
+                    .ends_line = reader + 1 == commands_.size()};
+            if (auto echo = echo_of(words, code)) {
+                a.echo = std::move(*echo);
+                asked.push_back(std::move(a));
+                continue;
+            }
+            const auto equals = words.size() == 1 ? words[0].find('=') : std::string::npos;
+            if (equals == std::string::npos ||
+                std::string_view{words[0]}.substr(equals + 1) != code) {
+                continue;
+            }
+            const auto name = words[0].substr(0, equals);
+            for (auto i = reader + 1; i < commands_.size(); ++i) {
+                const auto later = words_of(commands_[i].text);
+                if (!later.empty() && later[0].starts_with(name + "=")) {
+                    break; // from here on it holds something else
+                }
+                const std::array<std::string, 2> spelled{"${" + name + "}", "$" + name};
+                a.ends_line = i + 1 == commands_.size();
+                if (a.ends_line && later.size() == 2 && later[0] == "exit" &&
+                    std::ranges::contains(spelled, later[1])) {
+                    learn(a, exit);
+                    break;
+                }
+                auto echo = echo_of(later, spelled[0]);
+                if (echo = echo ? echo : echo_of(later, spelled[1]); echo) {
+                    a.echo = std::move(*echo);
+                    asked.push_back(a);
+                    break;
+                }
+            }
+        }
+    }
+    const auto rows = rows_of(output);
+    for (const auto& a : asked) {
+        if (a.echo == Echo{}) { // a bare number: only the last row is known to be this one
+            if (const auto code = rows.empty() ? std::nullopt : number(rows.back());
+                code && a.ends_line) {
+                learn(a, *code);
+            }
+            continue;
+        }
+        // The k-th of several alike printed the k-th row of that shape; a row too many or too few,
+        // and which is whose is not known.
+        const auto alike = [&a](const Asked& other) { return other.echo == a.echo; };
+        std::vector<int> codes;
+        for (const auto row : rows) {
+            if (const auto code = printed(a.echo, row)) {
+                codes.push_back(*code);
+            }
+        }
+        if (std::cmp_equal(codes.size(), std::ranges::count_if(asked, alike))) {
+            learn(a,
+                  codes[static_cast<std::size_t>(
+                      std::count_if(std::as_const(asked).data(), &a, alike))]);
+        }
+    }
+}
+
+std::pair<std::size_t, std::size_t> LineExits::list_of(std::size_t i) const {
+    const auto list =
+        std::ranges::find_if(lists_, [i](const List& l) { return i >= l.first && i < l.last; });
+    return {list->first, list->last};
+}
+
+std::optional<int> LineExits::of(std::size_t i) const {
+    const auto list =
+        std::ranges::find_if(lists_, [i](const List& l) { return i >= l.first && i < l.last; });
+    if (list == lists_.end()) {
+        return std::nullopt;
+    }
+    // Its code decides a condition, or is turned around: the line's own says nothing of it.
+    const auto words = words_of(commands_[i].text);
+    if (!words.empty() &&
+        std::ranges::contains(
+            std::to_array<std::string_view>({"!", "if", "elif", "while", "until"}), words[0])) {
+        return std::nullopt;
+    }
+    const auto last_pipe = pipe_first(list->last - 1);
+    const bool piped = commands_[i].then == Then::pipe;
+    std::optional<int> code;
+    if (i >= last_pipe && i - last_pipe < list->pipe.size()) {
+        code = list->pipe[i - last_pipe];
+    } else if (!piped || list->pipefail) {
+        code = i < last_pipe ? list->before : list->exit;
+    }
+    const bool may_not_have_run = list->after_other && pipe_first(i) == list->first;
+    return may_not_have_run && code == 0 ? std::nullopt : code;
+}
+
+} // namespace lol::app

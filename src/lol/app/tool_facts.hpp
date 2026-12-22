@@ -3,6 +3,7 @@
 #include "lol/provider/message.hpp"
 #include "lol/ui/panel.hpp"
 
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -26,6 +27,10 @@ namespace lol::app {
 [[nodiscard]] ui::ToolLine tool_line_of(const provider::ToolCall& call,
                                         const provider::ToolResult& result);
 
+// What a successful `edit` or `write` changed, as the lines of a diff; empty for any other call.
+[[nodiscard]] std::string diff_of(const provider::ToolCall& call,
+                                  const provider::ToolResult& result);
+
 // The scrollback shows only what failed or changed state (10-ui § Scrollback).
 [[nodiscard]] bool worth_showing(const provider::ToolCall& call,
                                  const provider::ToolResult& result);
@@ -33,13 +38,33 @@ namespace lol::app {
 struct PrEvent {
     int number = 0; // 0: the command did not say which
     bool merged = false;
+    bool of_branch = false; // `gh pr merge` that names none: the PR of the branch checked out
 
     bool operator==(const PrEvent&) const = default;
 };
 
-// A pull request opened or merged by `pr_write`, or by `gh pr create` / `gh pr merge` in bash.
-[[nodiscard]] std::optional<PrEvent> pr_event(const provider::ToolCall& call,
-                                              const provider::ToolResult& result);
+// The pull requests opened or merged by `pr_write`, or by gh in bash (`gh pr create`, `gh pr
+// merge`), in order. What a shell line hides is not guessed.
+[[nodiscard]] std::vector<PrEvent> pr_events(const provider::ToolCall& call,
+                                             const provider::ToolResult& result);
+
+// The PR that a look at it (`pr`, `gh pr view`) says is merged. Nobody claims it with that: it can
+// be anyone's.
+[[nodiscard]] std::optional<int> seen_merged(const provider::ToolCall& call,
+                                             const provider::ToolResult& result);
+
+// Whether a `bash` call changed the files that checks run on, by a git verb that does (`merge`,
+// `pull`, `restore`), `sed -i` or `patch`; and whether its own checks came after that (`git pull &&
+// make test`) or before. What a script does inside is not seen.
+enum class TreeChange : std::uint8_t { none, before_checks, after_checks };
+
+[[nodiscard]] TreeChange tree_change(const provider::ToolCall& call);
+
+// The paths a `bash` call gives to `git worktree add`, as it writes them.
+[[nodiscard]] std::vector<std::string> opened_trees(const provider::ToolCall& call);
+
+// Another branch may be checked out after it.
+[[nodiscard]] bool changes_branch(const provider::ToolCall& call);
 
 struct EditFact {
     std::string path;
@@ -54,9 +79,17 @@ struct EditFact {
 [[nodiscard]] std::optional<EditFact> edit_fact(const provider::ToolCall& call,
                                                 const provider::ToolResult& result);
 
-// `make test (exit 0)` when `call` ran one of the checks a run is verified by (a test, a build, a
-// gate); nullopt for any other command.
-[[nodiscard]] std::optional<std::string> check_fact(const provider::ToolCall& call,
-                                                    const provider::ToolResult& result);
+// One of the checks a run is verified by (a test, a build, a gate), and how it ended.
+struct CheckFact {
+    std::string command; // `cd app && make test`, without where its output went
+    int exit = 0;
+
+    bool operator==(const CheckFact&) const = default;
+};
+
+// The checks `call` ran, in order. One whose exit code the shell line hides (`make test || true`)
+// is left out: nobody knows how it ended.
+[[nodiscard]] std::vector<CheckFact> check_facts(const provider::ToolCall& call,
+                                                 const provider::ToolResult& result);
 
 } // namespace lol::app

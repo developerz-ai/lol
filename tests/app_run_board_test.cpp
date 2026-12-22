@@ -119,12 +119,37 @@ TEST_CASE("app board: stages follow from files and PRs", "[app]") {
     CHECK(r.stages() == "plan* ");
 }
 
-TEST_CASE("app board: gh pr merge without a number says nothing about a PR", "[app]") {
+TEST_CASE("app board: gh pr merge without a number is of the PR this branch has", "[app]") {
     Rig r;
     r.board.begin("g", "feature", {});
     r.bash("gh pr create --fill", "exit=0 (9 ms)\nhttps://github.com/o/r/pull/1");
-    r.bash("gh pr merge", "exit=0 (9 ms)"); // it may be another branch's
+    r.tool("worker:a", "bash", R"({"command":"gh pr merge -s"})", "exit=0 (9 ms)");
+    CHECK(r.board.view({}, std::nullopt).prs_merged == 0); // in a checkout of its own
+    r.bash("gh pr merge -s", "exit=0 (9 ms)");
+    CHECK(r.board.view({}, std::nullopt).prs_merged == 1);
+
+    r.bash("git checkout -b b && gh pr create --fill",
+           "exit=0 (9 ms)\nhttps://github.com/o/r/pull/2");
+    r.bash("git checkout other", "exit=0 (9 ms)");
+    r.bash("gh pr merge -s", "exit=0 (9 ms)"); // another branch's: which one is a guess
+    CHECK(r.board.view({}, std::nullopt).prs_merged == 1);
+}
+
+TEST_CASE("app board: a PR that GitHub merges later is merged once a look says so", "[app]") {
+    Rig r;
+    r.board.begin("g", "feature", {});
+    r.bash("gh pr create --fill", "exit=0 (9 ms)\nhttps://github.com/o/r/pull/7");
+    r.bash("gh pr merge 7 --auto --squash", "exit=0 (9 ms)");
     CHECK(r.board.view({}, std::nullopt).prs_merged == 0);
+    r.bash("gh pr view 9 --json state -q .state", "exit=0 (9 ms)\nMERGED"); // someone else's
+    r.tool("main",
+           "pr",
+           R"({"pr":7})",
+           "verdict: merged\npr: #7 (MERGED) https://x/pull/7\nhead: abc");
+    const auto prs = r.board.report("done", {}).prs;
+    REQUIRE(prs.size() == 1);
+    CHECK(prs[0].number == 7);
+    CHECK(prs[0].state == "merged");
 }
 
 TEST_CASE("app board: pace, ETA and the projected cost come from finished items", "[app]") {
@@ -256,7 +281,9 @@ TEST_CASE("app board: the report says what was measured, and checks of an older 
     r.board.begin("g", "", {.tokens = 100, .cost_usd = 1.0});
     r.bash("make test", "exit=0 (3 ms)");
     r.edit("src/a.cpp");
-    CHECK(r.board.report("done", {}).verified.empty());
+    // It checked an older tree: said, but never as if it had checked this one.
+    CHECK(r.board.report("done", {}).verified ==
+          std::vector<std::string>{"make test (exit 0), before the last change"});
     r.edit("src/a.cpp");
     r.edit("src/b.cpp");
     r.bash("make test", "exit=2 (3 ms)");
@@ -274,6 +301,22 @@ TEST_CASE("app board: the report says what was measured, and checks of an older 
     yes.met = true;
     r.board.on_judge(yes);
     CHECK(r.board.report("done", {}).deferred.empty());
+}
+
+TEST_CASE("app board: a scratch file is no change, and makes no check older", "[app]") {
+    Rig r;
+    r.board.begin("g", "", {});
+    r.edit("src/a.cpp");
+    r.bash("make test && git diff --check", "exit=0 (3 ms)");
+    r.write("/tmp/lol-1/scratchpad/7/verify.py");
+    r.write("tmp/lol/notes.md");
+    r.write("/repo/tmp/lol/notes.md");
+    auto report = r.board.report("done", {});
+    CHECK(report.verified == std::vector<std::string>{"make test (exit 0)"});
+    CHECK(report.changed == std::vector<std::string>{"src/a.cpp (+2 −1, 1 file)"});
+    r.write("../other/a.cpp"); // another checkout: the check may have been of that one
+    CHECK(r.board.report("done", {}).verified ==
+          std::vector<std::string>{"make test (exit 0), before the last change"});
 }
 
 TEST_CASE("app board: a call cut off by an Esc is forgotten, another agent's is not", "[app]") {
@@ -386,4 +429,20 @@ TEST_CASE("app board: a row's speed is its last reply's output over that reply's
     r.now += 5s;
     r.board.on_usage("worker:x", kRef, provider::Usage{.in = 10, .out = 50});
     CHECK(r.board.rows()[0].out_tps == 10.0);
+}
+
+TEST_CASE("app board: an item left unticked is no open work once the judge said met", "[app]") {
+    Rig r;
+    r.board.begin("g", "", {});
+    r.todo(R"([{"text":"route","status":"done"},{"text":"note","status":"in_progress"}])");
+    CHECK(r.board.report("stopped", {}).plan == std::vector<std::string>{"1 of 2 done", "○ note"});
+    agent::Verdict met;
+    met.met = true;
+    r.board.on_judge(met);
+    CHECK(r.board.report("done", {}).plan.empty());
+    // What was dropped is still said.
+    r.todo(R"([{"text":"csv","status":"dropped"},{"text":"note","status":"pending"}])");
+    CHECK(r.board.report("done", {}).plan == std::vector<std::string>{"✗ csv: no reason given"});
+    r.board.on_judge({}); // sent back
+    CHECK(r.board.report("stopped", {}).plan.size() == 3);
 }

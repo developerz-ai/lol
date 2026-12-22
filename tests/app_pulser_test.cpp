@@ -10,6 +10,7 @@
 #include <future>
 #include <string>
 #include <thread>
+#include <vector>
 
 using namespace lol;
 using namespace lol::app;
@@ -103,4 +104,31 @@ TEST_CASE("app pulser: the pulse is a one-shot call under the session's key, age
     CHECK(sent[0].agent == "pulse");
     CHECK(sent[0].session_secret == "s3cr3t");
     CHECK_FALSE(sent[0].cache); // nothing reads a cache written for one pulse
+}
+
+TEST_CASE("app pulser: a model that thinks its tokens away is asked twice, not all run long",
+          "[app]") {
+    boost::asio::io_context io;
+    agent::test::FakeProvider model;
+    std::vector<bool> written;
+    Pulser pulser{
+        io.get_executor(), model, "s3cr3t", [&](auto w) { written.push_back(w.has_value()); }};
+    const auto pulse = [&](provider::Message reply) {
+        model.push(std::move(reply));
+        REQUIRE(pulser.start("p/m", {}, std::nullopt));
+        io.restart();
+        io.run();
+    };
+    auto cut = says("");
+    cut.stop = provider::StopReason::max_tokens;
+    pulse(cut);
+    CHECK_FALSE(pulser.hopeless());
+    pulse(cut);
+    CHECK(pulser.hopeless());
+    pulse(says("done a\nnow b\nnext c\nETA ~10 min (±2)")); // asked for by hand
+    CHECK_FALSE(pulser.hopeless());
+    CHECK(written == std::vector{false, false, true});
+    // Nothing to think about: off, and by choice, so that no default turns it on.
+    CHECK(model.requests().front().reasoning == provider::Reasoning::off);
+    CHECK(model.requests().front().reasoning_chosen);
 }

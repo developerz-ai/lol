@@ -227,3 +227,36 @@ TEST_CASE("cli: a prompt that is not UTF-8 is made valid, and says so", "[cli]")
     REQUIRE(bug.has_value());
     CHECK(std::get<lol::cli::Bug>(*bug).text == "\xEF\xBF\xBD");
 }
+
+TEST_CASE("cli: the command that goes on with a run keeps its caps, and parses", "[cli]") {
+    using lol::cli::next_command;
+    lol::cli::Run run;
+    run.prompt = "add auth";
+    run.headless = true;
+    CHECK(next_command(run, false) == "lol -c -p");
+    CHECK(next_command(run, true) == "lol -c -p '<answers>'");
+    run.json = true;
+    run.worktree = "auth";
+    run.max_cost_usd = 2.5;
+    run.max_turns = 40;
+    run.width = 3;
+    CHECK(next_command(run, true) ==
+          "lol -c -p --json -w auth --max-cost 2.5 --max-turns 40 --width 3 '<answers>'");
+    const auto parsed = lol::cli::parse(Args{"-c",
+                                             "-p",
+                                             "--json",
+                                             "-w",
+                                             "auth",
+                                             "--max-cost",
+                                             "2.5",
+                                             "--max-turns",
+                                             "40",
+                                             "--width",
+                                             "3",
+                                             "<answers>"});
+    REQUIRE(parsed.has_value());
+    const auto& next = std::get<lol::cli::Run>(*parsed);
+    CHECK(next.resume == "last");
+    CHECK(next.prompt == "<answers>");
+    CHECK(next.max_cost_usd == run.max_cost_usd);
+}

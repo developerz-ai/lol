@@ -77,6 +77,7 @@ public:
         // Null until something was spent, and once the cost of any reply is unknown: a sum that
         // leaves one out would pass for the whole.
         std::optional<double> cost_usd;
+        bool estimated = false; // part of it is lol's own count: a reply cut off or stopped
     };
 
     using OverBudget = std::function<void(double spent)>;
@@ -144,6 +145,11 @@ void tell_stderr(std::string_view text) noexcept;
 // Text a model, a provider or a tool wrote, for `fd`: on a terminal made safe to print (no escape
 // sequence retitles the window or rewrites the screen, 10-ui.md); to a pipe or file byte for byte.
 [[nodiscard]] std::string for_fd(int fd, std::string_view text);
+
+// When a wait is over, for a glance: `14:05`, and with how long that is once it is an hour away:
+// `18:05 (3h10m)`, `tomorrow 14:13 (16h02m)`, `Dec 29 14:13 (8d01h)`.
+[[nodiscard]] std::string until_text(std::chrono::system_clock::time_point until,
+                                     std::chrono::system_clock::time_point now);
 
 // `lol -p` on stderr: why the run stands still, and what the user should know. stdout stays the
 // report's, or the --json stream's.

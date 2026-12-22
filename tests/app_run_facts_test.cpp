@@ -2,7 +2,10 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <format>
+#include <set>
 #include <string>
+#include <string_view>
 #include <utility>
 
 using namespace lol;
@@ -20,6 +23,11 @@ provider::ToolCall call(std::string id, std::string name) {
 
 provider::ToolResult result(std::string id, bool error = false) {
     return {.call_id = std::move(id), .content = "r", .is_error = error};
+}
+
+// A background agent's report, as its mail carries it.
+std::string report(std::string_view agent, std::string_view said) {
+    return std::format("finished (nobody else at work):\nagent {} · 9 tok · 1s\n{}", agent, said);
 }
 
 } // namespace
@@ -141,7 +149,9 @@ TEST_CASE("run facts: a background reviewer's mail is its review; a sha in the b
         "started agent review:2 in the background; its report arrives as mail.");
     facts.on_mail("someone", "main", "Findings: 0");
     CHECK(facts.ledger().entries()[0].reviews.empty());
-    facts.on_mail("review:2", "main", "All good. No findings.");
+    facts.on_mail("review:2", "main", "is src/a.cpp generated?"); // no review yet
+    CHECK(facts.ledger().entries()[0].reviews.empty());
+    facts.on_mail("review:2", "main", report("review:2", "All good. No findings."));
     const auto pr = facts.ledger().entries()[0];
     REQUIRE(pr.reviews.size() == 1);
     CHECK(pr.reviews[0].head_sha == "0aaaaaa");
@@ -173,10 +183,27 @@ TEST_CASE("run facts: a review is of the head it started on, not of a later push
             "1", "task", {{"role", "review"}, {"prompt", "Review PR 7"}, {"background", true}}),
         "started agent review:3 in the background; its report arrives as mail.");
     facts.ledger().upsert({.number = 7, .head_sha = "2222222bbbb"}); // pushed meanwhile
-    facts.on_mail("review:3", "main", "No findings.");
+    facts.on_mail("review:3", "main", report("review:3", "No findings."));
     const auto pr = facts.ledger().entries()[0];
     REQUIRE(pr.reviews.size() == 1);
     CHECK(pr.reviews[0].head_sha == "1111111aaaa");
+}
+
+TEST_CASE("run facts: the worktrees a run works in, until the next run", "[app]") {
+    RunFacts facts{"/repo"};
+    ran(facts,
+        "main",
+        with_args("1", "bash", {{"command", "git worktree add ../x -b x && make test"}}),
+        "exit=2 (3 s)"); // the tests failed: the worktree is there
+    ran(facts,
+        "main",
+        with_args(
+            "2", "write", {{"path", "/repo/.claude/worktrees/y/src/a.cpp"}, {"content", "a"}}),
+        "wrote 1 lines");
+    ran(facts, "main", with_args("3", "read", {{"path", ".claude/worktrees/z/a"}}), "1 a");
+    CHECK(facts.trees() == std::set<std::string>{"../x", ".claude/worktrees/y"});
+    facts.begin({});
+    CHECK(facts.trees().empty());
 }
 
 TEST_CASE("run facts: a review whose report says nothing countable is open", "[app][ledger]") {
@@ -186,4 +213,25 @@ TEST_CASE("run facts: a review whose report says nothing countable is open", "[a
     CHECK(lol::app::review_count("Findings: none").open == 0);
     CHECK(lol::app::pr_named("look at pull/42 please") == 42);
     CHECK(lol::app::pr_named("no number") == 0);
+}
+
+TEST_CASE("run facts: a PR goes with the gate that ran last, a red one too", "[app][ledger]") {
+    RunFacts facts{"/repo"};
+    facts.begin({});
+    ran(facts, "main", with_args("1", "bash", {{"command", "bin/check"}}), "exit=0 (3 s)\nok");
+    ran(facts,
+        "main",
+        with_args("2", "bash", {{"command", "bin/check 2>&1 | tail -5"}}),
+        "exit=0 (3 s)\n1 failed\n[exit codes of the pipe: 1 0]");
+    // Opened, though what followed on the line failed.
+    ran(facts,
+        "main",
+        with_args("3", "bash", {{"command", "gh pr create --fill && gh pr checks --watch"}}),
+        "exit=1 (9 s)\nhttps://github.com/o/r/pull/12\nbuild\tfail",
+        true);
+    const auto pr = facts.ledger().find(12).value_or(agent::PrEntry{});
+    CHECK(pr.number == 12);
+    CHECK(pr.state == "open");
+    CHECK(pr.gate_cmd == "bin/check");
+    CHECK(pr.gate_exit == 1);
 }

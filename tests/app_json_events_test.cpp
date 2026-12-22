@@ -157,6 +157,12 @@ TEST_CASE("app: --json events have the contract shapes", "[app]") {
     CHECK(e.at("prs").as_array()[1].as_int64() == 3);
     CHECK(e.at("progress").as_array()[0].as_int64() == 2);
     CHECK(e.at("eta_s").is_null());
+    CHECK(e.at("eta_range_s").is_null());
+    CHECK_FALSE(e.contains("cost_estimated"));
+    s.events.status({.cost_usd = 0.5, .cost_estimated = true, .eta_s = 600, .eta_range_s = 300});
+    e = s.last();
+    CHECK(e.at("cost_estimated").as_bool());
+    CHECK(e.at("eta_range_s").as_int64() == 300);
 
     s.events.pulse({.done = {"net merged (#12)", "config green"},
                     .now = {"provider"},
@@ -185,6 +191,9 @@ TEST_CASE("app: --json events have the contract shapes", "[app]") {
     e = s.last();
     CHECK(e.at("t").as_string() == "done");
     CHECK(e.at("exit").as_int64() == 0);
+    CHECK_FALSE(e.contains("continue")); // there is nothing to go on with
+    s.events.done(1, "stopped by SIGTERM", "lol -c -p --json");
+    CHECK(s.last().at("continue").as_string() == "lol -c -p --json");
 }
 
 TEST_CASE("app: a --json line is UTF-8 whatever bytes come in", "[app]") {

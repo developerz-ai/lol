@@ -295,6 +295,25 @@ std::expected<Command, ParseError> parse(std::span<const std::string_view> args)
     return run;
 }
 
+std::string next_command(const Run& run, bool answers) {
+    std::string out = "lol -c -p";
+    out += run.json ? " --json" : "";
+    if (!run.worktree.empty()) {
+        // A name with a blank or a quote in it is no git branch: the shell needs no quotes here.
+        out += " -w " + run.worktree;
+    }
+    if (run.max_cost_usd) {
+        out += std::format(" --max-cost {}", *run.max_cost_usd);
+    }
+    if (run.max_turns) {
+        out += std::format(" --max-turns {}", *run.max_turns);
+    }
+    if (run.width) {
+        out += std::format(" --width {}", *run.width);
+    }
+    return out + (answers ? " '<answers>'" : "");
+}
+
 std::string_view help_text(std::string_view topic) {
     if (const auto* sub = subcommand(topic)) {
         return sub->help;

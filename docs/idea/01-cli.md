@@ -36,7 +36,7 @@ Stdin is input: `git diff | lol -p "review this"`. `lol -p` reads it to its end 
 | `/model [ref]` | pick profile → provider → model (fuzzy picker, or type a name: `/model opus`); becomes the persistent default for main; the other roles are staffed around it unless `LOL_AUTO_STAFF=0` ([04](04-commands.md)) |
 | `/<name>` | any command found in the repo's `.claude/commands`, `.opencode/command`, skills |
 
-Housekeeping, not features: `/exit` (also as the first prompt: `lol "/exit"` quits as the line editor does), `/clear`, `/compact` (now; refused once `--max-cost` is spent), `/autocompact [N% | auto | off]` (sets the threshold, persisted; `auto` = the default rule in [03](03-agent-loop.md)), `/usage`, `/status` (progress pulse now; with no run working, what lol knows, without a model call), `/mcp` (list servers + state), `/bug [what went wrong]` (§ Bug reports). Tab completes all of them, `/help` lists every command. lol answers these itself, also while a run works: none is ever sent to a model. `/clear`, `/resume`, `/compact`, `/autocompact` and `/model` need the session to themselves, so during a run they say so and change nothing. `/clear` starts a new session; the old one stays in `/resume`. Leaving a session (`/clear`, `/resume`, `/exit`) ends its background commands and subagents. A line still queued at `/exit` is stored with the session, and the model reads it when `lol -c` goes on; a queued command is named and dropped. `--max-cost` covers the whole lol, across both.
+Housekeeping, not features: `/exit` (also as the first prompt: `lol "/exit"` quits as the line editor does), `/clear`, `/compact` (now; refused once `--max-cost` is spent), `/autocompact [N% | auto | off]` (sets the threshold, persisted; `auto` = the default rule in [03](03-agent-loop.md)), `/usage`, `/status` (progress pulse now; with no run working, what lol knows, without a model call), `/mcp` (list servers + state), `/bug [what went wrong]` (§ Bug reports). Tab completes all of them, `/help` lists every command. lol answers these itself, also while a run works: none is ever sent to a model. `/clear`, `/resume`, `/compact`, `/autocompact` and `/model` need the session to themselves, so during a run they say so and change nothing. `/clear` starts a new session; the old one stays in `/resume`. Leaving a session (`/clear`, `/resume`, `/exit`) ends its background commands and subagents. What you type while lol starts is its first input: a line you ended with Enter is sent, the rest waits on the prompt. A line still queued at `/exit` is stored with the session, and the model reads it when `lol -c` goes on; a queued command is named and dropped. `--max-cost` covers the whole lol, across both.
 
 **Planned, not built:** `/mcp add [--global] <name> <command…|url>` (today: edit `.mcp.json` or `~/.lol/mcp.json`; the next turn picks it up, [08](08-prompts-and-skills.md#when-a-change-takes-effect)).
 
@@ -52,7 +52,7 @@ Housekeeping, not features: `/exit` (also as the first prompt: `lol "/exit"` qui
 | `!cmd` | run a shell command and show its output; the model sees it (up to 16 KiB) with whatever it reads next. No model call by itself. One at a time; Esc stops it (TERM, then KILL after 2 s), and a forgotten one ends after 24 h. It is over when the command is: what it left in the background (`server &`) ends with it |
 
 ## Output
-Streamed markdown; a tool call that failed or changed something is one line (`✓ edit src/x.cpp +12 −3`, `✗ bash make test (exit 2)`), `Ctrl-O` shows the last ten and the last one's output ([10](10-ui.md) § Scrollback). Final report always ends with: what changed, what was verified (the commands), what was deferred and why.
+Streamed markdown; a tool call that failed or changed something is one line (`✓ edit src/x.cpp +12 −3`, `✗ bash make test (exit 2)`), `Ctrl-O` shows the last ten and the last one's output ([10](10-ui.md) § Scrollback). Final report always ends with: what changed, what was verified (the commands), what was deferred and why. The report is the run's last word: stdout, `done` and the screen show the same text, and what main says after it (to a judge's gap, to late news) is added below it, never put in its place.
 
 ## Install and first run
 ```
@@ -66,7 +66,7 @@ lol init
   > 7
   name      > mar
   url       > https://router.example.com
-  key       > ••••••••••••            (hidden; or $ENV_VAR, or !command)
+  key (hidden) ['-' none] > ••••••••••••      (or $ENV_VAR, or !command)
   ✓ mar: 214 models (claude-opus-5-5, glm-5.4, kimi-k3, …)
   add another provider? [y/N] > y
   …
@@ -76,6 +76,7 @@ lol init
 - Presets fill the URL; `other` takes any OpenAI- or Anthropic-compatible URL. Each key is checked live (`/v1/models`) before saving; a bad one says why and asks again.
 - Re-run `lol init` any time to add, replace or remove providers (it shows what exists first).
 - Skippable: a key in the env (`OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY`, …) works with no init at all.
+- A key that is already in the shell is no question: with no config yet, `lol init` checks it (`✓ $OPENROUTER_API_KEY: 214 models (…)`) and asks only for another provider and the default model. Without another provider it writes no config.
 - `lol init` (shell) sets up lol; `/init` (REPL) sets up a repo ([04](04-commands.md)).
 
 No provider at all → `lol` prints `no provider configured` and the fix, `export OPENROUTER_API_KEY=… (or ANTHROPIC_API_KEY, OPENAI_API_KEY, ZAI_API_KEY), or run: lol init`, and exits 2. With one: straight into the REPL. A repo with no instruction files works as-is; the banner suggests `/init` once.
@@ -101,9 +102,11 @@ If the last run in this repo was cut off (a crash, a kill, a closed window), the
 ## Exit codes (`-p`)
 `0` done and verified · `1` stopped with a reason · `2` config/provider error, at the start or in the middle of a run · `3` budget exhausted · `4` needs input: the run stopped to ask; the questions are on stdout (`ask` in `--json`), and `lol -c -p '<answers>'` goes on with them ([decision 017](../decisions/017-ask-at-the-start.md)).
 
+A run that leaves work undone says how to go on: `next: lol -c -p …` on stderr, `continue` in the `done` event (and in `ask`), with the `--json`, `-w` and caps it was started with. One that was cut short (a signal, a cap) reports what lol measured in the place of main's report: time, tokens and cost, what it changed, verified and opened, and what it was waiting for. One that worked in a checkout of its own (`-w`) ends its report with where the work is: `The work is in .claude/worktrees/tags on lol/tags: 3 files not committed. This checkout has none of it.`, also in `done`. The same for a worktree an agent opened by itself: `Not in this checkout: .claude/worktrees/x on feat/x: 1 commit not in origin/main.`, unless a PR has that commit. On a terminal the window title says how it ended, and one that waits for a person (exit `4`, a payment, a refused key) rings the bell.
+
 A run that failed with work left (not paused by Esc or a signal, not over a cap, not blocked on what only a person can fix) resumes itself, up to 3 times (`app/headless.cpp`), before it exits 1.
 
-`-p` whose report cannot be written to stdout (a full disk) exits 1 instead of 0, and says so on stderr. Any command whose stdout is a closed pipe (`lol models | head -1`) exits `141`, as a shell reports a process a closed pipe killed. `lol models` exits 1 when a provider fails to list its models (the others are still printed), 2 with no provider. `-p` and `--json` too: a closed stdout ends the run quietly with 141. SIGTERM, SIGINT or SIGHUP stops a `-p` run like Esc: the report or `done` is written, exit 1, `lol -c` goes on; a second signal kills. An empty prompt without `-c` exits 2. A provider error is printed on stderr; stdout holds only the report.
+`-p` whose report cannot be written to stdout (a full disk) exits 1 instead of 0, and says so on stderr. Any command whose stdout is a closed pipe (`lol models | head -1`) exits `141`, as a shell reports a process a closed pipe killed. `lol models` exits 1 when a provider fails to list its models (the others are still printed), 2 with no provider. `-p` and `--json` too: a closed stdout ends the run quietly with 141. SIGTERM, SIGINT or SIGHUP stops a `-p` run like Esc: the report or `done` is written, exit 1, `lol -c` goes on; a second signal kills, unless it comes within a second (`timeout` sends its own twice). An empty prompt without `-c` exits 2. A provider error is printed on stderr; stdout holds only the report.
 
 ## Limits
 Flags are the contract; adding one needs a decision record.

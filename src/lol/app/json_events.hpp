@@ -42,14 +42,16 @@ public:
         std::int64_t in = 0;
         std::int64_t out = 0;
         std::int64_t cache_read = 0;
-        std::optional<double> cost_usd; // null when unpriced: never a fake 0
+        std::optional<double> cost_usd{}; // null when unpriced: never a fake 0
     };
 
     struct Status {
         std::int64_t tokens = 0;
         std::int64_t tokens_subs = 0;
-        std::optional<double> cost_usd;
-        std::optional<std::int64_t> eta_s;
+        std::optional<double> cost_usd{};
+        bool cost_estimated = false; // part of it is lol's own count: a reply cut off or stopped
+        std::optional<std::int64_t> eta_s{};
+        std::optional<std::int64_t> eta_range_s{}; // ±
         int prs_merged = 0;
         int prs_opened = 0;
         int done_items = 0;
@@ -60,8 +62,8 @@ public:
         std::vector<std::string> done;
         std::vector<std::string> now;
         std::vector<std::string> next;
-        std::optional<std::int64_t> eta_s;
-        std::optional<std::int64_t> eta_range_s;
+        std::optional<std::int64_t> eta_s{};
+        std::optional<std::int64_t> eta_range_s{};
         int prs_merged = 0;
         int prs_open = 0;
     };
@@ -105,7 +107,8 @@ public:
     void notice(std::string_view text);
     // The run stopped to ask (exit 4): the questions, and the command that answers them.
     void ask(const std::vector<Question>& questions, std::string_view continue_with);
-    void done(int exit, std::string_view report);
+    // `continue_with`: the command that goes on, when the run left work undone; empty otherwise.
+    void done(int exit, std::string_view report, std::string_view continue_with = {});
 
     // Writes to a stdio stream, flushing per line.
     [[nodiscard]] static Write to(std::FILE* stream);

@@ -23,6 +23,8 @@ public:
         : screen_(screen), style_(style), markdown_(width, style) {}
 
     void on_text(std::string_view agent, std::string_view delta) override;
+    void
+    on_usage(std::string_view agent, std::string_view model, const provider::Usage& usage) override;
     void on_tool(std::string_view agent, const provider::ToolCall& call) override;
     void on_tool_result(std::string_view agent, const provider::ToolResult& result) override;
     void on_agent(std::string_view name,
@@ -40,8 +42,9 @@ public:
     void on_restart(std::string_view agent) override;
     void on_notice(std::string_view text) override;
 
-    // End of a run: whatever text is still open goes to the scrollback.
-    void end_run();
+    // End of a run: whatever text is still open goes to the scrollback, and then the run's `report`
+    // unless it is what main said last.
+    void end_run(std::string_view report = {});
 
     void say(std::string line) { say_all({std::move(line)}); }
 
@@ -55,12 +58,17 @@ private:
     // What of `agent`'s calls has no result, as it was stopped: it may have done its work.
     void show_stopped(std::string_view agent);
     void flush_text();
+    // Prose of lol's own: broken between words, its later rows indented.
+    void say_line(std::string_view line);
     void print(const std::vector<std::string>& lines);
 
     std::mutex mutex_;
     ui::Screen& screen_;
     ui::Style style_;
     ui::MarkdownStream markdown_;
+    std::string said_;    // by main in its last reply that said anything, or the parts of a cut one
+    bool called_ = false; // a call came after it: what main says next is another reply
+    std::string judged_;  // the reply the judge read last
     std::map<std::pair<std::string, std::string>, provider::ToolCall> calls_; // by agent and id
 };
 

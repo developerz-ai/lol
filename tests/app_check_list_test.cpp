@@ -1,0 +1,148 @@
+#include "lol/app/check_list.hpp"
+#include "lol/app/run_facts.hpp"
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <chrono>
+#include <string>
+#include <string_view>
+#include <vector>
+
+using namespace lol;
+using namespace lol::app;
+using namespace std::chrono_literals;
+
+namespace {
+
+struct Rig {
+    std::chrono::steady_clock::time_point now{};
+    RunFacts facts{"/repo", [this] { return now; }};
+    int next = 0;
+
+    provider::ToolCall start(std::string name, boost::json::object args) {
+        provider::ToolCall call;
+        call.id = std::to_string(++next);
+        call.name = std::move(name);
+        call.args = std::move(args);
+        facts.on_tool("main", call);
+        return call;
+    }
+
+    void end(const provider::ToolCall& call, std::string text = "exit=0 (3 ms)") {
+        facts.on_tool_result("main", {.call_id = call.id, .content = std::move(text)});
+    }
+
+    void bash(std::string_view command) { end(start("bash", {{"command", command}})); }
+
+    void write(std::string_view path) {
+        end(start("write", {{"path", path}, {"content", "a"}}), "wrote 1 lines");
+    }
+
+    // `make test` and, when a file changed since, ` old`.
+    [[nodiscard]] std::vector<std::string> checks() const {
+        std::vector<std::string> out;
+        for (const auto& c : facts.checks()) {
+            out.push_back(c.command + (c.stale ? " old" : ""));
+        }
+        return out;
+    }
+};
+
+using Names = std::vector<std::string>;
+
+} // namespace
+
+TEST_CASE("app checks: a check is old once a file changed after it started", "[app]") {
+    Rig r;
+    r.bash("make test");
+    CHECK(r.checks() == Names{"make test"});
+    r.write("/tmp/lol-1/scratchpad/7/try.py"); // the agent's own note
+    CHECK(r.checks() == Names{"make test"});
+    const auto running = r.start("bash", {{"command", "make build"}});
+    r.write("src/a.cpp"); // another call of the same reply, while it runs
+    r.now += 90s;
+    r.end(running);
+    CHECK(r.checks() == Names{"make test old", "make build old"});
+    CHECK(r.facts.checks().back().took == 90s);
+    r.bash("make test");
+    CHECK(r.checks() == Names{"make build old", "make test"});
+    r.facts.begin({}); // the next run tells of its own
+    CHECK(r.checks().empty());
+}
+
+TEST_CASE("app checks: git and sed change files too, before or after the check on their line",
+          "[app]") {
+    for (const auto* const line : {"git merge origin/main",
+                                   "git pull --rebase",
+                                   "git checkout main",
+                                   "git reset --hard HEAD~1",
+                                   "git restore src/a.cpp",
+                                   "sed -i 's/a/b/' src/a.cpp",
+                                   "patch -p1 < fix.diff"}) {
+        CAPTURE(line);
+        Rig r;
+        r.bash("make test");
+        r.bash(line);
+        CHECK(r.checks() == Names{"make test old"});
+        r.bash(std::string{line} + " && make test");
+        CHECK(r.checks() == Names{"make test"});
+        r.bash("make test && " + std::string{line});
+        CHECK(r.checks() == Names{"make test old"});
+    }
+    for (const auto* const line : {"git checkout -b feat/x",
+                                   "git switch -c feat/x",
+                                   "git commit -am x",
+                                   "git push",
+                                   "git restore --staged a",
+                                   "git reset HEAD~1",
+                                   "sed 's/a/b/' a"}) {
+        CAPTURE(line);
+        Rig r;
+        r.bash("make test");
+        r.bash(line);
+        CHECK(r.checks() == Names{"make test"});
+    }
+}
+
+TEST_CASE("app checks: a check is named from the repo's root", "[app]") {
+    Rig r;
+    r.bash("cd /repo && make test");
+    r.bash("cd /repo/app && make test");
+    r.bash("cd /repo/.claude/worktrees/x && make build");
+    r.bash("cd app && make lint");
+    r.bash("cd /other && make test");
+    CHECK(r.checks() == Names{"make test",
+                              "cd app && make test",
+                              "make build",
+                              "cd app && make lint",
+                              "cd /other && make test"});
+}
+
+TEST_CASE("app checks: a receipt has the gate first, then the newest, and nothing private",
+          "[app]") {
+    const std::vector<CheckList::Check> checks{
+        {.command = "make lint", .exit = 0, .took = 1s},
+        {.command = "bin/check src", .exit = 1, .took = 2s, .stale = true},
+        {.command = "cd /home/me/x && make KEY=s3cret test", .exit = 0, .took = 3s},
+        {.command = "ls /srv/anna && make test", .exit = 0},
+        {.command = "/home/you/bin/check-it test", .exit = 0}};
+    const std::vector<std::string> gates{"bin/check"};
+    const auto scrub = [](std::string_view text) {
+        std::string out{text};
+        if (const auto at = out.find("s3cret"); at != std::string::npos) {
+            out.replace(at, 6, "[redacted]");
+        }
+        return out;
+    };
+    const auto rows = receipts(checks, gates, "/home/me", scrub);
+    REQUIRE(rows.size() == 5);
+    CHECK(rows[0].command == "bin/check src");
+    CHECK(rows[0].stale);
+    CHECK(rows[0].exit == 1);
+    CHECK(rows[1].command == "~/bin/check-it test"); // another user's home
+    CHECK(rows[2].command == "ls /srv/anna && make test");
+    CHECK(rows[3].command == "cd ~/x && make KEY=[redacted] test");
+    CHECK(rows[3].took == 3s);
+    CHECK(rows[4].command == "make lint");
+    CHECK(receipts({}, gates, "/home/me", scrub).empty());
+}

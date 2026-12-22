@@ -8,10 +8,14 @@
 #include "lol/app/run.hpp"
 #include "lol/app/run_board.hpp"
 #include "lol/app/session.hpp"
+#include "lol/app/title.hpp"
+#include "lol/app/work_elsewhere.hpp"
 #include "lol/provider/router.hpp"
 #include "lol/tools/fs.hpp"
 #include "lol/ui/format.hpp"
 #include "lol/ui/pulse.hpp"
+#include "lol/ui/repl.hpp"
+#include "lol/ui/report.hpp"
 #include "lol/ui/status.hpp"
 #include "lol/ui/terminal.hpp"
 #include "lol/ui/text.hpp"
@@ -20,19 +24,25 @@
 #include <unistd.h>
 
 #include <boost/asio/dispatch.hpp>
+#include <boost/asio/posix/stream_descriptor.hpp>
 #include <boost/asio/post.hpp>
-#include <boost/asio/signal_set.hpp>
 #include <boost/asio/strand.hpp>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <cerrno>
 #include <condition_variable>
 #include <csignal>
+#include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <ctime>
 #include <format>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <system_error>
 #include <thread>
 
 namespace lol::app {
@@ -42,6 +52,7 @@ namespace asio = boost::asio;
 namespace {
 
 constexpr std::size_t kMaxStdin = 8UZ * 1024 * 1024;
+constexpr std::size_t kReportWidth = 100; // of what lol measured: stdout may be no terminal
 
 // A run of days must not end on one bad hour: a run that failed (not one the judge deferred, which
 // is an answer) goes on by itself from where it stopped, this many times, before `-p` exits 1.
@@ -152,7 +163,8 @@ private:
                 status();
             }
             const auto state = board_.pulse_state();
-            if (schedule.due(state.elapsed, ui::fingerprint(state)) && !session_.over_budget()) {
+            if (schedule.due(state.elapsed, ui::fingerprint(state)) && !session_.over_budget() &&
+                !pulser_.hopeless()) {
                 (void)pulser_.start(session_.compact_model(), state, board_.pace());
             }
         }
@@ -161,10 +173,13 @@ private:
     void status() {
         const auto v = view();
         if (json_ != nullptr) {
+            const auto count = [](std::chrono::seconds d) { return std::int64_t{d.count()}; };
             json_->status({.tokens = static_cast<std::int64_t>(v.tokens),
                            .tokens_subs = static_cast<std::int64_t>(v.tokens_subs),
                            .cost_usd = v.cost.usd,
-                           .eta_s = v.eta.transform([](auto d) { return std::int64_t{d.count()}; }),
+                           .cost_estimated = v.cost.estimated,
+                           .eta_s = v.eta.transform(count),
+                           .eta_range_s = v.eta_range.transform(count),
                            .prs_merged = v.prs_merged,
                            .prs_opened = v.prs_opened,
                            .done_items = v.done,
@@ -180,20 +195,22 @@ private:
             return;
         }
         if (const auto& eta = written->pulse.eta) {
-            board_.set_eta(*eta);
+            board_.set_eta(*eta, written->pulse.range);
         }
         if (json_ != nullptr) {
             json_->pulse(event_of(*written));
             return;
         }
         const auto v = view();
-        say(ui::render_pulse(
-            written->pulse,
-            written->state,
-            {.tokens = v.tokens, .tokens_subs = v.tokens_subs, .cost_usd = v.cost.usd},
-            ui::show::clock_hm(std::chrono::system_clock::now()),
-            width(),
-            ui::Style{}));
+        say(ui::render_pulse(written->pulse,
+                             written->state,
+                             {.tokens = v.tokens,
+                              .tokens_subs = v.tokens_subs,
+                              .cost_usd = v.cost.usd,
+                              .cost_estimated = v.cost.estimated},
+                             ui::show::clock_hm(std::chrono::system_clock::now()),
+                             width(),
+                             ui::Style{}));
     }
 
     [[nodiscard]] ui::RunView view() {
@@ -223,84 +240,32 @@ private:
     std::jthread ticker_; // last: stops before the rest goes
 };
 
-// Where EarlyStop's handler writes; a handler can reach nothing but a global.
-volatile std::sig_atomic_t g_early_stop_fd =
-    -1; // NOLINT(cppcoreguidelines-avoid-non-const-global-variables)
+// What the handler of StopSignals knows; a handler can reach nothing but a global.
+// NOLINTBEGIN(cppcoreguidelines-avoid-non-const-global-variables)
+volatile std::sig_atomic_t g_stop_fd = -1;
+std::atomic<std::int64_t> g_stopped_at = 0; // monotonic ns of the first signal; 0 = none
+// NOLINTEND(cppcoreguidelines-avoid-non-const-global-variables)
+static_assert(std::atomic<std::int64_t>::is_always_lock_free);
 
-// SIGTERM, SIGINT or SIGHUP (`timeout`, a Ctrl-C, a closed ssh) ends a run like Esc: the report or
-// the `done` event is still written, the run is paused for `lol -c`, exit 1. A second one ends lol
-// at once. The set is shared with its handler, which may still run on an io thread at the end:
-// every wait, cancel and rearm happens on one strand, and none is armed once teardown began.
-class Stopper {
+// SIGTERM, SIGINT or SIGHUP (`timeout`, a Ctrl-C, a closed ssh) ends a run like Esc, from its first
+// wait for stdin to its last word: the report or the `done` event is still written, the run is
+// paused for `lol -c`, exit 1. The first one is written to a pipe, which is all a handler can do.
+// A later one ends lol at once, unless it comes within a second: `timeout` sends its signal twice,
+// to lol and to its process group. The handlers it replaced come back when it goes.
+class StopSignals {
 public:
-    explicit Stopper(Session& session)
-        : state_(std::make_shared<State>(asio::make_strand(session.io()), session)) {
-        asio::dispatch(state_->signals.get_executor(), [state = state_] { listen(state, false); });
-    }
-
-    Stopper(const Stopper&) = delete;
-    Stopper& operator=(const Stopper&) = delete;
-    Stopper(Stopper&&) = delete;
-    Stopper& operator=(Stopper&&) = delete;
-
-    ~Stopper() {
-        state_->over = true; // a handler that runs from now on neither acts nor waits again
-        asio::post(state_->signals.get_executor(), [state = state_] {
-            boost::system::error_code ignored; // nothing to undo when it fails: lol is ending
-            state->signals.cancel(ignored);
-        });
-    }
-
-private:
-    struct State {
-        State(const asio::strand<asio::io_context::executor_type>& strand, Session& s)
-            : signals(strand, SIGINT, SIGTERM, SIGHUP), session(s) {}
-
-        asio::signal_set signals;
-        Session& session;
-        std::atomic<bool> over = false;
-    };
-
-    static void listen(const std::shared_ptr<State>& state, bool heard) {
-        if (state->over) {
-            return;
-        }
-        state->signals.async_wait([state, heard](const boost::system::error_code& ec, int sig) {
-            if (ec || state->over) {
-                return; // cancelled: the run is over
-            }
-            if (heard) {
-                boost::system::error_code ignored;
-                state->signals.clear(ignored); // the default action again
-                ::raise(sig);
-                return;
-            }
-            log::info("signal {}: stopping the run", sig);
-            state->session.cancel();
-            listen(state, true);
-        });
-    }
-
-    std::shared_ptr<State> state_;
-};
-
-// Until the Stopper listens: a SIGTERM, SIGINT or SIGHUP while lol waits for stdin or opens the
-// session is written to a pipe (the handler can do nothing else), so the run still ends with its
-// report or `done` event. The handlers it replaced come back when it goes, unless handover() gave
-// the signals to the Stopper first.
-class EarlyStop {
-public:
-    EarlyStop() {
+    StopSignals() {
         std::array<int, 2> fds{-1, -1};
         if (::pipe2(fds.data(), O_CLOEXEC | O_NONBLOCK) != 0) {
-            return; // the default action stays: a signal kills lol, as before
+            return; // the default action stays: a signal kills lol
         }
         read_ = above_stdio(tools::UniqueFd{fds[0]});
         write_ = above_stdio(tools::UniqueFd{fds[1]});
         if (read_.get() < 0 || write_.get() < 0) {
             return;
         }
-        g_early_stop_fd = write_.get();
+        g_stop_fd = write_.get();
+        g_stopped_at = 0;
         struct sigaction on_signal{};
         on_signal.sa_handler = note;
         ::sigemptyset(&on_signal.sa_mask);
@@ -310,34 +275,31 @@ public:
         installed_ = true;
     }
 
-    EarlyStop(const EarlyStop&) = delete;
-    EarlyStop& operator=(const EarlyStop&) = delete;
-    EarlyStop(EarlyStop&&) = delete;
-    EarlyStop& operator=(EarlyStop&&) = delete;
+    StopSignals(const StopSignals&) = delete;
+    StopSignals& operator=(const StopSignals&) = delete;
+    StopSignals(StopSignals&&) = delete;
+    StopSignals& operator=(StopSignals&&) = delete;
 
-    ~EarlyStop() {
+    ~StopSignals() {
         if (installed_) {
             for (const auto& [sig, before] : before_) {
                 ::sigaction(sig, &before, nullptr);
             }
         }
-        g_early_stop_fd = -1;
+        g_stop_fd = -1;
     }
 
     // Readable once a signal came; -1 when nothing listens.
     [[nodiscard]] int fd() const { return read_.get(); }
 
-    // The first signal that came, if any.
-    [[nodiscard]] std::optional<int> heard() const {
+    // The signal that stopped the run, if any.
+    [[nodiscard]] std::optional<int> heard() {
         unsigned char sig = 0;
-        if (read_.get() >= 0 && ::read(read_.get(), &sig, 1) == 1) {
-            return sig;
+        if (!heard_ && read_.get() >= 0 && ::read(read_.get(), &sig, 1) == 1) {
+            heard_ = sig;
         }
-        return std::nullopt;
+        return heard_;
     }
-
-    // The Stopper's signal_set has its own handlers now: they stay.
-    void handover() { installed_ = false; }
 
 private:
     // A descriptor lol was started without (`lol -p <&-`) is the first pipe2 hands out: fd 0 as
@@ -350,10 +312,21 @@ private:
     }
 
     static void note(int sig) {
+        constexpr std::int64_t kSecond = 1'000'000'000;
         const auto saved = errno;
-        const auto byte = static_cast<unsigned char>(sig);
-        // A full pipe already holds a stop, so a failed write loses nothing.
-        [[maybe_unused]] const auto wrote = ::write(g_early_stop_fd, &byte, 1);
+        timespec t{};
+        ::clock_gettime(CLOCK_MONOTONIC, &t);
+        const auto now = (static_cast<std::int64_t>(t.tv_sec) * kSecond) + t.tv_nsec;
+        std::int64_t first = 0;
+        if (g_stopped_at.compare_exchange_strong(first, now)) {
+            const auto byte = static_cast<unsigned char>(sig);
+            [[maybe_unused]] const auto wrote = ::write(g_stop_fd, &byte, 1); // it is empty
+        } else if (now - first > kSecond) {
+            struct sigaction by_default{};
+            by_default.sa_handler = SIG_DFL;
+            ::sigaction(sig, &by_default, nullptr);
+            ::raise(sig);
+        }
         errno = saved;
     }
 
@@ -362,7 +335,128 @@ private:
     std::array<std::pair<int, struct sigaction>, 3> before_{
         {{SIGINT, {}}, {SIGTERM, {}}, {SIGHUP, {}}}};
     bool installed_ = false;
+    std::optional<int> heard_;
 };
+
+// Cancels the session once StopSignals heard one. The wait is shared with its handler, which may
+// still run on an io thread at the end: it happens on one strand, and does nothing once this goes.
+class Stopper {
+public:
+    Stopper(Session& session, const StopSignals& signals)
+        : state_(std::make_shared<State>(asio::make_strand(session.io()), session)) {
+        const int own = signals.fd() < 0 ? -1 : ::fcntl(signals.fd(), F_DUPFD_CLOEXEC, 0);
+        if (own < 0) {
+            return;
+        }
+        boost::system::error_code failed;
+        state_->signalled.assign(own, failed);
+        if (failed) {
+            ::close(own);
+            log::warn("a signal will not stop this run: {}", failed.message());
+            return;
+        }
+        asio::dispatch(state_->signalled.get_executor(), [state = state_] {
+            state->signalled.async_wait(asio::posix::descriptor_base::wait_read,
+                                        [state](const boost::system::error_code& ec) {
+                                            if (!ec && !state->over) {
+                                                log::info("a signal: stopping the run");
+                                                state->session.cancel();
+                                            }
+                                        });
+        });
+    }
+
+    Stopper(const Stopper&) = delete;
+    Stopper& operator=(const Stopper&) = delete;
+    Stopper(Stopper&&) = delete;
+    Stopper& operator=(Stopper&&) = delete;
+
+    ~Stopper() {
+        state_->over = true; // a handler that runs from now on does not act
+        asio::post(state_->signalled.get_executor(), [state = state_] {
+            boost::system::error_code ignored; // nothing to undo when it fails: lol is ending
+            state->signalled.cancel(ignored);
+        });
+    }
+
+private:
+    struct State {
+        State(const asio::strand<asio::io_context::executor_type>& strand, Session& s)
+            : signalled(strand), session(s) {}
+
+        asio::posix::stream_descriptor signalled;
+        Session& session;
+        std::atomic<bool> over = false;
+    };
+
+    std::shared_ptr<State> state_;
+};
+
+// `stopped by SIGTERM`: what a stopped run says instead of the report it had no time for.
+std::string stopped_by(std::optional<int> sig) {
+    return !sig              ? "stopped"
+           : *sig == SIGINT  ? "stopped by SIGINT"
+           : *sig == SIGTERM ? "stopped by SIGTERM"
+                             : "stopped by SIGHUP";
+}
+
+// What lol measured, for a run that ended before main could report: what it changed, checked and
+// opened, and what it was waiting for.
+std::string measured(RunBoard& board, const std::string& outcome, const Ledger::Totals& spent) {
+    std::string out;
+    for (const auto& line : ui::render_report(board.report(outcome, spent), kReportWidth, {})) {
+        out += (out.empty() ? "" : "\n") + line;
+    }
+    const auto view = board.view(spent, std::nullopt);
+    if (!view.resumes_at.empty()) {
+        out += "\nwaiting   out of quota until " + view.resumes_at;
+    } else if (!view.waits_for.empty()) {
+        out += "\nwaiting   for " + view.waits_for;
+    }
+    return out;
+}
+
+// What to run next, on stderr for a script and for who reads its log. The questions on stdout end
+// with it, so a terminal that shows both does not get it twice.
+void say_next(std::string_view next, bool asks) {
+    if (next.empty() || stdout_widowed() || (asks && ::isatty(STDOUT_FILENO) != 0)) {
+        return;
+    }
+    tell_stderr(std::format(
+        "{}next: {}\n", asks ? "lol: stopped to ask: the questions are on stdout\n" : "", next));
+}
+
+// Whoever started it may be at another window by now: the terminal's title says how it ended, and
+// a run that waits for a person rings.
+void signal_end(const cli::Run& run, const Session& session, const Outcome& outcome) {
+    const int terminal = ::isatty(STDERR_FILENO) != 0                ? STDERR_FILENO
+                         : !run.json && ::isatty(STDOUT_FILENO) != 0 ? STDOUT_FILENO
+                                                                     : -1;
+    // NOLINTNEXTLINE(concurrency-mt-unsafe): nothing in lol writes the environment
+    if (terminal < 0 || !ui::can_edit(std::getenv("TERM"))) {
+        return;
+    }
+    TitleState title{.repo = session.cwd().filename().string()};
+    if (!outcome.asked.empty()) {
+        title.state = RunState::asking;
+        title.reason = std::format(
+            "{} question{}", outcome.asked.size(), outcome.asked.size() == 1 ? "" : "s");
+    } else if (!outcome.blocked.empty()) {
+        title.state = RunState::blocked;
+        title.reason = session.scrubber().scrub(outcome.blocked);
+    } else if (outcome.exit == Exit::done) {
+        title.state = RunState::done;
+    } else {
+        title.state = RunState::stopped;
+        title.reason = session.unfinished()
+                           ? session.scrubber().scrub(agent::first_line(outcome.report, 60))
+                           : "not proven";
+    }
+    const auto signal = end_signal(title);
+    if (::write(terminal, signal.data(), signal.size()) < 0) {
+        log::warn("the terminal's title: {}", std::generic_category().message(errno));
+    }
+}
 
 } // namespace
 
@@ -393,7 +487,7 @@ int run_headless(const cli::Run& run, const std::filesystem::path& cwd) {
         return finish(events, run, e.exit);
     };
 
-    std::optional<EarlyStop> early{std::in_place};
+    StopSignals signals; // to the end: `timeout` can signal while the report goes out
     const auto stopped_early = [&](int sig) {
         return setup_failed(
             {.exit = Exit::stopped,
@@ -408,8 +502,8 @@ int run_headless(const cli::Run& run, const std::filesystem::path& cwd) {
                 tell_stderr("lol: waiting for stdin to close (its text is part of the prompt); "
                             "if nothing is piped in, start lol with </dev/null\n");
             },
-            early->fd());
-        if (const auto sig = early->heard()) {
+            signals.fd());
+        if (const auto sig = signals.heard()) {
             return stopped_early(*sig);
         }
         if (!piped) {
@@ -443,12 +537,10 @@ int run_headless(const cli::Run& run, const std::filesystem::path& cwd) {
         return setup_failed(session.error());
     }
     session_ptr = session->get();
-    std::optional<Stopper> stopper{std::in_place, **session};
-    early->handover();
-    if (const auto sig = early->heard()) {
+    std::optional<Stopper> stopper{std::in_place, **session, signals};
+    if (const auto sig = signals.heard()) {
         return stopped_early(*sig);
     }
-    early.reset();
     for (const auto& warning : (*session)->warnings()) {
         tell_stderr(
             std::format("lol: {}\n", ui::text::sanitize((*session)->scrubber().scrub(warning))));
@@ -505,22 +597,35 @@ int run_headless(const cli::Run& run, const std::filesystem::path& cwd) {
     if ((*session)->over_budget() && outcome.exit == Exit::done) {
         outcome.exit = Exit::budget; // a background agent spent past the cap meanwhile
     }
+    // A run that was cut short may have made no report: what lol measured stands in for it.
+    if (outcome.paused || outcome.exit == Exit::budget) {
+        outcome.report += (outcome.report.empty() ? "" : "\n\n") +
+                          measured(board,
+                                   outcome.paused ? stopped_by(signals.heard()) : "so far",
+                                   (*session)->ledger().totals());
+    }
     for (const auto& command : (*session)->commands_at_work()) {
         outcome.report += std::format("\nStopped: {}. It was still running, and it ends with lol.",
                                       agent::first_line(command));
     }
+    if (const auto where = work_elsewhere(**session, cwd); !where.empty()) {
+        outcome.report += "\n\n" + where;
+    }
     log::info("run ended, exit {}", code(outcome.exit));
     (*session)->finish_background();
     bool delivered = true;
+    const bool asks = !outcome.asked.empty();
+    const auto next =
+        asks || (*session)->unfinished() ? cli::next_command(run, asks) : std::string{};
     if (run.json) {
         if (!outcome.asked.empty()) {
             std::vector<JsonEvents::Question> questions;
             for (const auto& q : outcome.asked) {
                 questions.push_back({.q = q.text, .options = q.options, .why = q.why});
             }
-            events.ask(questions, "lol -c -p '<answers>'");
+            events.ask(questions, next);
         }
-        events.done(code(outcome.exit), outcome.report);
+        events.done(code(outcome.exit), outcome.report, next);
     } else if (outcome.exit == Exit::config) {
         // The provider's error, not a report: stdout stays for what the run delivers.
         tell_stderr(std::format(
@@ -535,6 +640,8 @@ int run_headless(const cli::Run& run, const std::filesystem::path& cwd) {
     if (outcome.exit == Exit::budget) {
         tell_stderr("lol: stopped at a budget cap (--max-turns / --max-cost)\n");
     }
+    say_next(next, asks);
+    signal_end(run, **session, outcome);
     session_ptr = nullptr; // what speaks after this neither prices nor holds a key
     session->reset();
     log::close();
