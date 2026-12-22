@@ -1,6 +1,6 @@
 # Idea — the design of lol
 
-Read in order the first time; each file stands alone after that. `As of 2026-12-22`: built as on main (v1.2, on top of v1.1.0), except what a file marks as planned; gaps in [00-thesis.md § Limits](00-thesis.md#limits).
+Read in order the first time; each file stands alone after that. `As of 2026-12-20`: built as on main (v1.1, on top of v1.0.0), except what a file marks as planned; gaps in [00-thesis.md § Limits](00-thesis.md#limits).
 
 | File | Hook |
 |---|---|
