@@ -70,7 +70,7 @@ lol reads what each source exposes, no config. Built: the rate-limit headers and
 | Any provider's rate-limit headers (`anthropic-ratelimit-*`, `x-ratelimit-remaining-*`) | requests/tokens left in the window, reset time | `82% left` |
 - **Usage-limit notices count as fuel**: a subscription answering "session limit · resets 1pm" (or a 429 with a reset) is an account condition, not a task failure: no retry burn, no task marked done or failed; the account is treated as exhausted until the stated reset, for that model: behind a gateway other accounts serve the other models.
 - **An empty balance is not a rate limit**, whatever the status: Anthropic says it with a 400, z.ai and OpenAI with a 429, OpenRouter's key cap is a 403. The run switches to a fallback or stops and says so; it never waits for money.
-- **Out of fuel is a pause, not a failure**: every account in the pool exhausted (or the credit limit hit) → the run parks with `⏸ resumes 14:05` (on stderr in `-p`, a `park` event in `--json`), sleeps until the earliest reset (one timer, no polling) and continues by itself. A ref with fallbacks switches to them first ([§ Mixing](#mixing-providers-in-one-run)); planned: the router's `/events` stream.
+- **Out of fuel is a pause, not a failure**: every account in the pool exhausted, or a limit hit that names its reset time → the run parks with `⏸ resumes 14:05` (on stderr in `-p`, a `park` event in `--json`), sleeps until the earliest reset (one timer, no polling) and continues by itself. A ref with fallbacks switches to them first ([§ Mixing](#mixing-providers-in-one-run)); planned: the router's `/events` stream.
 - **A `!command` key that ran out** is fetched again: on a 401 lol runs the command once more and goes on with what it prints, when that is another key.
 - **A provider that is down is a pause too**: `⏸ waiting for openrouter since 14:05` (on stderr in `-p`, a `wait` event in `--json`), and the run goes on by itself when it answers. Rules: [15 § 2](15-contracts.md).
 - Subscription pools are the sweet spot: 40 lols on one pool of subs cost a flat fee; the router rotates accounts, lol shows tokens and the pool's state (planned: `sub ≈ $9 API`, what the same tokens would cost metered).
@@ -85,7 +85,7 @@ lol reads what each source exposes, no config. Built: the rate-limit headers and
   | Qwen (Alibaba, OpenRouter) | at marks; without them, not surely | system and the last two turns |
   | OpenAI | by itself; `prompt_cache_key` keeps a conversation on one machine | the key; the system prompt first in `input`, as `instructions` are billed uncached |
   | z.ai, DeepSeek, Kimi, MiniMax | by itself, when reasoning comes back unchanged | sends each turn's reasoning back |
-- A reply that comes without usage, was cut off or was stopped with Esc is counted all the same: its cost is estimated from the bytes that went out and came in, shown as an estimate (`~$1.23`), and `--max-cost` counts the most it can have been.
+- A reply that comes without usage, was cut off or was stopped with Esc is counted all the same: its cost is estimated from the bytes that went out and came in, shown as an estimate (`~$1.23`), and `--max-cost` counts it on the high side.
 - Usage (tokens in/out/cached, cost when priced) per request; counter caches roll it up ([16](16-systems-tricks.md)).
 
 ## Limits

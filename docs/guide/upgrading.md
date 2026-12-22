@@ -34,7 +34,7 @@ What is new:
 - **The MCP servers of your other agents** work here too: Codex, opencode, Cursor, Gemini CLI and VS Code, beside Claude Code's ([Project setup](project-setup.md#mcp-servers)).
 - **Web search goes on** when DuckDuckGo refuses: other services stand in, those whose key you have first ([Project setup](project-setup.md#web-search)).
 - **`lol init`** takes a key that is already in your shell and asks only for the model. Without a choice, lol starts on the newest strong model, never on a mini one.
-- **`lol -w <name>`** refuses a name that holds a key, since the branch is named after it. Merged worktrees are now deleted a week after they were let go.
+- **`lol -w <name>`** refuses a name that holds a key, since the branch is named after it. Merged worktrees are moved to `.claude/worktrees/.trash/` and stay there until you remove them.
 - **An answer to a question** goes back to the model once at most, so a plain question is not judged round after round.
 
 ## From 1.0 to 1.1

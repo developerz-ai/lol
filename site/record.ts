@@ -7,7 +7,7 @@
 
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { bare, cut, type Recording, type Sample, type Screen } from "./run";
 
 const ASK = "add discount codes to the checkout";
@@ -16,18 +16,22 @@ const ROOT = join(import.meta.dir, "..");
 type Call = [name: string, input: object];
 type Reply = { say?: string; calls?: Call[]; ms: number };
 
+const TOTAL = "def total(prices):\n    return sum(prices)\n";
+const TOTAL_TEST = "    def test_total(self):\n        self.assertEqual(total([1, 2]), 3)\n";
 const FILES: Record<string, string> = {
-  "checkout.py": "def total(prices):\n    return sum(prices)\n",
-  "test_checkout.py": "import unittest\n\nfrom checkout import total\n\n\nclass Total(unittest.TestCase):\n    def test_total(self):\n        self.assertEqual(total([1, 2]), 3)\n",
+  "checkout.py": TOTAL,
+  "test_checkout.py": `import unittest\n\nfrom checkout import total\n\n\nclass Total(unittest.TestCase):\n${TOTAL_TEST}`,
   Makefile: "test:\n\tpython3 -m unittest -q\n",
   ".gitignore": "__pycache__/\n",
 };
 
-const WORK: Record<string, { file: string; code: string; test: string }> = {
-  DISCOUNTS: {
-    file: "discounts",
-    code: 'CODES = {"TEN": 10, "HALF": 50}\n\n\ndef apply(total, code):\n    if code not in CODES:\n        raise ValueError(f"unknown code {code}")\n    return total * (100 - CODES[code]) / 100\n',
-    test: 'import unittest\n\nfrom discounts import apply\n\n\nclass Discounts(unittest.TestCase):\n    def test_ten(self):\n        self.assertEqual(apply(50, "TEN"), 45)\n\n    def test_unknown(self):\n        with self.assertRaises(ValueError):\n            apply(50, "NOPE")\n',
+// Of the file that is there already, a worker replaces `was`; the others are new.
+const WORK: Record<string, { file: string; was?: { code: string; test: string }; code: string; test: string }> = {
+  CHECKOUT: {
+    file: "checkout",
+    was: { code: TOTAL, test: TOTAL_TEST },
+    code: 'CODES = {"TEN": 10, "HALF": 50}\n\n\ndef total(prices, code=None):\n    if code is None:\n        return sum(prices)\n    if code not in CODES:\n        raise ValueError(f"unknown code {code}")\n    return sum(prices) * (100 - CODES[code]) / 100\n',
+    test: `${TOTAL_TEST}\n    def test_code(self):\n        self.assertEqual(total([20, 30], "TEN"), 45)\n\n    def test_unknown_code(self):\n        with self.assertRaises(ValueError):\n            total([20, 30], "NOPE")\n`,
   },
   RECEIPT: {
     file: "receipt",
@@ -38,8 +42,8 @@ const WORK: Record<string, { file: string; code: string; test: string }> = {
 
 const REPORT = `The checkout takes discount codes, on main.
 
-  Try it:    python3 -c 'import discounts; print(discounts.apply(50, "TEN"))'
-  Changed:   discounts.py applies a code, receipt.py prints it
+  Try it:    python3 -c 'import checkout; print(checkout.total([50], "TEN"))'
+  Changed:   total() in checkout.py takes a code, receipt.py writes its line
   Verified:  make test → 4 tests, OK
   PRs:       #12 · discount codes · merged
   Assumed:   a code takes a percentage off the whole order
@@ -58,13 +62,14 @@ function answer(body: string): Reply {
   const turns = body.split('"role":"assistant"').length - 1;
   if (has("You are the judge of an autonomous engineering run")) return { say: has("#12 merged") ? '{"verdict":"met","gaps":[],"progress":true,"wait":false,"proved":[]}' : '{"verdict":"not_met","gaps":["merge #12 once its checks pass"],"progress":true,"wait":true,"proved":[]}', ms: 500 };
   if (has("agent on a team run by a coordinator")) {
-    const work = WORK[has("DISCOUNTS") ? "DISCOUNTS" : "RECEIPT"] as (typeof WORK)[string];
+    const work = WORK[has("CHECKOUT") ? "CHECKOUT" : "RECEIPT"] as (typeof WORK)[string];
     const check: Call = ["bash", { command: `python3 -m unittest -q test_${work.file}` }];
+    const put = (path: string, text: string, was?: string): Call => (was ? ["edit", { path, edits: [{ old: was, new: text }] }] : ["write", { path, content: text }]);
     const steps: Reply[] = [
-      { calls: [["read", { path: "checkout.py" }]], ms: 700 },
-      { calls: [["write", { path: `test_${work.file}.py`, content: work.test }]], ms: 1500 },
+      { calls: [["read", { path: "checkout.py" }], ["read", { path: "test_checkout.py" }]], ms: 700 },
+      { calls: [put(`test_${work.file}.py`, work.test, work.was?.test)], ms: 1500 },
       { calls: [check], ms: 500 },
-      { calls: [["write", { path: `${work.file}.py`, content: work.code }]], ms: 1700 },
+      { calls: [put(`${work.file}.py`, work.code, work.was?.code)], ms: 1700 },
       { calls: [check], ms: 500 },
       { say: `Status: done\n${work.file}.py is in, its tests pass.`, ms: 700 },
     ];
@@ -72,7 +77,7 @@ function answer(body: string): Reply {
   }
   if (turns === 0) return { calls: [["done_when", { items: ["a code lowers the total", "make test exits 0", "the PR is merged"] }], ["read", { path: "checkout.py" }], todo("pending", "pending", "pending")], ms: 900 };
   if (turns === 1) return { calls: Object.entries(WORK).map(([name, w]): Call => ["task", { role: "worker", prompt: `${name}: write ${w.file}.py, its test first`, files_owned: [`${w.file}.py`, `test_${w.file}.py`], why: "its slice", background: true }]), ms: 700 };
-  const [codes, receipt] = [has("discounts.py is in"), has("receipt.py is in")];
+  const [codes, receipt] = [has("checkout.py is in"), has("receipt.py is in")];
   if (!codes || !receipt) return codes || receipt ? { calls: [todo(codes ? "done" : "in_progress", receipt ? "done" : "in_progress", "pending")], ms: 400 } : { say: "Two workers build it: the codes, and the receipt.", ms: 500 };
   const ship: [string, Reply][] = [
     ['"command":"make test"', { calls: [["bash", { command: "make test" }]], ms: 500 }],
@@ -147,14 +152,18 @@ case "$*" in
 esac
 `;
 
+// None of the caller's environment but PATH: with their git config, hooks or GIT_DIR, the demo's
+// commits would run their hooks or land in their repository.
+const ENV = { PATH: process.env.PATH ?? "/usr/bin:/bin", LANG: "C.UTF-8", GIT_CONFIG_NOSYSTEM: "1" };
+
 function run(cmd: string[], cwd: string): string {
-  const done = Bun.spawnSync(cmd, { cwd, stderr: "pipe" });
+  const done = Bun.spawnSync(cmd, { cwd, env: ENV, stderr: "pipe" });
   if (!done.success) throw new Error(`${cmd.join(" ")}: ${done.stderr.toString().trim()}`);
   return done.stdout.toString();
 }
 
 // The demo project with a remote that is a directory here, and the fake gh with its one status.
-function project(dir: string): { shop: string; bin: string } {
+export function project(dir: string): { shop: string; bin: string } {
   const [shop, bin, remote] = [join(dir, "shop"), join(dir, "bin"), join(dir, "shop.git")];
   for (const d of [shop, bin, join(dir, "home", ".lol")]) mkdirSync(d, { recursive: true, mode: 0o700 });
   for (const [name, text] of Object.entries(FILES)) writeFileSync(join(shop, name), text);
@@ -187,7 +196,7 @@ async function record(lol: string, cols: number): Promise<Screen> {
     const { shop, bin } = project(dir);
     writeFileSync(join(dir, "home/.lol/config.toml"), `[work]\nurl = "http://127.0.0.1:${server.port}"\nkey = "demo"\n`, { mode: 0o600 });
     // No https goes out: auto staff then goes by the scripted provider's prices.
-    const env = [`HOME=${join(dir, "home")}`, `PATH=${bin}:/usr/bin:/bin`, "TERM=tmux-256color", "LANG=C.UTF-8", "LOL_NO_UPDATE_CHECK=1", "HTTPS_PROXY=http://127.0.0.1:9"];
+    const env = [`HOME=${join(dir, "home")}`, `PATH=${bin}:/usr/bin:/bin`, "TERM=tmux-256color", "LANG=C.UTF-8", "GIT_CONFIG_NOSYSTEM=1", "LOL_NO_UPDATE_CHECK=1", "HTTPS_PROXY=http://127.0.0.1:9"];
     tmux("set", "-g", "remain-on-exit", "on", ";", "new-session", "-d", "-x", String(cols), "-y", "60", "-c", shop, "env", "-i", ...env, lol, "-m", "claude-opus-5-5");
     const samples: Sample[] = [];
     const start = performance.now();
@@ -221,8 +230,9 @@ async function record(lol: string, cols: number): Promise<Screen> {
 
 if (import.meta.main) {
   const at = process.argv.indexOf("--lol");
-  const lol = at < 0 ? Bun.which("lol") : process.argv[at + 1];
-  if (!lol) throw new Error("no lol on PATH: pass --lol <path>");
+  const given = at < 0 ? Bun.which("lol") : process.argv[at + 1];
+  if (!given) throw new Error("no lol on PATH: pass --lol <path>");
+  const lol = resolve(given); // tmux starts it in the demo's directory
   const version = run([lol, "-v"], ROOT).trim().replace(/^lol /, "");
   const recording: Recording = { version, date: new Date().toISOString().slice(0, 10), wide: await record(lol, 92), narrow: await record(lol, 42) };
   const out = join(import.meta.dir, "run.json");

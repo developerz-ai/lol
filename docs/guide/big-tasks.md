@@ -73,7 +73,7 @@ Start with three lines:
 
 1. **`Assumed:`** is where lol guessed. A wrong guess costs you one line: "percent is a fraction, not 0 to 100".
 2. **`Deferred:`** is what it did not do, and why.
-3. **`verified`**, at the very end, lists the tests and builds that ran after the last edit, with their exit codes. If it is missing, nothing of that kind ran, whatever the text above says; `before the last change` means that something was edited since.
+3. **`verified`**, at the very end, lists the tests and builds that ran, with their exit codes. If it is missing, lol saw nothing of that kind run, whatever the text above says; `before the last change` means that lol saw an edit since. It does not see every one: a file that a script, a formatter, `cat >` or `mv` changed can leave an older check without that mark.
 
 Your answers to its questions stand under `decided`. A run that ended early starts its last lines with `✗` and the reason; your next line continues it. If lol had to loosen a test or a lint rule, a section `Gate loosened by this run` names the file and line.
 

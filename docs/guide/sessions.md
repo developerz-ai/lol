@@ -21,7 +21,7 @@ lol --resume=id:83   # exactly session 83, as a stopped run prints it
 - A run that you paused with Esc, or that reached a limit you set, waits for your next line.
 - A finished one is a conversation you can go on with.
 
-**lol keeps every session of the last 7 days, then the latest 4 per project.** A run that was cut off before it was done stays 14 days. Opening lol and leaving without typing keeps nothing. Your code and commits are not touched by any of that.
+**lol keeps every session of the last 7 days, then the latest 4 per project.** A task that was cut off before it was done stays 14 days; a run of `/planx`, `/init` or a command file of your own counts like any other session. Opening lol and leaving without typing keeps nothing. Your code and commits are not touched by any of that.
 
 `lol -c` goes on in the directory the session ran in, when it still exists in the same project; else the agent is told where it was and where it is now.
 
@@ -40,6 +40,6 @@ $ git worktree list
 /home/me/shop                                  77f806e [main]
 /home/me/shop/.claude/worktrees/discounts      22e75c6 [lol/discounts]
 ```
-It copies your ignored `.env` files there and runs the setup command that your `CLAUDE.md` names, if there is one. The report ends with where the work is. The same name later goes on in the same worktree, and `lol -w discounts -c` continues its session. Once its pull request is merged and nothing in it could be lost, lol moves the worktree to `.claude/worktrees/.trash/` and deletes it a week later. To remove one yourself: `git worktree remove .claude/worktrees/discounts`.
+It copies your ignored `.env` files there and runs the setup command that your `CLAUDE.md` names, if there is one. The report ends with where the work is. The same name later goes on in the same worktree, and `lol -w discounts -c` continues its session. Once its pull request is merged and nothing in it could be lost, lol moves the worktree to `.claude/worktrees/.trash/`. It never deletes one: when you want the disk back, look at what is in it (`git -C <worktree> status --ignored`), then `git worktree remove <worktree>`. The [log](trouble.md#the-log) names each with the command.
 
 One session can be open only once. A second lol on it stops with `lol: session 1 is live in pid 768`.

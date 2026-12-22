@@ -1,15 +1,15 @@
 # Start
 
-You need Linux (x86_64 or aarch64), `git`, and a key for a model provider. For pull requests, also [`gh`](https://cli.github.com), logged in.
+You need Linux (x86_64 or aarch64), `git`, and a model provider: a key for one, or a server that needs none. For pull requests, also [`gh`](https://cli.github.com), logged in.
 
 ## Install
 ```bash
 curl -fsSL https://developerz-ai.github.io/lol/install.sh | sh
 ```
-It checks the release signature, puts one file in `~/.local/bin/lol`, adds that directory to your `PATH` if it is missing (new shells have it; for the one you are in, it prints the line to run), and starts `lol init`. The signature check needs OpenSSL 3: without it nothing is installed, and the script prints the command that installs OpenSSL.
+It checks the release signature, puts one file in `~/.local/bin/lol`, adds that directory to your `PATH` if it is missing (new shells have it; for the one you are in, it prints the line to run), and starts `lol init`. Without a terminal, in a script or an image build, it does not: run `lol init` yourself. The signature check needs OpenSSL 3: without it nothing is installed, and the script prints the command that installs OpenSSL.
 
 ## Give it a key
-If one of these is set in your shell, you are done. `lol init`, which the installer starts, checks the key and lets you pick a model:
+If one of these is set in your shell, you are done. `lol init` checks the key and lets you pick a model:
 
 | Provider | Variable |
 |---|---|

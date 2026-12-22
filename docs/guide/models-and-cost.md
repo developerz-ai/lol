@@ -83,7 +83,7 @@ Each agent row names the model that agent runs on. `/usage` shows the session an
  session  104k tok · $0.12  (judge, compaction and pulses included)
  today    104k tok · $0.12  work/claude-opus-5-5
 ```
-A cost is calculated from the provider's price list, or from [models.dev](https://models.dev) when the provider has none. Your invoice decides. If a price is unknown, the cost stays empty; it is never shown as $0. `~$1.23` means that a part is lol's own estimate: a reply that was cut off, that you stopped, or that came without token usage. On a flat-rate plan, go by the tokens.
+A cost is what the provider says it charged, when it says so (OpenRouter does); else it is calculated from its price list, or from [models.dev](https://models.dev) when it has none. Your invoice decides. A model without a price leaves the cost empty; it is never shown as $0. `~$1.23` means that a part is lol's own estimate: a reply that was cut off, that you stopped, that came without token usage, or that used a cache whose price is not listed. On a flat-rate plan, go by the tokens.
 
 ## Set a limit
 There is none unless you set one. A big task can cost a lot.
@@ -98,7 +98,7 @@ lol --max-turns 40      # stop after 40 replies of the main agent
 lol: --max-cost needs a priced model, and the price of work/claude-opus-5-5 is unknown, so the cap could not be enforced
 fix: pick a model with a known price (lol models), or cap with --max-turns
 ```
-- A reply without token usage, or one that was cut off, counts as the most it can have cost.
+- A reply without token usage, or one that was cut off, counts by an estimate on the high side.
 
 ## Long conversations
 When a conversation gets too long for the model, lol replaces the older part with a summary and goes on. `/compact` does it now. `/autocompact 60%` does it earlier, for every session from now on; `/autocompact auto` goes back to the default.

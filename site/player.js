@@ -4,9 +4,11 @@
   const button = document.querySelector(".play");
   let timer = 0;
   let stop = () => {};
-  const play = () => {
+  const play = (pressed) => {
     const screen = [...document.querySelectorAll(".term")].find((s) => s.offsetParent);
     if (!screen) return;
+    // On a phone the button stands below the terminal: the run starts at its top.
+    if (pressed && screen.getBoundingClientRect().top < 0) screen.scrollIntoView();
     const { rows, frames } = JSON.parse(screen.nextElementSibling.textContent);
     const lines = [...screen.querySelectorAll(".row")];
     const live = document.createElement("span");
@@ -33,7 +35,7 @@
     show(0);
   };
   button.hidden = false;
-  button.addEventListener("click", () => (button.textContent === "Skip to the end" ? stop() : play()));
+  button.addEventListener("click", () => (button.textContent === "Skip to the end" ? stop() : play(true)));
   if (matchMedia("(prefers-reduced-motion: reduce)").matches) return;
   new IntersectionObserver((seen, observer) => {
     if (!seen[0].isIntersecting) return;

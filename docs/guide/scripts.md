@@ -62,12 +62,12 @@ Needs input: lol stopped to ask.
 1. Which host serves the docs?
    options: GitHub Pages (recommended) · Netlify
    why: the deploy job differs
-Answer and go on: lol -p --resume=id:13 '<answers>'
+Answer and go on: lol -p --resume=id:13 -- '<answers>'
 lol: stopped to ask: the questions are on stdout
-next: lol -p --resume=id:13 '<answers>'
+next: lol -p --resume=id:13 -- '<answers>'
 $ echo $?
 4
-$ lol -p --resume=id:13 'GitHub Pages' </dev/null
+$ lol -p --resume=id:13 -- 'GitHub Pages' </dev/null
 ```
 The last command goes on with the same run, your answers in its context. Take the one lol printed: `lol -c` goes on with the newest session, which can be another one by then. Keep the answers in single quotes: inside double quotes your shell would run a `$(…)` or a backtick in them. With `--json` the questions come as an `ask` event before `done`.
 

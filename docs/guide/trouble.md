@@ -14,7 +14,7 @@ Most errors come with a `fix:` line. Try that first.
 | `unknown key "model" in [work] — only url and key are read` | delete that line from `~/.lol/config.toml` |
 | `no model matches "nosuch"` | `lol models` lists the names |
 | `lol.db is damaged` | run the `fix:` line it prints: it moves `lol.db` with its `-wal` and `-shm` into a new `~/.lol/broken-lol.db.*` directory, and lol starts a fresh one. You lose your sessions and the usage history, not your code |
-| `another user can replace files in …; nothing was installed` (install.sh) | the installer works only where no other user can swap the file it just checked. It closes a directory of yours under your home by itself (`chmod go-w`); for another one, do what the `fix:` line says: that `chmod`, or another directory: `curl … \| TMPDIR=$HOME sh` |
+| `another user can replace files in …; nothing was installed` (install.sh) | the installer works only where no other user can swap the file it just checked. If the directories it names are yours (0775 is what umask 002 makes), run the `chmod go-w …` in its `fix:` line, one command for all of them, and run the installer again; else take another directory: `curl … \| TMPDIR=$HOME sh` |
 | `the downloaded binary does not run on this machine` (install.sh) | the installer runs it from `$TMPDIR`, the system temp dir by default; where that is mounted noexec, run it again with `TMPDIR` set to a directory of yours |
 | `session 1 is live in pid 768` | it is open in another window. Use that one, or start a new session with `lol` |
 | `the REPL needs a terminal` | use `lol -p "…"` in scripts |
