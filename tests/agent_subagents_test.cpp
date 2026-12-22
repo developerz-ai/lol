@@ -1075,6 +1075,9 @@ public:
         if (ref == "opus" && listed_ > 0) {
             return "router/claude-opus";
         }
+        if (ref == "opsu" && served_) {
+            return "router/opsu";
+        }
         return std::unexpected("no model matches");
     }
 
@@ -1085,8 +1088,11 @@ public:
 
     [[nodiscard]] int listed() const { return listed_; }
 
+    void serve_opsu() { served_ = true; } // a provider was added, and its list read
+
 private:
     mutable std::atomic<int> listed_{0};
+    std::atomic<bool> served_{false};
 };
 
 } // namespace
@@ -1106,21 +1112,25 @@ TEST_CASE("task: a role file's loosely written model is matched as /model does, 
     };
     h.roles.roles = {role("fixer", "opus"), role("typo", "opsu"), role("same", "inherit")};
     h.provider.respond([](const auto&) { return FakeProvider::Reply(say("Status: done")); });
-    (void)with_hive(h, [](std::shared_ptr<Hive> hive) -> asio::awaitable<int> {
+    const auto run = [](std::shared_ptr<Hive> hive, ListedLater& known) -> asio::awaitable<int> {
         for (const auto* name : {"fixer", "typo", "typo", "same"}) {
             (void)co_await task(hive, {{"role", name}, {"prompt", "x"}});
         }
+        known.serve_opsu();
+        (void)co_await task(hive, {{"role", "typo"}, {"prompt", "x"}});
         co_return 0;
-    });
+    };
+    (void)with_hive(h, [&](std::shared_ptr<Hive> hive) { return run(std::move(hive), names); });
     const auto asked = h.provider.requests();
-    REQUIRE(asked.size() == 4);
+    REQUIRE(asked.size() == 5);
     CHECK(asked[0].model == "router/claude-opus"); // failure first: it ran on the staff's worker
     CHECK(asked[1].model.starts_with("worker-"));
     CHECK(asked[3].model.starts_with("worker-"));
+    CHECK(asked[4].model == "router/opsu"); // failure first: one miss, and never looked up again
     REQUIRE(h.observer.notices.size() == 1);
     CHECK(h.observer.notices[0].starts_with(
         ".claude/agents/typo.md: model \"opsu\" matches nothing served here: worker-"));
-    CHECK(names.listed() == 2); // not again for a name already told about
+    CHECK(names.listed() == 2); // the lists are not read again for a name already told about
 }
 
 TEST_CASE("audit: a file lol itself prints into is nobody's change", "[agent][subagents]") {

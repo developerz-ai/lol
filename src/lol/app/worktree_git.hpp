@@ -51,11 +51,10 @@ rev_parse_path(const RunCommand& run, const std::filesystem::path& dir, std::str
 [[nodiscard]] std::string shell_word(const std::string& text);
 
 // The main checkout of the repo `dir` is in: from inside a linked worktree (`lol -w a`, then a
-// worker's own), the one whose `.git` is the common dir, so worktrees never nest. A git dir kept
-// elsewhere (`git init --separate-git-dir`) names no checkout, and git keeps no record of it (its
-// worktree list names the git dir): lol's worktrees sit at <main>/.claude/worktrees/<name>, so
-// the main checkout is the one above that whose git dir is the same. `dir` itself when git cannot
-// say, or the repo has no such checkout (bare).
+// worker's own), the one lol's worktrees sit under (<main>/.claude/worktrees/<name>) whose git dir
+// is the same, so worktrees never nest: a git dir kept elsewhere (`git init --separate-git-dir`)
+// names no checkout, even one called `.git`. From any other linked worktree, the directory its
+// `.git` is in. `dir` itself when git cannot say, or the repo has no such checkout (bare).
 [[nodiscard]] std::filesystem::path main_checkout(const std::filesystem::path& dir,
                                                   const RunCommand& run);
 

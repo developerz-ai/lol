@@ -84,22 +84,19 @@ struct SetupCommand {
 
 // What a `lol -w` run leaves behind, for its last line: the checkout the user looks at shows none
 // of it. `.claude/worktrees/tags on lol/tags: 3 files not committed, 2 commits not in origin/main`;
-// nullopt when all of it is merged. Asks git: never on an I/O thread.
+// nullopt when it holds no change and every commit is in the base's history: a PR landed as one
+// squashed commit still counts its own. Asks git: never on an I/O thread.
 [[nodiscard]] std::optional<std::string> work_left(const std::filesystem::path& tree,
                                                    const RunCommand& run);
 
 // ---- pruning (07-storage.md § worktrees) -------------------------------------------------------
 
-// What a pruned worktree may hold, ignored. Let go only on evidence that a build or a run makes it
-// again (an output its build tree's .ninja_log lists, one of CMake's or Ninja's own files at that
-// tree's root, lol's scratch `tmp/lol/` outside `tmp/lol/kept/`). Never let go, the worktree
-// stays where it is: an `.env*` anywhere (but the top-level copy lol -w made, same bytes as the
-// main checkout's) and `tmp/lol/kept/`, and anything else with no such evidence: the worktree
-// stays where it is, never trashed, never deleted, and the report names the file. Nothing is
-// copied anywhere.
-
-// How long a pruned worktree stays in `.claude/worktrees/.trash/` before it is removed.
-inline constexpr std::chrono::hours kTrashFor{std::chrono::hours{24 * 7}};
+// What a worktree moved to the trash may hold, ignored. Let go only on evidence that a build or a
+// run makes it again (an output its build tree's .ninja_log lists, one of CMake's or Ninja's own
+// files at that tree's root, lol's scratch `tmp/lol/` outside `tmp/lol/kept/`). Never let go, the
+// worktree stays where it is: an `.env*` anywhere (but the top-level copy lol -w made, same bytes
+// as the main checkout's) and `tmp/lol/kept/`, and anything else with no such evidence: the report
+// names the file. Nothing is copied anywhere.
 
 struct PruneOptions {
     // What "merged" is checked against: `origin/main`. Empty: the remote's HEAD (`origin/HEAD`);
@@ -110,34 +107,24 @@ struct PruneOptions {
     std::set<std::string, std::less<>> merged_heads{};
     // A live session lock holds this worktree (a `lol -w` window): it is kept.
     std::function<bool(const std::filesystem::path&)> in_use{};
-    std::chrono::system_clock::time_point now = std::chrono::system_clock::now();
 };
 
 struct PruneReport {
     std::vector<std::filesystem::path> quarantined; // moved to .claude/worktrees/.trash/
-    std::vector<std::filesystem::path> removed;     // out of the trash after kTrashFor, branch too
     std::vector<std::pair<std::filesystem::path, std::string>> kept; // with why
 };
 
-// Moves every worktree under `<repo_root>/.claude/worktrees/` that is safe to lose to the trash,
-// and removes what has been in the trash for kTrashFor, after the same checks pass again. Safe =
+// Moves every worktree under `<repo_root>/.claude/worktrees/` that is safe to lose to the trash.
+// lol deletes no worktree: what is in the trash is reported as kept, with the command that removes
+// it. No check made beforehand can tell what someone writes there a moment later. Safe =
 // all of: on a branch whose head is merged (reachable from the base, so every commit is on the
 // remote, or the head of a PR the forge merged), no commit made on no branch, no live session lock
 // and no process seen working inside it, and `git status --porcelain --ignored` showing nothing
 // ignored but build products. A `.env` that is byte for byte the main checkout's (the copy
 // `lol -w` made) may go too. A dirty, unmerged or unpushed worktree is never touched: it is
-// reported and left. The removal deletes only files proven, each as it goes, to be git's or a
-// build's with nobody writing to them (worktree_remove.hpp); one that stops leaves the worktree
-// whole in the trash, and one a kill cut short is taken up by the next prune.
+// reported and left.
 [[nodiscard]] std::expected<PruneReport, Error> prune_worktrees(
     const std::filesystem::path& repo_root, const PruneOptions& options, const RunCommand& run);
-
-// A worktree a worker opened and left as it found it: on its own lol/<name>, no commit of its own,
-// nothing changed, untracked or ignored that no build makes again, nobody inside it, no live hold.
-// Removed with its branch, so unused worktrees never pile up under the cap: nothing can be lost.
-// Why it stays otherwise.
-[[nodiscard]] std::expected<void, std::string> discard_unused(const std::filesystem::path& tree,
-                                                              const RunCommand& run);
 
 // ---- stacked branches --------------------------------------------------------------------------
 
@@ -149,8 +136,8 @@ using MergedPr = agent::Worktrees::MergedPr;
 // base (the remote's `origin/<base>` after a fetch, else the local branch) is merged into it, so
 // its PR shows only its own change; on an earlier head, what the PR got since is merged first. A
 // merge, never a rebase: the branch is pushed, and a rewrite would need a force-push. A conflict
-// leaves the tree as it was, and the error names the files; a tree with uncommitted changes is left
-// alone.
+// leaves the tree as it was, and the error names the files; a tree with uncommitted changes, or a
+// merge of its own open, is left alone.
 [[nodiscard]] std::expected<Restacked, Error> restack_worktree(const std::filesystem::path& tree,
                                                                std::string_view base,
                                                                const MergedPr& merged,
@@ -178,8 +165,6 @@ public:
     boost::asio::awaitable<std::expected<Lease, std::string>> open(std::string name) override;
     boost::asio::awaitable<std::expected<std::string, std::string>>
     restack(std::filesystem::path tree, std::string base, MergedPr merged) override;
-    boost::asio::awaitable<std::expected<void, std::string>>
-    discard(std::filesystem::path tree) override;
 
 private:
     [[nodiscard]] tools::ChildEnv setup_env() const;

@@ -145,15 +145,12 @@ fs::path main_checkout(const fs::path& dir, const RunCommand& run) {
         return found ? std::move(*found) : std::nullopt;
     };
     const auto git_dir = path_of(dir, "--git-common-dir");
-    if (!git_dir) {
-        return dir;
-    }
-    if (git_dir->filename() == ".git") {
-        return git_dir->parent_path();
-    }
     const auto top = path_of(dir, "--show-toplevel");
-    if (!top) {
+    if (!git_dir || !top) {
         return dir;
+    }
+    if (path_of(dir, "--git-dir") == git_dir) {
+        return *top; // no linked worktree
     }
     std::error_code ec;
     for (auto at = *top; at.has_relative_path(); at = at.parent_path()) {
@@ -166,7 +163,7 @@ fs::path main_checkout(const fs::path& dir, const RunCommand& run) {
             return candidate;
         }
     }
-    return dir;
+    return git_dir->filename() == ".git" ? git_dir->parent_path() : dir;
 }
 
 std::optional<std::string>

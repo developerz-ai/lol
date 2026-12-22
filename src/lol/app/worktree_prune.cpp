@@ -1,7 +1,6 @@
 #include "lol/app/log.hpp"
 #include "lol/app/worktree.hpp"
 #include "lol/app/worktree_git.hpp"
-#include "lol/app/worktree_remove.hpp"
 
 #include <fcntl.h>
 #include <sys/file.h>
@@ -24,8 +23,8 @@
 #include <system_error>
 #include <unordered_set>
 
-// Letting worktrees go (07-storage.md § worktrees): what one would lose, the trash, and an unused
-// one's removal.
+// Merged worktrees moved out of the way (07-storage.md § worktrees): what one would lose, and the
+// trash. Nothing here deletes a worktree or a branch.
 namespace lol::app {
 
 namespace fs = std::filesystem;
@@ -34,19 +33,12 @@ using worktrees::git;
 using worktrees::git_ok;
 using worktrees::main_checkout;
 using worktrees::read_if_exists;
-using worktrees::rev_parse_path;
 using worktrees::shell_word;
 using worktrees::trim;
 
 namespace {
 
 constexpr std::string_view kTrash = ".trash";
-// In the worktree's own git dir: the head it had when it went to the trash, and why it counted as
-// merged then (`ancestor` or `forge`).
-constexpr std::string_view kTrashed = "lol-trashed";
-// Its name in the trash while it is being deleted. Found by a later prune: a kill cut that short.
-constexpr std::string_view kDeleting = "deleting-";
-constexpr std::string_view kDiscarding = "discarding-";
 
 struct Listed {
     fs::path path;
@@ -249,26 +241,19 @@ std::optional<tools::UniqueFd> lock_unless_live(const fs::path& dir) {
     return fd;
 }
 
-struct Tracked {
-    std::unordered_set<std::string> files;
-    std::vector<std::string> unwatched; // assume-unchanged or skip-worktree: status is silent
-};
-
-// The files git tracks in `tree`, as its index has them.
-std::expected<Tracked, Error> tracked_files(const fs::path& tree, const RunCommand& run) {
+// The tracked files of `tree` whose changes no status shows: assume-unchanged or skip-worktree.
+std::expected<std::vector<std::string>, Error> unwatched_files(const fs::path& tree,
+                                                               const RunCommand& run) {
     auto listed = git_ok(run, tree, {"ls-files", "-z", "-v"}); // `<tag> <path>`
     if (!listed) {
         return std::unexpected(listed.error());
     }
-    Tracked out;
+    std::vector<std::string> out;
     for (const auto part : std::views::split(std::string_view{*listed}, '\0')) {
         const std::string_view line{part};
-        if (line.size() < 3) {
-            continue;
-        }
-        auto [file, fresh] = out.files.emplace(line.substr(2));
-        if (line.front() == 'S' || (line.front() >= 'a' && line.front() <= 'z')) {
-            out.unwatched.push_back(*file);
+        if (line.size() > 2 &&
+            (line.front() == 'S' || (line.front() >= 'a' && line.front() <= 'z'))) {
+            out.emplace_back(line.substr(2));
         }
     }
     return out;
@@ -307,12 +292,11 @@ lost_with(const fs::path& repo_root, const fs::path& tree, const RunCommand& run
         const auto* what = code == "??" ? "untracked" : "changed";
         return std::optional<std::string>{std::format("{} {} would be lost", what, rel)};
     }
-    // A tracked file git was told not to look at (a local setting) shows in no status.
-    auto tracked = tracked_files(tree, run);
-    if (!tracked) {
-        return std::unexpected(tracked.error());
+    auto unwatched = unwatched_files(tree, run);
+    if (!unwatched) {
+        return std::unexpected(unwatched.error());
     }
-    for (const auto& rel : tracked->unwatched) {
+    for (const auto& rel : *unwatched) {
         std::error_code ec;
         if (fs::symlink_status(tree / rel, ec).type() != fs::file_type::not_found) {
             return std::optional<std::string>{std::format(
@@ -366,15 +350,24 @@ stray_commit(const fs::path& tree, const std::string& branch, const RunCommand& 
                              sha.substr(0, 12))};
 }
 
+// The line that removes `wt`, for the user: git refuses while a tracked file is changed or an
+// untracked one is there, and keeps a branch whose commits it finds nowhere else.
+std::string removal_line(const fs::path& root, const Listed& wt) {
+    const auto git_root = "git -C " + shell_word(root.string());
+    auto line = std::format("{} worktree remove {}", git_root, shell_word(wt.path.string()));
+    if (wt.branch.starts_with("lol/")) { // any other is the user's own
+        line += std::format(" && {} branch -d {}", git_root, shell_word(wt.branch));
+    }
+    return line;
+}
+
 // Why `wt` must stay; nullopt = nothing in it is lost by removing it. `cwds`: process_cwds().
-// `merged_how`, when given, says why it counted as merged: `ancestor` or `forge`.
 std::expected<std::optional<std::string>, Error> keep_reason(const fs::path& repo_root,
                                                              const Listed& wt,
                                                              const std::optional<std::string>& base,
                                                              const PruneOptions& options,
                                                              const std::vector<fs::path>& cwds,
-                                                             const RunCommand& run,
-                                                             std::string_view* merged_how) {
+                                                             const RunCommand& run) {
     if (wt.branch.empty()) {
         return std::optional<std::string>{"a detached HEAD: its commits may be on no branch"};
     }
@@ -398,11 +391,11 @@ std::expected<std::optional<std::string>, Error> keep_reason(const fs::path& rep
             std::format("{} is not merged{}", wt.branch, base ? " into " + *base : "")};
     }
     if (!forge && !worktrees::has_own_commits(wt.path, wt.branch, run)) {
-        return std::optional<std::string>{std::format(
-            "{} has no commits of its own yet: work not started is not merged", wt.branch)};
-    }
-    if (merged_how != nullptr) {
-        *merged_how = ancestor ? "ancestor" : "forge";
+        return std::optional<std::string>{
+            std::format("{} has no commits of its own yet: work not started is not merged. Unused? "
+                        "Remove it: {}",
+                        wt.branch,
+                        removal_line(repo_root, wt))};
     }
     if (auto stray = stray_commit(wt.path, wt.branch, run); !stray || stray->has_value()) {
         return stray;
@@ -410,23 +403,8 @@ std::expected<std::optional<std::string>, Error> keep_reason(const fs::path& rep
     return lost_with(repo_root, wt.path, run);
 }
 
-// The git dir of a worktree (.git/worktrees/<id>), where its trash record lives.
-std::expected<fs::path, Error> own_git_dir(const fs::path& tree, const RunCommand& run) {
-    auto found = rev_parse_path(run, tree, "--git-dir");
-    if (!found) {
-        return std::unexpected(found.error());
-    }
-    if (auto dir = std::move(*found)) {
-        return std::move(*dir);
-    }
-    return std::unexpected(Error{.exit = Exit::stopped,
-                                 .message = std::format("{} is not a worktree", tree.string()),
-                                 .fix = {}});
-}
-
 // Why git will neither move nor remove `tree` unforced: a submodule checked out in it. nullopt
-// = none. Said up front, so the worktree stays with a reason a person can act on; lol never
-// forces the removal (that would take the submodules' own changes and ignored files with it).
+// = none. Said up front, so the worktree stays with a reason a person can act on.
 std::expected<std::optional<std::string>, Error> submodules_in(const fs::path& tree,
                                                                const RunCommand& run) {
     std::error_code ec;
@@ -449,24 +427,6 @@ std::expected<std::optional<std::string>, Error> submodules_in(const fs::path& t
     return std::optional<std::string>{};
 }
 
-std::optional<std::chrono::system_clock::time_point> trashed_at(std::string_view name) {
-    const auto dash = name.find('-');
-    std::int64_t secs = 0;
-    const auto digits = name.substr(0, dash);
-    if (dash == std::string_view::npos || digits.empty() ||
-        !std::ranges::all_of(digits, [](char c) { return c >= '0' && c <= '9'; })) {
-        return std::nullopt;
-    }
-    for (const char c : digits) {
-        secs = secs * 10 + (c - '0');
-    }
-    return std::chrono::system_clock::time_point{std::chrono::seconds{secs}};
-}
-
-} // namespace
-
-namespace {
-
 // What one prune pass knows of the repo.
 struct PruneScope {
     fs::path root; // real path: git names worktrees by theirs
@@ -478,13 +438,20 @@ struct PruneScope {
 };
 
 // Moves a worktree that is safe to lose into the trash: its new path, or why it stays.
-std::expected<fs::path, std::string> quarantine(const PruneScope& at, const Listed& wt) {
+std::expected<fs::path, std::string> quarantine(const PruneScope& at, Listed wt) {
     const auto held = lock_unless_live(wt.path);
     if (!held) {
         return std::unexpected("a live agent holds it");
     }
-    std::string_view how;
-    auto why = keep_reason(at.root, wt, at.base, at.options, at.cwds, at.run, &how);
+    // As it is under the lock: a commit may be younger than the list.
+    const auto head = git_ok(at.run, wt.path, {"rev-parse", "HEAD"});
+    const auto branch = git_ok(at.run, wt.path, {"branch", "--show-current"});
+    if (!head || !branch) {
+        return std::unexpected(!head ? head.error().message : branch.error().message);
+    }
+    wt.head = trim(*head);
+    wt.branch = trim(*branch);
+    auto why = keep_reason(at.root, wt, at.base, at.options, at.cwds, at.run);
     if (!why) {
         return std::unexpected(why.error().message);
     }
@@ -498,34 +465,20 @@ std::expected<fs::path, std::string> quarantine(const PruneScope& at, const List
     if (auto reason = std::move(*pinned)) {
         return std::unexpected(std::move(*reason));
     }
-    auto git_dir = own_git_dir(wt.path, at.run);
-    if (!git_dir) {
-        return std::unexpected(git_dir.error().message);
-    }
     std::error_code ec;
     fs::create_directories(at.trash, ec);
     if (ec) {
         return std::unexpected(
             std::format("cannot create {}: {}", at.trash.string(), ec.message()));
     }
-    const auto secs =
-        std::chrono::duration_cast<std::chrono::seconds>(at.options.now.time_since_epoch()).count();
+    const auto secs = std::chrono::duration_cast<std::chrono::seconds>(
+                          std::chrono::system_clock::now().time_since_epoch())
+                          .count();
     const auto to = at.trash / std::format("{}-{}", secs, wt.path.filename().string());
     // `worktree move` keeps git's record of it: `git worktree move` back restores it whole.
     if (auto moved = git_ok(at.run, at.root, {"worktree", "move", wt.path.string(), to.string()});
         !moved) {
         return std::unexpected(moved.error().message); // another prune may have moved it first
-    }
-    // Written once it is ours in the trash; without it, it is never removed, only kept (and the
-    // report says so).
-    std::ofstream record(*git_dir / kTrashed, std::ios::trunc);
-    record << wt.head << '\n' << how << '\n';
-    record.close();
-    if (!record) {
-        return std::unexpected(std::format("moved to {}, but its trash record could not be written "
-                                           "to {}: it stays there until removed by hand",
-                                           to.string(),
-                                           (*git_dir / kTrashed).string()));
     }
     // Its name is free again: a new `lol -w <name>` starts a fresh lol/<name>, while the trashed
     // one keeps its work, and its reflog, on lol/trash/<secs>-<name>.
@@ -539,195 +492,6 @@ std::expected<fs::path, std::string> quarantine(const PruneScope& at, const List
         }
     }
     return to;
-}
-
-// The branch of a removed worktree, unless someone put it elsewhere since `head`.
-void drop_branch(const fs::path& root,
-                 const std::string& branch,
-                 std::string_view head,
-                 const RunCommand& run) {
-    auto now = git_ok(run, root, {"rev-parse", "refs/heads/" + branch});
-    if (!now || trim(*now) != head) {
-        log::warn("worktrees: {} is not where it was: kept", branch);
-        return;
-    }
-    if (auto dropped = git_ok(run, root, {"branch", "-D", branch}); !dropped) {
-        log::warn("worktrees: {}", dropped.error().message);
-    }
-}
-
-// A worktree in the trash that lost some of its files to a removal that stopped, whole again: git
-// writes what is missing and overwrites nothing.
-std::expected<void, std::string>
-make_whole(const fs::path& root, const fs::path& tree, const RunCommand& run) {
-    std::error_code ec;
-    if (!fs::exists(tree / ".git", ec)) {
-        if (auto linked = git_ok(run, root, {"worktree", "repair"}); !linked) {
-            return std::unexpected(linked.error().message);
-        }
-    }
-    // Its exit says only whether a file was there already.
-    if (auto put = git(run, tree, {"checkout-index", "--all", "--quiet", "-u"}); !put) {
-        return std::unexpected(put.error().message);
-    }
-    auto missing = git_ok(run, tree, {"ls-files", "--deleted"});
-    if (!missing) {
-        return std::unexpected(missing.error().message);
-    }
-    if (!missing->empty()) {
-        return std::unexpected(std::format("{} could not be written back: `git -C {} restore .`",
-                                           trim(missing->substr(0, missing->find('\n'))),
-                                           shell_word(tree.string())));
-    }
-    return {};
-}
-
-// Deletes the worktree at `tree`, already out of reach in the trash, and git's record of it; the
-// caller has checked that nothing in it is lost, at or after `checked`. Else why it stays, whole.
-std::expected<void, std::string> delete_tree(const fs::path& root,
-                                             const fs::path& tree,
-                                             const timespec& checked,
-                                             const RunCommand& run) {
-    auto tracked = tracked_files(tree, run);
-    if (!tracked) {
-        return std::unexpected(tracked.error().message);
-    }
-    BuildProducts products{tree};
-    const auto stays = [&](std::string why) -> std::expected<void, std::string> {
-        if (auto whole = make_whole(root, tree, run); !whole) {
-            why += "; and " + whole.error();
-        }
-        return std::unexpected(std::move(why));
-    };
-    if (auto gone = worktrees::remove_files(
-            {.tree = tree,
-             .held_by_git = std::move(tracked->files),
-             .checked = checked,
-             .made_again =
-                 [&](const std::string& rel) { return !lost_ignored(tree, root, rel, products); }});
-        !gone) {
-        return gone.error().begun ? stays(std::move(gone.error().why))
-                                  : std::unexpected(std::move(gone.error().why));
-    }
-    // Only its `.git` file is left. rmdir refuses the directory if something new appeared in it.
-    std::error_code ec;
-    if (fs::remove(tree / ".git", ec); ec) {
-        return stays(std::format("its .git cannot be removed: {}", ec.message()));
-    }
-    if (::rmdir(tree.c_str()) != 0) {
-        return stays(
-            std::format("it could not be removed: {}", std::generic_category().message(errno)));
-    }
-    if (auto forgotten = git_ok(run, root, {"worktree", "remove", tree.string()}); !forgotten) {
-        log::warn("worktrees: {}", forgotten.error().message); // the next prune asks again
-    }
-    return {};
-}
-
-// Moves a worktree back where it was, for the reason `why`.
-std::unexpected<std::string> put_back(const fs::path& root,
-                                      const fs::path& from,
-                                      const fs::path& to,
-                                      const RunCommand& run,
-                                      std::string why) {
-    if (auto back = git_ok(run, root, {"worktree", "move", from.string(), to.string()}); !back) {
-        why += std::format(
-            "; and it could not be moved back from {}: {}", from.string(), back.error().message);
-    }
-    return std::unexpected(std::move(why));
-}
-
-// Removes a worktree whose time in the trash is up, once every check passes again on what is
-// there now; why it stays otherwise.
-std::expected<void, std::string> remove_trashed(const PruneScope& at, const Listed& wt) {
-    const auto held = lock_unless_live(wt.path);
-    if (!held) {
-        return std::unexpected("a live agent holds it");
-    }
-    auto git_dir = own_git_dir(wt.path, at.run);
-    if (!git_dir) {
-        return std::unexpected(git_dir.error().message);
-    }
-    auto record = read_if_exists(*git_dir / kTrashed);
-    if (!record) {
-        return std::unexpected(record.error().message);
-    }
-    std::string_view rest = *record;
-    const auto head = trim(rest.substr(0, rest.find('\n')));
-    const auto how =
-        rest.contains('\n') ? trim(rest.substr(rest.find('\n') + 1)) : std::string_view{};
-    if (head != wt.head) {
-        return std::unexpected("its head moved while it was in the trash");
-    }
-    // A forge merge was seen once; the head that merged is the head still there.
-    auto again = at.options;
-    if (how == "forge") {
-        again.merged_heads.emplace(head);
-    }
-    // Out of reach first: renamed in one step (git keeps its record), the old path no longer
-    // opens anything.
-    Listed gone = wt;
-    gone.path = at.trash / std::format("{}{}", kDeleting, wt.path.filename().string());
-    if (auto moved =
-            git_ok(at.run, at.root, {"worktree", "move", wt.path.string(), gone.path.string()});
-        !moved) {
-        return std::unexpected(moved.error().message);
-    }
-    const auto checked = worktrees::file_clock();
-    auto why = keep_reason(at.root, gone, at.base, again, process_cwds(), at.run, nullptr);
-    if (!why) {
-        return put_back(at.root, gone.path, wt.path, at.run, why.error().message);
-    }
-    if (auto reason = std::move(*why)) {
-        return put_back(at.root, gone.path, wt.path, at.run, std::move(*reason));
-    }
-    if (auto deleted = delete_tree(at.root, gone.path, checked, at.run); !deleted) {
-        return put_back(at.root, gone.path, wt.path, at.run, std::move(deleted.error()));
-    }
-    // Its content is on the remote (merged): the branch would only resurrect it for a new
-    // worktree of the same name. Only lol's own: a branch the user switched it to stays.
-    if (wt.branch.starts_with("lol/")) {
-        drop_branch(at.root, wt.branch, wt.head, at.run);
-    }
-    return {};
-}
-
-// A removal that a kill cut short left its worktree under the name it was being deleted by: whole
-// again, and back under the one it had. False: another lol is deleting it now, or it stays there.
-std::expected<bool, std::string> resume(const PruneScope& at, Listed& wt) {
-    const auto name = wt.path.filename().string();
-    const bool deleting = name.starts_with(kDeleting);
-    if (!deleting && !name.starts_with(kDiscarding)) {
-        return true;
-    }
-    const auto held = lock_unless_live(wt.path);
-    if (!held) {
-        return false;
-    }
-    std::error_code ec;
-    if (!fs::exists(wt.path, ec) ||
-        (!fs::exists(wt.path / ".git", ec) && ::rmdir(wt.path.c_str()) == 0)) {
-        // Every file was gone: git's record was all that was left to do.
-        if (auto gone = git_ok(at.run, at.root, {"worktree", "remove", wt.path.string()}); !gone) {
-            return std::unexpected(gone.error().message);
-        }
-        if (wt.branch.starts_with("lol/")) {
-            drop_branch(at.root, wt.branch, wt.head, at.run);
-        }
-        return false;
-    }
-    if (auto whole = make_whole(at.root, wt.path, at.run); !whole) {
-        return std::unexpected(whole.error());
-    }
-    const auto before = deleting ? at.trash / name.substr(kDeleting.size())
-                                 : at.trash.parent_path() / name.substr(kDiscarding.size());
-    if (auto back =
-            git_ok(at.run, at.root, {"worktree", "move", wt.path.string(), before.string()});
-        !back) {
-        return std::unexpected(back.error().message);
-    }
-    wt.path = before;
-    return true;
 }
 
 } // namespace
@@ -757,22 +521,19 @@ prune_worktrees(const fs::path& repo_root, const PruneOptions& options, const Ru
         log::info("worktrees: {} stays: {}", path.string(), why);
         report.kept.emplace_back(path, std::move(why));
     };
-    std::erase_if(*listed, [&](Listed& wt) {
-        if (wt.path.parent_path() != at.trash) {
-            return false;
-        }
-        const auto was = wt.path;
-        const auto ready = resume(at, wt);
-        if (!ready) {
-            keep(was, ready.error());
-        }
-        return !ready || !*ready;
-    });
     for (const auto& wt : *listed) {
+        if (wt.path.parent_path() == at.trash) {
+            keep(wt.path,
+                 std::format("it is in the trash, and lol deletes no worktree. Look at it first: "
+                             "git -C {} status --ignored. Remove it: {}",
+                             shell_word(wt.path.string()),
+                             removal_line(root, wt)));
+            continue;
+        }
         const auto rel = wt.path.lexically_relative(home);
         if (rel.empty() || rel.native().starts_with("..") ||
             std::distance(rel.begin(), rel.end()) != 1 || rel.native().starts_with(".")) {
-            continue; // the main checkout, a worktree elsewhere, or one already in the trash
+            continue; // the main checkout, or a worktree elsewhere
         }
         if (auto moved = quarantine(at, wt)) {
             report.quarantined.push_back(std::move(*moved));
@@ -780,82 +541,7 @@ prune_worktrees(const fs::path& repo_root, const PruneOptions& options, const Ru
             keep(wt.path, std::move(moved.error()));
         }
     }
-    for (const auto& wt : *listed) {
-        const auto when = trashed_at(wt.path.filename().string());
-        if (wt.path.parent_path() != at.trash || !when || options.now - *when < kTrashFor) {
-            continue;
-        }
-        if (auto gone = remove_trashed(at, wt)) {
-            report.removed.push_back(wt.path);
-        } else {
-            keep(wt.path, std::move(gone.error()));
-        }
-    }
     return report;
-}
-
-std::expected<void, std::string> discard_unused(const fs::path& tree, const RunCommand& run) {
-    const auto held = lock_unless_live(tree);
-    if (!held) {
-        return std::unexpected("a live agent holds it");
-    }
-    const auto root = main_checkout(tree, run);
-    auto branch = git_ok(run, tree, {"branch", "--show-current"});
-    auto head = git_ok(run, tree, {"rev-parse", "HEAD"});
-    if (!branch || !head) {
-        return std::unexpected(!branch ? branch.error().message : head.error().message);
-    }
-    const std::string name{trim(*branch)};
-    if (name != "lol/" + tree.filename().string()) {
-        return std::unexpected(std::format("it is on {}, not lol's own branch",
-                                           name.empty() ? std::string{"a detached HEAD"} : name));
-    }
-    if (worktrees::has_own_commits(tree, name, run)) {
-        return std::unexpected(std::format("{} has commits of its own", name));
-    }
-    // What would be lost with it, as it is now.
-    const auto keeps = [&](const fs::path& at) -> std::optional<std::string> {
-        if (any_inside(process_cwds(), at)) {
-            return "a process is running inside it";
-        }
-        auto lost = stray_commit(at, name, run);
-        if (lost && !*lost) {
-            lost = lost_with(root, at, run);
-        }
-        return lost ? std::move(*lost) : std::optional{std::move(lost.error().message)};
-    };
-    if (auto why = keeps(tree)) {
-        return std::unexpected(std::move(*why));
-    }
-    auto pinned = submodules_in(tree, run);
-    if (!pinned) {
-        return std::unexpected(pinned.error().message);
-    }
-    if (auto& reason = *pinned; reason) {
-        return std::unexpected(std::move(*reason));
-    }
-    // Out of reach, then looked at again: what was written before the rename is seen below, and
-    // what is written after it stops the removal.
-    const auto trash = tree.parent_path() / std::string{kTrash};
-    std::error_code ec;
-    fs::create_directories(trash, ec);
-    if (ec) {
-        return std::unexpected(std::format("cannot create {}: {}", trash.string(), ec.message()));
-    }
-    const auto gone = trash / std::format("{}{}", kDiscarding, tree.filename().string());
-    if (auto moved = git_ok(run, root, {"worktree", "move", tree.string(), gone.string()});
-        !moved) {
-        return std::unexpected(moved.error().message);
-    }
-    const auto checked = worktrees::file_clock();
-    if (auto why = keeps(gone)) {
-        return put_back(root, gone, tree, run, std::move(*why));
-    }
-    if (auto deleted = delete_tree(root, gone, checked, run); !deleted) {
-        return put_back(root, gone, tree, run, std::move(deleted.error()));
-    }
-    drop_branch(root, name, trim(*head), run);
-    return {};
 }
 
 } // namespace lol::app

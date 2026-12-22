@@ -592,7 +592,7 @@ std::expected<Worktree, Error> ensure_worktree(const fs::path& repo_root,
 std::optional<std::string> work_left(const fs::path& tree, const RunCommand& run) {
     const auto root = main_checkout(tree, run);
     const auto branch = git_ok(run, tree, {"branch", "--show-current"});
-    const auto status = git_ok(run, tree, {"status", "--porcelain", "--untracked-files=normal"});
+    const auto status = git_ok(run, tree, {"status", "--porcelain", "--untracked-files=all"});
     if (!branch || !status) {
         return std::nullopt; // no git to ask: nothing is known, so nothing is claimed
     }
@@ -765,11 +765,6 @@ GitWorktrees::open(std::string name) {
     }
     co_return agent::Worktrees::Lease{.path = std::move(p.wt.path),
                                       .hold = std::move(opened->live)};
-}
-
-boost::asio::awaitable<std::expected<void, std::string>> GitWorktrees::discard(fs::path tree) {
-    co_return co_await on_pool(
-        blocking_, [t = std::move(tree), run = run_] { return discard_unused(t, run); });
 }
 
 boost::asio::awaitable<std::expected<std::string, std::string>>

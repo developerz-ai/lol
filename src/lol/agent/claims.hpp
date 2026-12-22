@@ -14,9 +14,10 @@ namespace lol::agent {
 // Its `Status:` line, trimmed; empty without one.
 [[nodiscard]] std::string_view status_line(std::string_view report);
 
-// The commands it says passed (`Ran: <command> → <result>`) that no bash call of `agent` in
-// `records` backs with an exit 0: each quoted in backticks. Only a plain line is evidence: the
-// claimed command word for word, after `cd <dir> &&` steps and wrappers at most.
+// The commands it says passed (`Ran: <command> → <result>`) whose last bash call by `agent` in
+// `records` did not exit 0, or that it never ran: each quoted in backticks. Only a plain line is
+// evidence: the claimed command word for word, its assignments too, after `cd <dir> &&` steps and
+// wrappers at most.
 [[nodiscard]] std::vector<std::string> unbacked_claims(std::string_view report,
                                                        std::string_view agent,
                                                        std::span<const CommandRecord> records);

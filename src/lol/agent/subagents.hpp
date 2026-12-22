@@ -57,10 +57,6 @@ public:
     // one, `base` is merged in. One line saying what it did.
     virtual boost::asio::awaitable<std::expected<std::string, std::string>>
     restack(std::filesystem::path tree, std::string base, MergedPr merged) = 0;
-    // A worktree its worker left as it found it (clean, no commit of its own) is removed with its
-    // branch; why it stays otherwise. The caller has let go of its hold first.
-    virtual boost::asio::awaitable<std::expected<void, std::string>>
-    discard(std::filesystem::path tree) = 0;
 };
 
 // 0: the machine decides (machine_width()); `--width N` caps it instead.
@@ -204,8 +200,6 @@ private:
                                                             const provider::ToolCall& call,
                                                             const CallContext& ctx);
     static boost::asio::awaitable<void> restack_all(std::shared_ptr<Hive> self, PrEntry entry);
-    // At shutdown: each idle member's worktree that it left as it found it goes, with its branch.
-    boost::asio::awaitable<void> discard_unused_worktrees();
     // Idle worktree members get the merged base merged in; busy ones are told to do it.
     boost::asio::awaitable<void> restack_each(const PrEntry& entry);
 

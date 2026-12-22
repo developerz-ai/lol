@@ -14,6 +14,7 @@
 #include <boost/asio/experimental/parallel_group.hpp>
 #include <boost/asio/thread_pool.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <atomic>
 #include <condition_variable>
@@ -61,20 +62,6 @@ public:
         co_return Lease{.path = path, .hold = std::move(hold)};
     }
 
-    // Gone unless it holds work (`keep`), or its hold is still taken.
-    asio::awaitable<std::expected<void, std::string>> discard(fs::path tree) override {
-        std::scoped_lock lock(mu_);
-        const auto name = tree.filename().string();
-        if (!holds[name].expired()) {
-            co_return std::unexpected("a live agent holds it");
-        }
-        if (keep.contains(name)) {
-            co_return std::unexpected("it has commits of its own");
-        }
-        discarded.push_back(name);
-        co_return std::expected<void, std::string>{};
-    }
-
     asio::awaitable<std::expected<std::string, std::string>>
     restack(fs::path tree, std::string base, MergedPr merged) override {
         if (restack_throws) {
@@ -101,8 +88,6 @@ public:
     std::mutex mu_;
     std::vector<std::string> opened;
     std::vector<std::string> restacked;
-    std::vector<std::string> discarded;
-    std::set<std::string> keep;
     std::map<std::string, std::weak_ptr<void>> holds;
     std::chrono::milliseconds open_delay{0};
     bool restack_throws = false;
@@ -574,6 +559,17 @@ TEST_CASE("hive: a claimed pass with no run of its own behind it is not accepted
             rig.commands.record(CommandRecord{.agent = "worker:" + task,
                                               .command = "cd net && make -C net 2>&1",
                                               .exit_code = 0});
+            // An assignment can change what runs: this one ran no test.
+            rig.commands.record(CommandRecord{.agent = "worker:" + task,
+                                              .command = "PYTEST_ADDOPTS=--collect-only pytest",
+                                              .exit_code = 0});
+            rig.commands.record(CommandRecord{
+                .agent = "worker:" + task, .command = "env CI=1 make unit", .exit_code = 0});
+            // It passed, then it did not: the last run is the one that counts.
+            rig.commands.record(
+                CommandRecord{.agent = "worker:" + task, .command = "make test", .exit_code = 0});
+            rig.commands.record(
+                CommandRecord{.agent = "worker:" + task, .command = "make test", .exit_code = 2});
         }
         return say(
             "Status: done\nChanged: x\nRan:        ctest -R net → 12 tests passed, 0 failed\n"
@@ -582,6 +578,7 @@ TEST_CASE("hive: a claimed pass with no run of its own behind it is not accepted
             "            bun x → 3 passed, 0 failures\n"
             "            make -C net → ok\n"
             "            grep -F '<healthy>' report.xml → pass\n"
+            "            pytest → ok; CI=1 make unit → ok; make test → pass\n"
             "            make lint → failed (pre-existing)\nNot done:   none");
     });
     const auto out = with_hive(rig, [](std::shared_ptr<Hive> hive) -> asio::awaitable<std::string> {
@@ -592,23 +589,12 @@ TEST_CASE("hive: a claimed pass with no run of its own behind it is not accepted
     INFO(out);
     CHECK(out.contains("lol: worker:net reports these passed, but no run of them by worker:net "
                        "exited 0 in this session, so they are not accepted: `ctest -R ui`, "
-                       "`bun test`, `bin/check`, `bun x`, `grep -F '<healthy>' report.xml`"));
+                       "`bun test`, `bin/check`, `bun x`, `grep -F '<healthy>' report.xml`, "
+                       "`pytest`, `make test`"));
+    CHECK_FALSE(out.contains("make unit`"));
     CHECK_FALSE(out.contains("`ctest -R net`"));
     CHECK_FALSE(out.contains("`make -C net`"));
     CHECK_FALSE(out.contains("`make lint`"));
-}
-
-TEST_CASE("hive: a worktree its worker left unused goes at the end of the run; one with work stays",
-          "[agent][hive]") {
-    Rig rig;
-    rig.worktrees.keep.insert("worked");
-    rig.provider.respond([](const auto&) { return FakeProvider::Reply(say("Status: done")); });
-    (void)with_hive(rig, [](std::shared_ptr<Hive> hive) -> asio::awaitable<std::string> {
-        (void)co_await task(hive, {{"prompt", "x"}, {"worktree", "idle"}});
-        (void)co_await task(hive, {{"prompt", "y"}, {"worktree", "worked"}}, "t2");
-        co_return std::string{};
-    });
-    CHECK(rig.worktrees.discarded == std::vector<std::string>{"idle"});
 }
 
 TEST_CASE("hive: an advisor gets main's brief and nothing else: no tools, no repo, a follow-up "
@@ -1448,8 +1434,8 @@ struct Nagged {
 
 // Main writes three times to a worker that says nothing: the first two while it still waits for
 // the only slot, which another worker holds, the third once it is at work. Each worker's command
-// goes on until the message it waits for is out.
-asio::awaitable<Nagged> nag(std::shared_ptr<Hive> hive, Rig& rig) {
+// goes on until the message it waits for is out. `read`: main has read the holder's report by then.
+asio::awaitable<Nagged> nag(std::shared_ptr<Hive> hive, Rig& rig, bool read) {
     const auto box = rig.post.join("main");
     (void)co_await task(hive, {{"prompt", "holder"}, {"background", true}}, "h");
     (void)co_await task(hive, {{"prompt", "silent"}, {"background", true}}, "s");
@@ -1464,7 +1450,9 @@ asio::awaitable<Nagged> nag(std::shared_ptr<Hive> hive, Rig& rig) {
         timer.expires_after(5ms);
         co_await timer.async_wait(asio::use_awaitable);
     }
-    (void)box->drain();
+    if (read) {
+        (void)box->drain();
+    }
     const auto told = co_await task(hive, {{"id", "worker:2"}, {"prompt", "third"}}, "third");
     out.answers.push_back(told.result.content);
     out.unread = box->count();
@@ -1475,6 +1463,7 @@ asio::awaitable<Nagged> nag(std::shared_ptr<Hive> hive, Rig& rig) {
 
 TEST_CASE("hive: main's third message to a silent worker is answered when there is news",
           "[agent][hive][concurrency]") {
+    const bool read = GENERATE(true, false);
     Rig rig;
     rig.width = 1;
     rig.tools.add("work", [&rig](const auto& c, const auto& ctx) {
@@ -1489,7 +1478,7 @@ TEST_CASE("hive: main's third message to a silent worker is answered when there 
         return say("Status: done");
     });
     const auto out =
-        with_hive(rig, [&rig](std::shared_ptr<Hive> hive) { return nag(std::move(hive), rig); });
+        with_hive(rig, [&](std::shared_ptr<Hive> hive) { return nag(std::move(hive), rig, read); });
     REQUIRE(out.answers.size() == 3);
     for (const auto& answer : out.answers) {
         CHECK(answer.starts_with("delivered at worker:2's next tool boundary"));
@@ -1499,8 +1488,64 @@ TEST_CASE("hive: main's third message to a silent worker is answered when there 
     CHECK_FALSE(out.answers[1].contains("waited for news"));
     // Failure first: each answer came at once, and main asked again, eight times in one run; then
     // what main wrote before the run began was not counted.
-    CHECK(out.answers[2].contains("this answer waited for news"));
-    CHECK(out.unread == 1); // its report
+    CHECK(out.answers[2].contains("this answer waited for news") == read);
+    if (read) {
+        CHECK(out.unread == 1); // its report
+    } // else a report main had not read yet was news enough: no wait for another
+}
+
+namespace {
+
+// Two workers and one slot: the second is stopped while it waits for it. Were its files free at
+// once, and what its report says when the slot is free.
+asio::awaitable<std::pair<bool, std::string>>
+stop_the_queued(std::shared_ptr<Hive> hive, Rig& rig, Latch& go_on) {
+    const auto box = rig.post.join("main");
+    (void)co_await task(hive, {{"prompt", "holder"}, {"background", true}}, "h");
+    asio::steady_timer timer(co_await asio::this_coro::executor);
+    for (int i = 0; i < 2000 && rig.arrived.load() == 0; ++i) {
+        timer.expires_after(5ms);
+        co_await timer.async_wait(asio::use_awaitable);
+    }
+    (void)co_await task(
+        hive, {{"prompt", "x"}, {"files_owned", {"b/**"}}, {"background", true}}, "q");
+    (void)co_await task(hive, {{"id", "worker:b"}, {"stop", true}}, "s");
+    const bool at_once = rig.ownership.claim("another", {"b/**"}).has_value();
+    go_on.open();
+    std::string report;
+    for (int i = 0; i < 2000 && report.empty(); ++i) {
+        for (const auto& mail : box->drain()) {
+            if (mail.text.contains("worker:b ")) {
+                report = mail.text;
+            }
+        }
+        timer.expires_after(5ms);
+        co_await timer.async_wait(asio::use_awaitable);
+    }
+    co_return std::pair{at_once, report};
+}
+
+} // namespace
+
+TEST_CASE("hive: an agent stopped while it waits for a slot lets its files go at once",
+          "[agent][hive][concurrency]") {
+    Rig rig;
+    rig.width = 1;
+    Latch go_on;
+    rig.tools.add("work", [&](const auto& c, const auto&) {
+        ++rig.arrived;
+        return ok(c, go_on.wait() ? "worked" : "nobody let it go on");
+    });
+    rig.provider.respond([](const auto& req) -> FakeProvider::Reply {
+        return req.messages.size() == 1 ? FakeProvider::Reply(calls({call("w", "work", {})}))
+                                        : FakeProvider::Reply(say("Status: done"));
+    });
+    const auto [at_once, report] = with_hive(rig, [&](std::shared_ptr<Hive> hive) {
+        return stop_the_queued(std::move(hive), rig, go_on);
+    });
+    CHECK(at_once); // failure first: held until the one at work ended, however long it hung
+    INFO(report);
+    CHECK(report.contains("agent worker:b cancelled before it started"));
 }
 
 namespace {

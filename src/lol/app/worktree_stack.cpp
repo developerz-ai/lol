@@ -7,9 +7,9 @@
 #include <format>
 #include <optional>
 #include <ranges>
+#include <set>
 #include <string>
 #include <string_view>
-#include <unordered_set>
 #include <vector>
 
 // Stacked branches: a PR of the run merged, and the branches built on it follow its base.
@@ -26,7 +26,8 @@ using worktrees::trim;
 namespace {
 
 // An ignored file of `tree` that merging `incoming` would overwrite: a path the incoming side
-// adds that is, or lies under, an ignored path here. nullopt = none.
+// adds that is, or lies under or over, an ignored path here. nullopt = none. Looked for first: a
+// merge that is no fast-forward deletes it whatever --no-overwrite-ignore says.
 std::expected<std::optional<std::string>, Error>
 ignored_overwritten(const fs::path& tree, const std::string& incoming, const RunCommand& run) {
     // --no-renames: a file the base renames onto an ignored path is an add of that path here.
@@ -48,16 +49,18 @@ ignored_overwritten(const fs::path& tree, const std::string& incoming, const Run
     if (!ignored) {
         return std::unexpected(ignored.error());
     }
-    std::unordered_set<std::string_view> here;
+    std::set<std::string, std::less<>> here;
     for (const auto part : std::views::split(std::string_view{*ignored}, '\0')) {
         if (const std::string_view p{part}; !p.empty()) {
-            here.insert(p);
+            here.emplace(p);
         }
     }
     // Each added path, then each of its directories (`a/`, `a/b/`), looked up: no pair compared.
     for (const auto part : std::views::split(std::string_view{*added}, '\0')) {
         const std::string_view path{part};
-        if (here.contains(path)) {
+        const auto as_dir = std::string{path} + '/'; // a file where an ignored one has a directory
+        const auto under = here.lower_bound(as_dir);
+        if (here.contains(path) || (under != here.end() && under->starts_with(as_dir))) {
             return std::optional<std::string>{std::string{path}};
         }
         for (auto slash = path.find('/'); slash != std::string_view::npos;
@@ -187,6 +190,12 @@ std::string conflicted(const fs::path& tree, const RunCommand& run) {
     return n > kNamed ? named + std::format(" and {} more", n - kNamed) : named;
 }
 
+// Is a merge open in `tree`? One can be, with a clean status (`git merge --no-commit -s ours`).
+bool merging(const fs::path& tree, const RunCommand& run) {
+    const auto r = git(run, tree, {"rev-parse", "--verify", "--quiet", "MERGE_HEAD"});
+    return r && r->exit == 0;
+}
+
 } // namespace
 
 std::expected<Restacked, Error> restack_worktree(const fs::path& tree,
@@ -268,6 +277,13 @@ std::expected<Restacked, Error> restack_worktree(const fs::path& tree,
                 std::format("{} has uncommitted changes: {} not merged in", tree.string(), base),
             .fix = "commit them, then merge the base"});
     }
+    if (merging(tree, run)) {
+        return std::unexpected(Error{
+            .exit = Exit::stopped,
+            .message = std::format(
+                "{} not merged into {}: a merge of its own is open there", base, tree.string()),
+            .fix = "commit or abort it, then merge the base"});
+    }
     // Built on an earlier head: the PR's later commits first, as what they are. A squashed base
     // alone would show them as a change to lines this branch has too, a conflict nobody made.
     std::vector<std::string> steps;
@@ -294,21 +310,30 @@ std::expected<Restacked, Error> restack_worktree(const fs::path& tree,
     }
     // A merge, never a rebase: the branch is pushed and its PR open, and a rewrite would need a
     // force-push. After a squash merge both sides made the same change, which git merges cleanly.
+    std::string ours; // the head the steps so far made
     for (const auto& step : steps) {
         auto done = git(run, tree, {"merge", "--no-edit", "--quiet", step});
         if (!done) {
             return std::unexpected(done.error());
         }
         if (done->exit == 0) {
+            const auto made = git_ok(run, tree, {"rev-parse", "HEAD"});
+            ours = made ? trim(*made) : std::string_view{};
             continue;
         }
         const auto files = conflicted(tree, run);
-        if (auto aborted = git(run, tree, {"merge", "--abort"}); !aborted || aborted->exit != 0) {
-            log::warn("worktrees: `git merge --abort` in {} failed", tree.string());
+        if (merging(tree, run)) { // none was open before
+            if (auto aborted = git_ok(run, tree, {"merge", "--abort"}); !aborted) {
+                log::warn("worktrees: {}", aborted.error().message);
+            }
         }
-        // --keep: refuses rather than lose a change made meanwhile.
-        if (auto back = git_ok(run, tree, {"reset", "--quiet", "--keep", tip}); !back) {
-            log::warn("worktrees: {}", back.error().message);
+        // Back over what the steps before this one made, and over nothing else: a commit made here
+        // meanwhile stays. --keep: refuses rather than lose an uncommitted change.
+        if (const auto now = git_ok(run, tree, {"rev-parse", "HEAD"});
+            !ours.empty() && now && trim(*now) == ours) {
+            if (auto back = git_ok(run, tree, {"reset", "--quiet", "--keep", tip}); !back) {
+                log::warn("worktrees: {}", back.error().message);
+            }
         }
         return std::unexpected(Error{
             .exit = Exit::stopped,

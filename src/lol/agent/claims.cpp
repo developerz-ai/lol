@@ -81,7 +81,8 @@ bool claims_pass(std::string_view result) {
 }
 
 // The words of a plain command (no quotes, see ran_exactly), without the wrappers that do not
-// change what it runs (`heavy`, `time`, `nice`, `env`, `VAR=value`).
+// change what it runs (`heavy`, `time`, `nice`, `env`). An assignment stays: it can
+// (`PYTEST_ADDOPTS=--collect-only pytest` runs no test).
 std::vector<std::string_view> command_words(std::string_view command) {
     std::vector<std::string_view> words;
     for (auto rest = command; !rest.empty();) {
@@ -89,13 +90,17 @@ std::vector<std::string_view> command_words(std::string_view command) {
             words.push_back(word);
         }
     }
-    auto first = words.begin();
-    while (first != words.end() && (*first == "heavy" || *first == "time" || *first == "nice" ||
-                                    *first == "env" || *first == "command" || *first == "exec" ||
-                                    (first->contains('=') && !first->starts_with('-')))) {
-        ++first;
+    for (auto at = words.begin(); at != words.end();) {
+        if (*at == "heavy" || *at == "time" || *at == "nice" || *at == "env" || *at == "command" ||
+            *at == "exec") {
+            at = words.erase(at);
+        } else if (at->contains('=') && !at->starts_with('-')) {
+            ++at;
+        } else {
+            break;
+        }
     }
-    return {first, words.end()};
+    return words;
 }
 
 // Is a bash call's recorded line, and so its exit, the claimed command's own? The shell is not
@@ -154,11 +159,11 @@ std::vector<std::string> unbacked_claims(std::string_view report,
         if (!claims_pass(result)) {
             continue;
         }
-        const bool backed = std::ranges::any_of(records, [&](const CommandRecord& r) {
-            return r.agent == agent && r.tool == "bash" && r.exit_code == 0 &&
-                   ran_exactly(r.command, cmd);
+        // Its last run decides: a pass before a failure backs nothing.
+        const auto last = std::ranges::find_last_if(records, [&](const CommandRecord& r) {
+            return r.agent == agent && r.tool == "bash" && ran_exactly(r.command, cmd);
         });
-        if (!backed) {
+        if (last.empty() || last.front().exit_code != 0) {
             unbacked.push_back(std::format("`{}`", cmd));
         }
     }

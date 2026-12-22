@@ -81,7 +81,7 @@ public:
         if ((c == '"' || c == '\'') && std::string_view{",:[{"}.contains(last_)) {
             open_ = c;
         }
-        if (c != ' ' && c != '\t' && c != '\n') {
+        if (c != ' ' && c != '\t' && c != '\n' && c != '\r') {
             last_ = c;
         }
         return open_ != 0;

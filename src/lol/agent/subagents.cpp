@@ -486,7 +486,6 @@ asio::awaitable<void> Hive::shutdown() {
             co_return;
         }
     }
-    co_await discard_unused_worktrees();
 }
 
 LocalTool Hive::send_tool(std::string sender) {
@@ -528,7 +527,6 @@ asio::awaitable<CallOutcome> Hive::tell(std::shared_ptr<Hive> self,
                                         std::string to,
                                         std::string text) {
     const auto box = self->deps_.post.box(from);
-    const auto unread = box ? box->count() : 0;
     auto sent = self->deps_.post.send(from, to, text);
     if (!sent) {
         co_return CallOutcome{provider::ToolResult{call, sent.error(), true}};
@@ -554,14 +552,14 @@ asio::awaitable<CallOutcome> Hive::tell(std::shared_ptr<Hive> self,
         const auto it = self->members_.find(to);
         return from == "main" && it != self->members_.end() ? ++it->second->unanswered : 0;
     }();
-    if (in_vain <= kFreeMessages || !box) {
+    if (in_vain <= kFreeMessages || !box || !box->empty()) { // mail it has not read yet is news
         co_return CallOutcome{provider::ToolResult{call, *sent}};
     }
     // It has the message; main has nothing to go on before it hears something. Told in words that
     // the report comes by itself, a model asked eight times in a row, a turn of both each time.
     asio::steady_timer pause(co_await asio::this_coro::executor);
     const auto until = std::chrono::steady_clock::now() + kNewsWait;
-    while (box->count() <= unread && std::chrono::steady_clock::now() < until) {
+    while (box->empty() && std::chrono::steady_clock::now() < until) {
         pause.expires_after(std::chrono::milliseconds{100});
         co_await pause.async_wait(asio::use_awaitable); // an Esc ends it
     }
@@ -634,7 +632,9 @@ asio::awaitable<void> Hive::watch(std::shared_ptr<Hive> self,
                                   std::shared_ptr<Watch> watching) {
     auto limit = self->setup_.long_step;
     for (auto step = watching->began; !watching->over;) {
-        watching->timer.expires_at(step + limit);
+        // Every long_step at least: one that went on after a warning may hang at its next step.
+        watching->timer.expires_at(
+            std::min(step + limit, std::chrono::steady_clock::now() + self->setup_.long_step));
         (void)co_await watching->timer.async_wait(asio::as_tuple(asio::use_awaitable));
         const auto now = std::chrono::steady_clock::now();
         const auto [waiting, since] = [&] {
@@ -652,6 +652,9 @@ asio::awaitable<void> Hive::watch(std::shared_ptr<Hive> self,
             step = since;
             limit = self->setup_.long_step;
             continue;
+        }
+        if (now < step + limit) {
+            continue; // the same step, told about already
         }
         if (!self->deps_.post.send(
                 "lol",
@@ -681,6 +684,11 @@ std::expected<std::string, std::string> Hive::stop(const std::string& id) {
         it->second->agent->cancel();
     } else {
         it->second->cancel_requested = true;
+    }
+    if (it->second->waiting && !it->second->files.empty()) {
+        // It has changed nothing: its files are free now, not when a slot is.
+        it->second->cancel_requested = true;
+        deps_.ownership.release(id);
     }
     return std::format(
         "stopping {0}; its report says what it left, and task {{id: \"{0}\", prompt}} "
@@ -1052,13 +1060,15 @@ asio::awaitable<void> Hive::use_role_model(const imports::RoleDef& role,
         co_return;
     }
     const auto asked = std::format("{}: model \"{}\"", role.path, role.model);
+    bool missed = false;
     {
         const std::scoped_lock lock(mu_);
-        if (unmatched_.contains(asked)) {
-            co_return; // said already, and the lists were read again for it then
-        }
+        missed = unmatched_.contains(asked);
     }
-    if (const auto id = co_await deps_.resolver.find(role.model)) {
+    // Missed before: matched against the lists as they are now, not read again for each spawn.
+    const auto id =
+        missed ? deps_.resolver.resolve(role.model) : co_await deps_.resolver.find(role.model);
+    if (id) {
         lead_with(models, *id);
         co_return;
     }
@@ -1398,10 +1408,12 @@ asio::awaitable<Hive::Report> Hive::run_member(std::shared_ptr<Member> member, s
     auto& gate = gate_;
     auto [queued] =
         co_await gate.async_send(boost::system::error_code{}, asio::as_tuple(asio::use_awaitable));
-    if (queued) {
-        // Esc while it waited for a slot: it holds none, so it must not give one back.
+    const auto not_started = [&] {
         rest(member);
-        co_return Report{std::format("agent {} cancelled before it started", member->name), false};
+        return Report{std::format("agent {} cancelled before it started", member->name), false};
+    };
+    if (queued) {
+        co_return not_started(); // Esc while it waited: it holds no slot, so it gives none back
     }
 
     struct Slot {
@@ -1419,10 +1431,17 @@ asio::awaitable<Hive::Report> Hive::run_member(std::shared_ptr<Member> member, s
         }
     } slot{gate};
 
+    const bool dropped = [&] {
+        const std::scoped_lock lock(mu_);
+        member->waiting = false;
+        return member->cancel_requested;
+    }();
+    if (dropped) { // while it waited: its files may be another's by now
+        co_return not_started();
+    }
     {
         std::scoped_lock lock(mu_);
         member->busy = true;
-        member->waiting = false;
         member->started = std::chrono::steady_clock::now();
         ++running_;
         // Two branches live at once: what a worktree is for. Marked on both.
@@ -1719,38 +1738,6 @@ asio::awaitable<void> Hive::restack_each(const PrEntry& entry) {
         if (!deps_.post.send("lol", t.name, text) &&
             !deps_.post.send("lol", "main", std::format("{}: {}", t.name, text))) {
             deps_.observer.on_notice(std::format("{}: {}", t.name, text));
-        }
-    }
-}
-
-asio::awaitable<void> Hive::discard_unused_worktrees() {
-    if (deps_.worktrees == nullptr) {
-        co_return;
-    }
-    // A worker that committed nothing left its worktree as it found it: it goes with its branch,
-    // or such worktrees pile up and count toward the cap. Its hold is let go first: the removal
-    // checks that nobody else holds it.
-    std::vector<std::pair<std::string, fs::path>> idle;
-    {
-        std::scoped_lock lock(mu_);
-        for (const auto& [name, m] : members_) {
-            if (!m->busy && !m->restacking && m->hold) {
-                m->hold.reset();
-                idle.emplace_back(name, m->cwd);
-            }
-        }
-    }
-    for (auto& [name, path] : idle) {
-        if (auto gone = co_await deps_.worktrees->discard(path); !gone) {
-            continue; // it holds work, or someone is in it: kept, as pruning would
-        }
-        std::scoped_lock lock(mu_);
-        if (auto it = members_.find(name); it != members_.end()) {
-            if (!it->second->saved.empty()) {
-                remove_file(it->second->saved);
-            }
-            std::erase(warm_, it->second);
-            members_.erase(it);
         }
     }
 }

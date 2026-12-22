@@ -280,6 +280,13 @@ TEST_CASE("plan status: a proof is written once, whatever its lines, escapes or 
           "evidence:  # proofs\n  - \"a \\\"]\\\" → exit 0\"\n  - \"c → exit 0\"\n"
           "  - \"b → exit 0\"\n  - \"a → exit 0\"\nworks: []\n");
 
+    // CRLF line ends are no value either: a comma in the quotes after one splits nothing.
+    const auto crlf =
+        with_mechanics("evidence: [\r\n  \"make a,b → exit 0\"\r\n]\r\nworks: []\r\n", facts);
+    INFO(crlf);
+    CHECK(crlf.contains("  - \"make a,b → exit 0\"\n"));
+    CHECK(with_mechanics(crlf, facts) == crlf);
+
     // A comment inside a flow list over several lines: left as written, never read as a proof
     // or as the list's end.
     for (const std::string commented :

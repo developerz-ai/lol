@@ -1,22 +1,15 @@
-// Letting worktrees go (the trash, an unused one's removal) and following a merged base.
+// Merged worktrees moved out of the way (never deleted), and following a merged base.
 #include "lol/app/worktree.hpp"
-#include "lol/app/worktree_remove.hpp"
 
 #include "support/app_fakes.hpp"
 #include "support/tools_fakes.hpp"
-#include <fcntl.h>
-#include <signal.h>
-#include <spawn.h>
-#include <sys/wait.h>
-#include <unistd.h>
 
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/thread_pool.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <algorithm>
-#include <array>
-#include <chrono>
 #include <format>
 #include <fstream>
 #include <iterator>
@@ -182,7 +175,7 @@ TEST_CASE("app: a merged worktree with something of its own is kept", "[app][wor
     }
 }
 
-TEST_CASE("app: a merged worktree holding only build output goes to the trash, then away",
+TEST_CASE("app: a merged worktree holding only build output goes to the trash, never further",
           "[app][worktree]") {
     Pruning p;
     write_file(p.root / ".env", "TOKEN=x\n"); // copied into each worktree: the same bytes
@@ -214,19 +207,45 @@ TEST_CASE("app: a merged worktree holding only build output goes to the trash, t
     }
     CHECK(p.git.git(p.root, {"worktree", "list"}).contains(".trash"));
 
-    // Within 7 days nothing leaves the trash.
-    CHECK(p.prune().removed.empty());
+    // lol deletes none of it: each prune names it, with the command that does.
+    const auto again = p.prune();
+    CHECK(again.quarantined.empty());
+    REQUIRE(again.kept.size() == 2);
+    for (const auto& [path, why] : again.kept) {
+        INFO(why);
+        CHECK(std::filesystem::exists(path));
+        REQUIRE(why.contains("lol deletes no worktree"));
+        const auto line = why.substr(why.find("Remove it: ") + 11);
+        const auto ran = p.git.runner()(std::vector<std::string>{"sh", "-c", line}, p.dir.path());
+        REQUIRE(ran.has_value());
+        CHECK_FALSE(std::filesystem::exists(path));
+    }
+    // git keeps the branch whose commit it finds nowhere else: its PR was squashed.
+    const auto left = p.git.git(p.root, {"branch", "--list", "lol/trash/*"});
+    CHECK_FALSE(left.contains("-built"));
+    CHECK(left.contains("-squashed"));
+}
 
-    // Something appears in one while it waits: that one stays.
-    write_file(first.quarantined.front() / "LATE", "written after the move\n");
-    PruneOptions later;
-    later.now = std::chrono::system_clock::now() + std::chrono::hours{24 * 8};
-    const auto second = p.prune(later); // the forge's word is remembered from the move
-    REQUIRE(second.removed.size() == 1);
-    CHECK(same(second.removed.front(), first.quarantined.back()));
-    CHECK_FALSE(std::filesystem::exists(first.quarantined.back()));
-    CHECK(p.kept_why(second, first.quarantined.front()) == "untracked LATE would be lost");
-    CHECK(std::filesystem::exists(first.quarantined.front() / "LATE"));
+TEST_CASE("app: a commit made while a prune looks around keeps its worktree", "[app][worktree]") {
+    Pruning p;
+    const auto done = p.worktree("done");
+    p.land(done);
+    bool committed = false;
+    const RunCommand racing = [&](std::span<const std::string> argv,
+                                  const std::filesystem::path& cwd) {
+        auto r = p.git.runner()(argv, cwd);
+        if (!committed && std::ranges::contains(argv, "list")) { // its head as it was is read
+            committed = true;
+            write_file(done / "more.txt", "more\n");
+            p.git.git(done, {"add", "-A"});
+            p.git.git(done, {"commit", "-q", "-m", "more"});
+        }
+        return r;
+    };
+    const auto r = prune_worktrees(p.root, {.base = "origin/main"}, racing);
+    REQUIRE(r.has_value());
+    REQUIRE(committed);
+    CHECK(p.kept_why(*r, done) == "lol/done is not merged into origin/main");
 }
 
 TEST_CASE("app: an ignored file nothing proves made again keeps the worktree where it is",
@@ -262,189 +281,6 @@ TEST_CASE("app: an ignored file nothing proves made again keeps the worktree whe
     CHECK(slurp(cmake / "build/debug/CMakeFiles/notes.txt") == "cmake notes\n");
     CHECK(fs::is_symlink(linked / "build/cache"));
     CHECK_FALSE(fs::exists(p.root / "tmp/lol/kept")); // nothing copied anywhere
-}
-
-namespace {
-
-// A child that keeps a hold on `file` until it is killed, as an editor does on what it saves: an
-// fd to write it (`sh`, fd 3), or a shared writable mapping whose fd it closed (`python3`); or only
-// one to read it, as a pager does.
-struct Holder {
-    pid_t pid = -1;
-    std::string file;
-
-    Holder(std::string program, std::string script, const std::filesystem::path& held)
-        : file(held.string()) {
-        std::string c = "-c";
-        std::array<char*, 5> argv{program.data(), c.data(), script.data(), file.data(), nullptr};
-        if (::posix_spawnp(&pid, program.c_str(), nullptr, nullptr, argv.data(), environ) != 0) {
-            pid = -1;
-        }
-    }
-
-    static Holder writer(const std::filesystem::path& held) {
-        return {"sh", "exec 3>> \"$0\"; exec sleep 60", held};
-    }
-
-    static Holder reader(const std::filesystem::path& held) {
-        return {"sh", "exec 3< \"$0\"; exec sleep 60", held};
-    }
-
-    static Holder mapping(const std::filesystem::path& held) {
-        return {
-            "python3",
-            // libc's mmap, not Python's: that one keeps a dup of the fd.
-            "import ctypes, os, sys, time\n"
-            "libc = ctypes.CDLL(None)\n"
-            "libc.mmap.restype = ctypes.c_void_p\n"
-            "libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int,\n"
-            "                      ctypes.c_int, ctypes.c_int, ctypes.c_long]\n"
-            "fd = os.open(sys.argv[1], os.O_RDWR)\n"
-            "assert libc.mmap(None, os.fstat(fd).st_size, 3, 1, fd, 0) not in (None, 2**64 - 1)\n"
-            "os.close(fd)  # PROT_READ|PROT_WRITE, MAP_SHARED: still writes the file\n"
-            "time.sleep(60)\n",
-            held};
-    }
-
-    Holder(const Holder&) = delete;
-    Holder& operator=(const Holder&) = delete;
-    Holder(Holder&&) = delete;
-    Holder& operator=(Holder&&) = delete;
-
-    // Whether it holds the file yet, by fd 3 or a mapping: waited for, up to 10 s.
-    [[nodiscard]] bool holding() const {
-        const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds{10};
-        while (pid > 0 && std::chrono::steady_clock::now() < give_up) {
-            std::error_code ec;
-            const auto fd = std::filesystem::read_symlink(std::format("/proc/{}/fd/3", pid), ec);
-            if (fd == file || slurp(std::format("/proc/{}/maps", pid)).contains(file)) {
-                return true;
-            }
-            std::this_thread::yield();
-        }
-        return false;
-    }
-
-    void end() {
-        if (pid > 0) {
-            ::kill(pid, SIGKILL);
-            int status = 0;
-            ::waitpid(pid, &status, 0);
-            pid = -1;
-        }
-    }
-
-    ~Holder() { end(); }
-};
-
-} // namespace
-
-namespace {
-
-// A worktree that went to the trash holding only build output: `build/debug/lol` its build made.
-std::filesystem::path trashed_build(Pruning& p, const std::string& name) {
-    const auto wt = p.worktree(name);
-    p.land(wt);
-    cmake_tree(wt / "build/debug", {"lol"});
-    const auto first = p.prune();
-    REQUIRE(first.quarantined.size() == 1);
-    return first.quarantined.front();
-}
-
-PruneOptions eight_days_on() {
-    PruneOptions later;
-    later.now = std::chrono::system_clock::now() + std::chrono::hours{24 * 8};
-    return later;
-}
-
-} // namespace
-
-TEST_CASE("app: the trash is emptied beside processes nobody may look into", "[app][worktree]") {
-    namespace fs = std::filesystem;
-    std::error_code denied;
-    (void)fs::directory_iterator("/proc/1/fd", denied);
-    if (!denied) {
-        SKIP("every process can be looked into here (root): nothing to be in the way");
-    }
-    Pruning p;
-    const auto trashed = trashed_build(p, "week");
-    // Failure first: init, sshd, an ssh or gpg agent, a browser's sandbox made it stay for good.
-    const auto r = p.prune(eight_days_on());
-    INFO(p.kept_why(r, trashed));
-    CHECK(r.removed.size() == 1);
-    CHECK_FALSE(fs::exists(trashed));
-    CHECK_FALSE(p.git.git(p.root, {"worktree", "list"}).contains(".trash"));
-    CHECK(p.git.git(p.root, {"branch", "--list", "lol/trash/*"}).empty());
-}
-
-TEST_CASE("app: a worktree something can still write to is not deleted from the trash",
-          "[app][worktree][concurrency]") {
-    namespace fs = std::filesystem;
-    Pruning p;
-    const auto trashed = trashed_build(p, "held");
-    auto pager = Holder::reader(trashed / "held.txt"); // reads on, whatever happens to the file
-    REQUIRE(pager.holding());
-    {
-        auto editor = Holder::writer(trashed / "build/debug/lol");
-        REQUIRE(editor.holding());
-        const auto held = p.prune(eight_days_on());
-        CHECK(held.removed.empty());
-        CHECK(p.kept_why(held, trashed) == "a process has build/debug/lol open for writing");
-    }
-    {
-        // An editor that closed its fd, but not its mapping.
-        auto mapper = Holder::mapping(trashed / "held.txt");
-        REQUIRE(mapper.holding());
-        const auto held = p.prune(eight_days_on());
-        CHECK(held.removed.empty());
-        CHECK(p.kept_why(held, trashed) == "a process has held.txt open for writing");
-    }
-    CHECK(slurp(trashed / "build/debug/lol") == "built"); // whole, where it was
-    CHECK(slurp(trashed / "held.txt") == "held\n");
-    CHECK_FALSE(fs::exists(trashed.parent_path() / ("deleting-" + trashed.filename().string())));
-
-    const auto freed = p.prune(eight_days_on()); // nobody writes there any more
-    INFO(p.kept_why(freed, trashed));
-    CHECK(freed.removed.size() == 1);
-    CHECK_FALSE(fs::exists(trashed));
-}
-
-TEST_CASE("app: a removal a kill cut short is taken up by the next prune", "[app][worktree]") {
-    namespace fs = std::filesystem;
-    Pruning p;
-    const auto trashed = trashed_build(p, "cut");
-    const auto deleting = trashed.parent_path() / ("deleting-" + trashed.filename().string());
-    const auto cut = [&] {
-        p.git.git(p.root, {"worktree", "move", trashed.string(), deleting.string()});
-    };
-
-    SECTION("some of its files were gone: they are git's, and it goes in one round") {
-        cut();
-        fs::remove(deleting / "cut.txt");
-        const auto r = p.prune(eight_days_on());
-        INFO(p.kept_why(r, trashed));
-        CHECK(r.removed.size() == 1);
-    }
-    SECTION("something was written there since: whole again, and it stays") {
-        cut();
-        fs::remove(deleting / "cut.txt");
-        fs::remove(deleting / ".git");
-        write_file(deleting / "NOTES", "mine\n");
-        const auto r = p.prune(eight_days_on());
-        CHECK(p.kept_why(r, trashed) == "untracked NOTES would be lost");
-        CHECK(slurp(trashed / "NOTES") == "mine\n");
-        CHECK(slurp(trashed / "cut.txt") == "cut\n");
-        return;
-    }
-    SECTION("only git's record was left") {
-        cut();
-        fs::remove_all(deleting);
-        (void)p.prune(eight_days_on());
-    }
-    CHECK_FALSE(fs::exists(trashed));
-    CHECK_FALSE(fs::exists(deleting));
-    CHECK_FALSE(p.git.git(p.root, {"worktree", "list"}).contains(".trash"));
-    CHECK(p.git.git(p.root, {"branch", "--list", "lol/trash/*"}).empty());
 }
 
 TEST_CASE("app: a commit on no branch, and a file git was told to ignore changes of, keep a "
@@ -670,6 +506,58 @@ TEST_CASE("app: a base that starts tracking a file the stack ignores is not merg
     CHECK(slurp(top / "out/settings.json") == "the stack's own, ignored\n");
 }
 
+TEST_CASE("app: a base that starts tracking a file where the stack has an ignored directory is not "
+          "merged over it",
+          "[app][worktree]") {
+    Stack s("top.txt");
+    write_file(s.top / "out/kept/notes.txt", "the stack's own, ignored\n");
+    write_file(s.p.root / "out", "main's\n"); // a file, where `top` has a directory
+    s.p.git.git(s.p.root, {"add", "-f", "out"});
+    s.p.git.git(s.p.root, {"commit", "-q", "-m", "out"});
+    s.p.git.git(s.p.root, {"push", "-q", "origin", "main"});
+    // Failure first: git deletes such a directory in a merge, whatever --no-overwrite-ignore says.
+    const auto refused = restack_worktree(s.top, "main", {.head = s.head}, s.p.git.runner());
+    CHECK(slurp(s.top / "out/kept/notes.txt") == "the stack's own, ignored\n");
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error().message.contains("ignored out"));
+}
+
+TEST_CASE("app: a merge the user has open in a stacked worktree is left to the user",
+          "[app][worktree]") {
+    Stack s("top.txt");
+    auto& git = s.p.git;
+    // Its status is clean, yet it is not committed: only MERGE_HEAD tells.
+    const auto side = s.p.worktree("side");
+    git.git(s.top, {"merge", "-q", "--no-commit", "-s", "ours", "lol/side"});
+    REQUIRE(git.git(s.top, {"status", "--porcelain", "--untracked-files=no"}).empty());
+    const auto refused = restack_worktree(s.top, "main", {.head = s.head}, git.runner());
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error().message.contains("a merge of its own is open"));
+    CHECK(git.git(s.top, {"rev-parse", "MERGE_HEAD"}) == s.p.head(side) + "\n");
+}
+
+TEST_CASE("app: a commit made while a restack runs outlives its rollback", "[app][worktree]") {
+    Stack s("base.txt"); // both changed the same line: the merge conflicts
+    auto& git = s.p.git;
+    std::string mine;
+    const RunCommand racing = [&](std::span<const std::string> argv,
+                                  const std::filesystem::path& cwd) {
+        if (mine.empty() && std::ranges::contains(argv, "merge") &&
+            std::ranges::contains(argv, "--no-edit")) {
+            write_file(s.top / "mine.txt", "mine\n");
+            git.git(s.top, {"add", "-A"});
+            git.git(s.top, {"commit", "-q", "-m", "mine"});
+            mine = s.p.head(s.top);
+        }
+        return git.runner()(argv, cwd);
+    };
+    REQUIRE_FALSE(restack_worktree(s.top, "main", {.head = s.head}, racing).has_value());
+    REQUIRE_FALSE(mine.empty());
+    CHECK(s.p.head(s.top) == mine);
+    CHECK(slurp(s.top / "mine.txt") == "mine\n");
+    CHECK(git.git(s.top, {"status", "--porcelain"}).empty());
+}
+
 TEST_CASE("app: a base that renames a tracked file onto one the stack ignores is not merged",
           "[app][worktree]") {
     Pruning p;
@@ -703,9 +591,9 @@ TEST_CASE("app: a base that renames a tracked file onto one the stack ignores is
 TEST_CASE("app: what a worktree run left is told: its place, its branch, what is not merged",
           "[app][worktree]") {
     Pruning p;
-    const auto tags = p.worktree("tags"); // one commit
-    write_file(tags / "a.txt", "a\n");
-    write_file(tags / "b.txt", "b\n");
+    const auto tags = p.worktree("tags");  // one commit
+    write_file(tags / "new/a.txt", "a\n"); // a new directory is not one file
+    write_file(tags / "new/b.txt", "b\n");
     CHECK(work_left(tags, p.git.runner()) ==
           ".claude/worktrees/tags on lol/tags: 2 files not committed, 1 commit not in origin/main");
     p.git.git(tags, {"add", "-A"});
@@ -754,8 +642,9 @@ TEST_CASE("app: a worktree never committed to is not merged, only cut from the b
     REQUIRE(fresh.has_value());
     const auto r = p.prune();
     CHECK(r.quarantined.empty());
-    CHECK(p.kept_why(r, fresh->path) ==
-          "lol/fresh has no commits of its own yet: work not started is not merged");
+    CHECK(p.kept_why(r, fresh->path)
+              .starts_with("lol/fresh has no commits of its own yet: work not started is not "
+                           "merged. Unused? Remove it: git -C "));
     CHECK(std::filesystem::exists(fresh->path));
 }
 
@@ -835,17 +724,20 @@ TEST_CASE("app: a worktree opened from inside another is the main checkout's, ne
 
 TEST_CASE("app: a repo whose git dir is elsewhere still opens worktrees in its main checkout",
           "[app][worktree]") {
+    // Named `.git` too: the directory above it is no checkout.
+    const std::string name = GENERATE("repo.git", "metadata/.git");
     TempDir dir;
+    std::filesystem::create_directories(dir.path() / "metadata");
     GitRunner git{dir.path()};
     const auto root = dir.path() / "repo";
     std::filesystem::create_directories(root);
-    git.git(root,
-            {"init", "-q", "-b", "main", "--separate-git-dir", (dir.path() / "repo.git").string()});
+    git.git(root, {"init", "-q", "-b", "main", "--separate-git-dir", (dir.path() / name).string()});
     write_file(root / "README.md", "# fixture\n");
     git.git(root, {"add", "-A"});
     git.git(root, {"commit", "-q", "-m", "init"});
     const auto outer = ensure_worktree(root, "a", git.runner(), git.runner());
     REQUIRE(outer.has_value());
+    CHECK(same(outer->path, root / ".claude/worktrees/a"));
     const auto inner = ensure_worktree(outer->path, "b", git.runner(), git.runner());
     INFO((inner ? std::string{} : inner.error().message));
     REQUIRE(inner.has_value());
@@ -917,160 +809,6 @@ TEST_CASE("app: a pruned or removed name opens again on a fresh branch, never a 
     CHECK(p.head(joined->path) == open_head);
 }
 
-TEST_CASE("app: a trashed worktree's removal deletes only lol's own branch", "[app][worktree]") {
-    Pruning p;
-    const auto done = p.worktree("done");
-    p.git.git(done, {"switch", "-q", "-c", "keep-me"}); // the user's branch now
-    write_file(done / "more.txt", "more\n");
-    p.git.git(done, {"add", "-A"});
-    p.git.git(done, {"commit", "-q", "-m", "more"});
-    p.land(done);
-    PruneOptions later;
-    later.now = std::chrono::system_clock::now();
-    REQUIRE(listed(p.prune(later), done));
-    later.now += kTrashFor + std::chrono::hours{1};
-    const auto r = p.prune(later);
-    CHECK(r.removed.size() == 1);
-    CHECK(p.git.git(p.root, {"branch", "--list", "keep-me"}).contains("keep-me"));
-}
-
-TEST_CASE("app: a worktree left as it was found goes with its branch; one with work stays",
-          "[app][worktree]") {
-    Pruning p;
-    const auto unused = ensure_worktree(p.root, "unused", p.git.runner(), p.git.runner());
-    REQUIRE(unused.has_value());
-    cmake_tree(unused->path / "build/debug", {"out"}); // only what a build makes again
-    const auto worked = p.worktree("worked");
-    const auto dirty = ensure_worktree(p.root, "dirty", p.git.runner(), p.git.runner());
-    REQUIRE(dirty.has_value());
-    write_file(dirty->path / "notes.txt", "mine\n");
-
-    CHECK(discard_unused(worked, p.git.runner()).error() == "lol/worked has commits of its own");
-    CHECK(discard_unused(dirty->path, p.git.runner()).error() ==
-          "untracked notes.txt would be lost");
-    {
-        const auto held = hold_live(unused->path);
-        REQUIRE(held.has_value());
-        CHECK(discard_unused(unused->path, p.git.runner()).error() == "a live agent holds it");
-    }
-    const auto gone = discard_unused(unused->path, p.git.runner());
-    INFO((gone ? std::string{} : gone.error()));
-    REQUIRE(gone.has_value());
-    CHECK_FALSE(std::filesystem::exists(unused->path));
-    CHECK(p.git.git(p.root, {"branch", "--list", "lol/unused"}).empty());
-    CHECK_FALSE(p.git.git(p.root, {"worktree", "list"}).contains("unused"));
-    CHECK(std::filesystem::exists(worked / "worked.txt"));
-    CHECK(std::filesystem::exists(dirty->path / "notes.txt"));
-}
-
-TEST_CASE("app: an ignored file that appears after the check stops an unused worktree's removal",
-          "[app][worktree]") {
-    Pruning p;
-    const auto unused = ensure_worktree(p.root, "late", p.git.runner(), p.git.runner());
-    REQUIRE(unused.has_value());
-    const auto env = unused->path / ".env";
-    // Something writes the ignored .env right after the first look at what would be lost.
-    bool written = false;
-    const RunCommand racing = [&](std::span<const std::string> argv,
-                                  const std::filesystem::path& cwd) {
-        auto r = p.git.runner()(argv, cwd);
-        if (!written && std::ranges::find(argv, "--ignored") != argv.end()) {
-            write_file(env, "TOKEN=mine\n");
-            written = true;
-        }
-        return r;
-    };
-    const auto gone = discard_unused(unused->path, racing);
-    REQUIRE(written);
-    REQUIRE_FALSE(gone.has_value());
-    CHECK(gone.error() == "ignored .env would be lost");
-    CHECK(slurp(env) == "TOKEN=mine\n");
-    CHECK(p.git.git(p.root, {"branch", "--list", "lol/late"}).contains("lol/late"));
-    CHECK(p.git.git(p.root, {"worktree", "list"}).contains("/.claude/worktrees/late "));
-}
-
-TEST_CASE("app: a file made through a directory held open across the move keeps the worktree",
-          "[app][worktree]") {
-    Pruning p;
-    const auto unused = ensure_worktree(p.root, "held", p.git.runner(), p.git.runner());
-    REQUIRE(unused.has_value());
-    // Opened before the move: through it, a file is still made after every check of git's.
-    const int dir_fd = ::open(unused->path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    REQUIRE(dir_fd >= 0);
-    int looks = 0;
-    const RunCommand racing = [&](std::span<const std::string> argv,
-                                  const std::filesystem::path& cwd) {
-        auto r = p.git.runner()(argv, cwd);
-        if (std::ranges::contains(argv, "ls-files") && ++looks == 3) { // git's last word
-            const int late = ::openat(dir_fd, "late.txt", O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
-            CHECK(::write(late, "mine\n", 5) == 5);
-            ::close(late);
-        }
-        return r;
-    };
-    const auto gone = discard_unused(unused->path, racing);
-    REQUIRE(looks >= 3);
-    REQUIRE_FALSE(gone.has_value());
-    CHECK(gone.error() == "late.txt would be lost");
-    CHECK(slurp(unused->path / "late.txt") == "mine\n");
-    CHECK(std::filesystem::exists(unused->path / "README.md"));
-    CHECK(p.git.git(p.root, {"branch", "--list", "lol/held"}).contains("lol/held"));
-    // Held open, with nothing in it to lose, it goes: no file can be made in it any more.
-    std::filesystem::remove(unused->path / "late.txt");
-    REQUIRE(discard_unused(unused->path, p.git.runner()).has_value());
-    CHECK_FALSE(std::filesystem::exists(unused->path));
-    CHECK(::openat(dir_fd, "later.txt", O_WRONLY | O_CREAT | O_CLOEXEC, 0600) < 0);
-    ::close(dir_fd);
-}
-
-TEST_CASE("app: a removal deletes nothing that changed or appeared after the check",
-          "[app][worktree]") {
-    namespace fs = std::filesystem;
-    TempDir dir;
-    const auto tree = dir.path() / "tree";
-    write_file(tree / ".git", "gitdir: elsewhere\n");
-    write_file(tree / "a/one.txt", "one\n");
-    write_file(tree / "b/out.o", "built");
-    worktrees::Removal removal{.tree = tree,
-                               .held_by_git = {"a/one.txt"},
-                               .checked = worktrees::file_clock(),
-                               .made_again = [](const std::string& f) { return f == "b/out.o"; }};
-    ++removal.checked.tv_sec; // the fixture's files are older than the check
-
-    SECTION("a file nobody gives back stops it before anything goes") {
-        write_file(tree / "a/new.txt", "mine\n");
-        const auto r = worktrees::remove_files(removal);
-        REQUIRE_FALSE(r.has_value());
-        CHECK(r.error().why == "a/new.txt would be lost");
-        CHECK_FALSE(r.error().begun);
-        CHECK(fs::exists(tree / "b/out.o"));
-    }
-    SECTION("a tracked file changed since") {
-        removal.checked = {};
-        const auto r = worktrees::remove_files(removal);
-        REQUIRE_FALSE(r.has_value());
-        CHECK(r.error().why == "a/one.txt changed while it was being removed");
-        CHECK(slurp(tree / "a/one.txt") == "one\n");
-    }
-    SECTION("a file that appears once the look is over") {
-        removal.made_again = [&](const std::string&) {
-            // Asked while the files found are looked at: this one was not found.
-            write_file(tree / "a/late.txt", "mine\n");
-            return true;
-        };
-        const auto r = worktrees::remove_files(removal);
-        REQUIRE_FALSE(r.has_value());
-        CHECK(r.error().begun);
-        CHECK(r.error().why == "something appeared in a while it was being removed");
-        CHECK(slurp(tree / "a/late.txt") == "mine\n");
-    }
-    SECTION("all proven: only the tree and its .git are left") {
-        REQUIRE(worktrees::remove_files(removal).has_value());
-        CHECK(std::distance(fs::directory_iterator(tree), {}) == 1);
-        CHECK(fs::exists(tree / ".git"));
-    }
-}
-
 TEST_CASE("app: a worktree of a repo with a submodule holds the submodule's files",
           "[app][worktree]") {
     TempDir dir;
@@ -1107,16 +845,7 @@ TEST_CASE("app: a worktree with checked-out submodules is kept, untouched, with 
     p.git.git(p.root, {"commit", "-q", "-m", "sub"});
     p.git.git(p.root, {"push", "-q", "origin", "main"});
 
-    // Opened, never worked on: git refuses to move or remove it, so lol says why it stays.
-    const auto unused = ensure_worktree(p.root, "unused", p.git.runner(), p.git.runner());
-    REQUIRE(unused.has_value());
-    REQUIRE(std::filesystem::exists(unused->path / "sub/s.txt"));
-    const auto discarded = discard_unused(unused->path, p.git.runner());
-    REQUIRE_FALSE(discarded.has_value());
-    CHECK(discarded.error().contains("submodules are checked out"));
-    CHECK(std::filesystem::exists(unused->path / "sub/s.txt"));
-
-    // Merged: kept by the prune too, with the same reason, nothing moved.
+    // git refuses to move it, so lol says why it stays.
     const auto done = p.worktree("done");
     p.land(done);
     const auto r = p.prune();
