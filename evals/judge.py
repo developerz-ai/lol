@@ -904,28 +904,38 @@ def agent_turn(steps: tuple, messages: list) -> bytes:
     return body + sse({}, finish, {"prompt_tokens": 10, "completion_tokens": 5}) + b"data: [DONE]\n\n"
 
 
+def no_json(word: str) -> None:
+    raise ValueError(f"{word} is no JSON")  # NaN and Infinity, which only Python reads
+
+
 def verdict_in(reply: bytes) -> dict | None:
-    """The verdict lol acts on in a streamed judge reply, or None: the last object with one, but a
-    `not_met` stands beside any `met` (parse_verdict in src/lol/agent/judge.cpp)."""
+    """The verdict lol acts on in a streamed judge reply, or None, read as parse_verdict in
+    src/lol/agent/judge.cpp does: the last top-level object whose `verdict` is a string that says
+    met or not, but a `not_met` stands beside any `met`. An array is one value, and no verdict."""
     text = ""
     for line in reply.splitlines():
         if line.startswith(b"data: {"):
             for choice in json.loads(line[6:]).get("choices") or []:
                 text += (choice.get("delta") or {}).get("content") or ""
-    found, decoder = None, json.JSONDecoder()
-    at = text.find("{")
-    while at >= 0:
+    found, decoder = None, json.JSONDecoder(parse_constant=no_json)
+    opens = re.compile(r"[{\[]")
+    at = opens.search(text)
+    while at:
         try:
-            value, end = decoder.raw_decode(text, at)
+            value, end = decoder.raw_decode(text, at.start())
         except ValueError:
-            end = at + 1
-        else:
-            word = re.sub("[^a-z]", "", str(value.get("verdict")).lower())
-            if word in ("notmet", "unmet"):
-                found = value | {"verdict": "not_met"}
-            elif word == "met" and (found is None or found["verdict"] == "met"):
-                found = value | {"verdict": "met"}
-        at = text.find("{", end)
+            value, end = None, at.start() + 1
+        said = value.get("verdict") if isinstance(value, dict) else None
+        word = re.sub("[^A-Za-z]", "", said).lower() if isinstance(said, str) else ""
+        met = word == "met"
+        if word in ("notmet", "unmet") or (met and (not found or found["verdict"] == "met")):
+            found = value | {"verdict": "met" if met else "not_met"}
+            if "gaps" in value:
+                gaps = value["gaps"] if isinstance(value["gaps"], list) else []
+                found["gaps"] = [gap for gap in gaps if isinstance(gap, str) and gap]
+            if "wait" in value:
+                found["wait"] = not met and value["wait"] is True
+        at = opens.search(text, end)
     return found
 
 

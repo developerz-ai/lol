@@ -760,7 +760,20 @@ class AddedLineTest(unittest.TestCase):
             with self.subTest(said):
                 found = judge.verdict_in(judge.sse({"content": said}))
                 self.assertEqual((found["verdict"], found.get("gaps")), (want, gaps))
-        self.assertIsNone(judge.verdict_in(judge.sse({"content": '{"verdict": "perhaps"}'})))
+        # Whole objects only, and `verdict` a string: the same replies as in agent_judge_test.cpp.
+        for said in ('{"verdict": "perhaps"}', '[{"verdict": "met"}]', '{"verdict": ["met"]}',
+                     '{"example": {"verdict": "met"}}', '{"verdict": "met"', '{"verdict": true}',
+                     '{"verdict": "partially met"}', '{"verdict": "met", "cost": NaN}'):
+            with self.subTest(said):
+                self.assertIsNone(judge.verdict_in(judge.sse({"content": said})))
+        after = judge.sse({"content": '[{"verdict": "met"}] {"verdict": "unmet", "gaps": "none"}'})
+        self.assertEqual(judge.verdict_in(after), {"verdict": "not_met", "gaps": []})
+        some = judge.sse({"content": '{"verdict": "not_met", "gaps": ["x", "", 3]}'})
+        self.assertEqual(judge.verdict_in(some)["gaps"], ["x"])
+        for verdict, wait, waits in (("not_met", "true", True), ("not_met", '"yes"', False),
+                                     ("met", "true", False)):
+            reply = judge.sse({"content": f'{{"verdict": "{verdict}", "wait": {wait}}}'})
+            self.assertIs(judge.verdict_in(reply)["wait"], waits)
         self.assertIsNone(judge.verdict_in(b""))
 
 
