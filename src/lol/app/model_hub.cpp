@@ -214,7 +214,7 @@ void ModelHub::reconfigure(std::vector<config::Provider> providers,
     auto next = std::make_shared<const HubConfig>(HubConfig{.providers = std::move(providers),
                                                             .fallbacks = std::move(chains),
                                                             .generation = config_->generation + 1});
-    // Changed or gone: its connections, key and list are of the old entry.
+    // Changed or gone: its connections, key, list and learned limits are of the old entry.
     std::set<std::string, std::less<>> changed;
     for (const auto& old : config_->providers) {
         if (std::ranges::find(next->providers, old) == next->providers.end()) {
@@ -245,6 +245,7 @@ void ModelHub::reconfigure(std::vector<config::Provider> providers,
             ++it;
         }
     }
+    std::erase_if(learned_, [&](const auto& limit) { return touched(limit.first); });
     for (const auto& name : changed) {
         resolved_keys_.erase(name);
         if (const auto it = listed_.find(name); it != listed_.end()) {

@@ -539,6 +539,14 @@ TEST_CASE("hub: what a key may send in a minute bounds this run, and is no model
         REQUIRE_FALSE(ask(hub, kModel).has_value());
         CHECK(hub.known_limits(kModel).window == limit);
         CHECK(r.kv.values == kept); // the next lol starts from the model's own window
+
+        // Another key under the same name is another tier.
+        hub.reconfigure({config::Provider{.name = "openrouter",
+                                          .profile = "",
+                                          .url = std::string{kBase},
+                                          .key = "a-paid-key"}},
+                        {});
+        CHECK(run(hub.limits(kModel)).window == listed);
     }
 
     // A key that may send more than the model takes: the model's window stands.

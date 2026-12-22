@@ -143,9 +143,9 @@ TEST_CASE("cost: with the user's own upstream key, OpenRouter's fee is not the w
     // No fee inside the free allowance: the upstream still charges.
     CHECK_THAT(cost(R"(,"cost":0,"is_byok":true,"cost_details":{"upstream_inference_cost":1.0})"),
                usd(1.0));
-    // The upstream's part not said: the fee alone would be a twentieth of the cost.
+    // The upstream's part not said: the fee alone is a twentieth of the cost, the list is it all.
     CHECK_THAT(
-        cost(R"(,"cost":0.05,"is_byok":true,"cost_details":{"upstream_inference_cost":null})"),
+        cost(R"(,"cost":0.00006,"is_byok":true,"cost_details":{"upstream_inference_cost":null})"),
         usd(kList));
     // The flag left out, as in the docs' Chat example: an upstream part above the cost says it.
     CHECK_THAT(cost(R"(,"cost":0.05,"cost_details":{"upstream_inference_cost":1.0})"), usd(1.05));

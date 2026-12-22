@@ -187,6 +187,26 @@ TEST_CASE("stream: a 400 naming a parameter teaches a quirk, re-sends once, and 
     CHECK(again.quirks_for("other").max_tokens_field == MaxTokensField::max_tokens);
 }
 
+TEST_CASE("stream: an effort field that is refused with its value echoed is off by the third try",
+          "[provider][stream]") {
+    FakeTransport transport;
+    for (const auto* level : {"medium", "high"}) {
+        transport.push(response(
+            400,
+            std::format(
+                R"json({{"error":{{"message":"Unknown parameter: reasoning_effort ({})"}}}})json",
+                level)));
+    }
+    transport.push_fixture("vllm/text.sse");
+    Provider p(chat_endpoint(), {.transport = transport});
+    auto request = hello();
+    request.reasoning = Reasoning::medium;
+    RecordingSink sink;
+    REQUIRE(run(p.stream(request, sink)).has_value());
+    REQUIRE(transport.requests.size() == 3);
+    CHECK_FALSE(transport.requests[2].body.contains("reasoning_effort"));
+}
+
 TEST_CASE("stream: what a 400 taught is forgotten after a week", "[provider][stream]") {
     FakeTransport transport;
     MemoryKv kv;
@@ -578,6 +598,23 @@ TEST_CASE("stream: a reply that would not end is ended, as at max_tokens", "[pro
     }
 }
 
+TEST_CASE("stream: an error after a long silence is the error, no cut reply",
+          "[provider][stream]") {
+    std::string body = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi\"}}]}\n\n";
+    for (int i = 0; i < 20'480; ++i) { // as many as are waited for at the default max_tokens
+        body += "data: {\"choices\":[{\"index\":0,\"delta\":{\"thoughts\":\"hm\"}}]}\n\n";
+    }
+    body += "data: {\"error\":{\"code\":502,\"message\":\"upstream\"}}\n\n";
+    FakeTransport transport;
+    transport.chunk_size = 1 << 14U;
+    transport.push(response(200, std::move(body), {{"content-type", "text/event-stream"}}));
+    Provider p(chat_endpoint(), {.transport = transport});
+    RecordingSink sink;
+    const auto r = run(p.stream(hello(), sink));
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().status == 502);
+}
+
 TEST_CASE("stream: a long reply that is going somewhere is left alone", "[provider][stream]") {
     // A big file written in one call: deep indents, a table's rulers, sent letter by letter.
     std::string file;
@@ -643,6 +680,20 @@ TEST_CASE("errors: a spent balance is not a rate limit, and a plan's window is n
     CHECK(is_retryable(r.error()) == c.retryable);
     // Another provider may well have fuel left.
     CHECK(can_fail_over(r.error()) == (c.spent || c.retryable));
+}
+
+TEST_CASE("errors: a gateway that says no wait helps is believed over the vendor's words",
+          "[provider][stream]") {
+    const std::string words = R"("message":"You've reached your 5-hour usage limit.")";
+    const auto refused = [&](std::string_view router) {
+        return Error{.kind = ErrorKind::http,
+                     .status = 403,
+                     .body = std::format(R"({{"error":{{{}{}}}}})", words, router)};
+    };
+    CHECK(is_retryable(refused("")));
+    const auto told = refused(R"(,"router":{"code":"plan_ended","retryable":false})");
+    CHECK_FALSE(is_retryable(told));
+    CHECK_FALSE(can_fail_over(told));
 }
 
 TEST_CASE("errors: a request over the key's tokens per minute is too long, not too early",

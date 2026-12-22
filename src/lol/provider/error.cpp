@@ -239,11 +239,14 @@ bool passes_by_itself(const Error& error) {
         return true;
     case ErrorKind::http:
     case ErrorKind::stream:
+        if (gateway_refuses(error)) {
+            return false;
+        }
         if (window_spent(error)) {
             return true;
         }
         if (out_of_credit(error) || over_rate_size(error) || error.status == 501 ||
-            error.status == 505 || gateway_refuses(error)) {
+            error.status == 505) {
             return false;
         }
         return error.status == 408 || error.status == 429 ||

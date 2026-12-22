@@ -6,6 +6,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 
+#include <format>
 #include <string>
 #include <thread>
 #include <vector>
@@ -285,6 +286,19 @@ TEST_CASE("usage limits: z.ai's reset is Beijing time, though it does not say so
     error.body = R"({"error":{"code":"1316","message":"Usage limit reached for the past 5 hours. )"
                  R"(Insufficient balance for extra usage. Resets at 2026-12-14 21:00:00."}})";
     CHECK(usage_limit_reset(error, at("2026-12-14T12:00:00Z")) == at("2026-12-14T13:00:00Z"));
+}
+
+TEST_CASE("usage limits: a reset that names its zone is read in it", "[provider][fuel]") {
+    for (const auto* reset : {"2026-12-14 13:00:00Z.",
+                              "2026-12-14 13:00:00 UTC",
+                              "2026-12-14 15:00:00+02:00",
+                              "2026-12-14 21:00:00."}) { // z.ai says none and means Beijing
+        CAPTURE(reset);
+        const Error error{.kind = ErrorKind::http,
+                          .status = 429,
+                          .body = std::format("Usage limit reached, resets at {}", reset)};
+        CHECK(usage_limit_reset(error, at("2026-12-14T12:00:00Z")) == at("2026-12-14T13:00:00Z"));
+    }
 }
 
 TEST_CASE("fuel gauge", "[provider][fuel]") {

@@ -2,8 +2,9 @@
 
 // What a call came to, counted by lol from its bytes: for a reply the provider reported no usage
 // of (cut off, stopped with Esc, or a server that never says). Two counts, for two readers: what
-// it likely used, which is shown as an estimate, and the most it can have used, which is what a
-// spending cap adds up.
+// it likely used, which is shown as an estimate, and a high count, which is what a spending cap
+// adds up: three bytes a token, under what text and code come to. No strict bound: one byte can be
+// a token, and a cap that counted so would end a run at the first cut reply of a long session.
 
 #include "lol/provider/message.hpp"
 #include "lol/provider/request.hpp"
@@ -19,8 +20,9 @@ struct Estimate {
     bool operator==(const Estimate&) const = default;
 };
 
-// `received`: the bytes of output that came. A count the provider did report stands; only what it
-// left out is estimated.
+// `received`: the bytes of output that came. An input count the provider did report stands. An
+// output count stands unless the bytes say more: a reply that was cut has only the one from its
+// start (Anthropic: 1).
 [[nodiscard]] Estimate
 estimate_usage(const Request& request, std::size_t received, const Usage& reported = {});
 

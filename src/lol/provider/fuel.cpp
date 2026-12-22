@@ -136,8 +136,8 @@ std::optional<SystemTime> reset_in_json(const boost::json::value& v) {
 
 // Plain-text notices: "… session limit · resets at 2026-12-14T13:00:00Z".
 std::optional<SystemTime> reset_in_text(std::string_view body) {
-    // "resets at 2026-12-14T19:00:00Z"; z.ai: "Your limit will reset at 2026-08-01 10:03:40", in
-    // its own time (UTC+8) without saying so.
+    // "resets at 2026-12-14T19:00:00Z", or with a space and any zone; z.ai: "Your limit will reset
+    // at 2026-08-01 10:03:40", in its own time (UTC+8) without saying so.
     constexpr std::string_view kWord = "eset"; // of "reset", "Resets"
     constexpr std::size_t kStamp = 19;         // "2026-08-01 10:03:40"
     constexpr std::size_t kNear = 40;
@@ -155,7 +155,16 @@ std::optional<SystemTime> reset_in_text(std::string_view body) {
             std::string stamp{rest.substr(i, kStamp)};
             if (stamp[10] == ' ') {
                 stamp[10] = 'T';
-                if (auto t = parse_rfc3339(stamp + "+08:00")) {
+                const auto after = rest.substr(i + kStamp);
+                if (after.starts_with('Z') || after.starts_with(" UTC") ||
+                    after.starts_with(" GMT")) {
+                    stamp += 'Z';
+                } else if (after.starts_with('+') || after.starts_with('-')) {
+                    stamp += after.substr(0, std::string_view{"+08:00"}.size());
+                } else {
+                    stamp += "+08:00";
+                }
+                if (auto t = parse_rfc3339(stamp)) {
                     return t;
                 }
             }

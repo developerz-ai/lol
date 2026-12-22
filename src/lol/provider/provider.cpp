@@ -72,7 +72,8 @@ public:
             last_ = piece;
             same_ = 1;
         }
-        // Raw blanks: a line break in a string is written \n, so this many are between values.
+        // Raw blanks: a line break in a string is written \n, and 2 KB of spaces in a row are
+        // far more often a loop, between two values or inside one, than a file's text.
         const auto written = piece.find_last_not_of(" \t\r\n");
         if (args == nullptr) {
             blanks_ = 0;
@@ -394,10 +395,13 @@ boost::asio::awaitable<std::expected<Message, Error>> Provider::stream(const Req
                 }
                 any_event = true;
                 decoder->on_event((*next)->event, (*next)->data, turn);
-                turn.note_event();
-                if (turn.error() || turn.over_budget() || turn.endless() || decoder->done()) {
+                if (turn.error() || turn.over_budget() || decoder->done()) {
                     // An error event or a runaway turn ends it; after the dialect's last event
                     // nothing more is read, so a failing read cannot cost a whole reply.
+                    return false;
+                }
+                turn.note_event();
+                if (turn.endless()) {
                     return false;
                 }
             }
