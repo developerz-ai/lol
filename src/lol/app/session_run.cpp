@@ -21,7 +21,11 @@
 #include <format>
 #include <functional>
 #include <ranges>
+#include <span>
+#include <string>
+#include <string_view>
 #include <utility>
+#include <vector>
 
 namespace lol::app {
 
@@ -30,7 +34,7 @@ namespace asio = boost::asio;
 
 namespace {
 
-constexpr std::size_t kCommitsShown = 5; // under a question
+constexpr std::size_t kNamed = 5; // of what a run leaves, in a line under its question
 
 // The answers to `ask` as a compaction pins them: they hold at every one, not only at a hand-over.
 std::vector<std::string> decision_lines(const std::vector<agent::Decision>& decided) {
@@ -126,7 +130,25 @@ asio::awaitable<bool> builds_on(agent::Shell& shell, fs::path cwd, std::string c
     co_return r && r->exit_code == 0;
 }
 
-// The commits a run that stops to ask leaves, in a line under its question: they stand on what
+// "<fact>: a, b, c, d, e and 2 more.", in lines of 80 columns.
+std::string named(std::string_view fact, std::span<const std::string> names) {
+    constexpr std::size_t kColumns = 80;
+    auto out = std::string{fact} + ":";
+    auto column = out.size();
+    const auto shown = std::min(names.size(), kNamed);
+    for (std::size_t i = 0; i < shown; ++i) {
+        const auto piece =
+            names[i] + (i + 1 < shown          ? ","
+                        : shown < names.size() ? std::format(" and {} more.", names.size() - shown)
+                                               : ".");
+        const bool wraps = column + 1 + piece.size() > kColumns;
+        column = (wraps ? 2 : column + 1) + piece.size();
+        out += (wraps ? "\n  " : " ") + piece;
+    }
+    return out;
+}
+
+// The commits a run that stops to ask leaves, for a line under its question: they stand on what
 // nobody has confirmed, and the working tree alone does not show them. Not what the run took in (it
 // is older than `began`) or landed (it is on a remote's default branch). Empty: none, or git does
 // not say.
@@ -148,28 +170,40 @@ asio::awaitable<std::string> commits_left(agent::Shell& shell,
         log::warn("commits of the run: git: {}", r ? r->output : r.error());
         co_return std::string{};
     }
-    std::string named;
-    std::size_t found = 0;
+    std::vector<std::string> hashes;
     for (const auto part : std::views::split(r->output, '\n')) {
         const std::string_view hash{part};
         if (hash.empty() || hash.find_first_not_of("0123456789abcdef") != std::string_view::npos) {
             continue; // the end, or a warning of git's
         }
-        if (++found <= kCommitsShown) {
-            named += (found == 1 ? "" : ", ") + std::string{hash};
-        }
+        hashes.emplace_back(hash);
     }
-    if (found == 0) {
+    if (hashes.empty()) {
         co_return std::string{};
     }
-    if (found > kCommitsShown) {
-        named += std::format(" and {} more", found - kCommitsShown);
+    co_return named("Committed before the question, not accepted by anyone yet", hashes) +
+        std::format("\nLook at {} before you merge.", hashes.size() == 1 ? "it" : "them");
+}
+
+// The files such a run changed and did not commit, for the line after it. Not what the user `had`
+// uncommitted and the run left as it was. Empty: none.
+asio::awaitable<std::string> changes_left(agent::Shell& shell, fs::path cwd, guards::UserWork had) {
+    constexpr std::string_view kFact = "Changed, not committed";
+    const auto now = co_await agent::record_user_work(shell, std::move(cwd));
+    if (const auto& why = had.incomplete.empty() ? now.incomplete : had.incomplete; !why.empty()) {
+        co_return std::format("{}: unknown ({}).", kFact, why);
     }
-    co_return std::format(
-        "\n\nCommitted before the question, not accepted by anyone yet: {}. Look at "
-        "{} before you merge.",
-        named,
-        found == 1 ? "it" : "them");
+    const agent::OwnOutput own; // `lol -p … > out.txt`
+    std::vector<std::string> files;
+    for (const auto& file : now.files) {
+        const auto* before = had.find(file.path);
+        const bool as_it_was =
+            before != nullptr && (!before->hash || !file.hash || before->hash == file.hash);
+        if (!as_it_was && !own.holds(now.root / file.path)) {
+            files.push_back(file.path);
+        }
+    }
+    co_return files.empty() ? std::string{} : named(kFact, files);
 }
 
 // `record`, then `after`. A coroutine of its own: a coroutine lambda that captures may outlive what
@@ -951,7 +985,13 @@ Outcome Session::run(Work work) {
     if (recorded && !closing) {
         std::string below;
         if (needs_input) {
-            below = block_on(commits_left(*shell_, cwd_, before.commit, began));
+            for (const auto& line :
+                 {block_on(commits_left(*shell_, cwd_, before.commit, began)),
+                  block_on(changes_left(*shell_, cwd_, work.run.user_work.value()))}) {
+                if (!line.empty()) {
+                    below += (below.empty() ? "\n\n" : "\n") + line;
+                }
+            }
         }
         if (const auto rows = block_on(loosened()); !rows.empty()) {
             below += "\n\nGate loosened by this run:\n" + rows;

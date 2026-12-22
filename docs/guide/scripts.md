@@ -71,7 +71,12 @@ $ lol -p --resume=id:13 'GitHub Pages' </dev/null
 ```
 The last command goes on with the same run, your answers in its context. Take the one lol printed: `lol -c` goes on with the newest session, which can be another one by then. Keep the answers in single quotes: inside double quotes your shell would run a `$(…)` or a backtick in them. With `--json` the questions come as an `ask` event before `done`.
 
-If the run had already committed something, the commits stand under the questions: `Committed before the question, not accepted by anyone yet: 308d3a9.` Look at them before you merge.
+What the run had already done stands under the questions, in the report of the `done` event too: its commits, and the files it changed without committing them. Files that only you changed are not named.
+```
+Committed before the question, not accepted by anyone yet: 308d3a9.
+Look at it before you merge.
+Changed, not committed: rates.py, tests/fee_test.py.
+```
 
 ## JSON
 `lol -p --json` prints one JSON object per line while it works, and ends with `done`:
