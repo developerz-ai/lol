@@ -619,6 +619,14 @@ std::size_t open_escape(std::string_view s) noexcept {
     return s.size();
 }
 
+std::size_t find_reordering(std::string_view s) noexcept {
+    auto at = s.find('\xE2'); // the first byte of each
+    while (at != std::string_view::npos && !reorders(decode(s, at).cp)) {
+        at = s.find('\xE2', at + 1);
+    }
+    return at;
+}
+
 std::string sanitize(std::string_view s) {
     return cleaned(s, false);
 }

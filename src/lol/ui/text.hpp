@@ -69,6 +69,9 @@ wrap_line(std::string_view s, std::size_t cols, std::size_t indent);
 // U+2066..2069), so a command or a diff reads as it is; right-to-left letters and marks stay.
 [[nodiscard]] std::string sanitize(std::string_view s);
 
+// Where the first of those invisible characters is, 3 bytes long; npos without one.
+[[nodiscard]] std::size_t find_reordering(std::string_view s) noexcept;
+
 // `s` with colours and other text attributes (SGR) kept and everything else sanitize() stops
 // stopped: for lines lol styled itself.
 [[nodiscard]] std::string printable(std::string_view s);

@@ -20,7 +20,6 @@ TEST_CASE("ui pastes: nothing pasted can drive the terminal, and no text goes wi
     CHECK(clean_paste("\xc2\x9b"
                       "2J") == "�2J"); // an 8-bit CSI
     CHECK(clean_paste("caf\xe9 x") == "caf� x");
-    CHECK(clean_paste("rm \u202egpj") == "rm \ufffdgpj"); // would read `rm jpg`
 }
 
 TEST_CASE("ui pastes: every line break is one, and tabs and umlauts stay", "[ui]") {
@@ -43,6 +42,20 @@ TEST_CASE("ui pastes: only a whole mark of a real paste stands for its text", "[
     CHECK_FALSE(shows_whole("see " + mark));
     const auto second = pastes.keep("about " + mark);
     CHECK(pastes.expand(second) == "about " + mark);
+}
+
+TEST_CASE("ui pastes: characters that reorder text are sent as pasted, and never shown", "[ui]") {
+    // A translated string: isolates around what is filled in. Losing them would damage the file.
+    const std::string line = "welcome = שלום \u2068{ $user }\u2069 日本";
+    CHECK(clean_paste(line) == line);
+    CHECK(clean_paste("rm \u202a\u202egpj\u202c") == "rm \u202a\u202egpj\u202c");
+    CHECK(clean_paste("\u2068\xc2\x9b\u2069\xe2\x81") == "\u2068\ufffd\u2069\ufffd\ufffd");
+    CHECK_FALSE(shows_whole(line));
+    CHECK(shows_whole("שלום\u200f 日本 “…” ─"));
+    Pastes pastes;
+    const auto mark = pastes.keep(line);
+    CHECK(mark == "[pasted #1: 29 characters]");
+    CHECK(pastes.expand("fix " + mark) == "fix " + line);
 }
 
 TEST_CASE("ui pastes: a few lines show whole, a long one or a long line as its mark", "[ui]") {
