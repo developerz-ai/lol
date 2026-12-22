@@ -115,6 +115,10 @@ void apply_gateway_catalog(std::string_view body, std::vector<ModelInfo>& models
 // 131072 tokens" or "prompt is too long: 210000 tokens > 200000 maximum".
 [[nodiscard]] std::optional<std::int64_t> context_limit_from_error(std::string_view body);
 
+// The tokens an over_rate_size() error says the key may send at once. That is the key's tier today,
+// not the model's window: it bounds this process and is never stored.
+[[nodiscard]] std::optional<std::int64_t> rate_size_from_error(const Error& error);
+
 // The request did not fit the model's window: a 400 or 413 (or the same in-stream) that states the
 // limit, or says so without a number (then the known window stands), or over_rate_size(), whose
 // limit is what the key can send at once. Compaction is the cure.

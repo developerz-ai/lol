@@ -1,4 +1,5 @@
 #include "lol/provider/fuel.hpp"
+#include "lol/provider/provider.hpp"
 
 #include "support/provider_fakes.hpp"
 
@@ -185,12 +186,22 @@ TEST_CASE("usage limits: a reset past eight days is no reset", "[provider][fuel]
 }
 
 TEST_CASE("usage limits: an absolute reset is read against the server's Date", "[provider][fuel]") {
-    // The server's clock is ten minutes behind ours: its 13:00 is our 13:10.
-    const auto now = at("2026-12-14T12:00:00Z");
-    CHECK(usage_limit_reset(Error{.status = 429,
-                                  .body = R"({"resetAt":"2026-12-14T13:00:00Z"})",
-                                  .headers = {{"date", "Mon, 14 Dec 2026 11:50:00 GMT"}}},
-                            now) == at("2026-12-14T13:10:00Z"));
+    // The server's clock is ten minutes behind ours: its 13:00 is our 13:10. Failure first: the
+    // Date was dropped from every real error, so only a test that wrote its own had the skew.
+    FakeTransport transport;
+    transport.push(response(
+        429,
+        R"({"resetAt":"2026-12-14T13:00:00Z"})",
+        {{"content-type", "application/json"}, {"Date", "Mon, 14 Dec 2026 11:50:00 GMT"}}));
+    Provider provider(
+        Endpoint{.name = "p", .base_url = "https://llm.example.test/v1", .key = "sk-test-012345"},
+        {.transport = transport});
+    RecordingSink sink;
+    const Request request{.model = "m", .messages = {Message{.parts = {Text{"hi"}}}}};
+    const auto reply = run(provider.stream(request, sink));
+    REQUIRE_FALSE(reply.has_value());
+    CHECK(usage_limit_reset(reply.error(), at("2026-12-14T12:00:00Z")) ==
+          at("2026-12-14T13:10:00Z"));
 }
 
 TEST_CASE("usage limits: only far resets are waits", "[provider][fuel]") {

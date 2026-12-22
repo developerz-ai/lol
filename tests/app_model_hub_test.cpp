@@ -511,6 +511,39 @@ TEST_CASE("hub: an upstream error in the middle of a reply is a cut, whatever ha
     }
 }
 
+TEST_CASE("hub: what a key may send in a minute bounds this run, and is no model's window",
+          "[app][provider]") {
+    // Failure first: a 413's number was stored as the window for good, so a user who had moved to a
+    // paid tier went on compacting at 12k; a 429's was not used at all, and the same request was
+    // refused until the run ended.
+    for (const auto& [name, limit] : {std::pair{"groq/413-request-too-large.http", 12'000},
+                                      std::pair{"openai/429-request-too-large.http", 30'000}}) {
+        CAPTURE(name);
+        Rig r;
+        auto hub = r.hub(false);
+        constexpr auto kModel = "openrouter/z-ai/glm-5.3";
+        const auto listed = run(hub.limits(kModel)).window;
+        REQUIRE(listed > 30'000);
+        const auto kept = r.kv.values;
+        r.net.script.emplace_back(provider::testing::fixture(name));
+        REQUIRE_FALSE(ask(hub, kModel).has_value());
+        CHECK(hub.known_limits(kModel).window == limit);
+        CHECK(r.kv.values == kept); // the next lol starts from the model's own window
+    }
+
+    // A key that may send more than the model takes: the model's window stands.
+    Rig r;
+    auto hub = r.hub(false);
+    constexpr auto kSmall = "openrouter/anthropic/claude-test"; // 200k
+    REQUIRE(run(hub.limits(kSmall)).window == 200'000);
+    r.net.script.emplace_back(response(
+        429,
+        R"({"error":{"message":"Request too large for x on tokens per min (TPM): Limit 800000, )"
+        R"(Requested 900000."}})"));
+    REQUIRE_FALSE(ask(hub, kSmall).has_value());
+    CHECK(hub.known_limits(kSmall).window == 200'000);
+}
+
 TEST_CASE("hub: a connection reset after the reply had started is a cut, not the end",
           "[app][provider]") {
     Rig r;

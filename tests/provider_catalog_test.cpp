@@ -435,6 +435,43 @@ TEST_CASE("catalog: a long prompt's prices are read from every list that has the
     check(models.front().pricing);
 }
 
+TEST_CASE("catalog: a price below zero is none", "[provider][catalog]") {
+    // OpenRouter lists its routers (openrouter/auto and eight more, 2026-12-22) at "-1": what they
+    // cost depends on who answers. Failure first: a cut reply of one counted as minus thousands of
+    // dollars, and --max-cost never tripped again.
+    const auto listed = parse_model_list(
+        R"json({"data":[{"id":"openrouter/auto","pricing":{"prompt":"-1","completion":"-1"}},
+          {"id":"a/half","pricing":{"prompt":"0.000001","completion":"-1"}},
+          {"id":"a/cached","pricing":{"prompt":"0.000001","completion":"0.000002",
+           "input_cache_read":"-1","input_cache_write":"-0.5"}},
+          {"id":"a/free","pricing":{"prompt":"0","completion":"0"}}]})json");
+    REQUIRE(listed.has_value());
+    REQUIRE(listed->size() == 4);
+    CHECK_FALSE(listed->at(0).pricing.has_value());
+    CHECK_FALSE(listed->at(1).pricing.has_value());
+    CHECK(must(listed->at(2).pricing) == Pricing{.in = 1, .out = 2}); // the cache's is unknown
+    CHECK(must(listed->at(3).pricing) == Pricing{});                  // 0 is a price
+
+    // Nor from the copy an earlier build stored.
+    const auto stored = model_from_json(
+        boost::json::parse(R"({"id":"m","pricing":{"in":-1000000,"out":-1000000}})"));
+    CHECK_FALSE(must(stored).pricing.has_value());
+}
+
+TEST_CASE("catalog: a learned window of an earlier build is learned again", "[provider][catalog]") {
+    // Builds of this branch stored a key's tokens per minute under it.
+    FakeTransport t;
+    MemoryKv kv;
+    FakeClock clock;
+    const auto openai = ep("openai", "https://api.openai.com/v1");
+    kv.put("context:openai:" + endpoint_identity(openai.base_url), R"({"gpt-test":12000})");
+    Catalog catalog(t, kv, clock);
+    t.push(ok(kOpenAiList));
+    t.push(ok(kModelsDev));
+    REQUIRE(run(catalog.models(openai)).has_value());
+    CHECK(must(catalog.find("openai", "gpt-test")).context == 400000);
+}
+
 TEST_CASE("models.dev: what is kept answers as the whole document does", "[provider][catalog]") {
     constexpr std::string_view kMany = R"json({
       "zz-shop":{"models":{"acme/rare":{"id":"acme/rare","limit":{"context":7,"output":1}},

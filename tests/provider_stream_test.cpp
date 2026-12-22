@@ -657,7 +657,7 @@ TEST_CASE("errors: a request over the key's tokens per minute is too long, not t
     CHECK_FALSE(is_retryable(r.error()));
     CHECK_FALSE(usage_limit_reset(r.error(), FakeClock{}.now()).has_value());
     CHECK(is_context_overflow(r.error()));
-    CHECK(context_limit_from_error(r.error().body) == 30000);
+    CHECK_FALSE(context_limit_from_error(r.error().body)); // the key's limit, not the model's
 }
 
 TEST_CASE("errors: MiniMax says what went wrong beside a 200", "[provider][stream]") {

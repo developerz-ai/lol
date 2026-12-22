@@ -433,8 +433,12 @@ boost::asio::awaitable<std::expected<Message, Error>> Provider::stream(const Req
         if (!response && !whole) {
             base.kind = kind_of(response.error().code);
             base.message = response.error().message;
-            // An Esc stops the wait, not the bill: a request that went out is read all the same.
-            note_output(base.kind == ErrorKind::cancelled && response.error().sent);
+            // An Esc or a timeout stops the wait, not the bill: the server had the request and may
+            // have thought all the while. A reset before any byte took nothing: not counted, or
+            // the retries of an outage would spend the cap.
+            const auto code = response.error().code;
+            note_output(response.error().sent &&
+                        (code == net::Code::cancelled || code == net::Code::timeout));
             co_return std::unexpected(std::move(base));
         }
         if (!response) { // failed after the reply was whole: it is kept, not paid for again

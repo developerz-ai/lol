@@ -502,6 +502,28 @@ TEST_CASE("router: a reply stopped with Esc is counted, one stopped before it wa
     }
 }
 
+TEST_CASE(
+    "router: a request that timed out after it was sent is counted, one the server dropped not",
+    "[provider][router]") {
+    // The server held the first for the whole idle limit and may have thought all along; a reset
+    // before any byte is one that took nothing, and an outage is full of them.
+    for (const auto& [code, counted] :
+         {std::pair{lol::net::Code::timeout, true}, std::pair{lol::net::Code::closed, false}}) {
+        CAPTURE(lol::net::to_string(code));
+        Priced w;
+        auto lost = net_error(code, "no reply");
+        lost.sent = true;
+        w.transport.push(std::move(lost));
+        w.transport.push_fixture("zai/text.sse");
+        auto router = w.router({{&w.first, "glm"}}, &w.catalog);
+        RecordingSink sink;
+        REQUIRE(run(router.stream(long_request(), sink)).has_value());
+        REQUIRE(w.listener.usage.size() == (counted ? 2 : 1));
+        CHECK(w.listener.usage.front().estimated == counted);
+        CHECK(must(w.listener.usage.front().ceiling_usd) > 0);
+    }
+}
+
 TEST_CASE("router: a stopped reply of a model without a price has tokens, no cost",
           "[provider][router]") {
     World w; // no catalog: nothing is priced

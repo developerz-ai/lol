@@ -788,6 +788,13 @@ ModelHub::ask(const ModelRef& ref, const provider::Request& request, provider::E
 }
 
 asio::awaitable<void> ModelHub::learn(const ModelRef& ref, const provider::Error& error) {
+    if (const auto rate = provider::rate_size_from_error(error)) {
+        // The key's limit bounds this run, and no other: another tier lifts it.
+        const auto window = known_limits(ref.str()).window;
+        const std::scoped_lock lock(mutex_);
+        learned_.insert_or_assign(ref.str(), window > 0 ? std::min(window, *rate) : *rate);
+        co_return;
+    }
     if (error.status != 400 && error.status != 413) {
         co_return;
     }

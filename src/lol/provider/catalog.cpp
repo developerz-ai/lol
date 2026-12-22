@@ -127,8 +127,13 @@ constexpr PriceNames kStoredPrices{
 
 // nullopt without an input and an output price.
 std::optional<Pricing> read_prices(const boost::json::object& o, const PriceNames& names) {
-    const auto price = [&](std::string_view name) {
-        return json::number_at(o, name).transform([&](double p) { return p * names.scale; });
+    // Below zero is no price: OpenRouter lists "-1" for its routers, whose cost depends on who
+    // answers. Taken as one, a single reply would lower the total by thousands of dollars.
+    const auto price = [&](std::string_view name) -> std::optional<double> {
+        const auto listed = json::number_at(o, name);
+        return listed && std::isfinite(*listed) && *listed >= 0
+                   ? std::optional{*listed * names.scale}
+                   : std::nullopt;
     };
     const auto in = price(names.in);
     const auto out = price(names.out);
@@ -334,8 +339,10 @@ bool awaits_price(const std::vector<ModelInfo>& models,
 }
 
 // One record per endpoint ({model: limit}): a cached list costs one lookup, not one per model.
+// v2: a v1 record may hold a key's tokens per minute for a model's window; one refusal teaches a
+// real window again.
 std::string context_key(const Endpoint& endpoint) {
-    return std::format("context:{}:{}", endpoint.name, endpoint_identity(endpoint.base_url));
+    return std::format("context:v2:{}:{}", endpoint.name, endpoint_identity(endpoint.base_url));
 }
 
 Error fetch_error(const net::Error& e, std::string_view provider) {
@@ -689,11 +696,6 @@ std::optional<std::int64_t> context_limit_from_error(std::string_view body) {
     if (auto n = number_after(body, "exceeded model token limit")) { // Kimi: "…: 262144"
         return n;
     }
-    if (body.contains("Request too large")) { // over_rate_size()
-        if (auto n = number_after(body, "): Limit")) {
-            return n;
-        }
-    }
     // Anthropic: "input length and `max_tokens` exceed context limit: 188240 + 21333 > 200000".
     if (const auto at = body.find("exceed context limit"); at != std::string_view::npos) {
         if (auto n = number_after(body.substr(at), ">")) {
@@ -701,6 +703,10 @@ std::optional<std::int64_t> context_limit_from_error(std::string_view body) {
         }
     }
     return std::nullopt;
+}
+
+std::optional<std::int64_t> rate_size_from_error(const Error& error) {
+    return over_rate_size(error) ? number_after(error.body, "): Limit") : std::nullopt;
 }
 
 bool is_context_overflow(const Error& error) {
