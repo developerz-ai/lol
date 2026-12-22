@@ -1249,6 +1249,47 @@ TEST_CASE("client: the certificate directory answers without the bundle being re
     CHECK(client.stats().connects == 1);
 }
 
+TEST_CASE("client: a refused server costs no other server the directory's word",
+          "[net][client][tls]") {
+    // A company CA only in the directory, and a self-signed site met on the way.
+    const bool readable = GENERATE(true, false);
+    INFO("the bundle can be read: " << readable);
+    const TempDir dir;
+    const auto company = TestCa::generate();
+    const auto unknown = TestCa::generate();
+    const auto other = TestCa::generate();
+    const FakeServer router([](const Received&) { return ok("routed"); }, &company);
+    const FakeServer site([](const Received&) { return ok(); }, &unknown);
+    asio::io_context ioc;
+    HttpsClient client(ClientOptions{.ca_file = readable ? other.write_ca(dir.path())
+                                                         : (dir.path() / "missing.pem").string(),
+                                     .ca_dir = company.write_hashed(dir.path())});
+    auto refused = run(ioc, client.request({.url = site.url()}));
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error().code == Code::tls);
+    CHECK(site.requests().empty());
+    auto res = run(ioc, client.request({.url = router.url()}));
+    REQUIRE(res.has_value());
+    CHECK(res->body == "routed");
+}
+
+TEST_CASE("client: the directory still answers after the bundle vouched for another server",
+          "[net][client][tls]") {
+    const TempDir dir;
+    const auto company = TestCa::generate();
+    const auto listed = TestCa::generate();
+    const FakeServer router([](const Received&) { return ok("routed"); }, &company);
+    const FakeServer site([](const Received&) { return ok(); }, &listed);
+    asio::io_context ioc;
+    HttpsClient client(ClientOptions{.ca_file = listed.write_ca(dir.path()),
+                                     .ca_dir = company.write_hashed(dir.path())});
+    REQUIRE(run(ioc, client.request({.url = site.url()})).has_value());
+    auto res = run(ioc, client.request({.url = router.url()}));
+    REQUIRE(res.has_value());
+    CHECK(res->body == "routed");
+    CHECK(client.stats().connects == 4); // for each, one set of certificates says no first
+}
+
 TEST_CASE("client: the bundle has the last word on a server the directory does not know",
           "[net][client][tls]") {
     const TempDir dir;

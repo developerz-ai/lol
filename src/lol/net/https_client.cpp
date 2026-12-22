@@ -426,20 +426,23 @@ struct ClientCore : std::enable_shared_from_this<ClientCore> {
     std::unordered_map<std::string, std::deque<std::unique_ptr<Connection>>> pool;
 
     std::map<std::string, SessionPtr, std::less<>> sessions;
-    // Built on first https use. The certificate directory alone, while its answers do: reading the
-    // bundle parses every certificate in it, over 10 ms.
+    // Built when first asked. The certificate directory is, before the bundle: reading the bundle
+    // parses every certificate in it, over 10 ms.
     std::optional<std::optional<ssl::context>> directory_context;
     std::optional<std::expected<ssl::context, Error>> bundle_context;
-    bool ask_bundle = false; // the directory rejected a server: the bundle has the last word
+    // Which of the two to ask first: the one that vouched last for a server the other refused.
+    // Never a verdict: a server is refused when both refuse it, so one bad site costs no other
+    // anything.
+    bool bundle_first = false;
     std::unordered_set<const asio::execution_context*> watched; // contexts with a PoolService
     std::shared_ptr<DnsState> dns = std::make_shared<DnsState>();
 
     struct Trust {
         ssl::context* context = nullptr;
-        bool directory = false; // only the certificate directory is trusted
+        bool other = false; // the other set of certificates may vouch for what this one refuses
     };
 
-    std::expected<Trust, Error> trust();
+    std::expected<Trust, Error> trust(bool bundle);
     std::unique_ptr<Connection> take_idle(const std::string& key);
     void release(std::unique_ptr<Connection> conn);
     void collect_stale(Clock::time_point now, std::vector<std::unique_ptr<Connection>>& out);
@@ -459,11 +462,12 @@ struct ClientCore : std::enable_shared_from_this<ClientCore> {
                  const std::optional<Url>& proxy,
                  std::string key,
                  asio::execution_context* owner,
-                 bool& ask_again);
+                 bool bundle,
+                 bool& ask_other);
     asio::awaitable<std::expected<void, Error>>
     tunnel(Connection& conn, const Url& url, const Url& proxy) const;
     asio::awaitable<std::expected<void, Error>>
-    handshake(Connection& conn, const Url& url, bool& ask_again);
+    handshake(Connection& conn, const Url& url, bool bundle, bool& ask_other);
     asio::awaitable<std::expected<Stream, Error>>
     open_once(std::shared_ptr<ClientCore> self, const Url& url, const Request& request);
 };
@@ -538,15 +542,15 @@ pool_key(const Url& url, const std::optional<Url>& proxy, const asio::execution_
 
 } // namespace
 
-std::expected<ClientCore::Trust, Error> ClientCore::trust() {
+// The bundle when `bundle` asks for it or there is no certificate directory, else the directory.
+std::expected<ClientCore::Trust, Error> ClientCore::trust(bool bundle) {
     const std::scoped_lock lock(mutex);
-    if (!ask_bundle) {
-        if (!directory_context) {
-            directory_context.emplace(make_directory_context(options));
-        }
-        if (auto& ctx = *directory_context) {
-            return Trust{.context = &*ctx, .directory = true};
-        }
+    if (!directory_context) {
+        directory_context.emplace(make_directory_context(options));
+    }
+    auto& directory = *directory_context;
+    if (directory && !bundle) {
+        return Trust{.context = &*directory, .other = true};
     }
     if (!bundle_context) {
         bundle_context.emplace(make_bundle_context(options.ca_file));
@@ -555,7 +559,7 @@ std::expected<ClientCore::Trust, Error> ClientCore::trust() {
     if (!ctx) {
         return std::unexpected(ctx.error());
     }
-    return Trust{.context = &*ctx, .directory = false};
+    return Trust{.context = &*ctx, .other = directory.has_value()};
 }
 
 // Under `mutex`: moves out every expired idle connection, of any origin, then the oldest
@@ -943,11 +947,11 @@ ClientCore::tunnel(Connection& conn, const Url& url, const Url& proxy) const {
     co_return std::expected<void, Error>{};
 }
 
-// `ask_again`: the certificate directory does not vouch for this server and the bundle was not
-// asked yet; a new connection will be judged by the bundle.
+// `ask_other` is set when the certificates asked do not vouch for this server and the other set
+// still may: that takes a new connection.
 asio::awaitable<std::expected<void, Error>>
-ClientCore::handshake(Connection& conn, const Url& url, bool& ask_again) {
-    const auto trusted = trust();
+ClientCore::handshake(Connection& conn, const Url& url, bool bundle, bool& ask_other) {
+    const auto trusted = trust(bundle);
     if (!trusted) {
         co_return std::unexpected(trusted.error());
     }
@@ -980,10 +984,7 @@ ClientCore::handshake(Connection& conn, const Url& url, bool& ask_again) {
             co_return std::unexpected(make_error(Code::cancelled, "TLS handshake cancelled"));
         }
         if (const long verify = SSL_get_verify_result(native); verify != X509_V_OK) {
-            if (trusted->directory) {
-                const std::scoped_lock lock(mutex);
-                ask_bundle = ask_again = true;
-            }
+            ask_other = trusted->other;
             co_return std::unexpected(make_error(Code::tls,
                                                  std::format("TLS certificate of {} rejected: {}",
                                                              url.host,
@@ -1005,10 +1006,18 @@ ClientCore::connect(const Url& url,
                     const std::optional<Url>& proxy,
                     std::string key,
                     asio::execution_context* owner) {
-    bool ask_again = false;
-    auto conn = co_await connect_once(url, proxy, key, owner, ask_again);
-    if (ask_again) {
-        conn = co_await connect_once(url, proxy, std::move(key), owner, ask_again);
+    const auto first = [this] {
+        const std::scoped_lock lock(mutex);
+        return bundle_first;
+    }();
+    bool ask_other = false;
+    auto conn = co_await connect_once(url, proxy, key, owner, first, ask_other);
+    if (ask_other) {
+        conn = co_await connect_once(url, proxy, std::move(key), owner, !first, ask_other);
+        if (conn) {
+            const std::scoped_lock lock(mutex);
+            bundle_first = !first;
+        }
     }
     co_return conn;
 }
@@ -1018,7 +1027,8 @@ ClientCore::connect_once(const Url& url,
                          const std::optional<Url>& proxy,
                          std::string key,
                          asio::execution_context* owner,
-                         bool& ask_again) {
+                         bool bundle,
+                         bool& ask_other) {
     const Url& hop = proxy ? *proxy : url;
     auto endpoints = co_await resolve(hop.host, hop.port);
     if (!endpoints) {
@@ -1042,7 +1052,7 @@ ClientCore::connect_once(const Url& url,
                 co_return std::unexpected(std::move(ok.error()));
             }
         }
-        if (auto ok = co_await handshake(*conn, url, ask_again); !ok) {
+        if (auto ok = co_await handshake(*conn, url, bundle, ask_other); !ok) {
             co_return std::unexpected(std::move(ok.error()));
         }
     }

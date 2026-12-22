@@ -74,8 +74,8 @@ struct Response {
 struct ClientOptions {
     ProxyConfig proxy{};   // default: direct; the app passes ProxyConfig::from_env(std::getenv)
     std::string ca_file{}; // a PEM bundle; empty = probe (find_ca_bundle)
-    // Certificates named by subject hash, asked before the bundle: a server they do not vouch for
-    // is tried once more against the bundle. Empty = probe (find_ca_dir), unless ca_file or the
+    // Certificates named by subject hash, asked before the bundle: a server is refused only when
+    // neither vouches for it. Empty = probe (find_ca_dir), unless ca_file or the
     // environment names what to trust.
     std::string ca_dir{};
     std::string user_agent{}; // empty = "lol/<version>"
