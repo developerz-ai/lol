@@ -219,12 +219,20 @@ describe('ci/release-preflight.sh grades the tag before anything is built (CI15)
     if (r.code !== 0) throw new Error(`git ${args.join(' ')}: ${r.stderr}`);
   };
 
-  /** ci: the conclusion gh reports for the commit's push run; published: gh api's answer. */
-  async function preflight(tag: string, ci: string, published: 'no' | 'yes' | 'error') {
+  /**
+   * ci: the conclusion gh reports for the commit's push run; published: gh api's answer; musl:
+   * main's release.yml run of the commit, "<id> <status> <conclusion>", empty when it has none.
+   */
+  async function preflight(
+    tag: string,
+    ci: string,
+    published: 'no' | 'yes' | 'error',
+    musl = '7 completed success',
+  ) {
     const api = { no: 'echo "HTTP 404: Not Found" >&2; exit 1', yes: 'echo "{}"', error: 'exit 1' };
     const f = fakes({
       gh: `case "$1 $2" in
-  "run list") echo '${ci}' ;;
+  "run list") case "$*" in *release.yml*) echo '${musl}' ;; *) echo '${ci}' ;; esac ;;
   api*) ${api[published]} ;;
 esac`,
     });
@@ -276,6 +284,25 @@ esac`,
       });
       expect(r.stderr).toContain(reason);
     }
+  });
+
+  test("main's own release build of the commit comes first: its objects make the tag's build short", async () => {
+    for (const musl of ['', '7 completed success', '7 completed cancelled'])
+      expect({ musl, code: (await preflight('v1.2.0', 'success', 'no', musl)).code }).toEqual({
+        musl,
+        code: 0,
+      });
+    const running = await preflight('v1.2.0', 'success', 'no', '7 in_progress ');
+    expect(running.code).toBe(1);
+    expect(running.stderr).toContain('gh run watch 7 --exit-status');
+    const red = await preflight('v1.2.0', 'success', 'no', '7 completed failure');
+    expect(red.code).toBe(1);
+    expect(red.stderr).toContain('is red: gh run view 7');
+  });
+
+  test('release.yml: publish ships the set the previous lol took, and only as it was signed', () => {
+    expect(jobBody(release, 'publish')).toContain('needs: old-update');
+    expect(jobBody(release, 'publish')).toContain('sha256sum -c --strict SHA256SUMS');
   });
 
   test('release.yml: preflight is the first job of a tag; everything else waits on it', () => {
@@ -345,7 +372,8 @@ describe('caches (CI16)', () => {
         ref: 'refs/tags/v1.0.0',
         createdAt: at(1),
       },
-      { id: 2, key: `bun-${hash('b')}`, ref: 'refs/tags/v1.0.0', createdAt: at(1) },
+      // As GitHub's API really names it (gh cache list, 2026-12-21).
+      { id: 2, key: `bun-${hash('b')}`, ref: 'refs/heads/refs/tags/v1.0.0', createdAt: at(1) },
       { id: 3, key: `vcpkg-clang-19-${hash('c')}`, ref: main, createdAt: at(1) },
       { id: 4, key: `vcpkg-clang-19-${hash('d')}`, ref: main, createdAt: at(2) },
       { id: 5, key: `vcpkg-gcc-14-${hash('c')}`, ref: main, createdAt: at(1) },
@@ -362,8 +390,11 @@ describe('caches (CI16)', () => {
       { id: 11, key: `ccache-gcc-14-${hash('c')}-main-${sha('4')}`, ref: main, createdAt: at(2) },
       { id: 12, key: `vcpkg-clang-19-${hash('c')}`, ref: 'refs/pull/5/merge', createdAt: at(1) },
       { id: 13, key: `vcpkg-clang-19-${hash('c')}`, ref: 'refs/pull/6/merge', createdAt: at(1) },
+      { id: 14, key: `tidy-1-main-${sha('5')}`, ref: main, createdAt: at(1) },
+      { id: 15, key: `tidy-1-main-${sha('6')}`, ref: main, createdAt: at(2) },
+      { id: 16, key: `tidy-2-main-${sha('5')}`, ref: main, createdAt: at(1) },
     ];
-    expect(await pruned(caches, [6])).toEqual([1, 2, 3, 6, 8, 10, 12]);
+    expect(await pruned(caches, [6])).toEqual([1, 2, 3, 6, 8, 10, 12, 14]);
   });
 
   test('a tag run saves no cache nothing else can restore', () => {

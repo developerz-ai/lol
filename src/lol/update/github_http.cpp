@@ -175,6 +175,11 @@ std::expected<std::string, Error> GithubHttp::get(const std::string& url, std::s
                   .message = std::format("GET {}: {}", shown(url), response.error().message),
                   .fix = response.error().fix});
     }
+    if (response->status == 401 && authed) {
+        // An expired GITHUB_TOKEN left in the shell: these releases are public and need none.
+        impl_->token.reset();
+        return get(url, max_bytes);
+    }
     if (response->status != 200) {
         return std::unexpected(status_error(url, *response, impl_->is_api(response->url), authed));
     }

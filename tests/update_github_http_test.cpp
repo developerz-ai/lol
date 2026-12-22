@@ -194,3 +194,29 @@ TEST_CASE("github http: the token goes to the API only, never across a redirect"
     // The direct download carries no GitHub media type either.
     CHECK(cdn_seen[1].header("Accept") != "application/vnd.github+json");
 }
+
+TEST_CASE("github http: a GITHUB_TOKEN the API refuses is dropped, not fatal", "[update]") {
+    const Fixture f;
+    const FakeServer api(
+        [](const Received& got) {
+            return Script{Send{got.header("Authorization").has_value()
+                                   ? http_response(401, R"({"message":"Bad credentials"})")
+                                   : http_response(200, "release")}};
+        },
+        &f.ca);
+    GithubHttp http(f.options, std::string{"expired"}, api.url(""));
+    const auto first = http.get(api.url("/repos/o/lol/releases/latest"), kLimit);
+    REQUIRE(first.has_value());
+    CHECK(*first == "release");
+    // The next request does not try the dead token again.
+    REQUIRE(http.get(api.url("/repos/o/lol/releases"), kLimit).has_value());
+    CHECK(api.requests().size() == 3);
+
+    // Without a token a 401 is an error like any other: no second try.
+    const auto closed = serving(f.ca, http_response(401, "{}"));
+    GithubHttp anonymous(f.options, std::nullopt, closed.url(""));
+    const auto refused = anonymous.get(closed.url("/x"), kLimit);
+    REQUIRE(!refused.has_value());
+    CHECK(refused.error().message.ends_with("HTTP 401"));
+    CHECK(closed.requests().size() == 1);
+}
