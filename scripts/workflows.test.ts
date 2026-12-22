@@ -203,12 +203,25 @@ describe("clang-tidy's results are cached per leg (CI4)", () => {
   const build = jobBody(ci, 'build');
   const shards = parseLegs(ci).filter((l) => l.name.startsWith('tidy-'));
 
+  test('the nightly and a run by hand read no stored result: a wrong one is gone in a day', () => {
+    expect(build).toContain(
+      `TIDY_READS: ${expr("startsWith(matrix.name, 'tidy') && github.event_name != 'schedule' && github.event_name != 'workflow_dispatch'")}`,
+    );
+    // Every restore into the cache, whatever its name; and what such a run finds is saved.
+    const restores = build
+      .split(/\n\s+- (?=name:|uses:)/)
+      .filter((s) => s.includes('actions/cache/restore') && s.includes('lol-tidy'));
+    expect(restores.length).toBe(shards.length + 1);
+    for (const s of restores) expect(s).toContain("if: env.TIDY_READS == 'true'");
+    for (const name of ['Count new clang-tidy results', 'Save clang-tidy results'])
+      expect(step(build, name)).toContain("if: always() && env.TIDY_LEG == 'true'");
+  });
+
   test("each tidy leg restores every shard's results of main, then its own branch's", () => {
     for (const { name } of shards) {
       const k = name.replace('tidy-', '');
       const restore = step(build, `Restore main's clang-tidy results (${k})`);
       expect(restore).toContain(`restore-keys: ${name}-main- `);
-      expect(restore).toContain("if: env.TIDY_LEG == 'true'");
     }
     expect(build.match(/Restore main's clang-tidy results/g)?.length).toBe(shards.length);
     expect(step(build, "Restore this branch's clang-tidy results")).toContain(
@@ -230,7 +243,7 @@ describe("clang-tidy's results are cached per leg (CI4)", () => {
   });
 
   /** The step's `new=<n>`, with `added` results made since the restore. */
-  async function counted(event: string, added: readonly string[]): Promise<string> {
+  async function counted(added: readonly string[]): Promise<string> {
     const body = step(build, 'Count new clang-tidy results').split('run: |')[1] ?? '';
     const home = mkdtempSync(join(scratch, 'tidy-'));
     const cache = join(home, '.cache', 'lol-tidy');
@@ -239,17 +252,15 @@ describe("clang-tidy's results are cached per leg (CI4)", () => {
     writeFileSync(join(home, 'tidy-restored'), `${join(cache, 'old')}\n`);
     for (const name of added) writeFileSync(join(cache, name), '');
     const out = join(home, 'out');
-    const env = { HOME: home, RUNNER_TEMP: home, GITHUB_OUTPUT: out, GITHUB_EVENT_NAME: event };
+    const env = { HOME: home, RUNNER_TEMP: home, GITHUB_OUTPUT: out };
     const r = await run(['bash', '-e', '-c', body], { env });
     expect(r.stderr).toBe('');
     return readFileSync(out, 'utf8').trim();
   }
 
-  test('nothing new, nothing saved; but the nightly saves always: it renews the dates', async () => {
-    expect(await counted('pull_request', [])).toBe('new=0');
-    expect(await counted('push', ['a', 'b'])).toBe('new=2');
-    expect(await counted('schedule', [])).toBe('new=1');
-    expect(await counted('workflow_dispatch', [])).toBe('new=1');
+  test('nothing new, nothing saved', async () => {
+    expect(await counted([])).toBe('new=0');
+    expect(await counted(['a', 'b'])).toBe('new=2');
   });
 });
 

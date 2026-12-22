@@ -45,7 +45,8 @@ export function tryLock(path: string, note = ''): Lock | undefined {
   try {
     fd = openSync(path, dir ? constants.O_RDONLY : constants.O_RDWR | constants.O_CREAT, 0o644);
   } catch (error) {
-    if (dir && (error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    // Gone since the line above: bin/doctor renames a build dir away before it empties it.
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
     throw error;
   }
   const mine = libc.symbols.flock(fd, LOCK_EX | LOCK_NB) === 0;

@@ -108,7 +108,7 @@ await steps.step('tests', ['sh', '-c', ${JSON.stringify(tests)}, ${JSON.stringif
   );
   const killed = Bun.spawn(['bun', script], { stderr: 'ignore' });
   while (!existsSync(said)) await Bun.sleep(5);
-  const [pid = '', path = ''] = readFileSync(said, 'utf8').trim().split(' ');
+  const [, pid, path = ''] = /^(\d+) (.*)\n$/.exec(readFileSync(said, 'utf8')) ?? [];
   try {
     killed.kill('SIGKILL');
     await killed.exited;

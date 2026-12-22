@@ -1,6 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import {
-  chmodSync,
   copyFileSync,
   existsSync,
   mkdirSync,
@@ -274,17 +273,15 @@ describe("a seat's build dir", () => {
     }
     return root;
   };
-  const check = async (root: string, prune: boolean) => {
+  const check = async (root: string, prune: boolean, remove?: (path: string) => void) => {
     const r = { lines: [] as string[], fixes: 0 };
-    await builds(r, run, root, prune);
+    await builds(r, run, root, prune, remove);
     return { text: r.lines.join('\n'), fixes: r.fixes };
   };
 
   test('one in use is ok; one idle for two days is a FIX that --prune does', async () => {
     const root = checkout({ 'debug@busy': 0, 'debug@gone': 3, 'ag-old': 5, 'ag-new': 1 });
     try {
-      for (const log of ['check@gone', 'test@gone', 'check@busy'])
-        mkdirSync(join(root, 'tmp/lol', log), { recursive: true });
       const seen = await check(root, false);
       expect(seen.fixes).toBe(2);
       expect(seen.text).toMatch(/ok {4}build\/debug@busy .*a seat's/);
@@ -294,51 +291,78 @@ describe("a seat's build dir", () => {
 
       const pruned = await check(root, true);
       expect(pruned.fixes).toBe(0);
-      for (const gone of ['build/debug@gone', 'build/ag-old', 'tmp/lol/check@gone'])
+      for (const gone of ['build/debug@gone', 'build/ag-old'])
         expect(existsSync(join(root, gone))).toBe(false);
-      expect(existsSync(join(root, 'tmp/lol/test@gone'))).toBe(false);
-      for (const kept of ['build/debug@busy', 'build/ag-new', 'tmp/lol/check@busy'])
+      for (const kept of ['build/debug@busy', 'build/ag-new'])
         expect(existsSync(join(root, kept))).toBe(true);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
   });
 
-  test('the logs of a run that is alive stay when the build dir goes', async () => {
+  test("only a seat's old run logs go with its build dir: a live run's, and a name no run makes, stay", async () => {
     // LOL_SEAT=gone bin/check scripts/x.ts builds nothing, so it holds no build dir.
     const root = checkout({ 'debug@gone': 3 });
     try {
       const logs = join(root, 'tmp/lol/check@gone');
-      const [live, old] = [join(logs, 'live'), join(logs, 'old')];
-      for (const dir of [live, old]) {
-        mkdirSync(dir, { recursive: true });
-        writeFileSync(join(dir, '01-lint.log'), '');
-      }
+      const names = {
+        old: '20261201T000000-11-0a1b',
+        live: '20261221T000000-12-0a1b',
+        other: 'notes',
+      };
       const before = new Date(Date.now() - 3 * DAY);
-      utimesSync(old, before, before);
+      for (const name of Object.values(names)) {
+        mkdirSync(join(logs, name), { recursive: true });
+        writeFileSync(join(logs, name, '01-lint.log'), '');
+        if (name !== names.live) utimesSync(join(logs, name), before, before);
+      }
+      symlinkSync(names.live, join(logs, 'last'));
       await check(root, true);
       expect(existsSync(join(root, 'build/debug@gone'))).toBe(false);
-      expect(existsSync(join(live, '01-lint.log'))).toBe(true);
-      expect(existsSync(old)).toBe(false);
+      expect(readdirSync(logs).sort()).toEqual([names.live, 'last', names.other].sort());
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
   });
 
-  test('a removal leaves the name first: a run that starts meanwhile gets a dir of its own', async () => {
+  test('a prune empties only a directory it made itself, under a name no run uses', async () => {
     const root = checkout({ 'debug@gone': 3 });
-    const dir = join(root, 'build/debug@gone');
-    // Cut short: a directory nobody can list stops the removal half-way.
-    const sealed = (name: string): string => join(root, 'build', name, 'sealed');
-    const at = statSync(dir).mtime;
-    mkdirSync(join(sealed('debug@gone'), 'x'), { recursive: true });
-    chmodSync(sealed('debug@gone'), 0);
-    utimesSync(dir, at, at);
     try {
-      await check(root, true).catch(() => undefined);
-      expect(readdirSync(join(root, 'build'))).toEqual(['debug@gone~removing']);
+      const build = join(root, 'build');
+      const theirs = join(build, 'debug@gone~removing', 'notes.txt');
+      mkdirSync(join(theirs, '..'));
+      writeFileSync(theirs, 'the only copy');
+      // Cut short, as a kill -9 would: nothing is removed.
+      const asked: string[] = [];
+      const cut = await check(root, true, (path) => {
+        asked.push(path);
+        throw new Error('cut short');
+      }).catch((error: unknown) => String(error));
+      expect(cut).toBe('Error: cut short');
+      const left = readdirSync(build).filter((name) => name.startsWith('doctor-removing-'));
+      expect(asked).toEqual(left.map((name) => join(build, name)));
+      expect(readdirSync(join(build, left[0] ?? ''))).toEqual(['debug@gone']);
+      expect(existsSync(join(build, 'debug@gone'))).toBe(false); // free for a run that starts now
+      // The next prune names what is left, and removes neither.
+      const next = await check(root, true);
+      expect(next.text).toContain(`rm -rf build/${left[0]}`);
+      expect(existsSync(join(build, left[0] ?? '', 'debug@gone'))).toBe(true);
+      expect(existsSync(theirs)).toBe(true);
     } finally {
-      for (const name of readdirSync(join(root, 'build'))) chmodSync(sealed(name), 0o700);
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("a directory with a seat's name that was never a build dir is named, never removed", async () => {
+    const root = checkout({ 'ag-notes': 9 });
+    try {
+      const dir = join(root, 'build/ag-notes');
+      const at = statSync(dir).mtime;
+      for (const file of ['CMakeCache.txt', '.ninja_log']) rmSync(join(dir, file));
+      utimesSync(dir, at, at);
+      expect((await check(root, true)).text).toContain('rm -rf build/ag-notes');
+      expect(existsSync(dir)).toBe(true);
+    } finally {
       rmSync(root, { recursive: true, force: true });
     }
   });

@@ -327,6 +327,30 @@ describe('lockBuild', () => {
     expect(next).toBeUndefined();
   });
 
+  test('take_build: a directory gone before its lock is open is made again; another error ends it', async () => {
+    const lib = join(import.meta.dir, '..', '..', 'bin', 'lib.sh');
+    // bin/doctor renames the directory away right after the first mkdir.
+    const race = `mkdir() { command mkdir "$@"; [[ -e raced ]] || { : >raced; rm -r "$2"; }; }`;
+    const take = (before: string) =>
+      Bun.spawnSync(
+        [
+          'bash',
+          '-c',
+          `set -euo pipefail; source "$1"; ${before}; take_build debug; echo locked`,
+          'bin/dev',
+          lib,
+        ],
+        { cwd: root, env: { ...process.env, LOL_SEAT: undefined }, timeout: 4000 },
+      );
+    const raced = take(race);
+    expect([raced.stdout.toString(), raced.stderr.toString()]).toEqual(['locked\n', '']);
+    rmSync(join(root, 'build'), { recursive: true });
+    mkdirSync(join(root, 'build', 'debug', BUILD_LOCK), { recursive: true }); // not a file
+    const bad = take(':');
+    expect(bad.exitCode).toBe(1);
+    expect(bad.stderr.toString()).toContain('Is a directory');
+  });
+
   test('Ctrl-C ends the wait', async () => {
     using _held = await lockBuild(steps, root, 'debug', 'bin/test', queueing);
     const stop = new AbortController();

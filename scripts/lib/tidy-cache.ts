@@ -295,26 +295,39 @@ const PATTERN_DIRS = /\/(src|tests|include)(\/|$)/;
 
 const MARKER = /^# \d+ "/;
 const LOCATION = /source_location|__builtin_FILE/;
+/** The standard library: it defines source_location, and in C++23 none of it asks a caller for one. */
+const STANDARD = /\/c\+\+\/(\d+|v1)\//;
+
+/** 30 times the longest line of lol's units (a Boost macro, 131 KB). */
+const LONGEST_LINE = 4 << 20;
 
 /**
  * A preprocessed text's hash, without this checkout's own paths, and which of those the code can
- * read (`sizeof(__FILE__)` may decide a static_assert): one that stands outside a line marker, or
- * both when a file of ours asks for its source_location, which names no path in the text. Read in
- * pieces: a unit expands to 10 MB, and every worker has one.
+ * read (`sizeof(__FILE__)` may decide a static_assert): one that stands outside a line marker, or,
+ * when anything but the standard library mentions a source_location (as a default argument it is
+ * the caller's), the one its callers lie in. Read in pieces: a unit expands to 10 MB, and every
+ * worker has one. undefined: a line longer than LONGEST_LINE.
  */
-function digest(path: string, places: Places): { hash: string; reads: ReadonlySet<string> } {
+function digest(
+  path: string,
+  places: Places,
+): { hash: string; reads: ReadonlySet<string> } | undefined {
   const hash = new Bun.CryptoHasher('sha256');
   const reads = new Set<string>();
-  let ours = false;
+  let standard = false;
+  let generated = false;
+  let located = false;
   const take = (lines: string): void => {
     const text = unrooted(lines, places);
     hash.update(text);
     for (const line of text.split('\n')) {
-      if (MARKER.test(line)) ours = line.includes('"\0');
-      else {
+      if (MARKER.test(line)) {
+        standard = STANDARD.test(line);
+        generated ||= line.includes('"\0build');
+      } else {
         if (line.includes('\0root')) reads.add(places.root);
         if (line.includes('\0build')) reads.add(places.build);
-        if (ours && LOCATION.test(line)) reads.add(places.root).add(places.build);
+        located ||= !standard && LOCATION.test(line);
       }
     }
   };
@@ -328,11 +341,14 @@ function digest(path: string, places: Places): { hash: string; reads: ReadonlySe
       const whole = rest.lastIndexOf('\n') + 1; // no path crosses a line
       take(rest.slice(0, whole));
       rest = rest.slice(whole);
+      if (rest.length > LONGEST_LINE) return undefined;
     }
     take(rest + decoder.decode());
   } finally {
     closeSync(fd);
   }
+  if (located) reads.add(places.root);
+  if (located && generated) reads.add(places.build);
   return { hash: hash.digest('hex'), reads };
 }
 
@@ -390,13 +406,17 @@ export class Uncacheable {
  *   env      ENV_IN_KEY; nothing else reaches the process (tidyEnv).
  *   place    the checkout's and the build dir's own path, when it can decide: a path pattern could
  *            match on it (PATTERN_DIRS, `patterned`), or the code can read it (digest). Otherwise
- *            they are left out, so worktrees share results: lol's sources do, its tests (Catch2
- *            puts __FILE__ in every case) only between the build dirs of one checkout.
+ *            they are left out, so worktrees share results. A unit with Catch2 (__FILE__ in every
+ *            case) or Boost.System (source_location) shares only between one checkout's build dirs.
  *
  * Not in the key: .clang-format (`FormatStyle: file` formats fixes, never a finding), libc and
  * libstdc++'s own .so (they run the tool, they do not decide), the clock (clang-tidy has no time
- * limit; __DATE__ is in the text), the number of jobs, and a .clang-tidy that did not exist before
- * a run and does not after it (nothing in this repo writes one).
+ * limit; __DATE__ is in the text), the number of jobs.
+ *
+ * Not seen: a .clang-tidy that did not exist before a run and does not after it. Only its
+ * directory's time tells, and that moves with every save an agent's or an editor's rename makes
+ * beside it, which would refuse most results of a busy checkout. Under this and whatever else is
+ * missing here lies the nightly: it reads no stored result (ci.yml, TIDY_READS).
  */
 export async function fingerprint(
   i: KeyInputs,
@@ -421,10 +441,11 @@ export async function fingerprint(
       return new Uncacheable(`the preprocessor failed (exit ${pre.code})`);
     // The temp names of this run's own files are not the driver's doing.
     const driver = unrooted(pre.stderr.replaceAll(out, ''), i.places);
-    const { hash, reads } = digest(text, i.places);
-    units.push({ text: hash, driver: sha256(driver) });
-    for (const path of reads) own.add(path);
+    const expanded = digest(text, i.places);
     rmSync(text);
+    if (expanded === undefined) return new Uncacheable('its text has a line over 4 MiB');
+    units.push({ text: expanded.hash, driver: sha256(driver) });
+    for (const path of expanded.reads) own.add(path);
     const at = (path: string): string => resolve(entry.directory, path);
     read.push(...depfilePaths(readFileSync(deps, 'utf8')).map(at));
     rmSync(deps);
@@ -521,7 +542,9 @@ export async function toolFiles(run: Runner, tool: string, env: Env): Promise<st
   const ldd = await run(['ldd', program], { env: tidyEnv(env) });
   const fixed = /not a dynamic executable|statically linked/.test(ldd.stdout + ldd.stderr);
   if (ldd.code !== 0 && !fixed) return [];
-  const libs = [...ldd.stdout.matchAll(/=> (\/\S*\/lib(?:clang|LLVM)\S*)/g)].map((m) => m[1] ?? '');
+  const libs = [...ldd.stdout.matchAll(/=> (\/.*\/lib(?:clang|LLVM)[^/]*) \(0x/g)].map(
+    (m) => m[1] ?? '',
+  );
   return [program, ...libs.map(real)];
 }
 

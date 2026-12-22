@@ -91,7 +91,11 @@ take_build() {
     local said=
     while :; do
         mkdir -p "$build_dir"
-        exec 9>>"$build_dir/.lol-lock"
+        if ! { exec 9>>"$build_dir/.lol-lock"; } 2>/dev/null; then
+            # Renamed away since the mkdir (bin/doctor)? Then again. Another error says so and ends.
+            if [[ -d $build_dir ]]; then : >>"$build_dir/.lol-lock" || exit 1; fi
+            continue
+        fi
         if ! flock -n 9; then
             # Never wait inside a heavy slot: the holder may be waiting for one, and neither would move.
             if [[ -n ${ULTIMATE_HEAVY_HOLD:-} ]]; then

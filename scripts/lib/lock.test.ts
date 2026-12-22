@@ -1,5 +1,13 @@
 import { afterAll, expect, test } from 'bun:test';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { holderOf, tryLock } from './lock';
@@ -21,6 +29,15 @@ test('a held lock refuses a second holder and says who holds it; disposing frees
   expect(tryLock(path)).toBeUndefined();
   expect(holderOf(path)).toBe('two');
   second?.[Symbol.dispose]();
+});
+
+test('a file whose directory goes before it is open is not locked, and is no error', () => {
+  // A link to nowhere: the directory is there for mkdir, and gone for open, every time.
+  const path = join(root, 'raced.lock');
+  symlinkSync(join(root, 'gone', 'a.lock'), path);
+  expect(tryLock(path)).toBeUndefined();
+  // Any other error still says so.
+  expect(() => tryLock(join(root, 'x'.repeat(300)))).toThrow('ENAMETOOLONG');
 });
 
 test('a directory locks too; one that is gone is not lockable', () => {

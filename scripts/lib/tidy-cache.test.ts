@@ -90,7 +90,9 @@ function world(name: string, preset = 'debug'): World {
     Object.assign(asked, { argv, env: options.env });
     const read = [source, join(root, 'src/lol/net/a.hpp'), join(vendor, 'include/v.hpp')];
     const deps = argv[argv.indexOf('-MF') + 1] ?? '';
-    writeFileSync(deps, `a.o: \\\n  ${[...read, ...(extra.headers ?? [])].join(' \\\n  ')}\n`);
+    // A space in a path as Clang writes it here, and as CMake does in a command (below).
+    const named = [...read, ...(extra.headers ?? [])].map((f) => f.replaceAll(' ', '\\ '));
+    writeFileSync(deps, `a.o: \\\n  ${named.join(' \\\n  ')}\n`);
     const text = read.map((f) => `# 1 "${f}"\n${readFileSync(f, 'utf8').replace(/ *\/\/.*/g, '')}`);
     writeFileSync(argv[argv.lastIndexOf('-o') + 1] ?? '', text.join('') + (extra.text ?? ''));
     return {
@@ -112,7 +114,7 @@ function world(name: string, preset = 'debug'): World {
         {
           directory: build,
           file: source,
-          command: `${top}/bin/g++ -I${root}/src -Wall -o a.o -c ${source}`,
+          command: `"${top}/bin/g++" "-I${root}/src" -Wall -o a.o -c "${source}"`,
           output: 'a.o',
         },
       ],
@@ -339,13 +341,31 @@ describe('what is not in the key cannot reach clang-tidy, or cannot matter', () 
     expect(await key(seat)).not.toBe(await key(w));
   });
 
-  test('std::source_location in a file of ours reads the path too; in a vendor header it does not', async () => {
+  test('a source_location outside the standard library: a caller may read its own path', async () => {
     const two = world('two');
-    const call = 'constexpr auto here = std::source_location::current();\n';
-    for (const at of [w, two]) at.also({ text: `# 9 "${vendor}/include/v.hpp" 2\n${call}` });
+    const seat = world('one', 'debug@seat');
+    const every = [w, two, seat];
+    const where =
+      'constexpr int where(std::source_location l = std::source_location::current());\n';
+    // Third-party or ours, the header alone tells nothing of its callers.
+    for (const header of ['vendor/include/v.hpp', 'one/src/a.hpp']) {
+      for (const at of every) at.also({ text: `# 9 "${top}/${header}" 2\n${where}` });
+      expect(await key(two)).not.toBe(await key(w));
+      expect(await key(seat)).toBe(await key(w)); // no code of the build dir's: its path is not read
+    }
+    // The standard library's own header is in most units and calls nothing.
+    const std = '# 9 "/usr/include/c++/16/source_location" 2 3\nstruct source_location {};\n';
+    for (const at of every) at.also({ text: std });
     expect(await key(two)).toBe(await key(w));
-    for (const at of [w, two]) at.also({ text: `# 9 "${at.dir}/src/a.hpp" 2\n${call}` });
-    expect(await key(two)).not.toBe(await key(w));
+  });
+
+  test('a source_location in a unit with a generated header: the build dir is read too', async () => {
+    const seat = world('one', 'debug@seat');
+    for (const at of [w, seat]) {
+      const generated = `# 1 "${at.inputs.places.build}/generated/lol/x.hpp" 1\nint x = where();\n`;
+      at.also({ text: `# 9 "${vendor}/v.hpp" 2\nauto l = __builtin_FILE();\n${generated}` });
+    }
+    expect(await key(seat)).not.toBe(await key(w));
   });
 
   test('a text longer than one read, paths across the seams: still one key', async () => {
@@ -360,6 +380,12 @@ describe('fingerprint', () => {
     const { run } = fakeRunner(() => ({ code: 1, stderr: 'no such header' }));
     const got = await fingerprint(w.inputs, run, new Files());
     expect(got).toBeInstanceOf(Uncacheable);
+  });
+
+  test('a line too long to hold is a reason, not a key', async () => {
+    w.also({ text: `${'x,'.repeat(3 << 20)}\n` });
+    const got = await fingerprint(w.inputs, w.run, new Files());
+    expect(got instanceof Uncacheable && got.why).toContain('a line over 4 MiB');
   });
 
   test("it never writes the compile's own outputs", async () => {
@@ -498,7 +524,7 @@ describe('reading Clang', () => {
   test('toolFiles: the program and its LLVM libraries; a wrapper script is not clang-tidy', async () => {
     const tool = join(top, 'elf');
     put(tool, '\x7fELF');
-    const lib = join(top, 'libLLVM.so.19.1');
+    const lib = join(top, 'a b/libLLVM.so.19.1');
     put(lib, '');
     const ldd = `\tlibLLVM.so.19.1 => ${lib} (0x7f)\n\tlibc.so.6 => /lib/libc.so.6 (0x7f)\n`;
     const { run } = fakeRunner(() => ({ stdout: ldd }));

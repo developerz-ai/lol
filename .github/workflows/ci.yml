@@ -114,6 +114,11 @@ jobs:
       # A tidy leg compiles nothing, so it neither restores nor saves ccache.
       COMPILES: ${{ matrix.name != 'lint' && !startsWith(matrix.name, 'tidy') }}
       TIDY_LEG: ${{ startsWith(matrix.name, 'tidy') }}
+      # The nightly and a run by hand restore no clang-tidy result: they check every file and save
+      # what they find as main's newest, so a result that was wrongly stored lives a day at most.
+      # Not a flag of bin/tidy: each leg holds all four legs' results, and one that only read none
+      # would save the others' again. The price: tidy legs of 17-25 min.
+      TIDY_READS: ${{ startsWith(matrix.name, 'tidy') && github.event_name != 'schedule' && github.event_name != 'workflow_dispatch' }}
       # gcc-14-e2e builds a part of what gcc-14 builds: it reads that leg's ccache and saves none.
       CCACHE_LEG: ${{ matrix.name == 'gcc-14-e2e' && 'gcc-14' || matrix.name }}
     steps:
@@ -200,23 +205,23 @@ jobs:
       # any number of restores merge into one directory and only the hash decides a hit. All four of
       # main's, whichever leg this is: a small PR's one leg has files from each. Then this PR's own.
       - name: Restore main's clang-tidy results (1)
-        if: env.TIDY_LEG == 'true'
+        if: env.TIDY_READS == 'true'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with: { path: ~/.cache/lol-tidy, key: tidy-1-main-newest, restore-keys: tidy-1-main- }
       - name: Restore main's clang-tidy results (2)
-        if: env.TIDY_LEG == 'true'
+        if: env.TIDY_READS == 'true'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with: { path: ~/.cache/lol-tidy, key: tidy-2-main-newest, restore-keys: tidy-2-main- }
       - name: Restore main's clang-tidy results (3)
-        if: env.TIDY_LEG == 'true'
+        if: env.TIDY_READS == 'true'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with: { path: ~/.cache/lol-tidy, key: tidy-3-main-newest, restore-keys: tidy-3-main- }
       - name: Restore main's clang-tidy results (4)
-        if: env.TIDY_LEG == 'true'
+        if: env.TIDY_READS == 'true'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with: { path: ~/.cache/lol-tidy, key: tidy-4-main-newest, restore-keys: tidy-4-main- }
       - name: Restore this branch's clang-tidy results
-        if: env.TIDY_LEG == 'true' && github.ref_name != 'main'
+        if: env.TIDY_READS == 'true' && github.ref_name != 'main'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/lol-tidy
@@ -312,9 +317,6 @@ jobs:
         if: always() && env.TIDY_LEG == 'true'
         run: |
           new=$(find ~/.cache/lol-tidy -type f | sort | comm -13 "$RUNNER_TEMP/tidy-restored" - | wc -l)
-          # A result is dropped 14 days after its last use, and only a save keeps the date a hit
-          # gave it: the run over every file always saves, or main's oldest results would go.
-          if [[ $GITHUB_EVENT_NAME == schedule || $GITHUB_EVENT_NAME == workflow_dispatch ]]; then new=$((new + 1)); fi
           echo "new=$new" >> "$GITHUB_OUTPUT"
       - name: Save clang-tidy results
         if: always() && env.TIDY_LEG == 'true' && steps.tidy-new.outputs.new > 0

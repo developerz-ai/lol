@@ -99,7 +99,7 @@ async function checkout(
   const source = (name: string) => join(root, 'src/lol', name);
   const entries = names.map((name) => {
     put(source(name), `int ${name.replace('.', '_')}; // NOLINT\n`);
-    return { directory: build, file: source(name), command: `g++ -c ${source(name)}` };
+    return { directory: build, file: source(name), command: `g++ -c "${source(name)}"` };
   });
   put(join(build, 'compile_commands.json'), JSON.stringify(entries));
   const tidied: string[] = [];
@@ -107,7 +107,10 @@ async function checkout(
     const deps = argv.indexOf('-MF');
     if (deps !== -1) {
       const file = argv.find((a) => a.endsWith('.cpp')) ?? '';
-      writeFileSync(argv[deps + 1] ?? '', `x: ${file} ${header}\n`);
+      writeFileSync(
+        argv[deps + 1] ?? '',
+        `x: ${[file, header].map((f) => f.replaceAll(' ', '\\ ')).join(' ')}\n`,
+      );
       writeFileSync(argv[argv.lastIndexOf('-o') + 1] ?? '', 'text\n');
       return {};
     }

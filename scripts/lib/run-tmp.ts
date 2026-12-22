@@ -110,6 +110,7 @@ function create(base: string, say: Say): { path: string; lock: Lock } {
       mkdirSync(path, { mode: 0o700 });
       return { path, lock };
     } catch (error) {
+      rmSync(lock.path); // or a sweep would take what is at `path` for a dead run's
       lock[Symbol.dispose]();
       throw error;
     }
