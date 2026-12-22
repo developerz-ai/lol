@@ -14,11 +14,9 @@
 
 #include <algorithm>
 #include <array>
-#include <cctype>
 #include <charconv>
 #include <format>
 #include <functional>
-#include <ranges>
 #include <set>
 
 namespace lol::agent {
@@ -175,73 +173,6 @@ bool alike(const std::vector<std::string>& gaps, const std::vector<std::string>&
     const auto now = words(gaps);
     const auto then = words(before);
     return gaps == before || std::min(said_in(now, then), said_in(then, now)) >= 60;
-}
-
-// "Read lines 319-513", "verify that ...": another look, not something the answer lacks.
-bool asks_to_look(std::string_view gap) {
-    static constexpr std::array<std::string_view, 10> kLook{"check",
-                                                            "confirm",
-                                                            "inspect",
-                                                            "look",
-                                                            "open",
-                                                            "read",
-                                                            "reread",
-                                                            "review",
-                                                            "search",
-                                                            "verify"};
-    if (const auto owner = gap.find("\": "); gap.starts_with('"') && owner != gap.npos) {
-        gap.remove_prefix(owner + 3); // the words that owe it
-    } else if (const auto item = gap.find(": "); gap.starts_with("item ") && item != gap.npos) {
-        gap.remove_prefix(item + 2);
-    }
-    const auto text = folded(gap);
-    return std::ranges::contains(kLook, std::string_view(text).substr(0, text.find(' ')));
-}
-
-// The paths and URLs in a text: `src/config.cpp`, not `2.9`; `./` before one and `:12-30` after it
-// left off.
-std::set<std::string_view> paths_in(std::string_view text) {
-    constexpr std::string_view kBetween = " \t\r\n`'\"()[]{}<>,;|=";
-    std::set<std::string_view> out;
-    for (auto from = text.find_first_not_of(kBetween); from != text.npos;
-         from = text.find_first_not_of(kBetween, from)) {
-        auto word = text.substr(from, text.find_first_of(kBetween, from) - from);
-        from += word.size();
-        word = word.substr(0, word.find_last_not_of(".:!?") + 1); // npos + 1 = 0: nothing is left
-        const auto name = word.find_last_not_of("0123456789-:") + 1;
-        word = name < word.size() && word[name] == ':' ? word.substr(0, name) : word;
-        word.remove_prefix(word.starts_with("./") ? 2 : 0);
-        const auto dot = word.rfind('.');
-        if (word.contains('/') || (dot != word.npos && dot + 1 < word.size() &&
-                                   std::isalpha(static_cast<unsigned char>(word[dot + 1])) != 0)) {
-            out.insert(word);
-        }
-    }
-    return out;
-}
-
-// The same file, written from the root of the disk or of the repo?
-bool same_path(std::string_view a, std::string_view b) {
-    const auto within = [](std::string_view whole, std::string_view end) {
-        return whole.starts_with('/') && whole.ends_with(end) &&
-               whole.substr(0, whole.size() - end.size()).ends_with('/');
-    };
-    return a == b || within(a, b) || within(b, a);
-}
-
-// Was each file the gap names looked at? A read of tests/config.cpp is none of src/config.cpp.
-bool looked_there(std::string_view gap, const Evidence& evidence) {
-    std::set<std::string_view> seen;
-    for (const auto& c : evidence.commands) {
-        if (c.exit_code == 0 &&
-            (c.tool == "read" || c.tool == "grep" || c.tool == "web" || c.tool == "bash")) {
-            seen.merge(paths_in(c.command));
-        }
-    }
-    return std::ranges::all_of(paths_in(gap), [&seen](std::string_view path) {
-        return std::ranges::any_of(
-            seen, [path](std::string_view other) { return same_path(path, other); });
-    });
 }
 
 // Does the gap open with what owes it (prompts/judge.md): `item 2: …`, or words of the goal in
@@ -664,12 +595,7 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
         }
         goal.set_gaps(verdict.gaps);
         if (verdict.answer && !changed_something(evidence)) {
-            // A look it already took, taken again, answers nothing more.
-            const bool looked = !evidence.commands.empty() &&
-                                std::ranges::all_of(verdict.gaps, [&](const std::string& gap) {
-                                    return asks_to_look(gap) && looked_there(gap, evidence);
-                                });
-            if (looked || ++answer_rounds > kAnswerRounds) {
+            if (++answer_rounds > kAnswerRounds) {
                 result.report = report.text();
                 result.status = RunResult::Status::done;
                 co_return result;

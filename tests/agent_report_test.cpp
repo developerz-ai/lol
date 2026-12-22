@@ -100,7 +100,8 @@ TEST_CASE("report: a correction made of the same words is news, a sentence said 
     for (const auto& [first, then] :
          {Pair{"PR #12 is open. PR #13 is merged.", "PR #12 is merged. PR #13 is open."},
           Pair{"The server allows reads, not writes.", "The server allows writes, not reads."},
-          Pair{"Alice can read and Bob cannot.", "Bob can read and Alice cannot."}}) {
+          Pair{"Alice can read and Bob cannot.", "Bob can read and Alice cannot."},
+          Pair{"Use FEE_MODE.", "Use fee_mode."}}) {
         INFO(then);
         Report answer;
         answer.add(std::string(first));

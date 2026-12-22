@@ -7,7 +7,6 @@
 #include <array>
 #include <cctype>
 #include <format>
-#include <ranges>
 #include <utility>
 
 namespace lol::agent {
@@ -94,16 +93,24 @@ std::vector<std::string_view> left_out(std::string_view later, std::string_view 
     return out;
 }
 
-// `. changed: a.cpp. all tests pass. `: one text holds another only from the start of a sentence or
+// `. Changed: a.cpp. All tests pass. `: one text holds another only from the start of a sentence or
 // line to the end of one, so "All pass" is not in "Not all pass".
 std::string in_sentences(std::string_view text) {
     std::string out = ". ";
-    for (const auto part : std::views::split(text, '\n')) {
-        const auto line = folded(std::string_view(part));
-        if (const auto end = line.find_last_not_of(" ."); end != line.npos) {
-            out += line.substr(0, end + 1) + ". ";
+    const auto end = [&out] {
+        out.erase(out.find_last_not_of(" .") + 1);
+        out += ". ";
+    };
+    for (const char c : text) {
+        if (c == '\n') {
+            end();
+        } else if (std::isspace(static_cast<unsigned char>(c)) == 0) {
+            out += c;
+        } else if (out.back() != ' ') {
+            out += ' ';
         }
     }
+    end();
     return out;
 }
 

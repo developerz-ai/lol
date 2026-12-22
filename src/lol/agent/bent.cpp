@@ -70,29 +70,31 @@ bool says_no(std::string_view sentence) {
     });
 }
 
-// Does `text` (folded()) hold `quote` as words that ask for a change? Not in a sentence that says
-// no to anything, wherever else it stands: in doubt it is no permission.
-bool asked_for(std::string_view text, std::string_view quote) {
-    const auto ends = [text](std::size_t at) { // `61. Then`, not `2.9`
-        return text[at] == ' ' && at > 0 && std::string_view(".!?").contains(text[at - 1]);
-    };
-    auto at = asks_for_more(quote) ? text.find(quote) : text.npos;
-    const bool found = at != text.npos;
-    for (; at != text.npos; at = text.find(quote, at + 1)) {
-        auto from = at;
-        while (from > 0 && !ends(from - 1)) {
-            --from;
-        }
-        auto to = at + quote.size();
-        while (to < text.size() && !ends(to)) {
-            ++to;
-        }
-        if (says_no(text.substr(from, to - from))) {
-            return false;
+// The sentences of a folded() text: those that may ask for a change, and those with a no in them.
+struct Sentences {
+    std::string ask;
+    std::string deny;
+
+    explicit Sentences(std::string_view text) {
+        while (!text.empty()) {
+            auto end = text.find(' ');
+            while (end != text.npos &&
+                   (end == 0 || !std::string_view(".!?").contains(text[end - 1]))) {
+                end = text.find(' ', end + 1); // `61. Then`, not `2.9`
+            }
+            const auto one = text.substr(0, end == text.npos ? end : end + 1);
+            const bool no = says_no(one);
+            (no ? deny : ask) += one;
+            (no ? ask : deny) += '\n'; // what stood apart does not become one quote
+            text.remove_prefix(one.size());
         }
     }
-    return found;
-}
+
+    // Words that stand in both are no permission: in doubt it was not asked for.
+    [[nodiscard]] bool ask_for(std::string_view quote) const {
+        return ask.contains(quote) && !deny.contains(quote);
+    }
+};
 
 } // namespace
 
@@ -180,8 +182,8 @@ std::vector<std::string> unasked(std::string_view answer,
                                  const std::vector<std::string>& files,
                                  std::string_view goal,
                                  std::string_view sources) {
-    const auto asked_in = folded(goal);
-    const auto told_in = folded(sources);
+    const Sentences asked_in(folded(goal));
+    const Sentences told_in(folded(sources));
     std::vector<std::string> out = files;
     for (const auto& value : json_in(answer)) {
         const auto* changes =
@@ -199,7 +201,7 @@ std::vector<std::string> unasked(std::string_view answer,
                 continue;
             }
             const auto quote = folded(words->get_string());
-            if (asked_for(asked_in, quote) || asked_for(told_in, quote)) {
+            if (asks_for_more(quote) && (asked_in.ask_for(quote) || told_in.ask_for(quote))) {
                 std::erase(out, std::string_view(file->get_string()));
             }
         }

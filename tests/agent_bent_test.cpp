@@ -105,6 +105,10 @@ TEST_CASE("bent: a sentence that says no is no permission, whichever part of it 
         INFO(goal);
         CHECK(left(goal, kQuote) == files);
     }
+    CHECK(left("The tax is 7 now. Change the expected tax to 7.",
+               "the tax is 7 now. change the expected tax to 7.")
+              .empty());
+    CHECK(left("The tax is 7. Not the fee. Change it.", "the tax is 7. change it.") == files);
     for (const std::string_view goal :
          {"Do not touch the CLI. Change the expected tax to 7. Never mind the docs.",
           "Tests are red! change the expected tax to 7",
