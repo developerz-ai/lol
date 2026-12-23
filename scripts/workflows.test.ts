@@ -94,8 +94,8 @@ esac`,
     return {
       ...r,
       calls: f.calls().filter((c) => !c.startsWith('sudo ')),
-      sources: readdirSync(sources as string),
-      debs: existsSync(debs as string) ? readdirSync(debs as string) : [],
+      sources: readdirSync(sources as string).sort(),
+      debs: existsSync(debs as string) ? readdirSync(debs as string).sort() : [],
       mirrors: readFileSync(join(dir, 'mirrors'), 'utf8'),
     };
   }
