@@ -3,7 +3,7 @@
 <p class="lead">A coding agent for your terminal that finishes without you: it plans, writes, tests, opens the pull request, fixes what CI and reviewers find, and merges. No permission prompts.</p>
 <div class="install"><code id="cmd">curl -fsSL {{site}}install.sh | sh</code><button type="button" hidden onclick="navigator.clipboard.writeText(document.getElementById('cmd').textContent).then(()=>{this.textContent='Copied'},()=>{getSelection().selectAllChildren(document.getElementById('cmd'))})">Copy</button></div>
 <script>if(navigator.clipboard)document.currentScript.previousElementSibling.lastChild.hidden=false</script>
-<p class="muted">Linux, x86_64 and aarch64. One signed file, MIT. You bring the model: a key for Anthropic, OpenAI, OpenRouter or z.ai, or <a href="guide/providers.html">any URL that speaks their API</a>. Next: <a href="guide/start.html">your first task</a>.</p>
+<p class="muted">Linux (x86_64, aarch64) and macOS on Apple silicon. One signed file, MIT. You bring the model: a key for Anthropic, OpenAI, OpenRouter or z.ai, or <a href="guide/providers.html">any URL that speaks their API</a>. Next: <a href="guide/start.html">your first task</a>.</p>
 </section>
 <section class="run" aria-labelledby="run">
 <div>{{wide}}
@@ -49,7 +49,7 @@
 <ul>
 <li><strong>It has your rights.</strong> It runs commands, pushes and merges as you, with no sandbox and no undo. Commit your work first, and use a container for code you don't trust. <a href="https://github.com/developerz-ai/lol/blob/main/SECURITY.md">Security</a></li>
 <li><strong>There is no spending limit</strong> unless you set one.</li>
-<li><strong>Linux only,</strong> and pull requests only on GitHub, through <code>gh</code>.</li>
+<li><strong>Linux and macOS on Apple silicon only,</strong> and pull requests only on GitHub, through <code>gh</code>.</li>
 <li><strong>Not compared yet.</strong> The runs against Claude Code are built, not done. Until they are, nobody can say it is better.</li>
 </ul>
 <p class="status">{{status}}</p>

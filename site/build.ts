@@ -124,7 +124,7 @@ export function readStatus(readme: string): string {
   return line.slice(2);
 }
 
-const DESCRIPTION = "A coding agent for the terminal that works without you: from one line to merged pull requests, no permission prompts. One Linux binary, any OpenAI- or Anthropic-compatible provider.";
+const DESCRIPTION = "A coding agent for the terminal that works without you: from one line to merged pull requests, no permission prompts. One signed binary for Linux and macOS, any OpenAI- or Anthropic-compatible provider.";
 
 // docs/assets/logo-dark.svg in the colours of the page: its bars are the text's, its smile a
 // variable's.

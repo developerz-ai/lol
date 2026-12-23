@@ -39,7 +39,7 @@ A `/feature` run on a real repo goes from prompt to merged PR **without a single
 GUI, IDE plugin, cloud service, telemetry, plugin marketplace, a hooks system (pre/post-tool scripts), git hooks, per-tool permissions, prompt-injection filters, "plan mode" toggles, a settings UI. Extension = skills, repo commands, MCP. Quality = `bin/check` + CI.
 
 ## Limits
-`As of 2026-12-23`, v1.3 (plan [2026/12/23/104](../plans/2026/12/23/104-v1-3-output/overview.md)) on top of v1.2.1. What lol knowingly ships with: each item is a choice with its reason, or carries a number. Linux (x86_64, aarch64) and macOS 15 or newer on Apple silicon ([decision 022](../decisions/022-macos-arm64.md)); no Windows, no Intel Mac.
+`As of 2026-12-23`, v1.4 (plan [2026/12/23/105](../plans/2026/12/23/105-v1-4-everywhere/overview.md)) on top of v1.3.0. What lol knowingly ships with: each item is a choice with its reason, or carries a number. Linux (x86_64, aarch64) and macOS 15 or newer on Apple silicon ([decision 022](../decisions/022-macos-arm64.md)); no Windows, no Intel Mac.
 
 Not built, by choice:
 - `/mcp add` ([08](08-prompts-and-skills.md)): `/mcp` lists the servers; one is added in `.mcp.json`, `~/.lol/mcp.json` or any other agent's config.

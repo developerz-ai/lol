@@ -23,7 +23,7 @@ Each of these was decided once, with its reason. A new argument is welcome in an
 | a skipped test, a silenced warning, a raised budget | fix the cause |
 
 ## From clone to pull request
-On Linux, with GCC 14+ or Clang 19+, CMake 3.28+, Ninja and [Bun](https://bun.sh):
+On Linux, with GCC 14+ or Clang 19+, CMake 3.28+, Ninja and [Bun](https://bun.sh); on a Mac with Apple silicon and macOS 15 or newer, with `brew install llvm@22 cmake ninja ccache ripgrep` and Bun:
 ```bash
 bin/setup              # checks the tools and says how to get what is missing
 bin/dev -v             # builds lol and runs it

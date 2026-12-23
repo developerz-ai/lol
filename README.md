@@ -28,7 +28,7 @@ curl -fsSL https://developerz-ai.github.io/lol/install.sh | sh
 cd your-repo
 lol "add discount codes to the checkout"
 ```
-The script checks the release's signature, then asks which provider to use. You need Linux (x86_64 or aarch64), `git`, OpenSSL 3, [`gh`](https://cli.github.com) logged in for pull requests, and a model: a key in `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY` or `ZAI_API_KEY`, or any URL that speaks one of their APIs, a local server too.
+The script checks the release's signature, then asks which provider to use. You need Linux (x86_64 or aarch64) or macOS 15 or newer on Apple silicon, `git`, OpenSSL 3 (not on a Mac), [`gh`](https://cli.github.com) logged in for pull requests, and a model: a key in `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY` or `ZAI_API_KEY`, or any URL that speaks one of their APIs, a local server too.
 
 **It has your rights.** It runs commands, pushes and merges as you: no permission prompts, no sandbox, no undo. Commit your work first, and read [what that means](SECURITY.md).
 
@@ -63,9 +63,9 @@ By `bench/run.sh` on the v1.3.0 release binary, on a GitHub runner, 2026-12-23 (
 - **Against Claude Code:** not measured yet. The harness is built, the runs are not done.
 
 ## Limits
-Linux only, pull requests only on GitHub, no spending limit unless you set one (`--max-cost 5`). What a command prints goes to your model's provider, secrets too.
+Linux and macOS on Apple silicon only, pull requests only on GitHub, no spending limit unless you set one (`--max-cost 5`). What a command prints goes to your model's provider, secrets too.
 
-> **Status `As of 2026-12-23`:** the latest release runs on Linux x86_64 and aarch64. What it doesn't do yet: [known limits](docs/idea/00-thesis.md#limits) · [roadmap](docs/idea/13-roadmap.md).
+> **Status `As of 2026-12-23`:** the latest release runs on Linux x86_64 and aarch64, and on macOS arm64. What it doesn't do yet: [known limits](docs/idea/00-thesis.md#limits) · [roadmap](docs/idea/13-roadmap.md).
 
 ## Contributing
 lol is maintained by [developerz.ai](https://developerz.ai)'s agents, with a human owner. [CONTRIBUTING.md](CONTRIBUTING.md) goes from clone to merged pull request; the design is in [`docs/idea/`](docs/idea/README.md). Found a bug? `lol bug` writes a report without your code or prompts; you look at it and send it.

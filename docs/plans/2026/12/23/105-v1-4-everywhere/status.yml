@@ -1,13 +1,31 @@
 plan: 105-v1-4-everywhere
 title: "v1.4: everywhere"
-status: in_progress
+status: done
 created_by: "claude (opus 5.6), coordinator"
-worked_by: "claude (opus 5.6), coordinator + seats"
+worked_by: "claude (opus 5.6), coordinator + 20 seats (18 on the rows, 5 reviewers; some held by two agents)"
 owner: developerz-ai
-percent: 5
-current_focus: "round 1: the rows"
+percent: 100
+current_focus: "one PR, #152"
 slices:
-  - { file: overview.md, status: in_progress, percent: 5 }
-prs: []
-next_step: "round 1 seats report; combine; draft PR for CI's verdict"
+  - { file: overview.md, status: done, percent: 100 }
+prs:
+  - { id: 1, slices: [overview.md], base: main, depends_on: [], gate: "bin/check, by CI's legs", number: 152, state: merged }
+evidence:
+  - "real asks, v1.3.0 then v1.4 on the same cheap model: accounts and shared lists on a to-do app: no commit after 23 min and $0.80, then committed after 12 min for $0.096, 29 of 29 access checks right; a Go parser fix: unfinished after 25 min, then right after 5 min for $0.011 (findings/dogfood.md)"
+  - "the user's live database: rows lost or added in 4 of 32 sessions on v1.3.0; every old row there at the end in 8 of 8 on v1.4 (one agent wrote into the live file, and the judge had it put back), checked row by row"
+  - "judge, 76 cases, gpt-6-luna: planted defects accepted 6 of 140 by v1.3, 0 of 70 by v1.4 on the 71 cases both had; finished work sent back 4 of 143 and 4 of 72 (evals/results/2026-12-23-judge-v1.4-gpt-6-luna.md)"
+  - "callgrind: lol -v 3.86 M -> 0.45 M instructions, a whole one-answer run 38.3 M -> 20.2 M, 2,000 steps of the loop 4.46 -> 1.32 billion"
+  - "five independent reviews before the merge: 37 findings, no memory error; each fixed with a test that was red first, or restated as a limit"
+works:
+  - "a snapshot of the shared tree pushed every hour to a draft PR: CI builds it with three compilers and two sanitizers while the seats go on"
+  - "a stop rule for a paid comparison written down before the first number: repository memory went out after 8 pairs and $0.22"
+  - "recorded replies of a model as a free test of code that reads them: 204 verdicts through the new rules in a minute"
+tried_failed:
+  - "a race of three attempts at one item: designed, begun, taken out; it is the opposite of cheap"
+  - "a memory of a repository: ahead in 3 of 8 pairs, 41 % more replies in the median"
+  - "a wording of the batch tool against needless turns: at most 5 % to gain, below what three runs a side can show"
+  - "sixteen agents with a build directory each on 8 cores: one shared build, rebuilt by a loop, was faster for all"
+deviations:
+  - "macOS came from its own branch, last"
+next_step: "v1.5, from findings/dogfood.md: the last report is rewritten after the verdict and nobody reads it (G28); `Root cause:` of something that never happened (G39); a test of code that the request replaces is ordered back (G34); the exit code of a suite with another command behind its pipe (G29); OpenRouter's hosts differ by three times for the same work"
 last_updated: 2026-12-23
